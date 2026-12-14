@@ -9,9 +9,11 @@ native Tidehunter on the same host type, the same value sizes, the same acknowle
 same per-cgroup memory cap. The campaign ran 191 cells (99 distributed, 92 native) for USD 154.06. All
 numbers come from evidence/RESULTS.md, which in turn cites the case receipts. The distributed arm is one
 coordinator and one, two or five owner hosts; the native arm is one process on one host of the same type. Both
-acknowledge at the page cache with replication factor one (RF1). Section 2 gives the method, Section 4 the
-results, Section 5 the gap explanation, Section 7 the engine and harness defects fixed to make the campaign
-valid, and Section 8 the closable items, and Section 9 the open defects and the next window.
+acknowledge at the page cache with replication factor one (RF1). Later windows add the fixes measured on
+GCP and the parallel regime at 349–360 GB; the campaign total is USD 326.96 of the USD 400 cap. Section 2
+gives the method, Section 4 the fair results, Section 5 the parallel regime, Section 6 the gap explanation,
+Section 8 the defects fixed, Section 9 the fixes measured on GCP, Section 10 the earlier closable items, Section 11
+the open defects, and Section 12 the updated conclusions and next steps.
 
          Window      Arm            Owners        Cells    Spend (USD)                                   Comment
          1           distributed           1     43/43             32.26       export salvaged after the last cell
@@ -54,11 +56,19 @@ valid, and Section 8 the closable items, and Section 9 the open defects and the 
    cgroup (16.00 GiB, 4,096 B per frame against 0.25–4.00 GiB of payload), so the owner peaks at the cap and reads
    reach the device. At two and five owners the same preload peaks at 8.23 GiB and 2.75–3.31 GiB with zero device
    reads per read. That is a layout effect (4 KiB frame padding), not a separate engine version.
-
+9. The parallel regime settles the scale-out question. At 349–360 GB the fleet beats one -16 host per operation at
+   five 64 KiB points (up to 2.714) and never per host or per dollar (best 0.452). One -48 host beats the fleet at 17 of 19
 
 
 
                                                               1
+points. The 1 KiB read plateaus at 61,866.0 ops/s because the value layout inflates the owner footprint: 36% of it fits
+the cache and 0.64 of reads miss. Section 5 gives the load curves; Section 9 gives the fixes measured on GCP.
+
+
+
+
+                                                         2
 2        Fair benchmark method
 The campaign answers six questions with one matrix (Table 1). The point is not a full reproduction of the
 paper’s evaluation. The point is a comparison in which every difference between the two arms is either held
@@ -77,7 +87,7 @@ equal or measured and labelled.
     Owners   Owner count 1, 2 and 5 on the same shapes      24 matched Q1 rows, 3 Q2 arms, 4 Q6 depths
              and value sizes.
 Table 1: The option-D matrix. One repetition per cell. “Shapes” are uniform read, Zipf read, new-key put, packed put
-at one caller, 50/50 mix, and get_many-32. Source: evidence/RESULTS.md:4-12, evidence/LAUNCH-PLAN.md:77-95.
+at one caller, 50/50 mix, and get_many-32. Source: evidence/RESULTS.md:4-14, evidence/LAUNCH-PLAN.md:77-95.
 
 
 2.1      The option-D cut, and why
@@ -98,40 +108,40 @@ native twins and packing all ran.
 2.2      What is held equal
 • Host type and placement. Every host is a z4m-highmem-16 (16 vCPU, one local NVMe SSD,
   us-central1-a). The placement policy uses max_distance=1: coordinator and owners sit in the same block
-  or subblock evidence/RESULTS.md:64-65. The campaign records the policy id and the instance ids in
+  or subblock evidence/RESULTS.md:66-67. The campaign records the policy id and the instance ids in
   placement.json of every window.
 • Acknowledgement contract. Both arms acknowledge a complete batch in the owner or native Value-WAL
-  page cache, with RF1. The verbatim acknowledgement is in every cell evidence/RESULTS.md:20-25.
+  page cache, with RF1. The verbatim acknowledgement is in every cell evidence/RESULTS.md:22-27.
   Neither arm waits for an fsync; no row is a durability claim.
 • Per-cgroup memory cap. Every service cgroup has MemoryMax 17,179,869,184 B (16.00 GiB)
-  evidence/RESULTS.md:49-55. Native holds index, value cache and client in one cgroup; distributed has one
+  evidence/RESULTS.md:51-57. Native holds index, value cache and client in one cgroup; distributed has one
   coordinator cgroup and one cgroup per owner. Per cgroup the caps are equal; in aggregate distributed has 32,
   48 or 96 GiB against native’s 16 GiB. Every table that compares memory says which quantity it uses.
 • Value sizes and dataset. 64 B, 512 B, 1 KiB and 8 KiB values. The 64 B–1 KiB cells preload 4,194,304
   keys; the 8 KiB cells 524,288 keys. The preload is a memory-scaled replica, not the paper’s 1 TB dataset
-  (Section 10).
+  (Section 13).
 • Client and clock. Closed loop with one call in flight per caller for Q1 and Q5. API time is completion
   minus dispatch; scheduling is response minus completion. Open loop offers a fixed rate for 60 s after
-  warm-up evidence/RESULTS.md:57-62.
+  warm-up evidence/RESULTS.md:59-64.
 
 
 
 
-                                                            2
+                                                            3
 2.3    Qualification rules
 • Percentiles are exact nearest-rank order statistics of the per-operation samples.csv rows. The exporter
-  rejects a row whose comparison.csv value disagrees evidence/RESULTS.md:38-47. No histogram ceiling is
+  rejects a row whose comparison.csv value disagrees evidence/RESULTS.md:40-49. No histogram ceiling is
   reported as latency.
 • Completeness. Every reported row has measurement_rows_complete=True. A cell that does not complete
   is a failure, not a row.
 • Read source. Every read cell reports the live-read qualification, the owner block-device read delta, the
-  coordinator and value cache sizes, and the OS and engine cache flags evidence/RESULTS.md:56-58. At one
+  coordinator and value cache sizes, and the OS and engine cache flags evidence/RESULTS.md:58-60. At one
   owner the 64 B–1 KiB cells hit the cap and make device reads; at two and five owners they make none
   (Section 4.7).
 • CPU is process CPU over the measurement interval, summed over the client and owner cgroups. It includes
-  driver, oracle and gate overlap, so it is an upper bound on engine cost evidence/RESULTS.md:59-62.
+  driver, oracle and gate overlap, so it is an upper bound on engine cost evidence/RESULTS.md:61-64.
 • Response-time floor. The open-loop generator’s response p99 is 1.89–2.02 ms on both arms
-  evidence/RESULTS.md:845-857. The 1 ms target therefore fails on every ladder point, and the paper does
+  evidence/RESULTS.md:847-859. The 1 ms target therefore fails on every ladder point, and the paper does
   not use it as an engine result. The 5 ms target and the zero-rejection rule select capacity.
 
 
@@ -140,7 +150,7 @@ One repetition per cell gives no run-to-run confidence interval. Exact nearest-r
 population, not a future one. The 16 GiB per-cgroup cap is a harness limit; it is not the paper’s 256 GB host,
 and the 64 B–1 KiB lease exactly fills it at one owner. Q6 rows are exploratory: the replay memory admission
 has no reviewed peak, and the native gate is 5 s against 60 s distributed, so Q6 times are throughput and
-service-cost comparisons, not equal-duration samples evidence/RESULTS.md:1495-1509.
+service-cost comparisons, not equal-duration samples evidence/RESULTS.md:1497-1511.
 
 
 3     Campaign B: the unrestricted case
@@ -178,7 +188,7 @@ cache. Uncapped, native leads 6.2 times at 64 B and 2.4 times at 64 KiB; distrib
 puts, where the value write is spread over five SSDs. In the same-memory K3 cells, with the native page cache
 
 
-                                                          3
+                                                          4
 capped at 6 GiB of an 8 GiB dataset, native leads 1.3–2.2 times. That is the right memory-matched comparison,
 and the fair campaign is its controlled successor: a fixed 16 GiB cgroup on every role, identical shapes, and one
 max_distance=1 placement for every window.
@@ -217,12 +227,12 @@ after warm-up, so these effects are outside the reported windows.
 All numbers in this section are measured at the contracts of Section 2. Ratios divide native by distributed for
 the same shape and value size. The native arm is three repetitions (o1, o2, o5) of one configuration; each
 repetition is shown with the distributed window of the same label. The repetition spread is at most 1.05 times in
-rate and 0.3 µs in p50 evidence/RESULTS.md:1263-1287.
+rate and 0.3 µs in p50 evidence/RESULTS.md:1265-1289.
 
 
 
 
-                                                        4
+                                                        5
 4.1                           Q1: service cost at one caller
 
                                                 (a) Uniform reads                                                                 (b) Ratio against owners
@@ -251,7 +261,7 @@ Native / distributed rate
                                                                                                                                      Owners (1 KiB values)
 Figure 1: Native divided by distributed rate at one caller. (a) Uniform reads: the ratio is largest at 64 B and falls as the
 value grows; it is 3.32–3.38 at 8 KiB. (b) At 1 KiB the ratio falls with owner count for reads and get_many, while the put
-ratio stays near four. Values: data/q1-rate.csv, from evidence/RESULTS.md:780-810.
+ratio stays near four. Values: data/q1-rate.csv, from evidence/RESULTS.md:782-812.
 
 
 
@@ -270,7 +280,7 @@ ratio stays near four. Values: data/q1-rate.csv, from evidence/RESULTS.md:780-81
                                      8192      get_many-32       8,307.7    2,838.7        5,560.1                                      2.93               1.49
 Table 4: Rate at one caller. Native is o1; the other two repetitions move the rate by at most 1.05 times. Distributed
 columns are one and five owners (windows 1 and 3). Ratios are native divided by distributed. Values: data/q1-rate.csv,
-from evidence/RESULTS.md:780-810.
+from evidence/RESULTS.md:782-812.
 
 
 
@@ -289,10 +299,10 @@ from evidence/RESULTS.md:780-810.
                               8192       get_many-32           92.4        110.2                                333.9              359.2           154.9          207.1
 Table 5: API p50/p99 in µs at one caller (native o1, distributed one and five owners). Native has no queueing;
 distributed includes the coordinator, one network round trip to the owner and the owner page-cache read. Values:
-data/q1-latency.csv, from evidence/RESULTS.md:811-841.
+data/q1-latency.csv, from evidence/RESULTS.md:813-843.
 
 
-                                                                                      5
+                                                                                      6
 Uniform reads at 64 B–1 KiB are 3.33–5.90 times faster on native, and 8 KiB reads 3.32–3.38 times. Native read
 p50 is 1.6–2.2 µs against 28.6–30.6 µs distributed. The distributed p50 moves by less than 2 µs across value sizes
 because the fixed cost is the round trip, not the value copy.
@@ -300,7 +310,7 @@ The tail separates the two arms more than the median. Native p99 is at most 3.9 
 35.0–113.7 µs. The upper end belongs to the one-owner 64 B–1 KiB cells, where the preload fills the 16 GiB
 cgroup and the reads reach the device (Section 4.7). At two and five owners the same uniform reads have p99
 35.1–38.6 µs, because the preload is split and the target page cache serves every read
-evidence/RESULTS.md:1108-1142.
+evidence/RESULTS.md:1110-1144.
 Puts are 3.25–4.42 times faster on native. Distributed put p50 is 42.0–47.3 µs against at most 4.0 µs. The put
 p50 barely moves with value size: the cost is the ordered, acknowledged round trip, not the copy. At 8 KiB the
 put ratio is 3.25–3.36.
@@ -342,7 +352,7 @@ Completed reads/s
 Figure 2: Open-loop read ladder, 60 s per point after warm-up. (a) Realized rate; the dotted line is the offered rate. (b)
 API p99 on a log scale. Native and distributed coincide at 10k and 50k offered; they separate at 100k, where distributed
 rejects calls. Response p99 is 1.89–2.02 ms on both arms and is the generator’s scheduling floor, not engine time. Values:
-data/q2-read.csv, from evidence/RESULTS.md:842-857.
+data/q2-read.csv, from evidence/RESULTS.md:844-859.
 
 
 
@@ -352,7 +362,7 @@ data/q2-read.csv, from evidence/RESULTS.md:842-857.
          100,000                99,997.3          3.8       96,609.3                 55.4            96,053.4          51.0    203,286   236,584
 Table 6: Read ladder. Native row is o1; the o5 repetition gives the same conclusion. “Rej.” counts rejected arrivals out
 of 6,000,000 at 100k. Distributed response p99 is 1.92–2.02 ms, native 1.89–1.97 ms. Values: data/q2-read.csv, from
-evidence/RESULTS.md:842-857.
+evidence/RESULTS.md:844-859.
 
 
 Native read capacity is at least 100,000/s and ladder-limited: the top rung completes 99,997.3/s with zero
@@ -363,7 +373,7 @@ and [10k, 50k) at five owners. The five-owner drop follows from 11 rejected call
 the capacity of one client shard; it is not an engine ceiling.
 
 
-                                                                         6
+                                                                         7
 At 100,000 offered/s both arms reject. On the put ladder native rejects 316,238 of 6,000,000 (5.3%) with a 4 µs
 service time; distributed rejects 939,056 (15.6%). Distributed reads reject 174,524–236,584. Every cell runs one
 client shard (client_shards=1) at a 37.9 µs distributed or 4.0 µs native service time, so the top rung cannot be
@@ -371,7 +381,7 @@ offered without queueing. The 1.04 and 1.12 ratios there are a client limit, not
 is unmeasured. Distributed runs 3.6–3.7 operations in flight of an eight-caller ceiling of 211k reads/s and 182k
 puts/s; native runs 0.27–0.4 of about 2M/s (evidence/GAPS.md §3.1). A 100k cell with 4–8 client shards is the
 confirming experiment. The 1 ms target fails on every row of both arms because the generator’s own scheduling
-p99 is about 1.9 ms evidence/RESULTS.md:1382-1399; it is not an engine comparison and this brief does not use
+p99 is about 1.9 ms evidence/RESULTS.md:1384-1401; it is not an engine comparison and this brief does not use
 it as one.
 
           Offered/s    Native ok/s    Native rej.    Native p99   W1 ok/s    W1 rej.    W1 p99     Native/W1
@@ -380,7 +390,7 @@ it as one.
           100,000         94,715.0       316,238           11.1   84,346.2   939,056      172.3           1.12
 Table 7: Put ladder, 64 B values, window 1 distributed (the only distributed put ladder). Native is o1. The 28 rejections
 at 10,000 offered/s put the distributed capacity below the lowest rung; native passes 5 ms at 10,000. Values:
-data/q2-put.csv, from evidence/RESULTS.md:858-867.
+data/q2-put.csv, from evidence/RESULTS.md:860-869.
 
 
 The put ladder is the sharpest capacity difference. Native completes 9,999.7/s at 10,000 offered/s with zero
@@ -403,7 +413,7 @@ slower and has less headroom.
                 256         16             3,794.2          1,629.1          2.33       3,437.9    8,594.4
 Table 8: Batch calls, 1,000,000 keys per cell, closed loop. W1 is the one-owner distributed arm. Native keeps rising to 16
 callers; distributed saturates near 10.9k batches/s (batch 32) and 1.6k (batch 256). Values: data/q5.csv, from
-evidence/RESULTS.md:980-994.
+evidence/RESULTS.md:982-996.
 
 
 Batch throughput is 1.46–2.64 times higher on native. At 16 callers native reaches 28,795.6 batches/s for 32-key
@@ -415,7 +425,7 @@ ran on the distributed side only at one owner, so the owner effect on batch shap
 
 
 
-                                                            7
+                                                            8
 4.4                  Q6: Sui mainnet replay
 
                                           (a) Throughput                                                                    (b) Commit cost
@@ -447,7 +457,7 @@ Sui replay ops/s
 Figure 3: Sui mainnet replay, 12,288 commits and 2,076,672 gets per cell. (a) Total operations per second. (b) Commit
 API p50. Distributed is flat across pipeline depth; native gains from depth 1 to 2 and then flattens. Every row is
 exploratory; the native gate is 5 s and the distributed window 60 s. Values: data/q6.csv, from
-evidence/RESULTS.md:995-1015.
+evidence/RESULTS.md:997-1017.
 
 
 
@@ -466,7 +476,7 @@ evidence/RESULTS.md:995-1015.
        8               o5/W3        138,153.6     28,235.0        4.89                                  812.7             166.1                  2.0           27.9
 Table 9: Sui replay. Each depth has three native repetitions paired with the distributed window of the same label. Ratio
 is native divided by distributed. Commit p50 and get p50 in µs. Values: data/q6.csv, from
-evidence/RESULTS.md:995-1015.
+evidence/RESULTS.md:997-1017.
 
 
 Native replays 4.04–5.07 times faster than distributed. Native total throughput peaks at 145,002.8 ops/s;
@@ -477,47 +487,47 @@ The replay tail is dominated by client pipeline queueing on both arms: get respo
 4.77–6.23 ms distributed, against a get service p99 of 4.7–6.2 µs native and 35.0–40.9 µs distributed. The
 distributed replay is get-bound, not commit-bound: the harness issues 2,076,672 gets one at a time (0.985 in
 flight), and they take 72.3 s of the 73.8 s cell. The 12,288 commits at 403 µs p50 account for about 5 s. A
-concurrent get dispatcher would cut the replay by about 2.8 times (Section 8, item 1).
+concurrent get dispatcher would cut the replay by about 2.8 times (Section 10, item 1).
 
 
 
 
-                                                                              8
+                                                                              9
 4.5                         Packing on and off
 
-                                 (a) Layout and writes, one caller                                        (b) Open loop; labels are rejections
+                                 (a) Layout and writes, one caller                                         (b) Open loop; labels are rejections
                                                                                                 120000
-                                                             lease (file)                                         off
-                                                             namespace writes                                     pack
+                                                             lease (file)                                          off
+                                                             namespace writes                                      pack
                                                              SSD writes                         100000
 Bytes / payload byte
 
 
 
 
-                                                                                                                                              939,056
+                                                                                                                                               939,056
 
 
 
 
                                                                              Completed puts/s
                                                                                                  80000
-                                                                                                                                                            1,810,599
+                                                                                                                                                             1,810,599
                             1
                        10
                                                                                                  60000
-                                                                                                                                    2,758 3,822
+                                                                                                                                     2,758 3,822
 
 
                                                                                                  40000
 
 
                                                                                                  20000
-                                                                                                            28          0
+                                                                                                             28          0
 
-                       100                                                                            0
-                                 64 B, off   64 B, pack 1 KiB, off 1 KiB, pack                               10k/s                    50k/s         100k/s
-                                                                                                             Offered puts/s (64 B, open loop)
+                       100                                                                             0
+                                 64 B, off   64 B, pack 1 KiB, off 1 KiB, pack                                10k/s                    50k/s         100k/s
+                                                                                                              Offered puts/s (64 B, open loop)
 Figure 4: Frame packing against block layout, matched pairs, one owner. (a) Bytes per accepted payload byte for the
 lease, the owner namespace writes and the owner SSD writes. Packing removes the 4 KiB padding from the lease and
 from the SSD, but writes each page about 17 times at one caller, so namespace traffic rises. (b) Open-loop 64 B puts;
@@ -526,17 +536,17 @@ evidence/PACK.md.
 
 
 
-                                Pair         Arm     Lease    Namespace              SSD             Owner peak             Ops/s     Rejected    API p99
-                                Q1 64 B      off     64.00               0      65.46                     16.00     21,127.4                  0      54.9
-                                Q1 64 B      pack     3.75           67.50       3.89                      1.27     21,228.5                  0      59.5
-                                Q1 1 KiB     off      4.00               0       4.09                     16.00     20,909.5                  0      52.9
-                                Q1 1 KiB     pack    1.172            5.16       1.21                      6.28     19,428.0                  0      64.0
-                                Q2 10k       off     19.03               0      19.59                      7.65      9,999.5                 28     196.5
-                                Q2 10k       pack     3.49           17.24       3.67                      1.19      9,999.9                  0     204.9
-                                Q2 50k       off     17.89               0      18.32                     12.79     49,952.7              2,758     181.8
-                                Q2 50k       pack     3.49           14.73       3.61                      2.22     49,935.0              3,822     190.0
-                                Q2 100k      off     19.05               0      19.49                     16.00     84,346.2            939,056     172.3
-                                Q2 100k      pack     3.49           14.44       3.60                      2.73     69,820.6          1,810,599     182.5
+                                Pair         Arm     Lease    Namespace              SSD              Owner peak             Ops/s     Rejected    API p99
+                                Q1 64 B      off     64.00               0      65.46                      16.00     21,127.4                  0      54.9
+                                Q1 64 B      pack     3.75           67.50       3.89                       1.27     21,228.5                  0      59.5
+                                Q1 1 KiB     off      4.00               0       4.09                      16.00     20,909.5                  0      52.9
+                                Q1 1 KiB     pack    1.172            5.16       1.21                       6.28     19,428.0                  0      64.0
+                                Q2 10k       off     19.03               0      19.59                       7.65      9,999.5                 28     196.5
+                                Q2 10k       pack     3.49           17.24       3.67                       1.19      9,999.9                  0     204.9
+                                Q2 50k       off     17.89               0      18.32                      12.79     49,952.7              2,758     181.8
+                                Q2 50k       pack     3.49           14.73       3.61                       2.22     49,935.0              3,822     190.0
+                                Q2 100k      off     19.05               0      19.49                      16.00     84,346.2            939,056     172.3
+                                Q2 100k      pack     3.49           14.44       3.60                       2.73     69,820.6          1,810,599     182.5
 Table 10: Matched pack pairs, window 1, one owner. “Lease” is leased bytes per accepted payload byte; “Namespace” is
 owner page-write bytes per payload byte (packing only); “SSD” is the owner block-device write delta per payload byte.
 Owner peak is the max over owners; API p99 in µs. Values: data/pack-pairs.csv, from evidence/PACK.md:1-60.
@@ -560,7 +570,7 @@ why the c1 64 B rate does not change (21,127.4 to 21,228.5 ops/s) and why the 1 
 In open loop, with several callers, page writes from distinct values can overlap. The pack arm reports 3.86% of
 
 
-                                                                                                 9
+                                                                                                 10
 frames with an overlapped page write at 10,000 offered puts/s, 4.25% at 50k and 4.56% at 100k
 (evidence/PACK.md:168-185). At 10,000 offered/s packing removes all 28 rejections; at 100,000 it completes
 69,820.6/s against 84,346.2/s and rejects 1,810,599 against 939,056. Packing is therefore a memory and
@@ -601,7 +611,7 @@ Rate relative to 1 owner
                                                     Owners                                                                              Owners
 Figure 5: (a) Distributed rate relative to one owner, 1 KiB values, one caller. Reads gain once and then plateau; puts
 stay flat; get_many keeps gaining. (b) Peak owner memory against the 16 GiB cap; whiskers are the range over cells, not
-a confidence interval. Values: data/owner-q1.csv and data/owner-memory.csv, from evidence/RESULTS.md:676-750.
+a confidence interval. Values: data/owner-q1.csv and data/owner-memory.csv, from evidence/RESULTS.md:678-752.
 
 
 
@@ -611,7 +621,7 @@ a confidence interval. Values: data/owner-q1.csv and data/owner-memory.csv, from
                              5       29,088.9        1.39      5,875.1                   2.10                  19,316.0       0.92           2.75–3.31             0.000
 Table 11: Owner scaling at 1 KiB, one caller. Gains divide by the one-owner rate. Peak is over all owners and all Q1
 read cells of the value band; the five-owner entry is a range. Values: data/owner-q1.csv, data/owner-memory.csv, from
-evidence/RESULTS.md:676-750.
+evidence/RESULTS.md:678-752.
 
 
 Two owners raise the uniform 1 KiB read rate 1.46–1.65 times; five owners reach only 0.95–0.96 times two
@@ -628,31 +638,31 @@ commit round trip and the pipeline, not by owner count.
 
 
 
-                                                                                     10
+                                                                                     11
 4.7    Memory and padding
 
-       Window     Value B        Keys   Leased GiB    Frame B     Payload GiB    Owner peak GiB      API p99
-       W1              64   4,194,304         16.00       4,096           0.25               16.00      113.4
-       W1             512   4,194,304         16.00       4,096           2.00               16.00      113.7
-       W1            1024   4,194,304         16.00       4,096           4.00               16.00      111.7
-       W1            8192     524,288          6.00      12,288           4.00                6.19       38.0
-       W2              64   4,194,304         16.00       4,096           0.25                8.23       36.3
-       W2             512   4,194,304         16.00       4,096           2.00                8.23       35.1
-       W2            1024   4,194,304         16.00       4,096           4.00                8.23       35.3
-       W2            8192     524,288          6.00      12,288           4.00                3.10       38.2
-       W3              64   4,194,304         16.00       4,096           0.25                3.31       38.0
-       W3             512   4,194,304         16.00       4,096           2.00                3.31       37.7
-       W3            1024   4,194,304         16.00       4,096           4.00                3.31       38.6
-       W3            8192     524,288          6.00      12,288           4.00                1.25       39.7
+       Window       Value B         Keys     Leased GiB     Frame B     Payload GiB     Owner peak GiB      API p99
+       W1               64     4,194,304           16.00       4,096             0.25               16.00      113.4
+       W1              512     4,194,304           16.00       4,096             2.00               16.00      113.7
+       W1             1024     4,194,304           16.00       4,096             4.00               16.00      111.7
+       W1             8192       524,288            6.00      12,288             4.00                6.19       38.0
+       W2               64     4,194,304           16.00       4,096             0.25                8.23       36.3
+       W2              512     4,194,304           16.00       4,096             2.00                8.23       35.1
+       W2             1024     4,194,304           16.00       4,096             4.00                8.23       35.3
+       W2             8192       524,288            6.00      12,288             4.00                3.10       38.2
+       W3               64     4,194,304           16.00       4,096             0.25                3.31       38.0
+       W3              512     4,194,304           16.00       4,096             2.00                3.31       37.7
+       W3             1024     4,194,304           16.00       4,096             4.00                3.31       38.6
+       W3             8192       524,288            6.00      12,288             4.00                1.25       39.7
 Table 12: Preload layout at measurement start. “Leased” is the owner extent; “Frame” is bytes per frame; “Payload” is
 keys times value size. The 16 GiB figure is the cgroup cap, not host RAM (119.4 GiB). Values: data/preload.csv, from
-evidence/RESULTS.md:751-775.
+evidence/RESULTS.md:753-777.
 
 
 The distributed preload is a 4 KiB block layout. At one owner the 64 B, 512 B and 1 KiB cells preload 4,194,304
 keys and lease 16.00 GiB as 4,096 B frames, against 0.25–4.00 GiB of payload. The owner peaks at the 16 GiB
 cap, and those cells make 0.024–0.292 device reads per read. At two owners the same preload peaks at 8.23 GiB;
-at five, 2.75–3.31 GiB. Both make zero device reads per read evidence/RESULTS.md:751-775.
+at five, 2.75–3.31 GiB. Both make zero device reads per read evidence/RESULTS.md:753-777.
 The 8 KiB cells lease 6.00 GiB in 12,288 B frames: 8 KiB of payload plus one 4 KiB frame block. They peak at
 6.19 GiB at one owner, 3.10 GiB at two and 1.25 GiB at five, and make no device reads. The 4 KiB padding,
 not the value size, decides whether the 16 GiB cap binds.
@@ -661,10 +671,153 @@ the logical bytes include the 32 B key and the record framing. Physical cgroup I
 64 B and 6.20 times at 1 KiB; the 1 KiB file includes preallocation. Against the distributed device bytes this is
 17.37 against 65.46 at 64 B (native 3.8 times lower, consistent with 4 KiB padding) and 6.20 against 4.09 at
 1 KiB (native 1.5 times higher because of preallocation). The 64.00 lease factor is a different quantity from a
-logical WAL ratio and is not a 38-times write-reduction claim evidence/RESULTS.md:868-878.
+logical WAL ratio and is not a 38-times write-reduction claim evidence/RESULTS.md:870-880.
 
 
-5     Where the gap comes from
+5     The parallel regime
+Four windows measured 20 cases, 69 paper rows and 12 replay cells for USD 69.62; the campaign total is USD
+326.96 of the USD 400 cap. The dataset is the memory-scaled replica: 359.8 GB of 64 KiB values and
+349–360 GB of 1 KiB values, against the 4 GiB payload of Section 4. Rows are 60 s, closed loop, one call in
+flight per caller, and gets at θ 0. The fleet is one coordinator and five owners on six z4m-highmem-16 hosts; the
+native arms are one -16 and one -48 host. Source: evidence/RESULTS.md:2008-2461.
+
+ Workload              c   Dist. ops/s     −16 ops/s   −48 ops/s     Dist./−16   Dist./−48   Per host/−16   Per USD-h/−48
+ 1 KiB read c64       64       61,866.0    776,108.0   3,434,613.0       0.080       0.018          0.013              0.009
+ 1 KiB read c256     256       35,369.0    986,371.0   4,349,535.0       0.036       0.008          0.006              0.004
+ 1 KiB write c64      64      237,461.0    419,440.0     600,375.0       0.566       0.396          0.094              0.198
+ 1 KiB mix50 c16      16       83,389.0    390,047.0     964,904.0       0.214       0.086          0.036              0.043
+ 64 KiB read c64      64      175,341.0    127,279.0     753,187.0       1.378       0.233          0.230              0.116
+ 64 KiB read c256    256      105,616.0    126,906.0     723,666.0       0.832       0.146          0.139              0.073
+ 64 KiB write c64     64       57,027.0     21,010.0      20,431.0       2.714       2.791          0.452              1.396
+ 64 KiB mix50 c16     16       72,023.0     34,935.0      36,004.0       2.062       2.000          0.344              1.000
+Table 13: Fleet rate against one -16 and one -48 host. “Per host” divides the fleet rate by six hosts. The per USD-hour
+column for the -48 uses its rate of three times the -16, so it also divides by two. Values: data/par-cross.csv, from
+evidence/RESULTS.md:2230-2263.
+
+
+5.1    Per host, per dollar and per operation
+Per host and per dollar the fleet never beats one -16 host. The best point is 64 KiB overwrite at c64: 0.452 per
+host and the same per USD-hour, because six hosts cost six times one host. The worst is 1 KiB read at c256:
+
+
+                                                               12
+                           (a) 1 KiB read                                        (b) 1 KiB overwrite
+
+
+         1M
+ops/s
+
+
+
+
+        100k                                                     100k
+
+
+         10k
+
+               1       4         16         64        256               1          4          16         64         256
+
+                           (c) 64 KiB read                                       (d) 64 KiB overwrite
+ops/s
+
+
+
+
+        100k
+
+
+
+                                                                  10k
+         10k
+               1       4         16         64        256               1          4          16         64         256
+                               Callers                                                     Callers
+                               distributed, 1+5           native, one -16              native, one -48
+
+Figure 6: Load curves per backend. (a) and (b) are 1 KiB values, (c) and (d) are 64 KiB values. The fleet scales to c64
+on reads and writes; it falls at c256 on reads. The -48 host leads every panel except 64 KiB overwrite and mix, where its
+single write path limits it. Values: data/par-load-1k.csv, data/par-load-64k.csv, from
+evidence/RESULTS.md:2158-2227.
+
+
+0.006. Per operation the fleet wins at five 64 KiB points: read c64 1.378, overwrite c64 2.714, mix50 c16 2.062;
+read c1 and c16 are 1.163 and 1.279 but provisional (Section 5.5). It loses every 1 KiB point, from 0.566
+(overwrite c64) down to 0.036 (read c256).
+Against the -48 scale-up the fleet wins only per dollar at 64 KiB overwrite (1.396) and ties at 64 KiB mix50 c16
+(1.000). The -48 has 350 GiB of page cache against 347–359 GB of data, so it is almost all-resident, and it wins
+17 of the 19 points per operation. Its two losses are single-SSD write ceilings, not CPU ceilings: its 64 KiB
+mix50 p99 is 23,239 µs against the fleet’s 609 µs, and its 64 KiB overwrite p99 is 69,359 against 2,516.
+Every win is a capacity or device-parallelism effect. The 64 KiB values fit the aggregate owner cache (1.00 owner
+hit with zero device bytes) and do not fit the -16 cache (0.056–0.108). The fleet also has five write paths. No win
+is a compute effect.
+
+
+5.2       The 1 KiB distributed read
+The 1 KiB distributed read saturates at 61,866.0 ops/s at c64, after 60,658.0 at c16 (+2.0%), and falls -42.8% at
+c256. Its p50 is 264, 690 and 5,409 µs at c16, c64 and c256.
+The owner hit field is 0.00 because the value layout inflates the footprint past the owner cache, not because the
+read path bypasses it. The cells run frame_packing off, so a frame rounds up to 4,096 B. Each owner wrote
+237.4–238.0 GB of device bytes for 76.4 GB of values (3.11–3.12 times, or 3.1 KiB per value). Against the
+85.9 GB cap, 36% of 237.7 GB fits, so a uniform read misses 0.64. The device counters give 2.521–2.510 device
+bytes per requested byte, which is 0.63 miss at one 4 KiB read per miss. The two agree within 2%.
+The 64 KiB control wrote 163.0 GB for 154.4 GB (1.06 times) and reads with zero device bytes. Native is packed:
+1.05 times at the -16 (526.5 GB) and 1.16 times at the -48 (582.5 GB). Packing is therefore the first lever for the
+1 KiB read: the all-cached 64 KiB curve is 2.8 times the 1 KiB c64 rate. It does not remove the fabric round trip.
+
+
+
+
+                                                            13
+5.3    Fill and reopen
+
+                            Backend       Value     Fill entries/s   Fill s      Reopen mean s
+                            dist 1+5      1 KiB          140,388     2,428                1.08
+                            native -16    1 KiB          752,465       450               66.85
+                            native -48    1 KiB          752,819       450               66.14
+                            dist 1+5      64 KiB          52,220       105                2.15
+                            native -16    64 KiB          19,562       280               39.40
+                            native -48    64 KiB          19,535       280               26.82
+Table 14: Fill rate and reopen time per backend and value size. Reopen is the case mean over all rows of that case.
+Values: data/par-fill.csv, data/par-reopen.csv, from evidence/RESULTS.md:2094-2145.
+
+
+The 1 KiB distributed fill is 5.36 times slower than one native host (140,388.0 against 752,465.0 entries/s) and
+takes 2,428 s. The 64 KiB fill is 2.67 times faster (52,220.0 against 19,562.0) because five owner write paths serve
+it. The -48 fill equals the -16 fill at both sizes (752,819.0 and 19,535.0 entries/s), so the extra cores do not
+change a fill that the write client paces.
+The distributed reopen is 61.9 times cheaper at 1 KiB (1.08 against 66.85 s) and 18.3 times at 64 KiB. The
+largest reopen is 168.91 s, inside the 200 s bound. The native reopen is index-bound; the distributed client open
+returns before the index and WAL tail are walked, so part of that work lands in the measured phase
+[INFERENCE].
+
+
+5.4    Sui replay
+
+                       Backend      Depth     Callers     Calls/s    In flight     get p50   get p99
+                       dist 1+5           4         8   139,764.0        7.88         34.1    869.5
+                       dist 1+5           4        64   100,811.0        9.15         50.0   1118.9
+                       dist 1+5          16         8   138,194.0        7.86         34.4    876.0
+                       dist 1+5          16        64   111,863.0       21.50         66.2   2151.8
+                       native -16         4         8   268,789.0        1.63          3.0      6.9
+                       native -16         4        64   240,942.0        1.44          2.9      7.1
+                       native -16        16         8   314,769.0        1.96          3.0      7.2
+                       native -16        16        64   250,494.0        1.53          3.0      7.2
+Table 15: Sui mainnet replay at depth 4 and 16, 6,144 repetitions. Same hash-pinned fixture as Section 4.4; the rows are
+measured and memory qualified. Values: data/par-replay.csv, from evidence/RESULTS.md:2422-2455.
+
+
+Replay does not scale with callers. Depth 4 gives 139,764.0 calls/s at c8 and 100,811.0 at c64, against 268,789.0
+and 240,942.0 native. Distributed is 0.52 times native at c8 and 0.42 at c64. The get price is the gap: 34.1
+against 2.95 µs p50, 11.6 times. Depth 16 beats depth 4 at c64 distributed (111,863.0 against 100,811.0) and is
+equal at c8.
+
+
+5.5    Resolution
+A single-repetition difference below about 7% against the -16 is not resolvable. The 1 KiB spreads are 4.86 and
+5.80 distributed, 6.04 and 7.47 at the -16, and 1.95 and 1.16 at the -48. The 64 KiB read ratios at c1 and c16 are
+inside that band and carry one repetition; the c64 ratio is above it.
+
+
+6     Where the gap comes from
 The rate ratio in Section 4 is 3.3–5.9 for reads. The service cost ratio is larger: at one caller native read API is
 1.73 µs and distributed read API is 31.35 µs at five owners, a factor of 18.1. At one owner, where the cap forces
 device reads, the factor is 29.4. The rate ratio is smaller because the closed-loop client costs native 7.4 µs per
@@ -674,7 +827,7 @@ service-cost point; the rate ratio describes a client-limited loop. Read the two
 
 
 
-                                                         11
+                                                           14
          (a) Cost of one distributed operation                                      (b) Read cost against its floors
 
  read 64 B                        34.3                            distributed API                                    31.35
@@ -698,7 +851,7 @@ read 8 KiB                         36.8                   kernel NVMe-oF 4K     
 
            100          101           102           103                         100                   101
                    API mean (µs), log scale                                         Microseconds per read (log scale)
-Figure 6: (a) Mean API cost of one distributed operation: blue is the measured NVMe-oF completion wait, orange the
+Figure 7: (a) Mean API cost of one distributed operation: blue is the measured NVMe-oF completion wait, orange the
 engine residual (API minus completion), grey the client (wall minus API). Black dashes are the native service time for the
 same shape. (b) One uniform 64 B read against its floors: native page-cache read, the verbs send/ack and read round
 trips, the kernel NVMe-oF 4 KiB completion, and the full distributed API. Values: data/gap-decomposition.csv,
@@ -715,12 +868,12 @@ data/floors.csv.
            get_many-32                      1       344.00           114.18    229.82    14.00    54.57       6.3
            get_many-32, 5 owners            5       152.64            39.29    113.35    15.06    54.57       2.8
            Q6 get                           1        34.80            25.91      8.89     0.50     2.00      17.4
-Table 13: Per-operation decomposition at one caller (µs). “NVMe-oF” is the measured completion wait from the case
+Table 16: Per-operation decomposition at one caller (µs). “NVMe-oF” is the measured completion wait from the case
 counters; “Engine” is API minus that wait; “Client” is wall minus API. Native is the native service time. Ratio is API
 divided by native. Values: data/gap-decomposition.csv.
 
 
-5.1    The dominant term is one remote 4 KiB block
+6.1    The dominant term is one remote 4 KiB block
 Every distributed read fetches 4,096 B for a 64 B–1 KiB value, and 12,288 B for an 8 KiB value
 (LIVE_BLOCK_SIZE, campaign branch tidehunter/src/distributed/group.rs:33). The measured completion
 wait for that block is 26.55 µs at five owners and 46.04 µs at one owner, where the 16 GiB cap makes part of the
@@ -733,7 +886,7 @@ in the campaign separates the kernel target path from the initiator path. [INFER
 where the kernel NVMe-oF target and initiator work sits. The engine residual is 4.80 µs and the client 2.95 µs.
 
 
-5.2    Put: one acknowledgement round trip plus coordinator work
+6.2    Put: one acknowledgement round trip plus coordinator work
 A 64 B put costs 44.00 µs API mean. The completion wait is 25.06 µs; the engine residual is 18.94 µs. Of the
 completion wait, 5.45 µs is the measured verbs send round trip; the remaining approximately 20 µs is
 unattributed kernel target or initiator work, as for reads. Per operation the coordinator spends 35.1 µs of CPU
@@ -741,13 +894,13 @@ and the owner 14.6 µs. The desktop decomposition of the same call, at 64 B and 
 wait 48%, encode and submit 15%, reply and ack 13%, admission to worker 12%, validation 9%
 
 
-                                                             12
+                                                             15
 (scratch/W4/profile-put/RESULTS.md Section 2.1; desktop hardware, not GCP). On the GCP cells the put is
 11.2 times native at one caller. The engine part is the coordinator’s ordering, publication and admission work; it
 is not part of the 4 KiB block cost.
 
 
-5.3    Batched reads and replay
+6.3    Batched reads and replay
 get_many-32 has the largest engine share: 344.0 µs at one owner, of which 114.2 µs is 32 remote block reads; the
 residual is fan-out and per-key bookkeeping. At five owners the call is 152.6 µs with 39.3 µs of completion wait,
 because the fan-out is one request per owner. A Sui replay get is 34.8 µs with 25.91 µs completion wait; the
@@ -757,7 +910,7 @@ frame at c16, and 687 µs for a 1.23 MB frame at c16. The 52 to 694 µs jump is 
 page-cache tier, so the flush threshold is not the cause. A desktop frame-size sweep is the test.
 
 
-5.4    Why campaign B showed equal or better
+6.4    Why campaign B showed equal or better
 Campaign B and the fair campaign differ in six axes, and each axis favors distributed in campaign B:
 
    Axis                    Campaign B                              Campaign D (option D)
@@ -782,7 +935,7 @@ The fair campaign also removed the cache and the caller concurrency from Q1, so 
 That is why its ratio is 3.3–5.9 at one caller and not the campaign B ratio.
 
 
-5.5    The ladders are client-limited
+6.5    The ladders are client-limited
 The Q2 ladders use one client shard (client_shards=1), and its dispatch gap is 1.22–1.37 ms. Distributed runs
 3.6–3.7 operations in flight against an eight-caller ceiling of 211k reads/s and 182k puts/s; native runs 0.27–0.4
 in flight against about 2M/s (evidence/GAPS.md §3.1). Both arms reject at 100,000 offered/s: native rejects
@@ -791,7 +944,7 @@ rung is therefore client-limited, and the engine ceiling is unmeasured. The 1.04
 ratios at that rung are not engine parity. A 100k cell with 4–8 client shards is the confirming experiment.
 
 
-5.6    What the numbers bound
+6.6    What the numbers bound
 The earlier 4.2-times read bound assumed a one-sided RDMA read at the verbs round trip. That bound is
 withdrawn: one-sided reads cannot use owner page-cache pages, which are evictable and therefore not pinned or
 registered. The viable userspace path is a two-sided owner RPC reading that cache. Run 10 measured it at
@@ -803,7 +956,7 @@ from 31.35 toward roughly 26–28 µs, about 14–16 times native, not 4.2. A co
 108.89–122.55 µs on every path. Puts could approach one send round trip plus the owner append, roughly 2.8–3
 
 
-                                                        13
+                                                        16
 times native instead of 11.2 times, but that also awaits a userspace put path. None of these bounds is measured
 in this campaign.
 Two measured modifiers belong here. Every fair cell ran parallel_publication=false (the D arm); campaign
@@ -814,12 +967,12 @@ it added 3–10% on uniform 1 KiB reads over 8 GiB at a 12% hit ratio, because t
 bound, not drive bound (evidence/campaign-b-report.md:88-92).
 
 
-6     What frame packing changes
+7     What frame packing changes
 Frame packing is a layout switch, not a codec change and not a read optimisation. The distinction matters
 because the two quantities that the report prints, frame bytes and leased bytes, differ by up to 17 times at 64 B.
 
 
-6.1    The switch in code
+7.1    The switch in code
 The off arm rounds every frame up to LIVE_BLOCK_SIZE 4,096 B and writes it at its own block-aligned offset
 (tidehunter/src/distributed/group.rs:144-155, frame_len_for_batches). The pack arm writes the exact
 8-aligned frame length (group.rs:131-142, exact_frame_len_for_batches) back to back, and uses the 4 KiB
@@ -833,7 +986,7 @@ have to make each page durable, and would see 67.5 writes per payload byte at 64
 block layout.
 
 
-6.2    What it does not change
+7.2    What it does not change
 The frame encoding is identical in both arms. At 64 B a frame is 240 B: a 176 B batch/member/record/group
 header plus the value, i.e. 3.75 times the payload. At 1 KiB it is 1,200 B, or 1.172 times. The packed layout
 removes the block padding and nothing else: padding falls from 94.14% to zero at 64 B and from 70.70% to zero
@@ -845,7 +998,7 @@ packing with a read gain. It also gives no batch-write gain: the Q5 batch frames
 payload at c16 (evidence/PACK.md §3.2).
 
 
-6.3    Against the native WAL
+7.3    Against the native WAL
 Native aligns entries to 8 B. Its logical Value-WAL is 1.6875 times the payload at 64 B and 1.043 at 1 KiB,
 including the 32 B key and the record framing (Section 4.7). Pack’s remaining 3.75 times at 64 B is therefore
 about 2.2 times the native logical ratio; the difference is the 176 B per-frame codec, not padding. Pack’s SSD
@@ -854,7 +1007,7 @@ nothing after the frame is built. The native physical IO ratio, 17.37 at 64 B, i
 and is not comparable with either.
 
 
-6.4    Why the one-caller SSD number is not 64 times
+7.4    Why the one-caller SSD number is not 64 times
 The design note predicts a device write amplification of 4096/U , i.e. 64 at U = 64 B (local://ParLeased.md §18).
 The measured owner namespace confirms it: 67.5 write bytes per payload byte at one caller, because a 240 B
 value lets about 17 values share a page and the page is rewritten for each. The SSD does not see it: 3.89 bytes
@@ -862,7 +1015,7 @@ per payload byte. The owner page cache coalesces the 17 rewrites of a page into 
 device. This is why the 64 B one-caller throughput does not move (21,127.4 to 21,228.5 ops/s) and why the
 
 
-                                                        14
+                                                        17
 1 KiB cell loses throughput: 19,428.0 against 20,909.5 ops/s, a 7.1% loss. There are only about 3.4 values per
 page at 1 KiB, so the rewrite cost is larger relative to the payload.
 With callers the pages do overlap. At the open-loop points, 3.86%, 4.25% and 4.56% of frames have an
@@ -871,7 +1024,7 @@ against 19.03 at 10,000 offered puts/s). That is the regime where packing is a t
 28 rejections at 10,000 offered/s.
 
 
-6.5    Differentiation from the 10 November brief
+7.5    Differentiation from the 10 November brief
 The 10 November brief has no frame-packing arm and no packing claim. Its write cost row used leased bytes and
 said that the bytes include framing; that mixes two quantities. This campaign separates them: frame
 amplification is 3.75 at 64 B and 1.172 at 1 KiB, while lease amplification is 64.00 and 4.00. Any earlier reading
@@ -880,17 +1033,17 @@ is: the codec costs 3.75 times the payload at 64 B, the unpacked layout costs 64
 difference.
 
 
-6.6    Caveats
+7.6    Caveats
 One repetition per cell. The p999 column rests on 1,000 samples and changes sign between arms, so it is not
 used. The 64 B closed-loop throughput difference is not significant (+0.5% at one owner, −1.6% at five); the
 1 KiB loss is (−7.1% at one owner, −8.5% at five). Pack above one caller is measured only in open loop, and
 pack with 8 KiB values and cold caches is unmeasured.
 
 
-7      Engine and harness fixes
+8      Engine and harness fixes
 The fair campaign is only valid if a cell’s result is the engine’s behaviour and not a defect. Six defects changed
 results or stopped cells before the final matrix. Each is fixed on the campaign branch, and each fix has a
-regression test. Table 14 lists them; the text gives the mechanism and the evidence.
+regression test. Table 17 lists them; the text gives the mechanism and the evidence.
 
  Fix                 Commit            Mechanism                                      Evidence
  Write EIO retry     9a45ee62          After an EIO, repeat the same range one          live_io.rs:288-330;
@@ -917,14 +1070,14 @@ regression test. Table 14 lists them; the text gives the mechanism and the evide
  classification      b384cbfd          receipts after a controller death; report        43/43 window-1 cells
                                        executed cells as complete and keep              salvaged
                                        exploratory separate.
-Table 14: Defects fixed on the campaign branch. Commit ids are on docs/supervisor-brief-2026-12-13 in the
+Table 17: Defects fixed on the campaign branch. Commit ids are on docs/supervisor-brief-2026-12-13 in the
 campaign repository; the code paths are relative to the repository root.
 
 
 
 
-                                                       15
-7.1    Write EIO retry
+                                                       18
+8.1    Write EIO retry
 nvmet returns NVME_SC_INTERNAL with DNR when a buffered owner write is short, and the host does not retry:
 the completion carries EIO. Resubmitting the same range fails while the range stays partly ready. A one-page
 command cannot be partial, because its page is either ready or not. The retry therefore repeats the operation
@@ -936,7 +1089,7 @@ other unacknowledged frame. The counters separate read from write retries and co
 case that needs the path is visible in its receipt.
 
 
-7.2    Packing: page writes and the fresh page
+8.2    Packing: page writes and the fresh page
 The packed layout writes whole 4 KiB pages that may hold several frames. Three rules make that safe
 tidehunter/src/distributed/tcp/live_client.rs:4666-4760: a write starts strictly above the last page of
 every in-flight write of the extent; a fresh page above an in-flight write is legal; a page an in-flight write covers is
@@ -947,7 +1100,7 @@ tidehunter/src/distributed/remote_db.rs:180. The measured overlap is 3.86–4.56
 and zero at one caller (Section 4.5).
 
 
-7.3    Bounded replay
+8.3    Bounded replay
 The original replay rebuilt each cell as one dirty table from every replayed entry; max_dirty_keys was not
 applied during replay. With the 128 GiB snapshot cadence a reopen can replay a large part of the fill. On the
 desktop a 100M-entry reopen fell from 18.6 to 7.0 GiB where the bound applies, at the cost of 2.2 times slower
@@ -956,14 +1109,14 @@ max_dirty_keys per cell, and never splits a batch tidehunter/src/wal_replay.rs:2
 recovery-correctness fix, not a throughput win.
 
 
-7.4    Outcome deadline
+8.4    Outcome deadline
 A slow owner used to turn a slow write into a fatal case error when the caller deadline expired while the
 transport still owned the frame. The deadline now covers the live frame budget and the resume window:
 max(timeout, 2 × NVMe-oF I/O timeout + 1 s) tidehunter/src/distributed/remote_db.rs:770-780. A
 slow owner now yields a slow write, which the latency columns report, instead of a failed case.
 
 
-7.5    Ext4 rehearsal root
+8.5    Ext4 rehearsal root
 The rehearsal owner storage was on btrfs. A buffered write there can return a short positive count; nvmet maps
 it to Internal/DNR, and the coordinator sees EIO. ext4 completes the same write. 933f54fe keeps all owner
 storage and the coordinator store on the ext4 loop and refuses btrfs with a named error
@@ -971,7 +1124,7 @@ experiments/gcp-rdma/rehearse_kv.py:253-283. This removes the source of the EIO 
 keeps a real device error recoverable.
 
 
-7.6    Export, salvage and classification
+8.6    Export, salvage and classification
 Window 1 completed all 43 cells, then the controller died in the success export. 0dabf177 rebuilds
 comparison.csv from the per-case receipts (salvage_window.py) and reuses the report rows already written;
 all 43 cells were recovered. b384cbfd reports executed cells as complete and keeps the analysis classification
@@ -983,80 +1136,117 @@ too large (7c2f6468). The 16 GiB owner default and the paper client’s 1024 dir
 code defects; they are recorded in Section 3 and in the launch plan.
 
 
-                                                          16
-8    Closable items and next work
+                                                          19
+9     Fixes measured on GCP
+Two windows measured the candidate fixes. diag1 ran one repetition of each cell; R1b ran three repetitions and
+reports the mean with the min-max range. Both use z4m-highmem-16 hosts, kernel
+5.14.0-687.49.1+2.1.el9_8_ciq.x86_64 and a 0 B coordinator cache. Table 18 pairs every control with its
+arm and Table 19 gives the kernel floors that bound the results. Values: data/gcp-poll-3r.csv,
+data/gcp-poll-diag1.csv, data/gcp-pub.csv, data/gcp-q5b-c16.csv, data/gcp-spin.csv,
+data/gcp-q2-8shard.csv, data/gcp-q2-3r.csv, data/gcp-q5-3r.csv, data/gcp-q6-3r.csv,
+data/gcp-floors.csv, data/gcp-trace.csv; from evidence/RESULTS.md:1726-2007 and
+evidence/RESULTS.md:1550-1725.
+
+      Cell                       Change                  Control         Arm     ∆ rate    Control p50    Arm p50
+      read 1 KiB c1              4 poll queues           30,544.0    38,469.5   +25.9%             29.4        22.6
+      get_many-32, 64 B, c1      4 poll queues            3,258.7     3,107.5     -4.6%           291.5       302.8
+      read 1 KiB c16             4 poll queues          260,025.3   273,170.8    +5.1%             52.9        47.5
+      put 1 KiB c16              4 poll queues           97,453.7   102,872.2    +5.6%            151.0       143.2
+      get_many-32 c16            4 poll queues           16,081.3    14,106.4    -12.3%           924.6      1004.8
+      put_batch 32 c16           parallel publication     9,335.4    10,789.0   +15.6%           1456.1      1206.5
+      put 1 KiB c36, 5 owners    parallel publication   118,316.4   188,100.0   +59.0%            198.6       169.4
+      put 1 KiB c16              inbox_spin_us 20        95,404.0    95,893.8    +0.5%            151.8       151.2
+Table 18: Control against arm for each measured fix. The last column pair is API p50 in µs. R1b rows are means of
+three cases; diag1 rows are one case. The first seven rows hold the dataset, callers, value size and operation count equal
+inside the pair; only the named change differs. Values: data/gcp-poll-3r.csv, data/gcp-poll-diag1.csv,
+data/gcp-pub.csv, data/gcp-q5b-c16.csv, data/gcp-spin.csv.
+
+
+9.1     Polling
+Polling pays for scalar reads and loses for get_many. Read rate rises from 30,544.0 to 38,469.5 calls/s (+25.9%)
+and p50 falls from 29.4 to 22.6 µs over three repetitions. get_many-32 falls from 3,258.7 to 3,107.5 calls/s
+(-4.6%), and its p50 and p99 rise. diag1 repeats the split at 16 callers: read rises from 260,025.3 to 273,170.8
+calls/s and get_many falls from 16,081.3 to 14,106.4 calls/s (-12.3%). diag1 also holds the only put pair: 20,966.5
+to 22,964.6 calls/s (+9.5%), p50 42.5 to 38.2 µs. That arm also enables polled writes and a larger coordinator
+read allowance, so the diag1 deltas are not poll-queue-only. The result is a scalar-read default, not a global one.
+
+
+9.2     Parallel publication
+At 36 callers with five owners the P arm gives +59.0% more calls/s: 188,100.0 against 118,316.4, and p99 476.0
+against 983.3 µs. At 16 callers it gives +15.6% (10,789.0 against 9,335.4 batches/s). It stays 2.41 times below
+native at c36. Only parallel_publication and publication_defer_finalize differ in either pair; the engine
+default is true, so the control is an explicit false. The c16 gain is small because the publisher is not the c16
+bottleneck.
+
+
+9.3     Hand-off spin
+The inbox spin at 20 µs with ack spin 0 changes nothing: 95,893.8 against 95,404.0 calls/s (+0.5%), p50 151.2
+against 151.8 µs, and CPU/op 35.10 against 35.14 µs. The per-arm spread of 1.9–3.4% is larger than every
+difference, and the ranges overlap. The desktop gain (+44% at c16) does not reproduce. Do not enable the arm.
+
+
+9.4     Capacity, batch and replay
+Q2 with 16 callers in 8 shards realizes 219,200.3 reads/s and 88,639.1 puts/s at 15.47 and 15.80 of 16 calls in
+flight. Native realizes 799,154.8 of 800,000 offered reads. Every distributed arm in R1b sits at 15.20–15.76 in
+flight, so these rates are 16-in-flight values, not engine ceilings. Five owners raise the read rate +18.1% at
+400,000 offered reads and +21.7% at 800,000. Q5 batch 32 at c16 gives 11,042.3 against 31,066.9 batches/s
+(native 2.81 times) at 15.59 calls in flight. The concurrent-get replay at depth 4 gives 139,731.8 against 271,219.6
+calls/s at c8, 1.94 times native, with a distributed get p99 of 867.2 µs. The gain is bought with that tail.
+
+
+
+
+                                                           20
+9.5    Kernel floors and the stage trace
+One fio job over four io queues reads 4 KiB at 42,526.3–42,642.9 IOPS at QD1 with interrupt completions and at
+57,649.3–57,706.0 IOPS with polling; the QD4 and QD16 ceiling is 146,862.9–154,714.8 IOPS in both modes.
+The trace puts the target stage at 1.08–1.12 µs and the initiator stage at 21.3–21.5 µs (interrupt) or 17.0–17.0 µs
+(polled). The engine therefore adds 8.07 µs above the interrupt QD1 floor and 7.06–7.18 µs above the polled
+r1/r2 floor. Use r1/r2: the r0 polled QD1 point is 19.1% above them and comes from another package revision.
+The target is 1 µs, so a target completion-context change can save under 1 µs. The write floor at QD1 is
+21.4–21.6 µs with interrupts and 15.7 µs with polling.
+
+                       Pattern    Completions    QD      IOPS r1     IOPS r2    p50 r1    p50 r2
+                       read       interrupt        1     42,526.3    42,642.9     21.1      21.1
+                       read       poll 4           1     57,649.3    57,706.0     15.9      16.1
+                       read       interrupt        4    154,026.5   154,714.8     23.7      23.7
+                       read       poll 4           4    147,436.1   146,862.9     26.0      26.0
+                       read       interrupt       16    152,159.2   149,242.4    102.9     105.0
+                       read       poll 4          16    148,497.4   152,559.4    107.0     102.9
+                       write      interrupt        1     42,290.4    42,350.0     21.6      21.4
+                       write      poll 4           1     58,826.1    58,669.2     15.7      15.7
+Table 19: Kernel floors for one fio job over four io queues, 4 KiB, target file page-cache hot. r1 and r2 are the
+three-repetition window; the qd1 polled r0 point (11.7 µs) is an outlier from another package revision and is not used.
+Write rows are buffered target-page-cache writes, not SSD floors. Values: data/gcp-floors.csv, from
+evidence/RESULTS.md:1935-1961.
+
+
+
+10      Closable items and next work
 The items below are ranked by confirmation cost first (desktop before GCP), with expected gain as the tiebreak.
 Each has a measured basis; each expected effect is [INFERENCE]. The old read_lanes 8 idea is closed:
 campaign B measured 7,651 calls/s with eight lanes against 7,928 base and p50 1,026 against 980 µs. io_queues
 4 gave 1.9 times there, and this campaign already runs it.
-#    Item                     Expected gain              Evidence                               Confirmation
-1    Concurrent get dispatch 2.8 times on Q6             0.985 operations in flight at every    Desktop replay
-     in the Q6 harness                                   depth; the serial get stream is 72.3 s with 8 client
-                                                         of 73.8 s                              shards; then one
-                                                                                                GCP cell, about
-                                                                                                USD 3
-2    Parallel publication (P 2.07 times at c36; small at Campaign B P 202,708 against D         Desktop profile at
-     arm) against D at 36    16                          97,932 puts/s at c36;                  c36 (free);
-     callers                                             parallel_publication=false in          campaign B
-                                                         every fair cell                        already measured
-                                                                                                P
-3    Read and put capacity None; it measures the         Q2 rejects on both sides with one      Desktop c32/c36
-     at 16 and 36 callers    engine ceiling, which is    shard; campaign B 311,502 reads/s      cell (free); one
-     with 4–8 client shards  unmeasured                  and 443,333 puts/s at c8               GCP 100k rung
-                                                                                                cell, about USD 3
-4    Pack the single-value   One-owner read point        Lease 17.0 to 1.0 GiB at 64 B; SSD Desktop Q1 put
-     frame and the preload 18,542.6 to about 30,000/s, 65.46 to 3.89; batch frame already       and read with
-     layout                  p99 113.7 to about 38 µs; 1.027 times payload                      pack (free); one
-                             no read gain for random                                            GCP one-owner
-                             keys; no batch-write gain                                          read cell, 2 hosts
-5    Frame-write size sweep Explains 52 to 694 µs; up 5.8, 12.9 and 2.3 µs per 4 KiB block Desktop
-     at c16                  to 1.5–2 times if the c16   at 36.9 KB, 173 KiB and 1.23 MB;       profile-put with
-                             frame path is the cause     leased_flush_ns=0 and sync=None 37 KB, 173 KiB
-                                                         at the native tier                     and 1.23 MB
-                                                                                                frames (free)
-6    Native 8 KiB put        Removes a cap-induced       Native peak 15.25–15.26 GiB of a       Desktop native
-     memory budget           tail at the tightest native 16 GiB cap                             8 KiB put with a
-                             cell                                                               24 GiB cap (free)
-7    Initiator polled        About 5 µs off the read     Campaign ran poll_queues=0             One GCP Q1
-     completions             completion and 5–11 µs off (live_connect.rs:120-121;               read and put cell
-     (poll_queues above 0) the write completion;         live_io.rs:147,151). Run 8 context: with poll_queues
-                             1.1–1.3 times               4 KiB read 8.12–8.29 µs polled         4 and the
-                                                         against 13.47–14.06 event; send 12.6 IOPOLL ring,
-                                                         against 23.7. run 10 context: busy     about USD 2
-                                                         21.96 against adaptive 27.56
-8    Target completion       Unknown until               Target writes into the page cache      KERNEL-PATH.md
-     context and workqueue KERNEL-PATH.md lands          with buffered_io=1                     pending; then one
-     hops                                                (live_target.rs:863); one              GCP cell, about
-                                                         completion context per queue           USD 3
-9    Two-sided userspace     About 1.1–1.5 times at      Run 8/run 10 context, older engine One GCP host
-     owner RPC that reads 1 KiB in memory; cold          and placement, not option D rows:      pair, two-sided
-     the owner page cache    SSD gains nothing           1 KiB c1 memory owner verbs RPC RPC at 1 KiB
-                                                         37.53 µs against kernel buffered 42.09 and 4 KiB, about
-                                                         and TCP 46.47; run 10 busy-poll        USD 1
-                                                         21.96 against TCP 33.16–33.58; cold
-                                                         108.89–122.55 on every path
-                                                         (evidence/GAPS.md §1.1)
+Table 20 records the planned confirmation, not its state. diag1 and R1b ran the confirmation for items 1, 2, 3, 7
+and 8; Section 9 reports the values. Items 4, 5, 6 and 9 stay open; Section 12 gives the updated ranking.
 Items 7–9 are the userspace path, in three separable steps rather than one rewrite. A one-sided RDMA read
 cannot use the owner page cache: its pages are evictable, so they are not pinned or registered. The path must
 therefore keep a two-sided owner RPC that copies from the page cache, while polling completions on the
-initiator and shortening the target’s completion path. Run 10 measured the two-sided RPC at 1 KiB c1: p50
-27.5–27.6 µs adaptive and 21.8–22.0 µs Busy (owner and coordinator spin in user space), against the
+initiator and shortening the target’s completion path. Run 10 measured the two-sided RPC at 1 KiB c1. Its p50
+is 27.5–27.6 µs adaptive and 21.8–22.0 µs busy (owner and coordinator spin in user space), against the
 current 26.55 µs kernel NVMe-oF completion wait and 33.2–33.6 µs for trusted TCP. Polling recovers about
 6 µs; it does not recover the approximately 19 µs between the completion wait and the verbs round trip, because
 that interval is not attributed. The earlier 4.3-times read bound assumed a one-sided read and is withdrawn.
 These run-8 and run-10 values are context on an older engine and a different placement; their own captions
 forbid subtracting the floors from engine means. The expected gain in the table is therefore [INFERENCE],
-
-
-                                                         17
-not a measured saving. The host-pair test named in the table is what would measure it.
+not a measured saving. The host-pair test named in the table is what would measure it.
 Items 1–6 are harness, configuration and layout. Item 4 does not change the read path: it removes the 4 KiB
 block from the lease and therefore the one-owner cap hit, which is the source of the 113.7 µs p99 at that point.
 It gives no read gain where the target cache already serves the read and no batch-write gain, because the batch
 frame is already 1.027 times its payload.
 
 
-8.1    Not closable by software
+10.1     Not closable by software
 The read unit is 4 KiB per block by namespace construction (LIVE_BLOCK_SIZE, group.rs:33), and
 plan_reads merges only ranges that touch (tidehunter/src/distributed/nvmeof/live\_io.rs:972-1006).
 A scalar read is one block under either layout. A 512 B namespace export would lower the read unit
@@ -1064,7 +1254,59 @@ A scalar read is one block under either layout. A 512 B namespace export would l
 packing to reduce read bytes.
 
 
-8.2    Harness items
+
+
+                                                           21
+   #    Item                      Expected gain                Evidence                                   Confirmation
+   1    Concurrent get dispatch   2.8 times on Q6             0.985 operations in flight at every depth; Desktop replay
+        in the Q6 harness                                     the serial get stream is 72.3 s of 73.8 s  with 8 client shards;
+                                                                                                         then one GCP cell,
+                                                                                                         about USD 3
+   2    Parallel publication (P   2.07 times at c36; small at Campaign B P 202,708 against D 97,932 Desktop profile at
+        arm) against D at 36      16                          puts/s at c36;                             c36 (free);
+        callers                                               parallel_publication=false in every        campaign B already
+                                                              fair cell                                  measured P
+   3    Read and put capacity     None; it measures the       Q2 rejects on both sides with one shard; Desktop c32/c36
+        at 16 and 36 callers with engine ceiling, which is    campaign B 311,502 reads/s and 443,333 cell (free); one
+        4–8 client shards         unmeasured                  puts/s at c8                               GCP 100k rung
+                                                                                                         cell, about USD 3
+   4    Pack the single-value     One-owner read point        Lease 17.0 to 1.0 GiB at 64 B; SSD 65.46 Desktop Q1 put
+        frame and the preload     18,542.6 to about 30,000/s, to 3.89; batch frame already 1.027 times and read with pack
+        layout                    p99 113.7 to about 38 µs;   payload                                    (free); one GCP
+                                  no read gain for random                                                one-owner read cell,
+                                  keys; no batch-write gain                                              2 hosts
+   5    Frame-write size sweep    Explains 52 to 694 µs; up   5.8, 12.9 and 2.3 µs per 4 KiB block at Desktop profile-put
+        at c16                    to 1.5–2 times if the c16   36.9 KB, 173 KiB and 1.23 MB;              with 37 KB,
+                                  frame path is the cause     leased_flush_ns=0 and sync=None at 173 KiB and
+                                                              the native tier                            1.23 MB frames
+                                                                                                         (free)
+   6    Native 8 KiB put          Removes a cap-induced tail Native peak 15.25–15.26 GiB of a            Desktop native
+        memory budget             at the tightest native cell 16 GiB cap                                 8 KiB put with a
+                                                                                                         24 GiB cap (free)
+   7    Initiator polled          About 5 µs off the read     Campaign ran poll_queues=0                 One GCP Q1 read
+        completions               completion and 5–11 µs off (live_connect.rs:120-121;                   and put cell with
+        (poll_queues above 0)     the write completion;       live_io.rs:147,151). Run 8 context:        poll_queues 4 and
+                                  1.1–1.3 times               4 KiB read 8.12–8.29 µs polled against     the IOPOLL ring,
+                                                              13.47–14.06 event; send 12.6 against 23.7. about USD 2
+                                                              run 10 context: busy 21.96 against
+                                                              adaptive 27.56
+   8    Target completion         Unknown until               Target writes into the page cache with     KERNEL-PATH.md
+        context and workqueue KERNEL-PATH.md lands            buffered_io=1 (live_target.rs:863);        pending; then one
+        hops                                                  one completion context per queue           GCP cell, about
+                                                                                                         USD 3
+   9    Two-sided userspace       About 1.1–1.5 times at      Run 8/run 10 context, older engine and One GCP host pair,
+        owner RPC that reads      1 KiB in memory; cold SSD placement, not option D rows: 1 KiB c1 two-sided RPC at
+        the owner page cache      gains nothing               memory owner verbs RPC 37.53 µs            1 KiB and 4 KiB,
+                                                              against kernel buffered 42.09 and TCP      about USD 1
+                                                              46.47; run 10 busy-poll 21.96 against
+                                                              TCP 33.16–33.58; cold 108.89–122.55 on
+                                                              every path (evidence/GAPS.md §1.1)
+
+Table 20: Closable items after the fair campaign. Items 1–6 are harness, configuration and layout; items 7–9 are the
+userspace path. The confirmation column is the planned test, not its state.
+
+
+10.2     Harness items
 • Checkpoint the fill rate trace periodically, not only at case end. In campaign B the distributed 128 B fill lost
   its rate trace when the host was deleted.
 • Review a replay peak for Q6 so its rows stop being exploratory.
@@ -1074,48 +1316,112 @@ packing to reduce read bytes.
   plus open loop.
 
 
-9     Open defects and the next window
-The fair campaign answered its questions, but six defects or limitations remain. None invalidates a reported row;
-each limits what the next window can claim.
+11     Open defects and the next window
+The fair campaign answered its questions, but six defects or limitations were found. diag1, R1b and the parallel
+regime bound two of them; four stay open. None invalidates a reported row; each limits what the next window
+can claim.
 1. Counters. The exporter divides leased_seal_members by leased_seal_samples, and the pack cells
    record the sample count twice per frame. That corrupts frame_members_mean and the “values per frame”
    column for every pack cell (evidence/PACK.md §3.1, §5). This brief does not use that column. The fix is one
    sample per frame, plus the per-owner-request completion histogram that the campaign still lacks.
-2. Launcher SIGINT. In window 3 the launcher died at 15:37 UTC; the guest controller ran cells 27–28 and
+
+
+
+                                                              22
+2. Launcher SIGINT. In window 3 the launcher died at 15:37 UTC; the guest controller ran cells 27–28 and
    exported at 15:53 UTC, and the recovery unit collected the terminal export. No cell was lost, but the
    launcher has no graceful SIGINT path that hands the window to the guest controller
    (evidence/CAMPAIGN-LOG.md, window-3 section).
 3. GCP kernel-log collection. The per-cell dmesg_error_lines counter stayed at 1 from host-0 start to end
    and did not grow, but the campaign did not collect full kernel logs per host. A device or nvmet fault that
    does not change that counter would be invisible.
-4. Q2 client shards. Every open-loop cell runs one client shard (client_shards=1). At 100,000 offered/s
-   both arms reject, so the ladder measures a client limit, not an engine ceiling. The engine ceiling is
-   unmeasured; Section 8 item 3 is the confirming experiment.
+4. Q2 client shards. The fair-campaign ladder runs one client shard (client_shards=1) and both arms
+   reject at 100,000 offered/s. diag1 and R1b use 16 callers in 8 shards; every distributed arm then sits at
+   15.20–15.76 of 16 calls in flight, so those rates are 16-in-flight values, not engine ceilings. The ceiling above 16
+   in flight stays unmeasured.
 5. Equal caps. Per cgroup the 16 GiB cap is equal, but native has one cgroup and distributed has a
    coordinator plus one cgroup per owner. The next window should use one 24 GiB total value-cache budget
    per arm: 24 GiB for native, and 24 GiB split across the coordinator and owners.
-6. Repetitions. The campaign has one repetition per distributed cell and three native repetitions for Q1 and
-   the 10 k Q2 point. No run-to-run interval exists for distributed. The next window should run three
-   repetitions per cell.
-Next window. It is planned and awaits approval. Its scope is the six items above plus the two cheap engine
-measurements: the Q6 replay with a concurrent get dispatcher and the P arm against D at 36 callers. No fleet is
-launched and no cell is booked. Until that approval, the 19-page PDF is the final deliverable and every number
-in it remains a one-repetition, one-shard, 16 GiB-per-cgroup measurement.
+6. Repetitions. The fair campaign has one repetition per distributed cell; R1b has three per cell and reports
+   min-max ranges. The parallel regime has one repetition per point, so its 1 KiB and 64 KiB c1/c16 ratios are
+   provisional.
+Next window. It ran: diag1 measured the polling, publication, spin, capacity and Q6 cells, and R1b repeated
+the surviving ones three times. Section 9 reports those values. The parallel regime then measured 349–360 GB
+of data against one -16 and one -48 host. Section 12 ranks what remains open. Every number from the fair
+campaign is still a one-repetition, 16 GiB-per-cgroup measurement unless it names R1b.
 
 
+12     Conclusions and next steps
+The fixes changed the measurements, not the verdict. One scalar distributed call still pays one remote 4 KiB
+block. The fleet still wins only where its aggregate memory or its write paths serve data that one host cannot.
+1. One call pays one remote block. Read p50 is 29.4 µs with interrupt completions and 22.6 µs with
+   polling, against a native 2.3 µs. The kernel floor is 21.1 µs interrupt and 15.9–16.1 µs polled, so the engine
+   adds 8.07 µs or 7.06–7.18 µs. Polling raises the read rate +25.9% and is the one default this campaign
+   justifies. A put pays 42.5 µs against a 21.4–21.6 µs floor.
+2. Scale-out is a capacity argument. At 349–360 GB the fleet beats one -16 host per operation at five
+   64 KiB points, up to 2.714, and never per host or per dollar (0.452 at best). One -48 host beats it at 17 of 19
+   points and costs 0.5 times the fleet per hour. The mechanisms are aggregate owner memory (64 KiB owner
+   hit 1.00) and five write paths.
+3. The 1 KiB loss is a layout loss. Packing is off, so a frame rounds up to 4,096 B; frame coalescing holds
+   the realised write at 3.1 KiB per value. Each owner writes 237.4–238.0 GB for 76.4 GB of values. 36% of that
+   fits the 85.9 GB cache, so 0.64 of uniform reads miss and pay a 4 KiB device read. Packing is the lever, and
+   its bound is the all-cached 64 KiB curve, 2.8 times the 1 KiB c64 rate. It does not remove the round trip.
 
 
-                                                       18
-10     Provenance and limits
-10.1    Sources and hashes
-The report of record is copied byte for byte to evidence/RESULTS.md (SHA-256 a6a5a622...e240, 1,529 lines).
+12.1    Limits of this brief
+The parallel regime is not the paper’s §6.2 setup. It uses 349–360 GB against 1 TB, 60 s rows against 10 min,
+and 16 or 48 vCPU against 48 threads. The per-dollar statements use the linear -48 rate of three times the -16.
+The parallel regime has one repetition per point; its 1 KiB c1/c16 64 KiB read ratios are provisional. The 1 KiB
+miss of 0.63 rests on one 4 KiB read per miss; the case has no per-miss read counter. Absolute rates are not
+comparable with the paper.
+
+
+13     Provenance and limits
+13.1    Sources and hashes
+The report of record is copied byte for byte to evidence/RESULTS.md (SHA-256 7832550b...57f6, 2,503 lines).
 Campaign B is evidence/campaign-b-report.md; the pack analysis is evidence/PACK.md with its matrix
 evidence/pack-pairs.csv; the gap analysis is evidence/GAPS.md with evidence/gap-decomposition.csv;
-the launch cut is evidence/LAUNCH-PLAN.md. inputs.json stores the source and output hashes. Every
-extracted table keeps the 1-based line of its source row in a source_line column; no value is typed by hand.
+the launch cut is evidence/LAUNCH-PLAN.md. The follow-on windows add evidence/KERNEL-PATH.md,
+evidence/SPIN-AB.md, evidence/PARALLEL-PLAN.md and the extended evidence/CAMPAIGN-LOG.md.
 
 
-10.2    Regenerate and check
+                                                         23
+  Item                  Class           Measured basis                                      Next action
+  1 KiB distributed     (b) layout,     Hit field 0.00; 237.4–238.0 GB per owner for        One 1 KiB cell with
+  read (top)            service         76.4 GB; miss 0.63 against capacity 0.64;           frame_packing pack;
+                                        plateau 61,866.0 ops/s at c64, -42.8% at c256       per-queue floor and
+                                                                                            per-lane completion
+                                                                                            histogram at c64
+  Scalar read R1       (a) kernel,      29.4 µs interrupt, 22.6 polled; floor               Polled completions for
+                       (b) engine       21.1/15.9–16.1; engine +8.07 or 7.06–7.18           scalar reads only;
+                                                                                            one-host-pair userspace
+                                                                                            owner RPC
+  Scalar put P1        (a) kernel,      42.5 µs interrupt, 38.2 polled; 21.4–21.6 floor     Put-path decomposition at
+                       (b) engine                                                           c16 with one and five
+                                                                                            owners
+  get_many G1           (b) fan-out     3,258.7 against 13,620.5 calls/s at c1; 32 block    Split one owner’s wave over
+                                        reads per call                                      its idle lanes; per-owner
+                                                                                            completion histogram
+  Capacity Q2a         (c) harness,     Every distributed arm 15.20–15.76 of 16 in flight   Two-owner put ladder;
+                       (b)                                                                  higher caller counts;
+                       throughput                                                           cold-cache rows
+  Frame write P2       (b)              52 to 694 µs from a 36.9 KB frame at c1 to          Desktop frame-size sweep
+                       candidate        173 KiB at c16; no flush runs                       at c16
+  Replay get Q6a       (b) get          34.1 against 2.95 µs p50, 11.6 times                Same path as R1; a
+                       price                                                                concurrent-get replay above
+                                                                                            c8
+  Reopen deferral       (b) lifecycle   Distributed open 61.9 times cheaper at 1 KiB        Client open span and
+                                                                                            first-read p50 series
+Table 21: Open items after the fixes and the parallel regime, ranked. Item 1 is the corrected reading of the 1 KiB
+anomaly: the miss is a layout and capacity result, and the saturated rate is per-operation service. Classes follow
+evidence/GAPS.md §8. Values: the tables of Sections 9 and 5.
+
+
+inputs.json stores the source and output hashes. Every extracted table keeps the 1-based line of its source row
+in a source_line column; no value is typed by hand.
+
+
+13.2     Regenerate and check
 From this directory:
 
 PY=/home/hybr1d/Desktop/PDM/TideHunter/.venv/bin/python
@@ -1132,48 +1438,55 @@ size. The verifier re-parses the source tables, recomputes every macro and table
 manifests, and checks the compiled PDF text and page count. It imports no generator.
 
 
-10.3    Limits
-• One repetition per cell. The campaign reports every run; it does not pool. Native has three repetitions
-  for Q1 and the 10 k Q2 point; their spread is at most 1.05 times in rate and 0.3 µs in p50. Distributed has
-  one repetition. No row carries a confidence interval.
-• Memory-scaled data, not the paper’s 1 TB. Every host runs the same 16 GiB service cgroup. The
-  64 B–1 KiB cells preload 4,194,304 keys; the 8 KiB cells 524,288. At one owner the lease (16.00 GiB) equals
-  the cap. That is a valid fixed-cap comparison and a deliberate deviation from the paper’s 256 GB host and
-  1 TB dataset.
-• Aggregate memory is not equal. Per cgroup the caps are equal; in aggregate distributed has 32, 48 or
-  96 GiB at one, two or five owners against native’s 16 GiB. The comparison is therefore “same hosts and same
-  per-role cap”, not “same total RAM”. The distributed values fit in owner page caches; the native values share
-  one cgroup with the index and client.
+13.3     Limits
+• One repetition per cell, except R1b. The fair campaign and the parallel regime report every run; they
+  do not pool. Native has three repetitions for Q1 and the 10 k Q2 point. R1b has three repetitions per cell
+  and reports the mean with the min-max range. No row carries a confidence interval.
+• Memory-scaled data, not the paper’s 1 TB. In the fair campaign every host runs the same 16 GiB
+  service cgroup; the 64 B–1 KiB cells preload 4,194,304 keys and the 8 KiB cells 524,288. At one owner the
+  lease (16.00 GiB) equals the cap. The parallel regime scales the page-cache cap with RAM: 112 GiB for the
+  coordinator and the -16 host, 80 GiB per owner and 350 GiB for the -48 host. Both are deliberate deviations
+  from the paper’s 256 GB host and 1 TB dataset.
+
+
+
+                                                            24
+• Aggregate memory is not equal. Per cgroup the caps are equal in the fair campaign; in aggregate
+  distributed has 32, 48 or 96 GiB at one, two or five owners against native’s 16 GiB. In the parallel regime the
+  aggregate owner cache is 5 × 80 GiB plus a 112 GiB coordinator, against 112 GiB or 350 GiB on one host.
+  The comparison is therefore “same hosts and same per-role cap”, not “same total RAM”. The distributed
+  values fit in owner page caches; the native values share one cgroup with the index and client.
 • The 1-owner 64 B–1 KiB cells are cap-bound. Their preload fills the 16 GiB cgroup because the block
   layout pads every value to 4 KiB. They make 0.024–0.292 device reads per read and show a 112–114 µs p99
   plateau. At two and five owners the same preload peaks at 8.23 and 2.75–3.31 GiB and makes no device
   reads. The comparison across owner counts is therefore also a change in cache residency.
-• Q6 is exploratory. The replay memory admission has no reviewed peak, every Q6 row is exploratory,
-  and native runs a 5 s minimum gate against 60 s distributed. Throughput and service cost are comparable;
-  elapsed time is not.
+• Q6 classification. The R1b and parallel replay rows are completed with memory qualified after the
+  offline requalification; the older windows’ rows stay exploratory because their planned admission has no
+  reviewed peak. The gates differ (10 s distributed, 2 s native in R1b; 5 s native in the fair campaign), so
+  throughput and service cost are comparable and elapsed time is not.
 • Response-time floor. The open-loop generator’s response p99 is 1.89–2.02 ms on both arms. The 1 ms
   capacity target fails everywhere and is not an engine comparison. The ladder also uses one client shard, so
   the top rung is client-limited; both arms reject there.
 • Contracts. RF1, page-cache acknowledgement, no fsync wait. No row claims crash durability, power-loss
   survival, failover or serializable isolation. The native and owner backends are not compared on NAND
   service: the device counters are different instruments, and neither proves per-call physical I/O.
-• Excluded evidence. The pack “values per frame” row of the report is a sampling artefact and is not used
-  (evidence/PACK.md:141-164). Campaign B rows are not combined with fair rows: aggregate memory,
-  dataset and client differ. Desktop decompositions are labelled as desktop evidence, not GCP latency.
+• Excluded evidence. The report drops the “values per frame” column because leased_seal_samples is
+  recorded twice per packed frame (evidence/PACK.md:141-164); it is not used. Campaign B rows are not
+  combined with fair rows: aggregate memory, dataset and client differ. Desktop decompositions are labelled
+  as desktop evidence, not GCP latency.
 • Sui. The Q6 fixture is a hash-pinned mainnet capture replayed with a fixed operation count. Its peak is not
   a reviewed admission, and it is not a mainnet live-traffic measurement.
 
 
-
-                                                      19
-10.4    What this brief changes
-It supersedes the 10 November 2026 brief for the question of distributed against native performance. It does not
-supersede that brief’s run-7, run-8, run-9 and run-10 stage measurements, which remain the detailed source for
-where a single distributed call spends its time on the older fleet. The 10 November directory now carries
-SUPERSEDED.md, which names the replaced claims and the retained ones.
-
+13.4    What this brief changes
+It supersedes the 10 November 2026 brief for the question of distributed against native performance and extends
+the 13 December fair report with the diag1 fix window, the three-repetition R1b window and the parallel regime.
+It does not supersede that brief’s run-7, run-8, run-9 and run-10 stage measurements, which remain the detailed
+source for where a single distributed call spends its time on the older fleet. The 10 November directory now
+carries SUPERSEDED.md, which names the replaced claims and the retained ones.
 
 
 
-                                                      20
+
+                                                       25
 

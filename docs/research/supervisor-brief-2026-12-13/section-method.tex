@@ -18,7 +18,7 @@ Owners & Owner count 1, 2 and 5 on the same shapes and value sizes. & 24 matched
 \end{tabular}
 \caption{The option-D matrix. One repetition per cell. ``Shapes'' are uniform
 read, Zipf read, new-key put, packed put at one caller, 50/50 mix, and
-\texttt{get\_many}-32. Source: \fairev{4-12}, \path{evidence/LAUNCH-PLAN.md}:77-95.}
+\texttt{get\_many}-32. Source: \fairev{4-14}, \path{evidence/LAUNCH-PLAN.md}:77-95.}
 \label{tab:method-questions}
 \end{table}
 
@@ -48,14 +48,14 @@ omission. Q1 c1, Q2, Q5, Q6, the native twins and packing all ran.
 \item \textbf{Host type and placement.} Every host is a
 \texttt{z4m-highmem-16} (16 vCPU, one local NVMe SSD, \texttt{us-central1-a}).
 The placement policy uses \texttt{max\_distance=1}: coordinator and owners sit in
-the same block or subblock \fairev{64-65}. The campaign records the policy id and
+the same block or subblock \fairev{66-67}. The campaign records the policy id and
 the instance ids in \path{placement.json} of every window.
 \item \textbf{Acknowledgement contract.} Both arms acknowledge a complete batch
 in the owner or native Value-WAL page cache, with RF1. The verbatim
-\texttt{acknowledgement} is in every cell \fairev{20-25}. Neither arm waits for
+\texttt{acknowledgement} is in every cell \fairev{22-27}. Neither arm waits for
 an fsync; no row is a durability claim.
 \item \textbf{Per-cgroup memory cap.} Every service cgroup has
-\texttt{MemoryMax} 17{,}179{,}869{,}184~B (16.00~GiB) \fairev{49-55}. Native
+\texttt{MemoryMax} 17{,}179{,}869{,}184~B (16.00~GiB) \fairev{51-57}. Native
 holds index, value cache and client in one cgroup; distributed has one
 coordinator cgroup and one cgroup per owner. Per cgroup the caps are equal; in
 aggregate distributed has 32, 48 or 96~GiB against native's 16~GiB. Every table
@@ -67,28 +67,28 @@ keys. The preload is a memory-scaled replica, not the paper's 1~TB dataset
 \item \textbf{Client and clock.} Closed loop with one call in flight per caller
 for Q1 and Q5. API time is completion minus dispatch; scheduling is response
 minus completion. Open loop offers a fixed rate for 60~s after warm-up
-\fairev{57-62}.
+\fairev{59-64}.
 \end{itemize}
 
 \subsection{Qualification rules}
 \begin{itemize}
 \item \textbf{Percentiles} are exact nearest-rank order statistics of the
 per-operation \path{samples.csv} rows. The exporter rejects a row whose
-\texttt{comparison.csv} value disagrees \fairev{38-47}. No histogram ceiling is
+\texttt{comparison.csv} value disagrees \fairev{40-49}. No histogram ceiling is
 reported as latency.
 \item \textbf{Completeness.} Every reported row has
 \texttt{measurement\_rows\_complete=True}. A cell that does not complete is a
 failure, not a row.
 \item \textbf{Read source.} Every read cell reports the live-read qualification,
 the owner block-device read delta, the coordinator and value cache sizes, and
-the OS and engine cache flags \fairev{56-58}. At one owner the 64~B--1~KiB cells
+the OS and engine cache flags \fairev{58-60}. At one owner the 64~B--1~KiB cells
 hit the cap and make device reads; at two and five owners they make none
 (Section~\ref{sec:memory}).
 \item \textbf{CPU} is process CPU over the measurement interval, summed over the
 client and owner cgroups. It includes driver, oracle and gate overlap, so it is
-an upper bound on engine cost \fairev{59-62}.
+an upper bound on engine cost \fairev{61-64}.
 \item \textbf{Response-time floor.} The open-loop generator's response p99 is
-1.89--2.02~ms on both arms \fairev{845-857}. The 1~ms target therefore fails on
+1.89--2.02~ms on both arms \fairev{847-859}. The 1~ms target therefore fails on
 every ladder point, and the paper does not use it as an engine result. The
 5~ms target and the zero-rejection rule select capacity.
 \end{itemize}
@@ -100,4 +100,4 @@ nearest-rank values describe the measured population, not a future one. The
 the 64~B--1~KiB lease exactly fills it at one owner. Q6 rows are
 \texttt{exploratory}: the replay memory admission has no reviewed peak, and the
 native gate is 5~s against 60~s distributed, so Q6 times are throughput and
-service-cost comparisons, not equal-duration samples \fairev{1495-1509}.
+service-cost comparisons, not equal-duration samples \fairev{1497-1511}.

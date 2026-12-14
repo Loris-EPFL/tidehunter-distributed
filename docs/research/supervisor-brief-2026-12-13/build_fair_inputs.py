@@ -65,6 +65,10 @@ def integer(text):
 
 def write(name, header, rows):
     path = DATA / name
+    for row in rows:
+        if len(row) != len(header) + 1:
+            raise SystemExit('%s: row has %d fields, header wants %d'
+                             % (name, len(row), len(header) + 1))
     with path.open('w', newline='') as handle:
         out = csv.writer(handle)
         out.writerow(['source_line'] + header)
@@ -161,15 +165,17 @@ write('q6.csv', ['depth', 'native_arm', 'dist_window', 'nat_ops', 'dist_ops', 'r
                  'nat_get_p99', 'dist_get_p99', 'nat_get_resp_p99', 'dist_get_resp_p99',
                  'nat_cpu', 'dist_cpu', 'nat_peak_gib', 'dist_peak_gib'], q6)
 
-# Pack on/off, all rows of the window-1 table.
-line, header, rows = find_table(fair, ['| cell | arm | API p99 | resp p99 | frames |'])
+# Pack on/off, all rows of the window-1 table. The report no longer prints
+# values/frame: `leased_seal_samples` is recorded twice per packed frame, so the
+# column was removed from the source table (PACK.md section 3.1).
+line, header, rows = find_table(fair, ['| cell | arm | API p99 | resp p99 | frames | batches/frame |'])
 pack = []
 for ln, c in rows:
     pack.append([ln, c[0], c[1], number(c[2]), number(c[3]), integer(c[4]),
-                 number(c[5]), number(c[6]), number(c[7]), number(c[8]), number(c[9]),
-                 integer(c[10]), number(c[11]), c[12], number(c[12]),
-                 c[13], number(c[13]), number(c[14])])
-write('pack.csv', ['cell', 'arm', 'api_p99', 'resp_p99', 'frames', 'values_per_frame',
+                 number(c[5]), number(c[6]), number(c[7]), number(c[8]),
+                 integer(c[9]), number(c[10]), c[11], number(c[11]),
+                 c[12], number(c[12]), number(c[13])])
+write('pack.csv', ['cell', 'arm', 'api_p99', 'resp_p99', 'frames',
                    'batches_per_frame', 'padding_pct', 'frame_amp', 'lease_amp',
                    'overlapped', 'overlap_pct', 'device_writes_raw', 'device_gib',
                    'accepted_raw', 'accepted_mib', 'device_per_accepted'], pack)
@@ -226,8 +232,317 @@ for ln, c in rows:
 write('preload.csv', ['window', 'value_b', 'keys', 'leased_gib', 'frames',
                       'frame_bytes', 'payload_gib', 'owner_peak_gib', 'api_p99'], pre)
 
-# --------------------------------------------------------------- campaign B
+# ------------------------------------- diag1 and the reduced window (R1b)
+# Both follow "Findings by question". diag1 is one repetition; R1b has three
+# repetitions per cell and prints the mean with the min-max range in brackets.
+# Every composite cell ("a / b / c", "a-b", "mean [low, high]") is parsed here;
+# the source table stays the single record of the value.
 
+
+def bracket(text):
+    """Parse 'mean [low, high]' into three floats."""
+    nums = [float(x) for x in re.findall(r'-?\d+(?:\.\d+)?', text.replace(',', ''))]
+    if len(nums) != 3:
+        raise SystemExit(f'not a bracketed triple: {text!r}')
+    return nums
+
+
+def slash(text):
+    """Parse 'a / b / c' into its numbers."""
+    return [float(x) for x in re.findall(r'-?\d+(?:\.\d+)?', text.replace(',', ''))]
+
+
+def span(text):
+    """Parse 'a-b' into (low, high); '-' stays empty."""
+    text = text.strip()
+    if text in ('-', ''):
+        return ('', '')
+    if '-' not in text:
+        value = number(text)
+        return (value, value)
+    low, high = text.split('-', 1)
+    return (number(low), number(high))
+
+
+def triple(text):
+    """Parse 'a / b / c' positionally; '-' stays empty."""
+    parts = [x.strip() for x in text.split('/')]
+    if len(parts) != 3:
+        raise SystemExit(f'not a slash triple: {text!r}')
+    return [(number(x) if x not in ('-', '') else '') for x in parts]
+
+
+line, header, rows = find_table(fair, ['| Cell | Int. calls/s | Poll4 calls/s | Rate '])
+poll1 = []
+for ln, c in rows:
+    poll1.append([ln, c[0]] + [number(x) for x in c[1:]])
+write('gcp-poll-diag1.csv', ['cell', 'int_rate', 'poll_rate', 'delta_pct',
+                            'int_p50', 'poll_p50', 'int_p99', 'poll_p99'], poll1)
+
+line, header, rows = find_table(fair, ['| Cell | Arm | Calls/s mean [min, max] | p50 µs | p99 µs | p999 µs |'])
+poll3 = []
+for ln, c in rows:
+    mean, low, high = bracket(c[2])
+    poll3.append([ln, c[0].replace('`', ''), c[1].replace('`', ''),
+                  mean, low, high, number(c[3]), number(c[4]), number(c[5])])
+write('gcp-poll-3r.csv', ['cell', 'arm', 'rate_mean', 'rate_min', 'rate_max',
+                          'p50', 'p99', 'p999'], poll3)
+
+line, header, rows = find_table(fair, ['| Arm | Successes | Rejects | Realized/s |'])
+q2d = []
+for ln, c in rows:
+    q2d.append([ln, c[0], integer(c[1]), integer(c[2])] + [number(x) for x in c[3:]])
+write('gcp-q2-8shard.csv', ['arm', 'successes', 'rejects', 'realized',
+                            'p50', 'p99', 'resp_p99', 'inflight'], q2d)
+
+line, header, rows = find_table(fair, ['| Arm | Batches/s | Keys/s | p50 µs | p99 µs | Mean in flight |'])
+q5d = []
+for ln, c in rows:
+    q5d.append([ln, c[0]] + [number(x) for x in c[1:]])
+write('gcp-q5b-c16.csv', ['arm', 'batches_s', 'keys_s', 'p50', 'p99', 'inflight'], q5d)
+
+line, header, rows = find_table(fair, ['| Backend | Total calls/s | Get p50 µs |'])
+q6d = []
+for ln, c in rows:
+    q6d.append([ln, c[0]] + [number(x) for x in c[1:]])
+write('gcp-q6-concurrent.csv', ['backend', 'total_calls_s', 'get_p50', 'get_p99',
+                                'commit_p50', 'commit_p99', 'inflight'], q6d)
+
+line, header, rows = find_table(fair, ['| Arm | Calls/s mean [min, max] | p50 µs | p99 µs | p999 µs | Mean in flight |'])
+pub = []
+for ln, c in rows:
+    mean, low, high = bracket(c[1])
+    pub.append([ln, c[0].replace('`', ''), mean, low, high,
+                number(c[2]), number(c[3]), number(c[4]), number(c[5])])
+write('gcp-pub.csv', ['arm', 'rate_mean', 'rate_min', 'rate_max',
+                      'p50', 'p99', 'p999', 'inflight'], pub)
+
+line, header, rows = find_table(fair, ['| Arm | Calls/s mean [min, max] | p50 µs | p99 µs | Mean in flight |'])
+spin = []
+for ln, c in rows:
+    mean, low, high = bracket(c[1])
+    spin.append([ln, c[0].replace('`', ''), mean, low, high,
+                 number(c[2]), number(c[3]), number(c[4])])
+write('gcp-spin.csv', ['arm', 'rate_mean', 'rate_min', 'rate_max',
+                       'p50', 'p99', 'inflight'], spin)
+
+line, header, rows = find_table(fair, ['| Cell | Offered/s | Rejects | Realized/s mean [min, max] |'])
+q2r = []
+for ln, c in rows:
+    mean, low, high = bracket(c[3])
+    q2r.append([ln, c[0], integer(c[1]), integer(c[2]), mean, low, high]
+               + [number(x) for x in c[4:]])
+write('gcp-q2-3r.csv', ['cell', 'offered', 'rejects', 'realized_mean',
+                        'realized_min', 'realized_max', 'inflight', 'p50', 'p99',
+                        'resp_p99'], q2r)
+
+line, header, rows = find_table(fair, ['| Cell | Batches/s mean [min, max] | Keys/s |'])
+q5r = []
+for ln, c in rows:
+    mean, low, high = bracket(c[1])
+    q5r.append([ln, c[0], mean, low, high] + [number(x) for x in c[2:]])
+write('gcp-q5-3r.csv', ['cell', 'batches_mean', 'batches_min', 'batches_max',
+                        'keys_s', 'p50', 'p99', 'inflight'], q5r)
+
+line, header, rows = find_table(fair, ['| Cell | Total calls/s mean [min, max] | s |'])
+q6r = []
+for ln, c in rows:
+    mean, low, high = bracket(c[1])
+    q6r.append([ln, c[0], mean, low, high] + [number(x) for x in c[2:]])
+write('gcp-q6-3r.csv', ['cell', 'calls_mean', 'calls_min', 'calls_max',
+                        'seconds', 'get_p50', 'get_p99', 'commit_p50',
+                        'commit_p99', 'inflight'], q6r)
+
+line, header, rows = find_table(fair, ['| Pattern | Mode | QD | IOPS r0 / r1 / r2 |'])
+floors = []
+for ln, c in rows:
+    iops = slash(c[3])
+    p50 = slash(c[4])
+    floors.append([ln, c[0], c[1], integer(c[2])] + iops + p50)
+write('gcp-floors.csv', ['pattern', 'mode', 'qd', 'iops_r0', 'iops_r1', 'iops_r2',
+                         'p50_r0', 'p50_r1', 'p50_r2'], floors)
+
+line, header, rows = find_table(fair, ['| Mode | Rep | Host interval mean / p50 / p99'])
+trace = []
+for ln, c in rows:
+    trace.append([ln, c[0], c[1]] + slash(c[2]) + slash(c[3]))
+write('gcp-trace.csv', ['mode', 'rep', 'host_mean', 'host_p50', 'host_p99',
+                        'target_mean', 'target_p50', 'target_p99'], trace)
+
+# The same values, as the CPU-per-operation column of SPIN-AB.md.
+spin_text = lines_of(EVIDENCE / 'SPIN-AB.md')
+line, header, rows = find_table(spin_text, ['| Arm | Calls/s | p50 / p99 us | CPU/op us |'])
+spinc = []
+for ln, c in rows:
+    rate = bracket(c[1])
+    lat = slash(c[2])
+    cpu = bracket(c[3])
+    spinc.append([ln, c[0].replace('`', '')] + rate + lat + cpu)
+write('gcp-spin-cpu.csv', ['arm', 'rate_mean', 'rate_min', 'rate_max',
+                           'p50', 'p99', 'cpu_mean', 'cpu_min', 'cpu_max'], spinc)
+
+# ------------------------------------------------ parallel regime
+
+line, header, rows = find_table(fair, ['| Window | Unit | Fleet | Hosts | Cells | Spend USD |'])
+parwin = []
+parwin_totals = {}
+for ln, c in rows:
+    if c[0] == 'total':
+        parwin_totals = {
+            'par_cases': integer(c[4]),
+            'par_spend_usd': number(c[5]),
+            'campaign_spend_usd': number(re.findall(r'USD ([\d.]+)', c[6])[0]),
+            'campaign_cap_usd': number(re.findall(r'of the (\d+) cap', c[6])[0]),
+        }
+        continue
+    parwin.append([ln, c[0], c[1].replace('`', ''), c[2].replace('`', ''),
+                   integer(c[3]), integer(c[4]), number(c[5])])
+write('par-windows.csv', ['window', 'unit', 'fleet', 'hosts', 'cells', 'spend_usd'], parwin)
+status = [x for x in fair if 'four windows measured, 20 cases, 69 paper rows' in x]
+match = re.search(r'(\d+) cases, (\d+) paper rows and (\d+) replay', status[0])
+parwin_totals.update(par_cases_status=integer(match.group(1)),
+                     par_paper_rows=integer(match.group(2)),
+                     par_replay_cells=integer(match.group(3)))
+totals.update(parwin_totals)
+
+line, header, rows = find_table(fair, ['| Point | dist 1+5 ops/s | native -16 ops/s | native -48 ops/s |'])
+parsum = []
+for ln, c in rows:
+    parsum.append([ln, c[0]] + [number(x) for x in c[1:]])
+write('par-summary.csv', ['point', 'dist', 'nat16', 'nat48', 'dist_16',
+                          'dist_usdh_16', 'dist_48', 'dist_usdh_48'], parsum)
+
+line, header, rows = find_table(fair, ['| Backend | Size | Entries (fill-rate) |'])
+parfill = []
+for ln, c in rows:
+    parfill.append([ln, c[0], c[1], integer(c[2]), number(c[3]), number(c[4]),
+                    integer(c[5]), number(c[6])])
+write('par-fill.csv', ['backend', 'size', 'entries', 'value_gb', 'fill_seconds',
+                       'fill_entries_s', 'fill_cpu'], parfill)
+
+line, header, rows = find_table(fair, ['| Backend | Size | Read rows s |'])
+paropen = []
+for ln, c in rows:
+    read_low, read_high = span(c[2])
+    mix = triple(c[3])
+    writes = triple(c[4])
+    case_mean, case_max = slash(c[5])
+    paropen.append([ln, c[0], c[1], read_low, read_high]
+                   + mix + writes + [case_mean, case_max])
+write('par-reopen.csv', ['backend', 'size', 'read_low', 'read_high',
+                         'mix_c1', 'mix_c16', 'mix_c64', 'write_c1', 'write_c16',
+                         'write_c64', 'case_mean', 'case_max'], paropen)
+
+line, header, rows = find_table(fair, ['| workload | c | dist ops/s | dist per host | dist per USD-h |'])
+parload = []
+for ln, c in rows:
+    parload.append([ln, c[0], integer(c[1])] + [number(x) for x in c[2:]])
+write('par-load-1k.csv', ['workload', 'c', 'dist', 'dist_host', 'dist_usdh',
+                          'nat16', 'nat16_usdh', 'nat48', 'nat48_usdh'], parload)
+
+line, header, rows = find_table(fair, ['| workload | c | dist ops/s | dist per host | dist per USD-h |'],
+                                start=line + 1)
+parload = []
+for ln, c in rows:
+    parload.append([ln, c[0], integer(c[1])] + [number(x) for x in c[2:]])
+write('par-load-64k.csv', ['workload', 'c', 'dist', 'dist_host', 'dist_usdh',
+                           'nat16', 'nat16_usdh', 'nat48', 'nat48_usdh'], parload)
+
+line, header, rows = find_table(fair, ['| workload | c | dist p50 | p99 | p999 |'])
+parlat = []
+for ln, c in rows:
+    parlat.append([ln, c[0], integer(c[1])] + [number(x) for x in c[2:]])
+write('par-lat-1k.csv', ['workload', 'c', 'dist_p50', 'dist_p99', 'dist_p999',
+                         'dist_es', 'dist_cpu', 'n16_p50', 'n16_p99', 'n16_p999',
+                         'n16_es', 'n16_cpu', 'n48_p50', 'n48_p99', 'n48_p999',
+                         'n48_es', 'n48_cpu'], parlat)
+
+line, header, rows = find_table(fair, ['| workload | c | dist p50 | p99 | p999 |'], start=line + 1)
+parlat = []
+for ln, c in rows:
+    parlat.append([ln, c[0], integer(c[1])] + [number(x) for x in c[2:]])
+write('par-lat-64k.csv', ['workload', 'c', 'dist_p50', 'dist_p99', 'dist_p999',
+                          'dist_es', 'dist_cpu', 'n16_p50', 'n16_p99', 'n16_p999',
+                          'n16_es', 'n16_cpu', 'n48_p50', 'n48_p99', 'n48_p999',
+                          'n48_es', 'n48_cpu'], parlat)
+
+line, header, rows = find_table(fair, ['| workload | c | dist ops/s | -16 ops/s | -48 ops/s |'])
+parcross = []
+for ln, c in rows:
+    parcross.append([ln, c[0], integer(c[1])] + [number(x) for x in c[2:]])
+write('par-cross.csv', ['workload', 'c', 'dist', 'nat16', 'nat48', 'dist_16',
+                        'dist_48', 'dist_host_16', 'dist_usdh_48'], parcross)
+
+line, header, rows = find_table(fair, ['| Case | read c1 | read c16 | read c64 |'])
+parhit, pardev = [], []
+for ln, c in rows:
+    cells = c[1:]
+    if any('/' in x for x in cells):
+        split = [x.split('/') for x in cells]
+        for target, index, tag in ((parhit, 0, ': field'), (pardev, 1, ': device')):
+            label = c[0].replace(': field / device', tag)
+            target.append([ln, label] + [number(x[index]) for x in split])
+        continue
+    target = pardev if c[0].endswith('device/requested') else parhit
+    target.append([ln, c[0]] + [number(x) for x in cells])
+write('par-hit.csv', ['case', 'read_c1', 'read_c16', 'read_c64', 'read_c256',
+                      'mix_c16'], parhit)
+write('par-hit-device.csv', ['case', 'read_c1', 'read_c16', 'read_c64',
+                             'read_c256', 'mix_c16'], pardev)
+
+# The 1 KiB footprint sentences are prose, not a table; parse them strictly so
+# the brief can quote the realised layout, the cache cap and both miss rates.
+joined = ' '.join(' '.join(fair).split())
+gaps = ' '.join(' '.join(lines_of(EVIDENCE / 'GAPS.md')).split())
+foot_line = [i for i, x in enumerate(fair, 1)
+             if 'Each owner wrote 237.4-238.0 GB' in x][0]
+mb = re.search(r'rounds every frame up to ([\d,]+) B', joined)
+m = re.search(r'Each owner wrote ([\d.]+)-([\d.]+) GB of device bytes .*? '
+              r'for ([\d.]+) GB of values .*?: ([\d.]+)-([\d.]+)x, or '
+              r'([\d.]+) KiB per value', joined)
+mc = re.search(r'The 64 KiB control wrote ([\d.]+) GB for ([\d.]+) GB '
+               r'\(([\d.]+)x\)', joined)
+mcap = re.search(r'Against the same ([\d.]+) GB cap, (\d+)% of the '
+                 r'([\d.]+) GB fits, so a uniform random read misses '
+                 r'([\d.]+); the device ratio at 4 KiB per miss gives '
+                 r'([\d.]+)', joined)
+m64 = re.search(r'Each owner holds ([\d.]+) GB of values \(([\d.]+) GB / 5\) '
+                r'against an ([\d.]+) GB cap', joined)
+mn = re.search(r'device writes are ([\d.]+)x at -16 \(([\d.]+) GB\) and '
+               r'([\d.]+)x at -48 \(([\d.]+) GB\)', gaps)
+assert mb and m and mc and mcap and m64 and mn, 'footprint sentence changed'
+write('par-footprint.csv',
+      ['block_b', 'devwrite_lo', 'devwrite_hi', 'values_gb', 'write_ratio_lo',
+       'write_ratio_hi', 'kib_per_value', 'ctrl_dev_gb', 'ctrl_values_gb',
+       'ctrl_ratio', 'owner_cap_gb', 'fits_pct', 'owner_total_gb', 'cap_miss',
+       'device_miss', 'values64_per_owner_gb', 'data64_gb', 'nat16_ratio',
+       'nat16_gb', 'nat48_ratio', 'nat48_gb'],
+      [[foot_line, integer(mb.group(1)), number(m.group(1)), number(m.group(2)),
+        number(m.group(3)), number(m.group(4)), number(m.group(5)),
+        number(m.group(6)), number(mc.group(1)), number(mc.group(2)),
+        number(mc.group(3)), number(mcap.group(1)), integer(mcap.group(2)),
+        number(mcap.group(3)), number(mcap.group(4)), number(mcap.group(5)),
+        number(m64.group(1)), number(m64.group(2)), number(mn.group(1)),
+        number(mn.group(2)), number(mn.group(3)), number(mn.group(4))]])
+
+line, header, rows = find_table(fair, ['| Backend | Depth | Callers | Calls/s |'])
+parrep = []
+for ln, c in rows:
+    get = slash(c[8])
+    commit = slash(c[9])
+    parrep.append([ln, c[0], integer(c[1]), integer(c[2])]
+                  + [number(x) for x in c[3:8]] + get + commit)
+write('par-replay.csv', ['backend', 'depth', 'callers', 'calls_s', 'keys_s',
+                         'mib_s', 'inflight', 'elapsed', 'get_p50', 'get_p99',
+                         'commit_p50', 'commit_p99'], parrep)
+
+line, header, rows = find_table(fair, ['| Backend | Point | Throughput (reps 1/2/3) |'])
+parspread = []
+for ln, c in rows:
+    parspread.append([ln, c[0], c[1], number(c[3]), number(c[4])])
+write('par-spread.csv', ['backend', 'point', 'mean', 'spread_pct'], parspread)
+
+# --------------------------------------------------------------- campaign B
 cb = lines_of(CB)
 line, header, rows = find_table(cb, ['| Workload | Native 64 B | Native 128 B | Native 1 KiB |'])
 cbr = []
@@ -292,6 +607,10 @@ manifest = {
         'evidence/gap-decomposition.csv': {'sha256': digest(EVIDENCE / 'gap-decomposition.csv')},
         'evidence/perftest-1024.txt': {'sha256': digest(EVIDENCE / 'perftest-1024.txt')},
         'evidence/GAPS.md': {'sha256': digest(EVIDENCE / 'GAPS.md')},
+        'evidence/KERNEL-PATH.md': {'sha256': digest(EVIDENCE / 'KERNEL-PATH.md')},
+        'evidence/SPIN-AB.md': {'sha256': digest(EVIDENCE / 'SPIN-AB.md')},
+        'evidence/PARALLEL-PLAN.md': {'sha256': digest(EVIDENCE / 'PARALLEL-PLAN.md')},
+        'evidence/CAMPAIGN-LOG.md': {'sha256': digest(EVIDENCE / 'CAMPAIGN-LOG.md')},
         'evidence/run8-net_floor.csv': {'sha256': digest(EVIDENCE / 'run8-net_floor.csv')},
         'evidence/ab_warm.csv': {'sha256': digest(EVIDENCE / 'ab_warm.csv')},
     },

@@ -1,0 +1,4 @@
+source_line,arm,rate_mean,rate_min,rate_max,p50,p99,inflight
+1842,control (live_poll_queues 0),95404.0,94653.4,96468.9,151.785,400.063,15.55
+1843,"inbox_spin_us 20, ack_spin_us 0",95893.8,94167.9,97331.7,151.181,401.247,15.55
+1844,native,484068.3,481447.8,488512.9,8.464,71.692,7.28

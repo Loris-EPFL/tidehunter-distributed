@@ -3,7 +3,9 @@
 Status: **campaign complete; all windows analysed.** Windows 1, 2 and 3 are the
 distributed 1-owner, 2-owner and 5-owner arms (99/99 cells); windows 4 and 5
 are the native arm (92/92 cells, of which 12 Q6 replay cells ran in the
-remainder window out15). No planned cell is missing.
+remainder window out15). No planned cell is missing. A diagnostic follow-up
+window (diag1) and a three-repetition reduced window (R1b) are reported after
+"Findings by question".
 
 Plan: `experiments/kv-comparison/fair_campaign.py` (profile `cloud-fit`, option D)
 and `local://FAIR-BENCHMARK-PLAN.md`. Option D executed Q1 at c1 only (c4/c8
@@ -195,7 +197,7 @@ Cache state: coordinator explicit cache and value cache configured 0 B; owner re
 
 ### Q2 capacity ladder (open loop, 60 s)
 
-Warm-up precedes the 60 s window; offered counts are successes plus rejections. Steady is the harness rule (second-half completion rate within 20% of first-half); ratio is second/first. Capacity = highest offered rate with 0 rejections and response p99 ≤ target. Native twin: windows 4-5; see the native comparison.
+Warm-up precedes the 60 s window; offered counts are successes plus rejections. Steady is the harness rule (second-half completion rate within 20% of first-half); ratio is second/first. Capacity = highest offered rate with 0 rejections and response p99 ≤ target. Rejections are admission refusals at the cell's single client shard (`client_shards: 1`, `execution.queue_capacity: 128`, field `config.rs:180`) with sched p50 1.0-1.4 ms, on both sides; they are not engine errors. Native twin: windows 4-5; see the native comparison.
 
 | arm | offered/s | offered n | ok | rejected | ok % | ok/s | steady | API p99 | resp p50 | resp p99 | resp p999 | rej resp p99 | sched p50/p99 | CPU µs/op | 1 ms | 5 ms |
 |---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
@@ -213,7 +215,7 @@ Read: 1 ms has no passing point; 5 ms passes at 10,000-50,000; highest passing 5
 
 ### Q5 put_batch shape (closed loop)
 
-One call per batch; 1,000,000 keys for batch 32 and 999,936 keys for batch 256. Owner batch limits from each cell's `summary.json`: batch 32 cells `batch_max_operations=32`, batch 256 cells `batch_max_operations=256`; a 256-member call therefore reaches the owner as one batch (`leased_frames` 3,906, `frame_batches_per_frame` 1.00 at c1). p999 is based on about 31 samples for batch 32 (31,250 calls) and 4 samples for batch 256 (3,906 calls), so the batch-256 p999 values are individual stalls, not a stable tail; p99 is the more robust tail. `lease amp` = leased bytes / leased payload (`total_amplification` from `write_space_evidence`); device writes are the owner block-device delta. Native twin: windows 4-5; see the native comparison.
+One call per batch; 1,000,000 keys for batch 32 and 999,936 keys for batch 256. Owner batch limits from each cell's `summary.json`: batch 32 cells `batch_max_operations=32`, batch 256 cells `batch_max_operations=256`; a 256-member call therefore reaches the owner as one batch (`leased_frames` 3,906, `frame_batches_per_frame` 1.00 at c1). p999 is based on about 31 samples for batch 32 (31,250 calls) and 4 samples for batch 256 (3,906 calls), so the batch-256 p999 values are individual stalls, not a stable tail; p99 is the more robust tail. `lease amp` = leased bytes / leased payload (`total_amplification` from `write_space_evidence`); the leased extent is bytes submitted to the owner namespace in page writes, not device bytes; device writes are the owner block-device delta. Native twin: windows 4-5; see the native comparison.
 
 | batch | c | batches | keys | batches/s | keys/s | API p50 | API p99 | API p999 | resp p99 | resp p999 | sched p50 | sched p99 | CPU µs/batch | CPU µs/key | lease amp | device writes |
 |---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
@@ -241,20 +243,20 @@ Q6 notes: every row is `exploratory` (no reviewed replay peak; `qualified_peak_b
 
 ### Pack on/off
 
-Same workload fields; only the frame packing switch differs. `frame amp` = frame-encoded bytes / accepted user value bytes; `lease amp` = leased bytes / accepted user value bytes; accepted bytes = successful operations × value size. This uses the accepted payload, so rejecting Q2 cells are not understated by the harness's planned-payload denominators; device bytes are the owner block-device write delta over the case. `values/frame` and `overlap` are the actual packing signal; at c1 the pack arm has one batch per frame and differs only by block padding.
+Same workload fields; only the frame packing switch differs. `frame amp` = frame-encoded bytes / accepted user value bytes; `lease amp` = leased bytes / accepted user value bytes; accepted bytes = successful operations × value size. This uses the accepted payload, so rejecting Q2 cells are not understated by the harness's planned-payload denominators; device bytes are the owner block-device write delta over the case. `batches/frame` from the batch histogram is the packing signal; `frame_members_mean` is not used because `leased_seal_samples` is recorded twice per packed frame (PACK.md section 3.1). At c1 the pack arm has one batch per frame and differs only by block padding. `lease amp` uses the leased extent, which is bytes submitted to the owner namespace in page writes, not device bytes; the `device writes` column is the owner block-device delta.
 
-| cell | arm | API p99 | resp p99 | frames | values/frame | batches/frame | padding | frame amp | lease amp | overlapped writes | overlap | device writes | accepted payload | device bytes/accepted |
-|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
-| Q1 put 64 B | off | 54.9 | 55.9 | 1,000,000 | 1.00 | 1.00 | 94.1% | 3.75 | 64.00 | 0 | 0.00% | 3.90 GiB | 61.0 MiB | 65.46 |
-| Q1 put 64 B | pack | 59.5 | 60.4 | 1,000,000 | 1.00 | 1.00 | 0.0% | 3.75 | 3.75 | 0 | 0.00% | 237.3 MiB | 61.0 MiB | 3.89 |
-| Q1 put 1 KiB | off | 52.9 | 55.9 | 1,000,000 | 1.00 | 1.00 | 70.7% | 1.17 | 4.00 | 0 | 0.00% | 3.90 GiB | 976.6 MiB | 4.09 |
-| Q1 put 1 KiB | pack | 64.0 | 65.8 | 1,000,000 | 1.00 | 1.00 | 0.0% | 1.17 | 1.17 | 0 | 0.00% | 1.16 GiB | 976.6 MiB | 1.21 |
-| Q2 put 64 B 10k | off | 196.5 | 2,019.5 | 178,412 | 1.26 | 3.36 | 81.7% | 3.49 | 19.03 | 0 | 0.00% | 717.3 MiB | 36.6 MiB | 19.59 |
-| Q2 put 64 B 10k | pack | 204.9 | 1,960.7 | 181,892 | 2.27 | 3.30 | 0.0% | 3.49 | 3.49 | 7,023 | 3.86% | 134.4 MiB | 36.6 MiB | 3.67 |
-| Q2 put 64 B 50k | off | 181.8 | 2,115.4 | 837,570 | 1.10 | 3.58 | 80.5% | 3.48 | 17.88 | 0 | 0.00% | 3.27 GiB | 182.9 MiB | 18.32 |
-| Q2 put 64 B 50k | pack | 190.0 | 2,471.8 | 903,550 | 2.23 | 3.32 | 0.0% | 3.49 | 3.49 | 38,403 | 4.25% | 659.6 MiB | 182.9 MiB | 3.61 |
-| Q2 put 64 B 100k | off | 172.3 | 2,969.0 | 1,506,690 | 1.10 | 3.36 | 81.7% | 3.49 | 19.05 | 0 | 0.00% | 5.88 GiB | 308.9 MiB | 19.49 |
-| Q2 put 64 B 100k | pack | 182.5 | 3,329.5 | 1,305,613 | 2.19 | 3.21 | 0.0% | 3.49 | 3.49 | 59,536 | 4.56% | 921.0 MiB | 255.7 MiB | 3.60 |
+| cell | arm | API p99 | resp p99 | frames | batches/frame | padding | frame amp | lease amp | overlapped writes | overlap | device writes | accepted payload | device bytes/accepted |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| Q1 put 64 B | off | 54.9 | 55.9 | 1,000,000 | 1.00 | 94.1% | 3.75 | 64.00 | 0 | 0.00% | 3.90 GiB | 61.0 MiB | 65.46 |
+| Q1 put 64 B | pack | 59.5 | 60.4 | 1,000,000 | 1.00 | 0.0% | 3.75 | 3.75 | 0 | 0.00% | 237.3 MiB | 61.0 MiB | 3.89 |
+| Q1 put 1 KiB | off | 52.9 | 55.9 | 1,000,000 | 1.00 | 70.7% | 1.17 | 4.00 | 0 | 0.00% | 3.90 GiB | 976.6 MiB | 4.09 |
+| Q1 put 1 KiB | pack | 64.0 | 65.8 | 1,000,000 | 1.00 | 0.0% | 1.17 | 1.17 | 0 | 0.00% | 1.16 GiB | 976.6 MiB | 1.21 |
+| Q2 put 64 B 10k | off | 196.5 | 2,019.5 | 178,412 | 3.36 | 81.7% | 3.49 | 19.03 | 0 | 0.00% | 717.3 MiB | 36.6 MiB | 19.59 |
+| Q2 put 64 B 10k | pack | 204.9 | 1,960.7 | 181,892 | 3.30 | 0.0% | 3.49 | 3.49 | 7,023 | 3.86% | 134.4 MiB | 36.6 MiB | 3.67 |
+| Q2 put 64 B 50k | off | 181.8 | 2,115.4 | 837,570 | 3.58 | 80.5% | 3.48 | 17.88 | 0 | 0.00% | 3.27 GiB | 182.9 MiB | 18.32 |
+| Q2 put 64 B 50k | pack | 190.0 | 2,471.8 | 903,550 | 3.32 | 0.0% | 3.49 | 3.49 | 38,403 | 4.25% | 659.6 MiB | 182.9 MiB | 3.61 |
+| Q2 put 64 B 100k | off | 172.3 | 2,969.0 | 1,506,690 | 3.36 | 81.7% | 3.49 | 19.05 | 0 | 0.00% | 5.88 GiB | 308.9 MiB | 19.49 |
+| Q2 put 64 B 100k | pack | 182.5 | 3,329.5 | 1,305,613 | 3.21 | 0.0% | 3.49 | 3.49 | 59,536 | 4.56% | 921.0 MiB | 255.7 MiB | 3.60 |
 
 ## Window 2: distributed, 2 owners
 
@@ -355,7 +357,7 @@ Cache state: coordinator explicit cache and value cache configured 0 B; owner re
 
 ### Q2 capacity ladder (open loop, 60 s)
 
-Warm-up precedes the 60 s window; offered counts are successes plus rejections. Steady is the harness rule (second-half completion rate within 20% of first-half); ratio is second/first. Capacity = highest offered rate with 0 rejections and response p99 ≤ target. Native twin: windows 4-5; see the native comparison.
+Warm-up precedes the 60 s window; offered counts are successes plus rejections. Steady is the harness rule (second-half completion rate within 20% of first-half); ratio is second/first. Capacity = highest offered rate with 0 rejections and response p99 ≤ target. Rejections are admission refusals at the cell's single client shard (`client_shards: 1`, `execution.queue_capacity: 128`, field `config.rs:180`) with sched p50 1.0-1.4 ms, on both sides; they are not engine errors. Native twin: windows 4-5; see the native comparison.
 
 | arm | offered/s | offered n | ok | rejected | ok % | ok/s | steady | API p99 | resp p50 | resp p99 | resp p999 | rej resp p99 | sched p50/p99 | CPU µs/op | 1 ms | 5 ms |
 |---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
@@ -481,7 +483,7 @@ Cache state: coordinator explicit cache and value cache configured 0 B; owner re
 
 ### Q2 capacity ladder (open loop, 60 s)
 
-Warm-up precedes the 60 s window; offered counts are successes plus rejections. Steady is the harness rule (second-half completion rate within 20% of first-half); ratio is second/first. Capacity = highest offered rate with 0 rejections and response p99 ≤ target. Native twin: windows 4-5; see the native comparison.
+Warm-up precedes the 60 s window; offered counts are successes plus rejections. Steady is the harness rule (second-half completion rate within 20% of first-half); ratio is second/first. Capacity = highest offered rate with 0 rejections and response p99 ≤ target. Rejections are admission refusals at the cell's single client shard (`client_shards: 1`, `execution.queue_capacity: 128`, field `config.rs:180`) with sched p50 1.0-1.4 ms, on both sides; they are not engine errors. Native twin: windows 4-5; see the native comparison.
 
 | arm | offered/s | offered n | ok | rejected | ok % | ok/s | steady | API p99 | resp p50 | resp p99 | resp p999 | rej resp p99 | sched p50/p99 | CPU µs/op | 1 ms | 5 ms |
 |---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
@@ -506,14 +508,14 @@ Q6 notes: every row is `exploratory` (no reviewed replay peak; `qualified_peak_b
 
 ### Pack on/off
 
-Same workload fields; only the frame packing switch differs. `frame amp` = frame-encoded bytes / accepted user value bytes; `lease amp` = leased bytes / accepted user value bytes; accepted bytes = successful operations × value size. This uses the accepted payload, so rejecting Q2 cells are not understated by the harness's planned-payload denominators; device bytes are the owner block-device write delta over the case. `values/frame` and `overlap` are the actual packing signal; at c1 the pack arm has one batch per frame and differs only by block padding.
+Same workload fields; only the frame packing switch differs. `frame amp` = frame-encoded bytes / accepted user value bytes; `lease amp` = leased bytes / accepted user value bytes; accepted bytes = successful operations × value size. This uses the accepted payload, so rejecting Q2 cells are not understated by the harness's planned-payload denominators; device bytes are the owner block-device write delta over the case. `batches/frame` from the batch histogram is the packing signal; `frame_members_mean` is not used because `leased_seal_samples` is recorded twice per packed frame (PACK.md section 3.1). At c1 the pack arm has one batch per frame and differs only by block padding. `lease amp` uses the leased extent, which is bytes submitted to the owner namespace in page writes, not device bytes; the `device writes` column is the owner block-device delta.
 
-| cell | arm | API p99 | resp p99 | frames | values/frame | batches/frame | padding | frame amp | lease amp | overlapped writes | overlap | device writes | accepted payload | device bytes/accepted |
-|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
-| Q1 put 64 B | off | 62.8 | 63.7 | 1,000,000 | 1.00 | 1.00 | 94.1% | 3.75 | 64.00 | 0 | 0.00% | 3.92 GiB | 61.0 MiB | 65.74 |
-| Q1 put 64 B | pack | 73.6 | 74.5 | 1,000,000 | 1.00 | 1.00 | 0.0% | 3.75 | 3.75 | 0 | 0.00% | 257.3 MiB | 61.0 MiB | 4.22 |
-| Q1 put 1 KiB | off | 64.6 | 67.4 | 1,000,000 | 1.00 | 1.00 | 70.7% | 1.17 | 4.00 | 0 | 0.00% | 3.92 GiB | 976.6 MiB | 4.11 |
-| Q1 put 1 KiB | pack | 79.2 | 81.2 | 1,000,000 | 1.00 | 1.00 | 0.0% | 1.17 | 1.17 | 0 | 0.00% | 1.16 GiB | 976.6 MiB | 1.22 |
+| cell | arm | API p99 | resp p99 | frames | batches/frame | padding | frame amp | lease amp | overlapped writes | overlap | device writes | accepted payload | device bytes/accepted |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| Q1 put 64 B | off | 62.8 | 63.7 | 1,000,000 | 1.00 | 94.1% | 3.75 | 64.00 | 0 | 0.00% | 3.92 GiB | 61.0 MiB | 65.74 |
+| Q1 put 64 B | pack | 73.6 | 74.5 | 1,000,000 | 1.00 | 0.0% | 3.75 | 3.75 | 0 | 0.00% | 257.3 MiB | 61.0 MiB | 4.22 |
+| Q1 put 1 KiB | off | 64.6 | 67.4 | 1,000,000 | 1.00 | 70.7% | 1.17 | 4.00 | 0 | 0.00% | 3.92 GiB | 976.6 MiB | 4.11 |
+| Q1 put 1 KiB | pack | 79.2 | 81.2 | 1,000,000 | 1.00 | 0.0% | 1.17 | 1.17 | 0 | 0.00% | 1.16 GiB | 976.6 MiB | 1.22 |
 
 ## Window 4: native, 1 host
 
@@ -614,7 +616,7 @@ Cells: 16 completed; cohorts: q2, q5; backend: native; hosts: 1. The controller 
 
 ### Q2 ladder (native, open loop, 60 s)
 
-Percentiles are exact nearest-rank values rebuilt from each case's `result/samples.csv` (`ceil(N*q)-1` over the measurement success rows), the same rule the exporter uses. The failed export has no `comparison.csv`, so no histogram ceiling is used.
+Percentiles are exact nearest-rank values rebuilt from each case's `result/samples.csv` (`ceil(N*q)-1` over the measurement success rows), the same rule the exporter uses. The failed export has no `comparison.csv`, so no histogram ceiling is used. Rejections are admission refusals at the cell's single client shard: its `normalized-config.json` sets `client_shards: 1` and `execution.queue_capacity: 128` (field `config.rs:180`), and sched p50 is 1.0-1.4 ms at 10k-100k. The same client-side admission is configured on the distributed cells.
 
 | op | arm | offered/s | offered n | ok | rejected | ok % | ok/s | API p99 | resp p50 | resp p99 | resp p999 | sched p50/p99 | CPU µs/op | 1 ms | 5 ms |
 |---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
@@ -853,7 +855,7 @@ The native read service time is 1.4-3.0 µs at p50 for 64 B-1 KiB and 2.2-3.0 µ
 | 100,000 | o2 | 99,997.5 | 3.8 | 1,953.0 | W2 | 97,089.1 | 49.9 | 1,985.8 | 0 | 174,524 |
 | 100,000 | o5 | 99,997.4 | 3.8 | 1,955.4 | W3 | 96,053.4 | 51.0 | 2,017.0 | 0 | 236,584 |
 
-On the API clock native p99 is 3.8-4.7 µs against 49.9-150.4 µs distributed. The 1 ms response target fails on every row; response p99 (1.88-2.02 ms on both sides) is the open-loop generator scheduling floor, not engine time. Rejection rows: 50,000 o5 native 0 vs W3 11; 100,000 o1 native 0 vs W1 203,286; 100,000 o2 native 0 vs W2 174,524; 100,000 o5 native 0 vs W3 236,584.
+On the API clock native p99 is 3.8-4.7 µs against 49.9-150.4 µs distributed. The 1 ms response target fails on every row; response p99 (1.88-2.02 ms on both sides) is the open-loop generator scheduling floor, not engine time. Rejections are admission refusals at the single client shard (`client_shards: 1`, `execution.queue_capacity: 128`, field `config.rs:180`) with sched p50 1.0-1.4 ms on both sides, not engine errors. Rejection rows: 50,000 o5 native 0 vs W3 11; 100,000 o1 native 0 vs W1 203,286; 100,000 o2 native 0 vs W2 174,524; 100,000 o5 native 0 vs W3 236,584.
 
 ### Q2 put ladder, native vs window 1
 
@@ -1080,17 +1082,22 @@ All numbers below are facts from window 1 tables unless marked [INFERENCE].
    exploratory.
 8. **Pack effect at c1 is block-padding removal, not multi-value frames.** With
    one call in flight there is at most one batch per frame; the pack arm still
-   reports 1 value/frame and 0% overlap. It removes block padding: 64 B put,
+   reports 1.00 batches/frame and 0% overlap. `frame_members_mean` is not used:
+   `leased_seal_samples` is recorded twice per packed frame (PACK.md section
+   3.1). It removes block padding: 64 B put,
    padding 94.1% → 0%, leased bytes per accepted user byte 64.00 → 3.75,
    device writes 3.90 GiB → 237.3 MiB; 1 KiB put, padding 70.7% → 0%, leased
    bytes per accepted user byte 4.00 → 1.17, device writes 3.90 GiB → 1.16 GiB.
    Latency is unchanged within noise (64 B API p50 42.45 vs 42.53 µs).
-9. **Pack effect in open loop is real packing.** At 10k offered/s packing raises
-   values/frame from 1.26 to 2.27, overlaps 7,023 of 181,892 frames (3.86%),
-   cuts device writes from 717.3 MiB to 134.4 MiB (5.3x) and leased bytes per
-   accepted user byte from 19.03 to 3.49, and changes put rejections from 28 to
-   0. At 50k the cut is 3.27 GiB → 659.6 MiB (5.1x); at 100k 5.88 GiB → 921.0
-   MiB (6.5x); both still reject.
+9. **Pack in open loop is exact-length frames, not frame coalescing.** Batches
+   per frame from the batch histogram are off 3.36/3.58/3.36 against pack
+   3.30/3.32/3.21 at 10k/50k/100k (1.00 both at c1), so pack does not increase
+   batches or values per frame. It removes the block padding from the frame:
+   device writes fall from 717.3 MiB to 134.4 MiB (5.3x) at 10k, 3.27 GiB to
+   659.6 MiB (5.1x) at 50k and 5.88 GiB to 921.0 MiB (6.5x) at 100k; leased
+   bytes per accepted user byte fall from 19.03 to 3.49 at 10k. At 10k put
+   rejections change from 28 to 0; 50k and 100k still reject. Overlap is 7,023
+   of 181,892 frames at 10k (3.86%).
 10. **Cache state.** Every read cell is qualified `cache_served_all_reads=false`
     with a 0 B coordinator cache and 0 B value cache; owner reads are live NVMe
     reads (4 KiB blocks, [INFERENCE] from completed_read_bytes/op). OS caches
@@ -1406,8 +1413,13 @@ nearest-rank values.
 - Read, distributed: 100k realizes 96,053-97,089/s and rejects 174,524-236,584
   of 6,000,000; API p99 49.9-150.4 µs. The 5 ms capacity is [50k, 100k) at W1
   and W2 and [10k, 50k) at W3 (W3 rejects 11 calls at 50k).
-- Put, native: 10k passes 5 ms with 0 rejections; 50k rejects 8,492 and 100k
-  rejects 316,238 (94,715/s realized). Native put capacity is 10k.
+- Rejections are admission refusals at the cell's single client shard
+  (`client_shards: 1`, `execution.queue_capacity: 128`, field `config.rs:180`)
+  with sched p50 1.0-1.4 ms; the same client-side admission is configured on
+  native and distributed cells, so the counts are not engine errors. Native
+  put: 10k passes 5 ms with 0 rejections; 50k
+  rejects 8,492 and 100k rejects 316,238 (94,715/s realized). Native put
+  capacity is 10k.
 - Put, distributed W1: 10k rejects 28 (capacity below 10k, not determined);
   50k rejects 2,758; 100k rejects 939,056 (84,346/s). Native put API p99 is
   11.1-15.7 µs against 172.3-196.5 µs.
@@ -1453,10 +1465,13 @@ nearest-rank values.
   257.3 MiB (W3) at 64 B, and from 3.90-3.92 GiB to 1.16 GiB at 1 KiB.
 - p50 is unchanged; p99 rises with pack by 4.6 and 11.1 µs at W1 and by
   10.8 and 14.6 µs at W3, a pack-versus-off range of 4.6-14.6 µs.
-- In open loop packing raises values/frame from 1.26 to 2.27 at 10k, overlaps
-  3.86% of frames, cuts device writes from 717.3 MiB to 134.4 MiB, and removes
-  the 28 rejections at 10k. At 50k the cut is 3.27 GiB to 659.6 MiB; at 100k
-  5.88 GiB to 921.0 MiB; both still reject.
+- In open loop pack does not change batches per frame: off 3.36/3.58/3.36
+  against pack 3.30/3.32/3.21 at 10k/50k/100k (1.00 both at c1). Its effect is
+  exact-length frames: device writes fall from 717.3 MiB to 134.4 MiB at 10k,
+  3.27 GiB to 659.6 MiB at 50k and 5.88 GiB to 921.0 MiB at 100k; the 28
+  rejections at 10k disappear, while 50k and 100k still reject. The per-frame
+  member mean is not used (`leased_seal_samples` is recorded twice per packed
+  frame).
 - Native has no pack arm; its Value-WAL is already 8 B aligned.
 
 ### Owner scaling (1, 2, 5 owners)
@@ -1507,6 +1522,963 @@ nearest-rank values.
 | Q6 native gate | 5 s against 60 s distributed; 4096 repetitions both |
 
 
+## diag1: fixes measured on GCP, one repetition
+
+Status: **one diagnostic window, all cells completed, one repetition, no
+variability estimate.** The distributed half is
+`diag1-r1/comparison.md` (25/25), regenerated from the real controller root
+`~/th/fc-replay/r1/root` after the two report-path fixes (#340). The GCP export
+of the same window failed on a since-fixed `prewrite` phase allowlist defect;
+no case failed. The native half is the diag1 native section of
+`CAMPAIGN-LOG.md` (revision `3bc94c24`, 12/12) with output in
+`~/th/fc/outD1/02-fair_diag1_mem_native`. Kernel cells are
+`nvmeof_floor_result.json` and `trace_result.json` in the replay root
+`~/th/fc-replay/r1/root`; the poll4 trace result is at that root and the poll0
+trace result is in its case archive under `~/th/fc/outR1/01-fair_diag1_mem_1`.
+
+Setup, both halves: `z4m-highmem-16`, 16 vCPU, ~119 GiB RAM, Rocky Linux
+9.8, kernel `5.14.0-687.49.1+2.1.el9_8_ciq.x86_64`, `irdma0`. Distributed is
+one coordinator host plus one owner host; native is one host. Coordinator
+cache is 0 B in every cell. 4 KiB namespace block. Datasets: 4,194,304 keys
+(4 GiB at 1 KiB, 256 MiB at 64 B) and 524,288 keys (4 GiB at 8 KiB). Q1 and Q5
+measure 200,000 operations after a 32,768-operation warmup; Q2 offers 800,000
+operations/s for 10 s with 8 client shards. Q1 and Q5 use caller dispatch:
+distributed runs one direct pool per shard, native runs worker pools (1 or 16).
+Q2 uses 8 client shards with 8 worker pools on both halves; Q6 runs one client
+shard. All numbers below are from the two comparison reports; the kernel cells
+are from the raw cell results.
+
+### Polling: interrupt completions against 4 poll queues
+
+Six cells repeated with `poll_queues` 0 (interrupt) and 4 (IOPOLL ring and
+polled write ring). Same dataset, callers, value size and 200,000 operations.
+
+| Cell | Int. calls/s | Poll4 calls/s | Rate Δ | Int. p50 µs | Poll4 p50 µs | Int. p99 µs | Poll4 p99 µs |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| read 1 KiB c1 | 30,742.7 | 37,667.7 | +22.5% | 29.191 | 23.120 | 34.635 | 29.475 |
+| put 1 KiB c1 | 20,966.5 | 22,964.6 | +9.5% | 42.463 | 38.192 | 52.321 | 49.232 |
+| get_many-32 c1 | 3,040.5 | 2,819.0 | −7.3% | 309.406 | 331.757 | 351.867 | 386.592 |
+| read 1 KiB c16 | 260,025.3 | 273,170.8 | +5.1% | 52.914 | 47.465 | 106.032 | 148.722 |
+| put 1 KiB c16 | 97,453.7 | 102,872.2 | +5.6% | 151.041 | 143.175 | 308.337 | 342.114 |
+| get_many-32 c16 | 16,081.3 | 14,106.4 | −12.3% | 924.555 | 1,004.801 | 1,943.343 | 2,706.404 |
+
+Polling pays at c1 (read +22.5%, put +9.5%) and lowers the read and put p50 at
+both callers. It does not pay for `get_many` (rate −7.3% at c1, −12.3% at
+c16) and it raises p99 at c16 on every workload. `lane_poll_unsupported_grants`
+is 0 on all 12 diag-poll cells (6 poll4, 6 interrupt); the zero is meaningful for
+the 6 poll4 cells, where every lane grant used an IOPOLL ring. The poll4 arm also
+enables polled writes and carries the reviewed coordinator read allowance of
+2,214,592,512 B against 1,140,850,688 B; the explicit cache is 0 B in both. It is
+therefore not a poll-queue-only difference, and the table deltas are not
+attributable to poll queues alone.
+
+### Q2 capacity at 800,000 offered/s, 8 client shards
+
+| Arm | Successes | Rejects | Realized/s | p50 µs | p99 µs | Response p99 µs | Mean in flight |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| dist read 1 KiB | 2,193,244 | 5,806,756 | 219,200.3 | 56.769 | 248.116 | 8,527.409 | 15.47 |
+| dist put 64 B | 887,435 | 7,112,565 | 88,639.1 | 163.675 | 370.039 | 18,487.843 | 15.80 |
+| native read 1 KiB | 7,993,079 | 6,921 | 799,154.8 | 3.362 | 16.337 | 2,837.720 | 3.22 |
+| native put 64 B | 7,067,211 | 932,789 | 706,595.8 | 3.733 | 138.539 | 5,007.543 | 10.50 |
+
+Each arm offered 8,000,000 calls (800,000/s for 10 s) and the cells record 8
+client shards. Distributed realizes 27.4% of offered reads and 11.1% of offered
+puts; native realizes 99.9% of reads and 88.3% of puts. The distributed arms are
+pinned at 15.47-15.80 of 16 calls in flight, so 219,200 reads/s and 88,639
+puts/s are throughput at 16 in flight, not an engine ceiling and not a result
+that transfers to higher concurrency. Native read at 3.22 in flight is
+ladder-limited (6,921 rejects of 8,000,000), so 799,155/s is a lower bound and
+the 3.65x read ratio is a floor. Native put at 10.50 in flight and 932,789
+rejects is near its ceiling. Success-only API p50 hides the overload queueing:
+distributed dispatch p50 is 5,962.7 µs (read) and 12,476.1 µs (put) and the
+response p99 is 8,527.4 / 18,487.8 µs; do not read the API p50 as the latency of
+an overloaded arm.
+
+### Q5 batch 32 at c16: serial against parallel publication
+
+| Arm | Batches/s | Keys/s | p50 µs | p99 µs | Mean in flight |
+|---|---:|---:|---:|---:|---:|
+| serial publication | 9,335.4 | 298,731 | 1,456.1 | 3,436.3 | 15.65 |
+| parallel publication | 10,789.0 | 345,248 | 1,206.5 | 2,968.3 | 15.61 |
+| native | 24,336.6 | 778,771 | 422.9 | 2,813.2 | 13.92 |
+
+Batches/s is measured calls/s; keys/s is logical (32 keys per call, 200,000
+measured calls = 6.4 M keys). These are not comparable with key-rate cells such
+as read or put.
+
+Both distributed arms use `leased_seal_mode=work_conserving` and
+`publication_defer_finalize=false`; only `parallel_publication` differs. At c16
+parallel publication gives +15.6% batches/s, −17.1% p50 and −13.6% p99. It does
+not close the 2.26x gap to native (24,337 batches/s). That is far from campaign
+B's c36 P gain of 2.07x, so the c16 publisher is not the c36 bottleneck.
+
+### Q6 concurrent-get replay
+
+| Backend | Total calls/s | Get p50 µs | Get p99 µs | Commit p50 µs | Commit p99 µs | Mean in flight |
+|---|---:|---:|---:|---:|---:|---:|
+| distributed | 56,404.6 | 32.081 | 50.899 | 406.819 | 1,699.969 | 2.10 |
+| native | 185,545.3 | 2.397 | 6.884 | 285.564 | 861.785 | 0.91 |
+
+Same replay: 12,288 commits and 2,076,672 gets, one client shard. Native is
+3.29x the distributed total, down from 5.07x in option D; the measured
+distributed in-flight count is 2.10 against 0.985 in option D. The get price is
+still the gap: 13.4x at p50 against 1.42x for the commit.
+
+### Matching cells, distributed against native
+
+Only cells with the same value size, key count, callers and 200,000 measured
+operations are paired. Native has no poll variants, so the interrupt arms are
+the matching ones.
+
+| Cell | Dist. calls/s | Native calls/s | Native/dist | Dist. p50 | Native p50 | Dist. p99 | Native p99 |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| read 1 KiB c1 | 30,742.7 | 106,392.4 | 3.46x | 29.191 | 2.408 | 34.635 | 4.022 |
+| read 1 KiB c16 | 260,025.3 | 784,885.2 | 3.02x | 52.914 | 3.493 | 106.032 | 12.687 |
+| put 1 KiB c1 | 20,966.5 | 76,633.9 | 3.66x | 42.463 | 3.717 | 52.321 | 12.040 |
+| put 1 KiB c16 | 97,453.7 | 453,360.7 | 4.65x | 151.041 | 8.037 | 308.337 | 74.445 |
+| get_many-32 c1 | 3,040.5 | 10,102.3 | 3.32x | 309.406 | 78.406 | 351.867 | 94.848 |
+| get_many-32 c16 | 16,081.3 | 89,081.9 | 5.54x | 924.555 | 126.837 | 1,943.343 | 333.153 |
+| read 64 B c1 | 29,960.3 | 106,392.4 | 3.55x | 29.936 | 1.959 | 36.014 | 2.844 |
+| put 8 KiB c1 | 14,357.4 | 46,698.4 | 3.25x | 60.530 | 7.938 | 79.321 | 22.797 |
+| Q2 read | 219,200.3 | 799,154.8 | 3.65x | 56.769 | 3.362 | 248.116 | 16.337 |
+| Q2 put | 88,639.1 | 706,595.8 | 7.97x | 163.675 | 3.733 | 370.039 | 138.539 |
+| Q5 batch 32 c16 | 9,335.4 | 24,336.6 | 2.61x | 1,456.1 | 422.9 | 3,436.3 | 2,813.2 |
+| Q6 replay | 56,404.6 | 185,545.3 | 3.29x | see Q6 | see Q6 | see Q6 | see Q6 |
+
+Rate ratios are 2.61x-5.54x on the closed-loop cells and 3.65x / 7.97x on the
+open-loop Q2 cells. The service p50 ratios are 3.95x-18.79x for the scalar,
+get_many and Q2 cells, 7.63x at 8 KiB and 15.28x at 64 B. Native `IOReadBytes`
+is 0 on its read cells, so both read arms are page-cache reads. Every pair has
+`ack_contract=synced`; native reports `native_durability=page_cache` and the
+distributed rows report a leased page-cache acknowledgement (`durability_tier`
+native), so the put, batch and commit pairs match on acknowledgement.
+
+### Kernel floors: one fio job over four io queues, 4 KiB, target page-cache hot
+
+`nvmeof_floor` runs one fio job (numjobs 1) with `io_queues` 4,
+`queue_size` 128, 30 s per point, O_DIRECT, and `--hipri` only on the polled
+cells. The target file is page-cache resident. One fio job submits across the
+four io queues; the rates are for that job, not SSD rates, and they do not
+separate the fio thread, the host queues and the target file backend.
+
+| Pattern | Mode | QD | IOPS | Mean µs | p50 µs | p99 µs |
+|---|---|---:|---:|---:|---:|---:|
+| read | interrupt | 1 | 42,028.6 | 21.416 | 21.120 | 25.984 |
+| read | interrupt | 4 | 150,578.3 | 24.227 | 24.704 | 30.080 |
+| read | interrupt | 16 | 150,705.9 | 103.689 | 102.912 | 112.128 |
+| read | polled | 1 | 68,638.6 | 13.066 | 11.712 | 16.768 |
+| read | polled | 4 | 147,578.1 | 25.442 | 25.984 | 29.056 |
+| read | polled | 16 | 148,151.3 | 105.847 | 108.032 | 113.152 |
+| write | interrupt | 1 | 42,955.5 | 21.286 | 21.120 | 25.472 |
+| write | interrupt | 4 | 172,461.9 | 21.328 | 21.376 | 25.728 |
+| write | interrupt | 16 | 498,267.6 | 30.211 | 29.824 | 36.608 |
+| write | polled | 1 | 57,054.2 | 16.229 | 16.320 | 19.840 |
+| write | polled | 4 | 224,439.0 | 16.421 | 16.320 | 21.120 |
+| write | polled | 16 | 616,986.7 | 24.433 | 23.680 | 34.560 |
+
+The read ceiling is about 150,000 IOPS for one fio job across four io queues
+(615 MB/s at 4 KiB); interrupt and polled modes reach the same ceiling. Polling
+removes the QD1 penalty only: read p50 falls from 21.120 to 11.712 µs and IOPS
+rise from 42,028.6 to 68,638.6; at QD4 and QD16 the rates are unchanged. The
+read QD16 p50 (102.9-108.0 µs) with flat IOPS is queueing at that ceiling.
+Writes go to the target page cache, so the write rows are buffered-write floors,
+not SSD floors; they rise with depth to 498,267.6-616,986.7 IOPS.
+
+### Stage trace: host and target intervals, 4 KiB QD1, 20,000 reads
+
+| Mode | Ops | Host interval mean / p50 / p99 µs | Target interval mean / p50 / p99 µs | Host completion | Target completion |
+|---|---:|---|---|---|---|
+| interrupt | 20,000 | 21.035 / 21 / 21 | 1.032 / 1 / 1 | `ksoftirqd/13` 19,613, `ksoftirqd/15` 370; qid 1 and 3 | `kworker/14:2H` 19,629, `kworker/8:1H` 371 |
+| polled | 20,000 | 17.084 / 17 / 17 | 1.053 / 1 / 1 | `fio` 20,000 on CPU 8; qid 5 | `kworker/11:1H` 20,000 |
+
+The trace timestamps are 1 µs ticks, so the quantiles carry ±1 µs resolution
+and the target interval is a lower-resolution bound. The target-side interval is
+1.03-1.12 µs over the three repetitions. The initiator interval is 21.0-21.5 µs
+with interrupt completions in softirq and 17.0-17.1 µs with polled completions
+in the fio task.
+Clocks are per host; the parser never subtracts them, so the host-minus-target
+relation is an inference from interval durations, not a measured wire time. The
+trace arms ftrace probes on both stages, so the host interval is an upper bound
+and is 5.4 µs above the 11.712 µs polled floor; use the floor for latency and
+the trace for the stage split.
+
+### What the numbers mean for the latency gap
+
+At c1 the distributed read p50 is 29.191 µs (interrupt) and 23.120 µs
+(poll4); the one-hop kernel floor is 21.120 and 11.712 µs at QD1. The kernel
+path therefore explains 72% of the interrupt read call and the engine adds
+8.07 µs above that floor. With poll4 the engine adds 11.41 µs above the polled
+floor, and polling removes 6.07 µs of the call against 9.41 µs of the floor.
+For puts the engine adds 21.34 µs above the 21.120 µs floor (interrupt) and
+21.87 µs above 16.320 µs (poll4); polling removes 4.27 µs of the call against
+4.80 µs of the floor. These are one-repetition points. The reduced window
+repeats the polled QD1 read floor twice and gets 15.936 and 16.064 µs, so the
+poll4 read residual is 7.06-7.18 µs above that floor, not 11.41 µs; polling
+removes 6.07 µs of the call against 5.06-5.18 µs of the floor
+(see "Kernel floors" in the reduced-window section). The native p50 is 2.408 µs
+(read) and 3.717 µs (put), so the remaining gap is one kernel-mediated hop plus
+8-22 µs of engine work. The
+trace shows the target stage is ~1 µs, so the hop cost sits in the initiator
+stack and the fabric, not in the target file backend. A 4 KiB read ceiling of
+150,000 IOPS for one fio job over four queues also bounds the per-lane
+throughput that the c16 cells depend on.
+
+## Reduced next window (R1b): three repetitions
+
+Status: **three planned independent repetitions (r0, r1, r2) per cell; each
+number below is the mean of the three per-case values with the min-max range in
+brackets.** A repetition is one measured case; no quantiles are pooled across
+repetitions. Spread is max/min of the three case rates. Within-case population
+standard deviations are not run-to-run variability and are not used here.
+
+Sources and revisions:
+
+| Part | Output root | Cells | Revision | comparison.csv |
+|---|---|---|---|---|
+| Distributed, 5 owners | `~/th/fc-archive/outR1b/01-fair_nextreduced_mem_5` | 18/18 | `3e6a0a89`, binary `82c511c4…` | from the controller export |
+| Distributed, 1 owner | `~/th/fc-archive/outR1b/02-fair_nextreduced_mem_1` plus the 6 replay cases of `~/th/fc/outR1bTail2/02-fair_nextreduced_mem_1` | 36/36 | `3e6a0a89`; replay cases `bd950c58`, binary `ed966e62…`, requalified at `9bb80ba0` | regenerated, then requalified |
+| Kernel cells | `~/th/fc-archive/outR1b/03-fair_nextreduced_kernel` | 12/12 | `3e6a0a89` | from the controller export |
+| Native | `~/th/fc/outR1bTail/04-fair_nextreduced_mem_native` plus the 6 replay cases of `~/th/fc/outR1bTail2/04-fair_nextreduced_mem_native` | 42/42 | `bb95094d`, binary `ae355425…`; replay cases `bd950c58`, requalified at `9bb80ba0` | regenerated, then requalified |
+
+Window 2 (1 owner) aborted on its 34th case (a replay-size defect at 4,096
+repetitions) and its export failed; the native 36-cell window then stopped at
+case 36, where the replay case hit the old 8,000,000-operation admission
+ceiling. Both `comparison.csv` files were therefore regenerated
+on the desktop with `cloud_campaign.report` from the tail2 code tree
+`~/th/fc-replay/r1b/code-t2` over two assembled controller roots:
+`~/th/fc-replay/r1b/root-w2` (window-2 export plus the six 6,144-repetition
+distributed replay cases; 30 completed and 6 exploratory) and
+`~/th/fc-replay/r1b/root-nat` (36 native cases plus the six native replay cases;
+36 completed and 6 exploratory). Neither regenerated root has a `failed` row,
+so no report-admission rejection is present. Case data is unchanged; only the
+report step ran again. Both roots used the `bd950c58` report code, which
+supersedes `bb95094d` only in the replay admission limits. The replay rows in
+those two reports still carry the pre-PR #349 `exploratory` label; the offline
+requalification (commit `9bb80ba0`, files `replay-requalification.json` and
+`results/comparison-replay12-requalified.*` next to both tail2 outputs)
+classifies all 12 replay cases as `completed` with memory `qualified` and an
+empty `analysis_classifications`. The derived report holds the 12 replay rows
+only; every other case in it is `not_run`, and the full window report is
+unchanged. The per-case rates are identical between the two
+reports, so only the classification changed. The Q6 table below uses the values
+from the pre-requalification reports; the requalified reports give the same
+values. Window completeness is unchanged: 6/36 and 6/42 executed. Window 2 also measured three depth-4 c1 replay cases
+at 4,096 repetitions; those are superseded by the 6,144-repetition cases and
+are not used. Kernel cells r1 and r2 are from window 3; r0 is the diag1 cell
+reported above. The kernel r0 rows are from the diag1 window (revision
+`99345407`, package binary `f1b23d32…`); the kernel r1/r2 rows are from window 3
+at `3e6a0a89`.
+
+Setup, both backends: `z4m-highmem-16`, 16 vCPU, `MemTotal` 125,178,604 kB,
+Rocky Linux 9.8, kernel `5.14.0-687.49.1+2.1.el9_8_ciq.x86_64`, `irdma0`
+0.0.129-hvl, 4 KiB namespace block, coordinator cache 0 B. 5 owners = 6 hosts,
+1 owner = 2 hosts, native = 1 host. Dataset 4,194,304 keys (4 GiB at 1 KiB).
+Q1 measures 1,000,000 operations after 262,144 warmup operations; Q5 measures
+31,250 batches of 32 (1,000,000 keys) after 8,192 warmup batches. Q2 offers
+4,000,000 or 8,000,000 arrivals in the 10 s window, with 16 callers in 8 shards
+(the job's `measurement_operations` of 5,000,000 or 10,000,000 includes the
+1,500,000 or 3,000,000 warmup calls). Q6 replays 6,144 repetitions
+(18,432 commits and 3,115,008 gets). Polling arms use `live_poll_queues` only;
+`live_polled_writes` is false in every arm of this window, unlike diag1. Pairs
+are matched on `fair_label`, value size, key count, callers, shards and measured
+operations. Each native twin names its distributed source in `fair_twin_source`:
+the serial write arm, the interrupt read, the spin control and the interrupt
+`get_many`. Revision per row: every distributed non-replay row is `3e6a0a89`,
+every native non-replay row is `bb95094d`, every replay row is `bd950c58`, and
+the kernel r0 rows are `99345407` (see above). Each distributed/native pair
+therefore spans two packages (`3e6a0a89` and `bb95094d`); the Q6 pair uses
+`bd950c58` on both sides. Pairs are matched on job identity, not on one binary.
+
+### Polling arms against interrupt controls, one owner
+
+| Cell | Arm | Calls/s mean [min, max] | p50 µs | p99 µs | p999 µs |
+|---|---|---:|---:|---:|---:|
+| read 1 KiB c1 | interrupt | 30,544.0 [30,356.2, 30,648.0] | 29.429 | 35.147 | 57.302 |
+| read 1 KiB c1 | `live_poll_queues` 2 | 38,469.5 [37,914.9, 38,773.5] | 22.617 | 27.884 | 83.676 |
+| read 1 KiB c1 | native | 103,368.3 [101,682.6, 104,882.5] | 2.261 | 3.305 | 7.960 |
+| get_many-32, 64 B, c1 | interrupt | 3,258.7 [3,233.2, 3,300.3] | 291.510 | 317.034 | 345.403 |
+| get_many-32, 64 B, c1 | `live_poll_queues` 4 | 3,107.5 [3,049.5, 3,138.7] | 302.754 | 354.150 | 367.241 |
+| get_many-32, 64 B, c1 | native | 13,620.5 [13,376.2, 13,914.3] | 55.336 | 67.558 | 74.142 |
+
+Read polling gives +25.9% calls/s, −23.2% p50, −20.7% p99 and +46.0% p999.
+`get_many` polling gives −4.6% calls/s, +3.9% p50 and +11.7% p99; its control
+and arm ranges do not overlap on rate (3,233.2-3,300.3 against
+3,049.5-3,138.7) or p50 (287.204-294.093 against 298.738-308.299). The native
+twin has no poll arm, so the interrupt arm is its pair. `lane_poll_unsupported_grants`
+is 0 on all 34 window-2 archives, including the six poll4 and six interrupt
+control cells of these two pairs. `get_many` measures 31,250 calls of 32 keys
+(1,000,000 keys); every other c1 cell measures 1,000,000 operations. This
+window has no polled-put pair and no c16 poll pair; diag1 holds those.
+
+### Parallel publication against serial publication, c36, 5 owners
+
+| Arm | Calls/s mean [min, max] | p50 µs | p99 µs | p999 µs | Mean in flight |
+|---|---:|---:|---:|---:|---:|
+| serial publication | 118,316.4 [111,947.2, 122,330.3] | 198.584 | 983.289 | 1,632.498 | 35.26 |
+| parallel publication | 188,100.0 [179,388.3, 192,911.7] | 169.399 | 476.049 | 1,090.409 | 34.75 |
+| native | 453,991.1 [453,463.7, 454,411.5] | 49.876 | 264.399 | 1,630.336 | 26.39 |
+
+Only `parallel_publication` and `publication_defer_finalize` differ: serial runs
+false/false, the P arm true/true, both at `leased_seal_mode=work_conserving`.
+The P arm gives +59.0% calls/s, −14.7% p50, −51.6% p99 and −33.2% p999. It
+remains 2.41x below native at c36 with 5 owners. Serial has the widest per-rep
+spread here (111,947.2-122,330.3 calls/s, 9.3%); the P case spread is 7.5%, and
+the ranges do not overlap. A loop over all 18 window-1 case configs and all
+distributed window-2 configs returns exactly one tuple under
+`backend.options.external_remote_config` per arm: serial (False, False), the P
+arm (True, True), and every other Q1, Q2 and Q5 cell (poll and spin included)
+(False, False); `normalized-config.json` agrees in the two 5-owner pub cases.
+The six Q6 replay cases and all 42 native cases have no
+`external_remote_config` (Q6 uses the leased extent path), so the publication
+arm does not apply to them. The receipt's `backend.configuration.client` view
+omits the key; the case config is the evidence. The engine default is true
+(`default_parallel_publication`, `remote_db.rs:644` at `3e6a0a89`), so the
+explicit False in the control is what makes this an A/B.
+
+### Hand-off spin against the interrupt control, put c16, one owner
+
+| Arm | Calls/s mean [min, max] | p50 µs | p99 µs | Mean in flight |
+|---|---:|---:|---:|---:|
+| control (`live_poll_queues` 0) | 95,404.0 [94,653.4, 96,468.9] | 151.785 | 400.063 | 15.55 |
+| `inbox_spin_us` 20, `ack_spin_us` 0 | 95,893.8 [94,167.9, 97,331.7] | 151.181 | 401.247 | 15.55 |
+| native | 484,068.3 [481,447.8, 488,512.9] | 8.464 | 71.692 | 7.28 |
+
+The spin arm changes nothing: +0.5% calls/s, −0.4% p50, +0.3% p99. Both arms
+spread 1.9-3.4%, so the difference is smaller than the spread and is not an
+effect. Both arms are at 15.55 of 16 calls in flight. CPU per operation is 35.10
+against 35.14 µs (client plus owner cgroup CPU over the measured interval,
+divided by 1,000,000 operations), so the spin also costs nothing here; the
+desktop +44% throughput and +55% CPU did not reproduce (`SPIN-AB.md`).
+
+### Q2 capacity with 8 client shards, 400,000 and 800,000 offered/s
+
+10 s per case, 16 callers in 8 shards, success-population quantiles; rejects
+stay in the offered denominator. Rejects and response p99 are means of the
+three cases.
+
+| Cell | Offered/s | Rejects | Realized/s mean [min, max] | Mean in flight | p50 µs | p99 µs | Response p99 µs |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| read 1 KiB, 1 owner | 400,000 | 1,513,319 | 248,545.0 [247,192.8, 249,638.2] | 15.28 | 54.124 | 163.359 | 6,426,867 |
+| read 1 KiB, 1 owner | 800,000 | 5,666,218 | 233,247.9 [232,548.9, 234,391.6] | 15.43 | 54.692 | 220.455 | 7,639,927 |
+| read 1 KiB, 5 owners | 400,000 | 1,063,267 | 293,534.5 [292,107.8, 294,370.6] | 15.20 | 46.344 | 117.042 | 5,565,125 |
+| read 1 KiB, 5 owners | 800,000 | 5,159,696 | 283,882.3 [282,582.4, 284,847.0] | 15.35 | 46.599 | 146.360 | 6,688,863 |
+| put-new 64 B, 5 owners | 400,000 | 2,846,908 | 115,201.8 [114,928.1, 115,705.7] | 15.71 | 125.622 | 293.542 | 14,231,580 |
+| put-new 64 B, 5 owners | 800,000 | 6,957,026 | 104,194.9 [101,200.8, 106,339.5] | 15.76 | 136.367 | 360.447 | 20,590,562 |
+| read 1 KiB, native | 400,000 | 902 | 399,851.6 [399,809.9, 399,893.7] | 1.63 | 3.420 | 16.736 | 1,996,809 |
+| read 1 KiB, native | 800,000 | 5,311 | 799,312.4 [799,080.7, 799,759.3] | 3.18 | 3.285 | 16.158 | 2,323,819 |
+| put-new 64 B, native | 400,000 | 193,157 | 380,634.3 [380,383.6, 381,058.2] | 4.05 | 3.576 | 85.835 | 6,833,721 |
+| put-new 64 B, native | 800,000 | 979,297 | 701,938.8 [697,363.7, 707,158.2] | 10.74 | 3.784 | 142.449 | 5,237,830 |
+
+Every distributed arm sits at 15.20-15.76 of 16 calls in flight with 8 client
+shards. The six distributed rates are therefore throughput at 16 in flight, not
+an engine ceiling: the offered rate rises by 2x and the realized read rate
+falls 6.1% at 1 owner and 3.3% at 5 owners, and the put rate falls 9.6%. Native
+read at 1.63-3.18 in flight keeps up with the offered rate (99.9% success) and
+is ladder-limited, not engine-limited; native put at 800,000 offered rejects
+12.2% at 10.74 in flight and is near its own ceiling. 5 owners give +18.1%
+(400,000) and +21.7% (800,000) on read. Native/distributed ratios are 1.61x and 3.43x on read at 1 owner, 1.36x
+and 2.82x at 5 owners, and 3.30x and 6.74x on put at 5 owners. Success-only API
+p50 hides the overload queueing: distributed dispatch p50 is 4,272.5-5,624.0 µs
+on read and 9,602.6-10,702.6 µs on put, and the response p99 is
+5,565-20,591 µs.
+
+### Q5 put_batch 32, one owner
+
+| Cell | Batches/s mean [min, max] | Keys/s | p50 µs | p99 µs | Mean in flight |
+|---|---:|---:|---:|---:|---:|
+| distributed c1 | 5,065.4 [4,921.5, 5,246.7] | 162,093 | 136.031 | 336.494 | 0.78 |
+| native c1 | 8,822.7 [8,806.9, 8,852.8] | 282,327 | 46.088 | 126.920 | 0.47 |
+| distributed c16 | 11,042.3 [10,968.4, 11,149.0] | 353,353 | 1,267.526 | 2,595.440 | 15.59 |
+| native c16 | 31,066.9 [30,780.9, 31,260.2] | 994,142 | 375.864 | 980.288 | 12.81 |
+
+Batches/s is measured calls/s; keys/s is logical (32 keys per call). Native is
+1.74x at c1 and 2.81x at c16. The distributed c16 cell is at 15.59 of 16 calls
+in flight, so 11,042.3 batches/s is a 16-in-flight number. The c1 distributed
+spread is 6.6%, larger than at c16 (1.6%).
+
+### Q6 Sui mainnet replay, depth 4, 6,144 repetitions
+
+Hash-pinned mainnet fixture, one client shard, 18,432 commits and 3,115,008
+gets per case. After the PR #349 requalification (commit `9bb80ba0`) every row
+is `completed` with replay memory `qualified`; `analysis_classifications` is
+empty. This is checked in `results/comparison-replay12-requalified.json` (six
+replay rows per window; the other cases are `not_run` there). Measured peaks (`replay_memory.peak_bytes`) are
+8,900,612,096-8,905,457,664 B distributed against the per-shape
+`qualified_peak_bytes` of 8,959,832,064 B, and 10,268,520,448-10,560,966,656 B
+native against 10,560,966,656 B.
+
+| Cell | Total calls/s mean [min, max] | s | Get p50 µs | Get p99 µs | Commit p50 µs | Commit p99 µs | Mean in flight |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| c1 distributed | 28,530.6 [28,320.1, 28,679.2] | 109.83 | 28.006 | 36.078 | 415.976 | 1,777.227 | 0.992 |
+| c1 native | 137,537.2 [135,476.0, 139,161.7] | 22.79 | 2.268 | 5.826 | 273.040 | 924.604 | 0.633 |
+| c8 distributed | 139,731.8 [139,452.8, 140,049.7] | 22.42 | 34.045 | 867.193 | 493.378 | 2,350.092 | 7.865 |
+| c8 native | 271,219.6 [270,146.8, 271,881.6] | 11.55 | 2.792 | 6.703 | 299.644 | 1,371.846 | 1.587 |
+
+Native/distributed is 4.82x at c1 and 1.94x at c8. The distributed c1-to-c8
+scaling is 4.90x; native is 1.97x. The distributed get price rises from 28.006
+to 34.045 µs p50 while its p99 rises from 36.078 to 867.193 µs, so the c8 gain
+is bought with a long tail at 7.865 of 8 calls in flight. No depth-1 (`k1`)
+cell exists in this window; only depth 4 was emitted. The replay cells use the
+6,144-repetition sizing (`bd950c58`) because 4,096 repetitions finish inside the
+client's minimum measurement window at c8. These rows are measured/qualified,
+not exploratory (see the provenance paragraph); the rows of the older windows
+stay exploratory until the same offline step is run for them. The distributed gate is 10 s and the
+native gate is 2 s (`replay_gate_deviation`); measured durations are 11.55-109.83 s,
+so neither gate truncates a row.
+
+### Kernel floors, 4 KiB fio, one job over four io queues, target page-cache hot
+
+`nvmeof_floor`, 30 s per point, `io_queues` 4, `queue_size` 128, O_DIRECT.
+r0 is the diag1 cell (revision `99345407`, package binary `f1b23d32…`); r1 and
+r2 are window 3 (`3e6a0a89`). IOPS and p50 per queue depth.
+
+| Pattern | Mode | QD | IOPS r0 / r1 / r2 | p50 µs r0 / r1 / r2 |
+|---|---|---:|---|---|
+| read | interrupt | 1 | 42,028.6 / 42,526.3 / 42,642.9 | 21.120 / 21.120 / 21.120 |
+| read | interrupt | 4 | 150,578.3 / 154,026.5 / 154,714.8 | 24.704 / 23.680 / 23.680 |
+| read | interrupt | 16 | 150,705.9 / 152,159.2 / 149,242.4 | 102.912 / 102.912 / 104.960 |
+| read | polled | 1 | 68,638.6 / 57,649.3 / 57,706.0 | 11.712 / 15.936 / 16.064 |
+| read | polled | 4 | 147,578.1 / 147,436.1 / 146,862.9 | 25.984 / 25.984 / 25.984 |
+| read | polled | 16 | 148,151.3 / 148,497.4 / 152,559.4 | 108.032 / 107.008 / 102.912 |
+| write | interrupt | 1 | 42,955.5 / 42,290.4 / 42,350.0 | 21.120 / 21.632 / 21.376 |
+| write | interrupt | 4 | 172,461.9 / 172,704.8 / 170,863.6 | 21.376 / 21.632 / 21.632 |
+| write | interrupt | 16 | 498,267.6 / 498,279.0 / 501,345.5 | 29.824 / 29.824 / 29.824 |
+| write | polled | 1 | 57,054.2 / 58,826.1 / 58,669.2 | 16.320 / 15.680 / 15.680 |
+| write | polled | 4 | 224,439.0 / 223,997.1 / 225,589.3 | 16.320 / 16.512 / 16.192 |
+| write | polled | 16 | 616,986.7 / 596,344.0 / 594,174.1 | 23.680 / 24.704 / 24.704 |
+
+The read ceiling is 146,863-154,715 IOPS at QD4 and QD16 in all six cells, so
+the 4 KiB read ceiling of one fio job over four queues is stable at about
+150,000 IOPS. Writes are buffered target-page-cache writes. The one unstable
+point is the polled QD1 read floor: r0 is 68,638.6 IOPS at 11.712 µs, but r1
+and r2 are 57,649.3 and 57,706.0 at 15.936 and 16.064 µs. The r0-to-r1
+difference (19.1% in IOPS, 4.2-4.4 µs in p50) is larger than the r1-to-r2
+spread (0.1%) and larger than the interrupt-to-polled gain at QD1 that r1 and
+r2 support (+35.3-35.6% against +63.3% at r0). Use the r1/r2 pair for the
+polled QD1 floor. Every other floor point agrees within 3.0%. r0 comes from a
+different package revision (`99345407` against `3e6a0a89`), so a revision
+difference is a candidate cause of the outlier and the point is not treated as
+run-to-run noise.
+
+### Stage trace, 4 KiB QD1, 20,000 reads
+
+r0 is the diag1 cell (`99345407`); r1 and r2 are window 3 (`3e6a0a89`).
+
+| Mode | Rep | Host interval mean / p50 / p99 µs | Target interval mean / p50 / p99 µs | Host completion | Target completion |
+|---|---|---|---|---|---|
+| interrupt | r0 | 21.035 / 21 / 21 | 1.032 / 1 / 1 | `ksoftirqd/13` 19,613, `ksoftirqd/15` 370; qid 1 and 3 | `kworker/14:2H` 19,629, `kworker/8:1H` 371 |
+| interrupt | r1 | 21.525 / 21 / 25 | 1.123 / 1 / 2 | `ksoftirqd/8` 15,746, `ksoftirqd/15` 4,240, `irq/98-irdma-00` 10 | `kworker/9:1H` 15,756, `kworker/8:1H` 4,244 |
+| interrupt | r2 | 21.316 / 21 / 26 | 1.080 / 1 / 2 | `ksoftirqd/8` 19,978, `irq/98-irdma-00` 22 | `kworker/9:1H` 20,000 |
+| polled | r0 | 17.084 / 17 / 17 | 1.053 / 1 / 1 | `fio` 20,000 on CPU 8; qid 5 | `kworker/11:1H` 20,000 |
+| polled | r1 | 17.041 / 17 / 19 | 1.092 / 1 / 2 | `fio` 20,000; qid 5 | `kworker/10:1H` 20,000 |
+| polled | r2 | 17.045 / 17 / 20 | 1.073 / 1 / 2 | `fio` 20,000; qid 7 | `kworker/12:1H` 20,000 |
+
+The three repetitions agree: interrupt completions run in softirq at
+21.0-21.5 µs, polled completions run in the fio task at 17.0 µs, and the target
+stage is 1.03-1.12 µs in every cell. Trace timestamps are 1 µs ticks, so the
+quantiles carry ±1 µs resolution and the target interval is a low-resolution
+bound. Clocks are per host; the parser never subtracts them.
+
+### What this window changes
+
+1. Polling is worth taking for scalar reads (+25.9% at c1, all three
+   repetitions) and is not worth taking for `get_many` (−4.6% at c1, p99 and
+   p999 worse). diag1 also found `get_many` polling negative at c16 (−12.3%).
+   The measured result therefore favours interrupt for `get_many` at both
+   measured caller counts; this window does not test it as a general default.
+2. The P arm is real at c36 with 5 owners: +59.0% calls/s and −51.6% p99. The
+   gain is larger than the diag1 c16 gain (+15.6%) and smaller than campaign B's
+   2.07x at c36, which ran a different dataset and memory regime.
+3. The `inbox_spin_us` 20 arm (`ack_spin_us` 0) gives no measurable change in
+   rate, latency or CPU/op; do not enable it.
+4. 5 owners do not raise the realized rate: the Q2 arms stay at 15.20-15.76 of
+   16 calls in flight and the realized rate falls when the offered rate
+   doubles.
+5. Q6 depth 4 scales 4.90x from c1 to c8 on distributed and 1.94x on native, but
+   the distributed get p99 rises from 36.078 to 867.193 µs.
+
+Cells whose spread is larger than the difference they are meant to show: the
+spin pair (+0.5% against 1.9-3.4% per-arm spread) and the diag1 r0 polled QD1
+read floor against r1/r2 (19.1%). Two points are loose but their effects
+survive: the serial P arm (9.3% spread against a 59.0% effect) and the
+distributed Q5 c1 point (6.6% spread; it is not used for a pair difference).
+The remaining differences exceed their per-arm spreads and their min-max
+ranges do not overlap.
+
+## Parallel regime: load curves, fill, reopen and Sui replay
+
+Status: **complete; four windows measured, 20 cases, 69 paper rows and 12 replay
+cells.** Window R (rehearsal, 2 hosts) proved the lifecycle and the digest.
+Window 1 (coordinator + 5 owners, 6 x `z4m-highmem-16`) ran 23 paper rows and 4
+Sui replay cells. Window 3 (one `z4m-highmem-48`) ran 23 paper rows. Window 2
+(one `z4m-highmem-16`) ran 23 paper rows and 8 Sui replay cells. No case failed;
+every window reports `complete: true`, `failed_cases: []`, `cleanup_verified:
+true` and an empty lease registry. Kernel patterns are 0 on every host except
+W1 host 5, which carries the documented commissioning residual (`io_error` 2,
+loopback namespace connected and removed at 03:05:25, no measured namespace,
+`CAMPAIGN-LOG.md` "Parallel campaign: W1 6/6, W3 launched").
+
+| Window | Unit | Fleet | Hosts | Cells | Spend USD | Output |
+|---|---|---|---:|---:|---:|---|
+| R rehearsal | `fair-par-rehearsal` | `bench-4d5fd89e0860495a` | 2 | 2 | 1.561 | `th/fc/out-parallel2/01-fair_parallel_rehearsal` |
+| 1 distributed 1+5 | `fair-par-w1` | `bench-362d805279bf4f1e` | 6 | 6 | 48.480 | `th/fc/out-parallel2/02-fair_parallel_dist` |
+| 3 native -48 | `fair-par-w3` | `bench-fb83ae7c09864c4d` | 1 | 2 | 13.566 | `th/fc/out-parallel2/03-fair_parallel_native48` |
+| 2 native -16 | `fair-par-w2` | `bench-8c06f4eee8294781` | 1 | 10 | 6.010 | `th/fc/out-parallel2/04-fair_parallel_native` |
+| total | | | | 20 | **69.617** | campaign total USD 326.96 of the 400 cap |
+
+Sources for every row: `comparison-requalified.json` (and `.md`) next to each
+window output, written by `paper_campaign.report` (`cloud_campaign.py:6376`,
+`requires_paper_client` at `:90`) on the desktop from the read-only archives,
+code commit `9bb80ba0`. The report columns are the plan's H8 columns
+(`paper_campaign.py:1482`). Binary sha256 `24c5c12b…`, image receipt
+`9364e231…` (generation 1797213554589511), campaign tree `072cd33e`.
+
+### Summary
+
+Every row measures 60 s, closed loop, one call in flight per caller, `get`
+reads at θ 0, and puts with `--overwrite-ratio 1.0` (existing keys are
+overwritten, so the dataset does not grow). Labels are the highest measured
+caller count of that workload. `per USD-h` is `ops/s x 3600 / (hosts x rate)`
+with USD 3.287109973 per -16 host-hour and USD 9.861329919 per -48 (3x, the
+table's rule; window 3 spent at this rate, `spend-window.py` reads the machine
+type).
+
+| Point | dist 1+5 ops/s | native -16 ops/s | native -48 ops/s | dist/-16 | dist per USD-h / -16 | dist/-48 | dist per USD-h / -48 |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| 1 KiB read c256 | 35,369 | 986,371 | 4,349,535 | 0.036 | 0.006 | 0.008 | 0.004 |
+| 1 KiB read c64 | 61,866 | 776,108 | 3,434,613 | 0.080 | 0.013 | 0.018 | 0.009 |
+| 1 KiB overwrite c64 | 237,461 | 419,440 | 600,375 | 0.566 | 0.094 | 0.396 | 0.198 |
+| 1 KiB mix50 c64 | 80,536 | 764,862 | 1,161,651 | 0.105 | 0.018 | 0.069 | 0.035 |
+| 64 KiB read c64 | 175,341 | 127,279 | 753,187 | **1.378** | 0.230 | 0.233 | 0.116 |
+| 64 KiB overwrite c64 | 57,027 | 21,010 | 20,431 | **2.714** | 0.452 | **2.791** | **1.396** |
+| 64 KiB mix50 c16 | 72,023 | 34,935 | 36,004 | **2.062** | 0.344 | **2.000** | 1.000 |
+
+Reading:
+1. **Per host and per dollar the distributed cluster never beat one -16 host.**
+   The best point is 64 KiB overwrite at c64: 0.452x per host and the same
+   0.452x per dollar, because the six fleet hosts cost six times one host. The
+   worst is 1 KiB read c256: 0.006x.
+2. **Per operation the fleet beat one -16 host at five 64 KiB points** (read
+   c1/c16/c64, overwrite c64, mix50 c16) and lost every 1 KiB point and 64 KiB
+   read at c256. All wins are outside one host's page cache (data 359.8 GB
+   against a 112 GiB cap) or outside one host's write path.
+3. **Against the -48 scale-up the fleet wins only per dollar at 64 KiB.** The
+   -48 has 350 GiB of page cache against 347-359 GB of data (0.92-0.95) and
+   wins the fleet at every per-host point and at 17 of 19 per-operation points.
+   Two exceptions:
+   64 KiB overwrite c64 (fleet 2.79x, 1.40x per dollar) and 64 KiB mix50 c16
+   (fleet 2.00x, per dollar 1.000x). Both are single-SSD write ceilings on the
+   -48, not CPU ceilings: its 64 KiB mix50 p99 is 23,239 µs against the
+   fleet's 609 µs, and its 64 KiB overwrite p99 is 69,359 against 2,516.
+
+### Method and setup
+
+- Client: `runtime/bin/paper-benchmark`, one process per workload, `--reuse`
+  after one fill per (backend, value size), 30 s gap, 12 fill threads,
+  `--snapshot-written-bytes` 137438953472, no cooldown.
+- Memory: page-cache caps `host_setup`: native -16 and coordinator 120,259,084,288 B
+  (112 GiB), each owner 85,899,345,920 B (80 GiB), -48 `twin_page_cache_bytes`
+  375,809,638,400 (350 GiB of cache inside a 354 GiB cgroup, `fleet_memory_mib`
+  362,496). Owner `MemTotal`
+  128,182,890,496 B (119.4 GiB); each owner reports `Cached` 85,493,956,608 B
+  (79.6 GiB of its 80 GiB cap), `rss_anon` 14,626,816 B and peak
+  88,003,612,672 B at reopen. Dirty limits stay at the fair default
+  (2 GiB / 512 MiB).
+- Queue geometry: `read_lanes` 8, `io_queues` 4, `queue_size` 32,
+  `max_inflight_requests` 32, `inline_reads` true, `transport` `rdma`,
+  `polling` `adaptive` (`read-evidence.json` `effective_configuration`). The
+  plan's E2b geometry is therefore already in every distributed cell; these
+  cells do not A/B it.
+- Datasets are the plan's memory-scaled replica, not 1 TB:
+
+| Backend | Size | Entries (fill-rate) | Value bytes | Fill seconds | Fill entries/s | Fill client CPU |
+|---|---:|---:|---:|---:|---:|---:|
+| dist 1+5 | 1 KiB | 340,909,080 | 349.1 GB | 2,428.33 | 140,388 | 0.53 |
+| native -16 | 1 KiB | 338,875,916 | 347.0 GB | 450.36 | 752,465 | 0.58 |
+| native -48 | 1 KiB | 339,092,112 | 347.2 GB | 450.43 | 752,819 | 0.19 |
+| dist 1+5 | 64 KiB | 5,490,480 | 359.8 GB | 105.14 | 52,220 | 0.46 |
+| native -16 | 64 KiB | 5,480,982 | 359.2 GB | 280.19 | 19,562 | 0.21 |
+| native -48 | 64 KiB | 5,474,383 | 358.8 GB | 280.23 | 19,535 | 0.08 |
+
+Fill rates are `writes / elapsed_seconds` from `fill-rate.jsonl`; the client's
+stamped rate is 0.2-6.4% higher because it excludes the tail. Data against the
+one index-host cache: 2.90 (1 KiB) and 2.99 (64 KiB) on distributed and -16,
+0.92 and 0.95 on -48. Data against the aggregate owner page cache
+(5 x 80 GiB = 429.5 GB): 0.81 and 0.84, so the distributed caches can hold the
+dataset and the -16 cache cannot.
+
+Deviations from the paper: 16 or 48 vCPU, not 48 threads; 60 s rows, not 10 min;
+349-360 GB of data against 1 TB (2.8-2.9x less, at the plan's 3.0 data:RAM
+target); one read mode (`get`, θ 0) instead of the paper's get/exists/lt
+matrix; no cooldown; θ 2, exists and lt are not in this window.
+
+### Fill and reopen
+
+Distributed 1 KiB fill is 5.36x slower than one native host (140,388 against
+752,465 entries/s) and its client uses 8.4 of 16 vCPU. Distributed 64 KiB fill
+is 2.67x faster (52,220 against 19,562) because five owner write paths serve
+it. The -48 fill equals the -16 fill at both sizes (0.05% and 0.14% apart), so
+the 3x cores do not change a fill that is paced by the write client.
+
+Every row records its own reopen. The read range covers every read row of that
+cell including the c16/c64 repetitions; the mix50 and write columns list the
+rows in caller order.
+
+| Backend | Size | Read rows s | mix50 c1 / c16 / c64 s | write c1 / c16 / c64 s | Case mean / max s |
+|---|---:|---|---|---|---|
+| dist 1+5 | 1 KiB | 1.12-1.16 | 1.14 / 1.99 / 11.78 | 20.62 / 25.77 / 65.42 | 1.08 / 65.42 |
+| native -16 | 1 KiB | 61.45-71.00 | 73.93 / 71.10 / 83.98 | 103.77 / 131.26 / 162.00 | 66.85 / 162.00 |
+| native -48 | 1 KiB | 65.96-69.12 | 69.72 / 69.19 / 92.29 | 139.46 / 145.56 / 168.91 | 66.14 / 168.91 |
+| dist 1+5 | 64 KiB | 2.19-2.24 | 2.22 / 6.99 / - | 1.43 / - / 10.26 | 2.15 / 10.26 |
+| native -16 | 64 KiB | 33.18-39.25 | 36.77 / 44.91 / - | 67.98 / - / 83.49 | 39.40 / 83.49 |
+| native -48 | 64 KiB | 26.58-27.04 | 27.04 / 33.91 / - | 49.46 / - / 58.17 | 26.82 / 58.17 |
+
+The 200 s reopen bound held on all 69 rows; the largest is 168.91 s. The
+distributed reopen is 53-62x cheaper at 1 KiB (66.85 s against 1.08 s case mean;
+61.45 against 1.15 on the first read) and 12-18x cheaper at 64 KiB (39.40
+against 2.15; 26.82 against 2.19) because
+the client's open returns before the index and WAL tail are walked
+[INFERENCE]; the work then lands in the measured phase, and the first read
+p50s (176 µs at c1 against 163 µs at c4; 690 µs at c64) do not show a large
+warm-up step. The native reopen is index-bound: 13.6 GB of index costs 61-71 s
+on the -16 and 66-70 s on the -48, and each write phase adds a WAL tail
+(1 KiB: +42 to +101 s).
+
+### Load curves
+
+Two rows per backend block are read-only repetitions (`-r2`, `-r3`) at the
+pre-declared crossover shapes; they are separate rows, never pooled. p50, p99
+and p999 are the client's own exact nearest-rank values, in microseconds.
+`es` is `ops/s x mean DB-call latency / callers`. `cpu` is the client host's
+process utilisation of its vCPU count during the measured window (16 vCPU on
+both -16 roles, 48 on the -48).
+
+#### 1 KiB, throughput per host and per USD-hour
+
+| workload | c | dist ops/s | dist per host | dist per USD-h | native -16 ops/s | -16 per USD-h | native -48 ops/s | -48 per USD-h |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| read-c1 | 1 | 4,697 | 783 | 857,335 | 15,104 | 16,541,910 | 72,839 | 26,590,772 |
+| read-c4 | 4 | 23,613 | 3,935 | 4,310,056 | 62,439 | 68,382,266 | 274,204 | 100,101,608 |
+| read-c16 | 16 | 60,658 | 10,110 | 11,071,888 | 241,185 | 264,142,448 | 1,020,089 | 372,396,159 |
+| read-c16-r2 | 16 | 57,766 | 9,628 | 10,544,032 | 238,498 | 261,200,227 | 1,000,325 | 365,180,833 |
+| read-c16-r3 | 16 | 60,323 | 10,054 | 11,010,762 | 226,969 | 248,573,835 | 1,015,259 | 370,632,965 |
+| read-c64 | 64 | 61,866 | 10,311 | 11,292,400 | 776,108 | 849,983,332 | 3,434,613 | 1,253,847,792 |
+| read-c64-r2 | 64 | 58,360 | 9,727 | 10,652,549 | 720,266 | 788,826,325 | 3,422,180 | 1,249,308,834 |
+| read-c64-r3 | 64 | 61,290 | 10,215 | 11,187,389 | 746,591 | 817,656,595 | 3,394,977 | 1,239,378,117 |
+| read-c256 | 256 | 35,369 | 5,895 | 6,455,869 | 986,371 | 1,080,261,092 | 4,349,535 | 1,587,851,213 |
+| mix50-c1 | 1 | 6,396 | 1,066 | 1,167,478 | 26,771 | 29,319,714 | 103,905 | 37,931,768 |
+| mix50-c16 | 16 | 83,389 | 13,898 | 15,221,137 | 390,047 | 427,174,435 | 964,904 | 352,249,930 |
+| mix50-c64 | 64 | 80,536 | 13,423 | 14,700,239 | 764,862 | 837,666,497 | 1,161,651 | 424,074,879 |
+| write-c1 | 1 | 21,701 | 3,617 | 3,961,078 | 204,556 | 224,026,937 | 162,029 | 59,150,523 |
+| write-c16 | 16 | 186,029 | 31,005 | 33,956,153 | 670,930 | 734,793,638 | 710,812 | 259,490,862 |
+| write-c64 | 64 | 237,461 | 39,577 | 43,344,104 | 419,440 | 459,365,362 | 600,375 | 219,174,246 |
+
+#### 1 KiB, latency, engine share and client CPU
+
+| workload | c | dist p50 | p99 | p999 | es | cpu | -16 p50 | p99 | p999 | es | cpu | -48 p50 | p99 | p999 | es | cpu |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| read-c1 | 1 | 176 | 645 | 874 | 0.99 | 0.03 | 76 | 96 | 1010 | 0.99 | 0.01 | 4 | 88 | 93 | 0.95 | 0.01 |
+| read-c4 | 4 | 163 | 282 | 372 | 0.99 | 0.11 | 77 | 95 | 604 | 0.99 | 0.03 | 5 | 88 | 96 | 0.94 | 0.03 |
+| read-c16 | 16 | 264 | 623 | 771 | 0.99 | 0.39 | 78 | 117 | 257 | 0.99 | 0.12 | 5 | 90 | 105 | 0.93 | 0.13 |
+| read-c16-r2 | 16 | 278 | 654 | 812 | 0.99 | 0.38 | 78 | 135 | 398 | 0.99 | 0.12 | 5 | 89 | 106 | 0.93 | 0.13 |
+| read-c16-r3 | 16 | 265 | 630 | 779 | 0.99 | 0.39 | 78 | 171 | 745 | 0.99 | 0.15 | 5 | 89 | 104 | 0.93 | 0.13 |
+| read-c64 | 64 | 690 | 4771 | 7166 | 1.00 | 0.42 | 85 | 246 | 1399 | 0.98 | 0.52 | 6 | 99 | 144 | 0.91 | 0.58 |
+| read-c64-r2 | 64 | 727 | 5121 | 7706 | 1.00 | 0.41 | 87 | 341 | 1352 | 0.99 | 0.55 | 6 | 99 | 144 | 0.91 | 0.61 |
+| read-c64-r3 | 64 | 694 | 4849 | 7337 | 1.00 | 0.41 | 87 | 336 | 1444 | 0.99 | 0.54 | 7 | 99 | 149 | 0.91 | 0.57 |
+| read-c256 | 256 | 5409 | 31055 | 45735 | 1.00 | 0.53 | 221 | 869 | 5062 | 0.99 | 0.80 | 8 | 1029 | 2470 | 0.96 | 0.91 |
+| mix50-c1 | 1 | 56 | 649 | 858 | 0.99 | 0.07 | 4 | 176 | 782 | 0.98 | 0.02 | 4 | 85 | 93 | 0.90 | 0.01 |
+| mix50-c16 | 16 | 136 | 578 | 1026 | 0.99 | 0.50 | 7 | 135 | 423 | 0.97 | 0.26 | 6 | 97 | 193 | 0.90 | 0.18 |
+| mix50-c64 | 64 | 303 | 5130 | 8417 | 1.00 | 0.48 | 80 | 342 | 1651 | 0.98 | 0.58 | 9 | 144 | 617 | 0.97 | 0.27 |
+| write-c1 | 1 | 43 | 57 | 164 | 0.97 | 0.17 | 3 | 11 | 17 | 0.81 | 0.10 | 4 | 12 | 18 | 0.81 | 0.04 |
+| write-c16 | 16 | 76 | 176 | 254 | 0.97 | 0.38 | 12 | 120 | 781 | 0.93 | 0.54 | 13 | 50 | 291 | 0.92 | 0.22 |
+| write-c64 | 64 | 248 | 597 | 898 | 0.99 | 0.43 | 88 | 1101 | 2543 | 0.99 | 0.39 | 63 | 672 | 2666 | 0.98 | 0.37 |
+
+#### 64 KiB, throughput per host and per USD-hour
+
+| workload | c | dist ops/s | dist per host | dist per USD-h | native -16 ops/s | -16 per USD-h | native -48 ops/s | -48 per USD-h |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| read-c1 | 1 | 11,598 | 1,933 | 2,117,023 | 9,969 | 10,917,573 | 22,639 | 8,264,680 |
+| read-c16 | 16 | 151,714 | 25,286 | 27,692,590 | 118,598 | 129,887,270 | 352,908 | 128,833,389 |
+| read-c64 | 64 | 175,341 | 29,223 | 32,005,169 | 127,279 | 139,394,541 | 753,187 | 274,960,081 |
+| read-c256 | 256 | 105,616 | 17,603 | 19,278,169 | 126,906 | 138,985,568 | 723,666 | 264,183,017 |
+| mix50-c1 | 1 | 8,304 | 1,384 | 1,515,666 | 10,996 | 12,042,591 | 14,201 | 5,184,072 |
+| mix50-c16 | 16 | 72,023 | 12,004 | 13,146,427 | 34,935 | 38,260,321 | 36,004 | 13,143,749 |
+| write-c1 | 1 | 7,750 | 1,292 | 1,414,526 | 11,897 | 13,029,277 | 10,609 | 3,872,869 |
+| write-c64 | 64 | 57,027 | 9,505 | 10,409,283 | 21,010 | 23,009,809 | 20,431 | 7,458,613 |
+
+#### 64 KiB, latency, engine share and client CPU
+
+| workload | c | dist p50 | p99 | p999 | es | cpu | -16 p50 | p99 | p999 | es | cpu | -48 p50 | p99 | p999 | es | cpu |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| read-c1 | 1 | 55 | 292 | 658 | 0.72 | 0.03 | 96 | 120 | 968 | 0.77 | 0.03 | 15 | 27 | 225 | 0.39 | 0.02 |
+| read-c16 | 16 | 72 | 118 | 225 | 0.71 | 0.43 | 120 | 435 | 1051 | 0.80 | 0.39 | 16 | 26 | 123 | 0.40 | 0.31 |
+| read-c64 | 64 | 149 | 2455 | 4752 | 0.90 | 0.64 | 538 | 2014 | 5341 | 0.95 | 0.48 | 22 | 35 | 6773 | 0.46 | 0.92 |
+| read-c256 | 256 | 1697 | 10789 | 17447 | 0.99 | 0.58 | 1424 | 9157 | 22483 | 0.99 | 0.47 | 22 | 1658 | 25331 | 0.53 | 0.93 |
+| mix50-c1 | 1 | 96 | 480 | 704 | 0.80 | 0.08 | 41 | 179 | 660 | 0.72 | 0.05 | 41 | 120 | 236 | 0.55 | 0.03 |
+| mix50-c16 | 16 | 154 | 609 | 2329 | 0.84 | 0.50 | 92 | 3114 | 42615 | 0.93 | 0.28 | 77 | 23239 | 35879 | 0.91 | 0.08 |
+| write-c1 | 1 | 103 | 134 | 267 | 0.82 | 0.12 | 40 | 102 | 135 | 0.64 | 0.09 | 44 | 117 | 151 | 0.63 | 0.03 |
+| write-c64 | 64 | 994 | 2516 | 3994 | 0.97 | 0.41 | 104 | 70975 | 94655 | 0.99 | 0.23 | 106 | 69359 | 84751 | 0.99 | 0.08 |
+
+#### Crossover ratios, all 19 points
+
+`dist/-16` and `dist/-48` are fleet ratios. Per host the fleet has 6 hosts, so
+the per-host ratio is `dist/-16 / 6` against the -16 and `dist/-48 / 6` against
+the -48. Per USD-hour the ratio against the -16 equals the per-host ratio (both
+roles cost the same rate); against the -48 it is `dist/-48 / 2` because the
+fleet costs 19.7226 USD/h and the -48 costs 9.8613.
+
+| workload | c | dist ops/s | -16 ops/s | -48 ops/s | dist/-16 | dist/-48 | dist per host / -16 | dist per USD-h / -48 |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| 1 KiB read c1 | 1 | 4,697 | 15,104 | 72,839 | 0.311 | 0.064 | 0.052 | 0.032 |
+| 1 KiB read c4 | 4 | 23,613 | 62,439 | 274,204 | 0.378 | 0.086 | 0.063 | 0.043 |
+| 1 KiB read c16 | 16 | 60,658 | 241,185 | 1,020,089 | 0.251 | 0.059 | 0.042 | 0.030 |
+| 1 KiB read c16-r2 | 16 | 57,766 | 238,498 | 1,000,325 | 0.242 | 0.058 | 0.040 | 0.029 |
+| 1 KiB read c16-r3 | 16 | 60,323 | 226,969 | 1,015,259 | 0.266 | 0.059 | 0.044 | 0.030 |
+| 1 KiB read c64 | 64 | 61,866 | 776,108 | 3,434,613 | 0.080 | 0.018 | 0.013 | 0.009 |
+| 1 KiB read c64-r2 | 64 | 58,360 | 720,266 | 3,422,180 | 0.081 | 0.017 | 0.014 | 0.009 |
+| 1 KiB read c64-r3 | 64 | 61,290 | 746,591 | 3,394,977 | 0.082 | 0.018 | 0.014 | 0.009 |
+| 1 KiB read c256 | 256 | 35,369 | 986,371 | 4,349,535 | 0.036 | 0.008 | 0.006 | 0.004 |
+| 1 KiB mix50 c1 | 1 | 6,396 | 26,771 | 103,905 | 0.239 | 0.062 | 0.040 | 0.031 |
+| 1 KiB mix50 c16 | 16 | 83,389 | 390,047 | 964,904 | 0.214 | 0.086 | 0.036 | 0.043 |
+| 1 KiB mix50 c64 | 64 | 80,536 | 764,862 | 1,161,651 | 0.105 | 0.069 | 0.018 | 0.035 |
+| 1 KiB write c1 | 1 | 21,701 | 204,556 | 162,029 | 0.106 | 0.134 | 0.018 | 0.067 |
+| 1 KiB write c16 | 16 | 186,029 | 670,930 | 710,812 | 0.277 | 0.262 | 0.046 | 0.131 |
+| 1 KiB write c64 | 64 | 237,461 | 419,440 | 600,375 | 0.566 | 0.396 | 0.094 | 0.198 |
+| 64 KiB read c1 | 1 | 11,598 | 9,969 | 22,639 | 1.163 | 0.512 | 0.194 | 0.256 |
+| 64 KiB read c16 | 16 | 151,714 | 118,598 | 352,908 | 1.279 | 0.430 | 0.213 | 0.215 |
+| 64 KiB read c64 | 64 | 175,341 | 127,279 | 753,187 | 1.378 | 0.233 | 0.230 | 0.116 |
+| 64 KiB read c256 | 256 | 105,616 | 126,906 | 723,666 | 0.832 | 0.146 | 0.139 | 0.073 |
+| 64 KiB mix50 c1 | 1 | 8,304 | 10,996 | 14,201 | 0.755 | 0.585 | 0.126 | 0.292 |
+| 64 KiB mix50 c16 | 16 | 72,023 | 34,935 | 36,004 | 2.062 | 2.000 | 0.344 | 1.000 |
+| 64 KiB write c1 | 1 | 7,750 | 11,897 | 10,609 | 0.651 | 0.730 | 0.109 | 0.365 |
+| 64 KiB write c64 | 64 | 57,027 | 21,010 | 20,431 | 2.714 | 2.791 | 0.452 | 1.396 |
+
+The three rows labelled `client_overhead_dominates` are the -48 64 KiB reads at
+c1, c16 and c64 (engine share 0.385, 0.395, 0.464). The client's own key/value
+work is more than half of its closed loop there, so those rates understate the
+-48 engine; the same client runs on all three backends, so the comparison
+stays valid for a client-bound reading. Their c64 utilisation is 0.92 (44.4 of
+48 vCPU) and their c256 row is 0.93 (44.6), so the -48 64 KiB read rate is
+client-limited, not an engine ceiling [INFERENCE: the row keeps 8% of the host
+unused and the engine is not separately timed].
+
+### Repetition spread at 1 KiB read c16 and c64
+
+Three adjacent repetitions, same `--reuse` path. `spread` is
+`(max-min)/mean` in percent.
+
+| Backend | Point | Throughput (reps 1/2/3) | Mean | Spread | p50 µs (1/2/3) | p99 µs (1/2/3) | Reopen s (1/2/3) |
+|---|---|---|---:|---:|---|---|---|
+| dist 1+5 | c16 | 60,658 / 57,766 / 60,323 | 59,582 | 4.86% | 264/278/265 | 623/654/630 | 1.13/1.14/1.16 |
+| native -16 | c16 | 241,185 / 238,498 / 226,969 | 235,551 | 6.04% | 78/78/78 | 117/135/171 | 66.75/70.79/69.29 |
+| native -48 | c16 | 1,020,089 / 1,000,325 / 1,015,259 | 1,011,891 | 1.95% | 5/5/5 | 90/89/89 | 66.27/66.83/66.86 |
+| dist 1+5 | c64 | 61,866 / 58,360 / 61,290 | 60,505 | 5.80% | 690/727/694 | 4,771/5,121/4,849 | 1.16/1.12/1.13 |
+| native -16 | c64 | 776,108 / 720,266 / 746,591 | 747,655 | 7.47% | 85/87/87 | 246/341/336 | 70.99/70.86/70.07 |
+| native -48 | c64 | 3,434,613 / 3,422,180 / 3,394,977 | 3,417,257 | 1.16% | 6/6/7 | 99/99/99 | 65.96/68.87/69.12 |
+
+Consequences:
+1. A single-repetition difference below about 7% between the fleet and the
+   -16 is not resolvable. The measured 64 KiB read c1/c16 ratios (1.163, 1.279)
+   are inside that band and have no repetition; label them provisional. The
+   c64 ratio (1.378) is above it.
+2. The -16 p99 at c64 moves 38% across repetitions (246/341/336 µs) while its
+   throughput moves 7.5%; its tail is the least stable quantity in the matrix.
+3. The -48 is stable (1.2-2.0% throughput, 5-7 µs p50, 99 µs p99), so
+   differences against it above 2% are real.
+4. Reopen noise cannot explain the throughput spread: reopen varies 3% across
+   the three adjacent cells of each backend.
+
+### Owner page-cache hit ratio
+
+The report's `owner_hit_ratio` is `clamp(1 - owner device read bytes / requested
+value bytes)`. Its numerator is the NVMe sectors-read delta of the owner hosts
+(-1, the engine host, for native) between the paper-client process start and its
+exit (`paper_campaign.py:844,1016`); its denominator counts only the 60 s
+measurement (`raw["ops"] x read_fraction x value_size`). Two distortions follow:
+
+1. The numerator can include the reopen (snapshot and WAL-tail load). A fixed
+   reopen term would make the ratio fall as the requested bytes grow; at 1 KiB
+   distributed it does not (2.521 at c1, 2.518 at c16, 2.510 at c64, 2.521 at
+   c256), which bounds the reopen part below 0.5%. Native -16 read-c1 is the
+   confounded row: 18.8 GB against 0.93 GB requested, of which about 13.6 GB is
+   the index load (61.45 s reopen); at c64 that fixed part is 6.6% of the
+   283.1 GB numerator.
+2. The ratio clamps at 0, so it cannot report a miss rate above 25% when one
+   miss costs 4x the requested bytes. These cells carry no `frame_packing` key,
+   and an absent key means `Off` (`remote_db/frame_packing_tests.rs:34`), so every
+   frame is rounded up to `LIVE_BLOCK_SIZE` 4096 B (`group.rs:144-155`,
+   `PACK.md` §2: 4.00x leased bytes per accepted byte at 1 KiB). One missed
+   1 KiB value therefore reads a 4 KiB block.
+
+| Case | read c1 | read c16 | read c64 | read c256 | mix50 c16 |
+|---|---:|---:|---:|---:|---:|
+| dist 1+5, 1 KiB: field | 0.00 | 0.00 | 0.00 | 0.00 | 0.00 |
+| dist 1+5, 1 KiB: device/requested | 2.521 | 2.518 | 2.510 | 2.521 | 2.566 |
+| dist 1+5, 1 KiB: estimated miss | 0.630 | 0.629 | 0.627 | 0.630 | 0.642 |
+| dist 1+5, 64 KiB: field / device | 1.00 / 0.000 | 1.00 / 0.000 | 1.00 / 0.000 | 1.00 / 0.000 | 0.795 / 0.205 |
+| native -16, 1 KiB: field | 0.00 | 0.00 | 0.00 | 0.00 | 0.00 |
+| native -16, 1 KiB: device/requested | 20.23 | 7.08 | 5.94 | 5.49 | 9.99 |
+| native -16, 64 KiB: field | 0.000 | 0.108 | 0.086 | 0.056 | 0.00 |
+| native -48, 1 KiB: field | 0.411 | 0.413 | 0.464 | 0.511 | 0.252 |
+| native -48, 1 KiB: device/requested | 0.589 | 0.587 | 0.536 | 0.489 | 0.748 |
+| native -48, 64 KiB: field | 0.992 | 0.992 | 0.993 | 0.994 | 0.837 |
+
+The estimated miss is `(device/requested)/4`, and it holds only where one miss
+reads 4 KiB: distributed 1 KiB, from the block layout [INFERENCE with that
+premise]. The native rows do not have that layout, so a miss rate is not
+derivable from this field for them.
+
+1. **The 64 KiB distributed reads are fully cache-served** (device bytes 0 at all
+   four read points) while the -16 row is 5.6-10.8% served. This is the whole
+   64 KiB read win: aggregate owner memory. Each owner holds 71.96 GB of values
+   (359.8 GB / 5) against an 85.9 GB cap, so they fit.
+2. **The 1 KiB distributed reads miss because the block layout inflates the
+   footprint past the owner cache, not because the read path bypasses it.** With
+   `frame_packing` absent (`Off`, `remote_db/frame_packing_tests.rs:34`),
+   `group.rs:144-155` rounds every frame up to 4,096 B, and `PACK.md` §2 measures
+   4.00x at 1 KiB for a one-value frame. The case's own counters give the
+   realised figure. Each owner wrote 237.4-238.0 GB of device bytes
+   (`case-host-N-end` minus `-start`, sectors written) for 76.4 GB of values
+   (fill plus write cells): 3.11-3.12x, or 3.1 KiB per value. The 64 KiB control
+   wrote 163.0 GB for 154.4 GB (1.06x). Against the same 85.9 GB cap, 36% of the
+   237.7 GB fits, so a uniform random read misses 0.64; the device ratio at 4 KiB
+   per miss gives 0.63. The two agree within 2%.
+3. **The -48 1 KiB rows show a 0.49-0.59 device-byte ratio, which is not a miss
+   rate.** Its values are stored packed: device writes are 582.5 GB
+   (`case-host-0-end` minus `-start`) against a 347.2 GB fill plus about 155.3 GB
+   of write-cell payload, 1.16x, not the 3.1x of the distributed layout. The -16
+   row is 1.05x (526.5 GB), so the padding does not extend to native. The ratio
+   is also measurement-clean (a fixed reopen part would make the c1 row far
+   higher than c64; it is not). If a native miss also reads a 4 KiB page, the
+   0.49-0.59 ratio is a 12-15% miss rate at c64-c256, i.e. that cache does not
+   retain the packed dataset even though it fits [INFERENCE: the native read
+   granularity is not recorded]. Its 64 KiB rows are 99.2-99.4% cache-served and
+   are the all-resident reference.
+
+### What holds and what does not
+
+Claims that hold:
+1. Distributed throughput is 1.4-2.7x one native host at 64 KiB when the
+   dataset exceeds the native cache: read c64 1.378x, overwrite c64 2.714x,
+   mix50 c16 2.062x. The mechanism is the one campaign B named (five owner caches and
+   five write paths), and it is confirmed at 360 GB with one uniform client.
+2. Distributed scaling from c1 to c64 is real and monotone at 64 KiB: read
+   15.1x (11,598 to 175,341), overwrite 7.4x, mix50 8.7x (c1 to c16). At 1 KiB
+   c1 to c64 gains 13.2x (4,697 to 61,866) read, 10.9x overwrite and 12.6x
+   mix50, then c256 falls 43% on read.
+3. The 200 s reopen bound holds, and the distributed open is 53-62x cheaper
+   than the native open at 1 KiB and 12-18x cheaper at 64 KiB.
+4. The Sui replay requalification holds: 12/12 rows complete with memory
+   `qualified` (see below).
+5. No paper row crosses the 95% client bound, and 66 of 69 carry
+   `engine_share_ok`. The 1 KiB rows are 0.81-1.00, so their rates are engine
+   rates, not client artifacts. Three rows carry `client_overhead_dominates`
+   (see the crossover table).
+
+Claims that do not hold:
+1. **"Distributed must deliver 6x native to win per dollar" is not met at any
+   point.** The best per-dollar ratio is 0.452x (64 KiB overwrite c64) against
+   the -16. The fleet never reaches parity per host either (best 0.452x).
+2. **The campaign-B "distributed is equal or better" set does not transfer to
+   1 KiB at θ 0.** The 1 KiB read ratio is 0.25-0.08 at c16-c64, and the
+   coordinator's 1 GiB read cache served 0 bytes (`hits` 0, `served_bytes` 0),
+   so the campaign-B cache tie has no analogue here.
+3. **The 1 KiB distributed read does not scale past c16.** c16 60,658, c64
+   61,866 (+2.0%), c256 35,369 (-43%) while p50 rises 264 → 690 → 5,409 µs and
+   in-flight rises 15.8 → 63.7 → 255. The engine consumed the whole closed loop
+   (`engine_share` 0.99-1.00) at 0.42-0.53 of client CPU, and owner device
+   traffic is only 159 MB/s over five owners and 63% of the reads fetch a 4 KiB
+   block from the owner SSD (hit-ratio section), so the limit is per-operation
+   service on the miss path, not bandwidth or client CPU [INFERENCE; no
+   per-queue floor was measured in these cells, so the plan's E2a question is
+   still open].
+4. **The 64 KiB read curve falls at c256** (175,341 → 105,616, -40% with
+   p50 149 → 1,697 µs), so the fleet is not a throughput-scalable reader either;
+   its best read point is c64.
+5. **The put path does not scale past c64 on the -16** (670,930 at c16 →
+   419,440 at c64, -37%) and the -48 (710,812 → 600,375, -16%). The distributed
+   put keeps rising to c64 (237,461) but stays at 0.57x of one host.
+6. **A single -48 host is a better buy than the 6-host fleet for reads.** Per
+   dollar it is 1.47x the -16 at 1 KiB read c64 and 1.90-1.97x at 64 KiB read
+   c64/c256, and 111x the fleet at 1 KiB read c64 (1,253.8M against 11.3M ops
+   per USD-hour). It loses or ties per dollar only on writes (1 KiB overwrite
+   c64 0.48x, 64 KiB overwrite c64 0.33x) and on 64 KiB mix50 c16 (parity,
+   1.000x).
+
+### Sui mainnet replay (measured after offline requalification)
+
+Every replay cell ran 6,144 repetitions of checkpoint 345683547 after the
+archived window receipts (package `package-parallel2`, pre-PR #349). All 12
+rows classified `exploratory` (`replay_memory`, `qualified_peak_bytes` null) in
+their archived `case-summary.json`. The offline requalification then ran on the
+desktop against the reviewed table (`replay_review.py`, code `9bb80ba0`,
+reviewed shapes in `spec.replay_memory`): 4/4 distributed and 8/8 native rows
+requalified, and all 12 are now `completed` with memory `qualified`
+(`replay-requalification.json` next to each window). Only the admission and
+its bindings changed; the cgroup samples are byte-identical. Peaks: distributed
+8,949,317,632-8,955,699,200 B against reviewed 8,959,832,064 B; native
+10,244,308,992-10,379,640,832 B against reviewed 10,560,966,656 B; both keep
+3.2-3.8x headroom to the 32 GiB client cap. The measured gate held: distributed
+elapsed 22.4-31.1 s against a 10 s gate, native 10.0-13.0 s against 2 s.
+
+| Backend | Depth | Callers | Calls/s | Keys/s | MiB/s | In flight | Elapsed s | get p50 / p99 µs | commit p50 / p99 µs |
+|---|---:|---:|---:|---:|---:|---:|---:|---|---|
+| dist 1+5 | k4 | 8 | 139,764 | 318,169 | 191.7 | 7.88 | 22.4 | 34.1 / 869.5 | 475.7 / 2,325.7 |
+| dist 1+5 | k4 | 64 | 100,811 | 229,494 | 138.3 | 9.15 | 31.1 | 50.0 / 1,118.9 | 484.2 / 2,083.4 |
+| dist 1+5 | k16 | 8 | 138,194 | 314,594 | 189.5 | 7.86 | 22.7 | 34.4 / 876.0 | 474.7 / 2,336.8 |
+| dist 1+5 | k16 | 64 | 111,863 | 254,652 | 153.4 | 21.50 | 28.0 | 66.2 / 2,151.8 | 636.5 / 3,126.6 |
+| native -16 | k4 | 8 | 268,789 | 611,890 | 368.6 | 1.63 | 11.7 | 2.95 / 6.94 | 307.0 / 1,404.1 |
+| native -16 | k4 | 16 | 247,815 | 564,144 | 339.9 | 1.47 | 12.6 | 2.85 / 6.99 | 303.2 / 1,379.2 |
+| native -16 | k4 | 32 | 244,142 | 555,783 | 334.8 | 1.47 | 12.8 | 2.95 / 7.24 | 298.1 / 1,356.9 |
+| native -16 | k4 | 64 | 240,942 | 548,497 | 330.5 | 1.44 | 13.0 | 2.87 / 7.12 | 300.6 / 1,395.9 |
+| native -16 | k16 | 8 | 314,769 | 716,563 | 431.7 | 1.96 | 10.0 | 2.95 / 7.19 | 260.9 / 1,498.5 |
+| native -16 | k16 | 16 | 306,936 | 698,730 | 421.0 | 1.92 | 10.2 | 3.08 / 7.33 | 236.4 / 1,477.1 |
+| native -16 | k16 | 32 | 270,672 | 616,177 | 371.2 | 1.64 | 11.6 | 2.97 / 7.09 | 222.8 / 1,419.3 |
+| native -16 | k16 | 64 | 250,494 | 570,242 | 343.6 | 1.53 | 12.5 | 3.02 / 7.25 | 230.8 / 1,400.3 |
+
+1. Distributed replay is 0.439-0.520x native at c8 and 0.418-0.447x at c64;
+   per host that is 0.073-0.087x. The 6-host fleet delivers 11-14x fewer replay
+   operations per dollar than one host.
+2. Distributed replay does not scale with callers: k4 139,764 at c8 → 100,811
+   at c64 (-28%), k16 138,194 → 111,863 (-19%), while p50 get doubles at k16
+   (34.4 → 66.2 µs) and the commit p50 rises at k16 c64 (636.5 µs). Native is
+   flat (k4 268,789 → 240,942, -10%) with 1.4-1.6 in flight at c64, so the
+   driver paces it rather than the engine [INFERENCE: the cells carry no engine
+   CPU or queue counters].
+3. The get price is the whole gap: 34-66 µs distributed against 2.9-3.1 µs
+   native, 11-22x, which is the NVMe-oF round trip the gap analysis already
+   names (`GAPS.md` R1). The commit p50 is 1.5-2.7x native, not the driver of
+   the ratio.
+4. Depth 16 beats depth 4 at c64 distributed (111,863 against 100,811) and is
+   equal at c8 (138,194 against 139,764). Native prefers depth 16 at c8
+   (314,769 against 268,789) and loses that lead by c32.
+
+### Inferences and limits
+
+1. The distributed 1 KiB read plateau (about 62k/s) is per-operation service,
+   not bandwidth, CPU or memory capacity [INFERENCE]. The cells hold no
+   per-queue floor, no owner CPU counters and no per-lane completion histogram,
+   so the plan's E2a/E2c diagnosis is still open.
+2. The 1 KiB distributed read runs at 0.63 misses because the block layout
+   rounds frames to 4 KiB and the fill measured 3.1 KiB per value, so one owner
+   cache holds 36% of its share [INFERENCE from the layout and the device ratio;
+   the field itself is clamped]. Packing the frames would move those reads into
+   the owner cache; the all-cached 64 KiB curve (175,341 ops/s at c64, p50
+   149 µs) is the bound, 2.8x the 1 KiB rate, not native parity [INFERENCE].
+3. The cheap distributed reopen defers index and WAL work into the measured
+   phase [INFERENCE]; the client's open span is the only stamp.
+4. The -48 64 KiB read c64/c256 rows use 44.4-44.6 of 48 vCPU (0.92-0.93), so
+   their 753,187 and 723,666 ops/s are lower bounds [INFERENCE]. The 95% CPU
+   rule does not fire on either: c64 is `client_overhead_dominates` (engine
+   share 0.464) and c256 is `engine_share_ok` (0.530).
+5. All per-dollar statements use the linear -48 rate (3x -16). The campaign's
+   own table holds only the -16 and -32 rates; window 3 spent at 9.861/h and
+   `spend-window.py` resolves the rate from the machine type.
+6. The paper's 1 TB, 48-thread, 10 min rows are not reproduced. This section
+   reports a 2.8-2.9x smaller memory-scaled replica (349-360 GB against 1 TB)
+   on 112 GiB or 350 GiB of page cache, and its absolute rates are not
+   comparable with paper §6.2.
+
 ## Campaign status
 
 | Item | Status |
@@ -1515,11 +2487,13 @@ nearest-rank values.
 | Windows 4-5, native | complete 92/92 (64 + 16 + 12); Q6 in the out15 remainder |
 | Q1, Q2, Q5, Q6, pack, owner scaling, memory | analysed above |
 | Dropped or deferred | listed in "Findings by question" |
-| Campaign spend | USD 154.06 measured, USD 300 cap |
+| Reduced window R1b | complete: 18 + 36 + 12 distributed cells (3 repetitions each) and 42 native cells; kernel r1/r2 measured |
+| Campaign spend | USD 257.34 measured after the R1b window (requalifications included), USD 390 stop and USD 400 cap |
 | Fleets, disks, policies | all deleted; no `bench-*` resource remains |
 
-No planned cell is missing. Q6 rows are `exploratory` on both sides: the
-replay memory admission has no reviewed peak.
+No planned cell is missing. The option D Q6 rows are `exploratory` on both
+sides because their planned admission has no reviewed peak; the R1b replay rows
+are measured/qualified after PR #349 (code `9bb80ba0`).
 
 Native memory-budget check: done for cap and peak on all 92 native cells in
 "Native memory budget vs the owner cap" (same 16.00 GiB per-cgroup cap;

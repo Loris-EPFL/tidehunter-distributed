@@ -1,4 +1,4 @@
-This is pdfTeX, Version 3.141592653-2.6-1.40.25 (TeX Live 2023/Debian) (preloaded format=pdflatex 2026.10.25)  13 DEC 2026 01:41
+This is pdfTeX, Version 3.141592653-2.6-1.40.25 (TeX Live 2023/Debian) (preloaded format=pdflatex 2026.10.25)  14 DEC 2026 09:29
 entering extended mode
  restricted \write18 enabled.
  %&-line parsing enabled.
@@ -589,94 +589,109 @@ LaTeX Font Info:    External font `lmex10' loaded for size
 LaTeX Font Info:    External font `lmex10' loaded for size
 (Font)              <5> on input line 39.
 LaTeX Font Info:    External font `lmex10' loaded for size
-(Font)              <9> on input line 48.
+(Font)              <9> on input line 54.
 LaTeX Font Info:    External font `lmex10' loaded for size
-(Font)              <6> on input line 48.
+(Font)              <6> on input line 54.
  [1
 
 {/var/lib/texmf/fonts/map/pdftex/updmap/pdftex.map}{/usr/share/texmf/fonts/enc/
-dvips/lm/lm-ec.enc}{/usr/share/texmf/fonts/enc/dvips/lm/lm-mathit.enc}] (./sect
-ion-method.tex
+dvips/lm/lm-ec.enc}{/usr/share/texmf/fonts/enc/dvips/lm/lm-mathit.enc}] [2] (./
+section-method.tex
 LaTeX Font Info:    Trying to load font information for TS1+lmr on input line 3
 0.
 
 (/usr/share/texmf/tex/latex/lm/ts1lmr.fd
 File: ts1lmr.fd 2015/05/01 v1.6.1 Font defs for Latin Modern
-) [2
+) [3
 
 {/usr/share/texmf/fonts/enc/dvips/lm/lm-mathsy.enc}{/usr/share/texmf/fonts/enc/
 dvips/lm/lm-ts1.enc}])
-(./section-campaignb.tex (./tab-campaignb.tex) [3] (./tab-campaignb-kv.tex))
+(./section-campaignb.tex (./tab-campaignb.tex) [4] (./tab-campaignb-kv.tex))
 (./section-results.tex
-<figures/q1-ratio.pdf, id=232, 434.20366pt x 198.18393pt>
+<figures/q1-ratio.pdf, id=298, 434.20366pt x 198.18393pt>
 File: figures/q1-ratio.pdf Graphic file (type pdf)
 <use figures/q1-ratio.pdf>
 Package pdftex.def Info: figures/q1-ratio.pdf  used on input line 12.
 (pdftex.def)             Requested size: 484.76688pt x 221.26894pt.
- [4] (./tab-q1-rate.tex) (./tab-q1-latency.tex) [5 <./figures/q1-ratio.pdf>]
-<figures/q2-ladder.pdf, id=260, 453.19649pt x 202.5141pt>
+ [5] (./tab-q1-rate.tex) (./tab-q1-latency.tex) [6 <./figures/q1-ratio.pdf>]
+<figures/q2-ladder.pdf, id=326, 453.19649pt x 202.5141pt>
 File: figures/q2-ladder.pdf Graphic file (type pdf)
 <use figures/q2-ladder.pdf>
 Package pdftex.def Info: figures/q2-ladder.pdf  used on input line 71.
 (pdftex.def)             Requested size: 484.76688pt x 216.62305pt.
- (./tab-q2-read.tex) [6 <./figures/q2-ladder.pdf>]
+ (./tab-q2-read.tex) [7 <./figures/q2-ladder.pdf>]
 (./tab-q2-put.tex) (./tab-q5.tex)
-<figures/q6-replay.pdf, id=288, 453.19649pt x 200.96632pt>
+<figures/q6-replay.pdf, id=355, 453.19649pt x 200.96632pt>
 File: figures/q6-replay.pdf Graphic file (type pdf)
 <use figures/q6-replay.pdf>
 Package pdftex.def Info: figures/q6-replay.pdf  used on input line 151.
 (pdftex.def)             Requested size: 484.76688pt x 214.96742pt.
- [7] (./tab-q6.tex)
-<figures/pack.pdf, id=297, 452.34584pt x 206.53111pt>
+ [8] (./tab-q6.tex)
+<figures/pack.pdf, id=364, 452.34584pt x 206.53111pt>
 File: figures/pack.pdf Graphic file (type pdf)
 <use figures/pack.pdf>
 Package pdftex.def Info: figures/pack.pdf  used on input line 188.
 (pdftex.def)             Requested size: 484.76688pt x 221.33275pt.
- [8 <./figures/q6-replay.pdf>] (./tab-pack.tex) [9 <./figures/pack.pdf>]
-<figures/owners.pdf, id=340, 434.20366pt x 200.96045pt>
+ [9 <./figures/q6-replay.pdf>] (./tab-pack.tex) [10 <./figures/pack.pdf>]
+<figures/owners.pdf, id=407, 434.20366pt x 200.96045pt>
 File: figures/owners.pdf Graphic file (type pdf)
 <use figures/owners.pdf>
 Package pdftex.def Info: figures/owners.pdf  used on input line 248.
 (pdftex.def)             Requested size: 484.76688pt x 224.36888pt.
  (./tab-owners.tex)
-(./tab-preload.tex) [10 <./figures/owners.pdf>]) (./section-gap.tex
-<figures/gap.pdf, id=362, 448.909pt x 213.64368pt>
+(./tab-preload.tex) [11 <./figures/owners.pdf>]) (./section-parallel.tex
+<figures/parallel.pdf, id=428, 449.99117pt x 292.31775pt>
+File: figures/parallel.pdf Graphic file (type pdf)
+<use figures/parallel.pdf>
+Package pdftex.def Info: figures/parallel.pdf  used on input line 13.
+(pdftex.def)             Requested size: 484.76688pt x 314.92235pt.
+
+(./tab-parallel.tex) [12{/usr/share/texmf/fonts/enc/dvips/lm/lm-rm.enc}]
+(./tab-par-flow.tex) [13 <./figures/parallel.pdf>] (./tab-par-replay.tex))
+(./section-gap.tex
+<figures/gap.pdf, id=463, 448.909pt x 213.64368pt>
 File: figures/gap.pdf Graphic file (type pdf)
 <use figures/gap.pdf>
 Package pdftex.def Info: figures/gap.pdf  used on input line 14.
 (pdftex.def)             Requested size: 484.76688pt x 230.7089pt.
- [11]
-(./tab-gap.tex) [12 <./figures/gap.pdf>] [13]) (./section-packdiff.tex [14{/usr
-/share/texmf/fonts/enc/dvips/lm/lm-rm.enc}]) (./section-fixes.tex
-(./tab-fixes.tex) [15]) (./section-next.tex [16] [17]) (./section-defects.tex)
-(./section-provenance.tex [18]) [19] [20] (./main.aux)
+ [14] (./tab-gap.tex) [15 <./figures/gap.pdf>] [16])
+(./section-packdiff.tex [17]) (./section-fixes.tex (./tab-fixes.tex) [18])
+(./section-fixes-gcp.tex [19] (./tab-gcp-fixes.tex) [20] (./tab-floors.tex))
+(./section-next.tex
+LaTeX Font Info:    External font `lmex10' loaded for size
+(Font)              <8> on input line 11.
+ [21]) (./section-defects.tex [22])
+(./section-conclusions.tex) (./section-provenance.tex [23] [24]) [25]
+(./main.aux)
  ***********
 LaTeX2e <2023-11-01> patch level 1
 L3 programming layer <2024-01-22>
  ***********
 Package rerunfilecheck Info: File `main.out' has not changed.
-(rerunfilecheck)             Checksum: 7D3E1AA9F52662961727A0C98C969C0B;8310.
+(rerunfilecheck)             Checksum: 85C88DB96EDE57A3B6142111DFC0C5F8;10611.
  ) 
 Here is how much of TeX's memory you used:
- 14854 strings out of 476182
- 238069 string characters out of 5795594
- 1949975 words of memory out of 5000000
- 36341 multiletter control sequences out of 15000+600000
- 614771 words of font info for 143 fonts, out of 8000000 for 9000
+ 15238 strings out of 476182
+ 245292 string characters out of 5795594
+ 1951975 words of memory out of 5000000
+ 36643 multiletter control sequences out of 15000+600000
+ 622608 words of font info for 159 fonts, out of 8000000 for 9000
  14 hyphenation exceptions out of 8191
- 75i,11n,79p,1001b,670s stack positions out of 10000i,1000n,20000p,200000b,200000s
+ 75i,12n,79p,1001b,693s stack positions out of 10000i,1000n,20000p,200000b,200000s
 </usr/share/texmf/fonts/type1/public/lm/lmbx10.pfb></usr/share/texmf/fonts/ty
 pe1/public/lm/lmbx12.pfb></usr/share/texmf/fonts/type1/public/lm/lmbx9.pfb></us
 r/share/texmf/fonts/type1/public/lm/lmmi10.pfb></usr/share/texmf/fonts/type1/pu
-blic/lm/lmmi9.pfb></usr/share/texmf/fonts/type1/public/lm/lmr10.pfb></usr/share
-/texmf/fonts/type1/public/lm/lmr12.pfb></usr/share/texmf/fonts/type1/public/lm/
-lmr9.pfb></usr/share/texmf/fonts/type1/public/lm/lmsy10.pfb></usr/share/texmf/f
-onts/type1/public/lm/lmsy9.pfb></usr/share/texmf/fonts/type1/public/lm/lmtt10.p
-fb></usr/share/texmf/fonts/type1/public/lm/lmtt9.pfb>
-Output written on main.pdf (20 pages, 439582 bytes).
+blic/lm/lmmi8.pfb></usr/share/texmf/fonts/type1/public/lm/lmmi9.pfb></usr/share
+/texmf/fonts/type1/public/lm/lmr10.pfb></usr/share/texmf/fonts/type1/public/lm/
+lmr12.pfb></usr/share/texmf/fonts/type1/public/lm/lmr8.pfb></usr/share/texmf/fo
+nts/type1/public/lm/lmr9.pfb></usr/share/texmf/fonts/type1/public/lm/lmsy10.pfb
+></usr/share/texmf/fonts/type1/public/lm/lmsy9.pfb></usr/share/texmf/fonts/type
+1/public/lm/lmtt10.pfb></usr/share/texmf/fonts/type1/public/lm/lmtt8.pfb></usr/
+share/texmf/fonts/type1/public/lm/lmtt9.pfb>
+Output written on main.pdf (25 pages, 542094 bytes).
 PDF statistics:
- 522 PDF objects out of 1000 (max. 8388607)
- 412 compressed objects within 5 object streams
- 100 named destinations out of 1000 (max. 500000)
- 34183 words of extra memory for PDF output out of 35830 (max. 10000000)
+ 669 PDF objects out of 1000 (max. 8388607)
+ 532 compressed objects within 6 object streams
+ 131 named destinations out of 1000 (max. 500000)
+ 38908 words of extra memory for PDF output out of 42996 (max. 10000000)
 

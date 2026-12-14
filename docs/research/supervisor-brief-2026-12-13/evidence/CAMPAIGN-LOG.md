@@ -1069,3 +1069,978 @@ deleted. Final independent check at 2026-12-12T23:27Z: no `bench-*` instance,
 no `bench-*` disk, no `bench-*` resource policy (only `default-schedule-1`), the
 lease registry `lifecycle/active-runs.json` holds no run and the legacy lease
 object is absent.
+
+## Overnight diagnostic window diag1 (revision 3bc94c24, package receipt e23e3a0e)
+
+Launch set `launchD1` (FairMatrix3, re-emitted 07:11Z). Paths: checkout
+`final-diag1` clean at `3bc94c24ac7a1241ef6612e4b720ebd814e5dec6` (integration
+base `a8380c11` plus `fair/diag1-additions`), package revision `3bc94c24`,
+package receipt `e23e3a0e…`, manifest `304e9d69…`, binary `4cb3e5c9…`, source
+`9241d396…`, source tree `d34d3776…`. Launch hashes: `plan.json` `44e4c2fa…`,
+`launch-order.json` `bd588ce8…`, GOs `68e97fbb…` (requalifyD1), `ec0481e9…`
+(01-fair_diag1_mem_1), `80324b03…` (02-fair_diag1_mem_native); budgets all
+`523185c0…` with `spent_usd` 154.06, watch stop 290, cap 300. Package checks:
+`grep -c fleet_memory_mib gcp_runtime.py` = 3, `nvmeof_path_probe.py` present,
+`strings kv-research | grep -c poll_queues` = 3 in all three package roots.
+Offline admission of all three GOs passed (`fair_campaign.admit_window_budget`
+and `admit_spec`): 25/25 and 12/12 cases. Owners authorize each window; the
+spend ceiling for diag1 is USD 35.
+
+### requalifyD1 (2 hosts, qualification_only, run 06:12Z)
+
+GO AUTHORIZED only for this run, `spent_usd` 154.06. Fleet
+`bench-cb7430934f1740c5`, parent `bench-7d1b6be39b384fe3`, qualification pair
+reservation 807 cents, deadline 07:12Z. Hosts created 06:13:09.692 and
+06:14:01.970. End 06:22Z: `{"complete": true}`, `qualification_only: true`,
+phase `qualified`. Full-profile receipt
+`runs/bench-cb7430934f1740c5/qualification/image-receipt.json` generation
+1797142637692982, sha256 `c8519b5c…`, `runtime_sha256` `304e9d69…` = package
+manifest, image `bench-img-3012611b9ce24218-image` id 1937849582956621267,
+schema 1, two evidence objects. Teardown: instances and disks deleted
+06:21:29-06:21:35, policy deleted 06:21:45, lists empty,
+`cleanup_verified: true`, `cleanup_errors: []`, lease released. Spend 2 hosts
+06:13:09.692-06:21:35.220 = 0.26473 host-hours x USD 3.287109973 =
+**USD 0.87**. GO back to `DRAFT`. Qualification-only windows emit no guest
+kernel-log summary; their receipts carry the live NVMe-oF counters and the
+`kernel-complete` markers only.
+
+### Receipt patch
+
+`patch-diag1.py` (local, same guards as `patch-remainder15.py`: DRAFT only,
+receipt sha256, `runtime_sha256` == package manifest, image path and numeric
+id, schema 1, full profile, two evidence objects) bound both window GOs to the
+reference `{bucket, runs/bench-cb7430934f1740c5/qualification/image-receipt.json,
+1797142637692982, c8519b5c…}` and `qualification_profile: full`. The native GO
+already carried `config.image` = the receipt image path.
+
+### 02-fair_diag1_mem_native (1 host, run 06:22Z)
+
+GO AUTHORIZED only for this run. Fleet `bench-24a791db9a1d461d`, parent
+`bench-0e39698f916e4939`, lease deadline 08:22Z, host created 06:23:34.559.
+Outcome **12/12 completed, 0 failed**, wrapper `{"complete": true}`, unit exit
+0 at 07:02:20Z; `result/progress.json` `status: completed`, `failed_cases: []`.
+Cell rates (`comparison.csv`, `case_success_calls_per_second`):
+
+| cell | ops/s | api p99 us |
+|---|---:|---:|
+| q1-read-uniform-s64-c1 | 106,392 | 2.844 |
+| q1-put-new-s8192-c1 | 46,698 | 22.797 |
+| q1-diag-poll-read-uniform-s1024-c1 | 102,877 | 4.022 |
+| q1-diag-poll-put-new-s1024-c1 | 76,634 | 12.04 |
+| q1-diag-poll-get-many-32-s1024-c1 | 10,102 | 94.848 |
+| q1-diag-poll-read-uniform-s1024-c16 | 784,885 | 12.687 |
+| q1-diag-poll-put-new-s1024-c16 | 453,361 | 74.445 |
+| q1-diag-poll-get-many-32-s1024-c16 | 89,082 | 333.153 |
+| q2-read-1k-800000 | 799,155 | — |
+| q2-put-new-64-800000 | 706,596 | — |
+| q5-diag-pub-batch32-c16 | 24,337 | 2813.235 |
+| q6-replay-k1-c8 (exploratory) | 185,545 | 861.785 |
+
+Kernel log (controller export, `kernel-logs/summary.json`): one host, collected
+from journalctl, 114,293 bytes, not truncated, **`kernel_errors: false`**, all
+seven patterns 0 (bad_page, bug, general_protection, internal_error, io_error,
+nvme_reset_or_timeout, oops). Teardown: instance and disk deleted
+06:58:48-07:01:16, policy deleted 07:01:28, lists empty, `cleanup_verified:
+true`, `cleanup_errors: []`, lease read returns None. Spend 06:23:34.559-
+07:01:16.837 = 0.62841 host-hours x USD 3.287109973 = **USD 2.07**. GO back to
+`DRAFT`. Results collected locally under `outD1/02-fair_diag1_mem_native`
+(30 objects, 12 case checkpoints, controller export, comparison 15 operation
+rows).
+
+### 01-fair_diag1_mem_1 refused at the weekly reservation ledger
+
+GO AUTHORIZED and started 06:22:27Z, stopped before any resource:
+`ValueError: weekly budget exceeded by conservative reservation`
+(`gcp_budget.reserve`, `manual_campaign.py:2894`). Control log holds eight
+read-only `describe` calls (images, machine-types, subnets, network-profile,
+region); no insert, no create, no disk, no policy. State `phase: budget`,
+`cleanup_verified: true`. GO back to `DRAFT`.
+
+Cause: `budget/ledger.json` sums conservative ceilings for the ISO week.
+Week 2026-W50 held 317,845 of the 319,300-cent limit (**1,455 free**) before
+these two windows: 12-09 71,700; 12-10 181,278; 12-11 22,558; 12-12 40,695;
+12-13 1,614 (requalifyD1 807 + native 807). diag1 needs 807 + 2,418 + 807 =
+4,032 cents while only 3,069 were free before diag1, so the 3 h distributed
+window cannot fit this week at any ordering. The distributed window's own quote
+is 2,418 (2 hosts x 3 h ceiling); real spend for the whole week is about
+USD 27, the ledger is conservative reservations, not invoices.
+
+No entry of week 2026-W50 has a spend receipt under `budget/spend/<run_id>/`;
+the only receipts in the bucket are `bench-68bbf96a569f1513` (2026-11-27, not in
+the ledger), because the fair runner never calls `gcp_budget.record_spend`
+(only `gcp_manual_compute.py:1513` does). Full ledger copy and per-entry table:
+`/home/hybr1d/th/fc/ledger-W50.json`. Owner decision (2026-12-13 06:4xZ): the
+reserve() accounting is the defect; #322 makes a closed window count settled
+spend, FairMatrix3 re-seals on the #322 merge SHA and emits a new launch set
+with a new requalification GO; the distributed half will then come from a
+different package receipt than the native half, which stays on `3bc94c24`.
+
+### diag1 state at 07:10Z
+
+Nothing authorized: all three GOs are `DRAFT` and verified. No `bench-*`
+instance, disk or resource policy exists (only `skiplist-experiments` and
+`default-schedule-1`); `lifecycle/active-runs.json` holds no run; all units
+(`fair-requalifyD1`, `fair-diag1-dist`, `fair-diag1-native`) are inactive.
+Measured diag1 spend so far **USD 2.94** (0.87 + 2.07) against the USD 35
+ceiling; cumulative campaign spend **USD 156.99** of the USD 290 stop.
+The refused attempt's output directory and control log were moved to
+`outD1/01-fair_diag1_mem_1-refused-0622` and
+`outD1/01-fair_diag1_mem_1-control-log-refused-0622` because both the campaign
+and the wrapper refuse an existing output directory; the next launch set can
+reuse the same output name.
+
+### Week 2026-W50 settlement (revision eced7b6a, #322)
+
+Revision `eced7b6af74b8eb4dcde30a51c59b79838a08479` fetched from
+`origin w4/e2a-measurement`; clean worktree `/home/hybr1d/th/fc/settle-322`
+(detached). `experiments/gcp-rdma/settle_weekly_ledger.py` sha256 `9a4c1e2b…`,
+identical to the branch worktree `scratch/W4/weekly-ledger-settle`.
+
+Dry run, LaunchGuard's exact audit command (local ledger, no store):
+
+```
+PYTHONPATH=.:.. python3 settle_weekly_ledger.py \
+  --ledger /home/hybr1d/th/fc/ledger-W50.json \
+  --evidence /home/hybr1d/th/fc --evidence /home/hybr1d/th/fl/out --json
+```
+
+stderr `settled 16 skipped 48 errors 0 freed_cents 27619`, 64 rows. This is
+LaunchGuard's 15 / 49 / 27,066 plus `bench-0e39698f916e4939` (native diag1,
+closed at 07:02Z after the audit): ceiling 807, counted 254, 2,262 host-seconds,
+freed 553. 27,066 + 553 = 27,619. Main approved the delta as a match.
+
+`--from-store` over the whole bucket ledger aborts: `ValueError: lifecycle
+state does not match the ledger run` (`gcp_budget._child_runs`) for
+`bench-img-3012611b9ce24218`, a week 2026-W45 image-build row whose
+`runs/<id>/lifecycle/state.json` carries no `run_id`. Defect for LaunchGuard: a
+state that is not the row's parent must be skipped, not raised, or the
+settlement must take a week scope. The write therefore used the reviewed
+64-row W50 ledger, which is byte-identical to the bucket's W50 rows (no cents
+difference; bucket `budget/ledger.json` has 166 rows over all weeks).
+
+Store-aware W50 dry run (`S.settle(..., store=store, write=False)` on the W50
+ledger, live bucket): 64 rows, 16 settled, 48 skipped, freed 27,619, 161 s.
+
+Write, once:
+
+```
+PYTHONPATH=.:.. python3 settle_weekly_ledger.py \
+  --ledger /home/hybr1d/th/fc/ledger-W50.json --config config.json \
+  --evidence /home/hybr1d/th/fc --evidence /home/hybr1d/th/fl/out \
+  --write --json
+```
+
+stderr `settled 16 skipped 48 errors 0 freed_cents 27619`; 16 immutable
+receipts under `budget/spend/<run_id>/fleet.json` (objects 20 -> 36). Row set
+and generations: `/home/hybr1d/th/fc/settlement-write.jsonl`,
+`/home/hybr1d/th/fc/settlement-receipt-generations.json`.
+
+Verification: every receipt matches its settled row (hosts, host_seconds,
+estimated_cents, ceiling_cents, kind `fleet-spend`, run_id); all 16 generations
+and sha256 values unchanged after the write; a second store-aware dry run
+reports all 64 rows skipped, the 16 as `already has recorded spend`. Week
+2026-W50 effective total 290,226 of 319,300 cents, **free 29,074** (USD 290.74).
+The distributed diag1 window's 2,418-cent quote now fits with 6,656 cents to
+spare (290,226 + 2,418 = 292,644).
+The settlement rewrote nothing in the ledger: `budget/ledger.json` bytes are
+identical before and after the write (sha256 `a5ee3638…`); the receipts change
+only the amounts read by `reserve()`/`report()`.
+Pre-merge check of the #324 fix (worktree `/home/hybr1d/th/fc/settle-324` at
+`298d4c85`, script `7f1cd6e7…`, `gcp_budget.py` `9a164b7a…`):
+`--from-store --config config.json --week 2026-W50 --evidence
+/home/hybr1d/th/fc --evidence /home/hybr1d/th/fl/out --json` returned
+`settled 0 skipped 64 errors 0 freed_cents 0` with no raise from
+`bench-img-3012611b9ce24218`; the 16 written receipts appear as
+`already has recorded spend` and the week total stays 290,226 (free 29,074).
+Log: `/home/hybr1d/th/fc/settlement-fix-dry.jsonl`.
+
+Spend precision note for diag1: host lifetimes are 952.985 s (requalifyD1, two
+hosts) and 2,262.278 s (native), so the measured compute spend is 0.870341 +
+2.065453 = **USD 2.936**, and the campaign cumulative is **USD 156.996**
+(rounds to 157.00, not 156.99). The weekly settlement counts the same windows
+at the ceiling ratio: 107 + 254 = 361 cents, consistent with the 14500/11834
+surcharge used by the reservations.
+Post-merge settlement check at `7d2ab7ba` (the #324 squash, worktree
+`/home/hybr1d/th/fc/settle-merged`): `--from-store --week 2026-W50` gives
+`settled 0 skipped 64 errors 0`; the same command without `--week` over the
+whole 166-row bucket ledger gives `settled 0 skipped 166 errors 0 freed 0`, with
+no raise from `bench-img-3012611b9ce24218`. Logs
+`/home/hybr1d/th/fc/settlement-merged-dry.jsonl` and
+`/home/hybr1d/th/fc/settlement-merged-full.jsonl`.
+
+## Archive (2026-12-13)
+
+`/home/hybr1d/th/fc/out12` (windows 2-5 raw outputs, 3,342 files, 18,535,491,330 bytes) moved to the desktop at `~/th/fc-archive/out12` after a file-count and byte-count match, to free laptop disk for diag1.
+
+### diag1 second attempt: launchD2 (revision 504bc302, receipt 7fe837b6)
+
+Launch set `launchD2`, re-emitted after #319/#322/#323/#324 and #320. Checkout
+`final-diag1b` clean at `504bc3023c355465ac2892e5af5d24a1579b6986`, tree
+`478d3949…`; package receipt `7fe837b6…`, manifest `090ad600…`, binary
+`f512d440…`, source `0e225b65…`. Two launchable GOs (requalifyD2,
+01-fair_diag1_mem_1); the native GO is under `not-for-launch/` because the
+native half already ran on 3bc94c24 (fleet bench-24a791db9a1d461d). Package
+checks pass in both roots (fleet_memory_mib 3, probe present, poll_queues 3);
+offline admission 25/25 for both; `max_failed_cases` 0.
+
+#### requalifyD2 (2 hosts, qualification_only)
+
+Fleet `bench-ba0db032451d4805`, parent `bench-70c66f6150e6442e`, hosts created
+10:34:45.237 and 10:35:38.338, deleted 10:42:38-10:42:39. Receipt
+`runs/bench-ba0db032451d4805/qualification/image-receipt.json` generation
+1797158333045355, sha256 `b9675ad0…`, `runtime_sha256` `090ad600…` = package
+manifest, image id 1937849582956621267, schema 1, evidence 2. Teardown
+`cleanup_verified: true`, `cleanup_errors: []`, lease released. Spend 894.953 s
+= 0.248598 h x USD 3.287109973 = **USD 0.82**. GO back to `DRAFT`.
+
+#### 01-fair_diag1_mem_1: first case failed, window aborted
+
+Patch: `patch-diag1.py` bound the receipt, then `config.image` was filled with
+the receipt image path. That fill is mandatory: `gcp_image.admit_image`
+(`gcp_image.py:481-484`) requires a custom image path once a receipt is pinned,
+and the emitted GO carried `image: ""`.
+
+Started 10:43:32Z. The budget phase that refused the first attempt passed:
+reservation 2,418 cents written, phase `pair`, fleet `bench-4b290d40887241ee`
+with hosts created 10:47:13.186 and 10:47:47.563, both RUNNING 10:48:46Z.
+
+Case 0, `q1-kernel-trace-read-poll0` (case_kind `nvmeof_stage_trace`), failed at
+10:52:17Z: `RuntimeSafetyError: guest RPC failed or receipt identity mismatch:
+SafetyError: fio floor export requires an owned quiescent owner`. The controller
+stopped with `SafetyError: failed cases exceed max_failed_cases`; 0 completed, 1
+failed, 24 not attempted. Teardown: instances deleted 10:52:44-10:55:10, policy
+deleted 10:55:21, `cleanup_verified: true`, `cleanup_errors: []`, lease read
+returns None. Spend 917.748 s = 0.254930 h = **USD 0.84**.
+
+Root cause (code, not infrastructure): the owner-side guard for action
+`nvmeof_floor_export` (`cloud_controller.py:3745-3753`) admits `case_kind` only
+in `("fio_floor", "nvmeof_floor")`, but `_open_nvmeof_namespace`
+(`cloud_controller.py:6234-6261`) sends every trace case through the same action
+with the full job (`case_kind: nvmeof_stage_trace`) and `quiescent: true`. The
+trace handler `run_stage_trace` (`:6402`, dispatch `:6727`) is never admitted by
+that guard. A fix also needs the validator: `:3755` calls
+`cloud_campaign.validate_floor_job(job)`, which rejects the trace job shape, so
+the export route needs a trace branch (`nvmeof_path_probe.validate_trace_job`
+plus the trace image sizing) or a dedicated trace export action. This is
+deterministic: every matrix run of diag1 starts with a trace cell, so no window
+can pass until the guard admits it.
+
+Kernel logs (case archive and controller export): host 1 (coordinator) all seven
+patterns 0; host 2 (owner) `io_error: 1`,
+`Dec 13 10:50:43 ... Buffer I/O error on dev nvme2n1, logical block 262128,
+async page read`, before the case started (10:52:05) and outside the four hard
+patterns (bad page, BUG, Oops, general protection = 0). Poll evidence for
+`lane_poll_unsupported_grants` is absent because no polled KV cell ran.
+
+State at 10:57Z: both launchD2 GOs `DRAFT`; no `bench-*` instance, disk or
+policy; lease empty. diag1 measured spend 0.870 + 2.065 + 0.817 + 0.838 =
+**USD 4.590**; campaign cumulative **USD 158.65** of the USD 290 stop and the
+USD 300 cap.
+
+#### Owner `Buffer I/O error` identity (diag1 second attempt)
+
+Device: **not** a local SSD. `nvme2n1` is a transient namespace of the owner's
+own loopback NVMe/TCP target. The journal of `bench-4b290d40887241ee-1`
+(`cases/fair_diag1_mem_1-q1-kernel-trace-read-poll0-r0-…/kernel-logs/host-2.txt`,
+lines 1195-1212) reads:
+
+```
+10:50:43.519640 nvmet_tcp: enabling port 1001 (127.0.0.1:4421)
+10:50:43.521642 nvmet: Created nvm controller 1 for subsystem
+  nqn.…:db-7fceb306d491bea32aa91a85700c2720-p00000000-sub-a669c3d3-… for NQN
+  nqn.…:db-7fceb306d491bea32aa91a85700c2720-p00000000-commission
+10:50:43.521658 nvme nvme2: creating 4 I/O queues
+10:50:43.521744 nvme nvme2: mapped 4/0/0 default/read/poll queues
+10:50:43.522644 nvme nvme2: new ctrl: NQN "…-sub-a669c3d3-…", addr
+  127.0.0.1:4421, hostnqn "…-commission"
+10:50:43.522721 nvme nvme2: Removing ctrl: NQN "…-sub-a669c3d3-…"
+10:50:43.523641 block nvme2n1: no available path - failing I/O
+10:50:43.523724 block nvme2n1: no available path - failing I/O
+10:50:43.523779 Buffer I/O error on dev nvme2n1, logical block 262128, async page read
+```
+
+The controller is the owner's **commissioning** connection: the live target
+privately reads namespace geometry over loopback TCP before publishing over
+RDMA (`gcp_image.py:433`; `gcp_live_qualification.py:677-758` reserves
+`commissioning_service` 4421 and `commissioning_port_id` 1001; the owner-side
+code is `benchmarks/kv-research/src/backends/tidehunter/live_qualification.rs:169`,
+"owner commissioning controller for the same subsystem"). The owner's real local
+SSD is `/dev/nvme0n1` (`scratch_devices: {"local-ssd": "/dev/nvme0n1"}` in
+`bench-4b290d40887241ee-1-diagnostic.json`).
+
+What read it: the kernel block layer itself. `async page read` is readahead, and
+the two `no available path` lines one millisecond before the error show the
+partition-scan/readahead path of the freshly appeared block device racing the
+controller removal. Logical block 262128 is an offset inside the namespace
+image; neither the namespace size nor the logical block size is in the
+collected evidence (the export manifests use 4096 B blocks, so at that block
+size the offset is near the end of a ~1 GiB image; with 512 B blocks it is
+about 128 MiB). The claim is therefore only "a read near the end of the
+commissioning namespace". The same create/remove sequence at 10:50:38-10:50:41 and at
+10:50:42 produced no failed I/O, so the race is intermittent, and it happens
+during fleet preparation, before case 0 started (10:52:05). No measurement is
+affected, but it sets `kernel_errors: true` in the controller receipt through
+`io_error`.
+
+Fix direction, not applied: quiesce the block device before the commissioning
+controller is removed (delete the namespace device or `udevadm settle` /
+`blockdev --flushbufs` after the geometry read), in the owner commissioning path
+or the guest wrapper. Owner: KernelPath or the guest-target author.
+
+### diag1 third attempt: launchD3 (revision f156a35e, receipt e667c810)
+
+Package from `f156a35e51a28e1bc31e1dd566f58efadac3a2b1` (fix #327 admits
+`nvmeof_stage_trace` in the owner `nvmeof_floor_export` guard, validates the
+trace job with `nvmeof_probe().validate_trace_job`, and keeps the write scratch
+file for trace jobs; offline replay of the real owner guard over the six diag1
+kernel cells is in the fixture). Receipt `e667c810…`, manifest `dfb8756e…`,
+binary `18175347…`, source `2c89dd14…`, tree `17b8aef4…`; budgets spent 158.65,
+stop 390, cap 400.
+
+First start failed before any resource: both GOs carried
+`package_dir=/home/hybr1d/th/fc/packageD3`, which has the receipt but no
+`spec.json`, so the runner raised
+`FileNotFoundError: /home/hybr1d/th/fc/packageD3/spec.json`
+(`manual_campaign.py:2846`) with no instance and no lease. The per-stem roots
+`launchD3/package-roots/<stem>` exist. FairMatrix3 re-emitted both GOs with
+`package_dir=launchD3/package-roots/<stem>` (D2 shape); re-verified here: each
+root's `spec.json` equals the GO spec, the receipt digests equal
+`qualified_package`, the packaged `runtime/bin/kv-research` sha256 equals the
+receipt `binary_sha256`, and both GOs re-admit 25/25 with `spent_usd` 158.65.
+The redundant in-place patch was a no-op; the emitted value was already
+correct.
+
+### launchD3 run: requalifyD3 OK, 01 failed on the second kernel defect
+
+RequalifyD3 (fleet `bench-e94e75fe04e24fc0`, parent `bench-063bf765736d4e76`,
+hosts created 11:38:45.976/11:39:20.180, deleted 11:46:08.598/11:46:10.704):
+`{"complete": true}`, receipt generation 1797162152028036, sha256 `1818c088…`,
+`runtime_sha256` `dfb8756e…` = package manifest, image id 1937849582956621267,
+schema 1, evidence 2; teardown `cleanup_verified: true`. Spend 853.146 s =
+0.236985 h = **USD 0.78**. GO back to `DRAFT`.
+
+01-fair_diag1_mem_1 started 11:46:49Z, budget phase passed, fleet
+`bench-4ad5c44790e343a6` (hosts created 11:49:59.070/11:50:33.784). Case 0
+`q1-kernel-trace-read-poll0` failed again, now past #327's guard, with
+`FioFailure: InfrastructureError: command failed (1): … campaign_targets.py
+target-setup … campaign-targets: manifest changed during validation`. Controller
+stopped (`failed cases exceed max_failed_cases`); teardown instances deleted
+11:55:40-11:58:06, policy 11:58:17, `cleanup_verified: true`,
+`cleanup_errors: []`, lease empty, GO back to `DRAFT`. Spend 935.790 s =
+0.259942 h = **USD 0.85**.
+
+Root cause (second deterministic defect of the same feature): a read export
+writes its manifest without a `file` key —
+`cloud_controller.py:3786-3792` adds `"file": scratch` only when
+`scratch != "image.wal"` — while `experiments/nvmeof/manage.py:134-138`
+injects `data["file"] = "image.wal"` when the key is absent. Then
+`experiments/nvmeof/campaign_targets.py:109-114` compares the raw parsed file
+with the normalized dict and raises "manifest changed during validation".
+Every read export (trace read cells and any floor read cell) fails this way;
+write exports carry `floor-scratch.bin` and pass. Minimal fix: always write
+`"file": scratch` into the manifest (self-describing), or compare after
+normalization. Owner: LaunchGuard/FairMatrix3.
+
+Kernel logs: coordinator all seven patterns 0; owner `io_error: 2`, both the
+already-described commissioning race at 11:52:55.986 and 11:53:24.473
+(`nvme2n1: no available path` then `Buffer I/O error … logical block 262128,
+async page read`); bad page/BUG/Oops/general protection all 0.
+
+diag1 measured spend now 4.590 + 0.779 + 0.855 = **USD 6.224**; campaign
+cumulative **USD 160.28**.
+
+### diag1 remainder attempt: launchD3r2 (revision 6cf730e7)
+
+Reviewed remainder: the diag1 plan now has a window for `fair_diag1_mem_1`
+whose skip set is exactly the six kernel cells (#331), 19 runnable cases,
+matrix hash bf4bcc7e, spec unchanged. Package rebuilt from `6cf730e7` with the
+Valkey-bearing spec: receipt `1dea234b…`, manifest `747ae0c3…`, binary
+`795a2e9f…`, source `9af599d3…`, tree `201f71e8…`; `runtime/bin` holds
+kv-research, valkey-server, valkey-cli, valkey-benchmark; checkout
+`final-diag1d` clean at 6cf730e7; both roots' receipts and specs match;
+`_admit_package` passes; admission 19 runnable + 6 skipped, spent 160.28.
+
+RequalifyD3r (fleet `bench-4a799eb1c12d49ef`, hosts created 12:35:13.370/
+12:35:46.589, deleted 12:42:31.761/12:42:40.311): `{"complete": true}`, receipt
+sha256 `80bfba6e…` generation 1797165535560182, runtime `747ae0c3…`, image id
+1937849582956621267, teardown clean. Spend 852.113 s = 0.236698 h = **USD 0.78**.
+
+01-fair_diag1_mem_1 pinned to that receipt, config.image filled, AUTHORIZED and
+launched 12:43:17Z. Fleet `bench-6634bed2dd034637` (hosts created
+12:46:10.387/12:46:44.993), phase pair, then the first runnable cell
+`q6-replay-k1-c8-o1` failed at 12:52:30:
+
+```
+kv-research: replay measurement shorter than required minimum; finite keys are not reused
+```
+
+Client exit 1 after 72 s; measured replay 36.531 s (4096 checkpoints,
+`result/summary.json` `phase_counts.profile.measurement_elapsed_seconds`), gate
+`minimum_measurement_seconds` 60. The distributed replay is now faster than the
+gate; the campaign-D rule (native 5 s, distributed 60 s) assumed a slower
+distributed replay. Controller error `InfrastructureError: RuntimeError: core
+workload failed without an unsuccessful recorded sample`; its cleanup note is
+`initiator drain unconfirmed; shared owner data retained` (the replay client
+died mid-measurement). Teardown: instances deleted 12:54:24-12:56:53, policy
+12:57:05, `cleanup_verified: true`, `cleanup_errors: []`, lease empty. Spend
+1,243.629 s = 0.345453 h = **USD 1.14**.
+
+Kernel logs: both hosts, all seven patterns 0, `kernel_errors: false` (no
+commissioning race this run).
+
+Cells: 6 skipped (kernel), 1 failed (replay), 12 not attempted. Cell order
+confirms the skip: the 19 runnable cases start with the replay cell, so no other
+cell ran. Remedy is a bound change, not an engine change: raise `repetitions`
+(4096 -> ~8192 at the measured ~112 checkpoints/s) or lower the distributed
+`minimum_measurement_seconds` for diag1, both a reviewed matrix change.
+
+diag1 measured spend now 6.224 + 0.778 + 1.136 = **USD 8.138**; campaign
+cumulative **USD 162.20**.
+
+## diag1 fourth attempt: launchD4 (revision 096ad753, receipt ce7c6dde)
+
+One package serves D4 and the reduced next window: checkout `final-d4n1` clean
+at `096ad7536bcee1abf247346d5ecdc5fe776700b7`, package receipt `ce7c6dde…`,
+manifest `e9e5aa0d…`, binary `cb9f3c92…`, source tree `9b9db717…`, campaign
+receipt source `041dde13…`; `runtime/bin` holds kv-research, valkey-server,
+valkey-cli, valkey-benchmark. Final set hashes (13:28Z, after the
+transient two-GO write settled): `plan.json` `31af95cd…`,
+`launch-order.json` `1a7617e7…`, `requalifyD4-go.json` `f4c940ac…`,
+`01-fair_diag1_mem_1-go.json` `bb8a1ed0…`, `01-…-budget.json` `f120c9bd…`.
+The hashes of the emitted `01` and its budget changed by the pin and the
+spent update; the recorded values are the post-pin DRAFT state. Offline preflight on both GOs: checkout HEAD equals GO
+revision and clean, spec equals package spec, binary sha equals the receipt,
+qualified_package equals the receipt on four digests, `_admit_package` and the
+three admissions pass; outD4 absent; the two wheel paths exist. Both GOs DRAFT
+until launch; the amount carried was spent 162.20 and the `01` GO spec is 25
+diag1 cells with 0 skips (matrix `107fe5049560`).
+
+### requalifyD4 (2 hosts, qualification_only, 13:32-13:40Z)
+
+GO AUTHORIZED for this run only, `spent_usd` 162.20. Fleet
+`bench-c8f1f53334884183`, hosts created 13:32:24.931/13:33:04.689. End
+13:40:14Z, `{"complete": true}`, phase `qualified`, image receipt sha256
+`f3551a35…` generation 1797168970531572, object
+`runs/bench-c8f1f53334884183/qualification/image-receipt.json`, runtime
+`e9e5aa0d…` = package manifest, image id 1937849582956621267, schema 1, two
+evidence objects. Teardown: instances deleted 13:39:45.087/13:39:51.981, no
+disk, no policy, `cleanup_verified: true`, `cleanup_errors: []`, lease empty.
+Spend 847.447 s = 0.235402 h = **USD 0.774**. GO back to `DRAFT`.
+
+Pin: `pin-d4n1.sh` (FairMatrix3's reviewed set tool, run once by the operator)
+bound `image_qualification` `f3551a35…` and `config.image` = base image into
+the D4 `01` GO and the five `launchN1` GOs, then re-admitted each: ceilings
+2418, 9668, 4834, 2418, 2418, 1210, all with spent 162.20. The D4 budget
+document was then set to the measured spend 162.97 and the patched GO
+re-admitted PASS. `launchN1` was later voided by the owner (choice C) and is
+not launched.
+
+### 01-fair_diag1_mem_1: first cell completed, window aborted on monitoring
+
+GO AUTHORIZED for this run only. Unit `fair-diag1-d4` started 13:41:29Z
+(first control-log call 13:41:38.541), budget phase 13:42:25, fleet
+`bench-d4497831e3d549f0` hosts created 13:44:57.639/13:45:31.135, phase
+`pair` 13:46:20, `suite` 13:49:32. Case 0
+`q1-kernel-trace-read-poll0` (case_kind `nvmeof_stage_trace`) ran
+13:49:41.774-13:50:00.588 and its receipt is `status: completed`.
+
+At 13:50:06 the controller stopped with `monitoring failed; refusing the next
+benchmark case` (`controller-outcome.json`); the controller refused case 1. Cell count:
+**1 completed, 24 not attempted**. Unit exit 1 at 13:54:21. Teardown:
+instances deleted 13:52:47.849/13:52:49.827, policy deleted, lists empty,
+`cleanup_verified: true`, `cleanup_errors: []`, lease empty, spend receipt
+`budget/spend/bench-a9ed2e46065548c3/fleet.json` (hosts 2, host_seconds 911,
+estimated 102 cents, ceiling 2418). GO back to `DRAFT`.
+
+Root cause (third deterministic defect of the kernel-cell feature, in the
+monitor, not the engine). `campaign_monitor.finish_case` treats a completed
+non-standalone case as needing `kv_observer_snapshot_final == 1`
+(`campaign_monitor.py:893-897`), and that metric is 1 only when the selected
+`result/` directory holds `metrics.prom` (`exporter.py:63-107` via
+`campaign_exporter.benchmark_payload:2471-2476`). A probe case writes no
+`result/` at all: the case checkpoint archive holds no `result/` member, and
+the exported monitoring series show `kv_observer_snapshot_final 0` and
+`kv_observer_data_available 0` for the whole 13:49:58-13:50:05 range while
+`kv_observer_case_terminal` and `kv_observer_case_status{status="completed"}`
+turn 1 at 1797169798.353. `nvmeof_stage_trace` and `nvmeof_floor` are missing
+from `STANDALONE_CASE_KINDS` (`campaign_monitor.py:47-48`), which is the list
+the same function uses to select the terminal metric for a case with no KV
+producer. Every completed kernel cell therefore always misses the terminal
+observation, and `snapshot_export` records the gap and fails the window. The
+one-line fix is to add both case kinds to that tuple; no engine change. With
+the standalone branch the same recorded series satisfy the expression:
+`kv_observer_case_terminal` and `kv_observer_case_status{status="completed"}`
+are both 1 at scrape timestamp 1797169798.353, which is after the published
+1797169798.134, so the terminal observation would have completed on the same
+scrape. Fix sufficiency is arithmetic on the recorded series; the mechanism is
+measured.
+
+Kernel logs: host 1 all seven patterns 0; host 2 `io_error: 1`, the owner
+commissioning race again at 13:48:20.765 (`nvme2n1: no available path` twice,
+then `Buffer I/O error on dev nvme2n1, logical block 262128, async page read`),
+during target commissioning before case 0; bad page, BUG, Oops and general
+protection 0 on both. `lane_poll_unsupported_grants` is still unmeasured: no
+polled cell ran.
+
+Spend: 908.902 s = 0.252473 h = **USD 0.830**. diag1 measured spend 8.138 +
+0.774 + 0.830 = USD 9.742; campaign cumulative **USD 163.80** of the USD 390
+stop and the USD 400 cap.
+
+Set state after the window: both launchD4 GOs `DRAFT`, `launchN1` void (owner
+choice C: 102 cells, four windows, one requalification, package from c2b9f9dc
+with #329, to be handed as a new set), no bench-* resource, lease empty, week
+2026-W50 ledger effective 290,867 + the two settled windows of this set.
+
+## Reduced campaign R1: requalifyR1 and the diag1 rerun (revision 99345407)
+
+Set `launchR1`: checkout `final-r1` clean at
+`99345407077ed5c08ae35609954a08a33c3c6ce6` (monitor fix: `STANDALONE_CASE_KINDS`
+now holds `nvmeof_floor` and `nvmeof_stage_trace`; two more probe-path fixes in
+`analyze.py`/`cloud_campaign.py`), package `packageR1` receipt `5e77b150…`,
+manifest `0882477180…`, binary `f1b23d32…`, tree `b124a720…`, Valkey trio in
+`runtime/bin`. Six GOs (diag requalify + diag 01 + four reduced), all DRAFT,
+`spent_usd` 163.80, stop 390, cap 400. Offline preflight on all six: checkout
+HEAD equals GO revision and clean, spec equals package spec per root, binary
+sha equals the receipt, qualified_package equals the receipt on four digests,
+`_admit_package` and the admissions pass; outR1 absent; no bench resource;
+lease empty. `launchN1` renamed `launchN1.void` by the owner and never used.
+
+### requalifyR1 (2 hosts, qualification_only, 14:35-14:47Z)
+
+GO AUTHORIZED for this run only. Fleet `bench-612c6227094b4950`, hosts created
+14:39:14.564/14:39:50.235, deleted 14:46:38.090/14:46:41.645. `{"complete":
+true}`, phase qualified, image receipt sha256 `1fd41c51…` generation
+1797172974681621, runtime `0882477180…` = manifest, image id
+1937849582956621267, schema 1, two evidence objects. `cleanup_verified: true`,
+`cleanup_errors: []`, lease empty. Spend 854.937 s = **USD 0.780**. The runner
+reserved 807 cents for the qualification-only window (1 h), below the 2,418
+admission quote from `reservation_quote`. GO back to DRAFT.
+`pin-r1.sh` bound `1fd41c51…` into the diag 01 and the four reduced GOs and
+re-admitted them (2418, 7250, 3223, 2418, 1612).
+
+### 01-fair_diag1_mem_1: 25 of 25 cells completed, report assembly failed
+
+GO AUTHORIZED for this run only; budget document set to the measured 164.58.
+Unit `fair-diag1-r1` started 14:48:20Z, budget phase 14:49:13, fleet
+`bench-4e29f96351214a63` hosts created 14:51:37.768/14:52:12.942, pair
+14:53:08, suite 14:56:18. Every cell completed: **25 completed, 0 failed**, the
+last at 16:26:56 (`q1-put-new-s8192-c1`); progress `failed_cases: []`. All six
+kernel cells completed first, which confirms the monitor fix: no terminal
+observation gap, and the suite advanced past each probe cell.
+
+The window nevertheless ended as a failure. `cloud_controller.export` builds
+the full report through `cloud_campaign.report()`, which validates every
+focused artifact; `analyze.py:439` admits phase operations only from
+(`dataset_preload`, `export_copy`, `target_setup`, `backend_deploy`,
+`target_teardown`, `standalone_case`), while `cloud_controller.py:6408` records
+a **`prewrite`** span for every floor-write cell. The two floor-write cells
+therefore raise `ValueError('invalid phase operation')`; `export` writes
+`report-error.json` with that error and falls back to `{"complete": False,
+"report_error": …}`. `gcp_runtime.execute_campaign` (`:1156`) then reads
+`report['planned_cases']`, absent from the fallback, and raises `KeyError:
+'planned_cases'`. Unit exit 1 at 16:32:37; `results/receipt.json` status
+`incomplete`, error null, `report-error.json` holds the causal ValueError.
+
+Two fixes: add `prewrite` to the `phase_timing` allowlist in `analyze.py:438`;
+make `gcp_runtime.py:1156` read the report with `.get` (or `complete` only) so
+an export fallback cannot replace the causal error with a KeyError. Both are
+report-path defects; no engine change.
+
+What the window did produce: case checkpoints for all 25 cells, the controller
+export, and per-case receipts. Kernel logs clean on both hosts (all seven
+patterns 0, `kernel_errors: false`; no commissioning race this run).
+`lane_poll_unsupported_grants` is **0 on each of the 6 polled KV cells** (poll 4:
+read, put-new and get-many at c1 and c16); their 6 poll-0 controls also report 0,
+and the kernel probe cells expose no lane counter. Teardown verified: instances deleted 16:29:48.881/16:29:50.569,
+no disk, no policy, `cleanup_verified: true`, `cleanup_errors: []`, lease empty,
+spend receipt `budget/spend/bench-f0e7d23252304326/fleet.json` (host_seconds
+11752, estimated 1315 cents, ceiling 2418). GO back to DRAFT.
+
+Spend: 11,748.740 s = 3.263539 h = **USD 10.728**. Campaign cumulative
+164.58 + 10.728 = **USD 175.31** of the USD 390 stop and the USD 400 cap.
+
+Sequence stopped here by the owner's rule (stop on first failure). The four
+reduced windows did not run. Their GOs stay DRAFT with spent 163.80 until a
+new package carries the two report-path fixes.
+
+### R1 disposition and launchR1b
+
+Owner decision: diag1 is harvested offline from the R1 case archives (the fixed
+report over the real root completes 25/25); no diag1 rerun. #340 fixes both
+report defects (analyze `prewrite` allowlist, `gcp_runtime` report read) at SHA
+`3e6a0a89`; FairMatrix3 builds `launchR1b` with one requalification and the four
+reduced windows. The reduced windows of `launchR1` never ran.
+
+`launchR1` set hashes before the rename: `launch-order.json` `ada7816f…`,
+`diag/requalifyR1-go.json` `d45ae619…` (AUTHORIZED then DRAFT),
+`diag/01-fair_diag1_mem_1-go.json` `444848a7…`, its spec `5dc53510…`, budget
+`518ef39e…`; `reduced/01` GO `3f9dc89f…`, `reduced/02` GO `ce269b6b…`,
+`reduced/03` GO `78bc0b4b…`, `reduced/04` GO `20e023b9…`, budgets all
+`ca189561…`, `reduced/plan.json` `2db35c5f…`. The set was renamed
+`launchR1.spent` and its GOs must never be launched.
+
+Local artifacts: `outR1/01-fair_diag1_mem_1` (2.5 GiB), controller export
+`sha256 f0480b04…` equals `results/receipt.json`, 25 case archives present.
+The laptop root filesystem held only 796 MiB free when the window ended
+(907 GiB, 99% used); 14 GiB free after removing a temporary extraction. Any
+further window needs more headroom (each distributed window lands ~2.5 GiB).
+
+### R1b window 2: gcloud credentials expired mid-window (21:02Z), monitoring blind
+
+Unit `fair-r1b-w2` (2 hosts, 36 cells, deadline 23:21:16Z) started 19:20:56Z
+and is still `active` with `NRestarts=0` at 21:22Z. It completed cell 16 at
+20:56:20Z (`case_index` 16, `failed_cases: []`, 0 failed) and stalled after.
+
+At 21:02:06Z the controller's bucket polling began to fail: the unit log holds
+`credential attempt 1..22 failed; re-authenticate gcloud`
+(`outR1b/02-fair_nextreduced_mem_1.log`, 22 lines). Cause: the user credential
+refresh returns `invalid_grant`, subtype `invalid_rapt` (org reauth policy), so
+both `gcloud auth print-access-token` and the ADC file
+(`~/.config/gcloud/application_default_credentials.json`) fail. The guest
+token minted at launch (`credentials-gate.json`, issued 19:21:05Z, expire
+20:21:05Z) could no longer be renewed. First failing gcloud log:
+`~/.config/gcloud/logs/2026.12.13/22.02.06.573022.log` (CET = 21:02:06Z).
+
+Effect: the local controller sits in `gcp_runtime` mailbox wait
+("terminal response missing before deadline") and retries with a ≤60 s backoff
+until the deadline. Hosts keep their own instance-SA credentials, so cell 17
+may still complete on the host, but nothing can be read back, no progress can
+be observed, and the deadline teardown (`Compute.cleanup`) cannot run without
+credentials. The guests' own poweroff guard (`gcp_poweroff.serve_idle`,
+`poweroff_deadline`) stops the VMs at the deadline regardless; instance
+deletion then needs a working gcloud.
+
+Cannot verify at this time: instance list, progress, teardown, spend. The
+control log's last record is 19:27:33Z (launch-phase gcloud only), so
+`spend-window.py` has no delete records yet.
+
+Recovery: `gcloud auth login` then `gcloud auth application-default login` as
+`loris.tran@epfl.ch`; the unit's retry loop resumes without a restart. Window 2
+GO must then be set DRAFT after its run. Windows 3
+(`03-fair_nextreduced_kernel`, 12 cells) and 4
+(`04-fair_nextreduced_mem_native`, 42 cells) preflight cleanly except the
+quiescence checks (window 2 instance/disk/policy/lease/unit are this window's);
+both stay DRAFT and on hold until window 2 is verified.
+
+Recovery: credentials restored 21:24Z (`gcloud auth login` + ADC as
+`loris.tran@epfl.ch`); `gcloud compute instances list` shows both
+`bench-e738b8c46a0f418b-0/-1` RUNNING (skiplist-experiments TERMINATED,
+untouched). The unit's retry loop resumed with no restart. Progress at
+21:24:10Z is `case_index` 21, 0 failed, `remaining_work_seconds` 5,406: the
+hosts kept executing through the blind interval 21:02:06-21:24Z, so no cell
+was lost; the controller read the queued mailbox receipts back to back.
+
+### R1b window 2 end: 33/36 cells, one replay cell failed, teardown clean
+
+Unit `fair-r1b-w2` stopped 22:26Z (not the deadline) after the coordinator
+aborted on case index 33. Instances deleted
+`bench-e738b8c46a0f418b-0` 22:26:22.811Z and `-1` 22:26:17.571Z.
+
+Cells: 33 completed, 1 failed, 2 never attempted.
+- Failed: `fair_nextreduced_mem_1-q6-replay-k4-c8-o1-r0-4bb74d80137a2363477f`
+  (index 33).
+- Not attempted: `…-q6-replay-k4-c8-o1-r1-f5f951722fa30244f054`,
+  `…-q6-replay-k4-c8-o1-r2-c5f8d3a33de7cd40aae9`.
+- `failed_cases: []` in progress.json; the failure is a coordinator error, not
+  a recorded sample: `RuntimeError: core workload failed without an
+  unsuccessful recorded sample`, wrapped by `InfrastructureError` at
+  `cloud_controller.py:8384`.
+
+Causal error (case archive `client.log`, `/tmp/fail1` extraction today):
+`kv-research: replay measurement shorter than required minimum; finite keys
+are not reused`, then the client unit `failed, exit-code 1`. Config:
+`mainnet_replay`, `repetitions` 4096, `minimum_measurement_seconds` 15.0,
+pipeline depth 4, c8. `mainnet_replay.rs:1906` asserts
+`elapsed >= minimum_measurement_seconds`; at concurrency 8 the 4096-repetition
+trace finishes inside 15 s, and the client deliberately refuses to loop a
+finite key set. The three `q6-replay-k4-c1` cells passed at the same
+repetition count; only c8 is too fast. So the defect is the replay sizing in
+the matrix (repetitions must cover >= 15 s of work at the target concurrency),
+not the engine and not the transport.
+
+Consequence for the other windows: `04-fair_nextreduced_mem_native` carries
+the same three cells (`q6-replay-k4-c8-o1-native`, indices 39-41), so it would
+fail identically. Window 3 (kernel) carries no replay cell.
+
+Kernel logs: `kernel-logs/launcher-summary.json`, both hosts collected, all
+seven patterns 0 (bad_page, bug, general_protection, internal_error, io_error,
+nvme_reset_or_timeout, oops), `kernel_errors: false`.
+`lane_poll_unsupported_grants`: 0 on every one of the 12 polled KV cells
+(`lane-poll-check.py` over the 34 archives).
+Teardown: `cleanup_verified: true`, `cleanup_errors: []`, no `bench-*`
+instance/disk/policy, lease registry empty, only `skiplist-experiments`
+TERMINATED and the two `default-schedule-1` policies present. The channel
+error text also carries `cleanup owner_storage: initiator drain unconfirmed;
+shared owner data retained`; the data died with the instances, and the fleet
+cleanup itself proved clean.
+
+Spend: 21,895.809 host-s = USD 19.993 (`spend-window.py
+outR1b/02-fair_nextreduced_mem_1-control-log`). Campaign cumulative
+217.34 + 19.993 = **USD 237.33** of the 390 stop.
+Window 2 GO back to DRAFT. No relaunch; a remainder emit must also fix the
+replay sizing, or the same cell fails again.
+
+### R1b window 3 launch note (operator)
+
+Window 3 (`03-fair_nextreduced_kernel`, 12 kernel cells, 2 hosts) GO set to
+`spent_usd` 237.33 and launched 22:37Z after `op-window.sh check` passed.
+Two aborted starts preceded it, both costing no host time:
+1. `op-window.sh launch` with a relative GO path: the unit's working
+   directory is the repo, so `run-focused-gcp-campaign.py` could not open
+   `launchR1b/reduced/03-…-go.json` (`FileNotFoundError`).
+2. the third argument of `op-window.sh launch` is the **parent** output
+   directory (`outR1b`), not the stem directory: the helper's `mkdir -p`
+   pre-creates it, and `manual_campaign.run` then refuses with
+   `FileExistsError` on its own `out.mkdir(exist_ok=False)`. Pass
+   `/home/hybr1d/th/fc/outR1b` and use an absolute GO path.
+Leftovers of attempt 2 moved to `outR1b/03-refused-2228*`. No lease was
+taken and no instance was created by either attempt.
+
+### R1b window 3 (kernel): 12/12, clean
+
+Unit `fair-r1b-w3` launched 22:37Z (spend 237.33), fleet
+`bench-37a0a8be52b94cd9` (2 hosts), finished 23:05Z, unit exit 0,
+`{"complete": true}`. 12/12 cells completed, 0 failed, `receipt.json`
+status `completed`, error null.
+
+Kernel logs (`kernel-logs/launcher-summary.json`, observed 23:02:17Z): both
+hosts collected, all seven patterns 0, `kernel_errors: false`.
+`lane_poll_unsupported_grants`: no lane counter in the 12 cells
+(`nvmeof_floor` and `nvmeof_stage_trace` expose none; poll 0 and poll 4 both
+`grants=None`), same as the R1 diag1 probe cells.
+Teardown: `cleanup_verified: true`, `cleanup_errors: []`, no `bench-*`
+instance/disk/policy, lease registry 0 runs; instances ran
+22:39:05-23:04:47Z and 22:39:58-23:04:47Z.
+Spend: 3,030.819 host-s = USD 2.767. Campaign cumulative
+237.33 + 2.767 = **USD 240.10** of the 390 stop.
+Window 3 GO back to DRAFT.
+
+### R1b tail set: requalification and two windows launched
+
+`launchR1bTail` (revision `bb95094d`, package receipt binary `ae3554258732…`)
+carries the replay-sizing fix (#341) in all three package roots. Spend set to
+240.10 for the requalification and 240.89 for both windows.
+
+- `requalifyR1b` (unit `fair-r1b-requal-tail`): launched 23:11Z, fleet
+  `bench-2a7c427198d244a7`, complete true 23:24Z, `cleanup_verified: true`;
+  minted receipt `57e07f75c95461fb5c4d8fbc98b4bafe37ae47ecb58931b39eff89813ac041cd`
+  (generation 1797204014926935, image id 1937849582956621267, runtime
+  `210a02d9c471…`). Spend 867.168 host-s = USD 0.792; cumulative **240.89**.
+  Both campaign GOs patched with `patch-diag1.py`; the remainder GO needed
+  `arguments.config.image` set from `""` to the base image path (the known
+  gotcha), the native GO already carried it.
+- Remainder (unit `fair-r1b-tail-rem`, 2 hosts, 6 cells, skip 30, ceiling
+  1,612 cents): launched 23:24Z, fleet `bench-f099721ba59b4db2`. Admission:
+  `36 cases, runnable 6, skipped 30, spent 240.89`.
+- Native (unit `fair-r1b-tail-native`, 1 host, 42 cells, ceiling 1,612
+  cents): launched 23:24Z, fleet `bench-d1a67f49e99e421f`. Admission:
+  `42 cases, runnable 42, spent 240.89`.
+Both run concurrently: lease registry holds 2 runs, three instances. Projected
+cumulative after both: 240.89 + 16.12 + 16.12 = 273.13 at ceiling, inside the
+390 stop and the week's 319,300-cent ledger. Both GOs back to DRAFT.
+
+### R1b tail remainder: first cell refused by replay limits (0/6 cells)
+
+Unit `fair-r1b-tail-rem`, fleet `bench-f099721ba59b4db2`, launched 23:24Z and
+aborted 23:37Z on its first runnable cell (index 30,
+`fair_nextreduced_mem_1-q6-replay-k4-c1-o1-r0-e02cc3c63e75e42e6030`).
+`admission.log`: `kv-research: replay exceeds operation/key/byte limits`;
+`results/receipt.json` error: `SafetyError: typed configuration admission
+failed: configuration preflight failed (1)`. The case archive carries no
+client run and no measurement, only host start/end and the initiator-failure
+note, so the refusal happened at configuration admission.
+
+Cause: the #341 resize raised `repetitions` 4096 -> 6144 but the emitted job
+limits stayed `max_operations` 8,000,000, `max_keys` 8,000,000, `max_bytes`
+16 GiB. `mainnet_replay.rs:217` multiplies operations, keys and bytes by
+`repetitions`; at 6144 the key count is over 8M (entries = preload + members >
+8e6/6144 = 1302), so admission refuses every resized replay cell. 0 of 6
+cells ran.
+
+Teardown: `cleanup_verified: true`, `cleanup_errors: []`, both instances
+deleted (23:37:34Z / 23:37:37Z), no bench disk, no bench policy, lease registry
+back to the single native run. Spend 918.130 host-s = USD 0.838; campaign
+cumulative 240.89 + 0.838 = **USD 241.73**. Remainder GO DRAFT.
+
+Fix needed in the emitter: scale `max_keys`/`max_operations` with
+`repetitions` for replay cells (keys = entries x reps, ops = keys + reads), or
+keep repetitions under the limit and lengthen the trace.
+
+### R1b tail2: distributed replay remainder 6/6, clean
+
+`launchR1bTail2` (revision `bd950c58`, package binary `ed966e627511…`,
+manifest `abba5d89c978…`) fixes the replay admission limits. Requalification
+(unit `fair-r1b-tail2-requal`, fleet `bench-e158e58428334f2b`) complete true
+00:35Z, receipt `0effef2e7a6509ce…` (generation 1797208269883193), spend
+891.588 host-s = USD 0.814. Both workload GOs pinned; the remainder GO again
+needed `arguments.config.image` set from `""`.
+
+Distributed replay window (unit `fair-r1b-tail2-02`, fleet
+`bench-0ea049e60db545ac`, 2 hosts, 6 cells, skip 30, spent 242.54): launched
+00:36Z, complete true 01:28Z. 6/6 cells completed, 0 failed, progress
+`case_index` 35 completed; the six archives are k4 c1 r0-r2 and k4 c8 r0-r2,
+all with `repetitions` 6144, all admitted and measured. Kernel logs both hosts
+collected, all seven patterns 0. `lane_poll_unsupported_grants`: no lane
+counter in replay cells (`kind=mainnet_replay`, grants None).
+Teardown: `cleanup_verified: true`, `cleanup_errors: []`, instances deleted
+01:27:44Z / 01:27:49Z, no bench disk, its policy gone; only the running native
+window's instance/policy remain. Spend 6,055.830 host-s = USD 5.529.
+Campaign cumulative 242.54 + 5.529 = **USD 248.07** of the 390 stop.
+GO back to DRAFT.
+
+### R1b tail2: window 4 end (36 cells) and native replay 6/6
+
+Window 4 (`outR1bTail/04-fair_nextreduced_mem_native`, 1 host, fleet
+`bench-d1a67f49e99e421f`, spent 240.89, package `bb95094d`/`ae355425…`)
+ended 01:54Z exactly as predicted: 36 cells completed, then index 36
+(`q6-replay-k4-c1-o1-native-r0`) failed with `SafetyError: typed configuration
+admission failed` (the old 8,000,000-operation ceiling). 37 archives present
+(36 good + the refused cell). Kernel log host 1 collected, all seven patterns
+0. Spend 8,662.929 host-s = USD 7.910. The 36 non-replay native cells are
+harvested.
+
+Native replay remainder (`outR1bTail2/04-fair_nextreduced_mem_native`, 1 host,
+fleet `bench-a88f5301df3140ef`, spent 248.07, package `bd950c58`/`ed966e62…`)
+launched 01:38Z, complete true 01:58Z: 6/6 cells (k4 c1 and c8 native, r0-r2,
+6144 reps), 0 failed, kernel log all seven patterns 0, no lane counter
+(replay). `cleanup_verified: true`, instance deleted 01:57:22Z, no bench
+disk/policy left. Spend 1,489.284 host-s = USD 1.360.
+Campaign cumulative 248.07 + 7.910 + 1.360 = **USD 257.34** of the 390 stop.
+Both GOs DRAFT.
+
+### Parallel campaign: rehearsal 2/2 and W1 launched
+
+Set `launch-parallel2` (checkout `/home/hybr1d/th/laptop/parallel-launch` at
+`072cd33e`, package `package-parallel2`, binary `beb45bd6…`, features include
+`valkey-rdma`, runtime/bin holds the Valkey trio). First set `launch-parallel`
+was refused: no package roots, then symlinked roots
+(`cloud_package.regular()` refuses symlinks), then a package without the Valkey
+trio (`manual_campaign.py:1645`); ParallelHarness rebuilt with `valkey_rdma`
+in the build spec and hard-linked the roots.
+
+Rehearsal (unit `fair-par-rehearsal`, fleet `bench-4d5fd89e0860495a`, 2 hosts,
+spent 248.07, ceiling 807 cents): launched 01:51Z, complete true 02:12Z, 2/2
+cells, 0 failed, kernel logs all seven patterns 0, `cleanup_verified: true`,
+no bench instance/disk/policy, lease empty. Spend 1,709.176 host-s = USD
+1.561. It minted receipt `9364e2313ff7e6a5…` (generation 1797213554589511,
+image id 1937849582956621267, runtime `d08…`). Campaign cumulative
+257.34 + 1.561 = **USD 258.90**.
+
+W1 (`02-fair_parallel_dist`, 6 hosts, 6 cases) pinned to that receipt
+(`config.image` set from `""`), spent 258.90, admission
+`6 cases, runnable 6, ceiling_cents 9668`, CHECK PASS, launched 02:15Z as unit
+`fair-par-w1`. GO DRAFT.
+
+### Parallel campaign: W1 6/6, W3 launched
+
+W1 (`02-fair_parallel_dist`, 6 hosts, fleet `bench-362d805279bf4f1e`,
+launched 02:15Z with spent 258.90, ceiling 9668 cents) finished 04:48Z:
+complete true, 6/6 cells, 0 failed. Cells and host-4 windows: paper-dist-1024
+02:24:46-03:45:33, paper-dist-65536 03:45:46-04:08:13, replay-k4-c8
+04:08:28-04:14:46, replay-k4-c64 04:16:00-04:22:42, replay-k16-c8
+04:23:54-04:29:52, replay-k16-c64 04:31:06-04:38:13.
+Kernel: hosts 1-4 and 6 all seven patterns 0; host 5 (`…-4`) has io_error 2,
+the loopback commissioning class: at 03:05:25 the guest connected the
+`…p00000003-…-commission` namespace on 127.0.0.1:4427, removed the controller
+5 ms later, and two queued async readahead pages on nvme2n10/nvme2n11 failed
+with `block nvme2nX: no available path` and `Buffer I/O error … async page
+read`. No `nvme_reset_or_timeout`, no `blk_update_request`, no measured
+namespace. Recorded as a residual of the documented commissioning window (#329
+class), accepted by the owner; not a case failure.
+Lane poll: no lane counter in these cells (paper_case, mainnet_replay;
+grants None), so the counter check is vacuous for W1.
+Teardown: `cleanup_verified: true`, no bench instance/disk/policy, lease 0.
+Spend 53,094.148 host-s = USD 48.480; cumulative 258.90 + 48.480 =
+**USD 307.38**.
+
+W3 (`03-fair_parallel_native48`, 1 host, 2 cases) pinned to the rehearsal
+receipt, spent 307.38, admission `ceiling_cents 4834` (USD 48.34, the -48
+rate, verified), CHECK PASS, launched 04:52Z as unit `fair-par-w3`, host
+`bench-fb83ae7c09864c4d-0` RUNNING on `z4m-highmem-48`, spec
+`fleet_memory_mib` 362,496 with `twin_page_cache_bytes` 375,809,638,400
+(350 GiB + 4 GiB). GO DRAFT.
+
+### Replay windows: cells complete, rows classified exploratory
+
+Both replay windows (`outR1bTail2/02-fair_nextreduced_mem_1` distributed,
+`outR1bTail2/04-fair_nextreduced_mem_native`) print `complete: true`, 6/6
+cells, `failed_cases: []`, but their `results/receipt.json` says
+`status: incomplete, error: null` with `monitoring_complete: true`. Cause is
+`analysis_classifications`: all six cells in each window are `exploratory`
+with reason `no reviewed qualified peak in the planned replay memory
+admission` (source `replay_memory`). That is a review gap in the launch set,
+not a failed measurement: the cells ran and produced archives. The rows must
+be reported as exploratory, or the planned `replay_memory` peaks reviewed,
+before they enter RESULTS as measured values.
+
+### Parallel campaign: W3 (-48 native) 2/2, clean
+
+W3 (`03-fair_parallel_native48`, unit `fair-par-w3`, fleet
+`bench-fb83ae7c09864c4d`, parent run `bench-91e8dee36a854e50`, one
+`z4m-highmem-48`, launched 04:52Z with spent 307.38, ceiling 4834 cents,
+receipt `9364e231…`) finished complete true at 06:10:40Z, unit inactive
+06:14:11Z. 2/2 cells, `failed_cases: []`, `receipt.json status completed`,
+`monitoring_complete` true, `analysis_classifications` empty.
+
+Cells and workloads (paper case = fill + reopen + 60 s rows, 30 s gaps):
+- `PARN48-paper-native48-1024-r0` (fill 339.1 M entries at 753 k/s in 450 s):
+  read-c1/c4/c16/c16-r2/c16-r3/c64/c64-r2/c64-r3/c256, mix50-c1/c16/c64,
+  write-c1/c16/c64; 16 rows.
+- `PARN48-paper-native48-65536-r0` (fill 5.47 M entries at 19.5 k/s in 280 s,
+  335 GiB): read-c1/c16/c64/c256, mix50-c1/c16, write-c1/c64; 8 rows.
+  Both row sets equal the emitted matrix; no cooldown by design (page cache
+  stays warm), 60 s measured per row.
+
+Kernel: launcher and final labels both host 1, all seven patterns 0
+(`bad_page` 0, `bug` 0, `general_protection` 0, `internal_error` 0,
+`io_error` 0, `nvme_reset_or_timeout` 0, `oops` 0). Case telemetry
+`dmesg_error_lines` 1 is the boot line "Calibrating delay loop … preset
+value" (false match on `reset`), not an I/O error.
+`lane-poll-check.py`: both cases `kind=paper_case`, `grants=None`, so the
+counter check is vacuous.
+Teardown: `cleanup_verified: true`, `cleanup_errors: []`, instance deleted
+06:13:33Z, no bench instance/disk/policy, lease registry `{"runs":{}}`.
+
+Spend: 4,952.420 host-s at the -48 rate 9.861329919 USD/h = **USD 13.566**.
+`spend-window.py` used to hardcode the -16 price (it printed 4.522 for this
+-48 host). It now reads each instance's `--machine-type` and the rate from
+`machine_nanodollars_per_host_hour` in the budget document; every earlier
+(-16) window reproduces its logged figure.
+Campaign cumulative 307.38 + 13.566 = **USD 320.95** of the 400 cap
+(stop = cap).
+W3 GO DRAFT.
+
+### Parallel campaign: W2 (native -16, 10 cases) 10/10, campaign end
+
+W2 (`04-fair_parallel_native`, unit `fair-par-w2`, fleet
+`bench-8c06f4eee8294781`, parent run `bench-4a855995f8a04364`, one
+`z4m-highmem-16`, launched 06:16:54Z with spent 320.946, ceiling 1612 cents,
+receipt `9364e231…`) finished complete true: `phase complete` 08:04:42Z,
+`controller-outcome` 08:02:42Z, unit inactive 08:07:57Z, hard deadline
+10:16Z. 10/10 cells, `failed_cases: []`, `receipt status completed`,
+`monitoring_complete` true, `analysis_classifications` empty (every row
+measured).
+
+Cells:
+- `PARN-paper-native-1024-r0`: fill 338.9 M entries at 752 k/s in 450 s;
+  read-c1/c4/c16/c16-r2/c16-r3/c64/c64-r2/c64-r3/c256, mix50-c1/c16/c64,
+  write-c1/c16/c64; 15 rows, equal to the matrix.
+- `PARN-paper-native-65536-r0`: fill 5.48 M entries at 19.6 k/s in 280 s;
+  read-c1/c16/c64/c256, mix50-c1/c16, write-c1/c64; 8 rows, equal to the
+  matrix.
+- `PARRS-replay-k4-c8/c16/c32/c64` and `PARRS-replay-k16-c8/c16/c32/c64`:
+  eight replay cells, each `receipt.json status completed, error null`; one
+  archive per cell, 4,096 repetitions.
+
+Kernel: launcher and final labels host 1, all seven patterns 0. No residual
+class appeared on this host. `lane-poll-check.py`: all ten cases report
+`grants=None` (paper_case / mainnet_replay), so the lane counter check is
+vacuous.
+Teardown: `cleanup_verified: true`, `cleanup_errors: []`, instance deleted
+08:06:36Z, no bench instance/disk/policy, lease registry `{"runs":{}}`.
+
+Spend: 6,581.964 host-s at 3.287109973 USD/h (-16) = **USD 6.010**.
+Campaign cumulative 320.946 + 6.010 = **USD 326.96** of the 400 cap.
+W2 GO DRAFT. With this window the parallel campaign's W1, W3 and W2 are all
+complete; no campaign GCP resource remains (only the pre-existing
+`skiplist-experiments`, TERMINATED, untouched).

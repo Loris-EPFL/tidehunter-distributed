@@ -12,7 +12,7 @@ import matplotlib
 matplotlib.use('Agg')
 import matplotlib.pyplot as plt
 from matplotlib.text import Text
-from matplotlib.ticker import FixedLocator, NullLocator, ScalarFormatter
+from matplotlib.ticker import FixedLocator, FuncFormatter, LogLocator, NullLocator, ScalarFormatter
 
 HERE = Path(__file__).resolve().parent
 DATA = HERE / 'data'
@@ -344,6 +344,69 @@ ax.set_title('(b) Owner memory')
 ax.legend(frameon=False, loc='center right')
 save(fig, 'owners.pdf', {'data/owner-q1.csv': hash_csv('owner-q1.csv'),
                          'data/owner-memory.csv': hash_csv('owner-memory.csv')})
+
+# ------------------------------------------------------- parallel regime
+load1 = rows('par-load-1k.csv')
+load64 = rows('par-load-64k.csv')
+
+
+def curve(table, names):
+    out = []
+    for name in names:
+        row = [r for r in table if r['workload'] == name][0]
+        out.append((int(row['c']), f(row, 'dist'), f(row, 'nat16'), f(row, 'nat48')))
+    return out
+
+
+def ylabel(value, _pos=None):
+    if value >= 1e6:
+        return '%gM' % (value / 1e6)
+    if value >= 1e3:
+        return '%gk' % (value / 1e3)
+    return '%g' % value
+
+
+fig, axes = plt.subplots(2, 2, figsize=(7.1, 4.35),
+                         gridspec_kw={'wspace': 0.24, 'hspace': 0.46})
+panels = [
+    (axes[0][0], load1, ['read-c1', 'read-c4', 'read-c16', 'read-c64', 'read-c256'],
+     '(a) 1 KiB read', True, False),
+    (axes[0][1], load1, ['write-c1', 'write-c16', 'write-c64'], '(b) 1 KiB overwrite',
+     False, False),
+    (axes[1][0], load64, ['read-c1', 'read-c16', 'read-c64', 'read-c256'],
+     '(c) 64 KiB read', True, True),
+    (axes[1][1], load64, ['write-c1', 'write-c64'], '(d) 64 KiB overwrite',
+     False, True),
+]
+for ax, table, names, title, left, bottom in panels:
+    points = curve(table, names)
+    ax.plot([p[0] for p in points], [p[1] for p in points], marker='s', ms=3.5,
+            lw=1.4, color=DIST[1], label='distributed, 1+5')
+    ax.plot([p[0] for p in points], [p[2] for p in points], marker='o', ms=3.5,
+            lw=1.4, color=NATIVE, label='native, one -16')
+    ax.plot([p[0] for p in points], [p[3] for p in points], marker='^', ms=3.5,
+            lw=1.4, color='#7b1fa2', label='native, one -48')
+    ax.set_xscale('log', base=2)
+    ax.set_yscale('log')
+    ax.xaxis.set_major_locator(FixedLocator([1, 4, 16, 64, 256]))
+    ax.xaxis.set_minor_locator(NullLocator())
+    ax.xaxis.set_major_formatter(ScalarFormatter())
+    ax.set_xticks([1, 4, 16, 64, 256])
+    ax.set_xticklabels(['1', '4', '16', '64', '256'])
+    ax.yaxis.set_major_locator(LogLocator(base=10, subs=(1.0,), numticks=12))
+    ax.yaxis.set_minor_locator(NullLocator())
+    ax.yaxis.set_major_formatter(FuncFormatter(ylabel))
+    if left:
+        ax.set_ylabel('ops/s')
+    if bottom:
+        ax.set_xlabel('Callers')
+    ax.set_title(title)
+handles = axes[0][0].get_lines()
+fig.legend(handles, [h.get_label() for h in handles], loc='lower center', ncol=3,
+           frameon=False, bbox_to_anchor=(0.5, -0.01))
+fig.subplots_adjust(bottom=0.14)
+save(fig, 'parallel.pdf', {'data/par-load-1k.csv': hash_csv('par-load-1k.csv'),
+                           'data/par-load-64k.csv': hash_csv('par-load-64k.csv')})
 
 (HERE / 'evidence.json').write_text(json.dumps(MANIFEST, indent=2) + '\n')
 print('\n'.join('%s: min font %.1f pt, width %.2f in' %

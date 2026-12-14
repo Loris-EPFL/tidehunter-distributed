@@ -101,6 +101,106 @@ for name, tokens, cols in (
                 fail('%s row %s cell %d: %s != %s' % (name, line, index, got_value, want))
             checks += 1
 
+# Re-parse the GCP-fix and parallel-regime tables. Every numeric CSV cell must
+# appear in the source table block, and every block has its expected row count.
+def floats(cell):
+    cell = cell.replace(',', '').replace('\u2212', '-')
+    return [float(x) for x in re.findall(r'(?<![\d.])-?\d+(?:\.\d+)?', cell)]
+
+
+def block_span(tokens, after=0):
+    for i in range(after, len(text)):
+        line = text[i].strip()
+        if line.startswith('|') and all(t in line for t in tokens):
+            rows = []
+            j = i + 2
+            while j < len(text) and text[j].strip().startswith('|'):
+                rows.append((j + 1, [c.strip() for c in text[j].strip().strip('|').split('|')]))
+                j += 1
+            return i, rows
+    fail('source block not found: %s' % tokens)
+
+
+def check_block(name, rows, count, src_count=None):
+    global checks
+    data = read_csv(name)
+    src_count = count if src_count is None else src_count
+    if len(data) != count or len(rows) != src_count:
+        fail('%s row count %d/%d != %d/%d' % (name, len(data), len(rows), count, src_count))
+    pool = set()
+    for _, cells in rows:
+        for cell in cells:
+            pool.update(round(v, 3) for v in floats(cell))
+    for row in data:
+        for key, val in row.items():
+            if key == 'source_line' or val == '':
+                continue
+            try:
+                value = float(val)
+            except ValueError:
+                continue
+            if round(value, 3) not in pool:
+                fail('%s %s: %s not in source table' % (name, key, val))
+            checks += 1
+
+
+BLOCKS = (
+    ('gcp-poll-3r.csv', ['| Cell | Arm | Calls/s mean [min, max] | p50 µs | p99 µs | p999 µs |'], 6),
+    ('gcp-poll-diag1.csv', ['| Cell | Int. calls/s | Poll4 calls/s | Rate '], 6),
+    ('gcp-q2-8shard.csv', ['| Arm | Successes | Rejects | Realized/s |'], 4),
+    ('gcp-q5b-c16.csv', ['| Arm | Batches/s | Keys/s | p50 µs | p99 µs | Mean in flight |'], 3),
+    ('gcp-q6-concurrent.csv', ['| Backend | Total calls/s | Get p50 µs |'], 2),
+    ('gcp-pub.csv', ['| Arm | Calls/s mean [min, max] | p50 µs | p99 µs | p999 µs | Mean in flight |'], 3),
+    ('gcp-spin.csv', ['| Arm | Calls/s mean [min, max] | p50 µs | p99 µs | Mean in flight |'], 3),
+    ('gcp-q2-3r.csv', ['| Cell | Offered/s | Rejects | Realized/s mean [min, max] |'], 10),
+    ('gcp-q5-3r.csv', ['| Cell | Batches/s mean [min, max] | Keys/s |'], 4),
+    ('gcp-q6-3r.csv', ['| Cell | Total calls/s mean [min, max] | s |'], 4),
+    ('gcp-floors.csv', ['| Pattern | Mode | QD | IOPS r0 / r1 / r2 |'], 12),
+    ('gcp-trace.csv', ['| Mode | Rep | Host interval mean / p50 / p99'], 6),
+    ('par-summary.csv', ['| Point | dist 1+5 ops/s | native -16 ops/s | native -48 ops/s |'], 7),
+    ('par-fill.csv', ['| Backend | Size | Entries (fill-rate) |'], 6),
+    ('par-reopen.csv', ['| Backend | Size | Read rows s |'], 6),
+    ('par-replay.csv', ['| Backend | Depth | Callers | Calls/s |'], 12),
+    ('par-spread.csv', ['| Backend | Point | Throughput (reps 1/2/3) |'], 6),
+)
+for name, tokens, count in BLOCKS:
+    _, rows = block_span(tokens)
+    check_block(name, rows, count)
+
+# Tables that appear twice in the report: load, latency and crossover.
+for name, count in (('par-load-1k.csv', 15), ('par-lat-1k.csv', 15)):
+    tokens = (['| workload | c | dist ops/s | dist per host | dist per USD-h |']
+              if name.startswith('par-load') else ['| workload | c | dist p50 | p99 | p999 |'])
+    _, rows = block_span(tokens)
+    check_block(name, rows, count)
+for name, count in (('par-load-64k.csv', 8), ('par-lat-64k.csv', 8)):
+    tokens = (['| workload | c | dist ops/s | dist per host | dist per USD-h |']
+              if name.startswith('par-load') else ['| workload | c | dist p50 | p99 | p999 |'])
+    i, _ = block_span(tokens)
+    _, rows = block_span(tokens, i + 1)
+    check_block(name, rows, count)
+_, rows = block_span(['| workload | c | dist ops/s | -16 ops/s | -48 ops/s |'])
+check_block('par-cross.csv', rows, 23)
+_, rows = block_span(['| Window | Unit | Fleet | Hosts | Cells | Spend USD |'])
+check_block('par-windows.csv', rows[:4], 4)
+
+# The hit table is split into field and device rows by the extractor.
+_, hit_rows = block_span(['| Case | read c1 | read c16 | read c64 |'])
+check_block('par-hit.csv', hit_rows, 7, src_count=10)
+check_block('par-hit-device.csv', [r for r in hit_rows if 'device' in r[1][0]], 4,
+            src_count=4)
+
+# Footprint prose: every value quoted must be in the report or the gap analysis.
+present = ' '.join(' '.join(text).split()) + ' ' + ' '.join(
+    (EVIDENCE / 'GAPS.md').read_text().split())
+foot = read_csv('par-footprint.csv')[0]
+for key, val in foot.items():
+    if key == 'source_line' or val == '':
+        continue
+    if val not in present:
+        fail('footprint value %s = %s not in evidence' % (key, val))
+    checks += 1
+
 # Recompute every number macro from its recorded spec.
 specs = json.loads((HERE / 'numbers-spec.json').read_text())['specs']
 macros = {}
@@ -138,7 +238,14 @@ def raw_value(spec):
 
 def render(spec):
     if 'ratio' in spec:
-        return raw_value(spec['ratio'][0]) / raw_value(spec['ratio'][1])
+        num, den = spec['ratio']
+        return raw_value(num) / raw_value(den)
+    if 'delta' in spec:
+        num, den = spec['delta']
+        return raw_value(num) / raw_value(den) - 1
+    if 'diff' in spec:
+        pos, neg = spec['diff']
+        return raw_value(pos) - raw_value(neg)
     return raw_value(spec)
 
 
@@ -162,10 +269,24 @@ for spec in specs:
         fail('macro %s: %r != %r' % (key, macros[key], expected))
     checks += 1
 
-# Totals from the report.
-total_line = [line for line in text if line.startswith('| total')][0]
-if int(macros['w.cells']) != 191 or macros['w.spend'] != '154.06':
-    fail('totals mismatch')
+# Totals from the extraction manifest.
+totals = inputs['totals']
+expected = {
+    'w.cells': '{}'.format(totals['cells_total']),
+    'w.dist_cells': '{}'.format(totals['distributed_cells']),
+    'w.nat_cells': '{}'.format(totals['native_cells']),
+    'w.spend': '{:.2f}'.format(totals['spend_usd']),
+    'par.cases': '{}'.format(totals['par_cases']),
+    'par.paper_rows': '{}'.format(totals['par_paper_rows']),
+    'par.replay_cells': '{}'.format(totals['par_replay_cells']),
+    'par.spend': '{:.2f}'.format(totals['par_spend_usd']),
+    'par.campaign_spend': '{:.2f}'.format(totals['campaign_spend_usd']),
+    'par.campaign_cap': '{:.0f}'.format(totals['campaign_cap_usd']),
+}
+for key, want in expected.items():
+    if macros.get(key) != want:
+        fail('total %s: %r != %r' % (key, macros.get(key), want))
+    checks += 1
 
 # Figures: hashes, font and width limits, plotted data hashes.
 evidence = json.loads((HERE / 'evidence.json').read_text())
@@ -194,7 +315,7 @@ if '2026-12-13' not in old_text or 'Retained' not in old_text:
 pdf = HERE / 'main.pdf'
 info = subprocess.run(['pdfinfo', str(pdf)], capture_output=True, text=True, check=True).stdout
 pages = int(re.search(r'^Pages:\s+(\d+)', info, re.M).group(1))
-if not 15 <= pages <= 24:
+if not 15 <= pages <= 30:
     fail('unexpected page count %d' % pages)
 plain = subprocess.run(['pdftotext', '-layout', str(pdf), '-'],
                        capture_output=True, text=True, check=True).stdout
@@ -216,7 +337,9 @@ for key in sorted(used):
 # A few structural facts that must be present.
 for needle in ('Fair benchmark method', 'Campaign B: the unrestricted case',
                'Where the gap comes from', 'Closable items and next work',
-               'Provenance and limits', '191 cells', 'USD 154.06'):
+               'Fixes measured on GCP', 'The parallel regime',
+               'Conclusions and next steps', 'Provenance and limits',
+               '191 cells', 'USD 154.06'):
     if needle not in compact:
         fail('PDF misses: ' + needle)
 

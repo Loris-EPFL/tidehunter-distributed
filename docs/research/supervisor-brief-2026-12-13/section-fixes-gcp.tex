@@ -1,0 +1,104 @@
+\section{Fixes measured on GCP}\label{sec:gcp-fixes}
+Two windows measured the candidate fixes. diag1 ran one repetition of each
+cell; R1b ran three repetitions and reports the mean with the min-max range.
+Both use \texttt{z4m-highmem-16} hosts, kernel
+\texttt{5.14.0-687.49.1+2.1.el9\_8\_ciq.x86\_64} and a 0~B coordinator cache.
+Table~\ref{tab:gcp-fixes} pairs every control with its arm and
+Table~\ref{tab:floors} gives the kernel floors that bound the results. Values:
+\path{data/gcp-poll-3r.csv}, \path{data/gcp-poll-diag1.csv},
+\path{data/gcp-pub.csv}, \path{data/gcp-q5b-c16.csv},
+\path{data/gcp-spin.csv}, \path{data/gcp-q2-8shard.csv},
+\path{data/gcp-q2-3r.csv}, \path{data/gcp-q5-3r.csv},
+\path{data/gcp-q6-3r.csv}, \path{data/gcp-floors.csv},
+\path{data/gcp-trace.csv}; from \fairev{1726-2007} and \fairev{1550-1725}.
+
+\begin{table}[H]\centering\small\fitinput{tab-gcp-fixes.tex}
+\caption{Control against arm for each measured fix. The last column pair is API
+p50 in \us. R1b rows are means of three cases; diag1 rows are one case. The
+first seven rows hold the dataset, callers, value size and operation count
+equal inside the pair; only the named change differs. Values:
+\path{data/gcp-poll-3r.csv}, \path{data/gcp-poll-diag1.csv},
+\path{data/gcp-pub.csv}, \path{data/gcp-q5b-c16.csv},
+\path{data/gcp-spin.csv}.}
+\label{tab:gcp-fixes}
+\end{table}
+
+\subsection{Polling}
+Polling pays for scalar reads and loses for \texttt{get\_many}. Read rate rises
+from \N{fix.poll_read_int} to \N{fix.poll_read_poll} calls/s
+(\N{fix.poll_read_gain}\%) and p50 falls from \N{fix.poll_read_p50_int} to
+\N{fix.poll_read_p50_poll}~\us\ over three repetitions. \texttt{get\_many}-32
+falls from \N{fix.poll_gm_int} to \N{fix.poll_gm_poll} calls/s
+(\N{fix.poll_gm_gain}\%), and its p50 and p99 rise. diag1 repeats the split at
+16 callers: read rises from \N{fix.poll_read16_int} to
+\N{fix.poll_read16_poll} calls/s and \texttt{get\_many} falls from
+\N{fix.poll_gm16_int} to \N{fix.poll_gm16_poll} calls/s
+(\N{fix.poll_gm16_gain}\%). diag1 also holds the only put pair:
+\N{fix.poll_put_int} to \N{fix.poll_put_poll} calls/s
+(\N{fix.poll_put_gain}\%), p50 \N{fix.poll_put_p50_int} to
+\N{fix.poll_put_p50_poll}~\us. That arm also enables polled writes and a larger
+coordinator read allowance, so the diag1 deltas are not poll-queue-only. The
+result is a scalar-read default, not a global one.
+
+\subsection{Parallel publication}
+At 36 callers with five owners the P arm gives \N{fix.pub_gain}\% more calls/s:
+\N{fix.pub_parallel} against \N{fix.pub_serial}, and p99
+\N{fix.pub_p99_parallel} against \N{fix.pub_p99_serial}~\us. At 16 callers it
+gives \N{fix.pub16_gain}\% (\N{fix.pub16_parallel} against
+\N{fix.pub16_serial} batches/s). It stays \N{fix.pub_nat_ratio} times below
+native at c36. Only \texttt{parallel\_publication} and
+\texttt{publication\_defer\_finalize} differ in either pair; the engine default
+is true, so the control is an explicit false. The c16 gain is small because the
+publisher is not the c16 bottleneck.
+
+\subsection{Hand-off spin}
+The inbox spin at 20~\us\ with ack spin 0 changes nothing:
+\N{fix.spin_arm} against \N{fix.spin_control} calls/s (\N{fix.spin_gain}\%),
+p50 \N{fix.spin_p50_arm} against \N{fix.spin_p50_control}~\us, and CPU/op
+\N{fix.spin_cpu_arm} against \N{fix.spin_cpu_control}~\us. The per-arm spread
+of 1.9--3.4\% is larger than every difference, and the ranges overlap. The
+desktop gain (+44\% at c16) does not reproduce. Do not enable the arm.
+
+\subsection{Capacity, batch and replay}
+Q2 with 16 callers in 8 shards realizes \N{fix.q2_dist_read} reads/s and
+\N{fix.q2_dist_put} puts/s at \N{fix.q2_dist_read_inflight} and
+\N{fix.q2_dist_put_inflight} of 16 calls in flight. Native realizes
+\N{fix.q2_nat_read} of 800{,}000 offered reads. Every distributed arm in R1b
+sits at 15.20--\N{fix.q2_inflight_max} in flight, so these rates are
+16-in-flight values, not engine ceilings. Five owners raise the read rate
+\N{fix.q2_5o_gain_400}\% at 400{,}000 offered reads and
+\N{fix.q2_5o_gain_800}\% at 800{,}000. Q5 batch 32 at c16 gives
+\N{fix.q5_c16_dist} against \N{fix.q5_c16_nat} batches/s (native
+\N{fix.q5_c16_nat_ratio} times) at \N{fix.q5_c16_inflight} calls in flight. The
+concurrent-get replay at depth 4 gives \N{fix.q6r_c8_dist} against
+\N{fix.q6r_c8_nat} calls/s at c8, \N{fix.q6r_c8_ratio} times native, with a
+distributed get p99 of \N{fix.q6r_get_p99_c8}~\us. The gain is bought with that
+tail.
+
+\subsection{Kernel floors and the stage trace}
+One fio job over four io queues reads 4~KiB at
+\N{fix.floor_read_qd1_int_iops_lo}--\N{fix.floor_read_qd1_int_iops_hi}~IOPS at
+QD1 with interrupt completions and at
+\N{fix.floor_read_qd1_poll_iops_lo}--\N{fix.floor_read_qd1_poll_iops_hi}~IOPS
+with polling; the QD4 and QD16 ceiling is
+\N{fix.floor_read_ceiling_lo}--\N{fix.floor_read_ceiling_hi}~IOPS in both
+modes. The trace puts the target stage at
+\N{fix.trace_target_lo}--\N{fix.trace_target_hi}~\us\ and the initiator stage
+at \N{fix.trace_host_int_lo}--\N{fix.trace_host_int_hi}~\us\ (interrupt) or
+\N{fix.trace_host_poll_lo}--\N{fix.trace_host_poll_hi}~\us\ (polled). The
+engine therefore adds \N{fix.read_engine_int}~\us\ above the interrupt QD1
+floor and \N{fix.read_residual_lo}--\N{fix.read_residual_hi}~\us\ above the
+polled r1/r2 floor. Use r1/r2: the r0 polled QD1 point is 19.1\% above them and
+comes from another package revision. The target is 1~\us, so a target
+completion-context change can save under 1~\us. The write floor at QD1 is
+\N{fix.floor_write_qd1_int_p50_lo}--\N{fix.floor_write_qd1_int_p50_hi}~\us\
+with interrupts and \N{fix.floor_write_qd1_poll_p50}~\us\ with polling.
+
+\begin{table}[H]\centering\small\fitinput{tab-floors.tex}
+\caption{Kernel floors for one fio job over four io queues, 4~KiB, target file
+page-cache hot. r1 and r2 are the three-repetition window; the qd1 polled r0
+point (11.7~\us) is an outlier from another package revision and is not used.
+Write rows are buffered target-page-cache writes, not SSD floors. Values:
+\path{data/gcp-floors.csv}, from \fairev{1935-1961}.}
+\label{tab:floors}
+\end{table}

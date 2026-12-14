@@ -39,10 +39,16 @@ cap. The campaign ran \N{w.cells} cells ({\N{w.dist_cells}} distributed,
 \path{evidence/RESULTS.md}, which in turn cites the case receipts. The
 distributed arm is one coordinator and one, two or five owner hosts; the native
 arm is one process on one host of the same type. Both acknowledge at the page
-cache with replication factor one (RF1). Section~\ref{sec:method} gives the
-method, Section~\ref{sec:results} the results, Section~\ref{sec:gap} the gap
-explanation, Section~\ref{sec:fixes} the engine and harness defects fixed to
-make the campaign valid, and Section~\ref{sec:next} the closable items, and Section~\ref{sec:defects} the open defects and the next window.
+cache with replication factor one (RF1). Later windows add the fixes measured on
+GCP and the parallel regime at 349--360~GB; the campaign total is
+USD \N{par.campaign_spend} of the USD \N{par.campaign_cap} cap.
+Section~\ref{sec:method} gives the method, Section~\ref{sec:results} the fair
+results, Section~\ref{sec:parallel} the parallel regime,
+Section~\ref{sec:gap} the gap explanation, Section~\ref{sec:fixes} the defects
+fixed, Section~\ref{sec:gcp-fixes} the fixes measured on GCP,
+Section~\ref{sec:next} the earlier closable items, Section~\ref{sec:defects} the
+open defects, and Section~\ref{sec:conclusions} the updated conclusions and next
+steps.
 
 \begin{center}\small
 \begin{tabular}{llrrrr}\toprule
@@ -126,6 +132,14 @@ of payload), so the owner peaks at the cap and reads reach the device. At two
 and five owners the same preload peaks at \N{own.peak_w2}~GiB and
 \N{own.peak_w3_low}--\N{own.peak_w3_high}~GiB with zero device reads per read.
 That is a layout effect (4~KiB frame padding), not a separate engine version.
+\item \textbf{The parallel regime settles the scale-out question.} At
+349--360~GB the fleet beats one -16 host per operation at five 64~KiB points
+(up to \N{par.ratio_over64k_c64}) and never per host or per dollar (best
+\N{par.usdh_best_16}). One -48 host beats the fleet at 17 of 19 points. The
+1~KiB read plateaus at \N{par.dist_read1k_c64}~ops/s because the value layout
+inflates the owner footprint: \N{par.fits_pct}\% of it fits the cache and
+\N{par.cap_miss} of reads miss. Section~\ref{sec:parallel} gives the load
+curves; Section~\ref{sec:gcp-fixes} gives the fixes measured on GCP.
 \end{enumerate}
 \endgroup
 
@@ -133,10 +147,13 @@ That is a layout effect (4~KiB frame padding), not a separate engine version.
 \input{section-method.tex}
 \input{section-campaignb.tex}
 \input{section-results.tex}
+\input{section-parallel.tex}
 \input{section-gap.tex}
 \input{section-packdiff.tex}
 \input{section-fixes.tex}
+\input{section-fixes-gcp.tex}
 \input{section-next.tex}
 \input{section-defects.tex}
+\input{section-conclusions.tex}
 \input{section-provenance.tex}
 \end{document}

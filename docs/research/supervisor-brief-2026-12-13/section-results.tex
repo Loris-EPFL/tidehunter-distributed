@@ -5,7 +5,7 @@ Section~\ref{sec:method}. Ratios divide native by distributed for the same shape
 and value size. The native arm is three repetitions (\texttt{o1}, \texttt{o2},
 \texttt{o5}) of one configuration; each repetition is shown with the distributed
 window of the same label. The repetition spread is at most 1.05 times in rate
-and 0.3~\us\ in p50 \fairev{1263-1287}.
+and 0.3~\us\ in p50 \fairev{1265-1289}.
 
 \subsection{Q1: service cost at one caller}\label{sec:q1}
 \begin{figure}[H]\centering
@@ -14,7 +14,7 @@ and 0.3~\us\ in p50 \fairev{1263-1287}.
 the ratio is largest at 64~B and falls as the value grows; it is
 \N{q1.read8_ratio_min}--\N{q1.read8_ratio_max} at 8~KiB. (b) At 1~KiB the ratio
 falls with owner count for reads and \texttt{get\_many}, while the put ratio
-stays near four. Values: \path{data/q1-rate.csv}, from \fairev{780-810}.}
+stays near four. Values: \path{data/q1-rate.csv}, from \fairev{782-812}.}
 \label{fig:q1-ratio}
 \end{figure}
 
@@ -22,7 +22,7 @@ stays near four. Values: \path{data/q1-rate.csv}, from \fairev{780-810}.}
 \caption{Rate at one caller. Native is \texttt{o1}; the other two repetitions
 move the rate by at most 1.05 times. Distributed columns are one and five owners
 (windows 1 and 3). Ratios are native divided by distributed. Values:
-\path{data/q1-rate.csv}, from \fairev{780-810}.}
+\path{data/q1-rate.csv}, from \fairev{782-812}.}
 \label{tab:q1-rate}
 \end{table}
 
@@ -30,7 +30,7 @@ move the rate by at most 1.05 times. Distributed columns are one and five owners
 \caption{API p50/p99 in \us\ at one caller (native \texttt{o1}, distributed one
 and five owners). Native has no queueing; distributed includes the coordinator,
 one network round trip to the owner and the owner page-cache read. Values:
-\path{data/q1-latency.csv}, from \fairev{811-841}.}
+\path{data/q1-latency.csv}, from \fairev{813-843}.}
 \label{tab:q1-latency}
 \end{table}
 
@@ -48,7 +48,7 @@ The tail separates the two arms more than the median. Native p99 is at most
 the one-owner 64~B--1~KiB cells, where the preload fills the 16~GiB cgroup and
 the reads reach the device (Section~\ref{sec:memory}). At two and five owners
 the same uniform reads have p99 35.1--38.6~\us, because the preload is split and
-the target page cache serves every read \fairev{1108-1142}.
+the target page cache serves every read \fairev{1110-1144}.
 
 Puts are \N{q1.put_ratio_min}--\N{q1.put_ratio_max} times faster on native.
 Distributed put p50 is \N{q1.dist_put_p50_min}--\N{q1.dist_put_p50_max}~\us\
@@ -74,7 +74,7 @@ the dotted line is the offered rate. (b) API p99 on a log scale. Native and
 distributed coincide at 10k and 50k offered; they separate at 100k, where
 distributed rejects calls. Response p99 is 1.89--2.02~ms on both arms and is the
 generator's scheduling floor, not engine time. Values: \path{data/q2-read.csv},
-from \fairev{842-857}.}
+from \fairev{844-859}.}
 \label{fig:q2}
 \end{figure}
 
@@ -82,7 +82,7 @@ from \fairev{842-857}.}
 \caption{Read ladder. Native row is \texttt{o1}; the \texttt{o5} repetition
 gives the same conclusion. ``Rej.'' counts rejected arrivals out of 6{,}000{,}000
 at 100k. Distributed response p99 is 1.92--2.02~ms, native 1.89--1.97~ms.
-Values: \path{data/q2-read.csv}, from \fairev{842-857}.}
+Values: \path{data/q2-read.csv}, from \fairev{844-859}.}
 \label{tab:q2-read}
 \end{table}
 
@@ -109,14 +109,14 @@ unmeasured. Distributed runs 3.6--3.7 operations in flight of an eight-caller
 ceiling of 211k reads/s and 182k puts/s; native runs 0.27--0.4 of about 2M/s
 (\path{evidence/GAPS.md} \S3.1). A 100k cell with 4--8 client shards is the
 confirming experiment. The 1~ms target fails on every row of both arms because
-the generator's own scheduling p99 is about 1.9~ms \fairev{1382-1399}; it is not
+the generator's own scheduling p99 is about 1.9~ms \fairev{1384-1401}; it is not
 an engine comparison and this brief does not use it as one.
 
 \begin{table}[H]\centering\small\fitinput{tab-q2-put.tex}
 \caption{Put ladder, 64~B values, window 1 distributed (the only distributed put
 ladder). Native is \texttt{o1}. The 28 rejections at 10{,}000 offered/s put the
 distributed capacity below the lowest rung; native passes 5~ms at 10{,}000.
-Values: \path{data/q2-put.csv}, from \fairev{858-867}.}
+Values: \path{data/q2-put.csv}, from \fairev{860-869}.}
 \label{tab:q2-put}
 \end{table}
 
@@ -134,7 +134,7 @@ the distributed put is both slower and has less headroom.
 \caption{Batch calls, 1{,}000{,}000 keys per cell, closed loop. W1 is the
 one-owner distributed arm. Native keeps rising to 16 callers; distributed
 saturates near 10.9k batches/s (batch 32) and 1.6k (batch 256). Values:
-\path{data/q5.csv}, from \fairev{980-994}.}
+\path{data/q5.csv}, from \fairev{982-996}.}
 \label{tab:q5}
 \end{table}
 Batch throughput is \N{q5.ratio_min}--\N{q5.ratio_max} times higher on native.
@@ -153,7 +153,7 @@ at one owner, so the owner effect on batch shape is unmeasured.
 (a) Total operations per second. (b) Commit API p50. Distributed is flat across
 pipeline depth; native gains from depth 1 to 2 and then flattens. Every row is
 \texttt{exploratory}; the native gate is 5~s and the distributed window 60~s.
-Values: \path{data/q6.csv}, from \fairev{995-1015}.}
+Values: \path{data/q6.csv}, from \fairev{997-1017}.}
 \label{fig:q6}
 \end{figure}
 
@@ -161,7 +161,7 @@ Values: \path{data/q6.csv}, from \fairev{995-1015}.}
 \caption{Sui replay. Each depth has three native repetitions paired with the
 distributed window of the same label. Ratio is native divided by distributed.
 Commit p50 and get p50 in \us. Values: \path{data/q6.csv}, from
-\fairev{995-1015}.}
+\fairev{997-1017}.}
 \label{tab:q6}
 \end{table}
 Native replays \N{q6.ratio_min}--\N{q6.ratio_max} times faster than
@@ -250,7 +250,7 @@ callers fill the page.
 Reads gain once and then plateau; puts stay flat; \texttt{get\_many} keeps
 gaining. (b) Peak owner memory against the 16~GiB cap; whiskers are the range
 over cells, not a confidence interval. Values: \path{data/owner-q1.csv} and
-\path{data/owner-memory.csv}, from \fairev{676-750}.}
+\path{data/owner-memory.csv}, from \fairev{678-752}.}
 \label{fig:owners}
 \end{figure}
 
@@ -258,7 +258,7 @@ over cells, not a confidence interval. Values: \path{data/owner-q1.csv} and
 \caption{Owner scaling at 1~KiB, one caller. Gains divide by the one-owner rate.
 Peak is over all owners and all Q1 read cells of the value band; the five-owner
 entry is a range. Values: \path{data/owner-q1.csv},
-\path{data/owner-memory.csv}, from \fairev{676-750}.}
+\path{data/owner-memory.csv}, from \fairev{678-752}.}
 \label{tab:owners}
 \end{table}
 Two owners raise the uniform 1~KiB read rate
@@ -286,7 +286,7 @@ and the pipeline, not by owner count.
 \caption{Preload layout at measurement start. ``Leased'' is the owner extent;
 ``Frame'' is bytes per frame; ``Payload'' is keys times value size. The 16~GiB
 figure is the cgroup cap, not host RAM (119.4~GiB). Values:
-\path{data/preload.csv}, from \fairev{751-775}.}
+\path{data/preload.csv}, from \fairev{753-777}.}
 \label{tab:preload}
 \end{table}
 The distributed preload is a 4~KiB block layout. At one owner the 64~B, 512~B and
@@ -295,7 +295,7 @@ The distributed preload is a 4~KiB block layout. At one owner the 64~B, 512~B an
 payload. The owner peaks at the 16~GiB cap, and those cells make 0.024--0.292
 device reads per read. At two owners the same preload peaks at
 \N{own.peak_w2}~GiB; at five, \N{own.peak_w3_low}--\N{own.peak_w3_high}~GiB.
-Both make zero device reads per read \fairev{751-775}.
+Both make zero device reads per read \fairev{753-777}.
 
 The 8~KiB cells lease 6.00~GiB in 12{,}288~B frames: 8~KiB of payload plus one
 4~KiB frame block. They peak at \N{own.peak8_w1}~GiB at one owner,
@@ -311,4 +311,4 @@ device bytes this is 17.37 against 65.46 at 64~B (native 3.8 times lower,
 consistent with 4~KiB padding) and 6.20 against 4.09 at 1~KiB (native 1.5 times
 higher because of preallocation). The 64.00 lease factor is a different quantity
 from a logical WAL ratio and is not a 38-times write-reduction claim
-\fairev{868-878}.
+\fairev{870-880}.

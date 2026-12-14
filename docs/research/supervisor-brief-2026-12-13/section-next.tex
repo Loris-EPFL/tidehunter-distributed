@@ -6,28 +6,38 @@ is \inference. The old \texttt{read\_lanes} 8 idea is closed: campaign B measure
 980~\us. \texttt{io\_queues} 4 gave 1.9 times there, and this campaign already
 runs it.
 
-\small\setlength{\tabcolsep}{3pt}
-\begin{tabular}{L{.03\linewidth}L{.20\linewidth}L{.22\linewidth}L{.31\linewidth}L{.15\linewidth}}\toprule
+\begin{table}[t]\centering\footnotesize
+\setlength{\tabcolsep}{3pt}
+\begin{tabular}{L{.03\linewidth}L{.19\linewidth}L{.21\linewidth}L{.31\linewidth}L{.15\linewidth}}\toprule
 \# & Item & Expected gain & Evidence & Confirmation\\\midrule
-1 & Concurrent get dispatch in the Q6 harness & 2.8 times on Q6 & 0.985 operations in flight at every depth; the serial get stream is 72.3~s of 73.8~s & Desktop replay with 8 client shards; then one GCP cell, about USD 3\\[4pt]
-2 & Parallel publication (P arm) against D at 36 callers & 2.07 times at c36; small at 16 & Campaign B P 202{,}708 against D 97{,}932 puts/s at c36; \texttt{parallel\_publication=false} in every fair cell & Desktop profile at c36 (free); campaign B already measured P\\[4pt]
-3 & Read and put capacity at 16 and 36 callers with 4--8 client shards & None; it measures the engine ceiling, which is unmeasured & Q2 rejects on both sides with one shard; campaign B 311{,}502 reads/s and 443{,}333 puts/s at c8 & Desktop c32/c36 cell (free); one GCP 100k rung cell, about USD 3\\[4pt]
-4 & Pack the single-value frame and the preload layout & One-owner read point 18{,}542.6 to about 30{,}000/s, p99 113.7 to about 38~\us; no read gain for random keys; no batch-write gain & Lease 17.0 to 1.0~GiB at 64~B; SSD \N{pack.ssd_off_64} to \N{pack.ssd_on_64}; batch frame already 1.027 times payload & Desktop Q1 put and read with pack (free); one GCP one-owner read cell, 2 hosts\\[4pt]
-5 & Frame-write size sweep at c16 & Explains 52 to 694~\us; up to 1.5--2 times if the c16 frame path is the cause & 5.8, 12.9 and 2.3~\us\ per 4~KiB block at 36.9~KB, 173~KiB and 1.23~MB; \texttt{leased\_flush\_ns}=0 and \texttt{sync}=None at the native tier & Desktop profile-put with 37~KB, 173~KiB and 1.23~MB frames (free)\\[4pt]
-6 & Native 8~KiB put memory budget & Removes a cap-induced tail at the tightest native cell & Native peak 15.25--15.26~GiB of a 16~GiB cap & Desktop native 8~KiB put with a 24~GiB cap (free)\\[4pt]
-7 & Initiator polled completions (\texttt{poll\_queues} above 0) & About 5~\us\ off the read completion and 5--11~\us\ off the write completion; 1.1--1.3 times & Campaign ran \texttt{poll\_queues}=0 (\path{live_connect.rs}:120-121; \path{live_io.rs}:147,151). Run 8 context: 4~KiB read 8.12--8.29~\us\ polled against 13.47--14.06 event; send 12.6 against 23.7. run 10 context: busy 21.96 against adaptive 27.56 & One GCP Q1 read and put cell with \texttt{poll\_queues} 4 and the IOPOLL ring, about USD 2\\[4pt]
-8 & Target completion context and workqueue hops & Unknown until \texttt{KERNEL-PATH.md} lands & Target writes into the page cache with \texttt{buffered\_io=1} (\path{live_target.rs}:863); one completion context per queue & \path{KERNEL-PATH.md} pending; then one GCP cell, about USD 3\\[4pt]
+1 & Concurrent get dispatch in the Q6 harness & 2.8 times on Q6 & 0.985 operations in flight at every depth; the serial get stream is 72.3~s of 73.8~s & Desktop replay with 8 client shards; then one GCP cell, about USD 3\\
+2 & Parallel publication (P arm) against D at 36 callers & 2.07 times at c36; small at 16 & Campaign B P 202{,}708 against D 97{,}932 puts/s at c36; \texttt{parallel\_publication=false} in every fair cell & Desktop profile at c36 (free); campaign B already measured P\\
+3 & Read and put capacity at 16 and 36 callers with 4--8 client shards & None; it measures the engine ceiling, which is unmeasured & Q2 rejects on both sides with one shard; campaign B 311{,}502 reads/s and 443{,}333 puts/s at c8 & Desktop c32/c36 cell (free); one GCP 100k rung cell, about USD 3\\
+4 & Pack the single-value frame and the preload layout & One-owner read point 18{,}542.6 to about 30{,}000/s, p99 113.7 to about 38~\us; no read gain for random keys; no batch-write gain & Lease 17.0 to 1.0~GiB at 64~B; SSD \N{pack.ssd_off_64} to \N{pack.ssd_on_64}; batch frame already 1.027 times payload & Desktop Q1 put and read with pack (free); one GCP one-owner read cell, 2 hosts\\
+5 & Frame-write size sweep at c16 & Explains 52 to 694~\us; up to 1.5--2 times if the c16 frame path is the cause & 5.8, 12.9 and 2.3~\us\ per 4~KiB block at 36.9~KB, 173~KiB and 1.23~MB; \texttt{leased\_flush\_ns}=0 and \texttt{sync}=None at the native tier & Desktop profile-put with 37~KB, 173~KiB and 1.23~MB frames (free)\\
+6 & Native 8~KiB put memory budget & Removes a cap-induced tail at the tightest native cell & Native peak 15.25--15.26~GiB of a 16~GiB cap & Desktop native 8~KiB put with a 24~GiB cap (free)\\
+7 & Initiator polled completions (\texttt{poll\_queues} above 0) & About 5~\us\ off the read completion and 5--11~\us\ off the write completion; 1.1--1.3 times & Campaign ran \texttt{poll\_queues}=0 (\path{live_connect.rs}:120-121; \path{live_io.rs}:147,151). Run 8 context: 4~KiB read 8.12--8.29~\us\ polled against 13.47--14.06 event; send 12.6 against 23.7. run 10 context: busy 21.96 against adaptive 27.56 & One GCP Q1 read and put cell with \texttt{poll\_queues} 4 and the IOPOLL ring, about USD 2\\
+8 & Target completion context and workqueue hops & Unknown until \texttt{KERNEL-PATH.md} lands & Target writes into the page cache with \texttt{buffered\_io=1} (\path{live_target.rs}:863); one completion context per queue & \path{KERNEL-PATH.md} pending; then one GCP cell, about USD 3\\
 9 & Two-sided userspace owner RPC that reads the owner page cache & About 1.1--1.5 times at 1~KiB in memory; cold SSD gains nothing & Run 8/run 10 context, older engine and placement, not option D rows: 1~KiB c1 memory owner verbs RPC 37.53~\us\ against kernel buffered 42.09 and TCP 46.47; run 10 busy-poll 21.96 against TCP 33.16--33.58; cold 108.89--122.55 on every path (\path{evidence/GAPS.md} \S1.1) & One GCP host pair, two-sided RPC at 1~KiB and 4~KiB, about USD 1\\\bottomrule
 \end{tabular}
-\normalsize
+\caption{Closable items after the fair campaign. Items 1--6 are harness,
+configuration and layout; items 7--9 are the userspace path. The confirmation
+column is the planned test, not its state.}
+\label{tab:closable}
+\end{table}
+
+Table~\ref{tab:closable} records the planned confirmation, not its state. diag1 and R1b ran
+the confirmation for items 1, 2, 3, 7 and 8; Section~\ref{sec:gcp-fixes}
+reports the values. Items 4, 5, 6 and 9 stay open; Section~\ref{sec:conclusions}
+gives the updated ranking.
 
 Items 7--9 are the userspace path, in three separable steps rather than one
 rewrite. A one-sided RDMA read cannot use the owner page cache: its pages are
 evictable, so they are not pinned or registered. The path must therefore keep a
 two-sided owner RPC that copies from the page cache, while polling completions on
 the initiator and shortening the target's completion path. Run 10 measured the
-two-sided RPC at 1~KiB c1: p50 \textbf{27.5--27.6~\us\ adaptive} and
-\textbf{21.8--22.0~\us\ Busy} (owner and coordinator spin in user space), against the
+two-sided RPC at 1~KiB c1. Its p50 is \textbf{27.5--27.6~\us} adaptive and
+\textbf{21.8--22.0~\us} busy (owner and coordinator spin in user space), against the
 current \N{gap.read_cq_5o}~\us\ kernel NVMe-oF completion wait and
 33.2--33.6~\us\ for trusted TCP. Polling recovers about 6~\us; it does not
 recover the approximately 19~\us\ between the completion wait and the verbs round
@@ -48,7 +58,8 @@ because the batch frame is already 1.027 times its payload.
 The read unit is 4~KiB per block by namespace construction
 (\texttt{LIVE\_BLOCK\_SIZE}, \path{group.rs}:33), and
 \texttt{plan\_reads} merges only ranges that touch
-(\path{tidehunter/src/distributed/nvmeof/live\_io.rs}:972-1006). A scalar read
+(\path{tidehunter/src/distributed/nvmeof/}\allowbreak
+\path{live\_io.rs}:972-1006). A scalar read
 is one block under either layout. A 512~B namespace export would lower the read
 unit (local://ParLeased.md \S14.1); it is untested and would change the wire and
 persisted format. Do not expect packing to reduce read bytes.

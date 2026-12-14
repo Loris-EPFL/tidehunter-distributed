@@ -1,6 +1,7 @@
 \section{Open defects and the next window}\label{sec:defects}
-The fair campaign answered its questions, but six defects or limitations remain.
-None invalidates a reported row; each limits what the next window can claim.
+The fair campaign answered its questions, but six defects or limitations were
+found. diag1, R1b and the parallel regime bound two of them; four stay open. None
+invalidates a reported row; each limits what the next window can claim.
 
 \begin{enumerate}[itemsep=2pt]
 \item \textbf{Counters.} The exporter divides \texttt{leased\_seal\_members} by
@@ -18,23 +19,24 @@ graceful SIGINT path that hands the window to the guest controller
 \texttt{dmesg\_error\_lines} counter stayed at 1 from host-0 start to end and did
 not grow, but the campaign did not collect full kernel logs per host. A device
 or nvmet fault that does not change that counter would be invisible.
-\item \textbf{Q2 client shards.} Every open-loop cell runs one client shard
-(\texttt{client\_shards=1}). At 100{,}000 offered/s both arms reject, so the
-ladder measures a client limit, not an engine ceiling. The engine ceiling is
-unmeasured; Section~\ref{sec:next} item 3 is the confirming experiment.
+\item \textbf{Q2 client shards.} The fair-campaign ladder runs one client
+shard (\texttt{client\_shards=1}) and both arms reject at 100{,}000 offered/s.
+diag1 and R1b use 16 callers in 8 shards; every distributed arm then sits at
+15.20--15.76 of 16 calls in flight, so those rates are 16-in-flight values, not
+engine ceilings. The ceiling above 16 in flight stays unmeasured.
 \item \textbf{Equal caps.} Per cgroup the 16~GiB cap is equal, but native has one
 cgroup and distributed has a coordinator plus one cgroup per owner. The next
 window should use one 24~GiB total value-cache budget per arm: 24~GiB for native,
 and 24~GiB split across the coordinator and owners.
-\item \textbf{Repetitions.} The campaign has one repetition per distributed cell
-and three native repetitions for Q1 and the 10~k Q2 point. No run-to-run
-interval exists for distributed. The next window should run three repetitions
-per cell.
+\item \textbf{Repetitions.} The fair campaign has one repetition per
+distributed cell; R1b has three per cell and reports min-max ranges. The
+parallel regime has one repetition per point, so its 1~KiB and 64~KiB c1/c16
+ratios are provisional.
 \end{enumerate}
 
-\textbf{Next window.} It is planned and awaits approval. Its scope is the six
-items above plus the two cheap engine measurements: the Q6 replay with a
-concurrent get dispatcher and the P arm against D at 36 callers. No fleet is
-launched and no cell is booked. Until that approval, the 19-page PDF is the
-final deliverable and every number in it remains a one-repetition, one-shard,
-16~GiB-per-cgroup measurement.
+\textbf{Next window.} It ran: diag1 measured the polling, publication, spin,
+capacity and Q6 cells, and R1b repeated the surviving ones three times. Section
+9 reports those values. The parallel regime then measured 349--360~GB of data
+against one -16 and one -48 host. Section 12 ranks what remains open. Every
+number from the fair campaign is still a one-repetition, 16~GiB-per-cgroup
+measurement unless it names R1b.

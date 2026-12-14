@@ -79,7 +79,15 @@ TABLES = {name: rows(name) for name in (
     'q6.csv', 'pack.csv', 'owner-q1.csv', 'owner-memory.csv', 'preload.csv',
     'windows.csv', 'campaignb-results.csv', 'campaignb-kv.csv',
     'campaignb-memory.csv', 'owner-pack.csv', 'pack-pairs.csv',
-    'gap-decomposition.csv', 'floors.csv')}
+    'gap-decomposition.csv', 'floors.csv', 'gcp-poll-diag1.csv',
+    'gcp-poll-3r.csv', 'gcp-q2-8shard.csv', 'gcp-q5b-c16.csv',
+    'gcp-q6-concurrent.csv', 'gcp-pub.csv', 'gcp-spin.csv',
+    'gcp-spin-cpu.csv', 'gcp-q2-3r.csv', 'gcp-q5-3r.csv', 'gcp-q6-3r.csv',
+    'gcp-floors.csv', 'gcp-trace.csv', 'par-windows.csv', 'par-summary.csv',
+    'par-fill.csv', 'par-reopen.csv', 'par-load-1k.csv', 'par-load-64k.csv',
+    'par-lat-1k.csv', 'par-lat-64k.csv', 'par-cross.csv', 'par-hit.csv',
+    'par-hit-device.csv', 'par-footprint.csv', 'par-replay.csv',
+    'par-spread.csv')}
 
 READ_B = [64, 512, 1024]
 ALL_B = [64, 512, 1024, 8192]
@@ -401,6 +409,559 @@ SPECS = [
          'cols': ['native_api'], 'agg': 'first'}], 'fmt': '{:.1f}'},
 ]
 
+# ------------------------------------------------- GCP fixes and parallel regime
+
+
+def picker(file, where, col, agg='first'):
+    return {'file': file, 'where': where, 'cols': [col], 'agg': agg}
+
+
+def macro(key, file, where, col, **kw):
+    spec = {'key': key}
+    spec.update(picker(file, where, col))
+    spec.update(kw)
+    return spec
+
+
+def pair(key, kind, first, second, **kw):
+    spec = {'key': key, kind: [picker(*first), picker(*second)]}
+    spec.update(kw)
+    return spec
+
+
+SPECS += [
+    # Polling, three repetitions (one owner).
+    macro('fix.poll_read_int', 'gcp-poll-3r.csv',
+          {'cell': 'read 1 KiB c1', 'arm': 'interrupt'}, 'rate_mean',
+          fmt='{:.1f}', group=True),
+    macro('fix.poll_read_poll', 'gcp-poll-3r.csv',
+          {'cell': 'read 1 KiB c1', 'arm': 'live_poll_queues 2'}, 'rate_mean',
+          fmt='{:.1f}', group=True),
+    macro('fix.poll_read_nat', 'gcp-poll-3r.csv',
+          {'cell': 'read 1 KiB c1', 'arm': 'native'}, 'rate_mean',
+          fmt='{:.1f}', group=True),
+    macro('fix.poll_read_p50_int', 'gcp-poll-3r.csv',
+          {'cell': 'read 1 KiB c1', 'arm': 'interrupt'}, 'p50', fmt='{:.1f}'),
+    macro('fix.poll_read_p50_poll', 'gcp-poll-3r.csv',
+          {'cell': 'read 1 KiB c1', 'arm': 'live_poll_queues 2'}, 'p50', fmt='{:.1f}'),
+    macro('fix.poll_read_p99_int', 'gcp-poll-3r.csv',
+          {'cell': 'read 1 KiB c1', 'arm': 'interrupt'}, 'p99', fmt='{:.1f}'),
+    macro('fix.poll_read_p99_poll', 'gcp-poll-3r.csv',
+          {'cell': 'read 1 KiB c1', 'arm': 'live_poll_queues 2'}, 'p99', fmt='{:.1f}'),
+    macro('fix.poll_read_p999_poll', 'gcp-poll-3r.csv',
+          {'cell': 'read 1 KiB c1', 'arm': 'live_poll_queues 2'}, 'p999', fmt='{:.1f}'),
+    pair('fix.poll_read_gain', 'delta',
+         ('gcp-poll-3r.csv', {'cell': 'read 1 KiB c1', 'arm': 'live_poll_queues 2'}, 'rate_mean'),
+         ('gcp-poll-3r.csv', {'cell': 'read 1 KiB c1', 'arm': 'interrupt'}, 'rate_mean'),
+         scale=100, fmt='{:+.1f}'),
+    macro('fix.poll_gm_int', 'gcp-poll-3r.csv',
+          {'cell': 'get_many-32, 64 B, c1', 'arm': 'interrupt'}, 'rate_mean',
+          fmt='{:.1f}', group=True),
+    macro('fix.poll_gm_poll', 'gcp-poll-3r.csv',
+          {'cell': 'get_many-32, 64 B, c1', 'arm': 'live_poll_queues 4'}, 'rate_mean',
+          fmt='{:.1f}', group=True),
+    pair('fix.poll_gm_gain', 'delta',
+         ('gcp-poll-3r.csv', {'cell': 'get_many-32, 64 B, c1', 'arm': 'live_poll_queues 4'}, 'rate_mean'),
+         ('gcp-poll-3r.csv', {'cell': 'get_many-32, 64 B, c1', 'arm': 'interrupt'}, 'rate_mean'),
+         scale=100, fmt='{:+.1f}'),
+    macro('fix.poll_gm_p50_int', 'gcp-poll-3r.csv',
+          {'cell': 'get_many-32, 64 B, c1', 'arm': 'interrupt'}, 'p50', fmt='{:.1f}'),
+    macro('fix.poll_gm_p50_poll', 'gcp-poll-3r.csv',
+          {'cell': 'get_many-32, 64 B, c1', 'arm': 'live_poll_queues 4'}, 'p50', fmt='{:.1f}'),
+    macro('fix.poll_gm_p99_poll', 'gcp-poll-3r.csv',
+          {'cell': 'get_many-32, 64 B, c1', 'arm': 'live_poll_queues 4'}, 'p99', fmt='{:.1f}'),
+    macro('fix.poll_gm_nat', 'gcp-poll-3r.csv',
+          {'cell': 'get_many-32, 64 B, c1', 'arm': 'native'}, 'rate_mean',
+          fmt='{:.1f}', group=True),
+    # Polling, diag1 (one repetition, one owner).
+    macro('fix.poll_put_int', 'gcp-poll-diag1.csv', {'cell': 'put 1 KiB c1'}, 'int_rate',
+          fmt='{:.1f}', group=True),
+    macro('fix.poll_put_poll', 'gcp-poll-diag1.csv', {'cell': 'put 1 KiB c1'}, 'poll_rate',
+          fmt='{:.1f}', group=True),
+    macro('fix.poll_put_p50_int', 'gcp-poll-diag1.csv', {'cell': 'put 1 KiB c1'}, 'int_p50',
+          fmt='{:.1f}'),
+    macro('fix.poll_put_p50_poll', 'gcp-poll-diag1.csv', {'cell': 'put 1 KiB c1'}, 'poll_p50',
+          fmt='{:.1f}'),
+    pair('fix.poll_put_gain', 'delta',
+         ('gcp-poll-diag1.csv', {'cell': 'put 1 KiB c1'}, 'poll_rate'),
+         ('gcp-poll-diag1.csv', {'cell': 'put 1 KiB c1'}, 'int_rate'),
+         scale=100, fmt='{:+.1f}'),
+    macro('fix.poll_read16_int', 'gcp-poll-diag1.csv', {'cell': 'read 1 KiB c16'}, 'int_rate',
+          fmt='{:.1f}', group=True),
+    macro('fix.poll_read16_poll', 'gcp-poll-diag1.csv', {'cell': 'read 1 KiB c16'}, 'poll_rate',
+          fmt='{:.1f}', group=True),
+    macro('fix.poll_gm16_int', 'gcp-poll-diag1.csv', {'cell': 'get_many-32 c16'}, 'int_rate',
+          fmt='{:.1f}', group=True),
+    macro('fix.poll_gm16_poll', 'gcp-poll-diag1.csv', {'cell': 'get_many-32 c16'}, 'poll_rate',
+          fmt='{:.1f}', group=True),
+    macro('fix.poll_gm16_p50_int', 'gcp-poll-diag1.csv', {'cell': 'get_many-32 c16'}, 'int_p50',
+          fmt='{:.1f}'),
+    pair('fix.poll_gm16_gain', 'delta',
+         ('gcp-poll-diag1.csv', {'cell': 'get_many-32 c16'}, 'poll_rate'),
+         ('gcp-poll-diag1.csv', {'cell': 'get_many-32 c16'}, 'int_rate'),
+         scale=100, fmt='{:+.1f}'),
+    # Parallel publication at 36 callers, five owners (three repetitions).
+    macro('fix.pub_serial', 'gcp-pub.csv', {'arm': 'serial publication'}, 'rate_mean',
+          fmt='{:.1f}', group=True),
+    macro('fix.pub_parallel', 'gcp-pub.csv', {'arm': 'parallel publication'}, 'rate_mean',
+          fmt='{:.1f}', group=True),
+    macro('fix.pub_nat', 'gcp-pub.csv', {'arm': 'native'}, 'rate_mean',
+          fmt='{:.1f}', group=True),
+    pair('fix.pub_gain', 'delta',
+         ('gcp-pub.csv', {'arm': 'parallel publication'}, 'rate_mean'),
+         ('gcp-pub.csv', {'arm': 'serial publication'}, 'rate_mean'),
+         scale=100, fmt='{:+.1f}'),
+    macro('fix.pub_p50_serial', 'gcp-pub.csv', {'arm': 'serial publication'}, 'p50', fmt='{:.1f}'),
+    macro('fix.pub_p50_parallel', 'gcp-pub.csv', {'arm': 'parallel publication'}, 'p50', fmt='{:.1f}'),
+    macro('fix.pub_p99_serial', 'gcp-pub.csv', {'arm': 'serial publication'}, 'p99', fmt='{:.1f}'),
+    macro('fix.pub_p99_parallel', 'gcp-pub.csv', {'arm': 'parallel publication'}, 'p99', fmt='{:.1f}'),
+    pair('fix.pub_nat_ratio', 'ratio',
+         ('gcp-pub.csv', {'arm': 'native'}, 'rate_mean'),
+         ('gcp-pub.csv', {'arm': 'parallel publication'}, 'rate_mean'),
+         fmt='{:.2f}'),
+    # Parallel publication at 16 callers, batch 32 (diag1).
+    macro('fix.pub16_serial', 'gcp-q5b-c16.csv', {'arm': 'serial publication'}, 'batches_s',
+          fmt='{:.1f}', group=True),
+    macro('fix.pub16_parallel', 'gcp-q5b-c16.csv', {'arm': 'parallel publication'}, 'batches_s',
+          fmt='{:.1f}', group=True),
+    macro('fix.pub16_nat', 'gcp-q5b-c16.csv', {'arm': 'native'}, 'batches_s',
+          fmt='{:.1f}', group=True),
+    pair('fix.pub16_gain', 'delta',
+         ('gcp-q5b-c16.csv', {'arm': 'parallel publication'}, 'batches_s'),
+         ('gcp-q5b-c16.csv', {'arm': 'serial publication'}, 'batches_s'),
+         scale=100, fmt='{:+.1f}'),
+    macro('fix.pub16_p50_serial', 'gcp-q5b-c16.csv', {'arm': 'serial publication'}, 'p50',
+          fmt='{:.1f}'),
+    macro('fix.pub16_p50_parallel', 'gcp-q5b-c16.csv', {'arm': 'parallel publication'}, 'p50',
+          fmt='{:.1f}'),
+    # Hand-off spin at 16 callers (three repetitions).
+    macro('fix.spin_control', 'gcp-spin.csv', {'arm': 'control (live_poll_queues 0)'},
+          'rate_mean', fmt='{:.1f}', group=True),
+    macro('fix.spin_arm', 'gcp-spin.csv', {'arm': 'inbox_spin_us 20, ack_spin_us 0'},
+          'rate_mean', fmt='{:.1f}', group=True),
+    macro('fix.spin_nat', 'gcp-spin.csv', {'arm': 'native'}, 'rate_mean',
+          fmt='{:.1f}', group=True),
+    pair('fix.spin_gain', 'delta',
+         ('gcp-spin.csv', {'arm': 'inbox_spin_us 20, ack_spin_us 0'}, 'rate_mean'),
+         ('gcp-spin.csv', {'arm': 'control (live_poll_queues 0)'}, 'rate_mean'),
+         scale=100, fmt='{:+.1f}'),
+    macro('fix.spin_p50_control', 'gcp-spin.csv', {'arm': 'control (live_poll_queues 0)'},
+          'p50', fmt='{:.1f}'),
+    macro('fix.spin_p50_arm', 'gcp-spin.csv', {'arm': 'inbox_spin_us 20, ack_spin_us 0'},
+          'p50', fmt='{:.1f}'),
+    macro('fix.spin_cpu_control', 'gcp-spin-cpu.csv',
+          {'arm': 'control, live_poll_queues 0'}, 'cpu_mean', fmt='{:.2f}'),
+    macro('fix.spin_cpu_arm', 'gcp-spin-cpu.csv', {'arm': 'inbox_spin_us 20'},
+          'cpu_mean', fmt='{:.2f}'),
+    # Q2 at 8 client shards, diag1.
+    macro('fix.q2_dist_read', 'gcp-q2-8shard.csv', {'arm': 'dist read 1 KiB'}, 'realized',
+          fmt='{:.1f}', group=True),
+    macro('fix.q2_dist_put', 'gcp-q2-8shard.csv', {'arm': 'dist put 64 B'}, 'realized',
+          fmt='{:.1f}', group=True),
+    macro('fix.q2_nat_read', 'gcp-q2-8shard.csv', {'arm': 'native read 1 KiB'}, 'realized',
+          fmt='{:.1f}', group=True),
+    macro('fix.q2_nat_put', 'gcp-q2-8shard.csv', {'arm': 'native put 64 B'}, 'realized',
+          fmt='{:.1f}', group=True),
+    macro('fix.q2_dist_read_inflight', 'gcp-q2-8shard.csv', {'arm': 'dist read 1 KiB'},
+          'inflight', fmt='{:.2f}'),
+    macro('fix.q2_dist_put_inflight', 'gcp-q2-8shard.csv', {'arm': 'dist put 64 B'},
+          'inflight', fmt='{:.2f}'),
+    macro('fix.q2_dist_read_p50', 'gcp-q2-8shard.csv', {'arm': 'dist read 1 KiB'},
+          'p50', fmt='{:.1f}'),
+    macro('fix.q2_dist_put_p50', 'gcp-q2-8shard.csv', {'arm': 'dist put 64 B'},
+          'p50', fmt='{:.1f}'),
+    # Q2 with 8 shards, 400,000 and 800,000 offered (three repetitions).
+    macro('fix.q2_1o_400', 'gcp-q2-3r.csv',
+          {'cell': 'read 1 KiB, 1 owner', 'offered': 400000}, 'realized_mean',
+          fmt='{:.1f}', group=True),
+    macro('fix.q2_1o_800', 'gcp-q2-3r.csv',
+          {'cell': 'read 1 KiB, 1 owner', 'offered': 800000}, 'realized_mean',
+          fmt='{:.1f}', group=True),
+    macro('fix.q2_5o_400', 'gcp-q2-3r.csv',
+          {'cell': 'read 1 KiB, 5 owners', 'offered': 400000}, 'realized_mean',
+          fmt='{:.1f}', group=True),
+    macro('fix.q2_5o_800', 'gcp-q2-3r.csv',
+          {'cell': 'read 1 KiB, 5 owners', 'offered': 800000}, 'realized_mean',
+          fmt='{:.1f}', group=True),
+    pair('fix.q2_5o_gain_400', 'delta',
+         ('gcp-q2-3r.csv', {'cell': 'read 1 KiB, 5 owners', 'offered': 400000}, 'realized_mean'),
+         ('gcp-q2-3r.csv', {'cell': 'read 1 KiB, 1 owner', 'offered': 400000}, 'realized_mean'),
+         scale=100, fmt='{:+.1f}'),
+    pair('fix.q2_5o_gain_800', 'delta',
+         ('gcp-q2-3r.csv', {'cell': 'read 1 KiB, 5 owners', 'offered': 800000}, 'realized_mean'),
+         ('gcp-q2-3r.csv', {'cell': 'read 1 KiB, 1 owner', 'offered': 800000}, 'realized_mean'),
+         scale=100, fmt='{:+.1f}'),
+    macro('fix.q2_put5_400', 'gcp-q2-3r.csv',
+          {'cell': 'put-new 64 B, 5 owners', 'offered': 400000}, 'realized_mean',
+          fmt='{:.1f}', group=True),
+    macro('fix.q2_put5_800', 'gcp-q2-3r.csv',
+          {'cell': 'put-new 64 B, 5 owners', 'offered': 800000}, 'realized_mean',
+          fmt='{:.1f}', group=True),
+    macro('fix.q2_inflight_max', 'gcp-q2-3r.csv',
+          {'cell': 'put-new 64 B, 5 owners', 'offered': 800000}, 'inflight', fmt='{:.2f}'),
+    macro('fix.q2_nat_read_800', 'gcp-q2-3r.csv',
+          {'cell': 'read 1 KiB, native', 'offered': 800000}, 'realized_mean',
+          fmt='{:.1f}', group=True),
+    # Q5 put_batch 32 (three repetitions, one owner).
+    macro('fix.q5_c1_dist', 'gcp-q5-3r.csv', {'cell': 'distributed c1'}, 'batches_mean',
+          fmt='{:.1f}', group=True),
+    macro('fix.q5_c1_nat', 'gcp-q5-3r.csv', {'cell': 'native c1'}, 'batches_mean',
+          fmt='{:.1f}', group=True),
+    macro('fix.q5_c16_dist', 'gcp-q5-3r.csv', {'cell': 'distributed c16'}, 'batches_mean',
+          fmt='{:.1f}', group=True),
+    macro('fix.q5_c16_nat', 'gcp-q5-3r.csv', {'cell': 'native c16'}, 'batches_mean',
+          fmt='{:.1f}', group=True),
+    pair('fix.q5_c16_nat_ratio', 'ratio',
+         ('gcp-q5-3r.csv', {'cell': 'native c16'}, 'batches_mean'),
+         ('gcp-q5-3r.csv', {'cell': 'distributed c16'}, 'batches_mean'),
+         fmt='{:.2f}'),
+    macro('fix.q5_c16_inflight', 'gcp-q5-3r.csv', {'cell': 'distributed c16'}, 'inflight',
+          fmt='{:.2f}'),
+    # Q6 concurrent get, diag1.
+    macro('fix.q6_dist', 'gcp-q6-concurrent.csv', {'backend': 'distributed'}, 'total_calls_s',
+          fmt='{:.1f}', group=True),
+    macro('fix.q6_nat', 'gcp-q6-concurrent.csv', {'backend': 'native'}, 'total_calls_s',
+          fmt='{:.1f}', group=True),
+    pair('fix.q6_ratio', 'ratio',
+         ('gcp-q6-concurrent.csv', {'backend': 'native'}, 'total_calls_s'),
+         ('gcp-q6-concurrent.csv', {'backend': 'distributed'}, 'total_calls_s'),
+         fmt='{:.2f}'),
+    macro('fix.q6_get_dist', 'gcp-q6-concurrent.csv', {'backend': 'distributed'}, 'get_p50',
+          fmt='{:.1f}'),
+    macro('fix.q6_get_nat', 'gcp-q6-concurrent.csv', {'backend': 'native'}, 'get_p50',
+          fmt='{:.1f}'),
+    macro('fix.q6_commit_dist', 'gcp-q6-concurrent.csv', {'backend': 'distributed'},
+          'commit_p50', fmt='{:.1f}'),
+    macro('fix.q6_inflight', 'gcp-q6-concurrent.csv', {'backend': 'distributed'}, 'inflight',
+          fmt='{:.2f}'),
+    # Q6 depth 4, 6,144 repetitions (three repetitions).
+    macro('fix.q6r_c1_dist', 'gcp-q6-3r.csv', {'cell': 'c1 distributed'}, 'calls_mean',
+          fmt='{:.1f}', group=True),
+    macro('fix.q6r_c1_nat', 'gcp-q6-3r.csv', {'cell': 'c1 native'}, 'calls_mean',
+          fmt='{:.1f}', group=True),
+    macro('fix.q6r_c8_dist', 'gcp-q6-3r.csv', {'cell': 'c8 distributed'}, 'calls_mean',
+          fmt='{:.1f}', group=True),
+    macro('fix.q6r_c8_nat', 'gcp-q6-3r.csv', {'cell': 'c8 native'}, 'calls_mean',
+          fmt='{:.1f}', group=True),
+    pair('fix.q6r_c1_ratio', 'ratio',
+         ('gcp-q6-3r.csv', {'cell': 'c1 native'}, 'calls_mean'),
+         ('gcp-q6-3r.csv', {'cell': 'c1 distributed'}, 'calls_mean'), fmt='{:.2f}'),
+    pair('fix.q6r_c8_ratio', 'ratio',
+         ('gcp-q6-3r.csv', {'cell': 'c8 native'}, 'calls_mean'),
+         ('gcp-q6-3r.csv', {'cell': 'c8 distributed'}, 'calls_mean'), fmt='{:.2f}'),
+    pair('fix.q6r_scale_dist', 'ratio',
+         ('gcp-q6-3r.csv', {'cell': 'c8 distributed'}, 'calls_mean'),
+         ('gcp-q6-3r.csv', {'cell': 'c1 distributed'}, 'calls_mean'), fmt='{:.2f}'),
+    macro('fix.q6r_get_p99_c8', 'gcp-q6-3r.csv', {'cell': 'c8 distributed'}, 'get_p99',
+          fmt='{:.1f}'),
+    macro('fix.q6r_get_p50_c1', 'gcp-q6-3r.csv', {'cell': 'c1 distributed'}, 'get_p50',
+          fmt='{:.1f}'),
+    # Kernel floors, r1 and r2 (three repetitions with r0 in the table).
+    macro('fix.floor_read_qd1_int_iops_lo', 'gcp-floors.csv',
+          {'pattern': 'read', 'mode': 'interrupt', 'qd': 1}, 'iops_r1',
+          fmt='{:.1f}', group=True),
+    macro('fix.floor_read_qd1_int_iops_hi', 'gcp-floors.csv',
+          {'pattern': 'read', 'mode': 'interrupt', 'qd': 1}, 'iops_r2',
+          fmt='{:.1f}', group=True),
+    macro('fix.floor_read_qd1_int_p50', 'gcp-floors.csv',
+          {'pattern': 'read', 'mode': 'interrupt', 'qd': 1}, 'p50_r1', fmt='{:.1f}'),
+    macro('fix.floor_read_qd1_poll_iops_lo', 'gcp-floors.csv',
+          {'pattern': 'read', 'mode': 'polled', 'qd': 1}, 'iops_r1',
+          fmt='{:.1f}', group=True),
+    macro('fix.floor_read_qd1_poll_iops_hi', 'gcp-floors.csv',
+          {'pattern': 'read', 'mode': 'polled', 'qd': 1}, 'iops_r2',
+          fmt='{:.1f}', group=True),
+    macro('fix.floor_read_qd1_poll_p50_lo', 'gcp-floors.csv',
+          {'pattern': 'read', 'mode': 'polled', 'qd': 1}, 'p50_r1', fmt='{:.1f}'),
+    macro('fix.floor_read_qd1_poll_p50_hi', 'gcp-floors.csv',
+          {'pattern': 'read', 'mode': 'polled', 'qd': 1}, 'p50_r2', fmt='{:.1f}'),
+    {'key': 'fix.floor_read_ceiling_lo', 'file': 'gcp-floors.csv',
+     'where': {'pattern': 'read'}, 'where_in': {'qd': [4, 16]},
+     'cols': ['iops_r1', 'iops_r2'], 'agg': 'min', 'fmt': '{:.1f}', 'group': True},
+    {'key': 'fix.floor_read_ceiling_hi', 'file': 'gcp-floors.csv',
+     'where': {'pattern': 'read'}, 'where_in': {'qd': [4, 16]},
+     'cols': ['iops_r1', 'iops_r2'], 'agg': 'max', 'fmt': '{:.1f}', 'group': True},
+    macro('fix.floor_write_qd1_int_p50_lo', 'gcp-floors.csv',
+          {'pattern': 'write', 'mode': 'interrupt', 'qd': 1}, 'p50_r2', fmt='{:.1f}'),
+    macro('fix.floor_write_qd1_int_p50_hi', 'gcp-floors.csv',
+          {'pattern': 'write', 'mode': 'interrupt', 'qd': 1}, 'p50_r1', fmt='{:.1f}'),
+    macro('fix.floor_write_qd1_poll_p50', 'gcp-floors.csv',
+          {'pattern': 'write', 'mode': 'polled', 'qd': 1}, 'p50_r1', fmt='{:.1f}'),
+    macro('fix.trace_host_int_lo', 'gcp-trace.csv', {'mode': 'interrupt'}, 'host_mean',
+          agg='min', where_in={'rep': ['r1', 'r2']}, fmt='{:.1f}'),
+    macro('fix.trace_host_int_hi', 'gcp-trace.csv', {'mode': 'interrupt'}, 'host_mean',
+          agg='max', where_in={'rep': ['r1', 'r2']}, fmt='{:.1f}'),
+    macro('fix.trace_host_poll_lo', 'gcp-trace.csv', {'mode': 'polled'}, 'host_mean',
+          agg='min', where_in={'rep': ['r1', 'r2']}, fmt='{:.1f}'),
+    macro('fix.trace_host_poll_hi', 'gcp-trace.csv', {'mode': 'polled'}, 'host_mean',
+          agg='max', where_in={'rep': ['r1', 'r2']}, fmt='{:.1f}'),
+    macro('fix.trace_target_lo', 'gcp-trace.csv', {'mode': 'interrupt'}, 'target_mean',
+          agg='min', where_in={'rep': ['r1', 'r2']}, fmt='{:.2f}'),
+    macro('fix.trace_target_hi', 'gcp-trace.csv', {'mode': 'interrupt'}, 'target_mean',
+          agg='max', where_in={'rep': ['r1', 'r2']}, fmt='{:.2f}'),
+    pair('fix.read_engine_int', 'diff',
+         ('gcp-poll-diag1.csv', {'cell': 'read 1 KiB c1'}, 'int_p50'),
+         ('gcp-floors.csv', {'pattern': 'read', 'mode': 'interrupt', 'qd': 1}, 'p50_r1'),
+         fmt='{:.2f}'),
+    pair('fix.read_residual_lo', 'diff',
+         ('gcp-poll-diag1.csv', {'cell': 'read 1 KiB c1'}, 'poll_p50'),
+         ('gcp-floors.csv', {'pattern': 'read', 'mode': 'polled', 'qd': 1}, 'p50_r2'),
+         fmt='{:.2f}'),
+    pair('fix.read_residual_hi', 'diff',
+         ('gcp-poll-diag1.csv', {'cell': 'read 1 KiB c1'}, 'poll_p50'),
+         ('gcp-floors.csv', {'pattern': 'read', 'mode': 'polled', 'qd': 1}, 'p50_r1'),
+         fmt='{:.2f}'),
+    # Parallel regime: throughput, per-host and per-dollar ratios.
+    macro('par.dist_read64k_c64', 'par-cross.csv', {'workload': '64 KiB read c64'}, 'dist',
+          fmt='{:.1f}', group=True),
+    macro('par.nat16_read64k_c64', 'par-cross.csv', {'workload': '64 KiB read c64'}, 'nat16',
+          fmt='{:.1f}', group=True),
+    macro('par.nat48_read64k_c64', 'par-cross.csv', {'workload': '64 KiB read c64'}, 'nat48',
+          fmt='{:.1f}', group=True),
+    macro('par.ratio_read64k_c64', 'par-cross.csv', {'workload': '64 KiB read c64'}, 'dist_16',
+          fmt='{:.3f}'),
+    macro('par.ratio48_read64k_c64', 'par-cross.csv', {'workload': '64 KiB read c64'}, 'dist_48',
+          fmt='{:.3f}'),
+    macro('par.dist_over64k_c64', 'par-cross.csv', {'workload': '64 KiB write c64'}, 'dist',
+          fmt='{:.1f}', group=True),
+    macro('par.nat16_over64k_c64', 'par-cross.csv', {'workload': '64 KiB write c64'}, 'nat16',
+          fmt='{:.1f}', group=True),
+    macro('par.nat48_over64k_c64', 'par-cross.csv', {'workload': '64 KiB write c64'}, 'nat48',
+          fmt='{:.1f}', group=True),
+    macro('par.ratio_over64k_c64', 'par-cross.csv', {'workload': '64 KiB write c64'}, 'dist_16',
+          fmt='{:.3f}'),
+    macro('par.ratio48_over64k_c64', 'par-cross.csv', {'workload': '64 KiB write c64'}, 'dist_48',
+          fmt='{:.3f}'),
+    macro('par.dist_mix64k_c16', 'par-cross.csv', {'workload': '64 KiB mix50 c16'}, 'dist',
+          fmt='{:.1f}', group=True),
+    macro('par.nat16_mix64k_c16', 'par-cross.csv', {'workload': '64 KiB mix50 c16'}, 'nat16',
+          fmt='{:.1f}', group=True),
+    macro('par.nat48_mix64k_c16', 'par-cross.csv', {'workload': '64 KiB mix50 c16'}, 'nat48',
+          fmt='{:.1f}', group=True),
+    macro('par.ratio_mix64k_c16', 'par-cross.csv', {'workload': '64 KiB mix50 c16'}, 'dist_16',
+          fmt='{:.3f}'),
+    macro('par.ratio48_mix64k_c16', 'par-cross.csv', {'workload': '64 KiB mix50 c16'}, 'dist_48',
+          fmt='{:.3f}'),
+    macro('par.dist_read1k_c64', 'par-cross.csv', {'workload': '1 KiB read c64'}, 'dist',
+          fmt='{:.1f}', group=True),
+    macro('par.nat16_read1k_c64', 'par-cross.csv', {'workload': '1 KiB read c64'}, 'nat16',
+          fmt='{:.1f}', group=True),
+    macro('par.nat48_read1k_c64', 'par-cross.csv', {'workload': '1 KiB read c64'}, 'nat48',
+          fmt='{:.1f}', group=True),
+    macro('par.ratio_read1k_c64', 'par-cross.csv', {'workload': '1 KiB read c64'}, 'dist_16',
+          fmt='{:.3f}'),
+    macro('par.ratio48_read1k_c64', 'par-cross.csv', {'workload': '1 KiB read c64'}, 'dist_48',
+          fmt='{:.3f}'),
+    macro('par.dist_read1k_c16', 'par-cross.csv', {'workload': '1 KiB read c16'}, 'dist',
+          fmt='{:.1f}', group=True),
+    macro('par.nat16_read1k_c16', 'par-cross.csv', {'workload': '1 KiB read c16'}, 'nat16',
+          fmt='{:.1f}', group=True),
+    macro('par.dist_read1k_c256', 'par-cross.csv', {'workload': '1 KiB read c256'}, 'dist',
+          fmt='{:.1f}', group=True),
+    macro('par.nat16_read1k_c256', 'par-cross.csv', {'workload': '1 KiB read c256'}, 'nat16',
+          fmt='{:.1f}', group=True),
+    macro('par.ratio_read1k_c256', 'par-cross.csv', {'workload': '1 KiB read c256'}, 'dist_16',
+          fmt='{:.3f}'),
+    macro('par.dist_write1k_c64', 'par-cross.csv', {'workload': '1 KiB write c64'}, 'dist',
+          fmt='{:.1f}', group=True),
+    macro('par.nat16_write1k_c64', 'par-cross.csv', {'workload': '1 KiB write c64'}, 'nat16',
+          fmt='{:.1f}', group=True),
+    macro('par.ratio_write1k_c64', 'par-cross.csv', {'workload': '1 KiB write c64'}, 'dist_16',
+          fmt='{:.3f}'),
+    pair('par.read1k_gain_c16_c64', 'delta',
+         ('par-cross.csv', {'workload': '1 KiB read c64'}, 'dist'),
+         ('par-cross.csv', {'workload': '1 KiB read c16'}, 'dist'),
+         scale=100, fmt='{:+.1f}'),
+    pair('par.read1k_drop_c64_c256', 'delta',
+         ('par-cross.csv', {'workload': '1 KiB read c256'}, 'dist'),
+         ('par-cross.csv', {'workload': '1 KiB read c64'}, 'dist'),
+         scale=100, fmt='{:+.1f}'),
+    macro('par.read1k_p50_c16', 'par-lat-1k.csv', {'workload': 'read-c16'}, 'dist_p50',
+          fmt='{:.0f}'),
+    macro('par.read1k_p50_c64', 'par-lat-1k.csv', {'workload': 'read-c64'}, 'dist_p50',
+          fmt='{:.0f}'),
+    macro('par.read1k_p50_c256', 'par-lat-1k.csv', {'workload': 'read-c256'}, 'dist_p50',
+          fmt='{:.0f}', group=True),
+    macro('par.usdh_best_16', 'par-cross.csv', {'workload': '64 KiB write c64'},
+          'dist_host_16', fmt='{:.3f}'),
+    macro('par.usdh_best_48', 'par-cross.csv', {'workload': '64 KiB write c64'},
+          'dist_usdh_48', fmt='{:.3f}'),
+    macro('par.usdh_mix_48', 'par-cross.csv', {'workload': '64 KiB mix50 c16'},
+          'dist_usdh_48', fmt='{:.3f}'),
+    macro('par.usdh_worst_16', 'par-cross.csv', {'workload': '1 KiB read c256'},
+          'dist_host_16', fmt='{:.3f}'),
+    macro('par.dist_read64k_c256', 'par-cross.csv', {'workload': '64 KiB read c256'}, 'dist',
+          fmt='{:.1f}', group=True),
+    macro('par.nat16_read64k_c256', 'par-cross.csv', {'workload': '64 KiB read c256'}, 'nat16',
+          fmt='{:.1f}', group=True),
+    macro('par.ratio_read64k_c256', 'par-cross.csv', {'workload': '64 KiB read c256'}, 'dist_16',
+          fmt='{:.3f}'),
+    macro('par.ratio_read64k_c1', 'par-cross.csv', {'workload': '64 KiB read c1'}, 'dist_16',
+          fmt='{:.3f}'),
+    macro('par.ratio_read64k_c16', 'par-cross.csv', {'workload': '64 KiB read c16'}, 'dist_16',
+          fmt='{:.3f}'),
+    macro('par.p99_mix64k_dist', 'par-lat-64k.csv', {'workload': 'mix50-c16'}, 'dist_p99',
+          fmt='{:.0f}', group=True),
+    macro('par.p99_mix64k_48', 'par-lat-64k.csv', {'workload': 'mix50-c16'}, 'n48_p99',
+          fmt='{:.0f}', group=True),
+    macro('par.p99_over64k_dist', 'par-lat-64k.csv', {'workload': 'write-c64'}, 'dist_p99',
+          fmt='{:.0f}', group=True),
+    macro('par.p99_over64k_48', 'par-lat-64k.csv', {'workload': 'write-c64'}, 'n48_p99',
+          fmt='{:.0f}', group=True),
+    # Fill and reopen.
+    macro('par.fill_dist_1k', 'par-fill.csv', {'backend': 'dist 1+5', 'size': '1 KiB'},
+          'fill_entries_s', fmt='{:.1f}', group=True),
+    macro('par.fill_nat16_1k', 'par-fill.csv', {'backend': 'native -16', 'size': '1 KiB'},
+          'fill_entries_s', fmt='{:.1f}', group=True),
+    macro('par.fill_nat48_1k', 'par-fill.csv', {'backend': 'native -48', 'size': '1 KiB'},
+          'fill_entries_s', fmt='{:.1f}', group=True),
+    macro('par.fill_dist_64k', 'par-fill.csv', {'backend': 'dist 1+5', 'size': '64 KiB'},
+          'fill_entries_s', fmt='{:.1f}', group=True),
+    macro('par.fill_nat16_64k', 'par-fill.csv', {'backend': 'native -16', 'size': '64 KiB'},
+          'fill_entries_s', fmt='{:.1f}', group=True),
+    macro('par.fill_nat48_64k', 'par-fill.csv', {'backend': 'native -48', 'size': '64 KiB'},
+          'fill_entries_s', fmt='{:.1f}', group=True),
+    pair('par.fill_ratio_1k', 'ratio',
+         ('par-fill.csv', {'backend': 'native -16', 'size': '1 KiB'}, 'fill_entries_s'),
+         ('par-fill.csv', {'backend': 'dist 1+5', 'size': '1 KiB'}, 'fill_entries_s'),
+         fmt='{:.2f}'),
+    pair('par.fill_ratio_64k', 'ratio',
+         ('par-fill.csv', {'backend': 'dist 1+5', 'size': '64 KiB'}, 'fill_entries_s'),
+         ('par-fill.csv', {'backend': 'native -16', 'size': '64 KiB'}, 'fill_entries_s'),
+         fmt='{:.2f}'),
+    macro('par.fill_seconds_dist_1k', 'par-fill.csv',
+          {'backend': 'dist 1+5', 'size': '1 KiB'}, 'fill_seconds',
+          fmt='{:.0f}', group=True),
+    macro('par.reopen_dist_1k', 'par-reopen.csv', {'backend': 'dist 1+5', 'size': '1 KiB'},
+          'case_mean', fmt='{:.2f}'),
+    macro('par.reopen_nat16_1k', 'par-reopen.csv', {'backend': 'native -16', 'size': '1 KiB'},
+          'case_mean', fmt='{:.2f}'),
+    pair('par.reopen_ratio_1k', 'ratio',
+         ('par-reopen.csv', {'backend': 'native -16', 'size': '1 KiB'}, 'case_mean'),
+         ('par-reopen.csv', {'backend': 'dist 1+5', 'size': '1 KiB'}, 'case_mean'),
+         fmt='{:.1f}'),
+    macro('par.reopen_dist_64k', 'par-reopen.csv', {'backend': 'dist 1+5', 'size': '64 KiB'},
+          'case_mean', fmt='{:.2f}'),
+    macro('par.reopen_nat16_64k', 'par-reopen.csv', {'backend': 'native -16', 'size': '64 KiB'},
+          'case_mean', fmt='{:.2f}'),
+    pair('par.reopen_ratio_64k', 'ratio',
+         ('par-reopen.csv', {'backend': 'native -16', 'size': '64 KiB'}, 'case_mean'),
+         ('par-reopen.csv', {'backend': 'dist 1+5', 'size': '64 KiB'}, 'case_mean'),
+         fmt='{:.1f}'),
+    macro('par.reopen_max', 'par-reopen.csv', {}, 'case_max',
+          agg='max', fmt='{:.2f}'),
+    # Sui replay, depth 4 and 16.
+    macro('par.rep_dist_k4_c8', 'par-replay.csv',
+          {'backend': 'dist 1+5', 'depth': 4, 'callers': 8}, 'calls_s',
+          fmt='{:.1f}', group=True),
+    macro('par.rep_nat_k4_c8', 'par-replay.csv',
+          {'backend': 'native -16', 'depth': 4, 'callers': 8}, 'calls_s',
+          fmt='{:.1f}', group=True),
+    macro('par.rep_dist_k16_c8', 'par-replay.csv',
+          {'backend': 'dist 1+5', 'depth': 16, 'callers': 8}, 'calls_s',
+          fmt='{:.1f}', group=True),
+    macro('par.rep_nat_k16_c8', 'par-replay.csv',
+          {'backend': 'native -16', 'depth': 16, 'callers': 8}, 'calls_s',
+          fmt='{:.1f}', group=True),
+    macro('par.rep_dist_k4_c64', 'par-replay.csv',
+          {'backend': 'dist 1+5', 'depth': 4, 'callers': 64}, 'calls_s',
+          fmt='{:.1f}', group=True),
+    macro('par.rep_nat_k4_c64', 'par-replay.csv',
+          {'backend': 'native -16', 'depth': 4, 'callers': 64}, 'calls_s',
+          fmt='{:.1f}', group=True),
+    macro('par.rep_dist_k16_c64', 'par-replay.csv',
+          {'backend': 'dist 1+5', 'depth': 16, 'callers': 64}, 'calls_s',
+          fmt='{:.1f}', group=True),
+    macro('par.rep_nat_k16_c64', 'par-replay.csv',
+          {'backend': 'native -16', 'depth': 16, 'callers': 64}, 'calls_s',
+          fmt='{:.1f}', group=True),
+    pair('par.rep_ratio_c8', 'ratio',
+         ('par-replay.csv', {'backend': 'dist 1+5', 'depth': 4, 'callers': 8}, 'calls_s'),
+         ('par-replay.csv', {'backend': 'native -16', 'depth': 4, 'callers': 8}, 'calls_s'),
+         fmt='{:.2f}'),
+    pair('par.rep_ratio_c64', 'ratio',
+         ('par-replay.csv', {'backend': 'dist 1+5', 'depth': 4, 'callers': 64}, 'calls_s'),
+         ('par-replay.csv', {'backend': 'native -16', 'depth': 4, 'callers': 64}, 'calls_s'),
+         fmt='{:.2f}'),
+    macro('par.rep_get_p50_dist', 'par-replay.csv',
+          {'backend': 'dist 1+5', 'depth': 4, 'callers': 8}, 'get_p50', fmt='{:.1f}'),
+    macro('par.rep_get_p50_nat', 'par-replay.csv',
+          {'backend': 'native -16', 'depth': 4, 'callers': 8}, 'get_p50', fmt='{:.2f}'),
+    macro('par.rep_get_p99_dist_c8', 'par-replay.csv',
+          {'backend': 'dist 1+5', 'depth': 4, 'callers': 8}, 'get_p99',
+          fmt='{:.1f}'),
+    pair('par.rep_get_gap', 'ratio',
+         ('par-replay.csv', {'backend': 'dist 1+5', 'depth': 4, 'callers': 8}, 'get_p50'),
+         ('par-replay.csv', {'backend': 'native -16', 'depth': 4, 'callers': 8}, 'get_p50'),
+         fmt='{:.1f}'),
+    # Owner page-cache hit ratio and the block layout that sets it.
+    macro('par.hit_1k', 'par-hit.csv', {'case': 'dist 1+5, 1 KiB: field'}, 'read_c64',
+          fmt='{:.2f}'),
+    macro('par.hit_64k', 'par-hit.csv', {'case': 'dist 1+5, 64 KiB: field'}, 'read_c64',
+          fmt='{:.2f}'),
+    macro('par.hit_64k_mix', 'par-hit.csv', {'case': 'dist 1+5, 64 KiB: field'}, 'mix_c16',
+          fmt='{:.3f}'),
+    macro('par.hit_nat48_1k_lo', 'par-hit.csv', {'case': 'native -48, 1 KiB: field'},
+          'read_c1', fmt='{:.3f}'),
+    macro('par.hit_nat48_1k_hi', 'par-hit.csv', {'case': 'native -48, 1 KiB: field'},
+          'read_c256', fmt='{:.3f}'),
+    macro('par.hit_nat48_64k', 'par-hit.csv', {'case': 'native -48, 64 KiB: field'},
+          'read_c64', fmt='{:.3f}'),
+    {'key': 'par.hit_nat16_64k_lo', 'file': 'par-hit.csv',
+     'where': {'case': 'native -16, 64 KiB: field'},
+     'cols': ['read_c16', 'read_c64', 'read_c256'], 'agg': 'min', 'fmt': '{:.3f}'},
+    {'key': 'par.hit_nat16_64k_hi', 'file': 'par-hit.csv',
+     'where': {'case': 'native -16, 64 KiB: field'},
+     'cols': ['read_c16', 'read_c64', 'read_c256'], 'agg': 'max', 'fmt': '{:.3f}'},
+    macro('par.miss_1k_c64', 'par-hit.csv', {'case': 'dist 1+5, 1 KiB: estimated miss'},
+          'read_c64', fmt='{:.2f}'),
+    macro('par.dev_1k_c1', 'par-hit-device.csv',
+          {'case': 'dist 1+5, 1 KiB: device/requested'}, 'read_c1', fmt='{:.3f}'),
+    macro('par.dev_1k_c64', 'par-hit-device.csv',
+          {'case': 'dist 1+5, 1 KiB: device/requested'}, 'read_c64', fmt='{:.3f}'),
+    macro('par.dev_nat16_1k_c1', 'par-hit-device.csv',
+          {'case': 'native -16, 1 KiB: device/requested'}, 'read_c1', fmt='{:.2f}'),
+    macro('par.block_b', 'par-footprint.csv', {}, 'block_b', fmt='{:.0f}', group=True),
+    macro('par.devwrite_lo', 'par-footprint.csv', {}, 'devwrite_lo', fmt='{:.1f}'),
+    macro('par.devwrite_hi', 'par-footprint.csv', {}, 'devwrite_hi', fmt='{:.1f}'),
+    macro('par.values_gb', 'par-footprint.csv', {}, 'values_gb', fmt='{:.1f}'),
+    macro('par.write_ratio_lo', 'par-footprint.csv', {}, 'write_ratio_lo', fmt='{:.2f}'),
+    macro('par.write_ratio_hi', 'par-footprint.csv', {}, 'write_ratio_hi', fmt='{:.2f}'),
+    macro('par.kib_per_value', 'par-footprint.csv', {}, 'kib_per_value', fmt='{:.1f}'),
+    macro('par.ctrl_dev_gb', 'par-footprint.csv', {}, 'ctrl_dev_gb', fmt='{:.1f}'),
+    macro('par.ctrl_values_gb', 'par-footprint.csv', {}, 'ctrl_values_gb', fmt='{:.1f}'),
+    macro('par.ctrl_ratio', 'par-footprint.csv', {}, 'ctrl_ratio', fmt='{:.2f}'),
+    macro('par.owner_cap_gb', 'par-footprint.csv', {}, 'owner_cap_gb', fmt='{:.1f}'),
+    macro('par.fits_pct', 'par-footprint.csv', {}, 'fits_pct', fmt='{:.0f}'),
+    macro('par.owner_total_gb', 'par-footprint.csv', {}, 'owner_total_gb', fmt='{:.1f}'),
+    macro('par.cap_miss', 'par-footprint.csv', {}, 'cap_miss', fmt='{:.2f}'),
+    macro('par.device_miss', 'par-footprint.csv', {}, 'device_miss', fmt='{:.2f}'),
+    macro('par.values64_per_owner_gb', 'par-footprint.csv', {}, 'values64_per_owner_gb',
+          fmt='{:.2f}'),
+    macro('par.data64_gb', 'par-footprint.csv', {}, 'data64_gb', fmt='{:.1f}'),
+    macro('par.nat16_ratio', 'par-footprint.csv', {}, 'nat16_ratio', fmt='{:.2f}'),
+    macro('par.nat16_gb', 'par-footprint.csv', {}, 'nat16_gb', fmt='{:.1f}'),
+    macro('par.nat48_ratio', 'par-footprint.csv', {}, 'nat48_ratio', fmt='{:.2f}'),
+    macro('par.nat48_gb', 'par-footprint.csv', {}, 'nat48_gb', fmt='{:.1f}'),
+    pair('par.pack_bound', 'ratio',
+         ('par-cross.csv', {'workload': '64 KiB read c64'}, 'dist'),
+         ('par-cross.csv', {'workload': '1 KiB read c64'}, 'dist'), fmt='{:.1f}'),
+    # Repetition spread at 1 KiB read, c16 and c64.
+    macro('par.spread_dist_1k_c16', 'par-spread.csv',
+          {'backend': 'dist 1+5', 'point': 'c16'}, 'spread_pct', fmt='{:.2f}'),
+    macro('par.spread_nat16_1k_c16', 'par-spread.csv',
+          {'backend': 'native -16', 'point': 'c16'}, 'spread_pct', fmt='{:.2f}'),
+    macro('par.spread_nat48_1k_c16', 'par-spread.csv',
+          {'backend': 'native -48', 'point': 'c16'}, 'spread_pct', fmt='{:.2f}'),
+    macro('par.spread_dist_1k_c64', 'par-spread.csv',
+          {'backend': 'dist 1+5', 'point': 'c64'}, 'spread_pct', fmt='{:.2f}'),
+    macro('par.spread_nat16_1k_c64', 'par-spread.csv',
+          {'backend': 'native -16', 'point': 'c64'}, 'spread_pct', fmt='{:.2f}'),
+    macro('par.spread_nat48_1k_c64', 'par-spread.csv',
+          {'backend': 'native -48', 'point': 'c64'}, 'spread_pct', fmt='{:.2f}'),
+]
+
+
 files = {name: TABLES[name] for name in TABLES}
 
 
@@ -408,6 +969,12 @@ def resolve(spec):
     if 'ratio' in spec:
         num, den = spec['ratio']
         return value(files[num['file']], num) / value(files[den['file']], den)
+    if 'delta' in spec:
+        num, den = spec['delta']
+        return value(files[num['file']], num) / value(files[den['file']], den) - 1
+    if 'diff' in spec:
+        pos, neg = spec['diff']
+        return value(files[pos['file']], pos) - value(files[neg['file']], neg)
     return value(files[spec['file']], spec)
 
 
@@ -429,6 +996,12 @@ extra = {
     'w.dist_cells': '{}'.format(totals['distributed_cells']),
     'w.nat_cells': '{}'.format(totals['native_cells']),
     'w.spend': '{:.2f}'.format(totals['spend_usd']),
+    'par.cases': '{}'.format(totals['par_cases']),
+    'par.paper_rows': '{}'.format(totals['par_paper_rows']),
+    'par.replay_cells': '{}'.format(totals['par_replay_cells']),
+    'par.spend': '{:.2f}'.format(totals['par_spend_usd']),
+    'par.campaign_spend': '{:.2f}'.format(totals['campaign_spend_usd']),
+    'par.campaign_cap': '{:.0f}'.format(totals['campaign_cap_usd']),
 }
 with (HERE / 'numbers.tex').open('a') as handle:
     for key, text in extra.items():
@@ -652,5 +1225,118 @@ for row in TABLES['campaignb-memory.csv']:
                  num(row['dist_rate'], 0, True), num(row['ratio'], 2)])
 table('tab-campaignb-kv.tex',
       [r'Cell', r'Native ops/s', r'Distributed ops/s', r'Native/Dist.'], body, 'lrrr')
+
+def pct(arm, control, digits=1):
+    value_ = (float(arm) / float(control) - 1) * 100
+    return ('%+.*f' % (digits, value_)) + r'\%'
+
+
+def find1(table, **where):
+    got = pick(table, where)
+    assert len(got) == 1, (where, len(got))
+    return got[0]
+
+
+# GCP fixes: control against arm, rate and p50.
+poll3 = TABLES['gcp-poll-3r.csv']
+diag = TABLES['gcp-poll-diag1.csv']
+pub = TABLES['gcp-pub.csv']
+q5d = TABLES['gcp-q5b-c16.csv']
+spin = TABLES['gcp-spin.csv']
+body = []
+for tbl, where, label, change in (
+        (poll3, {'cell': 'read 1 KiB c1'}, 'read 1 KiB c1', '4 poll queues'),
+        (poll3, {'cell': 'get_many-32, 64 B, c1'}, r'\texttt{get\_many}-32, 64 B, c1', '4 poll queues')):
+    ctrl = find1(tbl, **where, arm='interrupt')
+    arm = find1(tbl, **where, arm='live_poll_queues 2' if where['cell'] == 'read 1 KiB c1'
+                else 'live_poll_queues 4')
+    body.append([label, change, num(ctrl['rate_mean'], 1, True), num(arm['rate_mean'], 1, True),
+                 pct(arm['rate_mean'], ctrl['rate_mean']),
+                 num(ctrl['p50']), num(arm['p50'])])
+for cell, label in (('read 1 KiB c16', 'read 1 KiB c16'),
+                    ('put 1 KiB c16', 'put 1 KiB c16'),
+                    ('get_many-32 c16', r'\texttt{get\_many}-32 c16')):
+    row = find1(diag, cell=cell)
+    body.append([label, '4 poll queues', num(row['int_rate'], 1, True),
+                 num(row['poll_rate'], 1, True), pct(row['poll_rate'], row['int_rate']),
+                 num(row['int_p50']), num(row['poll_p50'])])
+row = find1(q5d, arm='serial publication')
+arm = find1(q5d, arm='parallel publication')
+body.append([r'put\_batch 32 c16', 'parallel publication', num(row['batches_s'], 1, True),
+             num(arm['batches_s'], 1, True), pct(arm['batches_s'], row['batches_s']),
+             num(row['p50']), num(arm['p50'])])
+row = find1(pub, arm='serial publication')
+arm = find1(pub, arm='parallel publication')
+body.append(['put 1 KiB c36, 5 owners', 'parallel publication',
+             num(row['rate_mean'], 1, True), num(arm['rate_mean'], 1, True),
+             pct(arm['rate_mean'], row['rate_mean']), num(row['p50']), num(arm['p50'])])
+row = find1(spin, arm='control (live_poll_queues 0)')
+arm = find1(spin, arm='inbox_spin_us 20, ack_spin_us 0')
+body.append(['put 1 KiB c16', r'\texttt{inbox\_spin\_us} 20',
+             num(row['rate_mean'], 1, True), num(arm['rate_mean'], 1, True),
+             pct(arm['rate_mean'], row['rate_mean']), num(row['p50']), num(arm['p50'])])
+table('tab-gcp-fixes.tex',
+      [r'Cell', r'Change', r'Control', r'Arm', r'$\Delta$ rate', r'Control p50',
+       r'Arm p50'], body, 'llrrrrr')
+
+# Kernel floors, r1 and r2.
+floors = TABLES['gcp-floors.csv']
+body = []
+for pattern, mode, qd in (('read', 'interrupt', 1), ('read', 'polled', 1),
+                          ('read', 'interrupt', 4), ('read', 'polled', 4),
+                          ('read', 'interrupt', 16), ('read', 'polled', 16),
+                          ('write', 'interrupt', 1), ('write', 'polled', 1)):
+    row = find1(floors, pattern=pattern, mode=mode, qd=qd)
+    body.append([pattern, 'interrupt' if mode == 'interrupt' else r'poll 4', str(qd),
+                 num(row['iops_r1'], 1, True), num(row['iops_r2'], 1, True),
+                 num(row['p50_r1']), num(row['p50_r2'])])
+table('tab-floors.tex',
+      [r'Pattern', r'Completions', r'QD', r'IOPS r1', r'IOPS r2', r'p50 r1',
+       r'p50 r2'], body, 'llrrrrr')
+
+# Parallel regime: fleet against one -16 and one -48 host.
+cross = TABLES['par-cross.csv']
+body = []
+for work in ('1 KiB read c64', '1 KiB read c256', '1 KiB write c64', '1 KiB mix50 c16',
+             '64 KiB read c64', '64 KiB read c256', '64 KiB write c64', '64 KiB mix50 c16'):
+    row = find1(cross, workload=work)
+    body.append([work, num(row['c'], 0), num(row['dist'], 1, True),
+                 num(row['nat16'], 1, True), num(row['nat48'], 1, True),
+                 num(row['dist_16'], 3), num(row['dist_48'], 3),
+                 num(row['dist_host_16'], 3), num(row['dist_usdh_48'], 3)])
+table('tab-parallel.tex',
+      [r'Workload', r'c', r'Dist.\ ops/s', r'$-16$ ops/s', r'$-48$ ops/s',
+       r'Dist./$-16$', r'Dist./$-48$', r'Per host/$-16$', r'Per USD-h/$-48$'],
+      body, 'lrrrrrrrr')
+
+# Fill and reopen.
+fill = TABLES['par-fill.csv']
+reopen = TABLES['par-reopen.csv']
+body = []
+for backend, size in (('dist 1+5', '1 KiB'), ('native -16', '1 KiB'),
+                      ('native -48', '1 KiB'), ('dist 1+5', '64 KiB'),
+                      ('native -16', '64 KiB'), ('native -48', '64 KiB')):
+    frow = find1(fill, backend=backend, size=size)
+    rrow = find1(reopen, backend=backend, size=size)
+    body.append([backend, size, num(frow['fill_entries_s'], 0, True),
+                 num(frow['fill_seconds'], 0, True), num(rrow['case_mean'], 2)])
+table('tab-par-flow.tex',
+      [r'Backend', r'Value', r'Fill entries/s', r'Fill s', r'Reopen mean s'],
+      body, 'llrrr')
+
+# Sui replay, depth 4 and 16.
+replay = TABLES['par-replay.csv']
+body = []
+for backend, depth, callers in (('dist 1+5', 4, 8), ('dist 1+5', 4, 64),
+                                ('dist 1+5', 16, 8), ('dist 1+5', 16, 64),
+                                ('native -16', 4, 8), ('native -16', 4, 64),
+                                ('native -16', 16, 8), ('native -16', 16, 64)):
+    row = find1(replay, backend=backend, depth=depth, callers=callers)
+    body.append([backend, str(depth), str(callers), num(row['calls_s'], 1, True),
+                 num(row['inflight'], 2), num(row['get_p50'], 1),
+                 num(row['get_p99'], 1)])
+table('tab-par-replay.tex',
+      [r'Backend', r'Depth', r'Callers', r'Calls/s', r'In flight', r'get p50',
+       r'get p99'], body, 'lrrrrrr')
 
 print('wrote numbers.tex, numbers-spec.json and tables')
