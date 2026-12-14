@@ -29,6 +29,7 @@ import sys
 import tempfile
 
 import cloud_campaign
+import replay_review
 
 # The cloud plan quotes through the route's own budget and price code.
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "gcp-rdma"))
@@ -2412,6 +2413,9 @@ def cloud_spec(selection):
         spec["fleet_memory_mib"] = int(memory)
     if fleet["native"]:
         spec["native_twin"] = {"native_wal_geometry": "native_default"}
+    replay = replay_review.policy(cells)
+    if replay:
+        spec["replay_memory"] = replay
     return spec
 
 

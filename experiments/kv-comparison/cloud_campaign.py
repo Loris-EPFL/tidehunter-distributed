@@ -5524,10 +5524,16 @@ def summarize_case(directory, *, local_mode=False):
                     raise ValueError("invalid replay cgroup memory artifact path")
                 artifact = replay_memory.read_artifact(directory / binding["path"], binding["sha256"])
                 admission = artifact["admission"]
-                workload = replay_memory.workload_sha256(job, config["workload"]["manifest_sha256"])
+                manifest = config["workload"]["manifest_sha256"]
+                workload = replay_memory.workload_sha256(job, manifest)
                 memory = replay_memory.assess(artifact, admission)
                 if memory != receipt["replay_memory"] or admission["workload_sha256"] != workload:
                     raise ValueError("replay memory qualification differs from receipt or workload")
+                shape = admission.get("memory_workload_sha256")
+                if shape is None:
+                    shape = replay_memory.optional_memory_workload_sha256(job, manifest)
+                if shape is not None and admission.get("memory_workload_sha256") not in (None, shape):
+                    raise ValueError("replay memory shape differs from the planned case")
                 value["replay_memory"] = memory
                 if memory["status"] != "qualified":
                     value["status"] = memory["status"]
@@ -6405,7 +6411,17 @@ def report(root):
                     raise ValueError("Q0 case receipt binary differs from the fleet matrix")
                 if (memory := row.get("replay_memory")) is not None:
                     policy = planned["spec"].get("replay_memory", {})
-                    reviewed = policy.get("workloads", {}).get(memory["workload_sha256"], {})
+                    shape = memory.get("memory_workload_sha256")
+                    if shape is None:
+                        # A row written before the memory-shape digest existed
+                        # still binds its planned shape through the fixture.
+                        fixture = Path(__file__).resolve().parents[1] / REPLAY_FIXTURE
+                        try:
+                            shape = replay_memory.memory_workload_sha256(
+                                job, hashlib.sha256(fixture.read_bytes()).hexdigest())
+                        except ValueError:
+                            shape = memory.get("workload_sha256")
+                    reviewed = policy.get("workloads", {}).get(shape, {})
                     if (memory["qualified_peak_bytes"] != reviewed.get("qualified_peak_bytes")
                             or ("cap_mib" in policy and memory["cap_bytes"] != policy["cap_mib"] * 1024**2)):
                         raise ValueError("replay memory receipt differs from the planned admission")

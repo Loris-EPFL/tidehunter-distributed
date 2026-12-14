@@ -306,6 +306,11 @@ class FairMatrix(unittest.TestCase):
         self.assertEqual(fair_campaign.admit_window(window)["ceiling_cents"],
                          fair_campaign.quote(window)["ceiling_cents"])
 
+    def test_the_cloud_window_carries_the_reviewed_memory_policy(self):
+        spec = fair_campaign.cloud_spec("fair_nextreduced_mem_1")
+        self.assertIn("replay_memory", spec)
+        self.assertEqual(len(spec["replay_memory"]["workloads"]), 1)
+
     def test_native_twins_share_the_owner_host_type_and_workload(self):
         self.assertEqual(fair_campaign.twin_parity("cloud-fit"), {})
         for fleet in fair_campaign.ordered_fleets("cloud-fit"):

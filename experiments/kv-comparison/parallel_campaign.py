@@ -21,6 +21,7 @@ import hashlib
 import json
 
 import cloud_campaign
+import replay_review
 import fair_campaign
 import paper_campaign
 
@@ -257,6 +258,9 @@ def cloud_spec(selection):
         spec["topology"] = cloud_campaign.NATIVE_TWIN_TOPOLOGY
         spec["native_twin"] = {
             "native_wal_geometry": cloud_campaign.NATIVE_TWIN_WAL_GEOMETRY}
+    replay = replay_review.policy(cells)
+    if replay:
+        spec["replay_memory"] = replay
     return spec
 
 

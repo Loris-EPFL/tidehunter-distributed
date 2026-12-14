@@ -38,7 +38,10 @@ def clients_for(config):
 
 class FairControllerRun(unittest.TestCase):
     def run_cell(self, spec, owners, job, *, platform=True, native=False):
-        config = config_for(spec, owners)
+        # The replay memory admission is a GCP pre-launch input; this fixture
+        # runs the controller without a platform module and sets the cap by hand.
+        config = config_for({key: value for key, value in spec.items()
+                             if key != "replay_memory"}, owners)
         if native:
             config["fleet"]["native_twin"] = True
             config["fleet"]["provider"] = "gcp"

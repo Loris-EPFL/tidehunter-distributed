@@ -128,8 +128,10 @@ class FairPreFleetAdmission(unittest.TestCase):
         for window in document["windows"]:
             if not window.get("launchable"):
                 continue
+            # The replay memory admission is a GCP pre-launch input; this
+            # fixture has no platform module.
             spec = {key: value for key, value in window["spec"].items()
-                    if key not in ("suite", "reservation_hours")}
+                    if key not in ("suite", "reservation_hours", "replay_memory")}
             owners = 5 if window["spec"].get("owner_hosts", 0) else 0
             if not owners:
                 continue
@@ -137,7 +139,7 @@ class FairPreFleetAdmission(unittest.TestCase):
             with tempfile.TemporaryDirectory() as tmp:
                 jobs = cloud_campaign.make_matrix(
                     {key: value for key, value in window["spec"].items()
-                     if key not in ("suite", "reservation_hours")})
+                     if key not in ("suite", "reservation_hours", "replay_memory")})
                 for job in jobs:
                     if job["backend"] == "native":
                         continue

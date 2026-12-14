@@ -1192,6 +1192,24 @@ class CloudReports(unittest.TestCase):
              "source": "replay_memory",
              "reasons": ["no reviewed qualified peak in the planned replay memory admission"]}])
 
+    def test_a_reviewed_peak_classifies_the_row_as_measured(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            directory, receipt = self.timed_fixture(root)
+            memory = {"status": "qualified", "reasons": [], "workload_sha256": "f" * 64,
+                      "memory_workload_sha256": "e" * 64,
+                      "qualified_peak_bytes": 1024, "cap_bytes": 4096}
+            qualified = {**cloud.case_summary(directory), "replay_memory": memory}
+            spec = {"replay_memory": {"workloads": {"e" * 64: {
+                "qualified_peak_bytes": 1024}}}}
+            (root / "matrix.json").write_text(json.dumps(
+                {"jobs": [receipt["job"]], "spec": spec}))
+            with patch.object(cloud, "case_summary", return_value=qualified):
+                report = cloud.report(root)
+        self.assertTrue(report["complete"])
+        self.assertEqual(report["analysis_classifications"], [])
+        self.assertEqual(report["cases"][0]["replay_memory"]["status"], "qualified")
+
     def test_a_failed_cell_makes_the_export_incomplete(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)

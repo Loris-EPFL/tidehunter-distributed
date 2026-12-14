@@ -7049,9 +7049,15 @@ class Controller:
             if replay_platform:
                 budget["memory_mib"] = self.replay_memory_cap_mib or replay_platform.replay_client_memory_mib(
                     self.config["fleet"]["instance_type"])
-                workload = replay_memory.workload_sha256(job, config["workload"]["manifest_sha256"])
-                memory_budget = {"workload_sha256": workload, "cap_bytes": budget["memory_mib"] * 1024**2,
-                                 "qualified_peak_bytes": self.replay_memory_peaks.get(workload)}
+                manifest = config["workload"]["manifest_sha256"]
+                workload = replay_memory.workload_sha256(job, manifest)
+                shape = replay_memory.optional_memory_workload_sha256(job, manifest)
+                memory_budget = {"workload_sha256": workload,
+                                 "cap_bytes": budget["memory_mib"] * 1024**2,
+                                 "qualified_peak_bytes": (self.replay_memory_peaks.get(shape)
+                                                          if shape is not None else None)}
+                if shape is not None:
+                    memory_budget["memory_workload_sha256"] = shape
             dump(directory / "client-budget.json", budget)
             if live_case:
                 live_observation_attempted = True

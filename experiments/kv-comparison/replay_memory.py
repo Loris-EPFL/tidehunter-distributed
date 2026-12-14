@@ -8,12 +8,50 @@ import re
 
 MAX_ARTIFACT_BYTES = 16 * 1024**2
 PRESSURE_EVENTS = ('max', 'high', 'oom', 'oom_kill', 'oom_group_kill')
+# The replay job fields that scale the client cgroup's resident memory. The
+# pipeline depth, the caller count, the owner count and the case identity do
+# not: every published replay shape keeps the same peak across them.
+MEMORY_FIELDS = ('backend', 'keys', 'value_size', 'batch_size', 'client_shards',
+                 'repetitions', 'native_wal_geometry')
+EVIDENCE_KEYS = {'case_id', 'window', 'job', 'artifact'}
+INTEGER_MEMORY_FIELDS = ('keys', 'value_size', 'batch_size', 'client_shards',
+                         'repetitions')
 
 
 def workload_sha256(job, fixture_sha256):
     workload = {k: v for k, v in job.items() if k not in ('case_id', 'repeat')}
     return hashlib.sha256(json.dumps([fixture_sha256, workload], sort_keys=True,
                                      separators=(',', ':')).encode()).hexdigest()
+
+
+def memory_workload(job):
+    """The replay fields that scale the client cgroup's resident memory."""
+    missing = [name for name in MEMORY_FIELDS if name not in job]
+    if missing:
+        raise ValueError('replay job lacks memory fields: ' + ', '.join(missing))
+    shape = {name: job[name] for name in MEMORY_FIELDS}
+    if (not isinstance(shape['backend'], str) or not shape['backend']
+            or not isinstance(shape['native_wal_geometry'], str)
+            or not shape['native_wal_geometry']
+            or any(type(shape[name]) is not int or shape[name] <= 0
+                   for name in INTEGER_MEMORY_FIELDS)):
+        raise ValueError('invalid replay memory shape')
+    return shape
+
+
+def memory_workload_sha256(job, fixture_sha256):
+    """Digest of one replay memory shape; the reviewed peak table's key."""
+    shape = {'fixture_sha256': fixture_sha256, **memory_workload(job)}
+    return hashlib.sha256(json.dumps(shape, sort_keys=True,
+                                     separators=(',', ':')).encode()).hexdigest()
+
+
+def optional_memory_workload_sha256(job, fixture_sha256):
+    """The shape digest, or None when a legacy job does not state the fields."""
+    try:
+        return memory_workload_sha256(job, fixture_sha256)
+    except ValueError:
+        return None
 
 
 def observation(client, cap_bytes):
@@ -45,6 +83,15 @@ def read_artifact(path, sha256):
     return json.loads(data)
 
 
+def read_evidence(path, sha256):
+    """Read one reviewed evidence envelope: a measured job and its artifact."""
+    with path.open('rb') as src:
+        data = src.read(MAX_ARTIFACT_BYTES + 1)
+    if len(data) > MAX_ARTIFACT_BYTES or hashlib.sha256(data).hexdigest() != sha256:
+        raise ValueError(f'invalid replay memory evidence size or digest: {path}')
+    return json.loads(data)
+
+
 def assess(artifact, admission):
     if artifact['admission'] != admission or artifact['measurement_completed'] is not True:
         raise ValueError('replay memory admission or completion differs from artifact')
@@ -58,22 +105,27 @@ def assess(artifact, admission):
 
 
 def admit(policy, jobs, repository, cap_bytes):
-    """Return reviewed uncensored peaks. Unlisted workloads are exploratory."""
+    """Return reviewed peaks keyed by memory shape. Unlisted shapes are exploratory.
+
+    Each entry cites evidence envelopes inside the sealed source. An envelope
+    carries the measured campaign job and its cgroup artifact, so the full
+    workload digest, the memory shape and the peak all recompute from its bytes.
+    """
     if not isinstance(policy, dict):
-        raise ValueError('replay_memory must map workload digests to reviewed evidence')
+        raise ValueError('replay_memory must map memory shapes to reviewed evidence')
     if not policy:
         return {}
     source = Path(repository).resolve(strict=True)
     fixture = source / 'experiments/sui-mainnet/fixture/manifest.json'
     fixture_sha256 = hashlib.sha256(fixture.read_bytes()).hexdigest()
-    workloads = {workload_sha256(job, fixture_sha256) for job in jobs
-                 if job.get('case_kind') == 'mainnet_replay'}
+    shapes = {memory_workload_sha256(job, fixture_sha256) for job in jobs
+              if job.get('case_kind') == 'mainnet_replay'}
     peaks = {}
-    for workload, entry in policy.items():
-        if (workload not in workloads or not isinstance(entry, dict)
+    for shape, entry in policy.items():
+        if (shape not in shapes or not isinstance(entry, dict)
                 or set(entry) != {'qualified_peak_bytes', 'evidence'}
                 or not isinstance(entry['evidence'], list) or not entry['evidence']):
-            raise ValueError(f'invalid replay_memory entry for {workload}')
+            raise ValueError(f'invalid replay_memory entry for {shape}')
         observed = []
         for binding in entry['evidence']:
             if (not isinstance(binding, dict) or set(binding) != {'path', 'sha256'}
@@ -84,10 +136,21 @@ def admit(policy, jobs, repository, cap_bytes):
             path = (source / relative).resolve(strict=True)
             if relative.is_absolute() or not path.is_relative_to(source):
                 raise ValueError('replay_memory evidence must be inside the sealed source')
-            artifact = read_artifact(path, binding['sha256'])
+            evidence = read_evidence(path, binding['sha256'])
+            if (set(evidence) != EVIDENCE_KEYS or not isinstance(evidence['case_id'], str)
+                    or not isinstance(evidence['window'], str)
+                    or not isinstance(evidence['job'], dict)
+                    or not isinstance(evidence['artifact'], dict)):
+                raise ValueError('replay_memory evidence requires a measured job and artifact')
+            measured = evidence['job']
+            if (measured.get('case_kind') != 'mainnet_replay'
+                    or memory_workload_sha256(measured, fixture_sha256) != shape):
+                raise ValueError('replay_memory evidence has a different memory shape')
+            artifact = evidence['artifact']
             budget = artifact['admission']
             evidence_cap = budget['cap_bytes']
-            if budget['workload_sha256'] != workload or artifact['measurement_completed'] is not True:
+            if (budget['workload_sha256'] != workload_sha256(measured, fixture_sha256)
+                    or artifact['measurement_completed'] is not True):
                 raise ValueError('replay_memory evidence has a different workload or incomplete gate')
             result = observation(artifact['client'], evidence_cap)
             if result['censored'] or result['peak_bytes'] <= 0:
@@ -98,7 +161,7 @@ def admit(policy, jobs, repository, cap_bytes):
             raise ValueError('replay_memory qualified_peak_bytes differs from largest measured peak')
         if cap_bytes * 4 < largest * 5:
             raise ValueError('replay_memory cap needs at least 25% headroom above the measured peak')
-        peaks[workload] = largest
+        peaks[shape] = largest
     return peaks
 
 
