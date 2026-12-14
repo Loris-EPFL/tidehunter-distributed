@@ -335,11 +335,21 @@ def lifetime_cents(host_seconds, machine=None):
 
 
 def lifetime_machine(instances):
-    """The single machine type of one fleet's verified records, or None."""
-    machines = {(record.get('machine_type')
-                 or (record.get('launch_spec') or {}).get('machine_type'))
-                for record in instances if isinstance(record, dict)}
-    machines.discard(None)
+    """The single machine type of one fleet's verified records, or None.
+
+    The manual route records the type at `launch_spec.machine_type`; the
+    protected campaign route records the create body, whose `machineType` is
+    the full `zones/<zone>/machineTypes/<type>` path.
+    """
+    machines = set()
+    for record in instances:
+        if not isinstance(record, dict):
+            continue
+        machine = (record.get('machine_type')
+                   or (record.get('launch_spec') or {}).get('machine_type')
+                   or (record.get('create_body') or {}).get('machineType'))
+        if isinstance(machine, str):
+            machines.add(machine.rsplit('/', 1)[-1])
     return machines.pop() if len(machines) == 1 else None
 
 

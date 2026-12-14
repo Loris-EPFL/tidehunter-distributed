@@ -338,6 +338,25 @@ class MachineRateTest(unittest.TestCase):
             [{'launch_spec': {'machine_type': 'z4m-highmem-48'}},
              {'launch_spec': {'machine_type': 'z4m-highmem-16'}}]))
 
+    def test_lifetime_machine_reads_the_create_body(self):
+        import gcp_campaign
+        config = {'machine_type': 'z4m-highmem-48', 'hosts': 2,
+                  'image': 'projects/p/global/images/i',
+                  'service_account': 'bench-guest@mysten-research.iam.gserviceaccount.com'}
+        state = {'run_id': 'bench-' + 'a' * 16, 'source_sha256': 'a' * 64,
+                 'deadline': '2099-01-01T00:00:00Z', 'host_count': 2,
+                 'policy': {'name': 'bench-' + 'a' * 16 + '-placement'}}
+        candidate = {'zone': 'us-central1-a', 'ordinary_subnet': 'o',
+                     'rdma_subnet': 'r', 'network_profile': 'default'}
+        records = [{'create_body': gcp_campaign.instance_body(
+            config, candidate, state, index, 'startup', 'a' * 32)}
+            for index in (0, 1)]
+        self.assertEqual(gcp_budget.lifetime_machine(records), 'z4m-highmem-48')
+        mixed = records + [{'create_body': gcp_campaign.instance_body(
+            dict(config, machine_type='z4m-highmem-16'), candidate, state, 0,
+            'startup', 'b' * 32)}]
+        self.assertIsNone(gcp_budget.lifetime_machine(mixed))
+
     def test_lifetime_spend_records_the_machine_rate(self):
         store = Store()
         run = 'bench-' + 'b' * 16
