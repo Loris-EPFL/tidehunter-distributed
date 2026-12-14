@@ -120,6 +120,20 @@ class PlanTest(unittest.TestCase):
             parallel_campaign._CACHE.clear()
             fair_campaign._reviewed_index.cache_clear()
 
+    def test_memory_cap_admits_the_page_cache_reservation(self):
+        dist = parallel_campaign.cloud_spec(parallel_campaign.DIST)
+        self.assertEqual(dist["fleet_memory_mib"],
+                         (paper_campaign.PARALLEL_COORDINATOR_CACHE_BYTES
+                          + 4 * 1024**3) // 1024**2)
+        native48 = parallel_campaign.cloud_spec(parallel_campaign.NATIVE48)
+        self.assertEqual(native48["fleet_memory_mib"],
+                         (paper_campaign.PARALLEL_NATIVE48_CACHE_BYTES
+                          + 4 * 1024**3) // 1024**2)
+        self.assertGreaterEqual(native48["fleet_memory_mib"],
+                                paper_campaign.PARALLEL_NATIVE48_CACHE_BYTES // 1024**2)
+        self.assertNotIn("fleet_memory_mib",
+                         parallel_campaign.cloud_spec(parallel_campaign.REHEARSAL))
+
     def test_48_window_prices_at_the_three_x_rate(self):
         document = fair_campaign.plan("parallel")
         row = next(item for item in document["windows"]

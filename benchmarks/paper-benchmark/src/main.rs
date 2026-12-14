@@ -223,6 +223,7 @@ pub fn main() {
             let storage =
                 TidehunterStorage::open(&registry, config.db_parameters, &path, key_shape);
             let open_elapsed = open_start.elapsed();
+            report!(report, "Native effective configuration: single-host");
             if !measure_open {
                 if !config.stress_client_parameters.no_snapshot {
                     report!(report, "Periodic snapshot **enabled**");
@@ -371,6 +372,7 @@ pub fn main() {
                 std::process::exit(1);
             }
             let shape = paper_key_shape(parameters, None, None);
+            let open_started = Instant::now();
             let storage = DistributedTidehunter::open(
                 std::path::Path::new(config_path),
                 &config.db_parameters,
@@ -381,6 +383,7 @@ pub fn main() {
                 eprintln!("{error}");
                 std::process::exit(1);
             });
+            let open_elapsed = open_started.elapsed();
             if let Some(effective) = storage.effective_configuration() {
                 report!(report, "Distributed effective configuration: {effective}");
             }
@@ -393,7 +396,7 @@ pub fn main() {
                 report,
                 "Distributed acknowledgement contract: native (owner page cache)"
             );
-            (Arc::new(storage), Duration::ZERO)
+            (Arc::new(storage), open_elapsed)
         }
         Backend::Rocksdb => {
             #[cfg(feature = "rocksdb-backends")]

@@ -709,16 +709,17 @@ def _parse_raw(text):
             "ops_per_second": rate}
 
 
-_REOPEN_LINE = re.compile(r"^\[(\d+)\] (BENCHMARK_START|Distributed effective configuration)")
+_REOPEN_LINE = re.compile(r"^\[(\d+)\] (BENCHMARK_START|Distributed effective configuration|Native effective configuration)")
 
 
 def _reopen_seconds(output):
     """Seconds from client start to the post-open config line, or None.
 
-    The distributed client stamps every line and prints `Distributed effective
-    configuration` only after `DistributedTidehunter::open` returns, so the gap
-    between the two stamped lines is the reopen time (snapshot load plus WAL
-    tail replay). None if either line is missing.
+    Both clients stamp every line and print the effective-configuration line
+    only after the backend opens (native: `Native effective configuration`,
+    distributed: `Distributed effective configuration`), so the gap to
+    `BENCHMARK_START` is the reopen time (snapshot load plus WAL tail replay).
+    None if either line is missing.
     """
     stamps = {}
     for line in output.splitlines():
@@ -726,10 +727,11 @@ def _reopen_seconds(output):
         if match is None:
             continue
         stamps.setdefault(match.group(2), int(match.group(1)))
-    if len(stamps) < 2:
+    opened = stamps.get("Distributed effective configuration",
+                        stamps.get("Native effective configuration"))
+    if opened is None:
         return None
-    return (stamps["Distributed effective configuration"]
-            - stamps["BENCHMARK_START"]) / 1000.0
+    return (opened - stamps["BENCHMARK_START"]) / 1000.0
 
 
 def _client_argv(binary, paper, phase, *, db_path, config_document=None,

@@ -328,6 +328,70 @@ class MachineRateTest(unittest.TestCase):
         self.assertEqual(spend['estimated_cents'], forty_eight)
         self.assertEqual(spend['machine'], 'z4m-highmem-48')
 
+    def test_lifetime_machine_reads_the_launch_spec(self):
+        records = [{'launch_spec': {'machine_type': 'z4m-highmem-48'}},
+                   {'launch_spec': {'machine_type': 'z4m-highmem-48'}}]
+        self.assertEqual(gcp_budget.lifetime_machine(records), 'z4m-highmem-48')
+        self.assertEqual(gcp_budget.lifetime_machine(
+            [{'machine_type': 'z4m-highmem-16'}]), 'z4m-highmem-16')
+        self.assertIsNone(gcp_budget.lifetime_machine(
+            [{'launch_spec': {'machine_type': 'z4m-highmem-48'}},
+             {'launch_spec': {'machine_type': 'z4m-highmem-16'}}]))
+
+    def test_lifetime_spend_records_the_machine_rate(self):
+        store = Store()
+        run = 'bench-' + 'b' * 16
+        sixteen = gcp_budget.record_lifetime_spend(store, run, 'fleet', 3600, 1, 1000)
+        store = Store()
+        forty_eight = gcp_budget.record_lifetime_spend(
+            store, run, 'fleet', 3600, 1, 1000, machine='z4m-highmem-48')
+        self.assertEqual(forty_eight['machine'], 'z4m-highmem-48')
+        self.assertEqual(forty_eight['estimated_cents'],
+                         3 * sixteen['estimated_cents'])
+
+    def test_verified_fleet_spend_passes_the_recorded_machine(self):
+        import manual_campaign
+        store = Store()
+        parent = {'run_id': 'bench-' + 'd' * 16,
+                  'budget': {'ceiling_cents': 9668}}
+        child = {'host_count': 1, 'instances': [{
+            'deleted': True, 'created_utc': '2026-12-14T10:00:00Z',
+            'deleted_utc': '2026-12-14T11:00:00Z',
+            'launch_spec': {'machine_type': 'z4m-highmem-48'}}]}
+        receipt = manual_campaign._record_verified_spend(store, parent, child)
+        self.assertEqual(receipt['machine'], 'z4m-highmem-48')
+        self.assertEqual(receipt['estimated_cents'],
+                         gcp_budget.lifetime_cents(3600, 'z4m-highmem-48'))
+
+    def test_admission_prices_and_reuses_a_48_reservation(self):
+        store = Store()
+        run_id = 'bench-' + 'c' * 16
+        now = dt.datetime(2026, 12, 14, 10, 0, tzinfo=dt.timezone.utc)
+        reserved = gcp_budget.reserve_window(store, run_id, 's48', 4, 1,
+                                             machine='z4m-highmem-48', now=now)
+        admitted = gcp_budget.admit_campaign(
+            4, 1, machine='z4m-highmem-48', store=store,
+            run_id=run_id, stage='s48')
+        self.assertEqual(admitted['fleet_ceiling_usd'],
+                         reserved['ceiling_cents'] / 100)
+        self.assertEqual(gcp_budget.fleet_ceiling_cents(
+            4, 1, machine='z4m-highmem-48'), reserved['ceiling_cents'])
+        with self.assertRaisesRegex(ValueError, 'different window'):
+            gcp_budget.admit_campaign(4, 1, store=store, run_id=run_id, stage='s48')
+
+    def test_budget_has_a_rate_for_every_reviewed_machine(self):
+        import gcp_campaign
+        import manual_campaign
+        value = json.loads(Path(__file__).with_name('budget.json').read_text())
+        machines = set(gcp_campaign.MACHINE_RATES)
+        self.assertEqual(set(manual_campaign.MACHINE_RATE_NANODOLLARS), machines)
+        for block in ('fair', 'campaign'):
+            self.assertEqual(set(value[block]['machine_nanodollars_per_host_hour']),
+                             machines)
+            for machine, rate in gcp_campaign.MACHINE_RATES.items():
+                self.assertEqual(
+                    value[block]['machine_nanodollars_per_host_hour'][machine], rate)
+
     def test_an_unpriced_machine_is_refused(self):
         with self.assertRaisesRegex(ValueError, 'no rate for machine'):
             gcp_budget.fleet_ceiling_cents(4, 1, machine='n1-standard-1')

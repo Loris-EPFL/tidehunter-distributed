@@ -437,6 +437,17 @@ class DryRunModelTest(unittest.TestCase):
         self.assertEqual(sizes, [64, 1024])
 
 
+class ReopenStampTest(unittest.TestCase):
+    def test_native_workload_reopen_uses_the_native_stamp(self):
+        output = ("[1000] BENCHMARK_START\n"
+                  "[6500] Native effective configuration: single-host\n")
+        self.assertEqual(paper_campaign._reopen_seconds(output), 5.5)
+        output = ("[2000] BENCHMARK_START\n"
+                  "[9500] Distributed effective configuration: x\n")
+        self.assertEqual(paper_campaign._reopen_seconds(output), 7.5)
+        self.assertIsNone(paper_campaign._reopen_seconds("[1000] BENCHMARK_START\n"))
+
+
 class HarnessCaseTest(unittest.TestCase):
     """One parallel case: fill, reopen probe, then the caller-shaped workloads."""
 

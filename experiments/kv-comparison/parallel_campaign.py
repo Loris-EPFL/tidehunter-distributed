@@ -252,6 +252,12 @@ def cloud_spec(selection):
                        "dirty_background_bytes": 512 * 1024**2,
                        **fleet["host_setup"]},
     }
+    caps = [value for key, value in fleet["host_setup"].items()
+            if key.endswith("_page_cache_bytes") and value]
+    if caps:
+        # The controller's MemoryMax must admit the page-cache reservation plus
+        # the 4 GiB the plan keeps outside it for anonymous memory.
+        spec["fleet_memory_mib"] = (max(caps) + 4 * fair_campaign.GIB) // (1024 ** 2)
     if fleet["native"]:
         spec["topology"] = cloud_campaign.NATIVE_TWIN_TOPOLOGY
         spec["native_twin"] = {

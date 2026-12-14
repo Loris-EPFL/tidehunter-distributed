@@ -601,6 +601,8 @@ def launch(api, config, budget, state, state_path, receipt, spec, output):
     if (live_mode(spec)
             and set(spec.get('backends', ())) & {'tidehunter_nvme_tcp', 'tidehunter_nvme_rdma'}):
         raise ValueError('direct launcher has no two-host live qualification; physical route/counter evidence must be established before fleet allocation')
+    if fleet_hosts(config) != spec.get('owner_hosts', 5) + 1:
+        raise ValueError('fleet host count differs from the spec owner count')
     from gcp_bootstrap import startup_script
     from gcp_runtime import build_runtime_config, RemoteMailbox
     store = api.objects(config['bucket'])
@@ -661,7 +663,7 @@ def launch(api, config, budget, state, state_path, receipt, spec, output):
             if not is_capacity:
                 raise
             fleet = []
-    if len(fleet) != 6:
+    if len(fleet) != fleet_hosts(config):
         raise RuntimeError('no candidate had sufficient capacity')
     campaign_deadline = (parse_time(state['deadline']) - dt.timedelta(seconds=120)).isoformat()
     runtime = build_runtime_config(config, fleet, receipt, spec, state['deadline'], run_id=state['run_id'], campaign_deadline_utc=campaign_deadline)
@@ -851,7 +853,7 @@ def main(argv=None):
     validate_spec(spec)
     if receipt.get('source_sha256') != args.source_sha:
         raise ValueError('source identity differs from package receipt')
-    plan = {'project_id': config['project_id'], 'run_id': args.run_id, 'source_sha256': args.source_sha, 'deadline': args.deadline, 'hosts': 6, 'machine_type': config['machine_type'], 'candidates': config['candidates'], 'upper_bound_cents': budget['run_upper_bound_cents'], 'estimate_note': budget['quote_description']}
+    plan = {'project_id': config['project_id'], 'run_id': args.run_id, 'source_sha256': args.source_sha, 'deadline': args.deadline, 'hosts': fleet_hosts(config), 'machine_type': config['machine_type'], 'candidates': config['candidates'], 'upper_bound_cents': budget['run_upper_bound_cents'], 'estimate_note': budget['quote_description']}
     Path(output, 'plan.json').write_bytes(json_bytes(plan))
     if args.command == 'plan':
         return

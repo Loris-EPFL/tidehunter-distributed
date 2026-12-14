@@ -140,7 +140,7 @@ def guest(package, peer, peer_instance, rdma_device, expected_manifest_sha, *, q
     if len(local_addresses) != 1 or not local_addresses[0] or local_addresses[0] == peer:
         raise ValueError('exact distinct local IRDMA address required')
     machine_type = info.get('machineType', '').rsplit('/', 1)[-1]
-    if machine_type not in {'z4m-highmem-16', 'z4m-highmem-32'} or other.get('machineType') != info.get('machineType'):
+    if machine_type not in {'z4m-highmem-16', 'z4m-highmem-32', 'z4m-highmem-48'} or other.get('machineType') != info.get('machineType'):
         raise ValueError('qualification requires the reviewed Z4M machine shape')
     from gcp_worker import admit_scratch
     scratch = admit_scratch({'machine_type': machine_type},

@@ -1381,8 +1381,8 @@ async def create(config, args):
         store = gcp_api.campaign_client(config).objects(config['bucket'])
         window = _window_hours(state)
         budget = gcp_budget.admit_campaign(
-            window, state['host_count'], store=store,
-            run_id=state['run_id'], stage=args.stage)
+            window, state['host_count'], machine=config['machine_type'],
+            store=store, run_id=state['run_id'], stage=args.stage)
         gcp_budget.reserve_window(store, state['run_id'], args.stage,
                                   window, state['host_count'],
                                   machine=config['machine_type'])

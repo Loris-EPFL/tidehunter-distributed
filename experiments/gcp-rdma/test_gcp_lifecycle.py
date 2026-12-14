@@ -615,6 +615,19 @@ class Machine48CampaignTest(unittest.TestCase):
             with self.subTest(bad=bad), self.assertRaises(ValueError):
                 gcp_campaign.fleet_hosts({'hosts': bad})
 
+    def test_launch_refuses_a_fleet_size_that_differs_from_the_spec(self):
+        import gcp_campaign
+        api = mock.Mock()
+        api.objects.side_effect = AssertionError('no store before size admission')
+        spec = {'owner_hosts': 5}
+        with self.assertRaisesRegex(ValueError, 'host count differs'):
+            gcp_campaign.launch(api, {**self.config, 'hosts': 2}, {}, self.state,
+                                Path('/tmp/state.json'), {}, spec, '/tmp/out')
+        with self.assertRaises(AssertionError):
+            # Six hosts pass the size check and reach the store.
+            gcp_campaign.launch(api, {**self.config, 'hosts': 6, 'bucket': 'b'}, {}, self.state,
+                                Path('/tmp/state.json'), {}, spec, '/tmp/out')
+
     def test_48_window_admits_and_quotes_three_x(self):
         import datetime as dt
         import gcp_campaign

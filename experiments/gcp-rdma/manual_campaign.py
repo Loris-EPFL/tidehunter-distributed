@@ -2233,7 +2233,8 @@ def _record_verified_spend(store, parent, child):
     if type(ceiling) is not int or ceiling <= 0:
         raise ValueError('parent budget has no reviewed ceiling')
     return gcp_budget.record_lifetime_spend(
-        store, parent['run_id'], 'fleet', host_seconds, hosts, ceiling)
+        store, parent['run_id'], 'fleet', host_seconds, hosts, ceiling,
+        machine=gcp_budget.lifetime_machine(instances))
 
 
 async def _cleanup(config, parent, path, store, execute):

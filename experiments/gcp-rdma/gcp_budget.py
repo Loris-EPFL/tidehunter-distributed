@@ -237,7 +237,7 @@ def reservation_cents(store, run_id, stage):
     return entry['ceiling_cents']
 
 
-def admit_campaign(hours, hosts, value=None, *, store=None, run_id=None, stage=None):
+def admit_campaign(hours, hosts, value=None, *, machine=None, store=None, run_id=None, stage=None):
     """Refuse a fleet whose ceiling crosses the campaign cap.
 
     `spent_usd` is the conservative historical total before any receipt. Every
@@ -247,7 +247,7 @@ def admit_campaign(hours, hosts, value=None, *, store=None, run_id=None, stage=N
     and this refusal cannot describe different money.
     """
     campaign = _campaign(value if value is not None else load())
-    ceiling = fleet_ceiling_cents(hours, hosts, value)
+    ceiling = fleet_ceiling_cents(hours, hosts, value, machine=machine)
     cap, spent = _cents(campaign['cap_usd']), _cents(campaign['spent_usd'])
     committed = committed_cents(store) if store is not None else 0
     existing = (reservation_cents(store, run_id, stage)
@@ -336,8 +336,10 @@ def lifetime_cents(host_seconds, machine=None):
 
 def lifetime_machine(instances):
     """The single machine type of one fleet's verified records, or None."""
-    machines = {record.get('machine_type') for record in instances
-                if isinstance(record, dict)}
+    machines = {(record.get('machine_type')
+                 or (record.get('launch_spec') or {}).get('machine_type'))
+                for record in instances if isinstance(record, dict)}
+    machines.discard(None)
     return machines.pop() if len(machines) == 1 else None
 
 

@@ -300,7 +300,8 @@ def settle(ledger, parents, fleets, control, *, store=None, write=False):
             else:
                 try:
                     outcome['receipt'] = gcp_budget.record_lifetime_spend(
-                        store, run_id, 'fleet', host_seconds, hosts, ceiling)
+                        store, run_id, 'fleet', host_seconds, hosts, ceiling,
+                        machine=machine)
                 except (ValueError, gcp_api.ApiError) as exc:
                     outcome.update(status='error',
                                    reason=type(exc).__name__ + ': ' + str(exc))
