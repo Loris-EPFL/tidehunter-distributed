@@ -118,6 +118,7 @@ impl PartitionLog {
                 at: from,
                 end,
                 proof: StartProof::Walk,
+                live: self.live_stream,
             },
             available_end,
             root.as_deref(),

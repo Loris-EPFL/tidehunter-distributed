@@ -2087,6 +2087,108 @@ pub(super) mod live_fencing {
         }
     }
 
+    /// The packed layout's extent tail must not stop the owner's replay page.
+    ///
+    /// The rehearsal's cycle-1 open failed with `replay source failed: owner
+    /// replay page: Invalid("replay position is not a frame boundary")`. A
+    /// packed extent ends its last frame inside a page, pads the page with
+    /// zeros and places the tail marker at the next page boundary, so the
+    /// replay scan reached a zero header inside a page. This drives the same
+    /// request through the owner's control handler with real files: two packed
+    /// extents, the fence that seals the stream, and one history page from 0
+    /// across the rollover.
+    #[test]
+    fn a_history_page_crosses_a_packed_extent_tail_into_the_successor() {
+        use crate::distributed::group::LiveFrame;
+        let temp = tempdir::TempDir::new("packed-history-page").unwrap();
+        let (config, node) = open_live(temp.path(), DurabilityTier::Native);
+        let shape = append_shape(&node);
+        let mut sequence = 0u64;
+        let mut end = 0;
+        let mut leased = lease(&node, 1);
+        for extent_index in 0..2 {
+            let mut page = vec![0u8; 4096];
+            let mut fill = 0usize;
+            for _ in 0..2 {
+                let frame = LiveFrame::new_exact(
+                    &shape,
+                    vec![batch(&config, 1, sequence)],
+                    config.partition.batch_limits,
+                    config.partition.group_limits,
+                )
+                .unwrap();
+                frame.encode_into_at(&mut page, fill).unwrap();
+                fill += frame.len();
+                sequence += 1;
+            }
+            assert!(
+                fill < 4096,
+                "premise: the extent's last frame ends inside a page"
+            );
+            let extent = &leased.extent;
+            let file = fs::OpenOptions::new()
+                .write(true)
+                .open(&extent.segment.path)
+                .unwrap();
+            file.write_all_at(&page, extent.start % extent.segment.bytes)
+                .unwrap();
+            end = extent.start + fill as u64;
+            let marker = crate::distributed::group::packed::page_ceil(end);
+            if marker < extent.end {
+                let mut skip = [0u8; 4096];
+                skip[..8].copy_from_slice(crate::crc::CrcFrame::skip_marker().as_ref());
+                file.write_all_at(&skip, marker % extent.segment.bytes)
+                    .unwrap();
+            }
+            let token = extent.token;
+            let Response::LiveAdopted(adopted) = extent_exchange(
+                &node,
+                Request::AdoptLiveExtent {
+                    epoch: 1,
+                    token,
+                    through: end,
+                    close: true,
+                    lease_next: extent_index == 0,
+                    witness: None,
+                },
+            ) else {
+                panic!("expected adopted history")
+            };
+            if let Some(next) = adopted.next {
+                leased = next;
+            }
+        }
+        // The fence seals epoch 1's stream; the history page below is the
+        // owner's recovery read of that sealed stream.
+        fence(&node, 2).unwrap();
+        let Response::LiveRecovery(page) = extent_exchange(
+            &node,
+            Request::ReplayLiveWal {
+                authority_epoch: 2,
+                source_epoch: 1,
+                from: 0,
+                limit: 16,
+                require_end: end,
+                through: None,
+            },
+        ) else {
+            panic!("expected WAL history page")
+        };
+        let versions: Vec<u64> = page
+            .entries
+            .iter()
+            .map(|entry| entry.receipt.version.sequence)
+            .collect();
+        assert_eq!(
+            versions,
+            vec![0, 1, 2, 3],
+            "the history page crosses the packed tail and returns both extents' frames"
+        );
+        assert_eq!(page.next, None, "the page covers the whole stream");
+        release_history_page(&node, &page);
+        shutdown(&node, 2);
+    }
+
     #[test]
     fn retained_history_stays_readonly_and_lifecycle_revocation_allows_retirement() {
         for lifecycle in ["seal", "retire", "final"] {
