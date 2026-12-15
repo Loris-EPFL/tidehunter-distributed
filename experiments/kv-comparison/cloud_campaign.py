@@ -1075,9 +1075,11 @@ def _make_matrix_dispatch(spec, *, _allow_live_nvme=False):
     if (isinstance(spec.get("selection"), str)
             and spec["selection"].startswith("fair_")):
         # Fair windows are standard-with-live-nvmeof (distributed) or
-        # native-twin; both resolve to the fair fleet's exact cells.
+        # native-twin; both resolve to the fair fleet's exact cells, after the
+        # drop set the spec records.
         import fair_campaign
-        return fair_campaign.fleet_cells(spec["selection"])
+        return fair_campaign.fleet_cells(spec["selection"],
+                                         tuple(spec.get("drops") or ()))
     if spec.get("selection") in (*CAMPAIGN_B_SELECTIONS, CAMPAIGN_B_REHEARSAL_SELECTION,
                                  *PAPER_SELECTIONS):
         # The campaign-B cells are focused matrix selections that run on the
@@ -1096,7 +1098,8 @@ def _make_matrix_dispatch(spec, *, _allow_live_nvme=False):
             raise ValueError("focused campaign requires the reviewed direct control arm")
         if spec.get("selection") == Q0_SELECTION:
             return q0_matrix(spec)
-        return make_focused_matrix(spec.get("selection"))
+        return make_focused_matrix(spec.get("selection"),
+                                   tuple(spec.get("drops") or ()))
     jobs = _make_matrix(spec, _allow_live_nvme=_allow_live_nvme)
     spec_tier = spec.get("durability_tier", DEFAULT_DURABILITY_TIER)
     for job in jobs:
@@ -3372,12 +3375,12 @@ def _campaign_b_cases(selection):
     return jobs
 
 
-def make_focused_matrix(selection):
+def make_focused_matrix(selection, drops=()):
     if isinstance(selection, str) and selection.startswith("fair_"):
         # The fair campaign owns its cell list in fair_campaign; this dispatch
         # keeps the one reviewed route, no second launcher.
         import fair_campaign
-        return fair_campaign.fleet_cells(selection)
+        return fair_campaign.fleet_cells(selection, tuple(drops))
     if selection in CAMPAIGN_B_SELECTIONS or selection == CAMPAIGN_B_REHEARSAL_SELECTION:
         return _campaign_b_cases(selection)
     if selection in PAPER_SELECTIONS:

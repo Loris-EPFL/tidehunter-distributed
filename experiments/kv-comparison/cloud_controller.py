@@ -283,11 +283,28 @@ def owner_host_index(config, job, index):
     return logical_owner_hosts(config, job)[index]["index"]
 
 
+def admit_matrix_digest(spec, jobs):
+    """Refuse a matrix whose digest differs from the spec's recorded matrix.
+
+    The guest's `results/matrix.json` must be the exact plan the spec prices.
+    A builder that ignores the spec's drop set would run dropped cases and
+    export a matrix the analysis cannot join to `matrix_sha256`.
+    """
+    digest = spec.get("matrix_sha256")
+    if digest is None:
+        return jobs
+    import fair_campaign
+    if fair_campaign._canonical(jobs) != digest:
+        raise SafetyError("controller matrix digest differs from spec.matrix_sha256")
+    return jobs
+
+
 def controller_matrix(spec):
     if spec.get("selection") == q0_campaign.SELECTION:
-        return cloud_campaign.q0_matrix(spec)
+        return admit_matrix_digest(spec, cloud_campaign.q0_matrix(spec))
     if spec.get("mode") == "focused":
-        jobs = cloud_campaign.make_focused_matrix(spec["selection"])
+        jobs = cloud_campaign.make_focused_matrix(
+            spec["selection"], tuple(spec.get("drops") or ()))
         if spec["selection"] in cloud_campaign.M3_SELECTIONS and "owner_hosts" in spec:
             jobs = [job for job in jobs if cloud_campaign.job_owner_hosts(job) == spec["owner_hosts"]]
         if spec["selection"] in cloud_campaign.WRITE_ENGINE_SELECTIONS:
@@ -295,8 +312,8 @@ def controller_matrix(spec):
             if arms not in (["file"], ["prewritten"]):
                 raise SafetyError("write-engine fleets require exactly one file or prewritten arm")
             jobs = [job for job in jobs if job["arm"] in arms]
-        return jobs
-    return cloud_campaign.make_matrix(spec)
+        return admit_matrix_digest(spec, jobs)
+    return admit_matrix_digest(spec, cloud_campaign.make_matrix(spec))
 
 
 def live_trace_diagnostic(job):
