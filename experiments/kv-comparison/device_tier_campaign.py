@@ -5,17 +5,19 @@ parallel dataset as the parallel-pack-wide set, but with equal aggregate
 memory on the two arms and the coordinator read cache off:
 
   window 1  coordinator + five owners, six z4m-highmem-16 hosts, distributed,
-            frame packing ON, each owner's page cache capped at 16 GiB
+            four fills: 4 KiB pack ON, 16 KiB pack ON, 1 KiB pack ON and
+            1 KiB pack OFF; each owner's page cache capped at 16 GiB
             (5 x 16 = 80 GiB), coordinator read cache 0
-  window 2  one z4m-highmem-16 host, native, page cache capped at 80 GiB
+  window 2  one z4m-highmem-16 host, native, three fills (4 KiB, 16 KiB,
+            1 KiB); page cache capped at 80 GiB
   window 3  initiator + one owner, two hosts, 4 KiB randread kernel floors at
             QD 1/4/16: the owner's local SSD with O_DIRECT and the same SSD
             exported over the live NVMe-oF route with a direct kernel target
             (`buffered_io=0`, no page-cache preheat)
 
-Both workload windows fill 4 KiB and 16 KiB over the 360 GB dataset at the
-page-cache tier (the existing acknowledgement contract) and measure the same
-six shapes in the same order: read c16/c8/c4/c1, then mix50 c8/c16, with
+Both workload windows fill over the 360 GB dataset at the page-cache tier
+(the existing acknowledgement contract) and measure the same six shapes in
+the same order: read c16/c8/c4/c1, then mix50 c8/c16, with
 uniform keys (zipf 0.0). The mix rows write while the read rows measure the
 device reads; every row still reports its device write bytes from the owner
 diskstats (or native data device counter), and every read row reports device
@@ -44,7 +46,8 @@ PROFILE = "device-tier"
 
 PACK = "pack"
 OFF = "off"
-VALUE_SIZES = (4096, 16384)
+DIST_FILLS = ((4096, PACK), (16384, PACK), (1024, PACK), (1024, OFF))
+NATIVE_FILLS = ((4096, OFF), (16384, OFF), (1024, OFF))
 GIB = 1024 ** 3
 
 # Equal aggregate page-cache memory: five owners x 16 GiB = 80 GiB, and the
@@ -53,14 +56,20 @@ OWNER_PAGE_CACHE_BYTES = 16 * GIB
 NATIVE_PAGE_CACHE_BYTES = 80 * GIB
 COORDINATOR_READ_CACHE_BYTES = 0
 
-# Fill planning rates (entries/s), page-cache tier. The distributed rates are
-# the parallel-pack-wide planning bounds; the native rates are the measured
-# pack-set-3 fills. They price the window and never enter a measured row.
+# Fill planning rates (entries/s keyed by fleet, value size and packing),
+# page-cache tier. The 4 KiB and 16 KiB distributed rates are the
+# parallel-pack-wide planning bounds; the 1 KiB pack-ON rate is the measured
+# trim2 fill and the 1 KiB pack-OFF rate is the reviewed measured parallel
+# fill. The native rates are the measured pack-set-3 fills and the reviewed
+# parallel 1 KiB rate. They price the window and never enter a measured row.
 DEVICE_FILL_RATES = {
-    ("dist", 4096): 100_000,
-    ("dist", 16384): 60_000,
-    ("native", 4096): 265_251,
-    ("native", 16384): 74_411,
+    ("dist", 4096, PACK): 100_000,
+    ("dist", 16384, PACK): 60_000,
+    ("dist", 1024, PACK): 116_299,
+    ("dist", 1024, OFF): paper_campaign.PARALLEL_FILL_RATES[("dist", 1024)],
+    ("native", 4096, OFF): 265_251,
+    ("native", 16384, OFF): 74_411,
+    ("native", 1024, OFF): paper_campaign.PARALLEL_FILL_RATES[("native", 1024)],
 }
 PLAN_CELL_OVERHEAD_SECONDS = 20
 PLAN_GROUP_OVERHEAD_SECONDS = 190
@@ -97,21 +106,21 @@ FLEETS = (
      "machine": "z4m-highmem-16", "local_ssds": 1, "native": False,
      "backend": "tidehunter_nvme_rdma", "client_backend": "dist",
      "mode": "standard-with-live-nvmeof", "group": "DVCD",
-     "packing": PACK, "value_sizes": VALUE_SIZES, "window": 1,
+     "fills": DIST_FILLS, "window": 1,
      "host_setup": dict(_DIST_HOST_SETUP)},
     {"key": "native", "kind": "native", "label": "device-native",
      "selection": NATIVE, "hosts": 1, "owners": 0,
      "machine": "z4m-highmem-16", "local_ssds": 1, "native": True,
      "backend": "native", "client_backend": "thdb",
      "mode": cloud_campaign.NATIVE_TWIN_MODE, "group": "DVCN",
-     "packing": OFF, "value_sizes": VALUE_SIZES, "window": 2,
+     "fills": NATIVE_FILLS, "window": 2,
      "host_setup": dict(_NATIVE_HOST_SETUP)},
     {"key": "floor", "kind": "floor", "label": "device-floor",
      "selection": FLOOR, "hosts": 2, "owners": 1,
      "machine": "z4m-highmem-16", "local_ssds": 1, "native": False,
      "backend": "tidehunter_nvme_rdma", "client_backend": None,
      "mode": "standard-with-live-nvmeof", "group": "DVCF",
-     "packing": None, "value_sizes": (), "window": 3,
+     "fills": (), "window": 3,
      "host_setup": dict(_FLOOR_HOST_SETUP)},
 )
 FLEET_BY_KEY = {fleet["key"]: fleet for fleet in FLEETS}
@@ -147,22 +156,21 @@ def _floor_cells():
     return jobs
 
 
-def _fill_rate(fleet, value_size):
-    return DEVICE_FILL_RATES[(fleet["key"], value_size)]
+def _fill_rate(fleet, value_size, packing):
+    return DEVICE_FILL_RATES[(fleet["key"], value_size, packing)]
 
 
 def _device_jobs(fleet):
     jobs = []
-    for value_size in fleet["value_sizes"]:
-        pack = fleet["packing"]
+    for value_size, packing in fleet["fills"]:
         jobs.append(paper_campaign.parallel_job(
             fleet["selection"], fleet["kind"],
             backend=fleet["backend"], value_size=value_size,
             client_backend=fleet["client_backend"], group=fleet["group"],
-            label=f"paper-{fleet['label']}-{value_size}-{pack}",
+            label=f"paper-{fleet['label']}-{value_size}-{packing}",
             workloads=paper_campaign.parallel_device_workloads(),
-            frame_packing=pack,
-            fill_rate=_fill_rate(fleet, value_size),
+            frame_packing=packing,
+            fill_rate=_fill_rate(fleet, value_size, packing),
             coordinator_cache_bytes=(COORDINATOR_READ_CACHE_BYTES
                                      if not fleet["native"] else None),
             fair_question="device-tier",
@@ -211,9 +219,9 @@ def _modeled_seconds(fleet):
         return len(cells) * (FLOOR_RUNTIME_SECONDS + PLAN_FLOOR_CELL_OVERHEAD_SECONDS)
     seconds = 0
     workloads = _workloads(fleet)
-    for value_size in fleet["value_sizes"]:
+    for value_size, packing in fleet["fills"]:
         entries = paper_campaign.parallel_entries(value_size)
-        seconds += entries / _fill_rate(fleet, value_size)
+        seconds += entries / _fill_rate(fleet, value_size, packing)
         seconds += PLAN_GROUP_OVERHEAD_SECONDS
         seconds += len(workloads) * (
             paper_campaign.PARALLEL_MEASUREMENT_SECONDS + PLAN_CELL_OVERHEAD_SECONDS)
@@ -295,7 +303,7 @@ def admit_spec(spec):
 def _workload_count(fleet):
     if fleet["key"] == "floor":
         return 0
-    return len(_workloads(fleet)) * len(fleet["value_sizes"])
+    return len(_workloads(fleet)) * len(fleet["fills"])
 
 
 def _window(fleet):
@@ -387,13 +395,16 @@ def plan(*, value=None, spent_cents=0):
         "profile": PROFILE,
         "fill_rate_basis": (
             "Device-tier planning rates (page-cache tier): dist 4 KiB 100,000/s "
-            "and 16 KiB 60,000/s (parallel-pack-wide planning bounds); native "
-            "4 KiB 265,251/s and 16 KiB 74,411/s (measured pack set 3). "
-            "Reservation hours carry at least 30% margin over the modeled "
-            "window including the 45 min fleet overhead."),
+            "and 16 KiB 60,000/s (parallel-pack-wide planning bounds), 1 KiB "
+            "pack ON 116,299/s (measured trim2) and pack OFF 118,855/s "
+            "(reviewed parallel fill); native 4 KiB 265,251/s and 16 KiB "
+            "74,411/s (measured pack set 3) and 1 KiB 739,922/s (reviewed "
+            "parallel fill). Reservation hours carry at least 30% margin over "
+            "the modeled window including the 45 min fleet overhead."),
         "fill_rates": [
-            {"fleet": key, "value_size": value_size, "entries_per_second": rate}
-            for (key, value_size), rate in DEVICE_FILL_RATES.items()],
+            {"fleet": key, "value_size": value_size, "packing": packing,
+             "entries_per_second": rate}
+            for (key, value_size, packing), rate in DEVICE_FILL_RATES.items()],
         "applied_drops": [],
         "drop_notes": {},
         "windows": planned,
