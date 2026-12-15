@@ -183,10 +183,12 @@ struct ExternalPreparationInput {
     /// `native`.
     #[serde(default)]
     recovery: RecoveryContract,
-    /// Coordinator frame layout written into `remote.yaml`; absent means the
-    /// block layout, so a prepare input from before the key still parses.
+    /// Coordinator frame layout written into `remote.yaml`; absent means
+    /// `off`, the block layout, so a prepare input from before the key still
+    /// parses. The prepared document names the layout explicitly because the
+    /// engine's absent key resolves by durability tier.
     #[serde(default)]
-    frame_packing: tidehunter::distributed::remote_db::FramePacking,
+    frame_packing: Option<tidehunter::distributed::remote_db::FramePacking>,
     polling: PollingPolicy,
     /// Arm the PM QoS zero-latency request on the coordinator and every owner.
     #[serde(default)]
@@ -516,7 +518,14 @@ pub fn prepare_external_case_file(input: &Path, output: &Path) -> BackendResult<
     remote.cpu_dma_latency = input.cpu_dma_latency;
     remote.visibility = input.visibility;
     remote.recovery = input.recovery;
-    remote.frame_packing = input.frame_packing;
+    // The engine's absent key resolves to `pack` at the native tier, so write
+    // the layout the prepare input selected explicitly. A prepare input that
+    // predates the key keeps the block layout.
+    remote.frame_packing = Some(
+        input
+            .frame_packing
+            .unwrap_or(tidehunter::distributed::remote_db::FramePacking::Off),
+    );
     if remote
         .read_cache_bytes
         .checked_add(remote.max_pending_read_bytes)
