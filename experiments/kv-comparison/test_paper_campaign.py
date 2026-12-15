@@ -3,6 +3,7 @@ the report parser and the dry-run time model. No fleet, no cloud, no binary."""
 import json
 import sys
 import tempfile
+import time
 import unittest
 from unittest import mock
 from pathlib import Path
@@ -1087,6 +1088,208 @@ class ReopenProbeTest(unittest.TestCase):
         self.assertEqual(result["fills"][0]["reopen_seconds_after_rate"], 1.5)
 
 
+class RunPhaseBracketTest(unittest.TestCase):
+    """Measured-phase device counters exclude open/replay and close."""
+
+    class FakePopen:
+        def __init__(self, backend, log):
+            self.backend = backend
+            self.log = log
+            self.pid = 424242
+            self.started = time.monotonic()
+            self.returncode = None
+            self.events = [
+                (0.01, ("Distributed effective configuration: {}"
+                        if backend == "dist"
+                        else "Native effective configuration: single-host") + "\n"),
+                (0.03, "Starting mixed read/write test for 3 seconds "
+                       "(100% reads, 0% writes)\n"),
+                (0.06, "RAW phase=mixed ops=100 elapsed_ns=3000000000 keys=400 "
+                       "write_batch_size=1 read_batch_size=1 "
+                       "calls_per_second=33.333 keys_per_second=133.333 "
+                       "mean_latency_micros=1.0 p50_micros=1 p90_micros=1 "
+                       "p99_micros=1 p999_micros=1 p9999_micros=1 "
+                       "p99999_micros=1 read_strategy=distributed_get_many\n"),
+            ]
+            if backend == "dist":
+                self.events.append((0.08, "DISTRIBUTED_CLOSE_OK\n"))
+            self.events.append((0.09, "BENCHMARK_END\n"))
+
+        def poll(self):
+            now = time.monotonic() - self.started
+            while self.events and now >= self.events[0][0]:
+                _, line = self.events.pop(0)
+                self.log.write(line.encode())
+                self.log.flush()
+            if now >= 0.12:
+                self.returncode = 0
+                return 0
+            return None
+
+        def wait(self, timeout=None):
+            return self.returncode or 0
+
+    def test_brackets_device_counters_and_keeps_whole_process_fields(self):
+        for backend, hosts in (("thdb", [-1]), ("dist", [0])):
+            with self.subTest(backend=backend):
+                snapshots = iter([
+                    # process start
+                    {"diskstats_nvme": ["259 0 nvme0n1 0 0 1000 0 0 0 1000 0 0 0"],
+                     "diskstats_data": [], "read_ahead_kb": 0,
+                     "meminfo": {"Cached": 100}},
+                    # open complete / measured-loop start
+                    {"diskstats_nvme": ["259 0 nvme0n1 0 0 1500 0 0 0 1100 0 0 0"],
+                     "diskstats_data": [], "read_ahead_kb": 0,
+                     "meminfo": {"Cached": 100}},
+                    # RAW phase end / before close
+                    {"diskstats_nvme": ["259 0 nvme0n1 0 0 2500 0 0 0 1200 0 0 0"],
+                     "diskstats_data": [], "read_ahead_kb": 0,
+                     "meminfo": {"Cached": 100}},
+                    # process exit after close
+                    {"diskstats_nvme": ["259 0 nvme0n1 0 0 2800 0 0 0 1400 0 0 0"],
+                     "diskstats_data": [], "read_ahead_kb": 0,
+                     "meminfo": {"Cached": 100}},
+                ])
+                controller = mock.MagicMock()
+                controller.config = {}
+                controller.request.side_effect = lambda *a, **k: next(snapshots)
+                api = mock.MagicMock()
+                api.environment.return_value = {}
+                api.SafetyError = ValueError
+                api.DeadlineError = TimeoutError
+                paper = {"client_backend": backend, "device_read_evidence": True,
+                         "value_size": 4096}
+                # No pause in this synthetic log: the before snapshot still
+                # triggers on the open-complete marker and records its times.
+                job = {"case_id": "case", "selection": "fair_device_ra_"
+                       + ("dist" if backend == "dist" else "native"),
+                       "backend": "tidehunter_nvme_rdma" if backend == "dist"
+                       else "native"}
+                fake = self.FakePopen
+
+                def make_popen(argv, **kwargs):
+                    return fake(backend, kwargs["stdout"])
+
+                with tempfile.TemporaryDirectory() as tmp, \
+                        mock.patch.object(paper_campaign.subprocess, "Popen",
+                                          side_effect=make_popen), \
+                        mock.patch.object(paper_campaign, "_scrape_metrics",
+                                          return_value=None), \
+                        mock.patch.object(paper_campaign, "_fabrics_controllers",
+                                          return_value=set()), \
+                        mock.patch.object(paper_campaign, "_await_fabrics_release",
+                                          return_value=(0.0, [])), \
+                        mock.patch.object(paper_campaign.os, "kill",
+                                          side_effect=AssertionError(
+                                              "run_phase must not signal the client")), \
+                        mock.patch.object(paper_campaign, "MARKER_POLL_SECONDS", 0.001), \
+                        mock.patch.object(paper_campaign, "SAMPLE_INTERVAL_SECONDS", 0.01):
+                    result = paper_campaign.run_phase(
+                        controller, job, paper, ["/bin/true"],
+                        Path(tmp) / "client.log", api,
+                        deadline=time.monotonic() + 5, db_label="tidehunter",
+                        diskstats_hosts=hosts, read_fraction=1.0)
+                self.assertEqual(result["device_read_bytes"], 512000)
+                self.assertEqual(result["device_write_bytes"], 51200)
+                self.assertEqual(result["device_recovery_read_bytes"], 256000)
+                self.assertEqual(result["device_recovery_read_ops"], 0)
+                self.assertEqual(result["device_process_read_bytes"], 921600)
+                self.assertEqual(result["device_process_write_bytes"], 204800)
+                host_key = str(hosts[0])
+                self.assertEqual(result["device_counters"]["before"][host_key][0]
+                                 ["read_sectors"], 1500)
+                self.assertEqual(result["device_counters"]["after"][host_key][0]
+                                 ["read_sectors"], 2500)
+                self.assertEqual(result["device_process_counters"]["before"]
+                                 [host_key][0]["read_sectors"], 1000)
+                self.assertEqual(result["device_process_counters"]["after"]
+                                 [host_key][0]["read_sectors"], 2800)
+                self.assertEqual(result["process_disk_read_bytes"],
+                                 {host_key: 921600})
+                self.assertEqual(result["value_bytes_expected"], 400 * 4096)
+                self.assertAlmostEqual(result["owner_hit_ratio"],
+                                       1.0 - 512000 / (400 * 4096))
+                self.assertEqual(result["read_ahead_kb"], 0)
+                before_times = result["device_before_snapshot_seconds"]
+                after_times = result["device_after_snapshot_seconds"]
+                self.assertLessEqual(before_times["started"],
+                                     before_times["finished"])
+                self.assertLessEqual(after_times["started"],
+                                     after_times["finished"])
+                self.assertLessEqual(before_times["finished"],
+                                     after_times["started"])
+
+    def test_device_evidence_jobs_pause_after_open_before_the_loop(self):
+        workloads = paper_campaign.parallel_readahead_workloads()
+        job = paper_campaign.parallel_job(
+            "fair_device_ra_dist", "dist", backend="tidehunter_nvme_rdma",
+            value_size=3924, client_backend="dist", group="DRAD",
+            label="paper-device-ra-dist-3924", workloads=workloads,
+            fill_rate=100_000, device_read_evidence=True)
+        self.assertEqual(job["paper"]["pause_between_phases_seconds"], 3)
+        workload = workloads[0]
+        argv = paper_campaign._client_argv(
+            "/bin/paper-benchmark", job["paper"], workload, db_path="/d",
+            config_document="/d/paper-config.json",
+            mixed=paper_campaign._mixed_arguments(job["paper"], workload))
+        self.assertEqual(argv[argv.index("--pause-between-phases-secs") + 1], "3")
+        plain = paper_campaign.parallel_job(
+            "fair_device_ra_native", "native", backend="native",
+            value_size=3924, client_backend="thdb", group="DRAN",
+            label="paper-device-ra-native-3924", workloads=workloads,
+            fill_rate=265_251)
+        self.assertNotIn("pause_between_phases_seconds", plain["paper"])
+
+    def test_owner_hit_ratio_uses_keys_times_read_fraction_not_ops(self):
+        snapshots = iter([
+            {"diskstats_nvme": ["259 0 nvme0n1 0 0 100 0 0 0 0 0 0 0"]},
+            {"diskstats_nvme": ["259 0 nvme0n1 0 0 100 0 0 0 0 0 0 0"]},
+            {"diskstats_nvme": ["259 0 nvme0n1 0 0 600 0 0 0 0 0 0 0"]},
+            {"diskstats_nvme": ["259 0 nvme0n1 0 0 600 0 0 0 0 0 0 0"]},
+        ])
+        controller = mock.MagicMock()
+        controller.config = {}
+        controller.request.side_effect = lambda *a, **k: next(snapshots)
+        api = mock.MagicMock()
+        api.environment.return_value = {}
+        api.SafetyError = ValueError
+        api.DeadlineError = TimeoutError
+        paper = {"client_backend": "thdb", "device_read_evidence": True,
+                 "value_size": 4096}
+        job = {"case_id": "case", "selection": "fair_device_ra_native"}
+
+        def make_popen(argv, **kwargs):
+            return RunPhaseBracketTest.FakePopen("thdb", kwargs["stdout"])
+
+        with tempfile.TemporaryDirectory() as tmp, \
+                mock.patch.object(paper_campaign.subprocess, "Popen",
+                                  side_effect=make_popen), \
+                mock.patch.object(paper_campaign, "_scrape_metrics",
+                                  return_value=None), \
+                mock.patch.object(paper_campaign, "_fabrics_controllers",
+                                  return_value=set()), \
+                mock.patch.object(paper_campaign, "_await_fabrics_release",
+                                  return_value=(0.0, [])), \
+                mock.patch.object(paper_campaign.os, "kill",
+                                  side_effect=AssertionError(
+                                      "run_phase must not signal the client")), \
+                mock.patch.object(paper_campaign, "MARKER_POLL_SECONDS", 0.001), \
+                mock.patch.object(paper_campaign, "SAMPLE_INTERVAL_SECONDS", 0.01):
+            result = paper_campaign.run_phase(
+                controller, job, paper, ["/bin/true"],
+                Path(tmp) / "client.log", api,
+                deadline=time.monotonic() + 5, db_label="tidehunter",
+                diskstats_hosts=[-1], read_fraction=0.5)
+        # raw ops=100 calls, keys=400; read keys = 400 x 0.5 = 200.
+        self.assertEqual(result["device_read_bytes"], (600 - 100) * 512)
+        self.assertEqual(result["value_bytes_expected"], 400 * 0.5 * 4096)
+        self.assertAlmostEqual(result["owner_hit_ratio"],
+                               1.0 - (600 - 100) * 512 / (400 * 0.5 * 4096))
+        if actual := result["owner_hit_ratio"]:
+            self.assertNotAlmostEqual(actual, max(0.0, 1.0 - (600 - 100) * 512
+                                                 / (100 * 0.5 * 4096)))
+
+
 class DeviceReportTest(unittest.TestCase):
     """Device-tier read qualification and write bytes come from device counters."""
 
@@ -1193,6 +1396,24 @@ class DeviceReportTest(unittest.TestCase):
         rows = paper_campaign._host_device_counters(snapshots, [0])
         self.assertEqual(rows["0"][0]["read_ops"], 11)
         self.assertEqual(rows["0"][0]["write_sectors"], 44)
+
+    def test_row_carries_the_case_frame_packing(self):
+        phase = {
+            "ops_per_second": 100.0, "read_fraction": 1.0,
+            "raw_phase": {"ops": 1000},
+            "device_read_ops": 950, "device_read_bytes": 950 * 4096,
+            "workload": {"name": "read-c16", "kind": "read", "callers": 16}}
+        for packing, expected in ((None, "off"), ("pack", "pack"),
+                                  ("off", "off")):
+            job = {"case_id": "case", "backend": "native", "value_size": 4096}
+            if packing is not None:
+                job["frame_packing"] = packing
+            row = paper_campaign._paper_phase_rows(
+                {"fill": {}, "phases": [phase]},
+                {"machine_type": "z4m-highmem-16", "owner_hosts": 0},
+                job)[0]
+            self.assertEqual(row["frame_packing"], expected)
+        self.assertIn("frame_packing", paper_campaign.PARALLEL_REPORT_COLUMNS)
 
     def test_row_carries_data_device_read_ahead_evidence(self):
         before = {0: {"read_ahead_kb": 0}, 1: {"read_ahead_kb": 0}}

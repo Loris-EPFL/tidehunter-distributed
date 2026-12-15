@@ -37,10 +37,43 @@ DEFAULT_ARM = "default"
 OFF_ARM = "off"
 ARMS = (DEFAULT_ARM, OFF_ARM)
 READ_AHEAD_OFF_KB = 0
-DIST_FILLS = ((4096, PACK), (16384, PACK))
-NATIVE_FILLS = ((4096, OFF), (16384, OFF))
 
-# Same caps, reservations and fill rates as the device-tier windows.
+# One-block value fit for a single-key, single-batch unpacked frame.
+# Tidehunter's encoded layout (constants below are the client/planner mirror):
+#   batch payload = CompleteBatch header (codec.rs:34-40: 8 magic + 2 format +
+#     2 reserved + 32 identity + 16 version + 4 count + 32 digest = 96)
+#     + member length/checksum header (codec.rs:41: 8)
+#     + native record entry (db.rs:2568 record_len, 2643-2647 IntoBytesFixed:
+#       1 tag + 1 keyspace + 2 key length + 32-byte paper key + value)
+#     = 140 + V bytes.
+#   group payload = GROUP_HEADER_LEN 16 (group.rs:37)
+#     + align8(batch payload + inner CRC frame 8)
+#       (group.rs:38, 497-521; encoded_member_len)
+#     = 16 + align8(148 + V).
+#   exact frame = group payload + outer CRC frame 8 (group.rs:38, 610-613)
+#     = 24 + align8(148 + V); packed frames use this exact length, unpacked
+#     (block) frames round it up to a 4096-byte block (group.rs:596-607).
+# So both layouts occupy one 4096-byte block iff 24 + align8(148 + V) <= 4096:
+#   align8(148 + V) <= 4072  ->  148 + V <= 4072  ->  V <= 3924.
+VALUE_FIT_BLOCK_BYTES = 4096
+VALUE_FIT_KEY_BYTES = 32
+VALUE_FIT_OVERHEAD_BYTES = (
+    paper_campaign.BATCH_FRAME_HEADER_BYTES   # outer group CRC frame
+    + paper_campaign.BATCH_GROUP_HEADER_BYTES
+    + paper_campaign.BATCH_FRAME_HEADER_BYTES  # inner member CRC frame
+    + paper_campaign.BATCH_HEADER_BYTES
+    + paper_campaign.BATCH_MEMBER_HEADER_BYTES
+    + paper_campaign.BATCH_NATIVE_RECORD_HEADER_BYTES
+    + VALUE_FIT_KEY_BYTES
+)
+VALUE_FIT_BYTES = VALUE_FIT_BLOCK_BYTES - VALUE_FIT_OVERHEAD_BYTES
+DIST_FILLS = ((4096, PACK), (16384, PACK),
+              (VALUE_FIT_BYTES, PACK), (VALUE_FIT_BYTES, OFF))
+NATIVE_FILLS = ((4096, OFF), (16384, OFF), (VALUE_FIT_BYTES, OFF))
+
+# Same caps, reservations and fill rates as the device-tier windows. The
+# value-fit cells reuse the adjacent 4 KiB planning fill rate: dist 100,000/s
+# and native 265,251/s. They price the window and never enter a measured row.
 OWNER_PAGE_CACHE_BYTES = device_tier.OWNER_PAGE_CACHE_BYTES
 NATIVE_PAGE_CACHE_BYTES = device_tier.NATIVE_PAGE_CACHE_BYTES
 COORDINATOR_READ_CACHE_BYTES = device_tier.COORDINATOR_READ_CACHE_BYTES
@@ -88,8 +121,35 @@ FLEET_BY_SELECTION = {fleet["selection"]: fleet for fleet in FLEETS}
 LAUNCH_ORDER = ("dist", "native")
 
 
+DEVICE_RA_FILL_RATES = {
+    ("dist", 4096, PACK): device_tier.DEVICE_FILL_RATES[("dist", 4096, PACK)],
+    ("dist", 16384, PACK): device_tier.DEVICE_FILL_RATES[("dist", 16384, PACK)],
+    ("dist", VALUE_FIT_BYTES, PACK):
+        device_tier.DEVICE_FILL_RATES[("dist", 4096, PACK)],
+    ("dist", VALUE_FIT_BYTES, OFF):
+        device_tier.DEVICE_FILL_RATES[("dist", 4096, PACK)],
+    ("native", 4096, OFF): device_tier.DEVICE_FILL_RATES[("native", 4096, OFF)],
+    ("native", 16384, OFF):
+        device_tier.DEVICE_FILL_RATES[("native", 16384, OFF)],
+    ("native", VALUE_FIT_BYTES, OFF):
+        device_tier.DEVICE_FILL_RATES[("native", 4096, OFF)],
+}
+
+
 def _fill_rate(fleet, value_size, packing):
-    return device_tier.DEVICE_FILL_RATES[(fleet["key"], value_size, packing)]
+    return DEVICE_RA_FILL_RATES[(fleet["key"], value_size, packing)]
+
+
+def single_key_frame_bytes(value_size, packing):
+    """Physical frame bytes of one single-key, single-batch group."""
+    batch = paper_campaign.batch_encoded_bytes(
+        1, value_size, key_len=VALUE_FIT_KEY_BYTES)
+    group = paper_campaign.batch_group_encoded_bytes(batch)
+    if packing == OFF:
+        return paper_campaign.batch_frame_bytes(group)
+    if packing == PACK:
+        return group + paper_campaign.BATCH_FRAME_HEADER_BYTES
+    raise ValueError("unknown frame packing: " + str(packing))
 
 
 def _case_workloads(fleet, value_size, arm):
@@ -118,11 +178,15 @@ def _device_jobs(fleet):
     # queue previously written to zero by an off case.
     for arm in ARMS:
         for value_size, packing in fleet["fills"]:
+            label = f"paper-{fleet['label']}-{value_size}-{arm}"
+            if value_size == VALUE_FIT_BYTES:
+                label = (f"paper-{fleet['label']}-{value_size}-{packing}-"
+                         f"{arm}")
             job = paper_campaign.parallel_job(
                 fleet["selection"], fleet["kind"],
                 backend=fleet["backend"], value_size=value_size,
                 client_backend=fleet["client_backend"], group=fleet["group"],
-                label=f"paper-{fleet['label']}-{value_size}-{arm}",
+                label=label,
                 workloads=_case_workloads(fleet, value_size, arm),
                 frame_packing=packing,
                 fill_rate=_fill_rate(fleet, value_size, packing),
@@ -357,8 +421,11 @@ def plan(*, value=None, spent_cents=0):
             "Device-tier planning rates reused for the readahead follow-up "
             "(page-cache tier): dist 4 KiB 100,000/s (packed) and 16 KiB "
             "60,000/s (packed); native 4 KiB 265,251/s and 16 KiB 74,411/s. "
+            "The 3924-byte value-fit cells reuse the adjacent 4 KiB rates "
+            "(dist 100,000/s packed and unpacked, native 265,251/s unpacked). "
             "Reservation hours carry at least 30% margin over the modeled "
             "window including the 45 min fleet overhead."),
+        "value_fit_bytes": VALUE_FIT_BYTES,
         "fill_rates": [
             {"fleet": key, "value_size": value_size, "packing": packing,
              "entries_per_second": rate}
@@ -402,6 +469,7 @@ def format_plan(document):
     profile = document.get("profile", PROFILE)
     lines = [f"{profile} campaign plan: {document['cells']} cells "
              f"({document['harness_cases']} harness cases), "
+             f"value fit {document.get('value_fit_bytes', VALUE_FIT_BYTES)} B, "
              f"{document['launchable_windows']} windows, "
              f"ceiling USD {document['total_ceiling_usd']:.2f}, "
              f"estimate USD {document['estimated_usd']:.2f}", ""]

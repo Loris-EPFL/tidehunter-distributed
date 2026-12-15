@@ -451,6 +451,7 @@ def parallel_job(selection, kind, *, backend, value_size, client_backend, group,
         # counters, never a cache assumption. Absent on older cells, whose
         # reviewed digests must not change.
         paper["device_read_evidence"] = True
+        paper["pause_between_phases_seconds"] = DEVICE_MARKER_PAUSE_SECONDS
     job = _paper_job(selection, group, label, backend=backend,
                      value_size=value_size, mode="case", entries=entries,
                      writes_per_thread=entries // PARALLEL_FILL_THREADS,
@@ -728,6 +729,16 @@ def dry_run_case_minutes(job):
 # --------------------------------------------------------------------------
 
 SAMPLE_INTERVAL_SECONDS = 5
+# Measured-phase device-counter bracket: poll the client log at 10 ms while a
+# device-evidence row runs so the open-complete and RAW-phase markers are
+# observed before the measured loop starts and before close begins.
+MARKER_POLL_SECONDS = 0.01
+OPEN_COMPLETE_MARKERS = ("Distributed effective configuration:",
+                         "Native effective configuration:")
+PHASE_END_MARKER = "RAW phase="
+# Device-evidence rows pause after open and before the measured loop, so the
+# open-complete device snapshot finishes before any measured call starts.
+DEVICE_MARKER_PAUSE_SECONDS = 3
 METRICS_URL = "http://127.0.0.1:9092/metrics"
 _REPORT_OPS = re.compile(r"(?:Write|Mixed) test done in .*?: ([\d.]+)([KMG])? ?(?:writes|ops)/s")
 # The client prints each percentile as its histogram bucket, a Rust inclusive
@@ -1005,7 +1016,8 @@ def _client_argv(binary, paper, phase, *, db_path, config_document=None,
             "--max-dirty-keys", str(PAPER_MAX_DIRTY_KEYS),
             "--snapshot-written-bytes", str(paper.get(
                 "snapshot_written_bytes", PAPER_SNAPSHOT_WRITTEN_BYTES)),
-            "--pause-between-phases-secs", "0"]
+            "--pause-between-phases-secs", str(paper.get(
+                "pause_between_phases_seconds", 0))]
     if config_document is not None:
         argv += ["--distributed-config", str(config_document)]
     if phase == "fill":
@@ -1267,19 +1279,22 @@ def run_phase(controller, job, paper, argv, log_path, api, *, deadline,
     clock = os.sysconf("SC_CLK_TCK") or 100
     started = time.monotonic()
     timed_out = False
-    snapshots_before = (_host_snapshots(controller, job, diskstats_hosts)
-                        if diskstats_hosts else None)
-    reads_before = ({index: _snapshot_read_bytes(snapshot)
-                     for index, snapshot in snapshots_before.items()}
-                    if snapshots_before is not None else None)
-    writes_before = ({index: _snapshot_write_bytes(snapshot)
-                      for index, snapshot in snapshots_before.items()}
-                     if snapshots_before is not None else None)
-    caches_before = ({index: (None if snapshot is None else _owner_cache_bytes(snapshot))
-                      for index, snapshot in snapshots_before.items()}
-                     if snapshots_before is not None else None)
-    counters_before = (_host_device_counters(snapshots_before, diskstats_hosts)
-                       if paper.get("device_read_evidence") and diskstats_hosts else None)
+    want_counters = bool(paper.get("device_read_evidence"))
+    phase_bracket = bool(diskstats_hosts)
+    # Whole-process counters, retained as separate evidence fields.
+    process_snapshots_before = (_host_snapshots(controller, job, diskstats_hosts)
+                                if diskstats_hosts else None)
+    process_counters_before = (
+        _host_device_counters(process_snapshots_before, diskstats_hosts)
+        if want_counters and diskstats_hosts else None)
+    # Measured-phase bracket: counters at the open-complete marker and at the
+    # RAW-phase marker (before close), never including open/WAL replay or close.
+    phase_snapshots_before = None
+    phase_counters_before = None
+    phase_snapshots_after = None
+    phase_counters_after = None
+    phase_before_snapshot_seconds = None
+    phase_after_snapshot_seconds = None
     rate_path = directory / "phase-rate.jsonl"
     with open(rate_path, "w") as rate_log, open(log_path, "wb") as log:
         last_flush = time.monotonic()
@@ -1296,6 +1311,32 @@ def run_phase(controller, job, paper, argv, log_path, api, *, deadline,
                                 stdout=log, stderr=subprocess.STDOUT,
                                 start_new_session=True,
                                 env=api.environment(controller.config))
+        marker_offset = 0
+        marker_tail = ""
+
+        def read_marker_tail():
+            nonlocal marker_offset, marker_tail
+            try:
+                with open(log_path, "rb") as stream:
+                    stream.seek(marker_offset)
+                    chunk = stream.read()
+            except OSError:
+                return marker_tail
+            if chunk:
+                marker_offset += len(chunk)
+                marker_tail = (marker_tail + chunk.decode(
+                    "utf-8", "ignore"))[-8192:]
+            return marker_tail
+
+        def sample_phase():
+            snapshot_started = time.monotonic() - started
+            snapshots = _host_snapshots(controller, job, diskstats_hosts)
+            counters = (_host_device_counters(snapshots, diskstats_hosts)
+                        if want_counters else None)
+            snapshot_finished = time.monotonic() - started
+            return (snapshots, counters,
+                    {"started": snapshot_started, "finished": snapshot_finished})
+
         cpu_start = _process_cpu(proc.pid)
         cpu_last = cpu_start
         # CPU at the measured phase start: the client prints the marker after
@@ -1306,41 +1347,71 @@ def run_phase(controller, job, paper, argv, log_path, api, *, deadline,
         peak_rss_anon_kib = 0
         next_anon = started + SAMPLE_INTERVAL_SECONDS
         try:
+            next_sample = started + SAMPLE_INTERVAL_SECONDS
             while proc.poll() is None:
-                time.sleep(min(SAMPLE_INTERVAL_SECONDS,
-                               max(0.1, deadline - time.monotonic())))
-                point = _scrape_metrics(db_label)
-                if point is not None:
-                    point["elapsed_seconds"] = time.monotonic() - started
-                    if is_dist:
-                        point["fabrics_controllers"] = len(_fabrics_controllers())
-                    series.append(point)
-                    # Checkpoint the fill-rate trace as it forms: a window that
-                    # dies keeps every completed minute (H4).
-                    rate_log.write(json.dumps(point) + "\n")
-                    if time.monotonic() - last_flush >= RATE_CHECKPOINT_SECONDS:
-                        rate_log.flush()
-                        os.fsync(rate_log.fileno())
-                        last_flush = time.monotonic()
-                snapshot = _thread_cpu(proc.pid)
-                if snapshot is not None:
-                    thread_cpu = snapshot
-                cpu_now = _process_cpu(proc.pid)
-                if cpu_now is not None:
-                    cpu_last = cpu_now
-                    if cpu_at_mixed is None:
-                        try:
-                            text = Path(log_path).read_text(errors="ignore")
-                        except OSError:
-                            text = ""
-                        if "Starting mixed read/write test" in text:
-                            cpu_at_mixed = cpu_now
-                            mixed_started_wall = time.monotonic()
-                peak_rss_anon_kib = max(peak_rss_anon_kib,
-                                        _meminfo_kib(("RssAnon",), f"/proc/{proc.pid}/status")
-                                        .get("RssAnon", 0))
-                if owner_anon_samples and len(anon_samples) < owner_anon_samples:
-                    if time.monotonic() >= next_anon:
+                tick = (MARKER_POLL_SECONDS if phase_bracket
+                        else SAMPLE_INTERVAL_SECONDS)
+                time.sleep(min(tick, max(0.1, deadline - time.monotonic())))
+                now = time.monotonic()
+                if phase_bracket:
+                    tail = read_marker_tail()
+                    pause_seconds = paper.get(
+                        "pause_between_phases_seconds", 0)
+                    if (phase_snapshots_before is None
+                            and any(marker in tail
+                                    for marker in OPEN_COMPLETE_MARKERS)
+                            and (pause_seconds <= 0
+                                 or "Pausing for " in tail)):
+                        (phase_snapshots_before, phase_counters_before,
+                         phase_before_snapshot_seconds) = sample_phase()
+                        tail = read_marker_tail()
+                    if (phase_snapshots_after is None
+                            and PHASE_END_MARKER in tail):
+                        (phase_snapshots_after, phase_counters_after,
+                         phase_after_snapshot_seconds) = sample_phase()
+                        tail = read_marker_tail()
+                    if (cpu_at_mixed is None
+                            and "Starting mixed read/write test" in tail):
+                        cpu_at_mixed = _process_cpu(proc.pid)
+                        if cpu_at_mixed is not None:
+                            cpu_last = cpu_at_mixed
+                        mixed_started_wall = now
+                if now >= next_sample:
+                    next_sample = now + SAMPLE_INTERVAL_SECONDS
+                    point = _scrape_metrics(db_label)
+                    if point is not None:
+                        point["elapsed_seconds"] = time.monotonic() - started
+                        if is_dist:
+                            point["fabrics_controllers"] = len(_fabrics_controllers())
+                        series.append(point)
+                        # Checkpoint the fill-rate trace as it forms: a window
+                        # that dies keeps every completed minute (H4).
+                        rate_log.write(json.dumps(point) + "\n")
+                        if time.monotonic() - last_flush >= RATE_CHECKPOINT_SECONDS:
+                            rate_log.flush()
+                            os.fsync(rate_log.fileno())
+                            last_flush = time.monotonic()
+                    snapshot = _thread_cpu(proc.pid)
+                    if snapshot is not None:
+                        thread_cpu = snapshot
+                    cpu_now = _process_cpu(proc.pid)
+                    if cpu_now is not None:
+                        cpu_last = cpu_now
+                        if cpu_at_mixed is None:
+                            try:
+                                text = Path(log_path).read_text(errors="ignore")
+                            except OSError:
+                                text = ""
+                            if "Starting mixed read/write test" in text:
+                                cpu_at_mixed = cpu_now
+                                mixed_started_wall = time.monotonic()
+                    peak_rss_anon_kib = max(
+                        peak_rss_anon_kib,
+                        _meminfo_kib(("RssAnon",), f"/proc/{proc.pid}/status")
+                        .get("RssAnon", 0))
+                    if (owner_anon_samples
+                            and len(anon_samples) < owner_anon_samples
+                            and time.monotonic() >= next_anon):
                         for owner in range(owner_count):
                             try:
                                 sample = controller.request(
@@ -1463,19 +1534,50 @@ def run_phase(controller, job, paper, argv, log_path, api, *, deadline,
     recovery = _RECOVERY_MS.search(output)
     if recovery:
         parsed["reopen_seconds"] = int(recovery.group(1)) / 1000.0
+    # Publish one final snapshot if the client exited before the loop observed
+    # its RAW-phase line; the start marker cannot be reconstructed after exit.
+    if (phase_bracket and phase_snapshots_after is None
+            and PHASE_END_MARKER in output):
+        snapshot_started = time.monotonic() - started
+        phase_snapshots_after = _host_snapshots(controller, job, diskstats_hosts)
+        if want_counters:
+            phase_counters_after = _host_device_counters(
+                phase_snapshots_after, diskstats_hosts)
+        phase_after_snapshot_seconds = {
+            "started": snapshot_started,
+            "finished": time.monotonic() - started}
     # H8: owner page-cache evidence. Expected value bytes are the reads the
     # caller asked the owners for; the SSD bytes are the misses.
-    snapshots_after = (_host_snapshots(controller, job, diskstats_hosts)
-                       if diskstats_hosts else None)
+    process_snapshots_after = (_host_snapshots(controller, job, diskstats_hosts)
+                               if diskstats_hosts else None)
+    process_counters_after = (
+        _host_device_counters(process_snapshots_after, diskstats_hosts)
+        if want_counters and diskstats_hosts else None)
+    phase_ready = (phase_snapshots_before is not None
+                   and phase_snapshots_after is not None)
+    snapshots_before = phase_snapshots_before if phase_ready else None
+    snapshots_after = phase_snapshots_after if phase_ready else None
+    reads_before = ({index: _snapshot_read_bytes(snapshot)
+                     for index, snapshot in snapshots_before.items()}
+                    if snapshots_before is not None else None)
     reads_after = ({index: _snapshot_read_bytes(snapshot)
                     for index, snapshot in snapshots_after.items()}
                    if snapshots_after is not None else None)
     disk_read_bytes = _read_delta(reads_before, reads_after)
+    process_reads_before = ({index: _snapshot_read_bytes(snapshot)
+                             for index, snapshot in process_snapshots_before.items()}
+                            if process_snapshots_before is not None else None)
+    process_reads_after = ({index: _snapshot_read_bytes(snapshot)
+                            for index, snapshot in process_snapshots_after.items()}
+                           if process_snapshots_after is not None else None)
+    process_disk_read_bytes = _read_delta(process_reads_before,
+                                          process_reads_after)
     raw_keys = (raw.get("keys") if raw is not None else None)
     value_keys = (raw_keys if raw_keys is not None
                   else (raw.get("ops") if raw is not None else None))
     expected = None
     if (read_fraction is not None and value_keys and paper.get("value_size")):
+        # Read keys are keys x read_fraction; ops are calls for get_many.
         expected = value_keys * read_fraction * paper["value_size"]
     owner_bytes = (sum(value for value in disk_read_bytes.values() if value is not None)
                    if disk_read_bytes else None)
@@ -1488,10 +1590,21 @@ def run_phase(controller, job, paper, argv, log_path, api, *, deadline,
     # value bytes resident on the owner page cache at the measured shape. The
     # footprint is the device bytes written per value byte the caller asked to
     # be written; a read-only shape has no denominator and records None.
+    writes_before = ({index: _snapshot_write_bytes(snapshot)
+                      for index, snapshot in snapshots_before.items()}
+                     if snapshots_before is not None else None)
     writes_after = ({index: _snapshot_write_bytes(snapshot)
                      for index, snapshot in snapshots_after.items()}
                     if snapshots_after is not None else None)
     disk_write_bytes = _read_delta(writes_before, writes_after)
+    process_writes_before = ({index: _snapshot_write_bytes(snapshot)
+                              for index, snapshot in process_snapshots_before.items()}
+                             if process_snapshots_before is not None else None)
+    process_writes_after = ({index: _snapshot_write_bytes(snapshot)
+                             for index, snapshot in process_snapshots_after.items()}
+                            if process_snapshots_after is not None else None)
+    process_disk_write_bytes = _read_delta(process_writes_before,
+                                           process_writes_after)
     owner_write_bytes = (sum(value for value in disk_write_bytes.values()
                              if value is not None) if disk_write_bytes else None)
     if disk_write_bytes is not None and None in disk_write_bytes.values():
@@ -1503,14 +1616,33 @@ def run_phase(controller, job, paper, argv, log_path, api, *, deadline,
                  if written and owner_write_bytes is not None else None)
     served = (expected * hit_ratio
               if expected and hit_ratio is not None else None)
+    caches_before = ({index: (None if snapshot is None else _owner_cache_bytes(snapshot))
+                      for index, snapshot in snapshots_before.items()}
+                     if snapshots_before is not None else None)
     caches_after = ({index: (None if snapshot is None else _owner_cache_bytes(snapshot))
                      for index, snapshot in snapshots_after.items()}
                     if snapshots_after is not None else None)
-    counters_after = (_host_device_counters(snapshots_after, diskstats_hosts)
-                      if paper.get("device_read_evidence") and diskstats_hosts else None)
+    counters_before = phase_counters_before if phase_ready else None
+    counters_after = phase_counters_after if phase_ready else None
     counter_totals = (_device_counter_totals(counters_before, counters_after)
-                      if counters_before is not None or counters_after is not None else None)
-    read_ahead_by_host = (_host_read_ahead(snapshots_before, snapshots_after, diskstats_hosts)
+                      if counters_before is not None
+                      and counters_after is not None else None)
+    process_counter_totals = (
+        _device_counter_totals(process_counters_before, process_counters_after)
+        if process_counters_before is not None
+        and process_counters_after is not None else None)
+    recovery_totals = (
+        _device_counter_totals(process_counters_before, phase_counters_before)
+        if process_counters_before is not None
+        and phase_counters_before is not None else None)
+    read_ahead_before = (phase_snapshots_before
+                         if phase_snapshots_before is not None
+                         else process_snapshots_before)
+    read_ahead_after = (phase_snapshots_after
+                        if phase_snapshots_after is not None
+                        else process_snapshots_after)
+    read_ahead_by_host = (_host_read_ahead(read_ahead_before, read_ahead_after,
+                                           diskstats_hosts)
                           if paper.get("device_read_evidence") and diskstats_hosts else None)
     read_ahead_kb = _uniform_read_ahead(read_ahead_by_host)
     owner_caches = (sum(value for value in caches_after.values()
@@ -1560,6 +1692,33 @@ def run_phase(controller, job, paper, argv, log_path, api, *, deadline,
                                    if counter_totals is not None else None),
               "device_write_bytes": (counter_totals["write_sectors"] * 512
                                      if counter_totals is not None else None),
+              "device_process_counters": (
+                  None if process_counters_before is None
+                  or process_counters_after is None
+                  else {"before": process_counters_before,
+                        "after": process_counters_after}),
+              "device_process_read_ops": (
+                  process_counter_totals["read_ops"]
+                  if process_counter_totals is not None else None),
+              "device_process_read_bytes": (
+                  process_counter_totals["read_sectors"] * 512
+                  if process_counter_totals is not None else None),
+              "device_process_write_ops": (
+                  process_counter_totals["write_ops"]
+                  if process_counter_totals is not None else None),
+              "device_process_write_bytes": (
+                  process_counter_totals["write_sectors"] * 512
+                  if process_counter_totals is not None else None),
+              "device_recovery_read_ops": (
+                  recovery_totals["read_ops"]
+                  if recovery_totals is not None else None),
+              "device_recovery_read_bytes": (
+                  recovery_totals["read_sectors"] * 512
+                  if recovery_totals is not None else None),
+              "process_disk_read_bytes": process_disk_read_bytes,
+              "process_disk_write_bytes": process_disk_write_bytes,
+              "device_before_snapshot_seconds": phase_before_snapshot_seconds,
+              "device_after_snapshot_seconds": phase_after_snapshot_seconds,
               "coordinator_cache_bytes":
                   0 if cache_off else job.get("coordinator_cache_bytes"),
               **parsed}
@@ -2137,14 +2296,17 @@ PARALLEL_REPORT_COLUMNS = (
     "coordinator_cache_bytes",
     "device_read_ops_per_call", "device_read_ops_per_key",
     "device_read_bytes", "device_read_bytes_per_call",
-    "device_read_bytes_per_key", "device_read_qualification",
+    "device_read_bytes_per_key", "device_recovery_read_bytes",
+    "device_before_snapshot_seconds", "device_after_snapshot_seconds",
+    "device_read_qualification",
     "device_read_qualification_reason", "device_write_bytes",
     "device_write_ops", "device_write_bytes_per_call",
     "device_write_bytes_per_key", "read_ahead_kb",
     "write_batch_size", "read_batch_size", "calls_per_second",
     "keys_per_second", "read_strategy", "leased_write_window",
     "leased_window_bound", "leased_window_frames_mean",
-    "leased_window_frames_max", "leased_window_samples")
+    "leased_window_frames_max", "leased_window_samples",
+    "frame_packing")
 
 
 def _verdict(engine_share, utilisation):
@@ -2304,6 +2466,11 @@ def _paper_phase_rows(result, spec, job):
             "device_read_bytes": phase.get("device_read_bytes"),
             "device_read_bytes_per_call": read_bytes_per_call,
             "device_read_bytes_per_key": read_bytes_per_key,
+            "device_recovery_read_bytes": phase.get("device_recovery_read_bytes"),
+            "device_before_snapshot_seconds": phase.get(
+                "device_before_snapshot_seconds"),
+            "device_after_snapshot_seconds": phase.get(
+                "device_after_snapshot_seconds"),
             "device_read_qualification": read_qualification,
             "device_read_qualification_reason": read_reason,
             "device_write_bytes": write_bytes,
@@ -2328,6 +2495,7 @@ def _paper_phase_rows(result, spec, job):
             "leased_window_frames_mean": phase.get("leased_window_frames_mean"),
             "leased_window_frames_max": phase.get("leased_window_frames_max"),
             "leased_window_samples": phase.get("leased_window_samples"),
+            "frame_packing": job.get("frame_packing", "off"),
             "status": "completed",
         })
     for workload in result.get("skipped_workloads", ()):
@@ -2340,6 +2508,7 @@ def _paper_phase_rows(result, spec, job):
             "status": "skipped", "reason": workload.get("reason"),
             "fill_ops_per_second": fill.get("ops_per_second"),
             "hosts": hosts,
+            "frame_packing": job.get("frame_packing", "off"),
         })
     return rows
 
@@ -2435,12 +2604,19 @@ def report(root):
                 "same device counters by the read keys (calls times the uniform "
                 "read batch size; the read share of keys in a mixed row); "
                 "device_write_bytes_per_key divides the write bytes by the written keys.",
+                "device_read_ops_and_bytes cover only the measured client phase "
+                "between the open-complete and RAW-phase log markers, excluding "
+                "open/WAL replay and close; device_recovery_read_bytes is the "
+                "diagnostic device read bytes between process start and the "
+                "open-complete marker.",
                 "page_cache_residency_bytes is the measured host Cached/page-cache "
                 "residency at the end of the measured phase (native host or owner sum).",
                 "device_write_bytes is the summed device write bytes (owner diskstats "
                 "or native data device) during the measured phase.",
                 "read_ahead_kb is the data-device queue read_ahead_kb reported by "
                 "every storage host at the measured phase (uniform across hosts).",
+                "frame_packing is the case's job-level frame layout: 'pack' "
+                "(exact-length frames) or 'off' (4096-byte block-rounded frames).",
                 "ops_per_second is calls/s (RAW ops); keys_per_second is keys/s, "
                 "calls/s times the uniform batch size or the RAW keys count in a "
                 "mixed row; latency columns are per timed call.",
