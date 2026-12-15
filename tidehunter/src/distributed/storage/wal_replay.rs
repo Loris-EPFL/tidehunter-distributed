@@ -1057,6 +1057,7 @@ impl PartitionLog {
                     &header,
                     fragment_end,
                     frame_bound,
+                    None,
                 )?
             {
                 cursor = crossed.end;
@@ -1128,10 +1129,13 @@ impl PartitionLog {
     /// The next page boundary must then be the tail the extent's close wrote
     /// (design §15.4): the fragment end, where a full last page left no room
     /// for a marker and the grant ends, or the skip marker with zeros through
-    /// the fragment end. Both proofs must also lie at or below `bound`, the
-    /// caller's durable frontier or replay witness: a cut inside the padding or
-    /// inside the skip suffix is corruption, never a silent truncation, and no
-    /// frame above a hole is returned.
+    /// the fragment end. A fragment-end crossing must lie at or below `bound`,
+    /// the caller's durable frontier or replay witness: a cut inside the padding
+    /// or inside the skip suffix is corruption, never a silent truncation, and no
+    /// frame above a hole is returned. A marker crossing proves that its extent
+    /// close drained every earlier frame before writing the marker, so the live
+    /// scan may pass the persisted strict prefix up to `marker_bound` when the
+    /// caller names one.
     ///
     /// Returns the tail crossing, or `None` when the header is not packed tail
     /// padding. A marker crossing names the marker offset so the recovery scan
@@ -1143,6 +1147,7 @@ impl PartitionLog {
         header: &[u8],
         fragment_end: u64,
         bound: u64,
+        marker_bound: Option<u64>,
     ) -> Result<Option<PackedTailCrossing>, StorageError> {
         let Some(next) = crate::distributed::group::packed::packed_tail_skip(cursor, header) else {
             return Ok(None);
@@ -1171,12 +1176,17 @@ impl PartitionLog {
         if padding[..len as usize].iter().any(|byte| *byte != 0) {
             return Err(StorageError::Invalid(FRAME_BOUNDARY));
         }
-        if next > fragment_end || next > bound {
+        if next > fragment_end {
             return Err(StorageError::Invalid(FRAME_BOUNDARY));
         }
         let mut marker_offset = None;
-        if next < fragment_end {
-            if fragment_end > bound {
+        if next == fragment_end {
+            if next > bound {
+                return Err(StorageError::Invalid(FRAME_BOUNDARY));
+            }
+        } else {
+            let limit = marker_bound.unwrap_or(bound);
+            if fragment_end > limit {
                 return Err(StorageError::Invalid(FRAME_BOUNDARY));
             }
             let marker_result = read_result(
@@ -1433,6 +1443,7 @@ impl PartitionLog {
         };
         let expected = log.config();
         let mut cursor = root.scan_from;
+        let scan_bound = scan_end.max(strict_end);
         let mut tail_seen = frontier
             .as_ref()
             .and_then(|frontier| frontier.tail.as_ref())
@@ -1456,7 +1467,7 @@ impl PartitionLog {
         // Live streams stop globally at an invalid tail. Ordinary owner-RPC
         // streams scan fragments independently, including after a lost skip.
         // In both cases only present WAL files bound the uncheckpointed suffix.
-        while cursor < scan_end.max(strict_end) {
+        while cursor < scan_bound {
             let file_start = cursor / expected.wal_file_bytes * expected.wal_file_bytes;
             if let Some(skip) = root.retired.skip_end(file_start) {
                 cursor = skip;
@@ -1483,8 +1494,9 @@ impl PartitionLog {
             // Live packed extent tail: zeros pad the last page and the tail
             // marker or the fragment end proves the padding (design §15.4).
             // `packed_tail_crossing` refuses a torn page, an unproven tail and
-            // any crossing above the durable frontier, so a scan never resumes
-            // in a successor extent above a hole the coordinator never released.
+            // any fragment-end crossing above the durable frontier. A marker
+            // crossing may pass the durable frontier up to the scanned bound:
+            // the extent close proved every earlier frame completed first.
             // An ordinary stream (live or not) stops a fragment at the exact
             // append end, where a zero header is a lost skip marker and the
             // fragment gap rule below must advance to `fragment_end`; a
@@ -1495,11 +1507,18 @@ impl PartitionLog {
                 && let Ok(current) = current_file.as_ref()
                 && crate::distributed::group::packed::packed_tail_skip(cursor, header).is_some()
             {
-                match log.packed_tail_crossing(current, cursor, header, fragment_end, strict_end) {
+                match log.packed_tail_crossing(
+                    current,
+                    cursor,
+                    header,
+                    fragment_end,
+                    strict_end,
+                    Some(scan_bound),
+                ) {
                     Ok(Some(crossed)) => {
-                        // The crossing bound `strict_end` can include a live frontier
-                        // above the persisted root; the durability guard rewrites
-                        // every marker above the persisted root position.
+                        // A crossing can include a marker above the persisted root;
+                        // the durability guard rewrites every marker above the
+                        // persisted root position.
                         if let Some(marker) = crossed.marker
                             && marker >= root.synced_end
                             && let Some(rewrite) = rewrite.as_mut()

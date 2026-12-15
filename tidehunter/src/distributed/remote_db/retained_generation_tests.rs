@@ -1317,13 +1317,30 @@ fn a_torn_same_fragment_tail_cannot_resurrect_after_generation_trim() {
                 .address
         })
         .collect();
-    let index = suffixes
+    let max_frame = fixture.config.storage.group_limits.max_encoded_bytes as u64 + 4096;
+    let member_frame = |member_offset: u64| -> (u64, u64) {
+        let aligned = member_offset & !7;
+        (0..=max_frame.div_ceil(8))
+            .map(|step| aligned.saturating_sub(step * 8))
+            .find_map(|offset| {
+                log.decode_group_at(offset).ok().and_then(|decoded| {
+                    (offset <= member_offset && member_offset < decoded.frame_end)
+                        .then_some((offset, decoded.frame_end))
+                })
+            })
+            .unwrap_or_else(|| panic!("member offset {member_offset} lies in no frame"))
+    };
+    let suffix_frames: Vec<_> = suffixes
         .iter()
-        .position(|address| frontier.synced() <= address.offset / 4096 * 4096)
+        .map(|address| member_frame(address.offset))
+        .collect();
+    let index = suffix_frames
+        .iter()
+        .position(|(start, _)| frontier.synced() <= *start)
         .unwrap_or_else(|| {
             panic!(
                 "premise: the owner synced every suffix frame (synced {}): \
-                 {suffixes:?}; the injected failure must leave one unsynced",
+                 {suffixes:?} {suffix_frames:?}; the injected failure must leave one unsynced",
                 frontier.synced()
             )
         });
@@ -1337,6 +1354,9 @@ fn a_torn_same_fragment_tail_cannot_resurrect_after_generation_trim() {
     );
     let bad = suffixes[index];
     let later = suffixes[index + 1];
+    let (bad_frame, _) = suffix_frames[index];
+    let (later_frame, later_frame_end) = suffix_frames[index + 1];
+    let later_len = usize::try_from(later_frame_end - later_frame).expect("frame length fits");
     assert_eq!(bad.segment_generation, generation);
     assert_eq!(later.segment_generation, generation);
     assert_eq!(
@@ -1346,10 +1366,9 @@ fn a_torn_same_fragment_tail_cannot_resurrect_after_generation_trim() {
     );
     assert_eq!(bad.offset / FILE, later.offset / FILE, "same WAL file");
     assert!(
-        frontier.synced() <= bad.offset / 4096 * 4096,
+        frontier.synced() <= bad_frame,
         "the frame with the invalid checksum is beyond the owner sync"
     );
-    let later_frame = later.offset / 4096 * 4096;
     assert!(
         log.decode_group_at(later_frame).is_ok(),
         "later frame is valid before crash"
@@ -1371,7 +1390,7 @@ fn a_torn_same_fragment_tail_cannot_resurrect_after_generation_trim() {
             bad.offset / FILE
         )))
         .unwrap();
-    let mut later_before = [0; 4096];
+    let mut later_before = vec![0u8; later_len];
     file.read_exact_at(&mut later_before, later_frame % FILE)
         .unwrap();
     let offset = bad.offset % FILE + u64::from(bad.len) - 1;
@@ -1379,7 +1398,7 @@ fn a_torn_same_fragment_tail_cannot_resurrect_after_generation_trim() {
     file.read_exact_at(&mut byte, offset).unwrap();
     byte[0] ^= 1;
     file.write_all_at(&byte, offset).unwrap();
-    let mut later_after = [0; 4096];
+    let mut later_after = vec![0u8; later_len];
     file.read_exact_at(&mut later_after, later_frame % FILE)
         .unwrap();
     assert_eq!(

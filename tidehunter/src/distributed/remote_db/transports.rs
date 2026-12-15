@@ -99,7 +99,7 @@ pub(super) fn connect(
             if let Some(buffered) = local_fixture {
                 client.bench_local_live_fixture(buffered);
             }
-            client.set_frame_packing(config.frame_packing);
+            client.set_frame_packing(config.effective_frame_packing());
             client.set_packed_page_inflight(
                 config
                     .target_inflight

@@ -189,11 +189,15 @@ pub(crate) const PACKED_PAGE_INFLIGHT_DEFAULT: usize = 2;
 /// per-frame padding at small values; the page rewrite relies on the native
 /// tier's page-cache acknowledgement rule, so `pack` is refused at the
 /// synchronous tier (§16.4 fallback (a)).
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+///
+/// The config field is optional. An absent key resolves by tier through
+/// [`RemoteDatabaseConfig::effective_frame_packing`]: `pack` at the native
+/// tier, matching single-host exact-length WAL appends, and `off` at the
+/// synchronous tier, which cannot rewrite a page.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum FramePacking {
-    /// Block-rounded frames at block-aligned offsets (the default).
-    #[default]
+    /// Block-rounded frames at block-aligned offsets.
     Off,
     /// Exact-length frames packed back to back; whole pages are the write unit.
     Pack,
@@ -207,12 +211,6 @@ impl FramePacking {
             Self::Off => "off",
             Self::Pack => "pack",
         }
-    }
-
-    /// Whether this is [`Self::Off`], the value an absent key means.
-    #[must_use]
-    pub const fn is_default(&self) -> bool {
-        matches!(self, Self::Off)
     }
 
     /// Whether exact-length packed frames are selected.
@@ -602,13 +600,15 @@ pub struct RemoteDatabaseConfig {
     /// it.
     #[serde(default, skip_serializing_if = "VisibilityMode::is_default")]
     pub visibility: VisibilityMode,
-    /// Physical frame layout of the leased owner-WAL stream. Absent means
-    /// `off`, the block layout that is byte-identical to the earlier writer.
-    /// `pack` uses exact-length frames and whole-page writes and is refused at
-    /// the synchronous tier, whose rewrite unit is the device's 512-byte
-    /// power-fail unit rather than the exported 4 KiB block.
-    #[serde(default, skip_serializing_if = "FramePacking::is_default")]
-    pub frame_packing: FramePacking,
+    /// Physical frame layout of the leased owner-WAL stream. An explicit value
+    /// wins. An absent key resolves by tier through
+    /// [`Self::effective_frame_packing`]: `pack` at the native tier, whose
+    /// exact-length frames match the single-host WAL append, and `off` at the
+    /// synchronous tier, whose rewrite unit is the device's 512-byte power-fail
+    /// unit rather than the exported 4 KiB block. An explicit `pack` is refused
+    /// at the synchronous tier.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub frame_packing: Option<FramePacking>,
     /// The native index configuration of the coordinator's `LargeTable`,
     /// `IndexFlusher`, control region and relocation policy (including native
     /// `relocation_max_reclaim_pct`, the one source of that value): Sui's
@@ -769,6 +769,21 @@ impl RemoteDatabaseConfig {
         } else {
             1
         }
+    }
+
+    /// The leased owner-WAL frame layout this configuration opens with. An
+    /// explicit value wins. An absent key resolves to `pack` at the native
+    /// tier, whose exact-length frames match the single-host WAL append, and
+    /// to `off` at the synchronous tier, which cannot rewrite a page.
+    #[must_use]
+    pub fn effective_frame_packing(&self) -> FramePacking {
+        self.frame_packing.unwrap_or_else(|| {
+            if self.live_nvme.leased_durability == DurabilityTier::Native {
+                FramePacking::Pack
+            } else {
+                FramePacking::Off
+            }
+        })
     }
 
     pub fn effective_read_lanes(&self) -> usize {
@@ -933,7 +948,7 @@ impl RemoteDatabaseConfig {
     pub fn validate(&self) -> Result<(), LocalDbError> {
         self.index.validate()?;
         self.durable_cut.validate().map_err(LocalDbError::new)?;
-        if self.frame_packing.is_pack()
+        if self.effective_frame_packing().is_pack()
             && self.live_nvme.leased_durability != DurabilityTier::Native
         {
             return Err(LocalDbError::new(
@@ -1024,7 +1039,7 @@ impl RemoteDatabaseConfig {
                 // A packed page write reproduces its first page's prefix and
                 // pads its last page, so its buffer can exceed the largest
                 // frame by two pages.
-                let packed_bytes = if self.frame_packing.is_pack() {
+                let packed_bytes = if self.effective_frame_packing().is_pack() {
                     write_bytes.saturating_add(2 * 4096)
                 } else {
                     write_bytes

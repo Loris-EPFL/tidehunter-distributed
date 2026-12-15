@@ -46,18 +46,25 @@ batches that can be lost is the same.
 
 ## Packed frames (`frame_packing`)
 
-`RemoteDatabaseConfig::frame_packing` (serde `snake_case`, absent means `off`)
-selects the leased owner-WAL frame layout. `off` rounds every frame up to one
-4 KiB block and starts it on a block boundary, byte-identical to the earlier
-writer. `pack` writes exact 8-byte-aligned frame lengths back to back and uses
-the 4 KiB block page as the write unit: the coordinator appends frames to an
-open page buffer and rewrites that page as frames arrive. At 64 B a packed frame
-costs about 240 B instead of one 4096 B block.
+`RemoteDatabaseConfig::frame_packing` (serde `snake_case`) selects the leased
+owner-WAL frame layout. An explicit value wins. An absent key resolves by tier
+through `RemoteDatabaseConfig::effective_frame_packing`: `pack` at `native`
+and `off` at `synchronous`. `off` rounds every frame up to one 4 KiB block and
+starts it on a block boundary, byte-identical to the earlier writer. `pack`
+writes exact 8-byte-aligned frame lengths back to back and uses the 4 KiB
+block page as the write unit: the coordinator appends frames to an open page
+buffer and rewrites that page as frames arrive. At 64 B a packed frame costs
+about 240 B instead of one 4096 B block.
 
-Packing is refused with `synchronous`: a page rewrite would have to be atomic
-at the 4096-byte write, while the measured power-fail unit of the laptop NVMe
-devices is one 512-byte logical block. The synchronous tier therefore keeps the
-block layout, which writes each block once (design
+The `native` default is `pack` because it matches single-host parity: the
+single-host value WAL writes each entry at its exact length with 8-byte
+alignment, while the block layout pays one 4 KiB write per small frame. The
+synchronous tier keeps the block layout by default because it cannot rewrite a
+page. An explicit `off` stays `off` at `native`, and an explicit `pack` is
+refused with `synchronous`: a page rewrite would have to be atomic at the
+4096-byte write, while the measured power-fail unit of the laptop NVMe devices
+is one 512-byte logical block. The synchronous tier therefore keeps the block
+layout, which writes each block once (design
 `local://ParLeased.md` §16.4 fallback (a)). A packed stream is accepted only at
 `native`, where an acknowledged byte is a page-cache acknowledgement and no
 cross-block atomicity is claimed.

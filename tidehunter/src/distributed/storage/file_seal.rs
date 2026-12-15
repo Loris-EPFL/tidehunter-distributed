@@ -282,6 +282,7 @@ impl PartitionLog {
                         &header,
                         fragment_end,
                         fragment_end,
+                        None,
                     )
                     .map_err(|error| self.seal_scan_failure(error))?
                 {

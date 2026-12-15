@@ -1049,10 +1049,12 @@ fn external_preparation_records_contract_modes_and_omits_native_defaults() {
     );
 }
 
-/// The prepared coordinator document carries the requested frame layout and
-/// keeps the block layout out of the file, so an old document is unchanged.
+/// The prepared coordinator document carries the requested frame layout. An
+/// input that omits the key still selects the block layout and names it
+/// explicitly, because the engine resolves an absent key to `pack` at the
+/// native tier.
 #[test]
-fn external_preparation_records_frame_packing_and_omits_the_block_default() {
+fn external_preparation_records_frame_packing_and_names_the_block_default() {
     use tidehunter::distributed::remote_db::FramePacking;
     let guard = tempfile::TempDir::with_prefix("kv-frame-packing-").expect("test tree");
     let root = guard.path().to_path_buf();
@@ -1067,9 +1069,8 @@ fn external_preparation_records_frame_packing_and_omits_the_block_default() {
     });
     let default: ExternalPreparationInput = serde_json::from_value(base.clone()).unwrap();
     assert_eq!(
-        default.frame_packing,
-        FramePacking::Off,
-        "an omitted frame_packing key must select the block layout"
+        default.frame_packing, None,
+        "an omitted frame_packing key must leave the prepare input layout unset"
     );
     fs::write(&input, serde_json::to_vec(&base).unwrap()).unwrap();
     let default_output = root.join("default");
@@ -1078,14 +1079,20 @@ fn external_preparation_records_frame_packing_and_omits_the_block_default() {
         serde_json::from_slice(&fs::read(default_output.join("remote.json")).unwrap()).unwrap();
     assert_eq!(
         default_remote.frame_packing,
+        Some(FramePacking::Off),
+        "the block layout must reach the prepared document explicitly"
+    );
+    assert_eq!(
+        default_remote.effective_frame_packing(),
         FramePacking::Off,
-        "the block layout must reach the prepared document"
+        "the prepared document must open with the block layout"
     );
     let raw: serde_json::Value =
         serde_json::from_slice(&fs::read(default_output.join("remote.json")).unwrap()).unwrap();
-    assert!(
-        raw.get("frame_packing").is_none(),
-        "the block default must not grow a key in the prepared document: {raw}"
+    assert_eq!(
+        raw.get("frame_packing"),
+        Some(&serde_json::json!("off")),
+        "the block default must name itself in the prepared document: {raw}"
     );
 
     let mut packed = base.clone();
@@ -1097,7 +1104,7 @@ fn external_preparation_records_frame_packing_and_omits_the_block_default() {
         serde_json::from_slice(&fs::read(packed_output.join("remote.json")).unwrap()).unwrap();
     assert_eq!(
         packed_remote.frame_packing,
-        FramePacking::Pack,
+        Some(FramePacking::Pack),
         "the requested layout must reach the prepared document"
     );
 
