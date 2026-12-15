@@ -1,0 +1,13 @@
+\begin{tabular}{lrrrr}
+\toprule
+Operation & API mean & Completion & Engine & Client \\
+\midrule
+Read 64 B, 1 owner & 50.89 & 46.04 & 4.85 & 3.01 \\
+Read 64 B, 5 owners & 31.35 & 26.55 & 4.80 & 2.95 \\
+Read 8 KiB, 5 owners & 33.69 & 29.72 & 3.97 & 3.11 \\
+Put 64 B, 1 owner & 44.00 & 25.06 & 18.94 & 3.30 \\
+Put 64 B, 5 owners & 48.32 & 28.11 & 20.21 & 3.38 \\
+\texttt{get\_many}-32, 5 owners & 152.64 & 39.29 & 113.35 & 15.06 \\
+Q6 get 1 KiB, 1 owner & 34.80 & 25.91 & 8.89 & 0.50 \\
+\bottomrule
+\end{tabular}

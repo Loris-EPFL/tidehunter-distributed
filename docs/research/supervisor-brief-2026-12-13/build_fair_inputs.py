@@ -747,6 +747,28 @@ write('pack-dist-fill.csv', ['writes', 'elapsed_s', 'writes_per_s'], [[
     len(fill_lines), last_fill['writes'], last_fill['elapsed_seconds'],
     last_fill['writes'] / last_fill['elapsed_seconds']]])
 
+# Native 4 KiB and 16 KiB pack-off rows from the final native pack window.
+native_pack = []
+with (EVIDENCE / 'pack-native-comparison.csv').open(newline='') as handle:
+    for ln, row in enumerate(csv.DictReader(handle), 2):
+        native_pack.append([
+            ln, row['case_id'], int(row['value_size']), row['workload'],
+            int(row['callers']), float(row['ops_per_second']),
+            float(row['p50_micros']), float(row['p99_micros']),
+            float(row['p999_micros']), float(row['reopen_seconds']),
+            float(row['fill_ops_per_second']),
+            float(row['owner_hit_ratio']) if row['owner_hit_ratio'] else '',
+            float(row['owner_footprint_bytes_per_value_byte'])
+            if row['owner_footprint_bytes_per_value_byte'] else '',
+            int(row['owner_cache_residency_bytes'])
+            if row['owner_cache_residency_bytes'] else '',
+            'reviewed' if row['value_size'] == '4096' else 'extra'])
+write('pack-native.csv', [
+    'case_id', 'value_size', 'workload', 'callers', 'ops_per_second',
+    'p50_us', 'p99_us', 'p999_us', 'reopen_s', 'fill_ops_per_second',
+    'owner_hit_ratio', 'owner_footprint_bpb', 'owner_cache_bytes', 'plan'],
+    native_pack)
+
 manifest = {
     'inputs': {
         'evidence/RESULTS.md': {'sha256': digest(FAIR), 'lines': len(fair)},
@@ -772,6 +794,9 @@ manifest = {
          'evidence/pack-rehearsal-lifecycle.json': {'sha256': digest(EVIDENCE / 'pack-rehearsal-lifecycle.json')},
          'evidence/pack-rehearsal-digest.json': {'sha256': digest(EVIDENCE / 'pack-rehearsal-digest.json')},
          'evidence/pack-dist-1k-fill-phase-rate.jsonl': {'sha256': digest(EVIDENCE / 'pack-dist-1k-fill-phase-rate.jsonl')},
+         'evidence/pack-native-comparison.csv': {'sha256': digest(EVIDENCE / 'pack-native-comparison.csv')},
+         'evidence/pack-native-report.json': {'sha256': digest(EVIDENCE / 'pack-native-report.json')},
+         'evidence/pack-dist-report.json': {'sha256': digest(EVIDENCE / 'pack-dist-report.json')},
     },
     'outputs': {p.name: {'sha256': digest(p)} for p in sorted(DATA.glob('*.csv'))},
     'totals': totals,

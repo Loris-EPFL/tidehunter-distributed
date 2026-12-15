@@ -8,6 +8,8 @@ from pathlib import Path
 import matplotlib
 matplotlib.use('Agg')
 import matplotlib.pyplot as plt
+from matplotlib.lines import Line2D
+from matplotlib.patches import Patch
 from matplotlib.text import Text
 from matplotlib.ticker import FixedLocator, FuncFormatter, LogLocator, NullLocator, ScalarFormatter
 
@@ -67,10 +69,10 @@ def find1(table, **where):
 
 def yfmt(value, _pos=None):
     if value >= 1e6:
-        return '%gM' % (value / 1e6)
+        return '%.3gM' % (value / 1e6)
     if value >= 1e3:
-        return '%gk' % (value / 1e3)
-    return '%g' % value
+        return '%.3gk' % (value / 1e3)
+    return '%.3g' % value
 
 
 # ===================================================================== service
@@ -99,38 +101,50 @@ ax.set_ylabel('API latency ($\\mu$s), log')
 ax.set_title('(a) Uniform-read service time', fontsize=9)
 ax.legend(frameon=False, loc='upper left', fontsize=7.2)
 
-# (b) stacked bar: 64 B read at five owners
+# (b) stacked bar: 1 KiB c1 read p50, interrupt vs polled
 ax = axes[0, 1]
-row = find1(gap, op='read-uniform', value_b=64, owners=5)
-api, cq, engine = f(row, 'api_mean'), f(row, 'cq_us'), f(row, 'engine_us')
+pd = rows('gcp-poll-diag1.csv')
+poll = find1(pd, cell='read 1 KiB c1')
+int_p50, poll_p50 = f(poll, 'int_p50'), f(poll, 'poll_p50')
+fr = find1(floors, pattern='read', mode='interrupt', qd=1)
+fp = find1(floors, pattern='read', mode='polled', qd=1)
+floor_int = f(fr, 'p50_r1')
+floor_poll = (f(fp, 'p50_r1') + f(fp, 'p50_r2')) / 2
 ti = [r for r in trace if r['mode'] == 'interrupt'][1:]
-host = sum(f(r, 'host_mean') for r in ti) / len(ti)
-target = sum(f(r, 'target_mean') for r in ti) / len(ti)
-resid = cq - host - target
-parts = [('target', target, '#16a085'),
-         ('initiator', host, '#4d94d1'),
-         ('unattributed', resid, '#9cc7e8'),
-         ('engine', engine, '#e08a1e')]
-left = 0.0
-for label, val, color in parts:
-    ax.barh([0], [val], left=left, height=.50, color=color, edgecolor='white', linewidth=.5)
-    left += val
-ax.axvline(api, color='#333333', lw=1.0, ls='-')
-ax.axvline(21.12, color=DIST[1], lw=.9, ls='--')
-ax.axvline(1.73, color=NATIVE, lw=.9, ls=':')
-ax.text(host / 2, 0, 'initiator %.1f' % host, color='white', ha='center', va='center', fontsize=7.0)
-ax.text(target + host + resid / 2, 0, '%.1f' % resid, color='#1a1a1a', ha='center', va='center', fontsize=7.0)
-ax.text(api - engine / 2, 0, 'engine %.1f' % engine, color='white', ha='center', va='center', fontsize=7.0)
-ax.annotate('target %.1f' % target, xy=(target / 2, .25), xytext=(3.2, .48), fontsize=7.0,
-            ha='left', arrowprops=dict(arrowstyle='-', lw=.6, color='#555555'))
-ax.text(api + 0.6, 0.43, 'API %.1f $\\mu$s' % api, fontsize=7.2, ha='right', va='center')
-ax.text(21.12, -0.36, 'QD1 floor 21.1', fontsize=7.0, ha='right', va='top')
-ax.text(1.73, -0.36, 'native 1.73', fontsize=7.0, ha='left', va='top')
-ax.set_xlim(0, 37)
-ax.set_ylim(-0.65, 0.62)
-ax.set_yticks([])
+tp = [r for r in trace if r['mode'] == 'polled'][1:]
+target_int = sum(f(r, 'target_mean') for r in ti) / len(ti)
+target_poll = sum(f(r, 'target_mean') for r in tp) / len(tp)
+for y, label, total, floor, target in (
+        (0, 'interrupt', int_p50, floor_int, target_int),
+        (1, 'polled', poll_p50, floor_poll, target_poll)):
+    initiator = floor - target
+    engine = total - floor
+    parts = [('target stage', target, '#16a085'),
+             ('initiator + fabric', initiator, '#4d94d1'),
+             ('engine above floor', engine, '#e08a1e')]
+    left = 0.0
+    for name, val, color in parts:
+        ax.barh([y], [val], left=left, height=.36, color=color,
+                edgecolor='white', linewidth=.5)
+        left += val
+    ax.text(target + initiator / 2, y, 'initiator %.1f' % initiator,
+            color='white', ha='center', va='center', fontsize=7.0)
+    ax.text(floor + engine / 2, y, 'engine %.1f' % engine,
+            color='white', ha='center', va='center', fontsize=7.0)
+    ax.text(total + 0.5, y, '%.1f $\\mu$s' % total, va='center', fontsize=7.2)
+    ax.plot([0, 0, floor], [y + .30, y + .34, y + .34], color='#555555', lw=.7)
+    ax.text(floor / 2, y + .44, 'kernel floor %.1f' % floor,
+            ha='center', va='bottom', fontsize=7.0)
+for y, target in ((0, target_int), (1, target_poll)):
+    ax.annotate('target %.1f' % target, xy=(target / 2, y),
+                xytext=(4.4, y + .34), color='#16a085', fontsize=7.0,
+                arrowprops=dict(arrowstyle='-', lw=.6, color='#16a085'))
+ax.set_xlim(0, 35)
+ax.set_ylim(-0.42, 1.62)
+ax.set_yticks([0, 1])
+ax.set_yticklabels(['interrupt', 'polled'], fontsize=7.4)
 ax.set_xlabel('Time ($\\mu$s)')
-ax.set_title('(b) 64 B read decomposition, 5 owners', fontsize=9)
+ax.set_title('(b) 1 KiB c1 read p50 decomposition', fontsize=9)
 
 # (c) multi-op decomposition
 ax = axes[1, 0]
@@ -166,8 +180,12 @@ ax = axes[1, 1]
 fr = find1(floors, pattern='read', mode='interrupt', qd=1)
 fp = find1(floors, pattern='read', mode='polled', qd=1)
 tp = [r for r in trace if r['mode'] == 'polled'][1:]
+row = find1(gap, op='read-uniform', value_b=64, owners=5)
+api = f(row, 'api_mean')
+host = sum(f(r, 'host_mean') for r in ti) / len(ti)
+target = target_int
 levels = [
-    ('native read', 1.73, NATIVE),
+    ('native read', f(row, 'native_api'), NATIVE),
     ('verbs read', 7.27, '#8e44ad'),
     ('target stage', target, '#16a085'),
     ('polled QD1', (f(fp, 'p50_r1') + f(fp, 'p50_r2')) / 2, DIST[5]),
@@ -184,12 +202,13 @@ ax.set_xlim(1, 70)
 ax.set_yticks(ys)
 ax.set_yticklabels([l for l, _, _ in levels], fontsize=7.2)
 ax.set_xlabel('Time per read ($\\mu$s), log')
-ax.set_title('(d) 64 B read against kernel floors', fontsize=9)
+ax.set_title('(d) Kernel floors and the distributed API', fontsize=9)
 save(fig, 'service.pdf', {
     'data/q1-latency.csv': hash_file(DATA / 'q1-latency.csv'),
     'data/gap-decomposition.csv': hash_file(DATA / 'gap-decomposition.csv'),
     'data/gcp-floors.csv': hash_file(DATA / 'gcp-floors.csv'),
-    'data/gcp-trace.csv': hash_file(DATA / 'gcp-trace.csv')})
+    'data/gcp-trace.csv': hash_file(DATA / 'gcp-trace.csv'),
+    'data/gcp-poll-diag1.csv': hash_file(DATA / 'gcp-poll-diag1.csv')})
 
 # ================================================================ concurrency
 q2r = rows('gcp-q2-3r.csv')
@@ -282,55 +301,96 @@ save(fig, 'concurrency.pdf', {
 # =================================================================== parallel
 l1 = rows('par-load-1k.csv')
 l64 = rows('par-load-64k.csv')
+p1 = rows('par-lat-1k.csv')
+p64 = rows('par-lat-64k.csv')
 foot = rows('par-footprint.csv')[0]
-fig = plt.figure(figsize=(7.15, 6.2), layout='constrained')
-gs = fig.add_gridspec(3, 2, height_ratios=[1, 1, .70])
+
+BACKENDS = [('dist', 'fleet (1+5)', DIST[1], 's'),
+            ('nat16', 'native -16', NATIVE, 'o'),
+            ('nat48', 'native -48', D48, '^')]
+LOAD_COLS = {'dist': 'dist', 'nat16': 'nat16', 'nat48': 'nat48'}
+LAT_COLS = {'dist': 'dist_p99', 'nat16': 'n16_p99', 'nat48': 'n48_p99'}
+WORKLOADS = [('read', '-'), ('overwrite', '--')]
 
 
-def curve(table, names):
-    out = []
-    for name in names:
-        r = find1(table, workload=name)
-        out.append((int(r['c']), f(r, 'dist'), f(r, 'nat16'), f(r, 'nat48')))
-    return out
+def group(table, base):
+    return [r for r in table
+            if r['workload'] == base or r['workload'].startswith(base + '-r')]
 
 
+def draw_loads(ax, table, cols, bases_by_work, mode):
+    for work, ls in WORKLOADS:
+        for key, label, color, marker in BACKENDS:
+            col = cols[key]
+            by_c = {}
+            for base in bases_by_work[work]:
+                vals = [f(r, col) for r in group(table, base)]
+                if not vals:
+                    continue
+                c = int(group(table, base)[0]['c'])
+                by_c[c] = (sum(vals) / len(vals), min(vals), max(vals))
+            if not by_c:
+                continue
+            xs = sorted(by_c)
+            ys = [by_c[c][0] for c in xs]
+            lo = [by_c[c][0] - by_c[c][1] for c in xs]
+            hi = [by_c[c][2] - by_c[c][0] for c in xs]
+            if any(lo) or any(hi):
+                ax.errorbar(xs, ys, yerr=[lo, hi], marker=marker, ms=3.2,
+                            lw=1.1, ls=ls, color=color, capsize=1.6,
+                            elinewidth=.7, label=None)
+            else:
+                ax.plot(xs, ys, marker=marker, ms=3.2, lw=1.1, ls=ls,
+                        color=color, label=None)
+
+
+bases1 = {'read': ['read-c1', 'read-c4', 'read-c16', 'read-c64', 'read-c256'],
+          'overwrite': ['write-c1', 'write-c16', 'write-c64']}
+bases64 = {'read': ['read-c1', 'read-c16', 'read-c64', 'read-c256'],
+           'overwrite': ['write-c1', 'write-c64']}
+fig, axes = plt.subplots(2, 2, figsize=(7.15, 5.8), layout='constrained')
 panels = [
-    (fig.add_subplot(gs[0, 0]), l1, ['read-c1', 'read-c4', 'read-c16', 'read-c64', 'read-c256'],
-     '(a) 1 KiB read'),
-    (fig.add_subplot(gs[0, 1]), l1, ['write-c1', 'write-c16', 'write-c64'],
-     '(b) 1 KiB overwrite'),
-    (fig.add_subplot(gs[1, 0]), l64, ['read-c1', 'read-c16', 'read-c64', 'read-c256'],
-     '(c) 64 KiB read'),
-    (fig.add_subplot(gs[1, 1]), l64, ['write-c1', 'write-c64'],
-     '(d) 64 KiB overwrite'),
+    (axes[0, 0], l1, LOAD_COLS, bases1, '(a) 1 KiB throughput', 'ops/s', (3e3, 6e6),
+     [5e3, 1e4, 5e4, 1e5, 5e5, 1e6, 5e6]),
+    (axes[0, 1], l64, LOAD_COLS, bases64, '(b) 64 KiB throughput', 'ops/s', (3e3, 6e6),
+     [5e3, 1e4, 5e4, 1e5, 5e5, 1e6, 5e6]),
+    (axes[1, 0], p1, LAT_COLS, bases1, '(c) 1 KiB API p99', 'API p99 ($\\mu$s)', (18, 1.2e5),
+     [10, 100, 1e3, 1e4, 1e5]),
+    (axes[1, 1], p64, LAT_COLS, bases64, '(d) 64 KiB API p99', 'API p99 ($\\mu$s)', (18, 1.2e5),
+     [10, 100, 1e3, 1e4, 1e5]),
 ]
-for ax, table, names, title in panels:
-    points = curve(table, names)
-    ax.plot([p[0] for p in points], [p[1] for p in points], marker='s', ms=3.2,
-            lw=1.2, color=DIST[1], label='distributed, 1+5')
-    ax.plot([p[0] for p in points], [p[2] for p in points], marker='o', ms=3.2,
-            lw=1.2, color=NATIVE, label='native, one -16')
-    ax.plot([p[0] for p in points], [p[3] for p in points], marker='^', ms=3.2,
-            lw=1.2, color=D48, label='native, one -48')
-    ax.set_xscale('log', base=2); ax.set_yscale('log')
-    ax.xaxis.set_major_locator(FixedLocator([1, 4, 16, 64, 256]))
-    ax.xaxis.set_minor_locator(NullLocator())
-    ax.xaxis.set_major_formatter(ScalarFormatter())
+for ax, table, cols, bases, title, ylabel, ylim, yticks in panels:
+    draw_loads(ax, table, cols, bases, title)
+    ax.set_xscale('log', base=2)
+    ax.set_yscale('log')
+    ax.set_xlim(0.8, 320)
+    ax.set_ylim(*ylim)
     ax.set_xticks([1, 4, 16, 64, 256])
     ax.set_xticklabels(['1', '4', '16', '64', '256'])
-    ax.yaxis.set_major_locator(LogLocator(base=10, subs=(1.0,), numticks=10))
+    ax.xaxis.set_minor_locator(NullLocator())
+    ax.xaxis.set_major_formatter(ScalarFormatter())
+    ax.yaxis.set_major_locator(FixedLocator(yticks))
     ax.yaxis.set_minor_locator(NullLocator())
     ax.yaxis.set_major_formatter(FuncFormatter(yfmt))
-    ax.set_ylabel('ops/s')
+    ax.set_ylabel(ylabel)
     ax.set_xlabel('Callers', labelpad=1)
     ax.set_title(title, fontsize=9)
-ax0 = panels[0][0]
-handles, legend_labels = ax0.get_legend_handles_labels()
-fig.legend(handles, legend_labels, loc='outside upper center', ncol=3,
+handles = [Line2D([], [], color=c, marker=m, ms=3.6, lw=1.2, label=l)
+           for _, l, c, m in BACKENDS]
+handles += [Line2D([], [], color='#555555', ls='-', lw=1.1, label='read'),
+            Line2D([], [], color='#555555', ls='--', lw=1.1, label='overwrite')]
+fig.legend(handles=handles, loc='outside upper center', ncol=5,
            frameon=False, fontsize=7.2)
+save(fig, 'parallel.pdf', {
+    'data/par-load-1k.csv': hash_file(DATA / 'par-load-1k.csv'),
+    'data/par-load-64k.csv': hash_file(DATA / 'par-load-64k.csv'),
+    'data/par-lat-1k.csv': hash_file(DATA / 'par-lat-1k.csv'),
+    'data/par-lat-64k.csv': hash_file(DATA / 'par-lat-64k.csv')})
 
-ax = fig.add_subplot(gs[2, :])
+# owner footprint and cache residency
+fig, axes = plt.subplots(1, 2, figsize=(7.15, 2.9), layout='constrained',
+                         gridspec_kw={'width_ratios': [1.35, 1]})
+ax = axes[0]
 vals = [f(foot, 'values_gb'), f(foot, 'owner_total_gb'), f(foot, 'owner_cap_gb')]
 names = ['value payload', '4 KiB-padded footprint', 'owner cache cap']
 colors = [DIST[1], '#c0392b', '#7f8c8d']
@@ -338,83 +398,107 @@ ys = [2, 1, 0]
 ax.barh(ys, vals, color=colors, height=.52)
 for y, v in zip(ys, vals):
     ax.text(v + 2.5, y, '%.1f GB' % v, va='center', fontsize=7.0)
-ax.set_yticks(ys); ax.set_yticklabels(names, fontsize=7.2)
+ax.set_yticks(ys)
+ax.set_yticklabels(names, fontsize=7.2)
 ax.set_xlim(0, 305)
-ax.set_xlabel('GiB per owner (1 KiB parallel regime, c64)')
-ax.set_title('(e) 1 KiB owner footprint: %.0f%% fits, miss %.2f (device %.2f)' %
-             (f(foot, 'fits_pct'), f(foot, 'cap_miss'), f(foot, 'device_miss')), fontsize=8.7)
-save(fig, 'parallel.pdf', {
-    'data/par-load-1k.csv': hash_file(DATA / 'par-load-1k.csv'),
-    'data/par-load-64k.csv': hash_file(DATA / 'par-load-64k.csv'),
+ax.set_xlabel('GB per owner (1 KiB, c64)')
+ax.set_title('(a) Per-owner footprint', fontsize=9)
+
+ax = axes[1]
+total = f(foot, 'owner_total_gb')
+resident = f(foot, 'owner_cap_gb')
+pct = f(foot, 'fits_pct')
+missing = total - resident
+ax.barh([0], [resident], color=DIST[1], height=.42)
+ax.barh([0], [missing], left=[resident], color='#c0392b', height=.42)
+ax.text(resident / 2, 0, '%.0f%% (%.1f GB)' % (pct, resident), color='white',
+        ha='center', va='center', fontsize=7.2)
+ax.text(resident + missing / 2, 0, '%.0f%% (%.1f GB)' % (100 - pct, missing),
+        color='white', ha='center', va='center', fontsize=7.2)
+ax.text(0.5, 0.84, 'uniform cap miss %.2f; device miss %.2f' %
+        (f(foot, 'cap_miss'), f(foot, 'device_miss')),
+        transform=ax.transAxes, ha='center', fontsize=7.2)
+ax.set_xlim(0, total)
+ax.set_ylim(-0.55, 1.0)
+ax.set_yticks([])
+ax.set_xlabel('GB per owner (c64)')
+ax.set_title('(b) Owner cache residency', fontsize=9)
+save(fig, 'footprint.pdf', {
     'data/par-footprint.csv': hash_file(DATA / 'par-footprint.csv')})
 
 # =============================================================== cross-store
-hist_path = EVIDENCE / 'survey-2026-11-07-historical.json'
-hist = json.loads(hist_path.read_text())
+x1 = rows('cross-1kib.csv')
+x1map = {(r['store'], r['profile']): r for r in x1}
 xd = {(r['cell'], r['mode']): r for r in rows('cross-diag1.csv')}
 xn = {r['cell']: r for r in rows('cross-native.csv')}
-comp = ['kvrocks', 'valkey_rdma', 'valkey_tcp', 'garnet', 'cassandra', 'tikv', 'foundationdb']
-names = {'kvrocks': 'Kvrocks', 'valkey_rdma': 'Valkey RDMA', 'valkey_tcp': 'Valkey TCP',
-         'garnet': 'Garnet', 'cassandra': 'Cassandra', 'tikv': 'TiKV',
-         'foundationdb': 'FoundationDB'}
-colors = {'kvrocks': '#508d55', 'valkey_rdma': '#c44e52', 'valkey_tcp': '#8172b2',
-          'garnet': '#8c564b', 'cassandra': '#e377c2', 'tikv': '#7f7f7f',
-          'foundationdb': '#bcbd22'}
-ticks = [64, 128, 256, 512, 1024, 2048, 4096, 8192, 16384, 32768, 65536]
-fig, axs = plt.subplots(2, 2, figsize=(7.15, 4.9), layout='constrained')
-for row_idx, op in enumerate(['put', 'read']):
-    for store in comp:
-        pts = sorted([p for p in hist['points']
-                      if p['job']['backend'] == store and p['operation'] == op],
-                     key=lambda p: p['size'])
-        if not pts:
-            continue
-        sizes_ = [p['size'] for p in pts]
-        rate = [p['rate'] / 1000 for p in pts]
-        t = [p['p50'] for p in pts]
-        axs[row_idx, 0].plot(sizes_, rate, marker='o', ms=2.4, lw=.9,
-                             color=colors[store], label=names[store])
-        axs[row_idx, 1].plot(sizes_, t, marker='o', ms=2.4, lw=.9,
-                             color=colors[store])
-dread = xd[('read_c16', 'interrupt')]
-dput = xd[('put_c16', 'interrupt')]
-nread = xn['read_c16']
-nput = xn['put_c16']
-tide_pts = {
-    'put': [(1024, float(dput['calls_per_second']) / 1000, float(dput['p50_us'])),
-            (1024, float(nput['native_calls_s']) / 1000, float(nput['native_p50']))],
-    'read': [(1024, float(dread['calls_per_second']) / 1000, float(dread['p50_us'])),
-             (1024, float(nread['native_calls_s']) / 1000, float(nread['native_p50']))],
-}
-for row_idx, op in enumerate(['put', 'read']):
-    for i, label, color, marker in (
-            (0, 'Distributed Tidehunter (1 owner)', '#1f5fa9', 's'),
-            (1, 'Native Tidehunter', '#2b2b2b', '^')):
-        x, rate, p50 = tide_pts[op][i]
-        axs[row_idx, 0].plot([x], [rate], marker=marker, ms=5.0, color=color,
-                             label=label, linestyle='none')
-        axs[row_idx, 1].plot([x], [p50], marker=marker, ms=5.0, color=color,
-                             linestyle='none')
-    for col, (metric, ylabel, better) in enumerate([
-            ('rate', 'k calls/s per machine, log', 'higher is better'),
-            ('p50', 'Median time ($\\mu$s), log', 'lower is better')]):
-        ax = axs[row_idx, col]
-        ax.set_xscale('log', base=2); ax.set_yscale('log')
-        ax.set_xticks(ticks, [f'{v} B' if v < 1024 else f'{v // 1024} KiB' for v in ticks],
-                      fontsize=7.0, rotation=90)
-        ax.set_ylabel(ylabel)
-        ax.set_title(('One value per write' if op == 'put' else 'One value per read') +
-                     f' ({better})', fontsize=9)
-handles, labels = [], []
-for ax in axs.flat:
-    hs, ls = ax.get_legend_handles_labels()
-    for h, l in zip(hs, ls):
-        if l not in labels:
-            handles.append(h); labels.append(l)
-fig.legend(handles, labels, loc='outside lower center', ncol=3, fontsize=7.0,
-           frameon=False)
+
+
+def pair(row):
+    return (float(row['p50_us']), float(row['p99_us']))
+
+
+def npair(row):
+    return (float(row['native_p50']), float(row['native_p99']))
+
+
+entries = [
+    ('Dist. Tidehunter (int.)', 'page-cache ack, RF1', DIST[1],
+     pair(xd[('read_c16', 'interrupt')]), pair(xd[('put_c16', 'interrupt')])),
+    ('Dist. Tidehunter (polled)', 'page-cache ack, RF1', '#4d94d1',
+     pair(xd[('read_c16', 'polled')]), pair(xd[('put_c16', 'polled')])),
+    ('Native Tidehunter', 'page-cache ack, RF1', NATIVE,
+     npair(xn['read_c16']), npair(xn['put_c16'])),
+]
+for st, nm, color in (
+        ('valkey_rdma', 'Valkey RDMA', '#c44e52'),
+        ('valkey_tcp', 'Valkey TCP', '#8172b2'),
+        ('garnet', 'Garnet', '#8c564b'),
+        ('kvrocks', 'Kvrocks', '#508d55'),
+        ('cassandra', 'Cassandra', '#e377c2'),
+        ('tikv', 'TiKV', '#7f7f7f'),
+        ('foundationdb', 'FoundationDB', '#bcbd22')):
+    entries.append((nm, x1map[(st, 'read')]['contract'], color,
+                    pair(x1map[(st, 'read')]), pair(x1map[(st, 'put')])))
+
+fig, axs = plt.subplots(1, 2, figsize=(7.15, 5.4), sharey=True,
+                        layout='constrained')
+n = len(entries)
+for ax, title, idx in ((axs[0], '(a) Reads, 1 KiB c16', 3),
+                       (axs[1], '(b) Writes (puts), 1 KiB c16', 4)):
+    for i, ent in enumerate(entries):
+        y = n - 1 - i
+        p50, p99 = ent[idx]
+        col = ent[2]
+        ax.plot([p50, p99], [y, y], color='#888888', lw=1.0, zorder=1)
+        ax.plot([p50], [y], marker='o', ms=4.2, color=col, zorder=2)
+        ax.plot([p99], [y], marker='^', ms=4.6, mfc='white', mec=col,
+                mew=1.0, zorder=3)
+        if i < 3:
+            ax.text(max(p50, p99) * 1.42, y, '%.1f / %.1f' % (p50, p99),
+                    va='center', fontsize=7.0)
+        if p99 > 10000:
+            ax.annotate('%.1f ms' % (p99 / 1000), xy=(p99, y),
+                        xytext=(p99 * 1.7, y), va='center', fontsize=7.0,
+                        arrowprops=dict(arrowstyle='-', lw=.6, color='#555555'))
+    ax.set_xscale('log')
+    ax.set_xlim(2, 2.5e5)
+    ax.set_xticks([2, 10, 100, 1000, 10000, 100000])
+    ax.set_xticklabels(['2', '10', '100', '1k', '10k', '100k'])
+    ax.xaxis.set_minor_locator(NullLocator())
+    ax.set_xlabel('API latency ($\\mu$s, log)')
+    ax.set_title(title, fontsize=9)
+    ax.grid(axis='x', alpha=.2)
+axs[0].set_yticks(range(n))
+axs[0].set_yticklabels(['%s\n%s' % (e[0], e[1]) for e in entries[::-1]],
+                       fontsize=7.0)
+axs[1].tick_params(axis='y', labelleft=False)
+handles = [Line2D([], [], marker='o', ls='', color='#333333', ms=4.2, label='p50'),
+           Line2D([], [], marker='^', ls='', mfc='white', mec='#333333', ms=4.8,
+                  label='p99')]
+fig.legend(handles=handles, loc='outside lower center', ncol=2,
+           frameon=False, fontsize=7.2)
 save(fig, 'cross-store.pdf', {
-    'evidence/survey-2026-11-07-historical.json': hash_file(hist_path),
+    'data/cross-1kib.csv': hash_file(DATA / 'cross-1kib.csv'),
     'data/cross-diag1.csv': hash_file(DATA / 'cross-diag1.csv'),
     'data/cross-native.csv': hash_file(DATA / 'cross-native.csv')})
 

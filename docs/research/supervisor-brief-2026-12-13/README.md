@@ -35,12 +35,12 @@ $PY -B verify_brief.py
 ```
 
 `build_fair_inputs.py` parses the markdown tables of `evidence/RESULTS.md` and the companion
-reports, extracts the pack matrix, gap decomposition, footprint prose, external-store and survey
-data into `data/*.csv` with the one-based source line of every row, and records SHA-256 hashes of
-inputs and outputs in `inputs.json`.
+reports, extracts the pack matrix, gap decomposition, footprint prose, external-store data and
+native pack rows into `data/*.csv` with the one-based source line of every row, and records SHA-256
+hashes of inputs and outputs in `inputs.json`.
 
 `make_tables.py` resolves every numeric macro in `numbers.tex` from `data/*.csv` using the selectors
-in `numbers-spec.json`, and writes the `tab-*.tex` tables. `plot_fair.py` writes the four vector
+in `numbers-spec.json`, and writes the `tab-*.tex` tables. `plot_fair.py` writes the five vector
 figures and `evidence.json`, which records every plotted value, source hash, minimum font size and
 figure width. `verify_brief.py` imports no generator: it re-parses the source tables, checks the
 extracted CSVs row by row, recomputes every macro, checks figure manifests and hashes, and checks
@@ -59,9 +59,11 @@ and forbidden wording.
 | `evidence/PARALLEL-PLAN.md` | Parallel-regime matrix and setup. |
 | `evidence/gcp-kv-comparison-2026-11-03-*` | Matched 1 KiB c16 external-store run. |
 | `evidence/brief-2026-11-10-*.csv` | 1 KiB c1 and 64 KiB c16 external-store medians. |
-| `evidence/survey-2026-11-07-historical.json` | All-store historical curves used in Figure 10 (page-cache contract only). |
+| `evidence/survey-2026-11-07-historical.json` | Retained historical survey data (not used by the revised figures). |
 | `evidence/pack-rehearsal-lifecycle.json`, `evidence/pack-rehearsal-digest.json` | Packed 64 B rehearsal results: cycles, fill rates, digest comparison. |
-| `evidence/pack-dist-1k-fill-phase-rate.jsonl` | Fill-rate trace of the 1 KiB five-owner packed fill. |
+| `evidence/pack-dist-1k-fill-phase-rate.jsonl` | Fill-rate trace of the 1 KiB five-owner packed fill (aborted before completion). |
+| `evidence/pack-native-comparison.csv`, `evidence/pack-native-report.json` | Native 4 KiB pack-off rows (reviewed) and 16 KiB extra rows from the final native pack window. |
+| `evidence/pack-dist-report.json` | Distributed pack window report (failed, zero measured rows). |
 | `data/*.csv` | Extracted tables with `source_line`; source of every numeric macro and figure point. |
 | `numbers.tex`, `numbers-spec.json` | Numeric macros and their exact selectors. |
 | `tab-*.tex` | Generated tables. |
@@ -71,30 +73,29 @@ and forbidden wording.
 
 ## Open work
 
-State at handoff: the report is complete and verified except for the pending pack-window rows.
+State at handoff: the report is complete and verified with the native pack-window rows integrated.
 
 Done:
-- Full structure: Abstract, Introduction, Background and distributed architecture, Related work,
-  Methodology, Results 6.1--6.7, Discussion, Limitations, Future work, Appendix A.
-- Section 6.5 (`sec-results.tex`, `\label{sec:packrun}`) and Table `tab:packrun` already report the
-  measured pack rehearsal (two-host, 64~B: footprint 3.46 owner-SSD bytes per value byte vs 64.00
+- Full structure: Abstract (unnumbered), Introduction with roadmap, Background and distributed
+  architecture, Related work, Methodology, Results 5.1--5.7, Discussion (four claims), Limitations,
+  Future work, Appendix A.
+- Section 5.5 (`sec-results.tex`, `\label{sec:packrun}`) and Tables `tab:packrun`/`tab:packnative`
+  report the measured pack rehearsal (two-host, 64~B: 3.46 owner-SSD bytes per value byte vs 64.00
   unpacked lease, coordinator 2.25 bytes per byte, owner reads 0, owner `Cached`
   903,588--905,296~kB, native/distributed digests equal, fill 95,556.6--99,489.3 values/s, reopen
-  0.4--137.2~s) and the five-owner 1~KiB packed fill (179,575,914 writes in 1,798.1~s,
-  99,870 writes/s, fill phase only).
-- `build_fair_inputs.py`, `make_tables.py`, `numbers.tex`/`numbers-spec.json`, `tab-hashes.tex`,
-  `inputs.json`, `main.pdf` and `rendered/p-*.png` are regenerated and consistent.
-- `verify_brief.py` passes (currently 3,340 value checks, 25 pages, 4 figures).
+  0.4--137.2~s), the five-owner 1~KiB packed fill (179,575,914 writes in 1,798.1~s, 99,870
+  writes/s, aborted before completion), the native 4~KiB pack-off baseline (fill 265,251/s, read c64
+  790,807 ops/s, p50/p99 89/151~us, canonical owner footprint 1.012 B/B, cache hit 0.00), and the
+  extra unplanned 16~KiB native rows outside the reviewed drop set.
+- `build_fair_inputs.py`, `make_tables.py`, `plot_fair.py`, `numbers.tex`/`numbers-spec.json`,
+  `tab-*.tex`, `inputs.json`, `main.pdf` and `rendered/p-*.png` are regenerated and consistent.
+- `verify_brief.py` passes (currently 3,587 value checks, 28 pages, 5 figures).
 
 Still open:
-- Native 4~KiB window running at `/home/hybr1d/th/fc/out-pack-final3/03-fair_parallelpack_native`
-  (coordinator + 5 owners runs at `/home/hybr1d/th/fc/out-pack-final3/02-fair_parallelpack_dist`
-  failed in the 1~KiB fill and produced the fill-rate evidence only).
-- Add native 4~KiB results to Section 6.5 and `tab:packrun`, and replace the "fill phase only /
-  no 4~KiB rows" limitation once the distributed pack rerun or native rows are forwarded by
-  WindowOps4/Main. Native results still need a `data/` extraction, macros, and a verifier run.
-- If a distributed pack rerun succeeds, add 1~KiB and 4~KiB pack-on rows with coordinator cache
-  off/on and the distributed-vs-native comparison; keep Tidehunter on the page-cache tier only.
+- No native 4~KiB pack-on rows exist; the reported native 4~KiB rows are pack off and form the
+  baseline. The distributed pack window failed with zero measured rows, so distributed 1~KiB/4~KiB
+  pack-on read/overwrite and coordinator-cache OFF/ON rows remain unmeasured. A distributed pack rerun
+  would be needed to compare packed distributed against the native pack-off baseline.
 
 Data and code that feed the pack subsection:
 - Evidence: `evidence/CAMPAIGN-LOG.md` (lines 2129--2132 hold the rehearsal footprint), 
@@ -130,4 +131,7 @@ reads reach the device; at two and five owners they do not. Q6 fair rows are `ex
 response p99 is the generator's scheduling floor on both arms. The contract is RF1 page-cache
 acknowledgement only: no fsync, failover or NAND-service claim. The 1 KiB distributed miss of 0.63
 rests on one 4 KiB read per miss inferred from the block layout; the cell has no per-miss read
-counter. External stores come from different dates, fleets and contracts, as Table 4 states.
+counter. External stores come from different dates, fleets and contracts, as Table 12 states.
+The native pack window's 4 KiB rows are pack off; the 16 KiB rows are extra and outside the
+reviewed drop set. The distributed pack window failed with zero measured rows, and its 1 KiB fill
+is partial.

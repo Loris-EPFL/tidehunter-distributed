@@ -1,0 +1,17 @@
+\begin{tabular}{lllrrrrrr}
+\toprule
+Value & Set & Workload & c & ops/s & p50 & p99 & p999 & Reopen s \\
+\midrule
+4 KiB & reviewed & read-c16 & 16 & 239,978 & 79 & 112 & 154 & 68.1 \\
+4 KiB & reviewed & read-c64 & 64 & 790,807 & 89 & 151 & 203 & 67.4 \\
+4 KiB & reviewed & write-c64 & 64 & 265,661 & 173 & 1236 & 3047 & 69.0 \\
+4 KiB & reviewed & mix50-c16 & 16 & 339,790 & 14 & 152 & 550 & 98.1 \\
+4 KiB & reviewed & read-c1 & 1 & 15,721 & 77 & 95 & 219 & 115.6 \\
+\addlinespace
+16 KiB & extra & read-c16 & 16 & 203,170 & 91 & 138 & 174 & 12.6 \\
+16 KiB & extra & read-c64 & 64 & 480,896 & 136 & 330 & 492 & 12.7 \\
+16 KiB & extra & write-c64 & 64 & 79,287 & 30 & 48639 & 81519 & 12.7 \\
+16 KiB & extra & mix50-c16 & 16 & 133,338 & 28 & 187 & 25679 & 43.7 \\
+16 KiB & extra & read-c1 & 1 & 13,587 & 86 & 105 & 117 & 68.9 \\
+\bottomrule
+\end{tabular}

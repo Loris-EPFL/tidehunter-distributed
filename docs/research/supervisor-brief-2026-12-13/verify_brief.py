@@ -11,6 +11,7 @@ import json
 import re
 import subprocess
 import sys
+from decimal import Decimal, ROUND_HALF_UP
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -292,6 +293,24 @@ for row in read_csv('cross-native.csv'):
             fail('cross-native %s %s mismatch' % (row['cell'], cell))
     checks += 1
 
+# Native pack-off rows are extracted from the pack-native comparison CSV.
+pn_src = read_rows(EVIDENCE / 'pack-native-comparison.csv')
+pn_out = read_csv('pack-native.csv')
+if len(pn_src) != len(pn_out):
+    fail('pack-native row count mismatch')
+for row, src in zip(pn_out, pn_src):
+    if row['value_size'] != src['value_size'] or row['workload'] != src['workload']:
+        fail('pack-native identity mismatch')
+    if (row['plan'] == 'reviewed') != (src['value_size'] == '4096'):
+        fail('pack-native plan label mismatch')
+    for cell, field in (('callers', 'callers'), ('ops_per_second', 'ops_per_second'),
+                        ('p50_us', 'p50_micros'), ('p99_us', 'p99_micros'),
+                        ('p999_us', 'p999_micros'), ('reopen_s', 'reopen_seconds'),
+                        ('fill_ops_per_second', 'fill_ops_per_second')):
+        if abs(float(row[cell]) - float(src[field])) > 1e-6:
+            fail('pack-native %s mismatch' % cell)
+    checks += 1
+
 # Recompute every number macro from its recorded spec.
 specs = json.loads((HERE / 'numbers-spec.json').read_text())['specs']
 macros = {}
@@ -378,7 +397,17 @@ def show(spec, value):
     if spec.get('raw'):
         return str(value)
     value = value * spec.get('scale', 1)
-    text = spec.get('fmt', '{:.1f}').format(value)
+    fmt = spec.get('fmt', '{:.1f}')
+    m = re.fullmatch(r'\{([+]?):\.(\d+)f\}', fmt)
+    if m:
+        sign, digits = m.groups()
+        q = Decimal(str(value)).quantize(Decimal(1).scaleb(-int(digits)),
+                                         rounding=ROUND_HALF_UP)
+        text = ('%.' + digits + 'f') % q
+        if sign and q >= 0:
+            text = '+' + text
+    else:
+        text = fmt.format(value)
     if spec.get('group'):
         head, sep, tail = text.partition('.')
         text = '{:,}'.format(int(head)) + sep + tail

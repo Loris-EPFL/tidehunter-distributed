@@ -1,92 +1,60 @@
 \section{Discussion}\label{sec:discussion}
-\textbf{Where distribution wins and where it loses.} The measurements separate three mechanisms.
-First, the per-call path: every scalar distributed read pays one remote 4~KiB block through the
-kernel NVMe-oF initiator and target. The QD1 floor is \N{fix.floor_read_qd1_int_p50}~\us\ with
-interrupt completions and \N{fix.floor_read_qd1_poll_p50_lo}--\N{fix.floor_read_qd1_poll_p50_hi}~\us\
-polled; the target stage is about 1~\us, the initiator and fabric carry the rest (Section~\ref{sec:q1}).
-Native reads a local page-cache entry and completes in 1.6--2.2~\us. No engine change removes the
-round trip, so a serial scalar call stays an order of magnitude slower than native; the engine residual
-above the interrupt floor is \N{fix.read_engine_int}~\us\ and above the polled floor
-\N{fix.read_residual_lo}--\N{fix.read_residual_hi}~\us, which bounds what a more efficient engine can
-save on the scalar path.
+The measurements support four claims about when distributing Tidehunter pays.
 
-Second, the read unit and value footprint. The namespace block is 4~KiB, so a 64~B--1~KiB value
-leases one block and an 8~KiB value 12~KiB. When the dataset fits in the aggregate owner page cache,
-the block size costs nothing on the reply path: the target returns the block from cache in about
-1~\us. When the dataset exceeds the aggregate owner cache, the 4~KiB block inflates the footprint.
-At 1~KiB the fleet stores \N{par.owner_total_gb}~GB for \N{par.values_gb}~GB of values, only
-\N{par.fits_pct}\% fits the \N{par.owner_cap_gb}~GB owner cap, and uniform reads miss
-\N{par.cap_miss}; the device counters confirm \N{par.device_miss} miss at one block per miss.
-That miss is why the 1~KiB distributed read plateaus at \N{par.dist_read1k_c64} at c64 while the
-64~KiB control, whose per-owner payload \N{par.values64_per_owner_gb}~GB fits the same cap, is
-fully cache resident. The block layout also multiplies write bytes when the target page cache must
-evict. Frame packing removes the padding (Section~\ref{sec:mech}) but does not change the read unit,
-and a smaller export or block would lower both; neither is implemented here.
+\textbf{The per-call cost is set by the remote block path, not the engine.} Every distributed scalar
+read pays one 4~KiB block through the kernel NVMe-oF initiator and target. The QD1 floor is
+\N{rd.fix.floor_read_qd1_int_p50}~\us\ with interrupt completions and \N{rd.fix.floor_read_qd1_poll_p50}~\us\
+polled; the target stage is about \N{rd.fix.trace_target_lo}~\us, so the initiator and fabric carry almost
+all of the floor. The engine adds \N{fix.read_engine_int}~\us\ above the interrupt floor and
+\N{rd.fix.read_residual_lo}--\N{rd.fix.read_residual_hi}~\us\ above the polled floor; a put p50 of
+\N{rd.fix.diag_put_p50_int}~\us\ is \N{rd.fix.put_engine_int}~\us\ above the write floor and includes
+coordinator publication work. Native reads a local page-cache entry in
+\N{rd.q1.nat_read_p50_min}--\N{rd.q1.nat_read_p50_max}~\us. No engine change removes the round trip, so a
+serial scalar call stays an order of magnitude slower than native. Polling removes part of the floor for
+scalar reads but raises p999 and hurts \texttt{get\_many}, so it is a workload-specific switch, not a default
+for mixed traffic. For Sui, small values and serial calls should stay native; engine work cannot close the
+gap.
 
-Third, fan-out and write paths. A 32-key \texttt{get\_many} is 32 block reads at one owner, so five
-owners divide the fan-out and the median drops from \N{q1.dist_getmany_p50_1k_o1} to
-\N{q1.dist_getmany_p50_1k_o5}~\us\ and the rate rises to
-\N{q1.dist_getmany_calls_1k_o3} calls/s at one caller; native batches keys locally and stays faster.
-Writes gain from more paths: five owners add \N{fix.q2_5o_gain_800}\% read throughput at 16 in flight
-and five write paths beat a single \texttt{-48} SSD at 64~KiB overwrite and mix, where the aggregate
-write bandwidth exceeds one drive. Read throughput beyond one owner's cache gains only where the
-data or the concurrency exceeds one host: at 349--360~GB the fleet wins five 64~KiB points against a
-\texttt{-16} host, but a single \texttt{-48} host with 350~GiB of page cache wins 17 of 19 points.
-Per host, the fleet never beats one \texttt{-16} host; scale-out is a capacity argument, not a
-per-machine efficiency argument.
+\textbf{The 4~KiB read unit buys cached reads cheaply but inflates the owner footprint when data exceeds the
+owner cache.} When the dataset fits in aggregate owner page cache, the block size costs nothing on the reply
+path: the 64~KiB control reads with zero device bytes at a \N{rd.par.hit_64k} hit ratio. When the dataset
+exceeds the cache, the 4~KiB block inflates the footprint: at 1~KiB the fleet stores
+\N{rd.par.owner_total_gb}~GB for \N{rd.par.values_gb}~GB of values (\N{rd.par.kib_per_value}~KiB per value),
+only \N{par.fits_pct}\% fits the \N{rd.par.owner_cap_gb}~GB owner cap, and uniform reads miss
+\N{par.cap_miss}; the device counters confirm \N{rd.par.dev_1k_c64}--\N{rd.par.dev_1k_c1} device bytes per
+requested byte, or \N{par.device_miss} miss at one block per miss. That miss is why the 1~KiB distributed read
+plateaus at \N{rd.par.dist_read1k_c64_k}k ops/s at c64 while the fully resident 64~KiB control remains faster.
+Frame packing removes the padding (Section~\ref{sec:packrun}: \N{rd.packrun.owner_bpb} against
+\N{rd.pack.lease_off_64} owner-SSD bytes per value byte at 64~B) but does not change the 4~KiB read unit; a
+smaller export or block would lower both and remains unbuilt. For Sui, distribution fits values at or above
+the 4~KiB read unit and datasets beyond one host's page cache; packing is a footprint lever for small values,
+not a read-latency fix.
 
-\textbf{Implications for Sui.} The mainnet replay is dominated by point reads: 2{,}076{,}672 gets
-against 12{,}288 commits per cell, and the serial get dispatcher issues one get at a time. The total
-replay throughput therefore follows the get ratio, not the commit ratio. Making get dispatch
-concurrent reduces the total ratio from \N{q6.ratio_min}--\N{q6.ratio_max} to
-\N{fix.q6r_c8_ratio} at c8 in the mechanism study, but raises get p99 to
-\N{fix.q6r_c8_get_p99_dist}~\us\ against \N{fix.q6r_c8_get_p99_nat}~\us\ native; the tail is the
-cost of filling the remote pipeline. Commit latency is \N{q6.dist_commit_p50_min}--\N{q6.dist_commit_p50_max}~\us\
-p50 distributed against \N{q6.nat_commit_p50_min}--\N{q6.nat_commit_p50_max}~\us\ native; commits
-are few and not the bottleneck in this trace, but a checkpoint-heavy workload would expose the
-ordered write round trip. For Sui validator storage, distribution fits values large enough that the
-read unit is not wasted, datasets beyond one host's page cache, and write-heavy object batches that
-can use several owner WALs; a small-value, read-heavy validator key space that fits one host stays
-faster on native, and a single large host with enough cache covers the middle. Depth 4 versus 16
-matters only at c64, where depth 16 raises distributed replay throughput from
-\N{par.rep_dist_k4_c64} to \N{par.rep_dist_k16_c64}.
+\textbf{Fan-out and write paths, not owner count alone, determine scalability.} A 32-key \texttt{get\_many}
+is 32 block reads at one owner, so five owners divide the fan-out and lift the rate from
+\N{rd.q1.dist_getmany_calls_1k_o1_k}k to \N{rd.q1.dist_getmany_calls_1k_o3_k}k calls/s at one caller; native
+batches keys locally and stays faster. Writes gain from more paths: five owners raise the 16-in-flight read
+rate over one owner and five write paths beat a single \texttt{-48} SSD at 64~KiB overwrite and mix, where
+aggregate write bandwidth exceeds one drive (five-owner gain \N{fix.q2_5o_gain_800}\% at 800k offered). Read
+throughput beyond one owner's cache gains only where data or concurrency exceeds one host: at 349--360~GB the
+fleet wins five 64~KiB points against a \texttt{-16} host, but one \texttt{-48} host with 350~GiB of page
+cache wins 17 of 19. Per host, the fleet never beats one \texttt{-16} host. Sui mainnet replay is get-bound:
+about 2.1~M gets against 12k commits per cell, and the serial dispatcher issues one get at a time. Concurrent
+get dispatch at c8 reduces the total ratio from \N{rd.fix.q6r_c1_ratio} to \N{rd.fix.q6r_c8_ratio} in the
+mechanism study, but raises get p99 from \N{fix.q6r_c1_get_p99_dist} to \N{rd.fix.q6r_c8_get_p99_dist}~\us\
+against \N{rd.fix.q6r_c8_get_p99_nat}~\us\ native; depth 16 beats depth 4 only at c64. Commit p50 is
+\N{rd.q6.dist_commit_p50_min}--\N{rd.q6.dist_commit_p50_max}~\us\ distributed against
+\N{rd.q6.nat_commit_p50_min}--\N{rd.q6.nat_commit_p50_max}~\us\ native; commits are few and not the bottleneck
+in this trace, but a checkpoint-heavy workload would expose the ordered write round trip. For Sui validator
+storage, distribution fits object batches that need several owner WALs and replay clients that can dispatch
+gets concurrently and allow for the tail; a small-value, read-heavy key space that fits one host stays
+faster on native.
 
-\textbf{Position among other stores.} Figure~\ref{fig:cross-store} and Table~\ref{tab:stores} place
-the current engine beside seven stores under explicit acknowledgement contracts. At 1~KiB c16,
-distributed Tidehunter reads (\N{x.diag.read_c16.interrupt_read_p50}/\N{x.diag.read_c16.interrupt_read_p99}~\us)
-sit between Valkey RDMA (\N{x.1k.valkey_rdma.read_p50}/\N{x.1k.valkey_rdma.read_p99}~\us) and the four
-slower stores; native reads are \N{x.nat.read_c16.p50}/\N{x.nat.read_c16.p99}~\us. Distributed
-writes (\N{x.diag.put_c16.interrupt_put_p50}/\N{x.diag.put_c16.interrupt_put_p99}~\us) are below
-Valkey RDMA and TCP and have the lowest p99 of the table. Batch reads
-(\N{x.diag.get_many_c16.interrupt_get_many_p50}/\N{x.diag.get_many_c16.interrupt_get_many_p99}~\us)
-trail Valkey and lead the four stores that are slower. These comparisons are not an apples-to-apples
-store ranking: the distributed row is one owner and one 16~vCPU host with 4.19~M keys in page cache,
-the external 1~KiB c16 cells use five storage hosts and 4{,}096 keys, the contracts differ, and
-the external 1~KiB c1 and 64~KiB cells are medians over different runs. The figure is the regenerated
-cross-store view: competitor curves are unchanged from the 7 November 2026 survey, while Tidehunter
-appears only at the 1~KiB cell that the current engine measured, because no current-engine cell at
-512~B, 4~KiB or 64~KiB has a matching rate and latency.
-
-\begin{figure}[tbp]\centering
-\includegraphics[width=\linewidth]{figures/cross-store.pdf}
-\caption{All-store comparison across value sizes. Competitor curves (Kvrocks, Valkey RDMA/TCP,
-Garnet, Cassandra, TiKV and FoundationDB) are unchanged from the 7 November 2026 survey (16 callers,
-five storage hosts, one run per cell, short runs) and keep the contracts recorded for that survey;
-they are not all under Tidehunter's page-cache contract, so Table~\ref{tab:stores} is the
-contract-labelled comparison and this figure shows scale across value sizes only. Current-engine
-Tidehunter appears only at 1~KiB c16 because that is the only value size with a matching current
-cell; native and distributed Tidehunter points use the same page-cache contract. The rate axis is per
-storage machine; rate and API p50 ($\mu$s) use logarithmic scales, and the value-size axis is
-logarithmic. Values: \src{evidence/survey-2026-11-07-historical.json},
-\src{data/cross-native.csv}, \src{data/cross-diag1.csv}.}
-\label{fig:cross-store}
-\end{figure}
-
-\textbf{Design guidance.} For a workload that fits one host's page cache, distribute only when
-aggregate write bandwidth or memory beyond one host is required; otherwise a single large host avoids
-the round trip and the per-key fan-out. When distribution is used, polled queues help scalar reads at
-the cost of \texttt{get\_many} and p999, parallel publication helps high-caller puts, and frame
-packing is a footprint lever for small values whose owner cache must hold them; packing is not a read
-optimisation and becomes a throughput regression under overload. The coordinator index remains the
-metadata point: its \N{fix.pub_gain}\% publication gain at high callers shows that publication, not
-the owner WAL, limits high-caller puts in the serial-publisher configuration.
+\textbf{Cross-store position is contract-dependent.} At 1~KiB c16, distributed reads sit between the two
+Valkey deployments and the five slower stores, while native reads lead the field. Distributed writes have the
+lowest p99 in the table under the page-cache acknowledgement contract, and Garnet's median is the one lower
+write p50. Batch reads trail Valkey and lead the remaining five stores. These are not a durability-equivalence
+ranking: the contracts range from page-cache acknowledgement to AOF commit wait and unverified device
+\texttt{fsync}, the external cells come from different fleets and dates, and the distributed row is one owner
+and one repetition. For Sui, a deployment comparison must state the acknowledgement contract; under the
+page-cache tier the distributed engine is competitive on write tails, not a read-latency leader.

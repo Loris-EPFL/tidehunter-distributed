@@ -7,9 +7,11 @@ measurement tree; the fair-matrix and mechanism sets use different distributed a
 where Table~\ref{tab:revisions} says so. The kernel r0 point is from the diagnostic revision
 \texttt{99345407} and is not used for the polled QD1 floor; r1/r2 from \texttt{3e6a0a89} are used.
 Parallel-regime reports were regenerated from the read-only archives at commit \texttt{9bb80ba0}.
+All rows use Linux kernel \texttt{5.14.0-687.49.1+2.1.el9\_8\_ciq.x86\_64} on Rocky Linux 9.8 unless
+noted.
 
 \begin{table}[tbp]\centering\footnotesize
-\begin{tabular}{L{.17\linewidth}L{.18\linewidth}L{.24\linewidth}L{.29\linewidth}}
+\begin{tabular}{L{.15\linewidth}L{.22\linewidth}L{.23\linewidth}L{.28\linewidth}}
 \toprule
 Measurement set & Code revision & Platform and contract & Source and hash \\
 \midrule
@@ -19,14 +21,14 @@ Mechanism study: diag1 one repetition & Dist. \texttt{99345407} (binary \texttt{
 Mechanism study: R1b three repetitions & Dist. \texttt{3e6a0a89}, native \texttt{bb95094d}; replay \texttt{bd950c58}, requal. \texttt{9bb80ba0}; kernel r0 \texttt{99345407}, r1/r2 \texttt{3e6a0a89} & \texttt{z4m-highmem-16}; page-cache RF1; 3 repetitions per cell except noted & \path{evidence/RESULTS.md}; \path{evidence/KERNEL-PATH.md}; \path{evidence/SPIN-AB.md}. \\
 Parallel regime: 20 cells, 349--360~GB & Campaign tree \texttt{072cd33e}; report \texttt{9bb80ba0}; binary SHA-256 \texttt{24c5c12b} & Coordinator+5 owners (6 $\times$ \texttt{-16}) vs one \texttt{-16} and one \texttt{-48}; page-cache RF1; 112/80/350~GiB caps & \path{evidence/RESULTS.md}; \path{evidence/PARALLEL-PLAN.md}. \\
 Frame-packing pairs & \texttt{abd22565} (frame evidence); matched pairs from the fair matrix & \texttt{z4m-highmem-16}; page-cache RF1; one caller and open loop & \path{evidence/PACK.md}; \path{evidence/pack-pairs.csv}. \\
+Native pack window: 4~KiB reviewed, 16~KiB extra & merged \texttt{8ec187f2}; two native cases, pack off & \texttt{z4m-highmem-16}, page-cache RF1; one native host; 4~KiB and 16~KiB rows & \path{evidence/pack-native-comparison.csv}; \path{evidence/pack-native-report.json}. \\
+Distributed pack window: 1~KiB pack & failed; zero measured rows; fill stopped mid-way & Coordinator + 5 owners, \texttt{z4m-highmem-16}; page-cache RF1 & \path{evidence/pack-dist-report.json}; \path{evidence/pack-dist-1k-fill-phase-rate.jsonl}. \\
 External stores: 1~KiB c16 matched & 3 November 2026 same-fleet run & Coordinator+5 storage hosts, \texttt{z4m-highmem-16}, 4{,}096 keys; per-store contracts in Table~\ref{tab:stores} & \path{evidence/gcp-kv-comparison-2026-11-03-matched-1kib-summary.json}; \path{evidence/gcp-kv-comparison-2026-11-03-report.md}. \\
 External stores: 1~KiB c1 and 64~KiB c16 & 10 November 2026 medians over 2--6 runs & Five storage hosts; mixed point ops at c1; contracts in Table~\ref{tab:stores} & \path{evidence/brief-2026-11-10-populations.csv}; \path{evidence/brief-2026-11-10-per-node-64k.csv}. \\
-Historical survey curves (Figure~\ref{fig:cross-store}) & 7 November 2026 survey & 16 callers, five storage hosts, one run per cell, short windows; unchanged competitor curves & \path{evidence/survey-2026-11-07-historical.json}. \\
+Cross-store chart (Figure~\ref{fig:cross-store}) & 3--10 November 2026 runs and diag1 matching cells & 1~KiB c16 reads and writes; seven external stores plus native and distributed Tidehunter; contracts in Table~\ref{tab:stores} & \path{evidence/gcp-kv-comparison-2026-11-03-matched-1kib-summary.json}; \path{evidence/brief-2026-11-10-populations.csv}; \path{evidence/diag1-r1-comparison.csv}. \\
 \bottomrule
 \end{tabular}
-\caption{Measurement sets, revisions and source files. All rows use Linux kernel
-\texttt{5.14.0-687.49.1+2.1.el9\_8\_ciq.x86\_64} on Rocky Linux 9.8 unless noted. Values:
-\src{evidence/RESULTS.md} and the files listed.}
+\caption{Measurement sets, revisions and source files. Source files are listed in the table.}
 \label{tab:revisions}
 \end{table}
 
@@ -39,7 +41,7 @@ copy their checks, revisions and findings from the cited evidence files; Table~\
 the evidence files.
 
 \begin{table}[tbp]\centering\footnotesize\fitinput{tab-hashes.tex}
-\caption{SHA-256 hashes of the evidence files. Values: \src{inputs.json}.}
+\caption{SHA-256 hashes of the evidence files; the hash manifest is \path{inputs.json}.}
 \label{tab:hashes}
 \end{table}
 
@@ -47,10 +49,23 @@ the evidence files.
 Table~\ref{tab:correctness} lists the correctness findings that bound the interpretation of the
 measurements. None invalidates a reported row; each names the affected quantity or claim.
 
-\begin{table}[tbp]\centering\footnotesize\fitinput{tab-correctness.tex}
-\caption{Correctness findings and their effect on interpretation. Values: \src{evidence/GAPS.md},
-\src{evidence/KERNEL-PATH.md}, \src{evidence/PACK.md}, \src{evidence/RESULTS.md}.}
+\begin{table}[H]\centering\footnotesize\fitinput{tab-correctness.tex}
+\caption{Correctness findings and their effect on interpretation. The findings come from
+\path{evidence/GAPS.md}, \path{evidence/KERNEL-PATH.md}, \path{evidence/PACK.md} and
+\path{evidence/RESULTS.md}.}
 \label{tab:correctness}
+\end{table}
+
+\subsection{Figure and table evidence sources}\label{sec:sources}
+Table~\ref{tab:sources} records the data and evidence files behind each figure and table outside this
+appendix, so that captions state only the setup and the takeaway. The architecture and model schematics
+(Figures~\ref{fig:arch}--\ref{fig:model}) follow the design and implementation described in
+Section~\ref{sec:background} and use no benchmark data.
+
+\begin{table}[H]\centering\footnotesize\fitinput{tab-sources.tex}
+\caption{Evidence and data sources per figure and table. Every numeric value is extracted from the cited
+files into \path{data/*.csv} with its one-based source line.}
+\label{tab:sources}
 \end{table}
 
 \subsection{Regeneration}
@@ -65,7 +80,7 @@ $PY -B verify_brief.py
 \end{verbatim}
 The builder parses the markdown tables of \path{evidence/RESULTS.md} and
 \path{evidence/campaign-b-report.md} by header signature, parses the footprint prose sentence,
-copies the pack matrix and gap decomposition, and copies the external-store and survey evidence
+copies the pack matrix and gap decomposition, and copies the external-store evidence
 into \path{data/}. The macro generator resolves every number macro from \path{data/*.csv}
 under the selectors in \path{numbers-spec.json}. The figure script reads the same data and records
 each plotted value in \path{evidence.json}. The verifier imports no generator: it re-parses the

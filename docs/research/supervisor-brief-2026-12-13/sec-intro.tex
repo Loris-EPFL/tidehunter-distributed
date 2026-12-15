@@ -1,39 +1,26 @@
-\section{Abstract}\label{sec:abstract}
-Tidehunter stores values in a log-structured Value WAL and keeps a separate index, so index maintenance
-does not relocate values. Distributing Tidehunter separates these roles: a coordinator holds the index and
-orders writes, while storage owners hold value WALs and serve values over kernel NVMe-oF/RDMA. Distribution
-adds a network hop and a remote 4~KiB read unit, but aggregates page-cache capacity and write paths. This
-report determines when that exchange preserves or exceeds single-node performance through a controlled
-comparison on \texttt{z4m-highmem-16} and \texttt{z4m-highmem-48} hosts with equal per-role memory caps,
-identical page-cache acknowledgement (RF1), identical clients and identical workloads.
+\section*{Abstract}\label{sec:abstract}
+Tidehunter stores values in an append-only Value WAL and keeps a separate index. Distributing it places
+the index at a coordinator and the Value WALs at storage owners, which serve values over kernel
+NVMe-oF/RDMA. Distribution adds a remote round trip and a 4~KiB read unit but aggregates page-cache
+capacity and write paths; both deployments use equal per-role memory caps and the same page-cache
+acknowledgement contract (no \texttt{fsync}).
 
-Four findings follow. (i) At one caller, native Tidehunter is \N{q1.read_ratio_min}--\N{q1.read_ratio_max}
-times faster on reads and \N{q1.put_ratio_min}--\N{q1.put_ratio_max} times faster on puts for 64~B--1~KiB
-values; read API p50 is \N{q1.nat_read_p50_min}--\N{q1.nat_read_p50_max}~\us\ native against
-\N{q1.dist_read_p50_min}--\N{q1.dist_read_p50_max}~\us\ distributed, and p99 is at most
-\N{q1.nat_read_p99_max}~\us\ against \N{q1.dist_read_p99_min}--\N{q1.dist_read_p99_max}~\us. One remote
-kernel NVMe-oF block read accounts for \N{gap.read_cq_5o}~\us\ of the \N{gap.read_api_5o}~\us\ mean service
-time at five owners; the kernel floor is \N{fix.floor_read_qd1_int_p50}~\us\ interrupt and
-\N{fix.floor_read_qd1_poll_p50_lo}--\N{fix.floor_read_qd1_poll_p50_hi}~\us\ polled, the target stage is
-\N{fix.trace_target_lo}--\N{fix.trace_target_hi}~\us, and the engine adds \N{fix.read_engine_int}~\us\
-above the interrupt floor. (ii) Under concurrency the gap narrows but does not close: at 16 calls in flight
-distributed realizes \N{fix.q2_1o_800} reads/s at one owner and \N{fix.q2_5o_800} at five owners against
-\N{fix.q2_nat_read_800} native, and \N{fix.q2_put5_800} puts/s at five owners against \N{fix.q2_nat_put_800}
-native. Polled completions raise scalar-read rate \N{fix.poll_read_gain}\% while lowering
-\texttt{get\_many} rate \N{fix.poll_gm_gain}\%, and parallel publication raises put rate
-\N{fix.pub_gain}\% at 36 callers. (iii) At 349--360~GB the fleet beats one \texttt{-16} host per operation
-at five 64~KiB points (up to \N{par.ratio_over64k_c64}$\times$) but never per host, while one \texttt{-48}
-host with 350~GiB of page cache wins 17 of 19 points. The 1~KiB distributed read plateaus at
-\N{par.dist_read1k_c64}~ops/s at c64 because the block layout inflates the owner footprint to
-\N{par.owner_total_gb}~GB for \N{par.values_gb}~GB of values; \N{par.fits_pct}\% of that footprint fits
-the \N{par.owner_cap_gb}~GB owner cache and \N{par.cap_miss} of reads miss. (iv) Sui mainnet replay with a
-serial get dispatcher is \N{q6.ratio_min}--\N{q6.ratio_max} times faster on native; concurrent gets at c8
-reduce the ratio to \N{fix.q6r_c8_ratio} (\N{fix.q6r_c8_dist} against \N{fix.q6r_c8_nat} calls/s). At 1~KiB
-and 16 callers the distributed store reads at \N{x.diag.read_c16.interrupt_read_p50}/\N{x.diag.read_c16.interrupt_read_p99}~\us\
-p50/p99, between Valkey RDMA and the four slower stores, and writes at
-\N{x.diag.put_c16.interrupt_put_p50}/\N{x.diag.put_c16.interrupt_put_p99}~\us\ p50/p99 with the lowest write
-p99 in the field under its page-cache contract. Distribution pays for values larger than the 4~KiB read
-unit, data exceeding one host's page cache, and aggregate write bandwidth; it loses for small values and
+Four findings follow. (i) At one caller native Tidehunter is \N{rd.q1.read_ratio_min}--\N{rd.q1.read_ratio_max}$\times$
+faster on reads and \N{rd.q1.put_ratio_min}--\N{rd.q1.put_ratio_max}$\times$ on puts; distributed reads take
+\N{rd.q1.dist_read_p50_min}--\N{rd.q1.dist_read_p50_max}~\us\ against
+\N{rd.q1.nat_read_p50_min}--\N{rd.q1.nat_read_p50_max}~\us\ native, with \N{rd.gap.read_cq_5o}~\us\ of a
+\N{rd.gap.read_api_5o}~\us\ mean in the remote 4~KiB block read. (ii) At 16 calls in flight native reaches
+\N{rd.fix.q2_nat_read_800_k}k reads/s against \N{rd.fix.q2_1o_800_k}k at one owner and
+\N{rd.fix.q2_5o_800_k}k at five; polling raises scalar reads \N{rd.fix.poll_read_gain}\% but hurts
+\texttt{get\_many} \N{rd.fix.poll_gm_loss}\%, and parallel publication lifts 36-caller puts
+\N{rd.fix.pub_gain}\%. (iii) At 349--360~GB the fleet beats one \texttt{-16} host on five 64~KiB points
+but never per host, while one \texttt{-48} host wins 17 of 19; the 1~KiB read plateaus because the
+4~KiB layout inflates the owner footprint to \N{rd.par.owner_total_gb}~GB for \N{rd.par.values_gb}~GB of
+values, so \N{par.fits_pct}\% fits the \N{rd.par.owner_cap_gb}~GB cache. (iv) Sui replay is
+\N{rd.q6.ratio_min}--\N{rd.q6.ratio_max}$\times$ faster native with serial gets and \N{rd.fix.q6r_c8_ratio}$\times$
+with concurrent dispatch; a five-owner packed fill streams \N{rd.packrun.dist_fill_rate_k}k writes/s, and
+at 1~KiB c16 distributed writes have the lowest p99 under the page-cache contract. Distribution pays for
+large values, data beyond one host's cache and aggregate write bandwidth; it loses for small values and
 serial calls.
 
 \section{Introduction}\label{sec:intro}
@@ -41,40 +28,58 @@ Distributed storage usually trades a network round trip for capacity or bandwidt
 favourable depends on where the cost lands: a small scalar read on a remote log pays a fixed path cost
 independent of value size, while a large read or a write stream may use several hosts' memories and
 devices. Tidehunter makes the trade explicit: values live in append-only Value WALs with minimal
-relocation, and a separate index locates them. The distributed design places the index at a coordinator and
-the value WALs at storage owners. The research question of this report is therefore:
+relocation, and a separate index locates them. The distributed design places the index at a coordinator
+and the Value WALs at storage owners. The research question of this report is therefore:
 
 \begin{quote}
 \emph{When does distributing Tidehunter's value storage across owner hosts preserve or exceed single-node
 performance?}
 \end{quote}
 
-Answering it requires a comparison in which every difference between the two deployments is either held
-equal or measured and labelled. Prior distributed-versus-native comparisons mixed aggregate memory,
-acknowledgement contracts, caller concurrency and dataset sizes; those differences, not the distribution
-mechanism, dominated some apparent wins and losses. This report isolates the mechanisms with a fair matrix
-of \N{w.cells} cells (\N{w.dist_cells} distributed and \N{w.nat_cells} native), an ablation study with
-repetition spread, kernel floors and stage traces, and a 349--360~GB scale-out/scale-up regime.
+Throughout, a \emph{caller} is an application thread issuing operations; the \emph{coordinator} is the
+node that holds the index and orders writes; an \emph{owner} is a storage node that holds a Value WAL and
+serves its values; and the \emph{Value WAL} is the append-only log that holds values. Both arms use
+\emph{page-cache acknowledgement} (RF1): a write returns once its batch is appended to the owner or
+native page cache, with no \texttt{fsync} on the reply path. \emph{Frame packing} is an optional layout
+that writes 8-byte-aligned frames back to back inside 4~KiB pages instead of rounding each frame to a
+block. Latencies above 10~\us\ are rounded to whole microseconds, smaller latencies to 0.1~\us, ratios to
+one decimal and rates to three significant figures; tables carry exact measured values. Dataset and
+footprint sizes are in decimal GB and memory caps in binary GiB.
+
+Answering the research question requires a comparison in which every difference between the two
+deployments is either held equal or measured and labelled. Prior distributed-versus-native comparisons
+mixed aggregate memory, acknowledgement contracts, caller concurrency and dataset sizes; those
+differences, not the distribution mechanism, dominated some apparent wins and losses. This report
+isolates the mechanisms with a fair matrix of \N{w.cells} cells (\N{w.dist_cells} distributed and
+\N{w.nat_cells} native), an ablation study with repetition spread, kernel floors and stage traces, and a
+349--360~GB scale-out/scale-up regime.
 
 The report makes four contributions:
 \begin{enumerate}
-\item \textbf{A controlled methodology and measurements.} Both arms use the same host type and placement,
-the same page-cache acknowledgement contract with RF1, the same client, the same value sizes and the same
-per-role 16~GiB memory cap. Native uses one host; distributed uses one coordinator and one, two or five
-owners. The results separate single-caller service cost, open-loop capacity at 16 calls in flight, batch
-and fan-out behavior, owner scaling, and a 349--360~GB parallel regime against one \texttt{-16} and one
-\texttt{-48} host.
-\item \textbf{A decomposition of the single-call gap.} Measured NVMe-oF completion wait, kernel floor,
-perftest floor, initiator and target stage trace, and engine residual show that one remote 4~KiB block read
-dominates the distributed service time. The engine residual is small relative to the path, and the viable
-levers are polling the initiator and changing the read unit and layout.
-\item \textbf{Mechanism ablations with repetition spread.} Polled completions, parallel publication,
-hand-off spin and frame packing are tested on equal workloads with three repetitions where available.
-Polling helps scalar reads but hurts \texttt{get\_many}; publication helps high-caller throughput; spin is
-neutral; packing removes 4~KiB padding at the cost of page rewrites and is a memory and write-byte lever
-rather than a read-latency lever.
-\item \textbf{Scale-out conditions and positioning.} The 360~GB regime shows that the fleet wins only where
-aggregate owner caches or write paths serve data that one host cannot, and the 1~KiB plateau is traced to
-owner-footprint inflation by the 4~KiB block layout. Sui mainnet replay and a contract-labelled comparison
-against seven key-value stores place the current engine relative to native and external systems.
+\item \textbf{A controlled methodology.} Both arms use the same host type and placement, the same
+page-cache acknowledgement contract, client, value sizes and per-role memory cap. Native uses one host;
+distributed uses one coordinator and one, two or five owners. The comparison separates single-caller
+service cost, open-loop capacity at 16 calls in flight, batch and fan-out behaviour, owner scaling and a
+349--360~GB parallel regime against one \texttt{-16} and one \texttt{-48} host.
+\item \textbf{A decomposition of the single-call gap.} Measured completion wait, kernel floor, stage
+trace and engine residual show that one remote 4~KiB block read dominates distributed service time. The
+engine residual is small relative to the path, and the viable levers are initiator polling and the read
+unit and layout.
+\item \textbf{Mechanism ablations with repetition spread.} Polling, parallel publication, hand-off spin
+and frame packing are tested on equal workloads with three repetitions where available. Polling helps
+scalar reads but hurts \texttt{get\_many}; publication helps high-caller throughput; spin is neutral;
+packing removes 4~KiB padding at the cost of page rewrites.
+\item \textbf{Scale-out conditions and positioning.} At 349--360~GB the fleet wins only where aggregate
+owner caches or write paths serve data that one host cannot, and the 1~KiB plateau follows from
+owner-footprint inflation by the 4~KiB block layout. Sui mainnet replay and a contract-labelled
+comparison with seven key-value stores place the engine relative to native and external systems.
 \end{enumerate}
+
+The rest of the report is organized as follows. Section~\ref{sec:background} describes the Tidehunter
+engine and the distributed architecture; Section~\ref{sec:related} relates the design to prior work;
+Section~\ref{sec:method} gives the platform, fairness rules, workloads, metrics and threats to validity;
+Section~\ref{sec:results} reports single-caller service cost, engine mechanisms, concurrency, the
+parallel regime, packing, Sui replay and the cross-store comparison; Section~\ref{sec:discussion} draws
+the implications for Sui; Sections~\ref{sec:limits} and~\ref{sec:future} state limitations and future
+work; and Appendix~\ref{sec:provenance} records revisions, hashes, correctness findings and the evidence
+sources behind each figure and table.

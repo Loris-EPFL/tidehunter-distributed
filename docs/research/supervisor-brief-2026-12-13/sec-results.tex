@@ -1,471 +1,487 @@
 \section{Results}\label{sec:results}
-All numbers use the contracts of Section~\ref{sec:method}. Ratios divide native by distributed for the
+All results use the contracts of Section~\ref{sec:method}. Ratios divide native by distributed for the
 same shape and value size unless stated otherwise; $c$ denotes the number of callers.
 
-\subsection{Single-caller service cost and its decomposition}\label{sec:q1}
-\textbf{Native is faster on every single-caller operation, because every distributed scalar call pays
-one remote 4~KiB block read and the kernel NVMe-oF path dominates that call.} For uniform reads at
-64~B--1~KiB, the native/distributed rate ratio is \N{q1.read_ratio_min}--\N{q1.read_ratio_max}; at 8~KiB
-it is \N{q1.read8_ratio_min}--\N{q1.read8_ratio_max}. Native read API p50 is
-\N{q1.nat_read_p50_min}--\N{q1.nat_read_p50_max}~\us\ against
-\N{q1.dist_read_p50_min}--\N{q1.dist_read_p50_max}~\us\ distributed; at 8~KiB native p50 is
-\N{q1.nat_read8_p50_min}~\us\ against \N{q1.dist_read8_p50_min}--\N{q1.dist_read8_p50_max}~\us. Native
-read p99 is at most \N{q1.nat_read_p99_max}~\us\ (8~KiB: \N{q1.nat_read8_p99_max}~\us). Distributed
-p99 is \N{q1.dist_read_p99_2o_min}--\N{q1.dist_read_p99_2o_max}~\us\ at two and five owners, where the
-preload is split and the target page cache serves every read; at one owner the 64~B--1~KiB preload
-fills the 16~GiB cap, \N{own.dev_w1_min}--\N{own.dev_w1_max} of reads reach the device, and p99 rises
-to \N{q1.dist_read_p99_1o_min}--\N{q1.dist_read_p99_1o_max}~\us. The distributed median moves by less than
-2~\us\ across 64~B--1~KiB values: the fixed cost is the remote block, not the value copy.
+\subsection{Single-caller service cost}\label{sec:q1}
+\textbf{At one caller native Tidehunter is \N{rd.q1.read_ratio_min}--\N{rd.q1.read_ratio_max}$\times$
+faster on reads and \N{rd.q1.put_ratio_min}--\N{rd.q1.put_ratio_max}$\times$ faster on puts because every
+distributed scalar call pays one remote 4~KiB block read.}
 
-Puts are \N{q1.put_ratio_min}--\N{q1.put_ratio_max} times faster on native. Native put p50 is at most
-\N{q1.nat_put_p50_max}~\us\ for 64~B--1~KiB (\N{q1.nat_put8_p50_min}--\N{q1.nat_put8_p50_max}~\us\ at
-8~KiB) against \N{q1.dist_put_p50_min}--\N{q1.dist_put_p50_max}~\us\ distributed
-(\N{q1.dist_put8_p50_min}--\N{q1.dist_put8_p50_max}~\us\ at 8~KiB). The put median barely moves with
-value size: it is an ordered, acknowledged round trip plus coordinator publication work, not a copy.
-At 64~B the distributed API mean is \N{gap.put_api}~\us: \N{gap.put_cq}~\us\ of completion wait and
-\N{gap.put_engine}~\us\ of engine residual; per operation the coordinator uses \N{gap.coord_put}~\us\
-of CPU and the owner \N{gap.owner_put}~\us. At five owners the API mean is \N{gap.put_api_5o}~\us,
-with \N{gap.put_cq_5o}~\us\ completion wait and \N{gap.put_engine_5o}~\us\ engine residual.
+Uniform reads take \N{rd.q1.dist_read_p50_min}--\N{rd.q1.dist_read_p50_max}~\us\ at the median distributed
+against \N{rd.q1.nat_read_p50_min}--\N{rd.q1.nat_read_p50_max}~\us\ native, and the native/distributed rate
+ratio is \N{rd.q1.read_ratio_min}--\N{rd.q1.read_ratio_max} for 64~B--1~KiB values
+(\N{rd.q1.read8_ratio_min}--\N{rd.q1.read8_ratio_max} at 8~KiB). The median moves by less than 2~\us\ between
+64~B and 1~KiB, so the fixed cost is the remote block, not the value copy. Native read p99 is at most
+\N{rd.q1.read8_p99_max}~\us; distributed p99 is \N{rd.q1.dist_read_p99_2o_min}--\N{rd.q1.dist_read_p99_2o_max}~\us\
+at two and five owners, where the preload is split and every read hits the target page cache. At one owner
+the preload fills the 16~GiB cap, \N{rd.own.dev_w1_min_pct}--\N{rd.own.dev_w1_max_pct}\% of reads reach the
+device, and p99 rises to \N{rd.q1.dist_read_p99_1o_min}--\N{rd.q1.dist_read_p99_1o_max}~\us.
 
-\texttt{get\_many}-32 is \N{q1.getmany_ratio_min}--\N{q1.getmany_ratio_max} times faster on native
-across value sizes and owner counts. At 1~KiB and one caller native costs
-\N{q1.nat_getmany_p50_1k}~\us\ p50 (\N{q1.nat_getmany_calls_1k} calls/s), distributed one owner
-\N{q1.dist_getmany_p50_1k_o1}~\us\ (\N{q1.dist_getmany_calls_1k_o1} calls/s) and five owners
-\N{q1.dist_getmany_p50_1k_o5}~\us\ (\N{q1.dist_getmany_calls_1k_o3} calls/s). The 64~B API mean at one
-owner is \N{gap.gm_api_1o}~\us: \N{gap.gm_cq_1o}~\us\ of 32 owner block reads and \N{gap.gm_engine_1o}~\us\
-of fan-out and per-key bookkeeping; at five owners it is \N{gap.gm_api_5o}~\us\ with
-\N{gap.gm_cq_5o}~\us\ completion wait and \N{gap.gm_engine_5o}~\us\ engine work because the fan-out is
-one request per owner.
+Puts are \N{rd.q1.put_ratio_min}--\N{rd.q1.put_ratio_max} times faster on native: distributed p50 is
+\N{rd.q1.dist_put_p50_min}--\N{rd.q1.dist_put_p50_max}~\us\ against at most \N{q1.nat_put_p50_max}~\us\
+native for 64~B--1~KiB (8~KiB: \N{rd.q1.dist_put8_p50_min}--\N{rd.q1.dist_put8_p50_max} against
+\N{rd.q1.nat_put8_p50_min}--\N{rd.q1.nat_put8_p50_max}~\us). The put median barely moves with value size:
+it is an ordered, acknowledged round trip plus coordinator publication, not a copy. \texttt{get\_many}-32 is
+\N{rd.q1.getmany_ratio_min}--\N{rd.q1.getmany_ratio_max} times faster on native across value sizes and owner
+counts. At 1~KiB and one caller, native costs \N{rd.q1.nat_getmany_p50_1k}~\us\ p50
+(\N{rd.q1.nat_getmany_calls_1k_k}k calls/s), one owner \N{rd.q1.dist_getmany_p50_1k_o1}~\us\
+(\N{rd.q1.dist_getmany_calls_1k_o1_k}k) and five owners \N{rd.q1.dist_getmany_p50_1k_o5}~\us\
+(\N{rd.q1.dist_getmany_calls_1k_o3_k}k). The owner records one read per key, so a 32-key call is 32 block
+reads at one owner and one request per owner at five.
 
-The decomposition in Figure~\ref{fig:service} separates the remote path from the engine. At five owners
-the 64~B read API mean is \N{gap.read_api_5o}~\us; the measured NVMe-oF completion wait is
-\N{gap.read_cq_5o}~\us, the engine residual is \N{gap.read_engine_5o}~\us, and
-client overhead is \N{gap.read_client_5o}~\us. At one owner the API mean is \N{gap.read_api_1o}~\us,
-completion wait \N{gap.read_cq_1o}~\us\ and engine residual \N{gap.read_engine_1o}~\us. An 8~KiB read
-costs \N{gap.read8_api}~\us\ mean with \N{gap.read8_cq}~\us\ completion wait and \N{gap.read8_engine}~\us\
-engine work, because it fetches 12~KiB rather than 4~KiB. A Q6 get costs \N{gap.q6_api}~\us\ mean
-(\N{gap.q6_cq}~\us\ completion, \N{gap.q6_engine}~\us\ engine) against \N{gap.nat_q6}~\us\ native.
-
-\textbf{Kernel floors.} A perftest RDMA read of 1{,}024~B at one queue pair and depth one takes
-\N{gap.verbs_read}~\us\ typical (p99 \N{gap.verbs_read_p99}); a send takes \N{gap.verbs_send}~\us\
-(p99 \N{gap.verbs_send_p99}). The kernel NVMe-oF floor is higher: one fio job over four io queues
-reads 4~KiB at QD1 in \N{fix.floor_read_qd1_int_p50}~\us\ with interrupt completions
-(\N{fix.floor_read_qd1_int_iops_lo}--\N{fix.floor_read_qd1_int_iops_hi}~IOPS) and
-\N{fix.floor_read_qd1_poll_p50_lo}--\N{fix.floor_read_qd1_poll_p50_hi}~\us\ polled
-(\N{fix.floor_read_qd1_poll_iops_lo}--\N{fix.floor_read_qd1_poll_iops_hi}~IOPS); the QD4/QD16 ceiling
-is \N{fix.floor_read_ceiling_lo}--\N{fix.floor_read_ceiling_hi}~IOPS in both modes. The write floor at
-QD1 is \N{fix.floor_write_qd1_int_p50_lo}--\N{fix.floor_write_qd1_int_p50_hi}~\us\ interrupt and
-\N{fix.floor_write_qd1_poll_p50}~\us\ polled. The stage trace puts the target interval at
-\N{fix.trace_target_lo}--\N{fix.trace_target_hi}~\us\ and the host (initiator) interval at
-\N{fix.trace_host_int_lo}--\N{fix.trace_host_int_hi}~\us\ interrupt and
-\N{fix.trace_host_poll_lo}--\N{fix.trace_host_poll_hi}~\us\ polled; clocks are per host, so this is an
-interval split, not a wire measurement. The target is about 1~\us, so the hop cost sits in the
-initiator stack and the fabric, not in the target file backend. In the one-repetition diagnostic cell
-the read p50 is \N{fix.diag_read_p50_int}~\us\ interrupt and \N{fix.diag_poll_read_p50}~\us\ polled;
-against the respective floors the engine adds \N{fix.read_engine_int}~\us\ above the interrupt floor
-and \N{fix.read_residual_lo}--\N{fix.read_residual_hi}~\us\ above the polled floor. A put p50 of
-\N{fix.diag_put_p50_int}~\us\ is \N{fix.put_engine_int}~\us\ above the write floor. A put is therefore
-both path and coordinator work, while a read is overwhelmingly path.
+Figure~\ref{fig:service} and Table~\ref{tab:q1} give the service costs; Table~\ref{tab:q1b} gives the
+mean-time decomposition and kernel path. At five owners the 64~B read mean is \N{rd.gap.read_api_5o}~\us:
+completion wait \N{rd.gap.read_cq_5o}~\us, engine residual \N{rd.gap.read_engine_5o}~\us\ and client
+overhead \N{rd.gap.read_client_5o}~\us. At one owner the mean is \N{rd.gap.read_api_1o}~\us\ with completion
+wait \N{rd.gap.read_cq_1o}~\us; an 8~KiB read costs \N{rd.gap.read8_api}~\us\ because it fetches 12~KiB. The
+one-caller kernel floor is \N{rd.fix.floor_read_qd1_int_p50}~\us\ with interrupt completions and
+\N{rd.fix.floor_read_qd1_poll_p50}~\us\ polled; the target stage is about \N{rd.fix.trace_target_lo}~\us, and
+the initiator interval accounts for \N{rd.fix.trace_host_int_lo}--\N{rd.fix.trace_host_int_hi}~\us\ or about
+\N{rd.fix.trace_host_poll_lo}~\us. Against the floors the engine adds \N{fix.read_engine_int}~\us\ above the
+interrupt floor and \N{rd.fix.read_residual_lo}--\N{rd.fix.read_residual_hi}~\us\ above the polled floor; a put
+p50 of \N{rd.fix.diag_put_p50_int}~\us\ is \N{rd.fix.put_engine_int}~\us\ above the write floor. A read is
+overwhelmingly path; a put is path plus coordinator work.
 
 \begin{figure}[tbp]\centering
 \includegraphics[width=\linewidth]{figures/service.pdf}
 \caption{Single-caller service cost and its decomposition. (a) Uniform-read API p50 (solid) and p99
-(dashed) for 64~B--8~KiB; a dashed series at one owner includes the cap-hit device reads.
-(b) Stacked mean time of one 64~B read at five owners: target stage, interrupt initiator interval,
-unattributed completion-wait residual, and engine residual; dashed and dotted lines mark the QD1
-kernel floor and native read. (c) Mean API time of selected operations split into NVMe-oF
-completion wait and engine residual; labels are totals. (d) One 64~B read against its floors:
-native page-cache read, RDMA verbs read, target stage, polled and interrupt QD1 kernel floors,
-interrupt initiator interval, and the five-owner distributed API. Host clocks are per host, so the
-initiator interval is an upper bound. Values: \src{data/q1-latency.csv},
-\src{data/gap-decomposition.csv}, \src{data/gcp-floors.csv}, \src{data/gcp-trace.csv}, from
-\src{evidence/RESULTS.md}.}
+(dashed) for 64~B--8~KiB; the one-owner p99 includes cap-hit device reads. (b) 1~KiB c1 read p50 stacked
+into target stage, initiator plus fabric (kernel floor minus target), and engine residual above the floor,
+for interrupt and polled completions. (c) Mean API time of selected operations split into NVMe-oF
+completion wait and engine residual. (d) Kernel floors and the distributed API. In (b), the target stage is
+the trace value; the initiator remainder is inferred from the floor. The decomposition shows that the
+kernel path, not the engine, sets the single-call gap.}
 \label{fig:service}
 \end{figure}
+
+\begin{table}[H]\centering\footnotesize\fitinput{tab-q1.tex}
+\caption{Single-caller service cost. Native values are the min--max of three repetitions; distributed
+values are one owner and five owners. Times are p50/p99 in \us; the rate ratio is native/distributed. At
+one owner the 64~B--1~KiB preload fills the 16~GiB cap, so its p99 includes cap-hit device reads.}
+\label{tab:q1}
+\end{table}
+
+\begin{table}[tbp]\centering\footnotesize\fitinput{tab-q1b.tex}\par\vspace{4pt}
+\fitinput{tab-q1c.tex}
+\caption{Q1 mean API decomposition and kernel path (\us). Top: API mean = completion wait + engine
+residual; client overhead adds to wall time. Bottom: QD1 kernel floors from fio, target and initiator
+intervals from the r1/r2 trace means, read and put p50 from the polled diagnostic cell, and engine residual
+above the corresponding floor. The path dominates the engine in both completion modes.}
+\label{tab:q1b}
+\end{table}
 
 \subsection{Effect of engine mechanisms}\label{sec:mech}
 \textbf{Engine mechanisms change the trade-off but not the dominant path cost: polling improves scalar
 reads while hurting \texttt{get\_many}, parallel publication raises high-caller throughput and cuts the
 tail, hand-off spin is neutral within spread, and frame packing removes block padding while adding page
-rewrites.} Table~\ref{tab:mech} reports the ablations with three-repetition spread where measured.
-Polling with two poll queues raises the one-caller 1~KiB read rate from
-\N{fix.poll_read_int} [\N{fix.poll_read_int_min}--\N{fix.poll_read_int_max}] to
-\N{fix.poll_read_poll} [\N{fix.poll_read_poll_min}--\N{fix.poll_read_poll_max}] calls/s
-(\N{fix.poll_read_gain}\%), lowers p50 from \N{fix.poll_read_p50_int} to
-\N{fix.poll_read_p50_poll}~\us\ and p99 from \N{fix.poll_read_p99_int} to
-\N{fix.poll_read_p99_poll}~\us, but raises p999 from \N{fix.poll_read_p999_int} to
-\N{fix.poll_read_p999_poll}~\us. It lowers \texttt{get\_many}-32 from
-\N{fix.poll_gm_int} to \N{fix.poll_gm_poll} calls/s (\N{fix.poll_gm_gain}\%), with p50 rising from
-\N{fix.poll_gm_p50_int} to \N{fix.poll_gm_p50_poll}~\us\ and p99 from \N{fix.poll_gm_p99_int} to
-\N{fix.poll_gm_p99_poll}~\us. The 16-caller diagnostic cells show the same split: read
-\N{fix.xdiag_read16_int_rate} to \N{fix.xdiag_read16_poll_rate} calls/s (p50
-\N{fix.xdiag_read16_int_p50} to \N{fix.xdiag_read16_poll_p50}~\us), put
-\N{fix.xdiag_put16_int_rate} to \N{fix.xdiag_put16_poll_rate} calls/s (p50
-\N{fix.xdiag_put16_int_p50} to \N{fix.xdiag_put16_poll_p50}~\us), and \texttt{get\_many}
-\N{fix.xdiag_gm16_int_rate} to \N{fix.xdiag_gm16_poll_rate} calls/s. Those one-repetition cells also
-switch on polled writes and a larger coordinator read allowance, so they are not a poll-only effect.
+rewrites.}
 
-Parallel publication raises 1~KiB put rate at 36 callers and five owners from
-\N{fix.pub_serial} [\N{fix.pub_serial_min}--\N{fix.pub_serial_max}] to
-\N{fix.pub_parallel} [\N{fix.pub_parallel_min}--\N{fix.pub_parallel_max}] calls/s
-(\N{fix.pub_gain}\%), lowers p99 from \N{fix.pub_p99_serial} to \N{fix.pub_p99_parallel}~\us, and
-remains \N{fix.pub_nat_ratio} times below native (\N{fix.pub_nat} calls/s). At 16 callers with batch
-32, one owner, it gives \N{fix.pub16_gain}\% (\N{fix.q5b_serial} to \N{fix.q5b_parallel} batches/s,
-p99 \N{fix.q5b_serial_p99} to \N{fix.q5b_parallel_p99}~\us). The serial spread is 9.3\% and the
-parallel spread 7.5\%, below the 59.0\% difference; the c16 pair is one repetition and the publisher
-is not the c16 bottleneck. Hand-off spin changes the 16-caller put rate by only \N{fix.spin_gain}\%
-(\N{fix.spin_control} against \N{fix.spin_arm} calls/s) while each arm spreads 1.9--3.4\%; p50 is
-\N{fix.spin_p50_control} against \N{fix.spin_p50_arm}~\us\ and CPU per operation
-\N{fix.spin_cpu_control} against \N{fix.spin_cpu_arm}~\us. The effect is not resolvable and the arm is
-not enabled.
+Polling with two poll queues raises the one-caller 1~KiB read rate from \N{rd.fix.poll_read_int_k}k to
+\N{rd.fix.poll_read_poll_k}k calls/s (\N{rd.fix.poll_read_gain}\%), lowers p50 from
+\N{rd.fix.poll_read_p50_int} to \N{rd.fix.poll_read_p50_poll}~\us\ and p99 from \N{rd.fix.poll_read_p99_int}
+to \N{rd.fix.poll_read_p99_poll}~\us, but raises p999 from \N{rd.fix.poll_read_p999_int} to
+\N{rd.fix.poll_read_p999_poll}~\us. It lowers \texttt{get\_many}-32 from \N{rd.fix.poll_gm_int_k}k to
+\N{rd.fix.poll_gm_poll_k}k calls/s (\N{rd.fix.poll_gm_loss}\%) with p50 rising from \N{rd.fix.poll_gm_p50_int} to \N{rd.fix.poll_gm_p50_poll}~\us\ and p99 from
+\N{rd.fix.poll_gm_p99_int} to \N{rd.fix.poll_gm_p99_poll}~\us. The 16-caller diagnostic cells show the same
+split: read \N{rd.fix.xdiag_read16_int_k}k to \N{rd.fix.xdiag_read16_poll_k}k calls/s, put
+\N{rd.fix.xdiag_put16_int_k}k to \N{rd.fix.xdiag_put16_poll_k}k and \texttt{get\_many}
+\N{rd.fix.xdiag_gm16_int_k}k to \N{rd.fix.xdiag_gm16_poll_k}k. Those one-repetition cells also enable polled
+writes and a larger coordinator read allowance, so they are not a poll-only effect.
 
-\textbf{Frame packing.} The frame encoding is identical in both layouts: \N{pack.frame_amp_64} times
-the payload at 64~B and \N{pack.frame_amp_1k} at 1~KiB. Packing removes block padding only: from
-\N{pack.pad_off_64}\% to zero at 64~B and \N{pack.pad_off_1k}\% to zero at 1~KiB. Lease bytes per
-accepted byte fall from \N{pack.lease_off_64} to \N{pack.lease_on_64} at 64~B and from
-\N{pack.lease_off_1k} to \N{pack.lease_on_1k} at 1~KiB; SSD bytes fall from \N{pack.ssd_off_64} to
-\N{pack.ssd_on_64} and from \N{pack.ssd_off_1k} to \N{pack.ssd_on_1k}; owner peak falls from
-\N{pack.peak_off_64} to \N{pack.peak_on_64}~GiB at 64~B and to \N{pack.peak_on_1k}~GiB at 1~KiB. At
-one caller a 64~B value occupies 240~B and about 17 values share a 4~KiB page, so packing rewrites the
-page per appended value: namespace writes are \N{pack.ns_on_64} bytes per payload byte at 64~B and
-\N{pack.ns_on_1k} at 1~KiB, while the page cache coalesces SSD writes. The one-caller 64~B rate does
-not change (\N{pack.ops_off_64} to \N{pack.ops_on_64} ops/s), and the 1~KiB rate falls
-\N{pack.ops_off_1k} to \N{pack.ops_on_1k} ops/s (7.1\%); at five owners the 1~KiB loss is 8.5\%.
+Parallel publication raises the 1~KiB put rate at 36 callers and five owners from \N{rd.fix.pub_serial_k}k to
+\N{rd.fix.pub_parallel_k}k calls/s (\N{rd.fix.pub_gain}\%), lowers p99 from \N{rd.fix.pub_p99_serial} to
+\N{rd.fix.pub_p99_parallel}~\us, and remains \N{rd.fix.pub_nat_ratio} times below native
+(\N{rd.fix.pub_nat_k}k calls/s). At 16 callers with batch 32 and one owner it gives
+\N{rd.fix.pub16_gain}\% (\N{rd.fix.q5b_serial_k}k to \N{rd.fix.q5b_parallel_k}k batches/s, p99
+\N{rd.fix.q5b_serial_p99} to \N{rd.fix.q5b_parallel_p99}~\us). The serial and parallel spreads are 9.3\% and
+7.5\%, below the difference; the c16 pair is one repetition, and the publisher is not the c16 bottleneck.
+Hand-off spin changes the 16-caller put rate by only \N{rd.fix.spin_gain}\% (\N{rd.fix.spin_control_k}k
+against \N{rd.fix.spin_arm_k}k calls/s), p50 \N{rd.fix.spin_p50_control} against
+\N{rd.fix.spin_p50_arm}~\us; the difference is not resolvable and the arm is not enabled.
 
-With several callers, page writes overlap in \N{pack.ovl_10k}, \N{pack.ovl_50k} and \N{pack.ovl_100k}\%
-of frames at 10k, 50k and 100k offered puts/s, and namespace bytes fall below the block layout. At
-10k offered puts/s packing removes all \N{pack.rej_off_10k} rejections. At 100k offered puts/s,
-however, packing completes \N{pack.ops_on_100k} against \N{pack.ops_off_100k} ops/s and rejects
-\N{pack.rej_on_100k} against \N{pack.rej_off_100k}. Packing is therefore a memory and write-byte lever
-at one caller, a throughput lever only when callers fill the page at moderate offered load, and a
-regression under overload.
+\textbf{Frame packing.} The frame encoding is identical in both layouts: \N{pack.frame_amp_64} times the
+payload at 64~B and \N{pack.frame_amp_1k} at 1~KiB. Packing removes block padding only: from
+\N{rd.pack.pad_off_64}\% to zero at 64~B and \N{rd.pack.pad_off_1k}\% to zero at 1~KiB. Lease bytes per
+accepted byte fall from \N{rd.pack.lease_off_64} to \N{rd.pack.lease_on_64} at 64~B and from
+\N{rd.pack.lease_off_1k} to \N{rd.pack.lease_on_1k} at 1~KiB; SSD bytes fall from \N{rd.pack.ssd_off_64} to
+\N{rd.pack.ssd_on_64} and from \N{rd.pack.ssd_off_1k} to \N{rd.pack.ssd_on_1k}; owner peak falls from
+\N{pack.peak_off_64} to \N{pack.peak_on_64}~GiB at 64~B and to \N{pack.peak_on_1k}~GiB at 1~KiB. At one
+caller a 64~B value occupies 240~B and about 17 values share a 4~KiB page, so packing rewrites the page per
+appended value: namespace writes are \N{rd.pack.ns_on_64} bytes per payload byte at 64~B and
+\N{pack.ns_on_1k} at 1~KiB, while the page cache coalesces SSD writes. The one-caller 64~B rate does not
+change (\N{rd.pack.ops_off_64_k}k to \N{rd.pack.ops_on_64_k}k ops/s); the 1~KiB rate falls from
+\N{rd.pack.ops_off_1k_k}k to \N{rd.pack.ops_on_1k_k}k ops/s, and at five owners from
+\N{rd.pack.ops_off_w3_1k_k}k to \N{rd.pack.ops_on_w3_1k_k}k.
+
+With several callers, page writes overlap in \N{pack.ovl_10k}\%, \N{pack.ovl_50k}\% and
+\N{pack.ovl_100k}\% of frames at 10k, 50k and 100k offered puts/s, and namespace bytes fall below the block
+layout. At 10k offered puts/s packing removes all \N{pack.rej_off_10k} rejections. At 100k offered puts/s,
+however, packing completes \N{rd.pack.ops_on_100k_k}k against \N{rd.pack.ops_off_100k_k}k ops/s and rejects
+\N{pack.rej_on_100k} against \N{pack.rej_off_100k}. Packing is a memory and write-byte lever at one caller, a
+throughput lever when callers fill the page at moderate load, and a regression under overload.
+Table~\ref{tab:mech} gives the exact mechanism and packing rows.
 
 \begin{table}[tbp]\centering\footnotesize\fitinput{tab-mech-a.tex}\par\vspace{4pt}
 \fitinput{tab-mech-b.tex}
-\caption{Engine mechanisms and repetition spread (top) and matched frame-packing pairs (bottom).
-Top: rates in calls/s with the three-repetition min--max range where available; p50/p99 in \us;
-the spin pair's own spread (1.9--3.4\%) exceeds its difference; the 16-caller polling and c16
-publication pairs are one repetition. Bottom: lease, namespace and SSD are bytes per accepted payload
-byte; owner peak in GiB; rates in ops/s; Q2 rows are open-loop offered puts/s with rejections.
-Values: \src{data/gcp-poll-3r.csv}, \src{data/gcp-poll-diag1.csv}, \src{data/gcp-pub.csv},
-\src{data/gcp-q5b-c16.csv}, \src{data/gcp-spin.csv}, \src{data/gcp-spin-cpu.csv},
-\src{data/pack-pairs.csv}, from \src{evidence/RESULTS.md} and \src{evidence/PACK.md}.}
+\caption{Engine mechanisms and repetition spread (top) and matched frame-packing pairs (bottom). Top:
+rates in calls/s with the three-repetition min--max range where available; p50/p99 in \us; the spin pair's
+own spread (1.9--3.4\%) exceeds its difference; the 16-caller polling and c16 publication pairs are one
+repetition. Bottom: lease, namespace and SSD are bytes per accepted payload byte; owner peak in GiB; rates in
+ops/s; Q2 rows are open-loop offered puts/s with rejections. Polling trades scalar rate and tail against
+batch stability; packing trades footprint and write bytes against page rewrites.}
 \label{tab:mech}
 \end{table}
 
 \subsection{Throughput under concurrency}\label{sec:conc}
-\textbf{Under concurrency the gap narrows but does not close, and the limit is the block path and
-per-key fan-out rather than owner count.} At 16 calls in flight and 800{,}000 offered reads/s,
-distributed realizes \N{fix.q2_1o_800} [\N{fix.q2_1o_800_min}--\N{fix.q2_1o_800_max}] reads/s at one
-owner and \N{fix.q2_5o_800} [\N{fix.q2_5o_800_min}--\N{fix.q2_5o_800_max}] at five owners against
-\N{fix.q2_nat_read_800} native; puts at five owners realize \N{fix.q2_put5_800}
-[\N{fix.q2_put5_800_min}--\N{fix.q2_put5_800_max}] against \N{fix.q2_nat_put_800} native. At 400{,}000
-offered reads/s the numbers are \N{fix.q2_1o_400} (one owner), \N{fix.q2_5o_400} (five owners) and
-\N{fix.q2_nat_read_400} (native). Five owners raise the realized read rate by \N{fix.q2_5o_gain_400}\%
-at 400k and \N{fix.q2_5o_gain_800}\% at 800k. Every distributed arm sits at
-\N{fix.q2_inflight_min}--\N{fix.q2_inflight_max} of 16 calls in flight, so these are 16-in-flight
-values, not engine ceilings; the realized rate falls when the offered rate doubles
-(\N{fix.q2_1o_400} to \N{fix.q2_1o_800} at one owner and \N{fix.q2_5o_400} to \N{fix.q2_5o_800} at
-five) as rejections absorb the excess. A separate one-repetition 8-shard cell at one owner realizes
-\N{fix.q2s_dist_read} reads/s and \N{fix.q2s_dist_put} puts/s at \N{fix.q2s_dist_read_infl} and
-\N{fix.q2s_dist_put_infl} in flight (p50 \N{fix.q2s_dist_read_p50}/\N{fix.q2s_dist_put_p50}~\us),
-against native \N{fix.q2s_nat_read}/\N{fix.q2s_nat_put} calls/s. The native/distributed ratios at
-800k offered are \N{fix.q2_ratio_nat_1o_800} at one owner and \N{fix.q2_ratio_nat_5o_800} at five
-owners on reads and \N{fix.q2_ratio_nat_put_800} on puts.
+\textbf{Under concurrency the gap narrows but does not close; the limit is the block path and per-key
+fan-out rather than owner count.}
 
-The fair Q2 ladder uses one client shard, so its top rung is client-limited on both arms. Native
-completes \N{q2.nat_rate_100k} reads/s at 100{,}000 offered/s with no rejections and API p99 at most
-\N{q2.nat_p99_max}~\us; distributed completes \N{q2.dist_rate_100k_min}--\N{q2.dist_rate_100k_max}/s
-and rejects \N{q2.dist_rej_min}--\N{q2.dist_rej_max} of 6{,}000{,}000 arrivals with p99
-\N{q2.dist_p99_min}--\N{q2.dist_p99_max}~\us. Response p99 is \N{q2.resp_min_ms}--\N{q2.resp_max_ms}~ms
-on both arms and is the generator's scheduling floor. The put ladder is stricter: native completes
-\N{q2.nat_put_10k}/s at 10{,}000 offered/s with zero rejections and p99
-\N{q2.nat_put_p99_min}--\N{q2.nat_put_p99_max}~\us, while distributed rejects \N{q2.w1_put_rej_10k}
-calls with p99 \N{q2.w1_put_p99_min}--\N{q2.w1_put_p99_max}~\us; at 50k native rejects
-\N{q2.nat_put_rej_50k} and distributed \N{q2.w1_put_rej_50k}; at 100k native realizes
-\N{q2.nat_put_100k}/s against \N{q2.w1_put_100k}/s with \N{q2.nat_put_rej_100k} against
-\N{q2.w1_put_rej_100k} rejections.
+At 16 calls in flight and 800k offered reads/s, distributed realizes \N{rd.fix.q2_1o_800_k}k reads/s at one
+owner and \N{rd.fix.q2_5o_800_k}k at five against \N{rd.fix.q2_nat_read_800_k}k native; puts at five owners
+realize \N{rd.fix.q2_put5_800_k}k against \N{rd.fix.q2_nat_put_800_k}k native. At 400k offered reads/s the
+numbers are \N{rd.fix.q2_1o_400_k}k (one owner), \N{rd.fix.q2_5o_400_k}k (five owners) and
+\N{rd.fix.q2_nat_read_400_k}k (native); five owners add \N{fix.q2_5o_gain_400}\% at 400k and
+\N{fix.q2_5o_gain_800}\% at 800k. Every distributed arm sits at \N{fix.q2_inflight_min}--\N{fix.q2_inflight_max}
+of 16 calls in flight, so these are 16-in-flight values, not engine ceilings; the realized rate falls when
+the offered rate doubles as rejections absorb the excess. A one-repetition 8-shard cell at one owner realizes
+\N{rd.fix.q2s_dist_read_k}k reads/s and \N{rd.fix.q2s_dist_put_k}k puts/s against native
+\N{rd.fix.q2s_nat_read_k}k/\N{rd.fix.q2s_nat_put_k}k calls/s.
 
-Batch throughput is \N{q5.ratio_min}--\N{q5.ratio_max} times higher on native. At 16 callers native
-reaches \N{q5.nat_b32_c16} batches/s for 32-key calls against \N{q5.w1_b32_c16} distributed; distributed
-saturates by eight callers (\N{q5.w1_b32_c8} at c8 against \N{q5.w1_b32_c16} at c16) while native still
-gains to 16. The 32-key API p50 grows from \N{q5.nat_b32_c1_p50} to \N{q5.nat_b32_c16_p50}~\us\ native
-and from \N{q5.w1_b32_c1_p50} to \N{q5.w1_b32_c16_p50}~\us\ distributed. Batch 256 at c16 is
-\N{q5.nat_b256_c16} against \N{q5.w1_b256_c16} batches/s. The three-repetition mechanism study gives
-the same picture at c16: \N{fix.q5_c16_dist} against \N{fix.q5_c16_nat} batches/s
-(\N{fix.q5_c16_nat_ratio}$\times$) at \N{fix.q5_c16_inflight} in flight, and \N{fix.q5_c1_dist} against
-\N{fix.q5_c1_nat} at c1.
+The fair Q2 ladder uses one client shard, so its top rung is client-limited on both arms. Native completes
+\N{rd.q2.nat_rate_100k_k}k reads/s at 100k offered/s with no rejections and API p99 at most \N{q2.nat_p99_max}~\us;
+distributed completes \N{rd.q2.dist_rate_100k_min_k}k--\N{rd.q2.dist_rate_100k_max_k}k/s, rejects
+\N{rd.q2.dist_rej_min_k}k--\N{rd.q2.dist_rej_max_k}k of 6M arrivals with p99
+\N{rd.q2.dist_p99_100k_min}--\N{rd.q2.dist_p99_100k_max}~\us. Response p99 is
+\N{q2.resp_min_ms}--\N{q2.resp_max_ms}~ms on both arms and is the generator's scheduling floor. The put ladder
+is stricter: native completes \N{rd.q2.nat_put_100k_k}k puts/s at 100k offered/s with
+\N{rd.q2.nat_put_rej_100k_k}k rejections and p99 11.1~\us, while distributed rejects
+\N{rd.q2.w1_put_rej_100k_k}k calls with p99 172~\us\ and completes \N{rd.q2.w1_put_100k_k}k/s. At 10k
+offered/s native has zero rejections and p99 15.7~\us, while distributed rejects 28 calls with p99 196.5~\us;
+at 50k native rejects 8,492 against distributed 2,758.
+
+Batch throughput is \N{rd.q5.ratio_min}--\N{rd.q5.ratio_max} times higher on native. At 16 callers native
+reaches \N{rd.q5.nat_b32_c16_k}k batches/s for 32-key calls against \N{rd.q5.w1_b32_c16_k}k distributed;
+distributed saturates by eight callers (\N{rd.q5.w1_b32_c8_k}k at c8 against \N{rd.q5.w1_b32_c16_k}k at c16)
+while native still gains to 16. The 32-key API p50 grows from \N{q5.nat_b32_c1_p50} to
+\N{q5.nat_b32_c16_p50}~\us\ native and from \N{q5.w1_b32_c1_p50} to \N{q5.w1_b32_c16_p50}~\us\ distributed.
+Batch 256 at c16 is \N{rd.q5.nat_b256_c16_k}k against \N{rd.q5.w1_b256_c16_k}k batches/s. The
+three-repetition study gives the same picture at c16: \N{rd.fix.q5_c16_dist_k}k against
+\N{rd.fix.q5_c16_nat_k}k batches/s, and \N{rd.fix.q5_c1_dist_k}k against \N{rd.fix.q5_c1_nat_k}k at c1.
 
 \texttt{get\_many}-32 shows the per-key fan-out cost. At 1~KiB the five-owner rate is
-\N{q1.dist_getmany_calls_1k_o3} calls/s against \N{q1.nat_getmany_calls_1k} native, and at 16 callers
-the one-repetition cell is \N{fix.q1_gm16_dist} against \N{fix.q1_gm16_nat} calls/s (p50
-\N{fix.q1_gm16_dist_p50} against \N{fix.q1_gm16_nat_p50}~\us, p99 \N{fix.q1_gm16_dist_p99} against
-\N{fix.q1_gm16_nat_p99}~\us). The owner records one read per key (999{,}913--999{,}990 of
-1{,}000{,}000 keys), so a 32-key call is 32 block reads at one owner and one request per owner with
-five owners.
+\N{rd.q1.dist_getmany_calls_1k_o3_k}k calls/s against \N{rd.q1.nat_getmany_calls_1k_k}k native; at 16 callers
+the one-repetition cell is \N{rd.fix.q1_gm16_dist_k}k against \N{rd.fix.q1_gm16_nat_k}k calls/s (p50
+\N{rd.fix.q1_gm16_dist_p50} against \N{rd.fix.q1_gm16_nat_p50}~\us, p99 \N{rd.fix.q1_gm16_dist_p99} against
+\N{rd.fix.q1_gm16_nat_p99}~\us). The owner records one read per key, so a 32-key call is 32 block reads at
+one owner and one request per owner at five.
 
-Owner count does not close the scalar gap. At 1~KiB and one caller, two owners raise the uniform read
-rate \N{own.read_w2_min}--\N{own.read_w2_max} times over one owner (\N{own.w1_rate_1k} to
-\N{own.w2_rate_1k} ops/s), but five owners reach only \N{own.read_w3_of_w2_min}--\N{own.read_w3_of_w2_max}
-of two (\N{own.w3_rate_1k} ops/s). Scalar-read p50 is flat over 1/2/5 owners
-(\N{own.p50_w1}/\N{own.p50_w2}/\N{own.p50_w3}~\us); rate and p99 are not: p99 falls from
-\N{q1.dist_read_p99_max} at one owner to \N{q1.dist_read_p99_2o_min}--\N{q1.dist_read_p99_2o_max}~\us\
-at two and five as the preload stops hitting the cap. Puts stay flat
-(\N{own.put_w2_min}--\N{own.put_w2_max} at two owners, \N{own.put_w3_min}--\N{own.put_w3_max} at
-five), and replay total rate is \N{own.q6_w3_w1_min}--\N{own.q6_w3_w1_max} of one owner while commit
-p50 rises from \N{own.q6_commit_w1_min}--\N{own.q6_commit_w1_max} to
+Owner count does not close the scalar gap. At 1~KiB and one caller, two owners raise the uniform read rate
+\N{own.read_w2_min}--\N{own.read_w2_max} times over one owner (\N{rd.own.w1_rate_1k_k}k to
+\N{rd.own.w2_rate_1k_k}k ops/s), but five owners reach only \N{own.read_w3_of_w2_min}--\N{own.read_w3_of_w2_max}
+of two (\N{rd.own.w3_rate_1k_k}k ops/s). Scalar-read p50 is flat over 1/2/5 owners
+(\N{own.p50_w1}/\N{own.p50_w2}/\N{own.p50_w3}~\us); p99 falls from \N{rd.q1.dist_read_p99_1o_max} to
+\N{rd.q1.dist_read_p99_2o_min}--\N{rd.q1.dist_read_p99_2o_max}~\us\ as the preload stops hitting the cap. Puts
+stay flat, and replay total rate is \N{own.q6_w3_w1_min}--\N{own.q6_w3_w1_max} of one owner while commit p50
+rises from \N{own.q6_commit_w1_min}--\N{own.q6_commit_w1_max} to
 \N{own.q6_commit_w3_min}--\N{own.q6_commit_w3_max}~\us. Only \texttt{get\_many} continues to gain
-(\N{own.getmany_w3_min}--\N{own.getmany_w3_max} from one to five owners), because each owner serves its
-part of the fan-out. Owner peak memory is \N{own.peak_w1}~GiB at one owner, \N{own.peak_w2}~GiB at
-two and \N{own.peak_w3_low}--\N{own.peak_w3_high}~GiB at five for 64~B--1~KiB, and
-\N{own.peak8_w1}/\N{own.peak8_w2}/\N{own.peak8_w3}~GiB for 8~KiB; device reads per read are
-\N{own.dev_w1_min}--\N{own.dev_w1_max} at one owner and zero at two and five.
+(\N{own.getmany_w3_min}--\N{own.getmany_w3_max} from one to five owners), because each owner serves its part
+of the fan-out. Figure~\ref{fig:conc} and Tables~\ref{tab:conc}--\ref{tab:conc2} give the exact curves and
+scaling data.
 
 \begin{figure}[tbp]\centering
 \includegraphics[width=\linewidth]{figures/concurrency.pdf}
 \caption{Throughput under concurrency. (a) Realized rate at 16 calls in flight and 800k offered/s
-(three-repetition means with min--max whiskers); distributed arms sit at 15.2--15.8 of 16 in flight.
-(b) Fair one-shard open-loop ladder; the dotted line is the offered rate and distributed rejects at
-100k. (c) Batch throughput with one owner; batch 32 and 256. (d) Owner scaling at 1~KiB and one
-caller: reads gain once and plateau, puts stay flat, \texttt{get\_many} keeps gaining.
-Values: \src{data/gcp-q2-3r.csv}, \src{data/q2-read.csv}, \src{data/q5.csv},
-\src{data/owner-q1.csv}.}
+(three-repetition means with min--max whiskers); distributed arms sit at 15.2--15.8 of 16 in flight. (b) Fair
+one-shard open-loop ladder; the dotted line is the offered rate and distributed rejects at 100k. (c) Batch
+throughput with one owner; batch 32 and 256. (d) Owner scaling at 1~KiB and one caller: reads gain once and
+plateau, puts stay flat, \texttt{get\_many} keeps gaining. The block path and per-key fan-out set the
+realized rate.}
 \label{fig:conc}
 \end{figure}
 
-\subsection{Parallel regime at 349--360~GB}\label{sec:parallel}
-\textbf{At 349--360~GB the fleet wins only where aggregate owner memory or five write paths exceed one
-host, and the 1~KiB distributed read plateau is a layout and footprint result.} Against one \texttt{-16}
-host the six-host fleet wins per operation at all five 64~KiB points: read c1
-\N{par.dist_read64k_c1} against \N{par.nat16_read64k_c1} ops/s (\N{par.ratio_read64k_c1}$\times$), read
-c16 \N{par.dist_read64k_c16} against \N{par.nat16_read64k_c16} (\N{par.ratio_read64k_c16}$\times$),
-read c64 \N{par.dist_read64k_c64} against \N{par.nat16_read64k_c64}
-(\N{par.ratio_read64k_c64}$\times$), overwrite c64 \N{par.dist_over64k_c64} against
-\N{par.nat16_over64k_c64} (\N{par.ratio_over64k_c64}$\times$), and mix50 c16
-\N{par.dist_mix64k_c16} against \N{par.nat16_mix64k_c16} (\N{par.ratio_mix64k_c16}$\times$). It loses
-64~KiB read at c256 (\N{par.dist_read64k_c256} against \N{par.nat16_read64k_c256}, 0.83$\times$) and
-every 1~KiB point: read c1 \N{par.dist_read1k_c1} against \N{par.nat16_read1k_c1}
-(\N{par.r_read1k_c1}$\times$), c16 \N{par.dist_read1k_c16} against \N{par.nat16_read1k_c16}
-(\N{par.r_read1k_c16}$\times$), c64 \N{par.dist_read1k_c64} against \N{par.nat16_read1k_c64}
-(\N{par.ratio_read1k_c64}$\times$), c256 \N{par.dist_read1k_c256} against
-\N{par.nat16_read1k_c256} (\N{par.ratio_read1k_c256}$\times$), and overwrite c64
-\N{par.dist_write1k_c64} against \N{par.nat16_write1k_c64} (\N{par.ratio_write1k_c64}$\times$).
-Per host the fleet never beats one \texttt{-16}: the best is \N{par.perhost_best} at 64~KiB overwrite
-c64 and the worst is \N{par.perhost_worst} at 1~KiB read c256.
+\begin{table}[H]\centering\footnotesize\fitinput{tab-conc-a.tex}\par\vspace{4pt}
+\fitinput{tab-conc-b.tex}
+\caption{Concurrency and the open-loop ladder. Top: 16 calls in flight at 400k and 800k offered operations/s,
+with the three-repetition min--max; N/D divides native by distributed realized rate. Bottom: fair one-shard
+ladder at its top rung; rejections are counts over the 60~s offered window and p99 is API p99 in \us. The
+realized rate is bounded by 16 calls in flight, not by the engine.}
+\label{tab:conc}
+\end{table}
 
-\textbf{Scale-up against one \texttt{-48} host.} A single \texttt{-48} host has 350~GiB of page cache
-against 347--360~GB of data and wins 17 of 19 per-operation points. The fleet wins only at 64~KiB
-overwrite c64 (\N{par.dist_over64k_c64} against \N{par.nat48_over64k_c64},
-\N{par.ratio48_over64k_c64}$\times$) and 64~KiB mix50 c16 (\N{par.dist_mix64k_c16} against
-\N{par.nat48_mix64k_c16}, \N{par.ratio48_mix64k_c16}$\times$). Both are single-SSD write ceilings:
-the \texttt{-48}'s 64~KiB mix50 p99 is \N{par.p99_mix64k_48}~\us\ against the fleet's
-\N{par.p99_mix64k_dist}~\us, and its 64~KiB overwrite p99 is \N{par.p99_over64k_48} against
-\N{par.p99_over64k_dist}. Every 64~KiB read win is a capacity effect: the distributed owner hit ratio
-is \N{par.hit_64k} with zero device bytes, while the \texttt{-16} hit ratio is
-\N{par.hit_nat16_64k_lo}--\N{par.hit_nat16_64k_hi}; five write paths add the overwrite and mix wins.
-The 64~KiB read curve of the \texttt{-48} is client-limited at c64/c256 and its rates are lower
-bounds. Fill follows the same split: 64~KiB fill is \N{par.fill_speed_64k}$\times$ faster on the
-fleet (\N{par.fill_entries_dist64k} against \N{par.fill_entries_nat16_64k} entries/s), while 1~KiB
-fill is \N{par.fill_slow_1k}$\times$ slower (\N{par.fill_entries_dist1k} against
-\N{par.fill_entries_nat16_1k} entries/s). Distributed reopen is cheaper by
-\N{par.reopen_ratio_1k}$\times$ at 1~KiB (\N{par.reopen_dist_1k} against \N{par.reopen_nat16_1k}~s)
-and \N{par.reopen_ratio_64k}$\times$ at 64~KiB (\N{par.reopen_dist_64k} against
-\N{par.reopen_nat16_64k}~s), with a maximum of \N{par.reopen_max}~s; part of that difference is index
+\begin{table}[tbp]\centering\footnotesize\fitinput{tab-conc-c.tex}\par\vspace{4pt}
+\fitinput{tab-conc-d.tex}
+\caption{Batch throughput (top) and 1~KiB c1 owner scaling (bottom). Batch rows report batches/s and API p50
+in \us; owner rows report rates, p50/p99, peak owner memory and device reads per read. Two owners lift the
+scalar read rate once; five owners do not lift it further, while \texttt{get\_many} continues to scale with
+fan-out.}
+\label{tab:conc2}
+\end{table}
+
+\subsection{Parallel regime at 349--360~GB}\label{sec:parallel}
+\textbf{At 349--360~GB the fleet wins only where aggregate owner memory or five write paths exceed one host,
+and the 1~KiB distributed read plateau is a layout and footprint result.}
+
+Against one \texttt{-16} host the six-host fleet wins per operation at all five 64~KiB points: the ratios
+are \N{par.ratio_read64k_c1}$\times$ at read c1, \N{par.ratio_read64k_c16}$\times$ at read c16,
+\N{par.ratio_read64k_c64}$\times$ at read c64, \N{par.ratio_over64k_c64}$\times$ at overwrite c64 and
+\N{par.ratio_mix64k_c16}$\times$ at mix50 c16. It loses 64~KiB read at c256 (\N{par.ratio_read64k_c256}$\times$)
+and every 1~KiB point: the read ratios are \N{par.r_read1k_c1}$\times$, \N{par.r_read1k_c16}$\times$,
+\N{par.ratio_read1k_c64}$\times$ and \N{par.ratio_read1k_c256}$\times$ at c1, c16, c64 and c256, and the
+1~KiB overwrite c64 ratio is \N{par.ratio_write1k_c64}$\times$. Per host the fleet never beats one
+\texttt{-16}: the best is \N{rd.par.perhost_best} at 64~KiB overwrite c64 and the worst is
+\N{rd.par.perhost_worst} at 1~KiB read c256.
+
+A single \texttt{-48} host has 350~GiB of page cache against 347--360~GB of data and wins 17 of 19
+per-operation points. The fleet wins only at 64~KiB overwrite c64 (\N{par.ratio48_over64k_c64}$\times$) and
+64~KiB mix50 c16 (\N{par.ratio48_mix64k_c16}$\times$). Both are single-SSD write ceilings: the \texttt{-48}'s
+64~KiB mix50 p99 is \N{rd.par.p99_mix64k_48_ms}~ms against the fleet's \N{rd.par.p99_mix64k_dist}~\us, and
+its 64~KiB overwrite p99 is \N{rd.par.p99_over64k_48_ms}~ms against \N{rd.par.p99_over64k_dist}~\us. Every
+64~KiB read win is a capacity effect: the distributed owner hit ratio is \N{rd.par.hit_64k} with zero device
+bytes, while the \texttt{-16} hit ratio is \N{rd.par.hit_nat16_64k_lo}--\N{rd.par.hit_nat16_64k_hi}; five write
+paths add the overwrite and mix wins. The \texttt{-48} 64~KiB read curve is client-limited at c64/c256, so
+its rates are lower bounds. Fill follows the same split: 64~KiB fill is \N{rd.par.fill_speed_64k}$\times$
+faster on the fleet (\N{rd.par.fill_entries_dist64k_k}k against \N{rd.par.fill_entries_nat16_64k_k}k
+entries/s), while 1~KiB fill is \N{rd.par.fill_slow_1k}$\times$ slower (\N{rd.par.fill_entries_dist1k_k}k
+against \N{rd.par.fill_entries_nat16_1k_k}k entries/s). Distributed reopen is cheaper by
+\N{rd.par.reopen_ratio_1k}$\times$ at 1~KiB (\N{rd.par.reopen_dist_1k} against \N{rd.par.reopen_nat16_1k}~s)
+and \N{rd.par.reopen_ratio_64k}$\times$ at 64~KiB (\N{rd.par.reopen_dist_64k} against
+\N{rd.par.reopen_nat16_64k}~s), with a maximum of \N{rd.par.reopen_max}~s; part of that difference is index
 and WAL work deferred into the measured phase \inference.
 
-\textbf{Why 1~KiB reads plateau.} The 1~KiB distributed read rises \N{par.read1k_gain_c16_c64}\% from
-c16 (\N{par.dist_read1k_c16}) to c64 (\N{par.dist_read1k_c64}) and falls
-\N{par.read1k_drop_c64_c256}\% at c256 (\N{par.dist_read1k_c256}); p50 is
-\N{par.p50_read1k_c16}, \N{par.p50_read1k_c64} and \N{par.p50_read1k_c256}~\us\ at c16, c64 and c256.
-The owner hit field is \N{par.hit_1k}, not because the read path bypasses the cache but because the
-4~KiB block layout inflates the footprint. Each owner holds \N{par.values_gb}~GB of values and wrote
-\N{par.devwrite_lo}--\N{par.devwrite_hi}~GB of device bytes, \N{par.write_ratio_lo}--\N{par.write_ratio_hi}
-times the payload (\N{par.kib_per_value}~KiB per value). The owner footprint is \N{par.owner_total_gb}~GB
-against a \N{par.owner_cap_gb}~GB cap, so \N{par.fits_pct}\% fits and a uniform read misses
-\N{par.cap_miss}; the device counters give \N{par.dev_1k_c1}--\N{par.dev_1k_c64} device bytes per
-requested byte, or \N{par.device_miss} miss at one 4~KiB read per miss, against the capacity miss
-\N{par.cap_miss}. The 64~KiB control wrote \N{par.ctrl_dev_gb}~GB for \N{par.ctrl_values_gb}~GB
-(\N{par.ctrl_ratio}$\times$) and reads with zero device bytes; its per-owner value payload
-(\N{par.values64_per_owner_gb}~GB) fits the same cap. Native stores packed: device writes are
-\N{par.nat16_ratio}$\times$ at the \texttt{-16} (\N{par.nat16_gb}~GB) and \N{par.nat48_ratio}$\times$
-at the \texttt{-48} (\N{par.nat48_gb}~GB); the \texttt{-48} 64~KiB hit ratio is \N{par.hit_nat48_64k}
-and its 1~KiB hit ratio is \N{par.hit_nat48_1k_lo}--\N{par.hit_nat48_1k_hi}. Packing the 1~KiB
-frames would remove the padding; the all-cached 64~KiB curve
-(\N{par.dist_read64k_c64} at c64, p50 \N{par.p50_read64k_c64}~\us) is \N{par.pack_bound}$\times$ the
-1~KiB c64 rate and is the bound, not native parity \inference. Three-repetition 1~KiB read spreads at
-c16/c64 are \N{par.spread_dist_1k_c16}/\N{par.spread_dist_1k_c64}\% for the fleet,
+\textbf{Why 1~KiB reads plateau.} The 1~KiB distributed read rises \N{rd.par.read1k_gain_mean}\% from c16
+(\N{rd.par.dist_read1k_c16_k}k) to c64 (\N{rd.par.dist_read1k_c64_k}k) and falls at c256
+(\N{rd.par.dist_read1k_c256_k}k); p50 is \N{rd.par.p50_read1k_c16}, \N{rd.par.p50_read1k_c64} and
+\N{par.p50_read1k_c256}~\us\ at c16, c64 and c256. The owner hit field is \N{par.hit_1k}: the read path does
+not bypass the cache, but the 4~KiB block layout inflates the footprint. Each owner holds
+\N{rd.par.values_gb}~GB of values and wrote \N{par.devwrite_lo}--\N{par.devwrite_hi}~GB of device bytes,
+\N{rd.par.write_ratio_lo}--\N{rd.par.write_ratio_hi} times the payload (\N{rd.par.kib_per_value}~KiB per
+value). The owner footprint is \N{rd.par.owner_total_gb}~GB against a \N{rd.par.owner_cap_gb}~GB cap, so
+\N{par.fits_pct}\% fits and a uniform read misses \N{par.cap_miss}; the device counters give
+\N{rd.par.dev_1k_c1}--\N{rd.par.dev_1k_c64} device bytes per requested byte, or \N{par.device_miss} miss at
+one 4~KiB read per miss, against the capacity miss \N{par.cap_miss}. The 64~KiB control wrote
+\N{rd.par.ctrl_dev_gb}~GB for \N{rd.par.ctrl_values_gb}~GB and reads with zero device bytes; its per-owner
+value payload of \N{rd.par.values64_per_owner_gb}~GB fits the same cap. Native stores packed: device writes
+are \N{rd.par.nat16_ratio}$\times$ at the \texttt{-16} (\N{rd.par.nat16_gb}~GB) and \N{rd.par.nat48_ratio}$\times$
+at the \texttt{-48} (\N{rd.par.nat48_gb}~GB); the \texttt{-48} 64~KiB hit ratio is \N{rd.par.hit_nat48_64k}
+and its 1~KiB hit ratio is \N{rd.par.hit_nat48_1k_lo}--\N{rd.par.hit_nat48_1k_hi}. Packing the 1~KiB frames
+would remove the padding; the all-cached 64~KiB curve (\N{rd.par.dist_read64k_c64_k}k at c64, p50
+\N{rd.par.p50_read64k_c64}~\us) is \N{rd.par.pack_bound_mean}$\times$ the 1~KiB c64 rate and is the bound,
+not native parity \inference. Three-repetition 1~KiB read spreads at c16/c64 are
+\N{par.spread_dist_1k_c16}/\N{par.spread_dist_1k_c64}\% for the fleet,
 \N{par.spread_nat16_1k_c16}/\N{par.spread_nat16_1k_c64}\% for the \texttt{-16}, and
-\N{par.spread_nat48_1k_c16}/\N{par.spread_nat48_1k_c64}\% for the \texttt{-48}; the 64~KiB c1/c16
-read ratios have one repetition and are provisional.
+\N{par.spread_nat48_1k_c16}/\N{par.spread_nat48_1k_c64}\% for the \texttt{-48}; the 64~KiB c1/c16 read ratios
+have one repetition and are provisional.
 
 \begin{figure}[tbp]\centering
 \includegraphics[width=\linewidth]{figures/parallel.pdf}
-\caption{Parallel regime at 349--360~GB. (a)--(d) Load curves per backend for 1~KiB and 64~KiB read
-and overwrite; the fleet scales to c64 and falls at c256 on 1~KiB reads, while the one \texttt{-48}
-host leads most panels. (e) Per-owner footprint at 1~KiB c64: \N{par.values_gb}~GB of values become
-\N{par.owner_total_gb}~GB of 4~KiB-padded storage against an \N{par.owner_cap_gb}~GB cap; \N{par.fits_pct}\%
-fits and \N{par.cap_miss} of uniform reads miss. Values: \src{data/par-load-1k.csv},
-\src{data/par-load-64k.csv}, \src{data/par-footprint.csv}.}
+\caption{Parallel-regime load curves against one \texttt{-16} and one \texttt{-48} host. Top row: throughput
+per backend for 1~KiB and 64~KiB read (solid) and overwrite (dashed); the fleet scales to c64 and falls at
+c256 on 1~KiB reads, while the \texttt{-48} host leads most 64~KiB panels. Bottom row: API p99 for the same
+workloads; whiskers show the three-repetition min--max where measured. The fleet wins 64~KiB capacity
+points and the 64~KiB write paths, but not per host.}
 \label{fig:parallel}
 \end{figure}
 
+\begin{figure}[tbp]\centering
+\includegraphics[width=\linewidth]{figures/footprint.pdf}
+\caption{Owner footprint and cache residency for the 1~KiB parallel regime at c64. (a) Value payload,
+4~KiB-padded footprint and owner cache cap per owner. (b) Share of the padded footprint held by the cache
+and the implied miss; the device miss matches the capacity miss at one 4~KiB read per miss. The 4~KiB block
+layout, not the value payload, sets the 1~KiB read plateau.}
+\label{fig:footprint}
+\end{figure}
+
+\begin{table}[tbp]\centering\footnotesize\fitinput{tab-par.tex}
+\caption{Parallel-regime service rates and API p99 (all entries per backend). Rows are read, mix50 and
+overwrite at 1~KiB and 64~KiB; c16 and c64 1~KiB read cells are three-repetition means. The fleet beats one
+\texttt{-16} host on the five 64~KiB capacity points and never per host; one \texttt{-48} host wins 17 of 19
+points, with the two fleet wins at the 64~KiB write ceilings.}
+\label{tab:par}
+\end{table}
+
+\begin{table}[tbp]\centering\footnotesize\fitinput{tab-par2.tex}\par\vspace{4pt}
+\fitinput{tab-par3.tex}
+\caption{Fill, reopen, hit ratios and the 1~KiB footprint. Top: fill entries/s, mean reopen seconds, read
+hit ratios and device bytes per requested byte per backend. Bottom: the 1~KiB c64 per-owner footprint and
+residency. The padded footprint exceeds the owner cache by a factor of about 2.8, so 64\% of uniform reads
+miss despite a capacity-model miss of 0.64.}
+\label{tab:par2}
+\end{table}
+
 \subsection{Value layout, residency, and frame packing}\label{sec:packrun}
 \textbf{On the distributed page-cache path, frame packing removes the 4~KiB block padding at the owner
-device: the 64~B rehearsal wrote \N{packrun.owner_bpb} owner-SSD bytes per value byte against the
-\N{pack.lease_off_64} leased bytes per payload byte of the unpacked block layout, and the 1~KiB
-five-owner packed fill ran at \N{packrun.dist_fill_rate} writes/s.} Table~\ref{tab:packrun} lists the
-measured rows. In the two-host GCP rehearsal (one coordinator/client host and one owner host,
-\texttt{z4m-highmem-16}, page-cache tier, 64~B values), three cycles of 5{,}040{,}000 values each
-performed a fill, close and reopen. The owner device received \N{packrun.owner_device_gb}~GB for
-\N{packrun.values_mb}~MB of values, \N{packrun.owner_bpb} owner-SSD bytes per value byte, against the
-\N{pack.lease_off_64} bytes per payload byte that the unpacked block layout leases at 64~B
-(Section~\ref{sec:mech}); the coordinator device received \N{packrun.coord_device_gb}~GB
-(\N{packrun.coord_bpb} bytes per value byte). The owner device served \N{packrun.owner_reads} reads,
-owner \texttt{Cached} stayed at \N{packrun.cached_start_kb}--\N{packrun.cached_end_kb}~kB across the
-write-only cycles, and native and distributed digests were equal. Fill rate rose from
-\N{packrun.fill_first} to \N{packrun.fill_last} values/s across cycles, and reopen took
-\N{packrun.reopen_first}~s in the first cycle and \N{packrun.reopen_last}~s by the third.
+device: the 64~B rehearsal wrote \N{rd.packrun.owner_bpb} owner-SSD bytes per value byte against the
+\N{rd.pack.lease_off_64} leased bytes of the unpacked block layout, and the five-owner 1~KiB packed fill
+ran at \N{rd.packrun.dist_fill_rate_k}k writes/s.}
 
-The five-owner 1~KiB packed fill reached \N{packrun.dist_writes} writes in \N{packrun.dist_elapsed_s}~s
-at \N{packrun.dist_fill_rate} writes/s with one coordinator and five owners on the page-cache tier. It
-completed the fill phase only: no read, overwrite or 4~KiB distributed workload rows and no completed
-owner-footprint or residency row exist for that cell. The 1~KiB block-layout baseline remains the
-349--360~GB regime of Section~\ref{sec:parallel}; these pack rows add the direct device-byte effect and
-the fill-rate observation, and do not replace that service-cost comparison.
+In the two-host rehearsal (one coordinator/client host and one owner host, \texttt{z4m-highmem-16},
+page-cache tier, 64~B values), \N{packrun.cycles} cycles of 5{,}040{,}000 values each performed a fill,
+close and reopen. The owner device received \N{rd.packrun.owner_device_gb}~GB
+(\N{rd.packrun.owner_bpb}~B/B) for \N{rd.packrun.values_mb}~MB of values, against the
+\N{rd.pack.lease_off_64} bytes per payload byte that the unpacked block layout leases at 64~B; the
+coordinator device received \N{rd.packrun.coord_device_gb}~GB (\N{rd.packrun.coord_bpb}~B/B). The owner
+device served \N{packrun.owner_reads} reads, owner \texttt{Cached} stayed at
+\N{rd.packrun.cached_start_kb}--\N{rd.packrun.cached_end_kb}~kB across the write-only cycles, and native and
+distributed digests were equal. Fill rate rose from \N{rd.packrun.fill_first_k}k to
+\N{rd.packrun.fill_last_k}k values/s across cycles; reopen was \N{rd.packrun.reopen_first}~s in the first cycle
+and \N{rd.packrun.reopen_last}~s by the third.
+
+The final native pack window provides the 4~KiB pack-off baseline on one \texttt{z4m-highmem-16}: fill
+\N{packnat.fill_4k_k}k entries/s, reopen \N{packnat.reopen_4k_min}--\N{packnat.reopen_4k_max}~s across rows,
+read c64 \N{packnat.read4k_c64_k}k ops/s (p50/p99 \N{packnat.read4k_c64_p50}/
+\N{packnat.read4k_c64_p99}~\us), overwrite c64 \N{packnat.write4k_c64_k}k
+(\N{packnat.write4k_c64_p50}/\N{packnat.write4k_c64_p99}~\us) and mix50 c16 \N{packnat.mix4k_c16_k}k
+(\N{packnat.mix4k_c16_p50}/\N{packnat.mix4k_c16_p99}~\us). Owner cache residency is
+\N{packnat.cache_4k_min}--\N{packnat.cache_4k_max}~GB with a 0.00 read hit ratio, and the canonical owner
+footprint is \N{packnat.footprint_4k}~B per value byte. These rows are pack off: they establish the 4~KiB
+native baseline, not a packing gain. An extra unplanned 16~KiB native cell, outside the reviewed drop set,
+measured fill \N{packnat.fill_16k_k}k entries/s and read c64 \N{packnat.read16k_c64_k}k ops/s; it is listed
+separately in Table~\ref{tab:packnative}.
+
+The five-owner 1~KiB packed fill stopped at \N{rd.packrun.dist_writes_m}M writes in
+\N{rd.packrun.dist_elapsed_s}~s at \N{rd.packrun.dist_fill_rate_k}k writes/s, about half of the planned
+entries, before the fill completed; the distributed pack campaign recorded zero measured rows, so no
+distributed 4~KiB, coordinator-cache OFF/ON or read/overwrite rows are reported. The 1~KiB block-layout
+baseline remains the 349--360~GB regime of Section~\ref{sec:parallel};
+these pack rows add the direct device-byte effect and the fill-rate observation, and do not replace that
+service-cost comparison.
 
 \begin{table}[H]\centering\footnotesize
 \begin{tabular}{L{.20\linewidth}L{.45\linewidth}L{.27\linewidth}}
 \toprule
 Measurement & Setting & Result \\\midrule
 Rehearsal footprint & 2 hosts, 64~B, pack, 3 cycles $\times$ 5{,}040{,}000 values &
-Owner SSD \N{packrun.owner_device_gb}~GB / \N{packrun.values_mb}~MB = \N{packrun.owner_bpb}~B/B
-(vs \N{pack.lease_off_64} unpacked lease); coordinator \N{packrun.coord_device_gb}~GB =
-\N{packrun.coord_bpb}~B/B; owner reads \N{packrun.owner_reads}. \\
+Owner SSD \N{rd.packrun.owner_device_gb}~GB / \N{rd.packrun.values_mb}~MB = \N{rd.packrun.owner_bpb}~B/B
+(vs \N{rd.pack.lease_off_64} unpacked lease); coordinator \N{rd.packrun.coord_device_gb}~GB =
+\N{rd.packrun.coord_bpb}~B/B; owner reads \N{packrun.owner_reads}. \\
 Rehearsal residency and correctness & Owner page cache; native vs distributed digest &
-Owner \texttt{Cached} \N{packrun.cached_start_kb}$\rightarrow$\N{packrun.cached_end_kb}~kB;
-digests equal; fill \N{packrun.fill_first}$\rightarrow$\N{packrun.fill_last} values/s;
-reopen \N{packrun.reopen_first}$\rightarrow$\N{packrun.reopen_last}~s. \\
+Owner \texttt{Cached} \N{rd.packrun.cached_start_kb}$\rightarrow$\N{rd.packrun.cached_end_kb}~kB;
+digests equal; fill \N{rd.packrun.fill_first_k}k$\rightarrow$\N{rd.packrun.fill_last_k}k values/s;
+reopen \N{rd.packrun.reopen_first}$\rightarrow$\N{rd.packrun.reopen_last}~s. \\
 Five-owner 1~KiB fill & 1 coordinator + 5 owners, 1~KiB, pack, page-cache tier &
-\N{packrun.dist_writes_m}M writes (\N{packrun.dist_writes}) in \N{packrun.dist_elapsed_s}~s;
-\N{packrun.dist_fill_rate} writes/s; fill phase only. \\
+\N{rd.packrun.dist_writes_m}M writes (\N{packrun.dist_writes}) in \N{rd.packrun.dist_elapsed_s}~s;
+\N{rd.packrun.dist_fill_rate_k}k writes/s; aborted before completion; no workload or coordinator-cache rows. \\
 \bottomrule
 \end{tabular}
 \caption{Measured packing rows. The rehearsal footprint is against the unpacked block layout of
-Section~\ref{sec:mech}; owner and device bytes are from the cited campaign log and rehearsal result,
-and the fill row is a fill-phase observation without workload rows. Values:
-\src{evidence/CAMPAIGN-LOG.md}, \src{evidence/pack-rehearsal-lifecycle.json},
-\src{evidence/pack-rehearsal-digest.json}, \src{evidence/pack-dist-1k-fill-phase-rate.jsonl}.}
+Section~\ref{sec:mech}, over three write-only cycles; the five-owner fill aborted before the workload and
+coordinator-cache rows. Packing reduces owner device bytes per value byte by an order of magnitude at 64~B
+and leaves reopen and correctness intact.}
 \label{tab:packrun}
 \end{table}
 
-\subsection{Sui mainnet replay}\label{sec:q6}
-\textbf{The replay is get-bound, so the serial get dispatcher sets the total ratio; concurrent get
-dispatch reduces the gap at the cost of a longer get tail, and depth 4 versus 16 matters only at c64.}
-The fair-matrix replay runs 12{,}288 commits and 2{,}076{,}672 gets per cell. Native replays
-\N{q6.nat_ops_min}--\N{q6.nat_ops_max} total ops/s against \N{q6.dist_ops_min}--\N{q6.dist_ops_max}
-distributed (\N{q6.ratio_min}--\N{q6.ratio_max}$\times$). Commits are
-\N{q6.nat_commit_min}--\N{q6.nat_commit_max} against \N{q6.dist_commit_min}--\N{q6.dist_commit_max}
-commits/s; commit API p50 is \N{q6.nat_commit_p50_min}--\N{q6.nat_commit_p50_max}~\us\ native and
-\N{q6.dist_commit_p50_min}--\N{q6.dist_commit_p50_max}~\us\ distributed, and p99 is at most
-\N{q6.nat_commit_p99_max}~\us\ against \N{q6.dist_commit_p99_min}--\N{q6.dist_commit_p99_max}~\us. Get
-API p50 is \N{q6.nat_get_p50_min}--\N{q6.nat_get_p50_max}~\us\ against
-\N{q6.dist_get_p50_min}--\N{q6.dist_get_p50_max}~\us; get p99 is
-\N{q6.nat_get_p99_min}--\N{q6.nat_get_p99_max}~\us\ against
-\N{q6.dist_get_p99_min}--\N{q6.dist_get_p99_max}~\us. Get response p99 is
-\N{q6.nat_resp_p99_min_ms}--\N{q6.nat_resp_p99_max_ms}~ms\ against
-\N{q6.dist_resp_p99_min_ms}--\N{q6.dist_resp_p99_max_ms}~ms, so pipeline queueing dominates the tail
-on both arms. The harness issues the 2{,}076{,}672 gets one at a time (about 0.985 in flight), and
-they take most of the cell; the commit p50 is far larger than a get but the commit count is two
-orders smaller.
+\begin{table}[H]\centering\footnotesize\fitinput{tab-packnative.tex}
+\caption{Native pack-off rows for 4~KiB and 16~KiB values on one \texttt{z4m-highmem-16}. The 4~KiB rows are
+the reviewed pack window; the 16~KiB rows are extra measured rows outside the reviewed drop set. Fill is
+\N{packnat.fill_4k_k}k entries/s at 4~KiB and \N{packnat.fill_16k_k}k at 16~KiB; owner cache residency is
+\N{packnat.cache_4k_min}--\N{packnat.cache_4k_max}~GB at 4~KiB and
+\N{packnat.cache_16k_min}--\N{packnat.cache_16k_max}~GB at 16~KiB; the 4~KiB read hit ratio is 0.00 and the
+canonical owner footprint is \N{packnat.footprint_4k}~B per value byte (16~KiB: \N{packnat.footprint_16k}~B
+per value byte). Times are in \us and reopen in s. These rows are pack off and form the 4~KiB baseline.}
+\label{tab:packnative}
+\end{table}
 
-The mechanism study at 6{,}144 repetitions confirms the mechanism. With a serial get dispatcher
-(one caller), distributed gives \N{fix.q6r_c1_dist} against \N{fix.q6r_c1_nat} calls/s
-(\N{fix.q6r_c1_ratio}$\times$); with concurrent gets at c8, distributed gives \N{fix.q6r_c8_dist}
-[\N{fix.q6r_c8_dist_min}--\N{fix.q6r_c8_dist_max}] against \N{fix.q6r_c8_nat} calls/s
-(\N{fix.q6r_c8_ratio}$\times$), a \N{fix.q6r_scale_dist}$\times$ scaling for distributed. The get p50
+\subsection{Sui mainnet replay}\label{sec:q6}
+\textbf{The replay is get-bound, so the serial get dispatcher sets the total ratio; concurrent get dispatch
+reduces the gap at the cost of a longer get tail, and depth 4 versus 16 matters only at c64.}
+
+The fair-matrix replay runs 12{,}288 commits and 2{,}076{,}672 gets per cell. Native replays
+\N{rd.q6.nat_ops_min_k}k--\N{rd.q6.nat_ops_max_k}k total ops/s against
+\N{rd.q6.dist_ops_min_k}k--\N{rd.q6.dist_ops_max_k}k distributed
+(\N{rd.q6.ratio_min}--\N{rd.q6.ratio_max}$\times$). Commits are \N{rd.q6.nat_commit_min}--\N{rd.q6.nat_commit_max}
+against \N{rd.q6.dist_commit_min}--\N{rd.q6.dist_commit_max} commits/s; get p50 is
+\N{rd.q6.nat_get_p50_min}--\N{rd.q6.nat_get_p50_max}~\us\ native against
+\N{rd.q6.dist_get_p50_min}--\N{rd.q6.dist_get_p50_max}~\us\ distributed, and get p99 is
+\N{rd.q6.nat_get_p99_min}--\N{rd.q6.nat_get_p99_max}~\us\ against
+\N{rd.q6.dist_get_p99_min}--\N{rd.q6.dist_get_p99_max}~\us. Get response p99 is
+\N{rd.q6.nat_resp_p99_min_ms}--\N{rd.q6.nat_resp_p99_max_ms}~ms\ against
+\N{rd.q6.dist_resp_p99_min_ms}--\N{rd.q6.dist_resp_p99_max_ms}~ms, so pipeline queueing dominates the tail on
+both arms. The harness issues the gets one at a time; the commit p50 is far larger than a get, but the commit
+count is two orders smaller.
+
+The mechanism study at 6{,}144 repetitions confirms the mechanism. With a serial get dispatcher (one caller),
+distributed gives \N{rd.fix.q6r_c1_dist_k}k against \N{rd.fix.q6r_c1_nat_k}k calls/s
+(\N{rd.fix.q6r_c1_ratio}$\times$); with concurrent gets at c8, distributed gives
+\N{rd.fix.q6r_c8_dist_k}k against \N{rd.fix.q6r_c8_nat_k}k calls/s (\N{rd.fix.q6r_c8_ratio}$\times$). The get p50
 rises from \N{fix.q6r_c1_get_p50_dist} to \N{fix.q6r_c8_get_p50_dist}~\us\ and get p99 from
-\N{fix.q6r_c1_get_p99_dist} to \N{fix.q6r_c8_get_p99_dist}~\us\ against native's
-\N{fix.q6r_c8_get_p99_nat}~\us; the mean in-flight count is \N{fix.q6r_c8_inflight_dist} against
-\N{fix.q6r_c8_inflight_nat}. An independent diagnostic with a concurrent get dispatcher and
-\N{fix.q6_inflight_dist} in flight gives \N{fix.q6_dist} against \N{fix.q6_nat} calls/s
-(\N{fix.q6_ratio}$\times$), with get p50 \N{fix.q6_get_dist} against \N{fix.q6_get_nat}~\us\ and
-commit p50 \N{fix.q6_commit_dist} against \N{fix.q6_commit_nat}~\us. The parallel-regime replay shows
-the same ordering at depth 4 and 16: at depth 4, c8 gives \N{par.rep_dist_k4_c8} against
-\N{par.rep_nat_k4_c8} calls/s (\N{par.rep_nat_over_dist_k4_c8}$\times$) and c64 gives
-\N{par.rep_dist_k4_c64} against \N{par.rep_nat_k4_c64} (\N{par.rep_nat_over_dist_k4_c64}$\times$); at
-depth 16, c8 gives \N{par.rep_dist_k16_c8} against \N{par.rep_nat_k16_c8}
-(\N{par.rep_nat_over_dist_k16_c8}$\times$) and c64 gives \N{par.rep_dist_k16_c64} against
-\N{par.rep_nat_k16_c64} (\N{par.rep_nat_over_dist_k16_c64}$\times$). Depth 16 beats depth 4 at c64
-distributed and is equal at c8. In every case the get price is the gap: at c8 depth 4 the distributed
-get p50 is \N{par.rep_get_p50_dist} against \N{par.rep_get_p50_nat}~\us\ (\N{par.rep_get_gap}$\times$).
+\N{fix.q6r_c1_get_p99_dist} to \N{rd.fix.q6r_c8_get_p99_dist}~\us\ against native's
+\N{rd.fix.q6r_c8_get_p99_nat}~\us. An independent diagnostic with a concurrent get dispatcher and 2.1 in flight
+gives \N{rd.fix.q6_dist_k}k against \N{rd.fix.q6_nat_k}k calls/s (3.3$\times$), with get p50
+\N{rd.fix.q6_get_p50_dist} against \N{rd.fix.q6_get_p50_nat}~\us. The parallel-regime replay shows the same
+ordering at depth 4 and 16: at depth 4, c8 gives \N{rd.par.rep_dist_k4_c8_k}k against
+\N{rd.par.rep_nat_k4_c8_k}k calls/s (\N{rd.par.rep_nat_over_dist_k4_c8}$\times$) and c64 gives
+\N{rd.par.rep_dist_k4_c64_k}k against \N{rd.par.rep_nat_k4_c64_k}k
+(\N{rd.par.rep_nat_over_dist_k4_c64}$\times$); at depth 16, c8 gives \N{rd.par.rep_dist_k16_c8_k}k against
+\N{rd.par.rep_nat_k16_c8_k}k (\N{rd.par.rep_nat_over_dist_k16_c8}$\times$) and c64 gives
+\N{rd.par.rep_dist_k16_c64_k}k against \N{rd.par.rep_nat_k16_c64_k}k
+(\N{rd.par.rep_nat_over_dist_k16_c64}$\times$). Depth 16 beats depth 4 at c64 distributed and is equal at c8.
+In every case the get price is the gap: at c8 depth 4 the distributed get p50 is
+\N{par.rep_get_p50_dist} against \N{par.rep_get_p50_nat}~\us\ (\N{rd.par.rep_get_gap}$\times$).
+Table~\ref{tab:replay} gives the exact replay rows.
 
 \begin{table}[tbp]\centering\footnotesize\fitinput{tab-replay.tex}
-\caption{Sui mainnet replay under serial and concurrent get dispatch. Fair-matrix rows cover depth
-1--8 with 12{,}288 commits and 2{,}076{,}672 gets per cell and are \texttt{exploratory} in the
-classification; mechanism and parallel rows run 6{,}144 repetitions (18{,}432 commits, 3{,}115{,}008
-gets) and are \texttt{completed}/\texttt{qualified} after requalification. Gates differ (5~s native
-against 60~s distributed in the fair matrix; 10~s/2~s in the other rows), so throughput and service
-latency are compared and elapsed time is not. Table entries are D/N pairs where divided. Values:
-\src{data/q6.csv}, \src{data/gcp-q6-3r.csv}, \src{data/gcp-q6-concurrent.csv},
-\src{data/par-replay.csv}.}
+\caption{Sui mainnet replay under serial and concurrent get dispatch. Fair-matrix rows cover depth 1--8 with
+12{,}288 commits and 2{,}076{,}672 gets per cell and are \texttt{exploratory}; mechanism and parallel rows run
+6{,}144 repetitions (18{,}432 commits, 3{,}115{,}008 gets) and are \texttt{completed}/\texttt{qualified}
+after requalification. Gates differ (5~s native against 60~s distributed in the fair matrix; 10~s/2~s in the
+other rows), so throughput and service latency are compared and elapsed time is not. Table entries are D/N
+pairs where divided. Concurrent get dispatch cuts the total throughput gap but lifts get p99.}
 \label{tab:replay}
 \end{table}
 
 \subsection{Comparison with other key-value stores}\label{sec:stores}
-\textbf{At 1~KiB and 16 callers the current distributed engine sits between Valkey RDMA and the
-four slower stores on reads, has the lowest write p99 under its page-cache contract, and trails
-KV stores on batch reads; the acknowledgement column is not a durability-equivalence ranking.}
-Table~\ref{tab:stores} places the current engine (kernel NVMe-oF over RDMA, leased writes,
-page-cache acknowledgement, one owner, 4.19~M keys in page cache, one repetition, revision
-\texttt{99345407}) beside native Tidehunter from the same campaign and seven external stores.
-Distributed 1~KiB c16 reads are \N{x.diag.read_c16.interrupt_read_p50}~\us\ p50
-(\N{x.diag.read_c16.interrupt_read_p99}~\us\ p99) with interrupts, above Valkey RDMA
-(\N{x.1k.valkey_rdma.read_p50}~\us) and below Garnet, Kvrocks, Cassandra, TiKV and FoundationDB
-(\N{x.other.r16_excl_p50_min}--\N{x.other.r16_excl_p50_max}~\us); polling lowers the median to
-\N{x.diag.read_c16.polled_read_p50}~\us\ and raises p99 to
-\N{x.diag.read_c16.polled_read_p99}~\us. Native reads are \N{x.nat.read_c16.p50}/
-\N{x.nat.read_c16.p99}~\us. At 1~KiB c1, distributed reads are
-\N{x.diag.read_c1.interrupt_read_p50}/\N{x.diag.read_c1.interrupt_read_p99}~\us\ against native
-\N{x.nat.read_c1.p50}/\N{x.nat.read_c1.p99}~\us\ and Valkey RDMA
-\N{x.c1.valkey_rdma.read_p50}/\N{x.c1.valkey_rdma.read_p99}~\us. Distributed c16 puts are
-\N{x.diag.put_c16.interrupt_put_p50}~\us\ p50 and \N{x.diag.put_c16.interrupt_put_p99}~\us\ p99,
-below Valkey RDMA (\N{x.1k.valkey_rdma.put_p50}/\N{x.1k.valkey_rdma.put_p99}) and Valkey TCP
-(\N{x.1k.valkey_tcp.put_p50}/\N{x.1k.valkey_tcp.put_p99}); their p99 is lower than every external
-store, including Garnet's \N{x.1k.garnet.put_p99}~\us. There is one p50 exception: Garnet's
-\N{x.1k.garnet.put_p50}~\us\ is lower. At c1, distributed puts
-(\N{x.diag.put_c1.interrupt_put_p50}/\N{x.diag.put_c1.interrupt_put_p99}~\us) are below every external
-store. Native puts are \N{x.nat.put_c16.p50}/\N{x.nat.put_c16.p99}~\us\ at c16 and
-\N{x.nat.put_c1.p50}/\N{x.nat.put_c1.p99}~\us\ at c1.
+\textbf{At 1~KiB and 16 callers the current distributed engine sits between the two Valkey deployments and
+the five slower external stores on reads, has the lowest write p99 under its page-cache contract, and trails
+the KV stores on batch reads; the acknowledgement column is not a durability-equivalence ranking.}
 
-The 32-key distributed read is \N{x.diag.get_many_c16.interrupt_get_many_p50}/
-\N{x.diag.get_many_c16.interrupt_get_many_p99}~\us\ p50/p99, above Valkey RDMA
-(\N{x.1k.valkey_rdma.get_many_p50}/\N{x.1k.valkey_rdma.get_many_p99}) and Valkey TCP
-(\N{x.1k.valkey_tcp.get_many_p50}/\N{x.1k.valkey_tcp.get_many_p99}) and below the other five stores
-(\N{x.other.g16_excl_p50_min}--\N{x.other.g16_excl_p50_max}~\us); native is
-\N{x.nat.get_many_c16.p50}/\N{x.nat.get_many_c16.p99}~\us. The acknowledgement contracts differ as the
-table lists: page-cache acknowledgement for Tidehunter, AOF always for Valkey, AOF commit wait for
-Garnet, RocksDB WAL sync for Kvrocks, and unverified device fsync for Cassandra, TiKV and
-FoundationDB. The 1~KiB c1 and 64~KiB c16 external cells are medians over 2--6 GCP runs from other
-fleets and days; the 1~KiB c16 external cells are from a 3 November 2026 same-fleet run with
-five storage hosts and 4{,}096 keys. The distributed row is one owner, 4.19~M keys in page cache,
-one repetition, revision \texttt{99345407}; native c1 and c16 cells are the matching cells of the
-same diagnostic study. Scalar-read p50 is flat over 1/2/5 owners
-(\N{own.p50_w1}/\N{own.p50_w2}/\N{own.p50_w3}~\us), so one owner is representative for the scalar
-median; rate and p99 are not flat (Section~\ref{sec:conc}). The 64~KiB c16 put cell is empty because
-it was not measured for the current engine. The distributed row represents one topology and one
-campaign, not a general store ranking.
+Table~\ref{tab:stores} places the current engine (kernel NVMe-oF over RDMA, leased writes, page-cache
+acknowledgement, one owner, 4.19~M keys in page cache, one repetition, revision \texttt{99345407}) beside
+native Tidehunter from the same campaign and seven external stores. Distributed 1~KiB c16 reads are
+\N{rd.x.dist_rd_p50}/\N{rd.x.dist_rd_p99}~\us\ p50/p99 with interrupts, above Valkey RDMA
+(\N{rd.x.valkey_rdma_rd_p50}/\N{rd.x.valkey_rdma_rd_p99}~\us) and Valkey TCP
+(\N{rd.x.valkey_tcp_rd_p50}/\N{rd.x.valkey_tcp_rd_p99}~\us) and below the five slower stores
+(\N{rd.x.other_rd_p50_min}--\N{rd.x.other_rd_p50_max}~\us\ p50). Polling lowers the median to
+\N{rd.x.poll_rd_p50}~\us\ and raises p99 to \N{rd.x.poll_rd_p99}~\us. Native reads are
+\N{x.nat.read_c16.p50}/\N{x.nat.read_c16.p99}~\us. Distributed c16 puts are
+\N{rd.x.dist_wr_p50}/\N{rd.x.dist_wr_p99}~\us\ p50/p99, below Valkey RDMA
+(\N{rd.x.valkey_rdma_wr_p50}/\N{rd.x.valkey_rdma_wr_p99}) and Valkey TCP
+(\N{rd.x.valkey_tcp_wr_p50}/\N{rd.x.valkey_tcp_wr_p99}); their p99 is lower than every external store,
+including Garnet's \N{rd.x.garnet_wr_p99_ms}~ms, and Garnet's \N{rd.x.garnet_wr_p50}~\us\ is the one lower
+p50. Native puts are \N{x.nat.put_c16.p50}/\N{x.nat.put_c16.p99}~\us\ at c16.
+
+The 32-key distributed read is \N{rd.x.dist_gm_p50}/\N{rd.x.dist_gm_p99}~\us\ p50/p99, above Valkey RDMA and
+Valkey TCP and below the other five stores (\N{rd.x.other_gm_p50_min}--\N{rd.x.other_gm_p50_max}~\us); native
+is \N{rd.x.nat_gm_p50}/\N{rd.x.nat_gm_p99}~\us. The acknowledgement contracts differ as the table
+lists: page-cache acknowledgement for Tidehunter, AOF always for Valkey, AOF commit wait for Garnet, RocksDB
+WAL sync for Kvrocks, and unverified device \texttt{fsync} for Cassandra, TiKV and FoundationDB. The 1~KiB c1
+and 64~KiB c16 external cells are medians over 2--6 GCP runs from other fleets and days; the 1~KiB c16
+external cells are from a 3 November 2026 same-fleet run with five storage hosts and 4{,}096 keys. The
+distributed row is one owner, 4.19~M keys in page cache, one repetition, revision \texttt{99345407}; native c1
+and c16 cells are the matching cells of the same diagnostic study. Scalar-read p50 is flat over 1/2/5 owners
+(\N{own.p50_w1}/\N{own.p50_w2}/\N{own.p50_w3}~\us), so one owner is representative for the scalar median; rate
+and p99 are not flat (Section~\ref{sec:conc}). The 64~KiB c16 put cell is empty because it was not measured
+for the current engine. The distributed row represents one topology and one campaign, not a general store
+ranking. Figure~\ref{fig:cross-store} draws the 1~KiB c16 reads and writes with their contract labels.
 
 \begin{table}[tbp]\centering\footnotesize\fitinput{tab-stores.tex}
-\caption{API p50/p99 in \us\ (64~KiB column: p50 only). Distributed Tidehunter\textsuperscript{a}:
-current engine, kernel NVMe-oF over RDMA, leased writes, page-cache acknowledgement, one owner,
-4.19~M keys in page cache, one repetition, revision \texttt{99345407}. Native
-Tidehunter\textsuperscript{b}: matching cells of the same campaign (c1/c16), no coordinator or
-network hop. External stores: 1~KiB c16 from the 3 November 2026 same-fleet GCP run (five storage
-hosts, 4{,}096 keys); 1~KiB c1 and 64~KiB c16 medians over 2--6 GCP runs (10 November 2026
-brief, Tables 34/42). Contracts are those recorded for each store; the columns are not
-durability-equivalent. Empty cells were not measured for the current engine. Polled distributed
-1~KiB c16 read is \N{x.diag.read_c16.polled_read_p50}/\N{x.diag.read_c16.polled_read_p99}~\us.
-Values: \src{data/cross-1kib.csv}, \src{data/cross-c1.csv}, \src{data/cross-64k.csv},
-\src{data/cross-diag1.csv}, \src{data/cross-native.csv}.}
+\caption{API p50/p99 in \us\ (64~KiB column: p50 only). Distributed Tidehunter\textsuperscript{a}: current
+engine, kernel NVMe-oF over RDMA, leased writes, page-cache acknowledgement, one owner, 4.19~M keys in page
+cache, one repetition, revision \texttt{99345407}. Native Tidehunter\textsuperscript{b}: matching cells of
+the same campaign (c1/c16), no coordinator or network hop. External stores: 1~KiB c16 from the 3 November
+2026 same-fleet GCP run (five storage hosts, 4{,}096 keys); 1~KiB c1 and 64~KiB c16 medians over 2--6 GCP
+runs (10 November 2026 brief, Tables 34/42). Contracts are those recorded for each store; the columns are not
+durability-equivalent. Empty cells were not measured for the current engine. Polled distributed 1~KiB c16
+read is \N{x.diag.read_c16.polled_read_p50}/\N{x.diag.read_c16.polled_read_p99}~\us. Distributed writes have
+the lowest p99 in the field.}
 \label{tab:stores}
 \end{table}
+
+\begin{figure}[tbp]\centering
+\includegraphics[width=\linewidth]{figures/cross-store.pdf}
+\caption{1~KiB c16 reads (a) and writes (b) with each store's recorded acknowledgement contract. Circles mark
+p50 and triangles mark p99 on a logarithmic time axis; each row connects its p50 and p99. Distributed
+Tidehunter is shown with interrupt and polled completions, native Tidehunter with the matching cells. The
+contract labels show why the chart is not a durability-equivalence ranking; the exact p50/p99 values are in
+Table~\ref{tab:stores}.}
+\label{fig:cross-store}
+\end{figure}

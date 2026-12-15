@@ -46,18 +46,18 @@ This project extends that WAL-as-values architecture across multiple machines.
 \subsection{System overview}\label{sec:overview}
 Single-node Tidehunter acknowledges a write as soon as it enters the operating system's page cache and
 syncs completed 128~MiB log segments to disk in the background; a machine crash can lose the most recent
-unsynced writes. Distributed Tidehunter uses the same \textbf{page-cache acknowledgement} contract: a
-write returns once the complete batch is appended to the configured owner Value WAL in the owner page
-cache (RF1, no replication). No reply waits for an \texttt{fsync} at this tier, and no result in this report
-is a durability claim.
+unsynced writes. Distributed Tidehunter uses the same page-cache acknowledgement contract defined in
+Section~\ref{sec:intro}: a write returns once the complete batch is appended to the configured owner
+Value WAL in the owner page cache (RF1, no replication). No reply waits for an \texttt{fsync} at this tier,
+and no result in this report is a durability claim.
 
 To scale storage capacity and SSD bandwidth beyond one host, Distributed Tidehunter separates indexing and
-ordering from value storage across two roles:
+ordering from value storage across the two roles introduced in Section~\ref{sec:intro}:
 \begin{itemize}
-\item The \textbf{coordinator} serves reads and writes from application threads (callers). It orders
+\item The coordinator serves reads and writes from application threads. It orders
   writes, assigns each batch a logical version, and maintains the index mapping every key to its value's
   physical location.
-\item \textbf{Storage owners} hold the values. Each owner maintains an append-only Value WAL on its local
+\item Owners hold the values. Each owner maintains an append-only Value WAL on its local
   SSD to store values and support recovery after a restart. Each write batch is placed on a single owner
   rather than replicated across multiple copies.
 \end{itemize}

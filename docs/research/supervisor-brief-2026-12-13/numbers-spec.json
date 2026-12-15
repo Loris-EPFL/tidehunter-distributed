@@ -11360,6 +11360,373 @@
       "fmt": "{:.1f}"
     },
     {
+      "file": "cross-diag1.csv",
+      "where": {
+        "cell": "read_c16",
+        "mode": "interrupt"
+      },
+      "where_in": {},
+      "cols": [
+        "p50_us"
+      ],
+      "agg": "first",
+      "fmt": "{:.0f}",
+      "key": "rd.x.dist_rd_p50"
+    },
+    {
+      "file": "cross-diag1.csv",
+      "where": {
+        "cell": "read_c16",
+        "mode": "interrupt"
+      },
+      "where_in": {},
+      "cols": [
+        "p99_us"
+      ],
+      "agg": "first",
+      "fmt": "{:.0f}",
+      "key": "rd.x.dist_rd_p99"
+    },
+    {
+      "file": "cross-diag1.csv",
+      "where": {
+        "cell": "read_c16",
+        "mode": "polled"
+      },
+      "where_in": {},
+      "cols": [
+        "p50_us"
+      ],
+      "agg": "first",
+      "fmt": "{:.0f}",
+      "key": "rd.x.poll_rd_p50"
+    },
+    {
+      "file": "cross-diag1.csv",
+      "where": {
+        "cell": "read_c16",
+        "mode": "polled"
+      },
+      "where_in": {},
+      "cols": [
+        "p99_us"
+      ],
+      "agg": "first",
+      "fmt": "{:.0f}",
+      "key": "rd.x.poll_rd_p99"
+    },
+    {
+      "file": "cross-1kib.csv",
+      "where": {
+        "store": "valkey_rdma",
+        "profile": "read"
+      },
+      "where_in": {},
+      "cols": [
+        "p50_us"
+      ],
+      "agg": "first",
+      "fmt": "{:.0f}",
+      "key": "rd.x.valkey_rdma_rd_p50"
+    },
+    {
+      "file": "cross-1kib.csv",
+      "where": {
+        "store": "valkey_rdma",
+        "profile": "read"
+      },
+      "where_in": {},
+      "cols": [
+        "p99_us"
+      ],
+      "agg": "first",
+      "fmt": "{:.0f}",
+      "key": "rd.x.valkey_rdma_rd_p99"
+    },
+    {
+      "file": "cross-1kib.csv",
+      "where": {
+        "store": "valkey_tcp",
+        "profile": "read"
+      },
+      "where_in": {},
+      "cols": [
+        "p50_us"
+      ],
+      "agg": "first",
+      "fmt": "{:.0f}",
+      "key": "rd.x.valkey_tcp_rd_p50"
+    },
+    {
+      "file": "cross-1kib.csv",
+      "where": {
+        "store": "valkey_tcp",
+        "profile": "read"
+      },
+      "where_in": {},
+      "cols": [
+        "p99_us"
+      ],
+      "agg": "first",
+      "fmt": "{:.0f}",
+      "key": "rd.x.valkey_tcp_rd_p99"
+    },
+    {
+      "file": "cross-1kib.csv",
+      "where": {},
+      "where_in": {
+        "store": [
+          "garnet",
+          "kvrocks",
+          "cassandra",
+          "tikv",
+          "foundationdb"
+        ],
+        "profile": [
+          "read"
+        ]
+      },
+      "cols": [
+        "p50_us"
+      ],
+      "agg": "min",
+      "fmt": "{:.0f}",
+      "key": "rd.x.other_rd_p50_min"
+    },
+    {
+      "file": "cross-1kib.csv",
+      "where": {},
+      "where_in": {
+        "store": [
+          "garnet",
+          "kvrocks",
+          "cassandra",
+          "tikv",
+          "foundationdb"
+        ],
+        "profile": [
+          "read"
+        ]
+      },
+      "cols": [
+        "p50_us"
+      ],
+      "agg": "max",
+      "fmt": "{:.0f}",
+      "key": "rd.x.other_rd_p50_max"
+    },
+    {
+      "file": "cross-diag1.csv",
+      "where": {
+        "cell": "put_c16",
+        "mode": "interrupt"
+      },
+      "where_in": {},
+      "cols": [
+        "p50_us"
+      ],
+      "agg": "first",
+      "fmt": "{:.0f}",
+      "key": "rd.x.dist_wr_p50"
+    },
+    {
+      "file": "cross-diag1.csv",
+      "where": {
+        "cell": "put_c16",
+        "mode": "interrupt"
+      },
+      "where_in": {},
+      "cols": [
+        "p99_us"
+      ],
+      "agg": "first",
+      "fmt": "{:.0f}",
+      "key": "rd.x.dist_wr_p99"
+    },
+    {
+      "file": "cross-1kib.csv",
+      "where": {
+        "store": "valkey_rdma",
+        "profile": "put"
+      },
+      "where_in": {},
+      "cols": [
+        "p50_us"
+      ],
+      "agg": "first",
+      "fmt": "{:.0f}",
+      "key": "rd.x.valkey_rdma_wr_p50"
+    },
+    {
+      "file": "cross-1kib.csv",
+      "where": {
+        "store": "valkey_rdma",
+        "profile": "put"
+      },
+      "where_in": {},
+      "cols": [
+        "p99_us"
+      ],
+      "agg": "first",
+      "fmt": "{:.0f}",
+      "key": "rd.x.valkey_rdma_wr_p99"
+    },
+    {
+      "file": "cross-1kib.csv",
+      "where": {
+        "store": "valkey_tcp",
+        "profile": "put"
+      },
+      "where_in": {},
+      "cols": [
+        "p50_us"
+      ],
+      "agg": "first",
+      "fmt": "{:.0f}",
+      "key": "rd.x.valkey_tcp_wr_p50"
+    },
+    {
+      "file": "cross-1kib.csv",
+      "where": {
+        "store": "valkey_tcp",
+        "profile": "put"
+      },
+      "where_in": {},
+      "cols": [
+        "p99_us"
+      ],
+      "agg": "first",
+      "fmt": "{:.0f}",
+      "key": "rd.x.valkey_tcp_wr_p99"
+    },
+    {
+      "file": "cross-1kib.csv",
+      "where": {
+        "store": "garnet",
+        "profile": "put"
+      },
+      "where_in": {},
+      "cols": [
+        "p50_us"
+      ],
+      "agg": "first",
+      "fmt": "{:.0f}",
+      "key": "rd.x.garnet_wr_p50"
+    },
+    {
+      "file": "cross-1kib.csv",
+      "where": {
+        "store": "garnet",
+        "profile": "put"
+      },
+      "where_in": {},
+      "cols": [
+        "p99_us"
+      ],
+      "agg": "first",
+      "fmt": "{:.1f}",
+      "key": "rd.x.garnet_wr_p99_ms",
+      "scale": 0.001
+    },
+    {
+      "file": "cross-diag1.csv",
+      "where": {
+        "cell": "get_many_c16",
+        "mode": "interrupt"
+      },
+      "where_in": {},
+      "cols": [
+        "p50_us"
+      ],
+      "agg": "first",
+      "fmt": "{:.0f}",
+      "key": "rd.x.dist_gm_p50"
+    },
+    {
+      "file": "cross-diag1.csv",
+      "where": {
+        "cell": "get_many_c16",
+        "mode": "interrupt"
+      },
+      "where_in": {},
+      "cols": [
+        "p99_us"
+      ],
+      "agg": "first",
+      "fmt": "{:.0f}",
+      "key": "rd.x.dist_gm_p99"
+    },
+    {
+      "file": "cross-1kib.csv",
+      "where": {},
+      "where_in": {
+        "store": [
+          "garnet",
+          "kvrocks",
+          "cassandra",
+          "tikv",
+          "foundationdb"
+        ],
+        "profile": [
+          "get_many"
+        ]
+      },
+      "cols": [
+        "p50_us"
+      ],
+      "agg": "min",
+      "fmt": "{:.0f}",
+      "key": "rd.x.other_gm_p50_min"
+    },
+    {
+      "file": "cross-1kib.csv",
+      "where": {},
+      "where_in": {
+        "store": [
+          "garnet",
+          "kvrocks",
+          "cassandra",
+          "tikv",
+          "foundationdb"
+        ],
+        "profile": [
+          "get_many"
+        ]
+      },
+      "cols": [
+        "p50_us"
+      ],
+      "agg": "max",
+      "fmt": "{:.0f}",
+      "key": "rd.x.other_gm_p50_max"
+    },
+    {
+      "file": "cross-native.csv",
+      "where": {
+        "cell": "get_many_c16"
+      },
+      "where_in": {},
+      "cols": [
+        "native_p50"
+      ],
+      "agg": "first",
+      "fmt": "{:.0f}",
+      "key": "rd.x.nat_gm_p50"
+    },
+    {
+      "file": "cross-native.csv",
+      "where": {
+        "cell": "get_many_c16"
+      },
+      "where_in": {},
+      "cols": [
+        "native_p99"
+      ],
+      "agg": "first",
+      "fmt": "{:.0f}",
+      "key": "rd.x.nat_gm_p99"
+    },
+    {
       "key": "packrun.cycles",
       "file": "pack-rehearsal.csv",
       "where": {},
@@ -11575,6 +11942,4980 @@
       "agg": "first",
       "fmt": "{:.0f}",
       "group": true
+    },
+    {
+      "key": "packnat.fill_4k_k",
+      "file": "pack-native.csv",
+      "where": {
+        "value_size": 4096,
+        "workload": "read-c16"
+      },
+      "where_in": {},
+      "cols": [
+        "fill_ops_per_second"
+      ],
+      "agg": "first",
+      "fmt": "{:.0f}",
+      "scale": 0.001
+    },
+    {
+      "key": "packnat.fill_16k_k",
+      "file": "pack-native.csv",
+      "where": {
+        "value_size": 16384,
+        "workload": "read-c16"
+      },
+      "where_in": {},
+      "cols": [
+        "fill_ops_per_second"
+      ],
+      "agg": "first",
+      "fmt": "{:.0f}",
+      "scale": 0.001
+    },
+    {
+      "key": "packnat.read4k_c64_k",
+      "file": "pack-native.csv",
+      "where": {
+        "value_size": 4096,
+        "workload": "read-c64"
+      },
+      "where_in": {},
+      "cols": [
+        "ops_per_second"
+      ],
+      "agg": "first",
+      "fmt": "{:.0f}",
+      "scale": 0.001
+    },
+    {
+      "key": "packnat.write4k_c64_k",
+      "file": "pack-native.csv",
+      "where": {
+        "value_size": 4096,
+        "workload": "write-c64"
+      },
+      "where_in": {},
+      "cols": [
+        "ops_per_second"
+      ],
+      "agg": "first",
+      "fmt": "{:.0f}",
+      "scale": 0.001
+    },
+    {
+      "key": "packnat.mix4k_c16_k",
+      "file": "pack-native.csv",
+      "where": {
+        "value_size": 4096,
+        "workload": "mix50-c16"
+      },
+      "where_in": {},
+      "cols": [
+        "ops_per_second"
+      ],
+      "agg": "first",
+      "fmt": "{:.0f}",
+      "scale": 0.001
+    },
+    {
+      "key": "packnat.read4k_c64_p50",
+      "file": "pack-native.csv",
+      "where": {
+        "value_size": 4096,
+        "workload": "read-c64"
+      },
+      "where_in": {},
+      "cols": [
+        "p50_us"
+      ],
+      "agg": "first",
+      "fmt": "{:.0f}"
+    },
+    {
+      "key": "packnat.read4k_c64_p99",
+      "file": "pack-native.csv",
+      "where": {
+        "value_size": 4096,
+        "workload": "read-c64"
+      },
+      "where_in": {},
+      "cols": [
+        "p99_us"
+      ],
+      "agg": "first",
+      "fmt": "{:.0f}"
+    },
+    {
+      "key": "packnat.write4k_c64_p50",
+      "file": "pack-native.csv",
+      "where": {
+        "value_size": 4096,
+        "workload": "write-c64"
+      },
+      "where_in": {},
+      "cols": [
+        "p50_us"
+      ],
+      "agg": "first",
+      "fmt": "{:.0f}"
+    },
+    {
+      "key": "packnat.write4k_c64_p99",
+      "file": "pack-native.csv",
+      "where": {
+        "value_size": 4096,
+        "workload": "write-c64"
+      },
+      "where_in": {},
+      "cols": [
+        "p99_us"
+      ],
+      "agg": "first",
+      "fmt": "{:.0f}"
+    },
+    {
+      "key": "packnat.mix4k_c16_p50",
+      "file": "pack-native.csv",
+      "where": {
+        "value_size": 4096,
+        "workload": "mix50-c16"
+      },
+      "where_in": {},
+      "cols": [
+        "p50_us"
+      ],
+      "agg": "first",
+      "fmt": "{:.0f}"
+    },
+    {
+      "key": "packnat.mix4k_c16_p99",
+      "file": "pack-native.csv",
+      "where": {
+        "value_size": 4096,
+        "workload": "mix50-c16"
+      },
+      "where_in": {},
+      "cols": [
+        "p99_us"
+      ],
+      "agg": "first",
+      "fmt": "{:.0f}"
+    },
+    {
+      "key": "packnat.reopen_4k_min",
+      "file": "pack-native.csv",
+      "where": {
+        "value_size": 4096
+      },
+      "where_in": {},
+      "cols": [
+        "reopen_s"
+      ],
+      "agg": "min",
+      "fmt": "{:.1f}"
+    },
+    {
+      "key": "packnat.reopen_4k_max",
+      "file": "pack-native.csv",
+      "where": {
+        "value_size": 4096
+      },
+      "where_in": {},
+      "cols": [
+        "reopen_s"
+      ],
+      "agg": "max",
+      "fmt": "{:.1f}"
+    },
+    {
+      "key": "packnat.cache_4k_min",
+      "file": "pack-native.csv",
+      "where": {
+        "value_size": 4096
+      },
+      "where_in": {},
+      "cols": [
+        "owner_cache_bytes"
+      ],
+      "agg": "min",
+      "fmt": "{:.1f}",
+      "scale": 1e-09
+    },
+    {
+      "key": "packnat.cache_4k_max",
+      "file": "pack-native.csv",
+      "where": {
+        "value_size": 4096
+      },
+      "where_in": {},
+      "cols": [
+        "owner_cache_bytes"
+      ],
+      "agg": "max",
+      "fmt": "{:.1f}",
+      "scale": 1e-09
+    },
+    {
+      "key": "packnat.cache_16k_min",
+      "file": "pack-native.csv",
+      "where": {
+        "value_size": 16384
+      },
+      "where_in": {},
+      "cols": [
+        "owner_cache_bytes"
+      ],
+      "agg": "min",
+      "fmt": "{:.1f}",
+      "scale": 1e-09
+    },
+    {
+      "key": "packnat.cache_16k_max",
+      "file": "pack-native.csv",
+      "where": {
+        "value_size": 16384
+      },
+      "where_in": {},
+      "cols": [
+        "owner_cache_bytes"
+      ],
+      "agg": "max",
+      "fmt": "{:.1f}",
+      "scale": 1e-09
+    },
+    {
+      "key": "packnat.hit_16k_min",
+      "file": "pack-native.csv",
+      "where": {
+        "value_size": 16384
+      },
+      "where_in": {
+        "workload": [
+          "read-c16",
+          "read-c64"
+        ]
+      },
+      "cols": [
+        "owner_hit_ratio"
+      ],
+      "agg": "min",
+      "fmt": "{:.2f}"
+    },
+    {
+      "key": "packnat.hit_16k_max",
+      "file": "pack-native.csv",
+      "where": {
+        "value_size": 16384
+      },
+      "where_in": {
+        "workload": [
+          "read-c16",
+          "read-c64"
+        ]
+      },
+      "cols": [
+        "owner_hit_ratio"
+      ],
+      "agg": "max",
+      "fmt": "{:.2f}"
+    },
+    {
+      "key": "packnat.footprint_4k",
+      "file": "pack-native.csv",
+      "where": {
+        "value_size": 4096,
+        "workload": "write-c64"
+      },
+      "where_in": {},
+      "cols": [
+        "owner_footprint_bpb"
+      ],
+      "agg": "first",
+      "fmt": "{:.3f}"
+    },
+    {
+      "key": "packnat.footprint_16k",
+      "file": "pack-native.csv",
+      "where": {
+        "value_size": 16384,
+        "workload": "write-c64"
+      },
+      "where_in": {},
+      "cols": [
+        "owner_footprint_bpb"
+      ],
+      "agg": "first",
+      "fmt": "{:.3f}"
+    },
+    {
+      "key": "packnat.read16k_c64_k",
+      "file": "pack-native.csv",
+      "where": {
+        "value_size": 16384,
+        "workload": "read-c64"
+      },
+      "where_in": {},
+      "cols": [
+        "ops_per_second"
+      ],
+      "agg": "first",
+      "fmt": "{:.0f}",
+      "scale": 0.001
+    },
+    {
+      "file": "q1-rate.csv",
+      "where": {
+        "workload": "read-uniform"
+      },
+      "where_in": {
+        "b": [
+          64,
+          512,
+          1024
+        ]
+      },
+      "cols": [
+        "ratio_o1",
+        "ratio_o2",
+        "ratio_o5"
+      ],
+      "agg": "min",
+      "fmt": "{:.1f}",
+      "key": "rd.q1.read_ratio_min"
+    },
+    {
+      "file": "q1-rate.csv",
+      "where": {
+        "workload": "read-uniform"
+      },
+      "where_in": {
+        "b": [
+          64,
+          512,
+          1024
+        ]
+      },
+      "cols": [
+        "ratio_o1",
+        "ratio_o2",
+        "ratio_o5"
+      ],
+      "agg": "max",
+      "fmt": "{:.1f}",
+      "key": "rd.q1.read_ratio_max"
+    },
+    {
+      "file": "q1-rate.csv",
+      "where": {
+        "workload": "put-new"
+      },
+      "where_in": {},
+      "cols": [
+        "ratio_o1",
+        "ratio_o2",
+        "ratio_o5"
+      ],
+      "agg": "min",
+      "fmt": "{:.1f}",
+      "key": "rd.q1.put_ratio_min"
+    },
+    {
+      "file": "q1-rate.csv",
+      "where": {
+        "workload": "put-new"
+      },
+      "where_in": {},
+      "cols": [
+        "ratio_o1",
+        "ratio_o2",
+        "ratio_o5"
+      ],
+      "agg": "max",
+      "fmt": "{:.1f}",
+      "key": "rd.q1.put_ratio_max"
+    },
+    {
+      "file": "q1-rate.csv",
+      "where": {
+        "workload": "read-uniform",
+        "b": 8192
+      },
+      "where_in": {},
+      "cols": [
+        "ratio_o1",
+        "ratio_o2",
+        "ratio_o5"
+      ],
+      "agg": "min",
+      "fmt": "{:.1f}",
+      "key": "rd.q1.read8_ratio_min"
+    },
+    {
+      "file": "q1-rate.csv",
+      "where": {
+        "workload": "read-uniform",
+        "b": 8192
+      },
+      "where_in": {},
+      "cols": [
+        "ratio_o1",
+        "ratio_o2",
+        "ratio_o5"
+      ],
+      "agg": "max",
+      "fmt": "{:.1f}",
+      "key": "rd.q1.read8_ratio_max"
+    },
+    {
+      "file": "q1-latency.csv",
+      "where": {
+        "workload": "read-uniform"
+      },
+      "where_in": {
+        "b": [
+          64,
+          512,
+          1024
+        ]
+      },
+      "cols": [
+        "nat_o1_p50",
+        "nat_o2_p50",
+        "nat_o5_p50"
+      ],
+      "agg": "min",
+      "fmt": "{:.1f}",
+      "key": "rd.q1.nat_read_p50_min"
+    },
+    {
+      "file": "q1-latency.csv",
+      "where": {
+        "workload": "read-uniform"
+      },
+      "where_in": {
+        "b": [
+          64,
+          512,
+          1024
+        ]
+      },
+      "cols": [
+        "nat_o1_p50",
+        "nat_o2_p50",
+        "nat_o5_p50"
+      ],
+      "agg": "max",
+      "fmt": "{:.1f}",
+      "key": "rd.q1.nat_read_p50_max"
+    },
+    {
+      "file": "q1-latency.csv",
+      "where": {
+        "workload": "read-uniform"
+      },
+      "where_in": {
+        "b": [
+          64,
+          512,
+          1024
+        ]
+      },
+      "cols": [
+        "dist_o1_p50",
+        "dist_o2_p50",
+        "dist_o5_p50"
+      ],
+      "agg": "min",
+      "fmt": "{:.0f}",
+      "key": "rd.q1.dist_read_p50_min"
+    },
+    {
+      "file": "q1-latency.csv",
+      "where": {
+        "workload": "read-uniform"
+      },
+      "where_in": {
+        "b": [
+          64,
+          512,
+          1024
+        ]
+      },
+      "cols": [
+        "dist_o1_p50",
+        "dist_o2_p50",
+        "dist_o5_p50"
+      ],
+      "agg": "max",
+      "fmt": "{:.0f}",
+      "key": "rd.q1.dist_read_p50_max"
+    },
+    {
+      "file": "q1-latency.csv",
+      "where": {},
+      "where_in": {
+        "workload": [
+          "read-uniform",
+          "read-zipf"
+        ],
+        "b": [
+          64,
+          512,
+          1024
+        ]
+      },
+      "cols": [
+        "dist_o2_p99",
+        "dist_o5_p99"
+      ],
+      "agg": "min",
+      "fmt": "{:.0f}",
+      "key": "rd.q1.dist_read_p99_2o_min"
+    },
+    {
+      "file": "q1-latency.csv",
+      "where": {},
+      "where_in": {
+        "workload": [
+          "read-uniform",
+          "read-zipf"
+        ],
+        "b": [
+          64,
+          512,
+          1024
+        ]
+      },
+      "cols": [
+        "dist_o2_p99",
+        "dist_o5_p99"
+      ],
+      "agg": "max",
+      "fmt": "{:.0f}",
+      "key": "rd.q1.dist_read_p99_2o_max"
+    },
+    {
+      "file": "q1-latency.csv",
+      "where": {},
+      "where_in": {
+        "workload": [
+          "read-uniform",
+          "read-zipf"
+        ],
+        "b": [
+          64,
+          512,
+          1024
+        ]
+      },
+      "cols": [
+        "dist_o1_p99"
+      ],
+      "agg": "min",
+      "fmt": "{:.0f}",
+      "key": "rd.q1.dist_read_p99_1o_min"
+    },
+    {
+      "file": "q1-latency.csv",
+      "where": {},
+      "where_in": {
+        "workload": [
+          "read-uniform",
+          "read-zipf"
+        ],
+        "b": [
+          64,
+          512,
+          1024
+        ]
+      },
+      "cols": [
+        "dist_o1_p99"
+      ],
+      "agg": "max",
+      "fmt": "{:.0f}",
+      "key": "rd.q1.dist_read_p99_1o_max"
+    },
+    {
+      "file": "q1-latency.csv",
+      "where": {
+        "workload": "read-uniform",
+        "b": 8192
+      },
+      "where_in": {},
+      "cols": [
+        "nat_o1_p50",
+        "nat_o2_p50",
+        "nat_o5_p50"
+      ],
+      "agg": "min",
+      "fmt": "{:.1f}",
+      "key": "rd.q1.nat_read8_p50_min"
+    },
+    {
+      "file": "q1-latency.csv",
+      "where": {
+        "workload": "read-uniform",
+        "b": 8192
+      },
+      "where_in": {},
+      "cols": [
+        "nat_o1_p50",
+        "nat_o2_p50",
+        "nat_o5_p50"
+      ],
+      "agg": "max",
+      "fmt": "{:.1f}",
+      "key": "rd.q1.nat_read8_p50_max"
+    },
+    {
+      "file": "q1-latency.csv",
+      "where": {
+        "workload": "read-uniform",
+        "b": 8192
+      },
+      "where_in": {},
+      "cols": [
+        "dist_o1_p50",
+        "dist_o2_p50",
+        "dist_o5_p50"
+      ],
+      "agg": "min",
+      "fmt": "{:.0f}",
+      "key": "rd.q1.dist_read8_p50_min"
+    },
+    {
+      "file": "q1-latency.csv",
+      "where": {
+        "workload": "read-uniform",
+        "b": 8192
+      },
+      "where_in": {},
+      "cols": [
+        "dist_o1_p50",
+        "dist_o2_p50",
+        "dist_o5_p50"
+      ],
+      "agg": "max",
+      "fmt": "{:.0f}",
+      "key": "rd.q1.dist_read8_p50_max"
+    },
+    {
+      "file": "q1-latency.csv",
+      "where": {
+        "workload": "put-new"
+      },
+      "where_in": {
+        "b": [
+          64,
+          512,
+          1024
+        ]
+      },
+      "cols": [
+        "dist_o1_p50",
+        "dist_o2_p50",
+        "dist_o5_p50"
+      ],
+      "agg": "min",
+      "fmt": "{:.0f}",
+      "key": "rd.q1.dist_put_p50_min"
+    },
+    {
+      "file": "q1-latency.csv",
+      "where": {
+        "workload": "put-new"
+      },
+      "where_in": {
+        "b": [
+          64,
+          512,
+          1024
+        ]
+      },
+      "cols": [
+        "dist_o1_p50",
+        "dist_o2_p50",
+        "dist_o5_p50"
+      ],
+      "agg": "max",
+      "fmt": "{:.0f}",
+      "key": "rd.q1.dist_put_p50_max"
+    },
+    {
+      "file": "q1-latency.csv",
+      "where": {
+        "workload": "put-new",
+        "b": 8192
+      },
+      "where_in": {},
+      "cols": [
+        "nat_o1_p50",
+        "nat_o2_p50",
+        "nat_o5_p50"
+      ],
+      "agg": "min",
+      "fmt": "{:.1f}",
+      "key": "rd.q1.nat_put8_p50_min"
+    },
+    {
+      "file": "q1-latency.csv",
+      "where": {
+        "workload": "put-new",
+        "b": 8192
+      },
+      "where_in": {},
+      "cols": [
+        "nat_o1_p50",
+        "nat_o2_p50",
+        "nat_o5_p50"
+      ],
+      "agg": "max",
+      "fmt": "{:.1f}",
+      "key": "rd.q1.nat_put8_p50_max"
+    },
+    {
+      "file": "q1-latency.csv",
+      "where": {
+        "workload": "put-new",
+        "b": 8192
+      },
+      "where_in": {},
+      "cols": [
+        "dist_o1_p50",
+        "dist_o2_p50",
+        "dist_o5_p50"
+      ],
+      "agg": "min",
+      "fmt": "{:.0f}",
+      "key": "rd.q1.dist_put8_p50_min"
+    },
+    {
+      "file": "q1-latency.csv",
+      "where": {
+        "workload": "put-new",
+        "b": 8192
+      },
+      "where_in": {},
+      "cols": [
+        "dist_o1_p50",
+        "dist_o2_p50",
+        "dist_o5_p50"
+      ],
+      "agg": "max",
+      "fmt": "{:.0f}",
+      "key": "rd.q1.dist_put8_p50_max"
+    },
+    {
+      "file": "q1-rate.csv",
+      "where": {
+        "workload": "get_many-32"
+      },
+      "where_in": {},
+      "cols": [
+        "ratio_o1",
+        "ratio_o2",
+        "ratio_o5"
+      ],
+      "agg": "min",
+      "fmt": "{:.1f}",
+      "key": "rd.q1.getmany_ratio_min"
+    },
+    {
+      "file": "q1-rate.csv",
+      "where": {
+        "workload": "get_many-32"
+      },
+      "where_in": {},
+      "cols": [
+        "ratio_o1",
+        "ratio_o2",
+        "ratio_o5"
+      ],
+      "agg": "max",
+      "fmt": "{:.1f}",
+      "key": "rd.q1.getmany_ratio_max"
+    },
+    {
+      "file": "q1-latency.csv",
+      "where": {
+        "workload": "get_many-32",
+        "b": 1024
+      },
+      "where_in": {},
+      "cols": [
+        "nat_o1_p50"
+      ],
+      "agg": "first",
+      "fmt": "{:.0f}",
+      "key": "rd.q1.nat_getmany_p50_1k"
+    },
+    {
+      "file": "q1-latency.csv",
+      "where": {
+        "workload": "get_many-32",
+        "b": 1024
+      },
+      "where_in": {},
+      "cols": [
+        "dist_o1_p50"
+      ],
+      "agg": "first",
+      "fmt": "{:.0f}",
+      "key": "rd.q1.dist_getmany_p50_1k_o1"
+    },
+    {
+      "file": "q1-latency.csv",
+      "where": {
+        "workload": "get_many-32",
+        "b": 1024
+      },
+      "where_in": {},
+      "cols": [
+        "dist_o5_p50"
+      ],
+      "agg": "first",
+      "fmt": "{:.0f}",
+      "key": "rd.q1.dist_getmany_p50_1k_o5"
+    },
+    {
+      "file": "q1-rate.csv",
+      "where": {
+        "workload": "get_many-32",
+        "b": 1024
+      },
+      "where_in": {},
+      "cols": [
+        "nat_o1"
+      ],
+      "agg": "first",
+      "fmt": "{:.0f}",
+      "key": "rd.q1.nat_getmany_calls_1k_k",
+      "scale": 0.001
+    },
+    {
+      "file": "q1-rate.csv",
+      "where": {
+        "workload": "get_many-32",
+        "b": 1024
+      },
+      "where_in": {},
+      "cols": [
+        "dist_o1"
+      ],
+      "agg": "first",
+      "fmt": "{:.1f}",
+      "key": "rd.q1.dist_getmany_calls_1k_o1_k",
+      "scale": 0.001
+    },
+    {
+      "file": "q1-rate.csv",
+      "where": {
+        "workload": "get_many-32",
+        "b": 1024
+      },
+      "where_in": {},
+      "cols": [
+        "dist_o5"
+      ],
+      "agg": "first",
+      "fmt": "{:.1f}",
+      "key": "rd.q1.dist_getmany_calls_1k_o3_k",
+      "scale": 0.001
+    },
+    {
+      "file": "owner-memory.csv",
+      "where": {
+        "owners": 1
+      },
+      "where_in": {},
+      "cols": [
+        "dev_low"
+      ],
+      "agg": "first",
+      "fmt": "{:.0f}",
+      "key": "rd.own.dev_w1_min_pct",
+      "scale": 100
+    },
+    {
+      "file": "owner-memory.csv",
+      "where": {
+        "owners": 1
+      },
+      "where_in": {},
+      "cols": [
+        "dev_high"
+      ],
+      "agg": "first",
+      "fmt": "{:.0f}",
+      "key": "rd.own.dev_w1_max_pct",
+      "scale": 100
+    },
+    {
+      "file": "gap-decomposition.csv",
+      "where": {
+        "op": "read-uniform",
+        "value_b": 64,
+        "owners": 5
+      },
+      "where_in": {},
+      "cols": [
+        "api_mean"
+      ],
+      "agg": "first",
+      "fmt": "{:.0f}",
+      "key": "rd.gap.read_api_5o"
+    },
+    {
+      "file": "gap-decomposition.csv",
+      "where": {
+        "op": "read-uniform",
+        "value_b": 64,
+        "owners": 5
+      },
+      "where_in": {},
+      "cols": [
+        "cq_us"
+      ],
+      "agg": "first",
+      "fmt": "{:.0f}",
+      "key": "rd.gap.read_cq_5o"
+    },
+    {
+      "file": "gap-decomposition.csv",
+      "where": {
+        "op": "read-uniform",
+        "value_b": 64,
+        "owners": 5
+      },
+      "where_in": {},
+      "cols": [
+        "client_us"
+      ],
+      "agg": "first",
+      "fmt": "{:.1f}",
+      "key": "rd.gap.read_client_5o"
+    },
+    {
+      "file": "gap-decomposition.csv",
+      "where": {
+        "op": "read-uniform",
+        "value_b": 64,
+        "owners": 1
+      },
+      "where_in": {},
+      "cols": [
+        "api_mean"
+      ],
+      "agg": "first",
+      "fmt": "{:.0f}",
+      "key": "rd.gap.read_api_1o"
+    },
+    {
+      "file": "gap-decomposition.csv",
+      "where": {
+        "op": "read-uniform",
+        "value_b": 64,
+        "owners": 1
+      },
+      "where_in": {},
+      "cols": [
+        "cq_us"
+      ],
+      "agg": "first",
+      "fmt": "{:.0f}",
+      "key": "rd.gap.read_cq_1o"
+    },
+    {
+      "file": "gap-decomposition.csv",
+      "where": {
+        "op": "read-uniform",
+        "value_b": 64,
+        "owners": 1
+      },
+      "where_in": {},
+      "cols": [
+        "engine_us"
+      ],
+      "agg": "first",
+      "fmt": "{:.1f}",
+      "key": "rd.gap.read_engine_1o"
+    },
+    {
+      "file": "gap-decomposition.csv",
+      "where": {
+        "op": "read-uniform",
+        "value_b": 64,
+        "owners": 5
+      },
+      "where_in": {},
+      "cols": [
+        "engine_us"
+      ],
+      "agg": "first",
+      "fmt": "{:.1f}",
+      "key": "rd.gap.read_engine_5o"
+    },
+    {
+      "file": "gap-decomposition.csv",
+      "where": {
+        "op": "read-uniform",
+        "value_b": 8192,
+        "owners": 5
+      },
+      "where_in": {},
+      "cols": [
+        "api_mean"
+      ],
+      "agg": "first",
+      "fmt": "{:.0f}",
+      "key": "rd.gap.read8_api"
+    },
+    {
+      "file": "gap-decomposition.csv",
+      "where": {
+        "op": "read-uniform",
+        "value_b": 8192,
+        "owners": 5
+      },
+      "where_in": {},
+      "cols": [
+        "cq_us"
+      ],
+      "agg": "first",
+      "fmt": "{:.0f}",
+      "key": "rd.gap.read8_cq"
+    },
+    {
+      "file": "gap-decomposition.csv",
+      "where": {
+        "op": "read-uniform",
+        "value_b": 8192,
+        "owners": 5
+      },
+      "where_in": {},
+      "cols": [
+        "engine_us"
+      ],
+      "agg": "first",
+      "fmt": "{:.1f}",
+      "key": "rd.gap.read8_engine"
+    },
+    {
+      "file": "gap-decomposition.csv",
+      "where": {
+        "op": "q6-get",
+        "value_b": 1024,
+        "owners": 1
+      },
+      "where_in": {},
+      "cols": [
+        "api_mean"
+      ],
+      "agg": "first",
+      "fmt": "{:.0f}",
+      "key": "rd.gap.q6_api"
+    },
+    {
+      "file": "gap-decomposition.csv",
+      "where": {
+        "op": "q6-get",
+        "value_b": 1024,
+        "owners": 1
+      },
+      "where_in": {},
+      "cols": [
+        "cq_us"
+      ],
+      "agg": "first",
+      "fmt": "{:.0f}",
+      "key": "rd.gap.q6_cq"
+    },
+    {
+      "file": "gap-decomposition.csv",
+      "where": {
+        "op": "q6-get",
+        "value_b": 1024,
+        "owners": 1
+      },
+      "where_in": {},
+      "cols": [
+        "engine_us"
+      ],
+      "agg": "first",
+      "fmt": "{:.1f}",
+      "key": "rd.gap.q6_engine"
+    },
+    {
+      "file": "q1-latency.csv",
+      "where": {
+        "workload": "read-uniform",
+        "b": 8192
+      },
+      "where_in": {},
+      "cols": [
+        "nat_o1_p99",
+        "nat_o2_p99",
+        "nat_o5_p99"
+      ],
+      "agg": "max",
+      "fmt": "{:.1f}",
+      "key": "rd.q1.read8_p99_max"
+    },
+    {
+      "file": "gcp-floors.csv",
+      "where": {
+        "pattern": "read",
+        "mode": "interrupt",
+        "qd": 1
+      },
+      "where_in": {},
+      "cols": [
+        "p50_r1"
+      ],
+      "agg": "first",
+      "fmt": "{:.0f}",
+      "key": "rd.fix.floor_read_qd1_int_p50"
+    },
+    {
+      "file": "gcp-floors.csv",
+      "where": {
+        "pattern": "read",
+        "mode": "polled",
+        "qd": 1
+      },
+      "where_in": {},
+      "cols": [
+        "p50_r1",
+        "p50_r2"
+      ],
+      "agg": "min",
+      "fmt": "{:.0f}",
+      "key": "rd.fix.floor_read_qd1_poll_p50"
+    },
+    {
+      "file": "gcp-trace.csv",
+      "where": {
+        "mode": "interrupt"
+      },
+      "where_in": {
+        "rep": [
+          "r1",
+          "r2"
+        ]
+      },
+      "cols": [
+        "target_mean"
+      ],
+      "agg": "min",
+      "fmt": "{:.1f}",
+      "key": "rd.fix.trace_target_lo"
+    },
+    {
+      "file": "gcp-trace.csv",
+      "where": {
+        "mode": "interrupt"
+      },
+      "where_in": {
+        "rep": [
+          "r1",
+          "r2"
+        ]
+      },
+      "cols": [
+        "target_mean"
+      ],
+      "agg": "max",
+      "fmt": "{:.1f}",
+      "key": "rd.fix.trace_target_hi"
+    },
+    {
+      "file": "gcp-trace.csv",
+      "where": {
+        "mode": "interrupt"
+      },
+      "where_in": {
+        "rep": [
+          "r1",
+          "r2"
+        ]
+      },
+      "cols": [
+        "host_mean"
+      ],
+      "agg": "min",
+      "fmt": "{:.0f}",
+      "key": "rd.fix.trace_host_int_lo"
+    },
+    {
+      "file": "gcp-trace.csv",
+      "where": {
+        "mode": "interrupt"
+      },
+      "where_in": {
+        "rep": [
+          "r1",
+          "r2"
+        ]
+      },
+      "cols": [
+        "host_mean"
+      ],
+      "agg": "max",
+      "fmt": "{:.0f}",
+      "key": "rd.fix.trace_host_int_hi"
+    },
+    {
+      "file": "gcp-trace.csv",
+      "where": {
+        "mode": "polled"
+      },
+      "where_in": {
+        "rep": [
+          "r1",
+          "r2"
+        ]
+      },
+      "cols": [
+        "host_mean"
+      ],
+      "agg": "min",
+      "fmt": "{:.0f}",
+      "key": "rd.fix.trace_host_poll_lo"
+    },
+    {
+      "file": "gcp-trace.csv",
+      "where": {
+        "mode": "polled"
+      },
+      "where_in": {
+        "rep": [
+          "r1",
+          "r2"
+        ]
+      },
+      "cols": [
+        "host_mean"
+      ],
+      "agg": "max",
+      "fmt": "{:.0f}",
+      "key": "rd.fix.trace_host_poll_hi"
+    },
+    {
+      "file": "gcp-poll-diag1.csv",
+      "diff": {
+        "pos": {
+          "where": {
+            "cell": "read 1 KiB c1"
+          },
+          "where_in": {},
+          "cols": [
+            "poll_p50"
+          ],
+          "agg": "first",
+          "file": "gcp-poll-diag1.csv"
+        },
+        "neg": {
+          "where": {
+            "pattern": "read",
+            "mode": "polled",
+            "qd": 1
+          },
+          "where_in": {},
+          "cols": [
+            "p50_r2"
+          ],
+          "agg": "first",
+          "file": "gcp-floors.csv"
+        }
+      },
+      "fmt": "{:.1f}",
+      "key": "rd.fix.read_residual_lo"
+    },
+    {
+      "file": "gcp-poll-diag1.csv",
+      "diff": {
+        "pos": {
+          "where": {
+            "cell": "read 1 KiB c1"
+          },
+          "where_in": {},
+          "cols": [
+            "poll_p50"
+          ],
+          "agg": "first",
+          "file": "gcp-poll-diag1.csv"
+        },
+        "neg": {
+          "where": {
+            "pattern": "read",
+            "mode": "polled",
+            "qd": 1
+          },
+          "where_in": {},
+          "cols": [
+            "p50_r1"
+          ],
+          "agg": "first",
+          "file": "gcp-floors.csv"
+        }
+      },
+      "fmt": "{:.1f}",
+      "key": "rd.fix.read_residual_hi"
+    },
+    {
+      "file": "gcp-poll-diag1.csv",
+      "where": {
+        "cell": "put 1 KiB c1"
+      },
+      "where_in": {},
+      "cols": [
+        "int_p50"
+      ],
+      "agg": "first",
+      "fmt": "{:.0f}",
+      "key": "rd.fix.diag_put_p50_int"
+    },
+    {
+      "file": "gcp-poll-diag1.csv",
+      "diff": {
+        "pos": {
+          "where": {
+            "cell": "put 1 KiB c1"
+          },
+          "where_in": {},
+          "cols": [
+            "int_p50"
+          ],
+          "agg": "first",
+          "file": "gcp-poll-diag1.csv"
+        },
+        "neg": {
+          "where": {
+            "pattern": "write",
+            "mode": "interrupt",
+            "qd": 1
+          },
+          "where_in": {},
+          "cols": [
+            "p50_r2"
+          ],
+          "agg": "first",
+          "file": "gcp-floors.csv"
+        }
+      },
+      "fmt": "{:.0f}",
+      "key": "rd.fix.put_engine_int"
+    },
+    {
+      "file": "gcp-poll-3r.csv",
+      "pct": {
+        "control": {
+          "where": {
+            "cell": "read 1 KiB c1",
+            "arm": "interrupt"
+          },
+          "where_in": {},
+          "cols": [
+            "rate_mean"
+          ],
+          "agg": "first"
+        },
+        "arm": {
+          "where": {
+            "cell": "read 1 KiB c1",
+            "arm": "live_poll_queues 2"
+          },
+          "where_in": {},
+          "cols": [
+            "rate_mean"
+          ],
+          "agg": "first"
+        }
+      },
+      "fmt": "{:.0f}",
+      "key": "rd.fix.poll_read_gain"
+    },
+    {
+      "file": "gcp-poll-3r.csv",
+      "where": {
+        "cell": "read 1 KiB c1",
+        "arm": "interrupt"
+      },
+      "where_in": {},
+      "cols": [
+        "rate_mean"
+      ],
+      "agg": "first",
+      "fmt": "{:.1f}",
+      "key": "rd.fix.poll_read_int_k",
+      "scale": 0.001
+    },
+    {
+      "file": "gcp-poll-3r.csv",
+      "where": {
+        "cell": "read 1 KiB c1",
+        "arm": "live_poll_queues 2"
+      },
+      "where_in": {},
+      "cols": [
+        "rate_mean"
+      ],
+      "agg": "first",
+      "fmt": "{:.1f}",
+      "key": "rd.fix.poll_read_poll_k",
+      "scale": 0.001
+    },
+    {
+      "file": "gcp-poll-3r.csv",
+      "where": {
+        "cell": "read 1 KiB c1",
+        "arm": "interrupt"
+      },
+      "where_in": {},
+      "cols": [
+        "p50"
+      ],
+      "agg": "first",
+      "fmt": "{:.0f}",
+      "key": "rd.fix.poll_read_p50_int"
+    },
+    {
+      "file": "gcp-poll-3r.csv",
+      "where": {
+        "cell": "read 1 KiB c1",
+        "arm": "live_poll_queues 2"
+      },
+      "where_in": {},
+      "cols": [
+        "p50"
+      ],
+      "agg": "first",
+      "fmt": "{:.0f}",
+      "key": "rd.fix.poll_read_p50_poll"
+    },
+    {
+      "file": "gcp-poll-3r.csv",
+      "where": {
+        "cell": "read 1 KiB c1",
+        "arm": "interrupt"
+      },
+      "where_in": {},
+      "cols": [
+        "p99"
+      ],
+      "agg": "first",
+      "fmt": "{:.0f}",
+      "key": "rd.fix.poll_read_p99_int"
+    },
+    {
+      "file": "gcp-poll-3r.csv",
+      "where": {
+        "cell": "read 1 KiB c1",
+        "arm": "live_poll_queues 2"
+      },
+      "where_in": {},
+      "cols": [
+        "p99"
+      ],
+      "agg": "first",
+      "fmt": "{:.0f}",
+      "key": "rd.fix.poll_read_p99_poll"
+    },
+    {
+      "file": "gcp-poll-3r.csv",
+      "where": {
+        "cell": "read 1 KiB c1",
+        "arm": "interrupt"
+      },
+      "where_in": {},
+      "cols": [
+        "p999"
+      ],
+      "agg": "first",
+      "fmt": "{:.0f}",
+      "key": "rd.fix.poll_read_p999_int"
+    },
+    {
+      "file": "gcp-poll-3r.csv",
+      "where": {
+        "cell": "read 1 KiB c1",
+        "arm": "live_poll_queues 2"
+      },
+      "where_in": {},
+      "cols": [
+        "p999"
+      ],
+      "agg": "first",
+      "fmt": "{:.0f}",
+      "key": "rd.fix.poll_read_p999_poll"
+    },
+    {
+      "file": "gcp-poll-3r.csv",
+      "where": {
+        "cell": "get_many-32, 64 B, c1",
+        "arm": "interrupt"
+      },
+      "where_in": {},
+      "cols": [
+        "rate_mean"
+      ],
+      "agg": "first",
+      "fmt": "{:.1f}",
+      "key": "rd.fix.poll_gm_int_k",
+      "scale": 0.001
+    },
+    {
+      "file": "gcp-poll-3r.csv",
+      "where": {
+        "cell": "get_many-32, 64 B, c1",
+        "arm": "live_poll_queues 4"
+      },
+      "where_in": {},
+      "cols": [
+        "rate_mean"
+      ],
+      "agg": "first",
+      "fmt": "{:.1f}",
+      "key": "rd.fix.poll_gm_poll_k",
+      "scale": 0.001
+    },
+    {
+      "file": "gcp-poll-3r.csv",
+      "where": {
+        "cell": "get_many-32, 64 B, c1",
+        "arm": "interrupt"
+      },
+      "where_in": {},
+      "cols": [
+        "p50"
+      ],
+      "agg": "first",
+      "fmt": "{:.0f}",
+      "key": "rd.fix.poll_gm_p50_int"
+    },
+    {
+      "file": "gcp-poll-3r.csv",
+      "where": {
+        "cell": "get_many-32, 64 B, c1",
+        "arm": "live_poll_queues 4"
+      },
+      "where_in": {},
+      "cols": [
+        "p50"
+      ],
+      "agg": "first",
+      "fmt": "{:.0f}",
+      "key": "rd.fix.poll_gm_p50_poll"
+    },
+    {
+      "file": "gcp-poll-3r.csv",
+      "where": {
+        "cell": "get_many-32, 64 B, c1",
+        "arm": "interrupt"
+      },
+      "where_in": {},
+      "cols": [
+        "p99"
+      ],
+      "agg": "first",
+      "fmt": "{:.0f}",
+      "key": "rd.fix.poll_gm_p99_int"
+    },
+    {
+      "file": "gcp-poll-3r.csv",
+      "where": {
+        "cell": "get_many-32, 64 B, c1",
+        "arm": "live_poll_queues 4"
+      },
+      "where_in": {},
+      "cols": [
+        "p99"
+      ],
+      "agg": "first",
+      "fmt": "{:.0f}",
+      "key": "rd.fix.poll_gm_p99_poll"
+    },
+    {
+      "file": "gcp-poll-diag1.csv",
+      "where": {
+        "cell": "read 1 KiB c16"
+      },
+      "where_in": {},
+      "cols": [
+        "int_rate"
+      ],
+      "agg": "first",
+      "fmt": "{:.0f}",
+      "key": "rd.fix.xdiag_read16_int_k",
+      "scale": 0.001
+    },
+    {
+      "file": "gcp-poll-diag1.csv",
+      "where": {
+        "cell": "read 1 KiB c16"
+      },
+      "where_in": {},
+      "cols": [
+        "poll_rate"
+      ],
+      "agg": "first",
+      "fmt": "{:.0f}",
+      "key": "rd.fix.xdiag_read16_poll_k",
+      "scale": 0.001
+    },
+    {
+      "file": "gcp-poll-diag1.csv",
+      "where": {
+        "cell": "put 1 KiB c16"
+      },
+      "where_in": {},
+      "cols": [
+        "int_rate"
+      ],
+      "agg": "first",
+      "fmt": "{:.0f}",
+      "key": "rd.fix.xdiag_put16_int_k",
+      "scale": 0.001
+    },
+    {
+      "file": "gcp-poll-diag1.csv",
+      "where": {
+        "cell": "put 1 KiB c16"
+      },
+      "where_in": {},
+      "cols": [
+        "poll_rate"
+      ],
+      "agg": "first",
+      "fmt": "{:.0f}",
+      "key": "rd.fix.xdiag_put16_poll_k",
+      "scale": 0.001
+    },
+    {
+      "file": "gcp-poll-diag1.csv",
+      "where": {
+        "cell": "get_many-32 c16"
+      },
+      "where_in": {},
+      "cols": [
+        "int_rate"
+      ],
+      "agg": "first",
+      "fmt": "{:.1f}",
+      "key": "rd.fix.xdiag_gm16_int_k",
+      "scale": 0.001
+    },
+    {
+      "file": "gcp-poll-diag1.csv",
+      "where": {
+        "cell": "get_many-32 c16"
+      },
+      "where_in": {},
+      "cols": [
+        "poll_rate"
+      ],
+      "agg": "first",
+      "fmt": "{:.1f}",
+      "key": "rd.fix.xdiag_gm16_poll_k",
+      "scale": 0.001
+    },
+    {
+      "file": "gcp-pub.csv",
+      "where": {
+        "arm": "serial publication"
+      },
+      "where_in": {},
+      "cols": [
+        "rate_mean"
+      ],
+      "agg": "first",
+      "fmt": "{:.1f}",
+      "key": "rd.fix.pub_serial_k",
+      "scale": 0.001
+    },
+    {
+      "file": "gcp-pub.csv",
+      "where": {
+        "arm": "parallel publication"
+      },
+      "where_in": {},
+      "cols": [
+        "rate_mean"
+      ],
+      "agg": "first",
+      "fmt": "{:.1f}",
+      "key": "rd.fix.pub_parallel_k",
+      "scale": 0.001
+    },
+    {
+      "file": "gcp-pub.csv",
+      "where": {
+        "arm": "native"
+      },
+      "where_in": {},
+      "cols": [
+        "rate_mean"
+      ],
+      "agg": "first",
+      "fmt": "{:.0f}",
+      "key": "rd.fix.pub_nat_k",
+      "scale": 0.001
+    },
+    {
+      "file": "gcp-pub.csv",
+      "pct": {
+        "control": {
+          "where": {
+            "arm": "serial publication"
+          },
+          "where_in": {},
+          "cols": [
+            "rate_mean"
+          ],
+          "agg": "first"
+        },
+        "arm": {
+          "where": {
+            "arm": "parallel publication"
+          },
+          "where_in": {},
+          "cols": [
+            "rate_mean"
+          ],
+          "agg": "first"
+        }
+      },
+      "fmt": "{:.0f}",
+      "key": "rd.fix.pub_gain"
+    },
+    {
+      "file": "gcp-pub.csv",
+      "where": {
+        "arm": "serial publication"
+      },
+      "where_in": {},
+      "cols": [
+        "p99"
+      ],
+      "agg": "first",
+      "fmt": "{:.0f}",
+      "key": "rd.fix.pub_p99_serial"
+    },
+    {
+      "file": "gcp-pub.csv",
+      "where": {
+        "arm": "parallel publication"
+      },
+      "where_in": {},
+      "cols": [
+        "p99"
+      ],
+      "agg": "first",
+      "fmt": "{:.0f}",
+      "key": "rd.fix.pub_p99_parallel"
+    },
+    {
+      "file": "gcp-pub.csv",
+      "ratio_of": {
+        "num": {
+          "where": {
+            "arm": "native"
+          },
+          "where_in": {},
+          "cols": [
+            "rate_mean"
+          ],
+          "agg": "first"
+        },
+        "den": {
+          "where": {
+            "arm": "parallel publication"
+          },
+          "where_in": {},
+          "cols": [
+            "rate_mean"
+          ],
+          "agg": "first"
+        }
+      },
+      "fmt": "{:.1f}",
+      "key": "rd.fix.pub_nat_ratio"
+    },
+    {
+      "file": "gcp-q5b-c16.csv",
+      "where": {
+        "arm": "serial publication"
+      },
+      "where_in": {},
+      "cols": [
+        "batches_s"
+      ],
+      "agg": "first",
+      "fmt": "{:.1f}",
+      "key": "rd.fix.q5b_serial_k",
+      "scale": 0.001
+    },
+    {
+      "file": "gcp-q5b-c16.csv",
+      "where": {
+        "arm": "parallel publication"
+      },
+      "where_in": {},
+      "cols": [
+        "batches_s"
+      ],
+      "agg": "first",
+      "fmt": "{:.1f}",
+      "key": "rd.fix.q5b_parallel_k",
+      "scale": 0.001
+    },
+    {
+      "file": "gcp-q5b-c16.csv",
+      "where": {
+        "arm": "native"
+      },
+      "where_in": {},
+      "cols": [
+        "batches_s"
+      ],
+      "agg": "first",
+      "fmt": "{:.1f}",
+      "key": "rd.fix.q5b_nat_k",
+      "scale": 0.001
+    },
+    {
+      "file": "gcp-q5b-c16.csv",
+      "where": {
+        "arm": "serial publication"
+      },
+      "where_in": {},
+      "cols": [
+        "p99"
+      ],
+      "agg": "first",
+      "fmt": "{:.0f}",
+      "key": "rd.fix.q5b_serial_p99"
+    },
+    {
+      "file": "gcp-q5b-c16.csv",
+      "where": {
+        "arm": "parallel publication"
+      },
+      "where_in": {},
+      "cols": [
+        "p99"
+      ],
+      "agg": "first",
+      "fmt": "{:.0f}",
+      "key": "rd.fix.q5b_parallel_p99"
+    },
+    {
+      "file": "gcp-q5b-c16.csv",
+      "pct": {
+        "control": {
+          "where": {
+            "arm": "serial publication"
+          },
+          "where_in": {},
+          "cols": [
+            "batches_s"
+          ],
+          "agg": "first"
+        },
+        "arm": {
+          "where": {
+            "arm": "parallel publication"
+          },
+          "where_in": {},
+          "cols": [
+            "batches_s"
+          ],
+          "agg": "first"
+        }
+      },
+      "fmt": "{:.0f}",
+      "key": "rd.fix.pub16_gain"
+    },
+    {
+      "file": "gcp-spin.csv",
+      "pct": {
+        "control": {
+          "where": {
+            "arm": "control (live_poll_queues 0)"
+          },
+          "where_in": {},
+          "cols": [
+            "rate_mean"
+          ],
+          "agg": "first"
+        },
+        "arm": {
+          "where": {
+            "arm": "inbox_spin_us 20, ack_spin_us 0"
+          },
+          "where_in": {},
+          "cols": [
+            "rate_mean"
+          ],
+          "agg": "first"
+        }
+      },
+      "fmt": "{:.1f}",
+      "key": "rd.fix.spin_gain"
+    },
+    {
+      "file": "gcp-spin.csv",
+      "where": {
+        "arm": "control (live_poll_queues 0)"
+      },
+      "where_in": {},
+      "cols": [
+        "rate_mean"
+      ],
+      "agg": "first",
+      "fmt": "{:.1f}",
+      "key": "rd.fix.spin_control_k",
+      "scale": 0.001
+    },
+    {
+      "file": "gcp-spin.csv",
+      "where": {
+        "arm": "inbox_spin_us 20, ack_spin_us 0"
+      },
+      "where_in": {},
+      "cols": [
+        "rate_mean"
+      ],
+      "agg": "first",
+      "fmt": "{:.1f}",
+      "key": "rd.fix.spin_arm_k",
+      "scale": 0.001
+    },
+    {
+      "file": "gcp-spin.csv",
+      "where": {
+        "arm": "control (live_poll_queues 0)"
+      },
+      "where_in": {},
+      "cols": [
+        "p50"
+      ],
+      "agg": "first",
+      "fmt": "{:.1f}",
+      "key": "rd.fix.spin_p50_control"
+    },
+    {
+      "file": "gcp-spin.csv",
+      "where": {
+        "arm": "inbox_spin_us 20, ack_spin_us 0"
+      },
+      "where_in": {},
+      "cols": [
+        "p50"
+      ],
+      "agg": "first",
+      "fmt": "{:.1f}",
+      "key": "rd.fix.spin_p50_arm"
+    },
+    {
+      "file": "pack-pairs.csv",
+      "where": {
+        "cell": "Q1 64 B",
+        "arm": "off",
+        "window": "W1"
+      },
+      "where_in": {},
+      "cols": [
+        "padding_pct"
+      ],
+      "agg": "first",
+      "fmt": "{:.0f}",
+      "key": "rd.pack.pad_off_64"
+    },
+    {
+      "file": "pack-pairs.csv",
+      "where": {
+        "cell": "Q1 1 KiB",
+        "arm": "off",
+        "window": "W1"
+      },
+      "where_in": {},
+      "cols": [
+        "padding_pct"
+      ],
+      "agg": "first",
+      "fmt": "{:.0f}",
+      "key": "rd.pack.pad_off_1k"
+    },
+    {
+      "file": "pack-pairs.csv",
+      "where": {
+        "cell": "Q1 64 B",
+        "arm": "off",
+        "window": "W1"
+      },
+      "where_in": {},
+      "cols": [
+        "lease_amp"
+      ],
+      "agg": "first",
+      "fmt": "{:.0f}",
+      "key": "rd.pack.lease_off_64"
+    },
+    {
+      "file": "pack-pairs.csv",
+      "where": {
+        "cell": "Q1 64 B",
+        "arm": "pack",
+        "window": "W1"
+      },
+      "where_in": {},
+      "cols": [
+        "lease_amp"
+      ],
+      "agg": "first",
+      "fmt": "{:.1f}",
+      "key": "rd.pack.lease_on_64"
+    },
+    {
+      "file": "pack-pairs.csv",
+      "where": {
+        "cell": "Q1 1 KiB",
+        "arm": "off",
+        "window": "W1"
+      },
+      "where_in": {},
+      "cols": [
+        "lease_amp"
+      ],
+      "agg": "first",
+      "fmt": "{:.0f}",
+      "key": "rd.pack.lease_off_1k"
+    },
+    {
+      "file": "pack-pairs.csv",
+      "where": {
+        "cell": "Q1 1 KiB",
+        "arm": "pack",
+        "window": "W1"
+      },
+      "where_in": {},
+      "cols": [
+        "lease_amp"
+      ],
+      "agg": "first",
+      "fmt": "{:.1f}",
+      "key": "rd.pack.lease_on_1k"
+    },
+    {
+      "file": "pack-pairs.csv",
+      "where": {
+        "cell": "Q1 64 B",
+        "arm": "off",
+        "window": "W1"
+      },
+      "where_in": {},
+      "cols": [
+        "device_per_payload"
+      ],
+      "agg": "first",
+      "fmt": "{:.0f}",
+      "key": "rd.pack.ssd_off_64"
+    },
+    {
+      "file": "pack-pairs.csv",
+      "where": {
+        "cell": "Q1 64 B",
+        "arm": "pack",
+        "window": "W1"
+      },
+      "where_in": {},
+      "cols": [
+        "device_per_payload"
+      ],
+      "agg": "first",
+      "fmt": "{:.1f}",
+      "key": "rd.pack.ssd_on_64"
+    },
+    {
+      "file": "pack-pairs.csv",
+      "where": {
+        "cell": "Q1 1 KiB",
+        "arm": "off",
+        "window": "W1"
+      },
+      "where_in": {},
+      "cols": [
+        "device_per_payload"
+      ],
+      "agg": "first",
+      "fmt": "{:.1f}",
+      "key": "rd.pack.ssd_off_1k"
+    },
+    {
+      "file": "pack-pairs.csv",
+      "where": {
+        "cell": "Q1 1 KiB",
+        "arm": "pack",
+        "window": "W1"
+      },
+      "where_in": {},
+      "cols": [
+        "device_per_payload"
+      ],
+      "agg": "first",
+      "fmt": "{:.1f}",
+      "key": "rd.pack.ssd_on_1k"
+    },
+    {
+      "file": "pack-pairs.csv",
+      "where": {
+        "cell": "Q1 64 B",
+        "arm": "pack",
+        "window": "W1"
+      },
+      "where_in": {},
+      "cols": [
+        "page_bytes_per_payload"
+      ],
+      "agg": "first",
+      "fmt": "{:.0f}",
+      "key": "rd.pack.ns_on_64"
+    },
+    {
+      "file": "pack-pairs.csv",
+      "where": {
+        "cell": "Q1 64 B",
+        "arm": "off",
+        "window": "W1"
+      },
+      "where_in": {},
+      "cols": [
+        "ops_per_s"
+      ],
+      "agg": "first",
+      "fmt": "{:.1f}",
+      "key": "rd.pack.ops_off_64_k",
+      "scale": 0.001
+    },
+    {
+      "file": "pack-pairs.csv",
+      "where": {
+        "cell": "Q1 64 B",
+        "arm": "pack",
+        "window": "W1"
+      },
+      "where_in": {},
+      "cols": [
+        "ops_per_s"
+      ],
+      "agg": "first",
+      "fmt": "{:.1f}",
+      "key": "rd.pack.ops_on_64_k",
+      "scale": 0.001
+    },
+    {
+      "file": "pack-pairs.csv",
+      "where": {
+        "cell": "Q1 1 KiB",
+        "arm": "off",
+        "window": "W1"
+      },
+      "where_in": {},
+      "cols": [
+        "ops_per_s"
+      ],
+      "agg": "first",
+      "fmt": "{:.1f}",
+      "key": "rd.pack.ops_off_1k_k",
+      "scale": 0.001
+    },
+    {
+      "file": "pack-pairs.csv",
+      "where": {
+        "cell": "Q1 1 KiB",
+        "arm": "pack",
+        "window": "W1"
+      },
+      "where_in": {},
+      "cols": [
+        "ops_per_s"
+      ],
+      "agg": "first",
+      "fmt": "{:.1f}",
+      "key": "rd.pack.ops_on_1k_k",
+      "scale": 0.001
+    },
+    {
+      "file": "pack-pairs.csv",
+      "where": {
+        "cell": "Q2 100k",
+        "arm": "off",
+        "window": "W1"
+      },
+      "where_in": {},
+      "cols": [
+        "ops_per_s"
+      ],
+      "agg": "first",
+      "fmt": "{:.1f}",
+      "key": "rd.pack.ops_off_100k_k",
+      "scale": 0.001
+    },
+    {
+      "file": "pack-pairs.csv",
+      "where": {
+        "cell": "Q2 100k",
+        "arm": "pack",
+        "window": "W1"
+      },
+      "where_in": {},
+      "cols": [
+        "ops_per_s"
+      ],
+      "agg": "first",
+      "fmt": "{:.1f}",
+      "key": "rd.pack.ops_on_100k_k",
+      "scale": 0.001
+    },
+    {
+      "file": "gcp-q2-3r.csv",
+      "where": {
+        "cell": "read 1 KiB, 1 owner",
+        "offered": 400000
+      },
+      "where_in": {},
+      "cols": [
+        "realized_mean"
+      ],
+      "agg": "first",
+      "fmt": "{:.0f}",
+      "key": "rd.fix.q2_1o_400_k",
+      "scale": 0.001
+    },
+    {
+      "file": "gcp-q2-3r.csv",
+      "where": {
+        "cell": "read 1 KiB, 5 owners",
+        "offered": 400000
+      },
+      "where_in": {},
+      "cols": [
+        "realized_mean"
+      ],
+      "agg": "first",
+      "fmt": "{:.0f}",
+      "key": "rd.fix.q2_5o_400_k",
+      "scale": 0.001
+    },
+    {
+      "file": "gcp-q2-3r.csv",
+      "where": {
+        "cell": "read 1 KiB, native",
+        "offered": 400000
+      },
+      "where_in": {},
+      "cols": [
+        "realized_mean"
+      ],
+      "agg": "first",
+      "fmt": "{:.0f}",
+      "key": "rd.fix.q2_nat_read_400_k",
+      "scale": 0.001
+    },
+    {
+      "file": "gcp-q2-3r.csv",
+      "where": {
+        "cell": "read 1 KiB, 1 owner",
+        "offered": 800000
+      },
+      "where_in": {},
+      "cols": [
+        "realized_mean"
+      ],
+      "agg": "first",
+      "fmt": "{:.0f}",
+      "key": "rd.fix.q2_1o_800_k",
+      "scale": 0.001
+    },
+    {
+      "file": "gcp-q2-3r.csv",
+      "where": {
+        "cell": "read 1 KiB, 5 owners",
+        "offered": 800000
+      },
+      "where_in": {},
+      "cols": [
+        "realized_mean"
+      ],
+      "agg": "first",
+      "fmt": "{:.0f}",
+      "key": "rd.fix.q2_5o_800_k",
+      "scale": 0.001
+    },
+    {
+      "file": "gcp-q2-3r.csv",
+      "where": {
+        "cell": "read 1 KiB, native",
+        "offered": 800000
+      },
+      "where_in": {},
+      "cols": [
+        "realized_mean"
+      ],
+      "agg": "first",
+      "fmt": "{:.0f}",
+      "key": "rd.fix.q2_nat_read_800_k",
+      "scale": 0.001
+    },
+    {
+      "file": "gcp-q2-3r.csv",
+      "where": {
+        "cell": "put-new 64 B, 5 owners",
+        "offered": 800000
+      },
+      "where_in": {},
+      "cols": [
+        "realized_mean"
+      ],
+      "agg": "first",
+      "fmt": "{:.0f}",
+      "key": "rd.fix.q2_put5_800_k",
+      "scale": 0.001
+    },
+    {
+      "file": "gcp-q2-3r.csv",
+      "where": {
+        "cell": "put-new 64 B, native",
+        "offered": 800000
+      },
+      "where_in": {},
+      "cols": [
+        "realized_mean"
+      ],
+      "agg": "first",
+      "fmt": "{:.0f}",
+      "key": "rd.fix.q2_nat_put_800_k",
+      "scale": 0.001
+    },
+    {
+      "file": "gcp-q2-8shard.csv",
+      "where": {
+        "arm": "dist read 1 KiB"
+      },
+      "where_in": {},
+      "cols": [
+        "realized"
+      ],
+      "agg": "first",
+      "fmt": "{:.0f}",
+      "key": "rd.fix.q2s_dist_read_k",
+      "scale": 0.001
+    },
+    {
+      "file": "gcp-q2-8shard.csv",
+      "where": {
+        "arm": "dist put 64 B"
+      },
+      "where_in": {},
+      "cols": [
+        "realized"
+      ],
+      "agg": "first",
+      "fmt": "{:.0f}",
+      "key": "rd.fix.q2s_dist_put_k",
+      "scale": 0.001
+    },
+    {
+      "file": "gcp-q2-8shard.csv",
+      "where": {
+        "arm": "native read 1 KiB"
+      },
+      "where_in": {},
+      "cols": [
+        "realized"
+      ],
+      "agg": "first",
+      "fmt": "{:.0f}",
+      "key": "rd.fix.q2s_nat_read_k",
+      "scale": 0.001
+    },
+    {
+      "file": "gcp-q2-8shard.csv",
+      "where": {
+        "arm": "native put 64 B"
+      },
+      "where_in": {},
+      "cols": [
+        "realized"
+      ],
+      "agg": "first",
+      "fmt": "{:.0f}",
+      "key": "rd.fix.q2s_nat_put_k",
+      "scale": 0.001
+    },
+    {
+      "file": "q2-read.csv",
+      "where": {
+        "offered": 100000
+      },
+      "where_in": {},
+      "cols": [
+        "native_ok"
+      ],
+      "agg": "min",
+      "fmt": "{:.1f}",
+      "key": "rd.q2.nat_rate_100k_k",
+      "scale": 0.001
+    },
+    {
+      "file": "q2-read.csv",
+      "where": {
+        "offered": 100000
+      },
+      "where_in": {},
+      "cols": [
+        "dist_ok"
+      ],
+      "agg": "min",
+      "fmt": "{:.1f}",
+      "key": "rd.q2.dist_rate_100k_min_k",
+      "scale": 0.001
+    },
+    {
+      "file": "q2-read.csv",
+      "where": {
+        "offered": 100000
+      },
+      "where_in": {},
+      "cols": [
+        "dist_ok"
+      ],
+      "agg": "max",
+      "fmt": "{:.1f}",
+      "key": "rd.q2.dist_rate_100k_max_k",
+      "scale": 0.001
+    },
+    {
+      "file": "q2-read.csv",
+      "where": {
+        "offered": 100000
+      },
+      "where_in": {},
+      "cols": [
+        "dist_rej"
+      ],
+      "agg": "min",
+      "fmt": "{:.0f}",
+      "key": "rd.q2.dist_rej_min_k",
+      "scale": 0.001
+    },
+    {
+      "file": "q2-read.csv",
+      "where": {
+        "offered": 100000
+      },
+      "where_in": {},
+      "cols": [
+        "dist_rej"
+      ],
+      "agg": "max",
+      "fmt": "{:.0f}",
+      "key": "rd.q2.dist_rej_max_k",
+      "scale": 0.001
+    },
+    {
+      "file": "q2-put.csv",
+      "where": {
+        "offered": 100000
+      },
+      "where_in": {},
+      "cols": [
+        "native_ok"
+      ],
+      "agg": "first",
+      "fmt": "{:.1f}",
+      "key": "rd.q2.nat_put_100k_k",
+      "scale": 0.001
+    },
+    {
+      "file": "q2-put.csv",
+      "where": {
+        "offered": 100000
+      },
+      "where_in": {},
+      "cols": [
+        "w1_ok"
+      ],
+      "agg": "first",
+      "fmt": "{:.1f}",
+      "key": "rd.q2.w1_put_100k_k",
+      "scale": 0.001
+    },
+    {
+      "file": "q2-put.csv",
+      "where": {
+        "offered": 100000
+      },
+      "where_in": {},
+      "cols": [
+        "native_rej"
+      ],
+      "agg": "first",
+      "fmt": "{:.0f}",
+      "key": "rd.q2.nat_put_rej_100k_k",
+      "scale": 0.001
+    },
+    {
+      "file": "q2-put.csv",
+      "where": {
+        "offered": 100000
+      },
+      "where_in": {},
+      "cols": [
+        "w1_rej"
+      ],
+      "agg": "first",
+      "fmt": "{:.0f}",
+      "key": "rd.q2.w1_put_rej_100k_k",
+      "scale": 0.001
+    },
+    {
+      "file": "q5.csv",
+      "where": {
+        "batch": 32,
+        "c": 16
+      },
+      "where_in": {},
+      "cols": [
+        "native_batches_s"
+      ],
+      "agg": "first",
+      "fmt": "{:.1f}",
+      "key": "rd.q5.nat_b32_c16_k",
+      "scale": 0.001
+    },
+    {
+      "file": "q5.csv",
+      "where": {
+        "batch": 32,
+        "c": 16
+      },
+      "where_in": {},
+      "cols": [
+        "w1_batches_s"
+      ],
+      "agg": "first",
+      "fmt": "{:.1f}",
+      "key": "rd.q5.w1_b32_c16_k",
+      "scale": 0.001
+    },
+    {
+      "file": "q5.csv",
+      "where": {
+        "batch": 32,
+        "c": 8
+      },
+      "where_in": {},
+      "cols": [
+        "w1_batches_s"
+      ],
+      "agg": "first",
+      "fmt": "{:.1f}",
+      "key": "rd.q5.w1_b32_c8_k",
+      "scale": 0.001
+    },
+    {
+      "file": "q5.csv",
+      "where": {
+        "batch": 256,
+        "c": 16
+      },
+      "where_in": {},
+      "cols": [
+        "native_batches_s"
+      ],
+      "agg": "first",
+      "fmt": "{:.1f}",
+      "key": "rd.q5.nat_b256_c16_k",
+      "scale": 0.001
+    },
+    {
+      "file": "q5.csv",
+      "where": {
+        "batch": 256,
+        "c": 16
+      },
+      "where_in": {},
+      "cols": [
+        "w1_batches_s"
+      ],
+      "agg": "first",
+      "fmt": "{:.1f}",
+      "key": "rd.q5.w1_b256_c16_k",
+      "scale": 0.001
+    },
+    {
+      "file": "q5.csv",
+      "where": {},
+      "where_in": {},
+      "cols": [
+        "ratio"
+      ],
+      "agg": "min",
+      "fmt": "{:.1f}",
+      "key": "rd.q5.ratio_min"
+    },
+    {
+      "file": "q5.csv",
+      "where": {},
+      "where_in": {},
+      "cols": [
+        "ratio"
+      ],
+      "agg": "max",
+      "fmt": "{:.1f}",
+      "key": "rd.q5.ratio_max"
+    },
+    {
+      "file": "gcp-q5-3r.csv",
+      "where": {
+        "cell": "distributed c16"
+      },
+      "where_in": {},
+      "cols": [
+        "batches_mean"
+      ],
+      "agg": "first",
+      "fmt": "{:.1f}",
+      "key": "rd.fix.q5_c16_dist_k",
+      "scale": 0.001
+    },
+    {
+      "file": "gcp-q5-3r.csv",
+      "where": {
+        "cell": "native c16"
+      },
+      "where_in": {},
+      "cols": [
+        "batches_mean"
+      ],
+      "agg": "first",
+      "fmt": "{:.1f}",
+      "key": "rd.fix.q5_c16_nat_k",
+      "scale": 0.001
+    },
+    {
+      "file": "gcp-q5-3r.csv",
+      "where": {
+        "cell": "distributed c1"
+      },
+      "where_in": {},
+      "cols": [
+        "batches_mean"
+      ],
+      "agg": "first",
+      "fmt": "{:.1f}",
+      "key": "rd.fix.q5_c1_dist_k",
+      "scale": 0.001
+    },
+    {
+      "file": "gcp-q5-3r.csv",
+      "where": {
+        "cell": "native c1"
+      },
+      "where_in": {},
+      "cols": [
+        "batches_mean"
+      ],
+      "agg": "first",
+      "fmt": "{:.1f}",
+      "key": "rd.fix.q5_c1_nat_k",
+      "scale": 0.001
+    },
+    {
+      "file": "q6.csv",
+      "where": {},
+      "where_in": {},
+      "cols": [
+        "ratio"
+      ],
+      "agg": "min",
+      "fmt": "{:.1f}",
+      "key": "rd.q6.ratio_min"
+    },
+    {
+      "file": "q6.csv",
+      "where": {},
+      "where_in": {},
+      "cols": [
+        "ratio"
+      ],
+      "agg": "max",
+      "fmt": "{:.1f}",
+      "key": "rd.q6.ratio_max"
+    },
+    {
+      "file": "q6.csv",
+      "where": {},
+      "where_in": {},
+      "cols": [
+        "nat_ops"
+      ],
+      "agg": "min",
+      "fmt": "{:.0f}",
+      "key": "rd.q6.nat_ops_min_k",
+      "scale": 0.001
+    },
+    {
+      "file": "q6.csv",
+      "where": {},
+      "where_in": {},
+      "cols": [
+        "nat_ops"
+      ],
+      "agg": "max",
+      "fmt": "{:.0f}",
+      "key": "rd.q6.nat_ops_max_k",
+      "scale": 0.001
+    },
+    {
+      "file": "q6.csv",
+      "where": {},
+      "where_in": {},
+      "cols": [
+        "dist_ops"
+      ],
+      "agg": "min",
+      "fmt": "{:.1f}",
+      "key": "rd.q6.dist_ops_min_k",
+      "scale": 0.001
+    },
+    {
+      "file": "q6.csv",
+      "where": {},
+      "where_in": {},
+      "cols": [
+        "dist_ops"
+      ],
+      "agg": "max",
+      "fmt": "{:.1f}",
+      "key": "rd.q6.dist_ops_max_k",
+      "scale": 0.001
+    },
+    {
+      "file": "q6.csv",
+      "where": {},
+      "where_in": {},
+      "cols": [
+        "nat_commits"
+      ],
+      "agg": "min",
+      "fmt": "{:.0f}",
+      "key": "rd.q6.nat_commit_min"
+    },
+    {
+      "file": "q6.csv",
+      "where": {},
+      "where_in": {},
+      "cols": [
+        "nat_commits"
+      ],
+      "agg": "max",
+      "fmt": "{:.0f}",
+      "key": "rd.q6.nat_commit_max"
+    },
+    {
+      "file": "q6.csv",
+      "where": {},
+      "where_in": {},
+      "cols": [
+        "dist_commits"
+      ],
+      "agg": "min",
+      "fmt": "{:.0f}",
+      "key": "rd.q6.dist_commit_min"
+    },
+    {
+      "file": "q6.csv",
+      "where": {},
+      "where_in": {},
+      "cols": [
+        "dist_commits"
+      ],
+      "agg": "max",
+      "fmt": "{:.0f}",
+      "key": "rd.q6.dist_commit_max"
+    },
+    {
+      "file": "q6.csv",
+      "where": {},
+      "where_in": {},
+      "cols": [
+        "nat_commit_p50"
+      ],
+      "agg": "min",
+      "fmt": "{:.0f}",
+      "key": "rd.q6.nat_commit_p50_min"
+    },
+    {
+      "file": "q6.csv",
+      "where": {},
+      "where_in": {},
+      "cols": [
+        "nat_commit_p50"
+      ],
+      "agg": "max",
+      "fmt": "{:.0f}",
+      "key": "rd.q6.nat_commit_p50_max"
+    },
+    {
+      "file": "q6.csv",
+      "where": {},
+      "where_in": {},
+      "cols": [
+        "dist_commit_p50"
+      ],
+      "agg": "min",
+      "fmt": "{:.0f}",
+      "key": "rd.q6.dist_commit_p50_min"
+    },
+    {
+      "file": "q6.csv",
+      "where": {},
+      "where_in": {},
+      "cols": [
+        "dist_commit_p50"
+      ],
+      "agg": "max",
+      "fmt": "{:.0f}",
+      "key": "rd.q6.dist_commit_p50_max"
+    },
+    {
+      "file": "q6.csv",
+      "where": {},
+      "where_in": {},
+      "cols": [
+        "nat_get_p50"
+      ],
+      "agg": "min",
+      "fmt": "{:.1f}",
+      "key": "rd.q6.nat_get_p50_min"
+    },
+    {
+      "file": "q6.csv",
+      "where": {},
+      "where_in": {},
+      "cols": [
+        "nat_get_p50"
+      ],
+      "agg": "max",
+      "fmt": "{:.1f}",
+      "key": "rd.q6.nat_get_p50_max"
+    },
+    {
+      "file": "q6.csv",
+      "where": {},
+      "where_in": {},
+      "cols": [
+        "dist_get_p50"
+      ],
+      "agg": "min",
+      "fmt": "{:.0f}",
+      "key": "rd.q6.dist_get_p50_min"
+    },
+    {
+      "file": "q6.csv",
+      "where": {},
+      "where_in": {},
+      "cols": [
+        "dist_get_p50"
+      ],
+      "agg": "max",
+      "fmt": "{:.0f}",
+      "key": "rd.q6.dist_get_p50_max"
+    },
+    {
+      "file": "q6.csv",
+      "where": {},
+      "where_in": {},
+      "cols": [
+        "nat_get_p99"
+      ],
+      "agg": "min",
+      "fmt": "{:.1f}",
+      "key": "rd.q6.nat_get_p99_min"
+    },
+    {
+      "file": "q6.csv",
+      "where": {},
+      "where_in": {},
+      "cols": [
+        "nat_get_p99"
+      ],
+      "agg": "max",
+      "fmt": "{:.1f}",
+      "key": "rd.q6.nat_get_p99_max"
+    },
+    {
+      "file": "q6.csv",
+      "where": {},
+      "where_in": {},
+      "cols": [
+        "dist_get_p99"
+      ],
+      "agg": "min",
+      "fmt": "{:.0f}",
+      "key": "rd.q6.dist_get_p99_min"
+    },
+    {
+      "file": "q6.csv",
+      "where": {},
+      "where_in": {},
+      "cols": [
+        "dist_get_p99"
+      ],
+      "agg": "max",
+      "fmt": "{:.0f}",
+      "key": "rd.q6.dist_get_p99_max"
+    },
+    {
+      "file": "q6.csv",
+      "where": {},
+      "where_in": {},
+      "cols": [
+        "nat_get_resp_p99"
+      ],
+      "agg": "min",
+      "fmt": "{:.1f}",
+      "scale": 0.001,
+      "key": "rd.q6.nat_resp_p99_min_ms"
+    },
+    {
+      "file": "q6.csv",
+      "where": {},
+      "where_in": {},
+      "cols": [
+        "nat_get_resp_p99"
+      ],
+      "agg": "max",
+      "fmt": "{:.1f}",
+      "scale": 0.001,
+      "key": "rd.q6.nat_resp_p99_max_ms"
+    },
+    {
+      "file": "q6.csv",
+      "where": {},
+      "where_in": {},
+      "cols": [
+        "dist_get_resp_p99"
+      ],
+      "agg": "min",
+      "fmt": "{:.1f}",
+      "scale": 0.001,
+      "key": "rd.q6.dist_resp_p99_min_ms"
+    },
+    {
+      "file": "q6.csv",
+      "where": {},
+      "where_in": {},
+      "cols": [
+        "dist_get_resp_p99"
+      ],
+      "agg": "max",
+      "fmt": "{:.1f}",
+      "scale": 0.001,
+      "key": "rd.q6.dist_resp_p99_max_ms"
+    },
+    {
+      "file": "gcp-q6-3r.csv",
+      "where": {
+        "cell": "c1 distributed"
+      },
+      "where_in": {},
+      "cols": [
+        "calls_mean"
+      ],
+      "agg": "first",
+      "fmt": "{:.1f}",
+      "key": "rd.fix.q6r_c1_dist_k",
+      "scale": 0.001
+    },
+    {
+      "file": "gcp-q6-3r.csv",
+      "where": {
+        "cell": "c1 native"
+      },
+      "where_in": {},
+      "cols": [
+        "calls_mean"
+      ],
+      "agg": "first",
+      "fmt": "{:.0f}",
+      "key": "rd.fix.q6r_c1_nat_k",
+      "scale": 0.001
+    },
+    {
+      "file": "gcp-q6-3r.csv",
+      "where": {
+        "cell": "c8 distributed"
+      },
+      "where_in": {},
+      "cols": [
+        "calls_mean"
+      ],
+      "agg": "first",
+      "fmt": "{:.1f}",
+      "key": "rd.fix.q6r_c8_dist_k",
+      "scale": 0.001
+    },
+    {
+      "file": "gcp-q6-3r.csv",
+      "where": {
+        "cell": "c8 native"
+      },
+      "where_in": {},
+      "cols": [
+        "calls_mean"
+      ],
+      "agg": "first",
+      "fmt": "{:.0f}",
+      "key": "rd.fix.q6r_c8_nat_k",
+      "scale": 0.001
+    },
+    {
+      "file": "gcp-q6-3r.csv",
+      "ratio_of": {
+        "num": {
+          "where": {
+            "cell": "c1 native"
+          },
+          "where_in": {},
+          "cols": [
+            "calls_mean"
+          ],
+          "agg": "first"
+        },
+        "den": {
+          "where": {
+            "cell": "c1 distributed"
+          },
+          "where_in": {},
+          "cols": [
+            "calls_mean"
+          ],
+          "agg": "first"
+        }
+      },
+      "fmt": "{:.1f}",
+      "key": "rd.fix.q6r_c1_ratio"
+    },
+    {
+      "file": "gcp-q6-3r.csv",
+      "ratio_of": {
+        "num": {
+          "where": {
+            "cell": "c8 native"
+          },
+          "where_in": {},
+          "cols": [
+            "calls_mean"
+          ],
+          "agg": "first"
+        },
+        "den": {
+          "where": {
+            "cell": "c8 distributed"
+          },
+          "where_in": {},
+          "cols": [
+            "calls_mean"
+          ],
+          "agg": "first"
+        }
+      },
+      "fmt": "{:.1f}",
+      "key": "rd.fix.q6r_c8_ratio"
+    },
+    {
+      "file": "gcp-q6-3r.csv",
+      "where": {
+        "cell": "c8 distributed"
+      },
+      "where_in": {},
+      "cols": [
+        "get_p99"
+      ],
+      "agg": "first",
+      "fmt": "{:.0f}",
+      "key": "rd.fix.q6r_c8_get_p99_dist"
+    },
+    {
+      "file": "gcp-q6-3r.csv",
+      "where": {
+        "cell": "c8 native"
+      },
+      "where_in": {},
+      "cols": [
+        "get_p99"
+      ],
+      "agg": "first",
+      "fmt": "{:.1f}",
+      "key": "rd.fix.q6r_c8_get_p99_nat"
+    },
+    {
+      "file": "gcp-q6-concurrent.csv",
+      "where": {
+        "backend": "distributed"
+      },
+      "where_in": {},
+      "cols": [
+        "total_calls_s"
+      ],
+      "agg": "first",
+      "fmt": "{:.1f}",
+      "key": "rd.fix.q6_dist_k",
+      "scale": 0.001
+    },
+    {
+      "file": "gcp-q6-concurrent.csv",
+      "where": {
+        "backend": "native"
+      },
+      "where_in": {},
+      "cols": [
+        "total_calls_s"
+      ],
+      "agg": "first",
+      "fmt": "{:.1f}",
+      "key": "rd.fix.q6_nat_k",
+      "scale": 0.001
+    },
+    {
+      "file": "gcp-q6-concurrent.csv",
+      "where": {
+        "backend": "distributed"
+      },
+      "where_in": {},
+      "cols": [
+        "get_p50"
+      ],
+      "agg": "first",
+      "fmt": "{:.0f}",
+      "key": "rd.fix.q6_get_p50_dist"
+    },
+    {
+      "file": "gcp-q6-concurrent.csv",
+      "where": {
+        "backend": "native"
+      },
+      "where_in": {},
+      "cols": [
+        "get_p50"
+      ],
+      "agg": "first",
+      "fmt": "{:.1f}",
+      "key": "rd.fix.q6_get_p50_nat"
+    },
+    {
+      "file": "par-footprint.csv",
+      "where": {},
+      "where_in": {},
+      "cols": [
+        "owner_total_gb"
+      ],
+      "agg": "first",
+      "fmt": "{:.0f}",
+      "key": "rd.par.owner_total_gb"
+    },
+    {
+      "file": "par-footprint.csv",
+      "where": {},
+      "where_in": {},
+      "cols": [
+        "values_gb"
+      ],
+      "agg": "first",
+      "fmt": "{:.0f}",
+      "key": "rd.par.values_gb"
+    },
+    {
+      "file": "par-footprint.csv",
+      "where": {},
+      "where_in": {},
+      "cols": [
+        "owner_cap_gb"
+      ],
+      "agg": "first",
+      "fmt": "{:.0f}",
+      "key": "rd.par.owner_cap_gb"
+    },
+    {
+      "file": "par-cross.csv",
+      "where": {
+        "workload": "64 KiB write c64"
+      },
+      "where_in": {},
+      "cols": [
+        "dist_host_16"
+      ],
+      "agg": "first",
+      "fmt": "{:.2f}",
+      "key": "rd.par.perhost_best"
+    },
+    {
+      "file": "par-cross.csv",
+      "where": {},
+      "where_in": {},
+      "cols": [
+        "dist_host_16"
+      ],
+      "agg": "min",
+      "fmt": "{:.3f}",
+      "key": "rd.par.perhost_worst"
+    },
+    {
+      "file": "par-hit-device.csv",
+      "where": {
+        "case": "dist 1+5, 1 KiB: device/requested"
+      },
+      "where_in": {},
+      "cols": [
+        "read_c1"
+      ],
+      "agg": "first",
+      "fmt": "{:.2f}",
+      "key": "rd.par.dev_1k_c1"
+    },
+    {
+      "file": "par-hit-device.csv",
+      "where": {
+        "case": "dist 1+5, 1 KiB: device/requested"
+      },
+      "where_in": {},
+      "cols": [
+        "read_c64"
+      ],
+      "agg": "first",
+      "fmt": "{:.2f}",
+      "key": "rd.par.dev_1k_c64"
+    },
+    {
+      "file": "par-footprint.csv",
+      "where": {},
+      "where_in": {},
+      "cols": [
+        "write_ratio_lo"
+      ],
+      "agg": "first",
+      "fmt": "{:.1f}",
+      "key": "rd.par.write_ratio_lo"
+    },
+    {
+      "file": "par-footprint.csv",
+      "where": {},
+      "where_in": {},
+      "cols": [
+        "write_ratio_hi"
+      ],
+      "agg": "first",
+      "fmt": "{:.1f}",
+      "key": "rd.par.write_ratio_hi"
+    },
+    {
+      "file": "par-footprint.csv",
+      "where": {},
+      "where_in": {},
+      "cols": [
+        "kib_per_value"
+      ],
+      "agg": "first",
+      "fmt": "{:.1f}",
+      "key": "rd.par.kib_per_value"
+    },
+    {
+      "file": "par-footprint.csv",
+      "where": {},
+      "where_in": {},
+      "cols": [
+        "ctrl_dev_gb"
+      ],
+      "agg": "first",
+      "fmt": "{:.0f}",
+      "key": "rd.par.ctrl_dev_gb"
+    },
+    {
+      "file": "par-footprint.csv",
+      "where": {},
+      "where_in": {},
+      "cols": [
+        "ctrl_values_gb"
+      ],
+      "agg": "first",
+      "fmt": "{:.1f}",
+      "key": "rd.par.ctrl_values_gb"
+    },
+    {
+      "file": "par-footprint.csv",
+      "where": {},
+      "where_in": {},
+      "cols": [
+        "ctrl_ratio"
+      ],
+      "agg": "first",
+      "fmt": "{:.1f}",
+      "key": "rd.par.ctrl_ratio"
+    },
+    {
+      "file": "par-footprint.csv",
+      "where": {},
+      "where_in": {},
+      "cols": [
+        "values64_per_owner_gb"
+      ],
+      "agg": "first",
+      "fmt": "{:.0f}",
+      "key": "rd.par.values64_per_owner_gb"
+    },
+    {
+      "file": "par-footprint.csv",
+      "where": {},
+      "where_in": {},
+      "cols": [
+        "nat16_ratio"
+      ],
+      "agg": "first",
+      "fmt": "{:.1f}",
+      "key": "rd.par.nat16_ratio"
+    },
+    {
+      "file": "par-footprint.csv",
+      "where": {},
+      "where_in": {},
+      "cols": [
+        "nat16_gb"
+      ],
+      "agg": "first",
+      "fmt": "{:.0f}",
+      "key": "rd.par.nat16_gb"
+    },
+    {
+      "file": "par-footprint.csv",
+      "where": {},
+      "where_in": {},
+      "cols": [
+        "nat48_ratio"
+      ],
+      "agg": "first",
+      "fmt": "{:.1f}",
+      "key": "rd.par.nat48_ratio"
+    },
+    {
+      "file": "par-footprint.csv",
+      "where": {},
+      "where_in": {},
+      "cols": [
+        "nat48_gb"
+      ],
+      "agg": "first",
+      "fmt": "{:.0f}",
+      "key": "rd.par.nat48_gb"
+    },
+    {
+      "file": "par-hit.csv",
+      "where": {
+        "case": "native -16, 64 KiB: field"
+      },
+      "where_in": {},
+      "cols": [
+        "read_c16",
+        "read_c64",
+        "read_c256"
+      ],
+      "agg": "min",
+      "fmt": "{:.3f}",
+      "key": "rd.par.hit_nat16_64k_lo"
+    },
+    {
+      "file": "par-hit.csv",
+      "where": {
+        "case": "native -16, 64 KiB: field"
+      },
+      "where_in": {},
+      "cols": [
+        "read_c16",
+        "read_c64",
+        "read_c256"
+      ],
+      "agg": "max",
+      "fmt": "{:.3f}",
+      "key": "rd.par.hit_nat16_64k_hi"
+    },
+    {
+      "file": "par-hit.csv",
+      "where": {
+        "case": "native -48, 1 KiB: field"
+      },
+      "where_in": {},
+      "cols": [
+        "read_c1",
+        "read_c16",
+        "read_c64",
+        "read_c256"
+      ],
+      "agg": "min",
+      "fmt": "{:.2f}",
+      "key": "rd.par.hit_nat48_1k_lo"
+    },
+    {
+      "file": "par-hit.csv",
+      "where": {
+        "case": "native -48, 1 KiB: field"
+      },
+      "where_in": {},
+      "cols": [
+        "read_c1",
+        "read_c16",
+        "read_c64",
+        "read_c256"
+      ],
+      "agg": "max",
+      "fmt": "{:.2f}",
+      "key": "rd.par.hit_nat48_1k_hi"
+    },
+    {
+      "file": "par-hit.csv",
+      "where": {
+        "case": "native -48, 64 KiB: field"
+      },
+      "where_in": {},
+      "cols": [
+        "read_c64"
+      ],
+      "agg": "first",
+      "fmt": "{:.2f}",
+      "key": "rd.par.hit_nat48_64k"
+    },
+    {
+      "file": "par-hit.csv",
+      "where": {
+        "case": "dist 1+5, 64 KiB: field"
+      },
+      "where_in": {},
+      "cols": [
+        "read_c64"
+      ],
+      "agg": "first",
+      "fmt": "{:.2f}",
+      "key": "rd.par.hit_64k"
+    },
+    {
+      "file": "par-fill.csv",
+      "where": {
+        "backend": "dist 1+5",
+        "size": "1 KiB"
+      },
+      "where_in": {},
+      "cols": [
+        "fill_entries_s"
+      ],
+      "agg": "first",
+      "fmt": "{:.0f}",
+      "key": "rd.par.fill_entries_dist1k_k",
+      "scale": 0.001
+    },
+    {
+      "file": "par-fill.csv",
+      "where": {
+        "backend": "native -16",
+        "size": "1 KiB"
+      },
+      "where_in": {},
+      "cols": [
+        "fill_entries_s"
+      ],
+      "agg": "first",
+      "fmt": "{:.0f}",
+      "key": "rd.par.fill_entries_nat16_1k_k",
+      "scale": 0.001
+    },
+    {
+      "file": "par-fill.csv",
+      "where": {
+        "backend": "dist 1+5",
+        "size": "64 KiB"
+      },
+      "where_in": {},
+      "cols": [
+        "fill_entries_s"
+      ],
+      "agg": "first",
+      "fmt": "{:.1f}",
+      "key": "rd.par.fill_entries_dist64k_k",
+      "scale": 0.001
+    },
+    {
+      "file": "par-fill.csv",
+      "where": {
+        "backend": "native -16",
+        "size": "64 KiB"
+      },
+      "where_in": {},
+      "cols": [
+        "fill_entries_s"
+      ],
+      "agg": "first",
+      "fmt": "{:.1f}",
+      "key": "rd.par.fill_entries_nat16_64k_k",
+      "scale": 0.001
+    },
+    {
+      "file": "par-fill.csv",
+      "ratio_of": {
+        "num": {
+          "where": {
+            "backend": "native -16",
+            "size": "1 KiB"
+          },
+          "where_in": {},
+          "cols": [
+            "fill_entries_s"
+          ],
+          "agg": "first"
+        },
+        "den": {
+          "where": {
+            "backend": "dist 1+5",
+            "size": "1 KiB"
+          },
+          "where_in": {},
+          "cols": [
+            "fill_entries_s"
+          ],
+          "agg": "first"
+        }
+      },
+      "fmt": "{:.1f}",
+      "key": "rd.par.fill_slow_1k"
+    },
+    {
+      "file": "par-fill.csv",
+      "ratio_of": {
+        "num": {
+          "where": {
+            "backend": "dist 1+5",
+            "size": "64 KiB"
+          },
+          "where_in": {},
+          "cols": [
+            "fill_entries_s"
+          ],
+          "agg": "first"
+        },
+        "den": {
+          "where": {
+            "backend": "native -16",
+            "size": "64 KiB"
+          },
+          "where_in": {},
+          "cols": [
+            "fill_entries_s"
+          ],
+          "agg": "first"
+        }
+      },
+      "fmt": "{:.1f}",
+      "key": "rd.par.fill_speed_64k"
+    },
+    {
+      "file": "par-reopen.csv",
+      "ratio_of": {
+        "num": {
+          "where": {
+            "backend": "native -16",
+            "size": "1 KiB"
+          },
+          "where_in": {},
+          "cols": [
+            "case_mean"
+          ],
+          "agg": "first"
+        },
+        "den": {
+          "where": {
+            "backend": "dist 1+5",
+            "size": "1 KiB"
+          },
+          "where_in": {},
+          "cols": [
+            "case_mean"
+          ],
+          "agg": "first"
+        }
+      },
+      "fmt": "{:.1f}",
+      "key": "rd.par.reopen_ratio_1k"
+    },
+    {
+      "file": "par-reopen.csv",
+      "ratio_of": {
+        "num": {
+          "where": {
+            "backend": "native -16",
+            "size": "64 KiB"
+          },
+          "where_in": {},
+          "cols": [
+            "case_mean"
+          ],
+          "agg": "first"
+        },
+        "den": {
+          "where": {
+            "backend": "dist 1+5",
+            "size": "64 KiB"
+          },
+          "where_in": {},
+          "cols": [
+            "case_mean"
+          ],
+          "agg": "first"
+        }
+      },
+      "fmt": "{:.1f}",
+      "key": "rd.par.reopen_ratio_64k"
+    },
+    {
+      "file": "par-reopen.csv",
+      "where": {
+        "backend": "dist 1+5",
+        "size": "1 KiB"
+      },
+      "where_in": {},
+      "cols": [
+        "case_mean"
+      ],
+      "agg": "first",
+      "fmt": "{:.1f}",
+      "key": "rd.par.reopen_dist_1k"
+    },
+    {
+      "file": "par-reopen.csv",
+      "where": {
+        "backend": "native -16",
+        "size": "1 KiB"
+      },
+      "where_in": {},
+      "cols": [
+        "case_mean"
+      ],
+      "agg": "first",
+      "fmt": "{:.0f}",
+      "key": "rd.par.reopen_nat16_1k"
+    },
+    {
+      "file": "par-reopen.csv",
+      "where": {
+        "backend": "dist 1+5",
+        "size": "64 KiB"
+      },
+      "where_in": {},
+      "cols": [
+        "case_mean"
+      ],
+      "agg": "first",
+      "fmt": "{:.1f}",
+      "key": "rd.par.reopen_dist_64k"
+    },
+    {
+      "file": "par-reopen.csv",
+      "where": {
+        "backend": "native -16",
+        "size": "64 KiB"
+      },
+      "where_in": {},
+      "cols": [
+        "case_mean"
+      ],
+      "agg": "first",
+      "fmt": "{:.0f}",
+      "key": "rd.par.reopen_nat16_64k"
+    },
+    {
+      "file": "par-reopen.csv",
+      "where": {},
+      "where_in": {},
+      "cols": [
+        "case_max"
+      ],
+      "agg": "max",
+      "fmt": "{:.0f}",
+      "key": "rd.par.reopen_max"
+    },
+    {
+      "file": "par-cross.csv",
+      "pct": {
+        "control": {
+          "where": {
+            "workload": "1 KiB read c16"
+          },
+          "where_in": {},
+          "cols": [
+            "dist"
+          ],
+          "agg": "first"
+        },
+        "arm": {
+          "where": {
+            "workload": "1 KiB read c64"
+          },
+          "where_in": {},
+          "cols": [
+            "dist"
+          ],
+          "agg": "first"
+        }
+      },
+      "fmt": "{:.1f}",
+      "key": "rd.par.read1k_gain"
+    },
+    {
+      "file": "par-cross.csv",
+      "where": {
+        "workload": "1 KiB read c256"
+      },
+      "where_in": {},
+      "cols": [
+        "dist"
+      ],
+      "agg": "first",
+      "fmt": "{:.1f}",
+      "key": "rd.par.dist_read1k_c256_k",
+      "scale": 0.001
+    },
+    {
+      "file": "par-cross.csv",
+      "where": {
+        "workload": "64 KiB read c64"
+      },
+      "where_in": {},
+      "cols": [
+        "dist"
+      ],
+      "agg": "first",
+      "fmt": "{:.0f}",
+      "key": "rd.par.dist_read64k_c64_k",
+      "scale": 0.001
+    },
+    {
+      "file": "par-lat-64k.csv",
+      "where": {
+        "workload": "read-c64"
+      },
+      "where_in": {},
+      "cols": [
+        "dist_p50"
+      ],
+      "agg": "first",
+      "fmt": "{:.0f}",
+      "key": "rd.par.p50_read64k_c64"
+    },
+    {
+      "file": "par-lat-64k.csv",
+      "where": {
+        "workload": "mix50-c16"
+      },
+      "where_in": {},
+      "cols": [
+        "n48_p99"
+      ],
+      "agg": "first",
+      "fmt": "{:.1f}",
+      "key": "rd.par.p99_mix64k_48_ms",
+      "scale": 0.001
+    },
+    {
+      "file": "par-lat-64k.csv",
+      "where": {
+        "workload": "mix50-c16"
+      },
+      "where_in": {},
+      "cols": [
+        "dist_p99"
+      ],
+      "agg": "first",
+      "fmt": "{:.0f}",
+      "key": "rd.par.p99_mix64k_dist"
+    },
+    {
+      "file": "par-lat-64k.csv",
+      "where": {
+        "workload": "write-c64"
+      },
+      "where_in": {},
+      "cols": [
+        "n48_p99"
+      ],
+      "agg": "first",
+      "fmt": "{:.1f}",
+      "key": "rd.par.p99_over64k_48_ms",
+      "scale": 0.001
+    },
+    {
+      "file": "par-lat-64k.csv",
+      "where": {
+        "workload": "write-c64"
+      },
+      "where_in": {},
+      "cols": [
+        "dist_p99"
+      ],
+      "agg": "first",
+      "fmt": "{:.0f}",
+      "key": "rd.par.p99_over64k_dist"
+    },
+    {
+      "file": "par-replay.csv",
+      "where": {
+        "backend": "dist 1+5",
+        "depth": 4,
+        "callers": 8
+      },
+      "where_in": {},
+      "cols": [
+        "calls_s"
+      ],
+      "agg": "first",
+      "fmt": "{:.0f}",
+      "key": "rd.par.rep_dist_k4_c8_k",
+      "scale": 0.001
+    },
+    {
+      "file": "par-replay.csv",
+      "where": {
+        "backend": "native -16",
+        "depth": 4,
+        "callers": 8
+      },
+      "where_in": {},
+      "cols": [
+        "calls_s"
+      ],
+      "agg": "first",
+      "fmt": "{:.0f}",
+      "key": "rd.par.rep_nat_k4_c8_k",
+      "scale": 0.001
+    },
+    {
+      "file": "par-replay.csv",
+      "where": {
+        "backend": "dist 1+5",
+        "depth": 4,
+        "callers": 64
+      },
+      "where_in": {},
+      "cols": [
+        "calls_s"
+      ],
+      "agg": "first",
+      "fmt": "{:.0f}",
+      "key": "rd.par.rep_dist_k4_c64_k",
+      "scale": 0.001
+    },
+    {
+      "file": "par-replay.csv",
+      "where": {
+        "backend": "native -16",
+        "depth": 4,
+        "callers": 64
+      },
+      "where_in": {},
+      "cols": [
+        "calls_s"
+      ],
+      "agg": "first",
+      "fmt": "{:.0f}",
+      "key": "rd.par.rep_nat_k4_c64_k",
+      "scale": 0.001
+    },
+    {
+      "file": "par-replay.csv",
+      "where": {
+        "backend": "dist 1+5",
+        "depth": 16,
+        "callers": 8
+      },
+      "where_in": {},
+      "cols": [
+        "calls_s"
+      ],
+      "agg": "first",
+      "fmt": "{:.0f}",
+      "key": "rd.par.rep_dist_k16_c8_k",
+      "scale": 0.001
+    },
+    {
+      "file": "par-replay.csv",
+      "where": {
+        "backend": "native -16",
+        "depth": 16,
+        "callers": 8
+      },
+      "where_in": {},
+      "cols": [
+        "calls_s"
+      ],
+      "agg": "first",
+      "fmt": "{:.0f}",
+      "key": "rd.par.rep_nat_k16_c8_k",
+      "scale": 0.001
+    },
+    {
+      "file": "par-replay.csv",
+      "where": {
+        "backend": "dist 1+5",
+        "depth": 16,
+        "callers": 64
+      },
+      "where_in": {},
+      "cols": [
+        "calls_s"
+      ],
+      "agg": "first",
+      "fmt": "{:.1f}",
+      "key": "rd.par.rep_dist_k16_c64_k",
+      "scale": 0.001
+    },
+    {
+      "file": "par-replay.csv",
+      "where": {
+        "backend": "native -16",
+        "depth": 16,
+        "callers": 64
+      },
+      "where_in": {},
+      "cols": [
+        "calls_s"
+      ],
+      "agg": "first",
+      "fmt": "{:.0f}",
+      "key": "rd.par.rep_nat_k16_c64_k",
+      "scale": 0.001
+    },
+    {
+      "file": "par-replay.csv",
+      "ratio_of": {
+        "num": {
+          "where": {
+            "backend": "native -16",
+            "depth": 4,
+            "callers": 8
+          },
+          "where_in": {},
+          "cols": [
+            "calls_s"
+          ],
+          "agg": "first"
+        },
+        "den": {
+          "where": {
+            "backend": "dist 1+5",
+            "depth": 4,
+            "callers": 8
+          },
+          "where_in": {},
+          "cols": [
+            "calls_s"
+          ],
+          "agg": "first"
+        }
+      },
+      "fmt": "{:.1f}",
+      "key": "rd.par.rep_nat_over_dist_k4_c8"
+    },
+    {
+      "file": "par-replay.csv",
+      "ratio_of": {
+        "num": {
+          "where": {
+            "backend": "native -16",
+            "depth": 4,
+            "callers": 64
+          },
+          "where_in": {},
+          "cols": [
+            "calls_s"
+          ],
+          "agg": "first"
+        },
+        "den": {
+          "where": {
+            "backend": "dist 1+5",
+            "depth": 4,
+            "callers": 64
+          },
+          "where_in": {},
+          "cols": [
+            "calls_s"
+          ],
+          "agg": "first"
+        }
+      },
+      "fmt": "{:.1f}",
+      "key": "rd.par.rep_nat_over_dist_k4_c64"
+    },
+    {
+      "file": "par-replay.csv",
+      "ratio_of": {
+        "num": {
+          "where": {
+            "backend": "native -16",
+            "depth": 16,
+            "callers": 8
+          },
+          "where_in": {},
+          "cols": [
+            "calls_s"
+          ],
+          "agg": "first"
+        },
+        "den": {
+          "where": {
+            "backend": "dist 1+5",
+            "depth": 16,
+            "callers": 8
+          },
+          "where_in": {},
+          "cols": [
+            "calls_s"
+          ],
+          "agg": "first"
+        }
+      },
+      "fmt": "{:.1f}",
+      "key": "rd.par.rep_nat_over_dist_k16_c8"
+    },
+    {
+      "file": "par-replay.csv",
+      "ratio_of": {
+        "num": {
+          "where": {
+            "backend": "native -16",
+            "depth": 16,
+            "callers": 64
+          },
+          "where_in": {},
+          "cols": [
+            "calls_s"
+          ],
+          "agg": "first"
+        },
+        "den": {
+          "where": {
+            "backend": "dist 1+5",
+            "depth": 16,
+            "callers": 64
+          },
+          "where_in": {},
+          "cols": [
+            "calls_s"
+          ],
+          "agg": "first"
+        }
+      },
+      "fmt": "{:.1f}",
+      "key": "rd.par.rep_nat_over_dist_k16_c64"
+    },
+    {
+      "file": "par-replay.csv",
+      "ratio_of": {
+        "num": {
+          "where": {
+            "backend": "dist 1+5",
+            "depth": 4,
+            "callers": 8
+          },
+          "where_in": {},
+          "cols": [
+            "get_p50"
+          ],
+          "agg": "first"
+        },
+        "den": {
+          "where": {
+            "backend": "native -16",
+            "depth": 4,
+            "callers": 8
+          },
+          "where_in": {},
+          "cols": [
+            "get_p50"
+          ],
+          "agg": "first"
+        }
+      },
+      "fmt": "{:.1f}",
+      "key": "rd.par.rep_get_gap"
+    },
+    {
+      "file": "pack-rehearsal.csv",
+      "where": {},
+      "where_in": {},
+      "cols": [
+        "owner_bpb"
+      ],
+      "agg": "first",
+      "fmt": "{:.1f}",
+      "key": "rd.packrun.owner_bpb"
+    },
+    {
+      "file": "pack-rehearsal.csv",
+      "where": {},
+      "where_in": {},
+      "cols": [
+        "coord_bpb"
+      ],
+      "agg": "first",
+      "fmt": "{:.1f}",
+      "key": "rd.packrun.coord_bpb"
+    },
+    {
+      "file": "pack-rehearsal.csv",
+      "where": {},
+      "where_in": {},
+      "cols": [
+        "owner_device_gb"
+      ],
+      "agg": "first",
+      "fmt": "{:.1f}",
+      "key": "rd.packrun.owner_device_gb"
+    },
+    {
+      "file": "pack-rehearsal.csv",
+      "where": {},
+      "where_in": {},
+      "cols": [
+        "values_mb"
+      ],
+      "agg": "first",
+      "fmt": "{:.0f}",
+      "key": "rd.packrun.values_mb"
+    },
+    {
+      "file": "pack-rehearsal.csv",
+      "where": {},
+      "where_in": {},
+      "cols": [
+        "coord_device_gb"
+      ],
+      "agg": "first",
+      "fmt": "{:.1f}",
+      "key": "rd.packrun.coord_device_gb"
+    },
+    {
+      "file": "pack-rehearsal.csv",
+      "where": {},
+      "where_in": {},
+      "cols": [
+        "owner_cached_start_kb"
+      ],
+      "agg": "first",
+      "fmt": "{:.0f}",
+      "key": "rd.packrun.cached_start_kb"
+    },
+    {
+      "file": "pack-rehearsal.csv",
+      "where": {},
+      "where_in": {},
+      "cols": [
+        "owner_cached_end_kb"
+      ],
+      "agg": "first",
+      "fmt": "{:.0f}",
+      "key": "rd.packrun.cached_end_kb"
+    },
+    {
+      "file": "pack-rehearsal.csv",
+      "where": {},
+      "where_in": {},
+      "cols": [
+        "fill_first"
+      ],
+      "agg": "first",
+      "fmt": "{:.1f}",
+      "key": "rd.packrun.fill_first_k",
+      "scale": 0.001
+    },
+    {
+      "file": "pack-rehearsal.csv",
+      "where": {},
+      "where_in": {},
+      "cols": [
+        "fill_last"
+      ],
+      "agg": "first",
+      "fmt": "{:.1f}",
+      "key": "rd.packrun.fill_last_k",
+      "scale": 0.001
+    },
+    {
+      "file": "pack-rehearsal.csv",
+      "where": {},
+      "where_in": {},
+      "cols": [
+        "reopen_first"
+      ],
+      "agg": "first",
+      "fmt": "{:.1f}",
+      "key": "rd.packrun.reopen_first"
+    },
+    {
+      "file": "pack-rehearsal.csv",
+      "where": {},
+      "where_in": {},
+      "cols": [
+        "reopen_last"
+      ],
+      "agg": "first",
+      "fmt": "{:.1f}",
+      "key": "rd.packrun.reopen_last"
+    },
+    {
+      "file": "pack-dist-fill.csv",
+      "where": {},
+      "where_in": {},
+      "cols": [
+        "writes"
+      ],
+      "agg": "first",
+      "fmt": "{:.0f}",
+      "scale": 1e-06,
+      "key": "rd.packrun.dist_writes_m"
+    },
+    {
+      "file": "pack-dist-fill.csv",
+      "where": {},
+      "where_in": {},
+      "cols": [
+        "elapsed_s"
+      ],
+      "agg": "first",
+      "fmt": "{:.0f}",
+      "key": "rd.packrun.dist_elapsed_s"
+    },
+    {
+      "file": "pack-dist-fill.csv",
+      "where": {},
+      "where_in": {},
+      "cols": [
+        "writes_per_s"
+      ],
+      "agg": "first",
+      "fmt": "{:.0f}",
+      "key": "rd.packrun.dist_fill_rate_k",
+      "scale": 0.001
+    },
+    {
+      "file": "owner-q1.csv",
+      "where": {
+        "workload": "read-uniform",
+        "b": 1024
+      },
+      "where_in": {},
+      "cols": [
+        "w1"
+      ],
+      "agg": "first",
+      "fmt": "{:.1f}",
+      "key": "rd.own.w1_rate_1k_k",
+      "scale": 0.001
+    },
+    {
+      "file": "owner-q1.csv",
+      "where": {
+        "workload": "read-uniform",
+        "b": 1024
+      },
+      "where_in": {},
+      "cols": [
+        "w2"
+      ],
+      "agg": "first",
+      "fmt": "{:.1f}",
+      "key": "rd.own.w2_rate_1k_k",
+      "scale": 0.001
+    },
+    {
+      "file": "owner-q1.csv",
+      "where": {
+        "workload": "read-uniform",
+        "b": 1024
+      },
+      "where_in": {},
+      "cols": [
+        "w3"
+      ],
+      "agg": "first",
+      "fmt": "{:.1f}",
+      "key": "rd.own.w3_rate_1k_k",
+      "scale": 0.001
+    },
+    {
+      "file": "cross-diag1.csv",
+      "where": {
+        "cell": "get_many_c16",
+        "mode": "interrupt"
+      },
+      "where_in": {},
+      "cols": [
+        "calls_per_second"
+      ],
+      "agg": "first",
+      "fmt": "{:.0f}",
+      "key": "rd.fix.q1_gm16_dist_k",
+      "scale": 0.001
+    },
+    {
+      "file": "cross-native.csv",
+      "where": {
+        "cell": "get_many_c16"
+      },
+      "where_in": {},
+      "cols": [
+        "native_calls_s"
+      ],
+      "agg": "first",
+      "fmt": "{:.0f}",
+      "key": "rd.fix.q1_gm16_nat_k",
+      "scale": 0.001
+    },
+    {
+      "file": "cross-diag1.csv",
+      "where": {
+        "cell": "get_many_c16",
+        "mode": "interrupt"
+      },
+      "where_in": {},
+      "cols": [
+        "p50_us"
+      ],
+      "agg": "first",
+      "fmt": "{:.0f}",
+      "key": "rd.fix.q1_gm16_dist_p50"
+    },
+    {
+      "file": "cross-native.csv",
+      "where": {
+        "cell": "get_many_c16"
+      },
+      "where_in": {},
+      "cols": [
+        "native_p50"
+      ],
+      "agg": "first",
+      "fmt": "{:.0f}",
+      "key": "rd.fix.q1_gm16_nat_p50"
+    },
+    {
+      "file": "cross-diag1.csv",
+      "where": {
+        "cell": "get_many_c16",
+        "mode": "interrupt"
+      },
+      "where_in": {},
+      "cols": [
+        "p99_us"
+      ],
+      "agg": "first",
+      "fmt": "{:.0f}",
+      "key": "rd.fix.q1_gm16_dist_p99"
+    },
+    {
+      "file": "cross-native.csv",
+      "where": {
+        "cell": "get_many_c16"
+      },
+      "where_in": {},
+      "cols": [
+        "native_p99"
+      ],
+      "agg": "first",
+      "fmt": "{:.0f}",
+      "key": "rd.fix.q1_gm16_nat_p99"
+    },
+    {
+      "file": "pack-pairs.csv",
+      "where": {
+        "cell": "Q1 1 KiB",
+        "arm": "off",
+        "window": "W3"
+      },
+      "where_in": {},
+      "cols": [
+        "ops_per_s"
+      ],
+      "agg": "first",
+      "fmt": "{:.1f}",
+      "key": "rd.pack.ops_off_w3_1k_k",
+      "scale": 0.001
+    },
+    {
+      "file": "pack-pairs.csv",
+      "where": {
+        "cell": "Q1 1 KiB",
+        "arm": "pack",
+        "window": "W3"
+      },
+      "where_in": {},
+      "cols": [
+        "ops_per_s"
+      ],
+      "agg": "first",
+      "fmt": "{:.1f}",
+      "key": "rd.pack.ops_on_w3_1k_k",
+      "scale": 0.001
+    },
+    {
+      "key": "rd.q2.dist_p99_100k_min",
+      "file": "q2-read.csv",
+      "where": {
+        "offered": 100000
+      },
+      "where_in": {},
+      "cols": [
+        "dist_api_p99"
+      ],
+      "agg": "min",
+      "fmt": "{:.1f}"
+    },
+    {
+      "key": "rd.q2.dist_p99_100k_max",
+      "file": "q2-read.csv",
+      "where": {
+        "offered": 100000
+      },
+      "where_in": {},
+      "cols": [
+        "dist_api_p99"
+      ],
+      "agg": "max",
+      "fmt": "{:.1f}"
+    },
+    {
+      "key": "rd.fix.poll_gm_loss",
+      "file": "gcp-poll-3r.csv",
+      "pct": {
+        "control": {
+          "where": {
+            "cell": "get_many-32, 64 B, c1",
+            "arm": "live_poll_queues 4"
+          },
+          "where_in": {},
+          "cols": [
+            "rate_mean"
+          ],
+          "agg": "first"
+        },
+        "arm": {
+          "where": {
+            "cell": "get_many-32, 64 B, c1",
+            "arm": "interrupt"
+          },
+          "where_in": {},
+          "cols": [
+            "rate_mean"
+          ],
+          "agg": "first"
+        }
+      },
+      "fmt": "{:.0f}"
+    },
+    {
+      "key": "rd.pack.ops_loss_1k",
+      "file": "pack-pairs.csv",
+      "pct": {
+        "control": {
+          "where": {
+            "cell": "Q1 1 KiB",
+            "arm": "pack",
+            "window": "W1"
+          },
+          "where_in": {},
+          "cols": [
+            "ops_per_s"
+          ],
+          "agg": "first"
+        },
+        "arm": {
+          "where": {
+            "cell": "Q1 1 KiB",
+            "arm": "off",
+            "window": "W1"
+          },
+          "where_in": {},
+          "cols": [
+            "ops_per_s"
+          ],
+          "agg": "first"
+        }
+      },
+      "fmt": "{:.1f}"
+    },
+    {
+      "key": "rd.pack.ops_loss_w3_1k",
+      "file": "pack-pairs.csv",
+      "pct": {
+        "control": {
+          "where": {
+            "cell": "Q1 1 KiB",
+            "arm": "pack",
+            "window": "W3"
+          },
+          "where_in": {},
+          "cols": [
+            "ops_per_s"
+          ],
+          "agg": "first"
+        },
+        "arm": {
+          "where": {
+            "cell": "Q1 1 KiB",
+            "arm": "off",
+            "window": "W3"
+          },
+          "where_in": {},
+          "cols": [
+            "ops_per_s"
+          ],
+          "agg": "first"
+        }
+      },
+      "fmt": "{:.1f}"
+    },
+    {
+      "key": "par.mean_dist_read1k_c16",
+      "file": "par-cross.csv",
+      "where": {},
+      "where_in": {
+        "workload": [
+          "1 KiB read c16",
+          "1 KiB read c16-r2",
+          "1 KiB read c16-r3"
+        ]
+      },
+      "cols": [
+        "dist"
+      ],
+      "agg": "mean",
+      "fmt": "{:.0f}",
+      "group": true
+    },
+    {
+      "key": "par.mean_nat16_read1k_c16",
+      "file": "par-cross.csv",
+      "where": {},
+      "where_in": {
+        "workload": [
+          "1 KiB read c16",
+          "1 KiB read c16-r2",
+          "1 KiB read c16-r3"
+        ]
+      },
+      "cols": [
+        "nat16"
+      ],
+      "agg": "mean",
+      "fmt": "{:.0f}",
+      "group": true
+    },
+    {
+      "key": "par.mean_nat48_read1k_c16",
+      "file": "par-cross.csv",
+      "where": {},
+      "where_in": {
+        "workload": [
+          "1 KiB read c16",
+          "1 KiB read c16-r2",
+          "1 KiB read c16-r3"
+        ]
+      },
+      "cols": [
+        "nat48"
+      ],
+      "agg": "mean",
+      "fmt": "{:.0f}",
+      "group": true
+    },
+    {
+      "key": "par.mean_dist_p99_read1k_c16",
+      "file": "par-lat-1k.csv",
+      "where": {},
+      "where_in": {
+        "workload": [
+          "read-c16",
+          "read-c16-r2",
+          "read-c16-r3"
+        ]
+      },
+      "cols": [
+        "dist_p99"
+      ],
+      "agg": "mean",
+      "fmt": "{:.0f}",
+      "group": true
+    },
+    {
+      "key": "par.mean_nat16_p99_read1k_c16",
+      "file": "par-lat-1k.csv",
+      "where": {},
+      "where_in": {
+        "workload": [
+          "read-c16",
+          "read-c16-r2",
+          "read-c16-r3"
+        ]
+      },
+      "cols": [
+        "n16_p99"
+      ],
+      "agg": "mean",
+      "fmt": "{:.0f}",
+      "group": true
+    },
+    {
+      "key": "par.mean_nat48_p99_read1k_c16",
+      "file": "par-lat-1k.csv",
+      "where": {},
+      "where_in": {
+        "workload": [
+          "read-c16",
+          "read-c16-r2",
+          "read-c16-r3"
+        ]
+      },
+      "cols": [
+        "n48_p99"
+      ],
+      "agg": "mean",
+      "fmt": "{:.0f}",
+      "group": true
+    },
+    {
+      "key": "par.mean_dist_p50_read1k_c16",
+      "file": "par-lat-1k.csv",
+      "where": {},
+      "where_in": {
+        "workload": [
+          "read-c16",
+          "read-c16-r2",
+          "read-c16-r3"
+        ]
+      },
+      "cols": [
+        "dist_p50"
+      ],
+      "agg": "mean",
+      "fmt": "{:.0f}",
+      "group": true
+    },
+    {
+      "key": "par.mean_dist_read1k_c64",
+      "file": "par-cross.csv",
+      "where": {},
+      "where_in": {
+        "workload": [
+          "1 KiB read c64",
+          "1 KiB read c64-r2",
+          "1 KiB read c64-r3"
+        ]
+      },
+      "cols": [
+        "dist"
+      ],
+      "agg": "mean",
+      "fmt": "{:.0f}",
+      "group": true
+    },
+    {
+      "key": "par.mean_nat16_read1k_c64",
+      "file": "par-cross.csv",
+      "where": {},
+      "where_in": {
+        "workload": [
+          "1 KiB read c64",
+          "1 KiB read c64-r2",
+          "1 KiB read c64-r3"
+        ]
+      },
+      "cols": [
+        "nat16"
+      ],
+      "agg": "mean",
+      "fmt": "{:.0f}",
+      "group": true
+    },
+    {
+      "key": "par.mean_nat48_read1k_c64",
+      "file": "par-cross.csv",
+      "where": {},
+      "where_in": {
+        "workload": [
+          "1 KiB read c64",
+          "1 KiB read c64-r2",
+          "1 KiB read c64-r3"
+        ]
+      },
+      "cols": [
+        "nat48"
+      ],
+      "agg": "mean",
+      "fmt": "{:.0f}",
+      "group": true
+    },
+    {
+      "key": "par.mean_dist_p99_read1k_c64",
+      "file": "par-lat-1k.csv",
+      "where": {},
+      "where_in": {
+        "workload": [
+          "read-c64",
+          "read-c64-r2",
+          "read-c64-r3"
+        ]
+      },
+      "cols": [
+        "dist_p99"
+      ],
+      "agg": "mean",
+      "fmt": "{:.0f}",
+      "group": true
+    },
+    {
+      "key": "par.mean_nat16_p99_read1k_c64",
+      "file": "par-lat-1k.csv",
+      "where": {},
+      "where_in": {
+        "workload": [
+          "read-c64",
+          "read-c64-r2",
+          "read-c64-r3"
+        ]
+      },
+      "cols": [
+        "n16_p99"
+      ],
+      "agg": "mean",
+      "fmt": "{:.0f}",
+      "group": true
+    },
+    {
+      "key": "par.mean_nat48_p99_read1k_c64",
+      "file": "par-lat-1k.csv",
+      "where": {},
+      "where_in": {
+        "workload": [
+          "read-c64",
+          "read-c64-r2",
+          "read-c64-r3"
+        ]
+      },
+      "cols": [
+        "n48_p99"
+      ],
+      "agg": "mean",
+      "fmt": "{:.0f}",
+      "group": true
+    },
+    {
+      "key": "par.mean_dist_p50_read1k_c64",
+      "file": "par-lat-1k.csv",
+      "where": {},
+      "where_in": {
+        "workload": [
+          "read-c64",
+          "read-c64-r2",
+          "read-c64-r3"
+        ]
+      },
+      "cols": [
+        "dist_p50"
+      ],
+      "agg": "mean",
+      "fmt": "{:.0f}",
+      "group": true
+    },
+    {
+      "key": "rd.par.read1k_gain_mean",
+      "file": "par-cross.csv",
+      "pct": {
+        "control": {
+          "where": {},
+          "where_in": {
+            "workload": [
+              "1 KiB read c16",
+              "1 KiB read c16-r2",
+              "1 KiB read c16-r3"
+            ]
+          },
+          "cols": [
+            "dist"
+          ],
+          "agg": "mean"
+        },
+        "arm": {
+          "where": {},
+          "where_in": {
+            "workload": [
+              "1 KiB read c64",
+              "1 KiB read c64-r2",
+              "1 KiB read c64-r3"
+            ]
+          },
+          "cols": [
+            "dist"
+          ],
+          "agg": "mean"
+        }
+      },
+      "fmt": "{:.1f}"
+    },
+    {
+      "key": "rd.par.pack_bound_mean",
+      "file": "par-cross.csv",
+      "ratio_of": {
+        "num": {
+          "where": {
+            "workload": "64 KiB read c64"
+          },
+          "where_in": {},
+          "cols": [
+            "dist"
+          ],
+          "agg": "first"
+        },
+        "den": {
+          "where": {},
+          "where_in": {
+            "workload": [
+              "1 KiB read c64",
+              "1 KiB read c64-r2",
+              "1 KiB read c64-r3"
+            ]
+          },
+          "cols": [
+            "dist"
+          ],
+          "agg": "mean"
+        }
+      },
+      "fmt": "{:.2f}"
+    },
+    {
+      "key": "rd.par.dist_read1k_c64_vs_nat16",
+      "file": "par-cross.csv",
+      "ratio_of": {
+        "num": {
+          "where": {},
+          "where_in": {
+            "workload": [
+              "1 KiB read c64",
+              "1 KiB read c64-r2",
+              "1 KiB read c64-r3"
+            ]
+          },
+          "cols": [
+            "nat16"
+          ],
+          "agg": "mean"
+        },
+        "den": {
+          "where": {},
+          "where_in": {
+            "workload": [
+              "1 KiB read c64",
+              "1 KiB read c64-r2",
+              "1 KiB read c64-r3"
+            ]
+          },
+          "cols": [
+            "dist"
+          ],
+          "agg": "mean"
+        }
+      },
+      "fmt": "{:.1f}"
+    },
+    {
+      "file": "par-cross.csv",
+      "where": {},
+      "where_in": {
+        "workload": [
+          "1 KiB read c16",
+          "1 KiB read c16-r2",
+          "1 KiB read c16-r3"
+        ]
+      },
+      "cols": [
+        "dist"
+      ],
+      "agg": "mean",
+      "fmt": "{:.1f}",
+      "key": "rd.par.dist_read1k_c16_k",
+      "scale": 0.001
+    },
+    {
+      "file": "par-cross.csv",
+      "where": {},
+      "where_in": {
+        "workload": [
+          "1 KiB read c64",
+          "1 KiB read c64-r2",
+          "1 KiB read c64-r3"
+        ]
+      },
+      "cols": [
+        "dist"
+      ],
+      "agg": "mean",
+      "fmt": "{:.1f}",
+      "key": "rd.par.dist_read1k_c64_k",
+      "scale": 0.001
+    },
+    {
+      "file": "par-lat-1k.csv",
+      "where": {},
+      "where_in": {
+        "workload": [
+          "read-c16",
+          "read-c16-r2",
+          "read-c16-r3"
+        ]
+      },
+      "cols": [
+        "dist_p50"
+      ],
+      "agg": "mean",
+      "fmt": "{:.0f}",
+      "key": "rd.par.p50_read1k_c16"
+    },
+    {
+      "file": "par-lat-1k.csv",
+      "where": {},
+      "where_in": {
+        "workload": [
+          "read-c64",
+          "read-c64-r2",
+          "read-c64-r3"
+        ]
+      },
+      "cols": [
+        "dist_p50"
+      ],
+      "agg": "mean",
+      "fmt": "{:.0f}",
+      "key": "rd.par.p50_read1k_c64"
     }
   ]
 }

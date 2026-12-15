@@ -7,7 +7,7 @@ either held equal or measured and labelled, not a full reproduction of the paper
 \caption{Measurement sets and their topologies, datasets, workloads and repetitions. Fair matrix F
 provides the controlled comparison; mechanism study M ablates engine switches; parallel regime P
 exposes scale-out and scale-up at 349--360~GB; K provides kernel floors and stage split; X supplies
-the external-store reference. Source: \src{evidence/RESULTS.md}.}
+the external-store reference.}
 \label{tab:method}
 \end{table}
 
@@ -63,9 +63,10 @@ caps are equal, aggregate memory (32/48/96\,GiB against 16\,GiB) is not.}
 \subsection{Fairness rules}\label{sec:fairness}
 Four quantities are held equal between the arms, and one is explicitly left unequal and labelled.
 \begin{itemize}
-\item \textbf{Acknowledgement contract.} Both arms acknowledge a complete batch when it is appended to
-  the owner or native Value WAL in the page cache, with RF1 and no \texttt{fsync} on the reply path.
-  The verbatim acknowledgement is recorded in every cell; no row is a durability claim.
+\item \textbf{Acknowledgement contract.} Both arms use the page-cache acknowledgement contract defined in
+  Section~\ref{sec:intro}: a complete batch is acknowledged when it is appended to the owner or native
+  Value WAL in the page cache, with RF1 and no \texttt{fsync} on the reply path. The verbatim
+  acknowledgement is recorded in every cell; no row is a durability claim.
 \item \textbf{Memory cap per role.} Every service cgroup has a 16.00~GiB \texttt{MemoryMax}
   (17{,}179{,}869{,}184~B). The native arm has one cgroup; the distributed arm has one coordinator
   cgroup and one cgroup per owner. Per cgroup the caps are equal; in aggregate distributed exposes

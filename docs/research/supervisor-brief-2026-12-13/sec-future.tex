@@ -1,76 +1,66 @@
 \section{Future work}\label{sec:future}
 Table~\ref{tab:future} ranks the open items by the effect each can have on the measured gaps, with the
-measured basis. Expected effects are \inference\ derived from those measurements; no item has a
-measured post-change result yet. The first four follow directly from the decomposition and the
-parallel regime; the remaining items either bound the gains or close measurement gaps that limit
-attribution.
+measured basis. Expected effects are \inference\ derived from those measurements; no item has a measured
+post-change result yet.
 
-\begin{table}[tbp]\centering\footnotesize
-\begin{tabular}{L{.03\linewidth}L{.20\linewidth}L{.31\linewidth}L{.34\linewidth}}
+The largest single expected change is packing the 1~KiB parallel layout: it does not change the read path,
+but it raises the share of the owner cache that holds values and the fully resident 64~KiB control bounds the
+gain at \N{rd.par.pack_bound_mean}$\times$ the 1~KiB c64 rate. Concurrent get dispatch is a harness change,
+not an engine change, and should be the default for replay comparisons; because it raises the tail, a replay
+report should carry both total throughput and get p99. Polling and parallel publication are already measured
+engine mechanisms; confirming them at the fair campaign's caller counts and replay workload is the next step.
+A smaller namespace block would attack both the 1~KiB footprint and the per-call path, but it changes the wire
+and persisted format and remains a design proposal. The remaining items either bound the gain (a userspace
+owner path, capacity above 16 calls in flight) or name a measurement gap (batch frame writes, per-owner
+completion histograms) that limits attribution.
+
+\begin{table}[H]\centering\footnotesize
+\begin{tabular}{L{.03\linewidth}L{.19\linewidth}L{.30\linewidth}L{.35\linewidth}}
 \toprule
 \# & Item & Expected effect & Measured basis \\\midrule
 1 & Pack the 1~KiB parallel layout &
-Remove the 4~KiB-padded owner footprint; raise residency from \N{par.fits_pct}\% toward the owner
-cap; bound is \N{par.pack_bound}$\times$ the 1~KiB c64 rate. &
-\N{par.owner_total_gb}~GB owner footprint for \N{par.values_gb}~GB values
-(\N{par.kib_per_value}~KiB/value); miss \N{par.cap_miss} (device \N{par.device_miss}); packing lease
+Remove the 4~KiB-padded owner footprint and raise residency from \N{par.fits_pct}\% toward the owner cap;
+bound is \N{rd.par.pack_bound_mean}$\times$ the 1~KiB c64 rate. &
+Owner footprint \N{rd.par.owner_total_gb}~GB for \N{rd.par.values_gb}~GB of values
+(\N{rd.par.kib_per_value}~KiB per value); miss \N{par.cap_miss} (device \N{par.device_miss}); packing lease
 \N{pack.lease_off_1k}$\rightarrow$\N{pack.lease_on_1k} and owner peak
 \N{pack.peak_off_1k}$\rightarrow$\N{pack.peak_on_1k}~GiB at 1~KiB. \\
 2 & Concurrent get dispatch in the replay harness &
-Raises distributed replay throughput \N{fix.q6r_scale_dist}$\times$ from c1 to c8 and reduces the
-total native/distributed ratio from \N{fix.q6r_c1_ratio} to \N{fix.q6r_c8_ratio}; raises get p99. &
-\N{fix.q6r_c1_dist} against \N{fix.q6r_c1_nat} calls/s at c1; \N{fix.q6r_c8_dist} against
-\N{fix.q6r_c8_nat} at c8; get p99 \N{fix.q6r_c1_get_p99_dist}$\rightarrow$\N{fix.q6r_c8_get_p99_dist}~\us. \\
+Raises distributed replay throughput \N{fix.q6r_scale_dist}$\times$ from c1 to c8 and reduces the total
+ratio from \N{rd.fix.q6r_c1_ratio} to \N{rd.fix.q6r_c8_ratio}; raises get p99. &
+\N{rd.fix.q6r_c1_dist_k}k against \N{rd.fix.q6r_c1_nat_k}k calls/s at c1; \N{rd.fix.q6r_c8_dist_k}k against
+\N{rd.fix.q6r_c8_nat_k}k at c8; get p99 \N{fix.q6r_c1_get_p99_dist}$\rightarrow$\N{rd.fix.q6r_c8_get_p99_dist}~\us. \\
 3 & Polled completions for scalar reads &
-Removes \N{fix.poll_read_gain}\% scalar read latency overhead: p50
-\N{fix.poll_read_p50_int}$\rightarrow$\N{fix.poll_read_p50_poll}~\us; floor
-\N{fix.floor_read_qd1_int_p50}$\rightarrow$\N{fix.floor_read_qd1_poll_p50_lo}--\N{fix.floor_read_qd1_poll_p50_hi}~\us;
-no gain for \texttt{get\_many}. &
-Three-repetition rate \N{fix.poll_read_int}$\rightarrow$\N{fix.poll_read_poll} calls/s; floor
-\N{fix.floor_read_qd1_int_p50}$\rightarrow$\N{fix.floor_read_qd1_poll_p50_lo}--\N{fix.floor_read_qd1_poll_p50_hi}~\us;
-\texttt{get\_many} \N{fix.poll_gm_gain}\% at c1. \\
+Removes the scalar read penalty: p50 \N{rd.fix.poll_read_p50_int}$\rightarrow$\N{rd.fix.poll_read_p50_poll}~\us;
+floor \N{rd.fix.floor_read_qd1_int_p50}$\rightarrow$\N{rd.fix.floor_read_qd1_poll_p50}~\us; no gain for
+\texttt{get\_many}. &
+Rate gain \N{rd.fix.poll_read_gain}\%; \texttt{get\_many} loss \N{rd.fix.poll_gm_loss}\% at c1. \\
 4 & Parallel publication at high caller counts &
-\N{fix.pub_gain}\% at c36 and \N{fix.pub16_gain}\% at c16; lowers p99; does not close the
-\N{fix.pub_nat_ratio}$\times$ gap to native at c36. &
-c36 \N{fix.pub_serial}$\rightarrow$\N{fix.pub_parallel} calls/s, p99
-\N{fix.pub_p99_serial}$\rightarrow$\N{fix.pub_p99_parallel}~\us; c16 one-repetition
-\N{fix.q5b_serial}$\rightarrow$\N{fix.q5b_parallel} batches/s. \\
+\N{rd.fix.pub_gain}\% at c36 and \N{rd.fix.pub16_gain}\% at c16; lowers p99; does not close the
+\N{rd.fix.pub_nat_ratio}$\times$ gap to native at c36. &
+c36 p99 \N{rd.fix.pub_p99_serial}$\rightarrow$\N{rd.fix.pub_p99_parallel}~\us; c16 batch-32 one-repetition
+\N{rd.fix.q5b_serial_k}k$\rightarrow$\N{rd.fix.q5b_parallel_k}k batches/s. \\
 5 & Split the \texttt{get\_many} owner wave &
-Reduce per-call engine work toward the completion floor; up to \N{own.getmany_w3_max}$\times$
-from one to five owners across value sizes; per-owner fan-out bounds further gain. &
-Engine residual \N{gap.gm_engine_1o}~\us\ at one owner against \N{gap.gm_cq_1o}~\us\ completion;
-\N{gap.gm_engine_5o} against \N{gap.gm_cq_5o}~\us\ at five owners. \\
-6 & Two-sided userspace owner path over the page cache & Removes at most the engine residual above the polled floor (\N{fix.read_residual_lo}--\N{fix.read_residual_hi}~\us);
+Reduce per-call engine work toward the completion floor; up to \N{own.getmany_w3_max}$\times$ from one to
+five owners across value sizes; per-owner fan-out bounds further gain. &
+Engine residual \N{gap.gm_engine_5o}~\us\ at five owners against \N{gap.gm_cq_5o}~\us\ completion. \\
+6 & Two-sided userspace owner path over the page cache &
+Removes at most the engine residual above the polled floor (\N{rd.fix.read_residual_lo}--\N{rd.fix.read_residual_hi}~\us);
 no gain on a cold SSD path. &
-Target stage \N{fix.trace_target_lo}--\N{fix.trace_target_hi}~\us; initiator
-\N{fix.trace_host_int_lo}--\N{fix.trace_host_int_hi}~\us; completion wait
-\N{gap.read_cq_5o}~\us; engine residual above interrupt floor \N{fix.read_engine_int}~\us. \\
+Target stage \N{fix.trace_target_lo}--\N{fix.trace_target_hi}~\us; completion wait \N{gap.read_cq_5o}~\us;
+engine residual above interrupt floor \N{fix.read_engine_int}~\us. \\
 7 & Measure capacity above 16 calls in flight &
 Establishes the engine ceiling rather than raising it; all distributed arms sit at
 \N{fix.q2_inflight_min}--\N{fix.q2_inflight_max} of 16 in flight. &
-Reads \N{fix.q2_1o_400}$\rightarrow$\N{fix.q2_1o_800} calls/s at one owner when offered doubles;
-the one-shard ladder rejects on both arms. \\
+Reads \N{rd.fix.q2_1o_400_k}k$\rightarrow$\N{rd.fix.q2_1o_800_k}k calls/s at one owner when offered doubles. \\
 8 & Smaller namespace block (512~B) and batch frame write path &
-Lowers the 4~KiB read unit and 1~KiB footprint; batch path bound unknown. Wire and persisted format
-change, not tested. &
-1~KiB miss \N{par.device_miss}; frame write 36.9--173~KiB at c1--c16; batch 32 c16
-\N{q5.nat_b32_c16} against \N{q5.w1_b32_c16} batches/s. \\
+Lowers the 4~KiB read unit and 1~KiB footprint; batch path bound unknown. Wire and persisted format change,
+not tested. &
+1~KiB miss \N{par.device_miss}; batch 32 c16 \N{rd.q5.nat_b32_c16_k}k against \N{rd.q5.w1_b32_c16_k}k
+batches/s. \\
 \bottomrule
 \end{tabular}
-\caption{Ranked open items. The expected effect is \inference\ from the measured basis; none is a
-measured result of the proposed change. Values: Sections~\ref{sec:q1}--\ref{sec:parallel} and the
-tables cited there.}
+\caption{Ranked open items. The expected effect is \inference\ from the measured basis; none is a measured
+result of the proposed change. The measured basis is drawn from Sections~\ref{sec:q1}--\ref{sec:parallel}.}
 \label{tab:future}
 \end{table}
-
-The largest single expected change is packing the 1~KiB parallel layout: it does not change the
-read path, but it raises the share of the owner cache that holds values from \N{par.fits_pct}\% toward
-the cap, and the fully resident 64~KiB control bounds the gain at \N{par.pack_bound}$\times$ the
-1~KiB c64 rate. Concurrent get dispatch is a harness change, not an engine change, and should be the
-default for replay comparisons; it raises the tail, so a replay report should carry both total
-throughput and get p99. Polling and parallel publication are already measured engine mechanisms;
-confirming them at the fair campaign's 16 callers and replay workload is the next step. A smaller
-namespace block would attack both the 1~KiB footprint and the per-call path, but it changes the wire
-and persisted format and remains a design proposal. The remaining items either bound the gain
-(userspace owner path, capacity above 16 in flight) or name a measurement gap (batch frame write,
-per-owner completion histograms) that limits attribution.
