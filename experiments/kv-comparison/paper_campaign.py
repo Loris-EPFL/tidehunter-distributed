@@ -2606,9 +2606,9 @@ def _paper_phase_rows(result, spec, job):
             "device_write_ops": phase_view.get("device_write_ops"),
             "device_counter_changes": counter_changes,
             "device_write_bytes_per_call": _device_write_row(
-                phase, read_fraction, write_bytes),
+                phase_view, read_fraction, write_bytes),
             "device_write_bytes_per_key": _device_write_key_row(
-                phase, read_fraction, write_bytes),
+                phase_view, read_fraction, write_bytes),
             "read_ahead_kb": phase.get("read_ahead_kb"),
             "read_ahead_kb_by_host": phase.get("read_ahead_kb_by_host"),
             "write_batch_size": phase.get("write_batch_size"),
