@@ -1300,9 +1300,158 @@ class OwnerCountTests(unittest.TestCase):
                 for bad in ({**request, "apply": "yes"}, {**request, "dirty_bytes": 0},
                             {**request, "dirty_background_bytes": -1},
                             {**request, "page_cache_bytes": -5},
-                            {**request, "process_reserve_bytes": -1}):
+                            {**request, "process_reserve_bytes": -1},
+                            {**request, "read_ahead_kb": -1},
+                            {**request, "read_ahead_kb": True},
+                            {**request, "read_ahead_kb": "0"},
+                            {**request, "read_ahead_kb": None}):
                     with self.assertRaisesRegex(controller.SafetyError, "host_setup values"):
                         controller.guest_operation(config, bad, clients_fixture(config))
+
+    def _fake_block_sysfs(self, root, kind):
+        data = root / "tidehunter"
+        data.mkdir()
+        stat = data.stat()
+        disk = root / "devices" / "nvme0n1"
+        (disk / "slaves").mkdir(parents=True)
+        (disk / "queue").mkdir()
+        (disk / "dev").write_text("259:0")
+        queue = disk / "queue" / "read_ahead_kb"
+        queue.write_text("128")
+        if kind == "plain":
+            node = disk
+        elif kind == "partition":
+            node = disk / "nvme0n1p1"
+            node.mkdir()
+            (node / "partition").write_text("1")
+            (node / "dev").write_text("259:1")
+        elif kind in ("dm", "ambiguous"):
+            node = root / "devices" / "dm-0"
+            (node / "slaves").mkdir(parents=True)
+            (node / "dev").write_text("253:0")
+            (node / "slaves" / "nvme0n1").symlink_to(disk)
+            if kind == "ambiguous":
+                other = root / "devices" / "nvme1n1"
+                (other / "slaves").mkdir(parents=True)
+                (other / "queue").mkdir()
+                (other / "dev").write_text("259:2")
+                (other / "queue" / "read_ahead_kb").write_text("128")
+                (node / "slaves" / "nvme1n1").symlink_to(other)
+        else:
+            raise AssertionError(kind)
+        sysblock = root / "sysblock"
+        sysblock.mkdir()
+        (sysblock / f"{os.major(stat.st_dev)}:{os.minor(stat.st_dev)}").symlink_to(node)
+        return data, queue, sysblock
+
+    @staticmethod
+    def _proc_safe_write(fake_proc, overrides=None):
+        original = Path.write_text
+
+        def write(path, data, *args, **kwargs):
+            if str(path).startswith("/proc/"):
+                target = fake_proc / Path(str(path).lstrip("/"))
+                target.parent.mkdir(parents=True, exist_ok=True)
+                return original(target, data, *args, **kwargs)
+            if overrides and Path(path) in overrides:
+                return original(path, overrides[Path(path)], *args, **kwargs)
+            return original(path, data, *args, **kwargs)
+        return write
+
+    def test_guest_host_setup_writes_read_ahead_on_plain_partition_and_dm(self):
+        import cold_device_trace
+        for kind in ("plain", "partition", "dm"):
+            with self.subTest(kind=kind), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                data, queue, sysblock = self._fake_block_sysfs(root, kind)
+                config = config_fixture()
+                config["fleet"]["data_root"] = str(data)
+                request = {"index": 0, "action": "host_setup", "apply": True,
+                           "dirty_bytes": 2147483648,
+                           "dirty_background_bytes": 536870912,
+                           "page_cache_bytes": None, "read_ahead_kb": 0}
+                with patch.object(controller, "verify_local_identity", return_value={}), \
+                        patch.object(controller, "guarded",
+                                     side_effect=lambda path, *a, **k: Path(path)), \
+                        patch.object(cold_device_trace, "SYS_BLOCK", sysblock), \
+                        patch.object(Path, "write_text",
+                                     self._proc_safe_write(root / "proc")):
+                    record = controller.guest_operation(
+                        config, request, clients_fixture(config))
+                self.assertEqual(queue.read_text(), "0")
+                self.assertEqual(record["read_ahead"]["requested_kb"], 0)
+                self.assertEqual(record["read_ahead"]["before_kb"], 128)
+                self.assertEqual(record["read_ahead"]["after_kb"], 0)
+                self.assertEqual(record["read_ahead"]["device"]["device"], "259:0")
+                self.assertEqual(record["read_ahead"]["device"]["queue_path"], str(queue))
+                setup = json.loads((data / "host-setup.json").read_text())
+                self.assertEqual(setup["read_ahead"], record["read_ahead"])
+
+    def test_guest_host_setup_rejects_read_ahead_mismatch_and_ambiguity(self):
+        import cold_device_trace
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            data, queue, sysblock = self._fake_block_sysfs(root, "dm")
+            config = config_fixture()
+            config["fleet"]["data_root"] = str(data)
+            request = {"index": 0, "action": "host_setup", "apply": True,
+                       "dirty_bytes": 2147483648,
+                       "dirty_background_bytes": 536870912,
+                       "page_cache_bytes": None, "read_ahead_kb": 0}
+            with patch.object(controller, "verify_local_identity", return_value={}), \
+                    patch.object(controller, "guarded",
+                                 side_effect=lambda path, *a, **k: Path(path)), \
+                    patch.object(cold_device_trace, "SYS_BLOCK", sysblock), \
+                    patch.object(Path, "write_text",
+                                 self._proc_safe_write(root / "proc", {queue: "64"})):
+                with self.assertRaisesRegex(controller.SafetyError,
+                                            "read_ahead_kb readback mismatch"):
+                    controller.guest_operation(config, request, clients_fixture(config))
+            setup = json.loads((data / "host-setup.json").read_text())
+            self.assertEqual(setup["read_ahead"]["after_kb"], 64)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            data, _, sysblock = self._fake_block_sysfs(root, "ambiguous")
+            config = config_fixture()
+            config["fleet"]["data_root"] = str(data)
+            request = {"index": 0, "action": "host_setup", "apply": False,
+                       "dirty_bytes": 2147483648,
+                       "dirty_background_bytes": 536870912,
+                       "page_cache_bytes": None, "read_ahead_kb": 0}
+            with patch.object(controller, "verify_local_identity", return_value={}), \
+                    patch.object(controller, "guarded",
+                                 side_effect=lambda path, *a, **k: Path(path)), \
+                    patch.object(cold_device_trace, "SYS_BLOCK", sysblock):
+                with self.assertRaisesRegex(controller.SafetyError,
+                                            "read_ahead_kb device resolution failed"):
+                    controller.guest_operation(config, request, clients_fixture(config))
+
+    def test_case_telemetry_reports_data_device_read_ahead(self):
+        import cold_device_trace
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            data, queue, sysblock = self._fake_block_sysfs(root, "partition")
+            config = config_fixture()
+            config["fleet"]["data_root"] = str(data)
+            request = {"index": 0, "action": "case_telemetry",
+                       "case_id": "case-1", "phase": "start"}
+            with patch.object(controller, "verify_local_identity", return_value={}), \
+                    patch.object(controller, "guarded",
+                                 side_effect=lambda path, *a, **k: Path(path)), \
+                    patch.object(cold_device_trace, "SYS_BLOCK", sysblock):
+                snapshot = controller.guest_operation(
+                    config, request, clients_fixture(config))
+        self.assertEqual(snapshot["read_ahead_kb"], 128)
+
+    def test_host_setup_read_ahead_selects_storage_hosts(self):
+        setup = {"read_ahead_kb": 0}
+        self.assertIsNone(controller.host_setup_read_ahead(setup, False, -1))
+        self.assertEqual(controller.host_setup_read_ahead(setup, False, 0), 0)
+        self.assertEqual(controller.host_setup_read_ahead(setup, True, -1), 0)
+        self.assertIsNone(controller.host_setup_read_ahead({}, False, 0))
+        for bad in (-1, True, 1.5, "0"):
+            with self.subTest(bad=bad), self.assertRaises(controller.SafetyError):
+                controller.host_setup_read_ahead({"read_ahead_kb": bad}, False, 0)
 
     def test_host_setup_cap_selects_the_role_cap(self):
         caps = {"coordinator_page_cache_bytes": 100, "owner_page_cache_bytes": 200,

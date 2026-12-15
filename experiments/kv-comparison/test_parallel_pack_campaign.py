@@ -573,6 +573,25 @@ class DeviceTierProfileTest(unittest.TestCase):
         self.assertEqual(native_spec["host_setup"]["twin_process_reserve_bytes"],
                          device_tier_campaign.NATIVE_PROCESS_RESERVE_BYTES)
 
+    def test_device_storage_hosts_carry_read_ahead_zero(self):
+        dist = device_tier_campaign.cloud_spec(device_tier_campaign.DIST)
+        native = device_tier_campaign.cloud_spec(device_tier_campaign.NATIVE)
+        floor = device_tier_campaign.cloud_spec(device_tier_campaign.FLOOR)
+        self.assertEqual(dist["host_setup"]["read_ahead_kb"], 0)
+        self.assertEqual(native["host_setup"]["read_ahead_kb"], 0)
+        self.assertNotIn("read_ahead_kb", floor["host_setup"])
+        self.assertNotIn(
+            "read_ahead_kb",
+            parallel_pack_campaign.cloud_spec(parallel_pack_campaign.DIST)["host_setup"])
+        self.assertIsNone(cloud_controller.host_setup_read_ahead(
+            dist["host_setup"], False, -1))
+        self.assertEqual(cloud_controller.host_setup_read_ahead(
+            dist["host_setup"], False, 0), 0)
+        self.assertEqual(cloud_controller.host_setup_read_ahead(
+            native["host_setup"], True, -1), 0)
+        self.assertIsNone(cloud_controller.host_setup_read_ahead(
+            floor["host_setup"], False, 0))
+
     def test_device_dry_run_dispatches_one_window(self):
         document = manual_campaign.dry_run(
             device_tier_campaign.cloud_spec(device_tier_campaign.DIST))

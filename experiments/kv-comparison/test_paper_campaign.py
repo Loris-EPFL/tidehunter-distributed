@@ -935,6 +935,29 @@ class DeviceReportTest(unittest.TestCase):
         self.assertEqual(rows["0"][0]["read_ops"], 11)
         self.assertEqual(rows["0"][0]["write_sectors"], 44)
 
+    def test_row_carries_data_device_read_ahead_evidence(self):
+        before = {0: {"read_ahead_kb": 0}, 1: {"read_ahead_kb": 0}}
+        after = {0: {"read_ahead_kb": 0}, 1: {"read_ahead_kb": 0}}
+        values = paper_campaign._host_read_ahead(before, after, [0, 1])
+        self.assertEqual(values, {"0": 0, "1": 0})
+        self.assertEqual(paper_campaign._uniform_read_ahead(values), 0)
+        self.assertIsNone(paper_campaign._uniform_read_ahead(
+            paper_campaign._host_read_ahead(before, {0: {"read_ahead_kb": 0},
+                                                    1: {"read_ahead_kb": 128}}, [0, 1])))
+        self.assertIsNone(paper_campaign._uniform_read_ahead(
+            paper_campaign._host_read_ahead({0: {"read_ahead_kb": 0}},
+                                            {0: {"read_ahead_kb": 0}}, [0, 1])))
+        phase = {
+            "ops_per_second": 100.0, "read_fraction": 1.0,
+            "raw_phase": {"ops": 1000}, "read_ahead_kb": 0,
+            "read_ahead_kb_by_host": {"0": 0, "1": 0},
+            "device_read_ops": 950, "device_read_bytes": 950 * 4096,
+            "workload": {"name": "read-c16", "kind": "read", "callers": 16}}
+        row = self.rows(phase)[0]
+        self.assertEqual(row["read_ahead_kb"], 0)
+        self.assertEqual(row["read_ahead_kb_by_host"], {"0": 0, "1": 0})
+        self.assertIn("read_ahead_kb", paper_campaign.PARALLEL_REPORT_COLUMNS)
+
 
 if __name__ == "__main__":
     unittest.main()

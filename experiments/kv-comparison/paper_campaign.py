@@ -949,6 +949,34 @@ def _host_device_counters(snapshots, indices):
     return result
 
 
+def _snapshot_read_ahead(snapshot):
+    """Data-device read_ahead_kb of one case_telemetry snapshot, else None."""
+    value = snapshot.get("read_ahead_kb") if isinstance(snapshot, dict) else None
+    return value if type(value) is int else None
+
+
+def _host_read_ahead(before, after, indices):
+    """Read-wide evidence keyed by host index from the before/after snapshots."""
+    if before is None and after is None:
+        return None
+    values = {}
+    for index in indices:
+        first = _snapshot_read_ahead((before or {}).get(index))
+        last = _snapshot_read_ahead((after or {}).get(index))
+        values[str(index)] = last if last is not None else first
+    return values
+
+
+def _uniform_read_ahead(values):
+    """The shared read_ahead_kb across hosts, or None if missing/unequal."""
+    if not isinstance(values, dict) or not values:
+        return None
+    observed = list(values.values())
+    if any(value is None for value in observed) or len(set(observed)) != 1:
+        return None
+    return observed[0]
+
+
 def _device_counter_totals(before, after):
     """Summed read/write ops and bytes from matching before/after device rows."""
     if not isinstance(before, dict) or not isinstance(after, dict) or set(before) != set(after):
@@ -1292,6 +1320,9 @@ def run_phase(controller, job, paper, argv, log_path, api, *, deadline,
                       if paper.get("device_read_evidence") and diskstats_hosts else None)
     counter_totals = (_device_counter_totals(counters_before, counters_after)
                       if counters_before is not None or counters_after is not None else None)
+    read_ahead_by_host = (_host_read_ahead(snapshots_before, snapshots_after, diskstats_hosts)
+                          if paper.get("device_read_evidence") and diskstats_hosts else None)
+    read_ahead_kb = _uniform_read_ahead(read_ahead_by_host)
     owner_caches = (sum(value for value in caches_after.values()
                         if value is not None) if caches_after else None)
     if caches_after is not None and None in caches_after.values():
@@ -1342,6 +1373,9 @@ def run_phase(controller, job, paper, argv, log_path, api, *, deadline,
               "coordinator_cache_bytes":
                   0 if cache_off else job.get("coordinator_cache_bytes"),
               **parsed}
+    if paper.get("device_read_evidence"):
+        result["read_ahead_kb"] = read_ahead_kb
+        result["read_ahead_kb_by_host"] = read_ahead_by_host
     if not clean:
         # A client that failed is a measurement failure of this case; the
         # window continues once cleanup is confirmed. The first failure line
@@ -1845,7 +1879,7 @@ PARALLEL_REPORT_COLUMNS = (
     "device_read_ops_per_call", "device_read_bytes",
     "device_read_bytes_per_call", "device_read_qualification",
     "device_read_qualification_reason", "device_write_bytes",
-    "device_write_ops", "device_write_bytes_per_call")
+    "device_write_ops", "device_write_bytes_per_call", "read_ahead_kb")
 
 
 def _verdict(engine_share, utilisation):
@@ -1973,6 +2007,8 @@ def _paper_phase_rows(result, spec, job):
             "device_write_ops": phase.get("device_write_ops"),
             "device_write_bytes_per_call": _device_write_row(
                 phase, read_fraction, write_bytes),
+            "read_ahead_kb": phase.get("read_ahead_kb"),
+            "read_ahead_kb_by_host": phase.get("read_ahead_kb_by_host"),
             "status": "completed",
         })
     for workload in result.get("skipped_workloads", ()):
@@ -2079,7 +2115,9 @@ def report(root):
                 "page_cache_residency_bytes is the measured host Cached/page-cache "
                 "residency at the end of the measured phase (native host or owner sum).",
                 "device_write_bytes is the summed device write bytes (owner diskstats "
-                "or native data device) during the measured phase."]}
+                "or native data device) during the measured phase.",
+                "read_ahead_kb is the data-device queue read_ahead_kb reported by "
+                "every storage host at the measured phase (uniform across hosts)."]}
 
 
 def format_report(document):
