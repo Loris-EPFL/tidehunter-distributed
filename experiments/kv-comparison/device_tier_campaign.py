@@ -77,6 +77,10 @@ NATIVE_FLEET_MEMORY_MIB = (NATIVE_PAGE_CACHE_BYTES + NATIVE_PROCESS_RESERVE_BYTE
                            + 4 * GIB) // (1024 ** 2)
 OWNER_NORMAL_MEMORY_BYTES = (OWNER_PAGE_CACHE_BYTES + OWNER_PROCESS_RESERVE_BYTES
                              + 4 * GIB)
+# Storage hosts fetch only the pages a random read needs: the owner and native
+# data-device queues keep kernel readahead off. The coordinator and the floor
+# fleet are not storage devices for the device-tier windows.
+STORAGE_READ_AHEAD_KB = 0
 
 # Fill planning rates (entries/s keyed by fleet, value size and packing),
 # page-cache tier. The 4 KiB and 16 KiB distributed rates are the
@@ -113,6 +117,7 @@ _DIST_HOST_SETUP = {
     "owner_process_reserve_bytes": OWNER_PROCESS_RESERVE_BYTES,
     "coordinator_process_reserve_bytes": None,
     "twin_process_reserve_bytes": None,
+    "read_ahead_kb": STORAGE_READ_AHEAD_KB,
 }
 _NATIVE_HOST_SETUP = {
     "owner_page_cache_bytes": None,
@@ -121,6 +126,7 @@ _NATIVE_HOST_SETUP = {
     "owner_process_reserve_bytes": None,
     "coordinator_process_reserve_bytes": None,
     "twin_process_reserve_bytes": NATIVE_PROCESS_RESERVE_BYTES,
+    "read_ahead_kb": STORAGE_READ_AHEAD_KB,
 }
 _FLOOR_HOST_SETUP = {
     "owner_page_cache_bytes": None,

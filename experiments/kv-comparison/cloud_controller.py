@@ -161,6 +161,22 @@ def host_setup_process_reserve(host_setup, twin, index):
     return stated
 
 
+def host_setup_read_ahead(host_setup, twin, index):
+    """Read-ahead KiB for a storage host's whole-disk queue, else None.
+
+    Owners (index >= 0) and the native twin host (index -1) are storage hosts;
+    the distributed coordinator (index -1 in a non-twin fleet) is not.
+    """
+    stated = host_setup.get("read_ahead_kb")
+    if stated is None:
+        return None
+    if type(stated) is not int or stated < 0:
+        raise SafetyError("host_setup read_ahead_kb must be a nonnegative integer")
+    if index < 0 and not twin:
+        return None
+    return stated
+
+
 HOST_SETUP_RESERVE_BYTES = 4 * 1024**3
 
 
@@ -4262,19 +4278,35 @@ def guest_operation(config, request, clients, *, local_mode=None):
     if action == "host_setup":
         base_keys = {"index", "action", "apply", "dirty_bytes", "dirty_background_bytes",
                      "page_cache_bytes"}
-        if set(request) not in (base_keys, base_keys | {"process_reserve_bytes"}):
+        allowed = [base_keys | {"process_reserve_bytes"}, base_keys | {"read_ahead_kb"},
+                   base_keys | {"process_reserve_bytes", "read_ahead_kb"}]
+        if set(request) not in [base_keys, *allowed]:
             raise SafetyError("host_setup request keys")
         stated_apply = request["apply"]
         dirty_bytes = request["dirty_bytes"]
         dirty_background_bytes = request["dirty_background_bytes"]
         page_cache_bytes = request["page_cache_bytes"]
         process_reserve_bytes = request.get("process_reserve_bytes", 0)
+        read_ahead_kb = request.get("read_ahead_kb")
         if (type(stated_apply) is not bool or type(dirty_bytes) is not int or dirty_bytes <= 0
                 or type(dirty_background_bytes) is not int or dirty_background_bytes <= 0
                 or type(process_reserve_bytes) is not int or process_reserve_bytes < 0
+                or ("read_ahead_kb" in request
+                    and (type(read_ahead_kb) is not int or read_ahead_kb < 0))
                 or (page_cache_bytes is not None
                     and (type(page_cache_bytes) is not int or page_cache_bytes <= 0))):
             raise SafetyError("host_setup values")
+        read_ahead = None
+        if read_ahead_kb is not None:
+            try:
+                import cold_device_trace
+                mapping = cold_device_trace.resolve_queue_device(root)
+                queue_path = Path(mapping["queue_path"])
+                before_kb = int(queue_path.read_text().strip())
+            except (OSError, ValueError) as exc:
+                raise SafetyError("host_setup read_ahead_kb device resolution failed: " + str(exc))
+            read_ahead = {"requested_kb": read_ahead_kb, "before_kb": before_kb,
+                          "after_kb": before_kb, "device": mapping}
 
         def vm_values():
             values = {}
@@ -4320,12 +4352,25 @@ def guest_operation(config, request, clients, *, local_mode=None):
                                              timeout=10).strip(),
               "apply": stated_apply, "process_reserve_bytes": process_reserve_bytes,
               "page_cache_bytes": page_cache_bytes}
+        if read_ahead is not None:
+            record["read_ahead"] = read_ahead
         if stated_apply:
             # Record-only mode writes the receipt and changes nothing; apply owns
             # the whole-machine writeback and hugepage reservation.
             Path("/proc/sys/vm/dirty_bytes").write_text(str(dirty_bytes))
             Path("/proc/sys/vm/dirty_background_bytes").write_text(str(dirty_background_bytes))
             record["vm_after"] = vm_values()
+            if read_ahead is not None:
+                try:
+                    queue_path.write_text(str(read_ahead_kb))
+                    after_kb = int(queue_path.read_text().strip())
+                except (OSError, ValueError) as exc:
+                    raise SafetyError("host_setup read_ahead_kb readback failed: " + str(exc))
+                read_ahead["after_kb"] = after_kb
+                if after_kb != read_ahead_kb:
+                    (root / "host-setup.json").write_text(
+                        json.dumps(record, indent=2, sort_keys=True) + "\n")
+                    raise SafetyError("host_setup read_ahead_kb readback mismatch")
             if page_cache_bytes is not None:
                 Path("/proc/sys/vm/compact_memory").write_text("1")
                 meminfo_before = record["meminfo"]
@@ -4413,6 +4458,7 @@ def guest_operation(config, request, clients, *, local_mode=None):
             dmesg_text = ""
         diskstats_text = Path("/proc/diskstats").read_text()
         data_lines = []
+        read_ahead_kb = None
         try:
             import cold_device_trace
             mapping = cold_device_trace.resolve_device(root)
@@ -4424,10 +4470,17 @@ def guest_operation(config, request, clients, *, local_mode=None):
                     data_lines.append(line)
         except Exception:
             data_lines = []
+        try:
+            import cold_device_trace
+            queue = cold_device_trace.resolve_queue_device(root)
+            read_ahead_kb = int(Path(queue["queue_path"]).read_text().strip())
+        except Exception:
+            read_ahead_kb = None
         return {"case_id": case_id, "phase": phase, "utc": utc().isoformat(),
                 "diskstats_nvme": nvme_data_counters(
                     diskstats_text, boot_device_identity()),
                 "diskstats_data": data_lines,
+                "read_ahead_kb": read_ahead_kb,
                 "pressure": {name: Path("/proc/pressure/" + name).read_text()
                              for name in ("cpu", "io") if Path("/proc/pressure/" + name).is_file()},
                 "meminfo": meminfo_values,
@@ -8462,13 +8515,15 @@ class Controller:
                     # a value that is not None or a positive byte count.
                     page_cache_bytes = host_setup_cap(host_setup, twin, index)
                     process_reserve_bytes = host_setup_process_reserve(host_setup, twin, index)
-                    result = self.request(
-                        index, {"action": "host_setup", "apply": host_setup["apply"],
-                                "dirty_bytes": host_setup["dirty_bytes"],
-                                "dirty_background_bytes": host_setup["dirty_background_bytes"],
-                                "page_cache_bytes": page_cache_bytes,
-                                "process_reserve_bytes": process_reserve_bytes},
-                        timeout=300)
+                    request = {"action": "host_setup", "apply": host_setup["apply"],
+                               "dirty_bytes": host_setup["dirty_bytes"],
+                               "dirty_background_bytes": host_setup["dirty_background_bytes"],
+                               "page_cache_bytes": page_cache_bytes,
+                               "process_reserve_bytes": process_reserve_bytes}
+                    read_ahead_kb = host_setup_read_ahead(host_setup, twin, index)
+                    if read_ahead_kb is not None:
+                        request["read_ahead_kb"] = read_ahead_kb
+                    result = self.request(index, request, timeout=300)
                     dump(directory / ("host-%d.json" % (index + 1)), result)
             active_block = None
             for position, job in enumerate(jobs):
