@@ -1,0 +1,462 @@
+"""Device-tier fair windows: page-cache caps sized to force SSD reads.
+
+The profile `device-tier` runs the same paper client and the same 360 GB
+parallel dataset as the parallel-pack-wide set, but with equal aggregate
+memory on the two arms and the coordinator read cache off:
+
+  window 1  coordinator + five owners, six z4m-highmem-16 hosts, distributed,
+            frame packing ON, each owner's page cache capped at 16 GiB
+            (5 x 16 = 80 GiB), coordinator read cache 0
+  window 2  one z4m-highmem-16 host, native, page cache capped at 80 GiB
+  window 3  initiator + one owner, two hosts, 4 KiB randread kernel floors at
+            QD 1/4/16: the owner's local SSD with O_DIRECT and the same SSD
+            exported over the live NVMe-oF route with a direct kernel target
+            (`buffered_io=0`, no page-cache preheat)
+
+Both workload windows fill 4 KiB and 16 KiB over the 360 GB dataset at the
+page-cache tier (the existing acknowledgement contract) and measure the same
+six shapes in the same order: read c16/c8/c4/c1, then mix50 c8/c16, with
+uniform keys (zipf 0.0). The mix rows write while the read rows measure the
+device reads; every row still reports its device write bytes from the owner
+diskstats (or native data device counter), and every read row reports device
+read operations per successful call with the controller's cold-read ratio
+qualification.
+
+Reservation hours come from the plan model with at least 30% margin over the
+modeled window including fleet overhead. The device read qualification and
+the floor evidence are reported for every emitted row; an unqualified row is
+never dropped.
+"""
+import hashlib
+import json
+import math
+
+import cloud_campaign
+import fair_campaign
+import paper_campaign
+import parallel_campaign
+
+DIST = "fair_device_dist"
+NATIVE = "fair_device_native"
+FLOOR = "fair_device_floor"
+SELECTIONS = (DIST, NATIVE, FLOOR)
+PROFILE = "device-tier"
+
+PACK = "pack"
+OFF = "off"
+VALUE_SIZES = (4096, 16384)
+GIB = 1024 ** 3
+
+# Equal aggregate page-cache memory: five owners x 16 GiB = 80 GiB, and the
+# native host capped at 80 GiB. The coordinator's explicit read cache is 0.
+OWNER_PAGE_CACHE_BYTES = 16 * GIB
+NATIVE_PAGE_CACHE_BYTES = 80 * GIB
+COORDINATOR_READ_CACHE_BYTES = 0
+
+# Fill planning rates (entries/s), page-cache tier. The distributed rates are
+# the parallel-pack-wide planning bounds; the native rates are the measured
+# pack-set-3 fills. They price the window and never enter a measured row.
+DEVICE_FILL_RATES = {
+    ("dist", 4096): 100_000,
+    ("dist", 16384): 60_000,
+    ("native", 4096): 265_251,
+    ("native", 16384): 74_411,
+}
+PLAN_CELL_OVERHEAD_SECONDS = 20
+PLAN_GROUP_OVERHEAD_SECONDS = 190
+PLAN_FLEET_OVERHEAD_SECONDS = 45 * 60
+PLAN_FLOOR_CELL_OVERHEAD_SECONDS = 30
+PLAN_RESERVATION_MARGIN = 1.3
+PLAN_MIN_RESERVATION_HOURS = 2
+PLAN_MAX_RESERVATION_HOURS = 6
+
+FLOOR_BLOCK_BYTES = 4096
+FLOOR_RUNTIME_SECONDS = 10
+FLOOR_QUEUE_DEPTHS = (1, 4, 16)
+FLOOR_LOCATIONS = ("local_file", "nvmeof_namespace")
+
+_DIST_HOST_SETUP = {
+    "owner_page_cache_bytes": OWNER_PAGE_CACHE_BYTES,
+    "coordinator_page_cache_bytes": None,
+    "twin_page_cache_bytes": None,
+}
+_NATIVE_HOST_SETUP = {
+    "owner_page_cache_bytes": None,
+    "coordinator_page_cache_bytes": None,
+    "twin_page_cache_bytes": NATIVE_PAGE_CACHE_BYTES,
+}
+_FLOOR_HOST_SETUP = {
+    "owner_page_cache_bytes": None,
+    "coordinator_page_cache_bytes": None,
+    "twin_page_cache_bytes": None,
+}
+
+FLEETS = (
+    {"key": "dist", "kind": "dist", "label": "device-dist",
+     "selection": DIST, "hosts": 6, "owners": 5,
+     "machine": "z4m-highmem-16", "local_ssds": 1, "native": False,
+     "backend": "tidehunter_nvme_rdma", "client_backend": "dist",
+     "mode": "standard-with-live-nvmeof", "group": "DVCD",
+     "packing": PACK, "value_sizes": VALUE_SIZES, "window": 1,
+     "host_setup": dict(_DIST_HOST_SETUP)},
+    {"key": "native", "kind": "native", "label": "device-native",
+     "selection": NATIVE, "hosts": 1, "owners": 0,
+     "machine": "z4m-highmem-16", "local_ssds": 1, "native": True,
+     "backend": "native", "client_backend": "thdb",
+     "mode": cloud_campaign.NATIVE_TWIN_MODE, "group": "DVCN",
+     "packing": OFF, "value_sizes": VALUE_SIZES, "window": 2,
+     "host_setup": dict(_NATIVE_HOST_SETUP)},
+    {"key": "floor", "kind": "floor", "label": "device-floor",
+     "selection": FLOOR, "hosts": 2, "owners": 1,
+     "machine": "z4m-highmem-16", "local_ssds": 1, "native": False,
+     "backend": "tidehunter_nvme_rdma", "client_backend": None,
+     "mode": "standard-with-live-nvmeof", "group": "DVCF",
+     "packing": None, "value_sizes": (), "window": 3,
+     "host_setup": dict(_FLOOR_HOST_SETUP)},
+)
+FLEET_BY_KEY = {fleet["key"]: fleet for fleet in FLEETS}
+FLEET_BY_SELECTION = {fleet["selection"]: fleet for fleet in FLEETS}
+LAUNCH_ORDER = ("dist", "native", "floor")
+
+
+def _floor_cells():
+    """The six 4 KiB randread floor cells: local O_DIRECT vs remote direct."""
+    jobs = []
+    for location in FLOOR_LOCATIONS:
+        for depth in FLOOR_QUEUE_DEPTHS:
+            side = "local" if location == "local_file" else "nvmeof"
+            entry = {
+                "suffix": f"floor-fio-{side}-qd{depth}",
+                "fio": {"location": location, "block_bytes": FLOOR_BLOCK_BYTES,
+                        "queue_depth": depth, "runtime_seconds": FLOOR_RUNTIME_SECONDS,
+                        "direct": True, "pattern": "randread", "controllers": 1},
+            }
+            cell = cloud_campaign.floor_cells(
+                [entry], prefix="DVCF-", backend="tidehunter_nvme_rdma",
+                owner_count=1)[0]
+            cell["selection"] = FLOOR
+            cell["device_counters"] = True
+            if location == "nvmeof_namespace":
+                # The remote floor target is the direct kernel target
+                # (`buffered_io=0`, no page-cache preheat).
+                cell["target_io"] = "direct"
+            jobs.append(cell)
+    ids = [job["case_id"] for job in jobs]
+    if len(ids) != len(set(ids)):
+        raise ValueError("duplicate device floor case ID")
+    return jobs
+
+
+def _fill_rate(fleet, value_size):
+    return DEVICE_FILL_RATES[(fleet["key"], value_size)]
+
+
+def _device_jobs(fleet):
+    jobs = []
+    for value_size in fleet["value_sizes"]:
+        pack = fleet["packing"]
+        jobs.append(paper_campaign.parallel_job(
+            fleet["selection"], fleet["kind"],
+            backend=fleet["backend"], value_size=value_size,
+            client_backend=fleet["client_backend"], group=fleet["group"],
+            label=f"paper-{fleet['label']}-{value_size}-{pack}",
+            workloads=paper_campaign.parallel_device_workloads(),
+            frame_packing=pack,
+            fill_rate=_fill_rate(fleet, value_size),
+            coordinator_cache_bytes=(COORDINATOR_READ_CACHE_BYTES
+                                     if not fleet["native"] else None),
+            fair_question="device-tier",
+            device_read_evidence=True))
+    return jobs
+
+
+_CACHE = {}
+
+
+def fleet_cells(selection):
+    """The exact ordered cases of one device-tier selection."""
+    fleet = FLEET_BY_SELECTION.get(selection)
+    if fleet is None:
+        raise ValueError("not a device-tier selection: " + str(selection))
+    if selection not in _CACHE:
+        jobs = (_floor_cells() if fleet["key"] == "floor"
+                else _device_jobs(fleet))
+        ids = [job["case_id"] for job in jobs]
+        if len(ids) != len(set(ids)):
+            raise ValueError("duplicate device-tier case ID")
+        _CACHE[selection] = jobs
+    return [dict(job) for job in _CACHE[selection]]
+
+
+def matrix():
+    """Every device-tier case in the plan's window order."""
+    jobs = []
+    for fleet in FLEETS:
+        jobs.extend(fleet_cells(fleet["selection"]))
+    return jobs
+
+
+def _matrix_digest(selection):
+    return fair_campaign._canonical(fleet_cells(selection))
+
+
+def _workloads(fleet):
+    return paper_campaign.parallel_device_workloads()
+
+
+def _modeled_seconds(fleet):
+    """Modeled phase seconds of one window (fill/fixture rows, no fleet overhead)."""
+    if fleet["key"] == "floor":
+        cells = fleet_cells(fleet["selection"])
+        return len(cells) * (FLOOR_RUNTIME_SECONDS + PLAN_FLOOR_CELL_OVERHEAD_SECONDS)
+    seconds = 0
+    workloads = _workloads(fleet)
+    for value_size in fleet["value_sizes"]:
+        entries = paper_campaign.parallel_entries(value_size)
+        seconds += entries / _fill_rate(fleet, value_size)
+        seconds += PLAN_GROUP_OVERHEAD_SECONDS
+        seconds += len(workloads) * (
+            paper_campaign.PARALLEL_MEASUREMENT_SECONDS + PLAN_CELL_OVERHEAD_SECONDS)
+    return seconds
+
+
+def _reservation_hours(fleet):
+    """Reservation hours with at least 30% margin over the modeled window."""
+    modeled_hours = ((_modeled_seconds(fleet) + PLAN_FLEET_OVERHEAD_SECONDS)
+                     / 3600)
+    hours = max(PLAN_MIN_RESERVATION_HOURS,
+                math.ceil(modeled_hours * PLAN_RESERVATION_MARGIN))
+    if hours > PLAN_MAX_RESERVATION_HOURS:
+        raise ValueError(
+            f"{fleet['key']} device-tier window does not fit its reservation "
+            f"at the planning rates ({modeled_hours:.2f} modeled hours)")
+    if hours + 1e-9 < modeled_hours * PLAN_RESERVATION_MARGIN:
+        raise ValueError("device-tier reservation lost its 30% margin")
+    return hours
+
+
+def cloud_spec(selection):
+    """The exact reviewed specification of one device-tier window."""
+    fleet = FLEET_BY_SELECTION.get(selection)
+    if fleet is None:
+        raise ValueError("not a device-tier selection: " + str(selection))
+    cells = fleet_cells(selection)
+    hours = _reservation_hours(fleet)
+    spec = {
+        "schema_version": 1, "suite": "kv",
+        "mode": fleet["mode"],
+        "selection": selection,
+        "matrix_sha256": _matrix_digest(selection),
+        "drops": [],
+        "job_count": len(cells), "max_cases": len(cells),
+        "seed": 1775, "repeats": 1,
+        "backends": [fleet["backend"]],
+        "keys": 4096, "direct_control_arm": True,
+        "machine_type": fleet["machine"],
+        "case_deadline_seconds": 1200 if fleet["key"] == "floor" else 7200,
+        "hard_deadline_seconds": hours * 3600,
+        "export_reserve_seconds": fair_campaign.EXPORT_RESERVE_SECONDS,
+        "reservation_hours": hours,
+        "owner_hosts": fleet["owners"],
+        "continue_on_case_failure": True, "max_failed_cases": 0,
+        "case_telemetry": True,
+        "host_setup": {"apply": True,
+                       "dirty_bytes": 2 * fair_campaign.GIB,
+                       "dirty_background_bytes": 512 * 1024**2,
+                       **fleet["host_setup"]},
+    }
+    caps = [value for key, value in fleet["host_setup"].items()
+            if key.endswith("_page_cache_bytes") and value]
+    if caps:
+        spec["fleet_memory_mib"] = (max(caps) + 4 * fair_campaign.GIB) // (1024 ** 2)
+    if fleet["native"]:
+        spec["topology"] = cloud_campaign.NATIVE_TWIN_TOPOLOGY
+        spec["native_twin"] = {
+            "native_wal_geometry": cloud_campaign.NATIVE_TWIN_WAL_GEOMETRY}
+    return spec
+
+
+def admit_spec(spec):
+    """Admit one exact reviewed device-tier window and return its cells."""
+    if not isinstance(spec, dict) or spec.get("selection") not in FLEET_BY_SELECTION:
+        raise ValueError("device-tier window specification required")
+    selection = spec["selection"]
+    base = cloud_spec(selection)
+    if json.dumps(spec, sort_keys=True, separators=(",", ":")) != json.dumps(
+            base, sort_keys=True, separators=(",", ":")):
+        raise ValueError("an exact reviewed device-tier fleet specification is required")
+    cells = fleet_cells(selection)
+    if (len(cells) != spec["job_count"]
+            or _matrix_digest(selection) != spec["matrix_sha256"]):
+        raise ValueError("device-tier fleet matrix differs from the reviewed specification")
+    return cells
+
+
+def _workload_count(fleet):
+    if fleet["key"] == "floor":
+        return 0
+    return len(_workloads(fleet)) * len(fleet["value_sizes"])
+
+
+def _window(fleet):
+    cells = fleet_cells(fleet["selection"])
+    modeled = _modeled_seconds(fleet)
+    hours = _reservation_hours(fleet)
+    spec = cloud_spec(fleet["selection"])
+    window = {
+        "fleet": fleet["selection"], "window": fleet["window"],
+        "machine": fleet["machine"], "hosts": fleet["hosts"],
+        "owners": fleet["owners"], "native": fleet["native"],
+        "local_ssds": fleet["local_ssds"],
+        "local_ssd_gib": fleet["hosts"] * fleet["local_ssds"] * 14_000,
+        "reservation_hours": hours,
+        "cases": [cell["case_id"] for cell in cells],
+        "skip_case_ids": [],
+        "case_count": len(cells),
+        "workloads": _workload_count(fleet),
+        "host_setup": spec["host_setup"],
+        "modeled_seconds": modeled,
+        "modeled_hours": modeled / 3600,
+        "modeled_hours_with_overhead":
+            (modeled + PLAN_FLEET_OVERHEAD_SECONDS) / 3600,
+        "reservation_margin": hours / ((modeled + PLAN_FLEET_OVERHEAD_SECONDS)
+                                       / 3600),
+        "host_hours": fleet["hosts"] * hours,
+        "spec": spec,
+    }
+    if modeled + PLAN_FLEET_OVERHEAD_SECONDS > hours * 3600:
+        raise ValueError(
+            f"{fleet['key']} device-tier window does not fit its "
+            f"{hours} h reservation at the planning fill rates")
+    return window
+
+
+def dry_run(spec):
+    """Plan one device-tier window without a cloud client."""
+    fleet = FLEET_BY_SELECTION.get(spec.get("selection") if isinstance(spec, dict) else None)
+    if fleet is None:
+        raise ValueError("a device-tier window specification is required")
+    cells = fleet_cells(fleet["selection"])
+    window = _window(fleet)
+    quote_row = parallel_campaign.quote(window)
+    minutes = window["modeled_hours_with_overhead"] * 60
+    return {
+        "cells": window["workloads"],
+        "harness_cases": len(cells),
+        "ids": [cell["case_id"] for cell in cells],
+        "selection": fleet["selection"],
+        "executed_keys": {cell["case_id"]: cell.get("keys") for cell in cells},
+        "spec_sha256": hashlib.sha256(
+            json.dumps(spec, sort_keys=True, separators=(",", ":")).encode()).hexdigest(),
+        "matrix_sha256": fair_campaign._canonical(cells),
+        "reservation_hours": window["reservation_hours"],
+        "reservation_seconds": window["reservation_hours"] * 3600,
+        "compute_cents": quote_row["compute_cents"],
+        "ceiling_cents": quote_row["ceiling_cents"],
+        "modeled_minutes": round(minutes, 1),
+        "spare_minutes": round(window["reservation_hours"] * 60 - minutes, 1),
+        "fits_window": minutes <= window["reservation_hours"] * 60,
+        "campaign": parallel_campaign.admit_window(window, value=None),
+    }
+
+
+def plan(*, value=None, spent_cents=0):
+    """The device-tier windows, priced and admitted in launch order."""
+    campaign = fair_campaign.fair_budget_document(value)["campaign"]
+    planned, spent = [], spent_cents
+    for rank, key in enumerate(LAUNCH_ORDER, start=1):
+        window = _window(FLEET_BY_KEY[key])
+        try:
+            decision = parallel_campaign.admit_window(
+                window, spent_cents=spent, value=value)
+        except ValueError as exc:
+            decision = {"error": str(exc),
+                        "ceiling_cents": parallel_campaign.quote(window)["ceiling_cents"],
+                        "spent_cents": spent,
+                        "estimated_cents": parallel_campaign.estimated_cents(
+                            window, campaign)}
+        window["launch_rank"] = rank
+        window["launchable"] = "error" not in decision
+        window["budget"] = decision
+        spent += decision["estimated_cents"]
+        planned.append(window)
+    launchable = [row for row in planned if row["launchable"]]
+    total_ceiling = sum(row["budget"]["ceiling_cents"] for row in planned)
+    estimated = sum(row["budget"]["estimated_cents"] for row in planned)
+    return {
+        "profile": PROFILE,
+        "fill_rate_basis": (
+            "Device-tier planning rates (page-cache tier): dist 4 KiB 100,000/s "
+            "and 16 KiB 60,000/s (parallel-pack-wide planning bounds); native "
+            "4 KiB 265,251/s and 16 KiB 74,411/s (measured pack set 3). "
+            "Reservation hours carry at least 30% margin over the modeled "
+            "window including the 45 min fleet overhead."),
+        "fill_rates": [
+            {"fleet": key, "value_size": value_size, "entries_per_second": rate}
+            for (key, value_size), rate in DEVICE_FILL_RATES.items()],
+        "applied_drops": [],
+        "drop_notes": {},
+        "windows": planned,
+        "cells": sum(row["workloads"] for row in planned),
+        "harness_cases": sum(row["case_count"] for row in planned),
+        "rehearsal_cases": 0,
+        "launchable_windows": len(launchable),
+        "launchable_cells": sum(row["workloads"] for row in launchable),
+        "total_host_hours": sum(row["host_hours"] for row in launchable),
+        "total_ceiling_cents": total_ceiling,
+        "total_ceiling_usd": total_ceiling / 100,
+        "admitted_ceiling_cents": sum(row["budget"]["ceiling_cents"]
+                                      for row in launchable),
+        "admitted_ceiling_usd": sum(row["budget"]["ceiling_cents"]
+                                    for row in launchable) / 100,
+        "estimated_cents": estimated,
+        "estimated_usd": estimated / 100,
+        "budget": {"cap_usd": campaign["cap_usd"],
+                   "stop_usd": campaign["watch_stop_usd"],
+                   "spent_before_usd": spent_cents / 100,
+                   "spent_usd_document": campaign.get("spent_usd"),
+                   "fits": (len(launchable) == len(planned)
+                            and spent_cents + estimated <= int(round(
+                                campaign["watch_stop_usd"] * 100)))},
+        "launch_order": [row["fleet"] for row in planned],
+        "image_receipt": {"minted_by": DIST,
+                          "pinned_by": [NATIVE]},
+        "first_refused_window": next(
+            ({"window": row["window"], "fleet": row["fleet"],
+              "error": row["budget"].get("error")}
+             for row in planned if not row["launchable"]), None),
+    }
+
+
+def format_plan(document):
+    """Text report: every fleet, window, workload count and ceiling."""
+    profile = document.get("profile", PROFILE)
+    lines = [f"{profile} campaign plan: {document['cells']} cells "
+             f"({document['harness_cases']} harness cases), "
+             f"{document['launchable_windows']} windows, "
+             f"ceiling USD {document['total_ceiling_usd']:.2f}, "
+             f"estimate USD {document['estimated_usd']:.2f}", ""]
+    for row in document["windows"]:
+        usd = row["budget"].get("ceiling_cents", 0) / 100
+        estimate = row["budget"].get("estimated_cents", 0) / 100
+        lines.append(
+            f"window {row['window']} (launch {row['launch_rank']}) {row['fleet']}: "
+            f"{row['hosts']} x {row['machine']} "
+            f"({row['owners']} owners, {row['local_ssds']} SSD/host), "
+            f"reserve {row['reservation_hours']} h, modeled "
+            f"{row['modeled_hours_with_overhead']:.2f} h, "
+            f"margin {row.get('reservation_margin', 0):.2f}x, "
+            f"estimate ${estimate:.2f}, ceiling ${usd:.2f}, "
+            f"{row['workloads']} cells in {row['case_count']} cases")
+        for case in row["cases"]:
+            lines.append("  " + case)
+        if not row["launchable"]:
+            lines.append("  REFUSED: " + str(row["budget"].get("error")))
+    lines += ["",
+              "fill rates: " + str(document.get("fill_rate_basis")),
+              f"budget: cap USD {document['budget']['cap_usd']:.2f}, "
+              f"stop USD {document['budget']['stop_usd']:.2f}, "
+              f"spent before USD {document['budget']['spent_before_usd']:.2f}, "
+              f"fits={document['budget']['fits']}",
+              "launch order: " + ", ".join(document["launch_order"])]
+    return "\n".join(lines)

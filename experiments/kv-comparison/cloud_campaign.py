@@ -52,6 +52,9 @@ DURABILITY_TIERS = ("native", "synchronous")
 # specs that were generated with the earlier synchronous default name `durability_tier:
 # "synchronous"` explicitly, so their matrices are unchanged.
 DEFAULT_DURABILITY_TIER = "native"
+# A cold/device-served read row must spend at least this many device read
+# operations per successful read (controller media qualification ratio rule).
+COLD_DEVICE_READ_RATIO = 0.9
 # Coordinator live-visibility mode and recovery contract of every Tidehunter case. `native`
 # (the default) is single-host Tidehunter's contract: a write is visible when its own batch is
 # inserted, with no cross-owner prefix wait, and recovery replays every CRC-valid owner WAL
@@ -86,6 +89,9 @@ def is_parallel_selection(selection):
     if selection.startswith("fair_parallelpack_"):
         import parallel_pack_campaign
         return selection in parallel_pack_campaign.SELECTIONS
+    if selection.startswith("fair_device_"):
+        import device_tier_campaign
+        return selection in device_tier_campaign.SELECTIONS
     if not selection.startswith("fair_parallel_"):
         return False
     import parallel_campaign
@@ -3590,6 +3596,13 @@ def validate_floor_job(job):
                 or not _floor_uint(fio.get("controllers", 1), minimum=1, maximum=4)
                 or fio.get("location") == "local_file" and fio.get("controllers", 1) != 1):
             raise ValueError("invalid fio floor dimensions")
+        if "target_io" in job:
+            if job["target_io"] not in ("direct", "buffered"):
+                raise ValueError("invalid fio floor target mode")
+            if (job["target_io"] == "direct"
+                    and (fio.get("location") != "nvmeof_namespace"
+                         or fio.get("direct") is not True)):
+                raise ValueError("direct fio floor target requires a direct remote namespace")
         return job
     if not isinstance(job.get("ssd_write"), dict):
         raise ValueError("SSD write floor requires its dimensions")

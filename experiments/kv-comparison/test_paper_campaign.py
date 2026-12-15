@@ -828,5 +828,110 @@ class ReopenProbeTest(unittest.TestCase):
         self.assertEqual(result["fills"][0]["reopen_seconds_after_rate"], 1.5)
 
 
+class DeviceReportTest(unittest.TestCase):
+    """Device-tier read qualification and write bytes come from device counters."""
+
+    def rows(self, phase, backend="tidehunter_nvme_rdma"):
+        return paper_campaign._paper_phase_rows(
+            {"fill": {}, "phases": [phase]},
+            {"machine_type": "z4m-highmem-16",
+             "owner_hosts": 5 if backend != "native" else 0},
+            {"case_id": "case", "backend": backend, "value_size": 4096})
+
+    def test_read_row_reports_device_reads_and_qualifies(self):
+        phase = {
+            "ops_per_second": 100.0, "read_fraction": 1.0,
+            "raw_phase": {"ops": 1000},
+            "device_read_ops": 950, "device_read_bytes": 950 * 4096,
+            "device_write_ops": 2, "device_write_bytes": 8192,
+            "workload": {"name": "read-c16", "kind": "read", "callers": 16}}
+        row = self.rows(phase)[0]
+        self.assertAlmostEqual(row["device_read_ops_per_call"], 0.95)
+        self.assertEqual(row["device_read_qualification"], "qualified")
+        self.assertIsNone(row["device_read_qualification_reason"])
+        self.assertEqual(row["device_write_bytes"], 8192)
+        self.assertEqual(row["device_write_ops"], 2)
+        self.assertIsNone(row["device_write_bytes_per_call"])
+        self.assertIn("device_read_ops_per_call", paper_campaign.PARALLEL_REPORT_COLUMNS)
+
+    def test_low_device_read_ratio_is_unqualified_with_a_reason(self):
+        phase = {
+            "ops_per_second": 100.0, "read_fraction": 1.0,
+            "raw_phase": {"ops": 1000},
+            "device_read_ops": 800, "device_read_bytes": 800 * 4096,
+            "device_write_bytes": 0,
+            "workload": {"name": "read-c4", "kind": "read", "callers": 4}}
+        row = self.rows(phase)[0]
+        self.assertAlmostEqual(row["device_read_ops_per_call"], 0.8)
+        self.assertEqual(row["device_read_qualification"], "unqualified")
+        self.assertEqual(row["device_read_qualification_reason"],
+                         "cold_read_ratio_below_threshold")
+
+    def test_mix_row_reports_reads_and_write_bytes(self):
+        phase = {
+            "ops_per_second": 50.0, "read_fraction": 0.5,
+            "raw_phase": {"ops": 1000},
+            "device_read_ops": 480, "device_read_bytes": 480 * 4096,
+            "device_write_ops": 250, "device_write_bytes": 4096 * 300,
+            "workload": {"name": "mix50-c8", "kind": "mix50", "callers": 8,
+                         "read_percentage": 50}}
+        row = self.rows(phase)[0]
+        self.assertAlmostEqual(row["device_read_ops_per_call"], 0.96)
+        self.assertEqual(row["device_read_qualification"], "qualified")
+        self.assertEqual(row["device_write_bytes"], 4096 * 300)
+        self.assertAlmostEqual(row["device_write_bytes_per_call"],
+                               (4096 * 300) / 500)
+
+    def test_missing_counters_are_unqualified_and_write_rows_not_applicable(self):
+        missing = {
+            "ops_per_second": 100.0, "read_fraction": 1.0,
+            "raw_phase": {"ops": 100},
+            "device_read_ops": None, "device_write_bytes": None,
+            "workload": {"name": "read-c1", "kind": "read", "callers": 1}}
+        row = self.rows(missing)[0]
+        self.assertIsNone(row["device_read_ops_per_call"])
+        self.assertEqual(row["device_read_qualification"], "unqualified")
+        self.assertEqual(row["device_read_qualification_reason"],
+                         "device_read_counters_unavailable")
+        write = {
+            "ops_per_second": 10.0, "read_fraction": 0.0,
+            "raw_phase": {"ops": 100},
+            "device_write_ops": 90, "device_write_bytes": 4096 * 90,
+            "workload": {"name": "write", "kind": "write", "callers": 8,
+                         "read_percentage": 0}}
+        row = self.rows(write)[0]
+        self.assertEqual(row["device_read_qualification"], "not_applicable")
+        self.assertEqual(row["device_read_qualification_reason"],
+                         "no_read_operations")
+        self.assertEqual(row["device_write_bytes"], 4096 * 90)
+        self.assertAlmostEqual(row["device_write_bytes_per_call"],
+                               (4096 * 90) / 100)
+
+    def test_device_counter_totals_match_hosts_and_devices(self):
+        before = {"0": [{"owner_index": 0, "major": 259, "minor": 0,
+                         "read_ops": 10, "read_sectors": 100,
+                         "write_ops": 5, "write_sectors": 50}],
+                  "1": [{"owner_index": 1, "major": 259, "minor": 1,
+                         "read_ops": 20, "read_sectors": 200,
+                         "write_ops": 7, "write_sectors": 70}]}
+        after = {"0": [{"owner_index": 0, "major": 259, "minor": 0,
+                        "read_ops": 15, "read_sectors": 150,
+                        "write_ops": 8, "write_sectors": 80}],
+                 "1": [{"owner_index": 1, "major": 259, "minor": 1,
+                        "read_ops": 24, "read_sectors": 240,
+                        "write_ops": 9, "write_sectors": 90}]}
+        totals = paper_campaign._device_counter_totals(before, after)
+        self.assertEqual(totals, {"read_ops": 9, "read_sectors": 90,
+                                  "write_ops": 5, "write_sectors": 50})
+        changed = {"0": after["0"],
+                   "1": [{**after["1"][0], "minor": 2}]}
+        self.assertIsNone(paper_campaign._device_counter_totals(before, changed))
+        snapshots = {0: {"diskstats_nvme": [
+            "259 0 nvme0n1 11 0 22 300 33 0 44 500 600 700"]}}
+        rows = paper_campaign._host_device_counters(snapshots, [0])
+        self.assertEqual(rows["0"][0]["read_ops"], 11)
+        self.assertEqual(rows["0"][0]["write_sectors"], 44)
+
+
 if __name__ == "__main__":
     unittest.main()

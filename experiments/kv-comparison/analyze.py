@@ -586,7 +586,7 @@ def _verify_fio_raw(raw, data):
     return complete, expected is not None
 
 
-def _focused_qualification(name, data, root, receipt):
+def _focused_qualification(name, data, root, receipt, job=None):
     reasons = []
     if name in ("fio_result", "ssd_floor_result"):
         if name == "fio_result" and data.get("schema_version", 1) == 2:
@@ -620,8 +620,11 @@ def _focused_qualification(name, data, root, receipt):
                 depth_reasons.append("effective_depth_unobserved")
             if name == "fio_result" and point["location"] == "local_file" and point["region_bytes"] < 1024**3:
                 reasons.append("region_too_small")
-            if point["location"] == "nvmeof_namespace" and point["target_buffered_io"] != 1:
-                reasons.append("target_not_buffered")
+            if point["location"] == "nvmeof_namespace":
+                expected_buffered = 0 if (job or {}).get("target_io") == "direct" else 1
+                if point["target_buffered_io"] != expected_buffered:
+                    reasons.append("target_not_buffered" if expected_buffered else
+                                   "target_not_direct")
             if not point["actual_direct"]:
                 reasons.append("direct_io_unproven")
             if not point["read_only"]:
@@ -904,7 +907,8 @@ def admit_focused_artifacts(directory, job, receipt, *, completed):
         if name == "media_evidence" and data["status"] == "qualified":
             _verify_media_snapshots(root, receipt, data)
         if name in ("fio_result", "ssd_floor_result", "interference_result", "write_wait_metrics"):
-            data = {**data, "qualification": _focused_qualification(name, data, root, receipt)}
+            data = {**data, "qualification": _focused_qualification(
+                name, data, root, receipt, job)}
         result[name] = data
     return result
 
