@@ -189,6 +189,46 @@ class ParallelPackProfileTest(unittest.TestCase):
         quote = parallel_campaign.quote(dist)
         self.assertLessEqual(quote["ceiling_cents"], 5297)
 
+    def test_the_trimmed_cell_passes_the_guest_review(self):
+        drops = ("dist-16k", "dist-4k", "dist-4k-off", "mix50", "c1",
+                 "native-16k")
+        spec = parallel_pack_campaign.cloud_spec(
+            parallel_pack_campaign.DIST, drops)
+        jobs = fair_campaign.admit_guest_spec(spec)
+        self.assertEqual(len(jobs), 1)
+        self.assertEqual(fair_campaign.admit_reviewed_case(jobs[0]), 5)
+        untrimmed = parallel_pack_campaign.fleet_cells(
+            parallel_pack_campaign.DIST)[0]
+        self.assertEqual(fair_campaign.admit_reviewed_case(untrimmed), 5)
+
+    def test_the_guest_review_refuses_a_foreign_cell(self):
+        drops = ("dist-16k", "dist-4k", "dist-4k-off", "mix50", "c1",
+                 "native-16k")
+        spec = parallel_pack_campaign.cloud_spec(
+            parallel_pack_campaign.DIST, drops)
+        job = fair_campaign.admit_guest_spec(spec)[0]
+        changed = dict(job)
+        changed["paper"] = dict(job["paper"],
+                                workloads=list(job["paper"]["workloads"])[:1])
+        with self.assertRaises(ValueError) as raised:
+            fair_campaign.admit_reviewed_case(changed)
+        self.assertIn("fair cell differs", str(raised.exception))
+
+    def test_the_emission_guest_dry_admission_refuses_the_undropped_matrix(self):
+        drops = ("dist-16k", "dist-4k", "dist-4k-off", "mix50", "c1",
+                 "native-16k")
+        spec = parallel_pack_campaign.cloud_spec(
+            parallel_pack_campaign.DIST, drops)
+        wrong = dict(spec, matrix_sha256=fair_campaign._canonical(
+            parallel_pack_campaign.fleet_cells(parallel_pack_campaign.DIST)))
+        with self.assertRaises(Exception) as raised:
+            fair_campaign.admit_guest_spec(wrong)
+        self.assertIn("digest differs", str(raised.exception))
+        wrong_count = dict(spec, job_count=2)
+        with self.assertRaises(Exception) as raised:
+            fair_campaign.admit_guest_spec(wrong_count)
+        self.assertIn("length differs", str(raised.exception))
+
     def test_an_unreviewed_forced_drop_is_refused(self):
         with self.assertRaisesRegex(ValueError, "unreviewed parallel-pack drop"):
             fair_campaign.plan("parallel-pack", forced_drops=("dist-1k",))
