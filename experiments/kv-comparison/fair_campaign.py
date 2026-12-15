@@ -269,7 +269,7 @@ PROFILES = {
         "selection_prefix": "fair_device_",
         "windows": {"default": None},
     },
-    # Readahead follow-up: default vs zero on both device-tier backends.
+    # Device-tier follow-up at the host default readahead on both backends.
     "device-ra": {
         "name": "device-ra",
         "launchable": True,
