@@ -69,6 +69,55 @@ and forbidden wording.
 | `sec-*.tex`, `app-provenance.tex`, `main.tex`, `references.bib` | Report source and bibliography. |
 | `rendered/p-*.png` | Page renders at 100 dpi. |
 
+## Open work
+
+State at handoff: the report is complete and verified except for the pending pack-window rows.
+
+Done:
+- Full structure: Abstract, Introduction, Background and distributed architecture, Related work,
+  Methodology, Results 6.1--6.7, Discussion, Limitations, Future work, Appendix A.
+- Section 6.5 (`sec-results.tex`, `\label{sec:packrun}`) and Table `tab:packrun` already report the
+  measured pack rehearsal (two-host, 64~B: footprint 3.46 owner-SSD bytes per value byte vs 64.00
+  unpacked lease, coordinator 2.25 bytes per byte, owner reads 0, owner `Cached`
+  903,588--905,296~kB, native/distributed digests equal, fill 95,556.6--99,489.3 values/s, reopen
+  0.4--137.2~s) and the five-owner 1~KiB packed fill (179,575,914 writes in 1,798.1~s,
+  99,870 writes/s, fill phase only).
+- `build_fair_inputs.py`, `make_tables.py`, `numbers.tex`/`numbers-spec.json`, `tab-hashes.tex`,
+  `inputs.json`, `main.pdf` and `rendered/p-*.png` are regenerated and consistent.
+- `verify_brief.py` passes (currently 3,340 value checks, 25 pages, 4 figures).
+
+Still open:
+- Native 4~KiB window running at `/home/hybr1d/th/fc/out-pack-final3/03-fair_parallelpack_native`
+  (coordinator + 5 owners runs at `/home/hybr1d/th/fc/out-pack-final3/02-fair_parallelpack_dist`
+  failed in the 1~KiB fill and produced the fill-rate evidence only).
+- Add native 4~KiB results to Section 6.5 and `tab:packrun`, and replace the "fill phase only /
+  no 4~KiB rows" limitation once the distributed pack rerun or native rows are forwarded by
+  WindowOps4/Main. Native results still need a `data/` extraction, macros, and a verifier run.
+- If a distributed pack rerun succeeds, add 1~KiB and 4~KiB pack-on rows with coordinator cache
+  off/on and the distributed-vs-native comparison; keep Tidehunter on the page-cache tier only.
+
+Data and code that feed the pack subsection:
+- Evidence: `evidence/CAMPAIGN-LOG.md` (lines 2129--2132 hold the rehearsal footprint), 
+  `evidence/pack-rehearsal-lifecycle.json`, `evidence/pack-rehearsal-digest.json`,
+  `evidence/pack-dist-1k-fill-phase-rate.jsonl`.
+- Extracted data: `data/pack-rehearsal.csv`, `data/pack-dist-fill.csv`.
+- Builder: `build_fair_inputs.py` block "Pack rehearsal ... and the 1 KiB five-owner fill".
+- Macros: `packrun.*` definitions in `make_tables.py`; values in `numbers.tex` and selectors in
+  `numbers-spec.json`.
+- Text: `sec-results.tex` subsection `\label{sec:packrun}` and table `\label{tab:packrun}`.
+
+Rebuild from this directory:
+```sh
+PY=/home/hybr1d/Desktop/PDM/TideHunter/.venv/bin/python
+$PY -B build_fair_inputs.py
+$PY -B make_tables.py
+$PY -B plot_fair.py
+latexmk -pdf -interaction=nonstopmode -halt-on-error main.tex
+$PY -B verify_brief.py
+rm -f main.aux main.bbl main.blg main.fdb_latexmk main.fls main.out main.log
+rm -rf rendered && mkdir rendered && pdftoppm -png -r 100 main.pdf rendered/p
+```
+
 ## Limits
 
 The fair matrix and parallel regime use one repetition per distributed cell; native Q1 has three
