@@ -7,6 +7,7 @@ import manual_campaign
 import paper_campaign
 import parallel_campaign
 import parallel_pack_campaign
+import device_tier_campaign
 
 
 class ParallelPackProfileTest(unittest.TestCase):
@@ -84,7 +85,7 @@ class ParallelPackProfileTest(unittest.TestCase):
             parallel_pack_campaign.fleet_cells(
                 parallel_pack_campaign.WIDE_DIST, ("dist-16k",))
 
-    def test_wide_plan_admits_at_measured_spend_under_480_cap(self):
+    def test_wide_plan_admits_at_measured_spend_under_520_cap(self):
         document = fair_campaign.plan("parallel-pack-wide",
                                       spent_cents=37705)
         self.assertEqual(document["profile"], "parallel-pack-wide")
@@ -93,8 +94,8 @@ class ParallelPackProfileTest(unittest.TestCase):
                          [parallel_pack_campaign.WIDE_DIST,
                           parallel_pack_campaign.WIDE_NATIVE])
         self.assertTrue(document["budget"]["fits"])
-        self.assertEqual(document["budget"]["cap_usd"], 480.0)
-        self.assertEqual(document["budget"]["stop_usd"], 480.0)
+        self.assertEqual(document["budget"]["cap_usd"], 520.0)
+        self.assertEqual(document["budget"]["stop_usd"], 520.0)
         self.assertEqual(document["cells"], 48)
         self.assertEqual(document["harness_cases"], 6)
         self.assertEqual([row["fleet"] for row in document["windows"]],
@@ -115,7 +116,7 @@ class ParallelPackProfileTest(unittest.TestCase):
                 row["modeled_seconds"]
                 + parallel_pack_campaign.PLAN_FLEET_OVERHEAD_SECONDS,
                 row["reservation_hours"] * 3600)
-            self.assertLess(row["budget"]["ceiling_cents"], 48000)
+            self.assertLess(row["budget"]["ceiling_cents"], 52000)
             budget = {"campaign": {
                 **fair["campaign"],
                 "spent_usd": row["budget"]["spent_cents"] / 100}}
@@ -495,6 +496,182 @@ class ParallelPackProfileTest(unittest.TestCase):
         self.assertEqual(row[0]["owner_cache_residency_bytes"], 4096)
         self.assertEqual(row[0]["per_host_ops_per_second"], 1000.0 / 6)
         self.assertEqual(row[0]["hosts"], 6)
+
+class DeviceTierProfileTest(unittest.TestCase):
+    NAMES = ["read-c16", "read-c8", "read-c4", "read-c1",
+             "mix50-c8", "mix50-c16"]
+    CALLERS = [16, 8, 4, 1, 8, 16]
+
+    def test_device_selections_map_to_the_device_profile(self):
+        for selection in device_tier_campaign.SELECTIONS:
+            self.assertEqual(fair_campaign.selection_profile(selection),
+                             "device-tier")
+            self.assertTrue(cloud_campaign.requires_paper_client(selection))
+            self.assertTrue(cloud_campaign.is_parallel_selection(selection))
+
+    def test_device_cells_have_the_exact_rows_caps_and_packing(self):
+        for selection, backend, packing, owners, cap_key, cap in (
+                (device_tier_campaign.DIST, "tidehunter_nvme_rdma", "pack", 5,
+                 "owner_page_cache_bytes", 16 * 1024**3),
+                (device_tier_campaign.NATIVE, "native", "off", 0,
+                 "twin_page_cache_bytes", 80 * 1024**3)):
+            cells = device_tier_campaign.fleet_cells(selection)
+            self.assertEqual([cell["value_size"] for cell in cells], [4096, 16384])
+            self.assertEqual([cell["frame_packing"] for cell in cells], [packing, packing])
+            self.assertTrue(all(cell["backend"] == backend for cell in cells))
+            spec = device_tier_campaign.cloud_spec(selection)
+            self.assertEqual(spec["host_setup"][cap_key], cap)
+            for cell in cells:
+                self.assertEqual(cell["paper"]["mode"], "case")
+                self.assertEqual(cell["paper"]["measurement_seconds"], 60)
+                self.assertTrue(cell["paper"]["device_read_evidence"])
+                workloads = cell["paper"]["workloads"]
+                self.assertEqual([w["name"] for w in workloads], self.NAMES)
+                self.assertEqual([w["callers"] for w in workloads], self.CALLERS)
+                self.assertFalse(any(w["callers"] > 16 for w in workloads))
+                self.assertTrue(all(w["zipf"] == 0.0 for w in workloads))
+                for workload in workloads:
+                    if workload["kind"] != "read":
+                        self.assertEqual(workload["overwrite_ratio"], 1.0)
+                if owners:
+                    self.assertEqual(cell["owner_count"], owners)
+                    self.assertEqual(cell["coordinator_cache_bytes"], 0)
+                    self.assertEqual(cell["durability_tier"], "native")
+                else:
+                    self.assertNotIn("owner_count", cell)
+        dist_spec = device_tier_campaign.cloud_spec(device_tier_campaign.DIST)
+        native_spec = device_tier_campaign.cloud_spec(device_tier_campaign.NATIVE)
+        self.assertEqual(dist_spec["host_setup"]["owner_page_cache_bytes"],
+                         16 * 1024**3)
+        self.assertIsNone(dist_spec["host_setup"]["coordinator_page_cache_bytes"])
+        self.assertIsNone(dist_spec["host_setup"]["twin_page_cache_bytes"])
+        self.assertEqual(native_spec["host_setup"]["twin_page_cache_bytes"],
+                         80 * 1024**3)
+        self.assertEqual(native_spec["host_setup"]["owner_page_cache_bytes"], None)
+        self.assertEqual(cells[0]["paper"]["fill_rate"],
+                         device_tier_campaign.DEVICE_FILL_RATES[
+                             ("native", 4096)] if backend == "native" else
+                         device_tier_campaign.DEVICE_FILL_RATES[("dist", 4096)])
+
+    def test_device_floor_cells_are_six_read_floors_with_direct_remote_target(self):
+        cells = device_tier_campaign.fleet_cells(device_tier_campaign.FLOOR)
+        self.assertEqual(len(cells), 6)
+        self.assertEqual([cell["fio"]["queue_depth"] for cell in cells],
+                         [1, 4, 16, 1, 4, 16])
+        self.assertEqual([cell["fio"]["location"] for cell in cells],
+                         ["local_file"] * 3 + ["nvmeof_namespace"] * 3)
+        self.assertTrue(all(cell["fio"]["pattern"] == "randread" for cell in cells))
+        self.assertTrue(all(cell["fio"]["block_bytes"] == 4096 for cell in cells))
+        self.assertTrue(all(cell["fio"]["direct"] is True for cell in cells))
+        self.assertTrue(all(cell["device_counters"] is True for cell in cells))
+        for cell in cells:
+            cloud_campaign.validate_floor_job(cell)
+            if cell["fio"]["location"] == "nvmeof_namespace":
+                self.assertEqual(cell["target_io"], "direct")
+            else:
+                self.assertNotIn("target_io", cell)
+        spec = device_tier_campaign.cloud_spec(device_tier_campaign.FLOOR)
+        self.assertEqual(spec["owner_hosts"], 1)
+        self.assertEqual(spec["backends"], ["tidehunter_nvme_rdma"])
+
+    def test_device_plan_admits_at_measured_spend_under_520_cap(self):
+        document = fair_campaign.plan("device-tier", spent_cents=44120)
+        self.assertEqual(document["profile"], "device-tier")
+        self.assertEqual(document["applied_drops"], [])
+        self.assertEqual(document["launch_order"],
+                         [device_tier_campaign.DIST,
+                          device_tier_campaign.NATIVE,
+                          device_tier_campaign.FLOOR])
+        self.assertTrue(document["budget"]["fits"])
+        self.assertEqual(document["budget"]["cap_usd"], 520.0)
+        self.assertEqual(document["budget"]["stop_usd"], 520.0)
+        self.assertEqual(document["cells"], 24)
+        self.assertEqual(document["harness_cases"], 10)
+        self.assertEqual([row["fleet"] for row in document["windows"]],
+                         [device_tier_campaign.DIST,
+                          device_tier_campaign.NATIVE,
+                          device_tier_campaign.FLOOR])
+        self.assertEqual([row["hosts"] for row in document["windows"]],
+                         [6, 1, 2])
+        self.assertEqual([row["reservation_hours"]
+                          for row in document["windows"]], [2, 2, 2])
+        fair = fair_campaign.fair_budget_document()
+        for row in document["windows"]:
+            self.assertTrue(row["launchable"])
+            self.assertGreaterEqual(row["reservation_margin"], 1.3)
+            self.assertLessEqual(row["modeled_hours_with_overhead"],
+                                 row["reservation_hours"] / 1.3)
+            self.assertLessEqual(
+                row["modeled_seconds"] + device_tier_campaign.PLAN_FLEET_OVERHEAD_SECONDS,
+                row["reservation_hours"] * 3600)
+            self.assertLess(row["budget"]["ceiling_cents"], 52000)
+            budget = {"campaign": {**fair["campaign"],
+                                   "spent_usd": row["budget"]["spent_cents"] / 100}}
+            admitted = fair_campaign.admit_window_budget(
+                row["spec"], row["skip_case_ids"], budget,
+                document["budget"]["stop_usd"])
+            self.assertEqual(admitted["spent_usd"],
+                             row["budget"]["spent_cents"] / 100)
+        dist = document["windows"][0]
+        self.assertEqual(dist["host_setup"]["owner_page_cache_bytes"], 16 * 1024**3)
+        self.assertIsNone(dist["host_setup"]["coordinator_page_cache_bytes"])
+        native = document["windows"][1]
+        self.assertEqual(native["host_setup"]["twin_page_cache_bytes"], 80 * 1024**3)
+        formatted = fair_campaign.format_plan(document)
+        for selection in device_tier_campaign.SELECTIONS:
+            self.assertIn(selection, formatted)
+        self.assertIn("margin", formatted)
+        with self.assertRaisesRegex(ValueError, "no drop order"):
+            fair_campaign.plan("device-tier", spent_cents=44120,
+                               forced_drops=("dist-16k",))
+
+    def test_device_guest_dry_admission_accepts_every_emitted_job(self):
+        ids = set()
+        for selection in device_tier_campaign.SELECTIONS:
+            spec = fair_campaign.cloud_spec(selection)
+            self.assertEqual(spec["drops"], [])
+            cells = device_tier_campaign.fleet_cells(selection)
+            jobs = fair_campaign.admit_guest_spec(spec)
+            self.assertEqual([job["case_id"] for job in jobs],
+                             [cell["case_id"] for cell in cells])
+            self.assertEqual(fair_campaign._canonical(jobs), spec["matrix_sha256"])
+            controller_jobs = cloud_controller.controller_matrix(spec)
+            self.assertEqual([job["case_id"] for job in controller_jobs],
+                             [cell["case_id"] for cell in cells])
+            for job in jobs:
+                fair_campaign.admit_reviewed_case(job)
+                self.assertIs(cloud_campaign.validate_case_job(job), job)
+                if job.get("case_kind") == "paper_case":
+                    self.assertFalse(any(w["callers"] > 16
+                                         for w in job["paper"]["workloads"]))
+                if selection == device_tier_campaign.DIST:
+                    self.assertEqual(job["frame_packing"], "pack")
+                    self.assertEqual(job["owner_count"], 5)
+                    self.assertEqual(job["coordinator_cache_bytes"], 0)
+                if selection == device_tier_campaign.FLOOR:
+                    self.assertEqual(job["case_kind"], "fio_floor")
+                    self.assertTrue(job["device_counters"])
+                    self.assertEqual(job["owner_count"], 1)
+                    if job["fio"]["location"] == "nvmeof_namespace":
+                        self.assertEqual(job["target_io"], "direct")
+                    else:
+                        self.assertNotIn("target_io", job)
+            ids.update(job["case_id"] for job in jobs)
+            with self.assertRaisesRegex(ValueError, "exact reviewed"):
+                device_tier_campaign.admit_spec(dict(spec, job_count=99))
+        self.assertEqual(len(ids), 10)
+
+    def test_old_selections_digests_are_unchanged(self):
+        expected = {
+            parallel_pack_campaign.DIST: (4, "f25026c6179641893bd6d9bb13980829a5327797eb985ab649b0df4a355e2f8f"),
+            parallel_pack_campaign.NATIVE: (2, "4effc146faa84c4c1cc740a3a8589459c8cd976b4799890c0075d692aec40dbb"),
+            parallel_pack_campaign.REHEARSAL: (2, "42720d3936ace33f6c47c67fc06596b06b474fc743e89c6c19985615d8d30dca"),
+        }
+        for selection, (count, digest) in expected.items():
+            cells = parallel_pack_campaign.fleet_cells(selection)
+            self.assertEqual(len(cells), count)
+            self.assertEqual(fair_campaign._canonical(cells), digest)
+
 
 if __name__ == "__main__":
     unittest.main()

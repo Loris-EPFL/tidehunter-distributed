@@ -942,25 +942,66 @@ def floor_image_bytes(data_root, controllers):
     return size // 4096 * 4096
 
 
-def write_floor_image(path, size):
-    """Provision one bounded fio floor image and leave it page-cache resident.
+def write_floor_image(path, size, *, preheat=True):
+    """Provision one bounded fio floor image.
 
-    The write plus fsync leaves clean pages in the owner page cache; the
-    kernel target reads the image with buffered IO, so the floor measures the
-    fabric over cached data instead of the owner SSD.
+    With preheat (the buffered kernel target) the write plus fsync leaves
+    clean pages in the owner page cache, so the floor measures the fabric over
+    cached data. A direct target (`buffered_io=0`) uses O_DIRECT so no page is
+    preheated and the reads reach the device.
     """
-    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC
+    if preheat:
+        fd = os.open(path, flags, 0o600)
+        try:
+            chunk = bytes([0xA5]) * (1024 * 1024)
+            remaining = size
+            while remaining:
+                written = os.write(fd, memoryview(chunk)[:min(len(chunk), remaining)])
+                if written <= 0:
+                    raise OSError("short floor image write")
+                remaining -= written
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+        return
+    import mmap
+    if size % 4096:
+        raise ValueError("direct floor image must be block aligned")
+    fd = os.open(path, flags | os.O_DIRECT, 0o600)
+    block = mmap.mmap(-1, 1024 * 1024)
     try:
-        chunk = bytes([0xA5]) * (1024 * 1024)
+        block[:] = bytes([0xA5]) * (1024 * 1024)
+        view = memoryview(block)
         remaining = size
         while remaining:
-            written = os.write(fd, memoryview(chunk)[:min(len(chunk), remaining)])
+            chunk_bytes = min(1024 * 1024, remaining)
+            written = os.write(fd, view[:chunk_bytes])
             if written <= 0:
-                raise OSError("short floor image write")
+                raise OSError("short direct floor image write")
             remaining -= written
         os.fsync(fd)
     finally:
+        view.release() if 'view' in locals() else None
+        block.close()
         os.close(fd)
+
+
+def floor_target_policy(job, exported):
+    """Require the target readback the floor job asked for (buffered or direct)."""
+    direct = job.get("target_io") == "direct"
+    expected_cache = "direct_file_no_OS_pagecache" if direct else "buffered_file_page_cache"
+    expected_buffered = 0 if direct else 1
+    entries = (exported.get("targets") or {}).get("exports") or []
+    if not entries:
+        raise SafetyError("floor target policy readback is unavailable")
+    for entry in entries:
+        policy = entry.get("target_receipt", {})
+        if (policy.get("target_cache_verified") is not True
+                or policy.get("target_cache") != expected_cache
+                or policy.get("buffered_io") != expected_buffered):
+            raise SafetyError("kernel target buffered_io readback is unavailable")
+    return expected_buffered
 
 
 def fio_multi_result(job, points, directory):
@@ -1110,7 +1151,7 @@ def qualify_media_evidence(case_id, media, before, after, successful_reads, drai
     except ValueError as exc:
         reasons.append(str(exc))
     if ratio is not None:
-        if media["expected"] == "cold" and ratio < 0.9:
+        if media["expected"] == "cold" and ratio < cloud_campaign.COLD_DEVICE_READ_RATIO:
             reasons.append("cold_read_ratio_below_threshold")
         if media["expected"] == "memory" and ratio > 0:
             reasons.append("memory_read_ratio_above_threshold")
@@ -1218,7 +1259,14 @@ def require_supported_nvme_route(job):
                         and job.get("mix") == cloud_campaign.mix(put=100))
         tcp_direct = (job.get("backend") == "tidehunter_nvme_tcp"
                       and job.get("selection") == "fabric_ab_compact" and job.get("group") == "G16C")
-        if ((job.get("backend") != "tidehunter_nvme_rdma" and not tcp_direct)
+        floor_direct = (job.get("case_kind") == "fio_floor"
+                        and job.get("fio", {}).get("location") == "nvmeof_namespace"
+                        and job.get("fio", {}).get("direct") is True
+                        and job.get("backend") == "tidehunter_nvme_rdma"
+                        and route == "live" and target == "kernel")
+        if floor_direct:
+            pass
+        elif ((job.get("backend") != "tidehunter_nvme_rdma" and not tcp_direct)
                 or route != "sealed_read" or target != "kernel" or not (cold_read or hybrid_write)):
             raise SafetyError("direct target I/O requires a reviewed sealed kernel case")
     if target not in ("kernel", "spdk") or target == "spdk" and (
@@ -3867,6 +3915,9 @@ def guest_operation(config, request, clients, *, local_mode=None):
                 if job["warm"]["namespace_bytes"] > FLOOR_IMAGE_MAX_BYTES:
                     raise SafetyError("floor namespace exceeds the image bound")
                 image_bytes = max(image_bytes, job["warm"]["namespace_bytes"])
+            direct_floor = (kind == "fio_floor"
+                            and job.get("target_io") == "direct")
+            target_kind = "kernel_direct" if direct_floor else "kernel"
             for slot in range(controllers):
                 export = base / f"export-{slot}"
                 export.mkdir(mode=0o700)
@@ -3882,7 +3933,10 @@ def guest_operation(config, request, clients, *, local_mode=None):
                 # omitted key reads as a manifest changed during validation.
                 manifest = {"version": 1, "nqn": nqn, "nsid": 1, "image_len": image_bytes,
                             "block_size": 4096, "export_uuid": ident, "file": scratch}
-                write_floor_image(export / scratch, image_bytes)
+                if direct_floor:
+                    write_floor_image(export / scratch, image_bytes, preheat=False)
+                else:
+                    write_floor_image(export / scratch, image_bytes)
                 manifest_path = export / "manifest.json"
                 manifest_path.write_text(json.dumps(manifest, sort_keys=True) + "\n")
                 exports.append({"manifest_path": str(manifest_path), "export_uuid": ident,
@@ -3899,7 +3953,7 @@ def guest_operation(config, request, clients, *, local_mode=None):
                                           "--state", str(base / "target-state"),
                                           "--address", address, "--transport", transport,
                                           "--base-port-id", "21000", "--base-service", "21100",
-                                          "--target-kind", "kernel"], timeout=remaining))
+                                          "--target-kind", target_kind], timeout=remaining))
             dump(base / "targets.json", targets)
             return {"exports": exports, "manifests": manifests, "targets": targets,
                     "image_bytes": image_bytes}
@@ -4329,9 +4383,23 @@ def guest_operation(config, request, clients, *, local_mode=None):
             dmesg_text = command(["dmesg"], timeout=10)
         except Exception:
             dmesg_text = ""
+        diskstats_text = Path("/proc/diskstats").read_text()
+        data_lines = []
+        try:
+            import cold_device_trace
+            mapping = cold_device_trace.resolve_device(root)
+            major, minor = map(int, mapping["device"].split(":"))
+            for line in diskstats_text.splitlines():
+                fields = line.split()
+                if (len(fields) >= 10 and fields[0] == str(major)
+                        and fields[1] == str(minor)):
+                    data_lines.append(line)
+        except Exception:
+            data_lines = []
         return {"case_id": case_id, "phase": phase, "utc": utc().isoformat(),
                 "diskstats_nvme": nvme_data_counters(
-                    Path("/proc/diskstats").read_text(), boot_device_identity()),
+                    diskstats_text, boot_device_identity()),
+                "diskstats_data": data_lines,
                 "pressure": {name: Path("/proc/pressure/" + name).read_text()
                              for name in ("cpu", "io") if Path("/proc/pressure/" + name).is_file()},
                 "meminfo": meminfo_values,
@@ -6120,6 +6188,28 @@ class Controller:
                             "sha256": digest(path), "available": value.get("available", False)})
         return results
 
+    def floor_device_counters(self, job):
+        """Owner data-device counters around a floor run (device_counters schema)."""
+        snapshot = self.request(0, {"action": "case_telemetry",
+                                    "case_id": job["case_id"], "phase": "start"},
+                                case=job["case_id"], timeout=20)
+        lines = snapshot.get("diskstats_nvme") or snapshot.get("diskstats_data") or []
+        rows = []
+        for line in lines:
+            fields = line.split()
+            if len(fields) < 10:
+                continue
+            try:
+                rows.append({"owner_index": 0,
+                             "major": int(fields[0]), "minor": int(fields[1]),
+                             "read_ops": int(fields[3]), "read_sectors": int(fields[5]),
+                             "write_ops": int(fields[7]), "write_sectors": int(fields[9])})
+            except ValueError:
+                continue
+        if not rows:
+            raise SafetyError("floor device counters unavailable")
+        return rows
+
     def run_fio_case(self, job):
         """Run one read-only fio job without a KV workload."""
         directory = guarded(self.root / "cases" / job["case_id"], self.root)
@@ -6130,11 +6220,14 @@ class Controller:
                    "raw_artifacts_validated": False}
         spans, failure = [], None
         points = None
+        device_before = None
         self.select_monitoring(job, directory)
         try:
             cloud_campaign.validate_case_job(job)
             require_supported_nvme_route(job)
             self.guard()
+            if job.get("device_counters"):
+                device_before = self.floor_device_counters(job)
             if self.active_nvme is not None:
                 raise SafetyError("fio requires a quiescent initiator")
             if job["fio"]["location"] == "local_file":
@@ -6202,7 +6295,8 @@ class Controller:
                 if points is not None:
                     point = points[0]
                     raw, argv, device = point["raw"], point["argv"], point["device"]
-                    namespace, size, buffered = point["namespace_uuid"], point["size"], 1
+                    namespace, size = point["namespace_uuid"], point["size"]
+                    buffered = point.get("target_buffered_io", 1)
                     flags = point["flags"]
                 if len(raw) > MAX_JSON_BYTES:
                     raise SafetyError("fio output exceeds the bound")
@@ -6218,6 +6312,12 @@ class Controller:
                 result_path = directory / "fio_result.json"
                 dump(result_path, evidence)
                 receipt["fio_result"] = {"path": result_path.name, "sha256": digest(result_path)}
+                if job.get("device_counters"):
+                    counters_path = directory / "device_counters.json"
+                    dump(counters_path, {"before": device_before,
+                                         "after": self.floor_device_counters(job)})
+                    receipt["device_counters"] = {"path": counters_path.name,
+                                                  "sha256": digest(counters_path)}
                 receipt["status"] = "completed"
         except Exception as exc:
             failure = exc
@@ -6280,12 +6380,7 @@ class Controller:
                 if not isinstance(message, str) or len(message) > 4096:
                     raise SafetyError("invalid fio floor export receipt")
                 raise FioFailure(message)
-            for entry in exported.get("targets", {}).get("exports", []):
-                policy = entry.get("target_receipt", {})
-                if (policy.get("target_cache_verified") is not True
-                        or policy.get("target_cache") != "buffered_file_page_cache"
-                        or policy.get("buffered_io") != 1):
-                    raise SafetyError("kernel target buffered_io readback is unavailable")
+            expected_buffered = floor_target_policy(job, exported)
             ready_path = directory / "nvme-floor-ready.json"
             dump(ready_path, {"exports": exported["exports"]})
             targets_path = directory / "nvme-floor-targets.json"
@@ -6319,9 +6414,12 @@ class Controller:
             if not isinstance(bindings, list) or len(bindings) != controllers:
                 raise SafetyError("fio floor controller count differs from the job")
 
+            expected_target = "kernel_direct" if job.get("target_io") == "direct" else "kernel"
+
             def run_point(binding):
                 target = binding.get("namespace_path")
-                if (binding.get("transport") != "rdma" or binding.get("target", "kernel") != "kernel"
+                if (binding.get("transport") != "rdma"
+                        or binding.get("target", "kernel") != expected_target
                         or not isinstance(target, str) or not target.startswith("/dev/")):
                     raise SafetyError("fio floor namespace binding differs from admission")
                 ident = binding.get("export_uuid")
@@ -6338,7 +6436,8 @@ class Controller:
                     os.close(fd)
                 return {"raw": raw, "argv": argv, "device": device,
                         "namespace_uuid": str(uuid.UUID(bytes=bytes(ident))),
-                        "size": exported["image_bytes"], "flags": flags}
+                        "size": exported["image_bytes"], "flags": flags,
+                        "target_buffered_io": expected_buffered}
 
             if controllers == 1:
                 return [run_point(bindings[0])]
@@ -6416,12 +6515,7 @@ class Controller:
                 if not isinstance(message, str) or len(message) > 4096:
                     raise SafetyError("invalid path floor export receipt")
                 raise FioFailure(message)
-            for entry in exported.get("targets", {}).get("exports", []):
-                policy = entry.get("target_receipt", {})
-                if (policy.get("target_cache_verified") is not True
-                        or policy.get("target_cache") != "buffered_file_page_cache"
-                        or policy.get("buffered_io") != 1):
-                    raise SafetyError("kernel target buffered_io readback is unavailable")
+            floor_target_policy(job, exported)
             ready_path = directory / "nvme-path-ready.json"
             dump(ready_path, {"exports": exported["exports"]})
             targets_path = directory / "nvme-path-targets.json"

@@ -870,6 +870,17 @@ def _reviewed_parallel_pack_specs():
 
 
 REVIEWED_SPECS.update(_reviewed_parallel_pack_specs())
+
+
+# Device-tier windows: the 360 GB dataset with equal aggregate page-cache
+# memory, coordinator read cache 0, and the 4 KiB randread kernel floors.
+def _reviewed_device_specs():
+    import device_tier_campaign
+    return {selection: device_tier_campaign.cloud_spec(selection)
+            for selection in device_tier_campaign.SELECTIONS}
+
+
+REVIEWED_SPECS.update(_reviewed_device_specs())
 # W4-K: the kv-research decomposition and A/B on the leased six-host fleet.
 # Every cell runs the P-default binary except the explicit D-arm overrides;
 # the window dataset is 64 GiB at 1 KiB and the owners are capped so their
@@ -1430,6 +1441,11 @@ def _window_quote(jobs, duration, cell_minutes, fleet_minutes):
 def dry_run(spec=None, *, machine='z4m-highmem-16'):
     """Plan a reviewed matrix without any cloud client, allocation or write."""
     submitted = two_tier_spec() if spec is None else copy.deepcopy(spec)
+    if (isinstance(submitted, dict)
+            and isinstance(submitted.get('selection'), str)
+            and submitted['selection'].startswith('fair_device_')):
+        import device_tier_campaign
+        return device_tier_campaign.dry_run(submitted)
     if (isinstance(submitted, dict)
             and workflow_input.cloud_campaign.is_parallel_selection(
                 submitted.get('selection'))):

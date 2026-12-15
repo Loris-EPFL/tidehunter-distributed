@@ -47,6 +47,12 @@ PAPER_VALUE_SIZES = (64, 128, 1024)
 # oversubscribed 16 vCPUs 2.25 x before TideHunter's own background threads.
 PAPER_THREADS = 12
 PAPER_KEY_BYTES = 32          # the paper's fixed key size
+# Device-tier qualification follows the controller's cold-read ratio rule
+# (`cloud_controller.qualify_media_evidence`): a read row is device-served
+# only when the summed device read operations per successful read are at
+# least this fraction.
+DEVICE_READ_RATIO_MIN = cloud_campaign.COLD_DEVICE_READ_RATIO
+DEVICE_READ_RATIO_REASON = "cold_read_ratio_below_threshold"
 PAPER_COOLDOWN_SECONDS = 600  # the paper's 10-minute cooldown
 PAPER_GAP_SECONDS = 30        # the gap between measured workloads
 PAPER_FRAG_BYTES = 1024**3    # Tidehunter fragment size; the client default
@@ -249,6 +255,18 @@ def parallel_pack_wide_workloads():
             _parallel_workload("write", 8), _parallel_workload("write", 16)]
 
 
+def parallel_device_workloads():
+    """The six measured shapes of one device-tier fill.
+
+    Order: read c16/c8/c4/c1, then mix50 c8/c16. No pure write row: mix50
+    writes while the read rows measure the device reads, and every row still
+    reports its device write bytes.
+    """
+    return [_parallel_workload("read", 16), _parallel_workload("read", 8),
+            _parallel_workload("read", 4), _parallel_workload("read", 1),
+            _parallel_workload("mix50", 8), _parallel_workload("mix50", 16)]
+
+
 def parallel_pack_cache_off_workloads():
     """The 1 KiB coordinator-cache-off rows: read c16 and c64.
 
@@ -276,7 +294,7 @@ def parallel_job(selection, kind, *, backend, value_size, client_backend, group,
                  label, workloads=None, cache_off_workloads=(),
                  frame_packing="off", fill_rate=None, data_bytes=None,
                  coordinator_cache_bytes=None, fair_question="parallel",
-                 cache_off_after=None):
+                 cache_off_after=None, device_read_evidence=False):
     """One paper harness case of a parallel window: fill, reopen, workloads.
 
     `kind` is the fleet label (`dist`, `native`, `native48`); the backend is the
@@ -304,6 +322,12 @@ def parallel_job(selection, kind, *, backend, value_size, client_backend, group,
         paper["cache_off_workloads"] = list(cache_off_workloads)
     if cache_off_after is not None:
         paper["cache_off_after_workloads"] = cache_off_after
+    if device_read_evidence:
+        # Device-tier rows: record the raw device counters around each measured
+        # phase so read qualification and device write bytes come from the
+        # counters, never a cache assumption. Absent on older cells, whose
+        # reviewed digests must not change.
+        paper["device_read_evidence"] = True
     job = _paper_job(selection, group, label, backend=backend,
                      value_size=value_size, mode="case", entries=entries,
                      writes_per_thread=entries // PARALLEL_FILL_THREADS, **paper)
@@ -867,6 +891,88 @@ def _nvme_sectors_written(snapshot):
     return total
 
 
+def _host_snapshots(controller, job, indices):
+    """One case_telemetry snapshot per named host; None where it cannot answer."""
+    values = {}
+    for index in indices:
+        try:
+            values[index] = controller.request(
+                index, {"action": "case_telemetry", "case_id": job["case_id"],
+                        "phase": "start"},
+                case=job["case_id"], timeout=20)
+        except Exception:
+            values[index] = None
+    return values
+
+
+def _snapshot_read_bytes(snapshot):
+    return None if snapshot is None else _nvme_sectors_read(snapshot) * 512
+
+
+def _snapshot_write_bytes(snapshot):
+    return None if snapshot is None else _nvme_sectors_written(snapshot) * 512
+
+
+def _nvme_device_rows(snapshot):
+    """Per-device diskstats counters of one snapshot, owner index attached later."""
+    if not isinstance(snapshot, dict):
+        return None
+    lines = snapshot.get("diskstats_nvme")
+    if not lines:
+        # Local rehearsal hosts expose the data block device on a loop or a
+        # partition; the guest names that backing device separately.
+        lines = snapshot.get("diskstats_data")
+    rows = []
+    for line in lines or ():
+        fields = line.split()
+        if len(fields) < 10:
+            continue
+        try:
+            rows.append({"major": int(fields[0]), "minor": int(fields[1]),
+                         "read_ops": int(fields[3]), "read_sectors": int(fields[5]),
+                         "write_ops": int(fields[7]), "write_sectors": int(fields[9])})
+        except ValueError:
+            continue
+    return rows or None
+
+
+def _host_device_counters(snapshots, indices):
+    """Owner/native device counter rows keyed by host index; None if any host failed."""
+    if snapshots is None:
+        return None
+    result = {}
+    for index in indices:
+        rows = _nvme_device_rows(snapshots.get(index))
+        if not rows:
+            return None
+        result[str(index)] = [{"owner_index": index, **row} for row in rows]
+    return result
+
+
+def _device_counter_totals(before, after):
+    """Summed read/write ops and bytes from matching before/after device rows."""
+    if not isinstance(before, dict) or not isinstance(after, dict) or set(before) != set(after):
+        return None
+    totals = {"read_ops": 0, "read_sectors": 0, "write_ops": 0, "write_sectors": 0}
+    try:
+        for host in before:
+            first = {(row["owner_index"], row["major"], row["minor"]): row
+                     for row in before[host]}
+            last = {(row["owner_index"], row["major"], row["minor"]): row
+                    for row in after[host]}
+            if first.keys() != last.keys():
+                return None
+            for identity, row in first.items():
+                for key in ("read_ops", "read_sectors", "write_ops", "write_sectors"):
+                    delta = last[identity][key] - row[key]
+                    if delta < 0:
+                        return None
+                    totals[key] += delta
+    except (KeyError, TypeError, ValueError):
+        return None
+    return totals
+
+
 def _host_read_bytes(controller, job, indices):
     """Bytes read by the named fleet hosts so far, from the guest telemetry RPC.
 
@@ -960,12 +1066,19 @@ def run_phase(controller, job, paper, argv, log_path, api, *, deadline,
     clock = os.sysconf("SC_CLK_TCK") or 100
     started = time.monotonic()
     timed_out = False
-    reads_before = (_host_read_bytes(controller, job, diskstats_hosts)
-                    if diskstats_hosts else None)
-    writes_before = (_host_write_bytes(controller, job, diskstats_hosts)
-                     if diskstats_hosts else None)
-    caches_before = (_host_cache_bytes(controller, job, diskstats_hosts)
-                     if diskstats_hosts else None)
+    snapshots_before = (_host_snapshots(controller, job, diskstats_hosts)
+                        if diskstats_hosts else None)
+    reads_before = ({index: _snapshot_read_bytes(snapshot)
+                     for index, snapshot in snapshots_before.items()}
+                    if snapshots_before is not None else None)
+    writes_before = ({index: _snapshot_write_bytes(snapshot)
+                      for index, snapshot in snapshots_before.items()}
+                     if snapshots_before is not None else None)
+    caches_before = ({index: (None if snapshot is None else _owner_cache_bytes(snapshot))
+                      for index, snapshot in snapshots_before.items()}
+                     if snapshots_before is not None else None)
+    counters_before = (_host_device_counters(snapshots_before, diskstats_hosts)
+                       if paper.get("device_read_evidence") and diskstats_hosts else None)
     rate_path = directory / "phase-rate.jsonl"
     with open(rate_path, "w") as rate_log, open(log_path, "wb") as log:
         last_flush = time.monotonic()
@@ -1135,8 +1248,12 @@ def run_phase(controller, job, paper, argv, log_path, api, *, deadline,
         parsed["reopen_seconds"] = int(recovery.group(1)) / 1000.0
     # H8: owner page-cache evidence. Expected value bytes are the reads the
     # caller asked the owners for; the SSD bytes are the misses.
-    disk_read_bytes = _read_delta(reads_before, _host_read_bytes(
-        controller, job, diskstats_hosts) if diskstats_hosts else None)
+    snapshots_after = (_host_snapshots(controller, job, diskstats_hosts)
+                       if diskstats_hosts else None)
+    reads_after = ({index: _snapshot_read_bytes(snapshot)
+                    for index, snapshot in snapshots_after.items()}
+                   if snapshots_after is not None else None)
+    disk_read_bytes = _read_delta(reads_before, reads_after)
     expected = None
     if (read_fraction is not None and raw is not None
             and raw.get("ops") and paper.get("value_size")):
@@ -1152,8 +1269,10 @@ def run_phase(controller, job, paper, argv, log_path, api, *, deadline,
     # value bytes resident on the owner page cache at the measured shape. The
     # footprint is the device bytes written per value byte the caller asked to
     # be written; a read-only shape has no denominator and records None.
-    disk_write_bytes = _read_delta(writes_before, _host_write_bytes(
-        controller, job, diskstats_hosts) if diskstats_hosts else None)
+    writes_after = ({index: _snapshot_write_bytes(snapshot)
+                     for index, snapshot in snapshots_after.items()}
+                    if snapshots_after is not None else None)
+    disk_write_bytes = _read_delta(writes_before, writes_after)
     owner_write_bytes = (sum(value for value in disk_write_bytes.values()
                              if value is not None) if disk_write_bytes else None)
     if disk_write_bytes is not None and None in disk_write_bytes.values():
@@ -1166,8 +1285,13 @@ def run_phase(controller, job, paper, argv, log_path, api, *, deadline,
                  if written and owner_write_bytes is not None else None)
     served = (expected * hit_ratio
               if expected and hit_ratio is not None else None)
-    caches_after = (_host_cache_bytes(controller, job, diskstats_hosts)
-                    if diskstats_hosts else None)
+    caches_after = ({index: (None if snapshot is None else _owner_cache_bytes(snapshot))
+                     for index, snapshot in snapshots_after.items()}
+                    if snapshots_after is not None else None)
+    counters_after = (_host_device_counters(snapshots_after, diskstats_hosts)
+                      if paper.get("device_read_evidence") and diskstats_hosts else None)
+    counter_totals = (_device_counter_totals(counters_before, counters_after)
+                      if counters_before is not None or counters_after is not None else None)
     owner_caches = (sum(value for value in caches_after.values()
                         if value is not None) if caches_after else None)
     if caches_after is not None and None in caches_after.values():
@@ -1203,6 +1327,17 @@ def run_phase(controller, job, paper, argv, log_path, api, *, deadline,
               "owner_cache_served_bytes": served,
               "owner_cache_residency_bytes": owner_caches,
               "owner_cache_bytes": caches_after,
+              "device_counters": (None if counters_before is None or counters_after is None
+                                  else {"before": counters_before,
+                                        "after": counters_after}),
+              "device_read_ops": (counter_totals["read_ops"]
+                                  if counter_totals is not None else None),
+              "device_read_bytes": (counter_totals["read_sectors"] * 512
+                                    if counter_totals is not None else None),
+              "device_write_ops": (counter_totals["write_ops"]
+                                   if counter_totals is not None else None),
+              "device_write_bytes": (counter_totals["write_sectors"] * 512
+                                     if counter_totals is not None else None),
               "coordinator_cache_bytes":
                   0 if cache_off else job.get("coordinator_cache_bytes"),
               **parsed}
@@ -1704,7 +1839,11 @@ PARALLEL_REPORT_COLUMNS = (
     "reopen_seconds", "fill_ops_per_second", "hosts",
     "per_host_ops_per_second", "ops_per_usd", "owner_hit_ratio",
     "owner_footprint_bytes_per_value_byte", "owner_cache_served_bytes",
-    "owner_cache_residency_bytes", "coordinator_cache_bytes")
+    "owner_cache_residency_bytes", "coordinator_cache_bytes",
+    "device_read_ops_per_call", "device_read_bytes",
+    "device_read_bytes_per_call", "device_read_qualification",
+    "device_read_qualification_reason", "device_write_bytes",
+    "device_write_ops", "device_write_bytes_per_call")
 
 
 def _verdict(engine_share, utilisation):
@@ -1735,6 +1874,46 @@ def _row_rate_columns(rate, hosts, host_rate):
     return per_host, per_usd
 
 
+def _device_read_row(phase, read_fraction):
+    """Device read ops/bytes per successful read and the controller's verdict.
+
+    The denominator is the successful read calls of the measured phase
+    (`raw_phase.ops` times the read fraction); the numerators are the summed
+    device read operations and bytes from the owner diskstats (or the native
+    host data device counter). A row below the controller's cold ratio
+    threshold is reported unqualified with its reason, never dropped.
+    """
+    raw_ops = (phase.get("raw_phase") or {}).get("ops")
+    read_calls = (int(round(raw_ops * read_fraction))
+                  if raw_ops and read_fraction is not None and read_fraction > 0
+                  else 0)
+    if read_calls <= 0:
+        return None, None, None, "not_applicable", "no_read_operations"
+    read_ops = phase.get("device_read_ops")
+    read_bytes = phase.get("device_read_bytes")
+    bytes_per_call = (read_bytes / read_calls
+                      if read_bytes is not None and read_calls else None)
+    if read_ops is None:
+        return None, bytes_per_call, read_calls, "unqualified", \
+            "device_read_counters_unavailable"
+    ratio = read_ops / read_calls
+    if ratio < DEVICE_READ_RATIO_MIN:
+        return (ratio, bytes_per_call, read_calls, "unqualified",
+                DEVICE_READ_RATIO_REASON)
+    return ratio, bytes_per_call, read_calls, "qualified", None
+
+
+def _device_write_row(phase, read_fraction, write_bytes):
+    """Device write bytes per successful write call (null without write calls)."""
+    raw_ops = (phase.get("raw_phase") or {}).get("ops")
+    write_fraction = 1.0 - read_fraction if read_fraction is not None else 0.0
+    write_calls = (int(round(raw_ops * write_fraction))
+                   if raw_ops and write_fraction > 0 else 0)
+    if write_calls <= 0 or write_bytes is None:
+        return None
+    return write_bytes / write_calls
+
+
 def _paper_phase_rows(result, spec, job):
     """One report row per measured workload of a paper case."""
     _, host_rate = _machine_rate(spec)
@@ -1748,6 +1927,14 @@ def _paper_phase_rows(result, spec, job):
         rate = phase.get("ops_per_second")
         per_host, per_usd = _row_rate_columns(rate, hosts, host_rate)
         latency = phase.get("latency_micros") or {}
+        read_fraction = (phase.get("read_fraction")
+                         if phase.get("read_fraction") is not None
+                         else (workload.get("read_percentage", 100) / 100.0))
+        (read_ratio, read_bytes_per_call, read_calls,
+         read_qualification, read_reason) = _device_read_row(phase, read_fraction)
+        write_bytes = (phase.get("device_write_bytes")
+                       if phase.get("device_write_bytes") is not None
+                       else phase.get("owner_write_bytes"))
         rows.append({
             "case_id": job["case_id"], "source": "paper",
             "backend": job["backend"], "value_size": job.get("value_size"),
@@ -1771,6 +1958,15 @@ def _paper_phase_rows(result, spec, job):
             "owner_cache_residency_bytes":
                 phase.get("owner_cache_residency_bytes"),
             "coordinator_cache_bytes": phase.get("coordinator_cache_bytes"),
+            "device_read_ops_per_call": read_ratio,
+            "device_read_bytes": phase.get("device_read_bytes"),
+            "device_read_bytes_per_call": read_bytes_per_call,
+            "device_read_qualification": read_qualification,
+            "device_read_qualification_reason": read_reason,
+            "device_write_bytes": write_bytes,
+            "device_write_ops": phase.get("device_write_ops"),
+            "device_write_bytes_per_call": _device_write_row(
+                phase, read_fraction, write_bytes),
             "status": "completed",
         })
     for workload in result.get("skipped_workloads", ()):
@@ -1870,7 +2066,12 @@ def report(root):
                 "engine_share is ops/s x mean DB-call latency / callers.",
                 "reopen_seconds is the client's stamped open span (or --measure-open total).",
                 "owner_hit_ratio is 1 - owner SSD read bytes / requested value bytes.",
-                "fill_ops_per_second is the fill phase's exact RAW rate."]}
+                "fill_ops_per_second is the fill phase's exact RAW rate.",
+                "device_read_ops_per_call is summed device read operations per "
+                "successful read call; it qualifies at the controller's cold ratio "
+                f"threshold ({DEVICE_READ_RATIO_MIN}) and unqualified rows carry a reason.",
+                "device_write_bytes is the summed device write bytes (owner diskstats "
+                "or native data device) during the measured phase."]}
 
 
 def format_report(document):

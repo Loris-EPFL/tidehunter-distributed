@@ -41,8 +41,12 @@ def fio_raw_bytes(queue_depth=32, ios=4096):
         "iodepth_level": {str(queue_depth): 100.0}, "elapsed": 10.0}]}).encode()
 
 
-def export_receipt(controllers=1, image_bytes=4096 * 256):
+def export_receipt(controllers=1, image_bytes=4096 * 256, direct=False):
     exports, manifests = [], []
+    policy = ({"target_cache": "direct_file_no_OS_pagecache",
+               "target_cache_verified": True, "buffered_io": 0} if direct else
+              {"target_cache": "buffered_file_page_cache",
+               "target_cache_verified": True, "buffered_io": 1})
     for slot in range(controllers):
         manifest = {"version": 1,
                     "nqn": f"nqn.2026-12.org.tidehunter:fio-floor-test-{slot}",
@@ -58,18 +62,17 @@ def export_receipt(controllers=1, image_bytes=4096 * 256):
     return {"exports": exports, "manifests": manifests,
             "targets": {"version": 1, "kind": "campaign-target", "phase": "published",
                         "transport": "rdma", "export_root": "/mnt/floors/case",
-                        "exports": [{"target_receipt": {
-                            "target_cache": "buffered_file_page_cache",
-                            "target_cache_verified": True, "buffered_io": 1}}
-                            for _ in range(controllers)]},
+                        "exports": [{"target_receipt": dict(policy)}
+                                    for _ in range(controllers)]},
             "image_bytes": image_bytes}
 
 
-def connect_receipt(controllers=1):
+def connect_receipt(controllers=1, direct=False):
+    target = "kernel_direct" if direct else "kernel"
     return {"phase": "connected", "transport": "rdma",
             "bindings": [{"export_uuid": list(uuid.UUID(int=index).bytes),
                           "namespace_path": f"/dev/nvme{index}n1",
-                          "transport": "rdma", "target": "kernel"}
+                          "transport": "rdma", "target": target}
                          for index in range(controllers)]}
 
 
@@ -185,7 +188,46 @@ class FloorSchemaTests(unittest.TestCase):
 class FioLiveFloorReplayTests(unittest.TestCase):
     """The E2a acceptance: a live fio floor replays offline without KeyError."""
 
-    def replay(self, job, controllers, scratch):
+    def test_direct_fio_floor_export_uses_kernel_direct_without_preheat(self):
+        config = config_fixture()
+        config["spec"]["mode"] = "focused"
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            config["fleet"]["data_root"] = str(root)
+            job = {"case_kind": "fio_floor", "case_id": "floor-direct",
+                   "backend": "tidehunter_nvme_rdma", "profile": "floor",
+                   "cohort": "floors", "repeat": 0, "value_size": 4096,
+                   "owner_count": 1, "nvmeof_route": "live",
+                   "target_io": "direct", "device_counters": True,
+                   "fio": {"location": "nvmeof_namespace", "block_bytes": 4096,
+                           "queue_depth": 4, "runtime_seconds": 10,
+                           "direct": True, "pattern": "randread",
+                           "controllers": 1}}
+            cloud_campaign.validate_floor_job(job)
+            request = {"index": 0, "action": "nvmeof_floor_export",
+                       "case_id": "floor-direct", "job": job, "quiescent": True,
+                       "timeout": 60, "address": "10.0.0.2"}
+            calls = []
+
+            def write_image(path, size, **kwargs):
+                calls.append((Path(path), size, kwargs))
+
+            with patch.object(controller, "verify_local_identity",
+                              return_value={"instanceId": "i-1"}), \
+                    patch.object(controller, "guarded",
+                                 side_effect=lambda path, root, **kw: Path(path)), \
+                    patch.object(controller, "write_floor_image",
+                                 side_effect=write_image), \
+                    patch.object(controller, "command",
+                                 return_value=json.dumps({"phase": "published"})) as command:
+                result = controller.guest_operation(config, request, {})
+            argv = command.call_args[0][0]
+            self.assertEqual(argv[argv.index("--target-kind") + 1], "kernel_direct")
+            self.assertEqual(len(calls), 1)
+            self.assertEqual(calls[0][2], {"preheat": False})
+            self.assertEqual(result["targets"], {"phase": "published"})
+
+    def replay(self, job, controllers, scratch, direct=False):
         config = config_fixture()
         config["spec"].update(mode="standard-with-live-nvmeof")
         runtime = controller.Controller(config, clients_fixture(config))
@@ -201,14 +243,17 @@ class FioLiveFloorReplayTests(unittest.TestCase):
         def request(index, request_body, **kwargs):
             requests.append((index, request_body))
             if request_body["action"] == "nvmeof_floor_export":
-                return export_receipt(controllers)
+                return export_receipt(controllers, direct=direct)
+            if request_body["action"] == "case_telemetry":
+                return {"diskstats_nvme": [
+                    "259 0 nvme0n1 10 0 20 300 11 0 40 500 600 700"]}
             return {"cleaned": True, "case_id": job["case_id"]}
 
         runtime.request = Mock(side_effect=request)
 
         def command(argv, **kwargs):
             self.assertIn("host-connect", argv)
-            return json.dumps(connect_receipt(controllers))
+            return json.dumps(connect_receipt(controllers, direct=direct))
 
         scratch_file = Path(scratch) / "scratch.bin"
         scratch_file.write_bytes(b"x" * 64)
@@ -255,6 +300,49 @@ class FioLiveFloorReplayTests(unittest.TestCase):
             commands = json.loads((case_dir / "fio_command.json").read_text())
             self.assertEqual(len(commands), 2)
             analyze.admit_focused_artifacts(case_dir, job, receipt, completed=True)
+
+    def test_direct_remote_floor_records_buffered_io_zero_and_counters(self):
+        job = fio_job(controllers=1, queue_depth=4)
+        job["target_io"] = "direct"
+        job["device_counters"] = True
+        cloud_campaign.validate_floor_job(job)
+        with tempfile.TemporaryDirectory() as tmp:
+            receipt, requests = self.replay(job, 1, tmp, direct=True)
+            self.assertEqual(receipt["status"], "completed", receipt.get("error"))
+            case_dir = Path(tmp) / "cases" / job["case_id"]
+            evidence = json.loads((case_dir / "fio_result.json").read_text())
+            self.assertEqual(evidence["target_buffered_io"], 0)
+            self.assertTrue((case_dir / "device_counters.json").is_file())
+            admitted = analyze.admit_focused_artifacts(
+                case_dir, job, receipt, completed=True)
+            self.assertTrue(admitted["fio_result"]["qualification"]["qualified"])
+            self.assertTrue(admitted["device_counters"]["before"])
+            actions = [body["action"] for _, body in requests]
+            self.assertEqual(actions[0], "case_telemetry")
+            self.assertIn("nvmeof_floor_export", actions)
+            self.assertEqual(actions[-1], "case_telemetry")
+
+    def test_direct_target_is_refused_on_a_local_file_floor(self):
+        job = fio_job()
+        job["fio"]["location"] = "local_file"
+        job["target_io"] = "direct"
+        with self.assertRaises(ValueError):
+            cloud_campaign.validate_floor_job(job)
+        job = fio_job()
+        job["target_io"] = "other"
+        with self.assertRaises(ValueError):
+            cloud_campaign.validate_floor_job(job)
+
+    def test_floor_target_policy_requires_direct_readback(self):
+        job = fio_job()
+        job["target_io"] = "direct"
+        self.assertEqual(controller.floor_target_policy(
+            job, export_receipt(direct=True)), 0)
+        with self.assertRaises(controller.SafetyError):
+            controller.floor_target_policy(job, export_receipt(direct=False))
+        buffered = fio_job()
+        self.assertEqual(controller.floor_target_policy(
+            buffered, export_receipt(direct=False)), 1)
 
     def test_a_sealed_fio_job_still_routes_to_the_sealed_path(self):
         job = {**fio_job(), "sealed_dataset": {"source_id": "s", "data_id": "d"},
