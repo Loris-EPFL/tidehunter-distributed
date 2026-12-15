@@ -17,6 +17,8 @@
 //! `DbIterator` over the coordinator index, so bounds and reversal have the
 //! same semantics.
 
+use crate::batch::FrameLimits;
+use crate::occupancy::OccupancySnapshot;
 use crate::storage::Storage;
 use kv_research::backends::tidehunter::TidehunterBackend;
 use minibytes::Bytes;
@@ -99,6 +101,13 @@ pub struct DistributedTidehunter {
     /// Live-visibility mode and recovery contract the prepared case opened
     /// with; the native defaults when the document omitted the keys.
     modes: (&'static str, &'static str),
+    /// Owner frame limits the prepared document reported at open; used for
+    /// the write-batch pre-check before any phase runs.
+    frame_limits: Option<FrameLimits>,
+    /// Prepared `live_nvme.leased_write_window`, and the effective occupancy
+    /// bound the open reported.
+    write_window: Option<u64>,
+    write_window_bound: Option<u64>,
     /// The research backend owns the open; its `Drop` drains and closes the
     /// database. `None` appears only in tests that open a native `sui::Db`.
     _owner: Option<TidehunterBackend>,
@@ -133,6 +142,15 @@ impl DistributedTidehunter {
                 native_index,
             ))
             .map_err(|error| format!("distributed open: {error}"))?;
+        let effective = owner.effective_configuration();
+        let frame_limits = FrameLimits::from_effective_configuration(effective)
+            .map_err(|error| format!("distributed effective configuration: {error}"))?;
+        let write_window = effective
+            .get("live_leased_write_window")
+            .and_then(serde_json::Value::as_u64);
+        let write_window_bound = effective
+            .get("live_leased_write_window_bound")
+            .and_then(serde_json::Value::as_u64);
         let db = owner
             .distributed_database()
             .cloned()
@@ -147,6 +165,9 @@ impl DistributedTidehunter {
             db: Some(db),
             ks,
             modes,
+            frame_limits: Some(frame_limits),
+            write_window,
+            write_window_bound,
             _owner: Some(owner),
         }))
     }
@@ -185,6 +206,9 @@ impl DistributedTidehunter {
             db: Some(db),
             ks,
             modes: ("native", "native"),
+            frame_limits: None,
+            write_window: None,
+            write_window_bound: None,
             _owner: None,
         }
     }
@@ -216,6 +240,32 @@ impl Storage for Arc<DistributedTidehunter> {
         }
     }
 
+    fn insert_batch(&self, items: Vec<(Bytes, Bytes)>) {
+        let Some(db) = self.db.as_ref() else {
+            DistributedTidehunter::fail("insert_batch", "database is closed");
+        };
+        let mut batch = db.write_batch();
+        for (key, value) in items {
+            batch.write(self.ks, key, value);
+        }
+        if let Err(error) = batch.commit() {
+            DistributedTidehunter::fail("insert_batch", error);
+        }
+    }
+
+    fn delete_batch(&self, keys: Vec<Bytes>) {
+        let Some(db) = self.db.as_ref() else {
+            DistributedTidehunter::fail("delete_batch", "database is closed");
+        };
+        let mut batch = db.write_batch();
+        for key in keys {
+            batch.delete(self.ks, key);
+        }
+        if let Err(error) = batch.commit() {
+            DistributedTidehunter::fail("delete_batch", error);
+        }
+    }
+
     fn get(&self, k: &[u8]) -> Option<Bytes> {
         let Some(db) = self.db.as_ref() else {
             DistributedTidehunter::fail("get", "database is closed");
@@ -224,6 +274,21 @@ impl Storage for Arc<DistributedTidehunter> {
             Ok(value) => value,
             Err(error) => DistributedTidehunter::fail("get", error),
         }
+    }
+
+    fn get_many(&self, keys: &[Vec<u8>]) -> Vec<Option<Bytes>> {
+        let Some(db) = self.db.as_ref() else {
+            DistributedTidehunter::fail("get_many", "database is closed");
+        };
+        // One Sui multi-key call: RemoteDatabase::get_many (one owner round
+        // trip per batch, not k scalar gets).
+        db.multi_get(self.ks, keys)
+            .into_iter()
+            .map(|result| match result {
+                Ok(value) => value,
+                Err(error) => DistributedTidehunter::fail("get_many", error),
+            })
+            .collect()
     }
 
     fn get_lt(&self, k: &[u8], iterations: usize) -> Vec<Bytes> {
@@ -268,6 +333,27 @@ impl Storage for Arc<DistributedTidehunter> {
         // scrape distinguishable. The benchmark log lines carry no db name, so
         // the paper's parser reads both formats unchanged.
         "tidehunter-distributed"
+    }
+
+    fn read_strategy(&self) -> &'static str {
+        "distributed_get_many"
+    }
+
+    fn frame_limits(&self) -> Option<FrameLimits> {
+        self.frame_limits
+    }
+
+    fn occupancy_snapshot(&self) -> Option<OccupancySnapshot> {
+        let db = self.db.as_ref()?;
+        let stats = db.live_nvmeof_stats()?;
+        let counts = stats.counts;
+        Some(OccupancySnapshot {
+            frames_in_flight_sum: counts.leased_slots_in_flight,
+            frames_in_flight_samples: counts.leased_slots_in_flight_samples,
+            max_frames_in_flight: counts.max_leased_slots_in_flight,
+            write_window: self.write_window,
+            write_window_bound: self.write_window_bound,
+        })
     }
 
     fn close(&mut self) -> Result<(), String> {

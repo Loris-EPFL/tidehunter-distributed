@@ -12,10 +12,10 @@ use configs::{
     StressClientParameters, StressTestConfigs,
 };
 use histogram::AtomicHistogram;
+use minibytes::Bytes;
 use parking_lot::RwLock;
 use rand::rngs::{StdRng, ThreadRng};
 use rand::{Rng, RngCore, SeedableRng};
-use rand_distr::{Distribution, Zipf};
 use std::fs::OpenOptions;
 use std::io::Write;
 use std::sync::Arc;
@@ -26,8 +26,10 @@ use std::{fs, thread};
 use tidehunter::key_shape::{KeyShape, KeySpaceConfig, KeyType};
 use tidehunter::{Decision, RelocationStrategy, compute_target_position_from_ratio};
 
+mod batch;
 mod configs;
 mod metrics;
+mod occupancy;
 
 /// Maximum value power for the latency histogram (max recordable value is 2^26 microseconds ≈ 67s)
 const LATENCY_HISTOGRAM_MAX_VALUE_POWER: u8 = 26;
@@ -65,6 +67,10 @@ pub fn main() {
         StressTestConfigs::default()
     };
     let config = configs::override_default_args(args, default_config);
+    if let Err(error) = crate::batch::validate_batch_config(&config.stress_client_parameters) {
+        eprintln!("Error: {error}");
+        std::process::exit(1);
+    }
 
     report!(report, "DB parameters: {:#?}", &config.db_parameters);
     println!(
@@ -426,6 +432,47 @@ pub fn main() {
             }
         }
     };
+    if let Some(limits) = storage.frame_limits() {
+        let params = &config.stress_client_parameters;
+        let max_batch =
+            crate::batch::max_write_batch_size(&limits, params.key_len, params.write_size);
+        let frame_max_batch =
+            crate::batch::frame_max_write_batch_size(&limits, params.key_len, params.write_size);
+        report!(
+            report,
+            "FRAME_CAP max_frame_bytes={} group_max_encoded_bytes={} batch_max_encoded_bytes={} batch_max_operations={} fragment_bytes={} key_len={} value_size={} max_write_batch_size={} frame_max_write_batch_size={}",
+            limits.max_frame_bytes,
+            limits.group_max_encoded_bytes,
+            limits.batch_max_encoded_bytes,
+            limits.batch_max_operations,
+            limits.fragment_bytes,
+            params.key_len,
+            params.write_size,
+            max_batch,
+            frame_max_batch,
+        );
+        if let Err(error) = crate::batch::check_write_batch(
+            &limits,
+            params.write_batch_size,
+            params.key_len,
+            params.write_size,
+        ) {
+            eprintln!("{error}");
+            // The coordinator is already open: close it and its owner
+            // sessions before exiting so a refused batch leaves no leaked
+            // fabrics and the log records the close result.
+            let distributed = matches!(config.stress_client_parameters.backend, Backend::Dist);
+            let closed = close_distributed_storage(&mut storage, distributed, &mut report);
+            drop(storage);
+            if distributed {
+                report!(report, "BENCHMARK_END");
+            }
+            if !closed {
+                eprintln!("distributed close failed after frame-cap refusal");
+            }
+            std::process::exit(1);
+        }
+    }
     if measure_open {
         run_measure_open(
             &storage,
@@ -441,27 +488,11 @@ pub fn main() {
         // Close exactly as a measured run does: the distributed owner deletes
         // its NVMe-oF controllers on close, so a probe cannot leak them, and
         // the runner sees the same close marker and BENCHMARK_END.
-        let mut close_failed = false;
-        if matches!(config.stress_client_parameters.backend, Backend::Dist) {
-            match Arc::get_mut(&mut storage) {
-                None => {
-                    report!(
-                        report,
-                        "DISTRIBUTED_CLOSE_FAILED: storage handle still shared"
-                    );
-                    close_failed = true;
-                }
-                Some(storage) => match storage.close() {
-                    Ok(()) => {
-                        report!(report, "DISTRIBUTED_CLOSE_OK");
-                    }
-                    Err(error) => {
-                        report!(report, "DISTRIBUTED_CLOSE_FAILED: {error}");
-                        close_failed = true;
-                    }
-                },
-            }
-        }
+        let close_failed = !close_distributed_storage(
+            &mut storage,
+            matches!(config.stress_client_parameters.backend, Backend::Dist),
+            &mut report,
+        );
         report!(report, "BENCHMARK_END");
         // Release the database handle (lock and mmaps) before the clean step
         // deletes its files; a closed distributed handle drops harmlessly.
@@ -493,14 +524,15 @@ pub fn main() {
     report!(report, "Starting write test");
     let write_sec;
     if stress.parameters.reuse.is_none() {
-        let (elapsed, _) = stress.measure(
+        let measured = stress.measure(
             stress.parameters.write_threads,
             StressThread::run_writes,
             &mut report,
         );
+        let elapsed = measured.elapsed;
         let written = stress.parameters.writes * stress.parameters.write_threads;
         let written_bytes = written * stress.parameters.write_size;
-        let msecs = elapsed.as_millis() as usize;
+        let msecs = (elapsed.as_millis() as usize).max(1);
         write_sec = dec_div(written / msecs * 1000);
         report!(
             report,
@@ -508,12 +540,19 @@ pub fn main() {
             write_sec,
             byte_div(written_bytes / msecs * 1000)
         );
-        report!(
-            report,
-            "RAW phase=write ops={} elapsed_ns={}",
-            written,
-            elapsed.as_nanos()
-        );
+        let phase_report = crate::batch::PhaseReport {
+            phase: "write",
+            calls: measured.calls as u64,
+            keys: measured.keys as u64,
+            elapsed_ns: elapsed.as_nanos().min(u64::MAX as u128) as u64,
+            write_batch_size: stress.parameters.write_batch_size,
+            read_batch_size: stress.parameters.read_batch_size,
+            mean_latency_micros: measured.mean_micros,
+            percentiles_micros: measured.percentiles_micros,
+            read_strategy: stress.storage.read_strategy(),
+            occupancy: measured.occupancy.as_ref(),
+        };
+        report!(report, "{}", phase_report.raw_line());
     } else {
         write_sec = "".to_string();
         report!(report, "Skipping writes because reuse is specified");
@@ -565,27 +604,37 @@ pub fn main() {
         } else {
             Default::default()
         };
-        let (elapsed, total_ops) = stress.measure(
+        let measured = stress.measure(
             stress.parameters.mixed_threads,
             StressThread::run_mixed_operations,
             &mut report,
         );
         manual_stop.store(true, Ordering::Relaxed);
-        let total_bytes = total_ops * stress.parameters.write_size;
-        let msecs = elapsed.as_millis() as usize;
-        let ops_sec = dec_div(total_ops / msecs * 1000);
+        let elapsed = measured.elapsed;
+        let total_calls = measured.calls;
+        let total_keys = measured.keys;
+        let total_bytes = total_keys * stress.parameters.write_size;
+        let msecs = (elapsed.as_millis() as usize).max(1);
+        let ops_sec = dec_div(total_calls / msecs * 1000);
         report!(
             report,
             "Mixed test done in {elapsed:?}: {} ops/s, {}/sec",
             ops_sec,
             byte_div(total_bytes / msecs * 1000),
         );
-        report!(
-            report,
-            "RAW phase=mixed ops={} elapsed_ns={}",
-            total_ops,
-            elapsed.as_nanos()
-        );
+        let phase_report = crate::batch::PhaseReport {
+            phase: "mixed",
+            calls: measured.calls as u64,
+            keys: measured.keys as u64,
+            elapsed_ns: elapsed.as_nanos().min(u64::MAX as u128) as u64,
+            write_batch_size: stress.parameters.write_batch_size,
+            read_batch_size: stress.parameters.read_batch_size,
+            mean_latency_micros: measured.mean_micros,
+            percentiles_micros: measured.percentiles_micros,
+            read_strategy: stress.storage.read_strategy(),
+            occupancy: measured.occupancy.as_ref(),
+        };
+        report!(report, "{}", phase_report.raw_line());
         ops_sec
     };
     {
@@ -623,30 +672,14 @@ pub fn main() {
         )
         .unwrap();
     }
-    let mut close_failed = false;
-    if matches!(stress.parameters.backend, Backend::Dist) {
-        // Graceful close at a known point: the run never exits unclean after
-        // a workload. A failed close fails the run, so the runner sees a
-        // non-zero exit instead of a silent unclean shutdown.
-        match Arc::get_mut(&mut stress.storage) {
-            None => {
-                report!(
-                    report,
-                    "DISTRIBUTED_CLOSE_FAILED: storage handle still shared"
-                );
-                close_failed = true;
-            }
-            Some(storage) => match storage.close() {
-                Ok(()) => {
-                    report!(report, "DISTRIBUTED_CLOSE_OK");
-                }
-                Err(error) => {
-                    report!(report, "DISTRIBUTED_CLOSE_FAILED: {error}");
-                    close_failed = true;
-                }
-            },
-        }
-    }
+    // Graceful close at a known point: the run never exits unclean after a
+    // workload. A failed close fails the run, so the runner sees a non-zero
+    // exit instead of a silent unclean shutdown.
+    let close_failed = !close_distributed_storage(
+        &mut stress.storage,
+        matches!(stress.parameters.backend, Backend::Dist),
+        &mut report,
+    );
     report!(report, "BENCHMARK_END");
 
     if close_failed {
@@ -655,6 +688,38 @@ pub fn main() {
 
     if stress.parameters.preserve {
         temp_dir.into_path();
+    }
+}
+
+/// Closes a distributed database before process exit and records the same
+/// close markers as the end-of-run path. Returns true when nothing needed
+/// closing or the close succeeded.
+fn close_distributed_storage(
+    storage: &mut Arc<dyn Storage>,
+    distributed: bool,
+    report: &mut Report,
+) -> bool {
+    if !distributed {
+        return true;
+    }
+    match Arc::get_mut(storage) {
+        None => {
+            report!(
+                report,
+                "DISTRIBUTED_CLOSE_FAILED: storage handle still shared"
+            );
+            false
+        }
+        Some(inner) => match inner.close() {
+            Ok(()) => {
+                report!(report, "DISTRIBUTED_CLOSE_OK");
+                true
+            }
+            Err(error) => {
+                report!(report, "DISTRIBUTED_CLOSE_FAILED: {error}");
+                false
+            }
+        },
     }
 }
 
@@ -953,13 +1018,22 @@ struct Report {
     lines: String,
 }
 
+struct MeasuredPhase {
+    elapsed: Duration,
+    calls: usize,
+    keys: usize,
+    mean_micros: f64,
+    percentiles_micros: [u64; 6],
+    occupancy: Option<crate::occupancy::OccupancySummary>,
+}
+
 impl Stress {
     pub fn background<F: FnOnce(StressThread) + Clone + Send + 'static>(
         &self,
         n: usize,
         f: F,
     ) -> Arc<AtomicBool> {
-        let (_, manual_stop, _, _, _, _) = self.start_threads(n, f);
+        let (_, manual_stop, _, _, _, _, _) = self.start_threads(n, f);
         manual_stop
     }
 
@@ -968,20 +1042,29 @@ impl Stress {
         n: usize,
         f: F,
         report: &mut Report,
-    ) -> (Duration, usize) {
-        let (threads, _, latency, latency_errors, operations_counter, latency_sums) =
+    ) -> MeasuredPhase {
+        let storage = self.storage.clone();
+        let sampler = crate::occupancy::OccupancySampler::start(
+            move || storage.occupancy_snapshot(),
+            crate::occupancy::OCCUPANCY_SAMPLE_INTERVAL,
+        );
+        let (threads, _, latency, latency_errors, operations_counter, keys_counter, latency_sums) =
             self.start_threads(n, f);
         let start = Instant::now();
         for t in threads {
             t.join().unwrap();
         }
+        let elapsed = start.elapsed();
+        let occupancy = sampler.map(crate::occupancy::OccupancySampler::finish);
         let total_ops = operations_counter.load(Ordering::Relaxed);
+        let total_keys = keys_counter.load(Ordering::Relaxed);
         let latency = latency.drain();
         let percentiles = latency
             .percentiles(&[50., 90., 99., 99.9, 99.99, 99.999])
             .unwrap()
             .unwrap();
-        let p = move |i: usize| percentiles.get(i).unwrap().1.range();
+        let p = |i: usize| percentiles.get(i).unwrap().1.range();
+        let p_upper = |i: usize| *percentiles.get(i).unwrap().1.range().end();
         // The mean is the exact closed-loop in-flight source: Little's law
         // states in-flight = ops/s x mean latency. Each thread adds its exact
         // microsecond sum at the record site; the log-linear histogram buckets
@@ -1016,7 +1099,21 @@ impl Stress {
             p(4),
             p(5)
         );
-        (start.elapsed(), total_ops)
+        MeasuredPhase {
+            elapsed,
+            calls: total_ops,
+            keys: total_keys,
+            mean_micros,
+            percentiles_micros: [
+                p_upper(0),
+                p_upper(1),
+                p_upper(2),
+                p_upper(3),
+                p_upper(4),
+                p_upper(5),
+            ],
+            occupancy,
+        }
     }
 
     #[allow(clippy::type_complexity)]
@@ -1030,6 +1127,7 @@ impl Stress {
         Arc<AtomicHistogram>,
         Arc<AtomicUsize>,
         Arc<AtomicUsize>,
+        Arc<AtomicUsize>,
         Arc<Vec<AtomicU64>>,
     ) {
         let mut threads = Vec::with_capacity(n);
@@ -1040,6 +1138,7 @@ impl Stress {
         let latency = Arc::new(latency);
         let latency_errors = Arc::new(AtomicUsize::default());
         let operations_counter = Arc::new(AtomicUsize::new(0));
+        let keys_counter = Arc::new(AtomicUsize::new(0));
         let latency_sums = Arc::new((0..n).map(|_| AtomicU64::new(0)).collect::<Vec<_>>());
         for index in 0..n {
             let thread = StressThread {
@@ -1054,6 +1153,7 @@ impl Stress {
                 latency_sums: latency_sums.clone(),
                 benchmark_metrics: self.benchmark_metrics.clone(),
                 operations_counter: operations_counter.clone(),
+                keys_counter: keys_counter.clone(),
                 app_bytes_written: self.app_bytes_written.clone(),
             };
             let f = f.clone();
@@ -1067,6 +1167,7 @@ impl Stress {
             latency,
             latency_errors,
             operations_counter,
+            keys_counter,
             latency_sums,
         )
     }
@@ -1111,6 +1212,8 @@ struct StressThread {
     latency_sums: Arc<Vec<AtomicU64>>,
     benchmark_metrics: Arc<BenchmarkMetrics>,
     operations_counter: Arc<AtomicUsize>,
+    /// Total keys processed by the timed calls (sum of batch sizes).
+    keys_counter: Arc<AtomicUsize>,
     app_bytes_written: Arc<AtomicU64>,
 }
 
@@ -1118,33 +1221,57 @@ impl StressThread {
     /// Select an existing key position using either uniform or zipf distribution
     fn select_existing_key<R: Rng>(&self, rng: &mut R, highest_local_pos: usize) -> u64 {
         let upper_bound = self.global_pos(highest_local_pos) + 1;
+        // Uniform or Zipf over the same range rule as a single write.
+        crate::batch::select_one_existing(rng, upper_bound, self.parameters.zipf_exponent)
+    }
 
-        if self.parameters.zipf_exponent != 0.0 && upper_bound > 1 {
-            // Use zipf distribution (hot keys)
-            let zipf = Zipf::new(upper_bound, self.parameters.zipf_exponent).unwrap();
-            let sample = zipf.sample(rng) as u64;
-            // The Zipf distribution generates number from 1 to N, where lower numbers are
-            // more likely. We want to read higher positions more often, so we subtract
-            // the sample from the upper bound.
-            upper_bound - sample
-        } else if upper_bound > 0 {
-            // Uniform distribution
-            rng.gen_range(0..upper_bound)
-        } else {
-            0
-        }
+    /// Select `count` distinct existing positions in the same range as a
+    /// single write, deterministic for a given RNG state.
+    fn select_existing_keys<R: Rng>(
+        &self,
+        rng: &mut R,
+        highest_local_pos: usize,
+        count: usize,
+    ) -> Vec<u64> {
+        let upper_bound = crate::batch::global_upper_bound(
+            highest_local_pos,
+            self.parameters.write_threads,
+            self.index,
+        );
+        crate::batch::select_distinct_existing(
+            rng,
+            upper_bound,
+            self.parameters.zipf_exponent,
+            count,
+        )
     }
 
     pub fn run_writes(self) {
         #[allow(clippy::let_underscore_lock)] // RWLock here acts as a barrier
         let _ = self.start_lock.read();
-        let bytes_per_op = (self.parameters.key_len + self.parameters.write_size) as u64;
+        let batch_size = self.parameters.write_batch_size.max(1);
+        let bytes_per_key = (self.parameters.key_len + self.parameters.write_size) as u64;
         let mut latency_sum: u64 = 0;
-        for pos in 0..self.parameters.writes {
-            let pos = self.global_pos(pos);
-            let (key, value) = self.key_value(pos);
-            let timer = Instant::now();
-            self.db.insert(key.into(), value.into());
+        let mut pos = 0usize;
+        while pos < self.parameters.writes {
+            let count = batch_size.min(self.parameters.writes - pos);
+            let timer;
+            if count == 1 {
+                let global = self.global_pos(pos);
+                let (key, value) = self.key_value(global);
+                timer = Instant::now();
+                self.db.insert(key.into(), value.into());
+            } else {
+                let items: Vec<(Bytes, Bytes)> = (0..count)
+                    .map(|offset| {
+                        let global = self.global_pos(pos + offset);
+                        let (key, value) = self.key_value(global);
+                        (key.into(), value.into())
+                    })
+                    .collect();
+                timer = Instant::now();
+                self.db.insert_batch(items);
+            }
             let elapsed = timer.elapsed();
             let latency_ns = elapsed.as_nanos() as u64;
             // Clamp to the histogram's max recordable value (2^LATENCY_HISTOGRAM_MAX_VALUE_POWER)
@@ -1160,8 +1287,10 @@ impl StressThread {
             }
             latency_sum += latency_ns;
             self.operations_counter.fetch_add(1, Ordering::Relaxed);
+            self.keys_counter.fetch_add(count, Ordering::Relaxed);
             self.app_bytes_written
-                .fetch_add(bytes_per_op, Ordering::Relaxed);
+                .fetch_add(bytes_per_key * count as u64, Ordering::Relaxed);
+            pos += count;
         }
         self.latency_sums[self.index as usize].store(latency_sum, Ordering::Relaxed);
     }
@@ -1193,6 +1322,8 @@ impl StressThread {
         let _ = self.start_lock.read();
         let mut thread_rng = ThreadRng::default();
         let read_percentage = self.parameters.read_percentage;
+        let read_batch_size = self.parameters.read_batch_size;
+        let write_batch_size = self.parameters.write_batch_size.max(1);
 
         // Start writing new keys just after the ones written in the initial phase.
         let mut local_write_pos_counter = self.parameters.writes;
@@ -1209,17 +1340,43 @@ impl StressThread {
             let do_read = thread_rng.gen_range(0..100) < read_percentage;
 
             if do_read {
-                // Perform a read operation.
                 // Read from the whole keyspace, which expands as writes are made. The highest
                 // key position this thread can read is determined by the latest key it has written.
                 let highest_local_pos = local_write_pos_counter.saturating_sub(1);
-                let pos = self.select_existing_key(&mut thread_rng, highest_local_pos);
-
-                let timer;
-                match self.parameters.read_mode {
+                let (elapsed, keys_this_op) = match self.parameters.read_mode {
+                    ReadMode::Get if read_batch_size > 1 => {
+                        let positions = self.select_existing_keys(
+                            &mut thread_rng,
+                            highest_local_pos,
+                            read_batch_size,
+                        );
+                        let keys: Vec<Vec<u8>> =
+                            positions.iter().map(|&pos| self.key(pos)).collect();
+                        let timer = Instant::now();
+                        let values = self.db.get_many(&keys);
+                        let elapsed = timer.elapsed();
+                        // Verify after the timed call: expected values are deterministic
+                        // from the key position and must not inflate per-call latency.
+                        let mut expected = vec![0u8; self.parameters.write_size];
+                        for (&pos, found) in positions.iter().zip(values) {
+                            if let Some(found_value) = found {
+                                let (_, mut rng) = self.key_and_rng(pos);
+                                rng.fill_bytes(&mut expected);
+                                assert_eq!(
+                                    expected.as_slice(),
+                                    found_value.as_ref(),
+                                    "Found value does not match expected value"
+                                );
+                            }
+                            // A missing key is allowed: the range includes positions owned
+                            // by other threads that may not have been written yet.
+                        }
+                        (elapsed, positions.len())
+                    }
                     ReadMode::Get => {
+                        let pos = self.select_existing_key(&mut thread_rng, highest_local_pos);
                         let (key, value) = self.key_value(pos);
-                        timer = Instant::now();
+                        let timer = Instant::now();
                         if let Some(found_value) = self.db.get(&key) {
                             assert_eq!(
                                 &value[..],
@@ -1227,15 +1384,14 @@ impl StressThread {
                                 "Found value does not match expected value"
                             );
                         }
-                        // If the key is not found, we do nothing as it may not have been written yet.
-                        // This can happen because we select pos between 0 and global_pos(highest_local_pos)
-                        // This range includes global positions that are owned by other threads,
-                        // who may not have used those positions yet.
+                        (timer.elapsed(), 1)
                     }
                     ReadMode::Lt(iterations) => {
+                        // Keep the single-write RNG draw before the iterator probe.
+                        let _pos = self.select_existing_key(&mut thread_rng, highest_local_pos);
                         let mut key = vec![0u8; self.parameters.key_len];
                         thread_rng.fill(&mut key[..]);
-                        timer = Instant::now();
+                        let timer = Instant::now();
                         let result = self.db.get_lt(&key, iterations);
                         let result = if result.len() == iterations {
                             "found"
@@ -1248,22 +1404,21 @@ impl StressThread {
                             .get_lt_result
                             .with_label_values(&[result])
                             .inc();
+                        (timer.elapsed(), 1)
                     }
                     ReadMode::Exists => {
+                        let pos = self.select_existing_key(&mut thread_rng, highest_local_pos);
                         let (key, _) = self.key_value(pos);
-                        timer = Instant::now();
+                        let timer = Instant::now();
                         let exists = self.db.exists(&key);
                         // For exists mode, we expect the key to exist if pos < self.parameters.writes
                         // since those were written in the initial write phase
                         if pos < self.global_pos(self.parameters.writes - 1) {
                             assert!(exists, "Key should exist but was not found");
                         }
-                        // Keys beyond initial writes may or may not exist depending on
-                        // whether they were written during the mixed phase. For more details,
-                        // see comment above for get mode.
+                        (timer.elapsed(), 1)
                     }
-                }
-                let elapsed = timer.elapsed();
+                };
                 let latency_ns = elapsed.as_nanos() as u64;
                 // Clamp to the histogram's max recordable value (2^LATENCY_HISTOGRAM_MAX_VALUE_POWER)
                 let latency = elapsed
@@ -1277,6 +1432,7 @@ impl StressThread {
                     self.latency_errors.fetch_add(1, Ordering::Relaxed);
                 }
                 latency_sum += latency_ns;
+                self.keys_counter.fetch_add(keys_this_op, Ordering::Relaxed);
             } else {
                 // Pick one of: delete an existing key, overwrite an existing key, or
                 // insert a fresh key. The two ratios share a single random draw so
@@ -1288,31 +1444,81 @@ impl StressThread {
                     && !do_delete
                     && r < self.parameters.delete_ratio + self.parameters.overwrite_ratio;
 
-                let (histogram, timer, bytes_this_op) = if do_delete {
+                let (histogram, elapsed, bytes_this_op, keys_this_op) = if do_delete {
                     let highest_local_pos = local_write_pos_counter.saturating_sub(1);
-                    let pos = self.select_existing_key(&mut thread_rng, highest_local_pos);
-                    let key = self.key(pos);
-                    let bytes_this_op = key.len() as u64;
-                    let timer = Instant::now();
-                    self.db.delete(key.into());
-                    (&self.benchmark_metrics.bench_deletes, timer, bytes_this_op)
-                } else {
-                    let pos = if do_overwrite {
-                        let highest_local_pos = local_write_pos_counter.saturating_sub(1);
-                        self.select_existing_key(&mut thread_rng, highest_local_pos)
+                    let positions = if write_batch_size > 1 {
+                        self.select_existing_keys(
+                            &mut thread_rng,
+                            highest_local_pos,
+                            write_batch_size,
+                        )
                     } else {
-                        let pos = self.global_pos(local_write_pos_counter);
-                        local_write_pos_counter += 1;
-                        pos
+                        vec![self.select_existing_key(&mut thread_rng, highest_local_pos)]
                     };
-                    let (key, value) = self.key_value(pos);
-                    let bytes_this_op = (key.len() + value.len()) as u64;
+                    let keys: Vec<Bytes> =
+                        positions.iter().map(|&pos| self.key(pos).into()).collect();
+                    let len = keys.len();
+                    let bytes_this_op = (self.parameters.key_len * len) as u64;
                     let timer = Instant::now();
-                    self.db.insert(key.into(), value.into());
-                    (&self.benchmark_metrics.bench_writes, timer, bytes_this_op)
+                    if len == 1 {
+                        if let Some(key) = keys.into_iter().next() {
+                            self.db.delete(key);
+                        }
+                    } else {
+                        self.db.delete_batch(keys);
+                    }
+                    (
+                        &self.benchmark_metrics.bench_deletes,
+                        timer.elapsed(),
+                        bytes_this_op,
+                        len,
+                    )
+                } else {
+                    let positions = if do_overwrite {
+                        let highest_local_pos = local_write_pos_counter.saturating_sub(1);
+                        if write_batch_size > 1 {
+                            self.select_existing_keys(
+                                &mut thread_rng,
+                                highest_local_pos,
+                                write_batch_size,
+                            )
+                        } else {
+                            vec![self.select_existing_key(&mut thread_rng, highest_local_pos)]
+                        }
+                    } else {
+                        let count = write_batch_size;
+                        let positions: Vec<u64> = (0..count)
+                            .map(|offset| self.global_pos(local_write_pos_counter + offset))
+                            .collect();
+                        local_write_pos_counter += count;
+                        positions
+                    };
+                    let items: Vec<(Bytes, Bytes)> = positions
+                        .iter()
+                        .map(|&pos| {
+                            let (key, value) = self.key_value(pos);
+                            (key.into(), value.into())
+                        })
+                        .collect();
+                    let len = items.len();
+                    let bytes_this_op =
+                        ((self.parameters.key_len + self.parameters.write_size) * len) as u64;
+                    let timer = Instant::now();
+                    if len == 1 {
+                        if let Some((key, value)) = items.into_iter().next() {
+                            self.db.insert(key, value);
+                        }
+                    } else {
+                        self.db.insert_batch(items);
+                    }
+                    (
+                        &self.benchmark_metrics.bench_writes,
+                        timer.elapsed(),
+                        bytes_this_op,
+                        len,
+                    )
                 };
 
-                let elapsed = timer.elapsed();
                 let latency_ns = elapsed.as_nanos() as u64;
                 // Clamp to the histogram's max recordable value (2^LATENCY_HISTOGRAM_MAX_VALUE_POWER)
                 let latency = elapsed
@@ -1325,6 +1531,7 @@ impl StressThread {
                     self.latency_errors.fetch_add(1, Ordering::Relaxed);
                 }
                 latency_sum += latency_ns;
+                self.keys_counter.fetch_add(keys_this_op, Ordering::Relaxed);
                 self.app_bytes_written
                     .fetch_add(bytes_this_op, Ordering::Relaxed);
             }

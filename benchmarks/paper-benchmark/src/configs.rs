@@ -210,6 +210,14 @@ pub struct StressClientParameters {
     /// The backend DB
     #[serde(default = "defaults::default_backend")]
     pub backend: Backend,
+    /// Writes per call: k distinct keys in one write batch (default 1, max
+    /// 256). Applies to the fill/write phase and the mixed phase.
+    #[serde(default = "defaults::default_write_batch_size")]
+    pub write_batch_size: usize,
+    /// Reads per call: k distinct keys in one multi-key read (default 1, max
+    /// 256). Requires `read_mode: get` when above 1.
+    #[serde(default = "defaults::default_read_batch_size")]
+    pub read_batch_size: usize,
     /// Prepared kv-research case document (`config.json`, or its `options`
     /// object) for `backend: Dist`. Required for that backend and unused
     /// otherwise.
@@ -315,6 +323,8 @@ impl Default for StressClientParameters {
             db_path: None,
             read_mode: defaults::default_read_mode(),
             backend: defaults::default_backend(),
+            write_batch_size: defaults::default_write_batch_size(),
+            read_batch_size: defaults::default_read_batch_size(),
             distributed_config: None,
             read_percentage: defaults::default_read_percentage(),
             zipf_exponent: defaults::default_zipf_exponent(),
@@ -398,6 +408,14 @@ pub mod defaults {
 
     pub fn default_backend() -> Backend {
         Backend::Tidehunter
+    }
+
+    pub fn default_write_batch_size() -> usize {
+        1
+    }
+
+    pub fn default_read_batch_size() -> usize {
+        1
     }
 
     pub fn default_read_percentage() -> u8 {
@@ -527,6 +545,16 @@ pub struct StressArgs {
     read_mode: Option<ReadMode>,
     #[arg(long, short = 'b', help = "Backend")]
     backend: Option<Backend>,
+    #[arg(
+        long,
+        help = "Writes per call: k distinct keys in one write batch (default 1, max 256)"
+    )]
+    write_batch_size: Option<usize>,
+    #[arg(
+        long,
+        help = "Reads per call: k distinct keys in one multi-key read (default 1, max 256); requires --read-mode get"
+    )]
+    read_batch_size: Option<usize>,
     #[arg(
         long,
         help = "Prepared kv-research case document (config.json or its options object) for backend 'dist'"
@@ -687,6 +715,12 @@ pub fn override_default_args(args: StressArgs, mut config: StressTestConfigs) ->
     }
     if let Some(backend) = args.backend {
         config.stress_client_parameters.backend = backend;
+    }
+    if let Some(write_batch_size) = args.write_batch_size {
+        config.stress_client_parameters.write_batch_size = write_batch_size;
+    }
+    if let Some(read_batch_size) = args.read_batch_size {
+        config.stress_client_parameters.read_batch_size = read_batch_size;
     }
     if let Some(distributed_config) = args.distributed_config {
         config.stress_client_parameters.distributed_config = Some(distributed_config);

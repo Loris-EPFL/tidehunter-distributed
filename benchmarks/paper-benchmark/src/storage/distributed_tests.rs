@@ -97,6 +97,41 @@ fn get_lt_is_strictly_below_and_reversed() {
 }
 
 #[test]
+fn batch_write_and_multi_key_read_round_trip() {
+    let (_directory, storage, _registry) = open_fixture();
+    let items: Vec<(minibytes::Bytes, minibytes::Bytes)> = (1..=3u8)
+        .map(|index| (key(index).into(), vec![index; 8].into()))
+        .collect();
+    storage.insert_batch(items);
+    let keys: Vec<Vec<u8>> = vec![key(1), key(2), key(3), key(9)];
+    let values = storage.get_many(&keys);
+    assert_eq!(values.len(), 4, "one result per requested key");
+    assert_eq!(
+        values[0].as_deref(),
+        Some([1u8; 8].as_slice()),
+        "first multit-key value"
+    );
+    assert_eq!(
+        values[1].as_deref(),
+        Some([2u8; 8].as_slice()),
+        "second multi-key value"
+    );
+    assert_eq!(
+        values[2].as_deref(),
+        Some([3u8; 8].as_slice()),
+        "third multi-key value"
+    );
+    assert_eq!(values[3], None, "absent key stays absent");
+    assert_eq!(
+        storage.read_strategy(),
+        "distributed_get_many",
+        "distributed multi-key read strategy label"
+    );
+    storage.delete_batch(vec![key(2).into()]);
+    assert_eq!(storage.get(&key(2)), None, "batched delete removes the key");
+}
+
+#[test]
 fn contract_modes_default_native_and_honour_explicit_arms() {
     assert_eq!(
         contract_modes(&serde_json::json!({})).unwrap(),
