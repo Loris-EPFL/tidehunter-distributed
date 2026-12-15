@@ -1,6 +1,7 @@
 import unittest
 
 import cloud_campaign
+import cloud_controller
 import fair_campaign
 import manual_campaign
 import paper_campaign
@@ -10,10 +11,160 @@ import parallel_pack_campaign
 
 class ParallelPackProfileTest(unittest.TestCase):
     def test_pack_selections_map_to_the_pack_profile(self):
-        for selection in parallel_pack_campaign.SELECTIONS:
+        for selection in (parallel_pack_campaign.DIST,
+                          parallel_pack_campaign.NATIVE,
+                          parallel_pack_campaign.REHEARSAL):
             self.assertEqual(fair_campaign.selection_profile(selection),
                              "parallel-pack")
+        for selection in (parallel_pack_campaign.WIDE_DIST,
+                          parallel_pack_campaign.WIDE_NATIVE):
+            self.assertEqual(fair_campaign.selection_profile(selection),
+                             "parallel-pack-wide")
+        for selection in parallel_pack_campaign.SELECTIONS:
             self.assertTrue(cloud_campaign.requires_paper_client(selection))
+            self.assertTrue(cloud_campaign.is_parallel_selection(selection))
+
+    def test_wide_cells_have_the_exact_fill_and_workload_order(self):
+        names = ["read-c16", "read-c8", "read-c4", "read-c1",
+                 "mix50-c8", "mix50-c16", "write-c8", "write-c16"]
+        callers = [16, 8, 4, 1, 8, 16, 8, 16]
+        expected = (
+            (parallel_pack_campaign.WIDE_DIST, "pack",
+             "tidehunter_nvme_rdma", 5,
+             ["117330", "100000", "60000"],
+             ["paper-wide-dist-1024-pack", "paper-wide-dist-4096-pack",
+              "paper-wide-dist-16384-pack"]),
+            (parallel_pack_campaign.WIDE_NATIVE, "off", "native", 0,
+             [str(paper_campaign.PARALLEL_FILL_RATES[("native", 1024)]),
+              "265251", "74411"],
+             ["paper-wide-native-1024-off", "paper-wide-native-4096-off",
+              "paper-wide-native-16384-off"]),
+        )
+        for selection, packing, backend, owners, rates, labels in expected:
+            cells = parallel_pack_campaign.fleet_cells(selection)
+            self.assertEqual([cell["value_size"] for cell in cells],
+                             [1024, 4096, 16384])
+            self.assertEqual([cell["frame_packing"] for cell in cells],
+                             [packing, packing, packing])
+            self.assertEqual([cell["fair_label"] for cell in cells], labels)
+            self.assertEqual([str(cell["paper"]["fill_rate"]) for cell in cells],
+                             rates)
+            self.assertTrue(all(cell["selection"] == selection for cell in cells))
+            self.assertTrue(all(cell["backend"] == backend for cell in cells))
+            for cell in cells:
+                self.assertEqual(cell["paper"]["mode"], "case")
+                self.assertEqual(cell["paper"]["measurement_seconds"], 60)
+                workloads = cell["paper"]["workloads"]
+                self.assertEqual([workload["name"] for workload in workloads],
+                                 names)
+                self.assertEqual([workload["callers"] for workload in workloads],
+                                 callers)
+                self.assertFalse(any(workload["callers"] > 16
+                                     for workload in workloads))
+                for workload in workloads:
+                    if workload["kind"] != "read":
+                        self.assertEqual(workload["overwrite_ratio"], 1.0)
+                self.assertFalse(cell["paper"].get("cache_off_workloads"))
+                self.assertNotIn("cache_off_after_workloads", cell["paper"])
+                if owners:
+                    self.assertEqual(cell["owner_count"], owners)
+                else:
+                    self.assertNotIn("owner_count", cell)
+        self.assertEqual(
+            parallel_pack_campaign.cloud_spec(
+                parallel_pack_campaign.WIDE_DIST)["host_setup"],
+            parallel_pack_campaign.cloud_spec(
+                parallel_pack_campaign.DIST)["host_setup"])
+        self.assertEqual(
+            parallel_pack_campaign.cloud_spec(
+                parallel_pack_campaign.WIDE_NATIVE)["host_setup"],
+            parallel_pack_campaign.cloud_spec(
+                parallel_pack_campaign.NATIVE)["host_setup"])
+        with self.assertRaisesRegex(ValueError, "no drop order"):
+            parallel_pack_campaign.fleet_cells(
+                parallel_pack_campaign.WIDE_DIST, ("dist-16k",))
+
+    def test_wide_plan_admits_at_measured_spend_under_480_cap(self):
+        document = fair_campaign.plan("parallel-pack-wide",
+                                      spent_cents=37705)
+        self.assertEqual(document["profile"], "parallel-pack-wide")
+        self.assertEqual(document["applied_drops"], [])
+        self.assertEqual(document["launch_order"],
+                         [parallel_pack_campaign.WIDE_DIST,
+                          parallel_pack_campaign.WIDE_NATIVE])
+        self.assertTrue(document["budget"]["fits"])
+        self.assertEqual(document["budget"]["cap_usd"], 480.0)
+        self.assertEqual(document["budget"]["stop_usd"], 480.0)
+        self.assertEqual(document["cells"], 48)
+        self.assertEqual(document["harness_cases"], 6)
+        self.assertEqual([row["fleet"] for row in document["windows"]],
+                         [parallel_pack_campaign.WIDE_DIST,
+                          parallel_pack_campaign.WIDE_NATIVE])
+        self.assertEqual([row["hosts"] for row in document["windows"]],
+                         [6, 1])
+        self.assertLessEqual(document["windows"][0]["reservation_hours"], 4)
+        self.assertLessEqual(document["windows"][1]["reservation_hours"], 3)
+        fair = fair_campaign.fair_budget_document()
+        for row in document["windows"]:
+            self.assertTrue(row["launchable"])
+            self.assertLessEqual(
+                row["modeled_seconds"]
+                + parallel_pack_campaign.PLAN_FLEET_OVERHEAD_SECONDS,
+                row["reservation_hours"] * 3600)
+            self.assertLess(row["budget"]["ceiling_cents"], 48000)
+            budget = {"campaign": {
+                **fair["campaign"],
+                "spent_usd": row["budget"]["spent_cents"] / 100}}
+            admitted = fair_campaign.admit_window_budget(
+                row["spec"], row["skip_case_ids"], budget,
+                document["budget"]["stop_usd"])
+            self.assertEqual(admitted["spent_usd"],
+                             row["budget"]["spent_cents"] / 100)
+        formatted = fair_campaign.format_plan(document)
+        self.assertIn("fair_parallelpack_wide_dist", formatted)
+        self.assertIn("fair_parallelpack_wide_native", formatted)
+        with self.assertRaisesRegex(ValueError, "no drop order"):
+            fair_campaign.plan("parallel-pack-wide", spent_cents=37705,
+                               forced_drops=("dist-16k",))
+
+    def test_wide_guest_dry_admission_accepts_every_emitted_job(self):
+        cells_by_selection = {}
+        for selection in (parallel_pack_campaign.WIDE_DIST,
+                          parallel_pack_campaign.WIDE_NATIVE):
+            spec = fair_campaign.cloud_spec(selection)
+            self.assertEqual(spec["drops"], [])
+            cells = parallel_pack_campaign.fleet_cells(selection)
+            cells_by_selection[selection] = {cell["case_id"] for cell in cells}
+            jobs = fair_campaign.admit_guest_spec(spec)
+            self.assertEqual([job["case_id"] for job in jobs],
+                             [cell["case_id"] for cell in cells])
+            self.assertEqual(len(jobs), spec["job_count"])
+            self.assertEqual(fair_campaign._canonical(jobs),
+                             spec["matrix_sha256"])
+            controller_jobs = cloud_controller.controller_matrix(spec)
+            self.assertEqual([job["case_id"] for job in controller_jobs],
+                             [cell["case_id"] for cell in cells])
+            self.assertEqual(fair_campaign._canonical(controller_jobs),
+                             spec["matrix_sha256"])
+            for job in jobs:
+                fair_campaign.admit_reviewed_case(job)
+                self.assertIs(cloud_campaign.validate_case_job(job), job)
+        self.assertFalse(cells_by_selection[parallel_pack_campaign.WIDE_DIST]
+                         & cells_by_selection[parallel_pack_campaign.WIDE_NATIVE])
+
+    def test_old_pack_cells_and_digests_are_unchanged(self):
+        expected = {
+            parallel_pack_campaign.DIST: (4, "f25026c6179641893bd6d9bb13980829a5327797eb985ab649b0df4a355e2f8f"),
+            parallel_pack_campaign.NATIVE: (2, "4effc146faa84c4c1cc740a3a8589459c8cd976b4799890c0075d692aec40dbb"),
+            parallel_pack_campaign.REHEARSAL: (2, "42720d3936ace33f6c47c67fc06596b06b474fc743e89c6c19985615d8d30dca"),
+        }
+        for selection, (count, digest) in expected.items():
+            cells = parallel_pack_campaign.fleet_cells(selection)
+            self.assertEqual(len(cells), count)
+            self.assertEqual(fair_campaign._canonical(cells), digest)
+            self.assertEqual(
+                parallel_pack_campaign.cloud_spec(selection)["matrix_sha256"],
+                digest)
 
     def test_pack_plan_applies_the_reviewed_drop_order(self):
         document = fair_campaign.plan("parallel-pack", spent_cents=32696)

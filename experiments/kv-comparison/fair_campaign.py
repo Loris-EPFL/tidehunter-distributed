@@ -248,6 +248,15 @@ PROFILES = {
         "builder": "parallel-pack",
         "windows": {"default": None},
     },
+    "parallel-pack-wide": {
+        "name": "parallel-pack-wide",
+        "launchable": True,
+        "repeats": 1,
+        "owners": (5,),
+        "builder": "parallel-pack-wide",
+        "selection_prefix": "fair_parallelpack_wide_",
+        "windows": {"default": None},
+    },
     "cloud": {
         "name": "cloud",
         "launchable": True,
@@ -1673,6 +1682,9 @@ def matrix(profile_name, *, include_pack=True):
     if profile_name == "parallel-pack":
         import parallel_pack_campaign
         return parallel_pack_campaign.matrix(include_pack=include_pack)
+    if profile_name == "parallel-pack-wide":
+        import parallel_pack_campaign
+        return parallel_pack_campaign.wide_matrix(include_pack=include_pack)
     profile = profile_for(profile_name)
     omitted = set(profile.get("omit_questions", ()))
     jobs = []
@@ -2283,7 +2295,9 @@ def selection_profile(selection):
     if selection == "fair_desktop":
         return "desktop"
     for name in sorted(PROFILES, key=lambda value: -len(value)):
-        if selection.startswith("fair_" + name.replace("-", "") + "_"):
+        prefix = PROFILES[name].get(
+            "selection_prefix", "fair_" + name.replace("-", "") + "_")
+        if selection.startswith(prefix):
             return name
     raise ValueError("fair selection names no profile: " + selection)
 
@@ -2303,6 +2317,9 @@ def fleet_cells(selection, drops=()):
         import parallel_campaign
         return parallel_campaign.fleet_cells(selection)
     if profile_name == "parallel-pack":
+        import parallel_pack_campaign
+        return parallel_pack_campaign.fleet_cells(selection, drops)
+    if profile_name == "parallel-pack-wide":
         import parallel_pack_campaign
         return parallel_pack_campaign.fleet_cells(selection, drops)
     if drops:
@@ -2447,7 +2464,7 @@ def cloud_spec(selection):
     if selection_profile(selection) == "parallel":
         import parallel_campaign
         return parallel_campaign.cloud_spec(selection)
-    if selection_profile(selection) == "parallel-pack":
+    if selection_profile(selection) in ("parallel-pack", "parallel-pack-wide"):
         import parallel_pack_campaign
         return parallel_pack_campaign.cloud_spec(selection)
     cells = fleet_cells(selection)
@@ -2498,7 +2515,7 @@ def admit_spec(spec):
     if selection_profile(selection) == "parallel":
         import parallel_campaign
         return parallel_campaign.admit_spec(spec)
-    if selection_profile(selection) == "parallel-pack":
+    if selection_profile(selection) in ("parallel-pack", "parallel-pack-wide"):
         import parallel_pack_campaign
         return parallel_pack_campaign.admit_spec(spec)
     base = cloud_spec(selection)
@@ -2943,6 +2960,12 @@ def plan(profile_name="cloud", *, value=None, include_pack=True,
         return parallel_pack_campaign.plan(
             value=value, spent_cents=spent_cents,
             forced_drops=forced_drops)
+    if profile_name == "parallel-pack-wide":
+        if forced_drops:
+            raise ValueError("the parallel-pack-wide set has no drop order")
+        import parallel_pack_campaign
+        return parallel_pack_campaign.wide_plan(
+            value=value, spent_cents=spent_cents)
     profile = profile_for(profile_name)
     jobs = matrix(profile_name, include_pack=include_pack)
     validate_matrix(profile_name, jobs)
@@ -3061,7 +3084,7 @@ def format_plan(document):
     if document.get("profile") == "parallel":
         import parallel_campaign
         return parallel_campaign.format_plan(document)
-    if document.get("profile") == "parallel-pack":
+    if document.get("profile") in ("parallel-pack", "parallel-pack-wide"):
         import parallel_pack_campaign
         return parallel_pack_campaign.format_plan(document)
     lines = [f"fair campaign plan: profile {document['profile']}, "

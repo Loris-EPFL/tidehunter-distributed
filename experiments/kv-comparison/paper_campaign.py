@@ -236,6 +236,19 @@ def parallel_pack_workloads():
             _parallel_workload("read", 1)]
 
 
+def parallel_pack_wide_workloads():
+    """The eight measured shapes of one parallel-pack-wide fill.
+
+    Order: read c16/c8/c4/c1, then mix50 c8/c16, then the overwrite puts at
+    c8/c16. Puts overwrite existing keys (overwrite_ratio 1.0), so the dataset
+    never grows past the scale point.
+    """
+    return [_parallel_workload("read", 16), _parallel_workload("read", 8),
+            _parallel_workload("read", 4), _parallel_workload("read", 1),
+            _parallel_workload("mix50", 8), _parallel_workload("mix50", 16),
+            _parallel_workload("write", 8), _parallel_workload("write", 16)]
+
+
 def parallel_pack_cache_off_workloads():
     """The 1 KiB coordinator-cache-off rows: read c16 and c64.
 
