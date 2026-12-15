@@ -169,6 +169,35 @@ class ClientArgvTest(unittest.TestCase):
     PAPER = {"client_backend": "dist", "threads": 36, "writes_per_thread": 10,
              "value_size": 64, "key_len": 32, "max_maps": 12}
 
+    def test_batch_workload_argv_states_the_batch_sizes(self):
+        paper = {**self.PAPER, "measurement_seconds": 60}
+        for workload in paper_campaign.parallel_device_batch_workloads():
+            with self.subTest(workload=workload["name"]):
+                argv = paper_campaign._client_argv(
+                    "/bin/paper-benchmark", paper, workload, db_path="/d",
+                    config_document="/d/paper-config.json",
+                    mixed=paper_campaign._mixed_arguments(paper, workload))
+                if "write_batch_size" in workload:
+                    index = argv.index("--write-batch-size")
+                    self.assertEqual(argv[index + 1], str(workload["write_batch_size"]))
+                else:
+                    self.assertNotIn("--write-batch-size", argv)
+                if "read_batch_size" in workload:
+                    index = argv.index("--read-batch-size")
+                    self.assertEqual(argv[index + 1], str(workload["read_batch_size"]))
+                else:
+                    self.assertNotIn("--read-batch-size", argv)
+        for workload in paper_campaign.parallel_device_window_workloads():
+            with self.subTest(workload=workload["name"]):
+                self.assertEqual(workload["leased_write_window"], 1)
+                argv = paper_campaign._client_argv(
+                    "/bin/paper-benchmark", paper, workload, db_path="/d",
+                    config_document="/d/paper-config.json",
+                    mixed=paper_campaign._mixed_arguments(paper, workload))
+                self.assertEqual(
+                    argv[argv.index("--write-batch-size") + 1],
+                    str(workload["write_batch_size"]))
+
     def test_fill_argv(self):
         argv = paper_campaign._client_argv("/bin/paper-benchmark", self.PAPER, "fill",
                                            db_path="/db", config_document="/cfg.json")
@@ -312,6 +341,42 @@ class ReportParseTest(unittest.TestCase):
         self.assertEqual(raw["elapsed_ns"], 180000000000)
         self.assertAlmostEqual(raw["ops_per_second"], 9060000 / 180.0)
         self.assertIsNone(paper_campaign._parse_raw("no raw line here"))
+
+    def test_parse_raw_reads_batch_latency_and_window_fields(self):
+        text = ("[1] RAW phase=mixed ops=1000 elapsed_ns=2000000000 keys=16000 "
+                "write_batch_size=16 read_batch_size=4 calls_per_second=500.000 "
+                "keys_per_second=8000.000 mean_latency_micros=123.456 "
+                "p50_micros=100 p90_micros=110 p99_micros=120 p999_micros=130 "
+                "p9999_micros=140 p99999_micros=150 read_strategy=distributed_get_many "
+                "leased_write_window=1 leased_window_bound=1 "
+                "leased_window_frames_mean=12.5 leased_window_frames_max=16 "
+                "leased_window_samples=4\n")
+        raw = paper_campaign._parse_raw(text)
+        self.assertEqual(raw["ops"], 1000)
+        self.assertEqual(raw["keys"], 16000)
+        self.assertEqual(raw["write_batch_size"], 16)
+        self.assertEqual(raw["read_batch_size"], 4)
+        self.assertEqual(raw["calls_per_second"], 500.0)
+        self.assertEqual(raw["keys_per_second"], 8000.0)
+        self.assertEqual(raw["mean_latency_micros"], 123.456)
+        self.assertEqual(raw["p999_micros"], 130)
+        self.assertEqual(raw["p99999_micros"], 150)
+        self.assertEqual(raw["read_strategy"], "distributed_get_many")
+        self.assertEqual(raw["leased_write_window"], 1)
+        self.assertEqual(raw["leased_window_bound"], 1)
+        self.assertEqual(raw["leased_window_frames_mean"], 12.5)
+        self.assertEqual(raw["leased_window_frames_max"], 16)
+        self.assertEqual(raw["leased_window_samples"], 4)
+        self.assertAlmostEqual(raw["ops_per_second"], 500.0)
+        read_only = paper_campaign._parse_raw(
+            "[2] RAW phase=mixed ops=10 elapsed_ns=1000000 keys=10 "
+            "write_batch_size=1 read_batch_size=1 read_strategy=distributed_get_many "
+            "leased_write_window=none leased_window_bound=none "
+            "leased_window_frames_mean=0.000 leased_window_frames_max=0 "
+            "leased_window_samples=0\n")
+        self.assertIsNone(read_only["leased_write_window"])
+        self.assertIsNone(read_only["leased_window_bound"])
+        self.assertEqual(read_only["leased_window_frames_max"], 0)
 
 
 class PaperArmGuardTest(unittest.TestCase):
@@ -604,6 +669,55 @@ class HarnessCaseTest(unittest.TestCase):
         self.assertEqual(phase["callers"], 4)
         self.assertAlmostEqual(phase["engine_share"], 100.0 * 50.0 / 1e6 / 4)
         self.assertTrue(result["reopen_within_bound"])
+
+    def test_window_control_uses_its_own_distributed_document(self):
+        paper = {"client_backend": "dist", "threads": 12, "write_threads": 12,
+                 "writes_per_thread": 10, "value_size": 4096, "key_len": 32,
+                 "max_maps": 3, "entries": 1000, "cooldown_seconds": 0,
+                 "measurement_seconds": 60, "gap_seconds": 0, "measure_open": False,
+                 "fill_rate": 100000,
+                 "workloads": paper_campaign.parallel_device_window_workloads()[:1]}
+        job = {"case_id": "DVCD-window-r0-test", "selection": "fair_device_dist",
+               "backend": "tidehunter_nvme_rdma", "owner_count": 5,
+               "value_size": 4096}
+        controller = mock.MagicMock()
+        controller.prepare_tide.side_effect = lambda jb, directory: {
+            "external_remote_config": {
+                **cloud_campaign.CAMPAIGN_B_ARM_P_OVERRIDES,
+                "live_nvme": {"leased_write_window": None}},
+            "path": str(Path(directory) / "database")}
+        api = mock.MagicMock()
+        api.cloud_campaign = cloud_campaign
+        api.SafetyError = ValueError
+        api.digest.return_value = "sha"
+        api.dump.side_effect = lambda path, value: Path(path).write_text(
+            json.dumps(value, default=str))
+        documents, argvs = [], []
+
+        def fake_run_phase(ctrl, jb, sized, argv, log_path, api_, **kwargs):
+            log = Path(log_path)
+            log.parent.mkdir(parents=True, exist_ok=True)
+            log.write_text("")
+            (log.parent / "phase-rate.jsonl").write_text('{"writes": 1}\n')
+            document = Path(argv[argv.index("--distributed-config") + 1])
+            documents.append((document.name, json.loads(document.read_text())))
+            argvs.append(argv)
+            return {"clean_exit": True, "ops_per_second": 100.0,
+                    "mean_latency_micros": 50.0, "reopen_seconds": 1.0}
+
+        with tempfile.TemporaryDirectory() as tmp:
+            directory = Path(tmp)
+            with mock.patch.object(paper_campaign, "run_phase", fake_run_phase):
+                paper_campaign.run_harness_case(
+                    controller, job, paper, "/bin/paper-benchmark", directory, api)
+            base = json.loads((directory / "paper-config.json").read_text())
+        self.assertIsNone(
+            base["external_remote_config"]["live_nvme"]["leased_write_window"])
+        self.assertEqual(documents[-1][0], "paper-config-window-write-window-k1-c16.json")
+        self.assertEqual(
+            documents[-1][1]["external_remote_config"]["live_nvme"]["leased_write_window"],
+            1)
+        self.assertIn("--write-batch-size", " ".join(argvs[-1]))
 
 
 class ReopenStopTest(unittest.TestCase):
@@ -957,6 +1071,34 @@ class DeviceReportTest(unittest.TestCase):
         self.assertEqual(row["read_ahead_kb"], 0)
         self.assertEqual(row["read_ahead_kb_by_host"], {"0": 0, "1": 0})
         self.assertIn("read_ahead_kb", paper_campaign.PARALLEL_REPORT_COLUMNS)
+
+    def test_row_carries_batch_sizes_keys_rate_and_window_occupancy(self):
+        phase = {
+            "ops_per_second": 500.0, "calls_per_second": 500.0,
+            "keys_per_second": 8000.0, "read_fraction": 0.5,
+            "raw_phase": {"ops": 1000}, "write_batch_size": 16,
+            "read_batch_size": 4, "read_strategy": "distributed_get_many",
+            "mean_latency_micros": 123.4,
+            "latency_micros": {"p50": 100, "p99": 120, "p99.9": 130},
+            "leased_write_window": 1, "leased_window_bound": 1,
+            "leased_window_frames_mean": 12.5, "leased_window_frames_max": 16,
+            "leased_window_samples": 4,
+            "device_read_ops": 480, "device_read_bytes": 480 * 4096,
+            "workload": {"name": "write-window-k16-c16", "kind": "write",
+                         "callers": 16}}
+        row = self.rows(phase)[0]
+        self.assertEqual(row["write_batch_size"], 16)
+        self.assertEqual(row["read_batch_size"], 4)
+        self.assertEqual(row["calls_per_second"], 500.0)
+        self.assertEqual(row["keys_per_second"], 8000.0)
+        self.assertEqual(row["read_strategy"], "distributed_get_many")
+        self.assertEqual(row["leased_write_window"], 1)
+        self.assertEqual(row["leased_window_frames_mean"], 12.5)
+        self.assertEqual(row["leased_window_frames_max"], 16)
+        self.assertEqual(row["leased_window_samples"], 4)
+        for column in ("write_batch_size", "read_batch_size", "keys_per_second",
+                       "leased_window_frames_mean", "leased_window_frames_max"):
+            self.assertIn(column, paper_campaign.PARALLEL_REPORT_COLUMNS)
 
 
 if __name__ == "__main__":

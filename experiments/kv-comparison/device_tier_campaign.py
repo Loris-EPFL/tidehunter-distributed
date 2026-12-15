@@ -15,14 +15,20 @@ memory on the two arms and the coordinator read cache off:
             exported over the live NVMe-oF route with a direct kernel target
             (`buffered_io=0`, no page-cache preheat)
 
-Both workload windows fill over the 360 GB dataset at the page-cache tier
-(the existing acknowledgement contract) and measure the same six shapes in
-the same order: read c16/c8/c4/c1, then mix50 c8/c16, with
-uniform keys (zipf 0.0). The mix rows write while the read rows measure the
-device reads; every row still reports its device write bytes from the owner
-diskstats (or native data device counter), and every read row reports device
-read operations per successful call with the controller's cold-read ratio
-qualification.
+ Both workload windows fill over the 360 GB dataset at the page-cache tier
+ (the existing acknowledgement contract) and measure the same six base shapes
+ in the same order: read c16/c8/c4/c1, then mix50 c8/c16, with uniform keys
+ (zipf 0.0). Every fill also runs the eight batched rows on both arms: write
+ batches k=4/16/64 at c16 and k=16 at c1, then read (get_many; native
+ sequential gets in one call) batches k=4/16/64 at c16 and k=16 at c1. The
+ first distributed fill (4 KiB packed) adds two window controls: write c16
+ k=1 and write c16 k=16 with leased_write_window=1. Every batch size is
+ bounded by the prepared owner frame/batch limits that the client reports
+ (1/4/16 KiB: 256/256/191). The mix rows write while the read rows measure
+ the device reads; every row still reports its device write bytes from the
+ owner diskstats (or native data device counter), and every read row reports
+ device read operations per successful call with the controller's cold-read
+ ratio qualification.
 
 Reservation hours come from the plan model with at least 30% margin over the
 modeled window including fleet overhead. The device read qualification and
@@ -48,6 +54,13 @@ PACK = "pack"
 OFF = "off"
 DIST_FILLS = ((4096, PACK), (16384, PACK), (1024, PACK), (1024, OFF))
 NATIVE_FILLS = ((4096, OFF), (16384, OFF), (1024, OFF))
+# The batched rows use k up to 64; the prepared owner admits the CLI maximum
+# (256) with the stock 3 MiB batch bytes, so the owner frame/batch bytes cap
+# is the per-value-size bound (1/4/16 KiB: 256/256/191).
+DEVICE_BATCH_LIMITS = {
+    "max_operations": paper_campaign.BATCH_CLI_MAX_OPERATIONS,
+    "max_encoded_bytes": cloud_campaign.ENGINE_BATCH_MAX_ENCODED_BYTES,
+}
 GIB = 1024 ** 3
 
 # Equal aggregate page-cache memory: five owners x 16 GiB = 80 GiB, and the
@@ -197,6 +210,33 @@ def _fill_rate(fleet, value_size, packing):
     return DEVICE_FILL_RATES[(fleet["key"], value_size, packing)]
 
 
+def batch_k_bound(value_size):
+    """Largest batch k the prepared owner frame and batch limits admit."""
+    return paper_campaign.batch_k_bound(
+        value_size,
+        max_operations=DEVICE_BATCH_LIMITS["max_operations"],
+        max_encoded_bytes=DEVICE_BATCH_LIMITS["max_encoded_bytes"],
+        group_max_encoded_bytes=cloud_campaign.LIVE_GROUP_MAX_ENCODED_BYTES)
+
+
+def _fill_workloads(fleet, value_size, packing):
+    """The exact workload list of one fill, validated against the frame cap."""
+    workloads = paper_campaign.parallel_device_workloads()
+    if fleet["key"] == "dist" and (value_size, packing) == DIST_FILLS[0]:
+        workloads = workloads + paper_campaign.parallel_device_window_workloads()
+    bound = batch_k_bound(value_size)
+    for workload in workloads:
+        for field in ("write_batch_size", "read_batch_size"):
+            k = workload.get(field)
+            if k is None:
+                continue
+            if type(k) is not int or k <= 0 or k > bound:
+                raise ValueError(
+                    f"{workload['name']} batch size {k} exceeds the owner "
+                    f"frame bound {bound} at {value_size}")
+    return workloads
+
+
 def _device_jobs(fleet):
     jobs = []
     for value_size, packing in fleet["fills"]:
@@ -205,13 +245,15 @@ def _device_jobs(fleet):
             backend=fleet["backend"], value_size=value_size,
             client_backend=fleet["client_backend"], group=fleet["group"],
             label=f"paper-{fleet['label']}-{value_size}-{packing}",
-            workloads=paper_campaign.parallel_device_workloads(),
+            workloads=_fill_workloads(fleet, value_size, packing),
             frame_packing=packing,
             fill_rate=_fill_rate(fleet, value_size, packing),
             coordinator_cache_bytes=(COORDINATOR_READ_CACHE_BYTES
                                      if not fleet["native"] else None),
             fair_question="device-tier",
-            device_read_evidence=True))
+            device_read_evidence=True,
+            batch_limits=(dict(DEVICE_BATCH_LIMITS)
+                          if fleet["key"] == "dist" else None)))
     return jobs
 
 
@@ -245,18 +287,14 @@ def _matrix_digest(selection):
     return fair_campaign._canonical(fleet_cells(selection))
 
 
-def _workloads(fleet):
-    return paper_campaign.parallel_device_workloads()
-
-
 def _modeled_seconds(fleet):
     """Modeled phase seconds of one window (fill/fixture rows, no fleet overhead)."""
     if fleet["key"] == "floor":
         cells = fleet_cells(fleet["selection"])
         return len(cells) * (FLOOR_RUNTIME_SECONDS + PLAN_FLOOR_CELL_OVERHEAD_SECONDS)
     seconds = 0
-    workloads = _workloads(fleet)
     for value_size, packing in fleet["fills"]:
+        workloads = _fill_workloads(fleet, value_size, packing)
         entries = paper_campaign.parallel_entries(value_size)
         seconds += entries / _fill_rate(fleet, value_size, packing)
         seconds += PLAN_GROUP_OVERHEAD_SECONDS
@@ -344,7 +382,8 @@ def admit_spec(spec):
 def _workload_count(fleet):
     if fleet["key"] == "floor":
         return 0
-    return len(_workloads(fleet)) * len(fleet["fills"])
+    return sum(len(_fill_workloads(fleet, value_size, packing))
+               for value_size, packing in fleet["fills"])
 
 
 def _window(fleet):
