@@ -76,7 +76,7 @@ class MediaEvidenceTests(unittest.TestCase):
         with patch.object(controller.cloud_campaign, "make_focused_matrix", return_value=["focused"]) as focused, \
              patch.object(controller.cloud_campaign, "make_matrix", return_value=["legacy"]) as legacy:
             self.assertEqual(controller.controller_matrix({"mode": "focused", "selection": "full"}), ["focused"])
-            focused.assert_called_once_with("full")
+            focused.assert_called_once_with("full", ())
             self.assertEqual(controller.controller_matrix({"mode": "standard"}), ["legacy"])
             legacy.assert_called_once_with({"mode": "standard"})
 
