@@ -4,6 +4,7 @@ import cloud_campaign
 import fair_campaign
 import manual_campaign
 import paper_campaign
+import parallel_campaign
 import parallel_pack_campaign
 
 
@@ -152,6 +153,41 @@ class ParallelPackProfileTest(unittest.TestCase):
             forced_drops=tuple(document["windows"][1]["spec"]["drops"]))
         self.assertEqual([w["spec"] for w in again["windows"]],
                          [w["spec"] for w in document["windows"]])
+
+    def test_a_trimmed_1kib_window_prices_at_two_hours(self):
+        drops = ("dist-16k", "dist-4k", "dist-4k-off", "mix50", "c1",
+                 "native-16k")
+        spec = parallel_pack_campaign.cloud_spec(
+            parallel_pack_campaign.DIST, drops)
+        cells = parallel_pack_campaign.fleet_cells(
+            parallel_pack_campaign.DIST, drops)
+        self.assertEqual(len(cells), 1)
+        self.assertEqual(cells[0]["value_size"], 1024)
+        self.assertEqual(cells[0]["frame_packing"], "pack")
+        self.assertEqual([workload["name"]
+                          for workload in cells[0]["paper"]["workloads"]],
+                         ["read-c16", "read-c64", "write-c64"])
+        self.assertEqual(
+            [workload["name"]
+             for workload in cells[0]["paper"]["cache_off_workloads"]],
+            ["read-c16-cacheoff", "read-c64-cacheoff"])
+        self.assertEqual(spec["reservation_hours"], 2)
+        self.assertEqual(spec["hard_deadline_seconds"], 7200)
+        self.assertEqual(spec["job_count"], 1)
+        self.assertEqual(spec["drops"], list(drops))
+        document = fair_campaign.plan(
+            "parallel-pack", spent_cents=34703, forced_drops=drops)
+        self.assertTrue(document["budget"]["fits"])
+        self.assertFalse(set(drops) - set(document["applied_drops"]))
+        dist = next(row for row in document["windows"]
+                    if row["fleet"] == parallel_pack_campaign.DIST)
+        self.assertEqual(dist["reservation_hours"], 2)
+        self.assertEqual(dist["workloads"], 5)
+        self.assertLessEqual(
+            dist["modeled_seconds"] + parallel_pack_campaign.PLAN_FLEET_OVERHEAD_SECONDS,
+            dist["reservation_hours"] * 3600)
+        quote = parallel_campaign.quote(dist)
+        self.assertLessEqual(quote["ceiling_cents"], 5297)
 
     def test_an_unreviewed_forced_drop_is_refused(self):
         with self.assertRaisesRegex(ValueError, "unreviewed parallel-pack drop"):

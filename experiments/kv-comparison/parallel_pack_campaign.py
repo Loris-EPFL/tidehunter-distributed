@@ -60,10 +60,14 @@ DROPS = (
     ("dist-4k-off", "drop the 4 KiB pack-OFF distributed fill"),
     ("c1", "drop every c1 read row"),
 )
-# An operational drop outside the fit order: when the rehearsal measures a
-# pack fill rate that projects the distributed window above its reservation,
-# the 16 KiB distributed fill is dropped before launch.
-EXTRA_DROPS = {"dist-16k": "drop the 16 KiB pack-ON distributed fill"}
+# Operational drops outside the fit order: when the rehearsal measures a pack
+# fill rate that projects the distributed window above its reservation, the
+# 16 KiB distributed fill is dropped before launch. A window trimmed to the
+# 1 KiB fill for the remaining budget also drops the 4 KiB fill and the mix50
+# workload, which its two-hour reservation cannot carry.
+EXTRA_DROPS = {"dist-16k": "drop the 16 KiB pack-ON distributed fill",
+               "dist-4k": "drop the 4 KiB pack-ON distributed fill",
+               "mix50": "drop the mix50 workload"}
 
 FLEETS = (
     {"key": "dist", "selection": DIST, "hosts": 6, "owners": 5,
@@ -118,6 +122,8 @@ def _fills(fleet, drops):
         fills = [fill for fill in fills if not (fill[0] == OFF and fill[1] == 4096)]
     if "dist-16k" in drops and fleet["key"] == "dist":
         fills = [fill for fill in fills if not (fill[0] == PACK and fill[1] == 16384)]
+    if "dist-4k" in drops and fleet["key"] == "dist":
+        fills = [fill for fill in fills if not (fill[0] == PACK and fill[1] == 4096)]
     return fills
 
 
@@ -125,9 +131,29 @@ def _workloads(drops):
     drops = _drop_names(drops)
     workloads = paper_campaign.parallel_pack_workloads()
     if "c1" in drops:
+        # The c1 row is the one-caller read; read-c16 and read-c64 share the
+        # prefix and stay.
         workloads = [workload for workload in workloads
-                     if not workload["name"].startswith("read-c1")]
+                     if workload["name"] != "read-c1"]
+    if "mix50" in drops:
+        workloads = [workload for workload in workloads
+                     if not workload["name"].startswith("mix50")]
     return workloads
+
+
+# The trimmed 1 KiB distributed window: one pack fill at the measured rate fits
+# a two-hour reservation, so the review prices it at two hours, not 2.5.
+TRIM_FILLS = ((PACK, 1024),)
+TRIM_RESERVATION_HOURS = 2
+
+
+def _hours(fleet, drops):
+    """The reservation of one window after its drop set."""
+    if fleet["key"] == "rehearsal":
+        return REHEARSAL_HOURS
+    if fleet["key"] == "dist" and tuple(_fills(fleet, drops)) == TRIM_FILLS:
+        return TRIM_RESERVATION_HOURS
+    return RESERVATION_HOURS
 
 
 def _case_jobs(fleet, drops):
@@ -191,7 +217,7 @@ def cloud_spec(selection, drops=()):
     if fleet is None:
         raise ValueError("not a parallel-pack selection: " + str(selection))
     cells = fleet_cells(selection, drops)
-    hours = REHEARSAL_HOURS if fleet["key"] == "rehearsal" else RESERVATION_HOURS
+    hours = _hours(fleet, drops)
     spec = {
         "schema_version": 1, "suite": "kv",
         "mode": fleet["mode"],
@@ -279,7 +305,7 @@ def _window(fleet, drops):
     rehearsal = fleet["key"] == "rehearsal"
     modeled = (parallel_campaign.PLAN_REHEARSAL_SECONDS if rehearsal
                else _workload_seconds(fleet, drops))
-    hours = REHEARSAL_HOURS if rehearsal else RESERVATION_HOURS
+    hours = _hours(fleet, drops)
     spec = {**cloud_spec(fleet["selection"], drops),
             "reservation_hours": hours,
             "hard_deadline_seconds": hours * 3600}

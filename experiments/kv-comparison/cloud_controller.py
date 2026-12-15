@@ -283,11 +283,35 @@ def owner_host_index(config, job, index):
     return logical_owner_hosts(config, job)[index]["index"]
 
 
+def admit_matrix_digest(spec, jobs):
+    """Refuse a fair matrix whose digest differs from the spec's recorded one.
+
+    The fair windows mint `matrix_sha256` as the canonical digest of exactly
+    the cells the spec records after its drop set, so the guest matrix must
+    match it and the builder must apply the same drops. The focused, M3, arm
+    selected and Q0 documents bind their own reviewed matrices, and their
+    controller lists are filtered after the digest is defined (owner hosts and
+    write-engine arms), so their admission stays in `_reviewed_jobs`.
+    """
+    selection = spec.get("selection")
+    digest = spec.get("matrix_sha256")
+    if (digest is None or not isinstance(selection, str)
+            or not selection.startswith("fair_")):
+        return jobs
+    if spec.get("job_count") is not None and len(jobs) != spec["job_count"]:
+        raise SafetyError("controller matrix length differs from spec.job_count")
+    import fair_campaign
+    if fair_campaign._canonical(jobs) != digest:
+        raise SafetyError("controller matrix digest differs from spec.matrix_sha256")
+    return jobs
+
+
 def controller_matrix(spec):
     if spec.get("selection") == q0_campaign.SELECTION:
-        return cloud_campaign.q0_matrix(spec)
+        return admit_matrix_digest(spec, cloud_campaign.q0_matrix(spec))
     if spec.get("mode") == "focused":
-        jobs = cloud_campaign.make_focused_matrix(spec["selection"])
+        jobs = cloud_campaign.make_focused_matrix(
+            spec["selection"], tuple(spec.get("drops") or ()))
         if spec["selection"] in cloud_campaign.M3_SELECTIONS and "owner_hosts" in spec:
             jobs = [job for job in jobs if cloud_campaign.job_owner_hosts(job) == spec["owner_hosts"]]
         if spec["selection"] in cloud_campaign.WRITE_ENGINE_SELECTIONS:
@@ -295,8 +319,8 @@ def controller_matrix(spec):
             if arms not in (["file"], ["prewritten"]):
                 raise SafetyError("write-engine fleets require exactly one file or prewritten arm")
             jobs = [job for job in jobs if job["arm"] in arms]
-        return jobs
-    return cloud_campaign.make_matrix(spec)
+        return admit_matrix_digest(spec, jobs)
+    return admit_matrix_digest(spec, cloud_campaign.make_matrix(spec))
 
 
 def live_trace_diagnostic(job):

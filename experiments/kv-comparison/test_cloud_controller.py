@@ -4158,3 +4158,59 @@ class AbortedExportBoundTests(unittest.TestCase):
                 report = instance.export("SafetyError: admission")
         self.assertIs(report, sentinel)
         bounded.assert_called_once_with(root)
+
+
+class FairPackControllerMatrixTests(unittest.TestCase):
+    """The guest matrix applies the spec's recorded drop set and its digest."""
+
+    SELECTION = "fair_parallelpack_dist"
+    NATIVE = "fair_parallelpack_native"
+    DROPS = ("dist-16k", "native-16k", "dist-4k-off")
+
+    def _spec(self, selection=None, drops=DROPS):
+        import parallel_pack_campaign as pack
+        return pack.cloud_spec(selection or self.SELECTION, drops)
+
+    def test_controller_matrix_applies_the_recorded_drops(self):
+        import fair_campaign
+        import parallel_pack_campaign as pack
+        spec = self._spec()
+        jobs = controller.controller_matrix(spec)
+        dropped = pack.fleet_cells(self.SELECTION, self.DROPS)
+        self.assertEqual([job["case_id"] for job in jobs],
+                         [job["case_id"] for job in dropped])
+        self.assertEqual(len(jobs), spec["job_count"])
+        self.assertEqual(fair_campaign._canonical(jobs), spec["matrix_sha256"])
+        self.assertNotEqual(sorted(job["case_id"] for job in jobs),
+                            sorted(job["case_id"] for job in
+                                   pack.fleet_cells(self.SELECTION)))
+
+    def test_native_window_runs_no_dropped_value_size(self):
+        spec = self._spec(self.NATIVE)
+        jobs = controller.controller_matrix(spec)
+        self.assertEqual(len(jobs), spec["job_count"])
+        self.assertFalse(any(job["value_size"] == 16384 for job in jobs))
+
+    def test_controller_matrix_refuses_a_foreign_digest(self):
+        spec = self._spec()
+        spec["matrix_sha256"] = "0" * 64
+        with self.assertRaises(controller.SafetyError):
+            controller.controller_matrix(spec)
+
+    def test_controller_matrix_refuses_a_wrong_job_count(self):
+        spec = self._spec()
+        spec["job_count"] = spec["job_count"] + 1
+        with self.assertRaises(controller.SafetyError):
+            controller.controller_matrix(spec)
+
+    def test_focused_selection_keeps_its_reviewed_matrix(self):
+        jobs = controller.controller_matrix(
+            {"selection": "campaign_b_w1", "mode": "focused"})
+        self.assertTrue(jobs)
+
+    def test_undropped_spec_still_matches_its_digest(self):
+        import fair_campaign
+        spec = self._spec(drops=())
+        jobs = controller.controller_matrix(spec)
+        self.assertEqual(len(jobs), spec["job_count"])
+        self.assertEqual(fair_campaign._canonical(jobs), spec["matrix_sha256"])

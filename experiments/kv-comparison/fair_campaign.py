@@ -2288,15 +2288,25 @@ def selection_profile(selection):
     raise ValueError("fair selection names no profile: " + selection)
 
 
-def fleet_cells(selection):
-    """The exact ordered cells of one fleet, from the profile matrix."""
+def fleet_cells(selection, drops=()):
+    """The exact ordered cells of one fleet, from the profile matrix.
+
+    A parallel-pack window records its drop set in the spec; the cells the
+    guest runs must be built with the same drops, or the matrix digest differs
+    from `spec["matrix_sha256"]` and dropped cases still run.
+    """
     profile_name = selection_profile(selection)
+    drops = tuple(drops)
     if profile_name == "parallel":
+        if drops:
+            raise ValueError("the parallel profile has no drop order")
         import parallel_campaign
         return parallel_campaign.fleet_cells(selection)
     if profile_name == "parallel-pack":
         import parallel_pack_campaign
-        return parallel_pack_campaign.fleet_cells(selection)
+        return parallel_pack_campaign.fleet_cells(selection, drops)
+    if drops:
+        raise ValueError("fair profile has no drop order: " + selection)
     jobs = [job for job in matrix(profile_name) if job["selection"] == selection]
     if not jobs:
         raise ValueError("fair selection has no cells: " + selection)
