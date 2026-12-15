@@ -25,7 +25,7 @@
   },
   "durable-components.pdf": {
     "decision": "drop",
-    "reason": "Old synchronous-tier or old-architecture campaign only; the current engine has no matched synchronous or old-architecture equivalent, and the current page-cache evaluation supersedes it."
+    "reason": "Old-architecture durable-write component decomposition (mixed synchronous and page-cache series); current engine has no matched component decomposition."
   },
   "others.pdf": {
     "decision": "redo",
@@ -33,63 +33,63 @@
   },
   "put-stall.pdf": {
     "decision": "drop",
-    "reason": "Old synchronous-tier or old-architecture campaign only; the current engine has no matched synchronous or old-architecture equivalent, and the current page-cache evaluation supersedes it."
+    "reason": "Synchronous-tier-only measurement; the current page-cache tier has no equivalent series."
   },
   "read-components.pdf": {
     "decision": "drop",
-    "reason": "Old synchronous-tier or old-architecture campaign only; the current engine has no matched synchronous or old-architecture equivalent, and the current page-cache evaluation supersedes it."
+    "reason": "Old-architecture read component decomposition; no matched current page-cache stage decomposition at those sizes and paths."
   },
   "run7-puts.pdf": {
     "decision": "drop",
-    "reason": "Old synchronous-tier or old-architecture campaign only; the current engine has no matched synchronous or old-architecture equivalent, and the current page-cache evaluation supersedes it."
+    "reason": "Old-architecture put campaign (synchronous and page-cache series); no matched current page-cache put cell for that topology and route set."
   },
   "run7-reads.pdf": {
     "decision": "drop",
-    "reason": "Old synchronous-tier or old-architecture campaign only; the current engine has no matched synchronous or old-architecture equivalent, and the current page-cache evaluation supersedes it."
+    "reason": "Old-architecture device-read campaign; no matched current page-cache cell for that topology and route set."
   },
   "rwc-cold-warm.pdf": {
     "decision": "drop",
-    "reason": "Old synchronous-tier or old-architecture campaign only; the current engine has no matched synchronous or old-architecture equivalent, and the current page-cache evaluation supersedes it."
+    "reason": "Old-architecture control campaign; the current engine has no matched current page-cache cell for this figure."
   },
   "rwc-floors.pdf": {
     "decision": "drop",
-    "reason": "Old synchronous-tier or old-architecture campaign only; the current engine has no matched synchronous or old-architecture equivalent, and the current page-cache evaluation supersedes it."
+    "reason": "Old compact-fleet hardware-floor controls; current equivalent floors are covered by service.pdf and data/floors.csv, not this figure."
   },
   "rwc-parity.pdf": {
     "decision": "drop",
-    "reason": "Old synchronous-tier or old-architecture campaign only; the current engine has no matched synchronous or old-architecture equivalent, and the current page-cache evaluation supersedes it."
+    "reason": "Old-architecture control campaign; the current engine has no matched current page-cache cell for this figure."
   },
   "rwc-read-latency.pdf": {
     "decision": "drop",
-    "reason": "Old synchronous-tier or old-architecture campaign only; the current engine has no matched synchronous or old-architecture equivalent, and the current page-cache evaluation supersedes it."
+    "reason": "Old-architecture control campaign; the current engine has no matched current page-cache cell for this figure."
   },
   "rwc-throughput.pdf": {
     "decision": "drop",
-    "reason": "Old synchronous-tier or old-architecture campaign only; the current engine has no matched synchronous or old-architecture equivalent, and the current page-cache evaluation supersedes it."
+    "reason": "Old-architecture control campaign; the current engine has no matched current page-cache cell for this figure."
   },
   "rwc-write-latency.pdf": {
     "decision": "drop",
-    "reason": "Old synchronous-tier or old-architecture campaign only; the current engine has no matched synchronous or old-architecture equivalent, and the current page-cache evaluation supersedes it."
+    "reason": "Old-architecture control campaign; the current engine has no matched current page-cache cell for this figure."
   },
   "rwc10-cold.pdf": {
     "decision": "drop",
-    "reason": "Old synchronous-tier or old-architecture campaign only; the current engine has no matched synchronous or old-architecture equivalent, and the current page-cache evaluation supersedes it."
+    "reason": "Old-architecture control campaign; the current engine has no matched current page-cache cell for this figure."
   },
   "rwc10-cpu.pdf": {
     "decision": "drop",
-    "reason": "Old synchronous-tier or old-architecture campaign only; the current engine has no matched synchronous or old-architecture equivalent, and the current page-cache evaluation supersedes it."
+    "reason": "Old compact-fleet polling CPU control; current polling CPU control is covered by the current campaign data, not this figure."
   },
   "rwc10-gap.pdf": {
     "decision": "drop",
-    "reason": "Old synchronous-tier or old-architecture campaign only; the current engine has no matched synchronous or old-architecture equivalent, and the current page-cache evaluation supersedes it."
+    "reason": "Old-architecture control campaign; the current engine has no matched current page-cache cell for this figure."
   },
   "rwc10-ladder.pdf": {
     "decision": "drop",
-    "reason": "Old synchronous-tier or old-architecture campaign only; the current engine has no matched synchronous or old-architecture equivalent, and the current page-cache evaluation supersedes it."
+    "reason": "Old-architecture control campaign; the current engine has no matched current page-cache cell for this figure."
   },
   "rwc10-warm.pdf": {
     "decision": "drop",
-    "reason": "Old synchronous-tier or old-architecture campaign only; the current engine has no matched synchronous or old-architecture equivalent, and the current page-cache evaluation supersedes it."
+    "reason": "Old-architecture control campaign; the current engine has no matched current page-cache cell for this figure."
   },
   "scoreboard.pdf": {
     "decision": "redo",
@@ -97,6 +97,6 @@
   },
   "sync-step.pdf": {
     "decision": "drop",
-    "reason": "Old synchronous-tier or old-architecture campaign only; the current engine has no matched synchronous or old-architecture equivalent, and the current page-cache evaluation supersedes it."
+    "reason": "Synchronous-tier-only measurement; the current page-cache tier has no equivalent series."
   }
 }

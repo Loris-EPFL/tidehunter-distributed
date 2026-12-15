@@ -19,10 +19,10 @@ EVIDENCE = HERE / 'evidence'
 FIGURES = HERE / 'figures'
 FIGURES.mkdir(exist_ok=True)
 
-FONT_PT = 8.5
+FONT_PT = 8.8
 plt.rcParams.update({
     'font.size': FONT_PT, 'axes.titlesize': 9.5, 'axes.labelsize': FONT_PT,
-    'legend.fontsize': 7.5, 'xtick.labelsize': 7.5, 'ytick.labelsize': 7.5,
+    'legend.fontsize': 7.9, 'xtick.labelsize': 7.9, 'ytick.labelsize': 7.9,
     'pdf.fonttype': 42, 'axes.grid': True, 'grid.alpha': .2,
     'axes.axisbelow': True, 'axes.spines.top': False, 'axes.spines.right': False,
     'savefig.pad_inches': 0.02,
@@ -99,7 +99,7 @@ ax.set_xticklabels(labels)
 ax.set_ylim(1.2, 420)
 ax.set_ylabel('API latency ($\\mu$s), log')
 ax.set_title('(a) Uniform-read service time', fontsize=9)
-ax.legend(frameon=False, loc='upper right', fontsize=7.2)
+ax.legend(frameon=False, loc='upper right', fontsize=7.9)
 
 # (b) stacked bar: 1 KiB c1 read p50, interrupt vs polled
 ax = axes[0, 1]
@@ -128,21 +128,21 @@ for y, label, total, floor, target in (
                 edgecolor='white', linewidth=.5)
         left += val
     ax.text(target + initiator / 2, y, 'initiator %.1f' % initiator,
-            color='white', ha='center', va='center', fontsize=7.0)
+            color='white', ha='center', va='center', fontsize=7.7)
     ax.text(floor + engine / 2, y, 'engine %.1f' % engine,
-            color='white', ha='center', va='center', fontsize=7.0)
-    ax.text(total + 0.5, y, '%.1f $\\mu$s' % total, va='center', fontsize=7.2)
+            color='white', ha='center', va='center', fontsize=7.7)
+    ax.text(total + 0.5, y, '%.1f $\\mu$s' % total, va='center', fontsize=7.9)
     ax.plot([0, 0, floor], [y + .30, y + .34, y + .34], color='#555555', lw=.7)
     ax.text(floor / 2, y + .44, 'kernel floor %.1f' % floor,
-            ha='center', va='bottom', fontsize=7.0)
+            ha='center', va='bottom', fontsize=7.7)
 for y, target in ((0, target_int), (1, target_poll)):
     ax.annotate('target %.1f' % target, xy=(target / 2, y),
-                xytext=(4.4, y + .34), color='#16a085', fontsize=7.0,
+                xytext=(4.4, y + .34), color='#16a085', fontsize=7.7,
                 arrowprops=dict(arrowstyle='-', lw=.6, color='#16a085'))
 ax.set_xlim(0, 35)
 ax.set_ylim(-0.42, 1.62)
 ax.set_yticks([0, 1])
-ax.set_yticklabels(['interrupt', 'polled'], fontsize=7.4)
+ax.set_yticklabels(['interrupt', 'polled'], fontsize=8.1)
 ax.set_xlabel('Time ($\\mu$s)')
 ax.set_title('(b) 1 KiB c1 read p50 decomposition', fontsize=9)
 
@@ -163,17 +163,17 @@ for _, op, val, own in picks:
 ax.barh(ys, cq, 0.55, color=DIST[1], label='NVMe-oF completion')
 ax.barh(ys, eng, 0.55, left=cq, color='#e08a1e', label='engine residual')
 for y, total in zip(ys, totals):
-    ax.text(total * 1.10, y, '%.1f' % total, va='center', fontsize=7.0)
+    ax.text(total * 1.10, y, '%.1f' % total, va='center', fontsize=7.7)
 ax.set_xscale('log')
 ax.set_xlim(12, 1200)
 ax.xaxis.set_major_locator(FixedLocator([10, 100, 1000]))
 ax.xaxis.set_major_formatter(ScalarFormatter())
 ax.xaxis.set_minor_locator(NullLocator())
 ax.set_yticks(ys)
-ax.set_yticklabels([p[0] for p in picks], fontsize=7.2)
+ax.set_yticklabels([p[0] for p in picks], fontsize=7.9)
 ax.set_xlabel('Mean API time ($\\mu$s), log')
 ax.set_title('(c) API time decomposition', fontsize=9)
-ax.legend(frameon=False, loc='lower right', fontsize=7.0)
+ax.legend(frameon=False, loc='lower right', fontsize=7.7)
 
 # (d) kernel floors
 ax = axes[1, 1]
@@ -196,11 +196,11 @@ levels = [
 ys = list(range(len(levels)))[::-1]
 ax.barh(ys, [v for _, v, _ in levels], color=[c for _, _, c in levels], height=.55)
 for y, (label, value, _) in zip(ys, levels):
-    ax.text(value * 1.09, y, '%.2f' % value, va='center', fontsize=7.0)
+    ax.text(value * 1.09, y, '%.2f' % value, va='center', fontsize=7.7)
 ax.set_xscale('log')
 ax.set_xlim(1, 70)
 ax.set_yticks(ys)
-ax.set_yticklabels([l for l, _, _ in levels], fontsize=7.2)
+ax.set_yticklabels([l for l, _, _ in levels], fontsize=7.9)
 ax.set_xlabel('Time per read ($\\mu$s), log')
 ax.set_title('(d) Kernel floors and the distributed API', fontsize=9)
 save(fig, 'service.pdf', {
@@ -238,9 +238,9 @@ ax.yaxis.set_minor_locator(NullLocator())
 ax.yaxis.set_major_formatter(FuncFormatter(yfmt))
 ax.set_xlabel('Callers'); ax.set_ylabel('ops/s, log')
 ax.set_title('(a) Packed round reads', fontsize=9)
-ax.legend(frameon=False, loc='upper left', ncol=1, fontsize=7.0)
+ax.legend(frameon=False, loc='upper left', ncol=1, fontsize=7.7)
 ax.text(0.98, 0.05, 'solid: fleet, dashed: native', transform=ax.transAxes,
-        ha='right', fontsize=7.0, color='#555555')
+        ha='right', fontsize=7.7, color='#555555')
 
 ax = axes[0, 1]
 for arm, col, color, label in (('dist_ops_per_second', 'dist_p50_us', DIST[1], 'fleet p50'),
@@ -263,7 +263,7 @@ ax.yaxis.set_minor_locator(NullLocator())
 ax.yaxis.set_major_formatter(FuncFormatter(yfmt))
 ax.set_xlabel('Callers'); ax.set_ylabel('API latency ($\\mu$s), log')
 ax.set_title('(b) 1 KiB read latency', fontsize=9)
-ax.legend(frameon=False, loc='upper left', ncol=2, fontsize=7.0)
+ax.legend(frameon=False, loc='upper left', ncol=2, fontsize=7.7)
 
 ax = axes[1, 0]
 bars = [
@@ -284,11 +284,11 @@ ax.bar(xs, vals, color=colors, width=.62, yerr=[err_lo, err_hi], capsize=2,
 ax.set_yscale('log')
 ax.set_ylim(7e4, 2.2e6)
 ax.set_xticks(xs)
-ax.set_xticklabels([b[0] for b in bars], fontsize=7.4)
+ax.set_xticklabels([b[0] for b in bars], fontsize=8.1)
 ax.set_ylabel('Calls/s, log')
 ax.set_title('(c) Fair: 16 in flight, 800k offered/s', fontsize=9)
 for x, v in zip(xs, vals):
-    ax.text(x, v * 1.18, yfmt(v), ha='center', fontsize=7.0)
+    ax.text(x, v * 1.18, yfmt(v), ha='center', fontsize=7.7)
 
 ax = axes[1, 1]
 for label, key, val, col, color, marker in (
@@ -304,7 +304,7 @@ ax.set_ylim(5e3, 2.5e5)
 ax.set_xlabel('Offered reads/s')
 ax.set_ylabel('Completed reads/s, log')
 ax.set_title('(d) Fair: one-shard open loop', fontsize=9)
-ax.legend(frameon=False, loc='upper left', fontsize=7.2)
+ax.legend(frameon=False, loc='upper left', fontsize=7.9)
 save(fig, 'concurrency.pdf', {
     'data/packed-wide-pairs.csv': hash_file(DATA / 'packed-wide-pairs.csv'),
     'data/gcp-q2-3r.csv': hash_file(DATA / 'gcp-q2-3r.csv'),
@@ -337,7 +337,7 @@ ax.yaxis.set_minor_locator(NullLocator())
 ax.yaxis.set_major_formatter(FuncFormatter(yfmt))
 ax.set_xlabel('Callers'); ax.set_ylabel('Reads/s, log')
 ax.set_title('(a) 1 KiB reads across hosts', fontsize=9)
-ax.legend(frameon=False, loc='upper left', fontsize=7.0)
+ax.legend(frameon=False, loc='upper left', fontsize=7.7)
 
 ax = axes[0, 1]
 for size in (1024, 4096, 16384):
@@ -353,7 +353,7 @@ ax.xaxis.set_minor_locator(NullLocator()); ax.xaxis.set_major_formatter(ScalarFo
 ax.set_ylim(0.9, 2.0)
 ax.set_xlabel('Callers'); ax.set_ylabel('Fleet / native -16')
 ax.set_title('(b) Read speedup over equal host', fontsize=9)
-ax.legend(frameon=False, loc='upper left', fontsize=7.0)
+ax.legend(frameon=False, loc='upper left', fontsize=7.7)
 
 ax = axes[1, 0]
 width = 0.34
@@ -372,7 +372,7 @@ ax.yaxis.set_major_locator(FixedLocator([5e4, 1e5, 2e5, 5e5, 1e6]))
 ax.yaxis.set_minor_locator(NullLocator())
 ax.yaxis.set_major_formatter(FuncFormatter(yfmt))
 ax.text(0.02, 0.96, 'blue: fleet, dark: native -16', transform=ax.transAxes,
-        ha='left', va='top', fontsize=7.0, color='#555555')
+        ha='left', va='top', fontsize=7.7, color='#555555')
 
 ax = axes[1, 1]
 for j, (size, label) in enumerate(((1024, '1 KiB'), (4096, '4 KiB'), (16384, '16 KiB'))):
@@ -408,7 +408,7 @@ vals = [q1p[n] for n in names]
 colors = ['#c0392b', DIST[1], '#c0392b', DIST[1]]
 ax.bar(range(4), vals, color=colors, width=.62)
 for x, v in enumerate(vals):
-    ax.text(x, v * 1.15, '%.2f' % v, ha='center', fontsize=7.0)
+    ax.text(x, v * 1.15, '%.2f' % v, ha='center', fontsize=7.7)
 ax.set_yscale('log')
 ax.set_ylim(1, 110)
 ax.set_xticks(range(4)); ax.set_xticklabels(['64 B\noff', '64 B\npack', '1 KiB\noff', '1 KiB\npack'])
@@ -421,14 +421,14 @@ p1k = find1(pw, value_size=1024, workload='read-c16')
 vals = [f(foot, 'owner_total_gb'), f(p1k, 'dist_residency_gb'), f(foot, 'owner_cap_gb')]
 ax.bar(range(3), vals, color=['#c0392b', DIST[1], '#7f8c8d'], width=.6)
 for x, v in enumerate(vals):
-    ax.text(x, v + 4, '%.1f GB' % v, ha='center', fontsize=7.0)
+    ax.text(x, v + 4, '%.1f GB' % v, ha='center', fontsize=7.7)
 ax.set_xticks(range(3)); ax.set_xticklabels(['unpacked\nfootprint', 'packed\nresidency', 'owner\ncap'])
 ax.set_ylabel('GB per owner (1 KiB)')
 ax.set_ylim(0, 285)
 ax.set_title('(b) Owner footprint and residency', fontsize=9)
 ax.text(0.5, 0.93, 'unpacked fits %.0f%%; packed hit %.3f' %
         (f(foot, 'fits_pct'), f(p1k, 'dist_hit')),
-        transform=ax.transAxes, ha='center', fontsize=7.0)
+        transform=ax.transAxes, ha='center', fontsize=7.7)
 
 ax = axes[1, 0]
 u = next(r for r in rows('packed-wide-pairs.csv') if False) if False else None
@@ -439,7 +439,7 @@ unp = sum(f(r, 'dist') for r in l1 if r['workload'] in ('read-c16', 'read-c16-r2
 vals = [unp, f(p1k, 'dist_ops_per_second'), f(p1k, 'nat_ops_per_second')]
 ax.bar(range(3), vals, color=['#c0392b', DIST[1], NATIVE], width=.6)
 for x, v in enumerate(vals):
-    ax.text(x, v * 1.15, yfmt(v), ha='center', fontsize=7.0)
+    ax.text(x, v * 1.15, yfmt(v), ha='center', fontsize=7.7)
 ax.set_yscale('log')
 ax.set_ylim(4e4, 6e5)
 ax.set_xticks(range(3)); ax.set_xticklabels(['unpacked\nfleet', 'packed\nfleet', 'native\n-16'])
@@ -449,7 +449,7 @@ ax.yaxis.set_major_locator(FixedLocator([5e4, 1e5, 2e5, 3e5, 5e5]))
 ax.yaxis.set_minor_locator(NullLocator())
 ax.yaxis.set_major_formatter(FuncFormatter(yfmt))
 ax.annotate('%.1fx' % (vals[1] / vals[0]), xy=(1, vals[1]), xytext=(0.55, 4.4e5),
-            fontsize=7.2, arrowprops=dict(arrowstyle='-', lw=.5, color='#555555'))
+            fontsize=7.9, arrowprops=dict(arrowstyle='-', lw=.5, color='#555555'))
 
 ax = axes[1, 1]
 poff = next(r for r in rows('pack.csv') if r['cell'] == 'Q1 put 1 KiB' and r['arm'] == 'off')
@@ -461,7 +461,7 @@ con = next(r for r in rows('pack.csv') if r['cell'] == 'Q1 put 64 B' and r['arm'
 vals = [f(coff, 'api_p99'), f(con, 'api_p99'), f(poff, 'api_p99'), f(pon, 'api_p99')]
 ax.bar(range(4), vals, color=['#c0392b', DIST[1], '#c0392b', DIST[1]], width=.62)
 for x, v in enumerate(vals):
-    ax.text(x, v + 1.5, '%.1f' % v, ha='center', fontsize=7.0)
+    ax.text(x, v + 1.5, '%.1f' % v, ha='center', fontsize=7.7)
 ax.set_ylim(0, 78)
 ax.set_xticks(range(4)); ax.set_xticklabels(['64 B\noff', '64 B\npack', '1 KiB\noff', '1 KiB\npack'])
 ax.set_ylabel('Put API p99 ($\\mu$s)')
@@ -490,7 +490,7 @@ ax.yaxis.set_major_locator(FixedLocator([20, 30, 50, 100, 200, 300]))
 ax.yaxis.set_minor_locator(NullLocator())
 ax.yaxis.set_major_formatter(FuncFormatter(yfmt))
 ax.legend(handles=[Patch(color=DIST[1], label='fleet'), Patch(color=NATIVE, label='native -16')],
-          frameon=False, loc='upper left', fontsize=7.0)
+          frameon=False, loc='upper left', fontsize=7.7)
 
 ax = axes[0, 1]
 width = 0.20
@@ -509,7 +509,7 @@ ax.set_ylim(0, 1.30)
 ax.set_ylabel('Fleet / native -16')
 ax.set_title('(b) Throughput ratio', fontsize=9)
 ax.legend(handles=[Patch(color=c, label=n) for _, n, c in series],
-          frameon=False, loc='upper left', ncol=2, fontsize=7.0)
+          frameon=False, loc='upper left', ncol=2, fontsize=7.7)
 
 ax = axes[1, 0]
 for size in (1024, 4096, 16384):
@@ -525,7 +525,7 @@ for size in (1024, 4096, 16384):
 for L, ls in ((8, ':'), (16, '--')):
     w = [7, 320]
     ax.plot(w, [L * 1e6 / x for x in w], color='#777777', lw=.8, ls=ls)
-    ax.text(300, L * 1e6 / 300 * 1.05, 'L=%d' % L, ha='right', va='bottom', fontsize=7.0)
+    ax.text(300, L * 1e6 / 300 * 1.05, 'L=%d' % L, ha='right', va='bottom', fontsize=7.7)
 ax.set_xscale('log'); ax.set_yscale('log')
 ax.set_xlim(7, 320); ax.set_ylim(2e4, 1.4e6)
 ax.set_yticks([2e4, 5e4, 1e5, 2e5, 5e5, 1e6])
@@ -537,7 +537,7 @@ ax.xaxis.set_minor_locator(NullLocator()); ax.xaxis.set_major_formatter(ScalarFo
 ax.set_xlabel('Mean latency per call ($\\mu$s), log')
 ax.set_ylabel('ops/s, log')
 ax.set_title('(c) Little\'s law: $\\lambda = L / W$', fontsize=9)
-ax.legend(frameon=False, loc='upper right', fontsize=7.0)
+ax.legend(frameon=False, loc='upper right', fontsize=7.7)
 
 ax = axes[1, 1]
 lw = {r['metric']: (float(r['value']), r) for r in rows('lease-window.csv')}
@@ -546,9 +546,9 @@ calls_occ = f(q5r['distributed c16'], 'inflight') / 16.0 * 100.0
 frame_occ = lw['measured_frame_occupancy'][0] / lw['max_inflight_requests'][0] * 100.0
 ax.bar([0, 1], [calls_occ, frame_occ], color=[DIST[1], '#e08a1e'], width=.55)
 ax.text(0, calls_occ + 2.5, '%.1f / 16' % f(q5r['distributed c16'], 'inflight'),
-        ha='center', fontsize=7.2)
+        ha='center', fontsize=7.9)
 ax.text(1, frame_occ + 2.5, '%.1f / %d' % (lw['measured_frame_occupancy'][0],
-        int(lw['max_inflight_requests'][0])), ha='center', fontsize=7.2)
+        int(lw['max_inflight_requests'][0])), ha='center', fontsize=7.9)
 ax.set_xticks([0, 1])
 ax.set_xticklabels(['calls in flight\n(c16 closed loop)', 'frames in flight\n(leased window)'])
 ax.set_ylim(0, 112)
@@ -593,9 +593,9 @@ ax.yaxis.set_minor_locator(NullLocator())
 ax.yaxis.set_major_formatter(FuncFormatter(yfmt))
 ax.set_xlabel('Callers'); ax.set_ylabel('Replay calls/s, log')
 ax.set_title('(a) Depth-4 replay throughput', fontsize=9)
-ax.legend(frameon=False, loc='upper left', fontsize=7.0)
+ax.legend(frameon=False, loc='upper left', fontsize=7.7)
 ax.text(0.98, 0.04, 'fleet at 1, 8, 64; native at 1, 8, 16, 32, 64',
-        transform=ax.transAxes, ha='right', fontsize=7.0, color='#555555')
+        transform=ax.transAxes, ha='right', fontsize=7.7, color='#555555')
 
 ax = axes[1]
 cells = ['c1 distributed', 'c1 native', 'c8 distributed', 'c8 native']
@@ -606,13 +606,13 @@ p99 = [f(q6rmap[c], 'get_p99') for c in cells]
 ax.bar([x - 0.18 for x in xs], p50, width=.34, color='#4d94d1', label='get p50')
 ax.bar([x + 0.18 for x in xs], p99, width=.34, color='#c44e7a', label='get p99')
 for x, v in zip([x + 0.18 for x in xs], p99):
-    ax.text(x, v * 1.18, '%.0f' % v, ha='center', fontsize=7.0)
+    ax.text(x, v * 1.18, '%.0f' % v, ha='center', fontsize=7.7)
 ax.set_yscale('log'); ax.set_ylim(1.5, 1800)
 ax.set_xticks(xs)
 ax.set_xticklabels(['c1\nfleet', 'c1\nnative', 'c8\nfleet', 'c8\nnative'])
 ax.set_ylabel('Get latency ($\\mu$s), log')
 ax.set_title('(b) Get latency, serial and concurrent', fontsize=9)
-ax.legend(frameon=False, loc='upper left', fontsize=7.0)
+ax.legend(frameon=False, loc='upper left', fontsize=7.7)
 save(fig, 'replay.pdf', {
     'data/q6.csv': hash_file(DATA / 'q6.csv'),
     'data/gcp-q6-3r.csv': hash_file(DATA / 'gcp-q6-3r.csv'),
@@ -667,10 +667,10 @@ for ax, title, idx in ((axs[0], '(a) Reads, 1 KiB c16', 3),
                 mew=1.0, zorder=3)
         if i < 3:
             ax.text(max(p50, p99) * 1.42, y, '%.1f / %.1f' % (p50, p99),
-                    va='center', fontsize=7.0)
+                    va='center', fontsize=7.7)
         if p99 > 10000:
             ax.annotate('%.1f ms' % (p99 / 1000), xy=(p99, y),
-                        xytext=(p99 * 1.7, y), va='center', fontsize=7.0,
+                        xytext=(p99 * 1.7, y), va='center', fontsize=7.7,
                         arrowprops=dict(arrowstyle='-', lw=.6, color='#555555'))
     ax.set_xscale('log')
     ax.set_xlim(2, 2.5e5)
@@ -682,13 +682,13 @@ for ax, title, idx in ((axs[0], '(a) Reads, 1 KiB c16', 3),
     ax.grid(axis='x', alpha=.2)
 axs[0].set_yticks(range(n))
 axs[0].set_yticklabels(['%s\n%s' % (e[0], e[1]) for e in entries[::-1]],
-                       fontsize=7.0)
+                       fontsize=7.7)
 axs[1].tick_params(axis='y', labelleft=False)
 handles = [Line2D([], [], marker='o', ls='', color='#333333', ms=4.2, label='p50'),
            Line2D([], [], marker='^', ls='', mfc='white', mec='#333333', ms=4.8,
                   label='p99')]
 fig.legend(handles=handles, loc='outside lower center', ncol=2,
-           frameon=False, fontsize=7.2)
+           frameon=False, fontsize=7.9)
 save(fig, 'cross-store.pdf', {
     'data/cross-1kib.csv': hash_file(DATA / 'cross-1kib.csv'),
     'data/cross-diag1.csv': hash_file(DATA / 'cross-diag1.csv'),

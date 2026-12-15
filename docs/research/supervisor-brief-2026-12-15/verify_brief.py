@@ -554,6 +554,9 @@ for name, meta in evidence['figures'].items():
         fail('figure font too small: ' + name)
     if meta['width_in'] > 7.6:
         fail('figure too wide: ' + name)
+    scale = min(1.0, 6.858 / meta['width_in'])
+    if meta['min_font_pt'] * scale < 6.95:
+        fail('effective printed font too small: %s %.2f pt' % (name, meta['min_font_pt'] * scale))
     for csv_name, digest in meta['plotted'].items():
         if sha(HERE / csv_name) != digest:
             fail('plotted data changed: ' + csv_name)

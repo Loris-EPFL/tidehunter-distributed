@@ -273,7 +273,7 @@ for ax, (title, profile, op) in zip(axes, PANELS):
         ax.plot(p50, y, 'o', color=color, mfc='white' if hollow else color, ms=4.0)
         ax.plot(p99, y, 'x', color=color, ms=4.2)
     ax.set_yticks(range(len(entries)))
-    ax.set_yticklabels([e[0] for e in entries], fontsize=7.2)
+    ax.set_yticklabels([e[0] for e in entries], fontsize=7.4)
     ax.invert_yaxis()
     ax.set_xscale('log')
     ax.xaxis.set_major_locator(FixedLocator([2, 10, 100, 1000, 10000, 100000]))
