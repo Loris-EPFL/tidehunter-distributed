@@ -35,8 +35,10 @@ are not a matched baseline for the 1~KiB packed rows because both value size and
 coordinator-cache off/on difference is within a few percent in one repetition and is not treated as an
 effect; the owner page cache is unchanged (owner hit ratio \N{packdist.hit_min} on all four read rows). The
 owner footprint \N{packdist.footprint_exact}~B per value byte is reported on write-c64 only and is null on
-the read rows. The p999 estimates in the mechanism packing pairs rest on about 1,000 samples and change
-sign between arms; they are reported for completeness and are not used for comparative claims. The exported \texttt{frame\_members\_mean} and derived values-per-frame
+the read rows. The packed-window p999 values come from full 60~s rows and are single-repetition; they are
+reported for completeness and are not compared across arms. The p999 estimates in the mechanism packing
+pairs rest on about 1,000 samples and change sign between arms; they are reported for completeness and are
+not used for comparative claims. The exported \texttt{frame\_members\_mean} and derived values-per-frame
 column are corrupted by double sampling per packed frame; this report does not use them. Lease, namespace,
 SSD, peak and overlap counters are unaffected. The 1~KiB distributed miss of \N{par.cap_miss} rests on one
 4~KiB read per miss inferred from the block layout; the cell has no per-miss read counter. A per-owner-request

@@ -30,10 +30,11 @@ plateaus at \N{rd.par.dist_read1k_c64_k}k ops/s at c64. Frame packing removes th
 \N{packdist.hit}), which raises distributed reads \N{packdist.read16_gain}$\times$ at c16 and
 \N{packdist.read64_gain}$\times$ at c64 and beats one \texttt{-16} host per operation at c16
 (\N{packdist.read16_vs_nat16}$\times$) with a lower p99. It still loses at c64
-(\N{packdist.read64_vs_nat16}$\times$) and per host, because packing leaves the per-call remote path
-unchanged and the fleet saturates at c64 (p99 \N{packdist.read64_p99}~\us\ against
-\N{packdist.nat16_p99_c64}~\us\ on one \texttt{-16}); a smaller export or block would lower both the read unit
-and the per-call bytes and remains unbuilt. For Sui, distribution fits values at or above the 4~KiB read
+(\N{packdist.read64_vs_nat16}$\times$) and per host. Packing leaves the per-call remote path unchanged, and
+at c64 the fleet's throughput falls from \N{packdist.read16_k}k to \N{packdist.read64_k}k while p99 rises to
+\N{packdist.read64_p99}~\us\ (against \N{packdist.nat16_p99_c64}~\us\ on one \texttt{-16}); the cause of that
+saturation is future work. A smaller export or block would lower both the read unit and the per-call bytes
+and remains unbuilt. For Sui, distribution fits values at or above the 4~KiB read
 unit and datasets beyond one host's page cache; packing is the lever for small values when the dataset fits
 the aggregate owner cache, and it does not remove the remote path cost or the c64 saturation.
 

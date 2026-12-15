@@ -303,7 +303,7 @@ c64; it leaves the 64-caller write rate unchanged (\N{packdist.write64_ratio}$\t
 host; the remaining gap is per-call path cost and fleet saturation at c64.}
 
 \textbf{Packed against unpacked distributed.} In the same 349--360~GB regime, the completed five-owner
-1~KiB packed window fills 340.9M entries in 48.6~min at \N{packdist.fill_k}k writes/s, against
+1~KiB packed window fills 340.9M entries at \N{packdist.fill_k}k writes/s (about 48~min), against
 \N{par.fill_entries_dist1k} writes/s unpacked (\N{packdist.fill_ratio}$\times$), and reopens in
 \N{rd.packdist.reopen_min}--\N{rd.packdist.reopen_max}~s, against \N{rd.par.reopen_dist_1k}~s unpacked and
 \N{rd.par.reopen_nat16_1k}~s on one \texttt{-16} host. With a 1~GiB coordinator cache, read-c16 realizes
@@ -317,8 +317,9 @@ host; the remaining gap is per-call path cost and fleet saturation at c64.}
 \N{par.p50_read1k_c16} to \N{packdist.read16_p50}~\us\ because the reads hit the owner page cache instead of
 the device. Write-c64 is unchanged at \N{packdist.write64_k}k ops/s (p50/p99
 \N{packdist.write64_p50}/\N{packdist.write64_p99}~\us) against \N{packdist.unpacked_write64} ops/s
-(\N{packdist.write64_ratio}$\times$; unpacked p50/p99 248/597~\us): packing removes block padding, not write
-work.
+(\N{packdist.write64_ratio}$\times$; unpacked p50/p99
+\N{packdist.unpacked_write64_p50}/\N{packdist.unpacked_write64_p99}~\us): packing removes block padding, not
+write work.
 
 The mechanism is footprint and residency. The packed footprint measured on write-c64 is
 \N{packdist.footprint_exact}~B per value byte (\N{packdist.footprint_bpb}) against

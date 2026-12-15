@@ -1201,6 +1201,10 @@ D('packdist.nat16_p99_c16', PL1, {'workload': 'read-c16'}, None,
   ['n16_p99'], 'first', '{:.0f}', group=True)
 D('packdist.nat16_p99_c64', PL1, {'workload': 'read-c64'}, None,
   ['n16_p99'], 'first', '{:.0f}', group=True)
+D('packdist.unpacked_write64_p50', PL1, {'workload': 'write-c64'}, None,
+  ['dist_p50'], 'first', '{:.0f}', group=True)
+D('packdist.unpacked_write64_p99', PL1, {'workload': 'write-c64'}, None,
+  ['dist_p99'], 'first', '{:.0f}', group=True)
 RATIO_OF('packdist.read16_gain', PDIST,
          SEL({'workload': 'read-c16'}, cols=['ops_per_second']),
          SEL({'file': PL1K, 'workload': 'read-c16'}, cols=['dist']), '{:.1f}')

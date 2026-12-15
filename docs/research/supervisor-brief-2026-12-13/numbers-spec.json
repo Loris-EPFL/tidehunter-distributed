@@ -12423,6 +12423,34 @@
       "group": true
     },
     {
+      "key": "packdist.unpacked_write64_p50",
+      "file": "par-lat-1k.csv",
+      "where": {
+        "workload": "write-c64"
+      },
+      "where_in": {},
+      "cols": [
+        "dist_p50"
+      ],
+      "agg": "first",
+      "fmt": "{:.0f}",
+      "group": true
+    },
+    {
+      "key": "packdist.unpacked_write64_p99",
+      "file": "par-lat-1k.csv",
+      "where": {
+        "workload": "write-c64"
+      },
+      "where_in": {},
+      "cols": [
+        "dist_p99"
+      ],
+      "agg": "first",
+      "fmt": "{:.0f}",
+      "group": true
+    },
+    {
       "key": "packdist.read16_gain",
       "file": "pack-dist.csv",
       "ratio_of": {

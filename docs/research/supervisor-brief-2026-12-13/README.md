@@ -89,7 +89,7 @@ Done:
   and native comparisons in prose and `fig:packing`.
 - `build_fair_inputs.py`, `make_tables.py`, `plot_fair.py`, `numbers.tex`/`numbers-spec.json`,
   `tab-*.tex`, `inputs.json`, `main.pdf` and `rendered/p-*.png` are regenerated and consistent.
-- `verify_brief.py` passes (3,675 value checks, 29 pages, 6 figures).
+- `verify_brief.py` passes (3,679 value checks, 29 pages, 6 figures).
 
 Still open:
 - No 4 KiB or 16 KiB packed distributed rows and no packed mix50 rows exist; the distributed pack
