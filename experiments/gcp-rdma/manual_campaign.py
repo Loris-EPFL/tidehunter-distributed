@@ -1443,6 +1443,11 @@ def dry_run(spec=None, *, machine='z4m-highmem-16'):
     submitted = two_tier_spec() if spec is None else copy.deepcopy(spec)
     if (isinstance(submitted, dict)
             and isinstance(submitted.get('selection'), str)
+            and submitted['selection'].startswith('fair_device_ra_')):
+        import device_ra_campaign
+        return device_ra_campaign.dry_run(submitted)
+    if (isinstance(submitted, dict)
+            and isinstance(submitted.get('selection'), str)
             and submitted['selection'].startswith('fair_device_')):
         import device_tier_campaign
         return device_tier_campaign.dry_run(submitted)

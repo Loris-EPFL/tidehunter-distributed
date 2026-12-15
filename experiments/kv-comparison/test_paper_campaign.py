@@ -719,6 +719,151 @@ class HarnessCaseTest(unittest.TestCase):
             1)
         self.assertIn("--write-batch-size", " ".join(argvs[-1]))
 
+    def test_off_arm_read_ahead_is_applied_before_target_export_and_fill(self):
+        paper = {"client_backend": "dist", "threads": 12, "write_threads": 12,
+                 "writes_per_thread": 10, "value_size": 4096, "key_len": 32,
+                 "max_maps": 3, "entries": 1000, "cooldown_seconds": 0,
+                 "measurement_seconds": 60, "gap_seconds": 0, "measure_open": False,
+                 "fill_rate": 100000,
+                 "workloads": [{"name": "read-c1", "read_mode": "get",
+                                "read_percentage": 100, "zipf": 0.0,
+                                "kind": "read", "callers": 1}]}
+        job = {"case_id": "DRAD-case-r0-off", "selection": "fair_device_ra_dist",
+               "backend": "tidehunter_nvme_rdma", "owner_count": 5,
+               "value_size": 4096, "read_ahead_arm": "off", "read_ahead_kb": 0}
+        controller = mock.MagicMock()
+        events = []
+        receipt = {"0": {"requested_kb": 0, "before_kb": 128, "after_kb": 0}}
+
+        def apply_read_ahead(jb, directory):
+            events.append(("read_ahead", jb["read_ahead_kb"]))
+            return receipt
+
+        def prepare(jb, directory):
+            events.append(("prepare", None))
+            return {"external_remote_config": dict(cloud_campaign.CAMPAIGN_B_ARM_P_OVERRIDES),
+                    "path": str(Path(directory) / "database")}
+
+        controller.apply_case_read_ahead.side_effect = apply_read_ahead
+        controller.prepare_tide.side_effect = prepare
+        api = mock.MagicMock()
+        api.cloud_campaign = cloud_campaign
+        api.SafetyError = ValueError
+        api.digest.return_value = "sha"
+        api.dump.side_effect = lambda path, value: Path(path).write_text(
+            json.dumps(value, default=str))
+
+        def fake_run_phase(ctrl, jb, sized, argv, log_path, api_, **kwargs):
+            log = Path(log_path)
+            if log.parent.name == "fill":
+                events.append(("fill", None))
+            log.parent.mkdir(parents=True, exist_ok=True)
+            log.write_text("")
+            (log.parent / "phase-rate.jsonl").write_text('{"writes": 1}\n')
+            return {"clean_exit": True, "ops_per_second": 100.0,
+                    "mean_latency_micros": 50.0, "reopen_seconds": 1.0}
+
+        with tempfile.TemporaryDirectory() as tmp:
+            with mock.patch.object(paper_campaign, "run_phase", fake_run_phase):
+                result = paper_campaign.run_harness_case(
+                    controller, job, paper, "/bin/paper-benchmark", Path(tmp), api)
+        self.assertEqual([event[0] for event in events[:3]],
+                         ["read_ahead", "prepare", "fill"])
+        self.assertEqual(events[0][1], 0)
+        self.assertEqual(result["read_ahead"], receipt)
+
+    def test_default_arm_does_not_apply_read_ahead(self):
+        paper = {"client_backend": "thdb", "threads": 12, "write_threads": 12,
+                 "writes_per_thread": 10, "value_size": 4096, "key_len": 32,
+                 "max_maps": 3, "entries": 1000, "cooldown_seconds": 0,
+                 "measurement_seconds": 60, "gap_seconds": 0, "measure_open": False,
+                 "fill_rate": 100000,
+                 "workloads": [{"name": "read-c1", "read_mode": "get",
+                                "read_percentage": 100, "zipf": 0.0,
+                                "kind": "read", "callers": 1}]}
+        job = {"case_id": "DRAN-case-r0-default",
+               "selection": "fair_device_ra_native", "backend": "native",
+               "value_size": 4096, "read_ahead_arm": "default"}
+        controller = mock.MagicMock()
+        api = mock.MagicMock()
+        api.cloud_campaign = cloud_campaign
+        api.SafetyError = ValueError
+        api.digest.return_value = "sha"
+        api.dump.side_effect = lambda path, value: Path(path).write_text(
+            json.dumps(value, default=str))
+
+        def fake_run_phase(ctrl, jb, sized, argv, log_path, api_, **kwargs):
+            log = Path(log_path)
+            log.parent.mkdir(parents=True, exist_ok=True)
+            log.write_text("")
+            (log.parent / "phase-rate.jsonl").write_text("")
+            return {"clean_exit": True, "ops_per_second": 100.0,
+                    "mean_latency_micros": 50.0, "reopen_seconds": 1.0}
+
+        with tempfile.TemporaryDirectory() as tmp:
+            with mock.patch.object(paper_campaign, "run_phase", fake_run_phase):
+                result = paper_campaign.run_harness_case(
+                    controller, job, paper, "/bin/paper-benchmark", Path(tmp), api)
+        controller.apply_case_read_ahead.assert_not_called()
+        self.assertNotIn("read_ahead", result)
+
+    def test_window_rows_run_right_after_fill_before_probe_and_ignore_reopen_stop(self):
+        workloads = (paper_campaign.parallel_readahead_window_workloads()
+                     + paper_campaign.parallel_readahead_workloads())
+        paper = {"client_backend": "dist", "threads": 12, "write_threads": 12,
+                 "writes_per_thread": 10, "value_size": 4096, "key_len": 32,
+                 "max_maps": 3, "entries": 1000, "cooldown_seconds": 0,
+                 "measurement_seconds": 60, "gap_seconds": 0, "measure_open": True,
+                 "fill_rate": 100000, "parallel": True, "workloads": workloads}
+        job = {"case_id": "DRAD-window-r0-test",
+               "selection": "fair_device_ra_dist",
+               "backend": "tidehunter_nvme_rdma", "owner_count": 5,
+               "value_size": 4096, "read_ahead_arm": "default"}
+        controller = mock.MagicMock()
+        controller.prepare_tide.side_effect = lambda jb, directory: {
+            "external_remote_config": {
+                **cloud_campaign.CAMPAIGN_B_ARM_P_OVERRIDES,
+                "live_nvme": {"leased_write_window": None}},
+            "path": str(Path(directory) / "database")}
+        api = mock.MagicMock()
+        api.cloud_campaign = cloud_campaign
+        api.SafetyError = ValueError
+        api.digest.return_value = "sha"
+        api.dump.side_effect = lambda path, value: Path(path).write_text(
+            json.dumps(value, default=str))
+        calls = []
+
+        def fake_run_phase(ctrl, jb, sized, argv, log_path, api_, **kwargs):
+            log = Path(log_path)
+            log.parent.mkdir(parents=True, exist_ok=True)
+            log.write_text("")
+            (log.parent / "phase-rate.jsonl").write_text('{"writes": 1}\n')
+            calls.append(log.parent.name if log.parent.name != "client.log"
+                         else log.parent.parent.name)
+            reopen = 300.0 if log.parent.name == "reopen" else 1.0
+            return {"clean_exit": True, "ops_per_second": 100.0,
+                    "mean_latency_micros": 50.0, "reopen_seconds": reopen}
+
+        with tempfile.TemporaryDirectory() as tmp:
+            with mock.patch.object(paper_campaign, "run_phase", fake_run_phase):
+                result = paper_campaign.run_harness_case(
+                    controller, job, paper, "/bin/paper-benchmark",
+                    Path(tmp), api)
+        window_names = [w["name"] for w in
+                        paper_campaign.parallel_readahead_window_workloads()]
+        # Fill, four window controls, reopen probe, then read rows; mix50 is
+        # skipped by the probe's 300 s reopen, never a window control.
+        self.assertEqual(calls, ["fill"] + window_names
+                         + ["reopen", "read-c1", "read-c4", "read-c16"])
+        self.assertEqual([phase["workload"]["name"]
+                          for phase in result["phases"]],
+                         window_names + ["read-c1", "read-c4", "read-c16"])
+        self.assertEqual([item["name"]
+                          for item in result["skipped_workloads"]],
+                         ["mix50-c16"])
+        self.assertTrue(all(phase["reopen_seconds"] == 1.0
+                            for phase in result["phases"][:4]))
+
 
 class ReopenStopTest(unittest.TestCase):
     """A reopen above 200 s stops the remaining write cells of the group."""
@@ -1099,6 +1244,50 @@ class DeviceReportTest(unittest.TestCase):
         for column in ("write_batch_size", "read_batch_size", "keys_per_second",
                        "leased_window_frames_mean", "leased_window_frames_max"):
             self.assertIn(column, paper_campaign.PARALLEL_REPORT_COLUMNS)
+
+    def test_batch_rows_report_device_ops_and_bytes_per_key_as_well_as_per_call(self):
+        read = {
+            "ops_per_second": 100.0, "read_fraction": 1.0,
+            "raw_phase": {"ops": 100, "keys": 400},
+            "device_read_ops": 400, "device_read_bytes": 400 * 4096,
+            "workload": {"name": "read-batch-k4-c16", "kind": "read",
+                         "callers": 16}}
+        row = self.rows(read)[0]
+        self.assertAlmostEqual(row["device_read_ops_per_call"], 4.0)
+        self.assertAlmostEqual(row["device_read_ops_per_key"], 1.0)
+        self.assertAlmostEqual(row["device_read_bytes_per_call"], 4 * 4096)
+        self.assertAlmostEqual(row["device_read_bytes_per_key"], 4096)
+        for column in ("device_read_ops_per_key", "device_read_bytes_per_key",
+                       "device_write_bytes_per_key"):
+            self.assertIn(column, paper_campaign.PARALLEL_REPORT_COLUMNS)
+
+    def test_write_batch_rows_report_device_bytes_per_key(self):
+        write = {
+            "ops_per_second": 100.0, "read_fraction": 0.0,
+            "raw_phase": {"ops": 100, "keys": 1600},
+            "device_write_ops": 1600, "device_write_bytes": 1600 * 4096,
+            "workload": {"name": "write-batch-k16-c16", "kind": "write",
+                         "callers": 16}}
+        row = self.rows(write)[0]
+        self.assertAlmostEqual(row["device_write_bytes_per_call"], 16 * 4096)
+        self.assertAlmostEqual(row["device_write_bytes_per_key"], 4096)
+        self.assertIsNone(row["device_read_ops_per_key"])
+        self.assertIsNone(row["device_read_bytes_per_key"])
+
+    def test_mixed_row_per_key_uses_the_read_key_share(self):
+        phase = {
+            "ops_per_second": 100.0, "read_fraction": 0.5,
+            "raw_phase": {"ops": 1000, "keys": 1000},
+            "device_read_ops": 480, "device_read_bytes": 480 * 4096,
+            "device_write_ops": 500, "device_write_bytes": 500 * 4096,
+            "workload": {"name": "mix50-c16", "kind": "mix50", "callers": 16,
+                         "read_percentage": 50}}
+        row = self.rows(phase)[0]
+        self.assertAlmostEqual(row["device_read_ops_per_call"], 0.96)
+        self.assertAlmostEqual(row["device_read_ops_per_key"], 0.96)
+        self.assertAlmostEqual(row["device_read_bytes_per_key"],
+                               480 * 4096 / 500)
+        self.assertAlmostEqual(row["device_write_bytes_per_key"], 4096)
 
 
 if __name__ == "__main__":
