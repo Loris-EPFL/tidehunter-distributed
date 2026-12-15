@@ -254,8 +254,9 @@ and WAL work deferred into the measured phase \inference.
 \N{rd.par.dist_read1k_plateau_k}k ops/s at c16 and c64 and falls at c256. The plateau is a layout result:
 the 4~KiB block inflates the value payload to a
 \N{rd.par.owner_total_gb}~GB owner footprint, while the cache holds only \N{par.fits_pct}\% of it and
-uniform reads miss about 0.6, matching the device miss. The fully cached 64~KiB control bounds the gain
-from packing; it is not native parity \inference.
+uniform reads miss about 0.6, matching the device miss. Frame packing removes this footprint limit: in the
+same regime it makes the dataset resident and raises distributed reads \N{packdist.read16_gain}$\times$ at
+c16 and \N{packdist.read64_gain}$\times$ at c64 (Section~\ref{sec:packrun}).
 
 \begin{figure}[tbp]\centering
 \includegraphics[width=\linewidth]{figures/parallel.pdf}
@@ -294,23 +295,94 @@ miss despite a capacity-model miss of 0.64.}
 \end{table}
 
 \subsection{Value layout, residency, and frame packing}\label{sec:packrun}
-\textbf{On the distributed page-cache path, frame packing removes the 4~KiB block padding at the owner
-device: the 64~B rehearsal wrote \N{rd.packrun.owner_bpb} owner-SSD bytes per value byte against the
-\N{rd.pack.lease_off_64} leased bytes of the unpacked block layout, the native 4~KiB pack-off baseline fills
-at \N{packnat.fill_4k_k}k entries/s, and the partial five-owner 1~KiB packed fill sustained
-\N{rd.packrun.dist_fill_rate_k}k writes/s before aborting.}
+\textbf{In the 349--360~GB 1~KiB regime, frame packing makes the five-owner dataset resident and raises
+distributed read throughput \N{packdist.read16_gain}$\times$ at c16 and \N{packdist.read64_gain}$\times$ at
+c64; it leaves the 64-caller write rate unchanged (\N{packdist.write64_ratio}$\times$) and lowers fill to
+\N{packdist.fill_ratio}$\times$. The packed fleet beats one \texttt{-16} host per operation at c16
+(\N{packdist.read16_vs_nat16}$\times$) but not at c64 (\N{packdist.read64_vs_nat16}$\times$), and never per
+host; the remaining gap is per-call path cost and fleet saturation at c64.}
 
-In the two-host rehearsal (one coordinator/client host and one owner host, \texttt{z4m-highmem-16},
-page-cache tier, 64~B values), \N{packrun.cycles} cycles of about 5M values each performed a fill,
-close and reopen. The owner device received \N{rd.packrun.owner_device_gb}~GB
-(\N{rd.packrun.owner_bpb}~B/B) for \N{rd.packrun.values_mb}~MB of values, against the
-\N{rd.pack.lease_off_64} bytes per payload byte that the unpacked block layout leases at 64~B; the
-coordinator device received \N{rd.packrun.coord_device_gb}~GB (\N{rd.packrun.coord_bpb}~B/B). The owner
+\textbf{Packed against unpacked distributed.} In the same 349--360~GB regime, the completed five-owner
+1~KiB packed window fills 340.9M entries in 48.6~min at \N{packdist.fill_k}k writes/s, against
+\N{par.fill_entries_dist1k} writes/s unpacked (\N{packdist.fill_ratio}$\times$), and reopens in
+\N{rd.packdist.reopen_min}--\N{rd.packdist.reopen_max}~s, against \N{rd.par.reopen_dist_1k}~s unpacked and
+\N{rd.par.reopen_nat16_1k}~s on one \texttt{-16} host. With a 1~GiB coordinator cache, read-c16 realizes
+\N{packdist.read16_k}k ops/s (p50/p99/p99.9 \N{packdist.read16_p50}/\N{packdist.read16_p99}/
+\N{packdist.read16_p999}~\us) and read-c64 \N{packdist.read64_k}k (\N{packdist.read64_p50}/
+\N{packdist.read64_p99}/\N{packdist.read64_p999}~\us). The unpacked fleet realizes
+\N{packdist.unpacked_read16} ops/s at c16 (p50 \N{par.p50_read1k_c16}~\us, p99
+\N{packdist.unpacked_p99_c16}~\us) and \N{packdist.unpacked_read64} at c64 (p50
+\N{par.p50_read1k_c64}~\us, p99 \N{packdist.unpacked_p99_c64}~\us). Packing therefore raises c16 throughput
+\N{packdist.read16_gain}$\times$ and c64 \N{packdist.read64_gain}$\times$ and lowers c16 p50 from
+\N{par.p50_read1k_c16} to \N{packdist.read16_p50}~\us\ because the reads hit the owner page cache instead of
+the device. Write-c64 is unchanged at \N{packdist.write64_k}k ops/s (p50/p99
+\N{packdist.write64_p50}/\N{packdist.write64_p99}~\us) against \N{packdist.unpacked_write64} ops/s
+(\N{packdist.write64_ratio}$\times$; unpacked p50/p99 248/597~\us): packing removes block padding, not write
+work.
+
+The mechanism is footprint and residency. The packed footprint measured on write-c64 is
+\N{packdist.footprint_exact}~B per value byte (\N{packdist.footprint_bpb}) against
+\N{rd.par.write_ratio_lo}~B unpacked. The owner cache residency is \N{packdist.residency_gb}~GB across five
+owners (\N{packdist.residency_owner_gb}~GB per owner) against the \N{par.owner_cap_gb}~GB cap per owner; the
+owner hit ratio, defined as
+$1-\text{owner SSD read bytes}/\text{requested value bytes}$, is \N{packdist.hit_min} on all four read rows,
+so every read is served from the owner page cache. The unpacked fleet fits only \N{par.fits_pct}\% of its
+\N{par.owner_total_gb}~GB per-owner footprint in the same cap and misses 0.63 of uniform reads
+(Section~\ref{sec:parallel}). Turning the coordinator's 1~GiB explicit read cache off leaves the owner page
+cache unchanged and changes read throughput by \N{packdist.read16_cache_pct}\% at c16 and
+\N{packdist.read64_cache_pct}\% at c64 (one repetition); under uniform keys the 1~GiB coordinator cache has
+no measurable benefit and the difference is within run-to-run noise.
+
+\textbf{Against native at the same regime.} One \texttt{-16} host realizes \N{packdist.nat16_read16}
+reads/s at c16 (p99 \N{packdist.nat16_p99_c16}~\us) and \N{packdist.nat16_read64} at c64 (p99
+\N{packdist.nat16_p99_c64}~\us); one \texttt{-48} host realizes \N{packdist.nat48_read16} and
+\N{packdist.nat48_read64}. The packed fleet beats one \texttt{-16} host per operation at c16
+(\N{packdist.read16_k}k against \N{packdist.nat16_read16}, \N{packdist.read16_vs_nat16}$\times$) and has a
+lower p99 (\N{packdist.read16_p99} against \N{packdist.nat16_p99_c16}~\us), but it loses at c64
+(\N{packdist.read64_k}k against \N{packdist.nat16_read64}, \N{packdist.read64_vs_nat16}$\times$; p99
+\N{packdist.read64_p99} against \N{packdist.nat16_p99_c64}~\us) and against the \texttt{-48} at both points
+(\N{packdist.read16_vs_nat48}$\times$ and \N{packdist.read64_vs_nat48}$\times$). The fleet uses six hosts:
+per host it reaches \N{packdist.read16_host_vs_nat16}$\times$ the \texttt{-16} at c16 and
+\N{packdist.read64_host_vs_nat16}$\times$ at c64. At c64 the fleet saturates: throughput falls from
+\N{packdist.read16_k}k at c16 to \N{packdist.read64_k}k while p99 rises to \N{packdist.read64_p99}~\us,
+whereas the native hosts continue to scale. Packing removes the capacity miss, not the per-call remote path
+or the c64 saturation.
+
+\begin{table}[H]\centering\footnotesize\fitinput{tab-packdist.tex}
+\caption{Completed distributed 1~KiB pack window: one coordinator and five owners, page-cache tier, six
+hosts. Fill \N{packdist.fill_k}k writes/s; reopen \N{rd.packdist.reopen_min}--\N{rd.packdist.reopen_max}~s;
+owner hit ratio (1 $-$ owner SSD read bytes / requested value bytes) is \N{packdist.hit_min} on all four
+read rows; owner cache residency \N{packdist.residency_gb}~GB across five owners
+(\N{packdist.residency_owner_gb}~GB per owner); canonical write footprint \N{packdist.footprint_exact}~B per
+value byte. Coordinator cache is 1~GiB for rows labelled 1~GiB and off for \texttt{(off)}; the off/on
+difference is \N{packdist.read16_cache_pct}\% at c16 and \N{packdist.read64_cache_pct}\% at c64 (one
+repetition). Times in \us; reopen in s.}
+\label{tab:packdist}
+\end{table}
+
+\begin{figure}[tbp]\centering
+\includegraphics[width=\linewidth]{figures/packing.pdf}
+\caption{Frame packing in the 349--360~GB 1~KiB regime. (a) Read throughput against callers: the packed
+fleet (stars, c16 and c64) against the unpacked fleet and the native \texttt{-16} and \texttt{-48} hosts;
+open stars are the coordinator-cache-off rows. (b) Owner write footprint in bytes per value byte: unpacked
+\N{rd.par.write_ratio_lo} against packed \N{packdist.footprint_exact}. (c) Owner cache residency: the
+unpacked fleet fits \N{par.fits_pct}\% of its per-owner footprint, while the packed fleet serves every read
+from the owner page cache (hit ratio \N{packdist.hit}); the packed read-c16 p50 is
+\N{packdist.read16_p50}~\us\ against \N{par.p50_read1k_c16}~\us\ unpacked.}
+\label{fig:packing}
+\end{figure}
+
+\textbf{Rehearsal and native pack-off rows.} In the two-host rehearsal (one coordinator/client host and one
+owner host, \texttt{z4m-highmem-16}, page-cache tier, 64~B values), \N{packrun.cycles} cycles of about 5M
+values each performed a fill, close and reopen. The owner device received
+\N{rd.packrun.owner_device_gb}~GB (\N{rd.packrun.owner_bpb}~B/B) for \N{rd.packrun.values_mb}~MB of values,
+against the \N{rd.pack.lease_off_64} bytes per payload byte that the unpacked block layout leases at 64~B;
+the coordinator device received \N{rd.packrun.coord_device_gb}~GB (\N{rd.packrun.coord_bpb}~B/B). The owner
 device served \N{packrun.owner_reads} reads, owner \texttt{Cached} stayed at
 \N{rd.packrun.cached_start_kb}--\N{rd.packrun.cached_end_kb}~kB across the write-only cycles, and native and
 distributed digests were equal. Fill rate rose from \N{rd.packrun.fill_first_k}k to
-\N{rd.packrun.fill_last_k}k values/s across cycles; reopen was \N{rd.packrun.reopen_first}~s in the first cycle
-and \N{rd.packrun.reopen_last}~s by the third.
+\N{rd.packrun.fill_last_k}k values/s across cycles; reopen was \N{rd.packrun.reopen_first}~s in the first
+cycle and \N{rd.packrun.reopen_last}~s by the third (Table~\ref{tab:packrun}).
 
 The final native pack window provides the 4~KiB pack-off baseline on one \texttt{z4m-highmem-16}: fill
 \N{packnat.fill_4k_k}k entries/s, reopen \N{packnat.reopen_4k_min}--\N{packnat.reopen_4k_max}~s across rows,
@@ -320,17 +392,11 @@ read c64 \N{packnat.read4k_c64_k}k ops/s (p50/p99 \N{packnat.read4k_c64_p50}/
 (\N{packnat.mix4k_c16_p50}/\N{packnat.mix4k_c16_p99}~\us). Owner cache residency is
 \N{packnat.cache_4k_min}--\N{packnat.cache_4k_max}~GB with a 0.00 read hit ratio, and the canonical owner
 footprint is \N{packnat.footprint_4k}~B per value byte. These rows are pack off: they establish the 4~KiB
-native baseline, not a packing gain. An extra unplanned 16~KiB native cell, outside the reviewed drop set,
-measured fill \N{packnat.fill_16k_k}k entries/s and read c64 \N{packnat.read16k_c64_k}k ops/s; it is listed
-separately in Table~\ref{tab:packnative}.
-
-The five-owner 1~KiB packed fill stopped at \N{rd.packrun.dist_writes_m}M writes in
-\N{rd.packrun.dist_elapsed_s}~s at \N{rd.packrun.dist_fill_rate_k}k writes/s, about half of the planned
-entries, before the fill completed; the distributed pack campaign recorded zero measured rows, so no
-distributed 4~KiB, coordinator-cache OFF/ON or read/overwrite rows are reported. The 1~KiB block-layout
-baseline remains the 349--360~GB regime of Section~\ref{sec:parallel};
-these pack rows add the direct device-byte effect and the fill-rate observation, and do not replace that
-service-cost comparison.
+native baseline, not a packing gain, and they are not a matched baseline for the 1~KiB packed rows because
+both value size and packing state differ. An extra unplanned 16~KiB native cell, outside the reviewed drop
+set, measured fill \N{packnat.fill_16k_k}k entries/s and read c64 \N{packnat.read16k_c64_k}k ops/s; it is
+listed separately in Table~\ref{tab:packnative}. No 4~KiB or 16~KiB packed distributed rows and no packed
+mix50 rows were measured.
 
 \begin{table}[H]\centering\footnotesize
 \begin{tabular}{L{.20\linewidth}L{.45\linewidth}L{.27\linewidth}}
@@ -344,15 +410,15 @@ Rehearsal residency and correctness & Owner page cache; native vs distributed di
 Owner \texttt{Cached} \N{rd.packrun.cached_start_kb}$\rightarrow$\N{rd.packrun.cached_end_kb}~kB;
 digests equal; fill \N{rd.packrun.fill_first_k}k$\rightarrow$\N{rd.packrun.fill_last_k}k values/s;
 reopen \N{rd.packrun.reopen_first}$\rightarrow$\N{rd.packrun.reopen_last}~s. \\
-Five-owner 1~KiB fill & 1 coordinator + 5 owners, 1~KiB, pack, page-cache tier &
-\N{rd.packrun.dist_writes_m}M writes (\N{packrun.dist_writes}) in \N{rd.packrun.dist_elapsed_s}~s;
-\N{rd.packrun.dist_fill_rate_k}k writes/s; aborted before completion; no workload or coordinator-cache rows. \\
+Five-owner 1~KiB fill (completed) & 1 coordinator + 5 owners, 1~KiB, pack, page-cache tier &
+340.9M entries at \N{packdist.fill_k}k writes/s; reopen \N{rd.packdist.reopen_min}--\N{rd.packdist.reopen_max}~s;
+five workload rows in Table~\ref{tab:packdist}. \\
 \bottomrule
 \end{tabular}
 \caption{Measured packing rows. The rehearsal footprint is against the unpacked block layout of
-Section~\ref{sec:mech}, over three write-only cycles; the five-owner fill aborted before the workload and
-coordinator-cache rows. Packing reduces owner device bytes per value byte by an order of magnitude at 64~B
-and leaves reopen and correctness intact.}
+Section~\ref{sec:mech}, over three write-only cycles; the five-owner fill completed and its workload rows
+are in Table~\ref{tab:packdist}. Packing reduces owner device bytes per value byte by an order of magnitude
+at 64~B and leaves reopen and correctness intact.}
 \label{tab:packrun}
 \end{table}
 
@@ -363,7 +429,8 @@ the reviewed pack window; the 16~KiB rows are extra measured rows outside the re
 \N{packnat.cache_4k_min}--\N{packnat.cache_4k_max}~GB at 4~KiB and
 \N{packnat.cache_16k_min}--\N{packnat.cache_16k_max}~GB at 16~KiB; the 4~KiB read hit ratio is 0.00 and the
 canonical owner footprint is \N{packnat.footprint_4k}~B per value byte (16~KiB: \N{packnat.footprint_16k}~B
-per value byte). Times are in \us and reopen in s. These rows are pack off and form the 4~KiB baseline.}
+per value byte). Times are in \us and reopen in s. These rows are pack off and form the 4~KiB baseline; no
+4~KiB or 16~KiB pack-on rows were measured.}
 \label{tab:packnative}
 \end{table}
 

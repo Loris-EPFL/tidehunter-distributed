@@ -2127,8 +2127,9 @@ Cells:
   answers equal.
 
 Headline: owner device +3.3506 GB for 967.68 MB of values over the three
-fills = **3.46 owner-SSD bytes per value byte** (240 B packed frame at
-64 B); coordinator device +2.1723 GB = 2.25 B/B; owner device reads 0.
+fills = **3.46 owner-SSD bytes per value byte** (device delta over three
+write-only cycles, no read pass; agrees with the 240 B packed frame at 64 B,
+3.75 per entry, minus page-tail rounding); coordinator device +2.1723 GB = 2.25 B/B; owner device reads 0.
 Owner `Cached` 903,588 → 905,296 kB (0.86 GiB, flat, write-only case);
 coordinator `Cached` 1,503,584 → 4,664,112 kB during the fills and 14.1 GB
 peak in the digest case. Kernel launcher and both case labels, both hosts,
@@ -2145,3 +2146,169 @@ Main approved the drop; ParallelHarness re-emits with
 `forced_drops ["dist-16k"]` (projects 2.1612 h, 2 cases, 12 workloads).
 The 16 KiB distributed fill is therefore absent from the distributed
 window by the fill-rate rule, not by a failure.
+
+### Parallel-pack set 3 (8ec187f2): distributed aborts, native 2/2
+
+Set `/home/hybr1d/th/fc/launch-pack-final3`, checkout
+`/home/hybr1d/th/laptop/parallel-pack-8ec` detached at `8ec187f2`, package
+`package-pack-8ec1` (receipt `720fee52…`, binary `ef8f7d97…`, tree
+`ad4cb496…`). #353 makes `admit_window_budget` pass the spec's own drops to
+`plan()`; that was verified offline before the reseal and CHECK PASS at
+spent 329.64 for all three GOs.
+
+**Distributed `02-fair_parallelpack_dist` (fleet `bench-4da0b12d8876484d`,
+6 hosts, 5 owners, 23:04-23:53Z) FAILED**, 0 measured rows. Case 1
+(`PPD-paper-dist-1024-pack-r0`, 1 KiB pack) filled 179,575,914 of
+340,909,090 writes in 1,798 s = **99,870 writes/s** (5 owners), then at
+~23:45:30 owner 3 (partition 3) began a graceful shutdown: client
+`write core requires recovery; first causal failure: owner=Some(3) ...
+stage=leased_adoption: owner closed the session: owner node is shutting
+down` at sequence 180,033,286. The harness stopped the units at
+23:47:26-31; owners 0,1,2,4 answered, owner 3 did not, so the case ended
+`InfrastructureError: Tidehunter exact unit cleanup incomplete:
+TimeoutError('terminal response missing before deadline; operation outcome
+unknown')` and the campaign stopped on `max_failed_cases`. Kernel patterns
+0; per-host kernel counts are `null` so they are not evidence. Owner 3's
+journal is not in any artifact (its cell dir holds only case_telemetry and
+tide_start, no tide_stop). Mechanism per Main: the listener sets its
+shutdown flag when any session worker thread exits (`listener.rs:57-60,136`),
+so a session worker on owner 3 exited; PackDiag is adding owner-log
+collection. Teardown `cleanup_verified: true`, instances deleted
+23:49:59-23:52:14Z, lease empty. Spend 16,444.730 host-s = **USD 15.015**.
+
+**Native `03-fair_parallelpack_native` (fleet `bench-7fbc0a583b6f41ff`, one
+host, 23:54:33Z-00:39:32Z) COMPLETE**, 2/2 cases, receipt `completed`,
+kernel all 0, teardown clean, spend 2,596.068 host-s = **USD 2.370**.
+Pinned to the distributed run's qualification receipt `e8e5954d…`
+(runtime `73d686d1`, two evidence objects); no `full-result.json` existed
+because that campaign failed, so the reference came from the run's
+`state.json` `qualification_receipt`, which is the same object.
+
+Rows (paper client, pack OFF, single host; ops/s, p50/p99/p999 µs):
+| size | workload | ops/s | p50 | p99 | p999 |
+|---|---|---|---|---|---|
+| 4 KiB | read-c1 | 15,721 | 77 | 95 | 219 |
+| 4 KiB | read-c16 | 239,978 | 79 | 112 | 154 |
+| 4 KiB | read-c64 | 790,807 | 89 | 151 | 203 |
+| 4 KiB | write-c64 | 265,661 | 173 | 1,236 | 3,047 |
+| 4 KiB | mix50-c16 | 339,790 | 14 | 152 | 550 |
+| 16 KiB | read-c1 | 13,587 | 86 | 105 | 117 |
+| 16 KiB | read-c16 | 203,170 | 91 | 138 | 174 |
+| 16 KiB | read-c64 | 480,896 | 136 | 330 | 492 |
+| 16 KiB | write-c64 | 79,287 | 30 | 48,639 | 81,519 |
+| 16 KiB | mix50-c16 | 133,338 | 28 | 187 | 25,679 |
+
+Fill 265,251/s at 4 KiB and 74,411/s at 16 KiB; reopen 68.1 s and 12.6 s.
+Owner (single host) page-cache residency 105.8-114.6 GiB at 4 KiB and
+110.4-118.5 GiB at 16 KiB; owner hit ratio 0.00 at 4 KiB (360 GB dataset,
+112 GiB cache) and 0.14-0.16 at 16 KiB; served bytes 0 and 28.5/75.9 GB.
+Owner footprint: the per-row field `owner_footprint_bytes_per_value_byte`
+is 1.012 (4 KiB) and 1.015 (16 KiB). The case-wide device deltas are 1.337
+and 1.427 (477.63 GB written for 357.21 GB of values at 4 KiB; 512.73 GB for
+359.30 GB at 16 KiB); they span fill, reopen, the write-c64 overwrite pass
+and snapshots, so they are not the fill footprint and are not comparable
+with the pack pairs' per-row figures. Device reads 1,568.7 GB and
+933.5 GB.
+
+**Launch-set defect: the runtime matrix ignored the drops.** Both windows'
+`results/matrix.json` hold the undropped job list (dist 4 jobs:
+1 KiB pack, 4 KiB pack, 16 KiB pack, 4 KiB pack-off; native 2 jobs: 4 KiB
+and 16 KiB) and `_canonical(jobs) != spec.matrix_sha256` (verified with the
+launch checkout). Consequences: the native window ran the 16 KiB case the
+plan dropped (extra 2 rows beyond the plan, ~USD 0.9) and, had the
+distributed window not aborted, it would have run the 16 KiB fill and the
+4 KiB pack-off fill, defeating the `dist-16k` fill-rate drop and overrunning
+the 2.5 h reservation. The rows above for 16 KiB are labelled extra.
+
+Reports regenerated offline on the desktop with the merged code
+(`cloud_campaign.report` -> `paper_campaign.report`):
+`out-pack-final3/03-fair_parallelpack_native/results/paper-report.json` and
+`comparison.csv` (10 rows), and the same pair for the distributed window
+(0 rows, 4 planned, the abort recorded in `failures`). The tool writes no
+files for paper windows, so the CSV is derived from its returned row set.
+
+Final campaign spend: 329.64 + 15.015 + 2.370 = **USD 347.03** of the 400
+cap. All three pack GOs DRAFT; no bench instance/disk/policy; lease
+`{"runs":{}}`; `skiplist-experiments` TERMINATED and untouched.
+
+### Trimmed 1 KiB pack window: refused at case admission
+
+Set `/home/hybr1d/th/fc/launch-pack-trim` (checkout
+`/home/hybr1d/th/laptop/parallel-pack-trim` at `473f2b3d`, package
+`package-pack-trim` manifest `debeeade…`, binary `892749f2…`). The 02 GO
+(one case, 1 KiB pack, 5 rows, ceiling USD 48.34, spent 347.03, CHECK PASS)
+launched at 01:05:44Z as unit `fair-pack-dist-trim`, fleet
+`bench-7362e5824e124514` (6 hosts, deadline 03:05Z).
+
+The single case `PPD-paper-dist-1024-pack-r0-8274e77c9e54aa370b93` was
+refused in the guest before any fill: `ValueError: fair cell differs from
+the reviewed fair fleet` from `fair_campaign.admit_reviewed_case`
+(`fair_campaign.py:2332`) via `cloud_campaign.validate_focused_job` ->
+`active_owner_count` (`cloud_campaign.py:200`) and
+`paper_campaign.run_case` (`:1897`). The campaign stopped at 01:23:01Z with
+`SafetyError: failed cases exceed max_failed_cases`; guest receipt
+`incomplete`, `monitoring_complete: true`, zero rows.
+
+Cause: the trim changes the case's workload list and case id, but the
+reviewed fleet in `parallel_pack_campaign` still holds the untrimmed cell,
+so the reviewed-cell check refuses it. A trimmed window therefore needs a
+reviewed cell in the profile (new selection/matrix, resealed) or an
+`admit_reviewed_case` that admits the window's emitted spec - the same
+family as the #353 fix, one layer deeper. No fill ran, so no I/O or engine
+behaviour was exercised.
+
+Teardown `cleanup_verified: true`; no bench instance/disk/policy; lease
+`{"runs":{}}`; unit inactive; both remaining GOs DRAFT. Spend 4,635.869
+host-s = **USD 4.233** (boot and headroom only); cumulative
+347.03 + 4.233 = **USD 351.26** of 400.
+
+### Trimmed 1 KiB pack distributed window: 1/1 complete
+
+Set `/home/hybr1d/th/fc/launch-pack-trim2` (checkout
+`/home/hybr1d/th/laptop/parallel-pack-trim2` at `7778b236`, package
+`package-pack-trim2` manifest `5ec3d7ea…`, binary `e8240cba…`). Before
+launching, the guest-side dry admission (`controller_matrix`, job count,
+matrix digest, `validate_case_job` per job) passed on 02 and 03 with one
+job each, and `op-window.sh spend/check` passed at spent 351.26 (ceiling
+48.34, gate 399.60).
+
+Window `02-fair_parallelpack_dist` (unit `fair-pack-dist-trim2`, fleet
+`bench-8f8d01a5a17d46e9`, 6 hosts, 5 owners, 1 case, 2 h reservation,
+01:39-03:03Z) COMPLETE 1/1: case
+`PPD-paper-dist-1024-pack-r0-8274e77c9e54aa370b93` `status completed`,
+receipt `completed`, `monitoring_complete: true`, analysis_classifications
+empty, five rows, kernel launcher and case labels all seven patterns 0.
+The runtime matrix carried one job (3 workloads plus 2 cache-off
+workloads), so the previous matrix defect is gone.
+
+Fill 340,909,090 × 1 KiB in 48.6 min = **117,330 writes/s** (5 owners);
+reopen 1.95-2.01 s. Rows (ops/s, p50/p99/p999 µs, owner hit, coordinator
+cache):
+| workload | callers | ops/s | p50 | p99 | p999 | hit | coord cache |
+|---|---|---|---|---|---|---|---|
+| read-c16 | 16 | 323,219 | 45 | 82 | 114 | 1.00 | 1 GiB |
+| read-c64 | 64 | 261,513 | 140 | 1,367 | 2,393 | 1.00 | 1 GiB |
+| read-c16-cacheoff | 16 | 338,823 | 43 | 79 | 106 | 1.00 | off |
+| read-c64-cacheoff | 64 | 267,800 | 132 | 1,386 | 2,458 | 1.00 | off |
+| write-c64 | 64 | 231,930 | 257 | 574 | 905 | - | 1 GiB |
+
+Owner footprint `owner_footprint_bytes_per_value_byte` is reported only on
+write-c64 (1.159); it is null on the four read rows. Owner cache residency
+417.76 GB on every row (5 owners at ~83.5 GB each, the 360 GB dataset
+resident), with `owner_read_bytes` 0 and `owner_hit_ratio` 1.00: every read
+is served from the owner page cache. Served bytes are the bytes each 60 s
+row served: 19.86 / 16.07 GB with the coordinator cache on and 20.82 /
+16.45 GB with it off. "Cache off" is the coordinator's 1 GiB explicit read
+cache (coordinator_cache_bytes 1 GiB vs 0); the owner page cache is
+unchanged. The c16 (+4.6%) and c64 (+2.4%) difference between off and on is
+within a few percent and is not a measured effect: label it noise or
+coordinator overhead.
+
+Teardown `cleanup_verified: true`, no bench instance/disk/policy, lease
+`{"runs":{}}`, all GOs DRAFT. Spend 28,248.691 host-s = **USD 25.793**.
+Cumulative 351.26 + 25.793 = **USD 377.05** of 400. The 03 native GO was
+not launched (399.60 + 10.08 would exceed the cap).
+
+Report regenerated offline on the desktop with the 7778b236 tree
+(`cloud_campaign.report`): `out-pack-trim2/02-fair_parallelpack_dist/results/paper-report.json`
+and `comparison.csv` (5 rows).

@@ -4,7 +4,7 @@ a coordinator holds the index and orders writes, while storage owners hold Value
 over kernel NVMe-oF/RDMA. We compare both deployments under equal per-role memory caps and the same
 page-cache acknowledgement contract (no \texttt{fsync}).
 
-Four findings follow. (i) At one caller native is \N{rd.q1.read_ratio_min}--\N{rd.q1.read_ratio_max}$\times$
+Five findings follow. (i) At one caller native is \N{rd.q1.read_ratio_min}--\N{rd.q1.read_ratio_max}$\times$
 faster on reads and \N{rd.q1.put_ratio_min}--\N{rd.q1.put_ratio_max}$\times$ on puts; distributed reads take
 \N{rd.q1.dist_read_p50_min}--\N{rd.q1.dist_read_p50_max}~\us\ against
 \N{rd.q1.nat_read_p50_min}--\N{rd.q1.nat_read_p50_max}~\us\ native. (ii) At 16 calls in flight native
@@ -14,12 +14,19 @@ reaches \N{rd.fix.q2_nat_read_800_k}k reads/s against \N{rd.fix.q2_1o_800_k}k at
 349--360~GB the fleet beats one \texttt{-16} host on five 64~KiB points but never per host, while one
 \texttt{-48} host wins 17 of 19; the 1~KiB read plateaus because the 4~KiB layout leaves only
 \N{par.fits_pct}\% of a \N{rd.par.owner_total_gb}~GB owner footprint cacheable in a
-\N{rd.par.owner_cap_gb}~GB cache. (iv) Sui replay is \N{rd.q6.ratio_min}--\N{rd.q6.ratio_max}$\times$ faster
-native with serial gets and \N{rd.fix.q6r_c8_ratio}$\times$ with concurrent dispatch; a partial five-owner
-packed fill sustained \N{rd.packrun.dist_fill_rate_k}k writes/s before aborting, and distributed writes
-have the lowest write p99 among the distributed stores under page-cache acknowledgement (the other
-stores acknowledge after fsync or a commit wait). Distribution pays for large values, data beyond one
-host's cache and aggregate write bandwidth; it loses for small values and serial calls.
+\N{rd.par.owner_cap_gb}~GB cache. (iv) Frame packing removes that footprint limit: in the same 1~KiB
+regime the five-owner packed fleet stores \N{packdist.footprint_bpb}~B per value byte against
+\N{rd.par.write_ratio_lo}~B unpacked, serves every read from the owner page cache (hit ratio
+\N{packdist.hit}), and raises read throughput \N{packdist.read16_gain}$\times$ at c16 to
+\N{packdist.read16_k}k ops/s and \N{packdist.read64_gain}$\times$ at c64 to \N{packdist.read64_k}k. It
+beats one \texttt{-16} host per operation at c16 (\N{packdist.read16_vs_nat16}$\times$) but not at c64
+(\N{packdist.read64_vs_nat16}$\times$) or per host, and fills at \N{packdist.fill_k}k writes/s. (v) Sui
+replay is \N{rd.q6.ratio_min}--\N{rd.q6.ratio_max}$\times$ faster native with serial gets and
+\N{rd.fix.q6r_c8_ratio}$\times$ with concurrent dispatch, and distributed writes have the lowest write p99
+among the distributed stores under page-cache acknowledgement (the other stores acknowledge after fsync or
+a commit wait). Distribution pays for large values, data beyond one host's cache and aggregate write
+bandwidth; packing is the lever for small values, while the per-call remote path and fleet saturation at
+high caller counts set the remaining gap.
 
 \section{Introduction}\label{sec:intro}
 Distributed storage usually trades a network round trip for capacity or bandwidth. Whether that trade is
@@ -69,8 +76,13 @@ scalar reads but hurts \texttt{get\_many}; publication helps high-caller through
 packing removes 4~KiB padding at the cost of page rewrites.
 \item \textbf{Scale-out conditions and positioning.} At 349--360~GB the fleet wins only where aggregate
 owner caches or write paths serve data that one host cannot, and the 1~KiB plateau follows from
-owner-footprint inflation by the 4~KiB block layout. Sui mainnet replay and a contract-labelled
-comparison with seven key-value stores place the engine relative to native and external systems.
+owner-footprint inflation by the 4~KiB block layout. In the same regime, frame packing makes the five-owner
+1~KiB dataset resident (\N{packdist.footprint_bpb} against \N{rd.par.write_ratio_lo}~B per value byte;
+owner hit ratio \N{packdist.hit}) and raises distributed reads \N{packdist.read16_gain}$\times$ at c16 and
+\N{packdist.read64_gain}$\times$ at c64, beating one \texttt{-16} host per operation at c16
+(\N{packdist.read16_vs_nat16}$\times$) but not at c64 (\N{packdist.read64_vs_nat16}$\times$) or per host.
+Sui mainnet replay and a contract-labelled comparison with seven key-value stores place the engine relative
+to native and external systems.
 \end{enumerate}
 
 The rest of the report is organized as follows. Section~\ref{sec:background} describes the Tidehunter

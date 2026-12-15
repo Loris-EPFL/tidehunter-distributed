@@ -8,7 +8,7 @@
   },
   "inputs": {
     "evidence/CAMPAIGN-LOG.md": {
-      "sha256": "3f5d7ae3e421e051fb23f3dc22a519ac7be1cc1d5f101aeca5e2617bc3c7b715"
+      "sha256": "837f04e428f11a39b051845adaad50f5e806178ce2fc3dd4f04cd7c2ccfe158e"
     },
     "evidence/GAPS.md": {
       "sha256": "c34f72e74b6a7ccbbf30305abcd2c5cdaa8def535f1e47f15589e9075cbf31d1"
@@ -56,11 +56,14 @@
     "evidence/gcp-kv-comparison-2026-11-03-setup.json": {
       "sha256": "b9647dd7ccfc4e02a062e8cf011b693c39a43d4f442b553faa427bae50c07720"
     },
-    "evidence/pack-dist-1k-fill-phase-rate.jsonl": {
-      "sha256": "545d7e9b7e36194983f2c7906d457f136f507233a203962747291c1590775e36"
+    "evidence/pack-dist-case-checkpoint.json": {
+      "sha256": "4626e9d662a42338e64d081bf904c49912eab1512c39dd1217f86a935e947a70"
+    },
+    "evidence/pack-dist-comparison.csv": {
+      "sha256": "9e5c7fbbdf5ac300669efc6a7a5214a62e34535962d2058749013e9a8fa47877"
     },
     "evidence/pack-dist-report.json": {
-      "sha256": "42226a0b248ae65974c1081a903f41ec147443425b5f88ba27c551d3e44c2943"
+      "sha256": "2b09fb724c0e6fa558b7ada5bc19cc131dcde1de239fe8fe464efe5ea1bb1c7c"
     },
     "evidence/pack-native-comparison.csv": {
       "sha256": "d5cc3fcafb1b0ebe3f49318bb30217662fc27f93a0c266cfb1fbf05c245e4b12"
@@ -163,8 +166,8 @@
     "owner-q6.csv": {
       "sha256": "2a3603c2508233f2ae150ddf266a74495344996a8f85b81d9297c0d4dc863547"
     },
-    "pack-dist-fill.csv": {
-      "sha256": "3cffc9ecfbede6d482ecf3ffc36937639ac529d565e6085059222a62e95edbbd"
+    "pack-dist.csv": {
+      "sha256": "418c06e8609cd0f183580692c8244749c0abd55f7870e97d37a733e77bd29c9f"
     },
     "pack-native.csv": {
       "sha256": "da572aeea4e527b1d98293cfd9fd7d33731a938f1781c360598c76a854e2e55f"

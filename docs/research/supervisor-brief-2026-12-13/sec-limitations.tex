@@ -14,7 +14,8 @@ its rates are lower bounds.
 three repetitions paired with the distributed cells. The mechanism study has three repetitions per cell
 except the 16-caller polling and c16 publication pairs, which are one repetition; its kernel floors use r1/r2,
 with r0 from another package revision. The parallel regime has one repetition per point except the 1~KiB read
-c16/c64 cells, which have three; its 64~KiB c1/c16 read ratios are provisional. Quantiles are exact
+c16/c64 cells, which have three; its 64~KiB c1/c16 read ratios are provisional. The packed 1~KiB distributed
+window has one repetition per row. Quantiles are exact
 nearest-rank order statistics from each case's samples, not pooled across repetitions, and no confidence
 intervals are reported. Spreads are minimum--maximum and relative spread where three repetitions exist; a
 single-repetition difference below about 7\% against a \texttt{-16} host is not resolvable. Absence of an error
@@ -26,11 +27,16 @@ WAL segments). The report makes no durability guarantee across power loss, no fa
 NAND-service measurement. External stores in the comparison have different contracts as listed in
 Table~\ref{tab:stores}; the table is a contract-labelled comparison, not a durability-equivalent ranking.
 Packing is valid only in this tier and above one caller is measured only in open loop; packing at 8~KiB with
-cold caches and 16 callers is unmeasured. The final native 4~KiB rows are pack off (a baseline, not a packing
-gain), and the distributed pack window aborted with zero measured rows; its 1~KiB fill is partial and the
-16~KiB native rows are extra, outside the reviewed drop set. The p999 estimates in the parallel and
-packing tables rest on about 1,000 samples and change sign between arms; they are reported for
-completeness and are not used for comparative claims. The exported \texttt{frame\_members\_mean} and derived values-per-frame
+cold caches and 16 callers is unmeasured. The distributed packed window covers one 1~KiB configuration (five
+owners, read c16/c64, coordinator cache off/on, write c64) with one repetition; 4~KiB and 16~KiB packed
+distributed rows and packed mix50 rows were not measured. The final native 4~KiB rows are pack off (a
+baseline, not a packing gain), the 16~KiB native rows are extra and outside the reviewed drop set, and they
+are not a matched baseline for the 1~KiB packed rows because both value size and packing state differ. The
+coordinator-cache off/on difference is within a few percent in one repetition and is not treated as an
+effect; the owner page cache is unchanged (owner hit ratio \N{packdist.hit_min} on all four read rows). The
+owner footprint \N{packdist.footprint_exact}~B per value byte is reported on write-c64 only and is null on
+the read rows. The p999 estimates in the mechanism packing pairs rest on about 1,000 samples and change
+sign between arms; they are reported for completeness and are not used for comparative claims. The exported \texttt{frame\_members\_mean} and derived values-per-frame
 column are corrupted by double sampling per packed frame; this report does not use them. Lease, namespace,
 SSD, peak and overlap counters are unaffected. The 1~KiB distributed miss of \N{par.cap_miss} rests on one
 4~KiB read per miss inferred from the block layout; the cell has no per-miss read counter. A per-owner-request

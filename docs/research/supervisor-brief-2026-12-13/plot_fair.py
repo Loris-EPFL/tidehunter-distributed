@@ -426,6 +426,86 @@ ax.set_title('(b) Owner cache residency', fontsize=9)
 save(fig, 'footprint.pdf', {
     'data/par-footprint.csv': hash_file(DATA / 'par-footprint.csv')})
 
+# =================================================================== packing
+pdr = {r['workload']: r for r in rows('pack-dist.csv')}
+fig, axes = plt.subplots(1, 3, figsize=(7.15, 2.85), layout='constrained',
+                         gridspec_kw={'width_ratios': [1.55, 1, 1]})
+ax = axes[0]
+for col, label, color, marker in (
+        ('dist', 'fleet (1+5), unpacked', DIST[1], 's'),
+        ('nat16', 'native -16', NATIVE, 'o'),
+        ('nat48', 'native -48', D48, '^')):
+    by_c = {}
+    for base in ('read-c1', 'read-c4', 'read-c16', 'read-c64', 'read-c256'):
+        vals = [f(r, col) for r in group(l1, base)]
+        if not vals:
+            continue
+        by_c[int(group(l1, base)[0]['c'])] = sum(vals) / len(vals)
+    xs = sorted(by_c)
+    ax.plot(xs, [by_c[c] for c in xs], marker=marker, ms=3.0, lw=1.0,
+            color=color, label=label)
+p16, p64 = pdr['read-c16'], pdr['read-c64']
+ax.plot([16, 64], [f(p16, 'ops_per_second'), f(p64, 'ops_per_second')],
+        marker='*', ms=8.0, lw=1.2, ls=':', color='#c0392b',
+        label='fleet (1+5), packed')
+for w in ('read-c16-cacheoff', 'read-c64-cacheoff'):
+    r = pdr[w]
+    ax.plot([int(r['callers'])], [f(r, 'ops_per_second')], marker='*', ms=7.0,
+            mfc='white', mec='#c0392b', mew=1.0, ls='')
+unp16 = next(f(r, 'dist') for r in l1 if r['workload'] == 'read-c16')
+unp64 = next(f(r, 'dist') for r in l1 if r['workload'] == 'read-c64')
+ax.annotate('%.1fx' % (f(p16, 'ops_per_second') / unp16),
+            xy=(16, f(p16, 'ops_per_second')), xytext=(9.0, 4.4e5),
+            fontsize=7.2, arrowprops=dict(arrowstyle='-', lw=.5, color='#555555'))
+ax.annotate('%.1fx' % (f(p64, 'ops_per_second') / unp64),
+            xy=(64, f(p64, 'ops_per_second')), xytext=(110, 4.4e5),
+            fontsize=7.2, arrowprops=dict(arrowstyle='-', lw=.5, color='#555555'))
+ax.set_xscale('log', base=2)
+ax.set_yscale('log')
+ax.set_xlim(0.8, 320)
+ax.set_ylim(3e3, 6e6)
+ax.set_xticks([1, 4, 16, 64, 256])
+ax.set_xticklabels(['1', '4', '16', '64', '256'])
+ax.xaxis.set_minor_locator(NullLocator())
+ax.xaxis.set_major_formatter(ScalarFormatter())
+ax.yaxis.set_major_locator(FixedLocator([5e3, 1e4, 5e4, 1e5, 5e5, 1e6, 5e6]))
+ax.yaxis.set_minor_locator(NullLocator())
+ax.yaxis.set_major_formatter(FuncFormatter(yfmt))
+ax.set_ylabel('ops/s')
+ax.set_xlabel('Callers', labelpad=1)
+ax.set_title('(a) 1 KiB read throughput', fontsize=9)
+ax.legend(frameon=False, loc='lower right', fontsize=7.2)
+
+ax = axes[1]
+vals = [f(foot, 'write_ratio_lo'), f(pdr['write-c64'], 'owner_footprint_bpb')]
+ax.bar([0, 1], vals, color=['#c0392b', DIST[1]], width=.58)
+for x, v in enumerate(vals):
+    ax.text(x, v + .1, '%.2f' % v, ha='center', fontsize=7.2)
+ax.set_xticks([0, 1])
+ax.set_xticklabels(['unpacked', 'packed'])
+ax.set_ylim(0, 3.6)
+ax.set_ylabel('B per value byte')
+ax.set_title('(b) Owner footprint', fontsize=9)
+
+ax = axes[2]
+pct = [f(foot, 'fits_pct'), 100.0]
+ax.bar([0, 1], pct, color=['#c0392b', DIST[1]], width=.58)
+for x, v in enumerate(pct):
+    ax.text(x, v / 2, '%.0f%%' % v, ha='center', va='center',
+            color='white', fontsize=7.5)
+ax.text(1, 108, 'hit %.2f' % f(p16, 'owner_hit_ratio'),
+        ha='center', fontsize=7.0)
+ax.set_xticks([0, 1])
+ax.set_xticklabels(['unpacked', 'packed'])
+ax.set_ylim(0, 122)
+ax.set_xlim(-0.75, 1.75)
+ax.set_ylabel('Resident / hit share (%)')
+ax.set_title('(c) Owner cache residency', fontsize=9)
+save(fig, 'packing.pdf', {
+    'data/pack-dist.csv': hash_file(DATA / 'pack-dist.csv'),
+    'data/par-load-1k.csv': hash_file(DATA / 'par-load-1k.csv'),
+    'data/par-footprint.csv': hash_file(DATA / 'par-footprint.csv')})
+
 # =============================================================== cross-store
 x1 = rows('cross-1kib.csv')
 x1map = {(r['store'], r['profile']): r for r in x1}

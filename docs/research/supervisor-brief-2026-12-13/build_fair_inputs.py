@@ -718,7 +718,7 @@ for idx, line in enumerate(log_lines, 1):
         break
 if head_line is None:
     raise SystemExit('pack rehearsal headline not found in CAMPAIGN-LOG.md')
-joined = '\n'.join(log_lines[head_line - 1:head_line + 3])
+joined = '\n'.join(log_lines[head_line - 1:head_line + 4])
 m_ratio = re.search(r'=[ ]*\*\*([\d.]+) owner-SSD bytes per value byte\*\*', joined)
 m_coord = re.search(r'coordinator device \+([\d.]+) GB = ([\d.]+) B/B', joined)
 m_reads = re.search(r'owner device reads (\d+)', joined)
@@ -741,12 +741,6 @@ write('pack-rehearsal.csv', [
         float(m_coord.group(1)), float(m_coord.group(2)),
         int(m_reads.group(1)), int(m_cache.group(1).replace(',', '')),
         int(m_cache.group(2).replace(',', ''))]])
-fill_lines = (EVIDENCE / 'pack-dist-1k-fill-phase-rate.jsonl').read_text().splitlines()
-last_fill = json.loads(fill_lines[-1])
-write('pack-dist-fill.csv', ['writes', 'elapsed_s', 'writes_per_s'], [[
-    len(fill_lines), last_fill['writes'], last_fill['elapsed_seconds'],
-    last_fill['writes'] / last_fill['elapsed_seconds']]])
-
 # Native 4 KiB and 16 KiB pack-off rows from the final native pack window.
 native_pack = []
 with (EVIDENCE / 'pack-native-comparison.csv').open(newline='') as handle:
@@ -768,6 +762,35 @@ write('pack-native.csv', [
     'p50_us', 'p99_us', 'p999_us', 'reopen_s', 'fill_ops_per_second',
     'owner_hit_ratio', 'owner_footprint_bpb', 'owner_cache_bytes', 'plan'],
     native_pack)
+
+# Completed distributed 1 KiB pack rows with coordinator cache on and off.
+dist_pack = []
+with (EVIDENCE / 'pack-dist-comparison.csv').open(newline='') as handle:
+    for ln, row in enumerate(csv.DictReader(handle), 2):
+        hosts = int(row['hosts'])
+        residency = int(row['owner_cache_residency_bytes'])
+        dist_pack.append([
+            ln, row['case_id'], int(row['value_size']), row['workload'],
+            int(row['callers']), hosts, float(row['ops_per_second']),
+            float(row['per_host_ops_per_second']),
+            float(row['p50_micros']), float(row['p99_micros']),
+            float(row['p999_micros']), float(row['reopen_seconds']),
+            float(row['fill_ops_per_second']),
+            float(row['owner_hit_ratio']) if row['owner_hit_ratio'] else '',
+            float(row['owner_footprint_bytes_per_value_byte'])
+            if row['owner_footprint_bytes_per_value_byte'] else '',
+            float(row['owner_cache_served_bytes'])
+            if row['owner_cache_served_bytes'] else '',
+            residency,
+            residency / (hosts - 1) / 1e9,
+            int(row['coordinator_cache_bytes'])
+            if row['coordinator_cache_bytes'] else ''])
+write('pack-dist.csv', [
+    'case_id', 'value_size', 'workload', 'callers', 'hosts', 'ops_per_second',
+    'per_host_ops_per_second', 'p50_us', 'p99_us', 'p999_us', 'reopen_s',
+    'fill_ops_per_second', 'owner_hit_ratio', 'owner_footprint_bpb',
+    'owner_cache_served_bytes', 'owner_cache_residency_bytes',
+    'owner_residency_per_owner_gb', 'coordinator_cache_bytes'], dist_pack)
 
 manifest = {
     'inputs': {
@@ -793,10 +816,11 @@ manifest = {
          'evidence/CAMPAIGN-LOG.md': {'sha256': digest(EVIDENCE / 'CAMPAIGN-LOG.md')},
          'evidence/pack-rehearsal-lifecycle.json': {'sha256': digest(EVIDENCE / 'pack-rehearsal-lifecycle.json')},
          'evidence/pack-rehearsal-digest.json': {'sha256': digest(EVIDENCE / 'pack-rehearsal-digest.json')},
-         'evidence/pack-dist-1k-fill-phase-rate.jsonl': {'sha256': digest(EVIDENCE / 'pack-dist-1k-fill-phase-rate.jsonl')},
-         'evidence/pack-native-comparison.csv': {'sha256': digest(EVIDENCE / 'pack-native-comparison.csv')},
-         'evidence/pack-native-report.json': {'sha256': digest(EVIDENCE / 'pack-native-report.json')},
-         'evidence/pack-dist-report.json': {'sha256': digest(EVIDENCE / 'pack-dist-report.json')},
+        'evidence/pack-native-comparison.csv': {'sha256': digest(EVIDENCE / 'pack-native-comparison.csv')},
+        'evidence/pack-native-report.json': {'sha256': digest(EVIDENCE / 'pack-native-report.json')},
+        'evidence/pack-dist-comparison.csv': {'sha256': digest(EVIDENCE / 'pack-dist-comparison.csv')},
+        'evidence/pack-dist-report.json': {'sha256': digest(EVIDENCE / 'pack-dist-report.json')},
+        'evidence/pack-dist-case-checkpoint.json': {'sha256': digest(EVIDENCE / 'pack-dist-case-checkpoint.json')},
     },
     'outputs': {p.name: {'sha256': digest(p)} for p in sorted(DATA.glob('*.csv'))},
     'totals': totals,

@@ -909,9 +909,6 @@ PCT('par.read1k_gain_c16_c64', PC,
 PCT('par.read1k_drop_c64_c256', PC,
     SEL({'workload': '1 KiB read c64'}, cols=['dist']),
     SEL({'workload': '1 KiB read c256'}, cols=['dist']), '{:+.1f}')
-RATIO_OF('par.pack_bound', PC,
-    SEL({'workload': '64 KiB read c64'}, cols=['dist']),
-    SEL({'workload': '1 KiB read c64'}, cols=['dist']), '{:.2f}')
 D('par.p50_read1k_c16', PL1, {'workload': 'read-c16'}, None, ['dist_p50'], 'first', '{:.0f}', group=True)
 D('par.p50_read1k_c64', PL1, {'workload': 'read-c64'}, None, ['dist_p50'], 'first', '{:.0f}', group=True)
 D('par.p50_read1k_c256', PL1, {'workload': 'read-c256'}, None, ['dist_p50'], 'first', '{:.0f}', group=True)
@@ -1124,7 +1121,7 @@ for key, base, fmt, scale in (
 
 # ------------------------------------------------------------------ pack rehearsal and fill
 PRF = 'pack-rehearsal.csv'
-PDFILL = 'pack-dist-fill.csv'
+PDIST = 'pack-dist.csv'
 D('packrun.cycles', PRF, None, None, ['cycles'], 'first', '{:.0f}')
 D('packrun.fill_first', PRF, None, None, ['fill_first'], 'first', '{:.1f}', group=True)
 D('packrun.fill_last', PRF, None, None, ['fill_last'], 'first', '{:.1f}', group=True)
@@ -1140,10 +1137,110 @@ D('packrun.coord_bpb', PRF, None, None, ['coord_bpb'], 'first', '{:.2f}')
 D('packrun.owner_reads', PRF, None, None, ['owner_reads'], 'first', '{:.0f}')
 D('packrun.cached_start_kb', PRF, None, None, ['owner_cached_start_kb'], 'first', '{:.0f}', group=True)
 D('packrun.cached_end_kb', PRF, None, None, ['owner_cached_end_kb'], 'first', '{:.0f}', group=True)
-D('packrun.dist_writes', PDFILL, None, None, ['writes'], 'first', '{:.0f}', group=True)
-D('packrun.dist_writes_m', PDFILL, None, None, ['writes'], 'first', '{:.1f}', scale=1e-6)
-D('packrun.dist_elapsed_s', PDFILL, None, None, ['elapsed_s'], 'first', '{:.1f}', group=True)
-D('packrun.dist_fill_rate', PDFILL, None, None, ['writes_per_s'], 'first', '{:.0f}', group=True)
+D('packdist.fill_k', PDIST, {'workload': 'read-c16'}, None,
+  ['fill_ops_per_second'], 'first', '{:.0f}', scale=1e-3)
+D('packdist.reopen_min', PDIST, None, None, ['reopen_s'], 'min', '{:.2f}')
+D('packdist.reopen_max', PDIST, None, None, ['reopen_s'], 'max', '{:.2f}')
+D('packdist.read16_k', PDIST, {'workload': 'read-c16'}, None,
+  ['ops_per_second'], 'first', '{:.0f}', scale=1e-3)
+D('packdist.read16_p50', PDIST, {'workload': 'read-c16'}, None, ['p50_us'], 'first', '{:.0f}', group=True)
+D('packdist.read16_p99', PDIST, {'workload': 'read-c16'}, None, ['p99_us'], 'first', '{:.0f}', group=True)
+D('packdist.read64_k', PDIST, {'workload': 'read-c64'}, None,
+  ['ops_per_second'], 'first', '{:.0f}', scale=1e-3)
+D('packdist.read64_p50', PDIST, {'workload': 'read-c64'}, None, ['p50_us'], 'first', '{:.0f}', group=True)
+D('packdist.read64_p99', PDIST, {'workload': 'read-c64'}, None, ['p99_us'], 'first', '{:.0f}', group=True)
+D('packdist.read16_off_k', PDIST, {'workload': 'read-c16-cacheoff'}, None,
+  ['ops_per_second'], 'first', '{:.0f}', scale=1e-3)
+D('packdist.read16_off_p50', PDIST, {'workload': 'read-c16-cacheoff'}, None,
+  ['p50_us'], 'first', '{:.0f}', group=True)
+D('packdist.read16_off_p99', PDIST, {'workload': 'read-c16-cacheoff'}, None,
+  ['p99_us'], 'first', '{:.0f}', group=True)
+D('packdist.read64_off_k', PDIST, {'workload': 'read-c64-cacheoff'}, None,
+  ['ops_per_second'], 'first', '{:.0f}', scale=1e-3)
+D('packdist.read64_off_p50', PDIST, {'workload': 'read-c64-cacheoff'}, None,
+  ['p50_us'], 'first', '{:.0f}', group=True)
+D('packdist.read64_off_p99', PDIST, {'workload': 'read-c64-cacheoff'}, None,
+  ['p99_us'], 'first', '{:.0f}', group=True)
+D('packdist.write64_k', PDIST, {'workload': 'write-c64'}, None,
+  ['ops_per_second'], 'first', '{:.0f}', scale=1e-3)
+D('packdist.write64_p50', PDIST, {'workload': 'write-c64'}, None, ['p50_us'], 'first', '{:.0f}', group=True)
+D('packdist.write64_p99', PDIST, {'workload': 'write-c64'}, None, ['p99_us'], 'first', '{:.0f}', group=True)
+D('packdist.hit', PDIST, {'workload': 'read-c16'}, None,
+  ['owner_hit_ratio'], 'first', '{:.2f}')
+D('packdist.hit_min', PDIST, None,
+  {'workload': ['read-c16', 'read-c64', 'read-c16-cacheoff',
+                'read-c64-cacheoff']}, ['owner_hit_ratio'], 'min', '{:.2f}')
+D('packdist.residency_gb', PDIST, {'workload': 'read-c16'}, None,
+  ['owner_cache_residency_bytes'], 'first', '{:.1f}', scale=1e-9)
+D('packdist.residency_owner_gb', PDIST, {'workload': 'read-c16'}, None,
+  ['owner_residency_per_owner_gb'], 'first', '{:.1f}')
+D('packdist.footprint_bpb', PDIST, {'workload': 'write-c64'}, None,
+  ['owner_footprint_bpb'], 'first', '{:.2f}')
+D('packdist.footprint_exact', PDIST, {'workload': 'write-c64'}, None,
+  ['owner_footprint_bpb'], 'first', '{:.3f}')
+for tag, wl in (('read16', 'read-c16'), ('read64', 'read-c64'),
+                ('read16_off', 'read-c16-cacheoff'),
+                ('read64_off', 'read-c64-cacheoff'),
+                ('write64', 'write-c64')):
+    D('packdist.{}_p999'.format(tag), PDIST, {'workload': wl}, None,
+      ['p999_us'], 'first', '{:.0f}', group=True)
+PL1K = 'par-load-1k.csv'
+for tag, col in (('unpacked_read16', 'dist'), ('unpacked_read64', 'dist'),
+                 ('unpacked_write64', 'dist'), ('nat16_read16', 'nat16'),
+                 ('nat16_read64', 'nat16'), ('nat48_read16', 'nat48'),
+                 ('nat48_read64', 'nat48')):
+    wl = ('write-c64' if 'write' in tag else
+          ('read-c16' if tag.endswith('16') else 'read-c64'))
+    D('packdist.{}'.format(tag), PL1K, {'workload': wl}, None, [col],
+      'first', '{:.0f}', group=True)
+D('packdist.unpacked_p99_c16', PL1, {'workload': 'read-c16'}, None,
+  ['dist_p99'], 'first', '{:.0f}', group=True)
+D('packdist.unpacked_p99_c64', PL1, {'workload': 'read-c64'}, None,
+  ['dist_p99'], 'first', '{:.0f}', group=True)
+D('packdist.nat16_p99_c16', PL1, {'workload': 'read-c16'}, None,
+  ['n16_p99'], 'first', '{:.0f}', group=True)
+D('packdist.nat16_p99_c64', PL1, {'workload': 'read-c64'}, None,
+  ['n16_p99'], 'first', '{:.0f}', group=True)
+RATIO_OF('packdist.read16_gain', PDIST,
+         SEL({'workload': 'read-c16'}, cols=['ops_per_second']),
+         SEL({'file': PL1K, 'workload': 'read-c16'}, cols=['dist']), '{:.1f}')
+RATIO_OF('packdist.read64_gain', PDIST,
+         SEL({'workload': 'read-c64'}, cols=['ops_per_second']),
+         SEL({'file': PL1K, 'workload': 'read-c64'}, cols=['dist']), '{:.1f}')
+RATIO_OF('packdist.read16_vs_nat16', PDIST,
+         SEL({'workload': 'read-c16'}, cols=['ops_per_second']),
+         SEL({'file': PL1K, 'workload': 'read-c16'}, cols=['nat16']), '{:.2f}')
+RATIO_OF('packdist.read64_vs_nat16', PDIST,
+         SEL({'workload': 'read-c64'}, cols=['ops_per_second']),
+         SEL({'file': PL1K, 'workload': 'read-c64'}, cols=['nat16']), '{:.2f}')
+RATIO_OF('packdist.read16_vs_nat48', PDIST,
+         SEL({'workload': 'read-c16'}, cols=['ops_per_second']),
+         SEL({'file': PL1K, 'workload': 'read-c16'}, cols=['nat48']), '{:.2f}')
+RATIO_OF('packdist.read64_vs_nat48', PDIST,
+         SEL({'workload': 'read-c64'}, cols=['ops_per_second']),
+         SEL({'file': PL1K, 'workload': 'read-c64'}, cols=['nat48']), '{:.2f}')
+RATIO_OF('packdist.read16_host_vs_nat16', PDIST,
+         SEL({'workload': 'read-c16'}, cols=['per_host_ops_per_second']),
+         SEL({'file': PL1K, 'workload': 'read-c16'}, cols=['nat16']), '{:.2f}')
+RATIO_OF('packdist.read64_host_vs_nat16', PDIST,
+         SEL({'workload': 'read-c64'}, cols=['per_host_ops_per_second']),
+         SEL({'file': PL1K, 'workload': 'read-c64'}, cols=['nat16']), '{:.3f}')
+RATIO_OF('packdist.write64_ratio', PDIST,
+         SEL({'workload': 'write-c64'}, cols=['ops_per_second']),
+         SEL({'file': PL1K, 'workload': 'write-c64'}, cols=['dist']), '{:.2f}')
+RATIO_OF('packdist.fill_ratio', PDIST,
+         SEL({'workload': 'read-c16'}, cols=['fill_ops_per_second']),
+         SEL({'file': 'par-fill.csv', 'backend': 'dist 1+5',
+              'size': '1 KiB'}, cols=['fill_entries_s']), '{:.2f}')
+RATIO_OF('packdist.footprint_ratio', PDIST,
+         SEL({'workload': 'write-c64'}, cols=['owner_footprint_bpb']),
+         SEL({'file': 'par-footprint.csv'}, cols=['write_ratio_lo']), '{:.2f}')
+PCT('packdist.read16_cache_pct', PDIST,
+    SEL({'workload': 'read-c16'}, cols=['ops_per_second']),
+    SEL({'workload': 'read-c16-cacheoff'}, cols=['ops_per_second']), '{:+.1f}')
+PCT('packdist.read64_cache_pct', PDIST,
+    SEL({'workload': 'read-c64'}, cols=['ops_per_second']),
+    SEL({'workload': 'read-c64-cacheoff'}, cols=['ops_per_second']), '{:+.1f}')
 PN = 'pack-native.csv'
 D('packnat.fill_4k_k', PN, {'value_size': 4096, 'workload': 'read-c16'}, None,
   ['fill_ops_per_second'], 'first', '{:.0f}', scale=1e-3)
@@ -1479,9 +1576,8 @@ for key, base, fmt, scale in (
         ('rd.packrun.fill_last_k', 'packrun.fill_last', '{:.1f}', 1e-3),
         ('rd.packrun.reopen_first', 'packrun.reopen_first', '{:.1f}', None),
         ('rd.packrun.reopen_last', 'packrun.reopen_last', '{:.1f}', None),
-        ('rd.packrun.dist_writes_m', 'packrun.dist_writes_m', '{:.0f}', None),
-        ('rd.packrun.dist_elapsed_s', 'packrun.dist_elapsed_s', '{:.0f}', None),
-        ('rd.packrun.dist_fill_rate_k', 'packrun.dist_fill_rate', '{:.0f}', 1e-3),
+        ('rd.packdist.reopen_min', 'packdist.reopen_min', '{:.2f}', None),
+        ('rd.packdist.reopen_max', 'packdist.reopen_max', '{:.2f}', None),
         ('rd.own.w1_rate_1k_k', 'own.w1_rate_1k', '{:.1f}', 1e-3),
         ('rd.own.w2_rate_1k_k', 'own.w2_rate_1k', '{:.1f}', 1e-3),
         ('rd.own.w3_rate_1k_k', 'own.w3_rate_1k', '{:.1f}', 1e-3),
@@ -1537,11 +1633,6 @@ PCT('rd.par.read1k_gain_mean', PC,
     SEL(None, {'workload': ['1 KiB read c64', '1 KiB read c64-r2',
                             '1 KiB read c64-r3']}, ['dist'], 'mean'),
     '{:.1f}')
-RATIO_OF('rd.par.pack_bound_mean', PC,
-         SEL({'workload': '64 KiB read c64'}, cols=['dist']),
-         SEL(None, {'workload': ['1 KiB read c64', '1 KiB read c64-r2',
-                                 '1 KiB read c64-r3']}, ['dist'], 'mean'),
-         '{:.2f}')
 RATIO_OF('rd.par.dist_read1k_c64_vs_nat16', PC,
          SEL(None, {'workload': ['1 KiB read c64', '1 KiB read c64-r2',
                                  '1 KiB read c64-r3']}, ['nat16'], 'mean'),
@@ -2093,6 +2184,21 @@ for size in (4096, 16384):
 table('tab-packnative.tex',
       [r'Value', r'Set', r'Workload', r'c', r'ops/s', r'p50', r'p99',
        r'p999', r'Reopen s'], packnat_rows, 'lllrrrrrr')
+
+# Completed distributed 1 KiB pack rows.
+PDR = TABLES['pack-dist.csv']
+packdist_rows = []
+for r in PDR:
+    wl = r['workload'].replace('-cacheoff', ' (off)')
+    cache = 'off' if int(r['coordinator_cache_bytes']) == 0 else '1 GiB'
+    hit = num(r['owner_hit_ratio'], 2) if r['owner_hit_ratio'] else '--'
+    packdist_rows.append([
+        wl, r['callers'], num(r['ops_per_second'], 0, True),
+        num(r['p50_us'], 0, True), num(r['p99_us'], 0, True),
+        num(r['p999_us'], 0, True), hit, cache])
+table('tab-packdist.tex',
+      [r'Workload', r'c', r'ops/s', r'p50', r'p99', r'p99.9', r'Hit',
+       r'Coord.\ cache'], packdist_rows, 'lrrrrrrl')
 
 # Table 6: correctness findings.
 corr = [

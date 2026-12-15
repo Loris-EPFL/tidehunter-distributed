@@ -311,6 +311,46 @@ for row, src in zip(pn_out, pn_src):
             fail('pack-native %s mismatch' % cell)
     checks += 1
 
+# Completed distributed 1 KiB pack rows against comparison.csv and report JSON.
+pd_src = read_rows(EVIDENCE / 'pack-dist-comparison.csv')
+pd_out = read_csv('pack-dist.csv')
+if len(pd_src) != 5 or len(pd_out) != len(pd_src):
+    fail('pack-dist row count mismatch')
+report = json.loads((EVIDENCE / 'pack-dist-report.json').read_text())
+if not report.get('complete') or len(report.get('rows', [])) != 5:
+    fail('pack-dist report is not the completed five-row window')
+rep_by_wl = {r['workload']: r for r in report['rows']}
+for row, src in zip(pd_out, pd_src):
+    if row['workload'] != src['workload'] or int(row['callers']) != int(src['callers']):
+        fail('pack-dist identity mismatch')
+    if abs(float(row['ops_per_second']) - float(src['ops_per_second'])) > 1e-6:
+        fail('pack-dist ops mismatch')
+    if abs(float(row['ops_per_second']) -
+           float(rep_by_wl[row['workload']]['ops_per_second'])) > 1e-6:
+        fail('pack-dist report/comparison mismatch')
+    for cell, field in (('p50_us', 'p50_micros'), ('p99_us', 'p99_micros'),
+                        ('p999_us', 'p999_micros'), ('reopen_s', 'reopen_seconds'),
+                        ('fill_ops_per_second', 'fill_ops_per_second'),
+                        ('owner_hit_ratio', 'owner_hit_ratio'),
+                        ('owner_footprint_bpb',
+                         'owner_footprint_bytes_per_value_byte'),
+                        ('owner_cache_served_bytes', 'owner_cache_served_bytes'),
+                        ('owner_cache_residency_bytes',
+                         'owner_cache_residency_bytes'),
+                        ('coordinator_cache_bytes', 'coordinator_cache_bytes')):
+        want = src[field]
+        if want == '':
+            if row[cell] != '':
+                fail('pack-dist unexpected value for %s' % cell)
+        elif abs(float(row[cell]) - float(want)) > 1e-6:
+            fail('pack-dist %s mismatch' % cell)
+    residency = float(row['owner_cache_residency_bytes'])
+    hosts = int(row['hosts'])
+    if abs(float(row['owner_residency_per_owner_gb']) -
+           residency / (hosts - 1) / 1e9) > 1e-6:
+        fail('pack-dist derived residency mismatch')
+    checks += 1
+
 # Recompute every number macro from its recorded spec.
 specs = json.loads((HERE / 'numbers-spec.json').read_text())['specs']
 macros = {}

@@ -23,12 +23,19 @@ exceeds the cache, the 4~KiB block inflates the footprint: at 1~KiB the fleet st
 only \N{par.fits_pct}\% fits the \N{rd.par.owner_cap_gb}~GB owner cap, and uniform reads miss
 \N{par.cap_miss}; the device counters confirm \N{rd.par.dev_1k_c64}--\N{rd.par.dev_1k_c1} device bytes per
 requested byte, or \N{par.device_miss} miss at one block per miss. That miss is why the 1~KiB distributed read
-plateaus at \N{rd.par.dist_read1k_c64_k}k ops/s at c64 while the fully resident 64~KiB control remains faster.
-Frame packing removes the padding (Section~\ref{sec:packrun}: \N{rd.packrun.owner_bpb} against
-\N{rd.pack.lease_off_64} owner-SSD bytes per value byte at 64~B) but does not change the 4~KiB read unit; a
-smaller export or block would lower both and remains unbuilt. For Sui, distribution fits values at or above
-the 4~KiB read unit and datasets beyond one host's page cache; packing is a footprint lever for small values,
-not a read-latency fix.
+plateaus at \N{rd.par.dist_read1k_c64_k}k ops/s at c64. Frame packing removes the padding
+(Section~\ref{sec:packrun}: \N{rd.packrun.owner_bpb} against
+\N{rd.pack.lease_off_64} owner-SSD bytes per value byte at 64~B, and \N{packdist.footprint_exact} against
+\N{rd.par.write_ratio_lo}~B per value byte at 1~KiB) and makes the 1~KiB dataset resident (owner hit ratio
+\N{packdist.hit}), which raises distributed reads \N{packdist.read16_gain}$\times$ at c16 and
+\N{packdist.read64_gain}$\times$ at c64 and beats one \texttt{-16} host per operation at c16
+(\N{packdist.read16_vs_nat16}$\times$) with a lower p99. It still loses at c64
+(\N{packdist.read64_vs_nat16}$\times$) and per host, because packing leaves the per-call remote path
+unchanged and the fleet saturates at c64 (p99 \N{packdist.read64_p99}~\us\ against
+\N{packdist.nat16_p99_c64}~\us\ on one \texttt{-16}); a smaller export or block would lower both the read unit
+and the per-call bytes and remains unbuilt. For Sui, distribution fits values at or above the 4~KiB read
+unit and datasets beyond one host's page cache; packing is the lever for small values when the dataset fits
+the aggregate owner cache, and it does not remove the remote path cost or the c64 saturation.
 
 \textbf{Fan-out and write paths, not owner count alone, determine scalability.} A 32-key \texttt{get\_many}
 is 32 block reads at one owner, so five owners divide the fan-out and lift the rate from

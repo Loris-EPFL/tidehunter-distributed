@@ -7447,33 +7447,6 @@
       "fmt": "{:+.1f}"
     },
     {
-      "key": "par.pack_bound",
-      "file": "par-cross.csv",
-      "ratio_of": {
-        "num": {
-          "where": {
-            "workload": "64 KiB read c64"
-          },
-          "where_in": {},
-          "cols": [
-            "dist"
-          ],
-          "agg": "first"
-        },
-        "den": {
-          "where": {
-            "workload": "1 KiB read c64"
-          },
-          "where_in": {},
-          "cols": [
-            "dist"
-          ],
-          "agg": "first"
-        }
-      },
-      "fmt": "{:.2f}"
-    },
-    {
       "key": "par.p50_read1k_c16",
       "file": "par-lat-1k.csv",
       "where": {
@@ -11896,52 +11869,919 @@
       "group": true
     },
     {
-      "key": "packrun.dist_writes",
-      "file": "pack-dist-fill.csv",
+      "key": "packdist.fill_k",
+      "file": "pack-dist.csv",
+      "where": {
+        "workload": "read-c16"
+      },
+      "where_in": {},
+      "cols": [
+        "fill_ops_per_second"
+      ],
+      "agg": "first",
+      "fmt": "{:.0f}",
+      "scale": 0.001
+    },
+    {
+      "key": "packdist.reopen_min",
+      "file": "pack-dist.csv",
       "where": {},
       "where_in": {},
       "cols": [
-        "writes"
+        "reopen_s"
+      ],
+      "agg": "min",
+      "fmt": "{:.2f}"
+    },
+    {
+      "key": "packdist.reopen_max",
+      "file": "pack-dist.csv",
+      "where": {},
+      "where_in": {},
+      "cols": [
+        "reopen_s"
+      ],
+      "agg": "max",
+      "fmt": "{:.2f}"
+    },
+    {
+      "key": "packdist.read16_k",
+      "file": "pack-dist.csv",
+      "where": {
+        "workload": "read-c16"
+      },
+      "where_in": {},
+      "cols": [
+        "ops_per_second"
+      ],
+      "agg": "first",
+      "fmt": "{:.0f}",
+      "scale": 0.001
+    },
+    {
+      "key": "packdist.read16_p50",
+      "file": "pack-dist.csv",
+      "where": {
+        "workload": "read-c16"
+      },
+      "where_in": {},
+      "cols": [
+        "p50_us"
       ],
       "agg": "first",
       "fmt": "{:.0f}",
       "group": true
     },
     {
-      "key": "packrun.dist_writes_m",
-      "file": "pack-dist-fill.csv",
-      "where": {},
+      "key": "packdist.read16_p99",
+      "file": "pack-dist.csv",
+      "where": {
+        "workload": "read-c16"
+      },
       "where_in": {},
       "cols": [
-        "writes"
-      ],
-      "agg": "first",
-      "fmt": "{:.1f}",
-      "scale": 1e-06
-    },
-    {
-      "key": "packrun.dist_elapsed_s",
-      "file": "pack-dist-fill.csv",
-      "where": {},
-      "where_in": {},
-      "cols": [
-        "elapsed_s"
-      ],
-      "agg": "first",
-      "fmt": "{:.1f}",
-      "group": true
-    },
-    {
-      "key": "packrun.dist_fill_rate",
-      "file": "pack-dist-fill.csv",
-      "where": {},
-      "where_in": {},
-      "cols": [
-        "writes_per_s"
+        "p99_us"
       ],
       "agg": "first",
       "fmt": "{:.0f}",
       "group": true
+    },
+    {
+      "key": "packdist.read64_k",
+      "file": "pack-dist.csv",
+      "where": {
+        "workload": "read-c64"
+      },
+      "where_in": {},
+      "cols": [
+        "ops_per_second"
+      ],
+      "agg": "first",
+      "fmt": "{:.0f}",
+      "scale": 0.001
+    },
+    {
+      "key": "packdist.read64_p50",
+      "file": "pack-dist.csv",
+      "where": {
+        "workload": "read-c64"
+      },
+      "where_in": {},
+      "cols": [
+        "p50_us"
+      ],
+      "agg": "first",
+      "fmt": "{:.0f}",
+      "group": true
+    },
+    {
+      "key": "packdist.read64_p99",
+      "file": "pack-dist.csv",
+      "where": {
+        "workload": "read-c64"
+      },
+      "where_in": {},
+      "cols": [
+        "p99_us"
+      ],
+      "agg": "first",
+      "fmt": "{:.0f}",
+      "group": true
+    },
+    {
+      "key": "packdist.read16_off_k",
+      "file": "pack-dist.csv",
+      "where": {
+        "workload": "read-c16-cacheoff"
+      },
+      "where_in": {},
+      "cols": [
+        "ops_per_second"
+      ],
+      "agg": "first",
+      "fmt": "{:.0f}",
+      "scale": 0.001
+    },
+    {
+      "key": "packdist.read16_off_p50",
+      "file": "pack-dist.csv",
+      "where": {
+        "workload": "read-c16-cacheoff"
+      },
+      "where_in": {},
+      "cols": [
+        "p50_us"
+      ],
+      "agg": "first",
+      "fmt": "{:.0f}",
+      "group": true
+    },
+    {
+      "key": "packdist.read16_off_p99",
+      "file": "pack-dist.csv",
+      "where": {
+        "workload": "read-c16-cacheoff"
+      },
+      "where_in": {},
+      "cols": [
+        "p99_us"
+      ],
+      "agg": "first",
+      "fmt": "{:.0f}",
+      "group": true
+    },
+    {
+      "key": "packdist.read64_off_k",
+      "file": "pack-dist.csv",
+      "where": {
+        "workload": "read-c64-cacheoff"
+      },
+      "where_in": {},
+      "cols": [
+        "ops_per_second"
+      ],
+      "agg": "first",
+      "fmt": "{:.0f}",
+      "scale": 0.001
+    },
+    {
+      "key": "packdist.read64_off_p50",
+      "file": "pack-dist.csv",
+      "where": {
+        "workload": "read-c64-cacheoff"
+      },
+      "where_in": {},
+      "cols": [
+        "p50_us"
+      ],
+      "agg": "first",
+      "fmt": "{:.0f}",
+      "group": true
+    },
+    {
+      "key": "packdist.read64_off_p99",
+      "file": "pack-dist.csv",
+      "where": {
+        "workload": "read-c64-cacheoff"
+      },
+      "where_in": {},
+      "cols": [
+        "p99_us"
+      ],
+      "agg": "first",
+      "fmt": "{:.0f}",
+      "group": true
+    },
+    {
+      "key": "packdist.write64_k",
+      "file": "pack-dist.csv",
+      "where": {
+        "workload": "write-c64"
+      },
+      "where_in": {},
+      "cols": [
+        "ops_per_second"
+      ],
+      "agg": "first",
+      "fmt": "{:.0f}",
+      "scale": 0.001
+    },
+    {
+      "key": "packdist.write64_p50",
+      "file": "pack-dist.csv",
+      "where": {
+        "workload": "write-c64"
+      },
+      "where_in": {},
+      "cols": [
+        "p50_us"
+      ],
+      "agg": "first",
+      "fmt": "{:.0f}",
+      "group": true
+    },
+    {
+      "key": "packdist.write64_p99",
+      "file": "pack-dist.csv",
+      "where": {
+        "workload": "write-c64"
+      },
+      "where_in": {},
+      "cols": [
+        "p99_us"
+      ],
+      "agg": "first",
+      "fmt": "{:.0f}",
+      "group": true
+    },
+    {
+      "key": "packdist.hit",
+      "file": "pack-dist.csv",
+      "where": {
+        "workload": "read-c16"
+      },
+      "where_in": {},
+      "cols": [
+        "owner_hit_ratio"
+      ],
+      "agg": "first",
+      "fmt": "{:.2f}"
+    },
+    {
+      "key": "packdist.hit_min",
+      "file": "pack-dist.csv",
+      "where": {},
+      "where_in": {
+        "workload": [
+          "read-c16",
+          "read-c64",
+          "read-c16-cacheoff",
+          "read-c64-cacheoff"
+        ]
+      },
+      "cols": [
+        "owner_hit_ratio"
+      ],
+      "agg": "min",
+      "fmt": "{:.2f}"
+    },
+    {
+      "key": "packdist.residency_gb",
+      "file": "pack-dist.csv",
+      "where": {
+        "workload": "read-c16"
+      },
+      "where_in": {},
+      "cols": [
+        "owner_cache_residency_bytes"
+      ],
+      "agg": "first",
+      "fmt": "{:.1f}",
+      "scale": 1e-09
+    },
+    {
+      "key": "packdist.residency_owner_gb",
+      "file": "pack-dist.csv",
+      "where": {
+        "workload": "read-c16"
+      },
+      "where_in": {},
+      "cols": [
+        "owner_residency_per_owner_gb"
+      ],
+      "agg": "first",
+      "fmt": "{:.1f}"
+    },
+    {
+      "key": "packdist.footprint_bpb",
+      "file": "pack-dist.csv",
+      "where": {
+        "workload": "write-c64"
+      },
+      "where_in": {},
+      "cols": [
+        "owner_footprint_bpb"
+      ],
+      "agg": "first",
+      "fmt": "{:.2f}"
+    },
+    {
+      "key": "packdist.footprint_exact",
+      "file": "pack-dist.csv",
+      "where": {
+        "workload": "write-c64"
+      },
+      "where_in": {},
+      "cols": [
+        "owner_footprint_bpb"
+      ],
+      "agg": "first",
+      "fmt": "{:.3f}"
+    },
+    {
+      "key": "packdist.read16_p999",
+      "file": "pack-dist.csv",
+      "where": {
+        "workload": "read-c16"
+      },
+      "where_in": {},
+      "cols": [
+        "p999_us"
+      ],
+      "agg": "first",
+      "fmt": "{:.0f}",
+      "group": true
+    },
+    {
+      "key": "packdist.read64_p999",
+      "file": "pack-dist.csv",
+      "where": {
+        "workload": "read-c64"
+      },
+      "where_in": {},
+      "cols": [
+        "p999_us"
+      ],
+      "agg": "first",
+      "fmt": "{:.0f}",
+      "group": true
+    },
+    {
+      "key": "packdist.read16_off_p999",
+      "file": "pack-dist.csv",
+      "where": {
+        "workload": "read-c16-cacheoff"
+      },
+      "where_in": {},
+      "cols": [
+        "p999_us"
+      ],
+      "agg": "first",
+      "fmt": "{:.0f}",
+      "group": true
+    },
+    {
+      "key": "packdist.read64_off_p999",
+      "file": "pack-dist.csv",
+      "where": {
+        "workload": "read-c64-cacheoff"
+      },
+      "where_in": {},
+      "cols": [
+        "p999_us"
+      ],
+      "agg": "first",
+      "fmt": "{:.0f}",
+      "group": true
+    },
+    {
+      "key": "packdist.write64_p999",
+      "file": "pack-dist.csv",
+      "where": {
+        "workload": "write-c64"
+      },
+      "where_in": {},
+      "cols": [
+        "p999_us"
+      ],
+      "agg": "first",
+      "fmt": "{:.0f}",
+      "group": true
+    },
+    {
+      "key": "packdist.unpacked_read16",
+      "file": "par-load-1k.csv",
+      "where": {
+        "workload": "read-c16"
+      },
+      "where_in": {},
+      "cols": [
+        "dist"
+      ],
+      "agg": "first",
+      "fmt": "{:.0f}",
+      "group": true
+    },
+    {
+      "key": "packdist.unpacked_read64",
+      "file": "par-load-1k.csv",
+      "where": {
+        "workload": "read-c64"
+      },
+      "where_in": {},
+      "cols": [
+        "dist"
+      ],
+      "agg": "first",
+      "fmt": "{:.0f}",
+      "group": true
+    },
+    {
+      "key": "packdist.unpacked_write64",
+      "file": "par-load-1k.csv",
+      "where": {
+        "workload": "write-c64"
+      },
+      "where_in": {},
+      "cols": [
+        "dist"
+      ],
+      "agg": "first",
+      "fmt": "{:.0f}",
+      "group": true
+    },
+    {
+      "key": "packdist.nat16_read16",
+      "file": "par-load-1k.csv",
+      "where": {
+        "workload": "read-c16"
+      },
+      "where_in": {},
+      "cols": [
+        "nat16"
+      ],
+      "agg": "first",
+      "fmt": "{:.0f}",
+      "group": true
+    },
+    {
+      "key": "packdist.nat16_read64",
+      "file": "par-load-1k.csv",
+      "where": {
+        "workload": "read-c64"
+      },
+      "where_in": {},
+      "cols": [
+        "nat16"
+      ],
+      "agg": "first",
+      "fmt": "{:.0f}",
+      "group": true
+    },
+    {
+      "key": "packdist.nat48_read16",
+      "file": "par-load-1k.csv",
+      "where": {
+        "workload": "read-c16"
+      },
+      "where_in": {},
+      "cols": [
+        "nat48"
+      ],
+      "agg": "first",
+      "fmt": "{:.0f}",
+      "group": true
+    },
+    {
+      "key": "packdist.nat48_read64",
+      "file": "par-load-1k.csv",
+      "where": {
+        "workload": "read-c64"
+      },
+      "where_in": {},
+      "cols": [
+        "nat48"
+      ],
+      "agg": "first",
+      "fmt": "{:.0f}",
+      "group": true
+    },
+    {
+      "key": "packdist.unpacked_p99_c16",
+      "file": "par-lat-1k.csv",
+      "where": {
+        "workload": "read-c16"
+      },
+      "where_in": {},
+      "cols": [
+        "dist_p99"
+      ],
+      "agg": "first",
+      "fmt": "{:.0f}",
+      "group": true
+    },
+    {
+      "key": "packdist.unpacked_p99_c64",
+      "file": "par-lat-1k.csv",
+      "where": {
+        "workload": "read-c64"
+      },
+      "where_in": {},
+      "cols": [
+        "dist_p99"
+      ],
+      "agg": "first",
+      "fmt": "{:.0f}",
+      "group": true
+    },
+    {
+      "key": "packdist.nat16_p99_c16",
+      "file": "par-lat-1k.csv",
+      "where": {
+        "workload": "read-c16"
+      },
+      "where_in": {},
+      "cols": [
+        "n16_p99"
+      ],
+      "agg": "first",
+      "fmt": "{:.0f}",
+      "group": true
+    },
+    {
+      "key": "packdist.nat16_p99_c64",
+      "file": "par-lat-1k.csv",
+      "where": {
+        "workload": "read-c64"
+      },
+      "where_in": {},
+      "cols": [
+        "n16_p99"
+      ],
+      "agg": "first",
+      "fmt": "{:.0f}",
+      "group": true
+    },
+    {
+      "key": "packdist.read16_gain",
+      "file": "pack-dist.csv",
+      "ratio_of": {
+        "num": {
+          "where": {
+            "workload": "read-c16"
+          },
+          "where_in": {},
+          "cols": [
+            "ops_per_second"
+          ],
+          "agg": "first"
+        },
+        "den": {
+          "where": {
+            "workload": "read-c16"
+          },
+          "where_in": {},
+          "cols": [
+            "dist"
+          ],
+          "agg": "first",
+          "file": "par-load-1k.csv"
+        }
+      },
+      "fmt": "{:.1f}"
+    },
+    {
+      "key": "packdist.read64_gain",
+      "file": "pack-dist.csv",
+      "ratio_of": {
+        "num": {
+          "where": {
+            "workload": "read-c64"
+          },
+          "where_in": {},
+          "cols": [
+            "ops_per_second"
+          ],
+          "agg": "first"
+        },
+        "den": {
+          "where": {
+            "workload": "read-c64"
+          },
+          "where_in": {},
+          "cols": [
+            "dist"
+          ],
+          "agg": "first",
+          "file": "par-load-1k.csv"
+        }
+      },
+      "fmt": "{:.1f}"
+    },
+    {
+      "key": "packdist.read16_vs_nat16",
+      "file": "pack-dist.csv",
+      "ratio_of": {
+        "num": {
+          "where": {
+            "workload": "read-c16"
+          },
+          "where_in": {},
+          "cols": [
+            "ops_per_second"
+          ],
+          "agg": "first"
+        },
+        "den": {
+          "where": {
+            "workload": "read-c16"
+          },
+          "where_in": {},
+          "cols": [
+            "nat16"
+          ],
+          "agg": "first",
+          "file": "par-load-1k.csv"
+        }
+      },
+      "fmt": "{:.2f}"
+    },
+    {
+      "key": "packdist.read64_vs_nat16",
+      "file": "pack-dist.csv",
+      "ratio_of": {
+        "num": {
+          "where": {
+            "workload": "read-c64"
+          },
+          "where_in": {},
+          "cols": [
+            "ops_per_second"
+          ],
+          "agg": "first"
+        },
+        "den": {
+          "where": {
+            "workload": "read-c64"
+          },
+          "where_in": {},
+          "cols": [
+            "nat16"
+          ],
+          "agg": "first",
+          "file": "par-load-1k.csv"
+        }
+      },
+      "fmt": "{:.2f}"
+    },
+    {
+      "key": "packdist.read16_vs_nat48",
+      "file": "pack-dist.csv",
+      "ratio_of": {
+        "num": {
+          "where": {
+            "workload": "read-c16"
+          },
+          "where_in": {},
+          "cols": [
+            "ops_per_second"
+          ],
+          "agg": "first"
+        },
+        "den": {
+          "where": {
+            "workload": "read-c16"
+          },
+          "where_in": {},
+          "cols": [
+            "nat48"
+          ],
+          "agg": "first",
+          "file": "par-load-1k.csv"
+        }
+      },
+      "fmt": "{:.2f}"
+    },
+    {
+      "key": "packdist.read64_vs_nat48",
+      "file": "pack-dist.csv",
+      "ratio_of": {
+        "num": {
+          "where": {
+            "workload": "read-c64"
+          },
+          "where_in": {},
+          "cols": [
+            "ops_per_second"
+          ],
+          "agg": "first"
+        },
+        "den": {
+          "where": {
+            "workload": "read-c64"
+          },
+          "where_in": {},
+          "cols": [
+            "nat48"
+          ],
+          "agg": "first",
+          "file": "par-load-1k.csv"
+        }
+      },
+      "fmt": "{:.2f}"
+    },
+    {
+      "key": "packdist.read16_host_vs_nat16",
+      "file": "pack-dist.csv",
+      "ratio_of": {
+        "num": {
+          "where": {
+            "workload": "read-c16"
+          },
+          "where_in": {},
+          "cols": [
+            "per_host_ops_per_second"
+          ],
+          "agg": "first"
+        },
+        "den": {
+          "where": {
+            "workload": "read-c16"
+          },
+          "where_in": {},
+          "cols": [
+            "nat16"
+          ],
+          "agg": "first",
+          "file": "par-load-1k.csv"
+        }
+      },
+      "fmt": "{:.2f}"
+    },
+    {
+      "key": "packdist.read64_host_vs_nat16",
+      "file": "pack-dist.csv",
+      "ratio_of": {
+        "num": {
+          "where": {
+            "workload": "read-c64"
+          },
+          "where_in": {},
+          "cols": [
+            "per_host_ops_per_second"
+          ],
+          "agg": "first"
+        },
+        "den": {
+          "where": {
+            "workload": "read-c64"
+          },
+          "where_in": {},
+          "cols": [
+            "nat16"
+          ],
+          "agg": "first",
+          "file": "par-load-1k.csv"
+        }
+      },
+      "fmt": "{:.3f}"
+    },
+    {
+      "key": "packdist.write64_ratio",
+      "file": "pack-dist.csv",
+      "ratio_of": {
+        "num": {
+          "where": {
+            "workload": "write-c64"
+          },
+          "where_in": {},
+          "cols": [
+            "ops_per_second"
+          ],
+          "agg": "first"
+        },
+        "den": {
+          "where": {
+            "workload": "write-c64"
+          },
+          "where_in": {},
+          "cols": [
+            "dist"
+          ],
+          "agg": "first",
+          "file": "par-load-1k.csv"
+        }
+      },
+      "fmt": "{:.2f}"
+    },
+    {
+      "key": "packdist.fill_ratio",
+      "file": "pack-dist.csv",
+      "ratio_of": {
+        "num": {
+          "where": {
+            "workload": "read-c16"
+          },
+          "where_in": {},
+          "cols": [
+            "fill_ops_per_second"
+          ],
+          "agg": "first"
+        },
+        "den": {
+          "where": {
+            "backend": "dist 1+5",
+            "size": "1 KiB"
+          },
+          "where_in": {},
+          "cols": [
+            "fill_entries_s"
+          ],
+          "agg": "first",
+          "file": "par-fill.csv"
+        }
+      },
+      "fmt": "{:.2f}"
+    },
+    {
+      "key": "packdist.footprint_ratio",
+      "file": "pack-dist.csv",
+      "ratio_of": {
+        "num": {
+          "where": {
+            "workload": "write-c64"
+          },
+          "where_in": {},
+          "cols": [
+            "owner_footprint_bpb"
+          ],
+          "agg": "first"
+        },
+        "den": {
+          "where": {},
+          "where_in": {},
+          "cols": [
+            "write_ratio_lo"
+          ],
+          "agg": "first",
+          "file": "par-footprint.csv"
+        }
+      },
+      "fmt": "{:.2f}"
+    },
+    {
+      "key": "packdist.read16_cache_pct",
+      "file": "pack-dist.csv",
+      "pct": {
+        "control": {
+          "where": {
+            "workload": "read-c16"
+          },
+          "where_in": {},
+          "cols": [
+            "ops_per_second"
+          ],
+          "agg": "first"
+        },
+        "arm": {
+          "where": {
+            "workload": "read-c16-cacheoff"
+          },
+          "where_in": {},
+          "cols": [
+            "ops_per_second"
+          ],
+          "agg": "first"
+        }
+      },
+      "fmt": "{:+.1f}"
+    },
+    {
+      "key": "packdist.read64_cache_pct",
+      "file": "pack-dist.csv",
+      "pct": {
+        "control": {
+          "where": {
+            "workload": "read-c64"
+          },
+          "where_in": {},
+          "cols": [
+            "ops_per_second"
+          ],
+          "agg": "first"
+        },
+        "arm": {
+          "where": {
+            "workload": "read-c64-cacheoff"
+          },
+          "where_in": {},
+          "cols": [
+            "ops_per_second"
+          ],
+          "agg": "first"
+        }
+      },
+      "fmt": "{:+.1f}"
     },
     {
       "key": "packnat.fill_4k_k",
@@ -16380,39 +17220,26 @@
       "key": "rd.packrun.reopen_last"
     },
     {
-      "file": "pack-dist-fill.csv",
+      "file": "pack-dist.csv",
       "where": {},
       "where_in": {},
       "cols": [
-        "writes"
+        "reopen_s"
       ],
-      "agg": "first",
-      "fmt": "{:.0f}",
-      "scale": 1e-06,
-      "key": "rd.packrun.dist_writes_m"
+      "agg": "min",
+      "fmt": "{:.2f}",
+      "key": "rd.packdist.reopen_min"
     },
     {
-      "file": "pack-dist-fill.csv",
+      "file": "pack-dist.csv",
       "where": {},
       "where_in": {},
       "cols": [
-        "elapsed_s"
+        "reopen_s"
       ],
-      "agg": "first",
-      "fmt": "{:.0f}",
-      "key": "rd.packrun.dist_elapsed_s"
-    },
-    {
-      "file": "pack-dist-fill.csv",
-      "where": {},
-      "where_in": {},
-      "cols": [
-        "writes_per_s"
-      ],
-      "agg": "first",
-      "fmt": "{:.0f}",
-      "key": "rd.packrun.dist_fill_rate_k",
-      "scale": 0.001
+      "agg": "max",
+      "fmt": "{:.2f}",
+      "key": "rd.packdist.reopen_max"
     },
     {
       "file": "owner-q1.csv",
@@ -17070,37 +17897,6 @@
         }
       },
       "fmt": "{:.1f}"
-    },
-    {
-      "key": "rd.par.pack_bound_mean",
-      "file": "par-cross.csv",
-      "ratio_of": {
-        "num": {
-          "where": {
-            "workload": "64 KiB read c64"
-          },
-          "where_in": {},
-          "cols": [
-            "dist"
-          ],
-          "agg": "first"
-        },
-        "den": {
-          "where": {},
-          "where_in": {
-            "workload": [
-              "1 KiB read c64",
-              "1 KiB read c64-r2",
-              "1 KiB read c64-r3"
-            ]
-          },
-          "cols": [
-            "dist"
-          ],
-          "agg": "mean"
-        }
-      },
-      "fmt": "{:.2f}"
     },
     {
       "key": "rd.par.dist_read1k_c64_vs_nat16",
