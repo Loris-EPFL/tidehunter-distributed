@@ -1,0 +1,5 @@
+source_line,case,read_c1,read_c16,read_c64,read_c256,mix_c16
+2316,"dist 1+5, 1 KiB: device/requested",2.521,2.518,2.51,2.521,2.566
+2318,"dist 1+5, 64 KiB: device",0.0,0.0,0.0,0.0,0.205
+2320,"native -16, 1 KiB: device/requested",20.23,7.08,5.94,5.49,9.99
+2323,"native -48, 1 KiB: device/requested",0.589,0.587,0.536,0.489,0.748

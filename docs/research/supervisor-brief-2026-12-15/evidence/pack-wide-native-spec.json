@@ -1,0 +1,39 @@
+{
+  "backends": [
+    "native"
+  ],
+  "case_deadline_seconds": 7200,
+  "case_telemetry": true,
+  "continue_on_case_failure": true,
+  "direct_control_arm": true,
+  "drops": [],
+  "export_reserve_seconds": 900,
+  "fleet_memory_mib": 118784,
+  "hard_deadline_seconds": 7200,
+  "host_setup": {
+    "apply": true,
+    "coordinator_page_cache_bytes": null,
+    "dirty_background_bytes": 536870912,
+    "dirty_bytes": 2147483648,
+    "owner_page_cache_bytes": null,
+    "twin_page_cache_bytes": 120259084288
+  },
+  "job_count": 3,
+  "keys": 4096,
+  "machine_type": "z4m-highmem-16",
+  "matrix_sha256": "ada5621d1fc57e0649483f3fceefffa9cd3dde1b1796248ec58c2f4e83452c6d",
+  "max_cases": 3,
+  "max_failed_cases": 0,
+  "mode": "native-twin",
+  "native_twin": {
+    "native_wal_geometry": "native_default"
+  },
+  "owner_hosts": 0,
+  "repeats": 1,
+  "reservation_hours": 2,
+  "schema_version": 1,
+  "seed": 1775,
+  "selection": "fair_parallelpack_wide_native",
+  "suite": "kv",
+  "topology": "one-host-in-process-client"
+}

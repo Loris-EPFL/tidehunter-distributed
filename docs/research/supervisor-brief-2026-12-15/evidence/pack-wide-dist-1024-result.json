@@ -1,0 +1,1396 @@
+{
+  "backend": "tidehunter_nvme_rdma",
+  "binary_sha256": "dd7563969865610e021ecdf6ed7de9bbdce4ff73bef838babb3a8d330952265b",
+  "case_id": "PPWD-paper-wide-dist-1024-pack-r0-89216644fe63487b63ba",
+  "fill": {
+    "argv": [
+      "/mnt/tidehunter/bench-535fddd4be784a7c/package/runtime/bin/paper-benchmark",
+      "--backend",
+      "dist",
+      "--write-threads",
+      "12",
+      "--writes",
+      "28409090",
+      "--write-size",
+      "1024",
+      "--key-len",
+      "32",
+      "--max-maps",
+      "46",
+      "--max-dirty-keys",
+      "1024",
+      "--snapshot-written-bytes",
+      "137438953472",
+      "--pause-between-phases-secs",
+      "0",
+      "--distributed-config",
+      "/mnt/tidehunter-kv-comparison/bench-535fddd4be784a7c/results/cases/PPWD-paper-wide-dist-1024-pack-r0-89216644fe63487b63ba/paper-config.json",
+      "--db-path",
+      "/mnt/tidehunter-kv-comparison/bench-535fddd4be784a7c/results/cases/PPWD-paper-wide-dist-1024-pack-r0-89216644fe63487b63ba/database",
+      "--mixed-duration-secs",
+      "0"
+    ],
+    "clean_exit": true,
+    "client_cpu_seconds": null,
+    "client_cpu_utilisation": 0.501240068029387,
+    "client_cpu_window_seconds": null,
+    "client_peak_rss_anon_kib": 36651900,
+    "client_vcpus": 16,
+    "coordinator_cache_bytes": 1073741824,
+    "cpu_seconds": 24039.92,
+    "cpu_utilisation_basis": "process_average",
+    "disk_read_bytes": null,
+    "disk_write_bytes": null,
+    "elapsed_seconds": 2997.5556865840003,
+    "exit_status": 0,
+    "fabrics_leaked": [],
+    "fabrics_release_seconds": 8.261899984063348e-05,
+    "kernel_oom": [],
+    "latency_micros": {
+      "p50": 94.0,
+      "p90": 136.0,
+      "p99": 213.0,
+      "p99.9": 887.0,
+      "p99.99": 6548.0,
+      "p99.999": 21423.0
+    },
+    "latency_micros_bucket": {
+      "p50": [
+        94.0,
+        94.0
+      ],
+      "p90": [
+        136.0,
+        136.0
+      ],
+      "p99": [
+        213.0,
+        213.0
+      ],
+      "p99.9": [
+        887.0,
+        887.0
+      ],
+      "p99.99": [
+        6548.0,
+        6548.0
+      ],
+      "p99.999": [
+        21420.0,
+        21423.0
+      ]
+    },
+    "mean_latency_micros": 100.675,
+    "memory_before_kib": {
+      "MemAvailable": 119116548,
+      "MemFree": 118668680
+    },
+    "ops_per_second": 116299.24941208622,
+    "owner_anon_samples": [],
+    "owner_cache_bytes": null,
+    "owner_cache_residency_bytes": null,
+    "owner_cache_served_bytes": null,
+    "owner_footprint_bytes_per_value_byte": null,
+    "owner_hit_ratio": null,
+    "owner_read_bytes": null,
+    "owner_write_bytes": null,
+    "rate_series_path": "phase-rate.jsonl",
+    "raw_phase": {
+      "elapsed_ns": 2931309374079,
+      "ops": 340909080,
+      "phase": "write"
+    },
+    "reopen_seconds": 0.459,
+    "thread_cpu": [
+      {
+        "name": "paper-benchmark",
+        "stime": 159,
+        "tid": 7524,
+        "utime": 137
+      }
+    ],
+    "value_bytes_expected": null,
+    "value_bytes_written": null
+  },
+  "phases": [
+    {
+      "argv": [
+        "/mnt/tidehunter/bench-535fddd4be784a7c/package/runtime/bin/paper-benchmark",
+        "--backend",
+        "dist",
+        "--write-threads",
+        "12",
+        "--writes",
+        "28409090",
+        "--write-size",
+        "1024",
+        "--key-len",
+        "32",
+        "--max-maps",
+        "46",
+        "--max-dirty-keys",
+        "1024",
+        "--snapshot-written-bytes",
+        "137438953472",
+        "--pause-between-phases-secs",
+        "0",
+        "--distributed-config",
+        "/mnt/tidehunter-kv-comparison/bench-535fddd4be784a7c/results/cases/PPWD-paper-wide-dist-1024-pack-r0-89216644fe63487b63ba/paper-config.json",
+        "--reuse",
+        "/mnt/tidehunter-kv-comparison/bench-535fddd4be784a7c/results/cases/PPWD-paper-wide-dist-1024-pack-r0-89216644fe63487b63ba/database",
+        "--mixed-threads",
+        "16",
+        "--mixed-duration-secs",
+        "60",
+        "--read-mode",
+        "get",
+        "--read-percentage",
+        "100",
+        "--zipf-exponent",
+        "0.0"
+      ],
+      "callers": 16,
+      "clean_exit": true,
+      "client_cpu_seconds": 473.92,
+      "client_cpu_utilisation": 0.36920540542961355,
+      "client_cpu_window_seconds": 80.22634437199986,
+      "client_peak_rss_anon_kib": 1196120,
+      "client_vcpus": 16,
+      "coordinator_cache_bytes": 1073741824,
+      "cpu_seconds": 505.84,
+      "cpu_utilisation_basis": "measured_mix",
+      "disk_read_bytes": {
+        "0": 0,
+        "1": 0,
+        "2": 0,
+        "3": 0,
+        "4": 0
+      },
+      "disk_write_bytes": {
+        "0": 2961408,
+        "1": 2953216,
+        "2": 2895872,
+        "3": 2924544,
+        "4": 2932736
+      },
+      "elapsed_seconds": 177.2180422749998,
+      "engine_share": 0.9715644422966725,
+      "exit_status": 0,
+      "fabrics_leaked": [],
+      "fabrics_release_seconds": 7.211299998743925e-05,
+      "kernel_oom": [],
+      "latency_micros": {
+        "p50": 46.0,
+        "p90": 61.0,
+        "p99": 82.0,
+        "p99.9": 116.0,
+        "p99.99": 307.0,
+        "p99.999": 1705.0
+      },
+      "latency_micros_bucket": {
+        "p50": [
+          46.0,
+          46.0
+        ],
+        "p90": [
+          61.0,
+          61.0
+        ],
+        "p99": [
+          82.0,
+          82.0
+        ],
+        "p99.9": [
+          116.0,
+          116.0
+        ],
+        "p99.99": [
+          307.0,
+          307.0
+        ],
+        "p99.999": [
+          1705.0,
+          1705.0
+        ]
+      },
+      "mean_latency_micros": 48.836,
+      "memory_before_kib": {
+        "MemAvailable": 118360236,
+        "MemFree": 79267792
+      },
+      "ops_per_second": 318310.8992699394,
+      "owner_anon_samples": [],
+      "owner_cache_bytes": {
+        "0": 83619573760,
+        "1": 83526721536,
+        "2": 83535810560,
+        "3": 83529457664,
+        "4": 83540377600
+      },
+      "owner_cache_residency_bytes": 417751941120,
+      "owner_cache_served_bytes": 19557317632.0,
+      "owner_footprint_bytes_per_value_byte": null,
+      "owner_hit_ratio": 1.0,
+      "owner_read_bytes": 0,
+      "owner_write_bytes": 14667776,
+      "rate_series_path": "phase-rate.jsonl",
+      "raw_phase": {
+        "elapsed_ns": 60000908055,
+        "ops": 19098943,
+        "phase": "mixed"
+      },
+      "read_fraction": 1.0,
+      "reopen_seconds": 2.062,
+      "thread_cpu": [
+        {
+          "name": "paper-benchmark",
+          "stime": 48,
+          "tid": 9259,
+          "utime": 44
+        }
+      ],
+      "value_bytes_expected": 19557317632.0,
+      "value_bytes_written": 0.0,
+      "workload": {
+        "callers": 16,
+        "kind": "read",
+        "name": "read-c16",
+        "read_mode": "get",
+        "read_percentage": 100,
+        "zipf": 0.0
+      }
+    },
+    {
+      "argv": [
+        "/mnt/tidehunter/bench-535fddd4be784a7c/package/runtime/bin/paper-benchmark",
+        "--backend",
+        "dist",
+        "--write-threads",
+        "12",
+        "--writes",
+        "28409090",
+        "--write-size",
+        "1024",
+        "--key-len",
+        "32",
+        "--max-maps",
+        "46",
+        "--max-dirty-keys",
+        "1024",
+        "--snapshot-written-bytes",
+        "137438953472",
+        "--pause-between-phases-secs",
+        "0",
+        "--distributed-config",
+        "/mnt/tidehunter-kv-comparison/bench-535fddd4be784a7c/results/cases/PPWD-paper-wide-dist-1024-pack-r0-89216644fe63487b63ba/paper-config.json",
+        "--reuse",
+        "/mnt/tidehunter-kv-comparison/bench-535fddd4be784a7c/results/cases/PPWD-paper-wide-dist-1024-pack-r0-89216644fe63487b63ba/database",
+        "--mixed-threads",
+        "8",
+        "--mixed-duration-secs",
+        "60",
+        "--read-mode",
+        "get",
+        "--read-percentage",
+        "100",
+        "--zipf-exponent",
+        "0.0"
+      ],
+      "callers": 8,
+      "clean_exit": true,
+      "client_cpu_seconds": 212.63,
+      "client_cpu_utilisation": 0.16430150188587936,
+      "client_cpu_window_seconds": 80.88407499300001,
+      "client_peak_rss_anon_kib": 1217564,
+      "client_vcpus": 16,
+      "coordinator_cache_bytes": 1073741824,
+      "cpu_seconds": 231.11,
+      "cpu_utilisation_basis": "measured_mix",
+      "disk_read_bytes": {
+        "0": 0,
+        "1": 0,
+        "2": 0,
+        "3": 0,
+        "4": 0
+      },
+      "disk_write_bytes": {
+        "0": 2953216,
+        "1": 2945024,
+        "2": 2883584,
+        "3": 2965504,
+        "4": 2936832
+      },
+      "elapsed_seconds": 176.72013508600003,
+      "engine_share": 0.9749737820412687,
+      "exit_status": 0,
+      "fabrics_leaked": [],
+      "fabrics_release_seconds": 7.651100031580427e-05,
+      "kernel_oom": [],
+      "latency_micros": {
+        "p50": 38.0,
+        "p90": 43.0,
+        "p99": 50.0,
+        "p99.9": 143.0,
+        "p99.99": 332.0,
+        "p99.999": 997.0
+      },
+      "latency_micros_bucket": {
+        "p50": [
+          38.0,
+          38.0
+        ],
+        "p90": [
+          43.0,
+          43.0
+        ],
+        "p99": [
+          50.0,
+          50.0
+        ],
+        "p99.9": [
+          143.0,
+          143.0
+        ],
+        "p99.99": [
+          332.0,
+          332.0
+        ],
+        "p99.999": [
+          997.0,
+          997.0
+        ]
+      },
+      "mean_latency_micros": 38.867,
+      "memory_before_kib": {
+        "MemAvailable": 118797716,
+        "MemFree": 79703540
+      },
+      "ops_per_second": 200678.98876502304,
+      "owner_anon_samples": [],
+      "owner_cache_bytes": {
+        "0": 83619921920,
+        "1": 83527045120,
+        "2": 83536179200,
+        "3": 83529838592,
+        "4": 83540742144
+      },
+      "owner_cache_residency_bytes": 417753726976,
+      "owner_cache_served_bytes": 12329865216.0,
+      "owner_footprint_bytes_per_value_byte": null,
+      "owner_hit_ratio": 1.0,
+      "owner_read_bytes": 0,
+      "owner_write_bytes": 14684160,
+      "rate_series_path": "phase-rate.jsonl",
+      "raw_phase": {
+        "elapsed_ns": 60000720923,
+        "ops": 12040884,
+        "phase": "mixed"
+      },
+      "read_fraction": 1.0,
+      "reopen_seconds": 2.051,
+      "thread_cpu": [
+        {
+          "name": "paper-benchmark",
+          "stime": 50,
+          "tid": 9648,
+          "utime": 41
+        }
+      ],
+      "value_bytes_expected": 12329865216.0,
+      "value_bytes_written": 0.0,
+      "workload": {
+        "callers": 8,
+        "kind": "read",
+        "name": "read-c8",
+        "read_mode": "get",
+        "read_percentage": 100,
+        "zipf": 0.0
+      }
+    },
+    {
+      "argv": [
+        "/mnt/tidehunter/bench-535fddd4be784a7c/package/runtime/bin/paper-benchmark",
+        "--backend",
+        "dist",
+        "--write-threads",
+        "12",
+        "--writes",
+        "28409090",
+        "--write-size",
+        "1024",
+        "--key-len",
+        "32",
+        "--max-maps",
+        "46",
+        "--max-dirty-keys",
+        "1024",
+        "--snapshot-written-bytes",
+        "137438953472",
+        "--pause-between-phases-secs",
+        "0",
+        "--distributed-config",
+        "/mnt/tidehunter-kv-comparison/bench-535fddd4be784a7c/results/cases/PPWD-paper-wide-dist-1024-pack-r0-89216644fe63487b63ba/paper-config.json",
+        "--reuse",
+        "/mnt/tidehunter-kv-comparison/bench-535fddd4be784a7c/results/cases/PPWD-paper-wide-dist-1024-pack-r0-89216644fe63487b63ba/database",
+        "--mixed-threads",
+        "4",
+        "--mixed-duration-secs",
+        "60",
+        "--read-mode",
+        "get",
+        "--read-percentage",
+        "100",
+        "--zipf-exponent",
+        "0.0"
+      ],
+      "callers": 4,
+      "clean_exit": true,
+      "client_cpu_seconds": 99.93,
+      "client_cpu_utilisation": 0.07851614879757203,
+      "client_cpu_window_seconds": 79.5457379870004,
+      "client_peak_rss_anon_kib": 1215668,
+      "client_vcpus": 16,
+      "coordinator_cache_bytes": 1073741824,
+      "cpu_seconds": 112.6,
+      "cpu_utilisation_basis": "measured_mix",
+      "disk_read_bytes": {
+        "0": 0,
+        "1": 0,
+        "2": 0,
+        "3": 0,
+        "4": 0
+      },
+      "disk_write_bytes": {
+        "0": 2953216,
+        "1": 2908160,
+        "2": 2908160,
+        "3": 2957312,
+        "4": 2932736
+      },
+      "elapsed_seconds": 179.05444603100023,
+      "engine_share": 0.9748659058741415,
+      "exit_status": 0,
+      "fabrics_leaked": [],
+      "fabrics_release_seconds": 9.130999933404382e-05,
+      "kernel_oom": [],
+      "latency_micros": {
+        "p50": 37.0,
+        "p90": 41.0,
+        "p99": 50.0,
+        "p99.9": 156.0,
+        "p99.99": 439.0,
+        "p99.999": 1000.0
+      },
+      "latency_micros_bucket": {
+        "p50": [
+          37.0,
+          37.0
+        ],
+        "p90": [
+          41.0,
+          41.0
+        ],
+        "p99": [
+          50.0,
+          50.0
+        ],
+        "p99.9": [
+          156.0,
+          156.0
+        ],
+        "p99.99": [
+          439.0,
+          439.0
+        ],
+        "p99.999": [
+          1000.0,
+          1000.0
+        ]
+      },
+      "mean_latency_micros": 37.883,
+      "memory_before_kib": {
+        "MemAvailable": 118861064,
+        "MemFree": 79765348
+      },
+      "ops_per_second": 102934.39335576817,
+      "owner_anon_samples": [],
+      "owner_cache_bytes": {
+        "0": 83620245504,
+        "1": 83527323648,
+        "2": 83536551936,
+        "3": 83530203136,
+        "4": 83541020672
+      },
+      "owner_cache_residency_bytes": 417755344896,
+      "owner_cache_served_bytes": 6324357120.0,
+      "owner_footprint_bytes_per_value_byte": null,
+      "owner_hit_ratio": 1.0,
+      "owner_read_bytes": 0,
+      "owner_write_bytes": 14659584,
+      "rate_series_path": "phase-rate.jsonl",
+      "raw_phase": {
+        "elapsed_ns": 60000645058,
+        "ops": 6176130,
+        "phase": "mixed"
+      },
+      "read_fraction": 1.0,
+      "reopen_seconds": 2.069,
+      "thread_cpu": [
+        {
+          "name": "paper-benchmark",
+          "stime": 46,
+          "tid": 10012,
+          "utime": 41
+        }
+      ],
+      "value_bytes_expected": 6324357120.0,
+      "value_bytes_written": 0.0,
+      "workload": {
+        "callers": 4,
+        "kind": "read",
+        "name": "read-c4",
+        "read_mode": "get",
+        "read_percentage": 100,
+        "zipf": 0.0
+      }
+    },
+    {
+      "argv": [
+        "/mnt/tidehunter/bench-535fddd4be784a7c/package/runtime/bin/paper-benchmark",
+        "--backend",
+        "dist",
+        "--write-threads",
+        "12",
+        "--writes",
+        "28409090",
+        "--write-size",
+        "1024",
+        "--key-len",
+        "32",
+        "--max-maps",
+        "46",
+        "--max-dirty-keys",
+        "1024",
+        "--snapshot-written-bytes",
+        "137438953472",
+        "--pause-between-phases-secs",
+        "0",
+        "--distributed-config",
+        "/mnt/tidehunter-kv-comparison/bench-535fddd4be784a7c/results/cases/PPWD-paper-wide-dist-1024-pack-r0-89216644fe63487b63ba/paper-config.json",
+        "--reuse",
+        "/mnt/tidehunter-kv-comparison/bench-535fddd4be784a7c/results/cases/PPWD-paper-wide-dist-1024-pack-r0-89216644fe63487b63ba/database",
+        "--mixed-threads",
+        "1",
+        "--mixed-duration-secs",
+        "60",
+        "--read-mode",
+        "get",
+        "--read-percentage",
+        "100",
+        "--zipf-exponent",
+        "0.0"
+      ],
+      "callers": 1,
+      "clean_exit": true,
+      "client_cpu_seconds": 25.86,
+      "client_cpu_utilisation": 0.02009918911788894,
+      "client_cpu_window_seconds": 80.41369184199993,
+      "client_peak_rss_anon_kib": 1214524,
+      "client_vcpus": 16,
+      "coordinator_cache_bytes": 1073741824,
+      "cpu_seconds": 34.47,
+      "cpu_utilisation_basis": "measured_mix",
+      "disk_read_bytes": {
+        "0": 0,
+        "1": 0,
+        "2": 0,
+        "3": 0,
+        "4": 0
+      },
+      "disk_write_bytes": {
+        "0": 2924544,
+        "1": 2887680,
+        "2": 2928640,
+        "3": 3010560,
+        "4": 2932736
+      },
+      "elapsed_seconds": 183.2378752679997,
+      "engine_share": 0.9728020295429569,
+      "exit_status": 0,
+      "fabrics_leaked": [],
+      "fabrics_release_seconds": 7.235199973365525e-05,
+      "kernel_oom": [],
+      "latency_micros": {
+        "p50": 33.0,
+        "p90": 37.0,
+        "p99": 132.0,
+        "p99.9": 490.0,
+        "p99.99": 700.0,
+        "p99.999": 2673.0
+      },
+      "latency_micros_bucket": {
+        "p50": [
+          33.0,
+          33.0
+        ],
+        "p90": [
+          37.0,
+          37.0
+        ],
+        "p99": [
+          132.0,
+          132.0
+        ],
+        "p99.9": [
+          490.0,
+          490.0
+        ],
+        "p99.99": [
+          700.0,
+          700.0
+        ],
+        "p99.999": [
+          2673.0,
+          2673.0
+        ]
+      },
+      "mean_latency_micros": 36.187,
+      "memory_before_kib": {
+        "MemAvailable": 118853256,
+        "MemFree": 79754400
+      },
+      "ops_per_second": 26882.638227621992,
+      "owner_anon_samples": [],
+      "owner_cache_bytes": {
+        "0": 83620573184,
+        "1": 83527696384,
+        "2": 83536879616,
+        "3": 83530530816,
+        "4": 83541352448
+      },
+      "owner_cache_residency_bytes": 417757032448,
+      "owner_cache_served_bytes": 1651685376.0,
+      "owner_footprint_bytes_per_value_byte": null,
+      "owner_hit_ratio": 1.0,
+      "owner_read_bytes": 0,
+      "owner_write_bytes": 14684160,
+      "rate_series_path": "phase-rate.jsonl",
+      "raw_phase": {
+        "elapsed_ns": 60000584256,
+        "ops": 1612974,
+        "phase": "mixed"
+      },
+      "read_fraction": 1.0,
+      "reopen_seconds": 2.055,
+      "thread_cpu": [
+        {
+          "name": "paper-benchmark",
+          "stime": 46,
+          "tid": 10372,
+          "utime": 56
+        }
+      ],
+      "value_bytes_expected": 1651685376.0,
+      "value_bytes_written": 0.0,
+      "workload": {
+        "callers": 1,
+        "kind": "read",
+        "name": "read-c1",
+        "read_mode": "get",
+        "read_percentage": 100,
+        "zipf": 0.0
+      }
+    },
+    {
+      "argv": [
+        "/mnt/tidehunter/bench-535fddd4be784a7c/package/runtime/bin/paper-benchmark",
+        "--backend",
+        "dist",
+        "--write-threads",
+        "12",
+        "--writes",
+        "28409090",
+        "--write-size",
+        "1024",
+        "--key-len",
+        "32",
+        "--max-maps",
+        "46",
+        "--max-dirty-keys",
+        "1024",
+        "--snapshot-written-bytes",
+        "137438953472",
+        "--pause-between-phases-secs",
+        "0",
+        "--distributed-config",
+        "/mnt/tidehunter-kv-comparison/bench-535fddd4be784a7c/results/cases/PPWD-paper-wide-dist-1024-pack-r0-89216644fe63487b63ba/paper-config.json",
+        "--reuse",
+        "/mnt/tidehunter-kv-comparison/bench-535fddd4be784a7c/results/cases/PPWD-paper-wide-dist-1024-pack-r0-89216644fe63487b63ba/database",
+        "--mixed-threads",
+        "8",
+        "--mixed-duration-secs",
+        "60",
+        "--read-mode",
+        "get",
+        "--read-percentage",
+        "50",
+        "--zipf-exponent",
+        "0.0",
+        "--overwrite-ratio",
+        "1.0"
+      ],
+      "callers": 8,
+      "clean_exit": true,
+      "client_cpu_seconds": 475.14,
+      "client_cpu_utilisation": 0.34941601794730726,
+      "client_cpu_window_seconds": 84.98823315100071,
+      "client_peak_rss_anon_kib": 2392656,
+      "client_vcpus": 16,
+      "coordinator_cache_bytes": 1073741824,
+      "cpu_seconds": 504.05,
+      "cpu_utilisation_basis": "measured_mix",
+      "disk_read_bytes": {
+        "0": 0,
+        "1": 0,
+        "2": 0,
+        "3": 0,
+        "4": 0
+      },
+      "disk_write_bytes": {
+        "0": 869707776,
+        "1": 869613568,
+        "2": 869670912,
+        "3": 869871616,
+        "4": 869847040
+      },
+      "elapsed_seconds": 191.63330742400012,
+      "engine_share": 0.9701897575099192,
+      "exit_status": 0,
+      "fabrics_leaked": [],
+      "fabrics_release_seconds": 7.501700019929558e-05,
+      "kernel_oom": [],
+      "latency_micros": {
+        "p50": 54.0,
+        "p90": 96.0,
+        "p99": 207.0,
+        "p99.9": 377.0,
+        "p99.99": 628.0,
+        "p99.999": 4539.0
+      },
+      "latency_micros_bucket": {
+        "p50": [
+          54.0,
+          54.0
+        ],
+        "p90": [
+          96.0,
+          96.0
+        ],
+        "p99": [
+          207.0,
+          207.0
+        ],
+        "p99.9": [
+          377.0,
+          377.0
+        ],
+        "p99.99": [
+          628.0,
+          628.0
+        ],
+        "p99.999": [
+          4539.0,
+          4539.0
+        ]
+      },
+      "mean_latency_micros": 64.812,
+      "memory_before_kib": {
+        "MemAvailable": 118826868,
+        "MemFree": 79726888
+      },
+      "ops_per_second": 119754.33654383993,
+      "owner_anon_samples": [],
+      "owner_cache_bytes": {
+        "0": 85632049152,
+        "1": 85681963008,
+        "2": 85691121664,
+        "3": 85684686848,
+        "4": 85695508480
+      },
+      "owner_cache_residency_bytes": 428385329152,
+      "owner_cache_served_bytes": 3678899200.0,
+      "owner_footprint_bytes_per_value_byte": 1.182068514407788,
+      "owner_hit_ratio": 1.0,
+      "owner_read_bytes": 0,
+      "owner_write_bytes": 4348710912,
+      "rate_series_path": "phase-rate.jsonl",
+      "raw_phase": {
+        "elapsed_ns": 60000749930,
+        "ops": 7185350,
+        "phase": "mixed"
+      },
+      "read_fraction": 0.5,
+      "reopen_seconds": 2.03,
+      "thread_cpu": [
+        {
+          "name": "paper-benchmark",
+          "stime": 199,
+          "tid": 10737,
+          "utime": 288
+        }
+      ],
+      "value_bytes_expected": 3678899200.0,
+      "value_bytes_written": 3678899200.0,
+      "workload": {
+        "callers": 8,
+        "kind": "mix50",
+        "name": "mix50-c8",
+        "overwrite_ratio": 1.0,
+        "read_mode": "get",
+        "read_percentage": 50,
+        "zipf": 0.0
+      }
+    },
+    {
+      "argv": [
+        "/mnt/tidehunter/bench-535fddd4be784a7c/package/runtime/bin/paper-benchmark",
+        "--backend",
+        "dist",
+        "--write-threads",
+        "12",
+        "--writes",
+        "28409090",
+        "--write-size",
+        "1024",
+        "--key-len",
+        "32",
+        "--max-maps",
+        "46",
+        "--max-dirty-keys",
+        "1024",
+        "--snapshot-written-bytes",
+        "137438953472",
+        "--pause-between-phases-secs",
+        "0",
+        "--distributed-config",
+        "/mnt/tidehunter-kv-comparison/bench-535fddd4be784a7c/results/cases/PPWD-paper-wide-dist-1024-pack-r0-89216644fe63487b63ba/paper-config.json",
+        "--reuse",
+        "/mnt/tidehunter-kv-comparison/bench-535fddd4be784a7c/results/cases/PPWD-paper-wide-dist-1024-pack-r0-89216644fe63487b63ba/database",
+        "--mixed-threads",
+        "16",
+        "--mixed-duration-secs",
+        "60",
+        "--read-mode",
+        "get",
+        "--read-percentage",
+        "50",
+        "--zipf-exponent",
+        "0.0",
+        "--overwrite-ratio",
+        "1.0"
+      ],
+      "callers": 16,
+      "clean_exit": true,
+      "client_cpu_seconds": 669.42,
+      "client_cpu_utilisation": 0.47032596831364193,
+      "client_cpu_window_seconds": 88.95692098400013,
+      "client_peak_rss_anon_kib": 3601332,
+      "client_vcpus": 16,
+      "coordinator_cache_bytes": 1073741824,
+      "cpu_seconds": 737.36,
+      "cpu_utilisation_basis": "measured_mix",
+      "disk_read_bytes": {
+        "0": 9355264,
+        "1": 8437760,
+        "2": 8847360,
+        "3": 9089024,
+        "4": 9629696
+      },
+      "disk_write_bytes": {
+        "0": 1128722432,
+        "1": 1128538112,
+        "2": 1128333312,
+        "3": 1128574976,
+        "4": 1128337408
+      },
+      "elapsed_seconds": 198.9318685620001,
+      "engine_share": 0.9746099316222031,
+      "exit_status": 0,
+      "fabrics_leaked": [],
+      "fabrics_release_seconds": 7.424900013575098e-05,
+      "kernel_oom": [],
+      "latency_micros": {
+        "p50": 79.0,
+        "p90": 172.0,
+        "p99": 313.0,
+        "p99.9": 501.0,
+        "p99.99": 1293.0,
+        "p99.999": 6991.0
+      },
+      "latency_micros_bucket": {
+        "p50": [
+          79.0,
+          79.0
+        ],
+        "p90": [
+          172.0,
+          172.0
+        ],
+        "p99": [
+          313.0,
+          313.0
+        ],
+        "p99.9": [
+          501.0,
+          501.0
+        ],
+        "p99.99": [
+          1293.0,
+          1293.0
+        ],
+        "p99.999": [
+          6991.0,
+          6991.0
+        ]
+      },
+      "mean_latency_micros": 99.809,
+      "memory_before_kib": {
+        "MemAvailable": 118809840,
+        "MemFree": 79706332
+      },
+      "ops_per_second": 156235.99981920718,
+      "owner_anon_samples": [],
+      "owner_cache_bytes": {
+        "0": 85644750848,
+        "1": 85647679488,
+        "2": 85680988160,
+        "3": 85717954560,
+        "4": 85564997632
+      },
+      "owner_cache_residency_bytes": 428256370688,
+      "owner_cache_served_bytes": 4754280960.0,
+      "owner_footprint_bytes_per_value_byte": 1.1756102884301618,
+      "owner_hit_ratio": 0.9905494780035239,
+      "owner_read_bytes": 45359104,
+      "owner_write_bytes": 5642506240,
+      "rate_series_path": "phase-rate.jsonl",
+      "raw_phase": {
+        "elapsed_ns": 60000876948,
+        "ops": 9374297,
+        "phase": "mixed"
+      },
+      "read_fraction": 0.5,
+      "reopen_seconds": 14.773,
+      "thread_cpu": [
+        {
+          "name": "paper-benchmark",
+          "stime": 335,
+          "tid": 11121,
+          "utime": 730
+        }
+      ],
+      "value_bytes_expected": 4799640064.0,
+      "value_bytes_written": 4799640064.0,
+      "workload": {
+        "callers": 16,
+        "kind": "mix50",
+        "name": "mix50-c16",
+        "overwrite_ratio": 1.0,
+        "read_mode": "get",
+        "read_percentage": 50,
+        "zipf": 0.0
+      }
+    },
+    {
+      "argv": [
+        "/mnt/tidehunter/bench-535fddd4be784a7c/package/runtime/bin/paper-benchmark",
+        "--backend",
+        "dist",
+        "--write-threads",
+        "12",
+        "--writes",
+        "28409090",
+        "--write-size",
+        "1024",
+        "--key-len",
+        "32",
+        "--max-maps",
+        "46",
+        "--max-dirty-keys",
+        "1024",
+        "--snapshot-written-bytes",
+        "137438953472",
+        "--pause-between-phases-secs",
+        "0",
+        "--distributed-config",
+        "/mnt/tidehunter-kv-comparison/bench-535fddd4be784a7c/results/cases/PPWD-paper-wide-dist-1024-pack-r0-89216644fe63487b63ba/paper-config.json",
+        "--reuse",
+        "/mnt/tidehunter-kv-comparison/bench-535fddd4be784a7c/results/cases/PPWD-paper-wide-dist-1024-pack-r0-89216644fe63487b63ba/database",
+        "--mixed-threads",
+        "8",
+        "--mixed-duration-secs",
+        "60",
+        "--read-mode",
+        "get",
+        "--read-percentage",
+        "0",
+        "--zipf-exponent",
+        "0.0",
+        "--overwrite-ratio",
+        "1.0"
+      ],
+      "callers": 8,
+      "clean_exit": true,
+      "client_cpu_seconds": 414.35,
+      "client_cpu_utilisation": 0.3113656353473967,
+      "client_cpu_window_seconds": 83.17191128400009,
+      "client_peak_rss_anon_kib": 4777484,
+      "client_vcpus": 16,
+      "coordinator_cache_bytes": 1073741824,
+      "cpu_seconds": 586.66,
+      "cpu_utilisation_basis": "measured_mix",
+      "disk_read_bytes": {
+        "0": 287973376,
+        "1": 326504448,
+        "2": 289947648,
+        "3": 271073280,
+        "4": 290455552
+      },
+      "disk_write_bytes": {
+        "0": 1444110336,
+        "1": 1443860480,
+        "2": 1443786752,
+        "3": 1443950592,
+        "4": 1444044800
+      },
+      "elapsed_seconds": 200.7072461129992,
+      "engine_share": 0.9730460005881248,
+      "exit_status": 0,
+      "fabrics_leaked": [],
+      "fabrics_release_seconds": 7.400400045298738e-05,
+      "kernel_oom": [],
+      "latency_micros": {
+        "p50": 74.0,
+        "p90": 107.0,
+        "p99": 156.0,
+        "p99.9": 260.0,
+        "p99.99": 486.0,
+        "p99.999": 1772.0
+      },
+      "latency_micros_bucket": {
+        "p50": [
+          74.0,
+          74.0
+        ],
+        "p90": [
+          107.0,
+          107.0
+        ],
+        "p99": [
+          156.0,
+          156.0
+        ],
+        "p99.9": [
+          260.0,
+          260.0
+        ],
+        "p99.99": [
+          486.0,
+          486.0
+        ],
+        "p99.999": [
+          1772.0,
+          1772.0
+        ]
+      },
+      "mean_latency_micros": 77.892,
+      "memory_before_kib": {
+        "MemAvailable": 118802460,
+        "MemFree": 79695248
+      },
+      "ops_per_second": 99937.96544837723,
+      "owner_anon_samples": [],
+      "owner_cache_bytes": {
+        "0": 85733744640,
+        "1": 85804306432,
+        "2": 85869879296,
+        "3": 85825826816,
+        "4": 85678714880
+      },
+      "owner_cache_residency_bytes": 428912472064,
+      "owner_cache_served_bytes": null,
+      "owner_footprint_bytes_per_value_byte": 1.1758093993841898,
+      "owner_hit_ratio": null,
+      "owner_read_bytes": 1465954304,
+      "owner_write_bytes": 7219752960,
+      "rate_series_path": "phase-rate.jsonl",
+      "raw_phase": {
+        "elapsed_ns": 60000511048,
+        "ops": 5996329,
+        "phase": "mixed"
+      },
+      "read_fraction": 0.0,
+      "reopen_seconds": 30.454,
+      "thread_cpu": [
+        {
+          "name": "paper-benchmark",
+          "stime": 361,
+          "tid": 11552,
+          "utime": 1187
+        }
+      ],
+      "value_bytes_expected": 0.0,
+      "value_bytes_written": 6140240896.0,
+      "workload": {
+        "callers": 8,
+        "kind": "write",
+        "name": "write-c8",
+        "overwrite_ratio": 1.0,
+        "read_mode": "get",
+        "read_percentage": 0,
+        "zipf": 0.0
+      }
+    },
+    {
+      "argv": [
+        "/mnt/tidehunter/bench-535fddd4be784a7c/package/runtime/bin/paper-benchmark",
+        "--backend",
+        "dist",
+        "--write-threads",
+        "12",
+        "--writes",
+        "28409090",
+        "--write-size",
+        "1024",
+        "--key-len",
+        "32",
+        "--max-maps",
+        "46",
+        "--max-dirty-keys",
+        "1024",
+        "--snapshot-written-bytes",
+        "137438953472",
+        "--pause-between-phases-secs",
+        "0",
+        "--distributed-config",
+        "/mnt/tidehunter-kv-comparison/bench-535fddd4be784a7c/results/cases/PPWD-paper-wide-dist-1024-pack-r0-89216644fe63487b63ba/paper-config.json",
+        "--reuse",
+        "/mnt/tidehunter-kv-comparison/bench-535fddd4be784a7c/results/cases/PPWD-paper-wide-dist-1024-pack-r0-89216644fe63487b63ba/database",
+        "--mixed-threads",
+        "16",
+        "--mixed-duration-secs",
+        "60",
+        "--read-mode",
+        "get",
+        "--read-percentage",
+        "0",
+        "--zipf-exponent",
+        "0.0",
+        "--overwrite-ratio",
+        "1.0"
+      ],
+      "callers": 16,
+      "clean_exit": true,
+      "client_cpu_seconds": 503.22,
+      "client_cpu_utilisation": 0.3533779703335617,
+      "client_cpu_window_seconds": 89.00172800899963,
+      "client_peak_rss_anon_kib": 7557304,
+      "client_vcpus": 16,
+      "coordinator_cache_bytes": 1073741824,
+      "cpu_seconds": 776.45,
+      "cpu_utilisation_basis": "measured_mix",
+      "disk_read_bytes": {
+        "0": 1024098304,
+        "1": 106020864,
+        "2": 1029165056,
+        "3": 1028009984,
+        "4": 1028321280
+      },
+      "disk_write_bytes": {
+        "0": 2112827392,
+        "1": 2112798720,
+        "2": 2112790528,
+        "3": 2113126400,
+        "4": 2112684032
+      },
+      "elapsed_seconds": 233.77014606600005,
+      "engine_share": 0.9781264903082891,
+      "exit_status": 0,
+      "fabrics_leaked": [],
+      "fabrics_release_seconds": 7.251600072777364e-05,
+      "kernel_oom": [],
+      "latency_micros": {
+        "p50": 103.0,
+        "p90": 146.0,
+        "p99": 209.0,
+        "p99.9": 317.0,
+        "p99.99": 593.0,
+        "p99.999": 2750.0
+      },
+      "latency_micros_bucket": {
+        "p50": [
+          103.0,
+          103.0
+        ],
+        "p90": [
+          146.0,
+          146.0
+        ],
+        "p99": [
+          209.0,
+          209.0
+        ],
+        "p99.9": [
+          317.0,
+          317.0
+        ],
+        "p99.99": [
+          593.0,
+          593.0
+        ],
+        "p99.999": [
+          2750.0,
+          2750.0
+        ]
+      },
+      "mean_latency_micros": 106.572,
+      "memory_before_kib": {
+        "MemAvailable": 118803652,
+        "MemFree": 79693092
+      },
+      "ops_per_second": 146849.30230203643,
+      "owner_anon_samples": [],
+      "owner_cache_bytes": {
+        "0": 85652652032,
+        "1": 85587394560,
+        "2": 85790928896,
+        "3": 85764120576,
+        "4": 85616709632
+      },
+      "owner_cache_residency_bytes": 428411805696,
+      "owner_cache_served_bytes": null,
+      "owner_footprint_bytes_per_value_byte": 1.1708751747807296,
+      "owner_hit_ratio": null,
+      "owner_read_bytes": 4215615488,
+      "owner_write_bytes": 10564227072,
+      "rate_series_path": "phase-rate.jsonl",
+      "raw_phase": {
+        "elapsed_ns": 60000557455,
+        "ops": 8811040,
+        "phase": "mixed"
+      },
+      "read_fraction": 0.0,
+      "reopen_seconds": 50.496,
+      "thread_cpu": [
+        {
+          "name": "paper-benchmark",
+          "stime": 358,
+          "tid": 12000,
+          "utime": 1835
+        }
+      ],
+      "value_bytes_expected": 0.0,
+      "value_bytes_written": 9022504960.0,
+      "workload": {
+        "callers": 16,
+        "kind": "write",
+        "name": "write-c16",
+        "overwrite_ratio": 1.0,
+        "read_mode": "get",
+        "read_percentage": 0,
+        "zipf": 0.0
+      }
+    }
+  ],
+  "reopen": {
+    "argv": [
+      "/mnt/tidehunter/bench-535fddd4be784a7c/package/runtime/bin/paper-benchmark",
+      "--backend",
+      "dist",
+      "--write-threads",
+      "12",
+      "--writes",
+      "28409090",
+      "--write-size",
+      "1024",
+      "--key-len",
+      "32",
+      "--max-maps",
+      "46",
+      "--max-dirty-keys",
+      "1024",
+      "--snapshot-written-bytes",
+      "137438953472",
+      "--pause-between-phases-secs",
+      "0",
+      "--distributed-config",
+      "/mnt/tidehunter-kv-comparison/bench-535fddd4be784a7c/results/cases/PPWD-paper-wide-dist-1024-pack-r0-89216644fe63487b63ba/paper-config.json",
+      "--reuse",
+      "/mnt/tidehunter-kv-comparison/bench-535fddd4be784a7c/results/cases/PPWD-paper-wide-dist-1024-pack-r0-89216644fe63487b63ba/database",
+      "--mixed-threads",
+      "12",
+      "--mixed-duration-secs",
+      "0",
+      "--read-mode",
+      "get",
+      "--read-percentage",
+      "100",
+      "--zipf-exponent",
+      "0.0",
+      "--measure-open",
+      "true",
+      "--first-read-samples",
+      "0"
+    ],
+    "clean_exit": true,
+    "client_cpu_seconds": null,
+    "client_cpu_utilisation": 0.020420223601309857,
+    "client_cpu_window_seconds": null,
+    "client_peak_rss_anon_kib": 204608,
+    "client_vcpus": 16,
+    "coordinator_cache_bytes": 1073741824,
+    "cpu_seconds": 9.21,
+    "cpu_utilisation_basis": "process_average",
+    "disk_read_bytes": null,
+    "disk_write_bytes": null,
+    "elapsed_seconds": 28.188997387999734,
+    "exit_status": 0,
+    "fabrics_leaked": [],
+    "fabrics_release_seconds": 6.610199989154353e-05,
+    "kernel_oom": [],
+    "memory_before_kib": {
+      "MemAvailable": 118109760,
+      "MemFree": 79042856
+    },
+    "owner_anon_samples": [],
+    "owner_cache_bytes": null,
+    "owner_cache_residency_bytes": null,
+    "owner_cache_served_bytes": null,
+    "owner_footprint_bytes_per_value_byte": null,
+    "owner_hit_ratio": null,
+    "owner_read_bytes": null,
+    "owner_write_bytes": null,
+    "rate_series_path": "phase-rate.jsonl",
+    "reopen_seconds": 2.09,
+    "thread_cpu": [
+      {
+        "name": "paper-benchmark",
+        "stime": 67,
+        "tid": 8877,
+        "utime": 16
+      }
+    ],
+    "value_bytes_expected": null,
+    "value_bytes_written": null,
+    "workload": {
+      "callers": 0,
+      "kind": "reopen",
+      "name": "reopen"
+    }
+  },
+  "reopen_seconds": 2.09,
+  "reopen_seconds_max": 50.496,
+  "reopen_within_bound": true,
+  "schema_version": 1,
+  "selection": "fair_parallelpack_wide_dist"
+}

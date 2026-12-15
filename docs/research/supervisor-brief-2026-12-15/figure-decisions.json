@@ -1,0 +1,102 @@
+{
+  "coherence.pdf": {
+    "decision": "redo",
+    "reason": "Keep external Valkey RDMA/TCP pairs only; current engine has no matched TCP arm, so Tidehunter is absent."
+  },
+  "curves-point-put-c1.pdf": {
+    "decision": "redo",
+    "reason": "External point-mixed series kept; Tidehunter/native replaced by current fair-campaign mixed 50/50 c1 cells at 64 B-8 KiB."
+  },
+  "curves-point-read-c1.pdf": {
+    "decision": "redo",
+    "reason": "External point-mixed series kept; Tidehunter/native replaced by current fair-campaign mixed 50/50 c1 cells at 64 B-8 KiB."
+  },
+  "curves-read-c16.pdf": {
+    "decision": "redo",
+    "reason": "External 64 B-64 KiB series kept; Tidehunter/native replaced by current matched 1 KiB c16 page-cache cells (interrupt and polled); absent panels stated."
+  },
+  "curves-read32-c16.pdf": {
+    "decision": "redo",
+    "reason": "External 64 B-64 KiB series kept; Tidehunter/native replaced by current matched 1 KiB c16 page-cache cells; absent panels stated."
+  },
+  "curves-write-c16.pdf": {
+    "decision": "redo",
+    "reason": "External 64 B-64 KiB series kept; Tidehunter/native replaced by current matched 1 KiB c16 page-cache cells (interrupt and polled); absent panel stated."
+  },
+  "durable-components.pdf": {
+    "decision": "drop",
+    "reason": "Old synchronous-tier or old-architecture campaign only; the current engine has no matched synchronous or old-architecture equivalent, and the current page-cache evaluation supersedes it."
+  },
+  "others.pdf": {
+    "decision": "redo",
+    "reason": "External 1 KiB c16 read/put/get_many series kept; Tidehunter/native replaced by current page-cache cells."
+  },
+  "put-stall.pdf": {
+    "decision": "drop",
+    "reason": "Old synchronous-tier or old-architecture campaign only; the current engine has no matched synchronous or old-architecture equivalent, and the current page-cache evaluation supersedes it."
+  },
+  "read-components.pdf": {
+    "decision": "drop",
+    "reason": "Old synchronous-tier or old-architecture campaign only; the current engine has no matched synchronous or old-architecture equivalent, and the current page-cache evaluation supersedes it."
+  },
+  "run7-puts.pdf": {
+    "decision": "drop",
+    "reason": "Old synchronous-tier or old-architecture campaign only; the current engine has no matched synchronous or old-architecture equivalent, and the current page-cache evaluation supersedes it."
+  },
+  "run7-reads.pdf": {
+    "decision": "drop",
+    "reason": "Old synchronous-tier or old-architecture campaign only; the current engine has no matched synchronous or old-architecture equivalent, and the current page-cache evaluation supersedes it."
+  },
+  "rwc-cold-warm.pdf": {
+    "decision": "drop",
+    "reason": "Old synchronous-tier or old-architecture campaign only; the current engine has no matched synchronous or old-architecture equivalent, and the current page-cache evaluation supersedes it."
+  },
+  "rwc-floors.pdf": {
+    "decision": "drop",
+    "reason": "Old synchronous-tier or old-architecture campaign only; the current engine has no matched synchronous or old-architecture equivalent, and the current page-cache evaluation supersedes it."
+  },
+  "rwc-parity.pdf": {
+    "decision": "drop",
+    "reason": "Old synchronous-tier or old-architecture campaign only; the current engine has no matched synchronous or old-architecture equivalent, and the current page-cache evaluation supersedes it."
+  },
+  "rwc-read-latency.pdf": {
+    "decision": "drop",
+    "reason": "Old synchronous-tier or old-architecture campaign only; the current engine has no matched synchronous or old-architecture equivalent, and the current page-cache evaluation supersedes it."
+  },
+  "rwc-throughput.pdf": {
+    "decision": "drop",
+    "reason": "Old synchronous-tier or old-architecture campaign only; the current engine has no matched synchronous or old-architecture equivalent, and the current page-cache evaluation supersedes it."
+  },
+  "rwc-write-latency.pdf": {
+    "decision": "drop",
+    "reason": "Old synchronous-tier or old-architecture campaign only; the current engine has no matched synchronous or old-architecture equivalent, and the current page-cache evaluation supersedes it."
+  },
+  "rwc10-cold.pdf": {
+    "decision": "drop",
+    "reason": "Old synchronous-tier or old-architecture campaign only; the current engine has no matched synchronous or old-architecture equivalent, and the current page-cache evaluation supersedes it."
+  },
+  "rwc10-cpu.pdf": {
+    "decision": "drop",
+    "reason": "Old synchronous-tier or old-architecture campaign only; the current engine has no matched synchronous or old-architecture equivalent, and the current page-cache evaluation supersedes it."
+  },
+  "rwc10-gap.pdf": {
+    "decision": "drop",
+    "reason": "Old synchronous-tier or old-architecture campaign only; the current engine has no matched synchronous or old-architecture equivalent, and the current page-cache evaluation supersedes it."
+  },
+  "rwc10-ladder.pdf": {
+    "decision": "drop",
+    "reason": "Old synchronous-tier or old-architecture campaign only; the current engine has no matched synchronous or old-architecture equivalent, and the current page-cache evaluation supersedes it."
+  },
+  "rwc10-warm.pdf": {
+    "decision": "drop",
+    "reason": "Old synchronous-tier or old-architecture campaign only; the current engine has no matched synchronous or old-architecture equivalent, and the current page-cache evaluation supersedes it."
+  },
+  "scoreboard.pdf": {
+    "decision": "redo",
+    "reason": "Ratio grid kept; Tidehunter cells replaced by current page-cache 1 KiB cells (c1 mixed 5 owners, c16 1 owner) against historical Valkey AOF-always medians."
+  },
+  "sync-step.pdf": {
+    "decision": "drop",
+    "reason": "Old synchronous-tier or old-architecture campaign only; the current engine has no matched synchronous or old-architecture equivalent, and the current page-cache evaluation supersedes it."
+  }
+}

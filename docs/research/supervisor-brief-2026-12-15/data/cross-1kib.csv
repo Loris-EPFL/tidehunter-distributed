@@ -1,0 +1,22 @@
+source_line,store,profile,p50_us,p99_us,calls_per_second,contract
+1,foundationdb,put,986.473,1224.14,15845.277059079443,"Txn commit, fsync unverified"
+2,foundationdb,read,276.804,398.37,53679.438150845584,"Txn commit, fsync unverified"
+3,foundationdb,get_many,5053.061,6484.934,3111.675768842474,"Txn commit, fsync unverified"
+4,valkey_rdma,put,166.238,397.094,83086.28382781675,"RDMA, AOF always"
+5,valkey_rdma,read,36.841,55.467,165026.45106890184,"RDMA, AOF always"
+6,valkey_rdma,get_many,273.185,707.14,41212.878098725974,"RDMA, AOF always"
+7,cassandra,put,299.836,1311.125,37337.39489320516,"CQL Quorum, fsync unverified"
+8,cassandra,read,92.241,167.967,141741.9654997772,"CQL Quorum, fsync unverified"
+9,cassandra,get_many,1932.364,2360.747,7762.09400192979,"CQL Quorum, fsync unverified"
+10,garnet,put,140.076,63619.972,10783.82381354954,AOF commit wait
+11,garnet,read,84.103,124.772,161509.08155392398,AOF commit wait
+12,garnet,get_many,2230.417,7276.689,6098.634399324102,AOF commit wait
+16,kvrocks,put,255.513,897.903,50030.96032107564,RocksDB WAL sync
+17,kvrocks,read,84.112,123.338,164658.70282951268,RocksDB WAL sync
+18,kvrocks,get_many,1981.355,6705.709,6875.673834081026,RocksDB WAL sync
+19,tikv,put,277.439,549.912,8571.638952070429,"RawKV, fsync unverified"
+20,tikv,read,191.175,318.431,78919.75882653486,"RawKV, fsync unverified"
+21,tikv,get_many,3633.668,5856.784,4292.3086502741135,"RawKV, fsync unverified"
+28,valkey_tcp,put,170.957,430.729,79873.55641612032,"TCP, AOF always"
+29,valkey_tcp,read,49.351,112.067,201032.30283828065,"TCP, AOF always"
+30,valkey_tcp,get_many,356.464,702.354,32525.189830459432,"TCP, AOF always"

@@ -1,0 +1,5 @@
+source_line,b,window,off_writes_raw,off_gib,pack_writes_raw,pack_gib,off_lease,pack_lease,off_p99,pack_p99
+746,64,W1,3.90 GiB,3.9,237.3 MiB,237.3,64.0,3.75,54.9,59.5
+747,64,W3,3.92 GiB,3.92,257.3 MiB,257.3,64.0,3.75,62.8,73.6
+748,1024,W1,3.90 GiB,3.9,1.16 GiB,1.16,4.0,1.17,52.9,64.0
+749,1024,W3,3.92 GiB,3.92,1.16 GiB,1.16,4.0,1.17,64.6,79.2

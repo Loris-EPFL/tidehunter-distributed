@@ -1,0 +1,146 @@
+{
+  "tab-batch.tex": {
+    "disposition": "dropped",
+    "reason": "Old synchronous-tier or old-architecture result table; the current engine has no matched synchronous or old-architecture equivalent and the current page-cache evaluation supersedes it."
+  },
+  "tab-contract-a.tex": {
+    "disposition": "dropped",
+    "reason": "Old synchronous-tier or old-architecture result table; the current engine has no matched synchronous or old-architecture equivalent and the current page-cache evaluation supersedes it."
+  },
+  "tab-contract-b-controls.tex": {
+    "disposition": "dropped",
+    "reason": "Old synchronous-tier or old-architecture result table; the current engine has no matched synchronous or old-architecture equivalent and the current page-cache evaluation supersedes it."
+  },
+  "tab-contract-indicative.tex": {
+    "disposition": "dropped",
+    "reason": "Old synchronous-tier or old-architecture result table; the current engine has no matched synchronous or old-architecture equivalent and the current page-cache evaluation supersedes it."
+  },
+  "tab-contract-stages.tex": {
+    "disposition": "dropped",
+    "reason": "Old synchronous-tier or old-architecture result table; the current engine has no matched synchronous or old-architecture equivalent and the current page-cache evaluation supersedes it."
+  },
+  "tab-delete.tex": {
+    "disposition": "dropped",
+    "reason": "Old synchronous-tier or old-architecture result table; the current engine has no matched synchronous or old-architecture equivalent and the current page-cache evaluation supersedes it."
+  },
+  "tab-fair-native.tex": {
+    "disposition": "dropped",
+    "reason": "Old synchronous-tier or old-architecture result table; the current engine has no matched synchronous or old-architecture equivalent and the current page-cache evaluation supersedes it."
+  },
+  "tab-hitratio.tex": {
+    "disposition": "dropped",
+    "reason": "Analytical hit-ratio estimate from old full-matrix controls; superseded by the measured owner hit ratio in the packing figure."
+  },
+  "tab-local-structure.tex": {
+    "disposition": "dropped",
+    "reason": "Laptop diagnostic provenance, not cloud performance evidence; described in Data and Reproducibility."
+  },
+  "tab-mem1.tex": {
+    "disposition": "dropped",
+    "reason": "Old synchronous-tier or old-architecture result table; the current engine has no matched synchronous or old-architecture equivalent and the current page-cache evaluation supersedes it."
+  },
+  "tab-mem64.tex": {
+    "disposition": "dropped",
+    "reason": "Old synchronous-tier or old-architecture result table; the current engine has no matched synchronous or old-architecture equivalent and the current page-cache evaluation supersedes it."
+  },
+  "tab-network.tex": {
+    "disposition": "dropped",
+    "reason": "Hardware-floor provenance of the old architecture; retained in the 10 November evidence folder and not a current page-cache result."
+  },
+  "tab-onekib-1.tex": {
+    "disposition": "plotted",
+    "reason": "Represented by others.pdf, cross-store.pdf, scoreboard.pdf and the cross-store curves; external series retained and current page-cache cells added."
+  },
+  "tab-onekib-2.tex": {
+    "disposition": "dropped",
+    "reason": "Batch-shape table; batch writes are outside the current page-cache comparison and the external batch series are not re-evaluated."
+  },
+  "tab-owner-profile.tex": {
+    "disposition": "dropped",
+    "reason": "Old synchronous-tier or old-architecture result table; the current engine has no matched synchronous or old-architecture equivalent and the current page-cache evaluation supersedes it."
+  },
+  "tab-owner-stages.tex": {
+    "disposition": "dropped",
+    "reason": "Old synchronous-tier or old-architecture result table; the current engine has no matched synchronous or old-architecture equivalent and the current page-cache evaluation supersedes it."
+  },
+  "tab-per-node.tex": {
+    "disposition": "dropped",
+    "reason": "Old-engine per-node normalization; superseded by current page-cache scale-out figures."
+  },
+  "tab-put1.tex": {
+    "disposition": "dropped",
+    "reason": "Old synchronous-tier or old-architecture result table; the current engine has no matched synchronous or old-architecture equivalent and the current page-cache evaluation supersedes it."
+  },
+  "tab-put16.tex": {
+    "disposition": "dropped",
+    "reason": "Old synchronous-tier or old-architecture result table; the current engine has no matched synchronous or old-architecture equivalent and the current page-cache evaluation supersedes it."
+  },
+  "tab-put64.tex": {
+    "disposition": "dropped",
+    "reason": "Old synchronous-tier or old-architecture result table; the current engine has no matched synchronous or old-architecture equivalent and the current page-cache evaluation supersedes it."
+  },
+  "tab-run7-puts.tex": {
+    "disposition": "dropped",
+    "reason": "Old synchronous-tier or old-architecture result table; the current engine has no matched synchronous or old-architecture equivalent and the current page-cache evaluation supersedes it."
+  },
+  "tab-run7-reads.tex": {
+    "disposition": "dropped",
+    "reason": "Old synchronous-tier or old-architecture result table; the current engine has no matched synchronous or old-architecture equivalent and the current page-cache evaluation supersedes it."
+  },
+  "tab-spike.tex": {
+    "disposition": "dropped",
+    "reason": "Old-engine 64 KiB c16 spike populations; the current engine has no matched equivalent."
+  },
+  "tab-ssd-read.tex": {
+    "disposition": "dropped",
+    "reason": "Hardware-floor provenance of the old architecture; retained in the 10 November evidence folder and not a current page-cache result."
+  },
+  "tab-ssd-write.tex": {
+    "disposition": "dropped",
+    "reason": "Hardware-floor provenance of the old architecture; retained in the 10 November evidence folder and not a current page-cache result."
+  },
+  "tab-ssd1.tex": {
+    "disposition": "dropped",
+    "reason": "Old synchronous-tier or old-architecture result table; the current engine has no matched synchronous or old-architecture equivalent and the current page-cache evaluation supersedes it."
+  },
+  "tab-ssd64.tex": {
+    "disposition": "dropped",
+    "reason": "Old synchronous-tier or old-architecture result table; the current engine has no matched synchronous or old-architecture equivalent and the current page-cache evaluation supersedes it."
+  },
+  "tab-stall.tex": {
+    "disposition": "dropped",
+    "reason": "Old synchronous-tier or old-architecture result table; the current engine has no matched synchronous or old-architecture equivalent and the current page-cache evaluation supersedes it."
+  },
+  "tab-stores.tex": {
+    "disposition": "plotted",
+    "reason": "Represented by others.pdf and cross-store.pdf with per-store acknowledgement contracts."
+  },
+  "tab-sui-sizes.tex": {
+    "disposition": "dropped",
+    "reason": "Separate non-mainnet Sui capture context; the mainnet replay figure carries the real-workload case study and the source stays in evidence/nov10."
+  },
+  "tab-sustained.tex": {
+    "disposition": "dropped",
+    "reason": "Old synchronous-tier or old-architecture result table; the current engine has no matched synchronous or old-architecture equivalent and the current page-cache evaluation supersedes it."
+  },
+  "tab-sync.tex": {
+    "disposition": "dropped",
+    "reason": "Hardware-floor provenance of the old architecture; retained in the 10 November evidence folder and not a current page-cache result."
+  },
+  "inline-scope-and-topology": {
+    "disposition": "dropped",
+    "reason": "Provenance/hash material; the Data and Reproducibility paragraph points to the evidence folder."
+  },
+  "inline-acknowledgement-contracts": {
+    "disposition": "dropped",
+    "reason": "Provenance/method material; the contract is stated in prose and the per-store contracts label every cross-store figure."
+  },
+  "inline-instruments": {
+    "disposition": "dropped",
+    "reason": "Provenance/method material; the relevant definitions are stated in prose."
+  },
+  "inline-batch-controls": {
+    "disposition": "dropped",
+    "reason": "Old synchronous-tier batch controls; superseded by current page-cache batch cells."
+  }
+}
