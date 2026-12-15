@@ -1205,6 +1205,73 @@ fn pack_extent_switch_waits_until_every_page_write_completed() {
 }
 
 #[test]
+fn pack_close_waits_for_an_in_flight_frame_before_writing_its_marker() {
+    // The packed recovery scan accepts a skip marker above the persisted root
+    // because the extent close drained every earlier frame before writing it.
+    // Hold the only frame's completion, call the control close, and prove the
+    // close waits for that flight and writes no marker.
+    let fixture = Fixture::new(DurabilityTier::Native, 64 * 1024);
+    let mut client = fixture.writer();
+    client.set_frame_packing(FramePacking::Pack);
+    client
+        .live_config
+        .as_mut()
+        .expect("a configured writer")
+        .io_timeout_ms = 200;
+    // Pack reserves the frame slot's flight ID first and submits the page write
+    // under the next one; hold that page write.
+    let page_write = client.live_leased.next_flight_id + 2;
+    client.leased_test_hold_completions(&[page_write]);
+    assert!(
+        matches!(
+            submit_packed(&mut client, &fixture, 0, true),
+            LeasedSubmit::Submitted(_)
+        ),
+        "the held page write must be in flight"
+    );
+    assert!(
+        !client.live_leased.packed.inflight.is_empty(),
+        "premise: the packed page write has not completed"
+    );
+    let current = client
+        .live_leased
+        .current
+        .as_ref()
+        .expect("a leased extent");
+    let cursor = current.cursor();
+    let extent = current.lease.extent.clone();
+    let marker = crate::distributed::group::packed::page_ceil(cursor);
+    let mut released = Vec::new();
+    let started = std::time::Instant::now();
+    let result = client.close_leased_extent_for_control(&mut released, None);
+    let waited = started.elapsed();
+    assert!(
+        result.is_err(),
+        "an in-flight frame that misses its deadline fails the close: {result:?}"
+    );
+    assert!(
+        waited >= std::time::Duration::from_millis(150),
+        "the close must wait for the in-flight frame: {waited:?}"
+    );
+    let file = std::fs::File::open(&extent.segment.path).expect("open the owner WAL");
+    let mut marker_bytes = [0u8; 8];
+    file.read_exact_at(&mut marker_bytes, marker % extent.segment.bytes)
+        .expect("read the marker position");
+    assert_ne!(
+        marker_bytes,
+        CrcFrame::skip_marker().as_ref(),
+        "the close wrote a marker while the earlier frame was still in flight"
+    );
+    let counts = client.live_counters().expect("live counters").counts();
+    assert_eq!(
+        counts.leased_skip_markers, 0,
+        "a refused close must not count a skip marker"
+    );
+    client.leased_test_release_held();
+    drop(client);
+}
+
+#[test]
 fn pack_rollover_refuses_a_frame_that_still_fits_until_the_switch_runs() {
     // Once the rollover is decided the grant must take no new bytes, or the
     // settle predicate would move while the switch waits for it. A frame that

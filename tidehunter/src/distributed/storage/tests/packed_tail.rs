@@ -160,6 +160,96 @@ fn packed_extent_tail_is_sealed_and_replayed_across_a_rollover() {
     );
 }
 
+/// A skip marker above the persisted strict root proves the extent close drained
+/// every earlier frame; live recovery crosses it and keeps the successor's
+/// frames, subject to the scanned bound.
+#[test]
+fn a_marker_crossing_above_the_strict_root_recovers_the_successor() {
+    let temp = tempdir::TempDir::new("packed-marker-above-root").unwrap();
+    let config = packed_extent_config();
+    let path = temp.path().join("stream");
+    let log = PartitionLog::create_live(&path, config.clone(), &shape(), metrics()).unwrap();
+    let (_, first_end) = write_packed_extent(&log, &config, &[0, 1]);
+    // Persist only the first extent in the WAL root; the second extent lies
+    // above the strict prefix recovery starts from.
+    log.persist_wal_through(first_end).unwrap();
+    let (_, second_end) = write_packed_extent(&log, &config, &[2, 3]);
+    assert!(second_end > crate::distributed::group::packed::page_ceil(first_end));
+    assert_eq!(
+        (first_end / config.fragment_bytes + 1) * config.fragment_bytes,
+        crate::distributed::group::packed::page_ceil(first_end) + 3 * 4096,
+        "premise: the marker lies inside the first fragment"
+    );
+    drop(log);
+
+    let recovered = recover(&path, &config);
+    assert_eq!(
+        recovered.appended_frontier(),
+        second_end,
+        "a marker crossing above the strict root recovers the successor extent"
+    );
+    assert!(
+        !recovered.recovery_found_hole(),
+        "the proven marker crossing is not a hole"
+    );
+    assert!(
+        recovered.lookup(id_for(&config, 2)).unwrap().is_some(),
+        "the successor frame is published"
+    );
+}
+
+/// A zeroed in-flight frame above the strict root with a valid frame in the next
+/// page and no marker must stop the scan at the hole: zeros alone cannot prove
+/// padding, so no frame above the hole is returned.
+#[test]
+fn a_hole_above_the_strict_root_without_a_marker_stops_at_the_hole() {
+    let temp = tempdir::TempDir::new("packed-hole-above-root").unwrap();
+    let config = packed_extent_config();
+    let path = temp.path().join("stream");
+    let log = PartitionLog::create_live(&path, config.clone(), &shape(), metrics()).unwrap();
+    let extent = log.lease_live_extent(authority(&config)).unwrap().0;
+    let (_, first_fill) = packed_page(&config, &frames_of(&config, &[0], None));
+    let (second_page, both_fill) = packed_page(&config, &frames_of(&config, &[0, 1], None));
+    assert!(first_fill < both_fill && both_fill < 4096);
+    write_at(
+        &extent.segment.path,
+        extent.start % extent.segment.bytes,
+        &second_page,
+    );
+    let (later_page, _) = packed_page(&config, &frames_of(&config, &[2, 3], None));
+    write_at(
+        &extent.segment.path,
+        (extent.start + 4096) % extent.segment.bytes,
+        &later_page,
+    );
+    let released = extent.start + both_fill as u64;
+    log.adopt_live_extent(authority(&config), extent.token, released, false)
+        .unwrap();
+    let strict_root = extent.start + first_fill as u64;
+    assert!(
+        strict_root < released,
+        "premise: the hole lies above the strict root"
+    );
+    log.persist_wal_through(strict_root).unwrap();
+    drop(log);
+
+    let recovered = recover(&path, &config);
+    assert_eq!(
+        recovered.appended_frontier(),
+        released,
+        "the zero header above the strict root ends the scan at the hole"
+    );
+    assert!(
+        recovered.lookup(id_for(&config, 0)).unwrap().is_some()
+            && recovered.lookup(id_for(&config, 1)).unwrap().is_some(),
+        "frames below the hole stay published"
+    );
+    assert!(
+        recovered.lookup(id_for(&config, 2)).unwrap().is_none(),
+        "a frame in the next page above an unproven hole is not published"
+    );
+}
+
 /// Write exact packed frames of `sequences` into one 4 KiB page at `offset` of
 /// `path` and return the page's fill point.
 fn write_packed_page(

@@ -435,19 +435,37 @@ fn wal_replay_durable_owner_loss_above_the_checkpoint_fails_closed() {
         stored.sequence > first.sequence,
         "the stored cut {stored:?} must be above the checkpointed batch {first:?}"
     );
-    let frame_end = fixture.nodes[0].log_for_test(1).appended_frontier();
     db.write_batch(fixture.operation(0, 2), vec![checkpoint_put(1, 2)])
         .unwrap();
     // Make the later frame durable too, so losing its bytes is a durable loss.
     db.core.flush_durable().unwrap();
+    // Target the second frame's real start, not the first frame's end: under
+    // packing the next frame starts at the next page boundary after a skip
+    // marker, while frame_end sits in the zero padding.
+    let second_start = {
+        let log = fixture.nodes[0].log_for_test(1);
+        let second_end = log.appended_frontier();
+        let max_frame = fixture.config.storage.group_limits.max_encoded_bytes as u64 + 4096;
+        let aligned = second_end & !7;
+        (0..=max_frame.div_ceil(8))
+            .map(|step| aligned.saturating_sub(step * 8))
+            .find(|&offset| {
+                log.decode_group_at(offset)
+                    .is_ok_and(|decoded| decoded.frame_end == second_end)
+            })
+            .unwrap_or_else(|| panic!("the durable frame ending at {second_end} has no header"))
+    };
     fail_stop_without_checkpoint(db);
     fixture.stop_owners();
     // Lost page-cache bytes leave an allocated frame whose header is zero.
-    let path = fixture
-        .owner_database_root(0)
-        .join("epoch_0000000000000001/wal_0000000000000000");
+    let wal_file_bytes = fixture.config.storage.wal_file_bytes;
+    let path = fixture.owner_database_root(0).join(format!(
+        "epoch_0000000000000001/wal_{:016x}",
+        second_start / wal_file_bytes
+    ));
     let file = fs::OpenOptions::new().write(true).open(path).unwrap();
-    file.write_all_at(&[0; 8], frame_end).unwrap();
+    file.write_all_at(&[0; 8], second_start % wal_file_bytes)
+        .unwrap();
     file.sync_all().unwrap();
     drop(file);
     let error = fixture
