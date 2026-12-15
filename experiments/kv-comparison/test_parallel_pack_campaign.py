@@ -1,4 +1,5 @@
 import unittest
+from unittest import mock
 
 import cloud_campaign
 import cloud_controller
@@ -85,7 +86,7 @@ class ParallelPackProfileTest(unittest.TestCase):
             parallel_pack_campaign.fleet_cells(
                 parallel_pack_campaign.WIDE_DIST, ("dist-16k",))
 
-    def test_wide_plan_admits_at_measured_spend_under_565_cap(self):
+    def test_wide_plan_admits_at_measured_spend_under_595_cap(self):
         document = fair_campaign.plan("parallel-pack-wide",
                                       spent_cents=37705)
         self.assertEqual(document["profile"], "parallel-pack-wide")
@@ -94,8 +95,8 @@ class ParallelPackProfileTest(unittest.TestCase):
                          [parallel_pack_campaign.WIDE_DIST,
                           parallel_pack_campaign.WIDE_NATIVE])
         self.assertTrue(document["budget"]["fits"])
-        self.assertEqual(document["budget"]["cap_usd"], 565.0)
-        self.assertEqual(document["budget"]["stop_usd"], 565.0)
+        self.assertEqual(document["budget"]["cap_usd"], 595.0)
+        self.assertEqual(document["budget"]["stop_usd"], 595.0)
         self.assertEqual(document["cells"], 48)
         self.assertEqual(document["harness_cases"], 6)
         self.assertEqual([row["fleet"] for row in document["windows"]],
@@ -116,7 +117,7 @@ class ParallelPackProfileTest(unittest.TestCase):
                 row["modeled_seconds"]
                 + parallel_pack_campaign.PLAN_FLEET_OVERHEAD_SECONDS,
                 row["reservation_hours"] * 3600)
-            self.assertLess(row["budget"]["ceiling_cents"], 56500)
+            self.assertLess(row["budget"]["ceiling_cents"], 59500)
             budget = {"campaign": {
                 **fair["campaign"],
                 "spent_usd": row["budget"]["spent_cents"] / 100}}
@@ -499,8 +500,14 @@ class ParallelPackProfileTest(unittest.TestCase):
 
 class DeviceTierProfileTest(unittest.TestCase):
     NAMES = ["read-c16", "read-c8", "read-c4", "read-c1",
-             "mix50-c8", "mix50-c16"]
-    CALLERS = [16, 8, 4, 1, 8, 16]
+             "mix50-c8", "mix50-c16",
+             "write-batch-k4-c16", "write-batch-k16-c16", "write-batch-k64-c16",
+             "write-batch-k16-c1",
+             "read-batch-k4-c16", "read-batch-k16-c16", "read-batch-k64-c16",
+             "read-batch-k16-c1"]
+    CALLERS = [16, 8, 4, 1, 8, 16,
+               16, 16, 16, 1, 16, 16, 16, 1]
+    WINDOW_NAMES = ["write-window-k1-c16", "write-window-k16-c16"]
 
     def test_device_selections_map_to_the_device_profile(self):
         for selection in device_tier_campaign.SELECTIONS:
@@ -530,7 +537,7 @@ class DeviceTierProfileTest(unittest.TestCase):
                 self.assertEqual(
                     device_tier_campaign.DEVICE_FILL_RATES[("dist", 1024, "off")],
                     paper_campaign.PARALLEL_FILL_RATES[("dist", 1024)])
-            for cell in cells:
+            for position, cell in enumerate(cells):
                 self.assertEqual(cell["paper"]["mode"], "case")
                 self.assertEqual(cell["paper"]["measurement_seconds"], 60)
                 self.assertTrue(cell["paper"]["device_read_evidence"])
@@ -539,14 +546,32 @@ class DeviceTierProfileTest(unittest.TestCase):
                     device_tier_campaign.DEVICE_FILL_RATES[
                         (device_tier_campaign.FLEET_BY_SELECTION[selection]["key"],
                          cell["value_size"], cell["frame_packing"])])
+                window = (selection == device_tier_campaign.DIST and position == 0)
                 workloads = cell["paper"]["workloads"]
-                self.assertEqual([w["name"] for w in workloads], self.NAMES)
-                self.assertEqual([w["callers"] for w in workloads], self.CALLERS)
+                self.assertEqual([w["name"] for w in workloads],
+                                 self.NAMES + (self.WINDOW_NAMES if window else []))
+                self.assertEqual([w["callers"] for w in workloads],
+                                 self.CALLERS + ([16, 16] if window else []))
                 self.assertFalse(any(w["callers"] > 16 for w in workloads))
                 self.assertTrue(all(w["zipf"] == 0.0 for w in workloads))
                 for workload in workloads:
                     if workload["kind"] != "read":
                         self.assertEqual(workload["overwrite_ratio"], 1.0)
+                bound = device_tier_campaign.batch_k_bound(cell["value_size"])
+                for workload in workloads:
+                    for field in ("write_batch_size", "read_batch_size"):
+                        if field in workload:
+                            self.assertLessEqual(workload[field], bound)
+                    if workload["name"].startswith("read-batch-"):
+                        self.assertEqual(workload["read_mode"], "get")
+                        self.assertIn("read_batch_size", workload)
+                    if workload["name"].startswith("write-window-"):
+                        self.assertEqual(workload["leased_write_window"], 1)
+                if selection == device_tier_campaign.DIST:
+                    self.assertEqual(cell["batch_limits"],
+                                     device_tier_campaign.DEVICE_BATCH_LIMITS)
+                else:
+                    self.assertNotIn("batch_limits", cell)
                 if owners:
                     self.assertEqual(cell["owner_count"], owners)
                     self.assertEqual(cell["coordinator_cache_bytes"], 0)
@@ -572,6 +597,13 @@ class DeviceTierProfileTest(unittest.TestCase):
                          device_tier_campaign.OWNER_PROCESS_RESERVE_BYTES)
         self.assertEqual(native_spec["host_setup"]["twin_process_reserve_bytes"],
                          device_tier_campaign.NATIVE_PROCESS_RESERVE_BYTES)
+        self.assertEqual([device_tier_campaign.batch_k_bound(size)
+                          for size in (1024, 4096, 16384)], [256, 256, 191])
+        with mock.patch.object(device_tier_campaign, "batch_k_bound", return_value=32):
+            with self.assertRaisesRegex(ValueError, "exceeds the owner frame bound 32"):
+                device_tier_campaign._fill_workloads(
+                    device_tier_campaign.FLEET_BY_KEY["dist"], 4096,
+                    device_tier_campaign.PACK)
 
     def test_device_storage_hosts_carry_read_ahead_zero(self):
         dist = device_tier_campaign.cloud_spec(device_tier_campaign.DIST)
@@ -596,7 +628,7 @@ class DeviceTierProfileTest(unittest.TestCase):
         document = manual_campaign.dry_run(
             device_tier_campaign.cloud_spec(device_tier_campaign.DIST))
         self.assertEqual(document["selection"], device_tier_campaign.DIST)
-        self.assertEqual(document["reservation_hours"], 5)
+        self.assertEqual(document["reservation_hours"], 6)
         self.assertEqual(document["harness_cases"], 4)
 
     def test_device_floor_cells_are_six_read_floors_with_direct_remote_target(self):
@@ -620,8 +652,8 @@ class DeviceTierProfileTest(unittest.TestCase):
         self.assertEqual(spec["owner_hosts"], 1)
         self.assertEqual(spec["backends"], ["tidehunter_nvme_rdma"])
 
-    def test_device_plan_admits_at_measured_spend_under_565_cap(self):
-        document = fair_campaign.plan("device-tier", spent_cents=44120)
+    def test_device_plan_admits_at_measured_spend_under_595_cap(self):
+        document = fair_campaign.plan("device-tier", spent_cents=44013)
         self.assertEqual(document["profile"], "device-tier")
         self.assertEqual(document["applied_drops"], [])
         self.assertEqual(document["launch_order"],
@@ -629,10 +661,12 @@ class DeviceTierProfileTest(unittest.TestCase):
                           device_tier_campaign.NATIVE,
                           device_tier_campaign.FLOOR])
         self.assertTrue(document["budget"]["fits"])
-        self.assertEqual(document["budget"]["cap_usd"], 565.0)
-        self.assertEqual(document["budget"]["stop_usd"], 565.0)
-        self.assertEqual(document["cells"], 42)
+        self.assertEqual(document["budget"]["cap_usd"], 595.0)
+        self.assertEqual(document["budget"]["stop_usd"], 595.0)
+        self.assertEqual(document["cells"], 100)
         self.assertEqual(document["harness_cases"], 13)
+        self.assertEqual(document["total_ceiling_usd"], 173.22)
+        self.assertEqual(document["estimated_usd"], 95.35)
         self.assertEqual([row["fleet"] for row in document["windows"]],
                          [device_tier_campaign.DIST,
                           device_tier_campaign.NATIVE,
@@ -640,7 +674,7 @@ class DeviceTierProfileTest(unittest.TestCase):
         self.assertEqual([row["hosts"] for row in document["windows"]],
                          [6, 1, 2])
         self.assertEqual([row["reservation_hours"]
-                          for row in document["windows"]], [5, 3, 2])
+                          for row in document["windows"]], [6, 3, 2])
         fair = fair_campaign.fair_budget_document()
         for row in document["windows"]:
             self.assertTrue(row["launchable"])
@@ -650,7 +684,7 @@ class DeviceTierProfileTest(unittest.TestCase):
             self.assertLessEqual(
                 row["modeled_seconds"] + device_tier_campaign.PLAN_FLEET_OVERHEAD_SECONDS,
                 row["reservation_hours"] * 3600)
-            self.assertLess(row["budget"]["ceiling_cents"], 56500)
+            self.assertLess(row["budget"]["ceiling_cents"], 59500)
             budget = {"campaign": {**fair["campaign"],
                                    "spent_usd": row["budget"]["spent_cents"] / 100}}
             admitted = fair_campaign.admit_window_budget(
@@ -659,9 +693,9 @@ class DeviceTierProfileTest(unittest.TestCase):
             self.assertEqual(admitted["spent_usd"],
                              row["budget"]["spent_cents"] / 100)
         dist = document["windows"][0]
-        self.assertEqual(dist["workloads"], 24)
+        self.assertEqual(dist["workloads"], 58)
         self.assertEqual(dist["case_count"], 4)
-        self.assertEqual(document["windows"][1]["workloads"], 18)
+        self.assertEqual(document["windows"][1]["workloads"], 42)
         self.assertEqual(document["windows"][1]["case_count"], 3)
         self.assertEqual(dist["host_setup"]["owner_page_cache_bytes"], 16 * 1024**3)
         self.assertIsNone(dist["host_setup"]["coordinator_page_cache_bytes"])
@@ -672,7 +706,7 @@ class DeviceTierProfileTest(unittest.TestCase):
             self.assertIn(selection, formatted)
         self.assertIn("margin", formatted)
         with self.assertRaisesRegex(ValueError, "no drop order"):
-            fair_campaign.plan("device-tier", spent_cents=44120,
+            fair_campaign.plan("device-tier", spent_cents=44013,
                                forced_drops=("dist-16k",))
 
     def test_device_guest_dry_admission_accepts_every_emitted_job(self):
@@ -714,11 +748,24 @@ class DeviceTierProfileTest(unittest.TestCase):
                           for job in jobs if job.get("case_kind") == "paper_case"}
                 self.assertEqual(shapes, {(4096, "pack"), (16384, "pack"),
                                           (1024, "pack"), (1024, "off")})
+                for job in jobs:
+                    if job.get("case_kind") != "paper_case":
+                        continue
+                    self.assertEqual(job["batch_limits"],
+                                     device_tier_campaign.DEVICE_BATCH_LIMITS)
+                    names = [w["name"] for w in job["paper"]["workloads"]]
+                    window = (job["value_size"] == 4096
+                              and job["frame_packing"] == device_tier_campaign.PACK)
+                    self.assertEqual(len(names), 16 if window else 14)
+                    self.assertIn("write-batch-k64-c16", names)
+                    self.assertIn("read-batch-k64-c16", names)
+                    self.assertEqual("write-window-k16-c16" in names, window)
             if selection == device_tier_campaign.NATIVE:
                 shapes = {(job["value_size"], job["frame_packing"])
                           for job in jobs if job.get("case_kind") == "paper_case"}
                 self.assertEqual(shapes, {(4096, "off"), (16384, "off"),
                                           (1024, "off")})
+                self.assertTrue(all("batch_limits" not in job for job in jobs))
         self.assertEqual(len(ids), 13)
 
     def test_old_selections_digests_are_unchanged(self):

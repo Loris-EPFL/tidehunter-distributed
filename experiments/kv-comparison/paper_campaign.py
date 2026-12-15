@@ -53,6 +53,15 @@ PAPER_KEY_BYTES = 32          # the paper's fixed key size
 # least this fraction.
 DEVICE_READ_RATIO_MIN = cloud_campaign.COLD_DEVICE_READ_RATIO
 DEVICE_READ_RATIO_REASON = "cold_read_ratio_below_threshold"
+# Batch client frame contract (FRAME_CAP and RAW fields). The client checks a
+# batch against the prepared owner limits before any phase and prints the same
+# bounds; the planner admits its emitted k values against this formula.
+BATCH_HEADER_BYTES = 96
+BATCH_MEMBER_HEADER_BYTES = 8
+BATCH_NATIVE_RECORD_HEADER_BYTES = 4
+BATCH_GROUP_HEADER_BYTES = 16
+BATCH_FRAME_HEADER_BYTES = 8
+BATCH_CLI_MAX_OPERATIONS = 256
 PAPER_COOLDOWN_SECONDS = 600  # the paper's 10-minute cooldown
 PAPER_GAP_SECONDS = 30        # the gap between measured workloads
 PAPER_FRAG_BYTES = 1024**3    # Tidehunter fragment size; the client default
@@ -255,16 +264,97 @@ def parallel_pack_wide_workloads():
             _parallel_workload("write", 8), _parallel_workload("write", 16)]
 
 
-def parallel_device_workloads():
-    """The six measured shapes of one device-tier fill.
+def _device_batch_workload(kind, callers, k):
+    """One batched write or read row of the device-tier fills."""
+    workload = _parallel_workload(kind, callers)
+    field = "write_batch_size" if kind == "write" else "read_batch_size"
+    workload[field] = k
+    workload["name"] = f"{kind}-batch-k{k}-c{callers}"
+    if kind == "read":
+        workload["read_mode"] = "get"
+    return workload
 
-    Order: read c16/c8/c4/c1, then mix50 c8/c16. No pure write row: mix50
-    writes while the read rows measure the device reads, and every row still
-    reports its device write bytes.
+
+def parallel_device_batch_workloads():
+    """The eight batched rows added to every device-tier fill on both arms."""
+    return [
+        _device_batch_workload("write", 16, 4),
+        _device_batch_workload("write", 16, 16),
+        _device_batch_workload("write", 16, 64),
+        _device_batch_workload("write", 1, 16),
+        _device_batch_workload("read", 16, 4),
+        _device_batch_workload("read", 16, 16),
+        _device_batch_workload("read", 16, 64),
+        _device_batch_workload("read", 1, 16),
+    ]
+
+
+def parallel_device_window_workloads():
+    """The two distributed write-c16 window controls of the first fill."""
+    workloads = []
+    for k in (1, 16):
+        workload = _device_batch_workload("write", 16, k)
+        workload["name"] = f"write-window-k{k}-c16"
+        workload["leased_write_window"] = 1
+        workloads.append(workload)
+    return workloads
+
+
+def parallel_device_workloads():
+    """The device-tier fill rows: the six base shapes plus eight batched rows.
+
+    Order: read c16/c8/c4/c1, then mix50 c8/c16, then the four batched writes
+    and four batched reads. No pure single-key write row: mix50 writes while
+    the read rows measure the device reads, and every row still reports its
+    device write bytes.
     """
     return [_parallel_workload("read", 16), _parallel_workload("read", 8),
             _parallel_workload("read", 4), _parallel_workload("read", 1),
-            _parallel_workload("mix50", 8), _parallel_workload("mix50", 16)]
+            _parallel_workload("mix50", 8), _parallel_workload("mix50", 16),
+            *parallel_device_batch_workloads()]
+
+
+def batch_encoded_bytes(k, value_size, key_len=PAPER_KEY_BYTES):
+    """Encoded bytes of one complete batch of k member records."""
+    if type(k) is not int or k <= 0:
+        raise ValueError("batch size must be a positive integer")
+    per_member = (BATCH_MEMBER_HEADER_BYTES + BATCH_NATIVE_RECORD_HEADER_BYTES
+                  + key_len + value_size)
+    return BATCH_HEADER_BYTES + k * per_member
+
+
+def batch_group_encoded_bytes(batch_bytes):
+    """Group payload bytes of one batch, including the group header."""
+    return BATCH_GROUP_HEADER_BYTES + (
+        (batch_bytes + BATCH_FRAME_HEADER_BYTES + 7) // 8) * 8
+
+
+def batch_frame_bytes(group_bytes):
+    """Physical 4 KiB-aligned live frame bytes enclosing one group."""
+    return ((group_bytes + BATCH_FRAME_HEADER_BYTES + 4095) // 4096) * 4096
+
+
+def batch_k_bound(value_size, *, max_operations, max_encoded_bytes,
+                  group_max_encoded_bytes, key_len=PAPER_KEY_BYTES):
+    """Largest k the owner frame, batch bytes and operations caps admit."""
+    for name, value in (("max_operations", max_operations),
+                        ("max_encoded_bytes", max_encoded_bytes),
+                        ("group_max_encoded_bytes", group_max_encoded_bytes)):
+        if type(value) is not int or value <= 0:
+            raise ValueError(name + " must be a positive integer")
+    max_frame_bytes = ((group_max_encoded_bytes + BATCH_FRAME_HEADER_BYTES + 4095)
+                       // 4096) * 4096
+    for k in range(min(BATCH_CLI_MAX_OPERATIONS, max_operations), 0, -1):
+        batch = batch_encoded_bytes(k, value_size, key_len)
+        if batch > max_encoded_bytes:
+            continue
+        group = batch_group_encoded_bytes(batch)
+        if group > group_max_encoded_bytes:
+            continue
+        if batch_frame_bytes(group) > max_frame_bytes:
+            continue
+        return k
+    raise ValueError("no batch size fits the owner frame cap")
 
 
 def parallel_pack_cache_off_workloads():
@@ -294,7 +384,8 @@ def parallel_job(selection, kind, *, backend, value_size, client_backend, group,
                  label, workloads=None, cache_off_workloads=(),
                  frame_packing="off", fill_rate=None, data_bytes=None,
                  coordinator_cache_bytes=None, fair_question="parallel",
-                 cache_off_after=None, device_read_evidence=False):
+                 cache_off_after=None, device_read_evidence=False,
+                 batch_limits=None):
     """One paper harness case of a parallel window: fill, reopen, workloads.
 
     `kind` is the fleet label (`dist`, `native`, `native48`); the backend is the
@@ -330,7 +421,8 @@ def parallel_job(selection, kind, *, backend, value_size, client_backend, group,
         paper["device_read_evidence"] = True
     job = _paper_job(selection, group, label, backend=backend,
                      value_size=value_size, mode="case", entries=entries,
-                     writes_per_thread=entries // PARALLEL_FILL_THREADS, **paper)
+                     writes_per_thread=entries // PARALLEL_FILL_THREADS,
+                     batch_limits=batch_limits, **paper)
     job["frame_packing"] = frame_packing
     if coordinator_cache_bytes is not None:
         job["coordinator_cache_bytes"] = coordinator_cache_bytes
@@ -403,7 +495,8 @@ def _case_id(group, label, repeat, job):
 
 
 def _paper_job(selection, group, label, *, backend, value_size, mode,
-               entries, writes_per_thread, repeat=0, owner_count=5, **paper):
+               entries, writes_per_thread, repeat=0, owner_count=5,
+               batch_limits=None, **paper):
     """One paper job. `backend` is the fleet backend that admits the case; the
     paper client backend lives in `paper["client_backend"]`."""
     job = {
@@ -429,6 +522,8 @@ def _paper_job(selection, group, label, *, backend, value_size, mode,
                    owner_wal_geometry="paper", history_persistence="wal_replay",
                    live_io_queue_size=PAPER_LIVE_QUEUE_SIZE,
                    remote_config_overrides=dict(cloud_campaign.CAMPAIGN_B_ARM_P_OVERRIDES))
+    if batch_limits is not None:
+        job["batch_limits"] = dict(batch_limits)
     job["case_id"] = _case_id(group, label, repeat, job)
     return job
 
@@ -782,21 +877,63 @@ def _parse_report(text):
     return result
 
 
-def _parse_raw(text):
-    """The machine-readable phase line: exact ops and elapsed, not the print.
+_RAW_TOKEN = re.compile(r"(\w+)=([^\s]+)")
 
-    The client prints RAW phase=<name> ops=<u64> elapsed_ns=<u64> after each
-    phase. This is the primary rate source; the printed ops/s is rounded, and
-    the Prometheus series stays the fill-rate time series.
+
+def _raw_token_value(text):
+    if text == "none":
+        return None
+    try:
+        return int(text)
+    except ValueError:
+        try:
+            return float(text)
+        except ValueError:
+            return text
+
+
+def _parse_raw(text):
+    """The machine-readable phase line: exact calls, keys and latency fields.
+
+    The client prints RAW phase=<name> ops=<calls> elapsed_ns=<u64> keys=<u64>
+    write_batch_size=... read_batch_size=... calls_per_second=...
+    keys_per_second=... mean_latency_micros=... p50_micros=... read_strategy=...
+    (and distributed leased-window fields). ops is calls, not keys; the exact
+    calls/second stays the primary rate source and keys/second is kept apart.
     """
     match = _RAW_LINE.search(text)
     if match is None:
         return None
-    ops = int(match.group(2))
-    elapsed_ns = int(match.group(3))
+    end = text.find("\n", match.start())
+    line = text[match.start():] if end < 0 else text[match.start():end]
+    tokens = dict(_RAW_TOKEN.findall(line))
+    ops = int(tokens["ops"])
+    elapsed_ns = int(tokens["elapsed_ns"])
     rate = ops / (elapsed_ns / 1e9) if elapsed_ns > 0 else None
-    return {"phase": match.group(1), "ops": ops, "elapsed_ns": elapsed_ns,
-            "ops_per_second": rate}
+    keys = int(tokens.get("keys", ops))
+    result = {"phase": tokens["phase"], "ops": ops, "elapsed_ns": elapsed_ns,
+              "ops_per_second": rate, "keys": keys}
+    if "calls_per_second" in tokens:
+        result["calls_per_second"] = float(tokens["calls_per_second"])
+    if "keys_per_second" in tokens:
+        result["keys_per_second"] = float(tokens["keys_per_second"])
+    elif rate is not None:
+        result["keys_per_second"] = keys / (elapsed_ns / 1e9)
+    for name in ("write_batch_size", "read_batch_size"):
+        if name in tokens:
+            result[name] = int(tokens[name])
+    for name in ("mean_latency_micros", "p50_micros", "p90_micros", "p99_micros",
+                 "p999_micros", "p9999_micros", "p99999_micros"):
+        if name in tokens:
+            result[name] = float(tokens[name]) if "." in tokens[name] else int(tokens[name])
+    if "read_strategy" in tokens:
+        result["read_strategy"] = tokens["read_strategy"]
+    for name in ("leased_write_window", "leased_window_bound",
+                 "leased_window_frames_mean", "leased_window_frames_max",
+                 "leased_window_samples"):
+        if name in tokens:
+            result[name] = _raw_token_value(tokens[name])
+    return result
 
 
 _REOPEN_LINE = re.compile(r"^\[(\d+)\] (BENCHMARK_START|Distributed effective configuration|Native effective configuration)")
@@ -850,6 +987,10 @@ def _client_argv(binary, paper, phase, *, db_path, config_document=None,
                  "--zipf-exponent", repr(mixed["zipf"])]
         if mixed.get("overwrite_ratio") is not None:
             argv += ["--overwrite-ratio", repr(mixed["overwrite_ratio"])]
+        if mixed.get("write_batch_size") is not None:
+            argv += ["--write-batch-size", str(mixed["write_batch_size"])]
+        if mixed.get("read_batch_size") is not None:
+            argv += ["--read-batch-size", str(mixed["read_batch_size"])]
     if measure_open:
         # H3: open-only evidence at the case's dataset. The client exits after
         # reporting the open, so the following workloads keep their --reuse.
@@ -1243,6 +1384,21 @@ def run_phase(controller, job, paper, argv, log_path, api, *, deadline,
                                "elapsed_ns": raw["elapsed_ns"]}
         if raw["ops_per_second"] is not None:
             parsed["ops_per_second"] = raw["ops_per_second"]
+        for key in ("keys", "keys_per_second", "calls_per_second",
+                    "write_batch_size", "read_batch_size", "read_strategy",
+                    "leased_write_window", "leased_window_bound",
+                    "leased_window_frames_mean", "leased_window_frames_max",
+                    "leased_window_samples"):
+            if key in raw:
+                parsed[key] = raw[key]
+        if "mean_latency_micros" in raw:
+            parsed["mean_latency_micros"] = raw["mean_latency_micros"]
+        raw_latency = {name: raw[key] for key, name in (
+            ("p50_micros", "p50"), ("p90_micros", "p90"), ("p99_micros", "p99"),
+            ("p999_micros", "p99.9"), ("p9999_micros", "p99.99"),
+            ("p99999_micros", "p99.999")) if raw.get(key) is not None}
+        if raw_latency:
+            parsed.setdefault("latency_micros", {}).update(raw_latency)
     # Client-host CPU utilisation of the measured phase, cores busy / vCPU.
     # The client host is the coordinator; os.cpu_count() is its vCPU count.
     client_vcpus = os.cpu_count() or 1
@@ -1462,7 +1618,9 @@ def _mixed_arguments(paper, workload):
             "read_percentage": workload["read_percentage"],
             "zipf": workload["zipf"],
             "callers": workload.get("callers", paper["threads"]),
-            "overwrite_ratio": workload.get("overwrite_ratio")}
+            "overwrite_ratio": workload.get("overwrite_ratio"),
+            "write_batch_size": workload.get("write_batch_size"),
+            "read_batch_size": workload.get("read_batch_size")}
 
 
 def _measurement_columns(phase, workload, paper):
@@ -1499,6 +1657,46 @@ def _capture_failure_evidence(controller, job, directory, case_started_utc=None)
     return evidence
 
 
+def _workload_config_document(directory, base_document, options, workload, api,
+                              *, cache_off=False):
+    """The distributed config document of one workload invocation.
+
+    Base rows reuse the prepared document. A cache-off row flips the
+    coordinator read cache; a window-control row also sets
+    external_remote_config.live_nvme.leased_write_window on its own document so
+    the client reads it on that workload's open without touching the others.
+    """
+    window = workload.get("leased_write_window")
+    if window is not None and (type(window) is not int or window <= 0):
+        raise api.SafetyError("leased_write_window must be a positive integer")
+    if not cache_off and window is None:
+        return base_document
+    if options is None:
+        raise api.SafetyError("a workload document requires the prepared distributed options")
+    document = dict(options)
+    if cache_off:
+        document["coordinator_read_cache_bytes"] = 0
+    if window is not None:
+        remote = document.get("external_remote_config")
+        if not isinstance(remote, dict) or not isinstance(remote.get("live_nvme"), dict):
+            raise api.SafetyError(
+                "leased_write_window requires a prepared external remote live NVMe config")
+        remote = dict(remote)
+        live = dict(remote["live_nvme"])
+        live["leased_write_window"] = window
+        remote["live_nvme"] = live
+        document["external_remote_config"] = remote
+    if cache_off:
+        name = "paper-config-cacheoff"
+    else:
+        name = "paper-config"
+    if window is not None:
+        name += "-window-" + workload["name"]
+    path = directory / (name + ".json")
+    api.dump(path, document)
+    return path
+
+
 def run_harness_case(controller, job, paper, binary, directory, api):
     """fill -> cooldown -> measured workloads (-> distributed cache-off rows)."""
     result = {"schema_version": 1, "case_id": job["case_id"],
@@ -1506,6 +1704,7 @@ def run_harness_case(controller, job, paper, binary, directory, api):
               "binary_sha256": api.digest(binary), "phases": []}
     is_dist = paper["client_backend"] == "dist"
     config_document = None
+    options = None
     coordinator = directory / "database"
     if is_dist:
         config_document, options = _prepared_document(controller, job, directory, api)
@@ -1569,8 +1768,8 @@ def run_harness_case(controller, job, paper, binary, directory, api):
             for workload in cache_off_workloads:
                 # The same prepared fleet and dataset with the coordinator read
                 # cache off. A second prepare_tide would relaunch the owners.
-                off_document = directory / "paper-config-cacheoff.json"
-                api.dump(off_document, dict(options, coordinator_read_cache_bytes=0))
+                off_document = _workload_config_document(
+                    directory, config_document, options, workload, api, cache_off=True)
                 phase = run_phase(
                     controller, job, paper,
                     _client_argv(binary, paper, workload, db_path=coordinator,
@@ -1601,9 +1800,11 @@ def run_harness_case(controller, job, paper, binary, directory, api):
             if paper["gap_seconds"]:
                 time.sleep(min(paper["gap_seconds"],
                                max(0, safe_remaining(controller, 60))))
+            workload_document = _workload_config_document(
+                directory, config_document, options, workload, api)
             phase = run_phase(controller, job, paper,
                               _client_argv(binary, paper, workload, db_path=coordinator,
-                                           config_document=config_document,
+                                           config_document=workload_document,
                                            mixed=_mixed_arguments(paper, workload)),
                               directory / "workloads" / workload["name"] / "client.log", api,
                               deadline=_phase_deadline(controller,
@@ -1879,7 +2080,11 @@ PARALLEL_REPORT_COLUMNS = (
     "device_read_ops_per_call", "device_read_bytes",
     "device_read_bytes_per_call", "device_read_qualification",
     "device_read_qualification_reason", "device_write_bytes",
-    "device_write_ops", "device_write_bytes_per_call", "read_ahead_kb")
+    "device_write_ops", "device_write_bytes_per_call", "read_ahead_kb",
+    "write_batch_size", "read_batch_size", "calls_per_second",
+    "keys_per_second", "read_strategy", "leased_write_window",
+    "leased_window_bound", "leased_window_frames_mean",
+    "leased_window_frames_max", "leased_window_samples")
 
 
 def _verdict(engine_share, utilisation):
@@ -2009,6 +2214,20 @@ def _paper_phase_rows(result, spec, job):
                 phase, read_fraction, write_bytes),
             "read_ahead_kb": phase.get("read_ahead_kb"),
             "read_ahead_kb_by_host": phase.get("read_ahead_kb_by_host"),
+            "write_batch_size": phase.get("write_batch_size"),
+            "read_batch_size": phase.get("read_batch_size"),
+            "calls_per_second": (phase.get("calls_per_second")
+                                 if phase.get("calls_per_second") is not None
+                                 else rate),
+            "keys_per_second": (phase.get("keys_per_second")
+                                if phase.get("keys_per_second") is not None
+                                else rate),
+            "read_strategy": phase.get("read_strategy"),
+            "leased_write_window": phase.get("leased_write_window"),
+            "leased_window_bound": phase.get("leased_window_bound"),
+            "leased_window_frames_mean": phase.get("leased_window_frames_mean"),
+            "leased_window_frames_max": phase.get("leased_window_frames_max"),
+            "leased_window_samples": phase.get("leased_window_samples"),
             "status": "completed",
         })
     for workload in result.get("skipped_workloads", ()):
@@ -2117,7 +2336,13 @@ def report(root):
                 "device_write_bytes is the summed device write bytes (owner diskstats "
                 "or native data device) during the measured phase.",
                 "read_ahead_kb is the data-device queue read_ahead_kb reported by "
-                "every storage host at the measured phase (uniform across hosts)."]}
+                "every storage host at the measured phase (uniform across hosts).",
+                "ops_per_second is calls/s (RAW ops); keys_per_second is keys/s, "
+                "calls/s times the uniform batch size or the RAW keys count in a "
+                "mixed row; latency columns are per timed call.",
+                "leased_write_window, leased_window_bound and the frames-in-flight "
+                "mean/max/samples are the distributed client's per-owner leased "
+                "window occupancy during the row."]}
 
 
 def format_report(document):
