@@ -78,17 +78,17 @@ class PlanTest(unittest.TestCase):
                          parallel_campaign.REHEARSAL)
 
     def test_gate_uses_the_measured_spend(self):
-        # All ranks and the distributed replay arm fit up to USD 273.91 at the
-        # raised USD 400 stop; at 274 window 3's gate crosses 400.
-        for spent in (0, 15865, 26500, 27300):
+        # All ranks and the distributed replay arm fit up to USD 353.91 at the
+        # raised USD 480 stop; at 353.92 window 3's gate crosses 480.
+        for spent in (0, 15865, 26500, 35300):
             document = fair_campaign.plan("parallel", spent_cents=spent)
             self.assertTrue(document["budget"]["fits"], spent)
             self.assertIsNone(document["first_refused_window"], spent)
             for row in document["windows"]:
                 self.assertLessEqual(
                     row["budget"]["spent_cents"] + row["budget"]["ceiling_cents"],
-                    40000, (spent, row["window"]))
-        refused = fair_campaign.plan("parallel", spent_cents=27400)
+                    48000, (spent, row["window"]))
+        refused = fair_campaign.plan("parallel", spent_cents=35392)
         self.assertFalse(refused["budget"]["fits"])
         self.assertEqual(refused["first_refused_window"]["window"], 3)
         self.assertEqual(refused["first_refused_window"]["fleet"],
@@ -173,20 +173,20 @@ class PlanTest(unittest.TestCase):
                                       return_value=None):
                 paths = fair_campaign.emit_launch(
                     Path(directory) / "launch", "parallel", template,
-                    spent_cents=27400, admission_binary="/bin/true")
+                    spent_cents=35400, admission_binary="/bin/true")
             document = json.loads(
                 (Path(directory) / "launch" / "plan.json").read_text())
-            self.assertEqual(document["budget"]["spent_before_usd"], 274.0)
+            self.assertEqual(document["budget"]["spent_before_usd"], 354.0)
             self.assertFalse(document["budget"]["fits"])
             self.assertEqual(document["first_refused_window"]["fleet"],
                              parallel_campaign.NATIVE48)
-            # Window 3 is refused at 274; the rehearsal, window 1 and the
+            # Window 3 is refused at 354; the rehearsal, window 1 and the
             # cheaper native window remain launchable.
             self.assertEqual(len(paths), 3)
             self.assertFalse(any("native48" in path for path in paths))
             budget = json.loads(
                 Path(json.loads(Path(paths[0]).read_text())["budget_document"]).read_text())
-            self.assertEqual(budget["campaign"]["spent_usd"], 274.0)
+            self.assertEqual(budget["campaign"]["spent_usd"], 354.0)
 
     def test_cli_sets_the_sealed_drop_ranks(self):
         import contextlib
@@ -253,16 +253,16 @@ class PlanTest(unittest.TestCase):
             paper_campaign.PARALLEL_DROPPED_RANKS = (1, 2)
             parallel_campaign._CACHE.clear()
             fair_campaign._reviewed_index.cache_clear()
-            document = fair_campaign.plan("parallel", spent_cents=27700)
+            document = fair_campaign.plan("parallel", spent_cents=35700)
             self.assertEqual(document["cells"], 75)
             self.assertEqual(document["dropped_ranks"], [1, 2])
             self.assertTrue(document["budget"]["fits"])
-            refused = fair_campaign.plan("parallel", spent_cents=27800)
+            refused = fair_campaign.plan("parallel", spent_cents=35720)
             self.assertFalse(refused["budget"]["fits"])
             paper_campaign.PARALLEL_DROPPED_RANKS = (1, 2, 3)
             parallel_campaign._CACHE.clear()
             fair_campaign._reviewed_index.cache_clear()
-            document = fair_campaign.plan("parallel", spent_cents=28200)
+            document = fair_campaign.plan("parallel", spent_cents=36200)
             self.assertEqual(document["cells"], 63)
             self.assertTrue(document["budget"]["fits"])
         finally:

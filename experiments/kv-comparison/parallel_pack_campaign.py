@@ -22,6 +22,7 @@ and records every applied drop in the plan document.
 """
 import hashlib
 import json
+import math
 
 import cloud_campaign
 import fair_campaign
@@ -31,7 +32,9 @@ import parallel_campaign
 DIST = "fair_parallelpack_dist"
 NATIVE = "fair_parallelpack_native"
 REHEARSAL = "fair_parallelpack_rehearsal"
-SELECTIONS = (DIST, NATIVE, REHEARSAL)
+WIDE_DIST = "fair_parallelpack_wide_dist"
+WIDE_NATIVE = "fair_parallelpack_wide_native"
+SELECTIONS = (DIST, NATIVE, REHEARSAL, WIDE_DIST, WIDE_NATIVE)
 
 RESERVATION_HOURS = 2.5
 REHEARSAL_HOURS = 1
@@ -51,6 +54,22 @@ PACK_FILL_RATES = {
     ("native", 4096): 200_000,
     ("native", 16384): 100_000,
 }
+# Planning fill rates of the parallel-pack-wide set. The distributed 1 KiB
+# rate is the measured trim2 fill; its 4 KiB and 16 KiB rates are the planning
+# bounds of the original pack plan. The native 1 KiB rate is the reviewed
+# parallel fill rate; its 4 KiB and 16 KiB rates are the measured pack-set-3
+# fills. These values price the plan only and never enter a measured row.
+WIDE_FILL_RATES = {
+    ("wide_dist", 1024): 117_330,
+    ("wide_dist", 4096): 100_000,
+    ("wide_dist", 16384): 60_000,
+    ("wide_native", 1024):
+        paper_campaign.PARALLEL_FILL_RATES[("native", 1024)],
+    ("wide_native", 4096): 265_251,
+    ("wide_native", 16384): 74_411,
+}
+WIDE_RESERVATION_HOURS = {"wide_dist": 3.5, "wide_native": 2}
+WIDE_RESERVATION_MAX_HOURS = {"wide_dist": 4, "wide_native": 3}
 PLAN_CELL_OVERHEAD_SECONDS = 20
 PLAN_GROUP_OVERHEAD_SECONDS = 190
 PLAN_FLEET_OVERHEAD_SECONDS = 45 * 60
@@ -98,8 +117,34 @@ FLEETS = (
                     "coordinator_page_cache_bytes": None,
                     "twin_page_cache_bytes": None}},
 )
-FLEET_BY_KEY = {fleet["key"]: fleet for fleet in FLEETS}
-FLEET_BY_SELECTION = {fleet["selection"]: fleet for fleet in FLEETS}
+WIDE_FILLS = ((PACK, 1024), (PACK, 4096), (PACK, 16384))
+WIDE_NATIVE_FILLS = ((OFF, 1024), (OFF, 4096), (OFF, 16384))
+# The parallel-pack-wide set: three pack-ON fills distributed and the same
+# three fills native (packing OFF, native layout). No pack-OFF distributed
+# fill and no coordinator-cache-off rows.
+WIDE_FLEETS = (
+    {"key": "wide_dist", "kind": "dist", "label": "wide-dist",
+     "selection": WIDE_DIST, "hosts": 6, "owners": 5,
+     "machine": "z4m-highmem-16", "local_ssds": 1, "native": False,
+     "backend": "tidehunter_nvme_rdma", "client_backend": "dist",
+     "mode": "standard-with-live-nvmeof", "group": "PPWD",
+     "fills": WIDE_FILLS, "window": 1, "wide": True,
+     "host_setup": {"owner_page_cache_bytes": paper_campaign.PARALLEL_OWNER_CACHE_BYTES,
+                    "coordinator_page_cache_bytes":
+                        paper_campaign.PARALLEL_COORDINATOR_CACHE_BYTES,
+                    "twin_page_cache_bytes": None}},
+    {"key": "wide_native", "kind": "native", "label": "wide-native",
+     "selection": WIDE_NATIVE, "hosts": 1, "owners": 0,
+     "machine": "z4m-highmem-16", "local_ssds": 1, "native": True,
+     "backend": "native", "client_backend": "thdb",
+     "mode": cloud_campaign.NATIVE_TWIN_MODE, "group": "PPWN",
+     "fills": WIDE_NATIVE_FILLS, "window": 2, "wide": True,
+     "host_setup": {"owner_page_cache_bytes": None,
+                    "coordinator_page_cache_bytes": None,
+                    "twin_page_cache_bytes": paper_campaign.PARALLEL_NATIVE_CACHE_BYTES}},
+)
+FLEET_BY_KEY = {fleet["key"]: fleet for fleet in FLEETS + WIDE_FLEETS}
+FLEET_BY_SELECTION = {fleet["selection"]: fleet for fleet in FLEETS + WIDE_FLEETS}
 LAUNCH_ORDER = ("dist", "native")
 
 
@@ -165,8 +210,34 @@ TRIM_FILLS = ((PACK, 1024),)
 TRIM_RESERVATION_HOURS = 2
 
 
+def _fill_rate(fleet, value_size):
+    if fleet.get("wide"):
+        return WIDE_FILL_RATES[(fleet["key"], value_size)]
+    return PACK_FILL_RATES[(fleet["key"], value_size)]
+
+
+def _fleet_workloads(fleet, drops):
+    if fleet.get("wide"):
+        return paper_campaign.parallel_pack_wide_workloads()
+    return _workloads(drops)
+
+
+def _wide_reservation_hours(fleet):
+    seconds = (_workload_seconds(fleet, ())
+               + PLAN_FLEET_OVERHEAD_SECONDS)
+    hours = WIDE_RESERVATION_HOURS[fleet["key"]]
+    limit = WIDE_RESERVATION_MAX_HOURS[fleet["key"]]
+    if hours > limit or seconds > hours * 3600:
+        raise ValueError(
+            f"{fleet['key']} parallel-pack-wide window does not fit its "
+            f"{hours} h reservation at the planning fill rates")
+    return hours
+
+
 def _hours(fleet, drops):
     """The reservation of one window after its drop set."""
+    if fleet.get("wide"):
+        return _wide_reservation_hours(fleet)
     if fleet["key"] == "rehearsal":
         return REHEARSAL_HOURS
     if fleet["key"] == "dist" and tuple(_fills(fleet, drops)) == TRIM_FILLS:
@@ -176,21 +247,24 @@ def _hours(fleet, drops):
 
 def _case_jobs(fleet, drops):
     drops = _drops_key(drops)
+    if fleet.get("wide") and drops:
+        raise ValueError("the parallel-pack-wide set has no drop order")
     jobs = []
     for packing, value_size in _fills(fleet, drops):
-        label = f"paper-{fleet['key']}-{value_size}-{packing}"
-        cache_off = (fleet["key"] == "dist" and packing == PACK
-                     and value_size == 1024)
+        label = f"paper-{fleet.get('label', fleet['key'])}-{value_size}-{packing}"
+        cache_off = (not fleet.get("wide") and fleet["key"] == "dist"
+                     and packing == PACK and value_size == 1024)
         jobs.append(paper_campaign.parallel_job(
-            fleet["selection"], fleet["key"], backend=fleet["backend"],
+            fleet["selection"], fleet.get("kind", fleet["key"]),
+            backend=fleet["backend"],
             value_size=value_size, client_backend=fleet["client_backend"],
             group=fleet["group"], label=label,
-            workloads=_workloads(drops),
+            workloads=_fleet_workloads(fleet, drops),
             cache_off_workloads=(paper_campaign.parallel_pack_cache_off_workloads()
                                  if cache_off else ()),
             cache_off_after=2 if cache_off else None,
             frame_packing=packing,
-            fill_rate=PACK_FILL_RATES[(fleet["key"], value_size)],
+            fill_rate=_fill_rate(fleet, value_size),
             fair_question="parallel-pack"))
     return jobs
 
@@ -221,6 +295,14 @@ def matrix(include_pack=True):
     """Every parallel-pack case, full set, in the plan's window order."""
     jobs = []
     for fleet in FLEETS:
+        jobs.extend(fleet_cells(fleet["selection"]))
+    return jobs
+
+
+def wide_matrix(include_pack=True):
+    """Every parallel-pack-wide case, full set, in launch order."""
+    jobs = []
+    for fleet in WIDE_FLEETS:
         jobs.extend(fleet_cells(fleet["selection"]))
     return jobs
 
@@ -295,23 +377,25 @@ def admit_spec(spec, drops=None):
 
 def _workload_seconds(fleet, drops):
     seconds = 0
-    workloads = _workloads(drops)
+    workloads = _fleet_workloads(fleet, drops)
     cache_off = paper_campaign.parallel_pack_cache_off_workloads()
     for packing, value_size in _fills(fleet, drops):
         entries = paper_campaign.parallel_entries(value_size)
-        seconds += entries / PACK_FILL_RATES[(fleet["key"], value_size)]
+        seconds += entries / _fill_rate(fleet, value_size)
         seconds += PLAN_GROUP_OVERHEAD_SECONDS
         seconds += len(workloads) * (
             paper_campaign.PARALLEL_MEASUREMENT_SECONDS + PLAN_CELL_OVERHEAD_SECONDS)
-        if (fleet["key"] == "dist" and packing == PACK and value_size == 1024):
+        if (not fleet.get("wide") and fleet["key"] == "dist"
+                and packing == PACK and value_size == 1024):
             seconds += len(cache_off) * (
                 paper_campaign.PARALLEL_MEASUREMENT_SECONDS + PLAN_CELL_OVERHEAD_SECONDS)
     return seconds
 
 
 def _workload_count(fleet, drops):
-    count = sum(len(_workloads(drops)) for _ in _fills(fleet, drops))
-    if fleet["key"] == "dist" and any(
+    count = sum(len(_fleet_workloads(fleet, drops))
+                for _ in _fills(fleet, drops))
+    if not fleet.get("wide") and fleet["key"] == "dist" and any(
             packing == PACK and value_size == 1024
             for packing, value_size in _fills(fleet, drops)):
         count += len(paper_campaign.parallel_pack_cache_off_workloads())
@@ -378,8 +462,8 @@ def dry_run(spec, drops=()):
         "compute_cents": quote_row["compute_cents"],
         "ceiling_cents": quote_row["ceiling_cents"],
         "modeled_minutes": round(minutes, 1),
-        "spare_minutes": round(RESERVATION_HOURS * 60 - minutes, 1),
-        "fits_window": minutes <= RESERVATION_HOURS * 60,
+        "spare_minutes": round(window["reservation_hours"] * 60 - minutes, 1),
+        "fits_window": minutes <= window["reservation_hours"] * 60,
         "campaign": parallel_campaign.admit_window(window, value=None),
     }
 
@@ -494,10 +578,84 @@ def plan(*, value=None, spent_cents=0, forced_drops=()):
     raise ValueError("no parallel-pack drop set fits: " + json.dumps(errors))
 
 
+def wide_plan(*, value=None, spent_cents=0):
+    """The parallel-pack-wide windows, priced and admitted in launch order.
+
+    The set has no drop order: the distributed window runs first, then the
+    native window. Each window's reservation hours come from the plan model
+    (fleet overhead, fills and measured rows), within its reviewed maximum.
+    """
+    campaign = fair_campaign.fair_budget_document(value)["campaign"]
+    planned, spent = [], spent_cents
+    for rank, fleet in enumerate(WIDE_FLEETS, start=1):
+        window = _window(fleet, ())
+        try:
+            decision = parallel_campaign.admit_window(
+                window, spent_cents=spent, value=value)
+        except ValueError as exc:
+            decision = {"error": str(exc),
+                        "ceiling_cents": parallel_campaign.quote(window)["ceiling_cents"],
+                        "spent_cents": spent,
+                        "estimated_cents": parallel_campaign.estimated_cents(
+                            window, campaign)}
+        window["launch_rank"] = rank
+        window["launchable"] = "error" not in decision
+        window["budget"] = decision
+        spent += decision["estimated_cents"]
+        planned.append(window)
+    launchable = [row for row in planned if row["launchable"]]
+    total_ceiling = sum(row["budget"]["ceiling_cents"] for row in planned)
+    estimated = sum(row["budget"]["estimated_cents"] for row in planned)
+    return {
+        "profile": "parallel-pack-wide",
+        "fill_rate_basis": (
+            "Wide set planning rates: dist 1 KiB 117,330/s (measured, trim2); "
+            "dist 4 KiB 100,000/s and 16 KiB 60,000/s planning bounds; native "
+            "1 KiB 739,922/s (reviewed PARALLEL_FILL_RATES); native 4 KiB "
+            "265,251/s and 16 KiB 74,411/s (measured, pack set 3). Planning "
+            "values only; they never enter a measured row."),
+        "fill_rates": [
+            {"fleet": key, "value_size": value_size, "entries_per_second": rate}
+            for (key, value_size), rate in WIDE_FILL_RATES.items()],
+        "applied_drops": [],
+        "drop_notes": {},
+        "windows": planned,
+        "cells": sum(row["workloads"] for row in planned),
+        "harness_cases": sum(row["case_count"] for row in planned),
+        "rehearsal_cases": 0,
+        "launchable_windows": len(launchable),
+        "launchable_cells": sum(row["workloads"] for row in launchable),
+        "total_host_hours": sum(row["host_hours"] for row in launchable),
+        "total_ceiling_cents": total_ceiling,
+        "total_ceiling_usd": total_ceiling / 100,
+        "admitted_ceiling_cents": sum(row["budget"]["ceiling_cents"]
+                                      for row in launchable),
+        "admitted_ceiling_usd": sum(row["budget"]["ceiling_cents"]
+                                    for row in launchable) / 100,
+        "estimated_cents": estimated,
+        "estimated_usd": estimated / 100,
+        "budget": {"cap_usd": campaign["cap_usd"],
+                   "stop_usd": campaign["watch_stop_usd"],
+                   "spent_before_usd": spent_cents / 100,
+                   "spent_usd_document": campaign.get("spent_usd"),
+                   "fits": (len(launchable) == len(planned)
+                            and spent_cents + estimated <= int(round(
+                                campaign["watch_stop_usd"] * 100)))},
+        "launch_order": [row["fleet"] for row in planned],
+        "image_receipt": {"minted_by": WIDE_DIST,
+                          "pinned_by": [WIDE_NATIVE]},
+        "first_refused_window": next(
+            ({"window": row["window"], "fleet": row["fleet"],
+              "error": row["budget"].get("error")}
+             for row in planned if not row["launchable"]), None),
+    }
+
+
 def format_plan(document):
     """Text report: every fleet, window, workload count and ceiling."""
     drops = document.get("applied_drops") or []
-    lines = [f"parallel-pack campaign plan: {document['cells']} cells "
+    profile = document.get("profile", "parallel-pack")
+    lines = [f"{profile} campaign plan: {document['cells']} cells "
              f"({document['harness_cases']} harness cases), "
              f"{document['launchable_windows']} windows, "
              f"ceiling USD {document['total_ceiling_usd']:.2f}, "
