@@ -2323,14 +2323,58 @@ def _reviewed_index(profile_name):
     return {job["case_id"]: _canonical(job) for job in matrix(profile_name)}
 
 
+@functools.lru_cache(maxsize=None)
+def _pack_drop_index():
+    """Reviewed pack cells over every reviewed drop set.
+
+    A parallel-pack window records its drops in the spec; its cells are the
+    trimmed cells of that drop set. The guest compares a case against the
+    reviewed cells, so the index is the union of every reviewed drop set's
+    cells (the operational drops and the fit order). The emission separately
+    checks the exact window spec with `admit_guest_spec`.
+    """
+    import parallel_pack_campaign
+    cells = []
+    for fleet in parallel_pack_campaign.FLEETS:
+        if fleet["key"] == "rehearsal":
+            cells.extend(parallel_pack_campaign.fleet_cells(fleet["selection"]))
+            continue
+        for drops in parallel_pack_campaign.reviewed_drop_sets():
+            cells.extend(parallel_pack_campaign.fleet_cells(
+                fleet["selection"], drops))
+    return {job["case_id"]: _canonical(job) for job in cells}
+
+
 def admit_reviewed_case(job):
-    """Admit one job against its fleet's exact reviewed document."""
+    """Admit one job against the reviewed cells of its fair fleet."""
     if not is_fair_selection(job.get("selection")):
         raise ValueError("not a fair cell")
     profile_name = selection_profile(job["selection"])
-    if _reviewed_index(profile_name).get(job["case_id"]) != _canonical(job):
+    index = (_pack_drop_index() if profile_name == "parallel-pack"
+             else _reviewed_index(profile_name))
+    if index.get(job["case_id"]) != _canonical(job):
         raise ValueError("fair cell differs from the reviewed fair fleet")
     return job.get("owner_count", PROFILES[profile_name]["owners"][0])
+
+
+def admit_guest_spec(spec):
+    """Run the guest-side admissions on the exact controller matrix of a spec.
+
+    The emission writes no GO for a window whose guest path would refuse a
+    case: the controller builder, the count and digest checks, and the per-case
+    validators the guest runs before I/O all run here.
+    """
+    import cloud_campaign
+    import cloud_controller
+    jobs = cloud_controller.controller_matrix(spec)
+    if spec.get("job_count") is not None and len(jobs) != spec["job_count"]:
+        raise ValueError("guest matrix length differs from spec.job_count")
+    if (spec.get("matrix_sha256") is not None
+            and _canonical(jobs) != spec["matrix_sha256"]):
+        raise ValueError("guest matrix digest differs from spec.matrix_sha256")
+    for job in jobs:
+        cloud_campaign.validate_case_job(job)
+    return jobs
 
 
 def fleet_role(job):
@@ -3114,6 +3158,11 @@ def emit_launch(directory, profile_name, template, *, spent_cents=0,
     directory.mkdir(parents=True, exist_ok=False)
     document = plan(profile_name, spent_cents=spent_cents,
                     forced_drops=tuple(template.get("forced_drops", ())))
+    # No GO is written for a window the guest would refuse: build the exact
+    # controller matrix and run every guest-side admission before the files.
+    for window in document["windows"]:
+        if window["launchable"]:
+            admit_guest_spec(window["spec"])
     (directory / "plan.json").write_text(json.dumps(document, indent=2, sort_keys=True) + "\n")
     go_paths = []
     prepared = []

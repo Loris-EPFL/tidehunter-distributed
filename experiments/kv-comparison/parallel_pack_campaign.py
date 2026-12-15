@@ -112,6 +112,24 @@ def _drops_key(drops):
     return _drop_names(drops)
 
 
+def reviewed_drop_sets():
+    """Every drop set the plan can emit, as reviewed names.
+
+    The plan takes any subset of the operational drops and a prefix of the
+    fit order; a guest cell may therefore be the trimmed cell of a window.
+    """
+    forced = tuple(EXTRA_DROPS)
+    sets = []
+    for mask in range(1 << len(forced)):
+        chosen = tuple(name for index, name in enumerate(forced)
+                       if mask >> index & 1)
+        for count in range(len(DROPS) + 1):
+            drops = chosen + tuple(name for name, _ in DROPS[:count]
+                                   if name not in chosen)
+            sets.append(drops)
+    return tuple(dict.fromkeys(sets))
+
+
 def _fills(fleet, drops):
     """The fills of one fleet after the drop order."""
     drops = _drop_names(drops)
