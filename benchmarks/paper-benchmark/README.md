@@ -85,18 +85,8 @@ paper-benchmark --parameters-path <config.yml> --reuse <dir> --read-mode lt
 ```
 
 `--write-threads` and `--writes` must match the fill on a `--reuse` run: the
-global position mapping is `pos * write_threads + thread`.
-
-Batched calls: pass `--write-batch-size k` and/or `--read-batch-size k`
-(1..=256; default 1 keeps the single-key paths). With `--write-batch-size k`,
-each write in the fill and mixed phases is one batch of `k` keys (fresh
-sequential keys in the fill, `k` distinct existing keys for overwrites using
-the single-write range rule, or `k` fresh/delete keys in the mixed ratio
-branches). With `--read-batch-size k` (`read_mode: get`), each read is one
-multi-key call over `k` distinct existing keys. Distributed rows print
-`FRAME_CAP` with the parsed owner bounds; a write batch above them exits
-before the fill/mixed run with the maximum admitted `k` for the configured
-value size.
+global position mapping is `pos * write_threads + thread`. Batched-call flags,
+result fields and frame-cap refusal are described in adaptation 9.
 
 ## Local smoke (executed 2026-12-01, laptop, debug build)
 

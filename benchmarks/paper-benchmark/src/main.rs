@@ -458,6 +458,18 @@ pub fn main() {
             params.write_size,
         ) {
             eprintln!("{error}");
+            // The coordinator is already open: close it and its owner
+            // sessions before exiting so a refused batch leaves no leaked
+            // fabrics and the log records the close result.
+            let distributed = matches!(config.stress_client_parameters.backend, Backend::Dist);
+            let closed = close_distributed_storage(&mut storage, distributed, &mut report);
+            drop(storage);
+            if distributed {
+                report!(report, "BENCHMARK_END");
+            }
+            if !closed {
+                eprintln!("distributed close failed after frame-cap refusal");
+            }
             std::process::exit(1);
         }
     }
@@ -476,27 +488,11 @@ pub fn main() {
         // Close exactly as a measured run does: the distributed owner deletes
         // its NVMe-oF controllers on close, so a probe cannot leak them, and
         // the runner sees the same close marker and BENCHMARK_END.
-        let mut close_failed = false;
-        if matches!(config.stress_client_parameters.backend, Backend::Dist) {
-            match Arc::get_mut(&mut storage) {
-                None => {
-                    report!(
-                        report,
-                        "DISTRIBUTED_CLOSE_FAILED: storage handle still shared"
-                    );
-                    close_failed = true;
-                }
-                Some(storage) => match storage.close() {
-                    Ok(()) => {
-                        report!(report, "DISTRIBUTED_CLOSE_OK");
-                    }
-                    Err(error) => {
-                        report!(report, "DISTRIBUTED_CLOSE_FAILED: {error}");
-                        close_failed = true;
-                    }
-                },
-            }
-        }
+        let close_failed = !close_distributed_storage(
+            &mut storage,
+            matches!(config.stress_client_parameters.backend, Backend::Dist),
+            &mut report,
+        );
         report!(report, "BENCHMARK_END");
         // Release the database handle (lock and mmaps) before the clean step
         // deletes its files; a closed distributed handle drops harmlessly.
@@ -676,30 +672,14 @@ pub fn main() {
         )
         .unwrap();
     }
-    let mut close_failed = false;
-    if matches!(stress.parameters.backend, Backend::Dist) {
-        // Graceful close at a known point: the run never exits unclean after
-        // a workload. A failed close fails the run, so the runner sees a
-        // non-zero exit instead of a silent unclean shutdown.
-        match Arc::get_mut(&mut stress.storage) {
-            None => {
-                report!(
-                    report,
-                    "DISTRIBUTED_CLOSE_FAILED: storage handle still shared"
-                );
-                close_failed = true;
-            }
-            Some(storage) => match storage.close() {
-                Ok(()) => {
-                    report!(report, "DISTRIBUTED_CLOSE_OK");
-                }
-                Err(error) => {
-                    report!(report, "DISTRIBUTED_CLOSE_FAILED: {error}");
-                    close_failed = true;
-                }
-            },
-        }
-    }
+    // Graceful close at a known point: the run never exits unclean after a
+    // workload. A failed close fails the run, so the runner sees a non-zero
+    // exit instead of a silent unclean shutdown.
+    let close_failed = !close_distributed_storage(
+        &mut stress.storage,
+        matches!(stress.parameters.backend, Backend::Dist),
+        &mut report,
+    );
     report!(report, "BENCHMARK_END");
 
     if close_failed {
@@ -708,6 +688,38 @@ pub fn main() {
 
     if stress.parameters.preserve {
         temp_dir.into_path();
+    }
+}
+
+/// Closes a distributed database before process exit and records the same
+/// close markers as the end-of-run path. Returns true when nothing needed
+/// closing or the close succeeded.
+fn close_distributed_storage(
+    storage: &mut Arc<dyn Storage>,
+    distributed: bool,
+    report: &mut Report,
+) -> bool {
+    if !distributed {
+        return true;
+    }
+    match Arc::get_mut(storage) {
+        None => {
+            report!(
+                report,
+                "DISTRIBUTED_CLOSE_FAILED: storage handle still shared"
+            );
+            false
+        }
+        Some(inner) => match inner.close() {
+            Ok(()) => {
+                report!(report, "DISTRIBUTED_CLOSE_OK");
+                true
+            }
+            Err(error) => {
+                report!(report, "DISTRIBUTED_CLOSE_FAILED: {error}");
+                false
+            }
+        },
     }
 }
 

@@ -1,12 +1,17 @@
 use super::*;
+use crate::Report;
 use crate::configs::{
     StressArgs, StressClientParameters, StressTestConfigs, override_default_args,
 };
 use crate::occupancy::OccupancySummary;
+use crate::storage::Storage;
 use clap::Parser;
+use minibytes::Bytes;
 use rand::SeedableRng;
 use rand::rngs::StdRng;
 use std::collections::HashSet;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 fn default_effective_limits() -> serde_json::Value {
     serde_json::json!({
@@ -225,6 +230,81 @@ fn phase_report_records_batch_sizes_rates_and_native_label() {
         native_line.contains("read_strategy=native_sequential_get"),
         "native reads must be labelled native_sequential_get"
     );
+}
+
+struct CloseFixture {
+    closed: Arc<AtomicBool>,
+}
+
+impl Storage for CloseFixture {
+    fn insert(&self, _key: Bytes, _value: Bytes) {}
+    fn get(&self, _key: &[u8]) -> Option<Bytes> {
+        None
+    }
+    fn get_lt(&self, _key: &[u8], _iterations: usize) -> Vec<Bytes> {
+        Vec::new()
+    }
+    fn exists(&self, _key: &[u8]) -> bool {
+        false
+    }
+    fn delete(&self, _key: Bytes) {}
+    fn name(&self) -> &'static str {
+        "close-fixture"
+    }
+    fn close(&mut self) -> Result<(), String> {
+        self.closed.store(true, Ordering::SeqCst);
+        Ok(())
+    }
+}
+
+#[test]
+fn frame_cap_refusal_closes_distributed_storage() {
+    let closed = Arc::new(AtomicBool::new(false));
+    let mut storage: Arc<dyn Storage> = Arc::new(CloseFixture {
+        closed: Arc::clone(&closed),
+    });
+    let mut report = Report::default();
+    assert!(
+        crate::close_distributed_storage(&mut storage, true, &mut report),
+        "an exclusively owned distributed storage must close cleanly"
+    );
+    assert!(
+        closed.load(Ordering::SeqCst),
+        "the refusal path must invoke Storage::close"
+    );
+    assert!(
+        report.lines.contains("DISTRIBUTED_CLOSE_OK"),
+        "the close marker must be recorded: {}",
+        report.lines
+    );
+
+    let mut native_report = Report::default();
+    assert!(
+        crate::close_distributed_storage(&mut storage, false, &mut native_report),
+        "non-distributed backends need no close"
+    );
+    assert!(
+        !native_report.lines.contains("DISTRIBUTED_CLOSE"),
+        "native close path must not print distributed markers"
+    );
+
+    let shared: Arc<dyn Storage> = Arc::new(CloseFixture {
+        closed: Arc::new(AtomicBool::new(false)),
+    });
+    let keep = Arc::clone(&shared);
+    let mut shared_storage = shared;
+    let mut shared_report = Report::default();
+    assert!(
+        !crate::close_distributed_storage(&mut shared_storage, true, &mut shared_report),
+        "a still-shared handle cannot be closed and must report failure"
+    );
+    assert!(
+        shared_report
+            .lines
+            .contains("DISTRIBUTED_CLOSE_FAILED: storage handle still shared"),
+        "shared handle failure marker must be recorded"
+    );
+    drop(keep);
 }
 
 #[test]

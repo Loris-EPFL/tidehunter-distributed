@@ -14,6 +14,7 @@ use crate::occupancy::OccupancySummary;
 use rand::Rng;
 use rand_distr::{Distribution, Zipf};
 use std::collections::{HashMap, HashSet};
+use tidehunter::distributed::group::{CompleteGroup, GROUP_HEADER_LEN};
 
 /// Largest batch either flag accepts.
 pub const MAX_BATCH_SIZE: usize = 256;
@@ -25,8 +26,8 @@ pub const MEMBER_HEADER_BYTES: u64 = 8;
 /// `WalEntry::record_len` fixed header (type, keyspace, key length).
 pub const NATIVE_RECORD_HEADER_BYTES: u64 = 4;
 /// `GROUP_HEADER_LEN` in `distributed/group.rs`.
-pub const GROUP_HEADER_BYTES: u64 = 16;
-/// `FRAME_HEADER_LEN` in `distributed/group.rs` (native CRC header).
+pub const GROUP_HEADER_BYTES: u64 = GROUP_HEADER_LEN as u64;
+/// Native outer CRC header length (`CrcFrame::CRC_HEADER_LENGTH`).
 pub const FRAME_HEADER_BYTES: u64 = 8;
 
 /// The owner-side limits that bound one write batch, parsed from the
@@ -76,10 +77,6 @@ pub fn frame_cap_bytes(group_max_encoded_bytes: u64) -> u64 {
         .saturating_mul(4096)
 }
 
-fn align8(bytes: u64) -> u64 {
-    bytes.saturating_add(7) & !7
-}
-
 fn align4096(bytes: u64) -> u64 {
     bytes.saturating_add(4095) & !4095
 }
@@ -94,9 +91,16 @@ pub fn batch_encoded_bytes(puts: usize, key_len: usize, value_len: usize) -> u64
     BATCH_HEADER_BYTES.saturating_add(puts as u64 * member)
 }
 
-/// `CompleteGroup::encoded_len_for_batches` for one batch.
+/// `CompleteGroup::encoded_len_for_batches` for one batch, using the engine's
+/// public member alignment (`CompleteGroup::encoded_member_len`).
 pub fn group_encoded_bytes(batch_bytes: u64) -> u64 {
-    GROUP_HEADER_BYTES.saturating_add(align8(batch_bytes.saturating_add(FRAME_HEADER_BYTES)))
+    let Ok(batch_bytes) = usize::try_from(batch_bytes) else {
+        return u64::MAX;
+    };
+    match CompleteGroup::encoded_member_len(batch_bytes) {
+        Ok(member) => GROUP_HEADER_BYTES.saturating_add(member as u64),
+        Err(_) => u64::MAX,
+    }
 }
 
 /// Largest batch the group/frame cap admits up to the CLI cap, ignoring the
