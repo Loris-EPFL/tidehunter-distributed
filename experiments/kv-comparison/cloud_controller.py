@@ -284,15 +284,22 @@ def owner_host_index(config, job, index):
 
 
 def admit_matrix_digest(spec, jobs):
-    """Refuse a matrix whose digest differs from the spec's recorded matrix.
+    """Refuse a fair matrix whose digest differs from the spec's recorded one.
 
-    The guest's `results/matrix.json` must be the exact plan the spec prices.
-    A builder that ignores the spec's drop set would run dropped cases and
-    export a matrix the analysis cannot join to `matrix_sha256`.
+    The fair windows mint `matrix_sha256` as the canonical digest of exactly
+    the cells the spec records after its drop set, so the guest matrix must
+    match it and the builder must apply the same drops. The focused, M3, arm
+    selected and Q0 documents bind their own reviewed matrices, and their
+    controller lists are filtered after the digest is defined (owner hosts and
+    write-engine arms), so their admission stays in `_reviewed_jobs`.
     """
+    selection = spec.get("selection")
     digest = spec.get("matrix_sha256")
-    if digest is None:
+    if (digest is None or not isinstance(selection, str)
+            or not selection.startswith("fair_")):
         return jobs
+    if spec.get("job_count") is not None and len(jobs) != spec["job_count"]:
+        raise SafetyError("controller matrix length differs from spec.job_count")
     import fair_campaign
     if fair_campaign._canonical(jobs) != digest:
         raise SafetyError("controller matrix digest differs from spec.matrix_sha256")

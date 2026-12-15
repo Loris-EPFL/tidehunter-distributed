@@ -4197,6 +4197,17 @@ class FairPackControllerMatrixTests(unittest.TestCase):
         with self.assertRaises(controller.SafetyError):
             controller.controller_matrix(spec)
 
+    def test_controller_matrix_refuses_a_wrong_job_count(self):
+        spec = self._spec()
+        spec["job_count"] = spec["job_count"] + 1
+        with self.assertRaises(controller.SafetyError):
+            controller.controller_matrix(spec)
+
+    def test_focused_selection_keeps_its_reviewed_matrix(self):
+        jobs = controller.controller_matrix(
+            {"selection": "campaign_b_w1", "mode": "focused"})
+        self.assertTrue(jobs)
+
     def test_undropped_spec_still_matches_its_digest(self):
         import fair_campaign
         spec = self._spec(drops=())
