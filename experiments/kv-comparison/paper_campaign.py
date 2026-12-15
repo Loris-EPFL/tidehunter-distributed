@@ -1326,6 +1326,7 @@ def run_phase(controller, job, paper, argv, log_path, api, *, deadline,
               "owner_footprint_bytes_per_value_byte": footprint,
               "owner_cache_served_bytes": served,
               "owner_cache_residency_bytes": owner_caches,
+              "page_cache_residency_bytes": owner_caches,
               "owner_cache_bytes": caches_after,
               "device_counters": (None if counters_before is None or counters_after is None
                                   else {"before": counters_before,
@@ -1839,7 +1840,8 @@ PARALLEL_REPORT_COLUMNS = (
     "reopen_seconds", "fill_ops_per_second", "hosts",
     "per_host_ops_per_second", "ops_per_usd", "owner_hit_ratio",
     "owner_footprint_bytes_per_value_byte", "owner_cache_served_bytes",
-    "owner_cache_residency_bytes", "coordinator_cache_bytes",
+    "owner_cache_residency_bytes", "page_cache_residency_bytes",
+    "coordinator_cache_bytes",
     "device_read_ops_per_call", "device_read_bytes",
     "device_read_bytes_per_call", "device_read_qualification",
     "device_read_qualification_reason", "device_write_bytes",
@@ -1957,6 +1959,10 @@ def _paper_phase_rows(result, spec, job):
             "owner_cache_served_bytes": phase.get("owner_cache_served_bytes"),
             "owner_cache_residency_bytes":
                 phase.get("owner_cache_residency_bytes"),
+            "page_cache_residency_bytes": (
+                phase.get("page_cache_residency_bytes")
+                if phase.get("page_cache_residency_bytes") is not None
+                else phase.get("owner_cache_residency_bytes")),
             "coordinator_cache_bytes": phase.get("coordinator_cache_bytes"),
             "device_read_ops_per_call": read_ratio,
             "device_read_bytes": phase.get("device_read_bytes"),
@@ -2070,6 +2076,8 @@ def report(root):
                 "device_read_ops_per_call is summed device read operations per "
                 "successful read call; it qualifies at the controller's cold ratio "
                 f"threshold ({DEVICE_READ_RATIO_MIN}) and unqualified rows carry a reason.",
+                "page_cache_residency_bytes is the measured host Cached/page-cache "
+                "residency at the end of the measured phase (native host or owner sum).",
                 "device_write_bytes is the summed device write bytes (owner diskstats "
                 "or native data device) during the measured phase."]}
 
