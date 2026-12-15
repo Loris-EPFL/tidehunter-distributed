@@ -1044,14 +1044,21 @@ def _client_argv(binary, paper, phase, *, db_path, config_document=None,
     return argv
 
 
-def _nvme_sectors_read(snapshot):
-    """Sectors read by the data NVMe devices in one `case_telemetry` snapshot.
+def _snapshot_device_lines(snapshot):
+    """Owner-data device lines when the guest resolved them, else NVMe rows."""
+    if not isinstance(snapshot, dict):
+        return ()
+    return snapshot.get("diskstats_data") or snapshot.get("diskstats_nvme") or ()
 
-    The guest returns whole non-boot device rows only (`nvme_data_counters`),
-    so partitions and the boot disk are already excluded.
+
+def _nvme_sectors_read(snapshot):
+    """Sectors read by the owner data device(s) in one telemetry snapshot.
+
+    The guest's `diskstats_data` row is the device backing the run root. Legacy
+    and synthetic snapshots without it fall back to the non-boot NVMe rows.
     """
     total = 0
-    for line in (snapshot or {}).get("diskstats_nvme", ()):
+    for line in _snapshot_device_lines(snapshot):
         fields = line.split()
         if len(fields) < 6:
             continue
@@ -1063,9 +1070,9 @@ def _nvme_sectors_read(snapshot):
 
 
 def _nvme_sectors_written(snapshot):
-    """Sectors written by the data NVMe devices in one telemetry snapshot."""
+    """Sectors written by the owner data device(s) in one telemetry snapshot."""
     total = 0
-    for line in (snapshot or {}).get("diskstats_nvme", ()):
+    for line in _snapshot_device_lines(snapshot):
         fields = line.split()
         if len(fields) < 10:
             continue
@@ -1098,8 +1105,30 @@ def _snapshot_write_bytes(snapshot):
     return None if snapshot is None else _nvme_sectors_written(snapshot) * 512
 
 
+def _diskstats_row(line):
+    """One parsed diskstats row and its device name, or None when malformed."""
+    fields = line.split()
+    if len(fields) < 10:
+        return None
+    try:
+        return {
+            "major": int(fields[0]), "minor": int(fields[1]),
+            "device": fields[2],
+            "read_ops": int(fields[3]), "read_sectors": int(fields[5]),
+            "write_ops": int(fields[7]), "write_sectors": int(fields[9]),
+        }
+    except ValueError:
+        return None
+
+
 def _nvme_device_rows(snapshot):
-    """Per-device diskstats counters of one snapshot, owner index attached later."""
+    """Per-device diskstats counters of one snapshot, owner index attached later.
+
+    `diskstats_data` names the block device that backs the owner's run root.
+    When it is present, the corresponding rows are marked `data_device`; other
+    whole NVMe devices (bootstrap or local NVMe-oF namespaces) stay in the
+    snapshot as diagnostics but are not owner-data devices.
+    """
     if not isinstance(snapshot, dict):
         return None
     lines = snapshot.get("diskstats_nvme")
@@ -1107,17 +1136,19 @@ def _nvme_device_rows(snapshot):
         # Local rehearsal hosts expose the data block device on a loop or a
         # partition; the guest names that backing device separately.
         lines = snapshot.get("diskstats_data")
+    data_identities = set()
+    for line in snapshot.get("diskstats_data") or ():
+        row = _diskstats_row(line)
+        if row is not None:
+            data_identities.add((row["major"], row["minor"]))
     rows = []
     for line in lines or ():
-        fields = line.split()
-        if len(fields) < 10:
+        row = _diskstats_row(line)
+        if row is None:
             continue
-        try:
-            rows.append({"major": int(fields[0]), "minor": int(fields[1]),
-                         "read_ops": int(fields[3]), "read_sectors": int(fields[5]),
-                         "write_ops": int(fields[7]), "write_sectors": int(fields[9])})
-        except ValueError:
-            continue
+        if data_identities:
+            row["data_device"] = (row["major"], row["minor"]) in data_identities
+        rows.append(row)
     return rows or None
 
 
@@ -1162,28 +1193,98 @@ def _uniform_read_ahead(values):
     return observed[0]
 
 
-def _device_counter_totals(before, after):
-    """Summed read/write ops and bytes from matching before/after device rows."""
-    if not isinstance(before, dict) or not isinstance(after, dict) or set(before) != set(after):
-        return None
-    totals = {"read_ops": 0, "read_sectors": 0, "write_ops": 0, "write_sectors": 0}
+def _device_row_identity(row):
+    return (row["owner_index"], row["major"], row["minor"])
+
+
+def _device_change_entry(row):
+    entry = {"owner_index": row["owner_index"],
+             "major": row["major"], "minor": row["minor"]}
+    if row.get("device") is not None:
+        entry["device"] = row["device"]
+    if row.get("data_device") is not None:
+        entry["data_device"] = row["data_device"]
+    return entry
+
+
+def _owner_data_rows(rows):
+    """Rows for the owner's data device, or all rows on legacy snapshots."""
+    if any("data_device" in row for row in rows):
+        return [row for row in rows if row.get("data_device") is True]
+    return rows
+
+
+def _device_counter_delta(before, after):
+    """Totals plus appeared/vanished device diagnostics for one bracket.
+
+    Totals sum the common owner-data device rows. When snapshots predate the
+    `data_device` marker, the intersection of both device sets is the owner
+    data selection. A device that appears or vanishes is recorded instead of
+    collapsing the totals to None; totals are None only when no common owner
+    device can be compared, and that reason is recorded too.
+    """
+    changes = {"appeared": [], "vanished": [], "reason": None}
+    if not isinstance(before, dict) or not isinstance(after, dict):
+        changes["reason"] = "counter snapshots unavailable"
+        return None, changes
+    if set(before) != set(after):
+        changes["reason"] = (
+            "host snapshots differ: before-only "
+            + ",".join(sorted(set(before) - set(after)))
+            + "; after-only "
+            + ",".join(sorted(set(after) - set(before))))
+        return None, changes
+    totals = {"read_ops": 0, "read_sectors": 0,
+              "write_ops": 0, "write_sectors": 0}
     try:
-        for host in before:
-            first = {(row["owner_index"], row["major"], row["minor"]): row
-                     for row in before[host]}
-            last = {(row["owner_index"], row["major"], row["minor"]): row
-                    for row in after[host]}
-            if first.keys() != last.keys():
-                return None
-            for identity, row in first.items():
-                for key in ("read_ops", "read_sectors", "write_ops", "write_sectors"):
-                    delta = last[identity][key] - row[key]
+        for host in sorted(before):
+            first_rows, last_rows = before[host], after[host]
+            if not isinstance(first_rows, list) or not isinstance(last_rows, list):
+                raise TypeError
+            first = {_device_row_identity(row): row for row in first_rows}
+            last = {_device_row_identity(row): row for row in last_rows}
+            for identity in sorted(set(first) - set(last)):
+                changes["vanished"].append(_device_change_entry(first[identity]))
+            for identity in sorted(set(last) - set(first)):
+                changes["appeared"].append(_device_change_entry(last[identity]))
+            first_data = {
+                identity: row for identity, row in
+                ((_device_row_identity(row), row)
+                 for row in _owner_data_rows(list(first.values())))}
+            last_data = {
+                identity: row for identity, row in
+                ((_device_row_identity(row), row)
+                 for row in _owner_data_rows(list(last.values())))}
+            common = sorted(set(first_data) & set(last_data))
+            if not common:
+                changes["reason"] = (
+                    f"no common owner data device on host {host}")
+                return None, changes
+            for identity in common:
+                for key in ("read_ops", "read_sectors",
+                            "write_ops", "write_sectors"):
+                    delta = last_data[identity][key] - first_data[identity][key]
                     if delta < 0:
-                        return None
+                        changes["reason"] = (
+                            f"device counter decreased for {identity}")
+                        return None, changes
                     totals[key] += delta
     except (KeyError, TypeError, ValueError):
-        return None
-    return totals
+        changes["reason"] = "invalid device counter rows"
+        return None, changes
+    return totals, changes
+
+
+def _device_counter_totals(before, after):
+    """Summed read/write ops and bytes from common owner-data device rows."""
+    return _device_counter_delta(before, after)[0]
+
+
+def _bracketed_counter_delta(before, after):
+    if before is None or after is None:
+        return None, {"appeared": [], "vanished": [],
+                      "reason": "counter snapshots unavailable"}
+    return _device_counter_delta(before, after)
 
 
 def _host_read_bytes(controller, job, indices):
@@ -1624,17 +1725,15 @@ def run_phase(controller, job, paper, argv, log_path, api, *, deadline,
                     if snapshots_after is not None else None)
     counters_before = phase_counters_before if phase_ready else None
     counters_after = phase_counters_after if phase_ready else None
-    counter_totals = (_device_counter_totals(counters_before, counters_after)
-                      if counters_before is not None
-                      and counters_after is not None else None)
-    process_counter_totals = (
-        _device_counter_totals(process_counters_before, process_counters_after)
-        if process_counters_before is not None
-        and process_counters_after is not None else None)
-    recovery_totals = (
-        _device_counter_totals(process_counters_before, phase_counters_before)
-        if process_counters_before is not None
-        and phase_counters_before is not None else None)
+    counter_totals, counter_changes = _bracketed_counter_delta(
+        counters_before, counters_after)
+    process_counter_totals, process_counter_changes = _bracketed_counter_delta(
+        process_counters_before, process_counters_after)
+    recovery_totals, recovery_changes = _bracketed_counter_delta(
+        process_counters_before, phase_counters_before)
+    device_counter_changes = {"phase": counter_changes,
+                              "process": process_counter_changes,
+                              "recovery": recovery_changes}
     read_ahead_before = (phase_snapshots_before
                          if phase_snapshots_before is not None
                          else process_snapshots_before)
@@ -1684,6 +1783,7 @@ def run_phase(controller, job, paper, argv, log_path, api, *, deadline,
               "device_counters": (None if counters_before is None or counters_after is None
                                   else {"before": counters_before,
                                         "after": counters_after}),
+              "device_counter_changes": device_counter_changes,
               "device_read_ops": (counter_totals["read_ops"]
                                   if counter_totals is not None else None),
               "device_read_bytes": (counter_totals["read_sectors"] * 512
@@ -2412,6 +2512,14 @@ def _device_write_key_row(phase, read_fraction, write_bytes):
     return write_bytes / write_keys
 
 
+def _rederived_device_counters(phase):
+    """Counter totals and device changes from stored before/after snapshots."""
+    counters = phase.get("device_counters")
+    if not isinstance(counters, dict):
+        return None, None
+    return _device_counter_delta(counters.get("before"), counters.get("after"))
+
+
 def _paper_phase_rows(result, spec, job):
     """One report row per measured workload of a paper case."""
     _, host_rate = _machine_rate(spec)
@@ -2428,12 +2536,33 @@ def _paper_phase_rows(result, spec, job):
         read_fraction = (phase.get("read_fraction")
                          if phase.get("read_fraction") is not None
                          else (workload.get("read_percentage", 100) / 100.0))
+        # Reports re-derive measured device counters from the stored phase
+        # snapshots, so an offline report can repair rows from an older
+        # package that collapsed when a transient NVMe device appeared.
+        phase_view = phase
+        rederived_totals, rederived_changes = _rederived_device_counters(phase)
+        counter_changes = phase.get("device_counter_changes")
+        if rederived_changes is not None:
+            if isinstance(counter_changes, dict):
+                counter_changes = dict(counter_changes)
+                counter_changes["phase"] = rederived_changes
+            else:
+                counter_changes = {"phase": rederived_changes}
+        if rederived_totals is not None:
+            phase_view = dict(phase)
+            phase_view["device_read_ops"] = rederived_totals["read_ops"]
+            phase_view["device_read_bytes"] = (
+                rederived_totals["read_sectors"] * 512)
+            phase_view["device_write_ops"] = rederived_totals["write_ops"]
+            phase_view["device_write_bytes"] = (
+                rederived_totals["write_sectors"] * 512)
         (read_ratio, read_ops_per_key, read_bytes_per_call,
          read_bytes_per_key, read_calls, read_keys,
-         read_qualification, read_reason) = _device_read_row(phase, read_fraction)
-        write_bytes = (phase.get("device_write_bytes")
-                       if phase.get("device_write_bytes") is not None
-                       else phase.get("owner_write_bytes"))
+         read_qualification, read_reason) = _device_read_row(
+             phase_view, read_fraction)
+        write_bytes = (phase_view.get("device_write_bytes")
+                       if phase_view.get("device_write_bytes") is not None
+                       else phase_view.get("owner_write_bytes"))
         rows.append({
             "case_id": job["case_id"], "source": "paper",
             "backend": job["backend"], "value_size": job.get("value_size"),
@@ -2463,7 +2592,7 @@ def _paper_phase_rows(result, spec, job):
             "coordinator_cache_bytes": phase.get("coordinator_cache_bytes"),
             "device_read_ops_per_call": read_ratio,
             "device_read_ops_per_key": read_ops_per_key,
-            "device_read_bytes": phase.get("device_read_bytes"),
+            "device_read_bytes": phase_view.get("device_read_bytes"),
             "device_read_bytes_per_call": read_bytes_per_call,
             "device_read_bytes_per_key": read_bytes_per_key,
             "device_recovery_read_bytes": phase.get("device_recovery_read_bytes"),
@@ -2474,7 +2603,8 @@ def _paper_phase_rows(result, spec, job):
             "device_read_qualification": read_qualification,
             "device_read_qualification_reason": read_reason,
             "device_write_bytes": write_bytes,
-            "device_write_ops": phase.get("device_write_ops"),
+            "device_write_ops": phase_view.get("device_write_ops"),
+            "device_counter_changes": counter_changes,
             "device_write_bytes_per_call": _device_write_row(
                 phase, read_fraction, write_bytes),
             "device_write_bytes_per_key": _device_write_key_row(
@@ -2609,6 +2739,10 @@ def report(root):
                 "open/WAL replay and close; device_recovery_read_bytes is the "
                 "diagnostic device read bytes between process start and the "
                 "open-complete marker.",
+                "device_counter_changes records any block device that appeared "
+                "or vanished between the before/after snapshots; device totals "
+                "use the common owner-data devices and are re-derived offline "
+                "from the stored device_counters snapshots.",
                 "page_cache_residency_bytes is the measured host Cached/page-cache "
                 "residency at the end of the measured phase (native host or owner sum).",
                 "device_write_bytes is the summed device write bytes (owner diskstats "
