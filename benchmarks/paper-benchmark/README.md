@@ -46,6 +46,25 @@ lines are unchanged; every edit is listed below.
 8. **New backend `Dist`** (`--backend dist` + `--distributed-config`), plus
    `StressClientParameters::distributed_config`. Not upstream. The native
    paths are untouched. See below.
+9. **Batched calls (not upstream).** `--write-batch-size k` and
+   `--read-batch-size k` (default 1, range 1..=256; same YAML fields) make
+   each measured read/write call carry `k` distinct keys. Write batches use
+   native `Db::write_batch` / distributed `SuiDb::write_batch`; read batches
+   use one distributed multi-key read and `k` sequential native `Db::get`s
+   (`read_strategy=native_sequential_get`). The fill/write phase keeps its
+   total key set (`writes * write_threads`) and processes consecutive
+   positions in batches of up to `k`. `read-batch-size > 1` requires
+   `read_mode: get`. Distributed runs parse the owner limits at open, print
+   `FRAME_CAP max_frame_bytes=... max_write_batch_size=...`, and refuse an
+   oversized write batch before any phase. Every `RAW phase=...` line keeps
+   its existing prefix and adds `keys`, `write_batch_size`, `read_batch_size`,
+   `calls_per_second`, `keys_per_second`, per-call latency percentiles,
+   `read_strategy`, and (distributed) leased-window occupancy
+   `leased_write_window`, `leased_window_bound`,
+   `leased_window_frames_mean`, `leased_window_frames_max`,
+   `leased_window_samples`. A per-workload `external_remote_config.live_nvme.leased_write_window`
+   override in the prepared document reaches the live client on `--reuse`
+   without a client flag.
 
 Nothing else differs: CLI flags, YAML schema, defaults, key layout, RNG seeds,
 phase logic, measurement, percentiles, `tldr.txt`/`report.txt`, and every
@@ -67,6 +86,17 @@ paper-benchmark --parameters-path <config.yml> --reuse <dir> --read-mode lt
 
 `--write-threads` and `--writes` must match the fill on a `--reuse` run: the
 global position mapping is `pos * write_threads + thread`.
+
+Batched calls: pass `--write-batch-size k` and/or `--read-batch-size k`
+(1..=256; default 1 keeps the single-key paths). With `--write-batch-size k`,
+each write in the fill and mixed phases is one batch of `k` keys (fresh
+sequential keys in the fill, `k` distinct existing keys for overwrites using
+the single-write range rule, or `k` fresh/delete keys in the mixed ratio
+branches). With `--read-batch-size k` (`read_mode: get`), each read is one
+multi-key call over `k` distinct existing keys. Distributed rows print
+`FRAME_CAP` with the parsed owner bounds; a write batch above them exits
+before the fill/mixed run with the maximum admitted `k` for the configured
+value size.
 
 ## Local smoke (executed 2026-12-01, laptop, debug build)
 

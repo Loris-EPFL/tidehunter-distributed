@@ -18,8 +18,30 @@ impl Storage for Arc<TidehunterStorage> {
         self.db.insert(self.ks, k, v).unwrap()
     }
 
+    fn insert_batch(&self, items: Vec<(Bytes, Bytes)>) {
+        let mut batch = self.db.write_batch();
+        for (k, v) in items {
+            batch.write(self.ks, k, v);
+        }
+        batch.commit().unwrap();
+    }
+
+    fn delete_batch(&self, keys: Vec<Bytes>) {
+        let mut batch = self.db.write_batch();
+        for key in keys {
+            batch.delete(self.ks, key);
+        }
+        batch.commit().unwrap();
+    }
+
     fn get(&self, k: &[u8]) -> Option<Bytes> {
         self.db.get(self.ks, k).unwrap()
+    }
+
+    fn get_many(&self, keys: &[Vec<u8>]) -> Vec<Option<Bytes>> {
+        // Native `Db` has no multi-get; k sequential gets inside the caller's
+        // one timed call, labelled `native_sequential_get`.
+        keys.iter().map(|key| self.get(key)).collect()
     }
 
     fn get_lt(&self, k: &[u8], iterations: usize) -> Vec<Bytes> {
@@ -48,6 +70,10 @@ impl Storage for Arc<TidehunterStorage> {
     fn name(&self) -> &'static str {
         "tidehunter"
     }
+
+    fn read_strategy(&self) -> &'static str {
+        "native_sequential_get"
+    }
 }
 
 impl TidehunterStorage {
@@ -68,3 +94,7 @@ impl TidehunterStorage {
         Arc::new(this)
     }
 }
+
+#[cfg(test)]
+#[path = "tidehunter_tests.rs"]
+mod tests;
