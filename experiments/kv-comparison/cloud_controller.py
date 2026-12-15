@@ -4275,6 +4275,29 @@ def guest_operation(config, request, clients, *, local_mode=None):
         directory.mkdir(parents=True, exist_ok=True)
         result = owner_ftrace.start_cache(directory, duration)
         return {"case_id": case, "owner_index": index, **result}
+    if action == "read_ahead":
+        if set(request) != {"index", "action", "read_ahead_kb"}:
+            raise SafetyError("read_ahead request keys")
+        read_ahead_kb = request["read_ahead_kb"]
+        if type(read_ahead_kb) is not int or read_ahead_kb < 0:
+            raise SafetyError("read_ahead values")
+        try:
+            import cold_device_trace
+            mapping = cold_device_trace.resolve_queue_device(root)
+        except (OSError, ValueError) as exc:
+            raise SafetyError("read_ahead device resolution failed: " + str(exc))
+        queue_path = Path(mapping["queue_path"])
+        try:
+            before_kb = int(queue_path.read_text().strip())
+            queue_path.write_text(str(read_ahead_kb))
+            after_kb = int(queue_path.read_text().strip())
+        except (OSError, ValueError) as exc:
+            raise SafetyError("read_ahead_kb readback failed: " + str(exc))
+        if after_kb != read_ahead_kb:
+            raise SafetyError("read_ahead_kb readback mismatch")
+        return {"index": index, "action": "read_ahead",
+                "requested_kb": read_ahead_kb, "before_kb": before_kb,
+                "after_kb": after_kb, "device": mapping}
     if action == "host_setup":
         base_keys = {"index", "action", "apply", "dirty_bytes", "dirty_background_bytes",
                      "page_cache_bytes"}
@@ -5424,6 +5447,37 @@ class Controller:
                                           "reset_complete": not errors, "errors": errors})
         if errors:
             raise InfrastructureError("backend fresh-data reset incomplete: " + "; ".join(errors))
+
+    def apply_case_read_ahead(self, job, directory):
+        """Apply the per-case data-device readahead before fill/export opens.
+
+        Storage hosts are the owners of a distributed case and the native host
+        of a native case; the distributed coordinator is not a storage host.
+        The default readahead arm omits read_ahead_kb on the job and calls no
+        write, so the row telemetry records the untouched host default.
+        """
+        value = job.get("read_ahead_kb")
+        if value is None:
+            return None
+        if type(value) is not int or value < 0:
+            raise SafetyError("case read_ahead_kb must be a nonnegative integer")
+        owner_count = job.get("owner_count", 0)
+        if job.get("backend") == "native" or not owner_count:
+            indices = [-1]
+        else:
+            indices = list(range(owner_count))
+        receipts = {}
+        for index in indices:
+            result = self.request(index, {"action": "read_ahead",
+                                          "read_ahead_kb": value}, timeout=120)
+            if (not isinstance(result, dict)
+                    or result.get("requested_kb") != value
+                    or result.get("after_kb") != value):
+                raise SafetyError("case read_ahead_kb receipt readback mismatch")
+            receipts[str(index)] = result
+        if directory is not None:
+            dump(Path(directory) / "read-ahead.json", receipts)
+        return receipts
 
     def prepare_tide(self, job, directory):
         import yaml

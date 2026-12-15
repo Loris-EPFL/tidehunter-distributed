@@ -89,6 +89,9 @@ def is_parallel_selection(selection):
     if selection.startswith("fair_parallelpack_"):
         import parallel_pack_campaign
         return selection in parallel_pack_campaign.SELECTIONS
+    if selection.startswith("fair_device_ra_"):
+        import device_ra_campaign
+        return selection in device_ra_campaign.SELECTIONS
     if selection.startswith("fair_device_"):
         import device_tier_campaign
         return selection in device_tier_campaign.SELECTIONS

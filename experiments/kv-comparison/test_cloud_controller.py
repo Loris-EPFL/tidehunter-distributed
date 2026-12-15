@@ -1453,6 +1453,102 @@ class OwnerCountTests(unittest.TestCase):
             with self.subTest(bad=bad), self.assertRaises(controller.SafetyError):
                 controller.host_setup_read_ahead({"read_ahead_kb": bad}, False, 0)
 
+    def test_guest_read_ahead_action_writes_verifies_and_rejects_bad_requests(self):
+        import cold_device_trace
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            data, queue, sysblock = self._fake_block_sysfs(root, "dm")
+            config = config_fixture()
+            config["fleet"]["data_root"] = str(data)
+            request = {"index": 0, "action": "read_ahead", "read_ahead_kb": 0}
+            with patch.object(controller, "verify_local_identity", return_value={}), \
+                    patch.object(controller, "guarded",
+                                 side_effect=lambda path, *a, **k: Path(path)), \
+                    patch.object(cold_device_trace, "SYS_BLOCK", sysblock):
+                record = controller.guest_operation(
+                    config, request, clients_fixture(config))
+            self.assertEqual(queue.read_text(), "0")
+            self.assertEqual(record["requested_kb"], 0)
+            self.assertEqual(record["before_kb"], 128)
+            self.assertEqual(record["after_kb"], 0)
+            self.assertEqual(record["device"]["device"], "259:0")
+            with patch.object(controller, "verify_local_identity", return_value={}), \
+                    patch.object(controller, "guarded",
+                                 side_effect=lambda path, *a, **k: Path(path)):
+                for bad in ({**request, "case_id": "x"},
+                            {key: value for key, value in request.items()
+                             if key != "read_ahead_kb"}):
+                    with self.assertRaisesRegex(controller.SafetyError,
+                                                "read_ahead request keys"):
+                        controller.guest_operation(config, bad, clients_fixture(config))
+                for bad in ({**request, "read_ahead_kb": -1},
+                            {**request, "read_ahead_kb": True},
+                            {**request, "read_ahead_kb": "0"}):
+                    with self.assertRaisesRegex(controller.SafetyError,
+                                                "read_ahead values"):
+                        controller.guest_operation(config, bad, clients_fixture(config))
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            data, queue, sysblock = self._fake_block_sysfs(root, "dm")
+            config = config_fixture()
+            config["fleet"]["data_root"] = str(data)
+            request = {"index": 0, "action": "read_ahead", "read_ahead_kb": 0}
+            with patch.object(controller, "verify_local_identity", return_value={}), \
+                    patch.object(controller, "guarded",
+                                 side_effect=lambda path, *a, **k: Path(path)), \
+                    patch.object(cold_device_trace, "SYS_BLOCK", sysblock), \
+                    patch.object(Path, "write_text",
+                                 self._proc_safe_write(root / "proc", {queue: "64"})):
+                with self.assertRaisesRegex(controller.SafetyError,
+                                            "read_ahead_kb readback mismatch"):
+                    controller.guest_operation(config, request, clients_fixture(config))
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            data, _, sysblock = self._fake_block_sysfs(root, "ambiguous")
+            config = config_fixture()
+            config["fleet"]["data_root"] = str(data)
+            request = {"index": 0, "action": "read_ahead", "read_ahead_kb": 0}
+            with patch.object(controller, "verify_local_identity", return_value={}), \
+                    patch.object(controller, "guarded",
+                                 side_effect=lambda path, *a, **k: Path(path)), \
+                    patch.object(cold_device_trace, "SYS_BLOCK", sysblock):
+                with self.assertRaisesRegex(controller.SafetyError,
+                                            "read_ahead device resolution failed"):
+                    controller.guest_operation(config, request, clients_fixture(config))
+
+    def test_controller_apply_case_read_ahead_targets_storage_hosts_only(self):
+        target = object.__new__(controller.Controller)
+        requests = []
+
+        def request(index, body, *, timeout=180, **kwargs):
+            requests.append((index, body, timeout))
+            return {"requested_kb": body["read_ahead_kb"],
+                    "before_kb": 128, "after_kb": body["read_ahead_kb"]}
+
+        target.request = request
+        with tempfile.TemporaryDirectory() as tmp:
+            directory = Path(tmp)
+            receipts = target.apply_case_read_ahead(
+                {"backend": "tidehunter_nvme_rdma", "owner_count": 5,
+                 "read_ahead_kb": 0}, directory)
+            self.assertEqual([item[0] for item in requests], [0, 1, 2, 3, 4])
+            self.assertTrue(all(item[1] == {"action": "read_ahead",
+                                            "read_ahead_kb": 0}
+                                for item in requests))
+            saved = json.loads((directory / "read-ahead.json").read_text())
+            self.assertEqual(saved, receipts)
+        requests.clear()
+        self.assertIsNone(target.apply_case_read_ahead(
+            {"backend": "tidehunter_nvme_rdma", "owner_count": 5}, None))
+        self.assertEqual(requests, [])
+        target.apply_case_read_ahead(
+            {"backend": "native", "read_ahead_kb": 0}, None)
+        self.assertEqual(requests[-1][0], -1)
+        for bad in (-1, True, "0"):
+            with self.subTest(bad=bad), self.assertRaises(controller.SafetyError):
+                target.apply_case_read_ahead(
+                    {"backend": "native", "read_ahead_kb": bad}, None)
+
     def test_host_setup_cap_selects_the_role_cap(self):
         caps = {"coordinator_page_cache_bytes": 100, "owner_page_cache_bytes": 200,
                 "twin_page_cache_bytes": 300}

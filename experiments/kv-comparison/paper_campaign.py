@@ -300,6 +300,38 @@ def parallel_device_window_workloads():
     return workloads
 
 
+def parallel_readahead_workloads():
+    """The four read/mix rows of one readahead A/B device-tier case.
+
+    Order is read c1, read c4, read c16, then mix50 c16 (reads first). The
+    caller count is capped at 16.
+    """
+    return [_parallel_workload("read", 1), _parallel_workload("read", 4),
+            _parallel_workload("read", 16), _parallel_workload("mix50", 16)]
+
+
+def parallel_readahead_window_workloads():
+    """The four leading window controls of the 4 KiB default-readahead cluster case.
+
+    They run immediately after the fill, before any read or mix row, so the
+    200 s reopen bound can never skip them. Each pair is one write c16 k1 or
+    write-batch c16 k16 with the default window and with leased_write_window=1.
+    """
+    workloads = []
+    for name, k, window in (
+            ("write-c16-k1", 1, None),
+            ("write-c16-k1-window1", 1, 1),
+            ("write-batch-c16-k16", 16, None),
+            ("write-batch-c16-k16-window1", 16, 1)):
+        workload = _device_batch_workload("write", 16, k)
+        workload["name"] = name
+        workload["window_control"] = True
+        if window is not None:
+            workload["leased_write_window"] = window
+        workloads.append(workload)
+    return workloads
+
+
 def parallel_device_workloads():
     """The device-tier fill rows: the six base shapes plus eight batched rows.
 
@@ -1381,6 +1413,7 @@ def run_phase(controller, job, paper, argv, log_path, api, *, deadline,
     if raw is not None:
         # The RAW phase line is the exact rate; the printed ops/s is rounded.
         parsed["raw_phase"] = {"phase": raw["phase"], "ops": raw["ops"],
+                               "keys": raw["keys"],
                                "elapsed_ns": raw["elapsed_ns"]}
         if raw["ops_per_second"] is not None:
             parsed["ops_per_second"] = raw["ops_per_second"]
@@ -1438,10 +1471,12 @@ def run_phase(controller, job, paper, argv, log_path, api, *, deadline,
                     for index, snapshot in snapshots_after.items()}
                    if snapshots_after is not None else None)
     disk_read_bytes = _read_delta(reads_before, reads_after)
+    raw_keys = (raw.get("keys") if raw is not None else None)
+    value_keys = (raw_keys if raw_keys is not None
+                  else (raw.get("ops") if raw is not None else None))
     expected = None
-    if (read_fraction is not None and raw is not None
-            and raw.get("ops") and paper.get("value_size")):
-        expected = raw["ops"] * read_fraction * paper["value_size"]
+    if (read_fraction is not None and value_keys and paper.get("value_size")):
+        expected = value_keys * read_fraction * paper["value_size"]
     owner_bytes = (sum(value for value in disk_read_bytes.values() if value is not None)
                    if disk_read_bytes else None)
     if disk_read_bytes is not None and None in disk_read_bytes.values():
@@ -1462,9 +1497,8 @@ def run_phase(controller, job, paper, argv, log_path, api, *, deadline,
     if disk_write_bytes is not None and None in disk_write_bytes.values():
         owner_write_bytes = None
     written = None
-    if (read_fraction is not None and raw is not None
-            and raw.get("ops") and paper.get("value_size")):
-        written = raw["ops"] * (1.0 - read_fraction) * paper["value_size"]
+    if (read_fraction is not None and value_keys and paper.get("value_size")):
+        written = value_keys * (1.0 - read_fraction) * paper["value_size"]
     footprint = (owner_write_bytes / written
                  if written and owner_write_bytes is not None else None)
     served = (expected * hit_ratio
@@ -1698,7 +1732,7 @@ def _workload_config_document(directory, base_document, options, workload, api,
 
 
 def run_harness_case(controller, job, paper, binary, directory, api):
-    """fill -> cooldown -> measured workloads (-> distributed cache-off rows)."""
+    """fill -> cooldown -> leading window rows -> reopen -> measured workloads."""
     result = {"schema_version": 1, "case_id": job["case_id"],
               "selection": job["selection"], "backend": job["backend"],
               "binary_sha256": api.digest(binary), "phases": []}
@@ -1706,6 +1740,11 @@ def run_harness_case(controller, job, paper, binary, directory, api):
     config_document = None
     options = None
     coordinator = directory / "database"
+    if job.get("read_ahead_kb") is not None:
+        # Per-case device readahead: applied before the owners/target export
+        # or native fill open any case file. The default arm omits this key
+        # and leaves the host default untouched (recorded in the row telemetry).
+        result["read_ahead"] = controller.apply_case_read_ahead(job, directory)
     if is_dist:
         config_document, options = _prepared_document(controller, job, directory, api)
         coordinator = Path(options["path"])
@@ -1732,6 +1771,41 @@ def run_harness_case(controller, job, paper, binary, directory, api):
         # Owner statistics come from the guest telemetry RPC (H8).
         diskstats_hosts = (list(range(job["owner_count"]))
                            if job.get("owner_count") else [-1])
+
+        def run_workload(workload):
+            if paper["gap_seconds"]:
+                time.sleep(min(paper["gap_seconds"],
+                               max(0, safe_remaining(controller, 60))))
+            workload_document = _workload_config_document(
+                directory, config_document, options, workload, api)
+            phase = run_phase(controller, job, paper,
+                              _client_argv(binary, paper, workload, db_path=coordinator,
+                                           config_document=workload_document,
+                                           mixed=_mixed_arguments(paper, workload)),
+                              directory / "workloads" / workload["name"] / "client.log", api,
+                              deadline=_phase_deadline(controller,
+                                                      paper["measurement_seconds"]
+                                                      + PAPER_OPEN_ALLOWANCE_SECONDS),
+                              db_label=db_label, owner_count=job.get("owner_count", 0),
+                              diskstats_hosts=diskstats_hosts,
+                              read_fraction=workload["read_percentage"] / 100.0)
+            _measurement_columns(phase, workload, paper)
+            phase["workload"] = workload
+            result["phases"].append(phase)
+            return phase
+
+        window_workloads = [workload for workload in paper["workloads"]
+                            if workload.get("window_control")]
+        if window_workloads:
+            if (paper["workloads"][:len(window_workloads)] != window_workloads
+                    or any(workload.get("window_control")
+                           for workload in paper["workloads"][len(window_workloads):])):
+                raise ValueError("window control workloads must lead the measured list")
+            # Right after the fill, before the reopen probe and any read/mix
+            # row: the 200 s reopen bound cannot skip these controls, and each
+            # row records its own reopen_seconds.
+            for workload in window_workloads:
+                run_workload(workload)
         if paper.get("measure_open"):
             # H3: measure the reopen of the filled dataset before the first
             # workload, so a slow open is evidence, not an unknown cost.
@@ -1789,6 +1863,8 @@ def run_harness_case(controller, job, paper, binary, directory, api):
             cache_off_done["value"] = True
 
         for index, workload in enumerate(paper["workloads"]):
+            if workload.get("window_control"):
+                continue
             if (is_parallel and reopen_stop is not None
                     and workload.get("kind") != "read"):
                 # The 200 s bound stops the remaining write cells of this
@@ -1797,25 +1873,7 @@ def run_harness_case(controller, job, paper, binary, directory, api):
                 result.setdefault("skipped_workloads", []).append(
                     {**workload, "reason": reopen_stop})
                 continue
-            if paper["gap_seconds"]:
-                time.sleep(min(paper["gap_seconds"],
-                               max(0, safe_remaining(controller, 60))))
-            workload_document = _workload_config_document(
-                directory, config_document, options, workload, api)
-            phase = run_phase(controller, job, paper,
-                              _client_argv(binary, paper, workload, db_path=coordinator,
-                                           config_document=workload_document,
-                                           mixed=_mixed_arguments(paper, workload)),
-                              directory / "workloads" / workload["name"] / "client.log", api,
-                              deadline=_phase_deadline(controller,
-                                                      paper["measurement_seconds"]
-                                                      + PAPER_OPEN_ALLOWANCE_SECONDS),
-                              db_label=db_label, owner_count=job.get("owner_count", 0),
-                              diskstats_hosts=diskstats_hosts,
-                              read_fraction=workload["read_percentage"] / 100.0)
-            _measurement_columns(phase, workload, paper)
-            phase["workload"] = workload
-            result["phases"].append(phase)
+            phase = run_workload(workload)
             if (is_parallel and reopen_stop is None
                     and phase.get("reopen_seconds") is not None
                     and phase["reopen_seconds"] > PARALLEL_REOPEN_BOUND_SECONDS):
@@ -2077,10 +2135,12 @@ PARALLEL_REPORT_COLUMNS = (
     "owner_footprint_bytes_per_value_byte", "owner_cache_served_bytes",
     "owner_cache_residency_bytes", "page_cache_residency_bytes",
     "coordinator_cache_bytes",
-    "device_read_ops_per_call", "device_read_bytes",
-    "device_read_bytes_per_call", "device_read_qualification",
+    "device_read_ops_per_call", "device_read_ops_per_key",
+    "device_read_bytes", "device_read_bytes_per_call",
+    "device_read_bytes_per_key", "device_read_qualification",
     "device_read_qualification_reason", "device_write_bytes",
-    "device_write_ops", "device_write_bytes_per_call", "read_ahead_kb",
+    "device_write_ops", "device_write_bytes_per_call",
+    "device_write_bytes_per_key", "read_ahead_kb",
     "write_batch_size", "read_batch_size", "calls_per_second",
     "keys_per_second", "read_strategy", "leased_write_window",
     "leased_window_bound", "leased_window_frames_mean",
@@ -2115,44 +2175,79 @@ def _row_rate_columns(rate, hosts, host_rate):
     return per_host, per_usd
 
 
-def _device_read_row(phase, read_fraction):
-    """Device read ops/bytes per successful read and the controller's verdict.
+def _phase_flow_counts(phase, read_fraction):
+    """Read/write calls and keys of one measured phase.
 
-    The denominator is the successful read calls of the measured phase
-    (`raw_phase.ops` times the read fraction); the numerators are the summed
-    device read operations and bytes from the owner diskstats (or the native
-    host data device counter). A row below the controller's cold ratio
-    threshold is reported unqualified with its reason, never dropped.
+    RAW `ops` counts calls and RAW `keys` counts value keys (calls times the
+    uniform batch size; one key per mixed-row call). The read/write shares
+    follow the phase's read fraction. Older evidence without raw keys falls
+    back to the call count, preserving the pre-batch metrics.
     """
-    raw_ops = (phase.get("raw_phase") or {}).get("ops")
-    read_calls = (int(round(raw_ops * read_fraction))
-                  if raw_ops and read_fraction is not None and read_fraction > 0
-                  else 0)
+    raw = phase.get("raw_phase") or {}
+    raw_ops = raw.get("ops")
+    raw_keys = raw.get("keys")
+    if raw_keys is None:
+        raw_keys = phase.get("keys")
+    if raw_keys is None:
+        raw_keys = raw_ops
+    def share(total, fraction):
+        if total is None or fraction is None or fraction <= 0:
+            return 0
+        return int(round(total * fraction))
+    read_fraction = 0.0 if read_fraction is None else read_fraction
+    write_fraction = 1.0 - read_fraction
+    return (share(raw_ops, read_fraction), share(raw_keys, read_fraction),
+            share(raw_ops, write_fraction), share(raw_keys, write_fraction))
+
+
+def _device_read_row(phase, read_fraction):
+    """Device read metrics per call and per key, and the controller's verdict.
+
+    Per-call denominators are the successful read calls (`raw_phase.ops` times
+    the read fraction); per-key denominators are the read keys (`raw_phase.keys`
+    times the read fraction). Numerators are the summed device read operations
+    and bytes from the owner diskstats (or the native host data device
+    counter). A row below the controller's cold ratio threshold is reported
+    unqualified with its reason, never dropped.
+    """
+    read_calls, read_keys, _, _ = _phase_flow_counts(phase, read_fraction)
     if read_calls <= 0:
-        return None, None, None, "not_applicable", "no_read_operations"
+        return None, None, None, None, None, None, "not_applicable", \
+            "no_read_operations"
     read_ops = phase.get("device_read_ops")
     read_bytes = phase.get("device_read_bytes")
     bytes_per_call = (read_bytes / read_calls
                       if read_bytes is not None and read_calls else None)
+    bytes_per_key = (read_bytes / read_keys
+                     if read_bytes is not None and read_keys else None)
+    ops_per_key = (read_ops / read_keys
+                   if read_ops is not None and read_keys else None)
     if read_ops is None:
-        return None, bytes_per_call, read_calls, "unqualified", \
-            "device_read_counters_unavailable"
+        return (None, ops_per_key, bytes_per_call, bytes_per_key,
+                read_calls, read_keys, "unqualified",
+                "device_read_counters_unavailable")
     ratio = read_ops / read_calls
     if ratio < DEVICE_READ_RATIO_MIN:
-        return (ratio, bytes_per_call, read_calls, "unqualified",
-                DEVICE_READ_RATIO_REASON)
-    return ratio, bytes_per_call, read_calls, "qualified", None
+        return (ratio, ops_per_key, bytes_per_call, bytes_per_key,
+                read_calls, read_keys, "unqualified", DEVICE_READ_RATIO_REASON)
+    return (ratio, ops_per_key, bytes_per_call, bytes_per_key,
+            read_calls, read_keys, "qualified", None)
 
 
 def _device_write_row(phase, read_fraction, write_bytes):
     """Device write bytes per successful write call (null without write calls)."""
-    raw_ops = (phase.get("raw_phase") or {}).get("ops")
-    write_fraction = 1.0 - read_fraction if read_fraction is not None else 0.0
-    write_calls = (int(round(raw_ops * write_fraction))
-                   if raw_ops and write_fraction > 0 else 0)
+    _, _, write_calls, _ = _phase_flow_counts(phase, read_fraction)
     if write_calls <= 0 or write_bytes is None:
         return None
     return write_bytes / write_calls
+
+
+def _device_write_key_row(phase, read_fraction, write_bytes):
+    """Device write bytes per written key (null without write keys)."""
+    _, _, _, write_keys = _phase_flow_counts(phase, read_fraction)
+    if write_keys <= 0 or write_bytes is None:
+        return None
+    return write_bytes / write_keys
 
 
 def _paper_phase_rows(result, spec, job):
@@ -2171,7 +2266,8 @@ def _paper_phase_rows(result, spec, job):
         read_fraction = (phase.get("read_fraction")
                          if phase.get("read_fraction") is not None
                          else (workload.get("read_percentage", 100) / 100.0))
-        (read_ratio, read_bytes_per_call, read_calls,
+        (read_ratio, read_ops_per_key, read_bytes_per_call,
+         read_bytes_per_key, read_calls, read_keys,
          read_qualification, read_reason) = _device_read_row(phase, read_fraction)
         write_bytes = (phase.get("device_write_bytes")
                        if phase.get("device_write_bytes") is not None
@@ -2204,13 +2300,17 @@ def _paper_phase_rows(result, spec, job):
                 else phase.get("owner_cache_residency_bytes")),
             "coordinator_cache_bytes": phase.get("coordinator_cache_bytes"),
             "device_read_ops_per_call": read_ratio,
+            "device_read_ops_per_key": read_ops_per_key,
             "device_read_bytes": phase.get("device_read_bytes"),
             "device_read_bytes_per_call": read_bytes_per_call,
+            "device_read_bytes_per_key": read_bytes_per_key,
             "device_read_qualification": read_qualification,
             "device_read_qualification_reason": read_reason,
             "device_write_bytes": write_bytes,
             "device_write_ops": phase.get("device_write_ops"),
             "device_write_bytes_per_call": _device_write_row(
+                phase, read_fraction, write_bytes),
+            "device_write_bytes_per_key": _device_write_key_row(
                 phase, read_fraction, write_bytes),
             "read_ahead_kb": phase.get("read_ahead_kb"),
             "read_ahead_kb_by_host": phase.get("read_ahead_kb_by_host"),
@@ -2331,6 +2431,10 @@ def report(root):
                 "device_read_ops_per_call is summed device read operations per "
                 "successful read call; it qualifies at the controller's cold ratio "
                 f"threshold ({DEVICE_READ_RATIO_MIN}) and unqualified rows carry a reason.",
+                "device_read_ops_per_key and device_read_bytes_per_key divide the "
+                "same device counters by the read keys (calls times the uniform "
+                "read batch size; the read share of keys in a mixed row); "
+                "device_write_bytes_per_key divides the write bytes by the written keys.",
                 "page_cache_residency_bytes is the measured host Cached/page-cache "
                 "residency at the end of the measured phase (native host or owner sum).",
                 "device_write_bytes is the summed device write bytes (owner diskstats "
