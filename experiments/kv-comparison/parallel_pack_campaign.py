@@ -68,6 +68,7 @@ WIDE_FILL_RATES = {
     ("wide_native", 4096): 265_251,
     ("wide_native", 16384): 74_411,
 }
+WIDE_RESERVATION_HOURS = {"wide_dist": 3.5, "wide_native": 2}
 WIDE_RESERVATION_MAX_HOURS = {"wide_dist": 4, "wide_native": 3}
 PLAN_CELL_OVERHEAD_SECONDS = 20
 PLAN_GROUP_OVERHEAD_SECONDS = 190
@@ -224,12 +225,12 @@ def _fleet_workloads(fleet, drops):
 def _wide_reservation_hours(fleet):
     seconds = (_workload_seconds(fleet, ())
                + PLAN_FLEET_OVERHEAD_SECONDS)
-    hours = max(2, math.ceil(seconds / 3600))
+    hours = WIDE_RESERVATION_HOURS[fleet["key"]]
     limit = WIDE_RESERVATION_MAX_HOURS[fleet["key"]]
-    if hours > limit:
+    if hours > limit or seconds > hours * 3600:
         raise ValueError(
             f"{fleet['key']} parallel-pack-wide window does not fit its "
-            f"{limit} h reservation at the planning fill rates")
+            f"{hours} h reservation at the planning fill rates")
     return hours
 
 

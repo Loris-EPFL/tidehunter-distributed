@@ -102,8 +102,12 @@ class ParallelPackProfileTest(unittest.TestCase):
                           parallel_pack_campaign.WIDE_NATIVE])
         self.assertEqual([row["hosts"] for row in document["windows"]],
                          [6, 1])
+        self.assertEqual([row["reservation_hours"]
+                          for row in document["windows"]], [3.5, 2])
         self.assertLessEqual(document["windows"][0]["reservation_hours"], 4)
         self.assertLessEqual(document["windows"][1]["reservation_hours"], 3)
+        self.assertLessEqual(document["windows"][0]["budget"]["ceiling_cents"],
+                             8460)
         fair = fair_campaign.fair_budget_document()
         for row in document["windows"]:
             self.assertTrue(row["launchable"])
