@@ -1159,6 +1159,8 @@ class RunPhaseBracketTest(unittest.TestCase):
                 api.DeadlineError = TimeoutError
                 paper = {"client_backend": backend, "device_read_evidence": True,
                          "value_size": 4096}
+                # No pause in this synthetic log: the before snapshot still
+                # triggers on the open-complete marker and records its times.
                 job = {"case_id": "case", "selection": "fair_device_ra_"
                        + ("dist" if backend == "dist" else "native"),
                        "backend": "tidehunter_nvme_rdma" if backend == "dist"
@@ -1177,7 +1179,9 @@ class RunPhaseBracketTest(unittest.TestCase):
                                           return_value=set()), \
                         mock.patch.object(paper_campaign, "_await_fabrics_release",
                                           return_value=(0.0, [])), \
-                        mock.patch.object(paper_campaign.os, "kill"), \
+                        mock.patch.object(paper_campaign.os, "kill",
+                                          side_effect=AssertionError(
+                                              "run_phase must not signal the client")), \
                         mock.patch.object(paper_campaign, "MARKER_POLL_SECONDS", 0.001), \
                         mock.patch.object(paper_campaign, "SAMPLE_INTERVAL_SECONDS", 0.01):
                     result = paper_campaign.run_phase(
@@ -1206,6 +1210,35 @@ class RunPhaseBracketTest(unittest.TestCase):
                 self.assertAlmostEqual(result["owner_hit_ratio"],
                                        1.0 - 512000 / (400 * 4096))
                 self.assertEqual(result["read_ahead_kb"], 0)
+                before_times = result["device_before_snapshot_seconds"]
+                after_times = result["device_after_snapshot_seconds"]
+                self.assertLessEqual(before_times["started"],
+                                     before_times["finished"])
+                self.assertLessEqual(after_times["started"],
+                                     after_times["finished"])
+                self.assertLessEqual(before_times["finished"],
+                                     after_times["started"])
+
+    def test_device_evidence_jobs_pause_after_open_before_the_loop(self):
+        workloads = paper_campaign.parallel_readahead_workloads()
+        job = paper_campaign.parallel_job(
+            "fair_device_ra_dist", "dist", backend="tidehunter_nvme_rdma",
+            value_size=3924, client_backend="dist", group="DRAD",
+            label="paper-device-ra-dist-3924", workloads=workloads,
+            fill_rate=100_000, device_read_evidence=True)
+        self.assertEqual(job["paper"]["pause_between_phases_seconds"], 3)
+        workload = workloads[0]
+        argv = paper_campaign._client_argv(
+            "/bin/paper-benchmark", job["paper"], workload, db_path="/d",
+            config_document="/d/paper-config.json",
+            mixed=paper_campaign._mixed_arguments(job["paper"], workload))
+        self.assertEqual(argv[argv.index("--pause-between-phases-secs") + 1], "3")
+        plain = paper_campaign.parallel_job(
+            "fair_device_ra_native", "native", backend="native",
+            value_size=3924, client_backend="thdb", group="DRAN",
+            label="paper-device-ra-native-3924", workloads=workloads,
+            fill_rate=265_251)
+        self.assertNotIn("pause_between_phases_seconds", plain["paper"])
 
     def test_owner_hit_ratio_uses_keys_times_read_fraction_not_ops(self):
         snapshots = iter([
@@ -1237,7 +1270,9 @@ class RunPhaseBracketTest(unittest.TestCase):
                                   return_value=set()), \
                 mock.patch.object(paper_campaign, "_await_fabrics_release",
                                   return_value=(0.0, [])), \
-                mock.patch.object(paper_campaign.os, "kill"), \
+                mock.patch.object(paper_campaign.os, "kill",
+                                  side_effect=AssertionError(
+                                      "run_phase must not signal the client")), \
                 mock.patch.object(paper_campaign, "MARKER_POLL_SECONDS", 0.001), \
                 mock.patch.object(paper_campaign, "SAMPLE_INTERVAL_SECONDS", 0.01):
             result = paper_campaign.run_phase(
