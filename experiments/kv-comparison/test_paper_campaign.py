@@ -1132,23 +1132,27 @@ class RunPhaseBracketTest(unittest.TestCase):
     def test_brackets_device_counters_and_keeps_whole_process_fields(self):
         for backend, hosts in (("thdb", [-1]), ("dist", [0])):
             with self.subTest(backend=backend):
+                data_line = "259 0 nvme0n1 0 0 {:d} 0 0 0 {:d} 0 0 0"
                 snapshots = iter([
                     # process start
-                    {"diskstats_nvme": ["259 0 nvme0n1 0 0 1000 0 0 0 1000 0 0 0"],
-                     "diskstats_data": [], "read_ahead_kb": 0,
-                     "meminfo": {"Cached": 100}},
+                    {"diskstats_nvme": [data_line.format(1000, 1000)],
+                     "diskstats_data": [data_line.format(1000, 1000)],
+                     "read_ahead_kb": 0, "meminfo": {"Cached": 100}},
                     # open complete / measured-loop start
-                    {"diskstats_nvme": ["259 0 nvme0n1 0 0 1500 0 0 0 1100 0 0 0"],
-                     "diskstats_data": [], "read_ahead_kb": 0,
-                     "meminfo": {"Cached": 100}},
-                    # RAW phase end / before close
-                    {"diskstats_nvme": ["259 0 nvme0n1 0 0 2500 0 0 0 1200 0 0 0"],
-                     "diskstats_data": [], "read_ahead_kb": 0,
-                     "meminfo": {"Cached": 100}},
+                    {"diskstats_nvme": [data_line.format(1500, 1100)],
+                     "diskstats_data": [data_line.format(1500, 1100)],
+                     "read_ahead_kb": 0, "meminfo": {"Cached": 100}},
+                    # RAW phase end / before close: a transient NVMe device
+                    # appears beside the owner data device.
+                    {"diskstats_nvme": [
+                        data_line.format(2500, 1200),
+                        "259 5 nvme2n1 86 0 4288 0 0 0 0 0 0 0"],
+                     "diskstats_data": [data_line.format(2500, 1200)],
+                     "read_ahead_kb": 0, "meminfo": {"Cached": 100}},
                     # process exit after close
-                    {"diskstats_nvme": ["259 0 nvme0n1 0 0 2800 0 0 0 1400 0 0 0"],
-                     "diskstats_data": [], "read_ahead_kb": 0,
-                     "meminfo": {"Cached": 100}},
+                    {"diskstats_nvme": [data_line.format(2800, 1400)],
+                     "diskstats_data": [data_line.format(2800, 1400)],
+                     "read_ahead_kb": 0, "meminfo": {"Cached": 100}},
                 ])
                 controller = mock.MagicMock()
                 controller.config = {}
@@ -1210,6 +1214,12 @@ class RunPhaseBracketTest(unittest.TestCase):
                 self.assertAlmostEqual(result["owner_hit_ratio"],
                                        1.0 - 512000 / (400 * 4096))
                 self.assertEqual(result["read_ahead_kb"], 0)
+                appeared = result["device_counter_changes"]["phase"]["appeared"]
+                self.assertEqual(
+                    [(entry["owner_index"], entry["major"], entry["minor"],
+                      entry.get("device"), entry.get("data_device"))
+                     for entry in appeared],
+                    [(hosts[0], 259, 5, "nvme2n1", False)])
                 before_times = result["device_before_snapshot_seconds"]
                 after_times = result["device_after_snapshot_seconds"]
                 self.assertLessEqual(before_times["started"],
@@ -1391,11 +1401,108 @@ class DeviceReportTest(unittest.TestCase):
         changed = {"0": after["0"],
                    "1": [{**after["1"][0], "minor": 2}]}
         self.assertIsNone(paper_campaign._device_counter_totals(before, changed))
+        totals, changes = paper_campaign._device_counter_delta(before, changed)
+        self.assertIsNone(totals)
+        self.assertEqual(changes["vanished"][0]["minor"], 1)
+        self.assertEqual(changes["appeared"][0]["minor"], 2)
+        self.assertIn("no common owner data device", changes["reason"])
         snapshots = {0: {"diskstats_nvme": [
             "259 0 nvme0n1 11 0 22 300 33 0 44 500 600 700"]}}
         rows = paper_campaign._host_device_counters(snapshots, [0])
         self.assertEqual(rows["0"][0]["read_ops"], 11)
         self.assertEqual(rows["0"][0]["write_sectors"], 44)
+
+    def test_device_rows_mark_owner_data_device(self):
+        snapshot = {
+            "diskstats_nvme": [
+                "259 3 nvme0n1 11 0 22 0 33 0 44 0",
+                "259 5 nvme2n1 86 0 4288 0 0 0 0 0"],
+            "diskstats_data": ["259 3 nvme0n1 11 0 22 0 33 0 44 0"]}
+        rows = paper_campaign._nvme_device_rows(snapshot)
+        self.assertEqual(
+            [(row["device"], row["data_device"]) for row in rows],
+            [("nvme0n1", True), ("nvme2n1", False)])
+
+    def test_appeared_device_is_recorded_and_excluded_from_totals(self):
+        before = {"0": [{"owner_index": 0, "major": 259, "minor": 3,
+                         "read_ops": 10, "read_sectors": 100,
+                         "write_ops": 1, "write_sectors": 10}]}
+        after = {"0": [
+            {"owner_index": 0, "major": 259, "minor": 3,
+             "read_ops": 1010, "read_sectors": 10100,
+             "write_ops": 3, "write_sectors": 30},
+            {"owner_index": 0, "major": 259, "minor": 5,
+             "read_ops": 86, "read_sectors": 4288,
+             "write_ops": 0, "write_sectors": 0}]}
+        totals, changes = paper_campaign._device_counter_delta(before, after)
+        self.assertEqual(totals, {"read_ops": 1000, "read_sectors": 10000,
+                                  "write_ops": 2, "write_sectors": 20})
+        self.assertEqual(paper_campaign._device_counter_totals(before, after),
+                         totals)
+        self.assertEqual(changes, {
+            "appeared": [{"owner_index": 0, "major": 259, "minor": 5}],
+            "vanished": [], "reason": None})
+        # Marked snapshots exclude a common non-data device from totals too.
+        marked = {"0": [
+            {"owner_index": 0, "major": 259, "minor": 3, "data_device": True,
+             "read_ops": 0, "read_sectors": 0, "write_ops": 0, "write_sectors": 0},
+            {"owner_index": 0, "major": 259, "minor": 5, "data_device": False,
+             "read_ops": 0, "read_sectors": 0, "write_ops": 0, "write_sectors": 0}]}
+        marked_after = {"0": [
+            {"owner_index": 0, "major": 259, "minor": 3, "data_device": True,
+             "read_ops": 5, "read_sectors": 50, "write_ops": 0, "write_sectors": 0},
+            {"owner_index": 0, "major": 259, "minor": 5, "data_device": False,
+             "read_ops": 7, "read_sectors": 70, "write_ops": 0, "write_sectors": 0}]}
+        totals, changes = paper_campaign._device_counter_delta(
+            marked, marked_after)
+        self.assertEqual(totals["read_ops"], 5)
+        self.assertEqual(totals["read_sectors"], 50)
+        self.assertEqual(changes["appeared"], [])
+        self.assertEqual(changes["vanished"], [])
+
+    def test_report_rederives_null_counters_from_stored_snapshots(self):
+        phase = {
+            "ops_per_second": 100.0, "read_fraction": 1.0,
+            "raw_phase": {"ops": 1000, "keys": 400},
+            "device_read_ops": None, "device_read_bytes": None,
+            "device_counters": {
+                "before": {"0": [{"owner_index": 0, "major": 259, "minor": 3,
+                                  "read_ops": 10, "read_sectors": 100,
+                                  "write_ops": 0, "write_sectors": 0}]},
+                "after": {"0": [
+                    {"owner_index": 0, "major": 259, "minor": 3,
+                     "read_ops": 1010, "read_sectors": 10100,
+                     "write_ops": 0, "write_sectors": 0},
+                    {"owner_index": 0, "major": 259, "minor": 5,
+                     "read_ops": 86, "read_sectors": 4288,
+                     "write_ops": 0, "write_sectors": 0}]}},
+            "workload": {"name": "read-batch-k4-c16", "kind": "read",
+                         "callers": 16}}
+        spec = {"machine_type": "z4m-highmem-16", "owner_hosts": 5}
+        job = {"case_id": "case", "case_kind": "paper_case",
+               "backend": "tidehunter_nvme_rdma", "value_size": 1024,
+               "frame_packing": "pack"}
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "matrix.json").write_text(json.dumps(
+                {"spec": spec, "jobs": [job]}))
+            case = root / "cases" / "case"
+            case.mkdir(parents=True)
+            (case / "receipt.json").write_text(json.dumps(
+                {"status": "completed"}))
+            (case / "paper_result.json").write_text(json.dumps(
+                {"fill": {"ops_per_second": 123.0}, "phases": [phase]}))
+            document = paper_campaign.report(root)
+        self.assertTrue(document["complete"])
+        row = document["rows"][0]
+        self.assertEqual(row["device_read_bytes"], 10000 * 512)
+        self.assertAlmostEqual(row["device_read_ops_per_key"], 1000 / 400)
+        self.assertAlmostEqual(row["device_read_bytes_per_key"],
+                               10000 * 512 / 400)
+        self.assertEqual(row["device_read_qualification"], "qualified")
+        self.assertEqual(
+            row["device_counter_changes"]["phase"]["appeared"],
+            [{"owner_index": 0, "major": 259, "minor": 5}])
 
     def test_row_carries_the_case_frame_packing(self):
         phase = {
