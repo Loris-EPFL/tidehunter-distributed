@@ -480,31 +480,36 @@ width = 0.34
 for j, (size, label) in enumerate(((1024, '1 KiB'), (4096, '4 KiB'), (16384, '16 KiB'))):
     d = find1(pw, value_size=size, workload='write-c16')
     ax.bar([j * 2 - width / 2, j * 2 + width / 2],
-           [f(d, 'dist_ops_per_second'), f(d, 'nat_ops_per_second')],
+           [f(d, 'dist_mean_us'), f(d, 'nat_mean_us')],
            width=width, color=[DIST[1], NATIVE])
-ax.set_yscale('log'); ax.set_ylim(4e4, 1.2e6)
+ax.set_yscale('log'); ax.set_ylim(12, 330)
 ax.set_xticks([0, 2, 4]); ax.set_xticklabels(['1 KiB', '4 KiB', '16 KiB'])
-ax.set_ylabel('Overwrites/s, log')
-ax.set_title('(a) c16 overwrites', fontsize=9)
-ax.yaxis.set_major_locator(FixedLocator([5e4, 1e5, 2e5, 5e5, 1e6]))
+ax.set_ylabel('Mean latency per call ($\\mu$s), log')
+ax.set_title('(a) c16 overwrite latency', fontsize=9)
+ax.yaxis.set_major_locator(FixedLocator([20, 30, 50, 100, 200, 300]))
 ax.yaxis.set_minor_locator(NullLocator())
 ax.yaxis.set_major_formatter(FuncFormatter(yfmt))
-ax.text(0.02, 0.96, 'blue: fleet, dark: native -16', transform=ax.transAxes,
-        ha='left', va='top', fontsize=7.0, color='#555555')
+ax.legend(handles=[Patch(color=DIST[1], label='fleet'), Patch(color=NATIVE, label='native -16')],
+          frameon=False, loc='upper left', fontsize=7.0)
 
 ax = axes[0, 1]
+width = 0.20
+series = (('write-c8', 'c8 overwrite', '#9cc7e8'),
+          ('write-c16', 'c16 overwrite', DIST[1]),
+          ('mix50-c8', 'c8 mix50', '#f0c49b'),
+          ('mix50-c16', 'c16 mix50', '#e08a1e'))
 for j, (size, label) in enumerate(((1024, '1 KiB'), (4096, '4 KiB'), (16384, '16 KiB'))):
-    d = find1(pw, value_size=size, workload='mix50-c16')
-    ax.bar([j * 2 - width / 2, j * 2 + width / 2],
-           [f(d, 'dist_ops_per_second'), f(d, 'nat_ops_per_second')],
-           width=width, color=[DIST[1], NATIVE])
-ax.set_yscale('log'); ax.set_ylim(4e4, 1.2e6)
+    for k, (wl, name, color) in enumerate(series):
+        d = find1(pw, value_size=size, workload=wl)
+        ax.bar([j * 2 + (k - 1.5) * width], [f(d, 'ratio')],
+               width=width, color=color)
+ax.axhline(1.0, color='#555555', lw=0.8, ls=':')
 ax.set_xticks([0, 2, 4]); ax.set_xticklabels(['1 KiB', '4 KiB', '16 KiB'])
-ax.set_ylabel('Mixed ops/s, log')
-ax.set_title('(b) c16 mix50', fontsize=9)
-ax.yaxis.set_major_locator(FixedLocator([5e4, 1e5, 2e5, 5e5, 1e6]))
-ax.yaxis.set_minor_locator(NullLocator())
-ax.yaxis.set_major_formatter(FuncFormatter(yfmt))
+ax.set_ylim(0, 1.30)
+ax.set_ylabel('Fleet / native -16')
+ax.set_title('(b) Throughput ratio', fontsize=9)
+ax.legend(handles=[Patch(color=c, label=n) for _, n, c in series],
+          frameon=False, loc='upper left', ncol=2, fontsize=7.0)
 
 ax = axes[1, 0]
 for size in (1024, 4096, 16384):
@@ -518,13 +523,13 @@ for size in (1024, 4096, 16384):
                 marker=marker, ms=3.2, ls='', mfc=mfc, mec=color,
                 mew=0.8, color=color, label=SIZE_LABELS[size] if arm == 'dist' else None)
 for L, ls in ((8, ':'), (16, '--')):
-    w = [7, 25]
+    w = [7, 320]
     ax.plot(w, [L * 1e6 / x for x in w], color='#777777', lw=.8, ls=ls)
-    ax.text(7.5, L * 1e6 / 7.5 * 1.04, 'L=%d' % L, va='bottom', fontsize=7.0)
+    ax.text(300, L * 1e6 / 300 * 1.05, 'L=%d' % L, ha='right', va='bottom', fontsize=7.0)
 ax.set_xscale('log'); ax.set_yscale('log')
-ax.set_xlim(7, 320); ax.set_ylim(4e4, 3.2e6)
-ax.set_yticks([5e4, 1e5, 2e5, 5e5, 1e6, 2e6])
-ax.yaxis.set_major_locator(FixedLocator([5e4, 1e5, 2e5, 5e5, 1e6, 2e6]))
+ax.set_xlim(7, 320); ax.set_ylim(2e4, 1.4e6)
+ax.set_yticks([2e4, 5e4, 1e5, 2e5, 5e5, 1e6])
+ax.yaxis.set_major_locator(FixedLocator([2e4, 5e4, 1e5, 2e5, 5e5, 1e6]))
 ax.yaxis.set_minor_locator(NullLocator())
 ax.yaxis.set_major_formatter(FuncFormatter(yfmt))
 ax.set_xticks([10, 30, 100, 300]); ax.set_xticklabels(['10', '30', '100', '300'])
@@ -589,6 +594,8 @@ ax.yaxis.set_major_formatter(FuncFormatter(yfmt))
 ax.set_xlabel('Callers'); ax.set_ylabel('Replay calls/s, log')
 ax.set_title('(a) Depth-4 replay throughput', fontsize=9)
 ax.legend(frameon=False, loc='upper left', fontsize=7.0)
+ax.text(0.98, 0.04, 'fleet at 1, 8, 64; native at 1, 8, 16, 32, 64',
+        transform=ax.transAxes, ha='right', fontsize=7.0, color='#555555')
 
 ax = axes[1]
 cells = ['c1 distributed', 'c1 native', 'c8 distributed', 'c8 native']

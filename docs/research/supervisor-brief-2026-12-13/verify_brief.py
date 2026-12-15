@@ -402,6 +402,23 @@ for row in read_csv('platform.csv'):
     if row['metric'] == 'par_owner_cap_gib' and float(row['value']) != 80:
         fail('platform owner cap mismatch')
     checks += 1
+for pair in pw_pairs:
+    d = pw_by_key[('dist', int(pair['value_size']), pair['workload'], int(pair['callers']))]
+    n = pw_by_key[('native', int(pair['value_size']), pair['workload'], int(pair['callers']))]
+    for col_pair, col_d, col_n in (
+            ('dist_hit', 'owner_hit_ratio', 'owner_hit_ratio'),
+            ('dist_footprint_bpb', 'owner_footprint_bpb', 'owner_footprint_bpb'),
+            ('dist_reopen_s', 'reopen_case_s', 'reopen_case_s'),
+            ('nat_reopen_s', 'reopen_case_s', 'reopen_case_s'),
+            ('dist_fill_ops', 'fill_ops_per_second', 'fill_ops_per_second'),
+            ('entries', 'entries', 'entries')):
+        want = d[col_d] if col_d.startswith('owner') or col_d in ('fill_ops_per_second', 'reopen_case_s') else n[col_n]
+        if col_d in ('reopen_case_s', 'fill_ops_per_second', 'entries'):
+            want = d[col_d] if col_pair.startswith('dist') or col_pair == 'entries' else n[col_n]
+        if str(pair[col_pair]) != '' and str(want) != '':
+            if abs(float(pair[col_pair]) - float(want)) > 1e-6:
+                fail('packed-wide pair column mismatch: %s' % col_pair)
+    checks += 1
 
 # Recompute every number macro from its recorded spec.
 specs = json.loads((HERE / 'numbers-spec.json').read_text())['specs']
@@ -572,6 +589,30 @@ for key in sorted(used):
     if value not in compact.replace(',', '') and value not in compact:
         fail('macro value not found in PDF: %s = %s' % (key, macros[key]))
     checks += 1
+
+# Unit guard: a macro followed by k or M must not already be >= 1000, and its
+# value must not already carry that unit. This catches thousand-fold scaling
+# mistakes that a plain string-presence check would miss.
+all_tex = [HERE / 'main.tex'] + sorted(HERE.glob('sec-*.tex')) + sorted(HERE.glob('app-*.tex'))
+for path in all_tex:
+    text = path.read_text()
+    for m in re.finditer(r'\\N\{([^}]+)\}(\s*[kM])(?![a-zA-Z])', text):
+        key = m.group(1)
+        unit = m.group(2).strip()
+        if key not in macros:
+            continue
+        raw = macros[key].strip()
+        if raw.endswith(unit):
+            fail('macro %s already ends with %s in %s' % (key, unit, path.name))
+        numtxt = raw.replace(',', '').replace('%', '')
+        try:
+            num = float(numtxt)
+        except ValueError:
+            num = None
+        if num is not None and num >= 1000:
+            fail('macro %s = %s followed by %s in %s: likely unit error' %
+                 (key, raw, unit, path.name))
+        checks += 1
 
 # No tables anywhere: source environments and generated table inputs must be gone.
 if list(HERE.glob('tab-*.tex')):

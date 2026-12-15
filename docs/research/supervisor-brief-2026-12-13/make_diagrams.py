@@ -60,7 +60,7 @@ steps = [
      'One sequencer assigns\nversions; reads resolve\nkeys at the coordinator\nand values at owners.',
      BLUE),
     ('Leased extents over\nkernel NVMe-oF',
-     'Lease grants and fencing\ngenerations authorize\nowner WAL appends;\nframes cross the kernel block path.',
+     'Lease grants and fencing\ngenerations authorize\nowner appends; frames\ncross the kernel path.',
      GREEN),
     ('Frame packing',
      'Exact-length frames inside\nnamespace pages remove\nblock padding and shrink\nthe owner cache footprint.',
@@ -81,8 +81,8 @@ for x in (0.33, 0.67):
     arrow(ax, x - 0.022, 0.75, x + 0.022, 0.75, lw=1.0)
     arrow(ax, x - 0.022, 0.23, x + 0.022, 0.23, lw=1.0)
 # connect the two rows cleanly through the middle gap
-ax.plot([0.84, 0.84, 0.16], [0.54, 0.48, 0.48], color=EDGE, lw=0.9, zorder=0)
-arrow(ax, 0.16, 0.48, 0.16, 0.445, lw=1.0)
+ax.plot([0.84, 0.84, 0.16], [0.54, 0.50, 0.50], color=EDGE, lw=0.9, zorder=0)
+arrow(ax, 0.16, 0.50, 0.16, 0.445, lw=1.0)
 save(fig, 'evolution.pdf')
 
 # -------------------------------------------------------------- architecture
