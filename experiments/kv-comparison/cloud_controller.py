@@ -6022,6 +6022,17 @@ class Controller:
                 "available": result.get("host_journal", {}).get("available", False),
                 "unit_name": name}
 
+    def attach_coordinator_failure_evidence(self, directory, job, case_started_utc, receipt):
+        """Record the coordinator journal once for a failed case."""
+        if receipt.get("failure_coordinator_evidence") is not None:
+            return
+        try:
+            receipt["failure_coordinator_evidence"] = self.failure_coordinator_evidence(
+                directory, job["case_id"], case_started_utc)
+        except Exception as exc:
+            receipt["failure_coordinator_evidence"] = {
+                "available": False, "reason": type(exc).__name__ + ": " + str(exc)[:300]}
+
     def provider_facts(self, directory):
         """Capture bounded provider facts from the exact owned sessions."""
         if not self.active_tide:
@@ -6089,6 +6100,7 @@ class Controller:
         """Run one read-only fio job without a KV workload."""
         directory = guarded(self.root / "cases" / job["case_id"], self.root)
         directory.mkdir(parents=True, exist_ok=False)
+        case_started_utc = utc().isoformat()
         receipt = {"job": job, "status": "failed", "binary_blake2b512": self.config["binary_blake2b512"],
                    "artifacts_sha256": {}, "measurement_evidence": {}, "counter_evidence": {},
                    "raw_artifacts_validated": False}
@@ -6194,6 +6206,8 @@ class Controller:
                     failure = InfrastructureError("fio namespace cleanup failed: " + repr(exc))
                     receipt["status"] = "failed"
                     receipt["error"] = str(failure)
+            if failure is not None:
+                self.attach_coordinator_failure_evidence(directory, job, case_started_utc, receipt)
             phase = directory / "phase_timing.json"
             dump(phase, {"schema_version": 1, "case_id": job["case_id"], "spans": spans})
             receipt["phase_timing"] = {"path": phase.name, "sha256": digest(phase)}
@@ -6519,6 +6533,7 @@ class Controller:
         probe.validate_trace_job(job)
         directory = guarded(self.root / "cases" / job["case_id"], self.root)
         directory.mkdir(parents=True, exist_ok=False)
+        case_started_utc = utc().isoformat()
         receipt = {"job": job, "status": "failed",
                    "binary_blake2b512": self.config["binary_blake2b512"],
                    "artifacts_sha256": {}, "measurement_evidence": {}, "counter_evidence": {},
@@ -6623,6 +6638,8 @@ class Controller:
             failure = exc
             receipt["error"] = (type(exc).__name__ + ": " + str(exc))[:4096]
         finally:
+            if failure is not None:
+                self.attach_coordinator_failure_evidence(directory, job, case_started_utc, receipt)
             phase = directory / "phase_timing.json"
             dump(phase, {"schema_version": 1, "case_id": job["case_id"], "spans": spans})
             receipt["phase_timing"] = {"path": phase.name, "sha256": digest(phase)}
@@ -6642,6 +6659,7 @@ class Controller:
         """Run a network or SSD floor without starting a KV workload."""
         directory = guarded(self.root / "cases" / job["case_id"], self.root)
         directory.mkdir(parents=True, exist_ok=False)
+        case_started_utc = utc().isoformat()
         receipt = {"job": job, "status": "failed", "binary_blake2b512": self.config["binary_blake2b512"],
                    "artifacts_sha256": {}, "measurement_evidence": {}, "counter_evidence": {},
                    "raw_artifacts_validated": False}
@@ -6792,6 +6810,8 @@ class Controller:
             failure = exc
             receipt["error"] = (type(exc).__name__ + ": " + str(exc))[:4096]
         finally:
+            if failure is not None:
+                self.attach_coordinator_failure_evidence(directory, job, case_started_utc, receipt)
             phase = directory / "phase_timing.json"
             dump(phase, {"schema_version": 1, "case_id": job["case_id"], "spans": spans})
             receipt["phase_timing"] = {"path": phase.name, "sha256": digest(phase)}
@@ -7646,11 +7666,7 @@ class Controller:
                 except Exception as exc:
                     receipt["failure_initiator_evidence"] = {"available": False, "reason": type(exc).__name__}
             if failure is not None:
-                try:
-                    receipt["failure_coordinator_evidence"] = self.failure_coordinator_evidence(
-                        directory, job["case_id"], case_started_utc)
-                except Exception as exc:
-                    receipt["failure_coordinator_evidence"] = {"available": False, "reason": type(exc).__name__}
+                self.attach_coordinator_failure_evidence(directory, job, case_started_utc, receipt)
             if failure is not None and self.active_tide:
                 try:
                     receipt["failure_owner_evidence"] = self.failure_owner_evidence(directory)

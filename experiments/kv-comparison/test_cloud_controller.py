@@ -1608,6 +1608,25 @@ class OwnerFailureEvidenceTests(unittest.TestCase):
             self.assertEqual(unit_journal.call_args.args[0],
                              controller.unit_name(config, "case-coord", "client"))
 
+    def test_coordinator_failure_evidence_attach_is_idempotent_and_records_failures(self):
+        config = config_fixture()
+        runtime = controller.Controller(config, clients_fixture(config))
+        job = {"case_id": "case-attach"}
+        with tempfile.TemporaryDirectory() as tmp:
+            directory = Path(tmp)
+            receipt = {}
+            runtime.failure_coordinator_evidence = Mock(side_effect=OSError("journal unavailable"))
+            runtime.attach_coordinator_failure_evidence(directory, job, "2026-12-15T00:00:00+00:00", receipt)
+            self.assertEqual(receipt["failure_coordinator_evidence"]["available"], False)
+            self.assertIn("journal unavailable",
+                          receipt["failure_coordinator_evidence"]["reason"])
+            existing = {"path": "server-proofs/failure-coordinator.json"}
+            receipt = {"failure_coordinator_evidence": existing}
+            runtime.failure_coordinator_evidence.reset_mock()
+            runtime.attach_coordinator_failure_evidence(directory, job, None, receipt)
+            runtime.failure_coordinator_evidence.assert_not_called()
+            self.assertEqual(receipt["failure_coordinator_evidence"], existing)
+
     def test_journal_capture_limits_output_and_uses_exact_unit(self):
         process = Mock()
         process.stdout.fileno.return_value = 5
