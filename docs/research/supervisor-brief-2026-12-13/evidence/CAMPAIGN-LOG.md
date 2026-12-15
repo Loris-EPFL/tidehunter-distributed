@@ -2312,3 +2312,141 @@ not launched (399.60 + 10.08 would exceed the cap).
 Report regenerated offline on the desktop with the 7778b236 tree
 (`cloud_campaign.report`): `out-pack-trim2/02-fair_parallelpack_dist/results/paper-report.json`
 and `comparison.csv` (5 rows).
+
+### Parallel-pack-wide set (0e897d57): dist 3/3, native 3/3, complete
+
+Set `/home/hybr1d/th/fc/launch-pack-wide` (checkout
+`/home/hybr1d/th/laptop/parallel-pack-wide` detached at `0e897d57`, package
+from merged PR #358, binary `e5ad3e29…`, manifest `7a776bdd…`, tree
+`a968e0e4…`). Budget raised by the user to cap/stop USD 480; measured
+cumulative before the set **USD 377.05**. Both GOs admitted through
+`op-window.sh` (dist ceiling 84.59; native after pinning ceiling 8.07, gate
+443.26 <= 480). Requalification was not needed: the dist window minted the
+package-bound receipt `90570508…` (image `1937849582956621267`), and the
+native GO was pinned to it before launch.
+
+**Distributed window `01-fair_parallelpack_wide_dist`** (unit
+`fair-pack-wide-dist`, fleet `bench-535fddd4be784a7c`, parent run
+`bench-237babc8eefc4206`, 6 x z4m-highmem-16, 5 owners, pack ON, 3 cases,
+07:55-10:55Z) COMPLETE 3/3, receipt `completed`, monitoring_complete true,
+matrix 3 jobs. Fill rates (1 KiB / 4 KiB / 16 KiB): **116,299 / 91,744 /
+66,307 writes/s** (client fill elapsed 2,998 / 986 / 355 s; raw fill phase
+2,931 / 950 / 330 s); reopen **2.09 / 1.16 / 8.88 s**. 8 rows per fill.
+Kernel logs: hosts 1-6 collected, all seven
+patterns 0 on every host. Teardown `cleanup_verified: true`,
+`cleanup_errors: []`, no bench instance/disk/policy, lease `{"runs":{}}`.
+Spend 63,670.015 host-s = **USD 58.136**.
+
+Rows for 1 KiB pack (ops/s, p50/p99/p999 µs):
+| workload | callers | ops/s | p50 | p99 | p999 | owner hit | footprint B/B | reopen s |
+|---|---|---|---|---|---|---|---|---|
+| read-c16 | 16 | 318,310 | 46 | 82 | 116 | 1.00 | - | 2.06 |
+| read-c8 | 8 | 200,678 | 38 | 50 | 143 | 1.00 | - | 2.05 |
+| read-c4 | 4 | 102,934 | 37 | 50 | 156 | 1.00 | - | 2.07 |
+| read-c1 | 1 | 26,882 | 33 | 132 | 490 | 1.00 | - | 2.06 |
+| mix50-c8 | 8 | 119,754 | 54 | 207 | 377 | 1.00 | 1.182 | 2.03 |
+| mix50-c16 | 16 | 156,235 | 79 | 313 | 501 | 0.99 | 1.176 | 14.77 |
+| write-c8 | 8 | 99,937 | 74 | 156 | 260 | - | 1.176 | 30.45 |
+| write-c16 | 16 | 146,849 | 103 | 209 | 317 | - | 1.171 | 50.50 |
+
+Rows for 4 KiB pack:
+| workload | callers | ops/s | p50 | p99 | p999 | owner hit | footprint B/B | reopen s |
+|---|---|---|---|---|---|---|---|---|
+| read-c16 | 16 | 295,887 | 48 | 85 | 116 | 1.00 | - | 1.24 |
+| read-c8 | 8 | 182,100 | 40 | 53 | 150 | 1.00 | - | 1.21 |
+| read-c4 | 4 | 93,859 | 39 | 50 | 162 | 1.00 | - | 1.22 |
+| read-c1 | 1 | 24,642 | 36 | 134 | 496 | 1.00 | - | 1.23 |
+| mix50-c8 | 8 | 105,616 | 61 | 177 | 287 | 1.00 | 1.046 | 1.24 |
+| mix50-c16 | 16 | 140,926 | 86 | 333 | 548 | 1.00 | 1.045 | 13.89 |
+| write-c8 | 8 | 78,384 | 92 | 211 | 338 | - | 1.045 | 31.20 |
+| write-c16 | 16 | 116,461 | 126 | 275 | 410 | - | 1.043 | 49.28 |
+
+Rows for 16 KiB pack:
+| workload | callers | ops/s | p50 | p99 | p999 | owner hit | footprint B/B | reopen s |
+|---|---|---|---|---|---|---|---|---|
+| read-c16 | 16 | 247,605 | 53 | 91 | 127 | 1.00 | - | 8.92 |
+| read-c8 | 8 | 147,576 | 46 | 60 | 163 | 1.00 | - | 8.84 |
+| read-c4 | 4 | 77,080 | 44 | 56 | 173 | 1.00 | - | 8.76 |
+| read-c1 | 1 | 19,644 | 40 | 147 | 527 | 1.00 | - | 8.96 |
+| mix50-c8 | 8 | 83,200 | 70 | 247 | 406 | 1.00 | 1.012 | 8.89 |
+| mix50-c16 | 16 | 105,126 | 108 | 426 | 906 | 0.92 | 1.012 | 24.94 |
+| write-c8 | 8 | 57,379 | 119 | 296 | 482 | - | 1.011 | 46.09 |
+| write-c16 | 16 | 80,716 | 180 | 418 | 661 | - | 1.011 | 69.60 |
+
+**Native window `02-fair_parallelpack_wide_native`** (unit
+`fair-pack-wide-native`, fleet `bench-a282e67524a84e35`, parent run
+`bench-0fab611dcbd4445d`, 1 x z4m-highmem-16, pack OFF, 3 cases,
+11:01-12:34Z) COMPLETE 3/3, receipt `completed`, monitoring_complete true,
+matrix 3 jobs. Fill rates (1 KiB / 4 KiB / 16 KiB): **752,603 / 263,207 /
+75,490 writes/s** (client fill elapsed 455 / 335 / 295 s; raw fill phase
+452 / 331 / 290 s); reopen **70.81 / 67.36 / 11.54 s**. 8 rows per fill.
+Kernel logs: host 1 collected, all seven
+patterns 0. Teardown `cleanup_verified: true`, `cleanup_errors: []`, no
+bench instance/disk/policy, lease `{"runs":{}}`. Spend 5,411.899 host-s =
+**USD 4.942**.
+
+Auth gap: the gcloud token expired between 11:39:38Z (last good progress
+read) and 11:46:26Z (first blind watcher sample) while the 4 KiB rows were
+running; the operator's own `gcloud storage cat` failed at 11:46:59Z. The
+controller logged 9 `credential attempt failed; re-authenticate gcloud`
+lines and stopped reaching cloud storage, but the guest kept running. Main
+re-authenticated at 11:52Z; the same controller completed 3/3 normally and
+tore down the host itself. No manual deletion was needed; the 4.942 spend
+includes the whole lifetime, including the gap. The watcher's 11:46:26Z
+`bench_inst=0` transition was the auth failure (empty `gcloud` output), not
+a teardown.
+
+In the row tables, `owner hit` is the report's `owner_hit_ratio` (defined as
+1 - owner SSD read bytes / requested value bytes). Measured values are 0.00
+on the native 1 KiB and 4 KiB rows and 0.15 on the native 16 KiB read rows,
+shown as reported. `reopen s` is the report's per-row `reopen_seconds` (the
+client's stamped open span); the case-level figure is quoted above each
+table.
+
+Rows for 1 KiB native (pack OFF):
+| workload | callers | ops/s | p50 | p99 | p999 | owner hit | footprint B/B | reopen s |
+|---|---|---|---|---|---|---|---|---|
+| read-c16 | 16 | 223,810 | 78 | 158 | 665 | 0.00 | - | 61.52 |
+| read-c8 | 8 | 111,519 | 78 | 269 | 1,092 | 0.00 | - | 68.84 |
+| read-c4 | 4 | 57,945 | 78 | 220 | 786 | 0.00 | - | 69.05 |
+| read-c1 | 1 | 15,312 | 77 | 97 | 965 | 0.00 | - | 68.53 |
+| mix50-c8 | 8 | 215,556 | 6 | 125 | 329 | 0.00 | 1.150 | 70.72 |
+| mix50-c16 | 16 | 377,264 | 7 | 144 | 713 | 0.00 | 1.109 | 77.34 |
+| write-c8 | 8 | 714,137 | 8 | 22 | 217 | - | 1.064 | 89.99 |
+| write-c16 | 16 | 668,826 | 13 | 97 | 741 | - | 1.078 | 141.75 |
+
+Rows for 4 KiB native (pack OFF):
+| workload | callers | ops/s | p50 | p99 | p999 | owner hit | footprint B/B | reopen s |
+|---|---|---|---|---|---|---|---|---|
+| read-c16 | 16 | 242,089 | 79 | 111 | 145 | 0.00 | - | 67.14 |
+| read-c8 | 8 | 126,729 | 76 | 99 | 153 | 0.00 | - | 66.63 |
+| read-c4 | 4 | 65,002 | 74 | 96 | 137 | 0.00 | - | 66.83 |
+| read-c1 | 1 | 16,771 | 72 | 95 | 208 | 0.00 | - | 68.01 |
+| mix50-c8 | 8 | 197,736 | 9 | 126 | 284 | 0.00 | 0.991 | 66.93 |
+| mix50-c16 | 16 | 338,919 | 13 | 154 | 573 | 0.00 | 1.000 | 77.72 |
+| write-c8 | 8 | 274,635 | 12 | 33 | 320 | - | 1.012 | 95.59 |
+| write-c16 | 16 | 275,427 | 12 | 78 | 25,239 | - | 1.012 | 123.56 |
+
+Rows for 16 KiB native (pack OFF):
+| workload | callers | ops/s | p50 | p99 | p999 | owner hit | footprint B/B | reopen s |
+|---|---|---|---|---|---|---|---|---|
+| read-c16 | 16 | 201,435 | 91 | 138 | 176 | 0.15 | - | 11.20 |
+| read-c8 | 8 | 105,009 | 88 | 117 | 157 | 0.15 | - | 11.23 |
+| read-c4 | 4 | 53,346 | 86 | 108 | 148 | 0.15 | - | 11.24 |
+| read-c1 | 1 | 13,665 | 84 | 104 | 111 | 0.15 | - | 11.25 |
+| mix50-c8 | 8 | 121,192 | 28 | 173 | 338 | 0.12 | 1.014 | 11.17 |
+| mix50-c16 | 16 | 128,813 | 28 | 222 | 32,783 | 0.00 | 1.017 | 30.06 |
+| write-c8 | 8 | 79,528 | 25 | 51 | 33,063 | - | 1.015 | 58.70 |
+| write-c16 | 16 | 77,859 | 25 | 164 | 44,335 | - | 1.015 | 83.44 |
+
+Reports regenerated offline on the desktop with the 0e897d57 tree
+(`cloud_campaign.report` -> `paper_campaign.report`):
+`out-pack-wide/01-fair_parallelpack_wide_dist/results/{paper-report.json,comparison.csv}`
+(24 rows, complete true) and
+`out-pack-wide/02-fair_parallelpack_wide_native/results/{paper-report.json,comparison.csv}`
+(24 rows, complete true).
+
+Final campaign spend: 377.053 + 58.136 + 4.942 = **USD 440.13** of the 480
+cap. Both GOs DRAFT; no bench instance/disk/policy; lease `{"runs":{}}`; no
+`fair-*` unit active. The unrelated `fi-b14c-dev-1` instance/disk was not
+touched.

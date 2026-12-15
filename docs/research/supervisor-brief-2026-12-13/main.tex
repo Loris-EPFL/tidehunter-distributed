@@ -3,15 +3,12 @@
 \usepackage[T1]{fontenc}
 \usepackage[utf8]{inputenc}
 \usepackage{lmodern,microtype,graphicx,amsmath,amssymb,xcolor}
-\usepackage{booktabs,tabularx,array}
-\usepackage{tikz}
-\usetikzlibrary{arrows.meta,positioning,fit,backgrounds,calc}
 \usepackage{float,placeins}
 \usepackage[hidelinks]{hyperref}
 \usepackage{xurl}
 \usepackage{etoolbox}
 \robustify{\path}
-\hypersetup{pdftitle={Distributed Tidehunter: Architecture and Controlled Comparison with Single-Node Tidehunter}}
+\hypersetup{pdftitle={Distributed Tidehunter: Architecture and Evaluation}}
 \setlength{\parindent}{0pt}
 \setlength{\parskip}{6pt}
 \setlength{\emergencystretch}{3em}
@@ -28,15 +25,12 @@
 \setlength{\@fpbot}{0pt plus 1fil}
 \makeatother
 
-\newcolumntype{L}[1]{>{\raggedright\arraybackslash}p{#1}}
 \newcommand{\us}{\ensuremath{\mu\mathrm{s}}}
 \newcommand{\inference}{\textbf{[INFERENCE]}}
 \newcommand{\N}[1]{\ifcsname n@\detokenize{#1}\endcsname\csname n@\detokenize{#1}\endcsname\else\errmessage{Missing number #1}\fi}
 \DeclareRobustCommand{\src}[1]{\path{#1}}
-\newsavebox{\tablebox}
-\newcommand{\fitinput}[1]{\sbox{\tablebox}{\input{#1}}\ifdim\wd\tablebox>\linewidth\resizebox{\linewidth}{!}{\usebox{\tablebox}}\else\usebox{\tablebox}\fi}
 \newcommand{\inlinefig}[4]{%
-  \begin{figure}[tbp]
+  \begin{figure}[H]
     \centering
     \includegraphics[width=#2\linewidth,height=.55\textheight,keepaspectratio]{figures/#1.pdf}
     \caption{#3}\label{#4}
@@ -51,14 +45,13 @@ December 2026
 
 \input{sec-intro.tex}
 \input{sec-background.tex}
+\input{sec-architecture.tex}
+\input{sec-resource.tex}
+\input{sec-implementation.tex}
+\input{sec-evaluation.tex}
 \input{sec-related.tex}
-\input{sec-method.tex}
-\input{sec-results.tex}
-\input{sec-discussion.tex}
 \input{sec-limitations.tex}
-\input{sec-future.tex}
+\input{sec-conclusion.tex}
 \bibliographystyle{plain}
 \bibliography{references}
-\appendix
-\input{app-provenance.tex}
 \end{document}

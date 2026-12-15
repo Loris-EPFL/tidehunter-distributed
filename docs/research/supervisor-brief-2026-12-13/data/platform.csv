@@ -1,0 +1,13 @@
+source_line,metric,value
+57,vcpu,16
+57,ram_gib,119.4
+61,fair_cap_gib,16.0
+68,placement_max_distance,1
+2066,nat48_cap_gib,350
+2080,par_owner_cap_gib,80
+2081,par_nat48_cap_gib,350
+2080,par_coord_cap_gib,112
+1,pack_coord_cache_gib,1.0
+1,pack_coord_cap_gib,112.0
+1,pack_owner_cap_gib,80.0
+1,pack_native_cap_gib,112.0

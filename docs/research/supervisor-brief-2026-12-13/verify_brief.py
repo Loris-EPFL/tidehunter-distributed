@@ -351,6 +351,58 @@ for row, src in zip(pd_out, pd_src):
         fail('pack-dist derived residency mismatch')
     checks += 1
 
+# Packed-wide round: re-read the six raw case results and check every extracted
+# packed-wide row and matched pair.
+pw_out = read_csv('packed-wide.csv')
+pw_pairs = read_csv('packed-wide-pairs.csv')
+if len(pw_out) != 48 or len(pw_pairs) != 24:
+    fail('packed-wide row counts: %d rows, %d pairs' % (len(pw_out), len(pw_pairs)))
+pw_by_key = {(r['backend'], int(r['value_size']), r['workload'], int(r['callers'])): r
+             for r in pw_out}
+for arm in ('dist', 'native'):
+    comp = read_rows(EVIDENCE / ('pack-wide-%s-comparison.csv' % arm))
+    comp_by_case = {r['case_id']: r for r in comp}
+    matrix = json.loads((EVIDENCE / ('pack-wide-%s-matrix.json' % arm)).read_text())
+    keys_by_case = {job['case_id']: int(job['keys']) for job in matrix['jobs']}
+    for size in (1024, 4096, 16384):
+        res = json.loads((EVIDENCE / ('pack-wide-%s-%d-result.json' % (arm, size))).read_text())
+        case_id = res['case_id']
+        for ph in res['phases']:
+            callers = int(ph['callers'])
+            wl = ph['workload']['name']
+            row = pw_by_key[(arm, size, wl, callers)]
+            if row['case_id'] != case_id:
+                fail('packed-wide case id mismatch')
+            if abs(float(row['ops_per_second']) - float(ph['ops_per_second'])) > 1e-6:
+                fail('packed-wide rate mismatch: %s %d %s' % (arm, size, wl))
+            if abs(float(row['p50_us']) - float(ph['latency_micros']['p50'])) > 1e-6:
+                fail('packed-wide p50 mismatch')
+            if abs(float(row['p99_us']) - float(ph['latency_micros']['p99'])) > 1e-6:
+                fail('packed-wide p99 mismatch')
+            if int(row['entries']) != keys_by_case[case_id]:
+                fail('packed-wide entry count mismatch')
+            if int(row['hosts']) != int(comp_by_case[case_id]['hosts']):
+                fail('packed-wide host count mismatch')
+            if abs(float(row['fill_ops_per_second']) - float(res['fill']['ops_per_second'])) > 1e-6:
+                fail('packed-wide fill mismatch')
+            checks += 1
+for pair in pw_pairs:
+    d = pw_by_key[('dist', int(pair['value_size']), pair['workload'], int(pair['callers']))]
+    n = pw_by_key[('native', int(pair['value_size']), pair['workload'], int(pair['callers']))]
+    if abs(float(pair['ratio']) - float(d['ops_per_second']) / float(n['ops_per_second'])) > 1e-9:
+        fail('packed-wide pair ratio mismatch')
+    if abs(float(pair['dist_ops_per_second']) - float(d['ops_per_second'])) > 1e-6:
+        fail('packed-wide pair dist mismatch')
+    checks += 1
+
+# Platform constants parsed from the report and the packed-wide specification.
+for row in read_csv('platform.csv'):
+    if row['metric'] == 'vcpu' and float(row['value']) != 16:
+        fail('platform vcpu mismatch')
+    if row['metric'] == 'par_owner_cap_gib' and float(row['value']) != 80:
+        fail('platform owner cap mismatch')
+    checks += 1
+
 # Recompute every number macro from its recorded spec.
 specs = json.loads((HERE / 'numbers-spec.json').read_text())['specs']
 macros = {}
@@ -521,25 +573,115 @@ for key in sorted(used):
         fail('macro value not found in PDF: %s = %s' % (key, macros[key]))
     checks += 1
 
-# A few structural facts that must be present.
-for needle in ('Abstract', 'Introduction', 'Background and distributed architecture',
-               'Related work', 'Methodology', 'Results', 'Discussion', 'Limitations',
-               'Future work', 'Provenance and correctness findings', '191 cells'):
+# No tables anywhere: source environments and generated table inputs must be gone.
+if list(HERE.glob('tab-*.tex')):
+    fail('tab-*.tex files remain')
+all_tex = [HERE / 'main.tex'] + sorted(HERE.glob('sec-*.tex')) + sorted(HERE.glob('app-*.tex'))
+for path in all_tex:
+    text = path.read_text()
+    if re.search(r'\\begin\{(table|tabular|tabularx|longtable|threeparttable)\*?\}', text):
+        fail('table environment in ' + path.name)
+    if re.search(r'\\input\{tab-', text) or '\\fitinput' in text:
+        fail('table input in ' + path.name)
+    checks += 1
+
+# Text helper: drop references, citations, labels, figure file names and
+# command names, but keep caption and prose text, then search for digits.
+def forbid_digits(path, segment=None, label=''):
+    text = path.read_text()
+    if segment is not None:
+        text = segment
+    text = re.sub(r'(?m)(?<!\\)%.*$', '', text)
+    text = re.sub(r'\\inlinefig\{[^}]*\}\{[^}]*\}\{(.*)\}\{[^}]*\}', r'\1', text)
+    text = re.sub(r'\\(ref|eqref|cite|citep|label|includegraphics|path|url)\s*(?:\[[^\]]*\])?\{[^}]*\}', '', text)
+    text = re.sub(r'\\begin\{[^}]*\}(\[[^\]]*\])?', '', text)
+    text = re.sub(r'\\end\{[^}]*\}', '', text)
+    text = re.sub(r'\\[a-zA-Z]+\*?', '', text)
+    text = text.replace('{', '').replace('}', '')
+    m = re.search(r'\d', text)
+    if m:
+        start = max(0, m.start() - 45)
+        fail('%s has a digit before the evaluation: ...%s...' %
+             (label or path.name, ' '.join(text[start:m.start() + 45].split())))
+
+abstract_tex = (HERE / 'sec-intro.tex').read_text()
+m = re.search(r'\\section\*\{Abstract\}(.*?)\\section\{Introduction\}', abstract_tex, re.S)
+if not m:
+    fail('abstract section not found')
+if '\\N{' in m.group(1):
+    fail('abstract uses a numeric macro')
+forbid_digits(HERE / 'sec-intro.tex', m.group(1), 'abstract')
+for path in (HERE / 'sec-intro.tex', HERE / 'sec-background.tex',
+             HERE / 'sec-architecture.tex', HERE / 'sec-resource.tex',
+             HERE / 'sec-implementation.tex'):
+    for mon in re.finditer(r'\\N\{', path.read_text()):
+        fail('%s uses a numeric macro before the evaluation' % path.name)
+    forbid_digits(path)
+
+# Abstract must have no digit in the rendered PDF either.
+m = re.search(r'Abstract\s*(.*?)\s*1\s+Introduction', compact, re.S)
+if not m:
+    fail('rendered abstract not found')
+if re.search(r'\d', m.group(1)):
+    fail('rendered abstract contains a digit')
+
+# One figure per evaluation question; the seven question labels must each own
+# exactly one figure environment.
+eval_src = (HERE / 'sec-evaluation.tex').read_text()
+for label in ('sec:q1', 'sec:q2', 'sec:q3', 'sec:q4', 'sec:q5',
+              'sec:q6', 'sec:stores'):
+    pos = eval_src.find('\\label{%s}' % label)
+    if pos < 0:
+        fail('evaluation subsection missing: ' + label)
+    after = eval_src[pos:]
+    nxt = [i for i in (after.find('\\subsection{'), after.find('\\section{')) if i > 0]
+    chunk = after[:min(nxt)] if nxt else after
+    if chunk.count('\\begin{figure}') != 1:
+        fail('%s has %d figures' % (label, chunk.count('\\begin{figure}')))
+    checks += 1
+
+# Figure files referenced by the document exist; expected result figures are
+# present in the plot manifest.
+fig_refs = set()
+for path in all_tex:
+    fig_refs.update(re.findall(r'\\includegraphics(?:\[[^\]]*\])?\{figures/([^}]+)\}', path.read_text()))
+    fig_refs.update(re.findall(r'\\inlinefig\{([^}]+)\}', path.read_text()))
+for name in sorted(fig_refs):
+    if name.startswith('#'):
+        continue
+    if not name.endswith('.pdf'):
+        name += '.pdf'
+    path = HERE / 'figures' / name
+    if not path.exists():
+        fail('missing figure file: ' + name)
+    checks += 1
+for name in ('service.pdf', 'concurrency.pdf', 'parallel.pdf', 'packing.pdf',
+             'writes.pdf', 'replay.pdf', 'cross-store.pdf'):
+    if name not in evidence['figures']:
+        fail('result figure missing from manifest: ' + name)
+    checks += 1
+
+# Structural facts that must be present.
+for needle in ('Abstract', 'Introduction', 'Background and Design Principles',
+               'Architecture', 'Resource Management', 'Implementation',
+               'Experimental Evaluation', 'Related Work',
+               'Limitations and Future Work', 'Conclusion', 'Provenance'):
     if needle not in compact:
         fail('PDF misses: ' + needle)
 flat = ' '.join(plain.split())
-for needle in ('kernel NVMe-oF over RDMA', 'leased writes',
-               'page-cache acknowledgement', '1 owner',
-               '4.19 M keys in page cache', 'one repetition',
-               'revision 99345407', 'Valkey RDMA', 'FoundationDB',
-               'were not measured for the current engine'):
+for needle in ('kernel NVMe-over-Fabrics', 'leased WAL extents',
+               'page-cache acknowledgement', 'Valkey RDMA', 'FoundationDB',
+               'not a durability-equivalence ranking', 'skip marker'):
     if needle not in flat:
-        fail('cross-store label misses: ' + needle)
+        fail('required wording misses: ' + needle)
 for bad in (r'\bUSD\b', r'\bspend\w*\b', r'\bbudget\w*\b', r'\bhost-hours?\b',
-            r'\bper-dollar\b', r'\bSynchronous\b', r'\bdisk ack\b',
-            r'\blaunch\w*\b', r'\bteardown\b', r'\boperator\b'):
+            r'\bper-dollar\b', r'\bdisk ack\b', r'\blaunch\w*\b',
+            r'\bteardown\b', r'\boperator\b', r'\bPR\s*#?\d+',
+            r'WindowOps', r'BriefAcademic'):
     if re.search(bad, compact, re.I):
         fail('forbidden term present: ' + bad)
+if re.search(r'\bTable~\d|\bTable \d', compact):
+    fail('PDF has a table cross-reference')
 
 bib_keys = set(re.findall(r'@\w+\{([^,]+),', (HERE / 'references.bib').read_text()))
 cite_keys = set()

@@ -1649,6 +1649,179 @@ clone('rd.par.dist_read1k_plateau_k', 'rd.par.dist_read1k_c16_k', '{:.0f}', None
 clone('rd.par.p50_read1k_c16', 'par.mean_dist_p50_read1k_c16', '{:.0f}', None)
 clone('rd.par.p50_read1k_c64', 'par.mean_dist_p50_read1k_c64', '{:.0f}', None)
 
+# --------------------------------------------------- platform and packed-wide
+for key, metric, fmt in (
+        ('setup.vcpu', 'vcpu', '{:.0f}'),
+        ('setup.ram_gib', 'ram_gib', '{:.1f}'),
+        ('setup.fair_cap_gib', 'fair_cap_gib', '{:.0f}'),
+        ('setup.placement', 'placement_max_distance', '{:.0f}'),
+        ('setup.nat48_cap_gib', 'nat48_cap_gib', '{:.0f}'),
+        ('setup.par_coord_gib', 'par_coord_cap_gib', '{:.0f}'),
+        ('setup.par_owner_gib', 'par_owner_cap_gib', '{:.0f}'),
+        ('setup.pack_coord_cache_gib', 'pack_coord_cache_gib', '{:.0f}'),
+        ('setup.pack_coord_cap_gib', 'pack_coord_cap_gib', '{:.0f}'),
+        ('setup.pack_owner_cap_gib', 'pack_owner_cap_gib', '{:.0f}'),
+        ('setup.pack_native_cap_gib', 'pack_native_cap_gib', '{:.0f}')):
+    D(key, 'platform.csv', {'metric': metric}, None, ['value'], 'first', fmt)
+D('setup.pack_hosts', 'packed-wide.csv',
+  {'backend': 'dist', 'value_size': 1024, 'workload': 'read-c16'},
+  None, ['hosts'], 'first', '{:.0f}')
+D('setup.native_hosts', 'packed-wide.csv',
+  {'backend': 'native', 'value_size': 1024, 'workload': 'read-c16'},
+  None, ['hosts'], 'first', '{:.0f}')
+D('setup.pack_callers_max', 'packed-wide.csv', None, {'callers': [1, 4, 8, 16]},
+  ['callers'], 'max', '{:.0f}')
+
+for s, label in ((1024, '1k'), (4096, '4k'), (16384, '16k')):
+    base = {'value_size': s, 'workload': 'read-c16'}
+    D('pw.entries_' + label, 'packed-wide-pairs.csv', base, None,
+      ['entries'], 'first', '{:.0f}', group=True)
+    D('pw.dataset_' + label + '_gb', 'packed-wide-pairs.csv', base, None,
+      ['dataset_gb'], 'first', '{:.1f}')
+    D('pw.fill_' + label + '_k', 'packed-wide-pairs.csv', base, None,
+      ['dist_fill_ops'], 'first', '{:.1f}', scale=1e-3)
+    D('pw.fill_nat_' + label + '_k', 'packed-wide-pairs.csv', base, None,
+      ['nat_fill_ops'], 'first', '{:.1f}', scale=1e-3)
+    D('pw.reopen_dist_' + label, 'packed-wide-pairs.csv', base, None,
+      ['dist_reopen_s'], 'first', '{:.2f}')
+    D('pw.reopen_nat_' + label, 'packed-wide-pairs.csv', base, None,
+      ['nat_reopen_s'], 'first', '{:.2f}')
+    for c in (1, 4, 8, 16):
+        wl = 'read-c%d' % c
+        w = {'value_size': s, 'workload': wl}
+        for col, tag, fmt, scale in (
+                ('dist_ops_per_second', 'd', '{:.1f}', 1e-3),
+                ('nat_ops_per_second', 'n', '{:.1f}', 1e-3),
+                ('ratio', 'r', '{:.2f}', 1)):
+            D('pw.read%s_c%d_%s' % (label, c, tag), 'packed-wide-pairs.csv',
+              w, None, [col], 'first', fmt, scale=scale)
+        for col, tag in (('dist_p50_us', 'p50_d'), ('nat_p50_us', 'p50_n'),
+                         ('dist_p99_us', 'p99_d'), ('nat_p99_us', 'p99_n')):
+            D('pw.read%s_c%d_%s' % (label, c, tag), 'packed-wide-pairs.csv',
+              w, None, [col], 'first', '{:.0f}')
+    for wl, wtag in (('mix50', 'mix'), ('write', 'write')):
+        for c in (8, 16):
+            w = {'value_size': s, 'workload': '%s-c%d' % (wl, c)}
+            for col, tag, fmt, scale in (
+                    ('dist_ops_per_second', 'd', '{:.1f}', 1e-3),
+                    ('nat_ops_per_second', 'n', '{:.1f}', 1e-3),
+                    ('ratio', 'r', '{:.2f}', 1),
+                    ('dist_mean_us', 'mean_d', '{:.1f}', 1),
+                    ('nat_mean_us', 'mean_n', '{:.1f}', 1)):
+                D('pw.%s%s_c%d_%s' % (wtag, label, c, tag),
+                  'packed-wide-pairs.csv', w, None, [col], 'first', fmt,
+                  scale=scale)
+
+D('pw.read_ratio_min', 'packed-wide-pairs.csv',
+  None, {'workload': ['read-c1', 'read-c4', 'read-c8', 'read-c16']},
+  ['ratio'], 'min', '{:.2f}')
+D('pw.read_ratio_max', 'packed-wide-pairs.csv',
+  None, {'workload': ['read-c1', 'read-c4', 'read-c8', 'read-c16']},
+  ['ratio'], 'max', '{:.2f}')
+D('pw.read_c16_ratio_min', 'packed-wide-pairs.csv',
+  {'workload': 'read-c16'}, None, ['ratio'], 'min', '{:.2f}')
+D('pw.read_c16_ratio_max', 'packed-wide-pairs.csv',
+  {'workload': 'read-c16'}, None, ['ratio'], 'max', '{:.2f}')
+D('pw.mix_ratio_min', 'packed-wide-pairs.csv',
+  None, {'workload': ['mix50-c8', 'mix50-c16']}, ['ratio'], 'min', '{:.2f}')
+D('pw.mix_ratio_max', 'packed-wide-pairs.csv',
+  None, {'workload': ['mix50-c8', 'mix50-c16']}, ['ratio'], 'max', '{:.2f}')
+D('pw.write_ratio_min', 'packed-wide-pairs.csv',
+  None, {'workload': ['write-c8', 'write-c16']}, ['ratio'], 'min', '{:.2f}')
+D('pw.write_ratio_max', 'packed-wide-pairs.csv',
+  None, {'workload': ['write-c8', 'write-c16']}, ['ratio'], 'max', '{:.2f}')
+D('pw.read_1k_c16_d', 'packed-wide-pairs.csv',
+  {'value_size': 1024, 'workload': 'read-c16'}, None,
+  ['dist_ops_per_second'], 'first', '{:.1f}', scale=1e-3)
+D('pw.read_1k_c16_n', 'packed-wide-pairs.csv',
+  {'value_size': 1024, 'workload': 'read-c16'}, None,
+  ['nat_ops_per_second'], 'first', '{:.1f}', scale=1e-3)
+D('pw.hit_min', 'packed-wide-pairs.csv',
+  None, {'workload': ['read-c1', 'read-c4', 'read-c8', 'read-c16']},
+  ['dist_hit'], 'min', '{:.3f}')
+D('pw.hit_1k', 'packed-wide-pairs.csv',
+  {'value_size': 1024, 'workload': 'read-c16'}, None,
+  ['dist_hit'], 'first', '{:.3f}')
+D('pw.footprint_1k', 'packed-wide-pairs.csv',
+  {'value_size': 1024, 'workload': 'write-c16'}, None,
+  ['dist_footprint_bpb'], 'first', '{:.2f}')
+D('pw.footprint_4k', 'packed-wide-pairs.csv',
+  {'value_size': 4096, 'workload': 'write-c16'}, None,
+  ['dist_footprint_bpb'], 'first', '{:.2f}')
+D('pw.footprint_16k', 'packed-wide-pairs.csv',
+  {'value_size': 16384, 'workload': 'write-c16'}, None,
+  ['dist_footprint_bpb'], 'first', '{:.2f}')
+D('pw.residency_1k_owner', 'packed-wide-pairs.csv',
+  {'value_size': 1024, 'workload': 'read-c16'}, None,
+  ['dist_residency_gb'], 'first', '{:.1f}')
+D('pw.residency_1k_total_gb', 'packed-wide.csv',
+  {'backend': 'dist', 'value_size': 1024, 'workload': 'read-c16'}, None,
+  ['owner_cache_residency_bytes'], 'first', '{:.1f}', scale=1e-9)
+D('pw.unpacked_read1k_c16', 'par-load-1k.csv',
+  None, {'workload': ['read-c16', 'read-c16-r2', 'read-c16-r3']},
+  ['dist'], 'mean', '{:.1f}', scale=1e-3)
+RATIO_OF('pw.read1k_c16_gain', 'packed-wide-pairs.csv',
+         SEL({'value_size': 1024, 'workload': 'read-c16'},
+             cols=['dist_ops_per_second']),
+         SEL({'file': 'par-load-1k.csv'},
+             {'workload': ['read-c16', 'read-c16-r2', 'read-c16-r3']},
+             ['dist'], 'mean'),
+         '{:.1f}')
+RATIO_OF('pw.read1k_c1_vs_nat48', 'packed-wide-pairs.csv',
+         SEL({'value_size': 1024, 'workload': 'read-c1'},
+             cols=['dist_ops_per_second']),
+         SEL({'file': 'par-load-1k.csv', 'workload': 'read-c1'},
+             cols=['nat48']),
+         '{:.2f}')
+RATIO_OF('pw.read1k_c16_vs_nat48', 'packed-wide-pairs.csv',
+         SEL({'value_size': 1024, 'workload': 'read-c16'},
+             cols=['dist_ops_per_second']),
+         SEL({'file': 'par-load-1k.csv', 'workload': 'read-c16'},
+             cols=['nat48']),
+         '{:.2f}')
+D('pw.unpacked_read1k_c64', 'par-load-1k.csv',
+  None, {'workload': ['read-c64', 'read-c64-r2', 'read-c64-r3']},
+  ['dist'], 'mean', '{:.1f}', scale=1e-3)
+D('pw.write16k_c16_d', 'packed-wide-pairs.csv',
+  {'value_size': 16384, 'workload': 'write-c16'}, None,
+  ['dist_ops_per_second'], 'first', '{:.1f}', scale=1e-3)
+D('pw.write16k_c16_n', 'packed-wide-pairs.csv',
+  {'value_size': 16384, 'workload': 'write-c16'}, None,
+  ['nat_ops_per_second'], 'first', '{:.1f}', scale=1e-3)
+D('pw.write16k_c8_d', 'packed-wide-pairs.csv',
+  {'value_size': 16384, 'workload': 'write-c8'}, None,
+  ['dist_ops_per_second'], 'first', '{:.1f}', scale=1e-3)
+D('pw.write16k_c8_n', 'packed-wide-pairs.csv',
+  {'value_size': 16384, 'workload': 'write-c8'}, None,
+  ['nat_ops_per_second'], 'first', '{:.1f}', scale=1e-3)
+
+for key, metric, fmt in (
+        ('lw.max_inflight', 'max_inflight_requests', '{:.0f}'),
+        ('lw.occupancy', 'measured_frame_occupancy', '{:.1f}'),
+        ('lw.q5_callers', 'q5_b32_c16_callers', '{:.0f}'),
+        ('lw.q5_batches', 'q5_b32_c16_batches_s', '{:.1f}'),
+        ('lw.q5_api_mean', 'q5_b32_c16_api_mean_us', '{:.1f}'),
+        ('lw.q5_frames_inflight', 'q5_b32_c16_frames_inflight', '{:.1f}')):
+    D(key, 'lease-window.csv', {'metric': metric}, None, ['value'], 'first', fmt)
+for cell, tag in (('distributed c1', 'c1_dist'), ('native c1', 'c1_nat'),
+                  ('distributed c16', 'c16_dist'), ('native c16', 'c16_nat')):
+    D('q5r.%s_batches' % tag, 'gcp-q5-3r.csv', {'cell': cell}, None,
+      ['batches_mean'], 'first', '{:.0f}')
+    D('q5r.%s_p50' % tag, 'gcp-q5-3r.csv', {'cell': cell}, None,
+      ['p50'], 'first', '{:.0f}')
+    D('q5r.%s_p99' % tag, 'gcp-q5-3r.csv', {'cell': cell}, None,
+      ['p99'], 'first', '{:.0f}')
+    D('q5r.%s_inflight' % tag, 'gcp-q5-3r.csv', {'cell': cell}, None,
+      ['inflight'], 'first', '{:.2f}')
+for cell, tag in (('c1 distributed', 'c1_dist'), ('c1 native', 'c1_nat'),
+                  ('c8 distributed', 'c8_dist'), ('c8 native', 'c8_nat')):
+    D('q6r.%s_get_p50' % tag, 'gcp-q6-3r.csv', {'cell': cell}, None,
+      ['get_p50'], 'first', '{:.1f}')
+    D('q6r.%s_get_p99' % tag, 'gcp-q6-3r.csv', {'cell': cell}, None,
+      ['get_p99'], 'first', '{:.1f}')
+    D('q6r.%s_commit_p50' % tag, 'gcp-q6-3r.csv', {'cell': cell}, None,
+      ['commit_p50'], 'first', '{:.0f}')
+
 # ------------------------------------------------------------------ write numbers
 lines = ['% Generated by make_tables.py from data/*.csv. Do not edit.']
 for spec in SPECS:
@@ -1668,575 +1841,3 @@ for spec in SPECS:
 print('wrote numbers.tex with %d macros' % len(SPECS))
 
 
-# ================================================================== tables
-def num(text, digits=1, group=False):
-    if isinstance(text, str):
-        text = text.strip()
-        if text.endswith('x'):
-            text = text[:-1]
-        text = text.replace(',', '')
-    val = float(text)
-    return f'{val:,.{digits}f}' if group else f'{val:.{digits}f}'
-
-
-def table(name, header, body, align=None):
-    cols = align or 'l' + 'r' * (len(header) - 1)
-    out = [r'\begin{tabular}{' + cols + '}', r'\toprule',
-           ' & '.join(header) + r' \\', r'\midrule']
-    for row in body:
-        out.append(row if isinstance(row, str) else ' & '.join(row) + r' \\')
-    out.extend([r'\bottomrule', r'\end{tabular}'])
-    (HERE / name).write_text('\n'.join(out) + '\n')
-
-
-# Table 1: experimental matrix.
-table('tab-method.tex',
-      [r'Set', r'Topology and platform', r'Dataset and memory cap',
-       r'Workloads', r'Repetitions'],
-      [[r'Fair matrix (F)',
-        r'Native: one host. Dist.: coordinator + 1/2/5 owners. \texttt{z4m-highmem-16} (16 vCPU, local SSD), RDMA.',
-        r'4.19\,M keys at 64\,B--1\,KiB; 524{,}288 keys at 8\,KiB; 16\,GiB per-role cgroup cap.',
-        r'Q1 c1 service cost; Q2 open-loop 10k/50k/100k (60\,s); Q5 batches 32/256; Q6 replay; get\_many; pack; owner scaling.',
-        r'One per cell; native Q1 three repetitions.'],
-       [r'Mechanism study (M)',
-        r'Coordinator + 1 or 5 owners; 16 callers in 8 shards; same hosts.',
-        r'4.19\,M keys (1\,KiB) or 4\,GiB payload.',
-        r'Polling; serial vs parallel publication; hand-off spin; Q2 400k/800k offered; Q5 c16; Q6 c1/c8 replay; kernel floors and trace.',
-        r'Three per cell (one for 16-caller polling); kernel r1/r2.'],
-       [r'Parallel regime (P)',
-        r'Fleet of coordinator + 5 owners (6 $\times$ -16) vs native -16 and -48.',
-        r'349.1\,GB at 1\,KiB (340.9\,M entries); 359.8\,GB at 64\,KiB (5.49\,M entries); 112\,GiB coordinator/-16, 80\,GiB/owner, 350\,GiB -48.',
-        r'Closed-loop 60\,s load curves c1--c256 (read, overwrite, mix50); fill; reopen; Q6 depth 4/16 at c8/c64.',
-        r'One per point; 1\,KiB read c16/c64 three.'],
-       [r'Kernel floors and trace (K)',
-        r'One \texttt{z4m-highmem-16} host; kernel NVMe-oF target page-cache hot.',
-        r'4\,KiB fio job over four io queues; ftrace stage probes.',
-        r'QD1--16 interrupt/polled; initiator and target intervals.',
-        r'Three repetitions (r1/r2 used).'],
-       [r'Cross-store cells (X)',
-        r'3 Nov 2026 run: coordinator + five storage hosts, 4{,}096 keys, \texttt{z4m-highmem-16}. 10 Nov 2026: mixed fleets.',
-        r'1\,KiB c16 and c1; 64\,KiB c16; 7 external stores.',
-        r'Scalar read, put, 32-key batch; contract column gives each store contract.',
-        r'One (3 Nov); medians of 2--6 runs (10 Nov).']],
-      r'lL{1.45in}L{1.55in}L{1.55in}L{1.05in}')
-
-# Table 2: mechanisms and packing.
-mech_rows = [
-    ('Polling', 'read 1 KiB c1', '30,544.0 [30,356.2--30,648.0]',
-     '38,469.5 [37,914.9--38,773.5]', '+25.9', '29.4/35.1', '22.6/27.9', '3 reps'),
-    (r'Polling', r'\texttt{get\_many}-32, 64 B, c1',
-     '3,258.7 [3,233.2--3,300.3]', '3,107.5 [3,049.5--3,138.7]', '-4.6',
-     '291.5/317.0', '302.8/354.2', '3 reps'),
-    ('Polling', 'read 1 KiB c16', '260,025.3', '273,170.8', '+5.1',
-     '52.9/106.0', '47.5/148.7', '1 rep'),
-    ('Polling', 'put 1 KiB c16', '97,453.7', '102,872.2', '+5.6',
-     '151.0/308.3', '143.2/342.1', '1 rep'),
-    ('Parallel publication', 'put 1 KiB c36, 5 owners',
-     '118,316.4 [111,947.2--122,330.3]', '188,100.0 [179,388.3--192,911.7]',
-     '+59.0', '198.6/983.3', '169.4/476.0', '3 reps'),
-    ('Parallel publication', r'put\_batch 32 c16, 1 owner',
-     '9,335.4', '10,789.0', '+15.6', '1,456.1/3,436.3', '1,206.5/2,968.3',
-     '1 rep'),
-    ('Hand-off spin', 'put 1 KiB c16, 1 owner',
-     '95,404.0 [94,653.4--96,468.9]', '95,893.8 [94,167.9--97,331.7]',
-     '+0.5', '151.8/400.1', '151.2/401.2', '3 reps; spread 1.9--3.4\\%'),
-]
-body = [[r, c, a, b, d, e, f, g] for r, c, a, b, d, e, f, g in mech_rows]
-table('tab-mech-a.tex',
-      [r'Mechanism', r'Cell', r'Control', r'Arm', r'$\Delta$ rate \%',
-       r'p50/p99 ctrl', r'p50/p99 arm', r'Notes'], body,
-      r'lL{1.1in}rrrrrL{.75in}')
-
-pack_rows = []
-for label, cell, arm, wnd in (
-        ('64 B, 1 owner, off', 'Q1 64 B', 'off', 'W1'),
-        ('64 B, 1 owner, pack', 'Q1 64 B', 'pack', 'W1'),
-        ('1 KiB, 1 owner, off', 'Q1 1 KiB', 'off', 'W1'),
-        ('1 KiB, 1 owner, pack', 'Q1 1 KiB', 'pack', 'W1'),
-        ('64 B, 5 owners, off', 'Q1 64 B', 'off', 'W3'),
-        ('64 B, 5 owners, pack', 'Q1 64 B', 'pack', 'W3'),
-        ('1 KiB, 5 owners, off', 'Q1 1 KiB', 'off', 'W3'),
-        ('1 KiB, 5 owners, pack', 'Q1 1 KiB', 'pack', 'W3'),
-        ('Q2 10k off', 'Q2 10k', 'off', 'W1'),
-        ('Q2 10k pack', 'Q2 10k', 'pack', 'W1'),
-        ('Q2 100k off', 'Q2 100k', 'off', 'W1'),
-        ('Q2 100k pack', 'Q2 100k', 'pack', 'W1')):
-    row = pp(cell, arm, wnd)
-    ns = num(row['page_bytes_per_payload'], 2) if arm == 'pack' else '--'
-    pack_rows.append([label, num(row['lease_amp'], 2), ns,
-                      num(row['device_per_payload'], 2),
-                      num(row['owner_peak_GiB'], 2),
-                      num(row['ops_per_s'], 1, True),
-                      num(row['api_p99_us'], 1),
-                      num(row['rejected'], 0, True)])
-table('tab-mech-b.tex',
-      [r'Pair', r'Lease', r'Namespace', r'SSD', r'Owner peak GiB',
-       r'Ops/s', r'API p99', r'Rejected'], pack_rows,
-      'lrrrrrrr')
-
-# Table 3: replay, computed from the extracted CSVs.
-q6_rows = TABLES['q6.csv']
-q6r = {r['cell']: r for r in TABLES['gcp-q6-3r.csv']}
-par_r = TABLES['par-replay.csv']
-
-
-def rng(rows, col, digits=1, group=True):
-    vals = [float(r[col]) for r in rows]
-    return num(min(vals), digits, group) + '--' + num(max(vals), digits, group)
-
-
-def mech_row(label, callers, dist_cell, nat_cell):
-    d, n = q6r[dist_cell], q6r[nat_cell]
-    calls = lambda r: (num(r['calls_mean'], 1, True) + ' [' +
-                       num(r['calls_min'], 1, True) + '--' +
-                       num(r['calls_max'], 1, True) + ']')
-    ratio = '%.2f' % (float(n['calls_mean']) / float(d['calls_mean']))
-    return (label, '--', str(callers), calls(d), calls(n), ratio,
-            num(d['get_p50'], 1, True) + ' / ' + num(n['get_p50'], 1, True),
-            num(d['get_p99'], 1, True) + ' / ' + num(n['get_p99'], 1, True),
-            num(d['commit_p50'], 1, True) + ' / ' + num(n['commit_p50'], 1, True))
-
-
-def par_row(depth, callers):
-    d = find_par('dist 1+5', depth, callers)
-    n = find_par('native -16', depth, callers)
-    ratio = '%.2f' % (float(n['calls_s']) / float(d['calls_s']))
-    return (f'Parallel, depth {depth}', str(depth), str(callers),
-            num(d['calls_s'], 0, True), num(n['calls_s'], 0, True), ratio,
-            num(d['get_p50'], 1, True) + ' / ' + num(n['get_p50'], 1, True),
-            num(d['get_p99'], 1, True) + ' / ' + num(n['get_p99'], 1, True),
-            num(d['commit_p50'], 1, True) + ' / ' + num(n['commit_p50'], 1, True))
-
-
-def find_par(backend, depth, callers):
-    chosen = [r for r in par_r if r['backend'] == backend and
-              str(r['depth']) == str(depth) and str(r['callers']) == str(callers)]
-    assert len(chosen) == 1, (backend, depth, callers, len(chosen))
-    return chosen[0]
-
-
-rep_rows = [
-    ('Fair matrix, serial', r'1--8', '1', rng(q6_rows, 'dist_ops'),
-     rng(q6_rows, 'nat_ops'), rng(q6_rows, 'ratio', 2),
-     rng(q6_rows, 'dist_get_p50') + ' / ' + rng(q6_rows, 'nat_get_p50'),
-     rng(q6_rows, 'dist_get_p99') + ' / ' + rng(q6_rows, 'nat_get_p99'),
-     rng(q6_rows, 'dist_commit_p50') + ' / ' + rng(q6_rows, 'nat_commit_p50')),
-    mech_row('Mechanism, serial', 1, 'c1 distributed', 'c1 native'),
-    mech_row('Mechanism, concurrent', 8, 'c8 distributed', 'c8 native'),
-    par_row(4, 8), par_row(4, 64), par_row(16, 8), par_row(16, 64),
-]
-table('tab-replay.tex',
-      [r'Study', r'Depth', r'Callers', r'Dist.\ calls/s', r'Native calls/s',
-       r'Native/Dist.', r'get p50 D/N', r'get p99 D/N', r'commit p50 D/N'],
-      rep_rows, r'lrrrrrrrr')
-
-# Table 4: cross-store.
-X_NAMES = {'valkey_rdma': 'Valkey RDMA', 'valkey_tcp': 'Valkey TCP',
-           'garnet': 'Garnet', 'kvrocks': 'Kvrocks', 'cassandra': 'Cassandra',
-           'tikv': 'TiKV', 'foundationdb': 'FoundationDB'}
-x1 = {(r['store'], r['profile']): r for r in TABLES['cross-1kib.csv']}
-xc1 = {(r['store'], r['operation']): r for r in TABLES['cross-c1.csv']}
-xk64 = {r['store']: r for r in TABLES['cross-64k.csv']}
-xd = {(r['cell'], r['mode']): r for r in TABLES['cross-diag1.csv']}
-xn = {r['cell']: r for r in TABLES['cross-native.csv']}
-q1l = TABLES['q1-latency.csv']
-# Native 1 KiB c1 cells are the diag1 matching-cells rows (same campaign as
-# the distributed row); c16 cells are the same table's c16 rows.
-n_r1 = xn['read_c1']
-n_p1 = xn['put_c1']
-
-
-def pair(row, a='p50_us', b='p99_us'):
-    return num(row[a], group=True) + '/' + num(row[b], group=True)
-
-
-body = []
-body.append([r'Distributed Tidehunter$^{\mathrm{a}}$',
-             'Page-cache ack, RF1',
-             pair(xd[('read_c1', 'interrupt')]),
-             pair(xd[('put_c1', 'interrupt')]),
-             pair(xd[('read_c16', 'interrupt')]),
-             pair(xd[('put_c16', 'interrupt')]),
-             pair(xd[('get_many_c16', 'interrupt')]), '--'])
-body.append([r'Native Tidehunter$^{\mathrm{b}}$', 'Page-cache ack, RF1',
-             pair(n_r1, 'native_p50', 'native_p99'),
-             pair(n_p1, 'native_p50', 'native_p99'),
-             pair(xn['read_c16'], 'native_p50', 'native_p99'),
-             pair(xn['put_c16'], 'native_p50', 'native_p99'),
-             pair(xn['get_many_c16'], 'native_p50', 'native_p99'), '--'])
-for store in ('valkey_rdma', 'valkey_tcp', 'garnet', 'kvrocks', 'cassandra',
-              'tikv', 'foundationdb'):
-    body.append([X_NAMES[store], xc1[(store, 'read')]['contract'],
-                 pair(xc1[(store, 'read')]), pair(xc1[(store, 'put')]),
-                 pair(x1[(store, 'read')]), pair(x1[(store, 'put')]),
-                 pair(x1[(store, 'get_many')]), num(xk64[store]['p50_us'], group=True)])
-table('tab-stores.tex',
-      [r'Store', r'Acknowledgement contract',
-       r'\shortstack{1\,KiB c1\\read p50/p99}',
-       r'\shortstack{1\,KiB c1\\put p50/p99}',
-       r'\shortstack{1\,KiB c16\\read p50/p99}',
-       r'\shortstack{1\,KiB c16\\put p50/p99}',
-       r'\shortstack{1\,KiB c16\\\texttt{get\_many}-32\\p50/p99}',
-       r'\shortstack{64\,KiB c16\\put p50}'],
-      body, r'lL{1.25in}rrrrrr')
-
-# ================================================================== results tables
-QL = {(int(r['b']), r['workload']): r for r in TABLES['q1-latency.csv']}
-QR = {(int(r['b']), r['workload']): r for r in TABLES['q1-rate.csv']}
-
-
-def frange(vals, digits=1, group=False):
-    lo, hi = min(vals), max(vals)
-    a, b = num(lo, digits, group), num(hi, digits, group)
-    return a if a == b else a + '--' + b
-
-
-def q1_pair(row, prefix, reps=('o1', 'o2', 'o5')):
-    p50 = frange([float(row['{}_{}_p50'.format(prefix, o)]) for o in reps], 1)
-    p99 = frange([float(row['{}_{}_p99'.format(prefix, o)]) for o in reps], 1)
-    return p50 + ' / ' + p99
-
-
-q1_rows = []
-for b, label in ((64, '64 B'), (512, '512 B'), (1024, '1 KiB'), (8192, '8 KiB')):
-    row = QL[(b, 'read-uniform')]
-    rate = QR[(b, 'read-uniform')]
-    q1_rows.append(['Read ' + label, q1_pair(row, 'nat'),
-                    q1_pair(row, 'dist', ('o1',)), q1_pair(row, 'dist', ('o5',)),
-                    frange([float(rate['ratio_' + o]) for o in ('o1', 'o2', 'o5')], 2)])
-q1_rows.append(r'\addlinespace')
-for b, label in ((64, '64 B'), (512, '512 B'), (1024, '1 KiB'), (8192, '8 KiB')):
-    row = QL[(b, 'put-new')]
-    rate = QR[(b, 'put-new')]
-    q1_rows.append(['Put ' + label, q1_pair(row, 'nat'),
-                    q1_pair(row, 'dist', ('o1',)), q1_pair(row, 'dist', ('o5',)),
-                    frange([float(rate['ratio_' + o]) for o in ('o1', 'o2', 'o5')], 2)])
-q1_rows.append(r'\addlinespace')
-row, rate = QL[(1024, 'get_many-32')], QR[(1024, 'get_many-32')]
-q1_rows.append([r'\texttt{get\_many}-32, 1 KiB', q1_pair(row, 'nat'),
-                q1_pair(row, 'dist', ('o1',)), q1_pair(row, 'dist', ('o5',)),
-                frange([float(rate['ratio_' + o]) for o in ('o1', 'o2', 'o5')], 2)])
-table('tab-q1.tex',
-      [r'Shape', r'Native p50/p99', r'Dist.\ 1 owner p50/p99',
-       r'Dist.\ 5 owners p50/p99', r'Rate ratio'], q1_rows, 'lrrrr')
-
-# decomposition table
-gap = {(r['op'], int(r['value_b']), int(r['owners'])): r
-       for r in TABLES['gap-decomposition.csv']}
-q1b_picks = [('Read 64 B, 1 owner', 'read-uniform', 64, 1),
-             ('Read 64 B, 5 owners', 'read-uniform', 64, 5),
-             ('Read 8 KiB, 5 owners', 'read-uniform', 8192, 5),
-             ('Put 64 B, 1 owner', 'put-new', 64, 1),
-             ('Put 64 B, 5 owners', 'put-new', 64, 5),
-             (r'\texttt{get\_many}-32, 5 owners', 'get_many-32', 64, 5),
-             ('Q6 get 1 KiB, 1 owner', 'q6-get', 1024, 1)]
-q1b_rows = []
-for label, op, b, own in q1b_picks:
-    r = gap[(op, b, own)]
-    q1b_rows.append([label, num(r['api_mean'], 2), num(r['cq_us'], 2),
-                     num(r['engine_us'], 2), num(r['client_us'], 2)])
-table('tab-q1b.tex',
-      [r'Operation', r'API mean', r'Completion', r'Engine', r'Client'],
-      q1b_rows, 'lrrrr')
-
-# kernel floor and polled decomposition table
-FL = {(r['pattern'], r['mode'], int(r['qd'])): r
-      for r in TABLES['gcp-floors.csv']}
-TR = {(r['mode'], r['rep']): r for r in TABLES['gcp-trace.csv']}
-PD = {r['cell']: r for r in TABLES['gcp-poll-diag1.csv']}
-
-
-def trace_rng(mode, col):
-    return frange([float(TR[(mode, rep)][col]) for rep in ('r1', 'r2')], 2)
-
-
-rdi, rdp = FL[('read', 'interrupt', 1)], FL[('read', 'polled', 1)]
-wri, wrp = FL[('write', 'interrupt', 1)], FL[('write', 'polled', 1)]
-r1i = PD['read 1 KiB c1']
-p1i = PD['put 1 KiB c1']
-floor_i = float(rdi['p50_r1'])
-floor_p = [float(rdp['p50_r1']), float(rdp['p50_r2'])]
-rd_i = float(r1i['int_p50'])
-rd_p = float(r1i['poll_p50'])
-pt_i = float(p1i['int_p50'])
-pt_p = float(p1i['poll_p50'])
-wr_floor_i = [float(wri[c]) for c in ('p50_r0', 'p50_r1', 'p50_r2')]
-wr_floor_p = [float(wrp[c]) for c in ('p50_r1', 'p50_r2')]
-q1c_rows = [
-    ['Read QD1 kernel floor', num(floor_i, 2), frange(floor_p, 2)],
-    ['Target stage (trace)', trace_rng('interrupt', 'target_mean'),
-     trace_rng('polled', 'target_mean')],
-    ['Initiator interval (trace)', trace_rng('interrupt', 'host_mean'),
-     trace_rng('polled', 'host_mean')],
-    ['Read 1 KiB c1 p50', num(rd_i, 2), num(rd_p, 2)],
-    ['Engine above read floor', num(rd_i - floor_i, 2),
-     frange([rd_p - v for v in floor_p], 2)],
-]
-q1c_rows.append(r'\addlinespace')
-q1c_rows += [
-    ['Write QD1 kernel floor', frange(wr_floor_i, 2), frange(wr_floor_p, 2)],
-    ['Put 1 KiB c1 p50', num(pt_i, 2), num(pt_p, 2)],
-    ['Engine above write floor', frange([pt_i - v for v in wr_floor_i], 2),
-     frange([pt_p - v for v in wr_floor_p], 2)],
-]
-table('tab-q1c.tex', [r'Quantity ($\mu$s)', r'Interrupt', r'Polled'],
-      q1c_rows, 'lrr')
-
-# concurrency: 16 calls in flight
-Q2R = {(r['cell'], int(r['offered'])): r for r in TABLES['gcp-q2-3r.csv']}
-conc_a = []
-for label, cell, off, nat_cell in (
-        ('Read 1 KiB, 1 owner', 'read 1 KiB, 1 owner', 400000, 'read 1 KiB, native'),
-        ('Read 1 KiB, 5 owners', 'read 1 KiB, 5 owners', 400000, 'read 1 KiB, native'),
-        ('Read 1 KiB, 1 owner', 'read 1 KiB, 1 owner', 800000, 'read 1 KiB, native'),
-        ('Read 1 KiB, 5 owners', 'read 1 KiB, 5 owners', 800000, 'read 1 KiB, native'),
-        ('Put 64 B, 5 owners', 'put-new 64 B, 5 owners', 400000, 'put-new 64 B, native'),
-        ('Put 64 B, 5 owners', 'put-new 64 B, 5 owners', 800000, 'put-new 64 B, native')):
-    r, n = Q2R[(cell, off)], Q2R[(nat_cell, off)]
-    m = num(r['realized_mean'], 1, True)
-    rngv = num(r['realized_min'], 1, True) + '--' + num(r['realized_max'], 1, True)
-    conc_a.append([label, str(off // 1000) + 'k',
-                   m + ' [' + rngv + ']', num(n['realized_mean'], 1, True),
-                   '%.2f' % (float(n['realized_mean']) / float(r['realized_mean']))])
-table('tab-conc-a.tex',
-      [r'Cell', r'Offered/s', r'Dist.\ realized [min--max]',
-       r'Native realized', r'N/D'], conc_a, 'lrrrr')
-
-# fair open-loop top rung
-q2f = TABLES['q2-read.csv']
-q2p = TABLES['q2-put.csv']
-r100 = [r for r in q2f if int(r['offered']) == 100000]
-conc_b = [['Read 100k',
-           frange([float(r['native_ok']) for r in r100], 1, True),
-           frange([float(r['native_rej']) for r in r100], 0, True),
-           frange([float(r['native_api_p99']) for r in r100], 1),
-           frange([float(r['dist_ok']) for r in r100], 1, True),
-           frange([float(r['dist_rej']) for r in r100], 0, True),
-           frange([float(r['dist_api_p99']) for r in r100], 1)]]
-for off in (10000, 50000, 100000):
-    r = [x for x in q2p if int(x['offered']) == off][0]
-    conc_b.append(['Put ' + str(off // 1000) + 'k',
-                   num(r['native_ok'], 1, True),
-                   num(r['native_rej'], 0, True),
-                   num(r['native_api_p99'], 1),
-                   num(r['w1_ok'], 1, True),
-                   num(r['w1_rej'], 0, True),
-                   num(r['w1_api_p99'], 1)])
-table('tab-conc-b.tex',
-      [r'Cell', r'Native rate', r'Native rej.', r'Native p99',
-       r'Dist.\ rate', r'Dist.\ rej.', r'Dist.\ p99'], conc_b,
-      'lrrrrrr')
-
-# batch throughput and owner scaling
-conc_c = []
-for r in TABLES['q5.csv']:
-    conc_c.append(['Batch ' + r['batch'], r['c'],
-                   num(r['native_batches_s'], 1, True),
-                   num(r['w1_batches_s'], 1, True),
-                   num(r['ratio'], 2),
-                   num(r['native_api_p50'], 1),
-                   num(r['w1_api_p50'], 1)])
-table('tab-conc-c.tex',
-      [r'Batch', r'c', r'Native batches/s', r'Dist.\ batches/s',
-       r'N/D', r'Native p50', r'Dist.\ p50'], conc_c, 'lrrrrrr')
-
-OWN = {(int(r['b']), r['workload']): r for r in TABLES['owner-q1.csv']}
-om = {int(r['owners']): r for r in TABLES['owner-memory.csv']}
-orow = OWN[(1024, 'read-uniform')]
-oput = OWN[(1024, 'put-new')]
-ogm = OWN[(1024, 'get_many-32')]
-conc_d = [
-    ['Read 1 KiB ops/s', num(orow['w1'], 1, True), num(orow['w2'], 1, True),
-     num(orow['w3'], 1, True)],
-    ['Read p50/p99', num(orow['w1_p50'], 1) + '/' + num(orow['w1_p99'], 1),
-     num(orow['w2_p50'], 1) + '/' + num(orow['w2_p99'], 1),
-     num(orow['w3_p50'], 1) + '/' + num(orow['w3_p99'], 1)],
-    ['Put 1 KiB ops/s', num(oput['w1'], 1, True), num(oput['w2'], 1, True),
-     num(oput['w3'], 1, True)],
-    [r'\texttt{get\_many}-32 1 KiB calls/s', num(ogm['w1'], 1, True),
-     num(ogm['w2'], 1, True), num(ogm['w3'], 1, True)],
-    [r'\texttt{get\_many} p50/p99',
-     num(ogm['w1_p50'], 1) + '/' + num(ogm['w1_p99'], 1),
-     num(ogm['w2_p50'], 1) + '/' + num(ogm['w2_p99'], 1),
-     num(ogm['w3_p50'], 1) + '/' + num(ogm['w3_p99'], 1)],
-    ['Owner peak 64 B--1 KiB GiB', num(om[1]['peak_high_gib'], 2),
-     num(om[2]['peak_high_gib'], 2),
-     num(om[5]['peak_low_gib'], 2) + '--' + num(om[5]['peak_high_gib'], 2)],
-    ['Owner peak 8 KiB GiB', num(om[1]['peak8_low_gib'], 2),
-     num(om[2]['peak8_low_gib'], 2), num(om[5]['peak8_low_gib'], 2)],
-    ['Device reads/read',
-     frange([float(om[1]['dev_low']), float(om[1]['dev_high'])], 3),
-     num(om[2]['dev_low'], 3), num(om[5]['dev_low'], 3)],
-]
-table('tab-conc-d.tex',
-      [r'Metric (1 KiB, c1)', r'1 owner', r'2 owners', r'5 owners'],
-      conc_d, 'lrrr')
-
-# parallel load and tail table
-PL1 = {(r['workload']): r for r in TABLES['par-lat-1k.csv']}
-PL64 = {(r['workload']): r for r in TABLES['par-lat-64k.csv']}
-
-
-def rep_vals(table, base, col):
-    vals = [float(r[col]) for r in table
-            if r['workload'] == base or r['workload'].startswith(base + '-r')]
-    return sum(vals) / len(vals)
-
-
-par_defs = [
-    ('Read 1 KiB', 1, '1 KiB read c1', 'read-c1', False),
-    ('Read 1 KiB', 4, '1 KiB read c4', 'read-c4', False),
-    ('Read 1 KiB', 16, '1 KiB read c16', 'read-c16', False),
-    ('Read 1 KiB', 64, '1 KiB read c64', 'read-c64', False),
-    ('Read 1 KiB', 256, '1 KiB read c256', 'read-c256', False),
-    ('Mix 1 KiB', 1, '1 KiB mix50 c1', 'mix50-c1', False),
-    ('Mix 1 KiB', 16, '1 KiB mix50 c16', 'mix50-c16', False),
-    ('Mix 1 KiB', 64, '1 KiB mix50 c64', 'mix50-c64', False),
-    ('Overwrite 1 KiB', 1, '1 KiB write c1', 'write-c1', False),
-    ('Overwrite 1 KiB', 16, '1 KiB write c16', 'write-c16', False),
-    ('Overwrite 1 KiB', 64, '1 KiB write c64', 'write-c64', False),
-    ('Read 64 KiB', 1, '64 KiB read c1', 'read-c1', False),
-    ('Read 64 KiB', 16, '64 KiB read c16', 'read-c16', False),
-    ('Read 64 KiB', 64, '64 KiB read c64', 'read-c64', False),
-    ('Read 64 KiB', 256, '64 KiB read c256', 'read-c256', False),
-    ('Mix 64 KiB', 1, '64 KiB mix50 c1', 'mix50-c1', False),
-    ('Mix 64 KiB', 16, '64 KiB mix50 c16', 'mix50-c16', False),
-    ('Overwrite 64 KiB', 1, '64 KiB write c1', 'write-c1', False),
-    ('Overwrite 64 KiB', 64, '64 KiB write c64', 'write-c64', False),
-]
-par_rows = []
-for label, c, base, latbase, repeated in par_defs:
-    tabsrc = TABLES['par-load-64k.csv'] if '64 KiB' in base else TABLES['par-load-1k.csv']
-    latsrc = TABLES['par-lat-64k.csv'] if '64 KiB' in base else TABLES['par-lat-1k.csv']
-    d = rep_vals(tabsrc, latbase, 'dist')
-    n16 = rep_vals(tabsrc, latbase, 'nat16')
-    n48 = rep_vals(tabsrc, latbase, 'nat48')
-    pd_ = rep_vals(latsrc, latbase, 'dist_p99')
-    p16 = rep_vals(latsrc, latbase, 'n16_p99')
-    p48 = rep_vals(latsrc, latbase, 'n48_p99')
-    par_rows.append([label, str(c), num(d, 0, True), num(n16, 0, True),
-                     num(n48, 0, True), num(pd_, 0, True),
-                     num(p16, 0, True), num(p48, 0, True)])
-table('tab-par.tex',
-      [r'Workload', r'c', r'Dist.', r'-16', r'-48',
-       r'Dist.\ p99', r'-16 p99', r'-48 p99'], par_rows, 'lrrrrrrr')
-
-# fill, reopen, hit and footprint
-FILLM = {(r['backend'], r['size']): r for r in TABLES['par-fill.csv']}
-REOM = {(r['backend'], r['size']): r for r in TABLES['par-reopen.csv']}
-HIT = {(r['case']): r for r in TABLES['par-hit.csv']}
-par2_rows = []
-for size in ('1 KiB', '64 KiB'):
-    par2_rows.append(['Fill ' + size + ' (entries/s)'] + [
-        num(FILLM[(be, size)]['fill_entries_s'], 0, True) for be in
-        ('dist 1+5', 'native -16', 'native -48')])
-for size in ('1 KiB', '64 KiB'):
-    par2_rows.append(['Reopen ' + size + ' (mean s)'] + [
-        num(REOM[(be, size)]['case_mean'], 2) for be in
-        ('dist 1+5', 'native -16', 'native -48')])
-h1k = {k: HIT['{}, 1 KiB: field'.format(k)] for k in ('dist 1+5', 'native -16', 'native -48')}
-h64 = {k: HIT['{}, 64 KiB: field'.format(k)] for k in ('dist 1+5', 'native -16', 'native -48')}
-par2_rows.append(['1 KiB read hit (c1--c256)',
-                  num(h1k['dist 1+5']['read_c1'], 2),
-                  num(h1k['native -16']['read_c1'], 2),
-                  num(h1k['native -48']['read_c1'], 3) + '--' +
-                  num(h1k['native -48']['read_c256'], 3)])
-par2_rows.append(['64 KiB read hit (c64)', num(h64['dist 1+5']['read_c64'], 3),
-                  num(h64['native -16']['read_c64'], 3),
-                  num(h64['native -48']['read_c64'], 3)])
-DEV = {r['case']: r for r in TABLES['par-hit-device.csv']}
-par2_rows.append(['1 KiB read c64 device B/B',
-                  num(DEV['dist 1+5, 1 KiB: device/requested']['read_c64'], 2),
-                  num(DEV['native -16, 1 KiB: device/requested']['read_c64'], 2),
-                  num(DEV['native -48, 1 KiB: device/requested']['read_c64'], 3)])
-table('tab-par2.tex',
-      [r'Quantity', r'Fleet (1+5)', r'Native -16', r'Native -48'],
-      par2_rows, 'lrrr')
-
-foot = TABLES['par-footprint.csv'][0]
-dev1k = DEV['dist 1+5, 1 KiB: device/requested']
-dev1k_lo = min(float(dev1k[k]) for k in ('read_c1', 'read_c16', 'read_c64'))
-dev1k_hi = max(float(dev1k[k]) for k in ('read_c1', 'read_c16', 'read_c64'))
-par3_rows = [
-    ['Value payload (GB per owner)', num(foot['values_gb'], 1)],
-    ['4 KiB-padded footprint (GB per owner)', num(foot['owner_total_gb'], 1)],
-    ['Owner cache cap (GB equivalent of 80 GiB)', num(foot['owner_cap_gb'], 1)],
-    ['Fits in owner cache', num(foot['fits_pct'], 0) + r'\%'],
-    ['Uniform cap miss', num(foot['cap_miss'], 2)],
-    ['Device miss (one 4 KiB read per miss)', num(foot['device_miss'], 2)],
-    ['Device bytes per requested byte (c1--c64)', num(dev1k_lo, 2) + '--' + num(dev1k_hi, 2)],
-    ['Device writes per payload byte', num(foot['write_ratio_lo'], 2) + '--' +
-     num(foot['write_ratio_hi'], 2)],
-    ['Padded space per value', num(foot['kib_per_value'], 1) + ' KiB'],
-]
-table('tab-par3.tex', [r'1 KiB c64 owner quantity', r'Value'], par3_rows,
-      r'L{.55\linewidth}r')
-
-# native 4 KiB pack-off rows (and extra 16 KiB rows)
-PNR = TABLES['pack-native.csv']
-packnat_rows = []
-for size in (4096, 16384):
-    if size == 16384:
-        packnat_rows.append(r'\addlinespace')
-    for r in [x for x in PNR if int(x['value_size']) == size]:
-        plan = 'reviewed' if r['plan'] == 'reviewed' else 'extra'
-        packnat_rows.append([
-            str(size // 1024) + ' KiB', plan, r['workload'], r['callers'],
-            num(r['ops_per_second'], 0, True), num(r['p50_us'], 0),
-            num(r['p99_us'], 0), num(r['p999_us'], 0),
-            num(r['reopen_s'], 1)])
-table('tab-packnative.tex',
-      [r'Value', r'Set', r'Workload', r'c', r'ops/s', r'p50', r'p99',
-       r'p999', r'Reopen s'], packnat_rows, 'lllrrrrrr')
-
-# Completed distributed 1 KiB pack rows.
-PDR = TABLES['pack-dist.csv']
-packdist_rows = []
-for r in PDR:
-    wl = r['workload'].replace('-cacheoff', ' (off)')
-    cache = 'off' if int(r['coordinator_cache_bytes']) == 0 else '1 GiB'
-    hit = num(r['owner_hit_ratio'], 2) if r['owner_hit_ratio'] else '--'
-    packdist_rows.append([
-        wl, r['callers'], num(r['ops_per_second'], 0, True),
-        num(r['p50_us'], 0, True), num(r['p99_us'], 0, True),
-        num(r['p999_us'], 0, True), hit, cache])
-table('tab-packdist.tex',
-      [r'Workload', r'c', r'ops/s', r'p50', r'p99', r'p99.9', r'Hit',
-       r'Coord.\ cache'], packdist_rows, 'lrrrrrrl')
-
-# Table 6: correctness findings.
-corr = [
-    [r'Short buffered write returns NVMe Internal/DNR mapped to EIO.',
-     r'Resubmit one 4\,KiB page per command at the same offset from the same buffer; publish only after the last page.',
-     r'Write cells complete under the live target; mid-rewrite crash leaves the frame unacknowledged, as any unacknowledged frame; write-retry counters separate from reads.'],
-    [r'Packed page writes can overlap.',
-     r'One open page, one writer, page-ordered: a new write starts above every in-flight write; distinct pages may overlap (bound 2).',
-     r'Packed rows valid: overlap 0 at one caller and 3.86--4.56\% of frames in open loop; packing is defined only for the page-cache tier.'],
-    [r'Unbounded replay memory.',
-     r'Apply \texttt{max\_dirty\_keys} during replay, spill at the memory limit, never split a batch.',
-     r'Replay peaks 6.55--6.61\,GiB in the fair and mechanism matrices; recovery is 2.2$\times$ slower at 100\,M entries (earlier case); no reported row changes.'],
-    [r'Caller deadline vs slow owner.',
-     r'Deadline = max(timeout, 2$\times$NVMe-oF I/O timeout + 1\,s).',
-     r'A slow owner yields a slow write, not a failed case; reported p99 includes the slow-owner tail.'],
-    [r'\texttt{leased\_seal\_samples} recorded twice per packed frame.',
-     r'Exclude the derived values-per-frame column; compute frame and page counts from accepted puts and frame histograms.',
-     r'No values-per-frame or frame\_members\_mean value is used; lease, namespace, SSD, peak and overlap counters are unaffected.'],
-    [r'Replay gates and classification differ.',
-     r'Fair rows \texttt{exploratory} (native 5\,s vs distributed 60\,s); mechanism/parallel replay requalified \texttt{completed}/\texttt{qualified} (10\,s/2\,s).',
-     r'Throughput and service latency are comparable; elapsed time is not used.'],
-]
-table('tab-correctness.tex',
-      [r'Finding', r'Mechanism or rule', r'Effect on interpretation'], corr,
-      r'L{.20\linewidth}L{.31\linewidth}L{.37\linewidth}')
-
-# Table 7: evidence hashes.
-inputs = json.loads((HERE / 'inputs.json').read_text())
-hash_rows = []
-for name, meta in sorted(inputs['inputs'].items()):
-    h = meta['sha256']
-    chunks = [h[i:i + 16] for i in range(0, len(h), 16)]
-    hash_rows.append([r'\path{' + name + r'}', r'\texttt{' + r'\allowbreak '.join(chunks) + '}'])
-table('tab-hashes.tex', [r'Evidence file', r'SHA-256'], hash_rows,
-      r'L{.34\linewidth}L{.60\linewidth}')
-
-print('wrote tables')

@@ -10,47 +10,57 @@
         "data/gcp-trace.csv": "19ec8e6bf8de74e8e62cc22d8e3282fc5dc5c54d297fdf3eb828a9a965e0eeee",
         "data/gcp-poll-diag1.csv": "0bfe7de92c99377a96fc2baa6f11f563c5b710221d74cbb6bc473d8e4eb4a19e"
       },
-      "sha256": "16231415a13a8b3d6cc43dba899f63517ad6053603fe40a35931e5f215c9d39e"
+      "sha256": "93d748ee11f5226918653f5f41860ec5eb6fb8b31f38416c07c76431447289e8"
     },
     "concurrency.pdf": {
       "min_font_pt": 7.0,
-      "width_in": 7.07,
+      "width_in": 7.06,
       "plotted": {
+        "data/packed-wide-pairs.csv": "9fa3bc4228571f4658318d16a6bd9d3babccbc343ef542256a3394ab1bb68c06",
         "data/gcp-q2-3r.csv": "35afcabe4cfbfdd46904bed21a99d4863a6654d9b1f51514ac9ad4ef206974ab",
-        "data/q2-read.csv": "bfcaf23bd51367a73a54ad804ee01814ac6f43c2bc45f877c552f7472a021320",
-        "data/q5.csv": "2d0f683fdfe56db86ffafcf1f006088db43babca72488729875bafa503080319",
-        "data/owner-q1.csv": "a2536f2121fb4b6763031e9ad8359cce0e651a94421b4753dfc198449b422799"
+        "data/q2-read.csv": "bfcaf23bd51367a73a54ad804ee01814ac6f43c2bc45f877c552f7472a021320"
       },
-      "sha256": "44977f8483dfdf651687a4db02b371930e816b5281fb610de30a2df0bcd043cb"
+      "sha256": "58f18cfb3a77f9d82adcb8322e1ae3d99ff4e0da56cea0d68a55d4d8d45caa09"
     },
     "parallel.pdf": {
-      "min_font_pt": 7.2,
-      "width_in": 7.042,
-      "plotted": {
-        "data/par-load-1k.csv": "aa6293c9c7db9dfac55704a99be0ebfb8afedad6042040657d8fa35360297a96",
-        "data/par-load-64k.csv": "47c2374d261542ce116d57d36c81b0f113adb83d74f7c8400c1ebc4beecf33a9",
-        "data/par-lat-1k.csv": "fce850b50df07510c52baa63d71a2e948f9c381dba81c334e24af58b84194c2d",
-        "data/par-lat-64k.csv": "fd12e87766bc46060ee73476611631ef28f5091915bc0a85d01d534433bc2a39"
-      },
-      "sha256": "97c864531b431c6765f2df7260b6952e32183d4051a977f9d9397560b0b2a7dd"
-    },
-    "footprint.pdf": {
       "min_font_pt": 7.0,
-      "width_in": 7.055,
+      "width_in": 7.06,
       "plotted": {
-        "data/par-footprint.csv": "28c217ddcbc06bb85dc6e4f5205b44ad01af88ed2a5e497fd365f9573df58486"
+        "data/packed-wide-pairs.csv": "9fa3bc4228571f4658318d16a6bd9d3babccbc343ef542256a3394ab1bb68c06",
+        "data/par-load-1k.csv": "aa6293c9c7db9dfac55704a99be0ebfb8afedad6042040657d8fa35360297a96"
       },
-      "sha256": "b33759acdc384a00efd46a2f70e67dac276e86d24eec743a94b67c5d38123a92"
+      "sha256": "ee17152861230fa3d0e8e8813b088562f82104a513babc5b6461359cb4168604"
     },
     "packing.pdf": {
       "min_font_pt": 7.0,
-      "width_in": 7.14,
+      "width_in": 7.06,
       "plotted": {
-        "data/pack-dist.csv": "418c06e8609cd0f183580692c8244749c0abd55f7870e97d37a733e77bd29c9f",
+        "data/pack.csv": "06c45c0640819326e8f1524614a53316dc45b9c97d1b772c37d33d25d4472169",
+        "data/par-footprint.csv": "28c217ddcbc06bb85dc6e4f5205b44ad01af88ed2a5e497fd365f9573df58486",
         "data/par-load-1k.csv": "aa6293c9c7db9dfac55704a99be0ebfb8afedad6042040657d8fa35360297a96",
-        "data/par-footprint.csv": "28c217ddcbc06bb85dc6e4f5205b44ad01af88ed2a5e497fd365f9573df58486"
+        "data/packed-wide-pairs.csv": "9fa3bc4228571f4658318d16a6bd9d3babccbc343ef542256a3394ab1bb68c06"
       },
-      "sha256": "cad723c5e04f99f5ff45dc0fb770bbc904e8c111cdfffb284779ac593bfa27e3"
+      "sha256": "7a499de1bc7c3edb3deaf7e9d26d6ad2e7c85f5475a99b7cf498fd46aba8cba0"
+    },
+    "writes.pdf": {
+      "min_font_pt": 7.0,
+      "width_in": 7.06,
+      "plotted": {
+        "data/packed-wide-pairs.csv": "9fa3bc4228571f4658318d16a6bd9d3babccbc343ef542256a3394ab1bb68c06",
+        "data/lease-window.csv": "bb68141d3b84864fb6a3bbc79745f05abac7a71d776f937360aa2a942cfed3c4",
+        "data/gcp-q5-3r.csv": "98da17a4ec30334489786b75691ae302c378f5191f22525efebee0d09da55e16"
+      },
+      "sha256": "ca4da316d70675b94cfca1e434a9fbc642517e14cef68d1fccd97edfbe16e844"
+    },
+    "replay.pdf": {
+      "min_font_pt": 7.0,
+      "width_in": 7.06,
+      "plotted": {
+        "data/q6.csv": "ac9479eddfb7e16339b8e769f9ca4ecfec495c0c2eccfcd30150c11a9b7a9f0d",
+        "data/gcp-q6-3r.csv": "a7fb0b824916a8760d92b3b8ef782f032ae02a94adb0b378c1ffcb4db810c19b",
+        "data/par-replay.csv": "596d76c6f5c71fff1d6439137cf3732b353142402e36ffdbeebd88e407c4ebc5"
+      },
+      "sha256": "726b5aa3f547123fc29050885c5e93114224666a4217c2222ec1665a6ed505c0"
     },
     "cross-store.pdf": {
       "min_font_pt": 7.0,
@@ -60,7 +70,7 @@
         "data/cross-diag1.csv": "3444a48115d4f2e4db8d24462feac7be7e5222d0d1ac21dc6f437ef357b91f98",
         "data/cross-native.csv": "77adaf912daf441092e598a54dd146dcbd47e7741d828e9d990e6a17dfa88f8b"
       },
-      "sha256": "61d716622a1afb96f0e67c05aa2e63921269795019af5dd9a0f4b2ef6d85283c"
+      "sha256": "50bd276c7a87d323c514efcb8e4ce000d5f31e5ab64d8b5f442aef394b6c007b"
     }
   }
 }

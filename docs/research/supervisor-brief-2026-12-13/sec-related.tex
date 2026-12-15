@@ -1,42 +1,12 @@
-\section{Related work}\label{sec:related}
-\textbf{Log-structured and key-separated stores.} LSM-trees \cite{rocksdb} remain the default
-architecture for write-intensive persistent key-value storage. RocksDB \cite{rocksdb} and its
-optimizations trade sequential flushes for background compaction, and compaction rewrites values
-repeatedly. WiscKey \cite{wisckey} separates keys from values by placing values in an append-only
-value log while retaining an LSM-tree for keys; BlobDB \cite{blobdb} brings that design into RocksDB,
-and SplinterDB \cite{splinterdb} redesigns the index for NVMe bandwidth. These systems reduce value
-rewrites but retain a key tree whose compaction and multi-level lookup still operate. Tidehunter
-\cite{tidehunter} instead treats the WAL as the permanent value store and keeps small, lazily flushed
-index tables; the distributed design studied here preserves that split while moving value WALs to
-owner hosts.
+\section{Related Work}\label{sec:related}
+\textbf{Key-value separation and LSM engines.} RocksDB~\cite{rocksdb} remains a default architecture for write-intensive persistent key-value storage, with sequential flushes and background compaction. WiscKey~\cite{wisckey} separates keys from values by placing values in an append-only value log while retaining an LSM-tree for keys; BlobDB~\cite{blobdb} brings that design into RocksDB, and SplinterDB~\cite{splinterdb} redesigns the index for NVMe bandwidth. These systems reduce value rewrites, but they retain a key tree whose compaction and multi-level lookup still operate over keys. Tidehunter~\cite{tidehunter} instead treats the WAL as the permanent value store and keeps small, lazily flushed index tables. Our work preserves that split across machines: the coordinator keeps the index, and each owner keeps a Value WAL that is written once and reclaimed only by relocation.
 
-\textbf{RDMA and remote storage.} HERD \cite{herd} showed that one-round-trip RDMA messaging can beat
-one-sided reads for small key-value operations, and that the CPU and network path, not raw RDMA
-bandwidth, determines latency. CetoFS \cite{cetofs} and TeRM \cite{term} examine host--server
-collaboration for remote NVMe and RDMA-attached memory plus SSD; both motivate treating kernel
-NVMe-oF/RDMA block completion as the distributed path's floor rather than as a single wire number.
-Our measurements follow that lesson: the completion wait is decomposed with a fio floor and an ftrace
-stage split instead of being attributed to the fabric alone.
+\textbf{WAL-centric and shared-log designs.} CORFU~\cite{corfu} organizes flash devices as a shared log with client leases and fencing; its lease-based ownership discipline is the basis of the coordinator lease, leased WAL extents and fencing generations used here. Unlike a replicated shared log, each batch in Distributed Tidehunter has one home owner and no cross-owner replication on the reply path; safety comes from single-writer leases and recovery rather than from a quorum. The value log is the permanent store rather than a recovery buffer, so the design inherits Tidehunter's relocation model and adds a coordinator-side durable cut for multi-owner recovery.
 
-\textbf{Disaggregated key-value stores.} Fusee \cite{fusee} separates a key-value store into compute,
-metadata and memory tiers and shows that metadata management and round trips dominate small
-operations. Distributed Tidehunter shares the separation of index ownership (coordinator) from value
-storage (owners), but keeps values in owner-local NVMe WALs rather than in a disaggregated memory
-pool. CORFU \cite{corfu} organizes flash devices as a shared log with client leases and fencing; the
-coordinator lease and single-writer fencing in Section~\ref{sec:overview} follow the same
-lease-based ownership idea. Unlike a shared log, each batch in Distributed Tidehunter is placed on a
-single owner and has no cross-owner replication (RF1).
+\textbf{Disaggregated and remote storage.} Disaggregated storage separates compute from storage devices to scale capacity and utilization independently; ReFlex~\cite{reflex} integrates networking and flash processing for remote flash, and OpenAurora~\cite{openaurora} analyzes the performance implications of design principles in storage-disaggregated databases. CetoFS~\cite{cetofs} studies host--server collaboration for remote storage, and TeRM~\cite{term} extends RDMA-attached memory with SSD. FUSEE~\cite{fusee} separates a key-value store into compute, metadata and memory tiers and shows that metadata management and round trips dominate small operations. These systems motivate our focus on the remote block path and on the coordinator's metadata role. Distributed Tidehunter differs in keeping values in owner-local NVMe Value WALs rather than in a disaggregated memory pool, and in measuring the full stack under the same page-cache acknowledgement contract as a single-node engine.
 
-\textbf{Production stores in the comparison.} The cross-store comparison uses seven widely deployed
-systems: Valkey \cite{valkey} over RDMA and TCP, Garnet \cite{garnet}, Kvrocks \cite{kvrocks},
-Cassandra \cite{cassandra}, TiKV \cite{tikv}, and FoundationDB \cite{foundationdb}. Their
-acknowledgement contracts differ (log flush policies, commit waits, quorum and transaction commits),
-so Section~\ref{sec:stores} reports each contract beside its latency and does not treat the columns
-as a durability-equivalent ranking.
+\textbf{The NVMe-over-Fabrics and RDMA block path.} HERD~\cite{herd} showed that single-round-trip RDMA messaging with server CPU involvement can outperform one-sided remote memory access for small key-value operations, and that the CPU and network path, not raw RDMA bandwidth, determines latency. Work on profiling NVMe-over-TCP and on remote block protocols shows that the initiator, target and transport stages each contribute to a remote block operation. Our measurements follow that lesson: the single-call decomposition uses a kernel floor, a stage trace and an engine residual instead of attributing the call to the fabric alone. The design deliberately keeps the data path in the kernel NVMe-over-Fabrics path and removes the user-space per-object server, which leaves a measurable block round trip as the scalar-call floor.
 
-\textbf{Positioning.} Prior evaluations of value-separated stores concentrate on single-node
-throughput and compaction avoidance \cite{tidehunter,wisckey,blobdb}. Studies of remote and
-disaggregated storage establish the cost of a remote memory or block access \cite{herd,fusee,cetofs}.
-This report connects them: it measures an implemented coordinator/owner design under equal per-role
-memory, identical page-cache acknowledgement and identical workloads, and attributes the remaining
-gap to the remote block path, layout footprint and per-key fan-out.
+\textbf{Distributed key-value stores and acknowledgement contracts.} The external comparison uses widely deployed stores: Valkey~\cite{valkey} over RDMA and TCP, Garnet~\cite{garnet}, Kvrocks~\cite{kvrocks}, Cassandra~\cite{cassandra}, TiKV~\cite{tikv} and FoundationDB~\cite{foundationdb}. Their acknowledgement contracts differ: AOF always or commit wait, RocksDB WAL sync, quorum commit and transaction commit with unverified device sync. Because a store that waits for a device or a quorum pays for durability that Tidehunter's page-cache tier does not promise, the comparison reports each contract beside its latency and does not treat the rows as durability-equivalent. Distributed Tidehunter differs from these systems in combining a WAL-as-value-store layout with a single coordinator for ordering and indexing, and in stating its page-cache contract explicitly rather than comparing across contracts.
+
+\textbf{Positioning.} Prior evaluations of value-separated stores concentrate on single-node throughput and compaction avoidance~\cite{tidehunter,wisckey,blobdb}. Studies of remote and disaggregated storage establish the cost of remote memory or block access~\cite{herd,fusee,cetofs,term,reflex,openaurora}. This report connects them: it measures an implemented coordinator/owner design under equal per-role memory, identical page-cache acknowledgement and identical workloads, and attributes the remaining gap to the remote block path, owner-footprint inflation and the blocking-caller write path.

@@ -12,6 +12,7 @@ table or row is missing.
 import csv
 import hashlib
 import json
+import os
 import re
 import shutil
 from pathlib import Path
@@ -792,6 +793,155 @@ write('pack-dist.csv', [
     'owner_cache_served_bytes', 'owner_cache_residency_bytes',
     'owner_residency_per_owner_gb', 'coordinator_cache_bytes'], dist_pack)
 
+# ------------------------------------------------------- packed-wide round
+# Six case results (three value sizes for the packed five-owner fleet and
+# three for the one-host native twin) and the two comparison CSVs.  Every row
+# is read from the raw case result; the comparison CSV supplies hosts and the
+# per-case identity; the matrix supplies the key count.
+packed_rows = []
+packed_inputs = {}
+for arm, tag in (('dist', 'dist'), ('native', 'native')):
+    comp = list(csv.DictReader(
+        (EVIDENCE / ('pack-wide-%s-comparison.csv' % arm)).open(newline='')))
+    comp_by_case = {}
+    for row in comp:
+        comp_by_case.setdefault(row['case_id'], row)
+    matrix = json.loads(
+        (EVIDENCE / ('pack-wide-%s-matrix.json' % arm)).read_text())
+    keys_by_case = {job['case_id']: int(job['keys']) for job in matrix['jobs']}
+    for size in (1024, 4096, 16384):
+        name = 'evidence/pack-wide-%s-%d-result.json' % (arm, size)
+        packed_inputs[name] = {'sha256': digest(EVIDENCE / os.path.basename(name))}
+        res = json.loads((EVIDENCE / os.path.basename(name)).read_text())
+        case_id = res['case_id']
+        if case_id not in keys_by_case or case_id not in comp_by_case:
+            raise SystemExit('packed-wide case missing from matrix/comparison: ' + case_id)
+        entries = keys_by_case[case_id]
+        hosts = int(comp_by_case[case_id]['hosts'])
+        fill_rate = float(res['fill']['ops_per_second'])
+        fill_elapsed = float(res['fill']['elapsed_seconds'])
+        reopen_case = float(res['reopen_seconds'])
+        packing = 'pack' if arm == 'dist' else 'off'
+        for idx, ph in enumerate(res['phases'], 1):
+            wl = ph['workload']
+            callers = int(ph['callers'])
+            expected_name = '%s-c%d' % (wl['kind'], callers)
+            if wl['name'] != expected_name:
+                raise SystemExit('unexpected packed-wide workload name: %s' % wl['name'])
+            lat = ph['latency_micros']
+            residency = (int(ph['owner_cache_residency_bytes'])
+                         if ph['owner_cache_residency_bytes'] is not None else '')
+            residency_owner = (residency / (hosts - 1) / 1e9
+                               if residency != '' and hosts > 1 else '')
+            packed_rows.append([
+                idx, case_id, arm, packing, size, wl['name'], callers,
+                float(ph['ops_per_second']), float(ph['mean_latency_micros']),
+                float(lat['p50']), float(lat['p99']), float(lat['p99.9']),
+                float(ph['owner_hit_ratio']) if ph['owner_hit_ratio'] is not None else '',
+                float(ph['owner_footprint_bytes_per_value_byte'])
+                if ph['owner_footprint_bytes_per_value_byte'] is not None else '',
+                residency, residency_owner,
+                int(ph['coordinator_cache_bytes'])
+                if ph['coordinator_cache_bytes'] is not None else '',
+                reopen_case, float(ph['reopen_seconds']), fill_rate, fill_elapsed,
+                entries, entries * size / 1e9, hosts,
+                float(ph['ops_per_second']) / hosts, idx, name,
+            ])
+write('packed-wide.csv', [
+    'case_id', 'backend', 'packing', 'value_size', 'workload', 'callers',
+    'ops_per_second', 'mean_latency_us', 'p50_us', 'p99_us', 'p999_us',
+    'owner_hit_ratio', 'owner_footprint_bpb', 'owner_cache_residency_bytes',
+    'owner_residency_per_owner_gb', 'coordinator_cache_bytes',
+    'reopen_case_s', 'reopen_phase_s', 'fill_ops_per_second', 'fill_elapsed_s',
+    'entries', 'dataset_gb', 'hosts', 'per_host_ops_per_second',
+    'phase_index', 'source_file'], packed_rows)
+
+# Matched distributed/native pairs for the packed-wide round.
+pw_index = {}
+for row in packed_rows:
+    # source_line, case_id, backend, packing, value_size, workload, callers,
+    # ops, mean, p50, p99, p999, hit, footprint, residency, residency_owner,
+    # coord_cache, reopen_case, reopen_phase, fill_rate, fill_elapsed, entries,
+    # dataset_gb, hosts, per_host, phase_index, source_file
+    key = (row[4], row[5], row[6])
+    pw_index.setdefault(key, {})[row[2]] = row
+pairs = []
+for key in sorted(pw_index, key=lambda k: (k[0], k[1], k[2])):
+    d = pw_index[key].get('dist')
+    n = pw_index[key].get('native')
+    if not d or not n:
+        raise SystemExit('packed-wide pair incomplete: %r' % (key,))
+    pairs.append([
+        d[25], key[0], key[1], key[2],
+        d[7], n[7], d[7] / n[7],
+        d[8], n[8], d[9], n[9], d[10], n[10], d[12], n[12],
+        d[13], n[13], d[15], n[15],
+        d[17], n[17], d[19], n[19], d[21], d[22],
+    ])
+write('packed-wide-pairs.csv', [
+    'value_size', 'workload', 'callers',
+    'dist_ops_per_second', 'nat_ops_per_second', 'ratio',
+    'dist_mean_us', 'nat_mean_us', 'dist_p50_us', 'nat_p50_us',
+    'dist_p99_us', 'nat_p99_us', 'dist_hit', 'nat_hit',
+    'dist_footprint_bpb', 'nat_footprint_bpb',
+    'dist_residency_gb', 'nat_residency_gb',
+    'dist_reopen_s', 'nat_reopen_s', 'dist_fill_ops',
+    'nat_fill_ops', 'entries', 'dataset_gb'], pairs)
+
+# Q5 leased-window occupancy facts from GAPS.md (lines 405 and 443-445).
+gaps_lines = lines_of(EVIDENCE / 'GAPS.md')
+window_facts = []
+for i, line in enumerate(gaps_lines, 1):
+    if line.startswith('| dist c16 |') and '10,900.1' in line:
+        cells = [c.strip() for c in line.strip('|').split('|')]
+        window_facts.append(('q5_b32_c16_callers', 16, i))
+        window_facts.append(('q5_b32_c16_batches_s', number(cells[1]), i))
+        window_facts.append(('q5_b32_c16_api_mean_us', number(cells[3]), i))
+        window_facts.append(('q5_b32_c16_frames_inflight', number(cells[9]), i))
+    m = re.search(r'max_inflight_requests` (\d+), and the measured occupancy is (\d+(?:\.\d+)?)', line)
+    if m:
+        window_facts.append(('max_inflight_requests', int(m.group(1)), i))
+        window_facts.append(('measured_frame_occupancy', float(m.group(2)), i))
+    m = re.search(r'(\d+) callers each wait\s*$', line)
+    if m:
+        window_facts.append(('q5_b32_c16_callers', int(m.group(1)), i))
+write('lease-window.csv', ['metric', 'value'], [(ln, metric, val) for metric, val, ln in window_facts])
+
+# Platform constants parsed from the report of record and the packed-wide spec.
+results_text = fair
+def line_of(pattern):
+    for i, line in enumerate(results_text, 1):
+        if re.search(pattern, line):
+            return i, line
+    raise SystemExit('platform fact not found: %s' % pattern)
+
+platform = []
+ln, line = line_of(r'16 vCPU; 124,928 MiB')
+m = re.search(r'\((\d+) vCPU', line)
+platform.append(('vcpu', int(m.group(1)), ln))
+m = re.search(r'= ([\d.]+) GiB physical', line)
+platform.append(('ram_gib', float(m.group(1)), ln))
+ln, line = line_of(r'MemoryMax=17179869184')
+platform.append(('fair_cap_gib', int(re.search(r'MemoryMax=(\d+)', line).group(1)) / 2**30, ln))
+ln, line = line_of(r'placement `max_distance=1`')
+platform.append(('placement_max_distance', int(re.search(r'max_distance=(\d+)', line).group(1)), ln))
+ln, line = line_of(r'-48 has 350 GiB of page cache')
+platform.append(('nat48_cap_gib', int(re.search(r'has (\d+) GiB', line).group(1)), ln))
+ln, line = line_of(r'each owner 85,899,345,920 B \(80 GiB\)')
+platform.append(('par_owner_cap_gib', int(re.search(r'each owner [\d,]+ B \((\d+) GiB\)', line).group(1)), ln))
+ln, line = line_of(r'375,809,638,400 \(350 GiB')
+platform.append(('par_nat48_cap_gib', int(re.search(r'\((\d+) GiB', line).group(1)), ln))
+ln, line = line_of(r'\(112 GiB\)')
+platform.append(('par_coord_cap_gib', int(re.search(r'\((\d+) GiB\)', line).group(1)), ln))
+packed_spec = json.loads((EVIDENCE / 'pack-wide-dist-spec.json').read_text())
+first_packed = json.loads((EVIDENCE / 'pack-wide-dist-1024-result.json').read_text())
+platform.append(('pack_coord_cache_gib', first_packed['phases'][0]['coordinator_cache_bytes'] / 2**30, 1))
+platform.append(('pack_coord_cap_gib', packed_spec['host_setup']['coordinator_page_cache_bytes'] / 2**30, 1))
+platform.append(('pack_owner_cap_gib', packed_spec['host_setup']['owner_page_cache_bytes'] / 2**30, 1))
+native_spec = json.loads((EVIDENCE / 'pack-wide-native-spec.json').read_text())
+platform.append(('pack_native_cap_gib', native_spec['host_setup']['twin_page_cache_bytes'] / 2**30, 1))
+write('platform.csv', ['metric', 'value'], [(ln, metric, val) for metric, val, ln in platform])
+
 manifest = {
     'inputs': {
         'evidence/RESULTS.md': {'sha256': digest(FAIR), 'lines': len(fair)},
@@ -821,6 +971,15 @@ manifest = {
         'evidence/pack-dist-comparison.csv': {'sha256': digest(EVIDENCE / 'pack-dist-comparison.csv')},
         'evidence/pack-dist-report.json': {'sha256': digest(EVIDENCE / 'pack-dist-report.json')},
         'evidence/pack-dist-case-checkpoint.json': {'sha256': digest(EVIDENCE / 'pack-dist-case-checkpoint.json')},
+        'evidence/pack-wide-dist-comparison.csv': {'sha256': digest(EVIDENCE / 'pack-wide-dist-comparison.csv')},
+        'evidence/pack-wide-native-comparison.csv': {'sha256': digest(EVIDENCE / 'pack-wide-native-comparison.csv')},
+        'evidence/pack-wide-dist-report.json': {'sha256': digest(EVIDENCE / 'pack-wide-dist-report.json')},
+        'evidence/pack-wide-native-report.json': {'sha256': digest(EVIDENCE / 'pack-wide-native-report.json')},
+        'evidence/pack-wide-dist-matrix.json': {'sha256': digest(EVIDENCE / 'pack-wide-dist-matrix.json')},
+        'evidence/pack-wide-native-matrix.json': {'sha256': digest(EVIDENCE / 'pack-wide-native-matrix.json')},
+        'evidence/pack-wide-dist-spec.json': {'sha256': digest(EVIDENCE / 'pack-wide-dist-spec.json')},
+        'evidence/pack-wide-native-spec.json': {'sha256': digest(EVIDENCE / 'pack-wide-native-spec.json')},
+        **packed_inputs,
     },
     'outputs': {p.name: {'sha256': digest(p)} for p in sorted(DATA.glob('*.csv'))},
     'totals': totals,

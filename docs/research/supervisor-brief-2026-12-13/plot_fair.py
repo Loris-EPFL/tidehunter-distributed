@@ -80,7 +80,7 @@ lat = rows('q1-latency.csv')
 gap = rows('gap-decomposition.csv')
 floors = rows('gcp-floors.csv')
 trace = rows('gcp-trace.csv')
-fig, axes = plt.subplots(2, 2, figsize=(7.15, 5.8), layout='constrained')
+fig, axes = plt.subplots(2, 2, figsize=(7.15, 5.2), layout='constrained')
 ax = axes[0, 0]
 sizes = [64, 512, 1024, 8192]
 labels = ['64 B', '512 B', '1 KiB', '8 KiB']
@@ -211,12 +211,61 @@ save(fig, 'service.pdf', {
     'data/gcp-poll-diag1.csv': hash_file(DATA / 'gcp-poll-diag1.csv')})
 
 # ================================================================ concurrency
+pw = rows('packed-wide-pairs.csv')
 q2r = rows('gcp-q2-3r.csv')
 q2f = rows('q2-read.csv')
-q5 = rows('q5.csv')
-own = rows('owner-q1.csv')
-fig, axes = plt.subplots(2, 2, figsize=(7.15, 5.4), layout='constrained')
+SIZE_COLORS = {1024: '#1f5fa9', 4096: '#2a9d8f', 16384: '#c44e7a'}
+SIZE_LABELS = {1024: '1 KiB', 4096: '4 KiB', 16384: '16 KiB'}
+fig, axes = plt.subplots(2, 2, figsize=(7.15, 4.7), layout='constrained')
+
 ax = axes[0, 0]
+for size in (1024, 4096, 16384):
+    sel = sorted([r for r in pw if int(r['value_size']) == size and r['workload'].startswith('read-')],
+                 key=lambda r: int(r['callers']))
+    xs = [int(r['callers']) for r in sel]
+    color = SIZE_COLORS[size]
+    ax.plot(xs, [f(r, 'dist_ops_per_second') for r in sel], marker='o', ms=3.2,
+            lw=1.2, color=color, label=SIZE_LABELS[size])
+    ax.plot(xs, [f(r, 'nat_ops_per_second') for r in sel], marker='o', ms=2.9,
+            lw=1.0, ls='--', color=color, mfc='white')
+ax.set_xscale('log', base=2); ax.set_yscale('log')
+ax.set_xticks([1, 4, 8, 16]); ax.set_xticklabels(['1', '4', '8', '16'])
+ax.xaxis.set_minor_locator(NullLocator()); ax.xaxis.set_major_formatter(ScalarFormatter())
+ax.set_ylim(1.1e4, 5e5)
+ax.set_yticks([2e4, 5e4, 1e5, 2e5, 5e5])
+ax.yaxis.set_major_locator(FixedLocator([2e4, 5e4, 1e5, 2e5, 5e5]))
+ax.yaxis.set_minor_locator(NullLocator())
+ax.yaxis.set_major_formatter(FuncFormatter(yfmt))
+ax.set_xlabel('Callers'); ax.set_ylabel('ops/s, log')
+ax.set_title('(a) Packed round reads', fontsize=9)
+ax.legend(frameon=False, loc='upper left', ncol=1, fontsize=7.0)
+ax.text(0.98, 0.05, 'solid: fleet, dashed: native', transform=ax.transAxes,
+        ha='right', fontsize=7.0, color='#555555')
+
+ax = axes[0, 1]
+for arm, col, color, label in (('dist_ops_per_second', 'dist_p50_us', DIST[1], 'fleet p50'),
+                               ('dist_ops_per_second', 'dist_p99_us', '#c44e7a', 'fleet p99'),
+                               ('nat_ops_per_second', 'nat_p50_us', NATIVE, 'native p50'),
+                               ('nat_ops_per_second', 'nat_p99_us', '#888888', 'native p99')):
+    sel = sorted([r for r in pw if int(r['value_size']) == 1024 and r['workload'].startswith('read-')],
+                 key=lambda r: int(r['callers']))
+    xs = [int(r['callers']) for r in sel]
+    ls = '-' if 'p50' in label else '--'
+    ax.plot(xs, [f(r, col) for r in sel], marker='o', ms=3.0, lw=1.1,
+            ls=ls, color=color, label=label)
+ax.set_xscale('log', base=2); ax.set_yscale('log')
+ax.set_xticks([1, 4, 8, 16]); ax.set_xticklabels(['1', '4', '8', '16'])
+ax.xaxis.set_minor_locator(NullLocator()); ax.xaxis.set_major_formatter(ScalarFormatter())
+ax.set_ylim(25, 320)
+ax.set_yticks([30, 50, 100, 200, 300])
+ax.yaxis.set_major_locator(FixedLocator([30, 50, 100, 200, 300]))
+ax.yaxis.set_minor_locator(NullLocator())
+ax.yaxis.set_major_formatter(FuncFormatter(yfmt))
+ax.set_xlabel('Callers'); ax.set_ylabel('API latency ($\\mu$s), log')
+ax.set_title('(b) 1 KiB read latency', fontsize=9)
+ax.legend(frameon=False, loc='upper left', ncol=2, fontsize=7.0)
+
+ax = axes[1, 0]
 bars = [
     ('read 1o', find1(q2r, cell='read 1 KiB, 1 owner', offered=800000)),
     ('read 5o', find1(q2r, cell='read 1 KiB, 5 owners', offered=800000)),
@@ -237,11 +286,11 @@ ax.set_ylim(7e4, 2.2e6)
 ax.set_xticks(xs)
 ax.set_xticklabels([b[0] for b in bars], fontsize=7.4)
 ax.set_ylabel('Calls/s, log')
-ax.set_title('(a) 16 in flight, 800k offered/s', fontsize=9)
+ax.set_title('(c) Fair: 16 in flight, 800k offered/s', fontsize=9)
 for x, v in zip(xs, vals):
     ax.text(x, v * 1.18, yfmt(v), ha='center', fontsize=7.0)
 
-ax = axes[0, 1]
+ax = axes[1, 1]
 for label, key, val, col, color, marker in (
         ('native', 'native_arm', 'o1', 'native_ok', NATIVE, 'o'),
         ('dist. 1 owner', 'dist_window', 'W1', 'dist_ok', DIST[1], 's'),
@@ -254,257 +303,313 @@ ax.set_xscale('log'); ax.set_yscale('log')
 ax.set_ylim(5e3, 2.5e5)
 ax.set_xlabel('Offered reads/s')
 ax.set_ylabel('Completed reads/s, log')
-ax.set_title('(b) One-shard open loop', fontsize=9)
-ax.legend(frameon=False, loc='upper left', fontsize=7.2)
-
-ax = axes[1, 0]
-for batch, label, ls in ((32, '32', '-'), (256, '256', '--')):
-    sel = [r for r in q5 if r['batch'] == str(batch)]
-    xs = [int(r['c']) for r in sel]
-    ax.plot(xs, [f(r, 'native_batches_s') for r in sel], marker='o', ms=3.2, lw=1.2,
-            color=NATIVE, ls=ls, label='native ' + label)
-    ax.plot(xs, [f(r, 'w1_batches_s') for r in sel], marker='s', ms=3.2, lw=1.2,
-            color=DIST[1], ls=ls, label='dist. ' + label)
-ax.set_xscale('log', base=2); ax.set_yscale('log')
-ax.set_xticks([1, 4, 8, 16]); ax.set_xticklabels(['1', '4', '8', '16'])
-ax.set_ylim(1.1e3, 8e4)
-ax.set_xlabel('Callers')
-ax.set_ylabel('Batches/s, log')
-ax.set_title('(c) Batch throughput, 1 owner', fontsize=9)
-ax.legend(frameon=False, ncol=2, fontsize=7.0, loc='upper left')
-
-ax = axes[1, 1]
-for work, label, color, marker in (
-        ('read-uniform', 'read 1 KiB', DIST[1], 'o'),
-        ('get_many-32', 'get_many-32', DIST[5], 's'),
-        ('put-new', 'put 1 KiB', NATIVE, '^')):
-    r = find1(own, b=1024, workload=work)
-    ax.plot([1, 2, 5], [1.0, f(r, 'w2_w1'), f(r, 'w3_w1')],
-            marker=marker, ms=3.4, lw=1.2, color=color, label=label)
-ax.axhline(1.0, color='#999999', lw=.8, ls=':')
-ax.set_xscale('log')
-ax.set_xticks([1, 2, 5]); ax.set_xticklabels(['1', '2', '5'])
-ax.xaxis.set_major_locator(FixedLocator([1, 2, 5]))
-ax.xaxis.set_major_formatter(ScalarFormatter())
-ax.xaxis.set_minor_locator(NullLocator())
-ax.set_ylim(0.78, 2.35)
-ax.set_xlabel('Owners')
-ax.set_ylabel('Rate relative to 1 owner')
-ax.set_title('(d) Owner scaling, 1 KiB c1', fontsize=9)
+ax.set_title('(d) Fair: one-shard open loop', fontsize=9)
 ax.legend(frameon=False, loc='upper left', fontsize=7.2)
 save(fig, 'concurrency.pdf', {
+    'data/packed-wide-pairs.csv': hash_file(DATA / 'packed-wide-pairs.csv'),
     'data/gcp-q2-3r.csv': hash_file(DATA / 'gcp-q2-3r.csv'),
-    'data/q2-read.csv': hash_file(DATA / 'q2-read.csv'),
-    'data/q5.csv': hash_file(DATA / 'q5.csv'),
-    'data/owner-q1.csv': hash_file(DATA / 'owner-q1.csv')})
+    'data/q2-read.csv': hash_file(DATA / 'q2-read.csv')})
 
 # =================================================================== parallel
 l1 = rows('par-load-1k.csv')
-l64 = rows('par-load-64k.csv')
-p1 = rows('par-lat-1k.csv')
-p64 = rows('par-lat-64k.csv')
-foot = rows('par-footprint.csv')[0]
+fig, axes = plt.subplots(2, 2, figsize=(7.15, 4.7), layout='constrained')
 
-BACKENDS = [('dist', 'fleet (1+5)', DIST[1], 's'),
-            ('nat16', 'native -16', NATIVE, 'o'),
-            ('nat48', 'native -48', D48, '^')]
-LOAD_COLS = {'dist': 'dist', 'nat16': 'nat16', 'nat48': 'nat48'}
-LAT_COLS = {'dist': 'dist_p99', 'nat16': 'n16_p99', 'nat48': 'n48_p99'}
-WORKLOADS = [('read', '-'), ('overwrite', '--')]
-
-
-def group(table, base):
-    return [r for r in table
-            if r['workload'] == base or r['workload'].startswith(base + '-r')]
-
-
-def draw_loads(ax, table, cols, bases_by_work, mode):
-    for work, ls in WORKLOADS:
-        for key, label, color, marker in BACKENDS:
-            col = cols[key]
-            by_c = {}
-            for base in bases_by_work[work]:
-                vals = [f(r, col) for r in group(table, base)]
-                if not vals:
-                    continue
-                c = int(group(table, base)[0]['c'])
-                by_c[c] = (sum(vals) / len(vals), min(vals), max(vals))
-            if not by_c:
-                continue
-            xs = sorted(by_c)
-            ys = [by_c[c][0] for c in xs]
-            lo = [by_c[c][0] - by_c[c][1] for c in xs]
-            hi = [by_c[c][2] - by_c[c][0] for c in xs]
-            if any(lo) or any(hi):
-                ax.errorbar(xs, ys, yerr=[lo, hi], marker=marker, ms=3.2,
-                            lw=1.1, ls=ls, color=color, capsize=1.6,
-                            elinewidth=.7, label=None)
-            else:
-                ax.plot(xs, ys, marker=marker, ms=3.2, lw=1.1, ls=ls,
-                        color=color, label=None)
-
-
-bases1 = {'read': ['read-c1', 'read-c4', 'read-c16', 'read-c64', 'read-c256'],
-          'overwrite': ['write-c1', 'write-c16', 'write-c64']}
-bases64 = {'read': ['read-c1', 'read-c16', 'read-c64', 'read-c256'],
-           'overwrite': ['write-c1', 'write-c64']}
-fig, axes = plt.subplots(2, 2, figsize=(7.15, 5.8), layout='constrained')
-panels = [
-    (axes[0, 0], l1, LOAD_COLS, bases1, '(a) 1 KiB throughput', 'ops/s', (3e3, 6e6),
-     [5e3, 1e4, 5e4, 1e5, 5e5, 1e6, 5e6]),
-    (axes[0, 1], l64, LOAD_COLS, bases64, '(b) 64 KiB throughput', 'ops/s', (3e3, 6e6),
-     [5e3, 1e4, 5e4, 1e5, 5e5, 1e6, 5e6]),
-    (axes[1, 0], p1, LAT_COLS, bases1, '(c) 1 KiB API p99', 'API p99 ($\\mu$s)', (18, 1.2e5),
-     [10, 100, 1e3, 1e4, 1e5]),
-    (axes[1, 1], p64, LAT_COLS, bases64, '(d) 64 KiB API p99', 'API p99 ($\\mu$s)', (18, 1.2e5),
-     [10, 100, 1e3, 1e4, 1e5]),
-]
-for ax, table, cols, bases, title, ylabel, ylim, yticks in panels:
-    draw_loads(ax, table, cols, bases, title)
-    ax.set_xscale('log', base=2)
-    ax.set_yscale('log')
-    ax.set_xlim(0.8, 320)
-    ax.set_ylim(*ylim)
-    ax.set_xticks([1, 4, 16, 64, 256])
-    ax.set_xticklabels(['1', '4', '16', '64', '256'])
-    ax.xaxis.set_minor_locator(NullLocator())
-    ax.xaxis.set_major_formatter(ScalarFormatter())
-    ax.yaxis.set_major_locator(FixedLocator(yticks))
-    ax.yaxis.set_minor_locator(NullLocator())
-    ax.yaxis.set_major_formatter(FuncFormatter(yfmt))
-    ax.set_ylabel(ylabel)
-    ax.set_xlabel('Callers', labelpad=1)
-    ax.set_title(title, fontsize=9)
-handles = [Line2D([], [], color=c, marker=m, ms=3.6, lw=1.2, label=l)
-           for _, l, c, m in BACKENDS]
-handles += [Line2D([], [], color='#555555', ls='-', lw=1.1, label='read'),
-            Line2D([], [], color='#555555', ls='--', lw=1.1, label='overwrite')]
-fig.legend(handles=handles, loc='outside upper center', ncol=5,
-           frameon=False, fontsize=7.2)
-save(fig, 'parallel.pdf', {
-    'data/par-load-1k.csv': hash_file(DATA / 'par-load-1k.csv'),
-    'data/par-load-64k.csv': hash_file(DATA / 'par-load-64k.csv'),
-    'data/par-lat-1k.csv': hash_file(DATA / 'par-lat-1k.csv'),
-    'data/par-lat-64k.csv': hash_file(DATA / 'par-lat-64k.csv')})
-
-# owner footprint and cache residency
-fig, axes = plt.subplots(1, 2, figsize=(7.15, 2.9), layout='constrained',
-                         gridspec_kw={'width_ratios': [1.35, 1]})
-ax = axes[0]
-vals = [f(foot, 'values_gb'), f(foot, 'owner_total_gb'), f(foot, 'owner_cap_gb')]
-names = ['value payload', '4 KiB-padded footprint', 'owner cache cap']
-colors = [DIST[1], '#c0392b', '#7f8c8d']
-ys = [2, 1, 0]
-ax.barh(ys, vals, color=colors, height=.52)
-for y, v in zip(ys, vals):
-    ax.text(v + 2.5, y, '%.1f GB' % v, va='center', fontsize=7.0)
-ax.set_yticks(ys)
-ax.set_yticklabels(names, fontsize=7.2)
-ax.set_xlim(0, 305)
-ax.set_xlabel('GB per owner (1 KiB, c64)')
-ax.set_title('(a) Per-owner footprint', fontsize=9)
-
-ax = axes[1]
-total = f(foot, 'owner_total_gb')
-resident = f(foot, 'owner_cap_gb')
-pct = f(foot, 'fits_pct')
-missing = total - resident
-ax.barh([0], [resident], color=DIST[1], height=.42)
-ax.barh([0], [missing], left=[resident], color='#c0392b', height=.42)
-ax.text(resident / 2, 0, '%.0f%% (%.1f GB)' % (pct, resident), color='white',
-        ha='center', va='center', fontsize=7.2)
-ax.text(resident + missing / 2, 0, '%.0f%% (%.1f GB)' % (100 - pct, missing),
-        color='white', ha='center', va='center', fontsize=7.2)
-ax.text(0.5, 0.84, 'uniform cap miss %.2f; device miss %.2f' %
-        (f(foot, 'cap_miss'), f(foot, 'device_miss')),
-        transform=ax.transAxes, ha='center', fontsize=7.2)
-ax.set_xlim(0, total)
-ax.set_ylim(-0.55, 1.0)
-ax.set_yticks([])
-ax.set_xlabel('GB per owner (c64)')
-ax.set_title('(b) Owner cache residency', fontsize=9)
-save(fig, 'footprint.pdf', {
-    'data/par-footprint.csv': hash_file(DATA / 'par-footprint.csv')})
-
-# =================================================================== packing
-pdr = {r['workload']: r for r in rows('pack-dist.csv')}
-fig, axes = plt.subplots(1, 3, figsize=(7.15, 2.85), layout='constrained',
-                         gridspec_kw={'width_ratios': [1.55, 1, 1]})
-ax = axes[0]
-for col, label, color, marker in (
-        ('dist', 'fleet (1+5), unpacked', DIST[1], 's'),
-        ('nat16', 'native -16', NATIVE, 'o'),
-        ('nat48', 'native -48', D48, '^')):
-    by_c = {}
-    for base in ('read-c1', 'read-c4', 'read-c16', 'read-c64', 'read-c256'):
-        vals = [f(r, col) for r in group(l1, base)]
-        if not vals:
-            continue
-        by_c[int(group(l1, base)[0]['c'])] = sum(vals) / len(vals)
-    xs = sorted(by_c)
-    ax.plot(xs, [by_c[c] for c in xs], marker=marker, ms=3.0, lw=1.0,
-            color=color, label=label)
-p16, p64 = pdr['read-c16'], pdr['read-c64']
-ax.plot([16, 64], [f(p16, 'ops_per_second'), f(p64, 'ops_per_second')],
-        marker='*', ms=8.0, lw=1.2, ls=':', color='#c0392b',
-        label='fleet (1+5), packed')
-for w in ('read-c16-cacheoff', 'read-c64-cacheoff'):
-    r = pdr[w]
-    ax.plot([int(r['callers'])], [f(r, 'ops_per_second')], marker='*', ms=7.0,
-            mfc='white', mec='#c0392b', mew=1.0, ls='')
-unp16 = next(f(r, 'dist') for r in l1 if r['workload'] == 'read-c16')
-unp64 = next(f(r, 'dist') for r in l1 if r['workload'] == 'read-c64')
-ax.annotate('%.1fx' % (f(p16, 'ops_per_second') / unp16),
-            xy=(16, f(p16, 'ops_per_second')), xytext=(9.0, 4.4e5),
-            fontsize=7.2, arrowprops=dict(arrowstyle='-', lw=.5, color='#555555'))
-ax.annotate('%.1fx' % (f(p64, 'ops_per_second') / unp64),
-            xy=(64, f(p64, 'ops_per_second')), xytext=(110, 4.4e5),
-            fontsize=7.2, arrowprops=dict(arrowstyle='-', lw=.5, color='#555555'))
-ax.set_xscale('log', base=2)
-ax.set_yscale('log')
-ax.set_xlim(0.8, 320)
-ax.set_ylim(3e3, 6e6)
-ax.set_xticks([1, 4, 16, 64, 256])
-ax.set_xticklabels(['1', '4', '16', '64', '256'])
-ax.xaxis.set_minor_locator(NullLocator())
-ax.xaxis.set_major_formatter(ScalarFormatter())
-ax.yaxis.set_major_locator(FixedLocator([5e3, 1e4, 5e4, 1e5, 5e5, 1e6, 5e6]))
+ax = axes[0, 0]
+sel = sorted([r for r in pw if int(r['value_size']) == 1024 and r['workload'].startswith('read-')],
+             key=lambda r: int(r['callers']))
+xs = [int(r['callers']) for r in sel]
+ax.plot(xs, [f(r, 'dist_ops_per_second') for r in sel], marker='s', ms=3.4, lw=1.2,
+        color=DIST[1], label='packed fleet (1+5)')
+ax.plot(xs, [f(r, 'nat_ops_per_second') for r in sel], marker='o', ms=3.4, lw=1.2,
+        color=NATIVE, label='native -16')
+ax.plot([1, 4, 16], [f(find1(l1, workload='read-c1'), 'nat48'),
+                     f(find1(l1, workload='read-c4'), 'nat48'),
+                     f(find1(l1, workload='read-c16'), 'nat48')],
+        marker='^', ms=4.2, lw=1.0, ls='-', color=D48,
+        label='native -48 (350 GiB cache)')
+ax.set_xscale('log', base=2); ax.set_yscale('log')
+ax.set_xlim(0.8, 20); ax.set_ylim(1.2e4, 1.8e6)
+ax.set_xticks([1, 4, 16]); ax.set_xticklabels(['1', '4', '16'])
+ax.xaxis.set_minor_locator(NullLocator()); ax.xaxis.set_major_formatter(ScalarFormatter())
+ax.set_yticks([2e4, 5e4, 1e5, 2e5, 5e5, 1e6])
+ax.yaxis.set_major_locator(FixedLocator([2e4, 5e4, 1e5, 2e5, 5e5, 1e6]))
 ax.yaxis.set_minor_locator(NullLocator())
 ax.yaxis.set_major_formatter(FuncFormatter(yfmt))
-ax.set_ylabel('ops/s')
-ax.set_xlabel('Callers', labelpad=1)
-ax.set_title('(a) 1 KiB read throughput', fontsize=9)
-ax.legend(frameon=False, loc='lower right', fontsize=7.2)
+ax.set_xlabel('Callers'); ax.set_ylabel('Reads/s, log')
+ax.set_title('(a) 1 KiB reads across hosts', fontsize=9)
+ax.legend(frameon=False, loc='upper left', fontsize=7.0)
+
+ax = axes[0, 1]
+for size in (1024, 4096, 16384):
+    sel = sorted([r for r in pw if int(r['value_size']) == size and r['workload'].startswith('read-')],
+                 key=lambda r: int(r['callers']))
+    ax.plot([int(r['callers']) for r in sel], [f(r, 'ratio') for r in sel],
+            marker='o', ms=3.2, lw=1.2, color=SIZE_COLORS[size],
+            label=SIZE_LABELS[size])
+ax.axhline(1.0, color='#777777', lw=.8, ls=':')
+ax.set_xscale('log', base=2)
+ax.set_xticks([1, 4, 8, 16]); ax.set_xticklabels(['1', '4', '8', '16'])
+ax.xaxis.set_minor_locator(NullLocator()); ax.xaxis.set_major_formatter(ScalarFormatter())
+ax.set_ylim(0.9, 2.0)
+ax.set_xlabel('Callers'); ax.set_ylabel('Fleet / native -16')
+ax.set_title('(b) Read speedup over equal host', fontsize=9)
+ax.legend(frameon=False, loc='upper left', fontsize=7.0)
+
+ax = axes[1, 0]
+width = 0.34
+for j, (size, label) in enumerate(((1024, '1 KiB'), (4096, '4 KiB'), (16384, '16 KiB'))):
+    d = find1(pw, value_size=size, workload='write-c16')
+    xs = [j * 2 - width / 2, j * 2 + width / 2]
+    ax.bar(xs, [f(d, 'dist_ops_per_second'), f(d, 'nat_ops_per_second')],
+           width=width, color=[DIST[1], NATIVE])
+ax.set_yscale('log')
+ax.set_ylim(4e4, 1.1e6)
+ax.set_xticks([0, 2, 4])
+ax.set_xticklabels(['1 KiB', '4 KiB', '16 KiB'])
+ax.set_ylabel('Overwrites/s, log')
+ax.set_title('(c) c16 overwrites', fontsize=9)
+ax.yaxis.set_major_locator(FixedLocator([5e4, 1e5, 2e5, 5e5, 1e6]))
+ax.yaxis.set_minor_locator(NullLocator())
+ax.yaxis.set_major_formatter(FuncFormatter(yfmt))
+ax.text(0.02, 0.96, 'blue: fleet, dark: native -16', transform=ax.transAxes,
+        ha='left', va='top', fontsize=7.0, color='#555555')
+
+ax = axes[1, 1]
+for j, (size, label) in enumerate(((1024, '1 KiB'), (4096, '4 KiB'), (16384, '16 KiB'))):
+    d = find1(pw, value_size=size, workload='mix50-c16')
+    xs = [j * 2 - width / 2, j * 2 + width / 2]
+    ax.bar(xs, [f(d, 'dist_ops_per_second'), f(d, 'nat_ops_per_second')],
+           width=width, color=[DIST[1], NATIVE])
+ax.set_yscale('log')
+ax.set_ylim(4e4, 1.1e6)
+ax.set_xticks([0, 2, 4])
+ax.set_xticklabels(['1 KiB', '4 KiB', '16 KiB'])
+ax.set_ylabel('Mixed ops/s, log')
+ax.set_title('(d) c16 mix50', fontsize=9)
+ax.yaxis.set_major_locator(FixedLocator([5e4, 1e5, 2e5, 5e5, 1e6]))
+ax.yaxis.set_minor_locator(NullLocator())
+ax.yaxis.set_major_formatter(FuncFormatter(yfmt))
+save(fig, 'parallel.pdf', {
+    'data/packed-wide-pairs.csv': hash_file(DATA / 'packed-wide-pairs.csv'),
+    'data/par-load-1k.csv': hash_file(DATA / 'par-load-1k.csv')})
+
+# =================================================================== packing
+q1p = {'64 B off': 64.0, '64 B pack': 3.75, '1 KiB off': 4.0, '1 KiB pack': 1.17}
+for row in rows('pack.csv'):
+    if row['cell'] == 'Q1 put 64 B':
+        q1p['64 B ' + ('off' if row['arm'] == 'off' else 'pack')] = f(row, 'lease_amp')
+    if row['cell'] == 'Q1 put 1 KiB':
+        q1p['1 KiB ' + ('off' if row['arm'] == 'off' else 'pack')] = f(row, 'lease_amp')
+fig, axes = plt.subplots(2, 2, figsize=(7.15, 4.6), layout='constrained')
+
+ax = axes[0, 0]
+names = ['64 B off', '64 B pack', '1 KiB off', '1 KiB pack']
+vals = [q1p[n] for n in names]
+colors = ['#c0392b', DIST[1], '#c0392b', DIST[1]]
+ax.bar(range(4), vals, color=colors, width=.62)
+for x, v in enumerate(vals):
+    ax.text(x, v * 1.15, '%.2f' % v, ha='center', fontsize=7.0)
+ax.set_yscale('log')
+ax.set_ylim(1, 110)
+ax.set_xticks(range(4)); ax.set_xticklabels(['64 B\noff', '64 B\npack', '1 KiB\noff', '1 KiB\npack'])
+ax.set_ylabel('Leased bytes per value byte, log')
+ax.set_title('(a) Small-value lease amplification', fontsize=9)
+
+ax = axes[0, 1]
+foot = rows('par-footprint.csv')[0]
+p1k = find1(pw, value_size=1024, workload='read-c16')
+vals = [f(foot, 'owner_total_gb'), f(p1k, 'dist_residency_gb'), f(foot, 'owner_cap_gb')]
+ax.bar(range(3), vals, color=['#c0392b', DIST[1], '#7f8c8d'], width=.6)
+for x, v in enumerate(vals):
+    ax.text(x, v + 4, '%.1f GB' % v, ha='center', fontsize=7.0)
+ax.set_xticks(range(3)); ax.set_xticklabels(['unpacked\nfootprint', 'packed\nresidency', 'owner\ncap'])
+ax.set_ylabel('GB per owner (1 KiB)')
+ax.set_ylim(0, 285)
+ax.set_title('(b) Owner footprint and residency', fontsize=9)
+ax.text(0.5, 0.93, 'unpacked fits %.0f%%; packed hit %.3f' %
+        (f(foot, 'fits_pct'), f(p1k, 'dist_hit')),
+        transform=ax.transAxes, ha='center', fontsize=7.0)
+
+ax = axes[1, 0]
+u = next(r for r in rows('packed-wide-pairs.csv') if False) if False else None
+unp = 59582.3
+# recompute unpacked mean from data, never hard-code
+l1 = rows('par-load-1k.csv')
+unp = sum(f(r, 'dist') for r in l1 if r['workload'] in ('read-c16', 'read-c16-r2', 'read-c16-r3')) / 3.0
+vals = [unp, f(p1k, 'dist_ops_per_second'), f(p1k, 'nat_ops_per_second')]
+ax.bar(range(3), vals, color=['#c0392b', DIST[1], NATIVE], width=.6)
+for x, v in enumerate(vals):
+    ax.text(x, v * 1.15, yfmt(v), ha='center', fontsize=7.0)
+ax.set_yscale('log')
+ax.set_ylim(4e4, 6e5)
+ax.set_xticks(range(3)); ax.set_xticklabels(['unpacked\nfleet', 'packed\nfleet', 'native\n-16'])
+ax.set_ylabel('1 KiB reads/s (c16), log')
+ax.set_title('(c) Small-value read throughput', fontsize=9)
+ax.yaxis.set_major_locator(FixedLocator([5e4, 1e5, 2e5, 3e5, 5e5]))
+ax.yaxis.set_minor_locator(NullLocator())
+ax.yaxis.set_major_formatter(FuncFormatter(yfmt))
+ax.annotate('%.1fx' % (vals[1] / vals[0]), xy=(1, vals[1]), xytext=(0.55, 4.4e5),
+            fontsize=7.2, arrowprops=dict(arrowstyle='-', lw=.5, color='#555555'))
+
+ax = axes[1, 1]
+poff = next(r for r in rows('pack.csv') if r['cell'] == 'Q1 put 1 KiB' and r['arm'] == 'off')
+pon = next(r for r in rows('pack.csv') if r['cell'] == 'Q1 put 1 KiB' and r['arm'] == 'pack')
+coff = next(r for r in rows('pack.csv') if r['cell'] == 'Q1 put 64 B' and r['arm'] == 'off')
+con = next(r for r in rows('pack.csv') if r['cell'] == 'Q1 put 64 B' and r['arm'] == 'pack')
+# ops/s is not in pack.csv; use pack-pairs via CSVs? pack.csv has no ops; use q1-rate? Use pack-pairs by window/cell/arm?
+# pack.csv lacks rate; use lease values for Q1 rate from par? Keep 64 B and 1 KiB from numbers via pack-pairs? Simpler: plot lease/peak? Use pack.csv rows api_p99 for rewrite cost.
+vals = [f(coff, 'api_p99'), f(con, 'api_p99'), f(poff, 'api_p99'), f(pon, 'api_p99')]
+ax.bar(range(4), vals, color=['#c0392b', DIST[1], '#c0392b', DIST[1]], width=.62)
+for x, v in enumerate(vals):
+    ax.text(x, v + 1.5, '%.1f' % v, ha='center', fontsize=7.0)
+ax.set_ylim(0, 78)
+ax.set_xticks(range(4)); ax.set_xticklabels(['64 B\noff', '64 B\npack', '1 KiB\noff', '1 KiB\npack'])
+ax.set_ylabel('Put API p99 ($\\mu$s)')
+ax.set_title('(d) One-caller put tail', fontsize=9)
+save(fig, 'packing.pdf', {
+    'data/pack.csv': hash_file(DATA / 'pack.csv'),
+    'data/par-footprint.csv': hash_file(DATA / 'par-footprint.csv'),
+    'data/par-load-1k.csv': hash_file(DATA / 'par-load-1k.csv'),
+    'data/packed-wide-pairs.csv': hash_file(DATA / 'packed-wide-pairs.csv')})
+
+# ===================================================================== writes
+fig, axes = plt.subplots(2, 2, figsize=(7.15, 4.6), layout='constrained')
+
+ax = axes[0, 0]
+width = 0.34
+for j, (size, label) in enumerate(((1024, '1 KiB'), (4096, '4 KiB'), (16384, '16 KiB'))):
+    d = find1(pw, value_size=size, workload='write-c16')
+    ax.bar([j * 2 - width / 2, j * 2 + width / 2],
+           [f(d, 'dist_ops_per_second'), f(d, 'nat_ops_per_second')],
+           width=width, color=[DIST[1], NATIVE])
+ax.set_yscale('log'); ax.set_ylim(4e4, 1.2e6)
+ax.set_xticks([0, 2, 4]); ax.set_xticklabels(['1 KiB', '4 KiB', '16 KiB'])
+ax.set_ylabel('Overwrites/s, log')
+ax.set_title('(a) c16 overwrites', fontsize=9)
+ax.yaxis.set_major_locator(FixedLocator([5e4, 1e5, 2e5, 5e5, 1e6]))
+ax.yaxis.set_minor_locator(NullLocator())
+ax.yaxis.set_major_formatter(FuncFormatter(yfmt))
+ax.text(0.02, 0.96, 'blue: fleet, dark: native -16', transform=ax.transAxes,
+        ha='left', va='top', fontsize=7.0, color='#555555')
+
+ax = axes[0, 1]
+for j, (size, label) in enumerate(((1024, '1 KiB'), (4096, '4 KiB'), (16384, '16 KiB'))):
+    d = find1(pw, value_size=size, workload='mix50-c16')
+    ax.bar([j * 2 - width / 2, j * 2 + width / 2],
+           [f(d, 'dist_ops_per_second'), f(d, 'nat_ops_per_second')],
+           width=width, color=[DIST[1], NATIVE])
+ax.set_yscale('log'); ax.set_ylim(4e4, 1.2e6)
+ax.set_xticks([0, 2, 4]); ax.set_xticklabels(['1 KiB', '4 KiB', '16 KiB'])
+ax.set_ylabel('Mixed ops/s, log')
+ax.set_title('(b) c16 mix50', fontsize=9)
+ax.yaxis.set_major_locator(FixedLocator([5e4, 1e5, 2e5, 5e5, 1e6]))
+ax.yaxis.set_minor_locator(NullLocator())
+ax.yaxis.set_major_formatter(FuncFormatter(yfmt))
+
+ax = axes[1, 0]
+for size in (1024, 4096, 16384):
+    color = SIZE_COLORS[size]
+    for arm, mcol, marker, mfc in (('dist', 'dist_mean_us', 'o', color),
+                                   ('nat', 'nat_mean_us', 's', 'white')):
+        sel = [r for r in pw if int(r['value_size']) == size and
+               (r['workload'].startswith('write-') or r['workload'].startswith('mix50-'))]
+        ax.plot([f(r, mcol) for r in sel],
+                [f(r, arm + '_ops_per_second') for r in sel],
+                marker=marker, ms=3.2, ls='', mfc=mfc, mec=color,
+                mew=0.8, color=color, label=SIZE_LABELS[size] if arm == 'dist' else None)
+for L, ls in ((8, ':'), (16, '--')):
+    w = [7, 25]
+    ax.plot(w, [L * 1e6 / x for x in w], color='#777777', lw=.8, ls=ls)
+    ax.text(7.5, L * 1e6 / 7.5 * 1.04, 'L=%d' % L, va='bottom', fontsize=7.0)
+ax.set_xscale('log'); ax.set_yscale('log')
+ax.set_xlim(7, 320); ax.set_ylim(4e4, 3.2e6)
+ax.set_yticks([5e4, 1e5, 2e5, 5e5, 1e6, 2e6])
+ax.yaxis.set_major_locator(FixedLocator([5e4, 1e5, 2e5, 5e5, 1e6, 2e6]))
+ax.yaxis.set_minor_locator(NullLocator())
+ax.yaxis.set_major_formatter(FuncFormatter(yfmt))
+ax.set_xticks([10, 30, 100, 300]); ax.set_xticklabels(['10', '30', '100', '300'])
+ax.xaxis.set_minor_locator(NullLocator()); ax.xaxis.set_major_formatter(ScalarFormatter())
+ax.set_xlabel('Mean latency per call ($\\mu$s), log')
+ax.set_ylabel('ops/s, log')
+ax.set_title('(c) Little\'s law: $\\lambda = L / W$', fontsize=9)
+ax.legend(frameon=False, loc='upper right', fontsize=7.0)
+
+ax = axes[1, 1]
+lw = {r['metric']: (float(r['value']), r) for r in rows('lease-window.csv')}
+q5r = {r['cell']: r for r in rows('gcp-q5-3r.csv')}
+calls_occ = f(q5r['distributed c16'], 'inflight') / 16.0 * 100.0
+frame_occ = lw['measured_frame_occupancy'][0] / lw['max_inflight_requests'][0] * 100.0
+ax.bar([0, 1], [calls_occ, frame_occ], color=[DIST[1], '#e08a1e'], width=.55)
+ax.text(0, calls_occ + 2.5, '%.1f / 16' % f(q5r['distributed c16'], 'inflight'),
+        ha='center', fontsize=7.2)
+ax.text(1, frame_occ + 2.5, '%.1f / %d' % (lw['measured_frame_occupancy'][0],
+        int(lw['max_inflight_requests'][0])), ha='center', fontsize=7.2)
+ax.set_xticks([0, 1])
+ax.set_xticklabels(['calls in flight\n(c16 closed loop)', 'frames in flight\n(leased window)'])
+ax.set_ylim(0, 112)
+ax.set_ylabel('Occupancy (%)')
+ax.set_title('(d) Blocking callers leave the window idle', fontsize=9)
+save(fig, 'writes.pdf', {
+    'data/packed-wide-pairs.csv': hash_file(DATA / 'packed-wide-pairs.csv'),
+    'data/lease-window.csv': hash_file(DATA / 'lease-window.csv'),
+    'data/gcp-q5-3r.csv': hash_file(DATA / 'gcp-q5-3r.csv')})
+
+# ===================================================================== replay
+q6 = rows('q6.csv')
+q6r = rows('gcp-q6-3r.csv')
+rp = rows('par-replay.csv')
+fig, axes = plt.subplots(1, 2, figsize=(7.15, 2.95), layout='constrained')
+
+ax = axes[0]
+# depth-4 replay: R1b c1/c8, parallel c8/c64, native c8/c16/c32/c64
+by = {}
+for r in rp:
+    if int(r['depth']) == 4:
+        by.setdefault(r['backend'], []).append((int(r['callers']), f(r, 'calls_s')))
+for r in q6r:
+    if 'c1' in r['cell']:
+        c = 1
+        key = 'dist' if 'distributed' in r['cell'] else 'native'
+        by.setdefault(key, []).append((c, f(r, 'calls_mean')))
+# map backend labels
+dist_pts = sorted((c, v) for c, v in by.get('dist 1+5', []) + by.get('dist', []))
+nat_pts = sorted((c, v) for c, v in by.get('native -16', []) + by.get('native', []))
+for pts, color, marker, label in ((dist_pts, DIST[1], 's', 'fleet'),
+                                  (nat_pts, NATIVE, 'o', 'native -16')):
+    xs = [c for c, _ in pts]; ys = [v for _, v in pts]
+    ax.plot(xs, ys, marker=marker, ms=3.4, lw=1.2, color=color, label=label)
+ax.set_xscale('log', base=2); ax.set_yscale('log')
+ax.set_xticks([1, 8, 64]); ax.set_xticklabels(['1', '8', '64'])
+ax.xaxis.set_minor_locator(NullLocator()); ax.xaxis.set_major_formatter(ScalarFormatter())
+ax.set_ylim(2e4, 4e5)
+ax.set_yticks([3e4, 1e5, 3e5])
+ax.yaxis.set_major_locator(FixedLocator([3e4, 1e5, 3e5]))
+ax.yaxis.set_minor_locator(NullLocator())
+ax.yaxis.set_major_formatter(FuncFormatter(yfmt))
+ax.set_xlabel('Callers'); ax.set_ylabel('Replay calls/s, log')
+ax.set_title('(a) Depth-4 replay throughput', fontsize=9)
+ax.legend(frameon=False, loc='upper left', fontsize=7.0)
 
 ax = axes[1]
-vals = [f(foot, 'write_ratio_lo'), f(pdr['write-c64'], 'owner_footprint_bpb')]
-ax.bar([0, 1], vals, color=['#c0392b', DIST[1]], width=.58)
-for x, v in enumerate(vals):
-    ax.text(x, v + .1, '%.2f' % v, ha='center', fontsize=7.2)
-ax.set_xticks([0, 1])
-ax.set_xticklabels(['unpacked', 'packed'])
-ax.set_ylim(0, 3.6)
-ax.set_ylabel('B per value byte')
-ax.set_title('(b) Owner footprint', fontsize=9)
-
-ax = axes[2]
-pct = [f(foot, 'fits_pct'), 100.0]
-ax.bar([0, 1], pct, color=['#c0392b', DIST[1]], width=.58)
-for x, v in enumerate(pct):
-    ax.text(x, v / 2, '%.0f%%' % v, ha='center', va='center',
-            color='white', fontsize=7.5)
-ax.text(1, 108, 'hit %.2f' % f(p16, 'owner_hit_ratio'),
-        ha='center', fontsize=7.0)
-ax.set_xticks([0, 1])
-ax.set_xticklabels(['unpacked', 'packed'])
-ax.set_ylim(0, 122)
-ax.set_xlim(-0.75, 1.75)
-ax.set_ylabel('Resident / hit share (%)')
-ax.set_title('(c) Owner cache residency', fontsize=9)
-save(fig, 'packing.pdf', {
-    'data/pack-dist.csv': hash_file(DATA / 'pack-dist.csv'),
-    'data/par-load-1k.csv': hash_file(DATA / 'par-load-1k.csv'),
-    'data/par-footprint.csv': hash_file(DATA / 'par-footprint.csv')})
+cells = ['c1 distributed', 'c1 native', 'c8 distributed', 'c8 native']
+q6rmap = {r['cell']: r for r in q6r}
+xs = [0, 1, 2, 3]
+p50 = [f(q6rmap[c], 'get_p50') for c in cells]
+p99 = [f(q6rmap[c], 'get_p99') for c in cells]
+ax.bar([x - 0.18 for x in xs], p50, width=.34, color='#4d94d1', label='get p50')
+ax.bar([x + 0.18 for x in xs], p99, width=.34, color='#c44e7a', label='get p99')
+for x, v in zip([x + 0.18 for x in xs], p99):
+    ax.text(x, v * 1.18, '%.0f' % v, ha='center', fontsize=7.0)
+ax.set_yscale('log'); ax.set_ylim(1.5, 1800)
+ax.set_xticks(xs)
+ax.set_xticklabels(['c1\nfleet', 'c1\nnative', 'c8\nfleet', 'c8\nnative'])
+ax.set_ylabel('Get latency ($\\mu$s), log')
+ax.set_title('(b) Get latency, serial and concurrent', fontsize=9)
+ax.legend(frameon=False, loc='upper left', fontsize=7.0)
+save(fig, 'replay.pdf', {
+    'data/q6.csv': hash_file(DATA / 'q6.csv'),
+    'data/gcp-q6-3r.csv': hash_file(DATA / 'gcp-q6-3r.csv'),
+    'data/par-replay.csv': hash_file(DATA / 'par-replay.csv')})
 
 # =============================================================== cross-store
 x1 = rows('cross-1kib.csv')
