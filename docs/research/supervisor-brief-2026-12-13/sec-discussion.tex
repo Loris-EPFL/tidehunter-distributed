@@ -53,7 +53,8 @@ faster on native.
 \textbf{Cross-store position is contract-dependent.} At 1~KiB c16, distributed reads sit between the two
 Valkey deployments and the five slower stores, while native reads lead the field. Distributed writes have the
 lowest write p99 among the distributed stores in the table, under page-cache acknowledgement (the other
-stores acknowledge after fsync or a commit wait); native Tidehunter is single-node (74.4~\us), and Garnet's
+stores acknowledge after fsync or a commit wait); native Tidehunter is single-node
+(\N{x.nat.put_c16.p99}~\us), and Garnet's
 median is the one lower write p50 among those stores. Batch reads trail Valkey and lead the remaining five
 stores. These are not a durability-equivalence
 ranking: the contracts range from page-cache acknowledgement to AOF commit wait and unverified device

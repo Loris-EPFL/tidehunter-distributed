@@ -1550,6 +1550,7 @@ RATIO_OF('rd.par.dist_read1k_c64_vs_nat16', PC,
          '{:.1f}')
 clone('rd.par.dist_read1k_c16_k', 'par.mean_dist_read1k_c16', '{:.1f}', 1e-3)
 clone('rd.par.dist_read1k_c64_k', 'par.mean_dist_read1k_c64', '{:.1f}', 1e-3)
+clone('rd.par.dist_read1k_plateau_k', 'rd.par.dist_read1k_c16_k', '{:.0f}', None)
 clone('rd.par.p50_read1k_c16', 'par.mean_dist_p50_read1k_c16', '{:.0f}', None)
 clone('rd.par.p50_read1k_c64', 'par.mean_dist_p50_read1k_c64', '{:.0f}', None)
 

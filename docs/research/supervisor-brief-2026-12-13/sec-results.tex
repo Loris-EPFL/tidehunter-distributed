@@ -250,9 +250,9 @@ and \N{rd.par.reopen_ratio_64k}$\times$ at 64~KiB (\N{rd.par.reopen_dist_64k} ag
 \N{rd.par.reopen_nat16_64k}~s), with a maximum of \N{rd.par.reopen_max}~s; part of that difference is index
 and WAL work deferred into the measured phase \inference.
 
-\textbf{Why 1~KiB reads plateau.} The 1~KiB distributed read plateaus near 60k ops/s at c16 and c64 and
-falls at c256; the owner hit field rules out a
-cache-bypassing read path. The plateau is a layout result: the 4~KiB block inflates the value payload to a
+\textbf{Why 1~KiB reads plateau.} The 1~KiB distributed read plateaus near
+\N{rd.par.dist_read1k_plateau_k}k ops/s at c16 and c64 and falls at c256. The plateau is a layout result:
+the 4~KiB block inflates the value payload to a
 \N{rd.par.owner_total_gb}~GB owner footprint, while the cache holds only \N{par.fits_pct}\% of it and
 uniform reads miss about 0.6, matching the device miss. The fully cached 64~KiB control bounds the gain
 from packing; it is not native parity \inference.
@@ -460,7 +460,8 @@ runs (10 November 2026 brief, Tables 34/42). Contracts are those recorded for ea
 durability-equivalent. Empty cells were not measured for the current engine. Polled distributed 1~KiB c16
 read is \N{x.diag.read_c16.polled_read_p50}/\N{x.diag.read_c16.polled_read_p99}~\us. Distributed writes have
 the lowest write p99 among the distributed stores in the table, under page-cache acknowledgement (the
-other stores acknowledge after fsync or a commit wait); native Tidehunter is single-node (74.4~\us).}
+other stores acknowledge after fsync or a commit wait); native Tidehunter is single-node
+(\N{x.nat.put_c16.p99}~\us).}
 \label{tab:stores}
 \end{table}
 

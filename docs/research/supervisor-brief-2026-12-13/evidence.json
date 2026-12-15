@@ -10,7 +10,7 @@
         "data/gcp-trace.csv": "19ec8e6bf8de74e8e62cc22d8e3282fc5dc5c54d297fdf3eb828a9a965e0eeee",
         "data/gcp-poll-diag1.csv": "0bfe7de92c99377a96fc2baa6f11f563c5b710221d74cbb6bc473d8e4eb4a19e"
       },
-      "sha256": "2898f34a199bd3d874f5280d7e8705603294bc2ce820282af859bc096fbe7f3b"
+      "sha256": "2df6e5a7e7ec1f6a5158eccf4ec0316d8e6fbd7945d00590193930cd841df461"
     },
     "concurrency.pdf": {
       "min_font_pt": 7.0,
@@ -21,7 +21,7 @@
         "data/q5.csv": "2d0f683fdfe56db86ffafcf1f006088db43babca72488729875bafa503080319",
         "data/owner-q1.csv": "a2536f2121fb4b6763031e9ad8359cce0e651a94421b4753dfc198449b422799"
       },
-      "sha256": "f9e4024e71893c9a19f2efe7634867ef9189c56371a54e706b3e47900ffc4ea4"
+      "sha256": "ceaa85e32d3614f803b46658e511b2c89a202f14b498c9a910c74b02c7816f20"
     },
     "parallel.pdf": {
       "min_font_pt": 7.2,
@@ -32,7 +32,7 @@
         "data/par-lat-1k.csv": "fce850b50df07510c52baa63d71a2e948f9c381dba81c334e24af58b84194c2d",
         "data/par-lat-64k.csv": "fd12e87766bc46060ee73476611631ef28f5091915bc0a85d01d534433bc2a39"
       },
-      "sha256": "4a788ef9bff5af39bd9c47f014898e63e8384a182e71a93800df84150d94a4d6"
+      "sha256": "d910ca6ff591a03b89b74616ee466ae63bfc6318d44c5dd1d9538b359c672fd3"
     },
     "footprint.pdf": {
       "min_font_pt": 7.0,
@@ -40,7 +40,7 @@
       "plotted": {
         "data/par-footprint.csv": "28c217ddcbc06bb85dc6e4f5205b44ad01af88ed2a5e497fd365f9573df58486"
       },
-      "sha256": "3336020d41d79e76006365c63e5bcdca6ad4fd5713b7078c3c4aadbb1631ae83"
+      "sha256": "4b3262e10742f63dc3fbf1a20ec302a4e56579e8e24eded1fcf5ad285c66027e"
     },
     "cross-store.pdf": {
       "min_font_pt": 7.0,
@@ -50,7 +50,7 @@
         "data/cross-diag1.csv": "3444a48115d4f2e4db8d24462feac7be7e5222d0d1ac21dc6f437ef357b91f98",
         "data/cross-native.csv": "77adaf912daf441092e598a54dd146dcbd47e7741d828e9d990e6a17dfa88f8b"
       },
-      "sha256": "f46fbb8e0530b0afdbc2d73201e3ab1a3441c5136e1b8428453aaf811fdad1ae"
+      "sha256": "ce9bb88648facc087a986c81855b88bf3af9a711032d5b81b4912e2db0a30476"
     }
   }
 }

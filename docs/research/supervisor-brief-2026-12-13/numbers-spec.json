@@ -17174,6 +17174,24 @@
       "scale": 0.001
     },
     {
+      "file": "par-cross.csv",
+      "where": {},
+      "where_in": {
+        "workload": [
+          "1 KiB read c16",
+          "1 KiB read c16-r2",
+          "1 KiB read c16-r3"
+        ]
+      },
+      "cols": [
+        "dist"
+      ],
+      "agg": "mean",
+      "fmt": "{:.0f}",
+      "scale": 0.001,
+      "key": "rd.par.dist_read1k_plateau_k"
+    },
+    {
       "file": "par-lat-1k.csv",
       "where": {},
       "where_in": {
