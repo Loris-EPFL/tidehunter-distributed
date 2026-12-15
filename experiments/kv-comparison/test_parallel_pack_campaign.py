@@ -886,8 +886,9 @@ class DeviceReadaheadProfileTest(unittest.TestCase):
                     self.assertNotIn("batch_limits", cell)
 
     def test_readahead_plan_admits_at_measured_spend_under_700_cap(self):
-        # Measured device-tier spend before this follow-up: USD 535.00.
-        document = fair_campaign.plan("device-ra", spent_cents=53500)
+        # Measured device-tier spend before this follow-up: USD 549.75
+        # (the launch budget uses the post-floor measured spend).
+        document = fair_campaign.plan("device-ra", spent_cents=54975)
         self.assertEqual(document["profile"], "device-ra")
         self.assertEqual(document["launch_order"],
                          [device_ra_campaign.DIST, device_ra_campaign.NATIVE])
@@ -911,7 +912,7 @@ class DeviceReadaheadProfileTest(unittest.TestCase):
             self.assertIn(selection, formatted)
         self.assertIn("margin", formatted)
         with self.assertRaisesRegex(ValueError, "no drop order"):
-            fair_campaign.plan("device-ra", spent_cents=53500,
+            fair_campaign.plan("device-ra", spent_cents=54975,
                                forced_drops=("dist-16k",))
 
     def test_readahead_guest_dry_admission_accepts_every_job(self):
