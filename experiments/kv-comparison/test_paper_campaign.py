@@ -421,6 +421,110 @@ class PaperArmGuardTest(unittest.TestCase):
         self.assertGreaterEqual(controller.stop_tide.call_count, 2)
 
 
+    def test_run_case_captures_owner_and_coordinator_journals_before_stop(self):
+        import hashlib
+
+        class _Refused(ValueError):
+            pass
+
+        class _CleanupError(Exception):
+            pass
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            controller = mock.MagicMock()
+            controller.root = root
+            controller.config = {"binary_blake2b512": "x" * 128}
+            controller.active_tide = None
+            controller.active_backend = None
+            controller.shared_tide = None
+            events = []
+
+            def owner_evidence(directory):
+                (directory / "server-proofs").mkdir(exist_ok=True)
+                (directory / "server-proofs" / "failure-0.json").write_text(
+                    '{"journal":{"text":"owner stderr"}}')
+                events.append("owner-evidence")
+                return [{"index": 0, "path": "server-proofs/failure-0.json",
+                         "available": True}]
+
+            def coordinator_evidence(directory, case, since):
+                (directory / "server-proofs").mkdir(exist_ok=True)
+                (directory / "server-proofs" / "failure-coordinator.json").write_text(
+                    '{"host_journal":{"text":"coordinator stderr"}}')
+                events.append("coordinator-evidence")
+                return {"path": "server-proofs/failure-coordinator.json",
+                        "available": True}
+
+            controller.failure_owner_evidence.side_effect = owner_evidence
+            controller.failure_coordinator_evidence.side_effect = coordinator_evidence
+
+            def stop_tide():
+                if controller.active_tide is not None:
+                    events.append("owner-stop")
+                    raise _CleanupError("Tidehunter exact unit cleanup incomplete")
+
+            controller.stop_tide.side_effect = stop_tide
+            api = mock.MagicMock()
+            api.cloud_campaign = mock.MagicMock()
+            api.cloud_campaign.validate_case_job = mock.Mock()
+            api.SafetyError = _Refused
+            api.InfrastructureError = _CleanupError
+            api.dump.side_effect = lambda path, value: Path(path).write_text(json.dumps(value))
+            api.digest.side_effect = lambda path: hashlib.sha256(Path(path).read_bytes()).hexdigest()
+            api.guarded.side_effect = lambda path, root_: Path(path)
+
+            def refuse(ctrl, job, api_):
+                ctrl.active_tide = (job, root / "cases" / job["case_id"], [0])
+                raise _Refused("client died")
+
+            job = {"case_id": "CBPD-refused-r0-abc",
+                   "backend": "tidehunter_nvme_rdma", "selection": paper_campaign.DIST}
+            with mock.patch.object(paper_campaign, "run_paper_case", refuse):
+                with self.assertRaises(_Refused):
+                    paper_campaign.run_case(controller, job, api)
+            self.assertLess(events.index("owner-evidence"), events.index("owner-stop"))
+            self.assertLess(events.index("coordinator-evidence"), events.index("owner-stop"))
+            directory = root / "cases" / job["case_id"]
+            receipt = json.loads((directory / "receipt.json").read_text())
+            self.assertEqual(receipt["failure_owner_evidence"][0]["index"], 0)
+            self.assertEqual(receipt["failure_coordinator_evidence"]["path"],
+                             "server-proofs/failure-coordinator.json")
+            self.assertIn("owner stderr",
+                          (directory / "server-proofs/failure-0.json").read_text())
+            self.assertIn("coordinator stderr",
+                          (directory / "server-proofs/failure-coordinator.json").read_text())
+
+    def test_runner_captures_journals_before_stopping_tide(self):
+        controller = mock.MagicMock()
+        controller.config = {"binary_blake2b512": "x" * 128}
+        controller.remaining.return_value = 1000
+        events = []
+        controller.failure_owner_evidence.side_effect = lambda directory: (
+            events.append("owner-evidence"), [])[1]
+        controller.failure_coordinator_evidence.side_effect = lambda directory, case, since: (
+            events.append("coordinator-evidence"), {})[1]
+        controller.stop_tide.side_effect = lambda: events.append("stop")
+        job = {"case_id": "CBPD-runner-r0-abc", "selection": paper_campaign.DIST,
+               "backend": "tidehunter_nvme_rdma"}
+        paper = {"cycles": 1}
+        with tempfile.TemporaryDirectory() as tmp:
+            directory = Path(tmp) / "cases" / job["case_id"]
+            directory.mkdir(parents=True)
+            with mock.patch.object(paper_campaign, "_prepared_document",
+                                   return_value=(None, {"path": str(directory / "db")})), \
+                 mock.patch.object(paper_campaign, "_client_argv", return_value=[]), \
+                 mock.patch.object(paper_campaign, "_fill_estimate", return_value=1.0), \
+                 mock.patch.object(paper_campaign, "run_phase",
+                                   side_effect=ValueError("fill died")):
+                with self.assertRaises(ValueError):
+                    paper_campaign.run_lifecycle(
+                        controller, job, paper, Path("/bin/true"), directory,
+                        mock.MagicMock())
+        self.assertLess(events.index("owner-evidence"), events.index("stop"))
+        self.assertLess(events.index("coordinator-evidence"), events.index("stop"))
+
+
 class DryRunModelTest(unittest.TestCase):
     def test_every_case_has_a_positive_estimate(self):
         for selection in paper_campaign.SELECTIONS:

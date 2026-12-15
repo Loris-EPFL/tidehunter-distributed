@@ -5985,6 +5985,43 @@ class Controller:
         with ThreadPoolExecutor(max_workers=5) as pool:
             return list(pool.map(capture, sorted(set(indices))))
 
+    def failure_coordinator_evidence(self, directory, case, case_started_utc=None):
+        """Bounded coordinator journal tail for a failed case.
+
+        The coordinator is the host running this controller in the cloud. A
+        bounded host tail plus the client unit journal preserves its stderr
+        even when owner teardown later fails.
+        """
+        if not isinstance(case, str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,160}", case):
+            raise SafetyError("unsafe evidence case identity")
+        name = unit_name(self.config, case, "client")
+        result = {"case_id": case, "unit_name": name,
+                  "capture": "read-only failure-time bounded coordinator journal"}
+        try:
+            result["unit_journal"] = bounded_owner_journal(name)
+        except (OSError, RuntimeError, subprocess.TimeoutExpired) as exc:
+            result["unit_journal"] = {"available": False, "reason": (type(exc).__name__ + ": " + str(exc))[:300]}
+        since = None
+        if isinstance(case_started_utc, str):
+            try:
+                since = (datetime.fromisoformat(case_started_utc.replace("Z", "+00:00"))
+                         .astimezone(timezone.utc).strftime("%Y-%m-%d %H:%M:%S.%f UTC"))
+            except ValueError:
+                since = None
+        for key, extra in (("host_journal", []), ("kernel_journal", ["-k"])):
+            argv = ["journalctl", "--no-pager", *extra, "--lines=512", "--output=short-precise"]
+            if since is not None:
+                argv += ["--since", since]
+            try:
+                result[key] = {**bounded_capture(argv, max_bytes=1048576, timeout=15), "max_lines": 512}
+            except (OSError, RuntimeError, subprocess.TimeoutExpired) as exc:
+                result[key] = {"available": False, "reason": (type(exc).__name__ + ": " + str(exc))[:300]}
+        path = directory / "server-proofs" / "failure-coordinator.json"
+        dump(path, result)
+        return {"path": str(path.relative_to(directory)), "sha256": digest(path),
+                "available": result.get("host_journal", {}).get("available", False),
+                "unit_name": name}
+
     def provider_facts(self, directory):
         """Capture bounded provider facts from the exact owned sessions."""
         if not self.active_tide:
@@ -7608,6 +7645,12 @@ class Controller:
                     receipt["failure_initiator_evidence"] = {"path": path.name, "sha256": digest(path)}
                 except Exception as exc:
                     receipt["failure_initiator_evidence"] = {"available": False, "reason": type(exc).__name__}
+            if failure is not None:
+                try:
+                    receipt["failure_coordinator_evidence"] = self.failure_coordinator_evidence(
+                        directory, job["case_id"], case_started_utc)
+                except Exception as exc:
+                    receipt["failure_coordinator_evidence"] = {"available": False, "reason": type(exc).__name__}
             if failure is not None and self.active_tide:
                 try:
                     receipt["failure_owner_evidence"] = self.failure_owner_evidence(directory)

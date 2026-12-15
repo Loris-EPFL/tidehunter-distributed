@@ -224,6 +224,40 @@ class IdleStopTests(unittest.TestCase):
             self.config, self.owner, self.store, last_activity=900, now=1100),
             'idle_poweroff')
 
+    def test_owner_heartbeat_read_survives_the_coordinator_overwrite(self):
+        beat_key = poweroff.heartbeat_key(self.config)
+
+        class RacingStore(Store):
+            replacement = None
+
+            def head(self, key):
+                meta = super().head(key)
+                if key == beat_key and self.replacement is not None:
+                    replacement, self.replacement = self.replacement, None
+                    self.put(key, replacement)
+                return meta
+
+            def get(self, key, *, generation, max_bytes):
+                if key not in self.items:
+                    raise gcp_api.ApiError(404, 'missing')
+                meta, data = self.items[key]
+                if meta['generation'] != str(generation):
+                    raise gcp_api.ApiError(404, 'generation replaced')
+                if len(data) > max_bytes:
+                    raise ValueError('length')
+                return data
+
+        store = RacingStore()
+        base = {'schema_version': 1, 'run_id': 'bench-test', 'source_sha256': 'a' * 64,
+                'coordinator_id': '1'}
+        store.put(beat_key, encode({**base, 'observed_epoch': 4000}))
+        store.replacement = encode({**base, 'observed_epoch': 4950})
+        # Without the generation-retry the owner saw a missing heartbeat at
+        # now=5000 and its stale local activity (1000) decided idle_poweroff.
+        self.assertEqual(poweroff.heartbeat_epoch(self.config, store), 4950)
+        self.assertEqual(poweroff.evaluate_idle(
+            self.config, self.owner, store, last_activity=1000, now=5000), 'idle_wait')
+
     def test_owner_without_a_heartbeat_starts_from_its_own_activity(self):
         self.assertEqual(poweroff.evaluate_idle(
             self.config, self.owner, self.store, last_activity=950, now=1000),
