@@ -55,6 +55,11 @@ GIB = 1024 ** 3
 OWNER_PAGE_CACHE_BYTES = 16 * GIB
 NATIVE_PAGE_CACHE_BYTES = 80 * GIB
 COORDINATOR_READ_CACHE_BYTES = 0
+# gcp_runtime applies fleet_memory_mib to both server_memory_mib and
+# client_memory_mib. The coordinator host has no hugepage cap and holds the
+# 360 GB dataset index (about 14-17 GB resident at 1 KiB) plus page cache, so
+# it needs the whole host budget rather than the owner cap + 4 GiB.
+DIST_FLEET_MEMORY_MIB = 108 * 1024
 
 # Fill planning rates (entries/s keyed by fleet, value size and packing),
 # page-cache tier. The 4 KiB and 16 KiB distributed rates are the
@@ -276,7 +281,9 @@ def cloud_spec(selection):
     caps = [value for key, value in fleet["host_setup"].items()
             if key.endswith("_page_cache_bytes") and value]
     if caps:
-        spec["fleet_memory_mib"] = (max(caps) + 4 * fair_campaign.GIB) // (1024 ** 2)
+        spec["fleet_memory_mib"] = (
+            DIST_FLEET_MEMORY_MIB if fleet["key"] == "dist"
+            else (max(caps) + 4 * fair_campaign.GIB) // (1024 ** 2))
     if fleet["native"]:
         spec["topology"] = cloud_campaign.NATIVE_TWIN_TOPOLOGY
         spec["native_twin"] = {
@@ -396,7 +403,7 @@ def plan(*, value=None, spent_cents=0):
         "fill_rate_basis": (
             "Device-tier planning rates (page-cache tier): dist 4 KiB 100,000/s "
             "and 16 KiB 60,000/s (parallel-pack-wide planning bounds), 1 KiB "
-            "pack ON 116,299/s (measured trim2) and pack OFF 118,855/s "
+            "pack ON 116,299/s (measured 2026-12-15 pack-ON fill) and pack OFF 118,855/s "
             "(reviewed parallel fill); native 4 KiB 265,251/s and 16 KiB "
             "74,411/s (measured pack set 3) and 1 KiB 739,922/s (reviewed "
             "parallel fill). Reservation hours carry at least 30% margin over "

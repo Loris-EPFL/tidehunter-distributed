@@ -208,6 +208,42 @@ class SelectedBackendRuntimeTests(unittest.TestCase):
                 self.assertEqual(controller['fleet']['server_memory_mib'], memory)
                 self.assertEqual(controller['fleet']['client_memory_mib'], 16384)
 
+    def test_device_tier_dist_coordinator_memory_and_native_cgroup(self):
+        import cloud_package
+        import device_tier_campaign
+        manifest = dict(revision='b'*40, source_sha256='a'*64,
+                        binary_sha256='c'*64, binary_blake2b512='d'*128,
+                        features=[],
+                        files={'source/experiments/kv-comparison/nvme_campaign_owner.py': {}})
+        for selection, expected in (
+                (device_tier_campaign.DIST, 108 * 1024),
+                (device_tier_campaign.NATIVE, 84 * 1024)):
+            spec = device_tier_campaign.cloud_spec(selection)
+            config = dict(package_root='/package', package={'source_revision': 'b'*40},
+                          source_sha256='a'*64, spec=spec, fleet=fleet(),
+                          run_id='bench-'+'1'*16, machine_type='z4m-highmem-16',
+                          bucket='bucket', project_number='1', deadline_utc=deadline())
+            with self.subTest(selection=selection), \
+                    patch.object(Path, 'read_text', return_value=json.dumps(manifest)):
+                controller = runtime._controller_config(config)
+            self.assertEqual(controller['fleet']['client_memory_mib'], expected)
+            self.assertEqual(controller['fleet']['server_memory_mib'], expected)
+        # The owner's hugepage reservation leaves only cap + 4 GiB of normal
+        # memory: MemTotal - (MemTotal - owner_cap - 4 GiB) = 20 GiB.
+        mem_mib = runtime.MACHINE_RAM_MIB['z4m-highmem-16']
+        owner_cap_mib = device_tier_campaign.OWNER_PAGE_CACHE_BYTES // 2**20
+        hugepage_mib = mem_mib - owner_cap_mib - 4 * 1024
+        self.assertGreater(hugepage_mib, 0)
+        self.assertEqual(mem_mib - hugepage_mib, owner_cap_mib + 4 * 1024)
+        self.assertEqual(mem_mib - hugepage_mib, 20 * 1024)
+        # The native arm's host_setup reservation leaves its 80 GiB cap plus the
+        # 4 GiB reserve, and the paper client/engine cgroup is that same 84 GiB.
+        native_cap_mib = device_tier_campaign.NATIVE_PAGE_CACHE_BYTES // 2**20
+        native_hugepage_mib = mem_mib - native_cap_mib - 4 * 1024
+        self.assertEqual(mem_mib - native_hugepage_mib, 84 * 1024)
+        self.assertEqual(device_tier_campaign.cloud_spec(
+            device_tier_campaign.NATIVE)['fleet_memory_mib'], 84 * 1024)
+
     def test_f7_preparation_requires_only_tidehunter_features(self):
         import cloud_package
         import manual_campaign
