@@ -1489,15 +1489,6 @@ PCT('rd.fix.poll_gm_loss', P3,
     SEL({'cell': 'get_many-32, 64 B, c1', 'arm': 'live_poll_queues 4'}, cols=['rate_mean']),
     SEL({'cell': 'get_many-32, 64 B, c1', 'arm': 'interrupt'}, cols=['rate_mean']),
     '{:.0f}')
-PCT('rd.pack.ops_loss_1k', PP,
-    SEL({'cell': 'Q1 1 KiB', 'arm': 'pack', 'window': 'W1'}, cols=['ops_per_s']),
-    SEL({'cell': 'Q1 1 KiB', 'arm': 'off', 'window': 'W1'}, cols=['ops_per_s']),
-    '{:.1f}')
-PCT('rd.pack.ops_loss_w3_1k', PP,
-    SEL({'cell': 'Q1 1 KiB', 'arm': 'pack', 'window': 'W3'}, cols=['ops_per_s']),
-    SEL({'cell': 'Q1 1 KiB', 'arm': 'off', 'window': 'W3'}, cols=['ops_per_s']),
-    '{:.1f}')
-
 # Parallel-regime means over the three 1 KiB read c16/c64 repetitions.
 for point in ('c16', 'c64'):
     wl = ['1 KiB read {}'.format(point)] + \
@@ -2041,6 +2032,9 @@ table('tab-par2.tex',
       par2_rows, 'lrrr')
 
 foot = TABLES['par-footprint.csv'][0]
+dev1k = DEV['dist 1+5, 1 KiB: device/requested']
+dev1k_lo = min(float(dev1k[k]) for k in ('read_c1', 'read_c16', 'read_c64'))
+dev1k_hi = max(float(dev1k[k]) for k in ('read_c1', 'read_c16', 'read_c64'))
 par3_rows = [
     ['Value payload (GB per owner)', num(foot['values_gb'], 1)],
     ['4 KiB-padded footprint (GB per owner)', num(foot['owner_total_gb'], 1)],
@@ -2048,7 +2042,7 @@ par3_rows = [
     ['Fits in owner cache', num(foot['fits_pct'], 0) + r'\%'],
     ['Uniform cap miss', num(foot['cap_miss'], 2)],
     ['Device miss (one 4 KiB read per miss)', num(foot['device_miss'], 2)],
-    ['Device bytes per requested byte (c1--c64)', '2.51--2.52'],
+    ['Device bytes per requested byte (c1--c64)', num(dev1k_lo, 2) + '--' + num(dev1k_hi, 2)],
     ['Device writes per payload byte', num(foot['write_ratio_lo'], 2) + '--' +
      num(foot['write_ratio_hi'], 2)],
     ['Padded space per value', num(foot['kib_per_value'], 1) + ' KiB'],

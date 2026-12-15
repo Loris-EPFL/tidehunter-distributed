@@ -89,7 +89,7 @@ Done:
   extra unplanned 16~KiB native rows outside the reviewed drop set.
 - `build_fair_inputs.py`, `make_tables.py`, `plot_fair.py`, `numbers.tex`/`numbers-spec.json`,
   `tab-*.tex`, `inputs.json`, `main.pdf` and `rendered/p-*.png` are regenerated and consistent.
-- `verify_brief.py` passes (currently 3,587 value checks, 28 pages, 5 figures).
+- `verify_brief.py` passes (currently 3,581 value checks, 28 pages, 5 figures).
 
 Still open:
 - No native 4~KiB pack-on rows exist; the reported native 4~KiB rows are pack off and form the
@@ -98,14 +98,18 @@ Still open:
   would be needed to compare packed distributed against the native pack-off baseline.
 
 Data and code that feed the pack subsection:
-- Evidence: `evidence/CAMPAIGN-LOG.md` (lines 2129--2132 hold the rehearsal footprint), 
+- Evidence: `evidence/CAMPAIGN-LOG.md` (lines 2129--2132 hold the rehearsal footprint),
   `evidence/pack-rehearsal-lifecycle.json`, `evidence/pack-rehearsal-digest.json`,
-  `evidence/pack-dist-1k-fill-phase-rate.jsonl`.
-- Extracted data: `data/pack-rehearsal.csv`, `data/pack-dist-fill.csv`.
-- Builder: `build_fair_inputs.py` block "Pack rehearsal ... and the 1 KiB five-owner fill".
-- Macros: `packrun.*` definitions in `make_tables.py`; values in `numbers.tex` and selectors in
-  `numbers-spec.json`.
-- Text: `sec-results.tex` subsection `\label{sec:packrun}` and table `\label{tab:packrun}`.
+  `evidence/pack-dist-1k-fill-phase-rate.jsonl`, `evidence/pack-dist-report.json`,
+  `evidence/pack-native-comparison.csv`, `evidence/pack-native-report.json`.
+- Extracted data: `data/pack-rehearsal.csv`, `data/pack-dist-fill.csv`,
+  `data/pack-native.csv`.
+- Builder: `build_fair_inputs.py` blocks "Pack rehearsal ... and the 1 KiB five-owner fill" and
+  "Native 4 KiB and 16 KiB pack-off rows".
+- Macros: `packrun.*` and `packnat.*` definitions in `make_tables.py`; values in `numbers.tex`
+  and selectors in `numbers-spec.json`.
+- Text: `sec-results.tex` subsection `\label{sec:packrun}` and tables `\label{tab:packrun}` and
+  `\label{tab:packnative}`.
 
 Rebuild from this directory:
 ```sh

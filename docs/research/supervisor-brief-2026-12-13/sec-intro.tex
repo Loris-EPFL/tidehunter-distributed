@@ -1,27 +1,24 @@
 \section*{Abstract}\label{sec:abstract}
-Tidehunter stores values in an append-only Value WAL and keeps a separate index. Distributing it places
-the index at a coordinator and the Value WALs at storage owners, which serve values over kernel
-NVMe-oF/RDMA. Distribution adds a remote round trip and a 4~KiB read unit but aggregates page-cache
-capacity and write paths; both deployments use equal per-role memory caps and the same page-cache
-acknowledgement contract (no \texttt{fsync}).
+Tidehunter stores values in an append-only Value WAL and keeps a separate index. In the distributed design
+a coordinator holds the index and orders writes, while storage owners hold Value WALs and serve values
+over kernel NVMe-oF/RDMA. We compare both deployments under equal per-role memory caps and the same
+page-cache acknowledgement contract (no \texttt{fsync}).
 
-Four findings follow. (i) At one caller native Tidehunter is \N{rd.q1.read_ratio_min}--\N{rd.q1.read_ratio_max}$\times$
+Four findings follow. (i) At one caller native is \N{rd.q1.read_ratio_min}--\N{rd.q1.read_ratio_max}$\times$
 faster on reads and \N{rd.q1.put_ratio_min}--\N{rd.q1.put_ratio_max}$\times$ on puts; distributed reads take
 \N{rd.q1.dist_read_p50_min}--\N{rd.q1.dist_read_p50_max}~\us\ against
-\N{rd.q1.nat_read_p50_min}--\N{rd.q1.nat_read_p50_max}~\us\ native, with \N{rd.gap.read_cq_5o}~\us\ of a
-\N{rd.gap.read_api_5o}~\us\ mean in the remote 4~KiB block read. (ii) At 16 calls in flight native reaches
-\N{rd.fix.q2_nat_read_800_k}k reads/s against \N{rd.fix.q2_1o_800_k}k at one owner and
+\N{rd.q1.nat_read_p50_min}--\N{rd.q1.nat_read_p50_max}~\us\ native. (ii) At 16 calls in flight native
+reaches \N{rd.fix.q2_nat_read_800_k}k reads/s against \N{rd.fix.q2_1o_800_k}k at one owner and
 \N{rd.fix.q2_5o_800_k}k at five; polling raises scalar reads \N{rd.fix.poll_read_gain}\% but hurts
-\texttt{get\_many} \N{rd.fix.poll_gm_loss}\%, and parallel publication lifts 36-caller puts
-\N{rd.fix.pub_gain}\%. (iii) At 349--360~GB the fleet beats one \texttt{-16} host on five 64~KiB points
-but never per host, while one \texttt{-48} host wins 17 of 19; the 1~KiB read plateaus because the
-4~KiB layout inflates the owner footprint to \N{rd.par.owner_total_gb}~GB for \N{rd.par.values_gb}~GB of
-values, so \N{par.fits_pct}\% fits the \N{rd.par.owner_cap_gb}~GB cache. (iv) Sui replay is
-\N{rd.q6.ratio_min}--\N{rd.q6.ratio_max}$\times$ faster native with serial gets and \N{rd.fix.q6r_c8_ratio}$\times$
-with concurrent dispatch; a five-owner packed fill streams \N{rd.packrun.dist_fill_rate_k}k writes/s, and
-at 1~KiB c16 distributed writes have the lowest p99 under the page-cache contract. Distribution pays for
-large values, data beyond one host's cache and aggregate write bandwidth; it loses for small values and
-serial calls.
+\texttt{get\_many} \N{rd.fix.poll_gm_loss}\%, and publication lifts puts \N{rd.fix.pub_gain}\%. (iii) At
+349--360~GB the fleet beats one \texttt{-16} host on five 64~KiB points but never per host, while one
+\texttt{-48} host wins 17 of 19; the 1~KiB read plateaus because the 4~KiB layout leaves only
+\N{par.fits_pct}\% of a \N{rd.par.owner_total_gb}~GB owner footprint cacheable in a
+\N{rd.par.owner_cap_gb}~GB cache. (iv) Sui replay is \N{rd.q6.ratio_min}--\N{rd.q6.ratio_max}$\times$ faster
+native with serial gets and \N{rd.fix.q6r_c8_ratio}$\times$ with concurrent dispatch; a partial five-owner
+packed fill sustained \N{rd.packrun.dist_fill_rate_k}k writes/s before aborting, and distributed writes
+have the lowest p99 under the page-cache contract. Distribution pays for large values, data beyond one
+host's cache and aggregate write bandwidth; it loses for small values and serial calls.
 
 \section{Introduction}\label{sec:intro}
 Distributed storage usually trades a network round trip for capacity or bandwidth. Whether that trade is

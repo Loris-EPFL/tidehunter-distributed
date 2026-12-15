@@ -16433,68 +16433,6 @@
       "fmt": "{:.0f}"
     },
     {
-      "key": "rd.pack.ops_loss_1k",
-      "file": "pack-pairs.csv",
-      "pct": {
-        "control": {
-          "where": {
-            "cell": "Q1 1 KiB",
-            "arm": "pack",
-            "window": "W1"
-          },
-          "where_in": {},
-          "cols": [
-            "ops_per_s"
-          ],
-          "agg": "first"
-        },
-        "arm": {
-          "where": {
-            "cell": "Q1 1 KiB",
-            "arm": "off",
-            "window": "W1"
-          },
-          "where_in": {},
-          "cols": [
-            "ops_per_s"
-          ],
-          "agg": "first"
-        }
-      },
-      "fmt": "{:.1f}"
-    },
-    {
-      "key": "rd.pack.ops_loss_w3_1k",
-      "file": "pack-pairs.csv",
-      "pct": {
-        "control": {
-          "where": {
-            "cell": "Q1 1 KiB",
-            "arm": "pack",
-            "window": "W3"
-          },
-          "where_in": {},
-          "cols": [
-            "ops_per_s"
-          ],
-          "agg": "first"
-        },
-        "arm": {
-          "where": {
-            "cell": "Q1 1 KiB",
-            "arm": "off",
-            "window": "W3"
-          },
-          "where_in": {},
-          "cols": [
-            "ops_per_s"
-          ],
-          "agg": "first"
-        }
-      },
-      "fmt": "{:.1f}"
-    },
-    {
       "key": "par.mean_dist_read1k_c16",
       "file": "par-cross.csv",
       "where": {},

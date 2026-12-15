@@ -67,18 +67,17 @@ Four quantities are held equal between the arms, and one is explicitly left uneq
   Section~\ref{sec:intro}: a complete batch is acknowledged when it is appended to the owner or native
   Value WAL in the page cache, with RF1 and no \texttt{fsync} on the reply path. The verbatim
   acknowledgement is recorded in every cell; no row is a durability claim.
-\item \textbf{Memory cap per role.} Every service cgroup has a 16.00~GiB \texttt{MemoryMax}
-  (17{,}179{,}869{,}184~B). The native arm has one cgroup; the distributed arm has one coordinator
+\item \textbf{Memory cap per role.} Every service cgroup has a 16.00~GiB \texttt{MemoryMax}.
+  The native arm has one cgroup; the distributed arm has one coordinator
   cgroup and one cgroup per owner. Per cgroup the caps are equal; in aggregate distributed exposes
   32, 48 or 96~GiB against native's 16~GiB. Every table that compares memory states which quantity it
   uses. The parallel regime scales caps with host RAM: 112~GiB for the coordinator and the
   \texttt{-16} native host, 80~GiB per owner, and 350~GiB for the \texttt{-48} host.
 \item \textbf{Values and dataset construction.} Values are 64~B, 512~B, 1~KiB and 8~KiB in the fair
-  matrix. The 64~B--1~KiB cells preload \N{pre.keys} keys (0.25--4.00~GiB of payload); the 8~KiB
-  cells preload \N{pre.keys8} keys (4.00~GiB). The preload is a memory-scaled replica, not the
+  matrix. The 64~B--1~KiB cells preload about 4.2M keys (0.25--4.00~GiB of payload); the 8~KiB
+  cells preload about 524k keys (4.00~GiB). The preload is a memory-scaled replica, not the
   paper's 1~TB dataset. The parallel regime uses \N{par.fill_gb_dist1k}~GB at 1~KiB
-  (\N{par.fill_entries_n_dist1k} entries) and \N{par.fill_gb_dist64k}~GB at 64~KiB
-  (\N{par.fill_entries_n_dist64k} entries).
+  (about 341M entries) and \N{par.fill_gb_dist64k}~GB at 64~KiB (about 5.5M entries).
 \item \textbf{Client and measurement boundary.} Closed-loop Q1, Q5 and parallel load-curve cells run
   one call in flight per caller; open-loop Q2 offers a fixed rate for 60~s after warm-up. API time is
   completion minus dispatch; scheduling time is response minus completion. The same client binary and
@@ -91,27 +90,27 @@ Four quantities are held equal between the arms, and one is explicitly left uneq
 \subsection{Datasets and workloads}\label{sec:workloads}
 \textbf{Q1 (service cost at one caller).} Closed-loop, one call in flight. Shapes are uniform read,
 Zipf read, new-key put, packed put at one caller, a 50/50 mix, and \texttt{get\_many}-32. Each cell
-measures 1{,}000{,}000 operations for scalar shapes and 31{,}250 calls of 32 keys for
+measures 1M operations for scalar shapes and about 31k calls of 32 keys for
 \texttt{get\_many}-32. The native arm runs three repetitions (\texttt{o1}, \texttt{o2},
 \texttt{o5}) of one configuration; each repetition is paired with the distributed cell of the same
 label.
 
-\textbf{Q2 (open-loop capacity).} A fixed offered rate of 10{,}000, 50{,}000 or 100{,}000 operations/s
+\textbf{Q2 (open-loop capacity).} A fixed offered rate of 10k, 50k or 100k operations/s
 for 60~s after warm-up. The fair matrix runs the read ladder on native and all owner counts and the put
 ladder on native and one owner, each with one client shard. The mechanism study also offers
-400{,}000 and 800{,}000 reads/s for 10~s with 16 callers in 8 shards.
+400k and 800k reads/s for 10~s with 16 callers in 8 shards.
 
 \textbf{Q5 (batch shape).} Closed-loop 32- and 256-key calls at 1, 4, 8 and 16 callers with one owner
-and native; each cell measures 1{,}000{,}000 keys.
+and native; each cell measures 1M keys.
 
 \textbf{Q6 (Sui mainnet replay).} A hash-pinned mainnet capture replayed with depth 1, 2, 4 and 8 in
-the fair matrix (12{,}288 commits and 2{,}076{,}672 gets per cell), and 6{,}144 repetitions
-(18{,}432 commits and 3{,}115{,}008 gets) at depth 4 and 16 with 8 and 64 callers in the mechanism and
+the fair matrix (about 12k commits and 2.1M gets per cell), and about 6,000 repetitions
+(about 18k commits and 3.1M gets) at depth 4 and 16 with 8 and 64 callers in the mechanism and
 parallel studies. Commits and gets are replayed as a fixed operation sequence; the replay is a
 throughput and service-cost comparison, not live mainnet traffic.
 
 \textbf{\texttt{get\_many}-32.} A 32-key batch read, counted per call; the owner records within one
-key read per key (999{,}913--999{,}990 of 1{,}000{,}000 keys), so batching does not reduce the owner
+key read per key (over 99.99\% of keys), so batching does not reduce the owner
 read count.
 
 \textbf{Parallel load curves.} Closed-loop 60~s rows at c1--c256 for read, overwrite and 50/50 mix
