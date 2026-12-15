@@ -17,6 +17,7 @@ each --reuse workload phase carries a 900 s open allowance
 (PAPER_OPEN_ALLOWANCE_SECONDS) so a slow reopen is measured, not killed.
 """
 import csv
+from datetime import datetime, timezone
 import hashlib
 import json
 import os
@@ -1295,6 +1296,26 @@ def _measurement_columns(phase, workload, paper):
     return phase
 
 
+def _capture_failure_evidence(controller, job, directory, case_started_utc=None):
+    """Write bounded owner and coordinator journals before tide teardown."""
+    evidence = {}
+    try:
+        evidence["failure_owner_evidence"] = controller.failure_owner_evidence(directory)
+    except Exception as exc:
+        evidence["failure_owner_evidence"] = {"available": False, "reason": repr(exc)}
+    try:
+        evidence["failure_coordinator_evidence"] = controller.failure_coordinator_evidence(
+            directory, job["case_id"], case_started_utc)
+    except Exception as exc:
+        evidence["failure_coordinator_evidence"] = {"available": False, "reason": repr(exc)}
+    try:
+        (directory / "failure-evidence.json").write_text(
+            json.dumps(evidence, sort_keys=True))
+    except (OSError, TypeError):
+        pass
+    return evidence
+
+
 def run_harness_case(controller, job, paper, binary, directory, api):
     """fill -> cooldown -> measured workloads (-> distributed cache-off rows)."""
     result = {"schema_version": 1, "case_id": job["case_id"],
@@ -1309,6 +1330,7 @@ def run_harness_case(controller, job, paper, binary, directory, api):
         db_label = "tidehunter-distributed"
     else:
         db_label = "tidehunter"
+    failed = True
     try:
         fill = run_phase(controller, job, paper,
                          _client_argv(binary, paper, "fill", db_path=coordinator,
@@ -1421,7 +1443,10 @@ def run_harness_case(controller, job, paper, binary, directory, api):
         if reopen_stop is not None:
             result["reopen_stop"] = reopen_stop
         run_cache_off()
+        failed = False
     finally:
+        if failed:
+            _capture_failure_evidence(controller, job, directory)
         if is_dist:
             controller.stop_tide()
             controller.shared_tide = None
@@ -1445,6 +1470,7 @@ def run_lifecycle(controller, job, paper, binary, directory, api):
               "binary_sha256": api.digest(binary), "cycles": []}
     config_document, options = _prepared_document(controller, job, directory, api)
     coordinator = Path(options["path"])
+    failed = True
     try:
         for cycle in range(paper["cycles"]):
             phase = run_phase(controller, job, paper,
@@ -1455,7 +1481,10 @@ def run_lifecycle(controller, job, paper, binary, directory, api):
                               db_label="tidehunter-distributed")
             phase["cycle"] = cycle
             result["cycles"].append(phase)
+        failed = False
     finally:
+        if failed:
+            _capture_failure_evidence(controller, job, directory)
         controller.stop_tide()
         controller.shared_tide = None
     rates = [cycle["ops_per_second"] for cycle in result["cycles"]
@@ -1490,6 +1519,7 @@ def run_memcap(controller, job, paper, binary, directory, api):
               "host_setup": _host_setup_receipts(controller)}
     config_document, options = _prepared_document(controller, job, directory, api)
     coordinator = Path(options["path"])
+    failed = True
     try:
         fill = run_phase(controller, job, paper,
                          _client_argv(binary, paper, "fill", db_path=coordinator,
@@ -1503,7 +1533,10 @@ def run_memcap(controller, job, paper, binary, directory, api):
         anon = [row["rss_anon_bytes"] for row in fill["owner_anon_samples"]
                 if isinstance(row.get("rss_anon_bytes"), int)]
         result["owner_anon_bytes_max"] = max(anon) if anon else None
+        failed = False
     finally:
+        if failed:
+            _capture_failure_evidence(controller, job, directory)
         controller.stop_tide()
         controller.shared_tide = None
     return result
@@ -1524,6 +1557,7 @@ def run_fillrate(controller, job, paper, binary, directory, api):
               "binary_sha256": api.digest(binary), "fills": []}
     config_document, options = _prepared_document(controller, job, directory, api)
     coordinator = Path(options["path"])
+    failed = True
     try:
         fill_phase = run_phase(controller, job, paper,
                                _client_argv(binary, paper, "fill", db_path=coordinator,
@@ -1560,7 +1594,10 @@ def run_fillrate(controller, job, paper, binary, directory, api):
         entry["reopen_seconds_after_rate"] = _reopen_seconds(
             probe_log.read_text(errors="ignore"))
         result["fills"].append(entry)
+        failed = False
     finally:
+        if failed:
+            _capture_failure_evidence(controller, job, directory)
         controller.stop_tide()
         controller.shared_tide = None
     return result
@@ -1596,6 +1633,7 @@ def run_digest_case(controller, job, paper, binary, directory, api):
     config_document, options = _prepared_document(controller, job, directory, api)
     coordinator = Path(options["path"])
     dist_digest = directory / "dist-digest"
+    failed = True
     try:
         dist = run_phase(controller, job, paper,
                          _client_argv(binary, paper, "fill", db_path=coordinator,
@@ -1605,14 +1643,17 @@ def run_digest_case(controller, job, paper, binary, directory, api):
                          deadline=_phase_deadline(controller, _fill_estimate(paper)),
                          db_label="tidehunter-distributed")
         result["dist"] = dist
+        dist_sha = _read_digest(dist_digest)
+        result["native_sha256"], result["dist_sha256"] = native_sha, dist_sha
+        if native_sha is None or native_sha != dist_sha:
+            raise api.SafetyError(
+                "paper digests differ: native " + str(native_sha) + " dist " + str(dist_sha))
+        failed = False
     finally:
+        if failed:
+            _capture_failure_evidence(controller, job, directory)
         controller.stop_tide()
         controller.shared_tide = None
-    dist_sha = _read_digest(dist_digest)
-    result["native_sha256"], result["dist_sha256"] = native_sha, dist_sha
-    if native_sha is None or native_sha != dist_sha:
-        raise api.SafetyError(
-            "paper digests differ: native " + str(native_sha) + " dist " + str(dist_sha))
     return result
 
 
@@ -1845,6 +1886,7 @@ def run_case(controller, job, api):
     """One paper harness case (mirrors the F9 tool case envelope)."""
     directory = api.guarded(controller.root / "cases" / job["case_id"], controller.root)
     directory.mkdir(parents=True, exist_ok=False)
+    case_started_utc = datetime.now(timezone.utc).isoformat()
     receipt = {"job": job, "status": "failed",
                "binary_blake2b512": controller.config["binary_blake2b512"],
                "artifacts_sha256": {}, "measurement_evidence": {},
@@ -1868,6 +1910,20 @@ def run_case(controller, job, api):
         receipt["error"] = type(exc).__name__ + ": " + str(exc)
         api.dump(directory / "failure.json", failure_evidence(exc))
     finally:
+        # Capture exact owner and coordinator journals while the units still
+        # exist, even when the later teardown fails or loses an owner host.
+        if failure is not None:
+            evidence = None
+            evidence_path = directory / "failure-evidence.json"
+            if evidence_path.is_file():
+                try:
+                    evidence = json.loads(evidence_path.read_text())
+                except (OSError, ValueError, TypeError):
+                    evidence = None
+            if not isinstance(evidence, dict):
+                evidence = _capture_failure_evidence(controller, job, directory, case_started_utc)
+            receipt["failure_owner_evidence"] = evidence.get("failure_owner_evidence")
+            receipt["failure_coordinator_evidence"] = evidence.get("failure_coordinator_evidence")
         # A paper case that started the tide must stop it even on failure.
         if controller.active_tide is not None:
             try:

@@ -223,9 +223,21 @@ def publish_heartbeat(config, host, store, now):
 
 def heartbeat_epoch(config, store):
     """The coordinator's last heartbeat instant, or None when never published."""
-    record = _optional(store, heartbeat_key(config))
-    if record is None:
-        return None
+    key = heartbeat_key(config)
+    record = None
+    # The coordinator overwrites the heartbeat every poll. `_read` pins one
+    # generation, so an overwrite between its head and media reads makes that
+    # generation disappear on a non-versioned bucket (404). Retry the latest
+    # object instead of mistaking a live coordinator for an absent one.
+    for attempt in range(3):
+        try:
+            record = _read(store, key)
+            break
+        except gcp_api.ApiError as exc:
+            if exc.status != 404:
+                raise
+            if attempt == 2:
+                return None
     value = json.loads(record[0])
     if (not isinstance(value, dict) or value.get('schema_version') != 1
             or value.get('run_id') != config['run_id']
