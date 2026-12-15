@@ -148,6 +148,30 @@ def host_setup_cap(host_setup, twin, index):
     return stated
 
 
+def host_setup_process_reserve(host_setup, twin, index):
+    """Measured process-anon reserve added to normal memory for one host role."""
+    key = ("twin_process_reserve_bytes" if twin
+           else "coordinator_process_reserve_bytes") \
+        if index == -1 else "owner_process_reserve_bytes"
+    stated = host_setup.get(key)
+    if stated is None:
+        return 0
+    if type(stated) is not int or stated < 0:
+        raise SafetyError("host_setup process reserves must be None or nonnegative byte counts")
+    return stated
+
+
+HOST_SETUP_RESERVE_BYTES = 4 * 1024**3
+
+
+def host_setup_pages(mem_total_bytes, hugepage_bytes, page_cache_bytes, process_reserve_bytes):
+    """Hugepages to reserve so normal memory is cache + process reserve + 4 GiB."""
+    if page_cache_bytes is None:
+        return 0
+    return (mem_total_bytes - page_cache_bytes - process_reserve_bytes
+            - HOST_SETUP_RESERVE_BYTES) // hugepage_bytes
+
+
 def admit_case_setup(config, job):
     """Refuse a case that lacks a field its setup path reads unconditionally.
 
@@ -4236,15 +4260,18 @@ def guest_operation(config, request, clients, *, local_mode=None):
         result = owner_ftrace.start_cache(directory, duration)
         return {"case_id": case, "owner_index": index, **result}
     if action == "host_setup":
-        if set(request) != {"index", "action", "apply", "dirty_bytes", "dirty_background_bytes",
-                            "page_cache_bytes"}:
+        base_keys = {"index", "action", "apply", "dirty_bytes", "dirty_background_bytes",
+                     "page_cache_bytes"}
+        if set(request) not in (base_keys, base_keys | {"process_reserve_bytes"}):
             raise SafetyError("host_setup request keys")
         stated_apply = request["apply"]
         dirty_bytes = request["dirty_bytes"]
         dirty_background_bytes = request["dirty_background_bytes"]
         page_cache_bytes = request["page_cache_bytes"]
+        process_reserve_bytes = request.get("process_reserve_bytes", 0)
         if (type(stated_apply) is not bool or type(dirty_bytes) is not int or dirty_bytes <= 0
                 or type(dirty_background_bytes) is not int or dirty_background_bytes <= 0
+                or type(process_reserve_bytes) is not int or process_reserve_bytes < 0
                 or (page_cache_bytes is not None
                     and (type(page_cache_bytes) is not int or page_cache_bytes <= 0))):
             raise SafetyError("host_setup values")
@@ -4291,8 +4318,8 @@ def guest_operation(config, request, clients, *, local_mode=None):
                   "irdma_version": irdma_version.read_text().strip() if irdma_version.is_file() else None,
                   "run_root_fstype": command(["findmnt", "-T", str(root), "-no", "FSTYPE"],
                                              timeout=10).strip(),
-                  "apply": stated_apply,
-                  "page_cache_bytes": page_cache_bytes}
+              "apply": stated_apply, "process_reserve_bytes": process_reserve_bytes,
+              "page_cache_bytes": page_cache_bytes}
         if stated_apply:
             # Record-only mode writes the receipt and changes nothing; apply owns
             # the whole-machine writeback and hugepage reservation.
@@ -4302,8 +4329,9 @@ def guest_operation(config, request, clients, *, local_mode=None):
             if page_cache_bytes is not None:
                 Path("/proc/sys/vm/compact_memory").write_text("1")
                 meminfo_before = record["meminfo"]
-                pages = ((meminfo_before["MemTotal"] * 1024 - page_cache_bytes - 4 * 1024**3)
-                         // (meminfo_before["Hugepagesize"] * 1024))
+                pages = host_setup_pages(meminfo_before["MemTotal"] * 1024,
+                                         meminfo_before["Hugepagesize"] * 1024,
+                                         page_cache_bytes, process_reserve_bytes)
                 record["hugepages_requested"] = pages
                 if pages > 0:
                     Path("/proc/sys/vm/nr_hugepages").write_text(str(pages))
@@ -8433,11 +8461,13 @@ class Controller:
                     # host_setup_cap picks the coordinator or owner cap and rejects
                     # a value that is not None or a positive byte count.
                     page_cache_bytes = host_setup_cap(host_setup, twin, index)
+                    process_reserve_bytes = host_setup_process_reserve(host_setup, twin, index)
                     result = self.request(
                         index, {"action": "host_setup", "apply": host_setup["apply"],
                                 "dirty_bytes": host_setup["dirty_bytes"],
                                 "dirty_background_bytes": host_setup["dirty_background_bytes"],
-                                "page_cache_bytes": page_cache_bytes},
+                                "page_cache_bytes": page_cache_bytes,
+                                "process_reserve_bytes": process_reserve_bytes},
                         timeout=300)
                     dump(directory / ("host-%d.json" % (index + 1)), result)
             active_block = None

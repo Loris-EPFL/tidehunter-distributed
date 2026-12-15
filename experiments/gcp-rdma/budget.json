@@ -17,7 +17,7 @@
     },
     "ceiling_numer": 14500,
     "ceiling_denom": 11834,
-    "note": "Fair benchmark campaign: cap and stop raised to USD 480 on 2026-12-15 for the parallel-pack-wide windows, then to USD 520 for the device-tier windows, and to USD 565 for the device-tier 1 KiB fills (measured spend USD 441.20 at the raise). Tear down with the window deadline. Same price and the same 14500/11834 compute-to-ceiling ratio as campaign B, so a plan row and the admission cannot describe different money."
+    "note": "Fair benchmark campaign: cap and stop raised to USD 480 on 2026-12-15 for the parallel-pack-wide windows, then to USD 520 for the device-tier windows, and to USD 565 for the device-tier 1 KiB fills (measured cumulative USD 440.13 after the wide windows). Tear down with the window deadline. Same price and the same 14500/11834 compute-to-ceiling ratio as campaign B, so a plan row and the admission cannot describe different money."
   },
   "campaign": {
     "cap_usd": 1200.0,

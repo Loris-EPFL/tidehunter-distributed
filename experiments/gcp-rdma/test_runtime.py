@@ -208,6 +208,59 @@ class SelectedBackendRuntimeTests(unittest.TestCase):
                 self.assertEqual(controller['fleet']['server_memory_mib'], memory)
                 self.assertEqual(controller['fleet']['client_memory_mib'], 16384)
 
+    def test_device_tier_dist_coordinator_memory_and_native_cgroup(self):
+        import cloud_controller
+        import device_tier_campaign
+        manifest = dict(revision='b'*40, source_sha256='a'*64,
+                        binary_sha256='c'*64, binary_blake2b512='d'*128,
+                        features=[],
+                        files={'source/experiments/kv-comparison/nvme_campaign_owner.py': {}})
+        for selection, expected in (
+                (device_tier_campaign.DIST, 108 * 1024),
+                (device_tier_campaign.NATIVE, 101 * 1024)):
+            spec = device_tier_campaign.cloud_spec(selection)
+            config = dict(package_root='/package', package={'source_revision': 'b'*40},
+                          source_sha256='a'*64, spec=spec, fleet=fleet(),
+                          run_id='bench-'+'1'*16, machine_type='z4m-highmem-16',
+                          bucket='bucket', project_number='1', deadline_utc=deadline())
+            with self.subTest(selection=selection), \
+                    patch.object(Path, 'read_text', return_value=json.dumps(manifest)):
+                controller = runtime._controller_config(config)
+            self.assertEqual(controller['fleet']['client_memory_mib'], expected)
+            self.assertEqual(controller['fleet']['server_memory_mib'], expected)
+        # Reservation math with the wide host's measured MemTotal and 2 MiB
+        # hugepages: normal memory left is cache + measured process reserve + 4 GiB.
+        mem_total = 128_182_878_208
+        hugepage = 2 * 1024**2
+        dist = device_tier_campaign.cloud_spec(device_tier_campaign.DIST)
+        owner = dist['host_setup']
+        self.assertEqual(cloud_controller.host_setup_process_reserve(
+            owner, False, 0), device_tier_campaign.OWNER_PROCESS_RESERVE_BYTES)
+        pages = cloud_controller.host_setup_pages(
+            mem_total, hugepage, owner['owner_page_cache_bytes'],
+            cloud_controller.host_setup_process_reserve(owner, False, 0))
+        self.assertGreater(pages, 0)
+        normal = mem_total - pages * hugepage
+        target = (device_tier_campaign.OWNER_PAGE_CACHE_BYTES
+                  + device_tier_campaign.OWNER_PROCESS_RESERVE_BYTES + 4 * 1024**3)
+        self.assertGreaterEqual(normal, target)
+        self.assertLess(normal - target, hugepage)
+        self.assertEqual(target, device_tier_campaign.OWNER_NORMAL_MEMORY_BYTES)
+        native = device_tier_campaign.cloud_spec(device_tier_campaign.NATIVE)
+        twin = native['host_setup']
+        self.assertEqual(cloud_controller.host_setup_process_reserve(
+            twin, True, -1), device_tier_campaign.NATIVE_PROCESS_RESERVE_BYTES)
+        pages = cloud_controller.host_setup_pages(
+            mem_total, hugepage, twin['twin_page_cache_bytes'],
+            cloud_controller.host_setup_process_reserve(twin, True, -1))
+        normal = mem_total - pages * hugepage
+        target = (device_tier_campaign.NATIVE_PAGE_CACHE_BYTES
+                  + device_tier_campaign.NATIVE_PROCESS_RESERVE_BYTES + 4 * 1024**3)
+        self.assertGreaterEqual(normal, target)
+        self.assertLess(normal - target, hugepage)
+        self.assertEqual(target, 101 * 1024**3)
+        self.assertEqual(native['fleet_memory_mib'], 101 * 1024)
+
     def test_f7_preparation_requires_only_tidehunter_features(self):
         import cloud_package
         import manual_campaign

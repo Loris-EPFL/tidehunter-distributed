@@ -1279,6 +1279,7 @@ class OwnerCountTests(unittest.TestCase):
                 self.assertEqual(setup, record)
                 self.assertFalse(setup["apply"])
                 self.assertIsNone(setup["page_cache_bytes"])
+                self.assertEqual(setup["process_reserve_bytes"], 0)
                 # Record-only mode changes nothing and records no post-state.
                 self.assertNotIn("vm_after", setup)
                 self.assertNotIn("meminfo_after", setup)
@@ -1292,9 +1293,14 @@ class OwnerCountTests(unittest.TestCase):
                             {key: value for key, value in request.items() if key != "apply"}):
                     with self.assertRaisesRegex(controller.SafetyError, "host_setup request keys"):
                         controller.guest_operation(config, bad, clients_fixture(config))
+                reserved = {**request, "process_reserve_bytes": 1024}
+                reserved_record = controller.guest_operation(
+                    config, reserved, clients_fixture(config))
+                self.assertEqual(reserved_record["process_reserve_bytes"], 1024)
                 for bad in ({**request, "apply": "yes"}, {**request, "dirty_bytes": 0},
                             {**request, "dirty_background_bytes": -1},
-                            {**request, "page_cache_bytes": -5}):
+                            {**request, "page_cache_bytes": -5},
+                            {**request, "process_reserve_bytes": -1}):
                     with self.assertRaisesRegex(controller.SafetyError, "host_setup values"):
                         controller.guest_operation(config, bad, clients_fixture(config))
 
@@ -1308,6 +1314,19 @@ class OwnerCountTests(unittest.TestCase):
         # A native twin: index -1 takes the twin cap; the coordinator cap is ignored.
         self.assertEqual(controller.host_setup_cap(caps, True, -1), 300)
         self.assertEqual(controller.host_setup_cap(caps, True, 0), 200)
+
+    def test_host_setup_process_reserve_selects_the_role(self):
+        reserves = {"owner_process_reserve_bytes": 11,
+                    "coordinator_process_reserve_bytes": None,
+                    "twin_process_reserve_bytes": 22}
+        self.assertEqual(controller.host_setup_process_reserve(reserves, False, -1), 0)
+        self.assertEqual(controller.host_setup_process_reserve(reserves, False, 0), 11)
+        self.assertEqual(controller.host_setup_process_reserve(reserves, True, -1), 22)
+        self.assertEqual(controller.host_setup_process_reserve({}, False, 0), 0)
+        for bad in (-1, 1.5, True):
+            with self.assertRaises(controller.SafetyError):
+                controller.host_setup_process_reserve(
+                    {"owner_process_reserve_bytes": bad}, False, 0)
 
     def test_host_setup_cap_allows_none_and_rejects_bad_values(self):
         # A missing key and an explicit None both mean unlimited.

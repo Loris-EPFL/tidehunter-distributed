@@ -844,6 +844,7 @@ class DeviceReportTest(unittest.TestCase):
             "raw_phase": {"ops": 1000},
             "device_read_ops": 950, "device_read_bytes": 950 * 4096,
             "device_write_ops": 2, "device_write_bytes": 8192,
+            "owner_cache_residency_bytes": 4096,
             "workload": {"name": "read-c16", "kind": "read", "callers": 16}}
         row = self.rows(phase)[0]
         self.assertAlmostEqual(row["device_read_ops_per_call"], 0.95)
@@ -852,7 +853,9 @@ class DeviceReportTest(unittest.TestCase):
         self.assertEqual(row["device_write_bytes"], 8192)
         self.assertEqual(row["device_write_ops"], 2)
         self.assertIsNone(row["device_write_bytes_per_call"])
+        self.assertEqual(row["page_cache_residency_bytes"], 4096)
         self.assertIn("device_read_ops_per_call", paper_campaign.PARALLEL_REPORT_COLUMNS)
+        self.assertIn("page_cache_residency_bytes", paper_campaign.PARALLEL_REPORT_COLUMNS)
 
     def test_low_device_read_ratio_is_unqualified_with_a_reason(self):
         phase = {

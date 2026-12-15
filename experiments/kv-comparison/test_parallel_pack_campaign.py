@@ -562,6 +562,23 @@ class DeviceTierProfileTest(unittest.TestCase):
         self.assertEqual(native_spec["host_setup"]["twin_page_cache_bytes"],
                          80 * 1024**3)
         self.assertEqual(native_spec["host_setup"]["owner_page_cache_bytes"], None)
+        self.assertEqual(device_tier_campaign.NATIVE_PROCESS_RESERVE_BYTES,
+                         17 * 1024**3)
+        self.assertEqual(device_tier_campaign.OWNER_PROCESS_RESERVE_BYTES,
+                         177_889_280)
+        self.assertEqual(dist_spec["fleet_memory_mib"], 108 * 1024)
+        self.assertEqual(native_spec["fleet_memory_mib"], 101 * 1024)
+        self.assertEqual(dist_spec["host_setup"]["owner_process_reserve_bytes"],
+                         device_tier_campaign.OWNER_PROCESS_RESERVE_BYTES)
+        self.assertEqual(native_spec["host_setup"]["twin_process_reserve_bytes"],
+                         device_tier_campaign.NATIVE_PROCESS_RESERVE_BYTES)
+
+    def test_device_dry_run_dispatches_one_window(self):
+        document = manual_campaign.dry_run(
+            device_tier_campaign.cloud_spec(device_tier_campaign.DIST))
+        self.assertEqual(document["selection"], device_tier_campaign.DIST)
+        self.assertEqual(document["reservation_hours"], 5)
+        self.assertEqual(document["harness_cases"], 4)
 
     def test_device_floor_cells_are_six_read_floors_with_direct_remote_target(self):
         cells = device_tier_campaign.fleet_cells(device_tier_campaign.FLOOR)

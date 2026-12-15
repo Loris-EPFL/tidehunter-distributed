@@ -55,6 +55,28 @@ GIB = 1024 ** 3
 OWNER_PAGE_CACHE_BYTES = 16 * GIB
 NATIVE_PAGE_CACHE_BYTES = 80 * GIB
 COORDINATOR_READ_CACHE_BYTES = 0
+# gcp_runtime applies fleet_memory_mib to both server_memory_mib and
+# client_memory_mib. The coordinator host has no hugepage cap and holds the
+# 360 GB dataset index (about 14-17 GB resident at 1 KiB) plus page cache, so
+# it needs the whole host budget rather than the owner cap + 4 GiB.
+DIST_FLEET_MEMORY_MIB = 108 * 1024
+# Normal memory must hold the value page cache plus the measured process anon
+# and a 4 GiB reserve. Measured 2026-12-15 wide windows:
+# - native read-phase peak RssAnon in
+#   /home/hybr1d/th/fc/out-pack-wide/02-fair_parallelpack_wide_native/results/
+#   case-checkpoints/*.tar.gz paper_result.json: 1 KiB 16,820,888 KiB,
+#   4 KiB 7,888,780 KiB, 16 KiB 811,460 KiB. Round the max (16.04 GiB) up to
+#   17 GiB: normal memory = 80 GiB cache + 17 GiB + 4 GiB = 101 GiB.
+# - owner peak rss_anon_bytes in out-pack-wide/01-.../results/cells/*/storage/
+#   *-owner_anon_sample.json and owners-after.json: 177,889,280 bytes (owner 3,
+#   1 KiB write-c16; max read/mix 88,535,040 bytes). Use the window maximum:
+#   normal memory = 16 GiB cache + 177,889,280 bytes + 4 GiB.
+NATIVE_PROCESS_RESERVE_BYTES = 17 * GIB
+OWNER_PROCESS_RESERVE_BYTES = 177_889_280
+NATIVE_FLEET_MEMORY_MIB = (NATIVE_PAGE_CACHE_BYTES + NATIVE_PROCESS_RESERVE_BYTES
+                           + 4 * GIB) // (1024 ** 2)
+OWNER_NORMAL_MEMORY_BYTES = (OWNER_PAGE_CACHE_BYTES + OWNER_PROCESS_RESERVE_BYTES
+                             + 4 * GIB)
 
 # Fill planning rates (entries/s keyed by fleet, value size and packing),
 # page-cache tier. The 4 KiB and 16 KiB distributed rates are the
@@ -88,16 +110,25 @@ _DIST_HOST_SETUP = {
     "owner_page_cache_bytes": OWNER_PAGE_CACHE_BYTES,
     "coordinator_page_cache_bytes": None,
     "twin_page_cache_bytes": None,
+    "owner_process_reserve_bytes": OWNER_PROCESS_RESERVE_BYTES,
+    "coordinator_process_reserve_bytes": None,
+    "twin_process_reserve_bytes": None,
 }
 _NATIVE_HOST_SETUP = {
     "owner_page_cache_bytes": None,
     "coordinator_page_cache_bytes": None,
     "twin_page_cache_bytes": NATIVE_PAGE_CACHE_BYTES,
+    "owner_process_reserve_bytes": None,
+    "coordinator_process_reserve_bytes": None,
+    "twin_process_reserve_bytes": NATIVE_PROCESS_RESERVE_BYTES,
 }
 _FLOOR_HOST_SETUP = {
     "owner_page_cache_bytes": None,
     "coordinator_page_cache_bytes": None,
     "twin_page_cache_bytes": None,
+    "owner_process_reserve_bytes": None,
+    "coordinator_process_reserve_bytes": None,
+    "twin_process_reserve_bytes": None,
 }
 
 FLEETS = (
@@ -273,10 +304,14 @@ def cloud_spec(selection):
                        "dirty_background_bytes": 512 * 1024**2,
                        **fleet["host_setup"]},
     }
-    caps = [value for key, value in fleet["host_setup"].items()
-            if key.endswith("_page_cache_bytes") and value]
-    if caps:
-        spec["fleet_memory_mib"] = (max(caps) + 4 * fair_campaign.GIB) // (1024 ** 2)
+    if fleet["key"] == "dist":
+        # The coordinator host has no hugepage cap and holds the index; owners
+        # are bounded by their host_setup hugepage reservation.
+        spec["fleet_memory_mib"] = DIST_FLEET_MEMORY_MIB
+    elif fleet["key"] == "native":
+        # The one-host paper client/engine cgroup equals its normal memory:
+        # 80 GiB value cache + 17 GiB process reserve + 4 GiB reserve.
+        spec["fleet_memory_mib"] = NATIVE_FLEET_MEMORY_MIB
     if fleet["native"]:
         spec["topology"] = cloud_campaign.NATIVE_TWIN_TOPOLOGY
         spec["native_twin"] = {
@@ -396,7 +431,7 @@ def plan(*, value=None, spent_cents=0):
         "fill_rate_basis": (
             "Device-tier planning rates (page-cache tier): dist 4 KiB 100,000/s "
             "and 16 KiB 60,000/s (parallel-pack-wide planning bounds), 1 KiB "
-            "pack ON 116,299/s (measured trim2) and pack OFF 118,855/s "
+            "pack ON 116,299/s (measured 2026-12-15 pack-ON fill) and pack OFF 118,855/s "
             "(reviewed parallel fill); native 4 KiB 265,251/s and 16 KiB "
             "74,411/s (measured pack set 3) and 1 KiB 739,922/s (reviewed "
             "parallel fill). Reservation hours carry at least 30% margin over "
