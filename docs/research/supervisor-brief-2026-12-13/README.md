@@ -89,7 +89,7 @@ Done:
   extra unplanned 16~KiB native rows outside the reviewed drop set.
 - `build_fair_inputs.py`, `make_tables.py`, `plot_fair.py`, `numbers.tex`/`numbers-spec.json`,
   `tab-*.tex`, `inputs.json`, `main.pdf` and `rendered/p-*.png` are regenerated and consistent.
-- `verify_brief.py` passes (currently 3,581 value checks, 28 pages, 5 figures).
+- `verify_brief.py` passes (currently 3,580 value checks, 28 pages, 5 figures).
 
 Still open:
 - No native 4~KiB pack-on rows exist; the reported native 4~KiB rows are pack off and form the

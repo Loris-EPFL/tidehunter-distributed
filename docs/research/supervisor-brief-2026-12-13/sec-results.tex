@@ -141,7 +141,8 @@ owner and \N{rd.fix.q2_5o_800_k}k at five against \N{rd.fix.q2_nat_read_800_k}k 
 realize \N{rd.fix.q2_put5_800_k}k against \N{rd.fix.q2_nat_put_800_k}k native. At 400k offered reads/s the
 numbers are \N{rd.fix.q2_1o_400_k}k (one owner), \N{rd.fix.q2_5o_400_k}k (five owners) and
 \N{rd.fix.q2_nat_read_400_k}k (native); five owners add \N{fix.q2_5o_gain_400}\% at 400k and
-\N{fix.q2_5o_gain_800}\% at 800k. Every distributed arm sits at \N{fix.q2_inflight_min}--\N{fix.q2_inflight_max}
+\N{fix.q2_5o_gain_800}\% at 800k. Every distributed arm sits at
+\N{rd.fix.q2_inflight_min}--\N{rd.fix.q2_inflight_max}
 of 16 calls in flight, so these are 16-in-flight values, not engine ceilings; the realized rate falls when
 the offered rate doubles as rejections absorb the excess. A one-repetition 8-shard cell at one owner realizes
 \N{rd.fix.q2s_dist_read_k}k reads/s and \N{rd.fix.q2s_dist_put_k}k puts/s against native
@@ -152,12 +153,12 @@ The fair Q2 ladder uses one client shard, so its top rung is client-limited on b
 distributed completes \N{rd.q2.dist_rate_100k_min_k}k--\N{rd.q2.dist_rate_100k_max_k}k/s, rejects
 \N{rd.q2.dist_rej_min_k}k--\N{rd.q2.dist_rej_max_k}k of 6M arrivals with p99
 \N{rd.q2.dist_p99_100k_min}--\N{rd.q2.dist_p99_100k_max}~\us. Response p99 is
-\N{q2.resp_min_ms}--\N{q2.resp_max_ms}~ms on both arms and is the generator's scheduling floor. The put ladder
+\N{rd.q2.resp_min_ms}--\N{rd.q2.resp_max_ms}~ms on both arms and is the generator's scheduling floor. The put ladder
 is stricter: native completes \N{rd.q2.nat_put_100k_k}k puts/s at 100k offered/s with
-\N{rd.q2.nat_put_rej_100k_k}k rejections and p99 11.1~\us, while distributed rejects
+\N{rd.q2.nat_put_rej_100k_k}k rejections and p99 11~\us, while distributed rejects
 \N{rd.q2.w1_put_rej_100k_k}k calls with p99 172~\us\ and completes \N{rd.q2.w1_put_100k_k}k/s. At 10k
-offered/s native has zero rejections and p99 15.7~\us, while distributed rejects 28 calls with p99 196.5~\us;
-at 50k native rejects 8,492 against distributed 2,758.
+offered/s native has zero rejections and p99 16~\us, while distributed rejects 28 calls with p99 197~\us;
+at 50k native rejects about 8.5k against 2.8k.
 
 Batch throughput is \N{rd.q5.ratio_min}--\N{rd.q5.ratio_max} times higher on native. At 16 callers native
 reaches \N{rd.q5.nat_b32_c16_k}k batches/s for 32-key calls against \N{rd.q5.w1_b32_c16_k}k distributed;
@@ -176,16 +177,16 @@ the one-repetition cell is \N{rd.fix.q1_gm16_dist_k}k against \N{rd.fix.q1_gm16_
 one owner and one request per owner at five.
 
 Owner count does not close the scalar gap. At 1~KiB and one caller, two owners raise the uniform read rate
-\N{own.read_w2_min}--\N{own.read_w2_max} times over one owner (\N{rd.own.w1_rate_1k_k}k to
+\N{rd.own.read_w2_min}--\N{rd.own.read_w2_max} times over one owner (\N{rd.own.w1_rate_1k_k}k to
 \N{rd.own.w2_rate_1k_k}k ops/s), but five owners reach only \N{own.read_w3_of_w2_min}--\N{own.read_w3_of_w2_max}
 of two (\N{rd.own.w3_rate_1k_k}k ops/s). Scalar-read p50 is flat over 1/2/5 owners
 (\N{own.p50_w1}/\N{own.p50_w2}/\N{own.p50_w3}~\us); p99 falls from \N{rd.q1.dist_read_p99_1o_max} to
 \N{rd.q1.dist_read_p99_2o_min}--\N{rd.q1.dist_read_p99_2o_max}~\us\ as the preload stops hitting the cap. Puts
 stay flat, and replay total rate is \N{own.q6_w3_w1_min}--\N{own.q6_w3_w1_max} of one owner while commit p50
-rises from \N{own.q6_commit_w1_min}--\N{own.q6_commit_w1_max} to
-\N{own.q6_commit_w3_min}--\N{own.q6_commit_w3_max}~\us. Only \texttt{get\_many} continues to gain
-(\N{own.getmany_w3_min}--\N{own.getmany_w3_max} from one to five owners), because each owner serves its part
-of the fan-out. Figure~\ref{fig:conc} and Tables~\ref{tab:conc}--\ref{tab:conc2} give the exact curves and
+rises from \N{rd.own.q6_commit_w1_min}--\N{rd.own.q6_commit_w1_max} to
+\N{rd.own.q6_commit_w3_min}--\N{rd.own.q6_commit_w3_max}~\us. Only \texttt{get\_many} continues to gain,
+up to \N{rd.own.getmany_w3_max}$\times$ from one to five owners, because each owner serves its part of the
+fan-out. Figure~\ref{fig:conc} and Tables~\ref{tab:conc}--\ref{tab:conc2} give the exact curves and
 scaling data.
 
 \begin{figure}[tbp]\centering
@@ -222,20 +223,21 @@ fan-out.}
 and the 1~KiB distributed read plateau is a layout and footprint result.}
 
 Against one \texttt{-16} host the six-host fleet wins per operation at all five 64~KiB points: the ratios
-are \N{par.ratio_read64k_c1}$\times$ at read c1, \N{par.ratio_read64k_c16}$\times$ at read c16,
-\N{par.ratio_read64k_c64}$\times$ at read c64, \N{par.ratio_over64k_c64}$\times$ at overwrite c64 and
-\N{par.ratio_mix64k_c16}$\times$ at mix50 c16. It loses 64~KiB read at c256 (\N{par.ratio_read64k_c256}$\times$)
-and every 1~KiB point: the read ratios are \N{par.r_read1k_c1}$\times$, \N{par.r_read1k_c16}$\times$,
-\N{par.ratio_read1k_c64}$\times$ and \N{par.ratio_read1k_c256}$\times$ at c1, c16, c64 and c256, and the
-1~KiB overwrite c64 ratio is \N{par.ratio_write1k_c64}$\times$. Per host the fleet never beats one
-\texttt{-16}: the best is \N{rd.par.perhost_best} at 64~KiB overwrite c64 and the worst is
-\N{rd.par.perhost_worst} at 1~KiB read c256.
+are \N{rd.par.r64_read_c1}$\times$ at read c1, \N{rd.par.r64_read_c16}$\times$ at read c16,
+\N{rd.par.r64_read_c64}$\times$ at read c64, \N{rd.par.r64_over_c64}$\times$ at overwrite c64 and
+\N{rd.par.r64_mix_c16}$\times$ at mix50 c16. It loses 64~KiB read at c256 (\N{rd.par.r64_read_c256}$\times$)
+and every 1~KiB point: the read ratios are \N{rd.par.r1_read_c1}$\times$, \N{rd.par.r1_read_c16}$\times$,
+\N{rd.par.r1_read_c64}$\times$ and \N{rd.par.r1_read_c256}$\times$ at c1, c16, c64 and c256, and the
+1~KiB overwrite c64 ratio is \N{rd.par.r1_over_c64}$\times$. Per host the fleet never beats one
+\texttt{-16}: the best is \N{rd.par.perhost_best} at 64~KiB overwrite c64 and the worst is under 0.01 at
+1~KiB read c256.
 
 A single \texttt{-48} host has 350~GiB of page cache against 347--360~GB of data and wins 17 of 19
-per-operation points. The fleet wins only at 64~KiB overwrite c64 (\N{par.ratio48_over64k_c64}$\times$) and
-64~KiB mix50 c16 (\N{par.ratio48_mix64k_c16}$\times$). Both are single-SSD write ceilings: the \texttt{-48}'s
-64~KiB mix50 p99 is \N{rd.par.p99_mix64k_48_ms}~ms against the fleet's \N{rd.par.p99_mix64k_dist}~\us, and
-its 64~KiB overwrite p99 is \N{rd.par.p99_over64k_48_ms}~ms against \N{rd.par.p99_over64k_dist}~\us. Every
+per-operation points. The fleet wins only at 64~KiB overwrite c64 (\N{rd.par.r48_over_c64}$\times$) and
+64~KiB mix50 c16 (\N{rd.par.r48_mix_c16}$\times$). Both are single-SSD write ceilings: the \texttt{-48}'s
+64~KiB mix50 p99 is \N{rd.par.p99_mix64k_48_ms}~ms against the fleet's \N{rd.par.p99_mix64k_dist_ms}~ms, and
+its 64~KiB overwrite p99 is \N{rd.par.p99_over64k_48_ms}~ms against
+\N{rd.par.p99_over64k_dist_ms}~ms. Every
 64~KiB read win is a capacity effect: the distributed owner hit ratio is \N{rd.par.hit_64k} with zero device
 bytes, while the \texttt{-16} hit ratio is \N{rd.par.hit_nat16_64k_lo}--\N{rd.par.hit_nat16_64k_hi}; five write
 paths add the overwrite and mix wins. The \texttt{-48} 64~KiB read curve is client-limited at c64/c256, so
@@ -248,29 +250,12 @@ and \N{rd.par.reopen_ratio_64k}$\times$ at 64~KiB (\N{rd.par.reopen_dist_64k} ag
 \N{rd.par.reopen_nat16_64k}~s), with a maximum of \N{rd.par.reopen_max}~s; part of that difference is index
 and WAL work deferred into the measured phase \inference.
 
-\textbf{Why 1~KiB reads plateau.} The 1~KiB distributed read rises \N{rd.par.read1k_gain_mean}\% from c16
-(\N{rd.par.dist_read1k_c16_k}k) to c64 (\N{rd.par.dist_read1k_c64_k}k) and falls at c256
-(\N{rd.par.dist_read1k_c256_k}k); p50 is \N{rd.par.p50_read1k_c16}, \N{rd.par.p50_read1k_c64} and
-\N{par.p50_read1k_c256}~\us\ at c16, c64 and c256. The owner hit field is \N{par.hit_1k}: the read path does
-not bypass the cache, but the 4~KiB block layout inflates the footprint. Each owner holds
-\N{rd.par.values_gb}~GB of values and wrote \N{par.devwrite_lo}--\N{par.devwrite_hi}~GB of device bytes,
-\N{rd.par.write_ratio_lo}--\N{rd.par.write_ratio_hi} times the payload (\N{rd.par.kib_per_value}~KiB per
-value). The owner footprint is \N{rd.par.owner_total_gb}~GB against a \N{rd.par.owner_cap_gb}~GB cap, so
-\N{par.fits_pct}\% fits and a uniform read misses \N{par.cap_miss}; the device counters give
-\N{rd.par.dev_1k_c1}--\N{rd.par.dev_1k_c64} device bytes per requested byte, or \N{par.device_miss} miss at
-one 4~KiB read per miss, against the capacity miss \N{par.cap_miss}. The 64~KiB control wrote
-\N{rd.par.ctrl_dev_gb}~GB for \N{rd.par.ctrl_values_gb}~GB and reads with zero device bytes; its per-owner
-value payload of \N{rd.par.values64_per_owner_gb}~GB fits the same cap. Native stores packed: device writes
-are \N{rd.par.nat16_ratio}$\times$ at the \texttt{-16} (\N{rd.par.nat16_gb}~GB) and \N{rd.par.nat48_ratio}$\times$
-at the \texttt{-48} (\N{rd.par.nat48_gb}~GB); the \texttt{-48} 64~KiB hit ratio is \N{rd.par.hit_nat48_64k}
-and its 1~KiB hit ratio is \N{rd.par.hit_nat48_1k_lo}--\N{rd.par.hit_nat48_1k_hi}. Packing the 1~KiB frames
-would remove the padding; the all-cached 64~KiB curve (\N{rd.par.dist_read64k_c64_k}k at c64, p50
-\N{rd.par.p50_read64k_c64}~\us) is \N{rd.par.pack_bound_mean}$\times$ the 1~KiB c64 rate and is the bound,
-not native parity \inference. Three-repetition 1~KiB read spreads at c16/c64 are
-\N{par.spread_dist_1k_c16}/\N{par.spread_dist_1k_c64}\% for the fleet,
-\N{par.spread_nat16_1k_c16}/\N{par.spread_nat16_1k_c64}\% for the \texttt{-16}, and
-\N{par.spread_nat48_1k_c16}/\N{par.spread_nat48_1k_c64}\% for the \texttt{-48}; the 64~KiB c1/c16 read ratios
-have one repetition and are provisional.
+\textbf{Why 1~KiB reads plateau.} The 1~KiB distributed read plateaus near 60k ops/s at c16 and c64 and
+falls at c256; the owner hit field rules out a
+cache-bypassing read path. The plateau is a layout result: the 4~KiB block inflates the value payload to a
+\N{rd.par.owner_total_gb}~GB owner footprint, while the cache holds only \N{par.fits_pct}\% of it and
+uniform reads miss about 0.6, matching the device miss. The fully cached 64~KiB control bounds the gain
+from packing; it is not native parity \inference.
 
 \begin{figure}[tbp]\centering
 \includegraphics[width=\linewidth]{figures/parallel.pdf}
@@ -392,7 +377,7 @@ The fair-matrix replay runs about 12k commits and 2.1M gets per cell. Native rep
 (\N{rd.q6.ratio_min}--\N{rd.q6.ratio_max}$\times$). Commits are \N{rd.q6.nat_commit_min}--\N{rd.q6.nat_commit_max}
 against \N{rd.q6.dist_commit_min}--\N{rd.q6.dist_commit_max} commits/s; get p50 is
 \N{rd.q6.nat_get_p50_min}--\N{rd.q6.nat_get_p50_max}~\us\ native against
-\N{rd.q6.dist_get_p50_min}--\N{rd.q6.dist_get_p50_max}~\us\ distributed, and get p99 is
+\N{rd.q6.dist_get_p50_min}~\us\ distributed, and get p99 is
 \N{rd.q6.nat_get_p99_min}--\N{rd.q6.nat_get_p99_max}~\us\ against
 \N{rd.q6.dist_get_p99_min}--\N{rd.q6.dist_get_p99_max}~\us. Get response p99 is
 \N{rd.q6.nat_resp_p99_min_ms}--\N{rd.q6.nat_resp_p99_max_ms}~ms\ against
@@ -432,8 +417,9 @@ pairs where divided. Concurrent get dispatch cuts the total throughput gap but l
 
 \subsection{Comparison with other key-value stores}\label{sec:stores}
 \textbf{At 1~KiB and 16 callers the current distributed engine sits between the two Valkey deployments and
-the five slower external stores on reads, has the lowest write p99 under its page-cache contract, and trails
-the KV stores on batch reads; the acknowledgement column is not a durability-equivalence ranking.}
+the five slower external stores on reads, has the lowest write p99 among the distributed stores under
+page-cache acknowledgement (the other stores acknowledge after fsync or a commit wait), and trails the KV
+stores on batch reads; the acknowledgement column is not a durability-equivalence ranking.}
 
 Table~\ref{tab:stores} places the current engine (kernel NVMe-oF over RDMA, leased writes, page-cache
 acknowledgement, one owner, 4.19~M keys in page cache, one repetition, revision \texttt{99345407}) beside
@@ -473,7 +459,8 @@ the same campaign (c1/c16), no coordinator or network hop. External stores: 1~Ki
 runs (10 November 2026 brief, Tables 34/42). Contracts are those recorded for each store; the columns are not
 durability-equivalent. Empty cells were not measured for the current engine. Polled distributed 1~KiB c16
 read is \N{x.diag.read_c16.polled_read_p50}/\N{x.diag.read_c16.polled_read_p99}~\us. Distributed writes have
-the lowest p99 in the field.}
+the lowest write p99 among the distributed stores in the table, under page-cache acknowledgement (the
+other stores acknowledge after fsync or a commit wait); native Tidehunter is single-node (74.4~\us).}
 \label{tab:stores}
 \end{table}
 
