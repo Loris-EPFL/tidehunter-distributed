@@ -21,7 +21,7 @@ class NextFleetCampaignTest(unittest.TestCase):
         self.assertEqual([len(job["paper"]["workloads"]) for job in w1], [47, 43, 17])
         self.assertEqual(len(w1), 3)
         w3 = campaign.fleet_cells(campaign.W3)
-        self.assertEqual([len(job["paper"]["workloads"]) for job in w3], [39, 35])
+        self.assertEqual([len(job["paper"]["workloads"]) for job in w3], [39, 35, 15])
         self.assertEqual(len(campaign.fleet_cells(campaign.W2)), 1)
 
     def test_part_a_part_b_order_and_native_replacement(self):
@@ -68,9 +68,14 @@ class NextFleetCampaignTest(unittest.TestCase):
             self.assertEqual(job["coordinator_read_memory_allowance_bytes"], 10804527104)
             self.assertFalse(job.get("read_lanes"))
             self.assertFalse(job.get("live_poll_queues"))
-        for job in campaign.fleet_cells(campaign.W3):
+        w3 = campaign.fleet_cells(campaign.W3)
+        self.assertEqual([job["value_size"] for job in w3], [4096, 1024, 16384])
+        for job in w3:
             self.assertEqual(job["backend"], "native")
             self.assertEqual(job["frame_packing"], "off")
+        self.assertEqual(
+            [w["name"] for w in w3[2]["paper"]["workloads"]],
+            [w["name"] for w in paper_campaign.parallel_device_workloads()])
         w2 = campaign.fleet_cells(campaign.W2)[0]
         self.assertEqual(w2["case_kind"], "sui_restore")
         self.assertEqual(w2["selection"], campaign.W2)
@@ -88,7 +93,7 @@ class NextFleetCampaignTest(unittest.TestCase):
             self.assertTrue(dry["fits_window"])
             self.assertEqual(campaign.admit_spec(spec), campaign.fleet_cells(selection))
         self.assertEqual(prices[campaign.W1], (6, 14500, 8766))
-        self.assertEqual(prices[campaign.W3], (4, 1612, 894))
+        self.assertEqual(prices[campaign.W3], (5, 2015, 1048))
         self.assertEqual(prices[campaign.W2], (4, 9668, 5589))
         dry = manual_campaign.dry_run(campaign.cloud_spec(campaign.W1))
         self.assertEqual(dry["reservation_hours"], 6)

@@ -3,7 +3,8 @@
 W1 is the six-host cluster window: Part A validation at 1, 4 and 16 KiB
 (fresh fills), plus Part B's matching sweep appended to the 4 KiB and 1 KiB
 fills.  W3 is the one-host native matching arm, with the same Part A and Part
-B row sequence on its 4 KiB and 1 KiB fills; only the distributed window
+B row sequence on its 4 KiB and 1 KiB fills, plus the native 16 KiB Part A
+case using the exact device-ra native row list; only the distributed window
 controls, lanes and polled rows differ (the four window controls are replaced
 by four native state-matching writes).  W2 is the single-case Sui mainnet
 epoch-1287 restore window.
@@ -43,7 +44,7 @@ NATIVE_FLEET = {
     "backend": "native", "client_backend": "thdb",
     "mode": cloud_campaign.NATIVE_TWIN_MODE, "group": "NXW3",
     "window": 3, "host_setup": dict(device_tier._NATIVE_HOST_SETUP),
-    "fills": ((4096, True), (1024, True)),
+    "fills": ((4096, True), (1024, True), (16384, "device-ra")),
 }
 SUI_FLEET = {
     "key": "w2", "selection": W2, "label": "sui-restore", "hosts": 6, "owners": 5,
@@ -206,6 +207,10 @@ def _part_b_workloads(cluster):
 
 
 def _case_workloads(fleet, value_size, with_part_b):
+    if fleet["native"] and with_part_b == "device-ra":
+        # Add the native 16 KiB Part A row list lost from the device-ra native
+        # window (default readahead, block layout).
+        return copy.deepcopy(paper_campaign.parallel_device_workloads())
     workloads = _part_a_workloads(not fleet["native"], value_size)
     if with_part_b:
         workloads.extend(_part_b_workloads(not fleet["native"]))
