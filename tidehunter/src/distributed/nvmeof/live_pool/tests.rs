@@ -1175,6 +1175,7 @@ fn shutdown_settles_udev_once_for_batch_and_restores_entries_on_settle_failure()
             resolver: controller.resolver(),
             namespaces: Mutex::new(HashMap::new()),
             local_fixture: false,
+            local_targets: None,
             #[cfg(test)]
             controller_lost_override: std::sync::atomic::AtomicU8::new(0),
         });
