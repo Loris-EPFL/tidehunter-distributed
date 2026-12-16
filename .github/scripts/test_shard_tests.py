@@ -88,10 +88,11 @@ class OutcomeChecking(unittest.TestCase):
             "ok\n"
             "thread 'a::three' panicked at src/x.rs:1:1:\n"
             "assertion failed...test a::four ... ok\n"
+            "partial outputtest a::six ... ok\n"
             "test a::five - should panic ... \n"
             "panicked at src/y.rs:2:2:\n"
             "ok\n")
-        self.assertEqual(counts, {"a::one": 1, "a::two": 1, "a::four": 1, "a::five": 1})
+        self.assertEqual(counts, {"a::one": 1, "a::two": 1, "a::four": 1, "a::six": 1, "a::five": 1})
 
     def test_should_panic_header_counts_once_without_a_status(self):
         # libtest prints the header, then the panic message, then a bare status.

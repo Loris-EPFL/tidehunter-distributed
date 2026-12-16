@@ -25,9 +25,10 @@ RESULT = re.compile(
 # that re-executes the test binary (for example a cross-process lock test) adds
 # the child's headers and summary, so shards compare names, not summary totals.
 # Panic hooks and child processes write directly to stderr, which can interleave
-# with the harness stdout on the same line, so headers are matched anywhere a
-# token boundary starts them rather than only at the beginning of a line.
-OUTCOME = re.compile(r"(?<![A-Za-z0-9_])test (\S+)(?: - [a-z_ ]+)? \.\.\.(?: |$)")
+# with the harness stdout on the same line, so headers are matched anywhere on a
+# line. Only selected names are counted, so unrelated output cannot look like a
+# selected outcome.
+OUTCOME = re.compile(r"test (\S+)(?: - [a-z_ ]+)? \.\.\.(?: |$)")
 
 
 def outcome_names(line):
@@ -77,7 +78,7 @@ def summarized(names):
     return " ".join([*names[:4], f"... {len(names)} names"])
 
 
-def stream(command, env, cwd):
+def stream(command, env, cwd, expected=None):
     """Run `command`, echo its output; return the exit code, summary count and outcomes."""
     process = subprocess.Popen(command, cwd=cwd, env=env, text=True,
                                stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
@@ -88,7 +89,8 @@ def stream(command, env, cwd):
         match = RESULT.match(line)
         if match:
             executed += sum(int(count) for count in match.groups())
-        outcomes.update(outcome_names(line.rstrip("\n")))
+        outcomes.update(name for name in outcome_names(line.rstrip("\n"))
+                        if expected is None or name in expected)
     return process.wait(), executed, outcomes
 
 
@@ -100,7 +102,7 @@ def run(prefix, target, names, env, cwd=None):
     command = [*prefix, "--no-fail-fast", *target, "--", "--exact", *names]
     print("+ " + " ".join([*prefix, "--no-fail-fast", *target, "--", "--exact", summarized(names)]),
           flush=True)
-    return stream(command, env, cwd)
+    return stream(command, env, cwd, set(names))
 
 
 def run_docs(prefix, target, env, cwd=None):
