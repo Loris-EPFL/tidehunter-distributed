@@ -3650,6 +3650,7 @@ impl super::Client {
             // expires later is a fresh probe, not an escalation (design 7.3).
             self.live_leased.probe_unhealed = false;
         }
+        let mut packed_completed = false;
         for completion in self.live_leased.completions.drain(..) {
             if let Some((id, covers_seq, _)) = self.live_leased.flush_in_flight
                 && completion.id == id
@@ -3740,6 +3741,7 @@ impl super::Client {
                 let Some(completed) = self.live_leased.packed.complete(completion.id) else {
                     continue;
                 };
+                packed_completed = true;
                 // The write's own page range `[start, end)` proves the bytes of
                 // its pages; a frame is complete only when every byte of it is
                 // covered, so a frame that crosses from a page an older write
@@ -4031,6 +4033,13 @@ impl super::Client {
         }
         if self.live_leased.slots.is_empty() {
             writer.failed_accounting = None;
+        }
+        if packed_completed && self.live_leased.packed.can_flush(self.packed_page_inflight) {
+            // A completed page write is the event that unblocks the next rewrite
+            // (a frame appended into its last page, or the in-flight bound).
+            // Flush now instead of waiting for another worker turn to reach a
+            // flush site.
+            self.flush_packed_page()?;
         }
         Ok(())
     }

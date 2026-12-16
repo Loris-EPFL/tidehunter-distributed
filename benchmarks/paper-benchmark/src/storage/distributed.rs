@@ -379,6 +379,8 @@ impl Storage for Arc<DistributedTidehunter> {
             leased_packed_page_deferral_ns: counts.leased_packed_page_deferral_ns,
             leased_packed_page_overlap_waits: counts.leased_packed_page_overlap_waits,
             leased_packed_page_overlap_wait_ns: counts.leased_packed_page_overlap_wait_ns,
+            leased_write_ns: counts.leased_write_ns,
+            leased_write_samples: counts.leased_write_samples,
             read_inline_fallback_drain,
             read_inline_fallback_busy,
             read_inline_fallback_ring,

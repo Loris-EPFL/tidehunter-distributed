@@ -859,9 +859,11 @@ fn pack_page_eio_is_rewritten_before_the_page_flushes_again() {
     );
     let mut released = Vec::new();
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-    // Drive only the failed page to its terminal completion. A drain would
-    // also flush the queued fourth frame, which must wait for this rewrite.
-    while !client.live_leased.packed.inflight.is_empty() {
+    // Drive the failed page through its rewrite, stopping as soon as the first
+    // three frames release. The completion pass queued the fourth frame's page
+    // write only after the rewrite completed, so its bytes are not in the
+    // rewrite inspected below.
+    while released.len() < 3 {
         client
             .wait_leased_flights(false)
             .expect("the page write completes or its rewrite runs");
@@ -877,6 +879,11 @@ fn pack_page_eio_is_rewritten_before_the_page_flushes_again() {
         released.len(),
         3,
         "the two buffered frames and the third release once each"
+    );
+    assert_eq!(
+        client.live_leased.packed.inflight.len(),
+        1,
+        "the completion pass submitted the queued frame's page write"
     );
     assert_eq!(
         client.live_leased.packed.written_end, through,
@@ -939,8 +946,8 @@ fn pack_page_eio_is_rewritten_before_the_page_flushes_again() {
         let frame = &bytes[offset..offset + placed.len as usize];
         decode_payload(&shape, frame);
     }
-    // The queued fourth frame's page write starts only now, after the rewrite
-    // of the earlier page completed.
+    // The queued fourth frame's page write was submitted by the rewrite's
+    // completion pass; the drain waits for it to finish.
     client
         .drain_leased_flights(&mut released, Some(&timeline))
         .expect("the queued frame's page completes after the rewrite");
@@ -1103,6 +1110,93 @@ fn pack_mode_counts_overlap_wait_when_a_page_write_is_in_flight() {
         after.leased_packed_page_deferrals, before.leased_packed_page_deferrals,
         "an overlap wait is not an accumulation deferral"
     );
+}
+
+/// W3 completion wakeup: the frame blocked behind an in-flight page write is
+/// submitted by the progress pass that harvests that write's CQE, with no
+/// further worker turn or flush trigger.
+#[test]
+fn pack_mode_flushes_overlap_wait_on_page_completion() {
+    let fixture = Fixture::new(DurabilityTier::Native, 64 * 1024);
+    let mut client = fixture.writer();
+    client.set_frame_packing(FramePacking::Pack);
+    client.set_packed_page_inflight(1);
+    client
+        .live_config
+        .as_mut()
+        .expect("a configured writer")
+        .io_timeout_ms = 60_000;
+    let before = client.live_counters().expect("live counters").counts();
+    assert!(
+        matches!(
+            submit_packed_batch(&mut client, fixture.big_batch(1), true),
+            LeasedSubmit::Submitted(_)
+        ),
+        "the first large frame starts one page write"
+    );
+    assert!(
+        matches!(
+            submit_packed_batch(&mut client, fixture.big_batch(2), true),
+            LeasedSubmit::Submitted(_)
+        ),
+        "the second frame is accepted while the first page write is in flight"
+    );
+    assert_eq!(
+        client.live_leased.packed.inflight.len(),
+        1,
+        "the page-write bound holds the second frame"
+    );
+    assert_eq!(
+        client.live_leased.packed_waits.len(),
+        1,
+        "the second frame waits for the first page write to finish"
+    );
+    assert!(
+        !client
+            .live_leased
+            .packed
+            .can_flush(client.packed_page_inflight),
+        "the second page cannot be flushed while the bound is full"
+    );
+    // Make the first page write's CQE available without harvesting it. The
+    // progress pass below must then harvest the CQE and submit the blocked
+    // rewrite itself, with no intervening worker turn or flush call.
+    client
+        .wait_leased_flights(false)
+        .expect("the first page write completes");
+    assert_eq!(
+        client.live_leased.packed_waits.len(),
+        1,
+        "waiting does not flush the blocked rewrite"
+    );
+    let mut released = Vec::new();
+    client
+        .progress_leased_flights(&mut released, None)
+        .expect("the first page write completes");
+    let after = client.live_counters().expect("live counters").counts();
+    assert_eq!(
+        after.leased_pages,
+        before.leased_pages + 2,
+        "one progress pass submits both page writes: the first frame and the blocked rewrite"
+    );
+    assert_eq!(
+        client.live_leased.packed.inflight.len(),
+        1,
+        "the blocked frame's page write was submitted in the same progress pass"
+    );
+    assert!(
+        client.live_leased.packed_waits.is_empty(),
+        "the overlap wait resolved when the completed page triggered the rewrite"
+    );
+    assert_eq!(
+        after.leased_packed_page_overlap_waits,
+        before.leased_packed_page_overlap_waits + 1,
+        "the blocked frame records exactly one overlap wait"
+    );
+    client
+        .drain_leased_flights(&mut released, None)
+        .expect("the rewrite completes");
+    assert_eq!(released.len(), 2, "both frames release once");
 }
 
 #[test]

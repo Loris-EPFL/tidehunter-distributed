@@ -36,6 +36,13 @@ pub struct OccupancySnapshot {
     pub leased_packed_page_overlap_waits: u64,
     /// Summed append-to-covering-flush delay of those blocked frames, in ns.
     pub leased_packed_page_overlap_wait_ns: u64,
+    /// Summed owner-side write submission-to-completion time (`leased_write_ns`),
+    /// in ns. For packed frames each sample starts at frame submission and ends
+    /// at the covering page write's CQE harvest, so it includes any packed-page
+    /// overlap wait and worker wake as well as the page write.
+    pub leased_write_ns: u64,
+    /// Samples of `leased_write_ns`; zero means unavailable.
+    pub leased_write_samples: u64,
     /// Caller-inline reads that fell back to the lane because live drains were pending.
     pub read_inline_fallback_drain: u64,
     /// Caller-inline reads that fell back because every lane was in a control turn.
@@ -70,6 +77,10 @@ pub struct OccupancySummary {
     pub leased_packed_page_overlap_waits: u64,
     /// Total packed-page overlap wait time in ns (W3).
     pub leased_packed_page_overlap_wait_ns: u64,
+    /// Row delta of owner-side write submission-to-completion time in ns.
+    pub leased_write_ns: u64,
+    /// Row delta of the sampled owner-side write completions.
+    pub leased_write_samples: u64,
     /// Row delta of caller-inline reads that fell back because drains were pending.
     pub read_inline_fallback_drain: u64,
     /// Row delta of caller-inline reads that fell back because lanes were busy.
@@ -134,6 +145,11 @@ impl OccupancySummary {
             leased_packed_page_overlap_wait_ns: packed_delta(
                 final_snapshot.leased_packed_page_overlap_wait_ns,
                 baseline.leased_packed_page_overlap_wait_ns,
+            ),
+            leased_write_ns: packed_delta(final_snapshot.leased_write_ns, baseline.leased_write_ns),
+            leased_write_samples: packed_delta(
+                final_snapshot.leased_write_samples,
+                baseline.leased_write_samples,
             ),
             read_inline_fallback_drain: packed_delta(
                 final_snapshot.read_inline_fallback_drain,
