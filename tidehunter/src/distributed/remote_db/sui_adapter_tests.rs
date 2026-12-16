@@ -84,10 +84,10 @@ fn sui_adapter_pages_reverse_bounds_snapshot_and_reopen() {
     let full_rows = db.iterator(ks).collect::<Result<Vec<_>, _>>().unwrap();
     assert_eq!(full_rows.len(), 259);
     let scan_rpcs = db.remote_counters().unwrap().2 - before_scan_rpcs;
-    assert_eq!(
-        scan_rpcs, 259,
-        "the hybrid iterator fetches exactly one live value per row: the \
-         pipelined scan pages that grouped several references per request are gone"
+    assert!(
+        scan_rpcs > 0 && scan_rpcs < 259,
+        "the iterator resolves a bounded page per owner request, not one live \
+         value per row: rpcs={scan_rpcs} rows=259"
     );
     assert_eq!(db.remote_counters().unwrap().0.inserts, 0);
     let before_short_scan = db.remote_counters().unwrap().2;
@@ -95,9 +95,10 @@ fn sui_adapter_pages_reverse_bounds_snapshot_and_reopen() {
     assert!(short.next().unwrap().is_ok());
     drop(short);
     let short_scan_rpcs = db.remote_counters().unwrap().2 - before_short_scan;
-    assert_eq!(
-        short_scan_rpcs, 1,
-        "one yielded row costs one live value fetch; there is no grouped lookahead"
+    assert!(
+        short_scan_rpcs > 0 && short_scan_rpcs < 64,
+        "one yielded row prefetches a bounded page, fetched as owner-grouped \
+         batches: rpcs={short_scan_rpcs}"
     );
     let mut timing = std::collections::BTreeMap::new();
     db.visit_timing_metrics(|name, value| {
@@ -114,6 +115,31 @@ fn sui_adapter_pages_reverse_bounds_snapshot_and_reopen() {
     assert!(timing.contains_key("coordinator_io_durable_cut_bytes"));
     assert!(timing.contains_key("cache_inserts"));
     assert!(timing.contains_key("value_cache_hits"));
+    for name in [
+        "iterator_next_calls",
+        "iterator_total_ns",
+        "iterator_fetch_ns",
+        "iterator_local_ns",
+        "iterator_index_ns",
+        "iterator_gap_ns",
+        "iterator_refill_pages",
+        "iterator_walked_entries",
+        "iterator_fallback_pages",
+        "iterator_fallback_records",
+    ] {
+        assert!(
+            timing.contains_key(name),
+            "the iterator timing metric {name} is exported: {timing:?}"
+        );
+    }
+    assert!(
+        timing["iterator_refill_pages"] > 0,
+        "a scanned iterator counts its refill pages: {timing:?}"
+    );
+    assert!(
+        timing["iterator_walked_entries"] >= 259,
+        "the scanned pages walked every yielded row: {timing:?}"
+    );
     assert!(timing.contains_key("write_profile_expected_connections"));
     assert!(timing.contains_key("write_profile_captured_connections"));
     assert!(timing.contains_key("write_profile_sampled_requests"));
@@ -633,4 +659,576 @@ fn a_checkpoint_drains_before_it_pins_the_floor() {
     );
     checkpoint_thread.join().unwrap();
     let _ = db.wait_for_background_threads_to_finish();
+}
+
+type ScanBounds = (Option<Vec<u8>>, Option<Vec<u8>>, bool);
+
+fn key_bytes(key: u32) -> Vec<u8> {
+    key.to_be_bytes().to_vec()
+}
+
+fn scan_with_prefetch(
+    db: &Arc<crate::distributed::sui::Db>,
+    ks: crate::key_shape::KeySpace,
+    prefetch: usize,
+    bounds: &ScanBounds,
+) -> Vec<(Vec<u8>, Vec<u8>)> {
+    let mut iterator = db.iterator_with_prefetch(ks, prefetch);
+    if bounds.2 {
+        iterator.reverse();
+    }
+    if let Some(lower) = &bounds.0 {
+        iterator.set_lower_bound(lower.clone());
+    }
+    if let Some(upper) = &bounds.1 {
+        iterator.set_upper_bound(upper.clone());
+    }
+    iterator
+        .map(|row| {
+            let (key, value) = row.expect("the scan row is readable");
+            (key.to_vec(), value.to_vec())
+        })
+        .collect()
+}
+
+fn model_rows(
+    model: &std::collections::BTreeMap<Vec<u8>, Vec<u8>>,
+    bounds: &ScanBounds,
+) -> Vec<(Vec<u8>, Vec<u8>)> {
+    let (lower, upper, reverse) = bounds;
+    let in_bound = |key: &Vec<u8>| {
+        lower.as_ref().is_none_or(|lower| key >= lower)
+            && upper.as_ref().is_none_or(|upper| key < upper)
+    };
+    let mut rows: Vec<_> = model
+        .iter()
+        .filter(|(key, _)| in_bound(key))
+        .map(|(key, value)| (key.clone(), value.clone()))
+        .collect();
+    if *reverse {
+        rows.reverse();
+    }
+    rows
+}
+
+fn iterator_timing(
+    db: &crate::distributed::sui::Db,
+) -> std::collections::BTreeMap<&'static str, u64> {
+    let mut counters = std::collections::BTreeMap::new();
+    db.visit_timing_metrics(|name, value| {
+        counters.insert(name, value);
+    });
+    counters
+}
+
+#[test]
+fn iterator_prefetch_matches_the_scalar_order_across_windows_bounds_tombstones_and_cuts() {
+    use crate::distributed::sui::Db;
+    use std::collections::BTreeMap;
+    let mut fixture = Fixture::new();
+    fixture.config.read_cache_bytes = 0;
+    let path = fixture.temp.path().join("authority");
+    let db = Db::open_remote_local_fixture(&path, fixture.shape.clone(), fixture.config.clone())
+        .expect("open the fixture database");
+    let ks = db.ks("root");
+    let mut model = BTreeMap::new();
+    for first in (0..200u32).step_by(4) {
+        let mut batch = db.write_batch();
+        for key in first..(first + 4).min(200) {
+            let value = vec![(key % 251) as u8; 32];
+            batch.write(ks, key_bytes(key), value.clone());
+            model.insert(key_bytes(key), value);
+        }
+        batch.commit().expect("commit insert batch");
+    }
+    let baseline = model.clone();
+    let snapshot = db.checkpoint();
+    // Overwrites and deletes across several batches: tombstones in the index
+    // and a mixture of new and old values.
+    for chunk in (0..24u32).collect::<Vec<_>>().chunks(4) {
+        let mut batch = db.write_batch();
+        for &key in chunk {
+            let value = vec![(0x80 + key) as u8; 32];
+            batch.write(ks, key_bytes(key * 3), value.clone());
+            model.insert(key_bytes(key * 3), value);
+        }
+        batch.commit().expect("commit overwrite batch");
+    }
+    let deleted = [7u32, 13, 64, 65, 127, 128, 199];
+    for chunk in deleted.chunks(4) {
+        let mut batch = db.write_batch();
+        for &key in chunk {
+            batch.delete(ks, key_bytes(key));
+            model.remove(&key_bytes(key));
+        }
+        batch.commit().expect("commit delete batch");
+    }
+    let cut_rows: Vec<(Vec<u8>, Vec<u8>)> = snapshot
+        .iterator(ks)
+        .map(|row| {
+            let (key, value) = row.expect("a checkpoint row");
+            (key.to_vec(), value.to_vec())
+        })
+        .collect();
+    assert_eq!(
+        cut_rows,
+        model_rows(&baseline, &(None, None, false)),
+        "the checkpoint read equals the model at the pinned cut"
+    );
+    let all = (None, None, false);
+    let bounds_cases = vec![
+        all.clone(),
+        (None, None, true),
+        (Some(key_bytes(60)), Some(key_bytes(140)), false),
+        (Some(key_bytes(60)), Some(key_bytes(140)), true),
+        (Some(key_bytes(128)), None, false),
+        (None, Some(key_bytes(128)), false),
+        (Some(key_bytes(127)), Some(key_bytes(129)), true),
+        (Some(key_bytes(193)), None, true),
+    ];
+    for prefetch in [1usize, 2, 3, 5, 63, 64, 65, 256] {
+        for bounds in &bounds_cases {
+            let rows = scan_with_prefetch(&db, ks, prefetch, bounds);
+            let expected = model_rows(&model, bounds);
+            assert_eq!(
+                rows, expected,
+                "prefetch={prefetch} bounds={} differs from the scalar order",
+                bounds.2
+            );
+        }
+    }
+    let before = db.remote_counters().unwrap().2;
+    let rows = scan_with_prefetch(&db, ks, 64, &all);
+    let batched_rpcs = db.remote_counters().unwrap().2 - before;
+    assert_eq!(rows, model_rows(&model, &all));
+    assert!(
+        batched_rpcs > 0 && batched_rpcs < rows.len() as u64,
+        "window 64 fetches rows in owner-grouped batches: rpcs={batched_rpcs} rows={}",
+        rows.len()
+    );
+    let before = db.remote_counters().unwrap().2;
+    let rows = scan_with_prefetch(&db, ks, 1, &all);
+    let one_rpcs = db.remote_counters().unwrap().2 - before;
+    assert_eq!(rows, model_rows(&model, &all));
+    assert_eq!(
+        one_rpcs,
+        rows.len() as u64,
+        "window 1 submits one owner request per live row"
+    );
+    let _ = db.wait_for_background_threads_to_finish();
+}
+
+#[test]
+fn iterator_prefetch_falls_back_for_any_page_error() {
+    use crate::distributed::sui::Db;
+    use std::io;
+    let mut fixture = Fixture::new();
+    fixture.config.read_cache_bytes = 0;
+    let path = fixture.temp.path().join("authority");
+    let db = Db::open_remote_local_fixture(&path, fixture.shape.clone(), fixture.config.clone())
+        .expect("open the fixture database");
+    let ks = db.ks("root");
+    for first in (0..120u32).step_by(4) {
+        let mut batch = db.write_batch();
+        for key in first..first + 4 {
+            batch.write(ks, key_bytes(key), vec![key as u8; 32]);
+        }
+        batch.commit().expect("commit");
+    }
+    let deleted = [3u32, 17, 64, 65, 100];
+    for &key in &deleted {
+        db.remove(ks, key_bytes(key)).unwrap();
+    }
+    let expected: Vec<_> = (0..120u32)
+        .filter(|key| !deleted.contains(key))
+        .map(|key| (key_bytes(key), vec![key as u8; 32]))
+        .collect();
+    let reader = &db.remote_for_test().reader;
+    let before = iterator_timing(&db);
+    reader.set_read_many_fault_for_test(Some(io::ErrorKind::NotFound));
+    let rows = scan_with_prefetch(&db, ks, 8, &(None, None, false));
+    reader.set_read_many_fault_for_test(None);
+    assert_eq!(
+        rows, expected,
+        "the retired-member fallback answers every page in order"
+    );
+    let after = iterator_timing(&db);
+    let delta = |name: &str| after[name] - before[name];
+    assert!(
+        delta("iterator_fallback_pages") >= 1,
+        "a retired batch page runs the scalar fallback"
+    );
+    assert!(
+        delta("iterator_fallback_records") >= rows.len() as u64,
+        "every position of a failed page goes through the scalar fallback"
+    );
+    // Any batch-page failure re-reads through the scalar path; an injected
+    // batch-only PermissionDenied therefore yields the rows the scalar
+    // iterator would.
+    let before = iterator_timing(&db);
+    reader.set_read_many_fault_for_test(Some(io::ErrorKind::PermissionDenied));
+    let rows = scan_with_prefetch(&db, ks, 8, &(None, None, false));
+    reader.set_read_many_fault_for_test(None);
+    assert_eq!(
+        rows, expected,
+        "the scalar fallback answers every row of a failed batch page"
+    );
+    let after = iterator_timing(&db);
+    assert!(
+        after["iterator_fallback_pages"] > before["iterator_fallback_pages"],
+        "a non-retired page error also runs the scalar fallback"
+    );
+    let _ = db.wait_for_background_threads_to_finish();
+}
+
+#[test]
+fn iterator_prefetch_refills_at_every_page_boundary() {
+    use crate::distributed::sui::Db;
+    let mut fixture = Fixture::new();
+    fixture.config.read_cache_bytes = 0;
+    let path = fixture.temp.path().join("authority");
+    let db = Db::open_remote_local_fixture(&path, fixture.shape.clone(), fixture.config.clone())
+        .expect("open the fixture database");
+    let ks = db.ks("root");
+    for first in (0..130u32).step_by(4) {
+        let mut batch = db.write_batch();
+        for key in first..(first + 4).min(130) {
+            batch.write(ks, key_bytes(key), vec![key as u8; 32]);
+        }
+        batch.commit().expect("commit");
+    }
+    for prefetch in [1usize, 2, 3, 64, 256] {
+        let window = prefetch.min(256);
+        for count in [0u32, 1, 2, 63, 64, 65, 128, 129, 130] {
+            for reverse in [false, true] {
+                let bounds = if reverse {
+                    (Some(key_bytes(130 - count)), None, true)
+                } else {
+                    (None, Some(key_bytes(count)), false)
+                };
+                let before = iterator_timing(&db);
+                let rows = scan_with_prefetch(&db, ks, prefetch, &bounds);
+                let after = iterator_timing(&db);
+                let expected: Vec<_> = if reverse {
+                    (130 - count..130)
+                        .rev()
+                        .map(|key| (key_bytes(key), vec![key as u8; 32]))
+                        .collect()
+                } else {
+                    (0..count)
+                        .map(|key| (key_bytes(key), vec![key as u8; 32]))
+                        .collect()
+                };
+                assert_eq!(
+                    rows, expected,
+                    "prefetch={prefetch} count={count} reverse={reverse}"
+                );
+                assert_eq!(
+                    after["iterator_walked_entries"] - before["iterator_walked_entries"],
+                    u64::from(count),
+                    "prefetch={prefetch} count={count} reverse={reverse} walks only the in-bound rows"
+                );
+                let pages = u64::from(count).div_ceil(window as u64);
+                assert_eq!(
+                    after["iterator_refill_pages"] - before["iterator_refill_pages"],
+                    pages,
+                    "prefetch={prefetch} count={count} reverse={reverse} refills at exact page boundaries"
+                );
+            }
+        }
+    }
+    let _ = db.wait_for_background_threads_to_finish();
+}
+
+#[test]
+fn iterator_prefetch_yields_prefix_rows_before_a_per_member_error() {
+    use crate::distributed::sui::Db;
+    use std::io;
+    let mut fixture = Fixture::new();
+    fixture.config.read_cache_bytes = 0;
+    let path = fixture.temp.path().join("authority");
+    let db = Db::open_remote_local_fixture(&path, fixture.shape.clone(), fixture.config.clone())
+        .expect("open the fixture database");
+    let ks = db.ks("root");
+    let corrupt = [0xABu8; 32];
+    for first in (0..12u32).step_by(4) {
+        let mut batch = db.write_batch();
+        for key in first..first + 4 {
+            let value = if key == 3 {
+                corrupt.to_vec()
+            } else {
+                vec![key as u8; 32]
+            };
+            batch.write(ks, key_bytes(key), value);
+        }
+        batch.commit().expect("commit");
+    }
+    let remote = db.remote_for_test();
+    remote.write_core().wait_settled().expect("settled");
+    remote.flush_durable().expect("durable");
+    let flipped: usize = (0..fixture.nodes.len())
+        .map(|owner| damage_wal_value(fixture.owner_database_root(owner), &corrupt))
+        .sum();
+    assert!(flipped > 0, "the corrupt member was found in an owner WAL");
+    let results: Vec<_> = db.iterator_with_prefetch(ks, 8).collect();
+    assert_eq!(
+        results.len(),
+        4,
+        "three rows precede the corrupt member's error: {results:?}"
+    );
+    for (index, result) in results.iter().take(3).enumerate() {
+        let (key, value) = result.as_ref().expect("a prefix row");
+        assert_eq!(key.as_ref(), key_bytes(index as u32).as_slice());
+        assert_eq!(value.as_ref(), vec![index as u8; 32].as_slice());
+    }
+    let crate::db::DbError::Io(error) = results[3].as_ref().expect_err("the corrupt member") else {
+        panic!("the corrupt member fails as an I/O error");
+    };
+    assert_eq!(error.kind(), io::ErrorKind::InvalidData, "{error}");
+    let _ = db.wait_for_background_threads_to_finish();
+}
+
+#[test]
+fn iterator_prefetch_mixes_resident_and_fetched_rows() {
+    use crate::distributed::hybrid::table::ResolvedValue;
+    use crate::distributed::sui::Db;
+    use crate::key_shape::{KeySpaceConfig, KeyType};
+    let shape = KeyShape::new_single_config(
+        4,
+        4,
+        KeyType::uniform(4),
+        KeySpaceConfig::new().with_value_cache_size(2),
+    );
+    let mut fixture = Fixture::new_with_shape(128, shape);
+    fixture.config.read_cache_bytes = 0;
+    let path = fixture.temp.path().join("authority");
+    let db = Db::open_remote_local_fixture(&path, fixture.shape.clone(), fixture.config.clone())
+        .expect("open the fixture database");
+    let ks = db.ks("root");
+    let cell_key = |cell: u32, slot: u32| (((cell << 4) | slot) << 24).to_be_bytes().to_vec();
+    let mut model = std::collections::BTreeMap::new();
+    for cell in 0..16u32 {
+        let mut batch = db.write_batch();
+        for slot in 0..4u32 {
+            let key = cell_key(cell, slot);
+            let value = vec![(cell * 4 + slot) as u8; 32];
+            batch.write(ks, key.clone(), value.clone());
+            model.insert(key, value);
+        }
+        batch.commit().expect("commit cell batch");
+    }
+    let remote = db.remote_for_test();
+    remote.drain().expect("drain");
+    remote.write_core().wait_settled().expect("settled");
+    let cut = remote.hybrid_table().live_cut();
+    let resident = remote
+        .hybrid_table()
+        .get_value(ks, &cell_key(0, 2), cut)
+        .expect("resolve resident premise");
+    assert!(
+        matches!(resident, Some(ResolvedValue::Resident { .. })),
+        "premise: the last two written keys of a cell are resident: {resident:?}"
+    );
+    let fetched = remote
+        .hybrid_table()
+        .get_value(ks, &cell_key(0, 0), cut)
+        .expect("resolve fetched premise");
+    assert!(
+        matches!(fetched, Some(ResolvedValue::Position(_))),
+        "premise: the first two keys of a cell are fetched: {fetched:?}"
+    );
+    for prefetch in [1usize, 2, 4, 8, 64] {
+        for bounds in [
+            (None, None, false),
+            (None, None, true),
+            (Some(cell_key(4, 0)), Some(cell_key(12, 0)), false),
+            (Some(cell_key(4, 0)), Some(cell_key(12, 0)), true),
+        ] {
+            let rows = scan_with_prefetch(&db, ks, prefetch, &bounds);
+            let expected = model_rows(&model, &bounds);
+            assert_eq!(
+                rows, expected,
+                "prefetch={prefetch} reverse={} mixes resident and fetched rows",
+                bounds.2
+            );
+        }
+    }
+    let _ = db.wait_for_background_threads_to_finish();
+}
+
+#[test]
+fn iterator_prefetch_latched_skips_count_only_re_resolved_entries() {
+    use crate::distributed::sui::{Db, ScalarTestFault};
+    use std::io;
+    let mut fixture = Fixture::new();
+    fixture.config.read_cache_bytes = 0;
+    let path = fixture.temp.path().join("authority");
+    let db = Db::open_remote_local_fixture(&path, fixture.shape.clone(), fixture.config.clone())
+        .expect("open the fixture database");
+    let ks = db.ks("root");
+    for first in (0..9u32).step_by(4) {
+        let mut batch = db.write_batch();
+        for key in first..(first + 4).min(9) {
+            batch.write(ks, key_bytes(key), vec![key as u8; 32]);
+        }
+        batch.commit().expect("commit");
+    }
+    db.remove(ks, key_bytes(2)).unwrap();
+    db.remove(ks, key_bytes(5)).unwrap();
+    let live = 7u64;
+    let reader = &db.remote_for_test().reader;
+    let checkpoint = db
+        .checkpoint()
+        .with_scalar_fault(ScalarTestFault::RetiredGone);
+    reader.set_read_many_fault_for_test(Some(io::ErrorKind::NotFound));
+    let before = iterator_timing(&db);
+    let rows: Vec<_> = checkpoint
+        .iterator(ks)
+        .collect::<Result<Vec<_>, _>>()
+        .expect("the checkpoint scan answers");
+    let after = iterator_timing(&db);
+    reader.set_read_many_fault_for_test(None);
+    assert!(rows.is_empty(), "every re-resolved-gone row is absent");
+    assert!(
+        after["iterator_fallback_pages"] > before["iterator_fallback_pages"],
+        "the batch failure drove the scalar fallback"
+    );
+    assert_eq!(
+        after["iterator_latched_skips"] - before["iterator_latched_skips"],
+        live,
+        "each re-resolved-gone live entry counts once and tombstones do not"
+    );
+    let checkpoint = db
+        .checkpoint()
+        .with_scalar_fault(ScalarTestFault::Tombstone);
+    reader.set_read_many_fault_for_test(Some(io::ErrorKind::NotFound));
+    let before = iterator_timing(&db);
+    let rows: Vec<_> = checkpoint
+        .iterator(ks)
+        .collect::<Result<Vec<_>, _>>()
+        .expect("the checkpoint scan answers");
+    let after = iterator_timing(&db);
+    reader.set_read_many_fault_for_test(None);
+    assert!(rows.is_empty(), "plain tombstones yield no row");
+    assert_eq!(
+        after["iterator_latched_skips"], before["iterator_latched_skips"],
+        "plain tombstones never increment the latched skip counter"
+    );
+    let _ = db.wait_for_background_threads_to_finish();
+}
+
+#[test]
+fn iterator_prefetch_prefix_reduction_keeps_equal_prefix_candidates() {
+    use crate::distributed::sui::Db;
+    use crate::key_shape::{KeyIndexing, KeyType};
+    let shape = KeyShape::new_single_config_indexing(
+        KeyIndexing::key_reduction(4, 0..2),
+        1,
+        KeyType::uniform(1),
+        Default::default(),
+    );
+    let mut fixture = Fixture::new_with_shape(128, shape);
+    fixture.config.read_cache_bytes = 0;
+    let path = fixture.temp.path().join("authority");
+    let db = Db::open_remote_local_fixture(&path, fixture.shape.clone(), fixture.config.clone())
+        .expect("open the fixture database");
+    let ks = db.ks("root");
+    let keys = [
+        vec![0x12, 0x33, 0x00, 0x00],
+        vec![0x12, 0x34, 0x30, 0x00],
+        vec![0x12, 0x35, 0x00, 0x00],
+        vec![0x12, 0x36, 0x00, 0x00],
+    ];
+    for key in &keys {
+        db.insert(ks, key.clone(), vec![key[2]; 32]).unwrap();
+    }
+    let forward_bounds = (
+        Some(vec![0x12, 0x34, 0x18, 0x00]),
+        Some(vec![0x12, 0x34, 0x38, 0x00]),
+        false,
+    );
+    let reverse_bounds = (Some(vec![0x12, 0x34, 0x18, 0x00]), None, true);
+    for prefetch in [1usize, 64] {
+        let before = iterator_timing(&db);
+        let rows = scan_with_prefetch(&db, ks, prefetch, &forward_bounds);
+        let after = iterator_timing(&db);
+        assert_eq!(
+            rows,
+            vec![(vec![0x12, 0x34, 0x30, 0x00], vec![0x30; 32])],
+            "prefetch={prefetch} forward excludes whole index keys past the reduced bound"
+        );
+        assert_eq!(
+            after["iterator_walked_entries"] - before["iterator_walked_entries"],
+            1,
+            "prefetch={prefetch} forward walks only the equal-prefix entry"
+        );
+        let before = iterator_timing(&db);
+        let rows = scan_with_prefetch(&db, ks, prefetch, &reverse_bounds);
+        let after = iterator_timing(&db);
+        assert_eq!(
+            rows,
+            vec![
+                (vec![0x12, 0x36, 0x00, 0x00], vec![0x00; 32]),
+                (vec![0x12, 0x35, 0x00, 0x00], vec![0x00; 32]),
+                (vec![0x12, 0x34, 0x30, 0x00], vec![0x30; 32]),
+            ],
+            "prefetch={prefetch} reverse keeps the candidate whose reduced key equals the bound prefix"
+        );
+        assert_eq!(
+            after["iterator_walked_entries"] - before["iterator_walked_entries"],
+            3,
+            "prefetch={prefetch} reverse stops below the reduced lower bound"
+        );
+    }
+    let _ = db.wait_for_background_threads_to_finish();
+}
+
+/// Flip one byte of every occurrence of `marker` inside an owner's `wal_`
+/// files, so the member frame the index names no longer matches the payload
+/// CRC the index carries.
+fn damage_wal_value(root: &std::path::Path, marker: &[u8]) -> usize {
+    let mut flipped = 0;
+    let Ok(entries) = std::fs::read_dir(root) else {
+        return flipped;
+    };
+    for entry in entries.flatten() {
+        let epoch = entry.path();
+        if !epoch.is_dir() {
+            continue;
+        }
+        let Ok(files) = std::fs::read_dir(&epoch) else {
+            continue;
+        };
+        for file in files.flatten() {
+            let path = file.path();
+            if !path
+                .file_name()
+                .is_some_and(|name| name.to_string_lossy().starts_with("wal_"))
+            {
+                continue;
+            }
+            let Ok(bytes) = std::fs::read(&path) else {
+                continue;
+            };
+            let offsets: Vec<usize> = bytes
+                .windows(marker.len())
+                .enumerate()
+                .filter_map(|(offset, window)| (window == marker).then_some(offset))
+                .collect();
+            if offsets.is_empty() {
+                continue;
+            }
+            let wal = std::fs::OpenOptions::new()
+                .write(true)
+                .open(&path)
+                .expect("open the owner WAL");
+            for offset in offsets {
+                std::os::unix::fs::FileExt::write_all_at(&wal, &[0xAA], offset as u64)
+                    .expect("flip the durable byte");
+                flipped += 1;
+            }
+            wal.sync_all().expect("sync the owner WAL");
+        }
+    }
+    flipped
 }

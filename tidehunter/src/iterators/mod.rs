@@ -48,9 +48,10 @@ pub(crate) trait DistributedIterSource: Send + Sync {
     fn next_cell(&self, ks: &KeySpaceDesc, cell: &CellId, reverse: bool) -> Option<CellId>;
 
     /// Next entry at or after `prev_key` within `cell`, reading the value
-    /// itself (a distributed index stores positions, not values).
+    /// itself (a distributed index stores positions, not values). The source
+    /// owns its read-ahead state, so the iterator hands it `&mut self`.
     fn next_entry(
-        &self,
+        &mut self,
         ks: KeySpace,
         cell: CellId,
         prev_key: Option<Bytes>,
@@ -58,4 +59,14 @@ pub(crate) trait DistributedIterSource: Send + Sync {
         reverse: bool,
         cache: &mut IndexIterCaches,
     ) -> DbResult<Option<IteratorResult<Bytes>>>;
+
+    /// Bound a read-ahead walk in full-key order so it does not fetch values
+    /// the iterator would stop at: forward iteration stops before a key at or
+    /// above `stop` (strictly above it for a prefix-reduced index key, whose
+    /// equal prefix can still hold an in-bound full key), reverse iteration
+    /// before a key below `stop`. `None` removes the bound and is what
+    /// `DbIterator` passes for a keyspace whose index key is not the full key
+    /// and is not an order-preserving prefix reduction. A call resets any
+    /// read-ahead state.
+    fn set_stop_bound(&mut self, stop: Option<Bytes>);
 }

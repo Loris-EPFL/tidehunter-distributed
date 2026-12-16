@@ -3,7 +3,7 @@ use crate::checkpoint::DbCheckpoint;
 use crate::db::{Db, DbResult};
 use crate::index::index_format::IndexIterCaches;
 use crate::iterators::IteratorResult;
-use crate::key_shape::{KeySpace, KeySpaceDesc};
+use crate::key_shape::{KeyIndexing, KeySpace, KeySpaceDesc};
 use minibytes::Bytes;
 use std::sync::Arc;
 
@@ -19,7 +19,7 @@ pub(crate) enum IterationSource {
     Db(Arc<Db>),
     Checkpoint(Arc<DbCheckpoint>),
     #[cfg(feature = "experimental-distributed")]
-    Distributed(Arc<dyn crate::iterators::DistributedIterSource>),
+    Distributed(Box<dyn crate::iterators::DistributedIterSource>),
 }
 
 impl IterationSource {
@@ -42,7 +42,7 @@ impl IterationSource {
     }
 
     fn next_entry(
-        &self,
+        &mut self,
         ks: KeySpace,
         cell: CellId,
         prev_key: Option<Bytes>,
@@ -62,6 +62,17 @@ impl IterationSource {
                 source.next_entry(ks, cell, prev_key, end_cell_exclusive, reverse, cache)
             }
         }
+    }
+
+    /// Hand a distributed source the key past which the walk can stop. Native
+    /// sources keep their own bounds and ignore it.
+    fn set_stop_bound(&mut self, stop: Option<Bytes>) {
+        #[cfg(feature = "experimental-distributed")]
+        if let IterationSource::Distributed(source) = self {
+            source.set_stop_bound(stop);
+            return;
+        }
+        let _ = stop;
     }
 }
 
@@ -129,6 +140,7 @@ impl DbIterator {
             };
         }
         self.full_lower_bound = Some(full_lower_bound);
+        self.update_stop_bound();
     }
 
     /// Set upper bound(exclusive) for the iterator.
@@ -157,6 +169,7 @@ impl DbIterator {
                     .next_cell(ks, &ks.cell_id(&reduced_upper_bound), false);
         }
         self.full_upper_bound = Some(full_upper_bound);
+        self.update_stop_bound();
     }
 
     pub fn reverse(&mut self) {
@@ -173,6 +186,37 @@ impl DbIterator {
         if let Some(upper_bound) = self.full_upper_bound.take() {
             self.set_upper_bound(upper_bound);
         }
+        self.update_stop_bound();
+    }
+
+    /// Refresh the distributed source's stop bound. An unreduced keyspace
+    /// compares its index key with the bound directly. A prefix reduction
+    /// (`KeyIndexing::Reduction` starting at byte 0) is order preserving, so
+    /// the source may stop strictly past the reduced bound and still leaves
+    /// every equal-reduction candidate for `DbIterator` to check. Any other
+    /// reduced or hashed index key is not the full key, so no stop bound is
+    /// handed out and `DbIterator` still filters those rows itself.
+    fn update_stop_bound(&mut self) {
+        let ks = self.source.ks(self.ks);
+        let prefix_reduced = matches!(
+            ks.key_indexing(),
+            KeyIndexing::Reduction(_, range) if range.start == 0
+        );
+        let stop = if self.with_key_reduction && !prefix_reduced {
+            None
+        } else {
+            let bound = if self.reverse {
+                self.full_lower_bound.clone()
+            } else {
+                self.full_upper_bound.clone()
+            };
+            if prefix_reduced {
+                bound.map(|bound| ks.reduced_key_bytes(bound))
+            } else {
+                bound
+            }
+        };
+        self.source.set_stop_bound(stop);
     }
 
     fn try_next(&mut self) -> Result<Option<DbResult<(Bytes, Bytes)>>, IteratorAction> {
@@ -363,7 +407,7 @@ mod distributed_source_tests {
         }
 
         fn next_entry(
-            &self,
+            &mut self,
             _ks: KeySpace,
             cell: CellId,
             prev_key: Option<Bytes>,
@@ -396,6 +440,8 @@ mod distributed_source_tests {
                 value: Bytes::from(value.clone()),
             }))
         }
+
+        fn set_stop_bound(&mut self, _stop: Option<Bytes>) {}
     }
 
     fn key(n: u8) -> Vec<u8> {
@@ -413,7 +459,7 @@ mod distributed_source_tests {
             fail_at,
             dropped: Arc::clone(&dropped),
         };
-        let iterator = DbIterator::new(IterationSource::Distributed(Arc::new(source)), KeySpace(0));
+        let iterator = DbIterator::new(IterationSource::Distributed(Box::new(source)), KeySpace(0));
         (iterator, dropped)
     }
 

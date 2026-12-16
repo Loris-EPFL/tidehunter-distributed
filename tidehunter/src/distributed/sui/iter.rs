@@ -10,6 +10,14 @@
 //! reversal and the skip/stop rules stay in the native `DbIterator`, so a
 //! remote database iterates exactly as a native one does.
 //!
+//! A refill walks up to N index entries ahead and resolves their positions as
+//! one owner-grouped value page ([`ValueReader::read_many_entries`]) in a
+//! bounded FIFO, so a scan waits for one owner round trip per page instead of
+//! one per record. The page keeps the scalar walk's cursor, cut, cell and
+//! tombstone-skip rules; a retired-member page failure falls back to the scalar
+//! read for every entry of that page, exactly as `get_many_with` does. The
+//! iterator owns the FIFO, so the read-ahead takes no lock.
+//!
 //! A live iterator is native's `IterationSource::Db`: unfiltered, no latch.
 //! A held [`RemoteCheckpoint`] is native's `DbCheckpoint`: it pins the current
 //! publication cut and every read is filtered to versions below it, so a
@@ -22,6 +30,7 @@ use super::remote_error;
 use crate::cell::CellId;
 use crate::db::DbResult;
 use crate::distributed::hybrid::loader::CutLatch;
+use crate::distributed::hybrid::position::VersionPosition;
 use crate::distributed::hybrid::table::ResolvedValue;
 use crate::distributed::remote_db::ConcurrentRemoteDatabase;
 use crate::distributed::storage::LocalDbError;
@@ -29,10 +38,158 @@ use crate::distributed::types::BatchVersion;
 use crate::index::index_format::IndexIterCaches;
 use crate::iterators::db_iterator::{DbIterator, IterationSource};
 use crate::iterators::{DistributedIterSource, IteratorResult};
-use crate::key_shape::{KeySpace, KeySpaceDesc};
+use crate::key_shape::{KeyIndexing, KeySpace, KeySpaceDesc};
 use minibytes::Bytes;
+use std::collections::VecDeque;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Instant;
+
+/// Default number of index entries one refill walks and fetches ahead.
+const DEFAULT_PREFETCH: usize = 64;
+/// Maximum read-ahead window: the value path's maximum page size.
+const MAX_PREFETCH: usize = 256;
+
+/// Cumulative clocks and batch counters of distributed iterators, exported as
+/// `iterator_*` metrics.
+///
+/// `fetch_ns` is the wall time of the value fetch, batched or scalar fallback:
+/// the owner wait plus the inline value decode that call returns. `local_ns`
+/// is the rest of `next_entry` (index walk, queue and refill bookkeeping), and
+/// `index_ns` is the index-walk part of it. `gap_ns` is the time between two
+/// `next_entry` calls: the caller's own local work per record (a scan's value
+/// decode, digest and accumulator). Local serial work per record is
+/// `local_ns + gap_ns`, remote wait is `fetch_ns`. All stores and loads are
+/// `Relaxed`: these are independent statistics, never a data hand-off. Each
+/// call publishes all its counters at its end; a concurrent scrape loads the
+/// cumulative counters independently, so it is not a global cut across calls,
+/// and `local_ns` is accumulated per call rather than derived at read time.
+#[derive(Default)]
+pub(super) struct IteratorScanMetrics {
+    next_calls: AtomicU64,
+    total_ns: AtomicU64,
+    fetch_ns: AtomicU64,
+    local_ns: AtomicU64,
+    index_ns: AtomicU64,
+    gap_ns: AtomicU64,
+    refill_pages: AtomicU64,
+    walked_entries: AtomicU64,
+    fallback_pages: AtomicU64,
+    fallback_records: AtomicU64,
+}
+
+impl IteratorScanMetrics {
+    pub(super) fn visit(&self, set: &mut impl FnMut(&'static str, u64)) {
+        set(
+            "iterator_next_calls",
+            self.next_calls.load(Ordering::Relaxed),
+        );
+        set("iterator_total_ns", self.total_ns.load(Ordering::Relaxed));
+        set("iterator_fetch_ns", self.fetch_ns.load(Ordering::Relaxed));
+        set("iterator_local_ns", self.local_ns.load(Ordering::Relaxed));
+        set("iterator_index_ns", self.index_ns.load(Ordering::Relaxed));
+        set("iterator_gap_ns", self.gap_ns.load(Ordering::Relaxed));
+        set(
+            "iterator_refill_pages",
+            self.refill_pages.load(Ordering::Relaxed),
+        );
+        set(
+            "iterator_walked_entries",
+            self.walked_entries.load(Ordering::Relaxed),
+        );
+        set(
+            "iterator_fallback_pages",
+            self.fallback_pages.load(Ordering::Relaxed),
+        );
+        set(
+            "iterator_fallback_records",
+            self.fallback_records.load(Ordering::Relaxed),
+        );
+    }
+}
+
+/// A test-only outcome of a scalar fallback read, used to drive the
+/// re-resolved skip accounting and the error-position path without a damaged
+/// owner file.
+#[cfg(test)]
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum ScalarTestFault {
+    /// A plain tombstone: `read_entry_with_resolve` returns `Ok(None)` with no
+    /// re-resolve.
+    Tombstone,
+    /// A retired member whose bounded re-resolve ran and left nothing to
+    /// serve: `Ok(None)` after the re-resolve.
+    RetiredGone,
+}
+
+/// Counters accumulated by one `next_entry` call and published together at its
+/// end.
+#[derive(Default)]
+struct CallTiming {
+    fetch_ns: u64,
+    index_ns: u64,
+    refill_pages: u64,
+    walked_entries: u64,
+    fallback_pages: u64,
+    fallback_records: u64,
+}
+
+/// One walked index entry and the cursor that produced it.
+struct Walked {
+    /// Cell before the walk step that found this entry; the scalar re-resolve
+    /// repeats that exact step.
+    cursor_cell: CellId,
+    /// Key before the walk step that found this entry.
+    cursor_key: Option<Bytes>,
+    /// Cell the index reported for the entry, which `DbIterator` records.
+    cell: Option<CellId>,
+    /// Index key (reduced for a reducing keyspace).
+    key: Bytes,
+    value: ResolvedValue,
+}
+
+/// A resolved live row waiting in the read-ahead FIFO.
+struct QueuedRow {
+    cell: Option<CellId>,
+    key: Bytes,
+    value: Bytes,
+}
+
+/// Where the next refill continues walking after every entry walked so far.
+struct WalkCursor {
+    cell: CellId,
+    prev_key: Option<Bytes>,
+}
+
+/// The cursor `DbIterator` presents for the next row of the buffered page: the
+/// cell and reduced key of the row it just consumed, in the same view.
+struct ExpectedCursor {
+    cell: CellId,
+    prev_key: Option<Bytes>,
+    reverse: bool,
+    end_cell: Option<CellId>,
+}
+
+/// Read-ahead buffer and walk cursor owned by one iterator.
+#[derive(Default)]
+struct PrefetchState {
+    queue: VecDeque<QueuedRow>,
+    /// Failure of the scalar fallback, returned after the live rows before it.
+    pending_error: Option<LocalDbError>,
+    expected: Option<ExpectedCursor>,
+    walk: Option<WalkCursor>,
+    exhausted: bool,
+}
+
+impl PrefetchState {
+    fn reset(&mut self, cell: CellId, prev_key: Option<Bytes>) {
+        self.queue.clear();
+        self.pending_error = None;
+        self.expected = None;
+        self.walk = Some(WalkCursor { cell, prev_key });
+        self.exhausted = false;
+    }
+}
 
 /// One ordered view over the coordinator index: the live one (`cut: None`) or
 /// a latched checkpoint (`cut: Some`).
@@ -61,6 +218,20 @@ struct HybridIterSource {
     /// The view then refuses every step instead of reading a cut that may
     /// exclude an acknowledged write.
     failure: Option<String>,
+    /// Maximum index entries one refill walks and fetches ahead.
+    prefetch: usize,
+    /// Cumulative iterator timing and batch counters.
+    metrics: Arc<IteratorScanMetrics>,
+    /// The FIFO and walk cursor of this iterator.
+    state: PrefetchState,
+    /// Full-key stop bound for an unreduced keyspace (`None` when unbounded or
+    /// when the index key is not the full key).
+    stop_bound: Option<Bytes>,
+    /// End of the previous `next_entry` call, for the caller-work clock.
+    last_call_end: Option<Instant>,
+    /// Test-only scalar fallback outcome override.
+    #[cfg(test)]
+    scalar_fault: Option<ScalarTestFault>,
 }
 
 /// The live ordered view of `ks`: no latch, so writes published while the
@@ -68,7 +239,20 @@ struct HybridIterSource {
 pub(super) fn live_iterator(
     db: &Arc<ConcurrentRemoteDatabase>,
     scanned: Arc<AtomicU64>,
+    metrics: Arc<IteratorScanMetrics>,
     ks: KeySpace,
+) -> DbIterator {
+    live_iterator_with_prefetch(db, scanned, metrics, ks, DEFAULT_PREFETCH)
+}
+
+/// The live ordered view with an explicit read-ahead window, clamped to the
+/// value page bound. Tests use it to hit every refill boundary.
+pub(super) fn live_iterator_with_prefetch(
+    db: &Arc<ConcurrentRemoteDatabase>,
+    scanned: Arc<AtomicU64>,
+    metrics: Arc<IteratorScanMetrics>,
+    ks: KeySpace,
+    prefetch: usize,
 ) -> DbIterator {
     let source = HybridIterSource {
         db: Arc::clone(db),
@@ -77,8 +261,15 @@ pub(super) fn live_iterator(
         latched_skips: None,
         scanned,
         failure: None,
+        prefetch: prefetch.clamp(1, MAX_PREFETCH),
+        metrics,
+        state: PrefetchState::default(),
+        stop_bound: None,
+        last_call_end: None,
+        #[cfg(test)]
+        scalar_fault: None,
     };
-    DbIterator::new(IterationSource::Distributed(Arc::new(source)), ks)
+    DbIterator::new(IterationSource::Distributed(Box::new(source)), ks)
 }
 
 /// A held checkpoint of a distributed database.
@@ -86,7 +277,7 @@ pub(super) fn live_iterator(
 /// Created by `Db::checkpoint`; consuming it into an iterator moves the pinned
 /// cut into the iterator, so the latch is held for exactly the view's life.
 pub struct RemoteCheckpoint {
-    source: Arc<HybridIterSource>,
+    source: Box<HybridIterSource>,
 }
 
 impl RemoteCheckpoint {
@@ -100,6 +291,7 @@ impl RemoteCheckpoint {
         db: Arc<ConcurrentRemoteDatabase>,
         scanned: Arc<AtomicU64>,
         latched_skips: Arc<AtomicU64>,
+        metrics: Arc<IteratorScanMetrics>,
     ) -> Self {
         // The checkpoint must cover every acknowledged write. In `native`
         // visibility an acknowledgement does not wait for the published floor,
@@ -108,19 +300,401 @@ impl RemoteCheckpoint {
         let failure = db.drain().err().map(|error| error.message().to_string());
         let (cut, latch) = db.hybrid_table().pin_checkpoint();
         Self {
-            source: Arc::new(HybridIterSource {
+            source: Box::new(HybridIterSource {
                 db,
                 cut: Some(cut),
                 _latch: Some(latch),
                 latched_skips: Some(latched_skips),
                 scanned,
                 failure,
+                prefetch: DEFAULT_PREFETCH,
+                metrics,
+                state: PrefetchState::default(),
+                stop_bound: None,
+                last_call_end: None,
+                #[cfg(test)]
+                scalar_fault: None,
             }),
         }
     }
 
     pub(super) fn iterator(self, ks: KeySpace) -> DbIterator {
         DbIterator::new(IterationSource::Distributed(self.source), ks)
+    }
+
+    #[cfg(test)]
+    pub(super) fn set_scalar_fault(&mut self, fault: ScalarTestFault) {
+        self.source.scalar_fault = Some(fault);
+    }
+}
+
+impl HybridIterSource {
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "mirrors DistributedIterSource::next_entry plus the call timing accumulator"
+    )]
+    fn next_entry_inner(
+        &mut self,
+        ks: KeySpace,
+        cell: CellId,
+        prev_key: Option<Bytes>,
+        end_cell_exclusive: &Option<CellId>,
+        reverse: bool,
+        cache: &mut IndexIterCaches,
+        timing: &mut CallTiming,
+    ) -> Result<Option<IteratorResult<Bytes>>, LocalDbError> {
+        if let Some(failure) = &self.failure {
+            return Err(LocalDbError::new(failure.clone()));
+        }
+        // The fail-stop gate the old row-at-a-time scan applied: a failed
+        // authority must stop an open iterator, not keep serving its view.
+        self.db.validate_cached_read()?;
+        let resumable = self.state.expected.as_ref().is_some_and(|expected| {
+            expected.cell == cell
+                && expected.prev_key.as_deref() == prev_key.as_deref()
+                && expected.reverse == reverse
+                && expected.end_cell == *end_cell_exclusive
+        });
+        if !resumable {
+            self.state.reset(cell, prev_key);
+        }
+        loop {
+            if let Some(row) = self.state.queue.pop_front() {
+                let expected_key = self
+                    .db
+                    .hybrid_table()
+                    .ks_desc(ks)
+                    .reduced_key_bytes(row.key.clone());
+                self.state.expected = row.cell.as_ref().map(|cell| ExpectedCursor {
+                    cell: cell.clone(),
+                    prev_key: Some(expected_key),
+                    reverse,
+                    end_cell: end_cell_exclusive.clone(),
+                });
+                self.scanned.fetch_add(1, Ordering::Relaxed);
+                return Ok(Some(IteratorResult {
+                    cell: row.cell,
+                    key: row.key,
+                    value: row.value,
+                }));
+            }
+            if let Some(error) = self.state.pending_error.take() {
+                self.state.expected = None;
+                self.state.walk = None;
+                self.state.exhausted = true;
+                return Err(error);
+            }
+            if self.state.exhausted {
+                return Ok(None);
+            }
+            if let Err(error) = self.refill_once(ks, end_cell_exclusive, reverse, cache, timing) {
+                self.state.queue.clear();
+                self.state.walk = None;
+                self.state.expected = None;
+                self.state.exhausted = true;
+                return Err(error);
+            }
+        }
+    }
+
+    /// Walk up to `prefetch` index entries from the stored cursor and resolve
+    /// their values as one page, appending live rows to the FIFO and any
+    /// failure to `pending_error` after the rows before it.
+    fn refill_once(
+        &mut self,
+        ks: KeySpace,
+        end_cell_exclusive: &Option<CellId>,
+        reverse: bool,
+        cache: &mut IndexIterCaches,
+        timing: &mut CallTiming,
+    ) -> Result<(), LocalDbError> {
+        let table = self.db.hybrid_table();
+        let reader = self.db.value_reader();
+        let desc = table.ks_desc(ks);
+        let cut = self.cut;
+        let latched = cut.is_some();
+        let refill = !latched && desc.value_cache_size().is_some();
+        let prefix_reduced = matches!(
+            desc.key_indexing(),
+            KeyIndexing::Reduction(_, range) if range.start == 0
+        );
+        let limit = self.prefetch;
+        let stop_bound = self.stop_bound.clone();
+        let latched_skips = self.latched_skips.clone();
+        let state = &mut self.state;
+
+        let Some(cursor) = state.walk.take() else {
+            state.exhausted = true;
+            return Ok(());
+        };
+        let mut walk_cell = cursor.cell;
+        let mut walk_key = cursor.prev_key;
+        let mut walked: Vec<Walked> = Vec::with_capacity(limit);
+        let mut exhausted = false;
+        let mut walk_error = None;
+        let walk_started = Instant::now();
+        while walked.len() < limit {
+            match table.next_entry(
+                ks,
+                walk_cell.clone(),
+                walk_key.clone(),
+                end_cell_exclusive,
+                reverse,
+                cache,
+                cut,
+            ) {
+                Ok(Some(found)) => {
+                    if stops_before_bound(&found.key, stop_bound.as_ref(), reverse, prefix_reduced)
+                    {
+                        exhausted = true;
+                        break;
+                    }
+                    let cursor_cell = walk_cell.clone();
+                    let cursor_key = walk_key.clone();
+                    if let Some(found_in) = &found.cell {
+                        walk_cell = found_in.clone();
+                    }
+                    walk_key = Some(found.key.clone());
+                    walked.push(Walked {
+                        cursor_cell,
+                        cursor_key,
+                        cell: found.cell,
+                        key: found.key,
+                        value: found.value,
+                    });
+                }
+                Ok(None) => {
+                    exhausted = true;
+                    break;
+                }
+                Err(error) => {
+                    walk_error = Some(error);
+                    exhausted = true;
+                    break;
+                }
+            }
+        }
+        timing.index_ns = timing.index_ns.saturating_add(nanos_since(walk_started));
+        state.walk = if exhausted {
+            None
+        } else {
+            Some(WalkCursor {
+                cell: walk_cell,
+                prev_key: walk_key,
+            })
+        };
+        state.exhausted = exhausted;
+        if walked.is_empty() {
+            return match walk_error {
+                Some(error) => Err(error),
+                None => Ok(()),
+            };
+        }
+        timing.refill_pages = timing.refill_pages.saturating_add(1);
+        timing.walked_entries = timing.walked_entries.saturating_add(walked.len() as u64);
+
+        let mut rows: Vec<(Bytes, VersionPosition)> = Vec::new();
+        for entry in &walked {
+            if let ResolvedValue::Position(position) = &entry.value {
+                rows.push((entry.key.clone(), *position));
+            }
+        }
+        let batch = if rows.is_empty() {
+            Ok(Vec::new())
+        } else {
+            let fetch_started = Instant::now();
+            let result = reader.read_many_entries(ks, &rows);
+            timing.fetch_ns = timing.fetch_ns.saturating_add(nanos_since(fetch_started));
+            result
+        };
+        match batch {
+            Ok(outcomes) => {
+                if outcomes.len() != rows.len() {
+                    state.walk = None;
+                    state.exhausted = true;
+                    return Err(LocalDbError::new(
+                        "batched value page returned the wrong count",
+                    ));
+                }
+                let mut outcomes = outcomes.into_iter();
+                let mut stopped = false;
+                for entry in walked {
+                    match entry.value {
+                        ResolvedValue::Resident { full_key, value } => {
+                            let cellless = entry.cell.is_none();
+                            state.queue.push_back(QueuedRow {
+                                cell: entry.cell,
+                                key: full_key,
+                                value,
+                            });
+                            if cellless {
+                                stopped = true;
+                                break;
+                            }
+                        }
+                        ResolvedValue::Position(position) => {
+                            let Some(outcome) = outcomes.next() else {
+                                state.walk = None;
+                                state.exhausted = true;
+                                return Err(LocalDbError::new(
+                                    "batched value page returned fewer entries than requested",
+                                ));
+                            };
+                            let Some((full_key, value)) = outcome else {
+                                // A tombstone or a member no longer held: the
+                                // scalar skip loop advances past it.
+                                continue;
+                            };
+                            if refill {
+                                table.refill_value(
+                                    ks,
+                                    entry.key,
+                                    position,
+                                    full_key.clone(),
+                                    value.clone(),
+                                );
+                            }
+                            let cellless = entry.cell.is_none();
+                            state.queue.push_back(QueuedRow {
+                                cell: entry.cell,
+                                key: full_key,
+                                value,
+                            });
+                            if cellless {
+                                stopped = true;
+                                break;
+                            }
+                        }
+                    }
+                }
+                if stopped {
+                    state.walk = None;
+                    state.exhausted = true;
+                } else if let Some(error) = walk_error {
+                    state.pending_error = Some(error);
+                }
+            }
+            Err(_batch_error) => {
+                // A batched page cannot say which slot failed, so every slot
+                // re-reads through the scalar path in walk order: a per-member
+                // error surfaces after the rows before it, and a whole-page
+                // fault fails at the first entry. A retired member re-resolves
+                // once, exactly as the scalar iterator did.
+                timing.fallback_pages = timing.fallback_pages.saturating_add(1);
+                timing.fallback_records = timing.fallback_records.saturating_add(rows.len() as u64);
+                let mut skipped = 0u64;
+                let mut stopped = false;
+                for entry in walked {
+                    let Walked {
+                        cursor_cell,
+                        cursor_key,
+                        cell,
+                        key,
+                        value,
+                    } = entry;
+                    match value {
+                        ResolvedValue::Resident { full_key, value } => {
+                            let cellless = cell.is_none();
+                            state.queue.push_back(QueuedRow {
+                                cell,
+                                key: full_key,
+                                value,
+                            });
+                            if cellless {
+                                stopped = true;
+                                break;
+                            }
+                        }
+                        ResolvedValue::Position(position) => {
+                            let mut re_resolved = false;
+                            let resolve = || -> Result<Option<ResolvedValue>, LocalDbError> {
+                                re_resolved = true;
+                                let mut fresh = IndexIterCaches::new();
+                                Ok(table
+                                    .next_entry(
+                                        ks,
+                                        cursor_cell.clone(),
+                                        cursor_key.clone(),
+                                        end_cell_exclusive,
+                                        reverse,
+                                        &mut fresh,
+                                        cut,
+                                    )?
+                                    .filter(|again| again.key == key)
+                                    .map(|again| again.value))
+                            };
+                            let read_started = Instant::now();
+                            #[cfg(test)]
+                            let row = if let Some(fault) = self.scalar_fault {
+                                match fault {
+                                    ScalarTestFault::Tombstone => {
+                                        re_resolved = false;
+                                        Ok(None)
+                                    }
+                                    ScalarTestFault::RetiredGone => {
+                                        re_resolved = true;
+                                        Ok(None)
+                                    }
+                                }
+                            } else {
+                                reader.read_entry_with_resolve(ks, &key, position, resolve, latched)
+                            };
+                            #[cfg(not(test))]
+                            let row = reader
+                                .read_entry_with_resolve(ks, &key, position, resolve, latched);
+                            timing.fetch_ns =
+                                timing.fetch_ns.saturating_add(nanos_since(read_started));
+                            match row {
+                                Ok(Some((full_key, value))) => {
+                                    let cellless = cell.is_none();
+                                    if refill {
+                                        table.refill_value(
+                                            ks,
+                                            key.clone(),
+                                            position,
+                                            full_key.clone(),
+                                            value.clone(),
+                                        );
+                                    }
+                                    state.queue.push_back(QueuedRow {
+                                        cell,
+                                        key: full_key,
+                                        value,
+                                    });
+                                    if cellless {
+                                        stopped = true;
+                                        break;
+                                    }
+                                }
+                                Ok(None) => {
+                                    if re_resolved {
+                                        skipped += 1;
+                                    }
+                                }
+                                Err(error) => {
+                                    state.pending_error = Some(error);
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+                if skipped != 0
+                    && let Some(counter) = &latched_skips
+                {
+                    counter.fetch_add(skipped, Ordering::Relaxed);
+                }
+                if stopped {
+                    state.walk = None;
+                    state.exhausted = true;
+                } else if state.pending_error.is_none()
+                    && let Some(error) = walk_error
+                {
+                    state.pending_error = Some(error);
+                }
+            }
+        }
+        Ok(())
     }
 }
 
@@ -134,7 +708,7 @@ impl DistributedIterSource for HybridIterSource {
     }
 
     fn next_entry(
-        &self,
+        &mut self,
         ks: KeySpace,
         cell: CellId,
         prev_key: Option<Bytes>,
@@ -142,145 +716,83 @@ impl DistributedIterSource for HybridIterSource {
         reverse: bool,
         cache: &mut IndexIterCaches,
     ) -> DbResult<Option<IteratorResult<Bytes>>> {
-        if let Some(failure) = &self.failure {
-            return Err(remote_error(LocalDbError::new(failure.clone())));
-        }
-        // The fail-stop gate the old row-at-a-time scan applied: a failed
-        // authority must stop an open iterator, not keep serving its view.
-        self.db.validate_cached_read().map_err(remote_error)?;
-        let table = self.db.hybrid_table();
-        let reader = self.db.value_reader();
-        let latched = self.cut.is_some();
-        // A live scan refills the LRU from the record it read, as native
-        // `Db::next_entry` does; a latched scan never does (native
-        // `DbCheckpoint::next_entry`). Without a value cache there is nothing to
-        // fill.
-        let refill = self.cut.is_none() && table.ks_desc(ks).value_cache_size().is_some();
-        let mut skipped = 0;
-        let entry = next_resolved(
+        let started = Instant::now();
+        let gap_ns = self
+            .last_call_end
+            .map_or(0, |previous| nanos_between(previous, started));
+        let mut timing = CallTiming::default();
+        let result = self.next_entry_inner(
+            ks,
             cell,
             prev_key,
-            |cell, prev_key, fresh| {
-                // The re-resolve walks with empty caches: the first read failed,
-                // so nothing cached by the first walk step can be trusted.
-                let mut scratch;
-                let cache = if fresh {
-                    scratch = IndexIterCaches::new();
-                    &mut scratch
-                } else {
-                    &mut *cache
-                };
-                table.next_entry(
-                    ks,
-                    cell.clone(),
-                    prev_key.clone(),
-                    end_cell_exclusive,
-                    reverse,
-                    cache,
-                    self.cut,
-                )
-            },
-            |key, resolved, resolve| match resolved {
-                // A live walk already answered from the native per-cell LRU: the
-                // row needs no owner contact, exactly as native `Db::next_entry`.
-                ResolvedValue::Resident { full_key, value } => Ok(Some((full_key, value))),
-                ResolvedValue::Position(position) => {
-                    let row =
-                        reader.read_entry_with_resolve(ks, key, position, resolve, latched)?;
-                    if refill && let Some((full_key, value)) = &row {
-                        table.refill_value(
-                            ks,
-                            key.clone(),
-                            position,
-                            full_key.clone(),
-                            value.clone(),
-                        );
-                    }
-                    Ok(row)
-                }
-            },
-            &mut skipped,
+            end_cell_exclusive,
+            reverse,
+            cache,
+            &mut timing,
         );
-        if let Some(counter) = self.latched_skips.as_ref().filter(|_| skipped != 0) {
-            // A pure statistic: no other memory is published through it.
-            counter.fetch_add(skipped, Ordering::Relaxed);
-        }
-        if matches!(entry, Ok(Some(_))) {
-            self.scanned.fetch_add(1, Ordering::Relaxed);
-        }
-        entry.map_err(remote_error)
+        let finished = Instant::now();
+        self.last_call_end = Some(finished);
+        let total_ns = nanos_between(started, finished);
+        let fetch_ns = timing.fetch_ns.min(total_ns);
+        let local_ns = total_ns.saturating_sub(fetch_ns);
+        let metrics = &self.metrics;
+        metrics.next_calls.fetch_add(1, Ordering::Relaxed);
+        metrics.total_ns.fetch_add(total_ns, Ordering::Relaxed);
+        metrics.fetch_ns.fetch_add(fetch_ns, Ordering::Relaxed);
+        metrics.local_ns.fetch_add(local_ns, Ordering::Relaxed);
+        metrics
+            .index_ns
+            .fetch_add(timing.index_ns.min(local_ns), Ordering::Relaxed);
+        metrics.gap_ns.fetch_add(gap_ns, Ordering::Relaxed);
+        metrics
+            .refill_pages
+            .fetch_add(timing.refill_pages, Ordering::Relaxed);
+        metrics
+            .walked_entries
+            .fetch_add(timing.walked_entries, Ordering::Relaxed);
+        metrics
+            .fallback_pages
+            .fetch_add(timing.fallback_pages, Ordering::Relaxed);
+        metrics
+            .fallback_records
+            .fetch_add(timing.fallback_records, Ordering::Relaxed);
+        result.map_err(remote_error)
+    }
+
+    fn set_stop_bound(&mut self, stop: Option<Bytes>) {
+        self.stop_bound = stop;
+        // Bounds and reversal reset the native iterator cursor, so the buffered
+        // page and walk cursor belong to the previous view.
+        self.state = PrefetchState::default();
     }
 }
 
-/// The native `Db::next_entry` skip loop over an index walk and a value fetch.
-///
-/// `walk(cell, prev_key, fresh)` is one index step; `fresh` asks for empty
-/// iterator caches (the re-resolve). Its value is the index answer: a member
-/// position, or a value the native per-cell LRU already holds. `fetch(key,
-/// answer, resolve)` produces the entry's full key and value, calling `resolve`
-/// at most once to repeat the same walk step if the position's file was retired
-/// meanwhile. A fetch that finds a tombstone, or an entry no longer held, yields
-/// `None` and the loop skips it, resuming in the cell the entry was found in,
-/// after its key. The walk ends only when the index walk itself reports no
-/// further entry, so a skipped last entry of a cell never truncates the
-/// iteration. This is the same skip native `Db::next_entry` and
-/// `DbCheckpoint::next_entry` apply to an unreadable record, and it applies to a
-/// latched view too: a relocation filter may remove an index entry while a
-/// checkpoint is held, exactly as native allows.
-/// `skipped` counts the entries skipped *after the bounded re-resolve ran*:
-/// the file under a position was retired and the same walk step no longer finds
-/// the entry. A plain tombstone is routine on every scan and is not counted, so
-/// for a latched view the counter isolates the one case that can mean the latch
-/// failed to keep a visible row.
-fn next_resolved<P>(
-    mut cell: CellId,
-    mut prev_key: Option<Bytes>,
-    mut walk: impl FnMut(
-        &CellId,
-        &Option<Bytes>,
-        bool,
-    ) -> Result<Option<IteratorResult<P>>, LocalDbError>,
-    mut fetch: impl FnMut(
-        &Bytes,
-        P,
-        &mut dyn FnMut() -> Result<Option<P>, LocalDbError>,
-    ) -> Result<Option<(Bytes, Bytes)>, LocalDbError>,
-    skipped: &mut u64,
-) -> Result<Option<IteratorResult<Bytes>>, LocalDbError> {
-    loop {
-        let Some(found) = walk(&cell, &prev_key, false)? else {
-            return Ok(None);
-        };
-        let mut re_resolved = false;
-        let entry = fetch(&found.key, found.value, &mut || {
-            re_resolved = true;
-            Ok(walk(&cell, &prev_key, true)?
-                .filter(|again| again.key == found.key)
-                .map(|again| again.value))
-        })?;
-        match entry {
-            Some((key, value)) => {
-                return Ok(Some(IteratorResult {
-                    cell: found.cell,
-                    key,
-                    value,
-                }));
-            }
-            None => {
-                if re_resolved {
-                    *skipped += 1;
-                }
-                // Native always reports the cell an entry was found in; if a
-                // walk ever omits it, keep walking the same cell past the key.
-                if let Some(found_in) = found.cell {
-                    cell = found_in;
-                }
-                prev_key = Some(found.key);
-            }
-        }
+/// Whether the index walk has passed the stop bound in walk order. For a
+/// prefix reduction, a reduced key equal to the reduced bound can still hold a
+/// full key inside the bound, so forward iteration stops only strictly past
+/// it; `DbIterator` still checks every returned full key itself.
+fn stops_before_bound(
+    key: &Bytes,
+    bound: Option<&Bytes>,
+    reverse: bool,
+    prefix_reduced: bool,
+) -> bool {
+    let Some(bound) = bound else {
+        return false;
+    };
+    if reverse {
+        key < bound
+    } else if prefix_reduced {
+        key > bound
+    } else {
+        key >= bound
     }
 }
 
-#[cfg(test)]
-#[path = "iter_tests.rs"]
-mod tests;
+fn nanos_since(started: Instant) -> u64 {
+    nanos_between(started, Instant::now())
+}
+
+fn nanos_between(started: Instant, ended: Instant) -> u64 {
+    u64::try_from(ended.saturating_duration_since(started).as_nanos()).unwrap_or(u64::MAX)
+}
