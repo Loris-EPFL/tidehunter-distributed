@@ -53,6 +53,8 @@
         "grant_evictions",
         "grant_hits",
         "grant_misses",
+        "grant_resolve_ns",
+        "grant_resolve_samples",
         "inline_drained_messages",
         "inline_fallback_actor_draining",
         "inline_fallback_lock_busy",
