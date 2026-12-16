@@ -84,7 +84,7 @@ W2_JOB = {
     "node_reopen": "skipped",
     "input_uri": "gs://mysten-research-bench-artifacts/sui-mainnet-1287",
     "input_sha256sums": "SHA256SUMS",
-    "input_manifest_sha256": "28673c925f29d6860829f6ff8232af705a75911b53ad5416928b0c574cd148b7",
+    "input_manifest_sha256": "2934f41e4eb1daa11e31ed7b4271d17d548d56dc7451183beb1e3a69ce88a144",
     "snapshot_relpath": "snapshot",
     "ingestion_relpath": "checkpoints",
     "genesis_relpath": "genesis.blob",

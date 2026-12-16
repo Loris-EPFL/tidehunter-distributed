@@ -251,6 +251,57 @@ def _gcs_download(api, bucket, key, target, expected_sha, token_cache, deadline)
     raise RuntimeError(f"GCS download failed for {key}: {last}")
 
 
+def _check_input_checkpoints(job, entries, epochs_bytes):
+    """Fail before the long copy when the manifest lacks any checkpoint sui-tool reads."""
+    epoch = job.get("epoch")
+    if type(epoch) is not int or epoch < 0:
+        raise ValueError("sui restore job requires a nonnegative integer epoch")
+    entry_map = dict(entries)
+    epochs_rel = "checkpoints/epochs.json"
+    expected_epochs = entry_map.get(epochs_rel)
+    if expected_epochs is None:
+        raise ValueError("input manifest lacks checkpoints/epochs.json")
+    if hashlib.sha256(epochs_bytes).hexdigest() != expected_epochs:
+        raise ValueError("checkpoints/epochs.json differs from SHA256SUMS")
+    try:
+        epochs = json.loads(epochs_bytes)
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise ValueError("checkpoints/epochs.json is not valid JSON") from exc
+    if (not isinstance(epochs, list) or len(epochs) <= epoch
+            or any(type(value) is not int or value < 0 for value in epochs)):
+        raise ValueError("checkpoints/epochs.json does not cover the restore epoch")
+    end_seqs = epochs[:epoch + 1]
+    backfill_start = 0 if epoch == 0 else epochs[epoch - 1] + 1
+    backfill_end = epochs[epoch]
+    if backfill_start > backfill_end:
+        raise ValueError("epoch backfill range is empty")
+    required = set(end_seqs)
+    required.update(range(backfill_start, backfill_end + 1))
+    available = set()
+    prefix, suffix = "checkpoints/", ".binpb.zst"
+    for rel in entry_map:
+        if rel.startswith(prefix) and rel.endswith(suffix):
+            stem = rel[len(prefix):-len(suffix)]
+            if stem.isdigit():
+                available.add(int(stem))
+    missing = sorted(required - available)
+    if missing:
+        raise ValueError(
+            f"input manifest lacks {len(missing)} required checkpoints "
+            f"(first missing {missing[:5]})")
+    return {
+        "epoch": epoch,
+        "epochs_json_entries": len(epochs),
+        "end_of_epoch_required": len(set(end_seqs)),
+        "backfill_start": backfill_start,
+        "backfill_end": backfill_end,
+        "backfill_required": backfill_end - backfill_start + 1,
+        "unique_required": len(required),
+        "available_checkpoints": len(available),
+        "missing_count": 0,
+    }
+
+
 def _copy_input(job, workspace, clients, phase_state, deadline, stop_event):
     """Copy the reviewed input prefix to host-0 local SSD and verify SHA256SUMS."""
     input_root = workspace / "input"
@@ -277,6 +328,12 @@ def _copy_input(job, workspace, clients, phase_state, deadline, stop_event):
         if expected_manifest and _digest(manifest_target) != expected_manifest:
             raise ValueError("input SHA256SUMS differs from the pinned manifest hash")
         entries = _parse_sha256sums(manifest)
+        epochs_key = prefix + "checkpoints/epochs.json"
+        head = objects.head(epochs_key)
+        epochs_bytes = objects.get(epochs_key, generation=head["generation"],
+                                   max_bytes=4 * 1024 * 1024)
+        phase_state["checkpoint_validation"] = _check_input_checkpoints(
+            job, entries, epochs_bytes)
         api = objects.api
         tokens = _TokenCache()
         done = 0
@@ -313,6 +370,9 @@ def _copy_input(job, workspace, clients, phase_state, deadline, stop_event):
         if expected_manifest and _digest(manifest_source) != expected_manifest:
             raise ValueError("input SHA256SUMS differs from the pinned manifest hash")
         entries = _parse_sha256sums(manifest)
+        epochs_file = _inside(source, "checkpoints/epochs.json", must_exist=True)
+        phase_state["checkpoint_validation"] = _check_input_checkpoints(
+            job, entries, epochs_file.read_bytes())
         shutil.copy2(manifest_source, input_root / manifest_name)
         copied = 0
         for number, (rel, expected) in enumerate(entries, 1):
@@ -1328,7 +1388,8 @@ def run_case(controller, job, api_module):
             restore_deadline, stop_event)
         receipt["input"] = {"uri": job["input_uri"], "manifest_sha256": job.get("input_manifest_sha256"),
                             "files": input_count, "bytes": input_bytes,
-                            "copy_seconds": phase_state.get("input_copy_seconds")}
+                            "copy_seconds": phase_state.get("input_copy_seconds"),
+                            "checkpoints": phase_state.get("checkpoint_validation")}
         mirror_state = input_root / "mirror-state.json"
         if mirror_state.is_file():
             receipt["input"]["mirror_state_sha256"] = _digest(mirror_state)
