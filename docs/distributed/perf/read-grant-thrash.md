@@ -87,9 +87,13 @@ Approved decision 1:
 - Keep read memory at or below the current `read_memory_allowance_bytes`.
   Update the validation at `tidehunter/src/distributed/remote_db.rs:851-880` to
   the new grant count.
-- A miss must never take a control RPC under the lane client lock on the
-  foreground path.
 - Retirement and pins keep the current safety contract.
+- The synchronous resolve stays. With subsystem grants, a miss happens once per
+  file per lane. Count the residual misses and their ns per phase to decide
+  whether to change this later. The non-blocking lane-worker resolve
+  (`ResolveLiveRecords` and `OpenLiveExports` off the lane client lock) is
+  deferred. Its estimated size is 600 to 800 lines across `live_control.rs`,
+  `live_read.rs`, `live_lane.rs` and fixtures.
 
 ## Verification
 
@@ -97,10 +101,11 @@ Use rows `read-batch-k4-c16`, `read-batch-k16-c16`, `read-batch-k64-c16`,
 `read-batch-k16-c1` and the post-write `read-c16` row.
 
 Check per-phase `grant_hits`, `grant_misses` and `grant_evictions` (expect near
-zero steady-state misses and evictions), `lock_lane_client_hold_ns`,
-`control_ns` / `control_samples`, `validation_ns`, `keys_per_second`,
-`client_cpu_seconds`, `device_counters`, and a unit test that the new memory
-bound does not exceed `read_memory_allowance_bytes`.
+zero steady-state misses and evictions), the residual miss count and miss ns per
+phase, `lock_lane_client_hold_ns`, `control_ns` / `control_samples`,
+`validation_ns`, `keys_per_second`, `client_cpu_seconds`, `device_counters`,
+and a unit test that the new memory bound does not exceed
+`read_memory_allowance_bytes`.
 
 ## Status
 

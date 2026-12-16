@@ -84,8 +84,9 @@ lane lock and the per-group submission.
 
 Approved decision 3: when a caller's batch finds the lane free, the caller
 drives its own batch inline as progress owner. This uses the same ownership
-mechanism as scalar inline reads. Otherwise the caller hands the batch to the
-lane with no wait.
+mechanism as scalar inline reads. This is the cached-hit-only variant: any miss
+hands the batch to the lane inbox with no wait. The change is a separate commit
+in ReadPath's PR.
 
 ## Verification
 
