@@ -530,6 +530,8 @@ struct Remote {
     /// (see `iter`), reported as `iterator_latched_skips`: a rise means a latch
     /// may have failed to keep a row. Tombstones are not counted.
     latched_skips: Arc<AtomicU64>,
+    /// Cumulative iterator read-ahead timing and batch counters.
+    iterator_metrics: Arc<iter::IteratorScanMetrics>,
 }
 impl Remote {
     /// Join the relocation worker, then take the database out of its `Arc`.
@@ -869,6 +871,7 @@ impl Db {
                 write_commit: Stage::default(),
                 profile,
                 latched_skips: Arc::new(AtomicU64::new(0)),
+                iterator_metrics: Arc::new(iter::IteratorScanMetrics::default()),
             }),
             shape,
             capture_id,
@@ -1100,6 +1103,7 @@ impl Db {
                 "iterator_latched_skips",
                 remote.latched_skips.load(Ordering::Relaxed),
             );
+            remote.iterator_metrics.visit(&mut set);
             set(
                 "snapshot_latch_deferrals",
                 remote.db.snapshot_latch_deferrals(),
@@ -1310,6 +1314,7 @@ impl Db {
                 "iterator_latched_skips",
                 remote.latched_skips.load(Ordering::Relaxed),
             );
+            remote.iterator_metrics.visit(&mut set);
             set(
                 "snapshot_latch_deferrals",
                 remote.db.snapshot_latch_deferrals(),
@@ -1844,9 +1849,31 @@ impl Db {
     pub fn iterator(self: &Arc<Self>, ks: KeySpace) -> DbIterator {
         let iterator = match &self.backend {
             Backend::Native(db) => db.iterator(ks),
-            Backend::Remote(remote) => {
-                iter::live_iterator(&remote.db, Arc::clone(&self.scan_records), ks)
-            }
+            Backend::Remote(remote) => iter::live_iterator(
+                &remote.db,
+                Arc::clone(&self.scan_records),
+                Arc::clone(&remote.iterator_metrics),
+                ks,
+            ),
+        };
+        kv_capture::CapturedIterator::wrap(DbIterator::Index(iterator), self.capture_id, ks)
+    }
+    /// Test observation: the live iterator with an explicit read-ahead window.
+    #[cfg(test)]
+    pub(crate) fn iterator_with_prefetch(
+        self: &Arc<Self>,
+        ks: KeySpace,
+        prefetch: usize,
+    ) -> DbIterator {
+        let iterator = match &self.backend {
+            Backend::Native(db) => db.iterator(ks),
+            Backend::Remote(remote) => iter::live_iterator_with_prefetch(
+                &remote.db,
+                Arc::clone(&self.scan_records),
+                Arc::clone(&remote.iterator_metrics),
+                ks,
+                prefetch,
+            ),
         };
         kv_capture::CapturedIterator::wrap(DbIterator::Index(iterator), self.capture_id, ks)
     }
@@ -1862,6 +1889,7 @@ impl Db {
                 Arc::clone(&remote.db),
                 Arc::clone(&self.scan_records),
                 Arc::clone(&remote.latched_skips),
+                Arc::clone(&remote.iterator_metrics),
             )),
         };
         if kv_capture::enabled() {
