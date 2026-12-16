@@ -465,6 +465,13 @@ def run_case(controller, job, case_dir, evidence_dir):
         partial_result = getattr(exc, "paper_result", None)
         if partial_result is None:
             partial_result = result
+        if partial_result is None:
+            partial_path = case_dir / "paper_result.partial.json"
+            if partial_path.is_file():
+                try:
+                    partial_result = json.loads(partial_path.read_text())
+                except (OSError, ValueError):
+                    partial_result = None
         rows = []
         if partial_result is not None:
             try:
