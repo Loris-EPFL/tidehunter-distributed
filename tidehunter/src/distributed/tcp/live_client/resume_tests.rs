@@ -502,7 +502,7 @@ fn resume_budget_bounds_every_step_and_is_restored() {
         "the exchange borrows at most the remaining budget, saw {capped:?}"
     );
     assert_eq!(client.timeout, session_timeout, "the timeout is restored");
-    let wide = Instant::now() + Duration::from_secs(60);
+    let wide = Instant::now() + session_timeout.saturating_mul(2);
     let unchanged = client
         .within_resume_budget(wide, |client| Ok(client.timeout))
         .expect("a wide budget admits the step");
