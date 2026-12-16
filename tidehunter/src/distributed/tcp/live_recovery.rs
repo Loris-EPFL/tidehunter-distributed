@@ -76,8 +76,7 @@ impl RecoveryControl {
         }
     }
 
-    pub(crate) fn failure(&self) -> TcpError {
-        let state = self.state.lock();
+    fn failure_for(state: &RecoveryState) -> TcpError {
         if let Some(error) = &state.first_error {
             return error.duplicate();
         }
@@ -90,17 +89,29 @@ impl RecoveryControl {
             TcpError::with_kind(io::ErrorKind::TimedOut, "owner replay deadline expired")
         }
     }
+
+    pub(crate) fn failure(&self) -> TcpError {
+        let state = self.state.lock();
+        Self::failure_for(&state)
+    }
+
+    /// Complete one healthy wave under a single state lock: either return the
+    /// stored failure if cancellation won, or extend and return the deadline.
+    fn complete_wave(&self) -> Result<Instant, TcpError> {
+        let mut state = self.state.lock();
+        if state.cancelled {
+            return Err(Self::failure_for(&state));
+        }
+        state.deadline = Instant::now() + self.timeout;
+        Ok(state.deadline)
+    }
 }
 
 /// Complete one healthy recovery wave: extend the shared inactivity deadline
 /// and refresh the local attempt deadline for the next wave. A cancelled
 /// control returns its stored primary failure without extending.
 fn wave_done(control: &RecoveryControl, deadline: &mut Instant) -> Result<(), TcpError> {
-    if control.cancelled() {
-        return Err(control.failure());
-    }
-    control.progressed();
-    *deadline = control.deadline();
+    *deadline = control.complete_wave()?;
     Ok(())
 }
 
