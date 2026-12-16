@@ -95,7 +95,7 @@ W2_JOB = {
     "sample_interval_seconds": 60,
     "memory_reserve_gib": 8,
     "expected_objects": 772600000,
-    "sui_tool_sha256": None,
+    "sui_tool_sha256": "8f981de13e167360c24663c194f96f9d91b5b811d11dca59b2fd4312e8b1da1c",
 }
 
 
