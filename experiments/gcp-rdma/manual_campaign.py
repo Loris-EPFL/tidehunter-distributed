@@ -63,9 +63,11 @@ CAMPAIGN_MARGIN_SECONDS = 720  # 600 s bounded Compute cleanup + 120 s terminal 
 # One host request for the pre-teardown kernel evidence; the fleet is deleted
 # after that collection, so a missing response is recorded, never waited on.
 KERNEL_LOG_SECONDS = 20
-# A stop request to the coordinator is tiny and one-way; it only has to land
-# before the fleet deletion, and it never blocks the shutdown path.
+# A stop request to the coordinator is tiny; the launcher then waits up to this
+# bounded export interval for the guest to stop its running case, checkpoint
+# and export what exists before the fleet is deleted.
 STOP_REQUEST_SECONDS = 15
+STOP_EXPORT_SECONDS = 900
 
 
 class CampaignInterrupted(Exception):
@@ -2142,7 +2144,9 @@ def _collect(store, run_id, output, inventory):
                 parts = relative.split('/')
                 if not key.startswith(prefix) or not relative or any(p in ('', '.', '..') for p in parts):
                     raise ValueError('unsafe result object name')
-                mutable = relative in {'startup.json', 'progress.json', 'receipt.json'}
+                mutable = (relative in {'startup.json', 'progress.json', 'receipt.json'}
+                           or (relative.startswith('cases/')
+                               and relative.endswith(('/time-series.json', '/phase-events.json'))))
                 if mutable or len(pending) == 8:
                     drain()
                 old = inventory.get(key)
@@ -2673,6 +2677,30 @@ async def _request_campaign_stop(mailbox, state):
         pass
 
 
+async def _await_campaign_stop(mailbox, reference, state, output):
+    """Let the guest stop the running case and export before fleet teardown."""
+    remaining = campaign.parse_time(state['deadline']).timestamp() - 60 - time.time()
+    timeout = int(min(STOP_EXPORT_SECONDS, remaining))
+    if timeout <= 0:
+        return None
+    try:
+        terminal = await _blocking(mailbox.wait, reference,
+                                   timeout_seconds=timeout, cancel=None)
+    except BaseException as exc:
+        try:
+            Path(output, 'campaign-stop-wait-error.json').write_bytes(_json({
+                'error': type(exc).__name__ + ': ' + str(exc)[:512],
+                'timeout_seconds': timeout}))
+        except Exception:
+            pass
+        return None
+    try:
+        Path(output, 'campaign-stop-receipt.json').write_bytes(_json(terminal))
+    except Exception:
+        pass
+    return terminal
+
+
 async def _suite(store, config, state, path, fleet, package, spec, output, rdma_device,
                  expected_cases=None, shutdown=None):
     runtime = _fleet_runtime(config, fleet, package, spec, state)
@@ -2724,6 +2752,7 @@ async def _suite(store, config, state, path, fleet, package, spec, output, rdma_
             break
         except asyncio.CancelledError:
             await _request_campaign_stop(mailbox, state)
+            await _await_campaign_stop(mailbox, ref, state, output)
             raise
         except TimeoutError:
             if time.time() >= campaign.parse_time(state['deadline']).timestamp() - 60:

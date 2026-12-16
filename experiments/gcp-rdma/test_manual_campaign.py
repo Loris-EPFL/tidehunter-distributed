@@ -747,7 +747,8 @@ class ManualCampaignTest(unittest.TestCase):
         import cloud_controller
         store, run_id = Store(), parent()['run_id']
         prefix = run_id + '/results/'
-        names = ('startup.json', 'progress.json', 'receipt.json')
+        names = ('startup.json', 'progress.json', 'receipt.json',
+                 'cases/SUIR-test/time-series.json', 'cases/SUIR-test/phase-events.json')
         with tempfile.TemporaryDirectory() as tmp:
             writer, reader = Path(tmp) / 'writer', Path(tmp) / 'reader'
             writer.mkdir()
@@ -3805,6 +3806,41 @@ class GracefulStopTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(asyncio.CancelledError):
             await asyncio.wait_for(task, 5)
         self.assertLess(time.monotonic() - started, 3.0)
+
+    async def test_operator_stop_waits_for_guest_export_before_teardown(self):
+        calls = []
+
+        class Mailbox:
+            def wait(self, reference, *, timeout_seconds, cancel=None):
+                calls.append((reference, timeout_seconds, cancel))
+                return {"exit_code": 1, "stdout": "", "stderr": "stopped"}
+
+        state = {"run_id": parent()["run_id"],
+                 "deadline": manual._utc(time.time() + 7200)}
+        with tempfile.TemporaryDirectory() as tmp:
+            terminal = await manual._await_campaign_stop(
+                Mailbox(), {"operation_id": "campaign"}, state, tmp)
+            self.assertEqual(terminal["exit_code"], 1)
+            self.assertEqual(len(calls), 1)
+            self.assertIsNone(calls[0][2])
+            self.assertGreater(calls[0][1], 0)
+            self.assertLessEqual(calls[0][1], manual.STOP_EXPORT_SECONDS)
+            saved = json.loads(Path(tmp, "campaign-stop-receipt.json").read_text())
+            self.assertEqual(saved["exit_code"], 1)
+
+    async def test_operator_stop_wait_timeout_is_recorded(self):
+        class Mailbox:
+            def wait(self, reference, *, timeout_seconds, cancel=None):
+                raise TimeoutError("guest did not export")
+
+        state = {"run_id": parent()["run_id"],
+                 "deadline": manual._utc(time.time() + 7200)}
+        with tempfile.TemporaryDirectory() as tmp:
+            terminal = await manual._await_campaign_stop(
+                Mailbox(), {"operation_id": "campaign"}, state, tmp)
+            self.assertIsNone(terminal)
+            saved = json.loads(Path(tmp, "campaign-stop-wait-error.json").read_text())
+            self.assertIn("guest did not export", saved["error"])
 
     async def test_operator_stop_writes_the_next_case_marker(self):
         calls = []
