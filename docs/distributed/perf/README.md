@@ -17,7 +17,7 @@ Issues:
 | [fixed-timer-waits.md](fixed-timer-waits.md) | Fixed sleeps in W4, R5 and R3 | WriteStall (W4), ReadPath (R5, R3) | `perf/write-stall`, `perf/read-path` | W4 PR [#371](https://github.com/Loris-EPFL/tidehunter-distributed/pull/371); R5/R3 PR pending |
 | [packed-page-waits.md](packed-page-waits.md) | Packed-page deferral (W2) and overlap waits (W3); measure first | WriteStall | `perf/write-stall` | PR [#371](https://github.com/Loris-EPFL/tidehunter-distributed/pull/371) |
 | [write-window-occupancy.md](write-window-occupancy.md) | Window occupancy is caller-bound, not a defect | none | none | Not a defect |
-| [read-row-order-confound.md](read-row-order-confound.md) | Plain reads run before the write rows, batched reads after | RaCells | `perf/harness-ext` | Planned, PR pending |
+| [read-row-order-confound.md](read-row-order-confound.md) | Plain reads run before the write rows, batched reads after | RaCells | `perf/harness-ext` | PR [#372](https://github.com/Loris-EPFL/tidehunter-distributed/pull/372) |
 
 The design is frozen except for bugs and optimizations. Each document states the
 approved decision, the verification rows, and the counters.

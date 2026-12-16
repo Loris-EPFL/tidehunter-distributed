@@ -90,10 +90,14 @@ smaller than case 2's 66%; its batched-row share remains a hypothesis.
 
 Add control rows and per-phase counter brackets to the harness:
 
-- Add a plain `read-c16-post` row after the write rows.
-- Add a fresh-fill option for a batched read row.
-- Bracket per-phase `grant_hits`, `grant_misses`, `grant_evictions`, inline
-  fallbacks, lane share and submit counts before and after each paper phase.
+- Add a plain `read-c16-post` row between the write batches and the batched
+  reads.
+- Add a fresh-fill option (`fresh_batched_reads`,
+  `parallel_device_fresh_batched_read_workloads()`) for batched read rows.
+- Bracket per-phase `grant_hits`, `grant_misses`, `grant_evictions`,
+  `lane_cpu_share`, `submit_samples` / `submit_ns`, `read_enters`, `read_io*`
+  and the W2/W3 `leased_packed_page_*` fields before and after each paper
+  phase. Read-side inline fallback per phase needs a Rust metric export.
 
 ## Verification
 
@@ -104,9 +108,10 @@ Add control rows and per-phase counter brackets to the harness:
   row-order confound.
 - Compare the same 4 KiB case with readahead 0 after the same write rows, or
   without the write rows, to isolate the readahead p99 effect. Snapshots of
-  `grant_misses`, `grant_evictions` and `live_inline_fallback_grant` per phase
-  attribute grant thrash to each phase.
+  `grant_misses` and `grant_evictions` per phase attribute grant thrash to each
+  phase. The read-side `live_inline_fallback_grant` snapshot needs a Rust export.
 
 ## Status
 
-Planned. Owner: RaCells. Branch: `perf/harness-ext`. PR: pending.
+Planned. Owner: RaCells. Branch: `perf/harness-ext`. PR:
+https://github.com/Loris-EPFL/tidehunter-distributed/pull/372.
