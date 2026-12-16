@@ -20,8 +20,7 @@ Issues:
 | [read-row-order-confound.md](read-row-order-confound.md) | Plain reads run before the write rows, batched reads after | RaCells | `perf/harness-ext` | PR [#372](https://github.com/Loris-EPFL/tidehunter-distributed/pull/372) |
 
 The design is frozen except for bugs and optimizations. Each document states the
-approved decision, the verification rows, and the counters. ReadPath PR links
-stay pending until its desktop build check clears the queue held by SuiRestore.
+approved decision, the verification rows, and the counters.
 
 Documentation PR:
 [#370](https://github.com/Loris-EPFL/tidehunter-distributed/pull/370).
