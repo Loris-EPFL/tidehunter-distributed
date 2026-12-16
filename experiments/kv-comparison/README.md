@@ -900,6 +900,8 @@ and source/config/deployment artifacts remain the evidence.
 
 ## CI boundary and primary design anchors
 
+**Harness launch rule.** Before launching any comparison benchmark (local `campaign.py`/`local.py`, GCP, AWS, or direct `kv-research` comparison run), require a green run of `.github/workflows/kv-comparison.yaml` on the exact package revision (the commit recorded in the package/source receipt). All four jobs must pass: Local KV adapter qualification, both Adapter feature tests shards, Fresh-lifecycle TiKV CQL FDB and libvalkey TCP replay, and Lint feature-gated backends. The pull-request trigger runs this workflow only when comparison paths change; a Tidehunter-only PR may therefore skip it, so dispatch `kv-comparison.yaml` with `workflow_dispatch` on the package revision before launch when no matching green run exists. A scheduled or older run does not substitute for the package revision check. Retain the workflow run URL and head SHA with the benchmark receipts.
+
 `.github/workflows/kv-comparison.yaml` is a cheap credential-free PR/manual job:
 pinned existing action SHAs, Cargo dependency cache, explicit native dependencies,
 `cargo test --locked -p kv-research --features tikv,cassandra,foundationdb,fabric,valkey-tcp`, fixed
