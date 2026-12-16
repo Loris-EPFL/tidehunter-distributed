@@ -56,6 +56,13 @@ const CLEANUP_TIMEOUT: Duration = Duration::from_secs(30);
 /// not an error: the removal then leaves nothing to scan.
 const NAMESPACE_APPEAR_TIMEOUT: Duration = Duration::from_secs(2);
 
+fn namespace_appear_timeout() -> io::Error {
+    io::Error::new(
+        io::ErrorKind::TimedOut,
+        "live namespace did not appear within the appear window",
+    )
+}
+
 #[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct LiveConnectTarget {
     pub nqn: String,
@@ -818,7 +825,7 @@ impl LiveNamespaceResolver {
             let own_window = namespace_deadline.is_some_and(|(_, own)| own);
             if let Err(error) = self.wait_live(live_deadline) {
                 if own_window && error.kind() == io::ErrorKind::TimedOut {
-                    return Err(controller_lost_error());
+                    return Err(namespace_appear_timeout());
                 }
                 return Err(error);
             }
@@ -914,19 +921,18 @@ impl LiveNamespaceResolver {
             }
             let now = Instant::now();
             if now >= search_deadline {
+                // The controller is live but the expected namespace has not
+                // appeared within the bounded scan window. This is a timeout,
+                // never a lost-controller verdict: the controller may still be
+                // rescanning namespaces, and evicting it would turn a slow
+                // kernel scan into a poisoned read authority.
                 if own_window {
-                    // The controller is live but the expected namespace did
-                    // not appear within the bounded scan window. Treat it as
-                    // a lost controller so recovery reconnects once instead
-                    // of spending the whole connect deadline on an absent
-                    // block device.
-                    return Err(controller_lost_error());
+                    return Err(namespace_appear_timeout());
                 }
                 // The caller's outer deadline was tighter than the appear
-                // window; preserve the plain timeout class instead of a
-                // retryable lost-controller verdict.
+                // window; preserve the plain timeout class.
                 let _ = remaining(deadline)?;
-                return Err(controller_lost_error());
+                return Err(namespace_appear_timeout());
             }
             std::thread::sleep(
                 search_deadline

@@ -2894,7 +2894,7 @@ fn a_dropped_registry_releases_its_lock_despite_an_inherited_description() {
 }
 
 #[test]
-fn live_controller_without_expected_namespace_fails_lost_before_connect_deadline() {
+fn live_controller_without_expected_namespace_times_out_before_connect_deadline() {
     let temp = tempdir::TempDir::new("namespace-absent-live").unwrap();
     let controllers = temp.path().join("controllers");
     let controller = controllers.join("nvme7");
@@ -2944,12 +2944,12 @@ fn live_controller_without_expected_namespace_fails_lost_before_connect_deadline
         .unwrap_err();
     assert_eq!(
         error.kind(),
-        io::ErrorKind::ConnectionAborted,
-        "a live controller whose expected namespace stays absent is a lost controller: {error}"
+        io::ErrorKind::TimedOut,
+        "a live controller whose expected namespace stays absent is a timeout, not controller loss: {error}"
     );
     assert!(
-        crate::distributed::nvmeof::live_namespace::controller_lost(&error),
-        "the absent namespace must classify as the retryable lost cause: {error}"
+        !crate::distributed::nvmeof::live_namespace::controller_lost(&error),
+        "the absent namespace timeout must not evict a live controller: {error}"
     );
 }
 

@@ -310,22 +310,24 @@ pub(crate) fn install_existing_local(
     };
     let generation = segment.generation;
     let file = segment.file_index;
-    cache.clock += 1;
-    match cache.pin_index(authority, session, generation, file) {
-        // The lane kept the pin of an earlier install across its idle close.
-        Some(index) => {
-            cache.pins[index].token = token;
-            cache.pins[index].last_used = cache.clock;
-        }
-        None => cache.pins.push(LanePin {
-            authority,
-            session,
-            generation,
-            file,
-            token,
-            last_used: cache.clock,
-        }),
-    }
+    let key = (authority, segment.partition, generation, file);
+    cache.owner_pins.install_test_pin(
+        key,
+        token,
+        PinLocation {
+            bytes: segment.bytes,
+            block_size: segment.block_size,
+            address: "127.0.0.1".into(),
+            service: 4420,
+            transport: crate::distributed::nvmeof::NvmeofTransport::Tcp,
+            path: Some(segment.path.clone()),
+        },
+        session,
+    );
+    assert!(
+        cache.owner_pins.attach(key),
+        "the installed fixture pin is attachable"
+    );
     cache.grants.push(Grant {
         id: cache.next_grant,
         scope: GrantScope {
@@ -1104,6 +1106,7 @@ fn wait_ready_wakes_on_the_pool_capacity_eventfd() {
         std::iter::empty::<&mut LiveIo>(),
         None,
         Some(fd),
+        None,
         Duration::from_secs(5),
     )
     .expect("pool wake wait returns");
@@ -1318,6 +1321,7 @@ fn two_lane_pool_capacity_waiters_both_wake_on_release() {
         std::iter::empty::<&mut LiveIo>(),
         None,
         Some(first.wake_fd()),
+        None,
         Duration::from_secs(5),
     )
     .unwrap();
@@ -1325,6 +1329,7 @@ fn two_lane_pool_capacity_waiters_both_wake_on_release() {
         std::iter::empty::<&mut LiveIo>(),
         None,
         Some(second.wake_fd()),
+        None,
         Duration::from_secs(5),
     )
     .unwrap();
@@ -1399,6 +1404,7 @@ fn shared_grant_route_names_the_opened_member() {
         7,
         LiveNamespaceAccess::ReadShared,
         Instant::now() + Duration::from_secs(1),
+        true,
         true,
     ) else {
         panic!("shared grant setup failed");
@@ -1483,7 +1489,7 @@ fn subsystem_grant_reads_two_files_in_one_flight_and_checks_generation() {
     assert_eq!(lane.metrics.snapshot().counts.completed_read_ops, 2);
     assert_eq!(lane.metrics.snapshot().counts.metadata_requests, 0);
     lane.cache.close(&mut lane.client).unwrap();
-    assert!(lane.cache.unreleased.is_empty());
+    assert!(!lane.cache.owner_pins.has_unreleased());
 }
 
 #[test]
@@ -1521,6 +1527,8 @@ fn failed_subsystem_is_not_reopened_and_new_epoch_drops_old_failures() {
         submitted_at: None,
         last_cqe: None,
         waiting_pool: false,
+        waiting_pins: false,
+        open_controller_loss: false,
         connect_since: None,
     };
     state.positions[0].address.segment_generation = 2;
@@ -1541,7 +1549,7 @@ fn healthy_subsystem_retirement_does_not_block_later_use() {
     let mut lane = subsystem_lane();
     lane.cache.retire(&mut lane.client, 0).unwrap();
     assert!(lane.cache.failed_subsystems.is_empty());
-    assert!(lane.cache.unreleased.is_empty());
+    assert!(!lane.cache.owner_pins.has_unreleased());
     use crate::distributed::nvmeof::{
         NvmeofTransport, live_connect::LiveConnectionRegistry, live_pool::LiveControllerPool,
     };
@@ -1978,28 +1986,19 @@ fn failed_release_retains_token_for_later_cleanup() {
             files: vec![lease.into_read_pin()],
         },
     );
-    let mut cache = LiveReadCache::default();
+    let cache = LiveReadCache::default();
     // The token is recorded under the wrong authority: the owner refuses the
-    // release and the lane retains the token for a later attempt.
-    cache.unreleased.push(UnreleasedPin {
-        authority: 2,
-        session: 1,
-        token,
-    });
-    assert!(cache.close(&mut client).is_err());
-    assert_eq!(
-        cache.unreleased,
-        vec![UnreleasedPin {
-            authority: 2,
-            session: 1,
-            token,
-        }]
-    );
+    // release and the owner pin set retains the token for a later attempt.
+    cache
+        .owner_pins
+        .push_unreleased(2, client.read_session(), token);
+    cache.owner_pins.flush_unreleased(&mut client);
+    assert_eq!(cache.owner_pins.unreleased_len(), 1);
     assert!(running.node.inventory.lock().live_pins.contains_key(&token));
     // A later attempt that names the authority the owner stored succeeds.
-    cache.unreleased[0].authority = 1;
-    cache.close(&mut client).unwrap();
-    assert!(cache.unreleased.is_empty());
+    cache.owner_pins.retarget_unreleased(0, 1);
+    cache.owner_pins.flush_unreleased(&mut client);
+    assert_eq!(cache.owner_pins.unreleased_len(), 0);
     assert!(!running.node.inventory.lock().live_pins.contains_key(&token));
 }
 
@@ -2047,9 +2046,10 @@ fn io_counter_deltas_do_not_recount_prior_completions() {
 fn configured_small_grant_and_pin_tables_allocate_their_bounds() {
     let mut cache = LiveReadCache::with_max_requests(4);
     cache.set_grant_capacity(2);
-    cache.set_pin_capacity(1);
+    let pins = Arc::new(OwnerPins::new(1, None).unwrap());
+    cache.set_owner_pins(pins);
     assert_eq!(cache.grants.capacity(), 2);
-    assert_eq!(cache.pins.capacity(), 1);
+    assert_eq!(cache.owner_pins.capacity(), 1);
 }
 
 /// One old-generation subsystem grant (files 0 and 1 of 1024) opened through
@@ -2117,6 +2117,7 @@ fn pooled_file_grants() -> (
         1,
         LiveNamespaceAccess::ReadShared,
         deadline,
+        true,
         true,
     ) else {
         panic!("subsystem grant setup failed");
@@ -2351,16 +2352,21 @@ fn grant_retirement_waits_for_the_inline_refcount() {
 #[test]
 fn abandoned_inline_batch_keeps_every_grant_and_pin_until_the_cqe() {
     let mut lane = lane(4);
-    let session = lane.client.read_session();
-    let token = [0x77; 16];
-    lane.cache.pins.push(LanePin {
-        authority: 1,
-        session,
-        generation: 1,
-        file: 0,
-        token,
-        last_used: 0,
-    });
+    let key = (1, lane.a.address.partition, 1, 0);
+    lane.cache.owner_pins.install_test_pin(
+        key,
+        [0x77; 16],
+        PinLocation {
+            bytes: 8192,
+            block_size: 4096,
+            address: "127.0.0.1".into(),
+            service: 4420,
+            transport: crate::distributed::nvmeof::NvmeofTransport::Tcp,
+            path: None,
+        },
+        lane.client.read_session(),
+    );
+    assert!(lane.cache.owner_pins.attach(key));
     let handle = lane
         .cache
         .begin_inline_batch(
@@ -2394,7 +2400,7 @@ fn abandoned_inline_batch_keeps_every_grant_and_pin_until_the_cqe() {
         "neither grant is retired while the abandoned CQE is outstanding"
     );
     assert!(
-        lane.cache.pins.iter().any(|pin| pin.token == token),
+        lane.cache.owner_pins.contains(key),
         "the file pin stays while its grant still owns inline DMA"
     );
     wait_for_inline_residue(&mut lane, id);
@@ -2837,6 +2843,7 @@ fn wait_ready_returns_ready_for_a_posted_completion() {
         std::iter::once(lane.cache.ring.as_mut().unwrap()),
         None,
         None,
+        None,
         Duration::from_millis(50),
     )
     .expect("the wait returns without an error");
@@ -2868,6 +2875,7 @@ fn wait_ready_returns_woken_for_a_pending_lane_wake() {
         std::iter::once(lane.cache.ring.as_mut().unwrap()),
         Some(&waker),
         None,
+        None,
         Duration::from_millis(20),
     )
     .expect("the waker wait returns without an error");
@@ -2891,6 +2899,7 @@ fn wait_ready_times_out_when_nothing_completes() {
     let started = Instant::now();
     let waited = super::wait_ready(
         std::iter::once(lane.cache.ring.as_mut().unwrap()),
+        None,
         None,
         None,
         timeout,
@@ -2956,6 +2965,7 @@ fn wait_ready_polled_lane_ring_wakes_and_caps_idle_spin() {
         std::iter::once(lane.cache.ring.as_mut().unwrap()),
         Some(&waker),
         None,
+        None,
         Duration::from_millis(100),
     )
     .expect("the polled wait returns without an error");
@@ -2965,6 +2975,7 @@ fn wait_ready_polled_lane_ring_wakes_and_caps_idle_spin() {
     let started = Instant::now();
     let waited = super::wait_ready(
         std::iter::once(lane.cache.ring.as_mut().unwrap()),
+        None,
         None,
         None,
         Duration::from_millis(100),
@@ -3000,6 +3011,7 @@ fn wait_ready_polled_lane_ring_wakes_and_caps_idle_spin() {
     );
     let waited = super::wait_ready(
         std::iter::once(lane.cache.ring.as_mut().unwrap()),
+        None,
         None,
         None,
         Duration::from_millis(100),

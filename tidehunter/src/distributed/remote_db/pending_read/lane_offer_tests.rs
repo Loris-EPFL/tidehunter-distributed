@@ -338,6 +338,26 @@ fn a_handback_decline_is_exempt_but_a_lane_completion_abort_poisons() {
     );
 }
 
+/// An exhausted controller reconnect on admission/open is a typed retryable
+/// error: its ConnectionAborted must not poison the authority.
+#[test]
+fn an_open_controller_loss_abort_does_not_poison() {
+    let state = State::for_test(1, 1);
+    let request = request(&state, 0, 0);
+    let flight_slot = request.publish_completion(
+        Err(LocalDbError::with_kind(
+            std::io::ErrorKind::ConnectionAborted,
+            "exhausted namespace-open controller reconnect",
+        )),
+        true,
+    );
+    state.retire_flight(flight_slot, &mut SmallVec::new());
+    assert!(
+        !state.failed.load(Ordering::Acquire),
+        "an exhausted open reconnect returns the typed transient error without poisoning"
+    );
+}
+
 /// Inline-to-lane conversion is one CAS: it succeeds while another inline
 /// flight still holds the lane, and it refuses only a closed lane.
 #[test]

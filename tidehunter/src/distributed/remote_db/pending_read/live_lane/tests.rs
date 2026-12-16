@@ -14,6 +14,7 @@ fn inbox<'a>(state: &'a State, receiver: mpsc::Receiver<LiveLaneCommand>) -> Lan
         evictions: Vec::new(),
         done: Vec::new(),
         disconnected: false,
+        release_pin: false,
     }
 }
 
@@ -59,5 +60,32 @@ fn an_empty_wait_still_parks_after_the_spin() {
     assert!(
         state.idle_parks.load(Ordering::Acquire) > parks,
         "the idle path parks after the spin"
+    );
+}
+
+/// The owner pin set's full-set callback sends `ReleasePin`; an idle lane's
+/// bounded wait receives it immediately and marks its lane-local release so
+/// the worker detaches one idle slot before parking again.
+#[test]
+fn a_release_pin_command_wakes_an_idle_lane_without_parking() {
+    let state = State::for_test(1, 1);
+    let (sender, receiver) = mpsc::sync_channel(1);
+    sender
+        .send(LiveLaneCommand::ReleasePin)
+        .expect("the probe channel accepts one release command");
+    let mut inbox = inbox(&state, receiver);
+    let parks = state.idle_parks.load(Ordering::Acquire);
+    assert!(
+        inbox.wait_one(Duration::from_millis(100)),
+        "the release command must wake the idle wait"
+    );
+    assert!(
+        inbox.release_pin,
+        "the ReleasePin command requests one lane-local slot release"
+    );
+    assert_eq!(
+        state.idle_parks.load(Ordering::Acquire),
+        parks,
+        "a queued ReleasePin is received without parking"
     );
 }

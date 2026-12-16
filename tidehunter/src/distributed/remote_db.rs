@@ -744,6 +744,7 @@ impl RemoteDatabaseConfig {
         let lanes = read_lanes.unwrap_or(Self::MAX_AUTO_READ_LANES);
         let required = lanes
             .checked_add(Self::NON_READ_CONNECTIONS)
+            .and_then(|sessions| sessions.checked_add(1))
             .and_then(|sessions| sessions.checked_mul(2))
             .ok_or_else(|| {
                 LocalDbError::new(format!(
@@ -780,10 +781,7 @@ impl RemoteDatabaseConfig {
         let grants = self
             .read_grants_per_lane
             .saturating_mul(super::tcp::live_read::LIVE_READ_GRANT_METADATA_BYTES);
-        let pins = self
-            .effective_read_pins_per_lane()
-            .saturating_mul(super::tcp::live_read::LIVE_READ_PIN_METADATA_BYTES);
-        rings.saturating_add(grants).saturating_add(pins)
+        rings.saturating_add(grants)
     }
 
     /// Shared rings one lane opens: the lane completion ring, and the
@@ -818,15 +816,11 @@ impl RemoteDatabaseConfig {
         )
     }
 
-    /// Effective per-lane pin table. Leaves
-    /// `NON_LANE_LIVE_PIN_RESERVE` pins below the owner's
-    /// `LIVE_PIN_CAPACITY` for recovery replay pages and other transient
-    /// coordinator sessions, and caps the requested per-lane table.
-    pub fn effective_read_pins_per_lane(&self) -> usize {
-        let lanes = self.effective_read_lanes().max(1);
-        let available = crate::distributed::nvmeof::live_storage::LIVE_PIN_CAPACITY
-            .saturating_sub(crate::distributed::nvmeof::live_storage::NON_LANE_LIVE_PIN_RESERVE);
-        self.read_pins_per_lane.min(available / lanes)
+    /// The one owner-wide live-pin set capacity shared by all read lanes:
+    /// the owner cap minus the explicit non-lane reserve. It counts distinct
+    /// WAL files, not lanes times files.
+    pub fn owner_live_pin_capacity(&self) -> usize {
+        crate::distributed::tcp::live_read::OWNER_PIN_CAPACITY
     }
 
     /// The admission wait budget: [`Self::admission_timeout`] when configured,
@@ -890,18 +884,22 @@ impl RemoteDatabaseConfig {
         let rings = self.read_rings_per_lane();
         let ring_bytes = self.live_nvme.max_inflight_bytes;
         let lane_bytes = self.read_lane_bytes();
+        let owner_pin_bytes = self
+            .owner_live_pin_capacity()
+            .saturating_mul(super::tcp::live_read::LIVE_READ_PIN_METADATA_BYTES);
         let needed = lanes
             .checked_mul(owners)
             .and_then(|lane_budgets| lane_budgets.checked_mul(lane_bytes))
+            .and_then(|bytes| bytes.checked_add(owner_pin_bytes.checked_mul(owners)?))
             .and_then(|bytes| bytes.checked_add(self.read_cache_bytes))
             .and_then(|bytes| bytes.checked_add(self.max_pending_read_bytes))
             .ok_or_else(|| LocalDbError::new("read lane memory charge overflows"))?;
         if needed > self.read_memory_allowance_bytes {
             return Err(LocalDbError::new(format!(
-                "read lanes exceed the coordinator read memory allowance: {lanes} lanes per owner x {owners} owners x {rings} shared rings per lane x {ring_bytes} bytes per ring, plus {} grants x {} bytes + {} pins x {} bytes metadata per lane, {} cache and {} pending bytes, need {needed} bytes; the allowance is {} bytes",
+                "read lanes exceed the coordinator read memory allowance: {lanes} lanes per owner x {owners} owners x {rings} shared rings per lane x {ring_bytes} bytes per ring, plus {} grants x {} bytes metadata per lane, plus {} owner-wide pins x {} bytes metadata per owner, {} cache and {} pending bytes, need {needed} bytes; the allowance is {} bytes",
                 self.read_grants_per_lane,
                 super::tcp::live_read::LIVE_READ_GRANT_METADATA_BYTES,
-                self.effective_read_pins_per_lane(),
+                self.owner_live_pin_capacity(),
                 super::tcp::live_read::LIVE_READ_PIN_METADATA_BYTES,
                 self.read_cache_bytes,
                 self.max_pending_read_bytes,
@@ -1036,18 +1034,6 @@ impl RemoteDatabaseConfig {
             }
             if let Some(read_lanes) = self.read_lanes {
                 self.validate_read_lane_pinning(read_lanes)?;
-            }
-            let read_lanes = self.effective_read_lanes();
-            let pin_budget = crate::distributed::nvmeof::live_storage::LIVE_PIN_CAPACITY
-                .saturating_sub(
-                    crate::distributed::nvmeof::live_storage::NON_LANE_LIVE_PIN_RESERVE,
-                );
-            if read_lanes > pin_budget {
-                let reserve = crate::distributed::nvmeof::live_storage::NON_LANE_LIVE_PIN_RESERVE;
-                return Err(LocalDbError::new(format!(
-                    "read_lanes={read_lanes} leaves no live-pin reserve under the owner live-pin cap of {}: {reserve} pins are reserved for recovery/publication pins and at most {pin_budget} pins remain for read lanes; reduce read_lanes to at most {pin_budget}",
-                    crate::distributed::nvmeof::live_storage::LIVE_PIN_CAPACITY,
-                )));
             }
             if !live.owner_identities.is_empty()
                 && (live.owner_identities.len() != self.storage.partitions.len()

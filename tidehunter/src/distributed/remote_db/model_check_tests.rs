@@ -376,6 +376,13 @@ fn write_child(directory: &Path, case: &Case) {
                 .owners
                 .saturating_mul(lanes)
                 .saturating_mul(config.read_lane_bytes())
+                .saturating_add(
+                    case.owners
+                        .saturating_mul(config.owner_live_pin_capacity())
+                        .saturating_mul(
+                            crate::distributed::tcp::live_read::LIVE_READ_PIN_METADATA_BYTES,
+                        ),
+                )
                 .saturating_add(config.read_cache_bytes)
                 .saturating_add(config.max_pending_read_bytes);
         },

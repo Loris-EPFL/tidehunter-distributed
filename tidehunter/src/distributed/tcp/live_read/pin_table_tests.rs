@@ -1,35 +1,609 @@
-//! The lane pin table (design P1): one owner pin per `(authority, session,
-//! generation, file)`, held by the lane and not by the grant.
-//!
-//! A grant is a ring and a namespace attachment; the pin is what defers the
-//! file's retirement. The idle close keeps the pin, so reopening a grant of the
-//! same file runs no `ResolveLiveRecords` exchange. The table is bounded and
-//! evicts least recently used entries, but only after dropping every grant of
-//! the victim file: a read is never admitted against a released pin.
+//! Owner-wide shared live-pin set, lane release handshake and atomic leases.
 
 use super::*;
 
-/// Owner control exchanges the lane sent, plus the fixture resolve below.
-/// `metadata_requests` counts every request the lane's client sends, so a
-/// release is visible here and a resolve is counted by `pin_resolves`.
-fn metadata_requests(lane: &Lane) -> u64 {
-    lane.metrics.snapshot().counts.metadata_requests
+fn fixture_location() -> PinLocation {
+    PinLocation {
+        bytes: 8192,
+        block_size: 4096,
+        address: "127.0.0.1".into(),
+        service: 4420,
+        transport: crate::distributed::nvmeof::NvmeofTransport::Tcp,
+        path: None,
+    }
 }
 
-/// A lane whose serving-generation members all take `open_permanent`: no
-/// cached grant, a real controller pool fixture for two local WAL files, and a
-/// covered export list.
-fn permanent_lane() -> Lane {
+fn deadline() -> Instant {
+    Instant::now() + Duration::from_secs(5)
+}
+
+fn ready(result: Result<PinAcquire, crate::distributed::tcp::TcpError>) -> (PinLocation, PinLease) {
+    match result.expect("the owner pin resolve finishes") {
+        PinAcquire::Ready { location, lease } => (location, lease),
+        PinAcquire::Wait => panic!("the owner pin resolve unexpectedly waits"),
+    }
+}
+
+fn waited(result: Result<PinAcquire, crate::distributed::tcp::TcpError>) {
+    match result.expect("the owner pin resolve finishes") {
+        PinAcquire::Wait => {}
+        other => panic!("expected full-set wait, got {other:?}"),
+    }
+}
+
+fn pending_state(position: VersionPosition) -> InFlightRequest {
+    InFlightRequest {
+        positions: vec![position],
+        deadline: Instant::now() + Duration::from_secs(10),
+        retries: 0,
+        controller_losses: 0,
+        io_deadline: None,
+        trace: None,
+        slots: vec![Slot::Pending],
+        output: vec![None],
+        pending: 1,
+        first_pending: 0,
+        flights: 0,
+        error: None,
+        submitted_at: None,
+        last_cqe: None,
+        waiting_pool: false,
+        waiting_pins: false,
+        open_controller_loss: false,
+        connect_since: None,
+    }
+}
+
+#[test]
+fn shared_pin_is_refcounted_across_lanes() {
+    let mut lane = lane(4);
+    let pins = Arc::new(OwnerPins::new(4, None).unwrap());
+    pins.push_fixture_pin([0; 16]);
+    let key = (1, 2, 1, 0);
+    let (_, lease) = ready(pins.resolve(
+        &mut lane.client,
+        1,
+        2,
+        1,
+        0,
+        lane.a.address,
+        None,
+        deadline(),
+    ));
+    assert_eq!(pins.refs(key), 1, "resolve takes one reference atomically");
+    assert!(pins.attach(key), "a second lane references the same file");
+    assert_eq!(pins.refs(key), 2);
+    drop(lease);
+    assert_eq!(pins.refs(key), 1, "dropping a lease releases one reference");
+    assert!(
+        pins.contains(key),
+        "one lane still holds the slot reference"
+    );
+    pins.detach(key);
+    assert_eq!(pins.refs(key), 0);
+    assert!(pins.contains(key), "the unreferenced entry stays cached");
+    assert_eq!(pins.count(), 1);
+}
+
+#[test]
+fn full_pin_set_requests_one_release_episode_and_evicts_after_detach() {
+    let mut lane = lane(4);
+    let pins = Arc::new(OwnerPins::new(1, None).unwrap());
+    pins.push_fixture_pin([0; 16]);
+    pins.push_fixture_pin([0; 16]);
+    let first = (1, 2, 1, 0);
+    let second = (1, 2, 1, 1);
+    let (_, first_lease) = ready(pins.resolve(
+        &mut lane.client,
+        1,
+        2,
+        1,
+        0,
+        lane.a.address,
+        Some(0),
+        deadline(),
+    ));
+    let requester = Arc::new(AtomicBool::new(false));
+    let other = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let flag = Arc::clone(&requester);
+    pins.register_lane(0, Arc::new(move || flag.store(true, Ordering::Release)));
+    let flag = Arc::clone(&other);
+    pins.register_lane(
+        1,
+        Arc::new(move || {
+            flag.fetch_add(1, Ordering::Release);
+        }),
+    );
+    waited(pins.resolve(
+        &mut lane.client,
+        1,
+        2,
+        1,
+        1,
+        lane.b.address,
+        Some(0),
+        deadline(),
+    ));
+    assert!(
+        !requester.load(Ordering::Acquire),
+        "the requester's own lane is not woken through its inbox waker"
+    );
+    assert_eq!(
+        other.load(Ordering::Acquire),
+        1,
+        "another lane is asked to detach one idle slot once"
+    );
+    let fd = pins
+        .wake_fd()
+        .expect("the owner pin set has a release waiter eventfd");
+    assert!(
+        !readable(fd),
+        "a Wait without a release does not signal the release eventfd"
+    );
+    // A second Wait while all entries are still referenced must not rebroadcast.
+    waited(pins.resolve(
+        &mut lane.client,
+        1,
+        2,
+        1,
+        1,
+        lane.b.address,
+        Some(0),
+        deadline(),
+    ));
+    assert_eq!(
+        other.load(Ordering::Acquire),
+        1,
+        "the full-set episode is broadcast once until an actual release"
+    );
+    assert!(
+        pins.take_release_request(),
+        "the episode flag stays set until a release consumes it"
+    );
+    drop(first_lease);
+    let (_, second_lease) = ready(pins.resolve(
+        &mut lane.client,
+        1,
+        2,
+        1,
+        1,
+        lane.b.address,
+        Some(0),
+        deadline(),
+    ));
+    assert!(pins.contains(second));
+    assert!(
+        !pins.contains(first),
+        "the unreferenced LRU entry is evicted for the new file"
+    );
+    assert_eq!(pins.count(), 1);
+    drop(second_lease);
+    assert_eq!(pins.count(), 1, "the cached second entry remains counted");
+}
+
+#[test]
+fn release_one_idle_slot_detaches_only_that_files_slot() {
+    let mut lane = lane(4);
+    let first = (1, 2, 1, 0);
+    let second = (1, 2, 1, 1);
+    for (key, token) in [(first, [0x31; 16]), (second, [0x32; 16])] {
+        lane.cache
+            .owner_pins
+            .install_test_pin(key, token, fixture_location(), 1);
+        assert!(lane.cache.owner_pins.attach(key));
+    }
+    assert_eq!(lane.cache.grants.len(), 2);
+    assert!(lane.cache.release_one_idle_slot(None));
+    let attached = lane
+        .cache
+        .grants
+        .iter()
+        .map(|grant| {
+            grant
+                .scope
+                .slots
+                .iter()
+                .filter(|slot| slot.is_some())
+                .count()
+        })
+        .sum::<usize>();
+    assert_eq!(attached, 1, "exactly one namespace slot is detached");
+    assert_eq!(lane.cache.grants.len(), 2, "no whole grant is retired");
+    let refs: Vec<usize> = [first, second]
+        .into_iter()
+        .map(|key| lane.cache.owner_pins.refs(key))
+        .collect();
+    assert_eq!(
+        refs.iter().sum::<usize>(),
+        1,
+        "only the detached file's pin reference is released: {refs:?}"
+    );
+}
+
+#[test]
+fn lane_ensure_pin_waits_then_releases_one_slot_and_resolves_again() {
+    let mut lane = lane(4);
+    let pins = Arc::new(OwnerPins::new(1, None).unwrap());
+    lane.cache.set_owner_pins(Arc::clone(&pins));
+    lane.cache.set_owner_lane(0);
+    let requester = Arc::new(AtomicBool::new(false));
+    let other = Arc::new(AtomicBool::new(false));
+    let flag = Arc::clone(&requester);
+    pins.register_lane(0, Arc::new(move || flag.store(true, Ordering::Release)));
+    let flag = Arc::clone(&other);
+    pins.register_lane(1, Arc::new(move || flag.store(true, Ordering::Release)));
+    pins.push_fixture_pin([0; 16]);
+    let key0 = (1, 2, 1, 0);
+    let (_, mut lease) = match lane
+        .cache
+        .ensure_pin(&mut lane.client, 1, 2, lane.a.address, 1, 0, deadline())
+        .expect("first file pins")
+    {
+        PinReady::Ready { location, lease } => (location, lease),
+        PinReady::Wait => panic!("the empty pin set admits the first file"),
+    };
+    lease.disarm();
+    assert_eq!(pins.refs(key0), 1);
+    let wait = lane
+        .cache
+        .ensure_pin(&mut lane.client, 1, 2, lane.b.address, 1, 1, deadline())
+        .expect("full pin set yields a wait");
+    assert!(matches!(wait, PinReady::Wait));
+    assert!(
+        !requester.load(Ordering::Acquire),
+        "the requester lane is not self-woken"
+    );
+    assert!(
+        other.load(Ordering::Acquire),
+        "another lane receives the release request"
+    );
+    assert_eq!(
+        pins.refs(key0),
+        0,
+        "ensure_pin releases one of its own idle slots locally on Wait"
+    );
+    assert!(
+        lane.cache.grants[0].scope.slots[0].is_none(),
+        "release_one_idle_slot detached exactly the idle namespace slot"
+    );
+    pins.push_fixture_pin([0; 16]);
+    let (_, mut lease1) = match lane
+        .cache
+        .ensure_pin(&mut lane.client, 1, 2, lane.b.address, 1, 1, deadline())
+        .expect("second file resolves after the slot release")
+    {
+        PinReady::Ready { location, lease } => (location, lease),
+        PinReady::Wait => panic!("the released slot made room"),
+    };
+    lease1.disarm();
+    assert!(pins.contains((1, 2, 1, 1)));
+    assert!(
+        !pins.contains(key0),
+        "the unreferenced old entry was evicted"
+    );
+}
+
+#[test]
+fn lane_open_grant_sets_waiting_pins_through_ensure_pin() {
+    let mut lane = lane(4);
+    let pins = Arc::new(OwnerPins::new(1, None).unwrap());
+    lane.cache.set_owner_pins(Arc::clone(&pins));
+    lane.cache.set_owner_lane(0);
+    lane.cache
+        .set_authority_handle(Arc::new(std::sync::atomic::AtomicU64::new(2)));
+    lane.cache.grants[0].authority = 2;
+    lane.cache.grants[0].scope.slots[0] = None;
+    pins.push_fixture_pin([0; 16]);
+    let _blocker = ready(pins.resolve(
+        &mut lane.client,
+        2,
+        2,
+        1,
+        99,
+        lane.a.address,
+        Some(0),
+        deadline(),
+    ))
+    .1;
+    let a = lane.a;
+    let mut state = pending_state(a);
+    let opened = lane
+        .cache
+        .open_grant(
+            &mut lane.client,
+            2,
+            &mut state,
+            0,
+            Duration::from_millis(1000),
+        )
+        .expect("full pin set returns a retry, not a failure");
+    assert!(
+        matches!(opened, Opened::Retry),
+        "the request retries when ensure_pin waits"
+    );
+    assert!(
+        state.waiting_pins,
+        "waiting_pins routes the lane wait to the owner release eventfd"
+    );
+}
+
+#[test]
+fn owner_pin_set_holds_over_64_files_across_seven_generations_without_eviction() {
+    let mut lane = lane(4);
+    let pins = Arc::new(OwnerPins::new(OWNER_PIN_CAPACITY, None).unwrap());
+    let mut keys = Vec::new();
+    let mut leases = Vec::new();
+    for generation in 1..=7u64 {
+        for file in 0..12u64 {
+            pins.push_fixture_pin([0; 16]);
+            let key = (1, 2, generation, file);
+            let (_, lease) = ready(pins.resolve(
+                &mut lane.client,
+                1,
+                2,
+                generation,
+                file,
+                lane.a.address,
+                None,
+                deadline(),
+            ));
+            keys.push(key);
+            leases.push(lease);
+        }
+    }
+    assert_eq!(keys.len(), 84);
+    assert_eq!(
+        pins.count(),
+        84,
+        "distinct files, not lanes times files: {keys:?}"
+    );
+    assert!(keys.iter().all(|key| pins.contains(*key)));
+    drop(leases);
+    assert!(
+        keys.iter().all(|key| pins.contains(*key)),
+        "cached pins remain reusable with no fallback churn"
+    );
+    assert_eq!(pins.resolves(), 84);
+}
+
+#[test]
+fn requester_wakes_on_owner_pin_release_eventfd_not_a_timer() {
+    let mut lane = lane(4);
+    let pins = Arc::new(OwnerPins::new(1, None).unwrap());
+    pins.push_fixture_pin([0; 16]);
+    let (_, first_lease) = ready(pins.resolve(
+        &mut lane.client,
+        1,
+        2,
+        1,
+        0,
+        lane.a.address,
+        Some(0),
+        deadline(),
+    ));
+    waited(pins.resolve(
+        &mut lane.client,
+        1,
+        2,
+        1,
+        1,
+        lane.b.address,
+        Some(0),
+        deadline(),
+    ));
+    let fd = pins
+        .wake_fd()
+        .expect("the owner pin set has a release waker");
+    let waiter = std::thread::spawn(move || {
+        super::super::wait_ready(
+            std::iter::empty::<&mut LiveIo>(),
+            None,
+            None,
+            Some(fd),
+            Duration::from_secs(5),
+        )
+    });
+    drop(first_lease);
+    let waited = waiter
+        .join()
+        .expect("the release waiter thread completes")
+        .expect("the owner pin release wake is readable");
+    assert_eq!(
+        waited,
+        LiveReadWait::Woken,
+        "the requester wakes on the release eventfd, not at the deadline"
+    );
+}
+
+#[test]
+fn dedicated_pin_client_replaces_a_broken_session_before_control_rpc() {
+    let first_lane = lane(4);
+    let mut broken = first_lane.client;
+    broken.broken = true;
+    let pins = Arc::new(OwnerPins::new(1, Some(broken)).unwrap());
+    let mut caller = lane(4);
+    let err = pins
+        .resolve(
+            &mut caller.client,
+            1,
+            2,
+            1,
+            0,
+            caller.a.address,
+            None,
+            Instant::now(),
+        )
+        .expect_err("expired control deadline");
+    assert_eq!(
+        err.kind(),
+        std::io::ErrorKind::TimedOut,
+        "the dedicated pin client replaced its broken session with the resolve deadline: {err}"
+    );
+    pins.push_unreleased(1, 1, [0x55; 16]);
+    let err = pins
+        .flush_unreleased_until(&mut caller.client, Instant::now())
+        .expect_err("expired flush deadline");
+    assert_eq!(
+        err.kind(),
+        std::io::ErrorKind::TimedOut,
+        "the dedicated pin client replaced its broken session with a bounded flush deadline: {err}"
+    );
+    assert_eq!(
+        pins.unreleased_len(),
+        1,
+        "the failed flush keeps the token queued for a later release"
+    );
+}
+
+/// A failed eviction must hand the freshly resolved token back through the
+/// release queue and never insert it above the owner pin bound.
+#[test]
+fn a_failed_eviction_hands_the_fresh_token_back() {
+    let mut lane = lane(4);
+    let pins = Arc::new(OwnerPins::new(1, None).unwrap());
+    let victim = (9, 2, 1, 0);
+    let victim_token = [0x71; 16];
+    pins.install_test_pin(victim, victim_token, fixture_location(), 1);
+    pins.push_fixture_pin([0x72; 16]);
+    let fresh_key = (1, 2, 1, 1);
+    let result = pins.resolve(
+        &mut lane.client,
+        1,
+        2,
+        1,
+        1,
+        lane.b.address,
+        Some(0),
+        deadline(),
+    );
+    assert!(
+        result.is_err(),
+        "a refused victim release fails the resolve: {result:?}"
+    );
+    assert!(
+        !pins.contains(fresh_key),
+        "the fresh token was not admitted into the pin table"
+    );
+    let queued = pins.unreleased_tokens();
+    assert!(
+        queued.contains(&victim_token),
+        "the victim token stays queued for a later release: {queued:?}"
+    );
+    assert!(
+        queued.contains(&[0x72; 16]),
+        "the fresh token was handed back through the release path: {queued:?}"
+    );
+    assert_eq!(
+        pins.count(),
+        2,
+        "both failed releases keep their owner reservations counted"
+    );
+}
+
+#[test]
+fn referenced_ready_lease_cannot_be_evicted_before_its_attach() {
+    let mut lane = lane(4);
+    let pins = Arc::new(OwnerPins::new(1, None).unwrap());
+    pins.push_fixture_pin([0; 16]);
+    pins.push_fixture_pin([0; 16]);
+    let first = (1, 2, 1, 0);
+    let (_, lease) = ready(pins.resolve(
+        &mut lane.client,
+        1,
+        2,
+        1,
+        0,
+        lane.a.address,
+        None,
+        deadline(),
+    ));
+    assert_eq!(lease.key(), first);
+    assert_eq!(pins.refs(first), 1);
+    waited(pins.resolve(
+        &mut lane.client,
+        1,
+        2,
+        1,
+        1,
+        lane.b.address,
+        None,
+        deadline(),
+    ));
+    assert!(
+        pins.contains(first),
+        "resolve's atomic reference prevents eviction before attach"
+    );
+    drop(lease);
+    let (_, second) = ready(pins.resolve(
+        &mut lane.client,
+        1,
+        2,
+        1,
+        1,
+        lane.b.address,
+        None,
+        deadline(),
+    ));
+    assert!(pins.contains((1, 2, 1, 1)));
+    assert!(
+        !pins.contains(first),
+        "the eviction happens only after detach"
+    );
+    drop(second);
+}
+
+#[test]
+fn startup_prefetch_preopens_both_namespaces_without_ready_slots() {
     use crate::distributed::nvmeof::NvmeofTransport;
-    use crate::distributed::nvmeof::live_connect::{LiveConnectionRegistry, RegistryMode};
-    use crate::distributed::tcp::LiveExportInfo;
+    use crate::distributed::nvmeof::live_connect::{LiveConnectTarget, LiveConnectionRegistry};
+    use crate::distributed::nvmeof::live_pool::LiveControllerPool;
+    use crate::distributed::nvmeof::live_storage::{FILES_PER_SUBSYSTEM, wal_export_name};
     let mut lane = lane(4);
     lane.cache.grants.clear();
-    lane.cache.pins.clear();
-    lane.client.expected.wal_file_bytes = 8192;
+    lane.cache
+        .set_authority_handle(Arc::new(std::sync::atomic::AtomicU64::new(2)));
+    let pool = Arc::new(
+        LiveControllerPool::new(
+            LiveConnectionRegistry::open(
+                &lane._dir.path().join("prefetch-registry"),
+                crate::distributed::nvmeof::live_connect::RegistryMode::Retire,
+            )
+            .unwrap(),
+            8,
+            4,
+        )
+        .unwrap(),
+    );
+    lane.client.set_live_pool(pool.clone());
+    let config = lane
+        .client
+        .live_config
+        .clone()
+        .expect("the lane client is configured");
+    let partition = lane.client.expected.partition;
+    let database = lane.client.expected.inventory.database;
+    let path0 = lane._dir.path().join("wal-0");
+    let path1 = lane._dir.path().join("wal-1");
+    let name0 = wal_export_name(FILES_PER_SUBSYSTEM, database, partition, 2, 0);
+    let name1 = wal_export_name(FILES_PER_SUBSYSTEM, database, partition, 2, 1);
+    let target0 = LiveConnectTarget {
+        nqn: name0.nqn.clone(),
+        uuid: name0.uuid,
+        nsid: name0.nsid,
+        bytes: 8192,
+        block_size: 4096,
+        address: "127.0.0.1".into(),
+        service: 4420,
+        transport: NvmeofTransport::Tcp,
+        geometry: config.queue_geometry,
+    };
+    pool.cache_local_shared_namespace(&target0, &config.host_nqn, config.host_id, &path0)
+        .unwrap();
+    pool.register_local_namespace(&target0.nqn, name1.nsid, path1)
+        .unwrap();
     lane.client.live_exports = Some((
-        1,
-        LiveExportInfo {
+        2,
+        crate::distributed::tcp::LiveExportInfo {
             address: "127.0.0.1".into(),
             service: 4420,
             transport: NvmeofTransport::Tcp,
@@ -39,764 +613,365 @@ fn permanent_lane() -> Lane {
         },
         2,
     ));
+    lane.client.expected.wal_file_bytes = 8192;
+    lane.cache.prefetch_current_grants(
+        &mut lane.client,
+        2,
+        Instant::now() + Duration::from_secs(1),
+    );
+    assert_eq!(lane.cache.grants.len(), 1, "both files share one grant");
+    assert!(
+        lane.cache.grants[0].scope.slots.iter().all(Option::is_none),
+        "prefetch opens namespaces but marks no slot ready without a pin"
+    );
+    let lease = lane.cache.grants[0]
+        .lease
+        .clone()
+        .expect("the prefetched grant owns a controller lease");
+    let cached = lease.namespace(
+        name1.nsid,
+        name1.uuid,
+        LiveNamespaceAccess::ReadShared,
+        Instant::now() - Duration::from_secs(1),
+    );
+    assert!(
+        cached.is_ok(),
+        "the second namespace was pre-opened during startup: {:?}",
+        cached.err().map(|error| error.to_string())
+    );
+    drop(cached);
+    drop(lease);
+    lane.cache.grants.clear();
+    lane.client.live_pool = None;
+    pool.shutdown(Instant::now() + Duration::from_secs(1))
+        .unwrap();
+}
+
+/// A dedicated pin session that breaks while a lane slot still references one
+/// of its pins has already had that pin released by the owner. The resolve
+/// must fail stop instead of serving the cached entry or replacing the
+/// session under an attached slot.
+#[test]
+fn dedicated_pin_session_loss_with_attached_slot_fails_stop() {
+    let first_lane = lane(4);
+    let mut broken = first_lane.client;
+    broken.broken = true;
+    let pins = Arc::new(OwnerPins::new(2, Some(broken)).unwrap());
+    let attached = (1, 2, 1, 0);
+    pins.install_test_pin(attached, [0x61; 16], fixture_location(), 1);
+    assert!(pins.attach(attached));
+    let mut caller = lane(4);
+    let error = pins
+        .resolve(
+            &mut caller.client,
+            1,
+            2,
+            1,
+            1,
+            caller.b.address,
+            Some(0),
+            deadline(),
+        )
+        .expect_err("the closed session's pin is no longer valid");
+    assert_ne!(
+        error.kind(),
+        std::io::ErrorKind::TimedOut,
+        "a broken session with an attached slot is not a timeout: {error}"
+    );
+    assert!(
+        pins.session_lost(),
+        "the lost dedicated pin session stops the read authority"
+    );
+    let again = pins
+        .resolve(
+            &mut caller.client,
+            1,
+            2,
+            1,
+            0,
+            caller.a.address,
+            Some(0),
+            deadline(),
+        )
+        .expect_err("the old-session hit must not be served");
+    assert!(
+        again.to_string().contains("session lost"),
+        "the failed-stop reason names the lost session: {again}"
+    );
+}
+
+/// Detaching one slot while another slot still references the pin leaves the
+/// pin non-evictable. The episode flag must remain set and the release eventfd
+/// must stay quiet until the last reference detaches.
+#[test]
+fn non_freeing_slot_detach_keeps_the_release_episode_for_the_last_reference() {
+    let mut lane = lane(4);
+    let pins = Arc::new(OwnerPins::new(1, None).unwrap());
+    lane.cache.set_owner_pins(Arc::clone(&pins));
+    lane.cache.set_owner_lane(0);
+    pins.push_fixture_pin([0; 16]);
+    let key0 = (1, 2, 1, 0);
+    let (_, mut first_slot) = match lane
+        .cache
+        .ensure_pin(&mut lane.client, 1, 2, lane.a.address, 1, 0, deadline())
+        .expect("first file pins")
+    {
+        PinReady::Ready { location, lease } => (location, lease),
+        PinReady::Wait => panic!("the empty pin set admits the first file"),
+    };
+    first_slot.disarm();
+    // A second lane shares the same owner pin reference.
+    let (_, second_slot) = ready(pins.resolve(
+        &mut lane.client,
+        1,
+        2,
+        1,
+        0,
+        lane.a.address,
+        Some(1),
+        deadline(),
+    ));
+    assert_eq!(pins.refs(key0), 2);
+    let wait = lane
+        .cache
+        .ensure_pin(&mut lane.client, 1, 2, lane.b.address, 1, 1, deadline())
+        .expect("full pin set yields a wait");
+    assert!(matches!(wait, PinReady::Wait));
+    assert_eq!(
+        pins.refs(key0),
+        1,
+        "detaching lane 0's slot leaves lane 1's reference on the pin"
+    );
+    assert!(
+        pins.release_requested(),
+        "the episode remains armed while the pin still has a reference"
+    );
+    let fd = pins
+        .wake_fd()
+        .expect("the owner pin set has a release waiter eventfd");
+    assert!(
+        !readable(fd),
+        "no release wake is signaled while another reference remains"
+    );
+    drop(second_slot);
+    assert!(
+        !pins.release_requested(),
+        "the last reference detach completes the episode"
+    );
+    assert!(
+        readable(fd),
+        "the last reference detach wakes the requester eventfd"
+    );
+}
+
+/// k64 startup shape: one prefetched grant pre-opens every exported namespace
+/// of the current generation, two lanes share the owner pin set, and the first
+/// read of each of the 64 files pins and attaches the namespace slot once,
+/// with the second lane reusing the shared pin.
+#[test]
+fn startup_prefetch_k64_attaches_64_slots_across_two_lanes_with_64_resolves() {
+    use crate::distributed::nvmeof::NvmeofTransport;
+    use crate::distributed::nvmeof::live_connect::{LiveConnectTarget, LiveConnectionRegistry};
+    use crate::distributed::nvmeof::live_pool::LiveControllerPool;
+    use crate::distributed::nvmeof::live_storage::{FILES_PER_SUBSYSTEM, wal_export_name};
+    use crate::distributed::storage::WalMemberReadPolicy;
+    use crate::distributed::tcp::Transport;
+    const EXPORTED: u64 = 64;
+    let seed_lane = lane(4);
+    let dir = seed_lane._dir.path().to_path_buf();
+    let running = crate::distributed::tcp::tests::multiplexed::Running::new(
+        Transport::Tcp,
+        WalMemberReadPolicy::Async,
+    );
+    for file in 0..EXPORTED {
+        let handle = std::fs::File::create(dir.join(format!("wal-k64-{file}"))).unwrap();
+        handle.set_len(8192).unwrap();
+    }
     let pool = Arc::new(
         LiveControllerPool::new(
-            LiveConnectionRegistry::open(&lane._dir.path().join("registry"), RegistryMode::Retire)
-                .unwrap(),
+            LiveConnectionRegistry::open(
+                &dir.join("k64-registry"),
+                crate::distributed::nvmeof::live_connect::RegistryMode::Retire,
+            )
+            .unwrap(),
             8,
             4,
         )
         .unwrap(),
     );
-    lane.client.set_live_pool(pool.clone());
-    for (file, position) in [(0u64, lane.a), (1, lane.b)] {
-        let path = lane._dir.path().join(format!("wal-{file}"));
-        register_permanent_local(&lane.client, &position, &path);
-        let target = permanent_local_target(&lane.client, &position);
-        let config = lane.client.live_config.as_ref().unwrap();
-        pool.cache_local_shared_namespace(&target, &config.host_nqn, config.host_id, &path)
-            .unwrap();
-    }
-    // The client owns the pool, so it outlives this helper.
-    drop(pool);
-    lane
-}
-
-/// Publish the real owner pin a resolve of this fixture file returns, so the
-/// owner's own `victims_pinned` predicate names the file and accepts the
-/// lane's `ReleaseLiveEpochPin`.
-///
-/// The pin names session 0, which no control connection ever uses (real
-/// sessions start at 1), so the owner's close sweep
-/// (`release_session_pins`) cannot remove the fixture pin under the test: the
-/// lane releases it explicitly.
-fn publish_owner_pin(lane: &Lane, file: u64, token: [u8; 16]) {
-    use crate::distributed::nvmeof::live_storage::{LiveEpochPin, LiveReadPin};
-    let pin = LiveReadPin::new(
-        fixture_segment(lane, file),
-        Arc::new(std::sync::atomic::AtomicUsize::new(0)),
-        Arc::new(std::sync::atomic::AtomicUsize::new(0)),
-    );
-    let replaced = lane._running.node.inventory.lock().live_pins.insert(
-        token,
-        LiveEpochPin {
-            epoch: 1,
-            session: 0,
-            files: vec![pin],
-        },
-    );
-    assert!(
-        replaced.is_none(),
-        "the fixture pin token {token:?} is unique"
-    );
-}
-
-/// The WAL file `file` of the lane fixture's generation 1.
-fn fixture_segment(lane: &Lane, file: u64) -> LiveWalSegment {
-    LiveWalSegment {
-        database: [51; 16],
-        partition: 2,
-        epoch: 1,
-        generation: 1,
-        file_index: file,
-        path: lane._dir.path().join(format!("wal-{file}")),
+    let config = seed_lane
+        .client
+        .live_config
+        .clone()
+        .expect("the lane client is configured");
+    let partition = seed_lane.client.expected.partition;
+    let database = seed_lane.client.expected.inventory.database;
+    let name0 = wal_export_name(FILES_PER_SUBSYSTEM, database, partition, 2, 0);
+    let target0 = LiveConnectTarget {
+        nqn: name0.nqn.clone(),
+        uuid: name0.uuid,
+        nsid: name0.nsid,
         bytes: 8192,
-        device: 0,
-        inode: 0,
         block_size: 4096,
-    }
-}
-
-/// A file grant over the lane fixture's WAL `file`, without a pin: the caller
-/// owns the table entries so it can place them in the LRU order it needs.
-fn fixture_grant(lane: &mut Lane, file: u64, _position: VersionPosition) {
-    let segment = fixture_segment(lane, file);
-    let namespace = Arc::new(
-        LiveNamespace::open_local_file(&segment.path, 8192, 4096, LiveNamespaceAccess::ReadOnly)
-            .unwrap(),
-    );
-    let ring = lane
-        .cache
-        .ring
-        .get_or_insert_with(|| LiveIo::new_shared(4096, 4, 65536, false).unwrap());
-    let slot = ring.attach(namespace).unwrap();
-    lane.cache.grants.push(Grant {
-        id: lane.cache.next_grant,
-        scope: GrantScope {
-            generation: 1,
-            partition: 2,
-            subsystem: file,
-            files_per_subsystem: 1,
-            file_bytes: 8192,
-            slots: vec![Some(slot)],
-        },
-        authority: 1,
-        session: 1,
-        active: 0,
-        inline_ops: 0,
-        ring_epoch: 0,
-        last_used: 0,
-        broken: false,
-        lost: false,
-        #[cfg(test)]
-        controller_lost: None,
-        lease: None,
-    });
-    lane.cache.next_grant += 1;
-}
-
-/// One read of `position` through the lane, returning its result.
-fn read(lane: &mut Lane, position: VersionPosition) -> Result<Vec<Bytes>, TcpError> {
-    lane.submit(vec![position]);
-    lane.collect(1).pop().expect("the read completes").result
-}
-
-/// The owner pin of `file` in the lane table, if any.
-fn lane_pin(lane: &Lane, file: u64) -> Option<[u8; 16]> {
-    lane.cache
-        .pins
-        .iter()
-        .find(|pin| pin.file == file && pin.generation == 1)
-        .map(|pin| pin.token)
-}
-
-#[test]
-fn cold_grant_reuses_the_lane_pin_across_grant_close() {
-    let mut lane = permanent_lane();
-    let token = [0x51; 16];
-    lane.cache.fixture_pins.push_back(token);
-    let a = lane.a;
-    let expected = member_frame(&lane.first, &a);
-    assert_eq!(
-        read(&mut lane, a).unwrap(),
-        vec![expected.clone()],
-        "the first cold grant serves the exact member bytes"
-    );
-    assert_eq!(
-        lane.cache.pin_resolves, 1,
-        "one ResolveLiveRecords published the lane pin"
-    );
-    assert_eq!(
-        lane.cache
-            .pins
-            .iter()
-            .map(|pin| pin.token)
-            .collect::<Vec<_>>(),
-        vec![token],
-        "the lane holds exactly the one owner pin"
-    );
-    assert_eq!(
-        metadata_requests(&lane),
-        0,
-        "the open and the read send no release exchange"
-    );
-    // The idle close in `live_lane`: grants die, the pin stays.
-    lane.cache.close(&mut lane.client).expect("the idle close");
-    assert!(lane.cache.grants.is_empty(), "the idle close drops grants");
-    assert_eq!(
-        lane_pin(&lane, 0),
-        Some(token),
-        "the idle close keeps the lane pin"
-    );
-    assert_eq!(
-        read(&mut lane, a).unwrap(),
-        vec![expected],
-        "the reopened grant serves the same member bytes"
-    );
-    assert_eq!(
-        lane.cache.pin_resolves, 1,
-        "the reopened grant reuses the pin: no second ResolveLiveRecords"
-    );
-    assert_eq!(
-        metadata_requests(&lane),
-        0,
-        "reopening the grant releases no pin"
-    );
-}
-
-#[test]
-fn lane_pin_table_is_cleared_on_session_advance() {
-    let mut lane = permanent_lane();
-    let old = [0x52; 16];
-    lane.cache.fixture_pins.push_back(old);
-    let a = lane.a;
-    read(&mut lane, a).unwrap();
-    assert_eq!(lane.cache.pins.len(), 1, "one pin before the advance");
-    // The read lane aborts its session on a failed exchange; the next read
-    // replaces it. The owner releases the closed session's pins itself.
-    lane.client.broken = true;
-    lane.client
-        .replace_read_session(Instant::now() + Duration::from_secs(1))
-        .unwrap();
-    let session = lane.client.read_session();
-    assert_eq!(session, 2, "premise: the replacement advances the session");
-    let exchanges = metadata_requests(&lane);
-    lane.cache.sync_client_session(&lane.client);
-    assert!(
-        lane.cache.pins.is_empty(),
-        "the dead session's entries are dropped"
-    );
-    assert_eq!(
-        metadata_requests(&lane),
-        exchanges,
-        "a closed session's pins need no release exchange"
-    );
-    // The next grant resolves once under the new session. Its pin is
-    // published, because the retirement below releases it to the owner.
-    let token = [0x53; 16];
-    publish_owner_pin(&lane, 0, token);
-    lane.cache.fixture_pins.push_back(token);
-    assert_eq!(
-        read(&mut lane, a).unwrap(),
-        vec![member_frame(&lane.first, &a)],
-        "the new session serves the member"
-    );
-    assert_eq!(lane.cache.pin_resolves, 2, "exactly one new resolve");
-    assert_eq!(
-        lane.cache
-            .pins
-            .iter()
-            .map(|pin| pin.session)
-            .collect::<Vec<_>>(),
-        vec![session],
-        "the pin belongs to the new session only"
-    );
-    // Retirement of file 0 then succeeds: the lane gives up the grant and the
-    // pin, and no pin of the earlier session can block it.
-    lane.cache
-        .evict_retirement_files(&mut lane.client, 1, &[0])
-        .expect("the retirement eviction");
-    assert!(lane.cache.pins.is_empty(), "no pin is retained for file 0");
-    assert_eq!(
-        metadata_requests(&lane),
-        exchanges + 1,
-        "one release exchange for the retained pin"
-    );
-}
-
-#[test]
-fn retirement_still_blocks_on_a_retained_lane_pin() {
-    let mut lane = permanent_lane();
-    let token = [0x54; 16];
-    publish_owner_pin(&lane, 0, token);
-    assert!(
-        lane._running.node.inventory.lock().victims_pinned(1, &[0]),
-        "the owner pin names file 0"
-    );
-    // Seed the table with the pin a resolve published. The next grant hits it,
-    // so this read runs no owner exchange at all.
-    assert!(
-        lane.cache
-            .adopt_pin(&mut lane.client, 1, 1, 0, token)
-            .unwrap(),
-        "the lane adopts the published pin"
-    );
-    let a = lane.a;
-    let expected = member_frame(&lane.first, &a);
-    assert_eq!(
-        read(&mut lane, a).unwrap(),
-        vec![expected.clone()],
-        "the pinned file serves its exact member bytes"
-    );
-    assert_eq!(lane.cache.pin_resolves, 0, "the hit runs no resolve");
-    // The idle close drops the grant and keeps the pin: retirement still
-    // defers on the pin alone.
-    lane.cache.close(&mut lane.client).expect("the idle close");
-    assert_eq!(lane.cache.pins.len(), 1, "the pin outlives the grant");
-    assert!(
-        lane._running.node.inventory.lock().victims_pinned(1, &[0]),
-        "the retained lane pin still names file 0"
-    );
-    // The lane's retirement eviction releases it, after dropping every grant
-    // of that file, so the owner may retire the file.
-    lane.cache
-        .evict_retirement_files(&mut lane.client, 1, &[0])
-        .expect("the retirement eviction");
-    assert!(
-        !lane._running.node.inventory.lock().victims_pinned(1, &[0]),
-        "the lane gave the pin up"
-    );
-    assert!(
-        !owner_holds_live_pin(&lane._running.node, token),
-        "the owner released the token the lane released"
-    );
-}
-
-#[test]
-fn pin_table_lru_bound_releases_the_victim() {
-    let mut lane = permanent_lane();
-    // File 0 holds an in-flight read, so its pin is never chosen. File 1 is
-    // idle and is the next oldest entry.
-    let a = lane.a;
-    fixture_grant(&mut lane, 0, a);
-    {
-        let ring = lane.cache.ring.as_mut().expect("shared lane ring");
-        let slot = lane.cache.grants[0]
-            .scope
-            .slot(&a)
-            .expect("the file 0 slot is attached");
-        let plan = ring
-            .plan_read_request_at(slot, &[(0, 1)])
-            .expect("the busy read plans");
-        ring.submit_planned_reads_traced(99, plan, Instant::now() + Duration::from_secs(10), None)
+        address: "127.0.0.1".into(),
+        service: 4420,
+        transport: NvmeofTransport::Tcp,
+        geometry: config.queue_geometry,
+    };
+    pool.cache_local_shared_namespace(
+        &target0,
+        &config.host_nqn,
+        config.host_id,
+        &dir.join("wal-k64-0"),
+    )
+    .unwrap();
+    for file in 1..EXPORTED {
+        let name = wal_export_name(FILES_PER_SUBSYSTEM, database, partition, 2, file);
+        pool.register_local_namespace(&target0.nqn, name.nsid, dir.join(format!("wal-k64-{file}")))
             .unwrap();
     }
-    lane.cache.grants[0].active = 1;
-    assert_eq!(
-        lane.cache.grants[0].outstanding(),
-        1,
-        "the file 0 read is in flight"
-    );
-    let busy = [0x60; 16];
-    let victim = [0x61; 16];
-    // The victim's pin is published, because eviction releases it.
-    publish_owner_pin(&lane, 1, victim);
-    assert!(
-        lane.cache
-            .adopt_pin(&mut lane.client, 1, 1, 0, busy)
-            .unwrap()
-    );
-    assert!(
-        lane.cache
-            .adopt_pin(&mut lane.client, 1, 1, 1, victim)
-            .unwrap()
-    );
-    let b = lane.b;
-    fixture_grant(&mut lane, 1, b);
-    for file in 2..LIVE_READ_PIN_TABLE as u64 {
-        let token = [u8::try_from(file).unwrap(); 16];
+    let pins = Arc::new(OwnerPins::new(OWNER_PIN_CAPACITY, None).unwrap());
+    for _ in 0..EXPORTED {
+        pins.push_fixture_pin([0; 16]);
+    }
+    let mut clients = [running.client(), running.client()];
+    let mut caches = [
+        LiveReadCache::with_max_requests(4),
+        LiveReadCache::with_max_requests(4),
+    ];
+    for (lane_index, (cache, client)) in caches.iter_mut().zip(clients.iter_mut()).enumerate() {
+        client.live_config = Some(config.clone());
+        client.set_live_pool(pool.clone());
+        client.expected.wal_file_bytes = 8192;
+        client.live_exports = Some((
+            2,
+            crate::distributed::tcp::LiveExportInfo {
+                address: "127.0.0.1".into(),
+                service: 4420,
+                transport: NvmeofTransport::Tcp,
+                wal_file_bytes: 8192,
+                block_size: 4096,
+                exported_files: EXPORTED,
+            },
+            EXPORTED,
+        ));
+        cache.set_wal_file_bytes(8192);
+        cache.set_authority_handle(Arc::new(std::sync::atomic::AtomicU64::new(2)));
+        cache.set_owner_pins(Arc::clone(&pins));
+        cache.set_owner_lane(lane_index);
+        cache.prefetch_current_grants(client, 2, Instant::now() + Duration::from_secs(2));
+        assert_eq!(cache.grants.len(), 1, "k64 shares one subsystem grant");
         assert!(
-            lane.cache
-                .adopt_pin(&mut lane.client, 1, 1, file, token)
-                .unwrap(),
-            "the table fills to its bound at file {file}"
+            cache.grants[0].scope.slots.iter().all(Option::is_none),
+            "startup prefetch leaves every slot lazy until a member is pinned"
         );
     }
-    assert_eq!(lane.cache.pins.len(), LIVE_READ_PIN_TABLE, "the bound");
-    let exchanges = metadata_requests(&lane);
-    let next = [0x7f; 16];
-    assert!(
-        lane.cache
-            .adopt_pin(&mut lane.client, 1, 1, 64, next)
-            .unwrap(),
-        "one more file fits by evicting a victim"
-    );
-    assert_eq!(
-        lane.cache.pins.len(),
-        LIVE_READ_PIN_TABLE,
-        "the table stays at its bound"
-    );
-    assert_eq!(
-        lane_pin(&lane, 0),
-        Some(busy),
-        "the file with a read in flight keeps its pin"
-    );
-    assert_eq!(
-        lane_pin(&lane, 1),
-        None,
-        "the least recently used idle file is the victim"
-    );
-    assert_eq!(lane_pin(&lane, 64), Some(next), "the new file is pinned");
-    assert_eq!(
-        metadata_requests(&lane),
-        exchanges + 1,
-        "exactly one release exchange for the victim"
-    );
-    assert!(
-        !lane
-            .cache
-            .grants
-            .iter()
-            .any(|grant| grant.scope.serves_file(1, 1)),
-        "the victim's idle grant was retired before its pin was released"
-    );
-    // Drain the file-0 operation: a ring must never drop with DMA outstanding.
-    let deadline = Instant::now() + PROGRESS_CAP;
-    while lane
-        .cache
-        .ring
-        .as_ref()
-        .is_some_and(|ring| ring.outstanding() > 0)
-    {
-        let _ = lane.cache.ring.as_mut().unwrap().progress();
-        assert!(Instant::now() < deadline, "the busy read drains");
-        let _ = lane
-            .cache
-            .ring
-            .as_mut()
-            .unwrap()
-            .wait(Duration::from_millis(1));
+    for file in 0..EXPORTED {
+        let mut position = seed_lane.a;
+        position.address.partition = partition;
+        position.address.segment_generation = 2;
+        position.address.offset = file * 8192;
+        for (cache, client) in caches.iter_mut().zip(clients.iter_mut()) {
+            let mut state = pending_state(position);
+            let opened = cache
+                .open_permanent(client, 2, &mut state, 0, Duration::from_secs(1))
+                .expect("the prefetched member opens");
+            assert!(
+                matches!(opened, Opened::Grant(0)),
+                "file {file} must attach to the prefetched grant"
+            );
+        }
+        let key = (2, partition, 2, file);
+        assert_eq!(
+            pins.refs(key),
+            2,
+            "both lanes hold a slot reference for file {file}"
+        );
     }
-    lane.cache.grants[0].active = 0;
+    assert_eq!(
+        pins.resolves(),
+        EXPORTED,
+        "one pin resolve per distinct file is shared by both lanes"
+    );
+    assert_eq!(pins.count(), EXPORTED as usize);
+    for (cache, client) in caches.iter_mut().zip(clients.iter_mut()) {
+        cache.close(client).unwrap();
+    }
+    for client in &mut clients {
+        client.live_pool = None;
+    }
+    drop(caches);
+    drop(clients);
+    pool.shutdown(Instant::now() + Duration::from_secs(2))
+        .unwrap();
 }
 
+/// A lost dedicated pin session must still let `poll` and `drain` retire I/O
+/// and close the cache; the fail-stop is carried by the request error, not by
+/// failing the drain loop before it can release grants and leases.
 #[test]
-fn a_read_after_session_advance_and_retirement_fails_closed() {
-    let mut lane = permanent_lane();
-    let token = [0x55; 16];
-    lane.cache.fixture_pins.push_back(token);
-    let a = lane.a;
-    let before = member_frame(&lane.first, &a);
-    assert_eq!(
-        read(&mut lane, a).unwrap(),
-        vec![before],
-        "the pre-retirement read serves the member"
-    );
-    // A new session: the old entries are dropped without a release exchange.
-    lane.client.broken = true;
-    lane.client
-        .replace_read_session(Instant::now() + Duration::from_secs(1))
-        .unwrap();
-    lane.cache.sync_client_session(&lane.client);
-    assert!(lane.cache.pins.is_empty(), "no token of the dead session");
-    // Retirement of file 0 completes: the lane drops the grant and the owner
-    // may release the file.
-    lane.cache
-        .evict_retirement_files(&mut lane.client, 1, &[0])
-        .expect("the retirement eviction");
-    assert!(lane.cache.grants.is_empty(), "the victim grant is gone");
-    // Rewrite the member's bytes: a read served from the retired grant would
-    // return them, so the failure proves the grant is gone.
-    let offset = a.address.offset % 8192;
-    std::fs::OpenOptions::new()
-        .write(true)
-        .open(lane._dir.path().join("wal-0"))
-        .unwrap()
-        .write_all_at(&vec![0; a.address.len as usize], offset)
-        .unwrap();
-    // No fixture token is armed and the control exchange is capped at zero,
-    // so the read must run a real resolve and that exchange fails. It must not
-    // serve the rewritten bytes from a grant of the retired session.
-    lane.client.reactor.control_cap = Some(Duration::ZERO);
-    read(&mut lane, a).expect_err("a retired file cannot be re-served");
-    assert!(
-        lane.cache.pin_resolves > 1,
-        "the read re-resolved instead of reusing the dead session's pin, done {} times",
-        lane.cache.pin_resolves
-    );
-    assert!(lane.cache.pins.is_empty(), "no pin was adopted");
-    lane.client.reactor.control_cap = None;
-}
-
-/// A failed idle release must not outlive its control session. The owner
-/// releases a closed session's pins with the session, so the queued release is
-/// discarded without an exchange: the next read succeeds and a retirement
-/// eviction still returns true instead of deferring on a token the owner no
-/// longer holds.
-#[test]
-fn a_failed_idle_release_is_dropped_when_the_session_advances() {
-    let mut lane = permanent_lane();
-    let stale = [0x59; 16];
-    publish_owner_pin(&lane, 0, stale);
-    // A release under the wrong authority fails and stays queued, exactly as a
-    // refused idle release does.
-    lane.cache.unreleased.push(UnreleasedPin {
-        authority: 2,
-        session: 1,
-        token: stale,
-    });
-    assert!(lane.cache.close(&mut lane.client).is_err());
-    assert_eq!(
-        lane.cache.unreleased.len(),
-        1,
-        "the refused release is retained for the owning session"
-    );
-    // The read lane replaces its aborted session; the owner releases the old
-    // session's pins with it.
-    lane.client.broken = true;
-    lane.client
-        .replace_read_session(Instant::now() + Duration::from_secs(1))
-        .unwrap();
-    let exchanges = metadata_requests(&lane);
-    let token = [0x5a; 16];
-    // Published, because the retirement eviction below releases it.
-    publish_owner_pin(&lane, 0, token);
-    lane.cache.fixture_pins.push_back(token);
-    let a = lane.a;
-    assert_eq!(
-        read(&mut lane, a).unwrap(),
-        vec![member_frame(&lane.first, &a)],
-        "the read after the session advance succeeds"
-    );
-    assert!(
-        lane.cache.unreleased.is_empty(),
-        "the closed session's release was dropped"
-    );
-    assert_eq!(
-        metadata_requests(&lane),
-        exchanges,
-        "no exchange was spent on a closed session"
-    );
-    // No pin of the dead session remains, so retirement of its file proceeds.
-    lane.cache
-        .evict_retirement_files(&mut lane.client, 1, &[0])
-        .expect("the retirement eviction returns true");
-    assert!(
-        lane.cache.pins.is_empty(),
-        "the retirement eviction released the file's pin"
-    );
-}
-
-/// A subsystem grant serves only the files it attached. Its 1024-file scope
-/// must not claim every pin as served: 17 files of one subsystem then fit by
-/// evicting a detached file's pin, instead of retiring the whole grant or
-/// parking for a slot that never frees.
-#[test]
-fn a_subsystem_grant_serves_only_attached_slots() {
-    let mut lane = permanent_lane();
-    // One busy subsystem grant with only file 0 attached: a detached file's pin
-    // is not served by it, and the grant itself is not idle.
-    let handle = Arc::new(
-        LiveNamespace::open_local_file(
-            &lane._dir.path().join("wal-0"),
-            8192,
-            4096,
-            LiveNamespaceAccess::ReadShared,
+fn session_loss_poll_and_drain_retire_requests_and_close_cleanly() {
+    let first_lane = lane(4);
+    let mut broken = first_lane.client;
+    broken.broken = true;
+    let pins = Arc::new(OwnerPins::new(2, Some(broken)).unwrap());
+    let attached = (1, 2, 1, 0);
+    pins.install_test_pin(attached, [0x62; 16], fixture_location(), 1);
+    assert!(pins.attach(attached));
+    let mut caller = lane(4);
+    let _ = pins
+        .resolve(
+            &mut caller.client,
+            1,
+            2,
+            1,
+            1,
+            caller.b.address,
+            Some(0),
+            deadline(),
         )
-        .unwrap(),
-    );
-    let io = lane.cache.ring.as_mut().expect("shared lane ring");
-    let mut slots = vec![None; 1024];
-    slots[0] = Some(io.attach(handle).unwrap());
-    let attached_slot = slots[0].expect("attached slot");
-    lane.cache.grants.push(Grant {
-        id: lane.cache.next_grant,
-        scope: GrantScope {
-            generation: 1,
-            partition: 2,
-            subsystem: 0,
-            files_per_subsystem: 1024,
-            file_bytes: 8192,
-            slots,
-        },
-        authority: 1,
-        session: 1,
-        active: 0,
-        inline_ops: 0,
-        ring_epoch: 0,
-        last_used: 0,
-        broken: false,
-        lost: false,
-        #[cfg(test)]
-        controller_lost: None,
-        lease: None,
-    });
-    lane.cache.next_grant += 1;
-    {
-        let ring = lane.cache.ring.as_mut().expect("shared lane ring");
-        let plan = ring
-            .plan_read_request_at(attached_slot, &[(0, 1)])
-            .expect("the busy read plans");
-        ring.submit_planned_reads_traced(99, plan, Instant::now() + Duration::from_secs(10), None)
-            .unwrap();
-    }
-    lane.cache.grants[0].active = 1;
-    assert_eq!(lane.cache.grants[0].outstanding(), 1, "the grant is busy");
-    // File 1 is the least recently used detached entry, so eviction releases
-    // its pin: publish it so that release succeeds.
-    publish_owner_pin(&lane, 1, [0xa1; 16]);
-    // Sixteen pins of detached files fill the table.
-    for file in 1..=LIVE_READ_PIN_TABLE as u64 {
-        let token = [u8::try_from(0xa0 + file).unwrap(); 16];
-        assert!(
-            lane.cache
-                .adopt_pin(&mut lane.client, 1, 1, file, token)
-                .unwrap(),
-            "the table fills at file {file}"
-        );
-    }
-    assert_eq!(lane.cache.pins.len(), LIVE_READ_PIN_TABLE, "the bound");
-    // One more detached file fits by evicting a detached pin: the busy grant
-    // is neither retired nor treated as serving it.
-    let next_file = LIVE_READ_PIN_TABLE as u64 + 1;
-    let next = [0xbf; 16];
-    assert!(
-        lane.cache
-            .adopt_pin(&mut lane.client, 1, 1, next_file, next)
-            .unwrap(),
-        "a detached slot leaves the pin evictable, no retry park"
-    );
-    assert_eq!(lane.cache.pins.len(), LIVE_READ_PIN_TABLE, "the bound");
-    assert_eq!(lane.cache.grants.len(), 1, "the busy grant is not retired");
-    assert_eq!(
-        lane.cache.grants[0].outstanding(),
-        1,
-        "the grant keeps its in-flight read"
-    );
-    assert_eq!(
-        lane_pin(&lane, next_file),
-        Some(next),
-        "the new file is pinned"
-    );
-    // Drain the grant: a ring must never drop with DMA outstanding.
-    let deadline = Instant::now() + PROGRESS_CAP;
-    while lane
-        .cache
-        .ring
-        .as_ref()
-        .is_some_and(|ring| ring.outstanding() > 0)
-    {
-        let _ = lane.cache.ring.as_mut().unwrap().progress();
-        assert!(Instant::now() < deadline, "the busy read drains");
-        let _ = lane
-            .cache
-            .ring
-            .as_mut()
-            .unwrap()
-            .wait(Duration::from_millis(1));
-    }
-    lane.cache.grants[0].active = 0;
-}
-
-/// A pin table whose eviction fails must not lose the freshly resolved token:
-/// `adopt_pin` hands it to the same release path, so no owner pin outlives the
-/// failed admission. Here one queued release names the wrong authority epoch
-/// (the owner refuses it) and the eviction's release returns that error.
-#[test]
-fn a_failed_eviction_hands_the_fresh_token_back() {
-    let mut lane = permanent_lane();
-    // File 0 is the least recently used entry, so eviction releases its pin;
-    // that release must succeed, or the failure would not be the stale one.
-    publish_owner_pin(&lane, 0, [0x80; 16]);
-    // A published pin released under the wrong epoch: the owner refuses it, so
-    // `release_pending` reports an error and keeps it queued.
-    let stale = [0x71; 16];
-    publish_owner_pin(&lane, 99, stale);
-    lane.cache.unreleased.push(UnreleasedPin {
-        authority: 2,
-        session: 1,
-        token: stale,
-    });
-    for file in 0..LIVE_READ_PIN_TABLE as u64 {
-        let token = [u8::try_from(0x80 + file).unwrap(); 16];
-        assert!(
-            lane.cache
-                .adopt_pin(&mut lane.client, 1, 1, file, token)
-                .unwrap(),
-            "the table fills at file {file}"
-        );
-    }
-    assert_eq!(lane.cache.pins.len(), LIVE_READ_PIN_TABLE, "the bound");
-    let fresh = [0x72; 16];
-    publish_owner_pin(&lane, 64, fresh);
-    let room = lane.cache.adopt_pin(&mut lane.client, 1, 1, 64, fresh);
-    assert!(
-        room.is_err(),
-        "the refused release is reported, not hidden: {room:?}"
-    );
-    assert!(
-        !owner_holds_live_pin(&lane._running.node, fresh),
-        "the fresh token was handed back through the lane's release path"
-    );
-    assert!(
-        lane.cache.pins.iter().all(|pin| pin.token != fresh),
-        "no entry holds the fresh token"
-    );
-    assert_eq!(
-        lane.cache.pins.len(),
-        LIVE_READ_PIN_TABLE - 1,
-        "the victim entry went and the fresh one was not admitted"
-    );
-    assert_eq!(
-        lane.cache.unreleased,
-        vec![UnreleasedPin {
-            authority: 2,
-            session: 1,
-            token: stale,
-        }],
-        "only the wrong-epoch token stays queued"
-    );
-}
-
-/// The idle release empties the table, and the read after it resolves again:
-/// the released token is never reused. This is the cache half of the lane
-/// worker's idle bound (`LANE_PIN_IDLE_RELEASE`).
-#[test]
-fn release_pins_empties_the_table_and_the_next_read_resolves() {
-    let mut lane = permanent_lane();
-    let first = [0x57; 16];
-    // Published, because the idle release below releases it to the owner.
-    publish_owner_pin(&lane, 0, first);
-    lane.cache.fixture_pins.push_back(first);
-    let a = lane.a;
-    let expected = member_frame(&lane.first, &a);
-    assert_eq!(
-        read(&mut lane, a).unwrap(),
-        vec![expected.clone()],
-        "the first read holds the lane pin"
-    );
-    assert_eq!(lane.cache.pin_resolves, 1);
-    lane.cache.close(&mut lane.client).expect("the idle close");
-    lane.cache
-        .release_pins(&mut lane.client)
-        .expect("the idle release");
-    assert!(
-        lane.cache.pins.is_empty(),
-        "the release empties the pin table"
-    );
-    assert_eq!(
-        metadata_requests(&lane),
-        1,
-        "one release exchange, none for the grant close"
-    );
-    let next = [0x58; 16];
-    lane.cache.fixture_pins.push_back(next);
-    assert_eq!(
-        read(&mut lane, a).unwrap(),
-        vec![expected],
-        "the read after the release serves the same bytes"
-    );
-    assert_eq!(
-        lane.cache.pin_resolves, 2,
-        "the read after the release resolves again"
-    );
-    assert_eq!(
-        lane_pin(&lane, 0),
-        Some(next),
-        "the new window holds the new pin"
-    );
-}
-
-/// The idle close of a lane keeps its pins, so closing the database must
-/// release them through the owning session before the owner's Seal. The owner
-/// refuses a seal while a pin of the sealed generation exists
-/// (`NodeInventory::seal_epoch`), so a retained pin would fail the close.
-#[test]
-fn shutdown_releases_retained_lane_pins() {
-    let mut lane = permanent_lane();
-    let token = [0x56; 16];
-    publish_owner_pin(&lane, 0, token);
-    assert!(
-        lane.cache
-            .adopt_pin(&mut lane.client, 1, 1, 0, token)
-            .unwrap()
-    );
-    let a = lane.a;
-    read(&mut lane, a).unwrap();
-    lane.cache.close(&mut lane.client).expect("the idle close");
-    assert_eq!(
-        lane.cache.pins.len(),
-        1,
-        "premise: the idle close retains the pin"
-    );
-    assert!(
-        owner_holds_live_pin(&lane._running.node, token),
-        "premise: the owner still holds the retained pin"
-    );
+        .expect_err("the broken session marks the pin set lost");
+    assert!(pins.session_lost());
+    caller.cache.set_owner_pins(Arc::clone(&pins));
+    caller.cache.set_owner_lane(0);
+    let a = caller.a;
+    let request = LiveReadRequest {
+        positions: vec![a],
+        deadline: Instant::now() + Duration::from_secs(2),
+        trace: None,
+    };
+    let token = match caller.cache.submit(&mut caller.client, 1, request) {
+        Ok(token) => token,
+        Err(_) => panic!("submit accepts one failed request for its caller"),
+    };
     let mut done = Vec::new();
-    lane.cache
-        .shutdown(&mut lane.client, 1, &mut done)
-        .expect("the lane stops");
+    caller
+        .cache
+        .poll(&mut caller.client, 1, &mut done)
+        .expect("poll still harvests and completes requests after session loss");
+    let finished = done
+        .iter()
+        .find(|finished| finished.token == token)
+        .expect("the failed request completes");
+    let error = finished
+        .result
+        .as_ref()
+        .expect_err("the lost pin session fails the request");
     assert!(
-        lane.cache.pins.is_empty(),
-        "the stop releases every lane pin"
+        error.to_string().contains("session lost"),
+        "the caller receives the session-loss cause: {error}"
     );
+    let mut drained = Vec::new();
+    caller
+        .cache
+        .drain(&mut caller.client, 1, &mut drained)
+        .expect("drain succeeds after session loss");
     assert!(
-        !owner_holds_live_pin(&lane._running.node, token),
-        "the owner released the pin through its session"
+        caller.cache.requests.is_empty(),
+        "drain retired every request"
     );
-    assert!(
-        lane._running.node.inventory.lock().live_pins.is_empty(),
-        "the owner holds no pin, so its Seal cannot refuse"
-    );
+    caller
+        .cache
+        .close(&mut caller.client)
+        .expect("close releases grants and leases after session loss");
 }

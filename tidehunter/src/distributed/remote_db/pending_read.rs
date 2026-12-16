@@ -1397,6 +1397,9 @@ struct State {
     /// Drain commands accepted by live workers and not yet completed.
     live_drains: AtomicUsize,
     live_unreleased: Mutex<Vec<UnreleasedLiveGrant>>,
+    /// The controller pool this read service leases from, used to disconnect
+    /// every idle controller when a poisoned authority stops before exit.
+    live_pool: Mutex<Option<Arc<super::super::nvmeof::live_pool::LiveControllerPool>>>,
     stopped: AtomicBool,
     admission: Admission,
     admission_paused: AtomicBool,
@@ -1786,6 +1789,8 @@ enum LiveLaneCommand {
     /// `stop_actor` sends one per lane, so a stop never waits for the worker's
     /// grant-release timeout. It carries no request.
     Wake,
+    /// The owner pin set is full: detach one idle namespace slot locally.
+    ReleasePin,
     #[cfg(test)]
     Drain(mpsc::SyncSender<Result<(), String>>),
     EvictRetirement(Arc<RetirementEviction>),
@@ -1811,7 +1816,7 @@ impl Request {
 
     /// Publish one terminal result and return its flight slot for a batched
     /// retirement. The caller retires and wakes the whole batch once.
-    fn publish_completion(self, result: ReadCompletion) -> usize {
+    fn publish_completion(self, result: ReadCompletion, allow_controller_loss: bool) -> usize {
         let duration = elapsed(self.submitted);
         let state = &self._credit.state;
         // The histogram records every completed owner request, sampled or
@@ -1847,8 +1852,9 @@ impl Request {
         if let Err(error) = &result
             && error.kind() != std::io::ErrorKind::TimedOut
             && !member_read_is_retired(error)
-            && !(self.flight.inline_handback.load(Ordering::Acquire)
+            && !((self.flight.inline_handback.load(Ordering::Acquire))
                 && error.kind() == std::io::ErrorKind::ConnectionAborted)
+            && !(allow_controller_loss && error.kind() == std::io::ErrorKind::ConnectionAborted)
         {
             // A retired member is the one retryable read class: the value path
             // re-resolves it once (`hybrid::read::retry_once`). It must reach
@@ -1889,7 +1895,7 @@ impl Request {
     /// Publish and wake one completion as a batch of one.
     fn complete_nvme(self, result: ReadCompletion) {
         let state = self._credit.state.clone();
-        let flight_slot = self.publish_completion(result);
+        let flight_slot = self.publish_completion(result, false);
         state.retire_flight_and_notify(flight_slot);
     }
 }
@@ -2937,6 +2943,7 @@ impl ReadService {
             serving_generation: Arc::new(AtomicU64::new(epoch)),
             live_drains: AtomicUsize::new(0),
             live_unreleased: Mutex::new(Vec::new()),
+            live_pool: Mutex::new(None),
             stopped: AtomicBool::new(false),
             admission: Admission::new(owners),
             admission_paused: AtomicBool::new(false),
@@ -3019,6 +3026,18 @@ impl ReadService {
             let base = node * read_lanes;
             let mut lanes = Vec::with_capacity(read_lanes);
             let mut lane_inboxes = Vec::with_capacity(read_lanes);
+            let pin_client = clients.next().expect("sized client list");
+            recovery_stats.add_connection(pin_client.connect_profile());
+            if let Some(pool) = pin_client.read_lane_context().2 {
+                *service.state.live_pool.lock() = Some(pool);
+            }
+            let owner_pins = Arc::new(
+                super::super::tcp::live_read::OwnerPins::new(
+                    super::super::tcp::live_read::OWNER_PIN_CAPACITY,
+                    Some(pin_client),
+                )
+                .map_err(transport_error)?,
+            );
             for _ in 0..read_lanes {
                 let client = clients.next().expect("sized client list");
                 recovery_stats.add_connection(client.connect_profile());
@@ -3034,7 +3053,8 @@ impl ReadService {
                     .map_err(transport_error)?;
                 live_cache.set_wal_file_bytes(wal_file_bytes);
                 live_cache.set_grant_capacity(config.read_grants_per_lane);
-                live_cache.set_pin_capacity(config.effective_read_pins_per_lane());
+                live_cache.set_owner_pins(Arc::clone(&owner_pins));
+                live_cache.set_owner_lane(index);
                 live_cache.set_authority_handle(Arc::clone(&service.state.serving_generation));
                 live_cache.set_control_turn(control_turn.clone());
                 let driver = Arc::new(Mutex::new(ReactorLane {
@@ -3063,6 +3083,17 @@ impl ReadService {
                     control_turn,
                     inbox,
                 };
+                let release_sender = lane.inbox.sender.clone();
+                let release_waker = lane.inbox.waker.clone();
+                owner_pins.register_lane(
+                    index,
+                    Arc::new(move || {
+                        let _ = release_sender.try_send(LiveLaneCommand::ReleasePin);
+                        if let Some(waker) = release_waker.get() {
+                            let _ = waker.wake();
+                        }
+                    }),
+                );
                 lane_inboxes.push((lane.clone(), lane_receiver));
                 // Startup owns the lending slot once, before any caller can
                 // reach the lane: it builds the cache's waker and returns the
@@ -3318,6 +3349,14 @@ impl ReadService {
         // release those pins (`release_session_pins`); nothing else drains this
         // list before the whole service does.
         self.state.live_unreleased.lock().clear();
+        if self.state.failed.load(Ordering::Acquire) {
+            let pool = self.state.live_pool.lock().clone();
+            if let Some(pool) = pool {
+                // The read service is stopped and every lane cache is gone;
+                // disconnect idle controllers before a poisoned process exits.
+                let _ = pool.shutdown_each(self.timeout);
+            }
+        }
     }
     fn stop_actor(&self) {
         self.state.stopped.store(true, Ordering::Release);

@@ -211,7 +211,10 @@ impl Case {
 
         // Additional read lanes connect like the production read set: one
         // connection each over the same owner, sharing the controller pool.
-        let mut clients = Vec::with_capacity(lanes);
+        let mut clients = Vec::with_capacity(lanes + 1);
+        let mut pin_client = fixture.writer();
+        pin_client.set_live_pool(Arc::clone(&pool));
+        clients.push(pin_client);
         clients.push(client);
         for _ in 1..lanes {
             let mut lane_client = fixture.writer();
@@ -795,7 +798,8 @@ fn a_handed_back_inline_batch_flight_coalesces_with_a_lane_caller() {
             .flight,
     );
     let mut handed_back = false;
-    for _ in 0..1000 {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline {
         batch.drive_inline_waves();
         if case.reads.state.flights[0]
             .find(0, &case.positions[0], true)
