@@ -2329,6 +2329,10 @@ impl LiveReadCache {
             self.release_pending(client)?;
             return Err(TcpError::new("missing live location"));
         };
+        #[cfg(any(test, feature = "test-utils"))]
+        let fixture_path = client
+            .live_write_local_fixture
+            .then(|| location.segment.path.clone());
         // The token joins the lane pin table, which keeps the file pinned
         // beyond this grant and across grant rollovers.
         if !self.adopt_pin(
@@ -2369,6 +2373,13 @@ impl LiveReadCache {
             transport: location.binding.transport,
             geometry,
         };
+        #[cfg(any(test, feature = "test-utils"))]
+        if let Some(path) = fixture_path
+            && let Some(pool) = client.live_pool.as_ref()
+        {
+            pool.register_local_namespace(&target.nqn, target.nsid, path)
+                .map_err(TcpError::component)?;
+        }
         let scope = GrantScope {
             generation,
             partition,
@@ -2435,6 +2446,21 @@ impl LiveReadCache {
             .lease
             .clone()
             .ok_or_else(|| TcpError::new("live controller lease unavailable"))?;
+        #[cfg(any(test, feature = "test-utils"))]
+        if client.live_write_local_fixture
+            && let Some(pool) = client.live_pool.as_ref()
+        {
+            let parent = lease
+                .binding()
+                .namespace_path
+                .parent()
+                .ok_or_else(|| TcpError::new("local fixture namespace has no parent"))?;
+            let path = parent.join(format!("wal_{file:016x}"));
+            if path.is_file() {
+                pool.register_local_namespace(&name.nqn, name.nsid, path)
+                    .map_err(TcpError::component)?;
+            }
+        }
         let _setup = LiveReadTiming::start(&client.live_counters, LiveTimingStage::NamespaceSetup);
         let (handle, _) = lease
             .namespace(

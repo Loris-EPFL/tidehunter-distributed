@@ -72,6 +72,10 @@ pub struct LiveControllerLease {
     namespaces: Mutex<LeaseNamespaces>,
     #[cfg(any(test, feature = "test-utils"))]
     local_fixture: bool,
+    /// Shared fixture namespace paths, so a lazily attached sibling file of a
+    /// local subsystem can resolve its own namespace without a kernel target.
+    #[cfg(any(test, feature = "test-utils"))]
+    local_targets: Option<Arc<Mutex<HashMap<LocalTargetKey, std::path::PathBuf>>>>,
     /// Test override of the liveness probe: 0 uses the real probe, 1 reports
     /// lost, 2 reports live. A local-file fixture has no kernel controller.
     #[cfg(test)]
@@ -163,9 +167,25 @@ impl LiveControllerLease {
         // The ordinary-file fixture has no kernel controller to resolve a
         // member on; the connect path named the member's file directly.
         #[cfg(any(test, feature = "test-utils"))]
-        if self.local_fixture && nsid == self.binding.nsid {
+        if self.local_fixture {
+            if Instant::now() >= deadline {
+                return Err(timeout());
+            }
+            let path = if nsid == self.binding.nsid {
+                Some(self.binding.namespace_path.clone())
+            } else {
+                self.local_targets.as_ref().and_then(|targets| {
+                    targets
+                        .lock()
+                        .ok()
+                        .and_then(|targets| targets.get(&(self.binding.nqn.clone(), nsid)).cloned())
+                })
+            };
+            let Some(path) = path else {
+                return Err(invalid("local fixture namespace is not registered"));
+            };
             let mut namespace = LiveNamespace::open_local_file(
-                &self.binding.namespace_path,
+                &path,
                 self.binding.bytes,
                 self.binding.block_size,
                 access,
@@ -173,6 +193,9 @@ impl LiveControllerLease {
             namespace.controller_lease = Some(self.pin.clone());
             let namespace = Arc::new(namespace);
             let binding = LiveNamespaceBinding {
+                namespace_path: path.to_path_buf(),
+                nsid,
+                uuid,
                 access,
                 ..self.binding.clone()
             };
@@ -321,7 +344,7 @@ pub struct LiveControllerPool {
     /// not entered poll yet still observes its counter.
     waiters: Mutex<Vec<Weak<OwnedFd>>>,
     #[cfg(any(test, feature = "test-utils"))]
-    local_targets: Mutex<HashMap<LocalTargetKey, std::path::PathBuf>>,
+    local_targets: Arc<Mutex<HashMap<LocalTargetKey, std::path::PathBuf>>>,
     /// Test only: the next connects report a controller the kernel stopped,
     /// exactly as a first-connect verify does. A count keeps a retry budget
     /// observable: the pool must consume exactly one per lost connect.
@@ -380,6 +403,7 @@ impl LiveControllerPool {
             resolver: controller.resolver(),
             namespaces: Mutex::new(HashMap::new()),
             local_fixture: true,
+            local_targets: Some(Arc::clone(&self.local_targets)),
             #[cfg(test)]
             controller_lost_override: std::sync::atomic::AtomicU8::new(0),
         });
@@ -451,7 +475,7 @@ impl LiveControllerPool {
             changed: Condvar::new(),
             waiters: Mutex::new(Vec::new()),
             #[cfg(any(test, feature = "test-utils"))]
-            local_targets: Mutex::new(HashMap::new()),
+            local_targets: Arc::new(Mutex::new(HashMap::new())),
             #[cfg(test)]
             fail_next_connect_lost: std::sync::atomic::AtomicU32::new(0),
             #[cfg(test)]
@@ -783,6 +807,20 @@ impl LiveControllerPool {
         }
     }
 
+    #[cfg(any(test, feature = "test-utils"))]
+    pub(crate) fn register_local_namespace(
+        &self,
+        nqn: &str,
+        nsid: u32,
+        path: std::path::PathBuf,
+    ) -> io::Result<()> {
+        self.local_targets
+            .lock()
+            .map_err(|_| invalid("local target map poisoned"))?
+            .insert((nqn.to_owned(), nsid), path);
+        Ok(())
+    }
+
     #[cfg(test)]
     pub(crate) fn register_local_target(
         &self,
@@ -1111,6 +1149,7 @@ impl LiveControllerPool {
                         .lock()
                         .map_err(|_| invalid("local target map poisoned"))?
                         .contains_key(&(target.nqn.clone(), target.nsid)),
+                    local_targets: Some(Arc::clone(&self.local_targets)),
                     #[cfg(test)]
                     controller_lost_override: std::sync::atomic::AtomicU8::new(0),
                 });

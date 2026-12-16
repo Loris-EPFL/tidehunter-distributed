@@ -47,7 +47,6 @@ pub(crate) fn eventfd() -> io::Result<OwnedFd> {
     Ok(unsafe { OwnedFd::from_raw_fd(fd) })
 }
 
-<<<<<<< HEAD
 /// Drain one readable eventfd counter without blocking. A missing signal
 /// (`WouldBlock`) is not an error; the caller has already observed readiness
 /// or is clearing a stale wake.
@@ -67,7 +66,8 @@ pub(crate) fn consume_eventfd(fd: RawFd) -> io::Result<()> {
         return Err(error);
     }
     Ok(())
-=======
+}
+
 /// Add one to an eventfd's counter. `Interrupted` retries; a full counter
 /// (`WouldBlock`) already reads as ready and is success; a short write is an
 /// error so no caller treats a lost notification as delivered.
@@ -91,8 +91,8 @@ pub(crate) fn signal_eventfd(fd: RawFd) -> io::Result<()> {
         return Err(io::Error::other("short eventfd write"));
     }
     Err(io::ErrorKind::Interrupted.into())
->>>>>>> ddcef141 (Fix live read retirement, inline batch fallback and pool wakeups)
 }
+
 
 /// Wait until `fd` reports `POLLIN`, or `timeout` elapses.
 ///
