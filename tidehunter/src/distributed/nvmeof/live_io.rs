@@ -651,8 +651,9 @@ impl LiveIo {
         Ok(io)
     }
 
-    /// Register the sparse fixed-file table once, then fill the own-namespace
-    /// slot if this queue has one.
+    /// Register the fixed-file table once and fill the own-namespace slot if
+    /// this queue has one. Attach-capable rings use the sparse table while a
+    /// single-namespace production ring registers only its own dense slot.
     ///
     /// `io_uring_register_files_sparse` (`IORING_REGISTER_FILES2` with
     /// `IORING_RSRC_REGISTER_SPARSE`) is available since Linux 5.19. A kernel

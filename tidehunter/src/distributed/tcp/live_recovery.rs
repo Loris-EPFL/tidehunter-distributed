@@ -37,6 +37,7 @@ pub(crate) struct RecoveryControl {
 struct RecoveryState {
     deadline: Instant,
     cancelled: bool,
+    first_error: Option<TcpError>,
 }
 
 impl RecoveryControl {
@@ -47,6 +48,7 @@ impl RecoveryControl {
             state: parking_lot::Mutex::new(RecoveryState {
                 deadline: Instant::now() + timeout,
                 cancelled: false,
+                first_error: None,
             }),
         }
     }
@@ -59,8 +61,12 @@ impl RecoveryControl {
         self.state.lock().cancelled
     }
 
-    pub(crate) fn cancel(&self) {
-        self.state.lock().cancelled = true;
+    pub(crate) fn cancel_with(&self, error: &TcpError) {
+        let mut state = self.state.lock();
+        state.cancelled = true;
+        if state.first_error.is_none() {
+            state.first_error = Some(error.duplicate());
+        }
     }
 
     pub(crate) fn progressed(&self) {
@@ -70,8 +76,11 @@ impl RecoveryControl {
         }
     }
 
-    fn error(&self) -> TcpError {
+    pub(crate) fn failure(&self) -> TcpError {
         let state = self.state.lock();
+        if let Some(error) = &state.first_error {
+            return error.duplicate();
+        }
         if state.cancelled {
             TcpError::with_kind(
                 io::ErrorKind::Interrupted,
@@ -233,9 +242,13 @@ impl Client {
         // against this same owner process.
         let owner_incarnation = Some(self.connected_status().incarnation);
         let mut attempts = 0;
+        let mut last_retryable = None;
         let result = loop {
-            if control.cancelled() || Instant::now() >= control.deadline() {
-                break Err(control.error());
+            if control.cancelled() {
+                break Err(control.failure());
+            }
+            if Instant::now() >= control.deadline() {
+                break Err(last_retryable.take().unwrap_or_else(|| control.failure()));
             }
             let deadline = control.deadline();
             attempts += 1;
@@ -262,10 +275,11 @@ impl Client {
             ) {
                 Ok(page) => break Ok(page),
                 Err(RecoveryAttemptError {
-                    error: _,
+                    error,
                     retryable: true,
                     failed_lease,
                 }) if attempts < RECOVERY_PAGE_ATTEMPTS => {
+                    last_retryable = Some(error);
                     // The failed attempt released its epoch pin before this
                     // point. Retire the exact lease it used: a liveness probe
                     // can read live again and veto a generic eviction, after
@@ -293,7 +307,7 @@ impl Client {
                 Ok(page)
             }
             Err(error) => {
-                control.cancel();
+                control.cancel_with(&error);
                 self.broken = true;
                 if let Some(counters) = &self.live_counters {
                     counters.record_error();
@@ -423,7 +437,7 @@ impl Client {
         let mut index = 0;
         while index < page.entries.len() {
             if control.cancelled() || Instant::now() >= deadline {
-                return Err(RecoveryAttemptError::fatal(control.error()));
+                return Err(RecoveryAttemptError::fatal(control.failure()));
             }
             let first = &page.entries[index];
             let binding = &first.binding;
@@ -514,6 +528,9 @@ impl Client {
             .map_err(TcpError::component)
             .map_err(RecoveryAttemptError::fatal)?;
             while index < page.entries.len() && page.entries[index].binding == *binding {
+                if control.cancelled() || Instant::now() >= deadline {
+                    return Err(RecoveryAttemptError::fatal(control.failure()));
+                }
                 let start = index;
                 let mut ranges = Vec::new();
                 let mut charge = 0usize;
@@ -569,6 +586,10 @@ impl Client {
                 }
                 let read_io = LiveReadTiming::start(&self.live_counters, LiveTimingStage::ReadIo);
                 let records = loop {
+                    if control.cancelled() || Instant::now() >= deadline {
+                        let _ = io.shutdown();
+                        return Err(RecoveryAttemptError::fatal(control.failure()));
+                    }
                     let completions = match io.progress() {
                         Ok(completions) => completions,
                         Err(error) => {
@@ -638,6 +659,9 @@ impl Client {
                 }
                 drop(validation);
                 if index < page.entries.len() && page.entries[index].binding == *binding {
+                    if control.cancelled() || Instant::now() >= deadline {
+                        return Err(RecoveryAttemptError::fatal(control.failure()));
+                    }
                     let setup =
                         LiveReadTiming::start(&self.live_counters, LiveTimingStage::NamespaceSetup);
                     io = LiveIo::new_exclusive(

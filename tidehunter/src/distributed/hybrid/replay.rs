@@ -186,6 +186,7 @@ struct PrefetchedPages {
     /// That plan index's pages; `None` when no connection serves its partition.
     pages: Vec<Option<Receiver<ProducedPage>>>,
     page_limit: usize,
+    control: Arc<RecoveryControl>,
 }
 
 impl PrefetchedPages {
@@ -241,6 +242,7 @@ impl PrefetchedPages {
                 .collect(),
             pages,
             page_limit,
+            control: Arc::clone(control),
         })
     }
 }
@@ -270,8 +272,14 @@ impl OwnerPages for PrefetchedPages {
         // A producer that ended without a verdict for the merge's cursor broke
         // the pipeline invariant: the merge only asks for a cursor its own page
         // stream produced, and every page is followed by the next or an error.
+        // A cancelled or expired shared control is a real replay failure, not
+        // an invalid page, so surface its stored first cause.
         let (read_from, page) = pages.recv().map_err(|_| {
-            ReplaySourceError::InvalidPage("owner replay producer ended before its stream")
+            if self.control.cancelled() || std::time::Instant::now() >= self.control.deadline() {
+                ReplaySourceError::Transport(self.control.failure())
+            } else {
+                ReplaySourceError::InvalidPage("owner replay producer ended before its stream")
+            }
         })?;
         if read_from != from {
             return Err(ReplaySourceError::InvalidPage(
@@ -299,6 +307,7 @@ fn produce_stream(
     let mut cursor = Some(stream.from);
     while let Some(from) = cursor {
         if control.cancelled() {
+            let _ = sender.send((from, Err(ReplaySourceError::Transport(control.failure()))));
             return;
         }
         // The lock covers one page read only. A poisoned lock means another
@@ -309,6 +318,7 @@ fn produce_stream(
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             if control.cancelled() {
+                let _ = sender.send((from, Err(ReplaySourceError::Transport(control.failure()))));
                 return;
             }
             client.replay_live_wal_page_controlled(
@@ -326,6 +336,10 @@ fn produce_stream(
                     Some(next) => match u64::try_from(next) {
                         Ok(next) if next > from => Some(next),
                         _ => {
+                            control.cancel_with(&TcpError::with_kind(
+                                std::io::ErrorKind::InvalidData,
+                                "page cursor does not advance",
+                            ));
                             let _ = sender.send((
                                 from,
                                 Err(ReplaySourceError::InvalidPage(
@@ -343,7 +357,7 @@ fn produce_stream(
                 }
             }
             Err(error) => {
-                control.cancel();
+                control.cancel_with(&error);
                 let _ = sender.send((from, Err(ReplaySourceError::Transport(error))));
                 return;
             }

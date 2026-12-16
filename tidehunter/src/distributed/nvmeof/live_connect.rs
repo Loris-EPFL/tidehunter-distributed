@@ -809,20 +809,27 @@ impl LiveNamespaceResolver {
         access: LiveNamespaceAccess,
         deadline: Instant,
     ) -> io::Result<LiveNamespaceBinding> {
-        let mut namespace_deadline = None;
+        let mut namespace_deadline: Option<(Instant, bool)> = None;
         loop {
             // A leftover controller from a killed process can read live while
             // the kernel still connects its replacement; wait for readiness
             // instead of letting its disk reach the verify and fail fatally.
-            let live_deadline = namespace_deadline.unwrap_or(deadline);
+            let live_deadline = namespace_deadline.map_or(deadline, |(window, _)| window);
+            let own_window = namespace_deadline.is_some_and(|(_, own)| own);
             if let Err(error) = self.wait_live(live_deadline) {
-                if namespace_deadline.is_some() && error.kind() == io::ErrorKind::TimedOut {
+                if own_window && error.kind() == io::ErrorKind::TimedOut {
                     return Err(controller_lost_error());
                 }
                 return Err(error);
             }
-            let search_deadline = *namespace_deadline
-                .get_or_insert_with(|| deadline.min(Instant::now() + NAMESPACE_APPEAR_TIMEOUT));
+            let (search_deadline, own_window) = *namespace_deadline.get_or_insert_with(|| {
+                let appear = Instant::now() + NAMESPACE_APPEAR_TIMEOUT;
+                if appear < deadline {
+                    (appear, true)
+                } else {
+                    (deadline, false)
+                }
+            });
             let ctrl = std::fs::canonicalize(self.pinned()).map_err(lost_if_vanished)?;
             let mut candidates = Vec::new();
             for OwnedDisk { name, sysfs: p, .. } in
@@ -907,10 +914,18 @@ impl LiveNamespaceResolver {
             }
             let now = Instant::now();
             if now >= search_deadline {
-                // The controller is live but the expected namespace did not
-                // appear within the bounded scan window. Treat it as a lost
-                // controller so recovery reconnects once instead of spending
-                // the whole connect deadline on an absent block device.
+                if own_window {
+                    // The controller is live but the expected namespace did
+                    // not appear within the bounded scan window. Treat it as
+                    // a lost controller so recovery reconnects once instead
+                    // of spending the whole connect deadline on an absent
+                    // block device.
+                    return Err(controller_lost_error());
+                }
+                // The caller's outer deadline was tighter than the appear
+                // window; preserve the plain timeout class instead of a
+                // retryable lost-controller verdict.
+                let _ = remaining(deadline)?;
                 return Err(controller_lost_error());
             }
             std::thread::sleep(
@@ -935,7 +950,7 @@ impl LiveNamespaceResolver {
             }
         };
         lock_controller_disks(
-            Path::new("/sys/class/block"),
+            &self.block_root,
             Path::new("/dev"),
             &ctrl,
             &self.name,
@@ -1122,8 +1137,7 @@ impl LiveController {
                     return Err(with_context("resolve owned controller", &pinned, error));
                 }
             };
-            for disk in
-                owned_visible_disks(Path::new("/sys/class/block"), &ctrl, &self.resolver.name)?
+            for disk in owned_visible_disks(&self.resolver.block_root, &ctrl, &self.resolver.name)?
             {
                 if scan_attribute(&disk.sysfs.join("nsid"))?.as_deref() == Some(nsid.as_str()) {
                     return Ok(());

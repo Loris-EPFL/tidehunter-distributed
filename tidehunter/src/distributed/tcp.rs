@@ -461,6 +461,14 @@ impl TcpError {
             owner_failed: false,
         }
     }
+    pub(crate) fn duplicate(&self) -> Self {
+        Self {
+            message: self.message.clone(),
+            kind: self.kind,
+            wait_unavailable: self.wait_unavailable,
+            owner_failed: self.owner_failed,
+        }
+    }
     fn component(error: impl fmt::Display) -> Self {
         Self::new(error.to_string())
     }

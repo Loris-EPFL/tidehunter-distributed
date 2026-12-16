@@ -819,8 +819,8 @@ impl RemoteDatabaseConfig {
     }
 
     /// Effective per-lane pin table. Leaves
-    /// [`NON_LANE_LIVE_PIN_RESERVE`] pins below the owner's
-    /// [`LIVE_PIN_CAPACITY`] for recovery replay pages and other transient
+    /// `NON_LANE_LIVE_PIN_RESERVE` pins below the owner's
+    /// `LIVE_PIN_CAPACITY` for recovery replay pages and other transient
     /// coordinator sessions, and caps the requested per-lane table.
     pub fn effective_read_pins_per_lane(&self) -> usize {
         let lanes = self.effective_read_lanes().max(1);

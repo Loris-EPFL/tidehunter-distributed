@@ -853,7 +853,10 @@ fn replay_page_controlled_uses_one_shared_deadline_and_cancellation() {
         control.deadline() > first,
         "a successful page extends the shared inactivity deadline"
     );
-    control.cancel();
+    control.cancel_with(&crate::distributed::tcp::TcpError::with_kind(
+        std::io::ErrorKind::Interrupted,
+        "owner replay cancelled after another stream failed",
+    ));
     let error = match client.replay_live_wal_page_controlled(2, 1, 0, 1, source.through, &control) {
         Ok(_) => panic!("a cancelled replay run must not return a page"),
         Err(error) => error,
@@ -881,5 +884,26 @@ fn replay_page_controlled_uses_one_shared_deadline_and_cancellation() {
     assert!(
         error.to_string().contains("deadline expired"),
         "the timeout names the shared replay deadline: {error}"
+    );
+    let primary = crate::distributed::tcp::RecoveryControl::new(Duration::from_secs(1));
+    let first = crate::distributed::tcp::TcpError::with_kind(
+        std::io::ErrorKind::ConnectionAborted,
+        "first producer lost its controller",
+    );
+    primary.cancel_with(&first);
+    primary.cancel_with(&crate::distributed::tcp::TcpError::with_kind(
+        std::io::ErrorKind::TimedOut,
+        "later producer deadline",
+    ));
+    let surfaced = primary.failure();
+    assert_eq!(
+        surfaced.kind(),
+        std::io::ErrorKind::ConnectionAborted,
+        "the first producer failure must win over later cancellations: {surfaced}"
+    );
+    assert_eq!(
+        surfaced.to_string(),
+        "first producer lost its controller",
+        "cancelled producers must surface the stored primary failure"
     );
 }
