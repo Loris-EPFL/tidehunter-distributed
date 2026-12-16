@@ -278,6 +278,40 @@ pub(super) fn start(lane: &Lane) -> Result<(), crate::distributed::tcp::TcpError
     Ok(())
 }
 
+/// Open this lane's live exports and pre-connect its subsystem grants before
+/// the lane is published. Construction runs this synchronously, so the lane's
+/// first inline probe cannot race a startup cache turn and finds a ready
+/// cache in the lending slot.
+pub(super) fn prefetch_live_exports(lane: &Lane, epoch: u64, state: &State) {
+    let mut owner = CacheOwner::acquire(lane);
+    let mut client = lock_metrics::mutex_lock(LockClass::ReadClient, &lane.client);
+    if client.live_nvme_configured() {
+        // Relaxed: independent diagnostic counters.
+        match client.open_live_exports(epoch) {
+            Ok(_) => {
+                if let Some(cache) = owner.cache() {
+                    let timeout = cache.lane_connect_timeout_ms();
+                    cache.prefetch_current_grants(
+                        &mut client,
+                        epoch,
+                        Instant::now() + Duration::from_millis(timeout),
+                    );
+                }
+                state
+                    .diagnostics
+                    .live_exports_prefetched
+                    .fetch_add(1, Ordering::Relaxed);
+            }
+            Err(_) => {
+                state
+                    .diagnostics
+                    .live_exports_prefetch_failures
+                    .fetch_add(1, Ordering::Relaxed);
+            }
+        }
+    }
+}
+
 pub(super) fn run(
     state: Arc<State>,
     lane: Lane,
@@ -303,40 +337,8 @@ pub(super) fn run(
     };
     #[cfg(test)]
     let node = lane.driver.lock().node;
-    // The lane's startup turn already ran in `from_clients`; the worker has no
+    // The lane's startup prefetch ran in `from_clients`; the worker has no
     // startup turn and never creates a cache.
-    // Open this lane's live exports once, before its first request, so its
-    // first read does not pay the exchange while a caller waits. Lanes start
-    // after the fence and before activation, so this overlaps the rest of
-    // open. A failure is counted and named but not fatal: the lane stays
-    // usable and the first read retries the exchange with its own deadline.
-    // Lock: the lane client lock is held across the exchange. An inline
-    // caller that arrives meanwhile waits for it, but it would otherwise run
-    // this same exchange itself (the result is cached in the client), so the
-    // prefetch adds no wait.
-    {
-        let mut client = lane.client.lock();
-        if client.live_nvme_configured() {
-            // Relaxed: independent diagnostic counters. A lane has finished
-            // its prefetch once either counter has moved.
-            match client.open_live_exports(epoch) {
-                Ok(_) => {
-                    state
-                        .diagnostics
-                        .live_exports_prefetched
-                        .fetch_add(1, Ordering::Relaxed);
-                }
-                Err(_) => {
-                    // Counted by class: the lane stays usable and the first
-                    // read retries the exchange, reporting its own error text.
-                    state
-                        .diagnostics
-                        .live_exports_prefetch_failures
-                        .fetch_add(1, Ordering::Relaxed);
-                }
-            }
-        }
-    }
     // The lane worker's ring-owner token, kept across loop iterations that
     // still have flights in flight. It is returned to the lane whenever the
     // worker is idle or waiting on its inbox.

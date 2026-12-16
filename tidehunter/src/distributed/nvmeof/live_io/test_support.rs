@@ -128,38 +128,15 @@ impl LiveIo {
     /// Summing member charges remains safe when a request merges reads. The
     /// production plan computes the exact charge of every submitted read.
     pub(crate) fn read_charge(&self, offset: u64, len: usize) -> Result<usize, LiveIoError> {
-        let (_, size, _) = self.range(self.namespace.bytes, offset, len)?;
-        let alignment = (self.namespace.block_size as usize).max(4096);
+        let bytes = self
+            .namespace
+            .as_ref()
+            .map(|namespace| namespace.bytes)
+            .ok_or(LiveIoError::Invalid("queue has no own namespace"))?;
+        let (_, size, _) = self.range(bytes, offset, len)?;
+        let alignment = (self.block_size as usize).max(4096);
         size.checked_add(alignment - 1)
             .ok_or(LiveIoError::Invalid("request charge overflow"))
-    }
-
-    /// Plan and submit one read against an attached namespace, with the submit
-    /// left to the caller's next waiting enter. The production inline paths
-    /// plan once and submit the plan; this is the ranges form for fixtures.
-    pub(crate) fn submit_reads_at_deferred(
-        &mut self,
-        id: u64,
-        slot: NamespaceSlot,
-        ranges: &[(u64, usize)],
-        deadline: Instant,
-        trace: Option<&crate::distributed::remote_db::ReadTraceChild>,
-    ) -> Result<LiveSubmitOutcome, LiveIoError> {
-        let plan = self.plan_read_request_at(slot, ranges)?;
-        self.submit_planned_at(id, slot, plan, deadline, trace, false)
-    }
-
-    /// [`LiveIo::submit_reads_traced`] with the submit left to the caller's
-    /// next waiting enter.
-    pub(crate) fn submit_reads_traced_deferred(
-        &mut self,
-        id: u64,
-        ranges: &[(u64, usize)],
-        deadline: Instant,
-        trace: Option<&crate::distributed::remote_db::ReadTraceChild>,
-    ) -> Result<LiveSubmitOutcome, LiveIoError> {
-        let plan = self.plan_read_request(ranges)?;
-        self.submit_planned(0, id, plan, deadline, trace, false)
     }
 
     /// [`LiveIo::submit_planned_reads_traced`] with the submit left to the
@@ -171,6 +148,6 @@ impl LiveIo {
         deadline: Instant,
         trace: Option<&crate::distributed::remote_db::ReadTraceChild>,
     ) -> Result<LiveSubmitOutcome, LiveIoError> {
-        self.submit_planned(0, id, plan, deadline, trace, false)
+        self.submit_planned(id, plan, deadline, trace, false)
     }
 }

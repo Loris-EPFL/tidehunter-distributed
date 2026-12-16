@@ -109,45 +109,32 @@ fn fixture_segment(lane: &Lane, file: u64) -> LiveWalSegment {
 
 /// A file grant over the lane fixture's WAL `file`, without a pin: the caller
 /// owns the table entries so it can place them in the LRU order it needs.
-fn fixture_grant(lane: &mut Lane, file: u64, position: VersionPosition) {
-    use crate::distributed::nvmeof::NvmeofTransport;
-    use crate::distributed::nvmeof::live_storage::LiveTargetBinding;
-    let location = LiveRecordLocation {
-        member: position.address,
-        offset: position.address.offset % 8192,
-        len: u64::from(position.address.len),
-        binding: LiveTargetBinding {
-            nqn: "nqn.2026-01.test:wal".into(),
-            uuid: [1; 16],
-            nsid: 1,
-            bytes: 8192,
-            block_size: 4096,
-            address: "127.0.0.1".into(),
-            service: 4420,
-            transport: NvmeofTransport::Tcp,
-            readonly: true,
-            permanent: false,
-        },
-        segment: fixture_segment(lane, file),
-    };
-    let namespace = LiveNamespace::open_local_file(
-        &location.segment.path,
-        8192,
-        4096,
-        LiveNamespaceAccess::ReadOnly,
-    )
-    .unwrap();
-    let io = LiveIo::new(namespace, 4, 65536, false).unwrap();
-    let recorded = io.stats();
+fn fixture_grant(lane: &mut Lane, file: u64, _position: VersionPosition) {
+    let segment = fixture_segment(lane, file);
+    let namespace = Arc::new(
+        LiveNamespace::open_local_file(&segment.path, 8192, 4096, LiveNamespaceAccess::ReadOnly)
+            .unwrap(),
+    );
+    let ring = lane
+        .cache
+        .ring
+        .get_or_insert_with(|| LiveIo::new_shared(4096, 4, 65536, false).unwrap());
+    let slot = ring.attach(namespace).unwrap();
     lane.cache.grants.push(Grant {
         id: lane.cache.next_grant,
-        scope: GrantScope::File(location),
+        scope: GrantScope {
+            generation: 1,
+            partition: 2,
+            subsystem: file,
+            files_per_subsystem: 1,
+            file_bytes: 8192,
+            slots: vec![Some(slot)],
+        },
         authority: 1,
         session: 1,
-        io,
-        inline_io: None,
-        inline_recorded: LiveIoStats::default(),
-        recorded,
+        active: 0,
+        inline_ops: 0,
+        ring_epoch: 0,
         last_used: 0,
         broken: false,
         lost: false,
@@ -342,10 +329,19 @@ fn pin_table_lru_bound_releases_the_victim() {
     // idle and is the next oldest entry.
     let a = lane.a;
     fixture_grant(&mut lane, 0, a);
-    lane.cache.grants[0]
-        .io
-        .submit_reads(99, &[(0, 1)], Instant::now() + Duration::from_secs(10))
-        .unwrap();
+    {
+        let ring = lane.cache.ring.as_mut().expect("shared lane ring");
+        let slot = lane.cache.grants[0]
+            .scope
+            .slot(&a)
+            .expect("the file 0 slot is attached");
+        let plan = ring
+            .plan_read_request_at(slot, &[(0, 1)])
+            .expect("the busy read plans");
+        ring.submit_planned_reads_traced(99, plan, Instant::now() + Duration::from_secs(10), None)
+            .unwrap();
+    }
+    lane.cache.grants[0].active = 1;
     assert_eq!(
         lane.cache.grants[0].outstanding(),
         1,
@@ -415,9 +411,23 @@ fn pin_table_lru_bound_releases_the_victim() {
         "the victim's idle grant was retired before its pin was released"
     );
     // Drain the file-0 operation: a ring must never drop with DMA outstanding.
-    lane.cache
-        .fail_grant(&lane.client, 0, &TcpError::new("test drain"));
-    lane.cache.retire_broken(&mut lane.client);
+    let deadline = Instant::now() + PROGRESS_CAP;
+    while lane
+        .cache
+        .ring
+        .as_ref()
+        .is_some_and(|ring| ring.outstanding() > 0)
+    {
+        let _ = lane.cache.ring.as_mut().unwrap().progress();
+        assert!(Instant::now() < deadline, "the busy read drains");
+        let _ = lane
+            .cache
+            .ring
+            .as_mut()
+            .unwrap()
+            .wait(Duration::from_millis(1));
+    }
+    lane.cache.grants[0].active = 0;
 }
 
 #[test]
@@ -545,15 +555,13 @@ fn a_subsystem_grant_serves_only_attached_slots() {
         )
         .unwrap(),
     );
-    let mut io = LiveIo::new(handle.clone(), 4, 65536, false).unwrap();
-    let recorded = io.stats();
+    let io = lane.cache.ring.as_mut().expect("shared lane ring");
     let mut slots = vec![None; 1024];
-    // `LiveIo::new` attached the first namespace; name it for the subsystem
-    // scope, as `subsystem_lane` does.
     slots[0] = Some(io.attach(handle).unwrap());
+    let attached_slot = slots[0].expect("attached slot");
     lane.cache.grants.push(Grant {
         id: lane.cache.next_grant,
-        scope: GrantScope::Subsystem {
+        scope: GrantScope {
             generation: 1,
             partition: 2,
             subsystem: 0,
@@ -563,10 +571,9 @@ fn a_subsystem_grant_serves_only_attached_slots() {
         },
         authority: 1,
         session: 1,
-        io,
-        inline_io: None,
-        inline_recorded: LiveIoStats::default(),
-        recorded,
+        active: 0,
+        inline_ops: 0,
+        ring_epoch: 0,
         last_used: 0,
         broken: false,
         lost: false,
@@ -575,10 +582,15 @@ fn a_subsystem_grant_serves_only_attached_slots() {
         lease: None,
     });
     lane.cache.next_grant += 1;
-    lane.cache.grants[0]
-        .io
-        .submit_reads(99, &[(0, 1)], Instant::now() + Duration::from_secs(10))
-        .unwrap();
+    {
+        let ring = lane.cache.ring.as_mut().expect("shared lane ring");
+        let plan = ring
+            .plan_read_request_at(attached_slot, &[(0, 1)])
+            .expect("the busy read plans");
+        ring.submit_planned_reads_traced(99, plan, Instant::now() + Duration::from_secs(10), None)
+            .unwrap();
+    }
+    lane.cache.grants[0].active = 1;
     assert_eq!(lane.cache.grants[0].outstanding(), 1, "the grant is busy");
     // File 1 is the least recently used detached entry, so eviction releases
     // its pin: publish it so that release succeeds.
@@ -596,10 +608,11 @@ fn a_subsystem_grant_serves_only_attached_slots() {
     assert_eq!(lane.cache.pins.len(), LIVE_READ_PIN_TABLE, "the bound");
     // One more detached file fits by evicting a detached pin: the busy grant
     // is neither retired nor treated as serving it.
+    let next_file = LIVE_READ_PIN_TABLE as u64 + 1;
     let next = [0xbf; 16];
     assert!(
         lane.cache
-            .adopt_pin(&mut lane.client, 1, 1, 64, next)
+            .adopt_pin(&mut lane.client, 1, 1, next_file, next)
             .unwrap(),
         "a detached slot leaves the pin evictable, no retry park"
     );
@@ -610,11 +623,29 @@ fn a_subsystem_grant_serves_only_attached_slots() {
         1,
         "the grant keeps its in-flight read"
     );
-    assert_eq!(lane_pin(&lane, 64), Some(next), "the new file is pinned");
+    assert_eq!(
+        lane_pin(&lane, next_file),
+        Some(next),
+        "the new file is pinned"
+    );
     // Drain the grant: a ring must never drop with DMA outstanding.
-    lane.cache
-        .fail_grant(&lane.client, 0, &TcpError::new("test drain"));
-    lane.cache.retire_broken(&mut lane.client);
+    let deadline = Instant::now() + PROGRESS_CAP;
+    while lane
+        .cache
+        .ring
+        .as_ref()
+        .is_some_and(|ring| ring.outstanding() > 0)
+    {
+        let _ = lane.cache.ring.as_mut().unwrap().progress();
+        assert!(Instant::now() < deadline, "the busy read drains");
+        let _ = lane
+            .cache
+            .ring
+            .as_mut()
+            .unwrap()
+            .wait(Duration::from_millis(1));
+    }
+    lane.cache.grants[0].active = 0;
 }
 
 /// A pin table whose eviction fails must not lose the freshly resolved token:

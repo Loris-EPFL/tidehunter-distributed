@@ -238,9 +238,24 @@ impl LiveIoStats {
 }
 
 struct PlannedRead {
+    /// Target namespace: `0` is this queue's own namespace, `i + 1` is
+    /// `attached[i]`. One plan may read several WAL namespaces of a subsystem
+    /// in one submission, so every read carries its own target.
+    file_index: usize,
     offset: u64,
     len: usize,
     members: SmallVec<[MemberSlice; 1]>,
+}
+
+/// One validated range before sorted merge: its target namespace and the
+/// original range index that names its record slot on completion.
+struct AlignedRange {
+    file_index: usize,
+    offset: u64,
+    len: usize,
+    member: usize,
+    member_len: usize,
+    index: usize,
 }
 
 /// One namespace's submission target: its descriptor, or its index in the
@@ -362,12 +377,31 @@ struct Request {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) struct NamespaceSlot(u32);
+pub(crate) struct NamespaceSlot(pub(crate) u32);
+
+/// Fixed-file slots registered once per ring: slot 0 is a queue's own
+/// namespace, slots `1..=1024` are attached namespaces. The sparse table is
+/// filled and cleared slot by slot with `IORING_REGISTER_FILES_UPDATE`, so no
+/// namespace attach or detach waits for the ring to become idle.
+const FIXED_FILE_TABLE: u32 = 1025;
+const MAX_ATTACHED_NAMESPACES: usize = 1024;
 
 pub struct LiveIo {
     ring: Ring,
-    namespace: Arc<LiveNamespace>,
-    attached: Vec<Arc<LiveNamespace>>,
+    /// Own namespace of a single-namespace queue (write queues and test
+    /// fixtures). A read lane's shared ring has none: every read names an
+    /// attached namespace slot.
+    namespace: Option<Arc<LiveNamespace>>,
+    block_size: u32,
+    /// Stable namespace slots. A shared read-lane ring attaches namespaces of
+    /// several subsystem grants here; a detached slot is reused by a later
+    /// attach, while the kernel keeps the old file until its in-flight
+    /// requests complete.
+    attached: Vec<Option<Arc<LiveNamespace>>>,
+    /// Whether `attached[i]` currently fills fixed-file slot `i + 1`.
+    slot_registered: Vec<bool>,
+    own_registered: bool,
+    fixed_table: bool,
     polled: bool,
     slots: usize,
     max_bytes: usize,
@@ -377,7 +411,7 @@ pub struct LiveIo {
     /// retained slices and returns from whichever thread drops the last one,
     /// while a registered region must be fixed at creation and must outlive
     /// every reference into it, including past a ring that is being torn down.
-    /// File descriptors are registered instead; see [`Self::register_files`].
+    /// File descriptors are registered in the ring's fixed-file table instead.
     pool: Vec<Buffer>,
     /// Owned DMA write buffers. Empty until configured; then one buffer per
     /// slot of the leased write window, each one maximum frame long. A buffer
@@ -391,13 +425,6 @@ pub struct LiveIo {
     queued: VecDeque<u64>,
     next_token: u64,
     trace_queue: Option<u64>,
-    /// Namespace descriptors in the ring's registered file table, in attach
-    /// order (index 0 is this queue's own namespace). Zero when the kernel
-    /// refused the registration: submissions then use plain descriptors.
-    registered_files: usize,
-    /// A namespace was attached while the ring was busy, so the table does not
-    /// name it yet. The next submission on an idle ring re-registers the set.
-    files_dirty: bool,
     closed: bool,
     shutdown_at: Option<Instant>,
     fatal_at: Option<Instant>,
@@ -470,6 +497,46 @@ impl LiveIo {
         max_inflight_bytes: usize,
         polled: bool,
     ) -> Result<Self, LiveIoError> {
+        let namespace = namespace.into();
+        let block_size = namespace.block_size;
+        Self::create(
+            Some(namespace),
+            block_size,
+            max_inflight_slots,
+            max_inflight_bytes,
+            polled,
+        )
+    }
+
+    /// A shared read-lane ring with no own namespace. One poll group per lane
+    /// drives every subsystem grant's namespaces through this ring and its one
+    /// in-flight buffer budget, following SPDK's `spdk_nvme_poll_group`
+    /// pattern: one polling thread owns all controllers of its poll group.
+    pub(crate) fn new_shared(
+        block_size: u32,
+        max_inflight_slots: usize,
+        max_inflight_bytes: usize,
+        polled: bool,
+    ) -> Result<Self, LiveIoError> {
+        if !(512..=4096).contains(&block_size) || !block_size.is_power_of_two() {
+            return Err(LiveIoError::Invalid("invalid block size"));
+        }
+        Self::create(
+            None,
+            block_size,
+            max_inflight_slots,
+            max_inflight_bytes,
+            polled,
+        )
+    }
+
+    fn create(
+        namespace: Option<Arc<LiveNamespace>>,
+        block_size: u32,
+        max_inflight_slots: usize,
+        max_inflight_bytes: usize,
+        polled: bool,
+    ) -> Result<Self, LiveIoError> {
         if max_inflight_slots == 0 || max_inflight_slots > 32768 || max_inflight_bytes == 0 {
             return Err(LiveIoError::Invalid("invalid queue limits"));
         }
@@ -485,8 +552,7 @@ impl LiveIo {
             queued_bytes: AtomicUsize::new(0),
             max_bytes: max_inflight_bytes,
         });
-        let namespace = namespace.into();
-        let alignment = (namespace.block_size as usize).max(4096);
+        let alignment = (block_size as usize).max(4096);
         let write_pool = Arc::new(WritePool::new(
             max_inflight_slots,
             alignment,
@@ -495,7 +561,11 @@ impl LiveIo {
         let mut io = Self {
             ring,
             namespace,
+            block_size,
             attached: Vec::new(),
+            slot_registered: Vec::new(),
+            own_registered: false,
+            fixed_table: false,
             polled,
             slots: max_inflight_slots,
             max_bytes: max_inflight_bytes,
@@ -509,8 +579,6 @@ impl LiveIo {
             queued: VecDeque::with_capacity(max_inflight_slots),
             next_token: 1,
             trace_queue: None,
-            registered_files: 0,
-            files_dirty: false,
             closed: false,
             shutdown_at: None,
             fatal_at: None,
@@ -554,68 +622,69 @@ impl LiveIo {
             #[cfg(test)]
             expire_after_submit: false,
         };
-        io.register_files();
+        io.init_fixed_files();
         Ok(io)
     }
 
-    /// Put every namespace descriptor in the ring's registered file table, so
-    /// a submission names an index and the kernel skips its per-operation
-    /// `fget`/`fput` on the one struct file that every caller shares.
+    /// Register the sparse fixed-file table once, then fill the own-namespace
+    /// slot if this queue has one.
     ///
-    /// The table is replaced whole, because `IORING_REGISTER_FILES` refuses a
-    /// ring that already has one (`EBUSY`): an idle queue unregisters first,
-    /// then registers the complete set in attach order, so every index keeps
-    /// its namespace. A queue with any SQE outstanding keeps its current table
-    /// and the new namespace submits its plain descriptor; replacing the table
-    /// under a queued SQE would point it at another file.
-    ///
-    /// A refusal is a feature probe, not an error. When no index is registered,
-    /// the recorded count is zero and no submission names an index, so the
-    /// queue runs on plain descriptors.
-    fn register_files(&mut self) {
-        if self.registered_files != 0 {
-            if !self.operations.is_empty() {
-                self.files_dirty = true;
+    /// `io_uring_register_files_sparse` (`IORING_REGISTER_FILES2` with
+    /// `IORING_RSRC_REGISTER_SPARSE`) is available since Linux 5.19. A kernel
+    /// without it still accepts `IORING_REGISTER_FILES` with `-1` entries,
+    /// which produces the same empty table and the same slot updates; that
+    /// fallback keeps an older backport kernel (RHEL 9's 5.14) working
+    /// without ever re-registering the whole table.
+    fn init_fixed_files(&mut self) {
+        if self.ring.register_files_sparse(FIXED_FILE_TABLE).is_err() {
+            let empty = vec![-1 as RawFd; FIXED_FILE_TABLE as usize];
+            if self.ring.register_files(&empty).is_err() {
+                // Plain descriptor submits remain valid, just without the
+                // per-I/O fixed-file saving.
                 return;
             }
-            // Nothing is in flight or queued, so the clear cannot meet a
-            // request reference. A refusal here is left to the registration
-            // below, which then records zero.
-            let _ = self.ring.unregister_files();
-            self.registered_files = 0;
         }
-        let mut files = Vec::with_capacity(1 + self.attached.len());
-        files.push(self.namespace.file.as_raw_fd());
-        files.extend(
-            self.attached
-                .iter()
-                .map(|namespace| namespace.file.as_raw_fd()),
-        );
-        self.registered_files = match self.ring.register_files(&files) {
-            Ok(()) => files.len(),
-            Err(_) => 0,
-        };
-        self.files_dirty = false;
-        self.stats.file_ring_registered = self.registered_files != 0;
+        self.fixed_table = true;
+        if let Some(namespace) = &self.namespace {
+            let fd = namespace.file.as_raw_fd();
+            if self
+                .ring
+                .register_files_update(0, &[fd])
+                .is_ok_and(|updated| updated == 1)
+            {
+                self.own_registered = true;
+            }
+        }
+        self.stats.file_ring_registered = true;
     }
 
     /// Submission target of the namespace at `index`: `0` is this queue's own
     /// namespace, `i + 1` is `attached[i]`.
     fn target_for(&self, index: usize) -> Result<FileTarget, LiveIoError> {
-        let file = if index == 0 {
-            &self.namespace.file
-        } else {
-            &self
-                .attached
-                .get(index - 1)
-                .ok_or(LiveIoError::Invalid("invalid namespace slot"))?
-                .file
-        };
-        Ok(self.target(index, file))
+        if index == 0 {
+            let namespace = self
+                .namespace
+                .as_ref()
+                .ok_or(LiveIoError::Invalid("queue has no own namespace"))?;
+            return Ok(self.target(self.own_registered.then_some(0usize), &namespace.file));
+        }
+        let slot = index - 1;
+        let namespace = self
+            .attached
+            .get(slot)
+            .and_then(Option::as_ref)
+            .ok_or(LiveIoError::Invalid("invalid namespace slot"))?;
+        let fixed = self
+            .slot_registered
+            .get(slot)
+            .copied()
+            .unwrap_or(false)
+            .then_some(index);
+        Ok(self.target(fixed, &namespace.file))
     }
 
-    fn target(&self, index: usize, file: &std::fs::File) -> FileTarget {
-        if index < self.registered_files {
+    fn target(&self, fixed: Option<usize>, file: &std::fs::File) -> FileTarget {
+        if let Some(index) = fixed {
             FileTarget {
                 file: index as RawFd,
                 fixed_file: true,
@@ -776,20 +845,56 @@ impl LiveIo {
         if self.closed {
             return Err(LiveIoError::Invalid("queue closed"));
         }
-        if namespace.block_size != self.namespace.block_size {
+        if namespace.block_size != self.block_size {
             return Err(LiveIoError::Invalid(
                 "attached namespace block size differs",
             ));
         }
-        if self.attached.len() >= 1024 {
-            return Err(LiveIoError::Invalid("too many attached namespaces"));
+        let (slot, reused) = match self.attached.iter().position(Option::is_none) {
+            Some(index) => (index, true),
+            None => {
+                if self.attached.len() >= MAX_ATTACHED_NAMESPACES {
+                    return Err(LiveIoError::Invalid("too many attached namespaces"));
+                }
+                (self.attached.len(), false)
+            }
+        };
+        let fd = namespace.file.as_raw_fd();
+        if !reused {
+            self.attached.push(Some(namespace));
+            self.slot_registered.push(false);
+        } else {
+            self.attached[slot] = Some(namespace);
         }
-        let slot = NamespaceSlot(self.attached.len() as u32);
-        self.attached.push(namespace);
-        // The table is replaced whole, so the indices of earlier namespaces do
-        // not move. A refusal keeps the previous table; see `register_files`.
-        self.register_files();
-        Ok(slot)
+        if self.fixed_table
+            && self
+                .ring
+                .register_files_update(slot as u32 + 1, &[fd])
+                .is_ok_and(|updated| updated == 1)
+        {
+            self.slot_registered[slot] = true;
+        }
+        Ok(NamespaceSlot(slot as u32))
+    }
+
+    /// Clear one fixed-file slot and drop its namespace. Safe while other
+    /// slots have I/O in flight: the kernel retains an old file reference
+    /// until the requests already using it complete.
+    pub(crate) fn detach(&mut self, slot: NamespaceSlot) -> bool {
+        let index = slot.0 as usize;
+        let Some(entry) = self.attached.get_mut(index) else {
+            return false;
+        };
+        if entry.take().is_none() {
+            return false;
+        }
+        if self.fixed_table && self.slot_registered.get(index).copied().unwrap_or(false) {
+            let _ = self
+                .ring
+                .register_files_update(index as u32 + 1, &[-1 as RawFd]);
+            self.slot_registered[index] = false;
+        }
+        true
     }
 
     /// Plan one read against an attached namespace.
@@ -801,8 +906,11 @@ impl LiveIo {
         let namespace = self
             .attached
             .get(slot.0 as usize)
+            .and_then(Option::as_ref)
             .ok_or(LiveIoError::Invalid("invalid namespace slot"))?;
-        self.plan_read_request_in(namespace.bytes, ranges)
+        let reads = self.plan_reads_single(slot.0 as usize + 1, namespace.bytes, ranges)?;
+        let charge = self.plan_charge(&reads)?;
+        Ok(ReadPlan { reads, charge })
     }
 
     /// Plan one read against this queue's own namespace.
@@ -810,20 +918,30 @@ impl LiveIo {
         &self,
         ranges: &[(u64, usize)],
     ) -> Result<ReadPlan, LiveIoError> {
-        self.plan_read_request_in(self.namespace.bytes, ranges)
+        let namespace = self
+            .namespace
+            .as_ref()
+            .ok_or(LiveIoError::Invalid("queue has no own namespace"))?;
+        let reads = self.plan_reads_single(0, namespace.bytes, ranges)?;
+        let charge = self.plan_charge(&reads)?;
+        Ok(ReadPlan { reads, charge })
     }
 
-    fn plan_read_request_in(
+    /// Plan one read whose ranges may lie in different attached namespaces,
+    /// each as `(file_index, offset, len)` where `file_index` is `0` for this
+    /// queue's own namespace and `i + 1` for `attached[i]`. Ranges in different
+    /// namespaces never merge; one plan and one submission cover them all.
+    pub(crate) fn plan_read_request_files(
         &self,
-        bytes: u64,
-        ranges: &[(u64, usize)],
+        ranges: &[(usize, u64, usize)],
     ) -> Result<ReadPlan, LiveIoError> {
-        let reads = self.plan_reads(bytes, ranges)?;
+        let reads = self.plan_reads_files(ranges)?;
         let charge = self.plan_charge(&reads)?;
         Ok(ReadPlan { reads, charge })
     }
 
     /// Submit a read planned against an attached namespace.
+    #[cfg(test)]
     pub(crate) fn submit_planned_reads_at(
         &mut self,
         id: u64,
@@ -832,7 +950,14 @@ impl LiveIo {
         deadline: Instant,
         trace: Option<&crate::distributed::remote_db::ReadTraceChild>,
     ) -> Result<LiveSubmitOutcome, LiveIoError> {
-        self.submit_planned_at(id, slot, plan, deadline, trace, true)
+        if !self
+            .attached
+            .get(slot.0 as usize)
+            .is_some_and(Option::is_some)
+        {
+            return Err(LiveIoError::Invalid("invalid namespace slot"));
+        }
+        self.submit_planned(id, plan, deadline, trace, true)
     }
 
     /// Submit one inline read. A polled ring leaves the SQE queued so the
@@ -849,26 +974,15 @@ impl LiveIo {
         trace: Option<&crate::distributed::remote_db::ReadTraceChild>,
     ) -> Result<LiveSubmitOutcome, LiveIoError> {
         let submit_now = !self.polled;
-        match slot {
-            Some(slot) => self.submit_planned_at(id, slot, plan, deadline, trace, submit_now),
-            None => self.submit_planned(0, id, plan, deadline, trace, submit_now),
-        }
-    }
-
-    fn submit_planned_at(
-        &mut self,
-        id: u64,
-        slot: NamespaceSlot,
-        plan: ReadPlan,
-        deadline: Instant,
-        trace: Option<&crate::distributed::remote_db::ReadTraceChild>,
-        submit_now: bool,
-    ) -> Result<LiveSubmitOutcome, LiveIoError> {
-        // Validate the slot here; `submit` resolves the descriptor by index.
-        if self.attached.get(slot.0 as usize).is_none() {
+        if let Some(slot) = slot
+            && !self
+                .attached
+                .get(slot.0 as usize)
+                .is_some_and(Option::is_some)
+        {
             return Err(LiveIoError::Invalid("invalid namespace slot"));
         }
-        self.submit_planned(slot.0 as usize + 1, id, plan, deadline, trace, submit_now)
+        self.submit_planned(id, plan, deadline, trace, submit_now)
     }
 
     /// Submit a read planned against this queue's own namespace.
@@ -879,19 +993,18 @@ impl LiveIo {
         deadline: Instant,
         trace: Option<&crate::distributed::remote_db::ReadTraceChild>,
     ) -> Result<LiveSubmitOutcome, LiveIoError> {
-        self.submit_planned(0, id, plan, deadline, trace, true)
+        self.submit_planned(id, plan, deadline, trace, true)
     }
 
     fn submit_planned(
         &mut self,
-        file_index: usize,
         id: u64,
         plan: ReadPlan,
         deadline: Instant,
         trace: Option<&crate::distributed::remote_db::ReadTraceChild>,
         submit_now: bool,
     ) -> Result<LiveSubmitOutcome, LiveIoError> {
-        let outcome = self.submit(file_index, id, plan.reads, None, deadline, trace)?;
+        let outcome = self.submit(id, plan.reads, None, deadline, trace)?;
         if submit_now && outcome == LiveSubmitOutcome::Submitted {
             // Start the I/O now: a lane keeps several requests in flight and
             // must not wait for its next progress call to submit. A deferred
@@ -918,8 +1031,16 @@ impl LiveIo {
         *recorded = self.stats;
         delta
     }
-    pub fn namespace(&self) -> &LiveNamespace {
-        &self.namespace
+    pub fn namespace(&self) -> Option<&Arc<LiveNamespace>> {
+        self.namespace.as_ref()
+    }
+
+    /// Any live namespace of this ring, preferring the own namespace. Used to
+    /// place a read lane on the device of its first attached namespace.
+    pub(crate) fn first_namespace(&self) -> Option<&Arc<LiveNamespace>> {
+        self.namespace
+            .as_ref()
+            .or_else(|| self.attached.iter().find_map(Option::as_ref))
     }
     /// Descriptor that polls readable while the completion queue holds an entry.
     pub(crate) fn ring_fd(&self) -> RawFd {
@@ -957,7 +1078,7 @@ impl LiveIo {
         (self.slots, self.max_bytes)
     }
     fn plan_charge(&self, reads: &[PlannedRead]) -> Result<usize, LiveIoError> {
-        let slack = (self.namespace.block_size as usize).max(4096) - 1;
+        let slack = (self.block_size as usize).max(4096) - 1;
         reads
             .iter()
             .try_fold(0usize, |total, read| {
@@ -969,29 +1090,102 @@ impl LiveIo {
             })
             .ok_or(LiveIoError::Invalid("request charge overflow"))
     }
+    #[cfg(test)]
     fn plan_reads(
         &self,
+        bytes: u64,
+        ranges: &[(u64, usize)],
+    ) -> Result<SmallVec<[PlannedRead; 1]>, LiveIoError> {
+        self.plan_reads_single(0, bytes, ranges)
+    }
+
+    fn plan_reads_single(
+        &self,
+        file_index: usize,
         bytes: u64,
         ranges: &[(u64, usize)],
     ) -> Result<SmallVec<[PlannedRead; 1]>, LiveIoError> {
         if ranges.is_empty() || ranges.len() > self.slots * MAX_MERGE_MEMBERS {
             return Err(LiveIoError::Invalid("request exceeds member limit"));
         }
-        let mut aligned = SmallVec::<[_; 32]>::with_capacity(ranges.len());
+        let mut aligned = SmallVec::<[AlignedRange; 32]>::with_capacity(ranges.len());
         for (index, &(offset, len)) in ranges.iter().enumerate() {
             let (start, size, member) = self.range(bytes, offset, len)?;
-            aligned.push((start, size, member, len, index));
+            aligned.push(AlignedRange {
+                file_index,
+                offset: start,
+                len: size,
+                member,
+                member_len: len,
+                index,
+            });
         }
-        aligned.sort_unstable_by_key(|&(offset, _, _, _, index)| (offset, index));
-        let slack = (self.namespace.block_size as usize).max(4096) - 1;
+        self.plan_aligned(aligned, ranges.len())
+    }
+
+    fn plan_reads_files(
+        &self,
+        ranges: &[(usize, u64, usize)],
+    ) -> Result<SmallVec<[PlannedRead; 1]>, LiveIoError> {
+        if ranges.is_empty() || ranges.len() > self.slots * MAX_MERGE_MEMBERS {
+            return Err(LiveIoError::Invalid("request exceeds member limit"));
+        }
+        let mut aligned = SmallVec::<[AlignedRange; 32]>::with_capacity(ranges.len());
+        for (index, &(file_index, offset, len)) in ranges.iter().enumerate() {
+            let bytes = self.namespace_bytes(file_index)?;
+            let (start, size, member) = self.range(bytes, offset, len)?;
+            aligned.push(AlignedRange {
+                file_index,
+                offset: start,
+                len: size,
+                member,
+                member_len: len,
+                index,
+            });
+        }
+        self.plan_aligned(aligned, ranges.len())
+    }
+
+    /// Byte length of the namespace at `file_index` (`0` own, `i + 1` attached).
+    fn namespace_bytes(&self, file_index: usize) -> Result<u64, LiveIoError> {
+        if file_index == 0 {
+            return self
+                .namespace
+                .as_ref()
+                .map(|namespace| namespace.bytes)
+                .ok_or(LiveIoError::Invalid("queue has no own namespace"));
+        }
+        self.attached
+            .get(file_index - 1)
+            .and_then(Option::as_ref)
+            .map(|namespace| namespace.bytes)
+            .ok_or(LiveIoError::Invalid("invalid namespace slot"))
+    }
+
+    fn plan_aligned(
+        &self,
+        mut aligned: SmallVec<[AlignedRange; 32]>,
+        range_count: usize,
+    ) -> Result<SmallVec<[PlannedRead; 1]>, LiveIoError> {
+        aligned.sort_unstable_by_key(|range| (range.file_index, range.offset, range.index));
+        let slack = (self.block_size as usize).max(4096) - 1;
         let max_read = self.max_bytes.saturating_sub(slack).min(u32::MAX as usize);
-        let mut reads = SmallVec::<[PlannedRead; 1]>::with_capacity(ranges.len());
-        for (offset, len, member, member_len, index) in aligned {
+        let mut reads = SmallVec::<[PlannedRead; 1]>::with_capacity(range_count);
+        for AlignedRange {
+            file_index,
+            offset,
+            len,
+            member,
+            member_len,
+            index,
+        } in aligned
+        {
             let end = offset + len as u64; // range() checked namespace bounds.
             if let Some(read) = reads.last_mut() {
                 let read_end = read.offset + read.len as u64;
                 let merged_len = end.max(read_end) - read.offset;
-                if offset <= read_end
+                if read.file_index == file_index
+                    && offset <= read_end
                     && read.members.len() < MAX_MERGE_MEMBERS
                     && merged_len <= max_read as u64
                 {
@@ -1005,6 +1199,7 @@ impl LiveIo {
                 }
             }
             reads.push(PlannedRead {
+                file_index,
                 offset,
                 len,
                 members: smallvec::smallvec![MemberSlice {
@@ -1025,7 +1220,7 @@ impl LiveIo {
         if len == 0 {
             return Err(LiveIoError::Invalid("empty range"));
         }
-        let block = u64::from(self.namespace.block_size);
+        let block = u64::from(self.block_size);
         let end = offset
             .checked_add(u64::try_from(len).map_err(|_| LiveIoError::Invalid("range overflow"))?)
             .ok_or(LiveIoError::Invalid("range overflow"))?;
@@ -1065,6 +1260,12 @@ impl LiveIo {
             }
         }
     }
+    fn own_namespace(&self) -> Result<&Arc<LiveNamespace>, LiveIoError> {
+        self.namespace
+            .as_ref()
+            .ok_or(LiveIoError::Invalid("queue has no own namespace"))
+    }
+
     fn buffer(&mut self, len: usize) -> Result<Buffer, LiveIoError> {
         #[cfg(test)]
         if let Some(left) = self.fail_buffer_after.as_mut() {
@@ -1078,7 +1279,7 @@ impl LiveIo {
         if let Some(index) = self.pool.iter().position(|b| b.len == len) {
             return Ok(self.pool.swap_remove(index));
         }
-        let align = (self.namespace.block_size as usize).max(4096);
+        let align = (self.block_size as usize).max(4096);
         let charge = len
             .checked_add(align - 1)
             .ok_or(LiveIoError::Invalid("buffer overflow"))?;
@@ -1109,7 +1310,7 @@ impl LiveIo {
     pub(crate) fn has_credit(&self, len: usize) -> bool {
         self.operations.len() < self.slots
             && len
-                .checked_add((self.namespace.block_size as usize).max(4096) - 1)
+                .checked_add((self.block_size as usize).max(4096) - 1)
                 .and_then(|charge| self.used_bytes.checked_add(charge))
                 .is_some_and(|bytes| bytes <= self.max_bytes)
     }
@@ -1160,15 +1361,16 @@ impl LiveIo {
             self.stats.errors += 1;
             return Err(LiveIoError::Io(io::Error::from_raw_os_error(errno)));
         }
-        if self.namespace.access != LiveNamespaceAccess::ReadWrite {
+        let namespace = self.own_namespace()?;
+        if namespace.access != LiveNamespaceAccess::ReadWrite {
             return Err(LiveIoError::Invalid("namespace is read only"));
         }
-        let (_, size, member) = self.range(self.namespace.bytes, 0, len)?;
+        let (_, size, member) = self.range(namespace.bytes, 0, len)?;
         if member != 0 || size != len {
             return Err(LiveIoError::Invalid("write must cover aligned whole frame"));
         }
         let charge = len
-            .checked_add((self.namespace.block_size as usize).max(4096) - 1)
+            .checked_add((self.block_size as usize).max(4096) - 1)
             .ok_or(LiveIoError::Invalid("buffer overflow"))?;
         if self.operations.len() == self.slots
             || self
@@ -1193,17 +1395,18 @@ impl LiveIo {
         sync: LiveWriteSync,
         deadline: Instant,
     ) -> Result<LiveSubmitOutcome, LiveIoError> {
-        if self.namespace.access != LiveNamespaceAccess::ReadWrite {
+        let namespace = self.own_namespace()?;
+        if namespace.access != LiveNamespaceAccess::ReadWrite {
             return Err(LiveIoError::Invalid("namespace is read only"));
         }
-        let (start, size, member) = self.range(self.namespace.bytes, offset, data.len())?;
+        let (start, size, member) = self.range(namespace.bytes, offset, data.len())?;
         if member != 0 || size != data.len() {
             return Err(LiveIoError::Invalid("write must cover aligned whole frame"));
         }
         self.submit(
-            0,
             id,
             smallvec::smallvec![PlannedRead {
+                file_index: 0,
                 offset: start,
                 len: size,
                 members: smallvec::smallvec![MemberSlice {
@@ -1248,17 +1451,18 @@ impl LiveIo {
         deadline: Instant,
         buffer: &mut Option<Buffer>,
     ) -> Result<LiveSubmitOutcome, LiveIoError> {
-        if self.namespace.access != LiveNamespaceAccess::ReadWrite {
+        let namespace = self.own_namespace()?;
+        if namespace.access != LiveNamespaceAccess::ReadWrite {
             return Err(LiveIoError::Invalid("namespace is read only"));
         }
-        let (start, size, member) = self.range(self.namespace.bytes, offset, len)?;
+        let (start, size, member) = self.range(namespace.bytes, offset, len)?;
         if member != 0 || size != len {
             return Err(LiveIoError::Invalid("write must cover aligned whole frame"));
         }
         self.submit(
-            0,
             id,
             smallvec::smallvec![PlannedRead {
+                file_index: 0,
                 offset: start,
                 len: size,
                 members: smallvec::smallvec![MemberSlice {
@@ -1276,14 +1480,14 @@ impl LiveIo {
     /// owns one slot and no DMA buffer until its terminal CQE; an uncertain
     /// completion has the same unknown-outcome class as a data-sync write.
     pub(crate) fn submit_flush(&mut self, id: u64, deadline: Instant) -> Result<u64, LiveIoError> {
-        if self.namespace.access != LiveNamespaceAccess::ReadWrite {
+        if self.own_namespace()?.access != LiveNamespaceAccess::ReadWrite {
             return Err(LiveIoError::Invalid("namespace is read only"));
         }
         // Only flush admission passes a zero-length operation to `submit`.
         match self.submit(
-            0,
             id,
             smallvec::smallvec![PlannedRead {
+                file_index: 0,
                 offset: 0,
                 len: 0,
                 members: SmallVec::new(),
@@ -1321,7 +1525,6 @@ impl LiveIo {
     }
     fn submit(
         &mut self,
-        file_index: usize,
         id: u64,
         ranges: SmallVec<[PlannedRead; 1]>,
         mut data: Option<(WriteData<'_>, LiveWriteSync)>,
@@ -1334,13 +1537,6 @@ impl LiveIo {
         if ranges.is_empty() || self.requests.contains_key(&id) {
             return Err(LiveIoError::Invalid("empty or duplicate request"));
         }
-        // A namespace attached under load is not in the file table yet; an
-        // idle ring re-registers the set before this SQE is built, so its
-        // index is valid.
-        if self.files_dirty && self.operations.is_empty() {
-            self.register_files();
-        }
-        let target = self.target_for(file_index)?;
         if Instant::now() >= deadline {
             // Nothing was submitted and no buffer left the pool: the caller
             // may retry this read. A reused buffer could still receive DMA, so
@@ -1378,10 +1574,20 @@ impl LiveIo {
         let mut prepared = SmallVec::<[(u64, Operation); 1]>::with_capacity(ranges.len());
         for (index, read) in ranges.into_iter().enumerate() {
             let PlannedRead {
+                file_index,
                 offset,
                 len,
                 members,
             } = read;
+            let target = match self.target_for(file_index) {
+                Ok(target) => target,
+                Err(error) => {
+                    for (_, op) in prepared {
+                        self.release_prepared(op);
+                    }
+                    return Err(error);
+                }
+            };
             let buffer = if flush {
                 Ok(Buffer {
                     data: Vec::new(),
@@ -1459,9 +1665,17 @@ impl LiveIo {
                 },
             ));
         }
-        // SAFETY: SQEs reference allocations moved into operations below; they and
-        // every namespace descriptor remain alive until every terminal CQE.
-        // Attached handles stay in `attached` until drop, which aborts if operations remain.
+        // SAFETY: SQEs reference buffers moved into `operations` below and those
+        // allocations remain alive until every terminal CQE. A fixed-file SQE
+        // names a slot whose kernel file reference is held for this request's
+        // lifetime: a fixed-file update replaces the slot under the ring lock and
+        // defers release of the old file until in-flight requests release the old
+        // resource node (both register_files_sparse and the pre-5.19 dense
+        // register_files fallback use that same fixed-file update path; verified
+        // in Linux v5.14 fs/io_uring.c __io_sqe_files_update/io_rsrc_node_switch).
+        // A direct-fd SQE uses the namespace Arc in `attached`, which cannot be
+        // dropped while operations are outstanding because detach only runs after
+        // `grant_idle` proves both lane and inline op counts are zero.
         if !unsafe { self.ring.push(&entries) } {
             for (_, op) in prepared {
                 self.release_prepared(op);
@@ -1891,9 +2105,12 @@ impl LiveIo {
                 // next terminal CQE; a read page is the kernel's to fill and a
                 // write page holds the same bytes the first command sent, which
                 // only the kernel reads. The file target is the one the first
-                // submission used, and registered files are only re-registered
-                // while `operations` is empty. This token's previous SQE has
-                // completed, so the submission queue has a free entry.
+                // submission used; detach runs only after the grant is idle, and
+                // even a concurrent fixed-file update leaves this request holding
+                // its file through the kernel's old resource-node reference until
+                // this terminal CQE (same path for sparse and dense fallback).
+                // This token's previous SQE has completed, so the submission
+                // queue has a free entry.
                 if unsafe { self.ring.push(&[(entry, user_data)]) } {
                     resubmitted = true;
                     #[cfg(test)]

@@ -148,8 +148,12 @@ fn generated_owner_connection_budget_covers_auto_and_explicit_lanes_with_overlap
     for (name, lanes, expected) in [("auto", None, 38), ("explicit", Some(100), 206)] {
         if let Some(lanes) = lanes {
             config["read_lanes"] = serde_json::json!(lanes);
+            // Keep the generated run inside the owner's 1024 live-pin cap;
+            // the auto case keeps the default and fits exactly at 16 lanes.
+            config["read_pins_per_lane"] = serde_json::json!(8);
         } else {
             config.as_object_mut().unwrap().remove("read_lanes");
+            config.as_object_mut().unwrap().remove("read_pins_per_lane");
         }
         fs::write(&input, serde_json::to_vec(&config).unwrap()).unwrap();
         let output = root.join(name);

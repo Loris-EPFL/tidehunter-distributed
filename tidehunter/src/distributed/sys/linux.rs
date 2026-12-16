@@ -68,6 +68,31 @@ pub(crate) fn consume_eventfd(fd: RawFd) -> io::Result<()> {
     Ok(())
 }
 
+/// Add one to an eventfd's counter. `Interrupted` retries; a full counter
+/// (`WouldBlock`) already reads as ready and is success; a short write is an
+/// error so no caller treats a lost notification as delivered.
+pub(crate) fn signal_eventfd(fd: RawFd) -> io::Result<()> {
+    let one = 1u64;
+    for _ in 0..64 {
+        // SAFETY: fd is a live eventfd owned by the caller, and `one` is eight
+        // readable bytes.
+        let written = unsafe { libc::write(fd, (&raw const one).cast(), 8) };
+        if written == 8 {
+            return Ok(());
+        }
+        if written < 0 {
+            let error = io::Error::last_os_error();
+            match error.kind() {
+                io::ErrorKind::Interrupted => continue,
+                io::ErrorKind::WouldBlock => return Ok(()),
+                _ => return Err(error),
+            }
+        }
+        return Err(io::Error::other("short eventfd write"));
+    }
+    Err(io::ErrorKind::Interrupted.into())
+}
+
 /// Wait until `fd` reports `POLLIN`, or `timeout` elapses.
 ///
 /// `Ok(true)` means `POLLIN` was reported and the wake counter can be read;
@@ -216,6 +241,20 @@ impl Ring {
         self.ring.submitter().register_files(files)
     }
 
+    /// Register an empty sparse fixed-file table of `nr` slots once. The
+    /// caller fills and clears individual slots with
+    /// `register_files_update` while the ring stays active.
+    pub(crate) fn register_files_sparse(&self, nr: u32) -> io::Result<()> {
+        self.ring.submitter().register_files_sparse(nr)
+    }
+
+    /// Replace fixed-file slots starting at `offset`. A `-1` entry clears the
+    /// slot; the kernel keeps an old file referenced until requests already
+    /// using it complete.
+    pub(crate) fn register_files_update(&self, offset: u32, files: &[RawFd]) -> io::Result<usize> {
+        self.ring.submitter().register_files_update(offset, files)
+    }
+
     /// Register `bufs` for fixed-buffer submissions.
     ///
     /// # Safety
@@ -230,10 +269,6 @@ impl Ring {
         // SAFETY: the caller upholds the lifetime and ownership contract of
         // the registered regions; this wrapper adds no aliasing.
         unsafe { self.ring.submitter().register_buffers(bufs) }
-    }
-
-    pub(crate) fn unregister_files(&self) -> io::Result<()> {
-        self.ring.submitter().unregister_files()
     }
 
     #[expect(dead_code, reason = "pairs with `register_buffers`")]

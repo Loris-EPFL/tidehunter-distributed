@@ -3826,6 +3826,7 @@ fn live_interval_requires_complete_monotone_route_counters() {
         "cq_ns": 0, "cq_samples": 0, "control_ns": 0, "control_samples": 0,
         "validation_ns": 0, "validation_samples": 0, "publication_ns": 0,
         "publication_samples": 0, "namespace_setup_ns": 0, "namespace_setup_samples": 0,
+        "grant_resolve_ns": 0, "grant_resolve_samples": 0,
         "read_io_ns": 0, "read_io_samples": 0,
         "read_io_inline_ns": 0, "read_io_inline_samples": 0,
         "route_evidence_dropped": 0, "fence_evidence_dropped": 0
@@ -4061,6 +4062,7 @@ fn live_interval_requires_complete_monotone_route_counters() {
         "leased_put_readable_own",
         "leased_put_readable_prefix",
         "extent_switch",
+        "grant_resolve",
     ] {
         stats[format!("{stage}_ns")] = serde_json::json!(10);
         stats[format!("{stage}_samples")] = serde_json::json!(1);

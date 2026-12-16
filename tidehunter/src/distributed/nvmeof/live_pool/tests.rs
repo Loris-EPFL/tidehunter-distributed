@@ -308,6 +308,7 @@ fn idle_requires_released_lease_and_local_namespace_fd() {
         resolver: local_resolver(dir.path()),
         namespaces: Mutex::new(HashMap::new()),
         local_fixture: false,
+        local_targets: None,
         #[cfg(test)]
         controller_lost_override: std::sync::atomic::AtomicU8::new(0),
     });
@@ -351,6 +352,7 @@ fn ready_idle(pool: &LiveControllerPool, dir: &std::path::Path, nqn: &str) -> Li
         resolver: local_resolver(dir),
         namespaces: Mutex::new(HashMap::new()),
         local_fixture: false,
+        local_targets: None,
         #[cfg(test)]
         controller_lost_override: std::sync::atomic::AtomicU8::new(0),
     });
@@ -1191,6 +1193,7 @@ fn shutdown_settles_udev_once_for_batch_and_restores_entries_on_settle_failure()
             resolver: controller.resolver(),
             namespaces: Mutex::new(HashMap::new()),
             local_fixture: false,
+            local_targets: None,
             #[cfg(test)]
             controller_lost_override: std::sync::atomic::AtomicU8::new(0),
         });

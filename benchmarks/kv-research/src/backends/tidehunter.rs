@@ -170,6 +170,10 @@ struct ExternalPreparationInput {
     #[serde(default)]
     read_lanes: Option<usize>,
     #[serde(default)]
+    read_grants_per_lane: Option<usize>,
+    #[serde(default)]
+    read_pins_per_lane: Option<usize>,
+    #[serde(default)]
     pin_read_lanes: bool,
     owner_wal_member_read: tidehunter::distributed::storage::WalMemberReadPolicy,
     /// Tier written into every owner launch file; absent means the native tier.
@@ -513,6 +517,12 @@ pub fn prepare_external_case_file(input: &Path, output: &Path) -> BackendResult<
         serde_yaml::from_slice(&fs::read(&remote_path)?)?;
     remote.pin_read_lanes = input.pin_read_lanes;
     remote.read_lanes = input.read_lanes;
+    if let Some(grants) = input.read_grants_per_lane {
+        remote.read_grants_per_lane = grants;
+    }
+    if let Some(pins) = input.read_pins_per_lane {
+        remote.read_pins_per_lane = pins;
+    }
     remote.read_cache_bytes = input.coordinator_cache_bytes;
     remote.read_memory_allowance_bytes = coordinator_allowance;
     remote.cpu_dma_latency = input.cpu_dma_latency;

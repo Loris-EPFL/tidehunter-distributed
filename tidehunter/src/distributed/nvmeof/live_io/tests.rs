@@ -233,7 +233,12 @@ fn polled_ring_reads_or_reports_unsupported() {
 
     let (_dir, mut interrupt) = fixture();
     let expected = write_pattern(&mut interrupt, 0, 17);
-    let mut polled = match LiveIo::new(interrupt.namespace.clone(), 4, 65536, true) {
+    let mut polled = match LiveIo::new(
+        interrupt.namespace.as_ref().unwrap().clone(),
+        4,
+        65536,
+        true,
+    ) {
         Ok(io) => io,
         Err(error) => {
             unsupported(error);
@@ -284,7 +289,12 @@ fn polled_ring_reads_or_reports_unsupported() {
 #[test]
 fn polled_ring_writes_or_reports_unsupported() {
     let (_dir, interrupt) = fixture();
-    let mut polled = match LiveIo::new(interrupt.namespace.clone(), 4, 65536, true) {
+    let mut polled = match LiveIo::new(
+        interrupt.namespace.as_ref().unwrap().clone(),
+        4,
+        65536,
+        true,
+    ) {
         Ok(io) => io,
         Err(LiveIoError::Io(error)) => {
             assert_iopoll_unsupported(error.raw_os_error());
@@ -699,10 +709,16 @@ fn attached_files_read_the_selected_namespace_and_reject_wrong_block_size() {
     // refuses it leaves the count zero and the reads below still pass on plain
     // descriptors, so the assertion is on the index mapping, not on the probe.
     if io.stats().file_ring_registered {
-        assert_eq!(
-            io.registered_files,
-            1 + slots.len(),
-            "every attached descriptor is in the file table"
+        assert!(
+            io.fixed_table && io.own_registered,
+            "the fixed file table and own namespace slot are registered"
+        );
+        assert!(
+            io.slot_registered
+                .iter()
+                .take(slots.len())
+                .all(|&used| used),
+            "every attached descriptor fills its file table slot"
         );
     }
     let deadline = Instant::now() + Duration::from_secs(10);
@@ -749,7 +765,9 @@ fn attached_files_read_the_selected_namespace_and_reject_wrong_block_size() {
 #[test]
 fn scalar_plans_and_member_metadata_stay_inline() {
     let (_dir, mut io) = fixture();
-    let plan = io.plan_reads(io.namespace.bytes, &[(20, 8)]).unwrap();
+    let plan = io
+        .plan_reads(io.namespace.as_ref().unwrap().bytes, &[(20, 8)])
+        .unwrap();
     assert!(!plan.spilled());
     assert_eq!(plan.len(), 1);
     assert!(!plan[0].members.spilled());
@@ -1061,10 +1079,10 @@ fn wait_times_out_idle_and_submits_without_harvesting() {
     let deadline = Instant::now() + Duration::from_secs(10);
     // Internal submit keeps SQEs queued, unlike the eager public read API.
     let reads = io
-        .plan_reads(io.namespace.bytes, &[(20, 4), (40, 4)])
+        .plan_reads(io.namespace.as_ref().unwrap().bytes, &[(20, 4), (40, 4)])
         .unwrap();
     assert_eq!(
-        io.submit(0, 1, reads, None, deadline, None).unwrap(),
+        io.submit(0, reads, None, deadline, None).unwrap(),
         LiveSubmitOutcome::Submitted
     );
     assert_eq!(io.stats().submissions, 0);
@@ -1288,7 +1306,9 @@ fn thirty_three_same_block_members_split_at_thirty_two() {
 fn merged_range_never_exceeds_byte_budget() {
     let (_dir, mut io) = fixture_limits(8192, 2, 4096 + 4095);
     let ranges = [(0, 1), (4096, 1)];
-    let plan = io.plan_reads(io.namespace.bytes, &ranges).unwrap();
+    let plan = io
+        .plan_reads(io.namespace.as_ref().unwrap().bytes, &ranges)
+        .unwrap();
     assert_eq!(plan.len(), 2);
     assert!(plan.iter().all(|read| read.len + 4095 <= io.max_bytes));
     let deadline = Instant::now() + Duration::from_secs(10);
@@ -1465,11 +1485,18 @@ fn failed_and_expired_data_sync_writes_remain_unknown() {
     assert_eq!(io.credit(), io.capacity());
     let (dir, mut failed) = fixture();
     // A read-only file descriptor forces a real failing write CQE.
-    Arc::get_mut(&mut failed.namespace).unwrap().file =
-        std::fs::File::open(dir.path().join("wal")).unwrap();
+    let namespace = Arc::get_mut(failed.namespace.as_mut().unwrap()).unwrap();
+    namespace.file = std::fs::File::open(dir.path().join("wal")).unwrap();
     // A registered table names the descriptor it was built from, so refresh it
     // after the swap; production never swaps a namespace descriptor.
-    failed.register_files();
+    let fd = std::os::fd::AsRawFd::as_raw_fd(&namespace.file);
+    if failed
+        .ring
+        .register_files_update(0, &[fd])
+        .is_ok_and(|updated| updated == 1)
+    {
+        failed.own_registered = true;
+    }
     failed
         .submit_write(2, 0, &[9; 4096], LiveWriteSync::Data, deadline)
         .unwrap();

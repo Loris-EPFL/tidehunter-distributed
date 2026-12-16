@@ -195,6 +195,9 @@ fn a_namespace_attach_deadline_keeps_the_grant() {
         &vec![again_frame],
         "the grant still serves its first member"
     );
+    lane.cache
+        .evict_retirement_files(&mut lane.client, 1, &[0])
+        .unwrap();
     lane.cache.grants = grants;
     lane.client.live_pool = None;
     pool.shutdown(Instant::now() + Duration::from_secs(1))
@@ -228,7 +231,7 @@ fn an_open_live_exports_deadline_does_not_quarantine_the_subsystem() {
         error: None,
         submitted_at: None,
         last_cqe: None,
-        retry_at: None,
+        waiting_pool: false,
         connect_since: None,
     };
     let error = match lane.cache.open_permanent(

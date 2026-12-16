@@ -1156,6 +1156,8 @@ const LIVE_NVMEOF_DELTA_FIELDS: &[&str] = &[
     "publication_samples",
     "namespace_setup_ns",
     "namespace_setup_samples",
+    "grant_resolve_ns",
+    "grant_resolve_samples",
     "read_io_ns",
     "read_io_samples",
     // M2 inline stage: one inline read flight from its submission to its CQE

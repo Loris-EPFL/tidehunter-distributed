@@ -53,6 +53,7 @@ fn request(state: &Arc<State>, lane: usize, slot: usize) -> Request {
         _lane_credit: LaneCredit {
             outstanding: Arc::new(AtomicUsize::new(0)),
             work: None,
+            inline: false,
         },
     }
 }
@@ -196,4 +197,176 @@ fn a_closed_lane_fails_the_offer_in_place() {
         receiver.try_recv().is_err(),
         "the closed lane must receive no command"
     );
+}
+
+/// A handback offer never completes its request on a full, closed or
+/// disconnected inbox: the handback caller owns the non-poisoning decline or
+/// retries a transiently full inbox.
+#[test]
+fn a_handback_offer_returns_the_request_without_poisoning() {
+    let state = State::for_test(1, 4);
+    let (lane, receiver) = inbox(1);
+    assert!(
+        lane.offer(request(&state, 0, 0), &state, 0).is_none(),
+        "the first request fills the one-slot inbox"
+    );
+    let full_flight = {
+        let offered = request(&state, 0, 1);
+        let flight = Arc::clone(&offered.flight);
+        match lane.offer_handback(offered, &state, 0) {
+            HandbackOffer::Full(returned) => {
+                assert_eq!(
+                    returned.flight.slot, 1,
+                    "the full offer returns its own request"
+                );
+            }
+            _ => panic!("a full inbox must return the request to the handback caller"),
+        }
+        flight
+    };
+    assert!(
+        !state.failed.load(Ordering::Acquire),
+        "a full handback offer must not poison the authority"
+    );
+    assert!(
+        full_flight.completion.result.lock().is_none(),
+        "a full handback offer must leave completion to the caller"
+    );
+    assert_eq!(
+        lane.depth.load(Ordering::Relaxed) & !live_lane::LANE_CLOSED,
+        1,
+        "the full handback does not change the queued count"
+    );
+
+    lane.depth
+        .fetch_or(live_lane::LANE_CLOSED, Ordering::Relaxed);
+    let closed_flight = {
+        let offered = request(&state, 0, 2);
+        let flight = Arc::clone(&offered.flight);
+        match lane.offer_handback(offered, &state, 0) {
+            HandbackOffer::Closed(returned) => {
+                assert_eq!(
+                    returned.flight.slot, 2,
+                    "the closed offer returns its own request"
+                );
+            }
+            _ => panic!("a closed inbox must return the request to the handback caller"),
+        }
+        flight
+    };
+    assert!(
+        !state.failed.load(Ordering::Acquire),
+        "a closed handback offer must not poison the authority"
+    );
+    assert!(
+        closed_flight.completion.result.lock().is_none(),
+        "a closed handback offer must leave completion to the caller"
+    );
+    assert_eq!(
+        lane.depth.load(Ordering::Relaxed) & !live_lane::LANE_CLOSED,
+        1,
+        "the closed handback does not change the queued count"
+    );
+
+    lane.depth
+        .fetch_and(!live_lane::LANE_CLOSED, Ordering::Relaxed);
+    assert!(
+        receiver.try_recv().is_ok(),
+        "the queued request is drained before the worker disappears"
+    );
+    lane.depth.fetch_sub(1, Ordering::Relaxed);
+    drop(receiver);
+    let disconnected_flight = {
+        let offered = request(&state, 0, 3);
+        let flight = Arc::clone(&offered.flight);
+        match lane.offer_handback(offered, &state, 0) {
+            HandbackOffer::Disconnected(returned) => {
+                assert_eq!(
+                    returned.flight.slot, 3,
+                    "the disconnected offer returns its own request"
+                );
+            }
+            _ => panic!("a disconnected inbox must return the request to the handback caller"),
+        }
+        flight
+    };
+    assert!(
+        !state.failed.load(Ordering::Acquire),
+        "a disconnected handback offer must not poison the authority"
+    );
+    assert!(
+        disconnected_flight.completion.result.lock().is_none(),
+        "a disconnected handback offer must leave completion to the caller"
+    );
+    assert_eq!(
+        lane.depth.load(Ordering::Relaxed) & !live_lane::LANE_CLOSED,
+        0,
+        "the disconnected handback does not keep a queued count"
+    );
+}
+
+/// The poison exemption is carried by the explicit handback-decline flag, not
+/// by `inline`: a handback decline stays healthy, while a lane completion of a
+/// formerly inline flight poisons like any other lane connection abort.
+#[test]
+fn a_handback_decline_is_exempt_but_a_lane_completion_abort_poisons() {
+    let decline_state = State::for_test(1, 1);
+    let declined = request(&decline_state, 0, 0);
+    declined
+        .flight
+        .inline_handback
+        .store(true, Ordering::Release);
+    declined.complete_nvme(Err(LocalDbError::with_kind(
+        std::io::ErrorKind::ConnectionAborted,
+        "inline handback declined",
+    )));
+    assert!(
+        !decline_state.failed.load(Ordering::Acquire),
+        "a handback decline completion must not poison the authority"
+    );
+
+    let lane_state = State::for_test(1, 1);
+    let lane_completion = request(&lane_state, 0, 0);
+    lane_completion.flight.inline.store(true, Ordering::Release);
+    lane_completion.complete_nvme(Err(LocalDbError::with_kind(
+        std::io::ErrorKind::ConnectionAborted,
+        "lane route connection abort",
+    )));
+    assert!(
+        lane_state.failed.load(Ordering::Acquire),
+        "a lane completion ConnectionAborted must poison even if the flight began inline"
+    );
+}
+
+/// Inline-to-lane conversion is one CAS: it succeeds while another inline
+/// flight still holds the lane, and it refuses only a closed lane.
+#[test]
+fn an_inline_to_lane_swap_is_atomic_under_peer_inline_contention() {
+    let scheduling = Arc::new(LaneScheduling::new());
+    assert_eq!(
+        scheduling.try_admit_inline(4),
+        Some(1),
+        "the peer inline flight admits"
+    );
+    assert_eq!(
+        scheduling.try_admit_inline(4),
+        Some(2),
+        "the handback caller's inline flight admits"
+    );
+    assert!(
+        scheduling.swap_inline_for_lane_work(),
+        "the swap succeeds while the peer inline flight remains"
+    );
+    assert_eq!(
+        scheduling.inline_count(),
+        1,
+        "the swap removes only the caller's inline reservation"
+    );
+    assert!(
+        scheduling.try_admit_inline(4).is_none(),
+        "lane work admitted by the swap blocks new inline flights"
+    );
+    scheduling.release_inline();
+    assert_eq!(scheduling.inline_count(), 0);
+    scheduling.release_lane_work();
 }
