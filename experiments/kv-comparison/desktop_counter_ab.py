@@ -428,33 +428,76 @@ def verify_rows(case, job, rows, phases):
     return checks
 
 
+def _partial_rows(result, job):
+    return paper_campaign._paper_phase_rows(
+        result, {"machine_type": "z4m-highmem-16", "owner_hosts": 0}, job)
+
+
 def run_case(controller, job, case_dir, evidence_dir):
     case_dir.mkdir(parents=True, exist_ok=True)
     controller.data_path = controller.work_root
     controller.last_wal_files = None
     before_read_ahead, _ = _read_ahead_for(controller.data_path)
-    result = paper_campaign.run_harness_case(
-        controller, job, job["paper"], PAPER_BINARY, case_dir, Api())
-    rows = paper_campaign._paper_phase_rows(
-        result, {"machine_type": "z4m-highmem-16", "owner_hosts": 0}, job)
-    phases = [phase for phase in result["phases"]
-              if (phase.get("workload") or {}).get("kind") != "reopen"]
-    checks = verify_rows(job["case_id"], job, rows, phases)
-    wal_files = controller.last_wal_files
-    if wal_files is None or wal_files <= 8:
-        raise RuntimeError(
-            f"{job['case_id']}: only {wal_files} owner WAL files; need >8")
-    after_read_ahead, _ = _read_ahead_for(controller.data_path)
-    if after_read_ahead != before_read_ahead:
-        raise RuntimeError("read_ahead_kb changed on the default arm")
-    _dump(case_dir / "paper_result.json", result)
-    _dump(case_dir / "rows.json", {
-        "case_id": job["case_id"], "rows": rows,
-        "checks": checks, "owner_wal_files": wal_files})
-    return {"case_id": job["case_id"], "arm": job["desktop_ab"]["arm"],
-            "wal_plan": job["desktop_ab"], "owner_wal_files": wal_files,
-            "read_ahead_kb": before_read_ahead, "rows": rows,
-            "checks": checks}
+    result = None
+    try:
+        result = paper_campaign.run_harness_case(
+            controller, job, job["paper"], PAPER_BINARY, case_dir, Api())
+        rows = _partial_rows(result, job)
+        phases = [phase for phase in result["phases"]
+                  if (phase.get("workload") or {}).get("kind") != "reopen"]
+        checks = verify_rows(job["case_id"], job, rows, phases)
+        wal_files = controller.last_wal_files
+        if wal_files is None or wal_files <= 8:
+            raise RuntimeError(
+                f"{job['case_id']}: only {wal_files} owner WAL files; need >8")
+        after_read_ahead, _ = _read_ahead_for(controller.data_path)
+        if after_read_ahead != before_read_ahead:
+            raise RuntimeError("read_ahead_kb changed on the default arm")
+        _dump(case_dir / "paper_result.json", result)
+        _dump(case_dir / "rows.json", {
+            "case_id": job["case_id"], "rows": rows,
+            "checks": checks, "owner_wal_files": wal_files})
+        return {"case_id": job["case_id"], "arm": job["desktop_ab"]["arm"],
+                "wal_plan": job["desktop_ab"], "owner_wal_files": wal_files,
+                "read_ahead_kb": before_read_ahead, "rows": rows,
+                "checks": checks}
+    except BaseException as exc:
+        partial_result = getattr(exc, "paper_result", None)
+        if partial_result is None:
+            partial_result = result
+        rows = []
+        if partial_result is not None:
+            try:
+                rows = _partial_rows(partial_result, job)
+            except Exception:
+                rows = []
+            _dump(case_dir / "paper_result.partial.json", partial_result)
+            _dump(case_dir / "rows.partial.json", {
+                "case_id": job["case_id"],
+                "rows": rows,
+                "completed_workloads": [
+                    row["workload"] for row in rows
+                    if row.get("status") == "completed"],
+            })
+        record = {
+            "case_id": job["case_id"],
+            "arm": job["desktop_ab"]["arm"],
+            "status": "failed",
+            "failed": True,
+            "error": str(exc),
+            "wal_plan": job["desktop_ab"],
+            "owner_wal_files": controller.last_wal_files,
+            "read_ahead_kb": before_read_ahead,
+            "rows": rows,
+            "completed_workloads": [
+                row["workload"] for row in rows
+                if row.get("status") == "completed"],
+        }
+        try:
+            exc.counter_ab_partial = record
+        except Exception:
+            pass
+        raise
 
 
 def main():
@@ -502,7 +545,7 @@ def main():
                                 ignore=shutil.ignore_patterns(
                                     "database", "prepared", "coordinator"))
                 result["cases"].append(record)
-            except Exception:
+            except Exception as exc:
                 failure = evidence / ("failure-" + job["case_id"])
                 if failure.exists():
                     shutil.rmtree(failure)
@@ -519,12 +562,28 @@ def main():
                             target = logs / path.relative_to(dist_data)
                             target.parent.mkdir(parents=True, exist_ok=True)
                             shutil.copy2(path, target)
-                raise
+                record = getattr(exc, "counter_ab_partial", None)
+                if record is None:
+                    record = {
+                        "case_id": job["case_id"],
+                        "arm": arm,
+                        "status": "failed",
+                        "failed": True,
+                        "error": str(exc),
+                        "rows": [],
+                        "completed_workloads": [],
+                    }
+                record["failure_dir"] = str(failure)
+                result["cases"].append(record)
+                break
             finally:
                 controller.stop_tide()
                 shutil.rmtree(case_dir, ignore_errors=True)
                 shutil.rmtree(work / "dist-data", ignore_errors=True)
-        result["complete"] = True
+        result["complete"] = (
+            len(result["cases"]) == len(arms)
+            and not any(case.get("status") == "failed"
+                        for case in result["cases"]))
     finally:
         try:
             controller.stop_tide()
@@ -544,7 +603,9 @@ def main():
         "complete": result["complete"],
         "kernel_no_new_bad": result["kernel_no_new_bad"],
         "cases": [{"arm": case["arm"], "case_id": case["case_id"],
-                   "owner_wal_files": case["owner_wal_files"]}
+                   "owner_wal_files": case.get("owner_wal_files"),
+                   "status": case.get("status", "completed"),
+                   "rows": len(case.get("rows", []))}
                   for case in result["cases"]]}, sort_keys=True))
     return 0 if result["complete"] and result.get("kernel_no_new_bad") else 1
 
