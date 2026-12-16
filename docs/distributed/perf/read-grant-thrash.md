@@ -122,19 +122,30 @@ the grant count to 16 would exceed `read_memory_allowance_bytes`.
 Approved decision 1:
 
 - One grant per (lane, owner subsystem) covers all WAL namespaces of that owner.
-- Attach namespaces lazily.
-- Pre-open the live files when a lane starts.
-- Each lane keeps its own ring. One progress owner per lane. Rings are never
-  shared across lanes.
-- Keep read memory at or below the current `read_memory_allowance_bytes`.
-  Update the validation at `tidehunter/src/distributed/remote_db.rs:851-880` to
-  the new grant count.
+- Use one ring and one in-flight buffer budget per (lane, owner), shared by all
+  subsystem grants of that lane. This is the SPDK poll-group pattern
+  (https://spdk.io/doc/nvme_8h.html). The ring stays private to one lane. One
+  progress owner owns it.
+- Each ring has a sparse fixed-file table. It attaches and detaches one slot at
+  a time with `IORING_REGISTER_FILES_UPDATE` while active
+  (https://man7.org/linux/man-pages/man7/io_uring_registered_files.7.html).
+- The grant capacity is 32 per (lane, owner) and is configurable. Use LRU
+  above the capacity. Export a steady-state eviction counter.
+- The pin table has 64 entries per lane. 8 lanes × 64 = 512, below the owner
+  limit of 1,024 live pins.
+- Attach new current files proactively at lane start and at each new
+  generation.
+- Controller connections stay pooled per (owner, subsystem) and are shared by
+  lanes.
+- The memory validation charges rings per (lane, owner) plus bounded metadata:
+  8 lanes × 5 owners × 16 MiB + 64 MiB pending = 704 MiB. Update the validation
+  at `tidehunter/src/distributed/remote_db.rs:851-880`.
 - Retirement and pins keep the current safety contract.
 - The synchronous resolve stays. With subsystem grants, a miss happens once per
   file per lane. Count the residual misses and their ns per phase to decide
-  whether to change this later. The non-blocking lane-worker resolve
+  whether to change this later. The async lane-worker resolve
   (`ResolveLiveRecords` and `OpenLiveExports` off the lane client lock) is
-  deferred. Its estimated size is 600 to 800 lines across `live_control.rs`,
+  phase 2. Its estimated size is 600 to 800 lines across `live_control.rs`,
   `live_read.rs`, `live_lane.rs` and fixtures.
 
 ## Verification
@@ -142,12 +153,13 @@ Approved decision 1:
 Use rows `read-batch-k4-c16`, `read-batch-k16-c16`, `read-batch-k64-c16`,
 `read-batch-k16-c1` and the post-write `read-c16` row.
 
-Check per-phase `grant_hits`, `grant_misses`, `grant_evictions` and
-`live_inline_fallback_grant` (expect near zero steady-state misses and
-evictions), the residual miss count and miss ns per phase,
-`lock_lane_client_hold_ns`, `control_ns` / `control_samples`, `validation_ns`,
-`keys_per_second`, `client_cpu_seconds`, `device_counters`, and a unit test that
-the new memory bound does not exceed `read_memory_allowance_bytes`.
+Check per-phase `grant_hits`, `grant_misses`, `grant_evictions`,
+`live_inline_fallback_grant` and the steady-state eviction counter (expect near
+zero steady-state misses and evictions), the residual miss count and miss ns per
+phase, `lock_lane_client_hold_ns`, `control_ns` / `control_samples`,
+`validation_ns`, `keys_per_second`, `client_cpu_seconds`, `device_counters`,
+and a unit test that the memory validation charges rings per (lane, owner) plus
+bounded metadata and stays within the allowance.
 
 ## Status
 
