@@ -348,6 +348,37 @@ class CaseIdentityTests(unittest.TestCase):
         text = campaign.measurement_read_metrics(evidence, {})
         self.assertIn('component="owner_executor",partition="0",path="wal_reads"} 4', text)
 
+    def test_sui_restore_context_validates_its_fields_without_value_size(self):
+        selected = {
+            "case_kind": "sui_restore", "case_id": "SUIR-restore-r0-case",
+            "backend": "tidehunter_nvme_rdma", "profile": "SUIR-sui-restore-r0",
+            "repeat": 0, "epoch": 1287, "network": "mainnet",
+            "verify": "strict", "owner_topology": "separate", "node_reopen": "skipped",
+            "owner_count": 5, "owners_per_database": 5, "owner_hosts": 5,
+            "protocol_version": 138, "fork_max_protocol_version": 137,
+            "expected_objects": 772600000, "sample_interval_seconds": 60,
+            "memory_reserve_gib": 8, "num_parallel_downloads": 32,
+            "num_parallel_chunks": 8,
+            "databases": ["live/store/perpetual", "live/checkpoints",
+                          "live/store/epoch_1287", "live/store/epoch_1288"],
+            "snapshot_relpath": "snapshot", "ingestion_relpath": "checkpoints",
+            "genesis_relpath": "genesis.blob",
+            "input_manifest_sha256": "a" * 64, "sui_tool_sha256": "b" * 64,
+        }
+        labels = campaign.context("run", selected)
+        self.assertEqual(labels["case_kind"], "sui_restore")
+        self.assertEqual(labels["epoch"], "1287")
+        self.assertEqual(labels["network"], "mainnet")
+        self.assertNotIn("value_bytes", labels)
+        self.assertNotIn("cohort", labels)
+        for field, value in (("epoch", 0), ("epoch", True), ("databases", []),
+                             ("databases", ["a/../b"]), ("network", "bad network"),
+                             ("repeat", -1), ("input_manifest_sha256", "short"),
+                             ("expected_objects", 0), ("verify", "")):
+            with self.subTest(field=field, value=value):
+                with self.assertRaises(ValueError):
+                    campaign.context("run", selected | {field: value})
+
     def test_requested_route_labels_do_not_invent_live_measurements(self):
         selected = job() | {"backend": "tidehunter_nvme_tcp", "nvmeof_route": "live"}
         labels = campaign.context("run", selected)

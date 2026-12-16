@@ -243,12 +243,74 @@ def read_json(path):
     return value
 
 
+def _sui_restore_field(job, field):
+    value = job.get(field)
+    if count(value) == 0:
+        raise ValueError(f"sui restore {field} must be a positive count")
+    return value
+
+
+def _sui_restore_text(job, field):
+    value = job.get(field)
+    return token(value)
+
+
+def _sui_restore_relative_path(job, field):
+    value = job.get(field)
+    if (not isinstance(value, str) or not value or len(value) > 160
+            or value.startswith("/") or ".." in value.split("/")):
+        raise ValueError(f"sui restore {field} must be a bounded relative path")
+    return value
+
+
+def _sui_restore_context(job):
+    if job.get("case_kind") != "sui_restore":
+        raise ValueError("sui restore context requires case_kind sui_restore")
+    epoch = count(job.get("epoch"))
+    if epoch == 0:
+        raise ValueError("sui restore epoch must be positive")
+    databases = job.get("databases")
+    if (not isinstance(databases, list) or not databases or len(databases) > 16
+            or len(set(databases)) != len(databases)
+            or any(not isinstance(item, str) or not item or len(item) > 160
+                   or item.startswith("/") or ".." in item.split("/")
+                   for item in databases)):
+        raise ValueError("sui restore databases must be distinct relative namespace names")
+    for field in ("owner_count", "owners_per_database", "owner_hosts",
+                  "protocol_version", "fork_max_protocol_version", "expected_objects",
+                  "sample_interval_seconds", "memory_reserve_gib",
+                  "num_parallel_downloads", "num_parallel_chunks"):
+        _sui_restore_field(job, field)
+    for field in ("network", "verify", "owner_topology", "node_reopen"):
+        _sui_restore_text(job, field)
+    for field in ("snapshot_relpath", "ingestion_relpath", "genesis_relpath"):
+        _sui_restore_relative_path(job, field)
+    for field in ("input_manifest_sha256", "sui_tool_sha256"):
+        if (not isinstance(job.get(field), str)
+                or not re.fullmatch(r"[0-9a-f]{64}", job[field])):
+            raise ValueError(f"sui restore {field} must be a lowercase SHA-256")
+    labels = {
+        "case_id": token(job["case_id"]),
+        "requested_backend": token(job["backend"]),
+        "profile": token(job["profile"]),
+        "case_kind": "sui_restore",
+        "network": token(job["network"]),
+        "epoch": str(epoch),
+        "repeat": str(count(job["repeat"])),
+    }
+    if job.get("diagnostic") is not None:
+        labels["diagnostic"] = token(str(job["diagnostic"]))
+    return labels
+
+
 def context(run_id, job):
     labels = {"run_id": token(run_id), "case_id": "idle"}
     if job is None:
         return labels
     if not isinstance(job, dict):
         raise ValueError("job must be an object or null")
+    if job.get("case_kind") == "sui_restore":
+        return {**labels, **_sui_restore_context(job)}
     if count(job["value_size"]) == 0:
         raise ValueError("value size must be positive")
     labels.update(case_id=token(job["case_id"]), requested_backend=token(job["backend"]),
