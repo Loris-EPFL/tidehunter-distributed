@@ -31,6 +31,8 @@ use std::time::Instant;
 mod coordinator_evidence;
 mod drop_cells;
 mod iter;
+#[cfg(test)]
+pub(crate) use iter::ScalarTestFault;
 pub(crate) mod kv_capture;
 mod relocation;
 #[cfg(feature = "test_methods")]
@@ -2188,6 +2190,15 @@ impl Checkpoint {
                 kv_capture::CapturedIterator::wrap(checkpoint.iterator(ks), db, ks)
             }
         }
+    }
+    /// Test observation: give a remote checkpoint iterator a scalar fallback
+    /// fault.
+    #[cfg(test)]
+    pub(crate) fn with_scalar_fault(mut self, fault: ScalarTestFault) -> Self {
+        if let Self::Remote(checkpoint) = &mut self {
+            checkpoint.set_scalar_fault(fault);
+        }
+        self
     }
 }
 // One iterator lives per scan on the caller's stack; boxing the native variant

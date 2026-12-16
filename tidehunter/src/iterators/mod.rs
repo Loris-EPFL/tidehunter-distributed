@@ -62,8 +62,11 @@ pub(crate) trait DistributedIterSource: Send + Sync {
 
     /// Bound a read-ahead walk in full-key order so it does not fetch values
     /// the iterator would stop at: forward iteration stops before a key at or
-    /// above `stop`, reverse iteration before a key below `stop`. `None`
-    /// removes the bound. `DbIterator` passes `None` for a reduced keyspace
-    /// whose index key is not the full key. A call resets any read-ahead state.
+    /// above `stop` (strictly above it for a prefix-reduced index key, whose
+    /// equal prefix can still hold an in-bound full key), reverse iteration
+    /// before a key below `stop`. `None` removes the bound and is what
+    /// `DbIterator` passes for a keyspace whose index key is not the full key
+    /// and is not an order-preserving prefix reduction. A call resets any
+    /// read-ahead state.
     fn set_stop_bound(&mut self, stop: Option<Bytes>);
 }
