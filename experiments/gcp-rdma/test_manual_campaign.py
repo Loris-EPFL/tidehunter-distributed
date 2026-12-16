@@ -3920,5 +3920,35 @@ class ParallelWindowQuoteTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'machine type differs'):
             manual._check_config({**CONFIG, 'machine_type': 'z4m-highmem-16'}, spec, 0)
 
+
+class WindowExtensionRuntimeTest(unittest.TestCase):
+    def test_configured_max_extension_keeps_base_soft_deadline(self):
+        expiry = '2026-12-16T06:00:00+00:00'
+        state = {'run_id': 'bench-0123456789abcdef',
+                 'deadline': expiry, 'owner_nonce': 'x',
+                 'policy': {'name': 'p', 'id': '1'}}
+        spec = {'selection': 'fair_device_ra_dist',
+                'reservation_hours': 5, 'hard_deadline_seconds': 18000,
+                'export_reserve_seconds': 900,
+                'max_extension_seconds': 1800}
+        with patch.object(manual.gcp_runtime, 'build_runtime_config',
+                          return_value={'package_root': '/package'}) as build:
+            manual._fleet_runtime(CONFIG, [{'id': '1'}], {'x': 1}, spec, state)
+        args = build.call_args
+        self.assertEqual(args.args[4], expiry)
+        campaign_deadline = manual.campaign.parse_time(
+            args.kwargs['campaign_deadline_utc']).timestamp()
+        expected = (manual.campaign.parse_time(expiry).timestamp()
+                    - 1800 - manual.CAMPAIGN_MARGIN_SECONDS)
+        self.assertEqual(campaign_deadline, expected)
+
+    def test_extension_seconds_are_bounded(self):
+        self.assertEqual(manual._max_extension_seconds({'max_extension_seconds': 1800}),
+                         1800)
+        self.assertEqual(manual._max_extension_seconds({}), 0)
+        for bad in (-1, 6 * 3600 + 1, '1800'):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                manual._max_extension_seconds({'max_extension_seconds': bad})
+
 if __name__ == '__main__':
     unittest.main()

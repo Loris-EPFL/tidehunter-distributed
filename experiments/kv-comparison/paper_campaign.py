@@ -332,18 +332,39 @@ def parallel_readahead_window_workloads():
     return workloads
 
 
-def parallel_device_workloads():
-    """The device-tier fill rows: the six base shapes plus eight batched rows.
+def parallel_device_fresh_batched_read_workloads():
+    """The four batched read rows for a fresh-fill case (no preceding writes)."""
+    return [workload for workload in parallel_device_batch_workloads()
+            if workload["kind"] == "read"]
 
-    Order: read c16/c8/c4/c1, then mix50 c8/c16, then the four batched writes
-    and four batched reads. No pure single-key write row: mix50 writes while
-    the read rows measure the device reads, and every row still reports its
-    device write bytes.
+
+def parallel_device_workloads(*, post_write_read=True,
+                              fresh_batched_reads=False):
+    """The device-tier fill rows: base shapes, batched rows and a post-read.
+
+    Order by default: read c16/c8/c4/c1, then mix50 c8/c16, then the four
+    batched writes, the plain read-c16-post row, then the four batched reads.
+    `read-c16-post` measures a plain read after every write phase. With
+    `fresh_batched_reads=True` the four batched read rows run first, directly
+    on the fresh fill, so batched reads can be separated from post-write WAL
+    history. No pure single-key write row: mix50 writes while the read rows
+    measure the device reads, and every row still reports its device write
+    bytes.
     """
-    return [_parallel_workload("read", 16), _parallel_workload("read", 8),
+    base = [_parallel_workload("read", 16), _parallel_workload("read", 8),
             _parallel_workload("read", 4), _parallel_workload("read", 1),
-            _parallel_workload("mix50", 8), _parallel_workload("mix50", 16),
-            *parallel_device_batch_workloads()]
+            _parallel_workload("mix50", 8), _parallel_workload("mix50", 16)]
+    batch = parallel_device_batch_workloads()
+    writes = [workload for workload in batch if workload["kind"] == "write"]
+    reads = [workload for workload in batch if workload["kind"] == "read"]
+    post = []
+    if post_write_read:
+        workload = _parallel_workload("read", 16)
+        workload["name"] = "read-c16-post"
+        post.append(workload)
+    if fresh_batched_reads:
+        return [*reads, *base, *writes, *post]
+    return [*base, *writes, *post, *reads]
 
 
 def batch_encoded_bytes(k, value_size, key_len=PAPER_KEY_BYTES):
@@ -740,6 +761,52 @@ PHASE_END_MARKER = "RAW phase="
 # open-complete device snapshot finishes before any measured call starts.
 DEVICE_MARKER_PAUSE_SECONDS = 3
 METRICS_URL = "http://127.0.0.1:9092/metrics"
+# Live-engine counters bracketed at the same open-complete/RAW markers as the
+# device counters. The publisher's inline-fallback family is write-side; the
+# read-side inline fallback counters are not exported by paper-benchmark.
+READ_COUNTER_METRICS = {
+    "grant_hits": "tidehunter_nvmeof_live_grant_hits_total",
+    "grant_misses": "tidehunter_nvmeof_live_grant_misses_total",
+    "grant_evictions": "tidehunter_nvmeof_live_grant_evictions_total",
+    "write_inline_fallback_queue_nonempty":
+        "tidehunter_nvmeof_live_inline_fallback_queue_nonempty_total",
+    "write_inline_fallback_actor_draining":
+        "tidehunter_nvmeof_live_inline_fallback_actor_draining_total",
+    "write_inline_fallback_lock_busy":
+        "tidehunter_nvmeof_live_inline_fallback_lock_busy_total",
+    "write_inline_fallback_not_frontier":
+        "tidehunter_nvmeof_live_inline_fallback_not_frontier_total",
+    "lane_inflight_samples":
+        "tidehunter_nvmeof_live_lane_inflight_samples_total",
+    "lane_inflight_requests_sum":
+        "tidehunter_nvmeof_live_lane_inflight_requests_sum_total",
+    "lane_inflight_operations_sum":
+        "tidehunter_nvmeof_live_lane_inflight_operations_sum_total",
+    "submit_samples": "tidehunter_nvmeof_live_submit_samples_total",
+    "submit_seconds": "tidehunter_nvmeof_live_submit_seconds_total",
+    "read_enters": "tidehunter_nvmeof_live_read_enters_total",
+    "read_io_samples": "tidehunter_nvmeof_live_read_io_samples_total",
+    "read_io_seconds": "tidehunter_nvmeof_live_read_io_seconds_total",
+    "read_io_inline_samples":
+        "tidehunter_nvmeof_live_read_io_inline_samples_total",
+    "read_io_inline_seconds":
+        "tidehunter_nvmeof_live_read_io_inline_seconds_total",
+    "copy_bytes_avoided": "tidehunter_nvmeof_live_copy_bytes_avoided_total",
+    "read_eio_retries": "tidehunter_nvmeof_live_read_eio_retries_total",
+    "read_eio_exhausted": "tidehunter_nvmeof_live_read_eio_exhausted_total",
+    "leased_packed_page_deferrals":
+        "tidehunter_nvmeof_live_leased_packed_page_deferrals_total",
+    "leased_packed_page_deferral_seconds":
+        "tidehunter_nvmeof_live_leased_packed_page_deferral_seconds_total",
+    "leased_packed_page_overlap_waits":
+        "tidehunter_nvmeof_live_leased_packed_page_overlap_waits_total",
+    "leased_packed_page_overlap_wait_seconds":
+        "tidehunter_nvmeof_live_leased_packed_page_overlap_wait_seconds_total",
+}
+WRITE_STALL_RAW_KEYS = (
+    "leased_packed_page_deferrals", "leased_packed_page_deferral_ns",
+    "leased_packed_page_overlap_waits", "leased_packed_page_overlap_wait_ns",
+)
 _REPORT_OPS = re.compile(r"(?:Write|Mixed) test done in .*?: ([\d.]+)([KMG])? ?(?:writes|ops)/s")
 # The client prints each percentile as its histogram bucket, a Rust inclusive
 # range `lo..=hi` (for example `p50: 131..=131`); a plain number is accepted too.
@@ -788,6 +855,97 @@ def safe_remaining(controller, reserve=120):
         return max(reserve, controller.remaining() - reserve)
     except Exception:
         return 10**9
+
+
+def _scrape_read_counters():
+    """One snapshot of the live-engine read/write counters, or None."""
+    try:
+        with urllib.request.urlopen(METRICS_URL, timeout=2) as response:
+            body = response.read().decode("utf-8", "ignore")
+    except Exception:
+        return None
+    by_metric = {metric: name for name, metric in READ_COUNTER_METRICS.items()}
+    values = {}
+    for line in body.splitlines():
+        line = line.strip()
+        if not line or line.startswith("#"):
+            continue
+        name, _, rest = line.rpartition(" ")
+        base = name.split("{", 1)[0]
+        field = by_metric.get(base)
+        if field is None:
+            continue
+        try:
+            value = float(rest)
+        except ValueError:
+            continue
+        if field in values:
+            values[field] += value
+        else:
+            values[field] = value
+    return values or None
+
+
+def _read_counter_deltas(before, after):
+    """Counter deltas from one bracket; seconds become integer nanoseconds."""
+    if before is None or after is None:
+        return None, {"reason": "read counter snapshots unavailable"}
+    output = {}
+    decreased = []
+    for field in READ_COUNTER_METRICS:
+        if field not in before or field not in after:
+            continue
+        if after[field] < before[field] - 1e-9:
+            decreased.append(field)
+            continue
+        delta = after[field] - before[field]
+        if field.endswith("_seconds"):
+            output[field[:-len("_seconds")] + "_ns"] = int(round(delta * 1e9))
+        elif field in ("grant_hits", "grant_misses", "grant_evictions",
+                       "write_inline_fallback_queue_nonempty",
+                       "write_inline_fallback_actor_draining",
+                       "write_inline_fallback_lock_busy",
+                       "write_inline_fallback_not_frontier",
+                       "lane_inflight_samples", "lane_inflight_requests_sum",
+                       "lane_inflight_operations_sum", "submit_samples",
+                       "read_enters", "read_io_samples",
+                       "read_io_inline_samples", "copy_bytes_avoided",
+                       "read_eio_retries", "read_eio_exhausted",
+                       "leased_packed_page_deferrals",
+                       "leased_packed_page_overlap_waits"):
+            output[field] = int(round(delta))
+        else:
+            output[field] = delta
+    fallback_fields = (
+        "write_inline_fallback_queue_nonempty",
+        "write_inline_fallback_actor_draining",
+        "write_inline_fallback_lock_busy",
+        "write_inline_fallback_not_frontier")
+    if any(field in output for field in fallback_fields):
+        output["write_inline_fallbacks"] = sum(
+            output.get(field, 0) for field in fallback_fields)
+    info = {"decreased": decreased,
+            "reason": None if output else "read counter snapshots unavailable"}
+    return output, info
+
+
+def _thread_cpu_delta(before, after, clock):
+    """Lane-thread CPU seconds and share from one bracketed thread snapshot."""
+    if not isinstance(before, list) or not isinstance(after, list) or not clock:
+        return None, None, None
+    prior = {row["tid"]: row["utime"] + row["stime"] for row in before}
+    total_ticks = lane_ticks = 0
+    for row in after:
+        ticks = row["utime"] + row["stime"] - prior.get(row["tid"], 0)
+        if ticks < 0:
+            ticks = 0
+        total_ticks += ticks
+        if str(row.get("name", "")).startswith("wal-live-read-"):
+            lane_ticks += ticks
+    total_seconds = total_ticks / clock
+    lane_seconds = lane_ticks / clock
+    share = (lane_ticks / total_ticks) if total_ticks > 0 else None
+    return lane_seconds, share, total_seconds
 
 
 def _scrape_metrics(db_label):
@@ -973,7 +1131,7 @@ def _parse_raw(text):
         result["read_strategy"] = tokens["read_strategy"]
     for name in ("leased_write_window", "leased_window_bound",
                  "leased_window_frames_mean", "leased_window_frames_max",
-                 "leased_window_samples"):
+                 "leased_window_samples", *WRITE_STALL_RAW_KEYS):
         if name in tokens:
             result[name] = _raw_token_value(tokens[name])
     return result
@@ -1392,8 +1550,12 @@ def run_phase(controller, job, paper, argv, log_path, api, *, deadline,
     # RAW-phase marker (before close), never including open/WAL replay or close.
     phase_snapshots_before = None
     phase_counters_before = None
+    phase_read_counters_before = None
+    phase_threads_before = None
     phase_snapshots_after = None
     phase_counters_after = None
+    phase_read_counters_after = None
+    phase_threads_after = None
     phase_before_snapshot_seconds = None
     phase_after_snapshot_seconds = None
     rate_path = directory / "phase-rate.jsonl"
@@ -1434,8 +1596,10 @@ def run_phase(controller, job, paper, argv, log_path, api, *, deadline,
             snapshots = _host_snapshots(controller, job, diskstats_hosts)
             counters = (_host_device_counters(snapshots, diskstats_hosts)
                         if want_counters else None)
+            read_counters = _scrape_read_counters()
+            threads = _thread_cpu(proc.pid)
             snapshot_finished = time.monotonic() - started
-            return (snapshots, counters,
+            return (snapshots, counters, read_counters, threads,
                     {"started": snapshot_started, "finished": snapshot_finished})
 
         cpu_start = _process_cpu(proc.pid)
@@ -1464,11 +1628,13 @@ def run_phase(controller, job, paper, argv, log_path, api, *, deadline,
                             and (pause_seconds <= 0
                                  or "Pausing for " in tail)):
                         (phase_snapshots_before, phase_counters_before,
+                         phase_read_counters_before, phase_threads_before,
                          phase_before_snapshot_seconds) = sample_phase()
                         tail = read_marker_tail()
                     if (phase_snapshots_after is None
                             and PHASE_END_MARKER in tail):
                         (phase_snapshots_after, phase_counters_after,
+                         phase_read_counters_after, phase_threads_after,
                          phase_after_snapshot_seconds) = sample_phase()
                         tail = read_marker_tail()
                     if (cpu_at_mixed is None
@@ -1593,7 +1759,7 @@ def run_phase(controller, job, paper, argv, log_path, api, *, deadline,
                     "write_batch_size", "read_batch_size", "read_strategy",
                     "leased_write_window", "leased_window_bound",
                     "leased_window_frames_mean", "leased_window_frames_max",
-                    "leased_window_samples"):
+                    "leased_window_samples", *WRITE_STALL_RAW_KEYS):
             if key in raw:
                 parsed[key] = raw[key]
         if "mean_latency_micros" in raw:
@@ -1734,6 +1900,10 @@ def run_phase(controller, job, paper, argv, log_path, api, *, deadline,
     device_counter_changes = {"phase": counter_changes,
                               "process": process_counter_changes,
                               "recovery": recovery_changes}
+    read_counter_deltas, read_counter_info = _read_counter_deltas(
+        phase_read_counters_before, phase_read_counters_after)
+    lane_cpu_seconds, lane_cpu_share, thread_cpu_seconds = _thread_cpu_delta(
+        phase_threads_before, phase_threads_after, clock)
     read_ahead_before = (phase_snapshots_before
                          if phase_snapshots_before is not None
                          else process_snapshots_before)
@@ -1819,6 +1989,17 @@ def run_phase(controller, job, paper, argv, log_path, api, *, deadline,
               "process_disk_write_bytes": process_disk_write_bytes,
               "device_before_snapshot_seconds": phase_before_snapshot_seconds,
               "device_after_snapshot_seconds": phase_after_snapshot_seconds,
+              "read_counters": (
+                  None if phase_read_counters_before is None
+                  or phase_read_counters_after is None
+                  else {"before": phase_read_counters_before,
+                        "after": phase_read_counters_after}),
+              "read_counter_deltas": read_counter_deltas,
+              "read_counter_evidence": read_counter_info,
+              "lane_cpu_seconds": lane_cpu_seconds,
+              "lane_cpu_share": lane_cpu_share,
+              "thread_cpu_seconds": thread_cpu_seconds,
+              **(read_counter_deltas or {}),
               "coordinator_cache_bytes":
                   0 if cache_off else job.get("coordinator_cache_bytes"),
               **parsed}
@@ -2406,7 +2587,20 @@ PARALLEL_REPORT_COLUMNS = (
     "keys_per_second", "read_strategy", "leased_write_window",
     "leased_window_bound", "leased_window_frames_mean",
     "leased_window_frames_max", "leased_window_samples",
-    "frame_packing")
+    "frame_packing",
+    "grant_hits", "grant_misses", "grant_evictions",
+    "write_inline_fallbacks", "write_inline_fallback_queue_nonempty",
+    "write_inline_fallback_actor_draining", "write_inline_fallback_lock_busy",
+    "write_inline_fallback_not_frontier",
+    "lane_cpu_share", "lane_cpu_seconds", "submit_samples", "submit_ns",
+    "read_enters", "read_io_samples", "read_io_ns",
+    "read_io_inline_samples", "read_io_inline_ns", "copy_bytes_avoided",
+    "read_eio_retries", "read_eio_exhausted",
+    "lane_inflight_samples", "lane_inflight_requests_sum",
+    "lane_inflight_operations_sum",
+    "leased_packed_page_deferrals", "leased_packed_page_deferral_ns",
+    "leased_packed_page_overlap_waits",
+    "leased_packed_page_overlap_wait_ns")
 
 
 def _verdict(engine_share, utilisation):
@@ -2626,6 +2820,43 @@ def _paper_phase_rows(result, spec, job):
             "leased_window_frames_max": phase.get("leased_window_frames_max"),
             "leased_window_samples": phase.get("leased_window_samples"),
             "frame_packing": job.get("frame_packing", "off"),
+            "grant_hits": phase.get("grant_hits"),
+            "grant_misses": phase.get("grant_misses"),
+            "grant_evictions": phase.get("grant_evictions"),
+            "write_inline_fallbacks": phase.get("write_inline_fallbacks"),
+            "write_inline_fallback_queue_nonempty":
+                phase.get("write_inline_fallback_queue_nonempty"),
+            "write_inline_fallback_actor_draining":
+                phase.get("write_inline_fallback_actor_draining"),
+            "write_inline_fallback_lock_busy":
+                phase.get("write_inline_fallback_lock_busy"),
+            "write_inline_fallback_not_frontier":
+                phase.get("write_inline_fallback_not_frontier"),
+            "lane_cpu_share": phase.get("lane_cpu_share"),
+            "lane_cpu_seconds": phase.get("lane_cpu_seconds"),
+            "submit_samples": phase.get("submit_samples"),
+            "submit_ns": phase.get("submit_ns"),
+            "read_enters": phase.get("read_enters"),
+            "read_io_samples": phase.get("read_io_samples"),
+            "read_io_ns": phase.get("read_io_ns"),
+            "read_io_inline_samples": phase.get("read_io_inline_samples"),
+            "read_io_inline_ns": phase.get("read_io_inline_ns"),
+            "copy_bytes_avoided": phase.get("copy_bytes_avoided"),
+            "read_eio_retries": phase.get("read_eio_retries"),
+            "read_eio_exhausted": phase.get("read_eio_exhausted"),
+            "lane_inflight_samples": phase.get("lane_inflight_samples"),
+            "lane_inflight_requests_sum":
+                phase.get("lane_inflight_requests_sum"),
+            "lane_inflight_operations_sum":
+                phase.get("lane_inflight_operations_sum"),
+            "leased_packed_page_deferrals":
+                phase.get("leased_packed_page_deferrals"),
+            "leased_packed_page_deferral_ns":
+                phase.get("leased_packed_page_deferral_ns"),
+            "leased_packed_page_overlap_waits":
+                phase.get("leased_packed_page_overlap_waits"),
+            "leased_packed_page_overlap_wait_ns":
+                phase.get("leased_packed_page_overlap_wait_ns"),
             "status": "completed",
         })
     for workload in result.get("skipped_workloads", ()):

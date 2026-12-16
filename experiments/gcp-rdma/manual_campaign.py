@@ -2512,6 +2512,14 @@ async def _headroom(mailbox, fleet, state, package_root, rdma_device, output):
     return result
 
 
+def _max_extension_seconds(spec):
+    """The reviewed extension allowance carried in a fair window spec."""
+    value = spec.get('max_extension_seconds', 0)
+    if type(value) is not int or value < 0 or value > 6 * 3600:
+        raise ValueError('max_extension_seconds must be an integer from 0 to 6 hours')
+    return value
+
+
 def _fleet_runtime(config, fleet, package, spec, state):
     """The one admitted runtime document of a qualification fleet.
 
@@ -2524,11 +2532,16 @@ def _fleet_runtime(config, fleet, package, spec, state):
                    if state.get('policy') else {'name': None, 'id': None},
         'instances': state.get('placement_instances', {}),
     }
+    extension_seconds = _max_extension_seconds(spec)
+    # The instance expiry and worker lifetime cover reservation + extension up
+    # front. The controller's soft deadline starts at the old reservation end
+    # (with the campaign margin) and the local deadline file may advance it by
+    # at most extension_seconds, never beyond the VM expiry.
+    base_deadline = campaign.parse_time(state['deadline']).timestamp() - extension_seconds
     runtime = gcp_runtime.build_runtime_config(
         dict(config, run_id=state['run_id']), fleet, package, spec, state['deadline'],
         run_id=state['run_id'],
-        campaign_deadline_utc=_utc(campaign.parse_time(state['deadline']).timestamp()
-                                   - CAMPAIGN_MARGIN_SECONDS),
+        campaign_deadline_utc=_utc(base_deadline - CAMPAIGN_MARGIN_SECONDS),
         placement_policy={'name': state['policy']['name'], 'id': state['policy']['id']},
         placement=placement)
     if state.get('rehearsal') is not None:
@@ -2893,6 +2906,7 @@ async def run(config, *, package_dir, revision, spec, wheels, base_image,
     duration, compute, ceiling = reservation_quote(
         spec, config['machine_type'],
         seconds=QUALIFICATION_SECONDS if qualification_only else None)
+    extension_seconds = _max_extension_seconds(spec)
     # Campaign cap and watch stop, before any output directory, lease or
     # reservation exists; the wrapper refuses earlier with the same function.
     # The native twin is bought beside the five-owner fleet it mirrors.
@@ -2944,8 +2958,9 @@ async def run(config, *, package_dir, revision, spec, wheels, base_image,
     admit_image_trace(reviewed_jobs, image_info)
     await _blocking(_check_snapshot, frozen_source, revision)
     start = time.time()
+    lifetime = duration + extension_seconds
     parent = {'run_id': _run_id(), 'project_id': config['project_id'], 'source_sha256': source,
-              'deadline': _utc(start + duration),
+              'deadline': _utc(start + lifetime),
               'children': {}, 'phase': 'initial', 'cleanup_verified': False,
               'budget': {'ceiling_cents': ceiling, 'compute_cents': compute,
                          'non_compute_quote_cents': surcharge_cents, 'weekly_limit_cents': weekly_limit,
@@ -2961,7 +2976,7 @@ async def run(config, *, package_dir, revision, spec, wheels, base_image,
                           'source_dirty': frozen_source['dirty']}, 'spec_sha256': _digest(_json(spec)),
               'observer_qualification': observer_qualification,
               'artifact_transport': 'injected' if artifacts is not None else TRANSPORT}
-    store = artifacts or DelegatedArtifacts(config['bucket'], deadline=start + duration + 1800)
+    store = artifacts or DelegatedArtifacts(config['bucket'], deadline=start + lifetime + 1800)
     path = campaign.StateFile(out / 'state.json', store, parent['run_id'])
     await _blocking(campaign.save, path, parent)
     error = None
@@ -2986,7 +3001,7 @@ async def run(config, *, package_dir, revision, spec, wheels, base_image,
         (out / 'budget-report.json').write_bytes(_json(report))
 
         await _blocking(_record, path, parent, 'fleet')
-        fleet_state, fleet_path = await _blocking(_new_child, parent, path, 'fleet', duration)
+        fleet_state, fleet_path = await _blocking(_new_child, parent, path, 'fleet', lifetime)
         fleet_state['host_count'] = host_count
         if spec.get('native_twin') is not None:
             fleet_state['native_twin'] = True

@@ -158,6 +158,11 @@ WINDOW_TARGET_SECONDS = 4 * 3600
 WINDOW_MIN_HOURS = 2
 WINDOW_MAX_HOURS = 6
 EXPORT_RESERVE_SECONDS = 900
+# A running fair window may be extended by an operator up to this configured
+# allowance. The fleet lifetime covers reservation + allowance up front; the
+# controller's real deadline is a local deadline file that `op-window.sh
+# extend` advances after re-running the budget gate at the measured spend.
+MAX_EXTENSION_SECONDS = 1800
 # Modeled export time of one window. Each case row is bound at case end, the
 # archive keeps only what the per-cell checkpoints do not already hold, so an
 # export is proportional to the case count and the remaining upload is small.
@@ -2542,6 +2547,7 @@ def cloud_spec(selection):
         "case_deadline_seconds": 1800,
         "hard_deadline_seconds": WINDOW_MAX_HOURS * 3600,
         "export_reserve_seconds": EXPORT_RESERVE_SECONDS,
+        "max_extension_seconds": MAX_EXTENSION_SECONDS,
         "reservation_hours": WINDOW_MAX_HOURS,
         "owner_hosts": fleet["owners"],
         "continue_on_case_failure": True, "max_failed_cases": 0,
@@ -2972,6 +2978,59 @@ def admit_window_budget(spec, skip_case_ids=(), budget_value=None, watch_stop_us
             f"fair spent_usd {validated['spent_usd']:.2f} is below the "
             f"plan's cumulative estimate {required:.2f} for this window")
     return validated
+
+
+def max_extension_seconds(spec):
+    """The configured extension allowance of one fair window specification."""
+    value = spec.get("max_extension_seconds", MAX_EXTENSION_SECONDS)
+    if type(value) is not int or value < 0:
+        raise ValueError("max_extension_seconds must be a nonnegative integer")
+    return value
+
+
+def admit_window_extension(spec, skip_case_ids=(), *, budget_value=None,
+                           watch_stop_usd=None, extension_seconds=None):
+    """Re-run the fair budget gate for a live-window extension.
+
+    The measured spend is the budget document's `spent_usd`; the cap and
+    watch stop stay the reviewed values. The route is admitted at the full
+    configured extension allowance because the fleet and its units are sized
+    for reservation + allowance up front (manual_campaign and the systemd
+    units), so no later extension can exceed an unaffordable fleet.
+    """
+    validated = admit_window_budget(spec, skip_case_ids, budget_value,
+                                    watch_stop_usd)
+    allowed = max_extension_seconds(spec)
+    if allowed <= 0:
+        raise ValueError("this window has no configured extension allowance")
+    if extension_seconds is not None and (
+            type(extension_seconds) is not int or extension_seconds <= 0
+            or extension_seconds > allowed):
+        raise ValueError("requested extension exceeds the configured maximum")
+    import manual_campaign
+    machine = spec.get("machine_type", FLEET_MACHINE)
+    base_seconds = manual_campaign.reservation_seconds(spec)
+    quote_seconds = base_seconds + allowed
+    duration, compute, ceiling = manual_campaign.reservation_quote(
+        spec, machine, seconds=quote_seconds)
+    spent_cents = int(round(validated["spent_usd"] * 100))
+    cap_cents = int(round(validated["cap_usd"] * 100))
+    stop_cents = int(round(validated["watch_stop_usd"] * 100))
+    if spent_cents + ceiling > min(cap_cents, stop_cents):
+        raise ValueError(
+            f"fair campaign cap: ${spent_cents / 100:.2f} measured + "
+            f"${ceiling / 100:.2f} extended ceiling exceeds the USD "
+            f"{stop_cents / 100:.2f} stop (cap ${cap_cents / 100:.2f})")
+    return {"spent_usd": validated["spent_usd"],
+            "spent_cents": spent_cents,
+            "cap_cents": cap_cents, "stop_cents": stop_cents,
+            "base_seconds": base_seconds,
+            "max_extension_seconds": allowed,
+            "extended_duration_seconds": duration,
+            "extended_compute_cents": compute,
+            "extended_ceiling_cents": ceiling,
+            "remaining_cents": stop_cents - spent_cents - ceiling,
+            "watch_stop_usd": validated["watch_stop_usd"]}
 
 
 def admit_window(window, *, spent_cents=0, value=None):

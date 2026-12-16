@@ -239,6 +239,7 @@ def cloud_spec(selection):
         "case_deadline_seconds": 1200 if fleet["key"] == "rehearsal" else 7200,
         "hard_deadline_seconds": hours * 3600,
         "export_reserve_seconds": fair_campaign.EXPORT_RESERVE_SECONDS,
+        "max_extension_seconds": fair_campaign.MAX_EXTENSION_SECONDS,
         "reservation_hours": hours,
         "owner_hosts": fleet["owners"],
         "continue_on_case_failure": True, "max_failed_cases": 0,
