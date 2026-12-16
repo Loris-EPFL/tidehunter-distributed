@@ -2,42 +2,14 @@ name: Local KV adapter qualification
 
 on:
   push:
-    branches: [feat/nvmeof-only]
+    # Every merge to the default comparison branch tests the merge commit.
+    branches: [w4/e2a-measurement]
   pull_request:
-    types: [opened, synchronize, reopened, ready_for_review]
-    # Only run the external adapter/replay jobs when comparison code changes.
-    # The paths cover the kv-research comparison crate and its external
-    # backends (tikv, cassandra, foundationdb, industry/RESP, rocksdb,
-    # valkey_rdma and valkey_tcp), the local harness and its shared helpers,
-    # the workflow's scripts and their direct imports, and workspace build
-    # inputs. Tidehunter-only changes stay in the Rust Tests workflow.
-    paths:
-      - 'benchmarks/kv-research/**'
-      - 'experiments/kv-comparison/**'
-      - 'experiments/gcp-rdma/**'
-      - 'experiments/nvmeof/**'
-      - 'experiments/sui-checkpoint/deployment.py'
-      - 'experiments/sui-checkpoint/stage3_specs.py'
-      - 'experiments/sui-mainnet/fixture/**'
-      - 'experiments/portable_transport.py'
-      - 'experiments/read_allowance.py'
-      - 'experiments/resident_config.py'
-      - '.github/workflows/kv-comparison.yaml'
-      - '.github/scripts/install_ci_native.sh'
-      - '.github/scripts/checks.py'
-      - '.github/scripts/shard_tests.py'
-      - '.github/scripts/replay_stores_ci.py'
-      - '.github/scripts/test_replay_stores_ci.py'
-      - '.github/scripts/test_replay_ci.py'
-      - '.github/scripts/test_kernel_layout.py'
-      - '.github/scripts/distributed_mainnet_ci.py'
-      - '.github/scripts/kernel_nvme_tcp_ci.py'
-      - 'Cargo.toml'
-      - 'Cargo.lock'
-      - 'rust-toolchain.toml'
-      - '.cargo/**'
-  # GitHub runs scheduled workflows from the default branch; on a branch whose
-  # workflow file is the default, this is the nightly comparison run.
+    # `labeled` lets a Tidehunter-only PR opt in to the comparison jobs by
+    # adding the `run-comparison` label; the gate job below applies the path
+    # filter and the label override.
+    types: [opened, synchronize, reopened, ready_for_review, labeled]
+  # Nightly on the default branch (w4/e2a-measurement).
   schedule:
     - cron: '17 2 * * *'
   workflow_dispatch:
@@ -49,9 +21,14 @@ on:
 
 permissions:
   contents: read
+  pull-requests: read
 
 concurrency:
-  group: local-kv-${{ github.event.pull_request.number || github.ref }}
+  # Pull-request runs stay keyed by PR number; push runs share the ref key so a
+  # burst of merges cancels older comparison runs and keeps the latest. Adding
+  # an unrelated label must not cancel the PR's comparison run or share its
+  # group, since that event is a no-op below.
+  group: "local-kv-${{ github.event.pull_request.number || github.ref }}${{ github.event.action == 'labeled' && github.event.label.name != 'run-comparison' && '-label-noise' || '' }}"
   cancel-in-progress: true
 
 env:
@@ -59,12 +36,110 @@ env:
   CARGO_TERM_COLOR: always
   RUST_BACKTRACE: '1'
   RUST_TEST_THREADS: '1'
-  # GitHub fires schedules from the default branch's workflow copy; test the
-  # intended nightly comparison branch explicitly.
-  COMPARISON_REF: ${{ github.event_name == 'schedule' && 'w4/e2a-measurement' || github.sha }}
 
 jobs:
+  comparison-paths:
+    # A label other than run-comparison is label noise: skip the gate and all
+    # dependent comparison jobs so it cannot start a duplicate run.
+    if: github.event_name != 'pull_request' || github.event.action != 'labeled' || github.event.label.name == 'run-comparison'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      run: ${{ steps.filter.outputs.run }}
+    steps:
+      - name: Decide whether comparison jobs run
+        id: filter
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          GH_TOKEN: ${{ github.token }}
+          PR_LABELS: ${{ toJSON(github.event.pull_request.labels) }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          # The comparison path list: kv-research comparison crate and external
+          # adapters, local harness and its imported helpers/fixtures, workflow
+          # scripts and their imports, and workspace build inputs.
+          COMPARISON_PATHS: |
+            benchmarks/kv-research/**
+            experiments/kv-comparison/**
+            experiments/gcp-rdma/**
+            experiments/nvmeof/**
+            experiments/sui-checkpoint/deployment.py
+            experiments/sui-checkpoint/stage3_specs.py
+            experiments/sui-mainnet/fixture/**
+            experiments/portable_transport.py
+            experiments/read_allowance.py
+            experiments/resident_config.py
+            .github/workflows/kv-comparison.yaml
+            .github/scripts/install_ci_native.sh
+            .github/scripts/checks.py
+            .github/scripts/shard_tests.py
+            .github/scripts/replay_stores_ci.py
+            .github/scripts/test_replay_stores_ci.py
+            .github/scripts/test_replay_ci.py
+            .github/scripts/test_kernel_layout.py
+            .github/scripts/distributed_mainnet_ci.py
+            .github/scripts/kernel_nvme_tcp_ci.py
+            Cargo.toml
+            Cargo.lock
+            rust-toolchain.toml
+            .cargo/**
+        run: |
+          python3 - <<'PY'
+          import fnmatch
+          import json
+          import os
+          import urllib.request
+
+          event = os.environ["EVENT_NAME"]
+          run = True
+          if event == "pull_request":
+              raw_labels = os.environ.get("PR_LABELS", "").strip()
+              labels = json.loads(raw_labels) if raw_labels and raw_labels != "null" else []
+              labels = labels or []
+              if any(isinstance(label, dict) and label.get("name") == "run-comparison"
+                     for label in labels):
+                  print("run-comparison label present")
+              else:
+                  patterns = [line.strip() for line in os.environ["COMPARISON_PATHS"].splitlines()
+                              if line.strip()]
+                  changed = []
+                  page = 1
+                  while True:
+                      url = (f"https://api.github.com/repos/{os.environ['GITHUB_REPOSITORY']}"
+                             f"/pulls/{os.environ['PR_NUMBER']}/files?per_page=100&page={page}")
+                      request = urllib.request.Request(url, headers={
+                          "Authorization": f"Bearer {os.environ['GH_TOKEN']}",
+                          "Accept": "application/vnd.github+json",
+                          "X-GitHub-Api-Version": "2022-11-28",
+                      })
+                      with urllib.request.urlopen(request, timeout=30) as response:
+                          items = json.load(response)
+                      changed.extend(item["filename"] for item in items)
+                      if len(items) < 100:
+                          break
+                      page += 1
+
+                  def matches(path, pattern):
+                      if pattern.endswith("/**"):
+                          base = pattern[:-3].rstrip("/")
+                          return path == base or path.startswith(base + "/")
+                      return fnmatch.fnmatchcase(path, pattern)
+
+                  hits = [path for path in changed
+                          if any(matches(path, pattern) for pattern in patterns)]
+                  run = bool(hits)
+                  if hits:
+                      print("comparison paths changed:")
+                      for path in sorted(set(hits))[:20]:
+                          print(f"  {path}")
+                  else:
+                      print(f"no comparison paths changed among {len(changed)} files")
+          with open(os.environ["GITHUB_OUTPUT"], "a") as output:
+              output.write(f"run={'true' if run else 'false'}\n")
+          PY
+
   qualification:
+    needs: comparison-paths
+    if: needs.comparison-paths.outputs.run == 'true'
     runs-on: ubuntu-24.04
     # Backstop above the sum of the step caps (73 minutes); the steps bound
     # each phase, so a slow runner names the phase instead of the job.
@@ -72,7 +147,6 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ env.COMPARISON_REF }}
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@4be9e76fd7c4901c61fb841f559994984270fce7
         with:
@@ -212,6 +286,8 @@ jobs:
           retention-days: 7
 
   adapter-tests:
+    needs: comparison-paths
+    if: needs.comparison-paths.outputs.run == 'true'
     # The feature-gated crate tests split by live test name: two shards keep the
     # 12m20s test block off one step budget. Each shard lists the binary's own
     # names, so a new test is assigned without a workflow change, and the run
@@ -231,7 +307,6 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ env.COMPARISON_REF }}
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@4be9e76fd7c4901c61fb841f559994984270fce7
         with:
@@ -284,6 +359,8 @@ jobs:
             --features tikv,cassandra,foundationdb,valkey-tcp,garnet,kvrocks
 
   replay-stores:
+    needs: comparison-paths
+    if: needs.comparison-paths.outputs.run == 'true'
     # Separate setup/build budget; each qualifier finishes cleanup before the next starts.
     name: Fresh-lifecycle TiKV CQL FDB and libvalkey TCP replay
     runs-on: ubuntu-24.04
@@ -291,7 +368,6 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ env.COMPARISON_REF }}
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@4be9e76fd7c4901c61fb841f559994984270fce7
         with:
@@ -381,6 +457,8 @@ jobs:
           retention-days: 7
 
   lint-backends:
+    needs: comparison-paths
+    if: needs.comparison-paths.outputs.run == 'true'
     # Clippy `-D warnings` for every feature-gated kv-research backend. No hardware
     # runs: valkey-rdma only compiles against rdma-core headers and the pinned libvalkey.
     name: Lint feature-gated backends
@@ -391,7 +469,6 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ env.COMPARISON_REF }}
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@4be9e76fd7c4901c61fb841f559994984270fce7
         with:
