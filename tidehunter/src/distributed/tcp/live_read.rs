@@ -1453,9 +1453,6 @@ impl LiveReadCache {
         epoch: u64,
         done: &mut Vec<LiveReadDone>,
     ) -> Result<(), TcpError> {
-        if self.owner_pins.session_lost() {
-            return Err(self.owner_pins.session_lost_error());
-        }
         if self.requests.is_empty() && self.inline_pending_ids.is_empty() {
             return Ok(());
         }
@@ -1488,10 +1485,14 @@ impl LiveReadCache {
         let mut tokens = std::mem::take(&mut self.scratch);
         tokens.clear();
         tokens.extend(self.requests.keys().copied());
+        let session_lost = self.owner_pins.session_lost();
         for &token in &tokens {
             let Some(mut state) = self.requests.remove(&token) else {
                 continue;
             };
+            if session_lost && state.error.is_none() {
+                state.fail(self.owner_pins.session_lost_error());
+            }
             self.advance(client, epoch, token, &mut state);
             if state.flights == 0 && (state.error.is_some() || state.pending == 0) {
                 done.push(Self::finish(client, token, state));

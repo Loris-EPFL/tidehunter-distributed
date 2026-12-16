@@ -905,3 +905,73 @@ fn startup_prefetch_k64_attaches_64_slots_across_two_lanes_with_64_resolves() {
     pool.shutdown(Instant::now() + Duration::from_secs(2))
         .unwrap();
 }
+
+/// A lost dedicated pin session must still let `poll` and `drain` retire I/O
+/// and close the cache; the fail-stop is carried by the request error, not by
+/// failing the drain loop before it can release grants and leases.
+#[test]
+fn session_loss_poll_and_drain_retire_requests_and_close_cleanly() {
+    let first_lane = lane(4);
+    let mut broken = first_lane.client;
+    broken.broken = true;
+    let pins = Arc::new(OwnerPins::new(2, Some(broken)).unwrap());
+    let attached = (1, 2, 1, 0);
+    pins.install_test_pin(attached, [0x62; 16], fixture_location(), 1);
+    assert!(pins.attach(attached));
+    let mut caller = lane(4);
+    let _ = pins
+        .resolve(
+            &mut caller.client,
+            1,
+            2,
+            1,
+            1,
+            caller.b.address,
+            Some(0),
+            deadline(),
+        )
+        .expect_err("the broken session marks the pin set lost");
+    assert!(pins.session_lost());
+    caller.cache.set_owner_pins(Arc::clone(&pins));
+    caller.cache.set_owner_lane(0);
+    let a = caller.a;
+    let request = LiveReadRequest {
+        positions: vec![a],
+        deadline: Instant::now() + Duration::from_secs(2),
+        trace: None,
+    };
+    let token = match caller.cache.submit(&mut caller.client, 1, request) {
+        Ok(token) => token,
+        Err(_) => panic!("submit accepts one failed request for its caller"),
+    };
+    let mut done = Vec::new();
+    caller
+        .cache
+        .poll(&mut caller.client, 1, &mut done)
+        .expect("poll still harvests and completes requests after session loss");
+    let finished = done
+        .iter()
+        .find(|finished| finished.token == token)
+        .expect("the failed request completes");
+    let error = finished
+        .result
+        .as_ref()
+        .expect_err("the lost pin session fails the request");
+    assert!(
+        error.to_string().contains("session lost"),
+        "the caller receives the session-loss cause: {error}"
+    );
+    let mut drained = Vec::new();
+    caller
+        .cache
+        .drain(&mut caller.client, 1, &mut drained)
+        .expect("drain succeeds after session loss");
+    assert!(
+        caller.cache.requests.is_empty(),
+        "drain retired every request"
+    );
+    caller
+        .cache
+        .close(&mut caller.client)
+        .expect("close releases grants and leases after session loss");
+}
