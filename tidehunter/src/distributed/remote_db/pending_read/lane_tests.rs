@@ -693,6 +693,145 @@ fn a_lost_inline_batch_controller_declines_to_the_lane_without_poison() {
     );
 }
 
+/// A peer inline flight admitted on the same lane must not turn the batch's
+/// handback into a refusal: the inline-to-lane conversion is one CAS, and the
+/// lane serves the wave once the peer retires.
+#[test]
+fn inline_batch_handback_converts_atomically_while_a_peer_inline_holds_the_lane() {
+    let case = Case::new(1);
+    let parked = case.reads.bench_park_live_lane(0);
+    assert!(
+        case.reads
+            .bench_install_owner_local_leased(&case.fixture.node, case.positions[0]),
+        "the fixture installs the owner's WAL with a pooled lease"
+    );
+    assert!(
+        case.reads
+            .bench_arm_inline_short_read_loss(0, &case.positions[0]),
+        "the cached grant holds a controller lease to report lost"
+    );
+    let lane = {
+        let lanes = case.reads.lanes[0].read();
+        lanes[0].clone()
+    };
+    assert!(
+        lane.scheduling.try_admit_inline(8).is_some(),
+        "the peer admits one inline flight"
+    );
+    let peer = InlineLaneReservation(Arc::clone(&lane.scheduling));
+    let groups = vec![vec![(0usize, case.positions[0])]];
+    let mut batch = ReadBatch::new(
+        &case.reads,
+        vec![None; 1],
+        groups,
+        Instant::now() + case.reads.timeout(),
+    )
+    .unwrap();
+    batch.dispatch(&case.reads).unwrap();
+    assert!(
+        !batch.inline_waves.is_empty(),
+        "the batch starts on the caller inline route"
+    );
+    let mut converted = false;
+    for _ in 0..1000 {
+        batch.drive_inline_waves();
+        if lane.scheduling.inline_count() == 1 {
+            converted = true;
+            break;
+        }
+        std::thread::yield_now();
+    }
+    assert!(
+        converted,
+        "the wave converts its inline reservation into lane work"
+    );
+    drop(peer);
+    drop(parked);
+    while !batch.complete() {
+        batch.finish_one().unwrap();
+    }
+    assert_eq!(batch.values[0], Some(case.frames[0].clone()));
+    assert!(
+        !case.reads.failed(),
+        "an atomic handback under peer inline contention must not poison the authority"
+    );
+}
+
+/// Once a wave is handed back, its flight is no longer inline-only: a lane
+/// caller of the same position coalesces onto the handed-back flight instead
+/// of starting a duplicate owner read.
+#[test]
+fn a_handed_back_inline_batch_flight_coalesces_with_a_lane_caller() {
+    let case = Case::new(1);
+    let parked = case.reads.bench_park_live_lane(0);
+    assert!(
+        case.reads
+            .bench_install_owner_local_leased(&case.fixture.node, case.positions[0]),
+        "the fixture installs the owner's WAL with a pooled lease"
+    );
+    assert!(
+        case.reads
+            .bench_arm_inline_short_read_loss(0, &case.positions[0]),
+        "the cached grant holds a controller lease to report lost"
+    );
+    let groups = vec![vec![(0usize, case.positions[0])]];
+    let mut batch = ReadBatch::new(
+        &case.reads,
+        vec![None; 1],
+        groups,
+        Instant::now() + case.reads.timeout(),
+    )
+    .unwrap();
+    batch.dispatch(&case.reads).unwrap();
+    assert!(
+        !batch.inline_waves.is_empty(),
+        "the batch starts on the caller inline route"
+    );
+    let flight = Arc::clone(
+        &batch.inline_waves[0]
+            .request
+            .as_ref()
+            .expect("active inline wave")
+            .flight,
+    );
+    let mut handed_back = false;
+    for _ in 0..1000 {
+        batch.drive_inline_waves();
+        if case.reads.state.flights[0]
+            .find(0, &case.positions[0], true)
+            .is_some()
+        {
+            handed_back = true;
+            break;
+        }
+        std::thread::yield_now();
+    }
+    assert!(
+        handed_back,
+        "a handed-back flight must be visible to lane-route coalescing"
+    );
+    let coalesced = case
+        .reads
+        .submit_positions(0, &[case.positions[0]], None)
+        .expect("a lane caller joins the handed-back flight");
+    assert!(
+        Arc::ptr_eq(&coalesced.parts[0].0, &flight),
+        "the lane caller shares the handed-back flight rather than opening a duplicate"
+    );
+    assert_eq!(
+        case.reads.state.coalesced_members.load(Ordering::Relaxed),
+        1,
+        "the lane caller coalesces onto the handed-back flight"
+    );
+    drop(coalesced);
+    drop(parked);
+    while !batch.complete() {
+        batch.finish_one().unwrap();
+    }
+    assert_eq!(batch.values[0], Some(case.frames[0].clone()));
+    assert!(!case.reads.failed());
+}
+
 /// With the lane token held by a peer, the same batch hands off to the lane
 /// inbox with no timed wait and the lane worker completes it.
 #[test]

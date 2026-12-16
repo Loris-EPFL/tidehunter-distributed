@@ -238,7 +238,8 @@ impl ReadService {
             node,
             positions: smallvec::smallvec![*position],
             slot,
-            inline: true,
+            inline: AtomicBool::new(true),
+            inline_handback: AtomicBool::new(false),
             completion: FlightCompletion::new(),
             // The cache owns the deadline; this mirror reports it to waiters.
             io_deadline: IoDeadline::with(Some(io_deadline)),

@@ -93,7 +93,6 @@ pub(crate) fn signal_eventfd(fd: RawFd) -> io::Result<()> {
     Err(io::ErrorKind::Interrupted.into())
 }
 
-
 /// Wait until `fd` reports `POLLIN`, or `timeout` elapses.
 ///
 /// `Ok(true)` means `POLLIN` was reported and the wake counter can be read;

@@ -290,7 +290,7 @@ impl FlightRegistry {
         // dead one, which the position compare rejects.
         let outcome = self.index.find(fingerprint, |local| {
             let flight = self.flights[local].load().upgrade()?;
-            if flight.node != node || (lane_only && flight.inline) {
+            if flight.node != node || (lane_only && flight.inline.load(Ordering::Acquire)) {
                 return None;
             }
             let member = flight
@@ -817,6 +817,9 @@ struct InlineBatchWave {
     fd: Option<RawFd>,
     waker: Option<RawFd>,
     counters: Option<Arc<LiveNvmeCounters>>,
+    /// Set when a handed-back request could not enter a full lane inbox and
+    /// must be retried without completing its flight.
+    handback_pending: bool,
 }
 
 impl InlineBatchWave {
@@ -825,6 +828,12 @@ impl InlineBatchWave {
     }
 
     fn drive(&mut self) {
+        if self.handback_pending {
+            if let Some(request) = self.request.take() {
+                self.offer_handback(request);
+            }
+            return;
+        }
         let Some(handle) = self.handle.as_ref() else {
             return;
         };
@@ -873,37 +882,79 @@ impl InlineBatchWave {
     /// the already-admitted wave to the lane actor so it reconnects/resolves
     /// and serves the same flight instead of poisoning the read authority.
     fn hand_back_to_lane(&mut self, mut request: Request) {
+        let Some(scheduling) = request._lane_credit.work.as_ref() else {
+            Self::complete_handback_error(request, "inline batch fallback has no lane admission");
+            return;
+        };
+        // One CAS converts this inline reservation into lane-work admission.
+        // Releasing inline first and admitting lane work second left a window
+        // in which a peer inline flight could refuse the handback.
+        if !scheduling.swap_inline_for_lane_work() {
+            Self::complete_handback_error(request, "read lane closed during inline batch fallback");
+            return;
+        }
+        request._lane_credit.inline = false;
+        request.io_deadline = None;
+        request.flight.io_deadline.store(None);
+        // The flight now belongs to the lane route: lane callers may coalesce
+        // onto it, and its completion no longer gets the inline decline
+        // exemption.
+        request.flight.inline.store(false, Ordering::Release);
+        request
+            .flight
+            .inline_handback
+            .store(false, Ordering::Release);
+        self.offer_handback(request);
+    }
+
+    fn offer_handback(&mut self, request: Request) {
         let node = request.flight.node;
-        // Convert the inline admission into lane-work admission on the same
-        // lane: release the inline reservation, then claim the lane-work pair.
-        if let Some(scheduling) = request._lane_credit.work.as_ref() {
-            scheduling.release_inline();
-        }
-        match self.lane.scheduling.try_admit_lane_work() {
-            LaneWork::Admitted => {
-                request._lane_credit.inline = false;
-                request.io_deadline = None;
-                request.flight.io_deadline.store(None);
-                if let Some(returned) = self.lane.inbox.offer(request, &self.state, node) {
-                    // Inbox full: publish a typed non-poisoning decline so the
-                    // caller sees the unavailable route, and release its slot.
-                    returned.complete_nvme(Err(LocalDbError::with_kind(
-                        std::io::ErrorKind::ConnectionAborted,
-                        "lane inbox full during inline batch fallback",
-                    )));
-                }
+        match self.lane.inbox.offer_handback(request, &self.state, node) {
+            HandbackOffer::Sent => {
+                self.handback_pending = false;
+                self.fd = None;
+                self.waker = None;
             }
-            _ => {
-                // Lane closed or contended by another inline flight: retire
-                // the flight without poisoning and release the credit.
-                request._lane_credit.work = None;
-                request._lane_credit.inline = false;
-                request.complete_nvme(Err(LocalDbError::with_kind(
-                    std::io::ErrorKind::ConnectionAborted,
-                    "inline batch fallback declined by lane",
-                )));
+            HandbackOffer::Full(request) => {
+                // The inbox is transiently full. Keep the lane-work credit
+                // and retry from `drive` without completing the flight.
+                self.request = Some(request);
+                self.handback_pending = true;
+                self.fd = None;
+                self.waker = None;
+            }
+            HandbackOffer::Closed(request) => {
+                self.handback_pending = false;
+                self.fd = None;
+                self.waker = None;
+                Self::complete_handback_error(
+                    request,
+                    "live read lane closed during inline batch fallback",
+                );
+            }
+            HandbackOffer::Disconnected(request) => {
+                self.handback_pending = false;
+                self.fd = None;
+                self.waker = None;
+                Self::complete_handback_error(
+                    request,
+                    "live read worker stopped during inline batch fallback",
+                );
             }
         }
+    }
+
+    fn complete_handback_error(request: Request, message: &'static str) {
+        // A decline that never enters the lane keeps the inline route's
+        // non-poisoning ConnectionAborted contract.
+        request
+            .flight
+            .inline_handback
+            .store(true, Ordering::Release);
+        request.complete_nvme(Err(LocalDbError::with_kind(
+            std::io::ErrorKind::ConnectionAborted,
+            message,
+        )));
     }
 }
 
@@ -925,7 +976,16 @@ impl Drop for InlineBatchWave {
         };
         let completion = match stored.flatten() {
             Some(Ok(records)) => Ok(records),
-            Some(Err(error)) => Err(transport_error(error)),
+            Some(Err(error)) => {
+                let mapped = transport_error(error);
+                if mapped.kind() == std::io::ErrorKind::ConnectionAborted {
+                    request
+                        .flight
+                        .inline_handback
+                        .store(true, Ordering::Release);
+                }
+                Err(mapped)
+            }
             None => Err(LocalDbError::with_kind(
                 std::io::ErrorKind::TimedOut,
                 "remote read I/O deadline expired",
@@ -1065,7 +1125,8 @@ fn try_submit_inline_batch(
             node,
             positions: SmallVec::from_slice(positions),
             slot,
-            inline: true,
+            inline: AtomicBool::new(true),
+            inline_handback: AtomicBool::new(false),
             completion: FlightCompletion::new(),
             io_deadline: IoDeadline::with(Some(io_deadline)),
             _credit: credit.clone(),
@@ -1134,6 +1195,7 @@ fn try_submit_inline_batch(
             fd,
             waker,
             counters,
+            handback_pending: false,
         };
         return Ok(Some((read_request, wave)));
     }
@@ -1592,6 +1654,43 @@ impl LaneScheduling {
         LaneWork::Refused
     }
 
+    /// Atomically convert this caller's admitted inline flight into lane-work
+    /// admission. The single compare-and-exchange removes its inline
+    /// reservation and adds its lane-work reservation even when other inline
+    /// flights still hold the lane, so a concurrent inline admission cannot
+    /// turn a handback into a refusal.
+    fn swap_inline_for_lane_work(&self) -> bool {
+        loop {
+            // Acquire: observe close and earlier admissions before swapping.
+            let state = self.state.load(Ordering::Acquire);
+            if state & Self::CLOSED != 0 {
+                return false;
+            }
+            let inline = state & Self::INLINE_MASK;
+            if inline == 0 {
+                return false;
+            }
+            let Some(next) = state
+                .checked_sub(1)
+                .and_then(|state| state.checked_add(Self::WORK_STEP))
+            else {
+                return false;
+            };
+            // AcqRel: publish lane work and observe the previous inline count.
+            if self
+                .state
+                .compare_exchange_weak(state, next, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+            {
+                if inline == 1 {
+                    let _gate = self.inline_gate.lock();
+                    self.inline_retired.notify_all();
+                }
+                return true;
+            }
+        }
+    }
+
     fn release_lane_work(&self) {
         // Release: pair with the Acquire load of the next admission.
         self.state.fetch_sub(Self::WORK_STEP, Ordering::Release);
@@ -1748,7 +1847,8 @@ impl Request {
         if let Err(error) = &result
             && error.kind() != std::io::ErrorKind::TimedOut
             && !member_read_is_retired(error)
-            && !(self.flight.inline && error.kind() == std::io::ErrorKind::ConnectionAborted)
+            && !(self.flight.inline_handback.load(Ordering::Acquire)
+                && error.kind() == std::io::ErrorKind::ConnectionAborted)
         {
             // A retired member is the one retryable read class: the value path
             // re-resolves it once (`hybrid::read::retry_once`). It must reach
@@ -1804,11 +1904,14 @@ struct ReadFlight {
     /// the common one-member flight allocates nothing for its positions.
     positions: SmallVec<[VersionPosition; 1]>,
     slot: usize,
-    /// Set for a flight the caller runs on its own borrowed lane. Lane work
-    /// must never coalesce onto one: the inline route answers a verified
-    /// controller loss by declining to the lane, an answer only its producer
-    /// can act on.
-    inline: bool,
+    /// Set for a flight the caller runs on its own borrowed lane until an
+    /// inline-batch handback transfers the flight to lane work. Lane work
+    /// must never coalesce onto one while it remains caller-driven.
+    inline: AtomicBool,
+    /// Set only when an inline handback is completed without entering the
+    /// lane: its `ConnectionAborted` is the inline decline contract, not a
+    /// lane-route failure that poisons the authority.
+    inline_handback: AtomicBool,
     completion: FlightCompletion,
     /// Deadline of the outstanding transport I/O, set by the transport at
     /// submission; `None` before submission. Waiting callers time out only
@@ -1951,6 +2054,17 @@ struct LaneInbox {
     depth: Arc<AtomicUsize>,
     waker: live_lane::LaneWaker,
 }
+
+/// Outcome of a handback offer. Closed, disconnected and full inboxes return
+/// the request without completing it, so the handback caller chooses a
+/// non-poisoning completion or retries instead of letting `offer` publish a
+/// poison-class failure.
+enum HandbackOffer {
+    Sent,
+    Full(Request),
+    Closed(Request),
+    Disconnected(Request),
+}
 impl LaneInbox {
     /// Hand `request` to the lane without blocking. Returns the request when
     /// the inbox is full; returns nothing when the lane took it or failed it
@@ -2018,6 +2132,61 @@ impl LaneInbox {
             // `Drain` and the reactor's own `EvictRetirement` never pass
             // through it.
             Err(_) => None,
+        }
+    }
+
+    /// Hand a request back from an inline batch without the poison-class
+    /// failure `offer` publishes for a closed or disconnected worker. The
+    /// caller re-offers `Full` and completes `Closed`/`Disconnected` with its
+    /// non-poisoning decline contract.
+    fn offer_handback(&self, request: Request, state: &State, node: usize) -> HandbackOffer {
+        let previous = self.depth.fetch_add(1, Ordering::Relaxed);
+        if previous & live_lane::LANE_CLOSED != 0 {
+            self.depth.fetch_sub(1, Ordering::Relaxed);
+            return HandbackOffer::Closed(request);
+        }
+        let depth = previous + 1;
+        match self.sender.try_send(LiveLaneCommand::Request(request)) {
+            Ok(()) => {
+                if let Some(waker) = self.waker.get()
+                    && let Err(error) = waker.wake()
+                {
+                    super::record_first_failure(
+                        &state.first_failure,
+                        None,
+                        None,
+                        "live_lane_wake",
+                        &error,
+                    );
+                    state.poison();
+                }
+                state
+                    .diagnostics
+                    .live_lane_depth_max
+                    .fetch_max(depth as u64, Ordering::Relaxed);
+                state.owner_diagnostics[node]
+                    .1
+                    .live_lane_depth_max
+                    .fetch_max(depth as u64, Ordering::Relaxed);
+                HandbackOffer::Sent
+            }
+            Err(mpsc::TrySendError::Full(LiveLaneCommand::Request(request))) => {
+                self.depth.fetch_sub(1, Ordering::Relaxed);
+                state
+                    .diagnostics
+                    .live_lane_full
+                    .fetch_add(1, Ordering::Relaxed);
+                state.owner_diagnostics[node]
+                    .1
+                    .live_lane_full
+                    .fetch_add(1, Ordering::Relaxed);
+                HandbackOffer::Full(request)
+            }
+            Err(mpsc::TrySendError::Disconnected(LiveLaneCommand::Request(request))) => {
+                self.depth.fetch_sub(1, Ordering::Relaxed);
+                HandbackOffer::Disconnected(request)
+            }
+            Err(_) => unreachable!("offer_handback sends only Request commands"),
         }
     }
 }
@@ -3564,7 +3733,8 @@ impl ReadService {
                 node,
                 positions: SmallVec::from_slice(&missing),
                 slot,
-                inline: false,
+                inline: AtomicBool::new(false),
+                inline_handback: AtomicBool::new(false),
                 completion: FlightCompletion::new(),
                 io_deadline: IoDeadline::new(),
                 _credit: credit.clone(),
