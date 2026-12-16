@@ -76,7 +76,9 @@ class NextFleetCampaignTest(unittest.TestCase):
         self.assertEqual(w2["selection"], campaign.W2)
         self.assertEqual(w2["epoch"], 1287)
         self.assertEqual(w2["owners_per_database"], 5)
-        self.assertEqual(w2["databases"], ["live/store/perpetual", "live/checkpoints"])
+        self.assertEqual(w2["databases"], [
+            "live/store/perpetual", "live/checkpoints",
+            "live/store/epoch_1287", "live/store/epoch_1288"])
         prices = {}
         for selection in (campaign.W1, campaign.W3, campaign.W2):
             spec = campaign.cloud_spec(selection)
