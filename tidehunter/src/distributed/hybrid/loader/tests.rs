@@ -26,7 +26,7 @@ fn frontier_is_the_minimum_of_durable_applied_and_latch() {
         v(2, 3),
     );
 
-    let held = latches.pin(v(2, 1));
+    let held = latches.pin(v(2, 1), 0);
     assert_eq!(
         compose_last_processed(durable.get(), applied.get(), latches.min_held()),
         v(2, 1),
@@ -41,7 +41,7 @@ fn frontier_is_the_minimum_of_durable_applied_and_latch() {
 #[test]
 fn a_latch_at_none_still_clamps_and_release_restores() {
     let latches = CutLatches::new();
-    let held = latches.pin(<BatchVersion as IndexCut>::NONE);
+    let held = latches.pin(<BatchVersion as IndexCut>::NONE, 0);
     assert_eq!(latches.min_held(), Some(<BatchVersion as IndexCut>::NONE));
     assert_eq!(
         compose_last_processed(v(3, 9), v(3, 9), latches.min_held()),
@@ -72,7 +72,7 @@ fn releasing_the_last_latch_never_exposes_a_none_minimum() {
         })
     };
     for _ in 0..20_000 {
-        drop(latches.pin(v(1, 5)));
+        drop(latches.pin(v(1, 5), 0));
     }
     stop.store(true, Ordering::Release);
     reader.join().expect("reader");
@@ -85,9 +85,9 @@ fn releasing_the_last_latch_never_exposes_a_none_minimum() {
 fn the_no_latch_sentinel_is_distinct_from_a_latch_at_none() {
     let latches = CutLatches::new();
     assert_eq!(latches.min_held(), None);
-    let none = latches.pin(<BatchVersion as IndexCut>::NONE);
+    let none = latches.pin(<BatchVersion as IndexCut>::NONE, 0);
     assert_eq!(latches.min_held(), Some(<BatchVersion as IndexCut>::NONE));
-    let real = latches.pin(v(1, 5));
+    let real = latches.pin(v(1, 5), 0);
     drop(none);
     assert_eq!(latches.min_held(), Some(v(1, 5)));
     drop(real);

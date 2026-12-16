@@ -3326,6 +3326,13 @@ impl<P: IndexPosition> LargeTableEntry<P> {
         // Now that flush is complete, commit pending_last_processed.
         let pending_last_processed = self.commit_pending_last_processed();
         if self.data.same_shared(&original_index) {
+            // Release the flush command's reference before `clear_after_flush`:
+            // `ArcCow::make_mut` clones the whole cell table while a second
+            // owner exists, and this branch is about to discard the processed
+            // entries anyway. Keeping the reference would copy every entry of
+            // a large cell on the flusher thread for no result, a transient
+            // allocation whose size is the cell's entire index.
+            drop(original_index);
             self.clear_after_flush(new_levels, pending_last_processed, true);
         } else {
             self.data
