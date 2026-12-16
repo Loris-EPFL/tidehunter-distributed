@@ -32,6 +32,7 @@ fn sampler_computes_mean_and_max_and_stops_with_the_phase() {
                     leased_packed_page_deferral_ns: 0,
                     leased_packed_page_overlap_waits: 0,
                     leased_packed_page_overlap_wait_ns: 0,
+                    ..OccupancySnapshot::default()
                 });
             }
             let _ = signal.try_send(());
@@ -45,6 +46,7 @@ fn sampler_computes_mean_and_max_and_stops_with_the_phase() {
                 leased_packed_page_deferral_ns: 0,
                 leased_packed_page_overlap_waits: 0,
                 leased_packed_page_overlap_wait_ns: 0,
+                ..OccupancySnapshot::default()
             })
         },
         Duration::ZERO,
@@ -101,6 +103,7 @@ fn dropping_the_sampler_stops_the_thread() {
                 leased_packed_page_deferral_ns: 0,
                 leased_packed_page_overlap_waits: 0,
                 leased_packed_page_overlap_wait_ns: 0,
+                ..OccupancySnapshot::default()
             })
         },
         Duration::from_millis(1),
@@ -131,6 +134,7 @@ fn read_only_row_reports_zero_occupancy() {
         leased_packed_page_deferral_ns: 0,
         leased_packed_page_overlap_waits: 0,
         leased_packed_page_overlap_wait_ns: 0,
+        ..OccupancySnapshot::default()
     };
     let summary = OccupancySummary::from_snapshots(baseline, baseline, 0);
     assert_eq!(
@@ -182,5 +186,47 @@ fn packed_page_wait_counters_are_row_deltas() {
     assert_eq!(
         summary.leased_packed_page_overlap_wait_ns, 400,
         "W3 total ns is the baseline-to-final delta"
+    );
+}
+
+#[test]
+fn read_inline_fallback_counters_are_row_deltas_and_sum() {
+    let baseline = OccupancySnapshot {
+        read_inline_fallback_drain: 1,
+        read_inline_fallback_busy: 2,
+        read_inline_fallback_ring: 3,
+        read_inline_fallback_grant: 4,
+        read_inline_fallback_credit: 5,
+        read_inline_fallback_paused: 6,
+        read_inline_fallback_coalesced: 7,
+        ..OccupancySnapshot::default()
+    };
+    let final_snapshot = OccupancySnapshot {
+        read_inline_fallback_drain: 2,
+        read_inline_fallback_busy: 4,
+        read_inline_fallback_ring: 3,
+        read_inline_fallback_grant: 9,
+        read_inline_fallback_credit: 5,
+        read_inline_fallback_paused: 8,
+        read_inline_fallback_coalesced: 7,
+        ..OccupancySnapshot::default()
+    };
+    let summary = OccupancySummary::from_snapshots(baseline, final_snapshot, 0);
+    assert_eq!(summary.read_inline_fallback_drain, 1, "drain fallback delta");
+    assert_eq!(summary.read_inline_fallback_busy, 2, "busy fallback delta");
+    assert_eq!(summary.read_inline_fallback_ring, 0, "ring fallback delta");
+    assert_eq!(summary.read_inline_fallback_grant, 5, "grant fallback delta");
+    assert_eq!(summary.read_inline_fallback_credit, 0, "credit fallback delta");
+    assert_eq!(
+        summary.read_inline_fallback_paused, 2,
+        "paused fallback delta"
+    );
+    assert_eq!(
+        summary.read_inline_fallback_coalesced, 0,
+        "coalesced fallback delta"
+    );
+    assert_eq!(
+        summary.read_inline_fallbacks, 10,
+        "the total is the sum of the seven per-reason deltas"
     );
 }

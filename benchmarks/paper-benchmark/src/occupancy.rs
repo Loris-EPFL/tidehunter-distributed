@@ -36,6 +36,21 @@ pub struct OccupancySnapshot {
     pub leased_packed_page_overlap_waits: u64,
     /// Summed append-to-covering-flush delay of those blocked frames, in ns.
     pub leased_packed_page_overlap_wait_ns: u64,
+    /// Caller-inline reads that fell back to the lane because live drains were pending.
+    pub read_inline_fallback_drain: u64,
+    /// Caller-inline reads that fell back because every lane was in a control turn.
+    pub read_inline_fallback_busy: u64,
+    /// Caller-inline reads that fell back because the inline ring or cache was unavailable.
+    pub read_inline_fallback_ring: u64,
+    /// Caller-inline reads that fell back because no cached grant was ready
+    /// (including a lost cached controller).
+    pub read_inline_fallback_grant: u64,
+    /// Caller-inline reads that fell back because flight admission credit was exhausted.
+    pub read_inline_fallback_credit: u64,
+    /// Caller-inline reads that fell back because admission was paused.
+    pub read_inline_fallback_paused: u64,
+    /// Caller-inline reads that joined an existing coalesced flight.
+    pub read_inline_fallback_coalesced: u64,
 }
 
 /// Occupancy of one measured row.
@@ -55,6 +70,22 @@ pub struct OccupancySummary {
     pub leased_packed_page_overlap_waits: u64,
     /// Total packed-page overlap wait time in ns (W3).
     pub leased_packed_page_overlap_wait_ns: u64,
+    /// Row delta of caller-inline reads that fell back because drains were pending.
+    pub read_inline_fallback_drain: u64,
+    /// Row delta of caller-inline reads that fell back because lanes were busy.
+    pub read_inline_fallback_busy: u64,
+    /// Row delta of caller-inline reads that fell back because the ring was unavailable.
+    pub read_inline_fallback_ring: u64,
+    /// Row delta of caller-inline reads that fell back for lack of a cached grant.
+    pub read_inline_fallback_grant: u64,
+    /// Row delta of caller-inline reads that fell back for lack of credit.
+    pub read_inline_fallback_credit: u64,
+    /// Row delta of caller-inline reads that fell back because admission was paused.
+    pub read_inline_fallback_paused: u64,
+    /// Row delta of caller-inline reads that joined a coalesced flight.
+    pub read_inline_fallback_coalesced: u64,
+    /// Sum of all caller-inline fallback deltas in the row.
+    pub read_inline_fallbacks: u64,
 }
 
 impl OccupancySummary {
@@ -104,6 +135,62 @@ impl OccupancySummary {
                 final_snapshot.leased_packed_page_overlap_wait_ns,
                 baseline.leased_packed_page_overlap_wait_ns,
             ),
+            read_inline_fallback_drain: packed_delta(
+                final_snapshot.read_inline_fallback_drain,
+                baseline.read_inline_fallback_drain,
+            ),
+            read_inline_fallback_busy: packed_delta(
+                final_snapshot.read_inline_fallback_busy,
+                baseline.read_inline_fallback_busy,
+            ),
+            read_inline_fallback_ring: packed_delta(
+                final_snapshot.read_inline_fallback_ring,
+                baseline.read_inline_fallback_ring,
+            ),
+            read_inline_fallback_grant: packed_delta(
+                final_snapshot.read_inline_fallback_grant,
+                baseline.read_inline_fallback_grant,
+            ),
+            read_inline_fallback_credit: packed_delta(
+                final_snapshot.read_inline_fallback_credit,
+                baseline.read_inline_fallback_credit,
+            ),
+            read_inline_fallback_paused: packed_delta(
+                final_snapshot.read_inline_fallback_paused,
+                baseline.read_inline_fallback_paused,
+            ),
+            read_inline_fallback_coalesced: packed_delta(
+                final_snapshot.read_inline_fallback_coalesced,
+                baseline.read_inline_fallback_coalesced,
+            ),
+            read_inline_fallbacks: packed_delta(
+                final_snapshot.read_inline_fallback_drain,
+                baseline.read_inline_fallback_drain,
+            )
+            .saturating_add(packed_delta(
+                final_snapshot.read_inline_fallback_busy,
+                baseline.read_inline_fallback_busy,
+            ))
+            .saturating_add(packed_delta(
+                final_snapshot.read_inline_fallback_ring,
+                baseline.read_inline_fallback_ring,
+            ))
+            .saturating_add(packed_delta(
+                final_snapshot.read_inline_fallback_grant,
+                baseline.read_inline_fallback_grant,
+            ))
+            .saturating_add(packed_delta(
+                final_snapshot.read_inline_fallback_credit,
+                baseline.read_inline_fallback_credit,
+            ))
+            .saturating_add(packed_delta(
+                final_snapshot.read_inline_fallback_paused,
+                baseline.read_inline_fallback_paused,
+            ))
+            .saturating_add(packed_delta(
+                final_snapshot.read_inline_fallback_coalesced,
+                baseline.read_inline_fallback_coalesced,
+            )),
         }
     }
 }

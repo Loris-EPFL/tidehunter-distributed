@@ -176,6 +176,14 @@ fn phase_report_records_batch_sizes_rates_and_native_label() {
         leased_packed_page_deferral_ns: 1_250,
         leased_packed_page_overlap_waits: 3,
         leased_packed_page_overlap_wait_ns: 640,
+        read_inline_fallback_drain: 1,
+        read_inline_fallback_busy: 2,
+        read_inline_fallback_ring: 3,
+        read_inline_fallback_grant: 4,
+        read_inline_fallback_credit: 5,
+        read_inline_fallback_paused: 6,
+        read_inline_fallback_coalesced: 7,
+        read_inline_fallbacks: 28,
     };
     let report = PhaseReport {
         phase: "mixed",
@@ -216,6 +224,14 @@ fn phase_report_records_batch_sizes_rates_and_native_label() {
         "leased_packed_page_deferral_ns=1250",
         "leased_packed_page_overlap_waits=3",
         "leased_packed_page_overlap_wait_ns=640",
+        "read_inline_fallback_drain=1",
+        "read_inline_fallback_busy=2",
+        "read_inline_fallback_ring=3",
+        "read_inline_fallback_grant=4",
+        "read_inline_fallback_credit=5",
+        "read_inline_fallback_paused=6",
+        "read_inline_fallback_coalesced=7",
+        "read_inline_fallbacks=28",
     ] {
         assert!(line.contains(field), "missing {field} in {line}");
     }
