@@ -330,6 +330,42 @@ fn data_break_rewrites_only_the_unadopted_suffix() {
     }
 }
 
+/// A Session resume on a kept queue must not settle the zero-length skip
+/// marker: its own CQE is still owed, and only a rewritten queue may settle a
+/// flight whose CQE died with the detached queue.
+#[test]
+fn kept_queue_resume_leaves_the_skip_marker_owed_its_cqe() {
+    let fixture = Fixture::new(DurabilityTier::Native, 64 * 1024);
+    let mut client = resumed_writer(&fixture);
+    client.leased_test_hold_completions(&[]);
+    client.leased_test_timeout_write();
+    let error = client
+        .write_leased_skip()
+        .expect_err("the timed-out skip marker fails with an unknown outcome");
+    assert!(
+        error.to_string().contains("unknown"),
+        "the failure must name the unknown write: {error}"
+    );
+    assert!(
+        counters(&fixture).resume_attempts >= 1,
+        "the expired marker took a Session resume"
+    );
+    let slot = client
+        .live_leased
+        .slots
+        .front()
+        .expect("the skip slot remains in the kept queue");
+    assert_eq!(slot.frame_len, 0, "the slot is the zero-length skip marker");
+    assert!(
+        !slot.completed,
+        "a kept queue must wait for the skip marker's own CQE"
+    );
+    let mut failed = client
+        .take_failed_live_writer()
+        .expect("the failed writer is detached for drain");
+    failed.drain_failed().unwrap();
+}
+
 /// A data break settles the flights the owner had already adopted even when
 /// their CQEs were never harvested and no declaration exchange is needed. The
 /// old queue is gone, so nothing else can ever complete them, and the release
