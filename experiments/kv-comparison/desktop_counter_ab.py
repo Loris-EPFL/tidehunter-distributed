@@ -290,8 +290,8 @@ class LocalHarnessController:
         if job.get("owner_wal_file_bytes") is not None:
             prep["owner_wal_file_bytes"] = job["owner_wal_file_bytes"]
         prep_path = run_root / "prepare.json"
-        self.ppr.dump(prep_path, prep)
-        self.ppr.run([self.owner_binary, "--prepare-external-case", prep_path,
+        self.proof.dump(prep_path, prep)
+        self.proof.run([self.owner_binary, "--prepare-external-case", prep_path,
                       "--output", prepared], timeout=180, log=log)
         remote = json.loads((prepared / "remote.json").read_text())
         remote_text = (prepared / "remote.yaml").read_text()
