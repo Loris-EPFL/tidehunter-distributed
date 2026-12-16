@@ -3114,6 +3114,8 @@ async def run(config, *, package_dir, revision, spec, wheels, base_image,
         await _blocking(_record, path, parent, 'fleet')
         fleet_state, fleet_path = await _blocking(_new_child, parent, path, 'fleet', lifetime)
         fleet_state['host_count'] = host_count
+        fleet_state['export_reserve_seconds'] = spec.get(
+            'export_reserve_seconds', EXPORT_RESERVE_SECONDS)
         if spec.get('native_twin') is not None:
             fleet_state['native_twin'] = True
         if rehearsal is not None:
