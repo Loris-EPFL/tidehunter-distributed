@@ -212,11 +212,20 @@ fn read_inline_fallback_counters_are_row_deltas_and_sum() {
         ..OccupancySnapshot::default()
     };
     let summary = OccupancySummary::from_snapshots(baseline, final_snapshot, 0);
-    assert_eq!(summary.read_inline_fallback_drain, 1, "drain fallback delta");
+    assert_eq!(
+        summary.read_inline_fallback_drain, 1,
+        "drain fallback delta"
+    );
     assert_eq!(summary.read_inline_fallback_busy, 2, "busy fallback delta");
     assert_eq!(summary.read_inline_fallback_ring, 0, "ring fallback delta");
-    assert_eq!(summary.read_inline_fallback_grant, 5, "grant fallback delta");
-    assert_eq!(summary.read_inline_fallback_credit, 0, "credit fallback delta");
+    assert_eq!(
+        summary.read_inline_fallback_grant, 5,
+        "grant fallback delta"
+    );
+    assert_eq!(
+        summary.read_inline_fallback_credit, 0,
+        "credit fallback delta"
+    );
     assert_eq!(
         summary.read_inline_fallback_paused, 2,
         "paused fallback delta"

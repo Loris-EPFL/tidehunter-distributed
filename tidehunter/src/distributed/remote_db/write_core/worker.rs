@@ -813,8 +813,7 @@ impl ClientWorker {
                                 // A ready frame is waiting on this adoption;
                                 // park on the control exchange's reply or a
                                 // worker wake instead of a polling timer.
-                                let waited =
-                                    client.wait_session_reply_or_wake(worker_wake_fd);
+                                let waited = client.wait_session_reply_or_wake(worker_wake_fd);
                                 worker_queue.unpark();
                                 if let Err(error) = waited {
                                     client.record_live_write_error();
