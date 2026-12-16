@@ -646,3 +646,262 @@ fn startup_prefetch_preopens_both_namespaces_without_ready_slots() {
     pool.shutdown(Instant::now() + Duration::from_secs(1))
         .unwrap();
 }
+
+/// A dedicated pin session that breaks while a lane slot still references one
+/// of its pins has already had that pin released by the owner. The resolve
+/// must fail stop instead of serving the cached entry or replacing the
+/// session under an attached slot.
+#[test]
+fn dedicated_pin_session_loss_with_attached_slot_fails_stop() {
+    let first_lane = lane(4);
+    let mut broken = first_lane.client;
+    broken.broken = true;
+    let pins = Arc::new(OwnerPins::new(2, Some(broken)).unwrap());
+    let attached = (1, 2, 1, 0);
+    pins.install_test_pin(attached, [0x61; 16], fixture_location(), 1);
+    assert!(pins.attach(attached));
+    let mut caller = lane(4);
+    let error = pins
+        .resolve(
+            &mut caller.client,
+            1,
+            2,
+            1,
+            1,
+            caller.b.address,
+            Some(0),
+            deadline(),
+        )
+        .expect_err("the closed session's pin is no longer valid");
+    assert_ne!(
+        error.kind(),
+        std::io::ErrorKind::TimedOut,
+        "a broken session with an attached slot is not a timeout: {error}"
+    );
+    assert!(
+        pins.session_lost(),
+        "the lost dedicated pin session stops the read authority"
+    );
+    let again = pins
+        .resolve(
+            &mut caller.client,
+            1,
+            2,
+            1,
+            0,
+            caller.a.address,
+            Some(0),
+            deadline(),
+        )
+        .expect_err("the old-session hit must not be served");
+    assert!(
+        again.to_string().contains("session lost"),
+        "the failed-stop reason names the lost session: {again}"
+    );
+}
+
+/// Detaching one slot while another slot still references the pin leaves the
+/// pin non-evictable. The episode flag must remain set and the release eventfd
+/// must stay quiet until the last reference detaches.
+#[test]
+fn non_freeing_slot_detach_keeps_the_release_episode_for_the_last_reference() {
+    let mut lane = lane(4);
+    let pins = Arc::new(OwnerPins::new(1, None).unwrap());
+    lane.cache.set_owner_pins(Arc::clone(&pins));
+    lane.cache.set_owner_lane(0);
+    pins.push_fixture_pin([0; 16]);
+    let key0 = (1, 2, 1, 0);
+    let (_, mut first_slot) = match lane
+        .cache
+        .ensure_pin(&mut lane.client, 1, 2, lane.a.address, 1, 0, deadline())
+        .expect("first file pins")
+    {
+        PinReady::Ready { location, lease } => (location, lease),
+        PinReady::Wait => panic!("the empty pin set admits the first file"),
+    };
+    first_slot.disarm();
+    // A second lane shares the same owner pin reference.
+    let (_, second_slot) = ready(pins.resolve(
+        &mut lane.client,
+        1,
+        2,
+        1,
+        0,
+        lane.a.address,
+        Some(1),
+        deadline(),
+    ));
+    assert_eq!(pins.refs(key0), 2);
+    let wait = lane
+        .cache
+        .ensure_pin(&mut lane.client, 1, 2, lane.b.address, 1, 1, deadline())
+        .expect("full pin set yields a wait");
+    assert!(matches!(wait, PinReady::Wait));
+    assert_eq!(
+        pins.refs(key0),
+        1,
+        "detaching lane 0's slot leaves lane 1's reference on the pin"
+    );
+    assert!(
+        pins.release_requested(),
+        "the episode remains armed while the pin still has a reference"
+    );
+    let fd = pins
+        .wake_fd()
+        .expect("the owner pin set has a release waiter eventfd");
+    assert!(
+        !readable(fd),
+        "no release wake is signaled while another reference remains"
+    );
+    drop(second_slot);
+    assert!(
+        !pins.release_requested(),
+        "the last reference detach completes the episode"
+    );
+    assert!(
+        readable(fd),
+        "the last reference detach wakes the requester eventfd"
+    );
+}
+
+/// k64 startup shape: one prefetched grant pre-opens every exported namespace
+/// of the current generation, two lanes share the owner pin set, and the first
+/// read of each of the 64 files pins and attaches the namespace slot once,
+/// with the second lane reusing the shared pin.
+#[test]
+fn startup_prefetch_k64_attaches_64_slots_across_two_lanes_with_64_resolves() {
+    use crate::distributed::nvmeof::NvmeofTransport;
+    use crate::distributed::nvmeof::live_connect::{LiveConnectTarget, LiveConnectionRegistry};
+    use crate::distributed::nvmeof::live_pool::LiveControllerPool;
+    use crate::distributed::nvmeof::live_storage::{FILES_PER_SUBSYSTEM, wal_export_name};
+    use crate::distributed::storage::WalMemberReadPolicy;
+    use crate::distributed::tcp::Transport;
+    const EXPORTED: u64 = 64;
+    let seed_lane = lane(4);
+    let dir = seed_lane._dir.path().to_path_buf();
+    let running = crate::distributed::tcp::tests::multiplexed::Running::new(
+        Transport::Tcp,
+        WalMemberReadPolicy::Async,
+    );
+    for file in 0..EXPORTED {
+        let handle = std::fs::File::create(dir.join(format!("wal-k64-{file}"))).unwrap();
+        handle.set_len(8192).unwrap();
+    }
+    let pool = Arc::new(
+        LiveControllerPool::new(
+            LiveConnectionRegistry::open(
+                &dir.join("k64-registry"),
+                crate::distributed::nvmeof::live_connect::RegistryMode::Retire,
+            )
+            .unwrap(),
+            8,
+            4,
+        )
+        .unwrap(),
+    );
+    let config = seed_lane
+        .client
+        .live_config
+        .clone()
+        .expect("the lane client is configured");
+    let partition = seed_lane.client.expected.partition;
+    let database = seed_lane.client.expected.inventory.database;
+    let name0 = wal_export_name(FILES_PER_SUBSYSTEM, database, partition, 2, 0);
+    let target0 = LiveConnectTarget {
+        nqn: name0.nqn.clone(),
+        uuid: name0.uuid,
+        nsid: name0.nsid,
+        bytes: 8192,
+        block_size: 4096,
+        address: "127.0.0.1".into(),
+        service: 4420,
+        transport: NvmeofTransport::Tcp,
+        geometry: config.queue_geometry,
+    };
+    pool.cache_local_shared_namespace(
+        &target0,
+        &config.host_nqn,
+        config.host_id,
+        &dir.join("wal-k64-0"),
+    )
+    .unwrap();
+    for file in 1..EXPORTED {
+        let name = wal_export_name(FILES_PER_SUBSYSTEM, database, partition, 2, file);
+        pool.register_local_namespace(&target0.nqn, name.nsid, dir.join(format!("wal-k64-{file}")))
+            .unwrap();
+    }
+    let pins = Arc::new(OwnerPins::new(OWNER_PIN_CAPACITY, None).unwrap());
+    for _ in 0..EXPORTED {
+        pins.push_fixture_pin([0; 16]);
+    }
+    let mut clients = [running.client(), running.client()];
+    let mut caches = [
+        LiveReadCache::with_max_requests(4),
+        LiveReadCache::with_max_requests(4),
+    ];
+    for (lane_index, (cache, client)) in caches.iter_mut().zip(clients.iter_mut()).enumerate() {
+        client.live_config = Some(config.clone());
+        client.set_live_pool(pool.clone());
+        client.expected.wal_file_bytes = 8192;
+        client.live_exports = Some((
+            2,
+            crate::distributed::tcp::LiveExportInfo {
+                address: "127.0.0.1".into(),
+                service: 4420,
+                transport: NvmeofTransport::Tcp,
+                wal_file_bytes: 8192,
+                block_size: 4096,
+                exported_files: EXPORTED,
+            },
+            EXPORTED,
+        ));
+        cache.set_wal_file_bytes(8192);
+        cache.set_authority_handle(Arc::new(std::sync::atomic::AtomicU64::new(2)));
+        cache.set_owner_pins(Arc::clone(&pins));
+        cache.set_owner_lane(lane_index);
+        cache.prefetch_current_grants(client, 2, Instant::now() + Duration::from_secs(2));
+        assert_eq!(cache.grants.len(), 1, "k64 shares one subsystem grant");
+        assert!(
+            cache.grants[0].scope.slots.iter().all(Option::is_none),
+            "startup prefetch leaves every slot lazy until a member is pinned"
+        );
+    }
+    for file in 0..EXPORTED {
+        let mut position = seed_lane.a;
+        position.address.partition = partition;
+        position.address.segment_generation = 2;
+        position.address.offset = file * 8192;
+        for (cache, client) in caches.iter_mut().zip(clients.iter_mut()) {
+            let mut state = pending_state(position);
+            let opened = cache
+                .open_permanent(client, 2, &mut state, 0, Duration::from_secs(1))
+                .expect("the prefetched member opens");
+            assert!(
+                matches!(opened, Opened::Grant(0)),
+                "file {file} must attach to the prefetched grant"
+            );
+        }
+        let key = (2, partition, 2, file);
+        assert_eq!(
+            pins.refs(key),
+            2,
+            "both lanes hold a slot reference for file {file}"
+        );
+    }
+    assert_eq!(
+        pins.resolves(),
+        EXPORTED,
+        "one pin resolve per distinct file is shared by both lanes"
+    );
+    assert_eq!(pins.count(), EXPORTED as usize);
+    for (cache, client) in caches.iter_mut().zip(clients.iter_mut()) {
+        cache.close(client).unwrap();
+    }
+    for client in &mut clients {
+        client.live_pool = None;
+    }
+    drop(caches);
+    drop(clients);
+    pool.shutdown(Instant::now() + Duration::from_secs(2))
+        .unwrap();
+}

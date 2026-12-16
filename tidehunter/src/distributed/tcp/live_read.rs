@@ -1408,6 +1408,7 @@ impl LiveReadCache {
         if self.owner_pins.has_unreleased() {
             self.owner_pins.flush_unreleased(client);
         }
+        let session_lost = self.owner_pins.session_lost();
         // The block above may have replaced the control session, whose owner
         // pins are gone: adopt the new session before any grant can be reused.
         self.sync_client_session(client);
@@ -1435,7 +1436,11 @@ impl LiveReadCache {
             open_controller_loss: false,
             connect_since: None,
         };
-        self.advance(client, epoch, token, &mut state);
+        if session_lost {
+            state.fail(self.owner_pins.session_lost_error());
+        } else {
+            self.advance(client, epoch, token, &mut state);
+        }
         self.requests.insert(token, state);
         Ok(token)
     }
@@ -1448,6 +1453,9 @@ impl LiveReadCache {
         epoch: u64,
         done: &mut Vec<LiveReadDone>,
     ) -> Result<(), TcpError> {
+        if self.owner_pins.session_lost() {
+            return Err(self.owner_pins.session_lost_error());
+        }
         if self.requests.is_empty() && self.inline_pending_ids.is_empty() {
             return Ok(());
         }
@@ -1880,8 +1888,7 @@ impl LiveReadCache {
             scope.generation,
             file,
         );
-        self.owner_pins.detach(key);
-        true
+        self.owner_pins.detach(key)
     }
 
     /// The cached grant that serves `position` under the current authority. A

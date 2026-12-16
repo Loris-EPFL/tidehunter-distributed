@@ -37,6 +37,7 @@ pub(crate) struct PinLocation {
     pub address: String,
     pub service: u16,
     pub transport: NvmeofTransport,
+    #[cfg_attr(not(any(test, feature = "test-utils")), allow(dead_code))]
     pub path: Option<std::path::PathBuf>,
 }
 
@@ -122,6 +123,12 @@ pub(crate) struct OwnerPins {
     /// shared token. Held only across control RPCs, never by inline admission.
     control: Mutex<Option<Client>>,
     dedicated: bool,
+    /// Dedicated control session whose pins the cached entries belong to.
+    /// Zero while that session is being replaced or after it was lost.
+    active_session: AtomicU64,
+    /// A dedicated control session broke while lane namespace slots were
+    /// attached: its owner pins are gone, so the read authority must stop.
+    session_lost: AtomicBool,
     /// Tokens whose release has not yet succeeded. Their owner reservations
     /// stay counted in `count` until release succeeds or their session dies.
     unreleased: Mutex<UnreleasedQueue>,
@@ -159,6 +166,7 @@ impl OwnerPins {
         client: Option<Client>,
         release_waker: Option<LiveReadWaker>,
     ) -> Self {
+        let active_session = client.as_ref().map_or(0, Client::read_session);
         let shards = (0..PIN_SHARDS)
             .map(|_| Mutex::new(HashMap::new()))
             .collect::<Vec<_>>()
@@ -169,6 +177,8 @@ impl OwnerPins {
             resolve_lock: Mutex::new(()),
             dedicated: client.is_some(),
             control: Mutex::new(client),
+            active_session: AtomicU64::new(active_session),
+            session_lost: AtomicBool::new(false),
             unreleased: Mutex::new(UnreleasedQueue {
                 pins: Vec::new(),
                 active: 0,
@@ -206,6 +216,69 @@ impl OwnerPins {
         if let Some(waker) = &self.release_waker {
             let _ = waker.wake();
         }
+    }
+
+    pub(crate) fn session_lost(&self) -> bool {
+        self.session_lost.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn session_lost_error(&self) -> TcpError {
+        TcpError::new("owner pin control session lost with attached namespace slots")
+    }
+
+    /// Replaces a broken dedicated pin-control session. Without any attached
+    /// pin reference, cached entries belong only to the closed session and can
+    /// be discarded safely. With an attached slot, the owner already released
+    /// that slot's pin when the old session closed; fail stop instead of
+    /// serving reads against a released pin.
+    fn ensure_dedicated_session_locked(
+        &self,
+        client: &mut Client,
+        deadline: Instant,
+    ) -> Result<(), TcpError> {
+        if !client.broken {
+            return Ok(());
+        }
+        self.active_session.store(0, Ordering::Release);
+        let mut has_references = false;
+        for shard in self.shards.iter() {
+            if let Ok(entries) = shard.lock()
+                && entries.values().any(|entry| entry.refs > 0)
+            {
+                has_references = true;
+                break;
+            }
+        }
+        if has_references {
+            self.session_lost.store(true, Ordering::Release);
+            self.wake_release_waiter();
+            return Err(self.session_lost_error());
+        }
+        let mut removed = 0usize;
+        for shard in self.shards.iter() {
+            if let Ok(mut entries) = shard.lock() {
+                removed += entries.len();
+                entries.clear();
+            }
+        }
+        if removed > 0 {
+            self.count.fetch_sub(removed, Ordering::AcqRel);
+        }
+        client.replace_read_session(deadline)?;
+        let session = client.read_session();
+        self.active_session.store(session, Ordering::Release);
+        if let Ok(mut queue) = self.unreleased.lock() {
+            let before = queue.pins.len();
+            queue.pins.retain(|pin| pin.session == session);
+            let dropped = before - queue.pins.len();
+            if dropped > 0 {
+                self.count.fetch_sub(dropped, Ordering::AcqRel);
+            }
+            self.sync_unreleased_flag_locked(&queue);
+        }
+        self.release_requested.store(false, Ordering::Release);
+        self.wake_release_waiter();
+        Ok(())
     }
 
     pub(crate) fn register_lane(&self, lane: usize, callback: Arc<dyn Fn() + Send + Sync>) {
@@ -257,6 +330,12 @@ impl OwnerPins {
     fn acquire_existing(self: &Arc<Self>, key: PinKey) -> Option<(PinLocation, PinLease)> {
         let mut shard = self.shard(key).lock().ok()?;
         let entry = shard.get_mut(&key)?;
+        if self.dedicated {
+            let active_session = self.active_session.load(Ordering::Acquire);
+            if self.session_lost() || active_session == 0 || entry.session != active_session {
+                return None;
+            }
+        }
         entry.refs += 1;
         entry.last_used = self.tick();
         let location = entry.location.clone();
@@ -341,6 +420,9 @@ impl OwnerPins {
         requester: Option<usize>,
         deadline: Instant,
     ) -> Result<PinAcquire, TcpError> {
+        if self.session_lost() {
+            return Err(self.session_lost_error());
+        }
         let key = (authority, partition, generation, file);
         if let Some((location, lease)) = self.acquire_existing(key) {
             return Ok(PinAcquire::Ready { location, lease });
@@ -352,6 +434,9 @@ impl OwnerPins {
         // Best-effort retry of earlier failed releases; a stale queued failure
         // does not hide a valid hit or block room that is still reserved.
         let _ = self.flush_unreleased_until(lane_client, deadline);
+        if self.session_lost() {
+            return Err(self.session_lost_error());
+        }
         if let Some((location, lease)) = self.acquire_existing(key) {
             return Ok(PinAcquire::Ready { location, lease });
         }
@@ -405,7 +490,7 @@ impl OwnerPins {
                 let client = control
                     .as_mut()
                     .ok_or_else(|| TcpError::new("owner pin control client missing"))?;
-                client.replace_read_session(deadline)?;
+                self.ensure_dedicated_session_locked(client, deadline)?;
                 let locations = {
                     let _timing =
                         LiveReadTiming::start(&client.live_counters, LiveTimingStage::Control);
@@ -544,7 +629,7 @@ impl OwnerPins {
     /// Drop one attached-slot reference. A zero reference count makes the
     /// entry eligible, re-arms the full-set broadcast and wakes lanes on the
     /// actual release eventfd.
-    pub(crate) fn detach(&self, key: PinKey) {
+    pub(crate) fn detach(&self, key: PinKey) -> bool {
         let mut became_free = false;
         if let Ok(mut shard) = self.shard(key).lock()
             && let Some(entry) = shard.get_mut(&key)
@@ -557,6 +642,7 @@ impl OwnerPins {
             self.release_requested.store(false, Ordering::Release);
             self.wake_release_waiter();
         }
+        became_free
     }
 
     /// Hot-path check used by inline admission: one atomic load, no lock.
@@ -581,9 +667,7 @@ impl OwnerPins {
             let client = control
                 .as_mut()
                 .ok_or_else(|| TcpError::new("owner pin control client missing"))?;
-            if client.broken {
-                client.replace_read_session(deadline)?;
-            }
+            self.ensure_dedicated_session_locked(client, deadline)?;
             self.flush_batch(Some(client), lane_client, deadline)
         } else {
             self.flush_batch(None, lane_client, deadline)
@@ -631,7 +715,7 @@ impl OwnerPins {
                     continue;
                 }
                 if client.broken {
-                    match client.replace_read_session(deadline) {
+                    match self.ensure_dedicated_session_locked(client, deadline) {
                         Ok(()) => {
                             if pin.session != client.read_session() {
                                 self.count.fetch_sub(1, Ordering::AcqRel);
@@ -739,7 +823,7 @@ impl OwnerPins {
                 let client = control
                     .as_mut()
                     .ok_or_else(|| TcpError::new("owner pin control client missing"))?;
-                client.replace_read_session(deadline)?;
+                self.ensure_dedicated_session_locked(client, deadline)?;
                 if entry.session != client.read_session() {
                     return Ok(());
                 }

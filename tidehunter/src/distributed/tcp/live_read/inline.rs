@@ -112,6 +112,7 @@ impl LiveReadCache {
     pub(crate) fn inline_ready(&self, position: &VersionPosition) -> bool {
         self.requests.is_empty()
             && !self.owner_pins.has_unreleased()
+            && !self.owner_pins.session_lost()
             && self.grants.iter().all(|grant| grant.outstanding() == 0)
             && self.find_grant(position).is_some()
     }
@@ -739,7 +740,10 @@ impl LiveReadCache {
         deadline: Instant,
         trace: Option<&ReadTraceChild>,
     ) -> Result<InlineHandle, InlineBeginError> {
-        if !self.requests.is_empty() || self.owner_pins.has_unreleased() {
+        if !self.requests.is_empty()
+            || self.owner_pins.has_unreleased()
+            || self.owner_pins.session_lost()
+        {
             return Err(InlineBeginError::Busy);
         }
         let index = self.find_grant(position).ok_or(InlineBeginError::Grant)?;
@@ -847,7 +851,11 @@ impl LiveReadCache {
         deadline: Instant,
         trace: Option<&ReadTraceChild>,
     ) -> Result<InlineHandle, InlineBeginError> {
-        if positions.is_empty() || !self.requests.is_empty() || self.owner_pins.has_unreleased() {
+        if positions.is_empty()
+            || !self.requests.is_empty()
+            || self.owner_pins.has_unreleased()
+            || self.owner_pins.session_lost()
+        {
             return Err(InlineBeginError::Busy);
         }
         let mut ranges = SmallVec::<[(usize, u64, usize); 8]>::new();
