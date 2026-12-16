@@ -173,7 +173,7 @@ LEASED_PUT_READABLE_STAGES = ("leased_put_readable_own", "leased_put_readable_pr
 # M2 inline stage: exported when a measured artifact carries it. It is not in the
 # required set, because artifacts recorded before the stage existed lack it, the
 # same compatibility rule as `nvme_completed` in the read diagnostic coverage.
-LIVE_NVMEOF_EXTRA_STAGES = ("read_io_inline",
+LIVE_NVMEOF_EXTRA_STAGES = ("read_io_inline", "grant_resolve",
                             "delivery", "controller_connect", "controller_disconnect", "leased_write",
                             *LEASED_PUT_STAGES, *LEASED_PUT_READABLE_STAGES,
                             "extent_switch", "adoption_async", "adoption_settle")
