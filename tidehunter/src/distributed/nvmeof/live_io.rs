@@ -1665,9 +1665,17 @@ impl LiveIo {
                 },
             ));
         }
-        // SAFETY: SQEs reference allocations moved into operations below; they and
-        // every namespace descriptor remain alive until every terminal CQE.
-        // Attached handles stay in `attached` until drop, which aborts if operations remain.
+        // SAFETY: SQEs reference buffers moved into `operations` below and those
+        // allocations remain alive until every terminal CQE. A fixed-file SQE
+        // names a slot whose kernel file reference is held for this request's
+        // lifetime: a fixed-file update replaces the slot under the ring lock and
+        // defers release of the old file until in-flight requests release the old
+        // resource node (both register_files_sparse and the pre-5.19 dense
+        // register_files fallback use that same fixed-file update path; verified
+        // in Linux v5.14 fs/io_uring.c __io_sqe_files_update/io_rsrc_node_switch).
+        // A direct-fd SQE uses the namespace Arc in `attached`, which cannot be
+        // dropped while operations are outstanding because detach only runs after
+        // `grant_idle` proves both lane and inline op counts are zero.
         if !unsafe { self.ring.push(&entries) } {
             for (_, op) in prepared {
                 self.release_prepared(op);
@@ -2097,9 +2105,12 @@ impl LiveIo {
                 // next terminal CQE; a read page is the kernel's to fill and a
                 // write page holds the same bytes the first command sent, which
                 // only the kernel reads. The file target is the one the first
-                // submission used, and registered files are only re-registered
-                // while `operations` is empty. This token's previous SQE has
-                // completed, so the submission queue has a free entry.
+                // submission used; detach runs only after the grant is idle, and
+                // even a concurrent fixed-file update leaves this request holding
+                // its file through the kernel's old resource-node reference until
+                // this terminal CQE (same path for sparse and dense fallback).
+                // This token's previous SQE has completed, so the submission
+                // queue has a free entry.
                 if unsafe { self.ring.push(&[(entry, user_data)]) } {
                     resubmitted = true;
                     #[cfg(test)]

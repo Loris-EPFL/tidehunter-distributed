@@ -36,7 +36,7 @@
 //! | `a_held_control_turn_does_not_stall_the_owners_other_lane` | the `lane.control_turn.held()` skip in `read_live_inline`'s lane selection (`live_inline.rs`) | the joining read waits on the held lane's driver, so it does not return before the hold is released and the test fails at its `recv_timeout` |
 //! | `a_read_declines_a_held_control_turn_before_the_registry` | `ControlTurn::enter` in the lane worker's idle close (`live_lane.rs`) and the pre-registry hold check of `read_live_inline` (`live_inline.rs`) | no hold is published, `live_inline_fallback_busy` stays 0, and the test fails at its bound instead of parking |
 //! | `a_lane_start_waits_for_the_lent_cache_instead_of_building_one` | `CacheOwner::acquire` in `live_lane::start` (the old `acquire_or_create` built `unwrap_or_default`) | the start returns while the token is lent and reports "built a second cache instead of waiting for the lent one" |
-//! | `an_inline_caller_bounded_waits_for_a_peer_ring_token` | `INLINE_TOKEN_BUDGET` and `CacheOwner::wait_returned` in `read_live_inline` (`live_inline.rs`) | the caller retries until its read deadline, so the call returns at `SHORT_READ_TIMEOUT` and the bounded-wait assertion fails |
+//! | `an_inline_caller_bounded_waits_for_a_peer_ring_token` | `CacheOwner::try_acquire` refusal fallback in `read_live_inline` (`live_inline.rs`) | the caller does not decline on the busy token, so the ring-fallback assertion and the below-half-deadline bound fail |
 //! | `a_lane_inline_retirement_wakes_the_admission_waiter` | `release_inline`'s retirement notify and `LaneScheduling::wait_inline_retired` (`pending_read.rs`) | the waiter returns only at its patience bound instead of when the inline flight retires |
 //! | `a_ring_declined_read_retries_when_the_lane_retires` | `lane_inline_refusal`'s own arm in `ValueReader::fetch` (`hybrid/read.rs`) | the refused read parks on the admission generation, which no refusal moved, so it returns `TimedOut` only at its read deadline instead of being served after the peer retires |
 //! | `a_page_wave_refused_by_an_inline_lane_retries_when_the_lane_retires` | the lane-inline refusal arm of `ValueReader::drain` (`hybrid/read.rs`) | the wave parks on the admission generation, which no refusal moved, so it returns `TimedOut` only at its page deadline instead of being served after the peer retires |
@@ -503,6 +503,21 @@ fn get_many_uses_the_caller_inline_route_when_the_lane_is_free() {
     let parked = case.reads.bench_park_live_lane(0);
     case.reads
         .bench_install_owner_local(&case.fixture.node, case.positions[0]);
+    let submissions_before = case
+        .reads
+        .state
+        .live_read_submissions
+        .load(Ordering::Relaxed);
+    let inline_before = case
+        .reads
+        .state
+        .diagnostics
+        .live_inline
+        .load(Ordering::Relaxed);
+    let owner_inline_before = case.reads.state.owner_diagnostics[0]
+        .1
+        .live_inline
+        .load(Ordering::Relaxed);
     let groups = vec![vec![(0usize, case.positions[0]), (1, case.positions[1])]];
     let mut batch = ReadBatch::new(
         &case.reads,
@@ -516,6 +531,48 @@ fn get_many_uses_the_caller_inline_route_when_the_lane_is_free() {
         !batch.inline_waves.is_empty(),
         "a free cached lane drives the batch inline"
     );
+    assert_eq!(
+        case.reads
+            .state
+            .live_read_submissions
+            .load(Ordering::Relaxed),
+        submissions_before + 1,
+        "the inline wave counts as one remote read submission"
+    );
+    assert_eq!(
+        case.reads
+            .state
+            .diagnostics
+            .live_inline
+            .load(Ordering::Relaxed),
+        inline_before + 1,
+        "the inline wave is visible in the global inline route counter"
+    );
+    assert_eq!(
+        case.reads.state.owner_diagnostics[0]
+            .1
+            .live_inline
+            .load(Ordering::Relaxed),
+        owner_inline_before + 1,
+        "the inline wave is attributed to its owner"
+    );
+    assert!(
+        case.reads
+            .state
+            .diagnostics
+            .live_inline_max_per_lane
+            .load(Ordering::Relaxed)
+            >= 1,
+        "the inline high-water mark observes the wave"
+    );
+    assert!(
+        case.reads.state.owner_diagnostics[0]
+            .1
+            .live_inline_max_per_lane
+            .load(Ordering::Relaxed)
+            >= 1,
+        "the per-owner high-water mark observes the wave"
+    );
     while !batch.complete() {
         batch.finish_one().unwrap();
     }
@@ -526,6 +583,113 @@ fn get_many_uses_the_caller_inline_route_when_the_lane_is_free() {
         case.actor_reads(),
         0,
         "the lane worker did not serve the wave"
+    );
+}
+
+/// Dropping a batch while its inline wave still owns the ring must complete
+/// the request and retire its flight slot exactly once, not strand the slot.
+#[test]
+fn a_dropped_inline_batch_retires_its_flight_slot() {
+    let case = Case::new(2);
+    let parked = case.reads.bench_park_live_lane(0);
+    case.reads
+        .bench_install_owner_local(&case.fixture.node, case.positions[0]);
+    let lane = {
+        let lanes = case.reads.lanes[0].read();
+        lanes[0].clone()
+    };
+    {
+        let mut driver = lane.driver.lock();
+        let cache = driver.live_cache.as_mut().expect("parked lane cache");
+        let id = cache.next_inline_id();
+        cache.hold_inline_completions(&[id]);
+    }
+    let groups = vec![vec![(0usize, case.positions[0]), (1, case.positions[1])]];
+    let mut batch = ReadBatch::new(
+        &case.reads,
+        vec![None; 2],
+        groups,
+        Instant::now() + case.reads.timeout(),
+    )
+    .unwrap();
+    batch.dispatch(&case.reads).unwrap();
+    assert!(!batch.inline_waves.is_empty());
+    let slot = batch.inline_waves[0]
+        .request
+        .as_ref()
+        .expect("active inline wave")
+        .flight
+        .slot;
+    assert!(
+        !case.reads.state.flight_ready[slot].is_ready(),
+        "the inline wave owns its flight slot before the drop"
+    );
+    drop(batch);
+    assert!(
+        case.reads.state.flight_ready[slot].is_ready(),
+        "dropping the inline wave retires the same flight slot"
+    );
+    {
+        let mut driver = lane.driver.lock();
+        if let Some(cache) = driver.live_cache.as_mut() {
+            cache.release_inline_held();
+        }
+    }
+    drop(parked);
+}
+
+/// A lost controller on a get_many inline wave declines the admitted wave to
+/// the lane instead of poisoning the read authority; the lane reconnects and
+/// serves the same flight.
+#[test]
+fn a_lost_inline_batch_controller_declines_to_the_lane_without_poison() {
+    let case = Case::new(1);
+    let parked = case.reads.bench_park_live_lane(0);
+    assert!(
+        case.reads
+            .bench_install_owner_local_leased(&case.fixture.node, case.positions[0]),
+        "the fixture installs the owner's WAL with a pooled lease"
+    );
+    assert!(
+        case.reads
+            .bench_arm_inline_short_read_loss(0, &case.positions[0]),
+        "the cached grant holds a controller lease to report lost"
+    );
+    let groups = vec![vec![(0usize, case.positions[0])]];
+    let mut batch = ReadBatch::new(
+        &case.reads,
+        vec![None; 1],
+        groups,
+        Instant::now() + case.reads.timeout(),
+    )
+    .unwrap();
+    batch.dispatch(&case.reads).unwrap();
+    assert!(
+        !batch.inline_waves.is_empty(),
+        "the batch starts on the caller inline route"
+    );
+    drop(parked);
+    while !batch.complete() {
+        batch.finish_one().unwrap();
+    }
+    assert_eq!(batch.values[0], Some(case.frames[0].clone()));
+    assert!(
+        !case.reads.failed(),
+        "a handled batch controller loss must not poison the read authority"
+    );
+    assert_eq!(
+        case.inline_reads(),
+        1,
+        "the wave took the inline route once"
+    );
+    assert!(
+        case.reads
+            .state
+            .diagnostics
+            .live_lane_depth_max
+            .load(Ordering::Relaxed)
+            >= 1,
+        "the declined wave entered the lane inbox for reconnect and retry"
     );
 }
 

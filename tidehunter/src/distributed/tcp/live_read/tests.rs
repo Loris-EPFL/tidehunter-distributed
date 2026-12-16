@@ -339,6 +339,7 @@ pub(crate) fn install_existing_local(
         authority,
         session,
         active: 0,
+        inline_ops: 0,
         ring_epoch: 0,
         last_used: 0,
         broken: false,
@@ -791,6 +792,7 @@ fn lane(slots: usize) -> Lane {
             authority: 1,
             session: 1,
             active: 0,
+            inline_ops: 0,
             ring_epoch: 0,
             last_used: 0,
             broken: false,
@@ -932,6 +934,7 @@ fn subsystem_lane() -> Lane {
         authority: 1,
         session: 1,
         active: 0,
+        inline_ops: 0,
         ring_epoch: 0,
         last_used: 0,
         broken: false,
@@ -987,6 +990,7 @@ fn one_subsystem_grant_reuses_all_sixteen_namespaces_without_eviction() {
         authority: 1,
         session: 1,
         active: 0,
+        inline_ops: 0,
         ring_epoch: 0,
         last_used: 0,
         broken: false,
@@ -1052,6 +1056,7 @@ fn twelve_live_subsystems_under_load_stay_within_capacity() {
             authority: 1,
             session: 1,
             active: 0,
+            inline_ops: 0,
             ring_epoch: 0,
             last_used: 0,
             broken: false,
@@ -1149,6 +1154,7 @@ fn an_old_grant_never_detaches_a_slot_of_a_recreated_ring() {
         authority: 1,
         session: 1,
         active: 0,
+        inline_ops: 0,
         ring_epoch: epoch,
         last_used: 0,
         broken: false,
@@ -1157,6 +1163,39 @@ fn an_old_grant_never_detaches_a_slot_of_a_recreated_ring() {
         controller_lost: None,
         lease: None,
     });
+    // A grant from the dropped ring still names the old slot number; it must
+    // not detach the new ring's slot when it retires.
+    lane.cache.grants.push(Grant {
+        id: 99,
+        scope: GrantScope {
+            generation: 1,
+            partition: 2,
+            subsystem: 1,
+            files_per_subsystem: 1,
+            file_bytes: 8192,
+            slots: vec![Some(slot)],
+        },
+        authority: 1,
+        session: 1,
+        active: 0,
+        inline_ops: 0,
+        ring_epoch: epoch.wrapping_sub(1),
+        last_used: 0,
+        broken: false,
+        lost: false,
+        #[cfg(test)]
+        controller_lost: None,
+        lease: None,
+    });
+    let stale = lane
+        .cache
+        .grants
+        .iter()
+        .position(|grant| grant.id == 99)
+        .expect("stale grant planted");
+    lane.cache
+        .retire(&mut lane.client, stale)
+        .expect("the stale-epoch grant retires");
     let a = lane.a;
     let token = lane.submit(vec![a]);
     let done = lane.collect(1);
@@ -1166,6 +1205,139 @@ fn an_old_grant_never_detaches_a_slot_of_a_recreated_ring() {
         "the new grant's namespace stays attached after old grants retire"
     );
     assert_eq!(lane.cache.grants.len(), 1);
+}
+
+/// A ring-level failure must not quarantine the healthy subsystem: a later
+/// read reopens the same subsystem on a fresh ring.
+#[test]
+fn a_ring_failure_reopens_the_same_subsystem_on_a_fresh_ring() {
+    use crate::distributed::nvmeof::NvmeofTransport;
+    use crate::distributed::nvmeof::live_connect::LiveConnectionRegistry;
+    use crate::distributed::nvmeof::live_pool::LiveControllerPool;
+    use crate::distributed::nvmeof::live_storage::{FILES_PER_SUBSYSTEM, wal_export_name};
+    let mut lane = lane(4);
+    lane.cache.grants.clear();
+    lane.cache.ring = None;
+    lane.cache.ring_polled = None;
+    let pool = Arc::new(
+        LiveControllerPool::new(
+            LiveConnectionRegistry::open(
+                &lane._dir.path().join("registry"),
+                crate::distributed::nvmeof::live_connect::RegistryMode::Retire,
+            )
+            .unwrap(),
+            8,
+            4,
+        )
+        .unwrap(),
+    );
+    lane.client.set_live_pool(pool.clone());
+    lane.client.synthetic_permanent_pin = true;
+    let config = lane.client.live_config.clone().unwrap();
+    let partition = lane.client.expected.partition;
+    let database = lane.client.expected.inventory.database;
+    let name = wal_export_name(FILES_PER_SUBSYSTEM, database, partition, 1, 0);
+    let target = crate::distributed::nvmeof::live_connect::LiveConnectTarget {
+        nqn: name.nqn,
+        uuid: name.uuid,
+        nsid: name.nsid,
+        bytes: 8192,
+        block_size: 4096,
+        address: "127.0.0.1".into(),
+        service: 4420,
+        transport: NvmeofTransport::Tcp,
+        geometry: config.queue_geometry,
+    };
+    pool.register_local_target(
+        &target,
+        LiveNamespaceAccess::ReadShared,
+        lane._dir.path().join("wal-0"),
+    )
+    .unwrap();
+    lane.client.live_exports = Some((
+        1,
+        crate::distributed::tcp::LiveExportInfo {
+            address: "127.0.0.1".into(),
+            service: 4420,
+            transport: NvmeofTransport::Tcp,
+            wal_file_bytes: 8192,
+            block_size: 4096,
+            exported_files: 1,
+        },
+        1,
+    ));
+    let a = lane.a;
+    let expected = member_frame(&lane.first, &a);
+    lane.submit(vec![a]);
+    let done = lane.collect(1);
+    assert_eq!(done[0].result.as_ref().unwrap(), &vec![expected.clone()]);
+    lane.cache
+        .fail_ring(&lane.client, &TcpError::new("injected ring failure"));
+    assert!(
+        lane.cache.failed_subsystems.is_empty(),
+        "a ring failure does not quarantine the healthy subsystem"
+    );
+    lane.submit(vec![a]);
+    let done = lane.collect(1);
+    assert_eq!(
+        done[0].result.as_ref().unwrap(),
+        &vec![expected],
+        "the same subsystem reopens on a fresh ring"
+    );
+    assert!(lane.cache.failed_subsystems.is_empty());
+    lane.cache
+        .close(&mut lane.client)
+        .expect("the fixture close releases the fresh grant");
+    lane.client.live_pool = None;
+    pool.shutdown(Instant::now() + Duration::from_secs(1))
+        .unwrap();
+}
+
+/// Per-lane pool-capacity eventfds: one lane draining its wake must not consume
+/// another lane's notification, even if the second lane polls later.
+#[test]
+fn two_lane_pool_capacity_waiters_both_wake_on_release() {
+    use crate::distributed::nvmeof::live_connect::LiveConnectionRegistry;
+    use crate::distributed::nvmeof::live_pool::LiveControllerPool;
+    let dir = tempdir::TempDir::new("pool-waiters").unwrap();
+    let pool = LiveControllerPool::new(
+        LiveConnectionRegistry::open(
+            &dir.path().join("registry"),
+            crate::distributed::nvmeof::live_connect::RegistryMode::Retire,
+        )
+        .unwrap(),
+        2,
+        1,
+    )
+    .unwrap();
+    let first = pool.register_waiter().unwrap();
+    let second = pool.register_waiter().unwrap();
+    pool.wake_waiters();
+    let started = Instant::now();
+    let first_wait = wait_ready(
+        std::iter::empty::<&mut LiveIo>(),
+        None,
+        Some(first.wake_fd()),
+        Duration::from_secs(5),
+    )
+    .unwrap();
+    let second_wait = wait_ready(
+        std::iter::empty::<&mut LiveIo>(),
+        None,
+        Some(second.wake_fd()),
+        Duration::from_secs(5),
+    )
+    .unwrap();
+    assert_eq!(first_wait, LiveReadWait::Woken);
+    assert_eq!(second_wait, LiveReadWait::Woken);
+    assert!(
+        started.elapsed() < Duration::from_millis(100),
+        "both lanes wake on release, not at the five-second timeout"
+    );
+    assert!(!readable(first.wake_fd()), "the first wake was drained");
+    assert!(!readable(second.wake_fd()), "the second wake was drained");
+    pool.shutdown(Instant::now() + Duration::from_secs(1))
+        .unwrap();
 }
 
 /// per_owner: one controller serves both WAL members. A grant opened for
@@ -1276,6 +1448,7 @@ fn subsystem_grant_reads_two_files_in_one_flight_and_checks_generation() {
         authority: 1,
         session: 1,
         active: 0,
+        inline_ops: 0,
         ring_epoch: 0,
         last_used: 0,
         broken: false,
@@ -1868,6 +2041,17 @@ fn io_counter_deltas_do_not_recount_prior_completions() {
     assert_eq!(counts.recovery_read_ops, 0);
 }
 
+/// A configured pin/grant bound allocates only that many entries, matching
+/// the per-lane memory validation charge instead of a fixed default table.
+#[test]
+fn configured_small_grant_and_pin_tables_allocate_their_bounds() {
+    let mut cache = LiveReadCache::with_max_requests(4);
+    cache.set_grant_capacity(2);
+    cache.set_pin_capacity(1);
+    assert_eq!(cache.grants.capacity(), 2);
+    assert_eq!(cache.pins.capacity(), 1);
+}
+
 /// One old-generation subsystem grant (files 0 and 1 of 1024) opened through
 /// one pooled controller lease tagged with the retired generation.
 fn pooled_file_grants() -> (
@@ -2129,6 +2313,21 @@ fn grant_retirement_waits_for_the_inline_refcount() {
     let (stored, handed) = lane.cache.finish_inline(&handle);
     assert!(stored.is_none(), "the flight had no terminal result");
     assert!(!handed, "the only flight has no successor");
+    // Abandoning the caller removes the flight record but not its DMA: the
+    // grant stays pinned until the terminal CQE retires.
+    let at = index(&lane);
+    let error = lane
+        .cache
+        .retire(&mut lane.client, at)
+        .expect_err("an abandoned inline CQE keeps the grant pinned");
+    assert!(
+        error.to_string().contains("I/O in flight"),
+        "the abandoned CQE still counts as in-flight I/O: {error}"
+    );
+    assert!(
+        lane.cache.grants.iter().any(|grant| grant.id == grant_id),
+        "the grant survives while its abandoned CQE is outstanding"
+    );
     let id = handle.flight.id();
     wait_for_inline_residue(&mut lane, id);
     // The refcount gate now passes. This fixture's synthetic pin token has no
@@ -2144,6 +2343,64 @@ fn grant_retirement_waits_for_the_inline_refcount() {
     assert!(
         !lane.cache.grants.iter().any(|grant| grant.id == grant_id),
         "the grant retires once no inline flight references it"
+    );
+}
+
+/// One abandoned inline batch spanning two grants keeps both grants and the
+/// file pin until its terminal CQE; retirement eviction cannot outrun DMA.
+#[test]
+fn abandoned_inline_batch_keeps_every_grant_and_pin_until_the_cqe() {
+    let mut lane = lane(4);
+    let session = lane.client.read_session();
+    let token = [0x77; 16];
+    lane.cache.pins.push(LanePin {
+        authority: 1,
+        session,
+        generation: 1,
+        file: 0,
+        token,
+        last_used: 0,
+    });
+    let handle = lane
+        .cache
+        .begin_inline_batch(
+            &[lane.a, lane.b],
+            Instant::now() + Duration::from_secs(10),
+            None,
+        )
+        .expect("both cached grants start one inline batch");
+    let id = handle.flight.id();
+    assert_eq!(
+        lane.cache
+            .grants
+            .iter()
+            .map(|grant| grant.inline_ops)
+            .collect::<Vec<_>>(),
+        vec![1, 1],
+        "the batch charges both grants"
+    );
+    let (stored, handed) = lane.cache.finish_inline(&handle);
+    assert!(
+        stored.is_none(),
+        "the abandoned batch has no terminal result"
+    );
+    assert!(!handed, "the only flight has no successor");
+    lane.cache
+        .evict_retirement_files(&mut lane.client, 1, &[0, 8192])
+        .expect("the retirement eviction defers");
+    assert_eq!(
+        lane.cache.grants.len(),
+        2,
+        "neither grant is retired while the abandoned CQE is outstanding"
+    );
+    assert!(
+        lane.cache.pins.iter().any(|pin| pin.token == token),
+        "the file pin stays while its grant still owns inline DMA"
+    );
+    wait_for_inline_residue(&mut lane, id);
+    assert!(
+        lane.cache.grants.iter().all(|grant| grant.inline_ops == 0),
+        "harvesting the terminal CQE releases both grant counts"
     );
 }
 
@@ -2428,12 +2685,14 @@ fn inline_submission_records_the_grant_hit_and_lane_occupancy() {
         .metrics
         .register()
         .expect("the lane registers counters");
-    lane.cache.set_lane_context(
-        Some(Arc::clone(&counters)),
-        Some(Duration::from_secs(10)),
-        None,
-        0,
-    );
+    lane.cache
+        .set_lane_context(
+            Some(Arc::clone(&counters)),
+            Some(Duration::from_secs(10)),
+            None,
+            0,
+        )
+        .expect("lane context registers");
     let handle = lane
         .cache
         .begin_inline(&lane.a, Instant::now() + Duration::from_secs(10), None)

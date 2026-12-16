@@ -811,6 +811,7 @@ impl ReadBatch {
 /// lane ring while the batch waits, then publishes that request's completion.
 struct InlineBatchWave {
     lane: Lane,
+    state: Arc<State>,
     handle: Option<InlineHandle>,
     request: Option<Request>,
     fd: Option<RawFd>,
@@ -840,20 +841,67 @@ impl InlineBatchWave {
         if let Err(InlineProgressError::Ring(error)) = progress {
             let _ = cache.fail_inline_grant(handle, error);
         }
-        if handle.flight.is_done() {
-            let (result, _handed) = cache.finish_inline(handle);
-            let completion = match result {
-                Some(Ok(records)) => Ok(records),
-                Some(Err(error)) => Err(transport_error(error)),
-                None => Err(LocalDbError::with_kind(
-                    std::io::ErrorKind::TimedOut,
-                    "remote read I/O deadline expired",
-                )),
-            };
-            drop(owner);
-            self.handle = None;
-            if let Some(request) = self.request.take() {
-                request.complete_nvme(completion);
+        if !handle.flight.is_done() {
+            return;
+        }
+        let (result, _handed) = cache.finish_inline(handle);
+        drop(owner);
+        self.handle = None;
+        let Some(request) = self.request.take() else {
+            return;
+        };
+        match result {
+            Some(Ok(records)) => request.complete_nvme(Ok(records)),
+            Some(Err(error)) => {
+                let mapped = transport_error(error);
+                if mapped.kind() == std::io::ErrorKind::ConnectionAborted
+                    || member_read_is_retired(&mapped)
+                {
+                    self.hand_back_to_lane(request);
+                } else {
+                    request.complete_nvme(Err(mapped));
+                }
+            }
+            None => request.complete_nvme(Err(LocalDbError::with_kind(
+                std::io::ErrorKind::TimedOut,
+                "remote read I/O deadline expired",
+            ))),
+        }
+    }
+
+    /// The inline grant lost its controller (or named a retired member): give
+    /// the already-admitted wave to the lane actor so it reconnects/resolves
+    /// and serves the same flight instead of poisoning the read authority.
+    fn hand_back_to_lane(&mut self, mut request: Request) {
+        let node = request.flight.node;
+        // Convert the inline admission into lane-work admission on the same
+        // lane: release the inline reservation, then claim the lane-work pair.
+        if let Some(scheduling) = request._lane_credit.work.as_ref() {
+            scheduling.release_inline();
+        }
+        match self.lane.scheduling.try_admit_lane_work() {
+            LaneWork::Admitted => {
+                request._lane_credit.inline = false;
+                request.io_deadline = None;
+                request.flight.io_deadline.store(None);
+                if let Some(returned) = self.lane.inbox.offer(request, &self.state, node) {
+                    // Inbox full: publish a typed non-poisoning decline so the
+                    // caller sees the unavailable route, and release its slot.
+                    returned.complete_nvme(Err(LocalDbError::with_kind(
+                        std::io::ErrorKind::ConnectionAborted,
+                        "lane inbox full during inline batch fallback",
+                    )));
+                }
+            }
+            _ => {
+                // Lane closed or contended by another inline flight: retire
+                // the flight without poisoning and release the credit.
+                request._lane_credit.work = None;
+                request._lane_credit.inline = false;
+                request.complete_nvme(Err(LocalDbError::with_kind(
+                    std::io::ErrorKind::ConnectionAborted,
+                    "inline batch fallback declined by lane",
+                )));
             }
         }
     }
@@ -861,18 +909,29 @@ impl InlineBatchWave {
 
 impl Drop for InlineBatchWave {
     fn drop(&mut self) {
-        if let Some(handle) = self.handle.take() {
-            if let Some(mut owner) = CacheOwner::try_acquire(&self.lane) {
-                if let Some(cache) = owner.cache() {
-                    let _ = cache.finish_inline(&handle);
-                }
+        let stored = if let Some(handle) = self.handle.take() {
+            let finished = if let Some(mut owner) = CacheOwner::try_acquire(&self.lane) {
+                owner.cache().map(|cache| cache.finish_inline(&handle))
             } else {
                 let mut owner = CacheOwner::acquire(&self.lane);
-                if let Some(cache) = owner.cache() {
-                    let _ = cache.finish_inline(&handle);
-                }
-            }
-        }
+                owner.cache().map(|cache| cache.finish_inline(&handle))
+            };
+            finished.map(|(result, _)| result)
+        } else {
+            None
+        };
+        let Some(request) = self.request.take() else {
+            return;
+        };
+        let completion = match stored.flatten() {
+            Some(Ok(records)) => Ok(records),
+            Some(Err(error)) => Err(transport_error(error)),
+            None => Err(LocalDbError::with_kind(
+                std::io::ErrorKind::TimedOut,
+                "remote read I/O deadline expired",
+            )),
+        };
+        request.complete_nvme(completion);
     }
 }
 
@@ -928,7 +987,7 @@ fn try_submit_inline_batch(
         if lane.control_turn.held() {
             continue;
         }
-        let Some(_count) = lane.scheduling.try_admit_inline(limit) else {
+        let Some(inline_count) = lane.scheduling.try_admit_inline(limit) else {
             continue;
         };
         // AcqRel: publish inline ownership before the reservation is released.
@@ -1038,9 +1097,38 @@ fn try_submit_inline_batch(
             subscription: None,
         };
         drop(owner);
+        let inline_count = inline_count as u64;
+        for diagnostics in [
+            &service.state.diagnostics,
+            &service.state.owner_diagnostics[node].1,
+        ] {
+            if diagnostics.live_inline_max_per_lane.load(Ordering::Relaxed) < inline_count {
+                diagnostics
+                    .live_inline_max_per_lane
+                    .fetch_max(inline_count, Ordering::Relaxed);
+            }
+        }
+        service
+            .state
+            .live_read_submissions
+            .fetch_add(1, Ordering::Relaxed);
+        service
+            .state
+            .diagnostics
+            .live_inline
+            .fetch_add(1, Ordering::Relaxed);
+        service.state.owner_diagnostics[node]
+            .1
+            .live_inline
+            .fetch_add(1, Ordering::Relaxed);
+        if let Some(trace) = inline_request.trace.as_ref() {
+            trace.lane(lane.index, slot);
+            trace.event("live_inline_admitted");
+        }
         service.next[node].fetch_add(1, Ordering::Relaxed);
         let wave = InlineBatchWave {
             lane,
+            state: Arc::clone(&service.state),
             handle: Some(handle),
             request: Some(inline_request),
             fd,
@@ -1660,6 +1748,7 @@ impl Request {
         if let Err(error) = &result
             && error.kind() != std::io::ErrorKind::TimedOut
             && !member_read_is_retired(error)
+            && !(self.flight.inline && error.kind() == std::io::ErrorKind::ConnectionAborted)
         {
             // A retired member is the one retryable read class: the value path
             // re-resolves it once (`hybrid::read::retry_once`). It must reach
@@ -2771,7 +2860,9 @@ impl ReadService {
                 let scheduling = Arc::new(LaneScheduling::new());
                 let control_turn = ControlTurn::default();
                 let mut live_cache = super::super::tcp::live_read::LiveReadCache::default();
-                live_cache.set_lane_context(counters, io_timeout, pool, connect_timeout_ms);
+                live_cache
+                    .set_lane_context(counters, io_timeout, pool, connect_timeout_ms)
+                    .map_err(transport_error)?;
                 live_cache.set_wal_file_bytes(wal_file_bytes);
                 live_cache.set_grant_capacity(config.read_grants_per_lane);
                 live_cache.set_pin_capacity(config.read_pins_per_lane);

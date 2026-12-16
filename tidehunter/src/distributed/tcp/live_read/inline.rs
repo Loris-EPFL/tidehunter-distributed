@@ -652,11 +652,16 @@ impl LiveReadCache {
         io_timeout: Option<Duration>,
         pool: Option<Arc<LiveControllerPool>>,
         connect_timeout_ms: u64,
-    ) {
+    ) -> Result<(), TcpError> {
+        self.pool_wake = match &pool {
+            Some(pool) => Some(pool.register_waiter().map_err(TcpError::component)?),
+            None => None,
+        };
         self.lane_counters = counters;
         self.lane_io_timeout = io_timeout;
         self.lane_pool = pool;
         self.lane_connect_timeout_ms = connect_timeout_ms;
+        Ok(())
     }
 
     /// Share the lane's control hold, so a caller on another lane sees an
@@ -786,7 +791,7 @@ impl LiveReadCache {
             .or_insert_with(InlineGrant::new)
             .flights
             .push(Arc::clone(&flight));
-        self.inline_pending_ids.insert(id);
+        self.track_inline_pending(id, flight.grants());
         self.next_flight = next;
         let result = self
             .inline_io_mut()
@@ -891,7 +896,7 @@ impl LiveReadCache {
             .or_insert_with(InlineGrant::new)
             .flights
             .push(Arc::clone(&flight));
-        self.inline_pending_ids.insert(id);
+        self.track_inline_pending(id, flight.grants());
         self.next_flight = next;
         let result = self
             .inline_io_mut()
@@ -931,9 +936,51 @@ impl LiveReadCache {
         }
     }
 
+    /// Record one inline request that now owns a ring operation against every
+    /// grant in `grants`. The count stays until its terminal CQE retires,
+    /// not when a caller abandons the flight.
+    pub(super) fn track_inline_pending(&mut self, id: u64, grants: &[u64]) {
+        let mut stored = SmallVec::<[u64; 4]>::new();
+        stored.extend_from_slice(grants);
+        for grant_id in &stored {
+            if let Some(grant) = self.grants.iter_mut().find(|grant| grant.id == *grant_id) {
+                grant.inline_ops += 1;
+            }
+        }
+        self.inline_pending_ids.insert(id);
+        self.inline_pending_grants.insert(id, stored);
+    }
+
+    /// Retire one inline request's pending grant references when its terminal
+    /// CQE is harvested or its submission never reached the ring.
+    pub(super) fn release_inline_pending(&mut self, id: u64) -> bool {
+        let Some(grants) = self.inline_pending_grants.remove(&id) else {
+            self.inline_pending_ids.remove(&id);
+            return false;
+        };
+        self.inline_pending_ids.remove(&id);
+        for grant_id in grants {
+            if let Some(grant) = self.grants.iter_mut().find(|grant| grant.id == grant_id) {
+                grant.inline_ops = grant.inline_ops.saturating_sub(1);
+            }
+        }
+        true
+    }
+
+    /// Release every pending inline id after both rings were drained and
+    /// dropped, so no stale grant count survives a ring replacement.
+    pub(super) fn clear_inline_pending(&mut self) {
+        let ids: Vec<u64> = self.inline_pending_grants.keys().copied().collect();
+        for id in ids {
+            self.release_inline_pending(id);
+        }
+        self.inline_pending_ids.clear();
+        self.inline_pending_grants.clear();
+    }
+
     /// Drop a flight record that never reached (or never will reach) the ring.
     fn forget_inline_flight(&mut self, grant_id: u64, id: u64) {
-        self.inline_pending_ids.remove(&id);
+        self.release_inline_pending(id);
         if let Some(grant) = self.inline_grants.get_mut(&grant_id) {
             grant.remove(id);
             if grant.flights.is_empty() {
@@ -1014,7 +1061,7 @@ impl LiveReadCache {
         let mut failure: Option<TcpError> = None;
         for completion in completions {
             let id = completion.id;
-            self.inline_pending_ids.remove(&id);
+            self.release_inline_pending(id);
             let owner = self.inline_grants.iter().find_map(|(&grant_id, state)| {
                 state.find(id).cloned().map(|flight| (grant_id, flight))
             });
@@ -1130,14 +1177,49 @@ impl LiveReadCache {
     /// marks the grant, because the ring may still retire its CQEs.
     pub(crate) fn fail_inline_grant(
         &mut self,
-        _handle: &InlineHandle,
+        handle: &InlineHandle,
         error: LiveIoError,
     ) -> TcpError {
-        self.fail_inline_ring(error)
+        let lost = if let Some(index) = self.inline_grant_index(handle) {
+            inline_controller_lost(
+                &mut self.grants[index],
+                self.lane_pool.as_ref(),
+                self.lane_connect_timeout_ms,
+                self.lane_counters.as_ref(),
+                &error,
+                handle.deadline,
+                None,
+                Some(&self.control_turn),
+            )
+        } else {
+            false
+        };
+        let mapped = match &error {
+            LiveIoError::Timeout => TcpError::with_kind(
+                std::io::ErrorKind::TimedOut,
+                "live read I/O deadline expired",
+            ),
+            other => TcpError::component(other),
+        };
+        let mapped = if lost {
+            TcpError::with_kind(std::io::ErrorKind::ConnectionAborted, mapped.to_string())
+        } else {
+            mapped
+        };
+        self.fail_inline_ring_mapped(error, Some(mapped))
     }
 
+    #[cfg(test)]
     fn fail_inline_ring(&mut self, error: LiveIoError) -> TcpError {
-        let mapped = live_error(error);
+        self.fail_inline_ring_mapped(error, None)
+    }
+
+    fn fail_inline_ring_mapped(
+        &mut self,
+        error: LiveIoError,
+        mapped_override: Option<TcpError>,
+    ) -> TcpError {
+        let mapped = mapped_override.unwrap_or_else(|| live_error(error));
         let copy = || TcpError::with_kind(mapped.kind(), mapped.to_string());
         let counters = self.lane_counters.clone();
         self.fold_stats(counters.as_deref());
@@ -1149,8 +1231,9 @@ impl LiveReadCache {
             drained.extend(drain_failed_io(io, "lane ring"));
         }
         for id in drained {
-            self.inline_pending_ids.remove(&id);
+            self.release_inline_pending(id);
         }
+        self.clear_inline_pending();
         self.inline_ring = None;
         self.ring = None;
         self.ring_polled = None;
@@ -1159,17 +1242,8 @@ impl LiveReadCache {
         self.ring_epoch = self.ring_epoch.wrapping_add(1);
         for grant in &mut self.grants {
             grant.scope.slots.fill(None);
-        }
-        let failures: Vec<(u64, u64)> = self
-            .grants
-            .iter()
-            .map(|grant| (grant.scope.generation, grant.scope.subsystem))
-            .collect();
-        for key in failures {
-            self.failed_subsystems.insert(key);
-        }
-        for grant in &mut self.grants {
             grant.broken = true;
+            grant.inline_ops = 0;
         }
         for state in self.inline_grants.values_mut() {
             for flight in &state.flights {
@@ -1317,7 +1391,7 @@ impl LiveReadCache {
         self.fold_stats(counters);
         if let Ok(completions) = result {
             for completion in completions {
-                self.inline_pending_ids.remove(&completion.id);
+                self.release_inline_pending(completion.id);
             }
         }
     }

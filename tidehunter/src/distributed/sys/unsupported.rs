@@ -33,11 +33,18 @@ pub(crate) fn affinity_cpu_limit() -> usize {
 pub(crate) fn eventfd() -> io::Result<OwnedFd> {
     Err(unsupported())
 }
+<<<<<<< HEAD
 
 pub(crate) fn consume_eventfd(_fd: RawFd) -> io::Result<()> {
     Err(unsupported())
 }
 
+=======
+/// No eventfd exists on this target.
+pub(crate) fn signal_eventfd(_fd: RawFd) -> io::Result<()> {
+    Err(unsupported())
+}
+>>>>>>> ddcef141 (Fix live read retirement, inline batch fallback and pool wakeups)
 /// No Linux wait exists here, so the wake is never polled.
 pub(crate) fn wait_readable(_fd: RawFd, _timeout: Duration) -> io::Result<bool> {
     Err(unsupported())

@@ -11,7 +11,7 @@ use crate::distributed::tcp::checkpoint::RetirementResult;
 use std::collections::{HashMap, VecDeque};
 use std::io;
 use std::os::fd::{AsRawFd, OwnedFd, RawFd};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, Weak};
 use std::time::{Duration, Instant};
 
 #[cfg(test)]
@@ -300,16 +300,26 @@ struct State {
     #[cfg(test)]
     parked_waiters: u64,
 }
+/// One read lane's private pool-capacity eventfd. Dropping it unregisters the
+/// waiter on the pool's next registration sweep; a release writes every live
+/// waiter, so no lane can consume another lane's wake.
+pub(crate) struct PoolWakeWaiter(Arc<OwnedFd>);
+impl PoolWakeWaiter {
+    pub(crate) fn wake_fd(&self) -> RawFd {
+        self.0.as_raw_fd()
+    }
+}
+
 pub struct LiveControllerPool {
     registry: LiveConnectionRegistry,
     capacity: usize,
     max_pending: usize,
     state: Mutex<State>,
     changed: Condvar,
-    /// Capacity waiter wake: a read lane whose connect found the pool full
-    /// polls this eventfd instead of a retry timer, and the releasing side
-    /// writes it whenever a controller slot opens or closes.
-    wake: OwnedFd,
+    /// One eventfd per waiting read lane. The releasing side writes every live
+    /// waiter; each lane drains only its own descriptor, so a lane that has
+    /// not entered poll yet still observes its counter.
+    waiters: Mutex<Vec<Weak<OwnedFd>>>,
     #[cfg(any(test, feature = "test-utils"))]
     local_targets: Mutex<HashMap<LocalTargetKey, std::path::PathBuf>>,
     /// Test only: the next connects report a controller the kernel stopped,
@@ -439,7 +449,7 @@ impl LiveControllerPool {
                 parked_waiters: 0,
             }),
             changed: Condvar::new(),
-            wake: crate::distributed::sys::eventfd()?,
+            waiters: Mutex::new(Vec::new()),
             #[cfg(any(test, feature = "test-utils"))]
             local_targets: Mutex::new(HashMap::new()),
             #[cfg(test)]
@@ -451,22 +461,37 @@ impl LiveControllerPool {
         })
     }
 
-    /// Wake a read lane waiting for controller pool capacity.
+    /// Register one read lane's private capacity wake descriptor.
+    pub(crate) fn register_waiter(&self) -> io::Result<PoolWakeWaiter> {
+        let fd = Arc::new(crate::distributed::sys::eventfd()?);
+        let mut waiters = self
+            .waiters
+            .lock()
+            .map_err(|_| invalid("controller pool waiter list poisoned"))?;
+        waiters.retain(|waiter| waiter.strong_count() > 0);
+        waiters.push(Arc::downgrade(&fd));
+        Ok(PoolWakeWaiter(fd))
+    }
+
+    /// Wake every read lane waiting for controller pool capacity.
     ///
     /// Called whenever a controller slot changes state: a connect completes or
     /// fails, a controller is evicted or closed, or a read grant releases its
-    /// lease. A saturated eventfd already reads as ready, so a failed write
-    /// means notification is pending and is ignored.
+    /// lease. Each lane has its own eventfd, so one lane draining its wake
+    /// cannot consume another lane's notification; dead waiters are pruned here.
     pub(crate) fn wake_waiters(&self) {
-        let one = 1u64;
-        // SAFETY: the descriptor is a live eventfd owned by `self`, and the
-        // buffer is eight readable bytes.
-        let _ = unsafe { libc::write(self.wake.as_raw_fd(), (&raw const one).cast(), 8) };
-    }
-
-    /// The readiness descriptor a read lane polls while it waits for capacity.
-    pub(crate) fn wake_fd(&self) -> RawFd {
-        self.wake.as_raw_fd()
+        let Ok(mut waiters) = self.waiters.lock() else {
+            return;
+        };
+        waiters.retain(|waiter| {
+            let Some(fd) = waiter.upgrade() else {
+                return false;
+            };
+            // A saturated eventfd already reads as ready, so a failed write
+            // means notification is pending and is ignored.
+            let _ = crate::distributed::sys::signal_eventfd(fd.as_raw_fd());
+            true
+        });
     }
 
     fn notify_changed(&self) {

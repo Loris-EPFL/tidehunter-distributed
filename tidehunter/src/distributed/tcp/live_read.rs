@@ -41,7 +41,7 @@ use crate::distributed::nvmeof::live_metrics::{
 };
 use crate::distributed::nvmeof::live_namespace::LiveNamespaceAccess;
 use crate::distributed::nvmeof::live_pool::{
-    LiveControllerLease, LiveControllerPool, LivePoolAcquisition,
+    LiveControllerLease, LiveControllerPool, LivePoolAcquisition, PoolWakeWaiter,
 };
 #[cfg(test)]
 use crate::distributed::nvmeof::live_storage::LiveWalSegment;
@@ -274,26 +274,7 @@ impl LiveReadWaker {
     /// the lane rather than assume it will wake.
     #[must_use = "a failed wake can leave the lane asleep"]
     pub(crate) fn wake(&self) -> std::io::Result<()> {
-        let one = 1u64;
-        for _ in 0..EINTR_RETRIES {
-            // SAFETY: the descriptor is a live eventfd owned by `self`; the
-            // buffer is eight readable bytes.
-            let written = unsafe { libc::write(self.0.as_raw_fd(), (&raw const one).cast(), 8) };
-            if written == 8 {
-                return Ok(());
-            }
-            let error = std::io::Error::last_os_error();
-            match error.kind() {
-                std::io::ErrorKind::Interrupted => {}
-                // EAGAIN: the counter is saturated, so a wake is already pending.
-                std::io::ErrorKind::WouldBlock if written < 0 => return Ok(()),
-                _ if written >= 0 => {
-                    return Err(std::io::Error::other("short eventfd write"));
-                }
-                _ => return Err(error),
-            }
-        }
-        Err(std::io::ErrorKind::Interrupted.into())
+        crate::distributed::sys::signal_eventfd(self.0.as_raw_fd())
     }
     fn drain(&self) -> std::io::Result<()> {
         drain_eventfd(self.0.as_raw_fd())
@@ -640,6 +621,9 @@ struct Grant {
     /// ring is shared by every grant of the lane; this per-grant count keeps
     /// retirement from detaching a namespace that still has I/O.
     active: usize,
+    /// Inline ring operations that still own DMA against this grant until
+    /// their terminal CQE is harvested, including abandoned flights.
+    inline_ops: usize,
     /// Shared-ring epoch this grant's slots belong to. A dropped ring bumps
     /// the cache epoch and clears every grant's slots, so a retiring old grant
     /// can never detach a slot index from a recreated ring.
@@ -1115,6 +1099,9 @@ pub(crate) struct LiveReadCache {
     /// returned. A later progress call discards those completions instead of
     /// treating them as an unknown lane flight.
     inline_pending_ids: HashSet<u64, PositionHashBuilder>,
+    /// The grant ids each pending inline request still owns. `inline_ops` on a
+    /// grant counts these entries until the terminal CQE retires the id.
+    inline_pending_grants: HashMap<u64, SmallVec<[u64; 4]>, PositionHashBuilder>,
     /// Read counters of this lane's client, captured so an inline submission
     /// never takes the client lock.
     lane_counters: Option<Arc<LiveNvmeCounters>>,
@@ -1122,6 +1109,8 @@ pub(crate) struct LiveReadCache {
     lane_io_timeout: Option<Duration>,
     /// This lane's controller pool, for evicting a verifiably lost lease.
     lane_pool: Option<Arc<LiveControllerPool>>,
+    /// This lane's private pool-capacity eventfd, written by the releasing side.
+    pool_wake: Option<PoolWakeWaiter>,
     /// This lane's connect timeout, for the lost-controller teardown bound.
     lane_connect_timeout_ms: u64,
     /// The authority generation this read service serves, fixed when it is
@@ -1251,9 +1240,11 @@ impl LiveReadCache {
             active_requests: 0,
             inline_grants: HashMap::with_hasher(PositionHashBuilder),
             inline_pending_ids: HashSet::with_hasher(PositionHashBuilder),
+            inline_pending_grants: HashMap::with_hasher(PositionHashBuilder),
             lane_counters: None,
             lane_io_timeout: None,
             lane_pool: None,
+            pool_wake: None,
             lane_connect_timeout_ms: 0,
             authority: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             client_session: 0,
@@ -1296,11 +1287,19 @@ impl LiveReadCache {
     }
 
     pub(crate) fn set_grant_capacity(&mut self, capacity: usize) {
-        self.grant_capacity = capacity.max(1);
+        let capacity = capacity.max(1);
+        if self.grants.is_empty() {
+            self.grants = Vec::with_capacity(capacity);
+        }
+        self.grant_capacity = capacity;
     }
 
     pub(crate) fn set_pin_capacity(&mut self, capacity: usize) {
-        self.pin_capacity = capacity.max(1);
+        let capacity = capacity.max(1);
+        if self.pins.is_empty() {
+            self.pins = Vec::with_capacity(capacity);
+        }
+        self.pin_capacity = capacity;
     }
 
     fn sync_wal_layout(&mut self, client: &Client) {
@@ -1485,7 +1484,8 @@ impl LiveReadCache {
             Some(Ok(completions)) => {
                 self.fold_stats(client.live_counters.as_deref());
                 for completion in completions {
-                    if self.inline_pending_ids.remove(&completion.id) {
+                    if self.inline_pending_ids.contains(&completion.id) {
+                        self.release_inline_pending(completion.id);
                         continue;
                     }
                     self.complete_flight(client, completion)?;
@@ -1529,7 +1529,7 @@ impl LiveReadCache {
             .values()
             .any(|state| state.error.is_none() && state.pending > 0 && state.waiting_pool);
         let pool_wake = if waiting_pool {
-            self.lane_pool.as_ref().map(|pool| pool.wake_fd())
+            self.pool_wake.as_ref().map(PoolWakeWaiter::wake_fd)
         } else {
             None
         };
@@ -1606,8 +1606,15 @@ impl LiveReadCache {
         if self.inline_grants.values().any(|grant| !grant.is_empty()) {
             return Ok(());
         }
+        self.reap_inline_residue(client.live_counters.as_deref());
+        if !self.inline_pending_ids.is_empty() {
+            // An abandoned inline CQE still owns a namespace slot and DMA
+            // buffer. Keep the grants and pins until its residue is retired.
+            return Ok(());
+        }
         self.inline_grants.clear();
         self.inline_pending_ids.clear();
+        self.inline_pending_grants.clear();
         self.fold_stats(client.live_counters.as_deref());
         let _ = self.shutdown_rings();
         self.grants.clear();
@@ -1738,7 +1745,7 @@ impl LiveReadCache {
                 .iter()
                 .any(|flight| flight.grants().contains(&grant.id))
         });
-        grant.outstanding() == 0 && !inline_uses
+        grant.outstanding() == 0 && grant.inline_ops == 0 && !inline_uses
     }
 
     /// Detach every namespace slot a grant filled in the shared rings.
@@ -1769,10 +1776,9 @@ impl LiveReadCache {
         let grant_id = self.grants[index].id;
         let grant = self.grants.remove(index);
         self.inline_grants.remove(&grant_id);
-        if grant.broken && !grant.lost {
-            self.failed_subsystems
-                .insert((grant.scope.generation, grant.scope.subsystem));
-        }
+        // A broken grant's subsystem quarantine was recorded by the path that
+        // diagnosed the failure; ring-level failure grants are retired without
+        // quarantining a healthy subsystem.
         // No operation remains on this grant: its namespaces can leave the
         // shared ring while other grants keep their namespaces attached. A
         // grant whose ring epoch was invalidated has no valid slots to detach.
@@ -2553,19 +2559,6 @@ impl LiveReadCache {
             }
             return Err(error);
         }
-        if !covered {
-            // Rotating to a new current file reflects a fresh export set: warm
-            // connected grants for every exported file so later opens only
-            // pin and attach instead of connecting controllers.
-            let deadline = Instant::now()
-                + Duration::from_millis(
-                    client
-                        .live_config
-                        .as_ref()
-                        .map_or(0, |config| config.connect_timeout_ms),
-                );
-            self.prefetch_current_grants(client, authority, deadline);
-        }
         let (live_address, service, transport, exported, geometry) = {
             let (_, info, count) = client
                 .live_exports
@@ -2811,7 +2804,7 @@ impl LiveReadCache {
     /// Warm connected grant skeletons for the current generation's exported
     /// WAL files: controller and namespace are opened, but no slot is marked
     /// ready until a real member pins its file, so no read can run unpinned.
-    /// Called at lane start and when a rotation refreshes `OpenLiveExports`.
+    /// Called only at lane start, off the read admission path.
     pub(crate) fn prefetch_current_grants(
         &mut self,
         client: &mut Client,
@@ -3135,6 +3128,7 @@ impl LiveReadCache {
             authority: authority_epoch,
             session: client.read_session(),
             active: 0,
+            inline_ops: 0,
             ring_epoch: self.ring_epoch,
             last_used: 0,
             broken: false,
@@ -3546,18 +3540,12 @@ impl LiveReadCache {
         self.fold_stats(client.live_counters.as_deref());
         let drained = self.shutdown_rings();
         for id in drained {
-            self.inline_pending_ids.remove(&id);
+            self.release_inline_pending(id);
         }
-        let failures: Vec<(u64, u64)> = self
-            .grants
-            .iter()
-            .map(|grant| (grant.scope.generation, grant.scope.subsystem))
-            .collect();
-        for key in failures {
-            self.failed_subsystems.insert(key);
-        }
+        self.clear_inline_pending();
         for grant in &mut self.grants {
             grant.broken = true;
+            grant.inline_ops = 0;
         }
         let failed: Vec<u64> = self.flights.keys().copied().collect();
         for flight in failed {
