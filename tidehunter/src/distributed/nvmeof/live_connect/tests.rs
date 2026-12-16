@@ -316,32 +316,32 @@ fn expired_deadline_after_reserve_returns_deadline_without_spawning_worker() {
     let temp = tempdir::TempDir::new("connect-reserve-deadline").unwrap();
     let (registry, _controllers) = adoption_registry(temp.path());
     let target = adoption_target("nqn.2026-01.test:reserve-expired", 1);
-    let (reserve_entered, reserve_release) = registry.block_next_reserve();
-    let (worker_entered, worker_release) = registry.block_next_connect_worker();
-    let deadline = Instant::now() + Duration::from_millis(100);
-    let connect_registry = registry.clone();
-    let connect_target = target.clone();
-    let error = std::thread::scope(|scope| {
-        let worker = scope.spawn(move || {
-            match LiveController::connect_controller(
-                &connect_registry,
-                &connect_target,
-                ADOPT_HOST,
-                ADOPT_HOST_ID,
-                None,
-                deadline,
-            ) {
-                Ok(_) => panic!("an expired connect must not return a controller"),
-                Err(error) => error,
+    let base = Instant::now();
+    let deadline = base + Duration::from_millis(100);
+    let ticks = std::cell::Cell::new(0u32);
+    let error = match LiveController::connect_controller_once_with_clock(
+        &registry,
+        &target,
+        ADOPT_HOST,
+        ADOPT_HOST_ID,
+        None,
+        deadline,
+        || {
+            let tick = ticks.get();
+            ticks.set(tick + 1);
+            if tick == 0 {
+                base
+            } else {
+                // The clock advances past the deadline while reserve persists
+                // the intent; no worker may exist at the post-reserve check.
+                base + Duration::from_millis(200)
             }
-        });
-        reserve_entered
-            .recv_timeout(PROGRESS_CAP)
-            .expect("the reserve reached its post-publication pause");
-        std::thread::sleep(Duration::from_millis(150));
-        reserve_release.send(()).expect("release the reserve");
-        worker.join().expect("connect thread panicked")
-    });
+        },
+    ) {
+        Ok(_) => panic!("an expired connect must not return a controller"),
+        Err(error) => error,
+    };
+    assert_eq!(ticks.get(), 2, "the deadline is rechecked after reserve");
     assert_eq!(error.kind(), io::ErrorKind::TimedOut);
     assert!(
         !connect_worker_uncertain(&error),
@@ -352,14 +352,6 @@ fn expired_deadline_after_reserve_returns_deadline_without_spawning_worker() {
             .has_intent(&target.nqn, ADOPT_HOST)
             .expect("read registry intents"),
         "the expired connect must roll back its durable intent"
-    );
-    let worker_started = worker_entered
-        .recv_timeout(Duration::from_millis(50))
-        .is_ok();
-    let _ = worker_release.try_send(());
-    assert!(
-        !worker_started,
-        "an expired deadline after reserve must not spawn a connect worker"
     );
 }
 
@@ -401,6 +393,8 @@ fn batch_udev_settle_disconnect_skips_the_per_controller_wait() {
         registry,
         intent_path: temp.path().join("no-intent"),
         teardown_locks: Vec::new(),
+        #[cfg(test)]
+        disconnect_hook: None,
     };
     let error = controller
         .disconnect(Instant::now() + EXPECTED_TIMEOUT)

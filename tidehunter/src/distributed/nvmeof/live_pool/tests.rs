@@ -1001,116 +1001,225 @@ fn evict_lease_retires_the_failed_lease_even_when_it_reads_live_again() {
 }
 
 #[test]
-fn shutdown_disconnects_in_parallel_with_independent_controller_deadlines() {
+fn shutdown_each_parallelizes_with_independent_deadlines_and_bounded_workers() {
+    #[derive(Default)]
+    struct ProbeState {
+        active: usize,
+        max_active: usize,
+        completed: usize,
+    }
+    #[derive(Default)]
+    struct Probe {
+        state: Mutex<ProbeState>,
+        changed: Condvar,
+        records: Mutex<Vec<(String, Instant, Instant)>>,
+    }
+
     let dir = tempdir::TempDir::new("live-pool-parallel-shutdown").unwrap();
     let registry =
         LiveConnectionRegistry::open(&dir.path().join("registry"), RegistryMode::Retire).unwrap();
-    let pool = LiveControllerPool::new(registry, 4, 1).unwrap();
-    let slow_key = "nqn.2026-01.test:slow".to_owned();
-    let fast_keys = [
-        "nqn.2026-01.test:fast-a".to_owned(),
-        "nqn.2026-01.test:fast-b".to_owned(),
-    ];
-    let _slow = ready_idle(&pool, dir.path(), &slow_key);
-    let _fast_a = ready_idle(&pool, dir.path(), &fast_keys[0]);
-    let _fast_b = ready_idle(&pool, dir.path(), &fast_keys[1]);
-    let per_controller = Duration::from_millis(400);
-    let start = Instant::now();
-    let gate = (
-        Mutex::new(()),
-        Condvar::new(),
-        std::sync::atomic::AtomicUsize::new(0),
-    );
-    let deadlines = Mutex::new(Vec::new());
-    let completions = Mutex::new(Vec::new());
-    let error = pool
-        .shutdown_with(
-            start + per_controller * 3,
-            Some(per_controller),
-            |key, _controller, deadline| {
-                deadlines.lock().unwrap().push((key.to_owned(), deadline));
-                {
-                    let (lock, condvar, arrived) = &gate;
-                    let mut guard = lock.lock().unwrap();
-                    arrived.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                    condvar.notify_all();
-                    while arrived.load(std::sync::atomic::Ordering::SeqCst) < 2 {
-                        let remaining = deadline
-                            .checked_duration_since(Instant::now())
-                            .ok_or_else(|| {
-                                io::Error::new(io::ErrorKind::TimedOut, "gate deadline")
-                            })?;
-                        let (next, wait) = condvar.wait_timeout(guard, remaining).unwrap();
-                        guard = next;
-                        if wait.timed_out() && arrived.load(std::sync::atomic::Ordering::SeqCst) < 2
-                        {
-                            return Err(io::Error::new(
-                                io::ErrorKind::TimedOut,
-                                "controller teardown was serialized",
-                            ));
+    let pool = LiveControllerPool::new(registry, 12, 1).unwrap();
+    let keys: Vec<String> = (0..10)
+        .map(|index| format!("nqn.2026-01.test:parallel-{index}"))
+        .collect();
+    for key in &keys {
+        let _ = ready_idle(&pool, dir.path(), key);
+    }
+    let per_controller = Duration::from_secs(1);
+    let slow_key = keys[0].clone();
+    let probe = Arc::new(Probe::default());
+    {
+        let mut state = pool.state.lock().unwrap();
+        for key in &keys {
+            let hook_key = key.clone();
+            let hook_probe = Arc::clone(&probe);
+            let slow = hook_key == slow_key;
+            let hook: Arc<dyn Fn(Instant) -> io::Result<()> + Send + Sync> =
+                Arc::new(move |deadline| {
+                    let entered = Instant::now();
+                    hook_probe
+                        .records
+                        .lock()
+                        .unwrap()
+                        .push((hook_key.clone(), entered, deadline));
+                    let mut state = hook_probe.state.lock().unwrap();
+                    state.active += 1;
+                    state.max_active = state.max_active.max(state.active);
+                    hook_probe.changed.notify_all();
+                    while state.max_active < 2 {
+                        let (next, wait) = hook_probe
+                            .changed
+                            .wait_timeout(state, PROGRESS_CAP)
+                            .unwrap();
+                        state = next;
+                        assert!(
+                            !wait.timed_out(),
+                            "controller teardown must overlap another worker"
+                        );
+                    }
+                    if slow {
+                        while state.completed == 0 {
+                            let (next, wait) = hook_probe
+                                .changed
+                                .wait_timeout(state, PROGRESS_CAP)
+                                .unwrap();
+                            state = next;
+                            assert!(
+                                !wait.timed_out(),
+                                "a fast controller must complete while the slow controller waits"
+                            );
                         }
                     }
-                }
-                if key == slow_key.as_str() {
-                    let now = Instant::now();
-                    if deadline > now {
-                        std::thread::sleep(deadline - now);
+                    state.active -= 1;
+                    if slow {
+                        hook_probe.changed.notify_all();
+                        return Err(io::Error::new(
+                            io::ErrorKind::TimedOut,
+                            "slow controller retire",
+                        ));
                     }
-                    completions
-                        .lock()
-                        .unwrap()
-                        .push((key.to_owned(), Instant::now()));
-                    Err(io::Error::new(
-                        io::ErrorKind::TimedOut,
-                        "slow controller deadline",
-                    ))
-                } else {
-                    completions
-                        .lock()
-                        .unwrap()
-                        .push((key.to_owned(), Instant::now()));
+                    state.completed += 1;
+                    hook_probe.changed.notify_all();
                     Ok(())
-                }
-            },
-        )
+                });
+            let Entry::Ready { controller, .. } = state.entries.get_mut(key).expect("ready entry")
+            else {
+                panic!("test entry must be ready");
+            };
+            controller.set_disconnect_hook_for_test(hook);
+        }
+    }
+    let error = pool
+        .shutdown_each(per_controller)
         .expect_err("the slow controller reports its own deadline");
     assert_eq!(error.kind(), io::ErrorKind::TimedOut);
-    let deadlines = deadlines.into_inner().unwrap();
-    assert_eq!(deadlines.len(), 3);
-    for (key, deadline) in deadlines {
-        let offset = deadline.saturating_duration_since(start);
+    assert_eq!(
+        LiveControllerPool::shutdown_worker_count(10),
+        SHUTDOWN_WORKERS
+    );
+    let records = probe.records.lock().unwrap();
+    assert_eq!(records.len(), 10);
+    for (key, entered, deadline) in records.iter() {
         assert!(
-            offset >= per_controller && offset <= per_controller + per_controller / 2,
-            "{key}: each controller gets its own per-controller deadline, not a shared per-count budget ({offset:?})"
+            *deadline <= *entered + per_controller,
+            "{key}: shutdown_each must pass an independent per-controller deadline, not the shared batch deadline"
         );
     }
-    let completions = completions.into_inner().unwrap();
-    let slow_done = completions
-        .iter()
-        .find(|(key, _)| key == &slow_key)
-        .expect("the slow controller completed")
-        .1;
-    for fast_key in &fast_keys {
-        let fast_done = completions
-            .iter()
-            .find(|(key, _)| key == fast_key)
-            .expect("the fast controller completed")
-            .1;
-        assert!(
-            fast_done < slow_done,
-            "a fast controller retired while the slow controller was still running"
-        );
-    }
+    let probe_state = probe.state.lock().unwrap();
+    assert!(
+        probe_state.max_active >= 2,
+        "a fast controller must run while the slow controller is blocked"
+    );
+    assert!(
+        probe_state.max_active <= SHUTDOWN_WORKERS,
+        "the shutdown worker batch is bounded"
+    );
     let state = pool.state.lock().unwrap();
     assert!(state.closing);
     assert!(matches!(
         state.entries.get(&slow_key),
         Some(Entry::Ready { usable: false, .. })
     ));
-    for key in &fast_keys {
+    for key in &keys[1..] {
         assert!(
             !state.entries.contains_key(key),
             "the fast controller completed within its own deadline and was removed"
         );
     }
+    drop(state);
+    // The retained test entry holds a synthetic hook; clear it instead of
+    // letting pool drop retry the hook as a real controller cleanup.
+    pool.state.lock().unwrap().entries.clear();
+}
+
+#[test]
+fn shutdown_settles_udev_once_for_batch_and_restores_entries_on_settle_failure() {
+    let dir = tempdir::TempDir::new("live-pool-udev-settle").unwrap();
+    let obstruction = dir.path().join("not-a-directory");
+    std::fs::write(&obstruction, b"x").unwrap();
+    let queue = obstruction.join("queue");
+    let controllers = dir.path().join("controllers");
+    std::fs::create_dir_all(&controllers).unwrap();
+    let registry = crate::distributed::nvmeof::live_connect::open_registry_at_for_test(
+        &dir.path().join("registry"),
+        &controllers,
+        &queue,
+        RegistryMode::Retire,
+    )
+    .unwrap();
+    let pool = LiveControllerPool::new(registry.clone(), 4, 1).unwrap();
+    let mut targets = Vec::new();
+    for index in 0..2 {
+        let target = fixture_target(
+            &format!("nqn.2026-01.test:udev-batch-{index}"),
+            1,
+            [1; 16],
+            4096,
+        );
+        let controller = LiveController::deferred_for_test(&registry, dir.path(), &target).unwrap();
+        let lease = Arc::new(LiveControllerLease {
+            binding: LiveNamespaceBinding {
+                namespace_path: dir.path().join(format!("wal-{index}")),
+                transport: target.transport,
+                nqn: target.nqn.clone(),
+                uuid: target.uuid,
+                nsid: 1,
+                bytes: 4096,
+                block_size: 4096,
+                access: LiveNamespaceAccess::ReadWrite,
+            },
+            pin: Arc::new(()),
+            instance: 0,
+            resolver: controller.resolver(),
+            namespaces: Mutex::new(HashMap::new()),
+            local_fixture: false,
+            #[cfg(test)]
+            controller_lost_override: std::sync::atomic::AtomicU8::new(0),
+        });
+        let mut identity = Identity {
+            target: target.clone(),
+            host_nqn: "nqn.2026-01.test:host".into(),
+            host_id: [2; 16],
+            access: LiveNamespaceAccess::ReadWrite,
+            file: None,
+        };
+        identity.target.nsid = 0;
+        identity.target.uuid = [0; 16];
+        pool.state.lock().unwrap().entries.insert(
+            target.nqn.clone(),
+            Entry::Ready {
+                identity,
+                lease,
+                controller,
+                usable: true,
+            },
+        );
+        targets.push(target);
+    }
+    let error = pool
+        .shutdown(Instant::now() + PROGRESS_CAP)
+        .expect_err("the invalid udev queue must fail the batch settle");
+    assert!(
+        error.to_string().contains("inspect udev queue"),
+        "the batch settle must report the queue inspection error: {error}"
+    );
+    {
+        let state = pool.state.lock().unwrap();
+        assert!(state.closing);
+        for target in &targets {
+            assert!(
+                matches!(
+                    state.entries.get(&target.nqn),
+                    Some(Entry::Ready { usable: false, .. })
+                ),
+                "a failed settle retains {} unusable for retry",
+                target.nqn
+            );
+        }
+    }
+    std::fs::remove_file(&obstruction).unwrap();
+    std::fs::create_dir(&obstruction).unwrap();
+    pool.shutdown(Instant::now() + PROGRESS_CAP)
+        .expect("the retry after the queue is clear deletes the controllers");
+    assert!(pool.state.lock().unwrap().entries.is_empty());
 }

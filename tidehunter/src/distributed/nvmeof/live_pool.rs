@@ -1193,9 +1193,7 @@ impl LiveControllerPool {
     /// every externally held lease released before shutdown. Failed disconnects
     /// retain their entry and durable intent for retry or startup reconciliation.
     pub fn shutdown(&self, deadline: Instant) -> io::Result<()> {
-        self.shutdown_with(deadline, None, |_, controller, deadline| {
-            controller.disconnect_after_udev_settle(deadline)
-        })
+        self.shutdown_with(deadline, None)
     }
 
     /// [`Self::shutdown`] with `per_controller` for each tracked controller.
@@ -1214,8 +1212,11 @@ impl LiveControllerPool {
         self.shutdown_with(
             Instant::now() + per_controller.saturating_mul(count),
             Some(per_controller),
-            |_, controller, deadline| controller.disconnect_after_udev_settle(deadline),
         )
+    }
+
+    fn shutdown_worker_count(items: usize) -> usize {
+        items.min(SHUTDOWN_WORKERS)
     }
 
     fn validate_shutdown(state: &State) -> io::Result<()> {
@@ -1236,15 +1237,11 @@ impl LiveControllerPool {
         Ok(())
     }
 
-    fn shutdown_with<F>(
+    fn shutdown_with(
         &self,
         settle_deadline: Instant,
         per_controller: Option<Duration>,
-        close: F,
-    ) -> io::Result<()>
-    where
-        F: Fn(&str, &mut LiveController, Instant) -> io::Result<()> + Sync,
-    {
+    ) -> io::Result<()> {
         let items = {
             let mut state = self
                 .state
@@ -1291,7 +1288,7 @@ impl LiveControllerPool {
             self.changed.notify_all();
             return Err(error);
         }
-        let worker_count = items.len().min(SHUTDOWN_WORKERS);
+        let worker_count = Self::shutdown_worker_count(items.len());
         let results_capacity = items.len();
         let queue = Mutex::new(VecDeque::from(items));
         let results = Mutex::new(Vec::with_capacity(results_capacity));
@@ -1303,7 +1300,6 @@ impl LiveControllerPool {
                         Self::drain_shutdown_queue(
                             &queue,
                             &results,
-                            &close,
                             settle_deadline,
                             per_controller,
                         );
@@ -1314,7 +1310,7 @@ impl LiveControllerPool {
             }
             // The caller always participates, so a spawn failure still drains
             // every controller even with fewer workers.
-            Self::drain_shutdown_queue(&queue, &results, &close, settle_deadline, per_controller);
+            Self::drain_shutdown_queue(&queue, &results, settle_deadline, per_controller);
         });
         let results = results
             .into_inner()
@@ -1354,15 +1350,12 @@ impl LiveControllerPool {
         }
     }
 
-    fn drain_shutdown_queue<F>(
+    fn drain_shutdown_queue(
         queue: &Mutex<VecDeque<(PoolKey, LiveController)>>,
         results: &Mutex<Vec<(PoolKey, LiveController, io::Result<()>)>>,
-        close: &F,
         settle_deadline: Instant,
         per_controller: Option<Duration>,
-    ) where
-        F: Fn(&str, &mut LiveController, Instant) -> io::Result<()> + Sync,
-    {
+    ) {
         loop {
             let item = queue
                 .lock()
@@ -1375,7 +1368,7 @@ impl LiveControllerPool {
                 Some(per) => Instant::now() + per,
                 None => settle_deadline,
             };
-            let result = close(&key, &mut controller, deadline);
+            let result = controller.disconnect_after_udev_settle(deadline);
             results
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner())
