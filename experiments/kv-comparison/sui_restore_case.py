@@ -1018,6 +1018,16 @@ def _start_stop_watcher(controller, stop_event):
 
 def _export_case_progress(controller, case_id, samples, phase_events):
     """Persist the latest partial case telemetry without failing the case."""
+    root = getattr(controller, "root", None)
+    if root is not None:
+        directory = Path(root) / "cases" / case_id
+        directory.mkdir(parents=True, exist_ok=True)
+        for name, value in (("time-series.json", samples),
+                            ("phase-events.json", phase_events)):
+            path = directory / name
+            temporary = path.with_suffix(path.suffix + ".tmp")
+            temporary.write_text(json.dumps(value, indent=2, sort_keys=True) + "\n")
+            os.replace(temporary, path)
     persist = getattr(controller, "persist", None)
     if persist is None:
         return

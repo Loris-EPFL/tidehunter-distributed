@@ -769,6 +769,34 @@ class ManualCampaignTest(unittest.TestCase):
                                  {'status': 'admitted', 'name': name})
                 self.assertEqual(inventory[prefix + name]['generation'], store.head(prefix + name)['generation'])
 
+    def test_case_telemetry_mutability_is_limited_to_flat_case_files(self):
+        store, run_id = Store(), parent()['run_id']
+        prefix = run_id + '/results/'
+        mutable = ('cases/SUIR-test/time-series.json',
+                   'cases/SUIR-test/phase-events.json')
+        immutable = ('cases/SUIR-test/receipt.json',
+                     'cases/SUIR-test/nested/time-series.json')
+        with tempfile.TemporaryDirectory() as tmp:
+            for name in mutable:
+                store.put(prefix + name, b'old', if_generation_match=0)
+            reader = Path(tmp) / 'reader'
+            reader.mkdir()
+            manual._collect(store, run_id, reader, {})
+            for name in mutable:
+                store.put(prefix + name, b'new')
+            manual._collect(store, run_id, reader, {})
+            for name in mutable:
+                self.assertEqual((reader / 'results' / name).read_bytes(), b'new')
+        for name in immutable:
+            with self.subTest(name=name), tempfile.TemporaryDirectory() as tmp:
+                store = Store()
+                store.put(prefix + name, b'old', if_generation_match=0)
+                inventory = {}
+                manual._collect(store, run_id, tmp, inventory)
+                store.put(prefix + name, b'new')
+                with self.assertRaisesRegex(ValueError, 'changed'):
+                    manual._collect(store, run_id, tmp, inventory)
+
     def test_failed_final_export_preserves_prior_verified_inventory(self):
         store, run_id = Store(), parent()['run_id']
         store.put(run_id + '/results/partial.json', b'partial', if_generation_match=0)

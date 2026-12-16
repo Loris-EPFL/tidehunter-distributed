@@ -2145,8 +2145,8 @@ def _collect(store, run_id, output, inventory):
                 if not key.startswith(prefix) or not relative or any(p in ('', '.', '..') for p in parts):
                     raise ValueError('unsafe result object name')
                 mutable = (relative in {'startup.json', 'progress.json', 'receipt.json'}
-                           or (relative.startswith('cases/')
-                               and relative.endswith(('/time-series.json', '/phase-events.json'))))
+                           or (len(parts) == 3 and parts[0] == 'cases'
+                               and parts[2] in ('time-series.json', 'phase-events.json')))
                 if mutable or len(pending) == 8:
                     drain()
                 old = inventory.get(key)

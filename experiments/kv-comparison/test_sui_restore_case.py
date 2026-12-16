@@ -148,16 +148,24 @@ class SuiRestoreSchemaAndInputTest(unittest.TestCase):
 
     def test_case_progress_persists_time_series_and_phase_events(self):
         calls = []
-        controller = types.SimpleNamespace(
-            persist=lambda name, value: calls.append((name, value)))
-        samples = [{"elapsed_s": 1.0, "phase": "restore"}]
-        events = [{"name": "PHASE_READER:accumulation_done", "elapsed_s": 0.5}]
-        sui._export_case_progress(controller, "SUIR-test", samples, events)
-        self.assertEqual([name for name, _ in calls], [
-            "cases/SUIR-test/time-series.json",
-            "cases/SUIR-test/phase-events.json"])
-        self.assertEqual(calls[0][1], samples)
-        self.assertEqual(calls[1][1], events)
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            controller = types.SimpleNamespace(
+                root=root,
+                persist=lambda name, value: calls.append((name, value)))
+            samples = [{"elapsed_s": 1.0, "phase": "restore"}]
+            events = [{"name": "PHASE_READER:accumulation_done", "elapsed_s": 0.5}]
+            sui._export_case_progress(controller, "SUIR-test", samples, events)
+            self.assertEqual([name for name, _ in calls], [
+                "cases/SUIR-test/time-series.json",
+                "cases/SUIR-test/phase-events.json"])
+            self.assertEqual(calls[0][1], samples)
+            self.assertEqual(calls[1][1], events)
+            for name, value in (("time-series.json", samples),
+                                ("phase-events.json", events)):
+                self.assertEqual(
+                    json.loads((root / "cases" / "SUIR-test" / name).read_text()),
+                    value)
 
     def test_monitor_exports_time_series_and_phase_events_every_sample(self):
         with tempfile.TemporaryDirectory() as temp:
