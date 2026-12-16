@@ -2365,16 +2365,33 @@ def run_harness_case(controller, job, paper, binary, directory, api):
         failed = False
     except BaseException as exc:
         try:
+            Path(directory).mkdir(parents=True, exist_ok=True)
+            (Path(directory) / "paper_result.partial.json").write_text(
+                json.dumps(result, indent=2, sort_keys=True) + "\n")
+        except (OSError, TypeError):
+            pass
+        try:
             exc.paper_result = result
         except Exception:
             pass
         raise
     finally:
         if failed:
-            _capture_failure_evidence(controller, job, directory)
+            try:
+                _capture_failure_evidence(controller, job, directory)
+            except Exception:
+                pass
         if is_dist:
-            controller.stop_tide()
-            controller.shared_tide = None
+            try:
+                controller.stop_tide()
+            except Exception:
+                if not failed:
+                    raise
+            try:
+                controller.shared_tide = None
+            except Exception:
+                if not failed:
+                    raise
     reopens = [phase["reopen_seconds"] for phase in result["phases"]
                if phase.get("reopen_seconds") is not None]
     if result.get("reopen") and result["reopen"].get("reopen_seconds") is not None:

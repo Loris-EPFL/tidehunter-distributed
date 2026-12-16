@@ -1840,6 +1840,63 @@ class PerPhaseReadCounterTest(unittest.TestCase):
         self.assertEqual([phase["workload"]["name"]
                           for phase in partial["phases"]], ["read-c1"])
 
+    def test_failed_harness_case_survives_stop_tide_error(self):
+        paper = {"client_backend": "dist", "threads": 12, "write_threads": 12,
+                 "writes_per_thread": 10, "value_size": 4096, "key_len": 32,
+                 "max_maps": 3, "entries": 1000, "cooldown_seconds": 0,
+                 "measurement_seconds": 60, "gap_seconds": 0, "measure_open": False,
+                 "fill_rate": 100000,
+                 "workloads": [
+                     {"name": "read-c1", "read_mode": "get", "read_percentage": 100,
+                      "zipf": 0.0, "kind": "read", "callers": 1},
+                     {"name": "read-c4", "read_mode": "get", "read_percentage": 100,
+                      "zipf": 0.0, "kind": "read", "callers": 4}]}
+        job = {"case_id": "FAIL-cleanup-r0-test",
+               "selection": "fair_parallel_dist",
+               "backend": "tidehunter_nvme_rdma", "owner_count": 1,
+               "value_size": 4096}
+        controller = mock.MagicMock()
+        controller.prepare_tide.side_effect = lambda jb, directory: {
+            "external_remote_config": dict(
+                cloud_campaign.CAMPAIGN_B_ARM_P_OVERRIDES),
+            "path": str(Path(directory) / "database")}
+        controller.stop_tide.side_effect = RuntimeError("stop tide failed")
+        api = mock.MagicMock()
+        api.cloud_campaign = cloud_campaign
+        api.SafetyError = ValueError
+        api.digest.return_value = "sha"
+        api.dump.side_effect = lambda path, value: Path(path).write_text(
+            json.dumps(value, default=str))
+
+        def fake_run_phase(ctrl, jb, sized, argv, log_path, api_, **kwargs):
+            log = Path(log_path)
+            log.parent.mkdir(parents=True, exist_ok=True)
+            log.write_text("")
+            (log.parent / "phase-rate.jsonl").write_text("")
+            name = log.parent.name if log.parent.name != "client.log" else "fill"
+            if name == "read-c4":
+                raise RuntimeError("read authority is poisoned or closed")
+            return {"clean_exit": True, "ops_per_second": 100.0,
+                    "mean_latency_micros": 50.0, "reopen_seconds": 1.0}
+
+        with tempfile.TemporaryDirectory() as tmp:
+            directory = Path(tmp)
+            with mock.patch.object(paper_campaign, "run_phase", fake_run_phase):
+                with self.assertRaisesRegex(RuntimeError, "poisoned") as raised:
+                    paper_campaign.run_harness_case(
+                        controller, job, paper, "/bin/paper-benchmark",
+                        directory, api)
+            self.assertTrue((directory / "paper_result.partial.json").is_file())
+            saved = json.loads(
+                (directory / "paper_result.partial.json").read_text())
+        self.assertTrue(controller.stop_tide.called)
+        partial = getattr(raised.exception, "paper_result", None)
+        self.assertIsNotNone(partial)
+        self.assertEqual([phase["workload"]["name"]
+                          for phase in saved["phases"]], ["read-c1"])
+        self.assertEqual([phase["workload"]["name"]
+                          for phase in partial["phases"]], ["read-c1"])
+
     def test_failed_counter_ab_arm_writes_partial_rows_and_keeps_failure_dir(self):
         import desktop_counter_ab
         partial = {
@@ -1888,9 +1945,10 @@ class PerPhaseReadCounterTest(unittest.TestCase):
         def fake_run_harness_case(controller, job, paper, binary, directory, api):
             calls.append(job["desktop_ab"]["arm"])
             controller.last_wal_files = 9
-            error = RuntimeError("read authority is poisoned or closed")
-            error.paper_result = partial
-            raise error
+            Path(directory).mkdir(parents=True, exist_ok=True)
+            (Path(directory) / "paper_result.partial.json").write_text(
+                json.dumps(partial))
+            raise RuntimeError("read authority is poisoned or closed")
 
         with tempfile.TemporaryDirectory() as tmp:
             base = Path(tmp)
