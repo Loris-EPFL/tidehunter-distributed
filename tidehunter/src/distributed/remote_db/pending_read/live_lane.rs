@@ -472,8 +472,10 @@ pub(super) fn run(
                 break 'lane;
             };
             inbox.drain_channel(max_requests);
-            if std::mem::take(&mut inbox.release_pin) || cache.owner_pins().take_release_request() {
-                cache.release_one_idle_slot(None);
+            let lane_release = std::mem::take(&mut inbox.release_pin);
+            let global_release = cache.owner_pins().release_requested();
+            if (lane_release || global_release) && cache.release_one_idle_slot(None) {
+                let _ = cache.owner_pins().take_release_request();
             }
             #[cfg(test)]
             {

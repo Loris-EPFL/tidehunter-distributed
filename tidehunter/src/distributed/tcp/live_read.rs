@@ -761,11 +761,15 @@ pub(crate) struct UnreleasedPin {
     pub(crate) token: [u8; 16],
 }
 
-/// Whether the lane holds a pin for the file a read needs.
-#[derive(Clone, Debug)]
+/// Whether the lane holds a referenced pin for the file a read needs.
+#[derive(Debug)]
 enum PinReady {
-    /// The shared pin exists and covers the file.
-    Ready(PinLocation),
+    /// The shared pin exists and this lease owns one reference for the slot
+    /// the caller is about to attach.
+    Ready {
+        location: PinLocation,
+        lease: PinLease,
+    },
     /// The owner pin set is full; the requester waits on the release wake and
     /// retries until its request deadline.
     Wait,
@@ -1059,6 +1063,8 @@ pub(crate) struct LiveReadCache {
     /// hold references while their namespace slots are attached; the hot inline
     /// path only reads its own grant slot.
     owner_pins: Arc<OwnerPins>,
+    /// This lane's identity in the owner's pin-release callback table.
+    owner_lane: Option<usize>,
     /// Instant of the last admitted read, inline ones included. The idle
     /// worker releases the pins no grant serves once this is older than
     /// [`LANE_PIN_IDLE_RELEASE`]. A cache stamp, not a worker-local clock: an
@@ -1208,6 +1214,7 @@ impl LiveReadCache {
             wal_file_bytes: 0,
             failed_subsystems: HashSet::new(),
             owner_pins: Arc::new(OwnerPins::new_without_waker(OWNER_PIN_CAPACITY)),
+            owner_lane: None,
             last_read: Instant::now(),
             #[cfg(test)]
             pin_idle_release: None,
@@ -1272,6 +1279,10 @@ impl LiveReadCache {
 
     pub(crate) fn set_owner_pins(&mut self, pins: Arc<OwnerPins>) {
         self.owner_pins = pins;
+    }
+
+    pub(crate) fn set_owner_lane(&mut self, lane: usize) {
+        self.owner_lane = Some(lane);
     }
 
     pub(crate) fn owner_pins(&self) -> &Arc<OwnerPins> {
@@ -1776,15 +1787,17 @@ impl LiveReadCache {
         deadline: Instant,
     ) -> Result<PinReady, TcpError> {
         let key = (authority, partition, generation, file);
-        let (acquire, location) = self.owner_pins.resolve(
-            client, authority, partition, generation, file, address, deadline,
-        )?;
-        match acquire {
-            PinAcquire::Ready => {
-                let location =
-                    location.ok_or_else(|| TcpError::new("live pin location unavailable"))?;
-                Ok(PinReady::Ready(location))
-            }
+        match self.owner_pins.resolve(
+            client,
+            authority,
+            partition,
+            generation,
+            file,
+            address,
+            self.owner_lane,
+            deadline,
+        )? {
+            PinAcquire::Ready { location, lease } => Ok(PinReady::Ready { location, lease }),
             PinAcquire::Wait => {
                 if Instant::now() >= deadline {
                     return Err(TcpError::with_kind(
@@ -1794,11 +1807,20 @@ impl LiveReadCache {
                 }
                 // The requester cannot process its own lane release command
                 // while blocked in admission: release its own least-recently
-                // used idle slot locally first.
-                let _ = self.release_one_idle_slot(Some(key));
+                // used idle slot locally first. A local release consumes the
+                // current episode so the next loop pass does not detach a
+                // second slot for the same request.
+                if self.release_one_idle_slot(Some(key)) {
+                    let _ = self.owner_pins.take_release_request();
+                }
                 Ok(PinReady::Wait)
             }
         }
+    }
+
+    fn acquire_synthetic_pin(&self, key: PinKey, location: PinLocation) -> PinReady {
+        let lease = self.owner_pins.acquire_synthetic(key, location.clone());
+        PinReady::Ready { location, lease }
     }
 
     /// Detach exactly one namespace slot from an idle grant, leaving the grant
@@ -2119,16 +2141,17 @@ impl LiveReadCache {
         // `ensure_pin` may retire an idle grant to make room for the pin, so
         // the grant is looked up again after the pin is held and the slot is
         // attached only if that grant survived.
-        if self
-            .find_grant_key(generation, partition, subsystem)
-            .is_some()
-        {
+        if let Some(index) = self.find_grant_key(generation, partition, subsystem) {
             if self.failed_subsystems.contains(&(generation, subsystem)) {
                 return Err(TcpError::new("live subsystem failed; reopen the database"));
             }
-            if Self::synthetic_pin(client) {
-                self.owner_pins.ensure_synthetic(
-                    (authority, partition, generation, file),
+            if self.grants[index].scope.slots[(file % files) as usize].is_some() {
+                return Ok(Opened::Grant(index));
+            }
+            let key = (authority, partition, generation, file);
+            let ready = if Self::synthetic_pin(client) {
+                self.acquire_synthetic_pin(
+                    key,
                     PinLocation {
                         bytes: file_bytes,
                         block_size: 4096,
@@ -2137,8 +2160,8 @@ impl LiveReadCache {
                         transport: crate::distributed::nvmeof::NvmeofTransport::Tcp,
                         path: None,
                     },
-                );
-            } else if matches!(
+                )
+            } else {
                 self.ensure_pin(
                     client,
                     authority,
@@ -2147,12 +2170,15 @@ impl LiveReadCache {
                     generation,
                     file,
                     state.deadline,
-                )?,
-                PinReady::Wait
-            ) {
-                state.waiting_pins = true;
-                return Ok(Opened::Retry);
-            }
+                )?
+            };
+            let (_location, mut lease) = match ready {
+                PinReady::Ready { location, lease } => (location, lease),
+                PinReady::Wait => {
+                    state.waiting_pins = true;
+                    return Ok(Opened::Retry);
+                }
+            };
             let since = *state.connect_since.get_or_insert_with(Instant::now);
             let deadline = connect_budget(state.deadline, since, connect_timeout);
             let name = wal_export_name(
@@ -2168,6 +2194,7 @@ impl LiveReadCache {
                 }
                 match self.attach_grant_namespace(client, index, &name, file, files, deadline) {
                     Ok(()) => {
+                        lease.disarm();
                         if let Some(counters) = &client.live_counters {
                             counters.record_grant_miss();
                         }
@@ -2196,8 +2223,8 @@ impl LiveReadCache {
                     }
                 }
             }
-            // The grant was retired while its pin was being ensured: fall
-            // through and open a fresh subsystem grant, reusing the pin.
+            // The grant was retired while its pin was being ensured: the lease
+            // drops and the fresh grant path below re-resolves the same hit.
         }
         if self.failed_subsystems.contains(&(generation, subsystem)) {
             return Err(TcpError::new("live subsystem failed; reopen the database"));
@@ -2225,8 +2252,8 @@ impl LiveReadCache {
         if let Some(trace) = &state.trace {
             trace.event("live_resolve_started");
         }
-        let location = if Self::synthetic_pin(client) {
-            self.owner_pins.ensure_synthetic(
+        let (location, mut lease) = if Self::synthetic_pin(client) {
+            match self.acquire_synthetic_pin(
                 (authority, partition, generation, file),
                 PinLocation {
                     bytes: file_bytes,
@@ -2236,14 +2263,12 @@ impl LiveReadCache {
                     transport: crate::distributed::nvmeof::NvmeofTransport::Tcp,
                     path: None,
                 },
-            );
-            PinLocation {
-                bytes: file_bytes,
-                block_size: 4096,
-                address: String::new(),
-                service: 0,
-                transport: crate::distributed::nvmeof::NvmeofTransport::Tcp,
-                path: None,
+            ) {
+                PinReady::Ready { location, lease } => (location, lease),
+                PinReady::Wait => {
+                    state.waiting_pins = true;
+                    return Ok(Opened::Retry);
+                }
             }
         } else {
             match self.ensure_pin(
@@ -2255,18 +2280,13 @@ impl LiveReadCache {
                 file,
                 state.deadline,
             )? {
-                PinReady::Ready(location) => location,
+                PinReady::Ready { location, lease } => (location, lease),
                 PinReady::Wait => {
                     state.waiting_pins = true;
                     return Ok(Opened::Retry);
                 }
             }
         };
-        let pin_key = (authority, partition, generation, file);
-        if !self.owner_pins.attach(pin_key) {
-            // Another lane's full-set release raced this attach; retry.
-            return Ok(Opened::Retry);
-        }
         #[cfg(any(test, feature = "test-utils"))]
         let fixture_path = client
             .live_write_local_fixture
@@ -2326,6 +2346,7 @@ impl LiveReadCache {
             true,
         ) {
             Ok(mut grant) => {
+                lease.disarm();
                 self.next_grant += 1;
                 self.clock += 1;
                 grant.last_used = self.clock;
@@ -2334,9 +2355,8 @@ impl LiveReadCache {
                 Ok(Opened::Grant(index))
             }
             Err(error) => {
-                self.owner_pins.detach(pin_key);
-                // The shared pin stays cached: the next attempt reuses it
-                // instead of resolving a fresh one.
+                // The armed lease drops here; the shared pin stays cached for
+                // the next attempt instead of resolving a fresh one.
                 match error {
                     ConnectError::PoolFull(_) if Instant::now() < connect_deadline => {
                         // Wait on the pool capacity wake, not a retry timer.
@@ -2370,22 +2390,7 @@ impl LiveReadCache {
         files: u64,
         deadline: Instant,
     ) -> Result<(), TcpError> {
-        let (authority, partition, generation) = {
-            let grant = &self.grants[index];
-            (
-                grant.authority,
-                grant.scope.partition,
-                grant.scope.generation,
-            )
-        };
-        let pin_key = (authority, partition, generation, file);
-        if !self.owner_pins.attach(pin_key) {
-            return Err(TcpError::with_kind(
-                std::io::ErrorKind::TimedOut,
-                "live owner pin entry vanished before namespace attach",
-            ));
-        }
-        let result = (|| -> Result<(), TcpError> {
+        (|| -> Result<(), TcpError> {
             let lease = self.grants[index]
                 .lease
                 .clone()
@@ -2454,11 +2459,7 @@ impl LiveReadCache {
             }
             self.grants[index].scope.slots[(file % files) as usize] = Some(slot);
             Ok(())
-        })();
-        if result.is_err() {
-            self.owner_pins.detach(pin_key);
-        }
-        result
+        })()
     }
 
     fn open_permanent(
@@ -2529,40 +2530,8 @@ impl LiveReadCache {
         );
         let since = *state.connect_since.get_or_insert_with(Instant::now);
         let deadline = connect_budget(state.deadline, since, connect_timeout);
-        // Pin the file before any member of it can be admitted. A hit is the
-        // pin the last grant of this file held, so the idle close does not cost
-        // an owner exchange on the next grant (safety invariant on
-        // `ensure_pin`). The table may retire a grant to make room, so the
-        // reusable scan below runs after it.
         let partition = client.expected.partition;
         let pin_key = (authority, partition, address.segment_generation, file);
-        if Self::synthetic_pin(client) {
-            self.owner_pins.ensure_synthetic(
-                pin_key,
-                PinLocation {
-                    bytes: file_bytes,
-                    block_size: 4096,
-                    address: String::new(),
-                    service: 0,
-                    transport: crate::distributed::nvmeof::NvmeofTransport::Tcp,
-                    path: None,
-                },
-            );
-        } else if matches!(
-            self.ensure_pin(
-                client,
-                authority,
-                partition,
-                address,
-                address.segment_generation,
-                file,
-                state.deadline,
-            )?,
-            PinReady::Wait
-        ) {
-            state.waiting_pins = true;
-            return Ok(Opened::Retry);
-        }
         // A grant's lease can be verified dead after the write path evicted it:
         // never attach a member to that controller. Mark it lost (not a
         // subsystem failure) and fall through to a fresh connect below.
@@ -2591,12 +2560,46 @@ impl LiveReadCache {
                 reusable = None;
             }
         }
+        if let Some(index) = reusable
+            && self.grants[index].scope.slots[(file % files) as usize].is_some()
+        {
+            return Ok(Opened::Grant(index));
+        }
+        // Pin the file before any member of it can be admitted. The atomic
+        // resolve lease carries this call's namespace-slot reference.
+        let ready = if Self::synthetic_pin(client) {
+            self.acquire_synthetic_pin(
+                pin_key,
+                PinLocation {
+                    bytes: file_bytes,
+                    block_size: 4096,
+                    address: String::new(),
+                    service: 0,
+                    transport: crate::distributed::nvmeof::NvmeofTransport::Tcp,
+                    path: None,
+                },
+            )
+        } else {
+            self.ensure_pin(
+                client,
+                authority,
+                partition,
+                address,
+                address.segment_generation,
+                file,
+                state.deadline,
+            )?
+        };
+        let mut lease = match ready {
+            PinReady::Ready { lease, .. } => lease,
+            PinReady::Wait => {
+                state.waiting_pins = true;
+                return Ok(Opened::Retry);
+            }
+        };
         if let Some(index) = reusable {
             if self.grants[index].scope.slots[(file % files) as usize].is_some() {
                 return Ok(Opened::Grant(index));
-            }
-            if !self.owner_pins.attach(pin_key) {
-                return Ok(Opened::Retry);
             }
             let _setup =
                 LiveReadTiming::start(&client.live_counters, LiveTimingStage::NamespaceSetup);
@@ -2654,9 +2657,9 @@ impl LiveReadCache {
                 Ok::<(), TcpError>(())
             })();
             if let Err(error) = result {
-                self.owner_pins.detach(pin_key);
-                // A namespace setup that hit its deadline is transient: the
-                // grant keeps its other namespaces, so a retry may attach again.
+                // The armed lease drops on return. A namespace setup that hit
+                // its deadline is transient: the grant keeps its other
+                // namespaces, so a retry may attach again.
                 if error.kind() == std::io::ErrorKind::ConnectionAborted {
                     // The pinned controller is verifiably gone. Retire it and
                     // stop using the grant without poisoning the subsystem:
@@ -2679,6 +2682,7 @@ impl LiveReadCache {
                 let _ = self.release_pending(client);
                 return Err(error);
             }
+            lease.disarm();
             if let Some(counters) = &client.live_counters {
                 counters.record_grant_miss();
             }
@@ -2724,9 +2728,6 @@ impl LiveReadCache {
             file_bytes,
             slots: vec![None; files as usize],
         };
-        if !self.owner_pins.attach(pin_key) {
-            return Ok(Opened::Retry);
-        }
         match self.connect_scope(
             client,
             authority,
@@ -2739,6 +2740,7 @@ impl LiveReadCache {
             true,
         ) {
             Ok(mut grant) => {
+                lease.disarm();
                 self.next_grant += 1;
                 self.clock += 1;
                 grant.last_used = self.clock;
@@ -2750,7 +2752,8 @@ impl LiveReadCache {
                 Ok(Opened::Grant(index))
             }
             Err(error) => {
-                self.owner_pins.detach(pin_key);
+                // The armed lease drops on return; the shared pin stays cached
+                // for a later attempt.
                 match error {
                     ConnectError::PoolFull(_) if Instant::now() < deadline => {
                         state.waiting_pool = true;
@@ -3677,7 +3680,7 @@ mod pins;
 pub(crate) use inline::{
     InlineBeginError, InlineFlight, InlineHandle, InlineProgressError, InlineReapRole,
 };
-pub(crate) use pins::{OWNER_PIN_CAPACITY, OwnerPins, PinAcquire, PinKey, PinLocation};
+pub(crate) use pins::{OWNER_PIN_CAPACITY, OwnerPins, PinAcquire, PinKey, PinLease, PinLocation};
 
 #[cfg(test)]
 pub(crate) mod tests;

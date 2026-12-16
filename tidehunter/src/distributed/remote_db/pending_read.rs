@@ -3054,6 +3054,7 @@ impl ReadService {
                 live_cache.set_wal_file_bytes(wal_file_bytes);
                 live_cache.set_grant_capacity(config.read_grants_per_lane);
                 live_cache.set_owner_pins(Arc::clone(&owner_pins));
+                live_cache.set_owner_lane(index);
                 live_cache.set_authority_handle(Arc::clone(&service.state.serving_generation));
                 live_cache.set_control_turn(control_turn.clone());
                 let driver = Arc::new(Mutex::new(ReactorLane {
@@ -3084,12 +3085,15 @@ impl ReadService {
                 };
                 let release_sender = lane.inbox.sender.clone();
                 let release_waker = lane.inbox.waker.clone();
-                owner_pins.register_lane(Arc::new(move || {
-                    let _ = release_sender.try_send(LiveLaneCommand::ReleasePin);
-                    if let Some(waker) = release_waker.get() {
-                        let _ = waker.wake();
-                    }
-                }));
+                owner_pins.register_lane(
+                    index,
+                    Arc::new(move || {
+                        let _ = release_sender.try_send(LiveLaneCommand::ReleasePin);
+                        if let Some(waker) = release_waker.get() {
+                            let _ = waker.wake();
+                        }
+                    }),
+                );
                 lane_inboxes.push((lane.clone(), lane_receiver));
                 // Startup owns the lending slot once, before any caller can
                 // reach the lane: it builds the cache's waker and returns the
