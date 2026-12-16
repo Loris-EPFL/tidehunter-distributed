@@ -7,7 +7,7 @@ correctness evidence only.
 
 ## Binary
 
-The rehearsal runs the sealed cloud package, not a local build:
+The 418-cell run uses the cloud package sealed from `0441c4bd`:
 
 - binary `~/th/fl/package/package/runtime/bin/kv-research`,
   sha256 `569b49fa579f9dcaf9ee545a8e5bfa53eded82d31ea7807a79213db91dbf9d85`
@@ -20,6 +20,24 @@ The rehearsal runs the sealed cloud package, not a local build:
 - the package runtime carries `libfdb_c.so` only, so the run library path is a
   local directory with the package libraries plus `libfabric.so.1` from the
   sealed fabric prefix the binary was built against.
+
+The package was re-sealed after the run from `eb592a4b`
+(`eb592a4bde4ffee7af86b24d9eee79df55e2c45e`) at the same path: binary sha256
+`5d3f8dc1d8c0b4a9f43b78888f4ff460ea645d4f3526a65043405d0f0c13e03e`, source tree
+`c1fa806b283432a64d4c8f52acc595b20f4d9a6f85a78f5094b697c0ddaa052d`, bundle
+`f0e81a2d3ad09313f0dfb4572adeb5761916d7dfa3670800ee88b5224d0fa992`, manifest
+`f0b806b6abdce1b09375225040350abb607839c801f620ce1d1f8cd95d3be695`. The digest
+changed only because the build path is embedded in panic-location strings;
+`git diff 0441c4bd eb592a4b -- tidehunter benchmarks` is empty (0 lines,
+verified), so the engine is identical and these measurements apply to the new
+package. A post-run acceptance ran one distributed rehearsal chunk (tag `p1`,
+`put-new-s64-c1-o1` and its pack arm) with the new binary: `exit 0, 2 of 2
+cells checkpointed`. The same binary re-ran one native cell
+(`put-new-s64-c1-o1`); its stored config keeps the run's recorded revision
+`0441c4bd` so the matched twin contract stays uniform across the 418 cells, and
+the engine is identical. A final validation after that run reports 418 cells,
+0 failed, 0 memory-limit overruns, 96 series groups and 0 twin-parity
+differences.
 
 ## Matrix
 
@@ -170,7 +188,8 @@ cell of the same shape.
   pressure is page cache, not the engine's anonymous memory, and no OOM kill
   happened.
 - The loop ext4 image grew to 78 GB during the run; `fstrim` on the mounted
-  loop released the freed blocks and root free space returned to 131 GiB.
+  loop released the freed blocks and root free space returned to 131 GiB at
+  22:05; it stands at 124 GiB after the final validation (see Cleanup).
 
 ## Kernel
 
@@ -221,8 +240,8 @@ The f2 store (4.2 GB on the loop) was deleted after its evidence was extracted.
 The extracted distributed and native evidence moved to the loop ext4 and the
 evidence paths are symlinks, so root keeps its free space. Verified after the
 run: 0 `reh-f2` containers (`docker ps -a`), and `ip link show reh-f2` reports no
-such device, so the dummy link is gone. Desktop root free space: 131 GiB
-(measured 2026-12-11 22:30, floor 120 GiB). Every measurement ran to completion
+such device, so the dummy link is gone. Desktop root free space: 124 GiB
+(measured 2026-12-11 23:15, floor 120 GiB). Every measurement ran to completion
 before the next started (chunk f2 19:22-21:01, native 21:07-21:23, write rerun
 21:43-21:49, subset rerun 21:55-21:56); the validation passes are build-class
 jobs and ran between them, under the wrapper CPU set and the 200 MB/s write cap.
