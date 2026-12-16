@@ -82,8 +82,8 @@ ruled out as the main cause by its own measurements in the list below.
 - `ra2 read-c16` grant miss ratio is 58.8% (712,712 misses over 1,212,989
   lookups, 623,312 evictions). The ratio is 32.5% in dc1 and 35.1% in ra1
   (1 KiB).
-- `ra2 read-c16` reaches 74,996 ops/s with p99 524 µs and mean 209 µs. `dc1
-  read-c16` reaches 115,045 ops/s with p99 225 µs and mean 136 µs.
+- `ra2 read-c16` reaches 74,996 ops/s with p99 524 µs and mean 209 µs.
+  `dc1 read-c16` reaches 115,045 ops/s with p99 225 µs and mean 136 µs.
 - Client CPU is 348.1 s against 170.1 s (77.4 against 24.6 µs/key). Lane
   workers (`wal-live-read-*`) total about 410 s, about 91% of thread CPU,
   against about 1% in `ra1 read-c16`. `ra2` starts about 5 s before the
