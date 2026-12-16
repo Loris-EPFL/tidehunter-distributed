@@ -25,8 +25,10 @@ permissions:
 
 concurrency:
   # Pull-request runs stay keyed by PR number; push runs share the ref key so a
-  # burst of merges cancels older comparison runs and keeps the latest.
-  group: local-kv-${{ github.event.pull_request.number || github.ref }}
+  # burst of merges cancels older comparison runs and keeps the latest. Adding
+  # an unrelated label must not cancel the PR's comparison run or share its
+  # group, since that event is a no-op below.
+  group: "local-kv-${{ github.event.pull_request.number || github.ref }}${{ github.event.action == 'labeled' && github.event.label.name != 'run-comparison' && '-label-noise' || '' }}"
   cancel-in-progress: true
 
 env:
@@ -37,6 +39,9 @@ env:
 
 jobs:
   comparison-paths:
+    # A label other than run-comparison is label noise: skip the gate and all
+    # dependent comparison jobs so it cannot start a duplicate run.
+    if: github.event_name != 'pull_request' || github.event.action != 'labeled' || github.event.label.name == 'run-comparison'
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     outputs:
