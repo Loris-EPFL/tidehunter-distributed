@@ -1080,7 +1080,7 @@ fn shutdown_disconnects_in_parallel_with_independent_controller_deadlines() {
     for (key, deadline) in deadlines {
         let offset = deadline.saturating_duration_since(start);
         assert!(
-            offset >= per_controller && offset <= per_controller * 2,
+            offset >= per_controller && offset <= per_controller + per_controller / 2,
             "{key}: each controller gets its own per-controller deadline, not a shared per-count budget ({offset:?})"
         );
     }

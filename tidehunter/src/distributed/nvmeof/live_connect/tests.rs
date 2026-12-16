@@ -364,6 +364,54 @@ fn expired_deadline_after_reserve_returns_deadline_without_spawning_worker() {
 }
 
 #[test]
+fn batch_udev_settle_disconnect_skips_the_per_controller_wait() {
+    use std::os::unix::fs::MetadataExt;
+
+    let temp = tempdir::TempDir::new("udev-settled-disconnect").unwrap();
+    let queue = temp.path().join("queue");
+    std::fs::write(&queue, b"").unwrap();
+    let controllers = temp.path().join("controllers");
+    std::fs::create_dir_all(&controllers).unwrap();
+    let registry = LiveConnectionRegistry::open_at(
+        &temp.path().join("registry"),
+        &controllers,
+        &queue,
+        RegistryMode::Retire,
+        KEEP_ALIVE_TMO_SECS,
+    )
+    .unwrap();
+    let directory = File::open(temp.path()).unwrap();
+    let metadata = directory.metadata().unwrap();
+    let mut controller = LiveController {
+        resolver: Arc::new(LiveNamespaceResolver {
+            target: adoption_target("nqn.2026-01.test:udev-settled", 1),
+            host_nqn: ADOPT_HOST.into(),
+            host_id: ADOPT_HOST_ID,
+            name: "nvme-test".into(),
+            directory,
+            inode: metadata.ino(),
+            device: metadata.dev(),
+            queue: OnceLock::new(),
+            controller_root: controllers,
+            udev_queue: queue,
+            keep_alive_tmo: KEEP_ALIVE_TMO_SECS,
+        }),
+        instance: 0,
+        deletion: DeletionState::NotStarted,
+        registry,
+        intent_path: temp.path().join("no-intent"),
+        teardown_locks: Vec::new(),
+    };
+    let error = controller
+        .disconnect(Instant::now() + EXPECTED_TIMEOUT)
+        .expect_err("a busy udev queue blocks the ordinary disconnect");
+    assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+    controller
+        .disconnect_after_udev_settle(Instant::now() + EXPECTED_TIMEOUT)
+        .expect("the batch-settled path must not wait on the busy queue again");
+}
+
+#[test]
 fn udev_settle_treats_absence_as_idle_and_honors_the_deadline() {
     let temp = tempdir::TempDir::new("udev-queue").unwrap();
     let queue = temp.path().join("queue");
