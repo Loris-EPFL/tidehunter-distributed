@@ -1988,7 +1988,7 @@ impl<P: IndexPosition> LargeTable<P> {
 
     /// Test-only view of a cell's pending async flush cut and its byte stamp;
     /// `None` when no flush is pending.
-    #[cfg(test)]
+    #[cfg(all(test, feature = "experimental-distributed"))]
     pub(crate) fn pending_flush_for_test(
         &self,
         context: &KsContext,
