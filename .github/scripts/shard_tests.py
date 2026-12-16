@@ -24,7 +24,15 @@ RESULT = re.compile(
 # later line after the panic message. The exit code decides pass or fail. A test
 # that re-executes the test binary (for example a cross-process lock test) adds
 # the child's headers and summary, so shards compare names, not summary totals.
-OUTCOME = re.compile(r"^test (\S+)(?: - [a-z_ ]+)? \.\.\.(?: |$)")
+# Panic hooks and child processes write directly to stderr, which can interleave
+# with the harness stdout on the same line, so headers are matched anywhere a
+# token boundary starts them rather than only at the beginning of a line.
+OUTCOME = re.compile(r"(?<![A-Za-z0-9_])test (\S+)(?: - [a-z_ ]+)? \.\.\.(?: |$)")
+
+
+def outcome_names(line):
+    """Yield every test name with an outcome header on one interleaved output line."""
+    return (match.group(1) for match in OUTCOME.finditer(line))
 
 
 def parse_listing(text):
@@ -80,16 +88,18 @@ def stream(command, env, cwd):
         match = RESULT.match(line)
         if match:
             executed += sum(int(count) for count in match.groups())
-        outcome = OUTCOME.match(line.rstrip("\n"))
-        if outcome:
-            outcomes[outcome.group(1)] += 1
+        outcomes.update(outcome_names(line.rstrip("\n")))
     return process.wait(), executed, outcomes
 
 
 def run(prefix, target, names, env, cwd=None):
     """Run only `names`; return the exit code, summary count and outcomes."""
-    command = [*prefix, *target, "--", "--exact", *names]
-    print("+ " + " ".join([*prefix, *target, "--", "--exact", summarized(names)]), flush=True)
+    # Without --no-fail-fast, cargo stops at the first failing test binary and
+    # later binaries never report their selected names (for example an
+    # integration test binary after a failing lib target), hiding failures.
+    command = [*prefix, "--no-fail-fast", *target, "--", "--exact", *names]
+    print("+ " + " ".join([*prefix, "--no-fail-fast", *target, "--", "--exact", summarized(names)]),
+          flush=True)
     return stream(command, env, cwd)
 
 

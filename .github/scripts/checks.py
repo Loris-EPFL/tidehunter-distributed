@@ -68,7 +68,11 @@ def cargo_test(env, target, shard):
     if shard is None:
         return cargo(env, "test", *target)
     prefix = ["cargo", f"+{TOOLCHAIN}", "test", "--locked", "--offline"]
-    return run_shard(prefix, list(target), shard[0], shard[1], env, ROOT)
+    code = run_shard(prefix, list(target), shard[0], shard[1], env, ROOT)
+    if code != 0:
+        raise RuntimeError(
+            f"shard {shard[0]}/{shard[1]} of {' '.join(target)} failed with exit code {code}")
+    return ""
 
 
 def fabric_environment(env):
