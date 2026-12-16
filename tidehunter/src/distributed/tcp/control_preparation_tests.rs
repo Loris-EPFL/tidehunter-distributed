@@ -7,6 +7,22 @@ fn preparation_triggers_coalesce_when_the_worker_is_busy() {
     let fixture = Fixture::new(DurabilityTier::Native, 16 * 1024);
     let _client = fixture.writer_without_ahead();
     let log = fixture.node.log_for_test(1);
+    // Fencing the epoch starts the first-file preparation in the background.
+    // Let it publish before leasing: reserving the first fragment then makes
+    // the explicitly triggered preparation the next eligible target, so the
+    // pause below always catches that preparation and not the fence's worker.
+    let settled = std::time::Instant::now() + crate::distributed::test_bounds::PROGRESS_CAP;
+    loop {
+        let stats = log.live_file_preparation_stats();
+        if stats.live_files_prepared >= 1 && stats.live_files_published >= 1 {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < settled,
+            "the fenced epoch's first file did not publish: {stats:?}"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
     log.lease_live_extent(RequestAuthority { epoch: 1 })
         .unwrap();
     let (entered, release) = log.pause_live(LivePausePoint::PrepareBeforePublish);
