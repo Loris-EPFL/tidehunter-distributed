@@ -28,6 +28,14 @@ pub struct OccupancySnapshot {
     pub write_window: Option<u64>,
     /// Effective `live_leased_write_window_bound` from the effective config.
     pub write_window_bound: Option<u64>,
+    /// Packed-mode frames whose page flush the accumulation policy deferred.
+    pub leased_packed_page_deferrals: u64,
+    /// Summed append-to-covering-flush delay of those deferred frames, in ns.
+    pub leased_packed_page_deferral_ns: u64,
+    /// Packed-mode frames whose flush an in-flight page write blocked.
+    pub leased_packed_page_overlap_waits: u64,
+    /// Summed append-to-covering-flush delay of those blocked frames, in ns.
+    pub leased_packed_page_overlap_wait_ns: u64,
 }
 
 /// Occupancy of one measured row.
@@ -39,6 +47,14 @@ pub struct OccupancySummary {
     pub engine_samples: u64,
     pub write_window: Option<u64>,
     pub write_window_bound: Option<u64>,
+    /// Packed-page flush deferral events (W2) in the row.
+    pub leased_packed_page_deferrals: u64,
+    /// Total packed-page flush deferral time in ns (W2).
+    pub leased_packed_page_deferral_ns: u64,
+    /// Packed-page overlap wait events (W3) in the row.
+    pub leased_packed_page_overlap_waits: u64,
+    /// Total packed-page overlap wait time in ns (W3).
+    pub leased_packed_page_overlap_wait_ns: u64,
 }
 
 impl OccupancySummary {
@@ -63,6 +79,7 @@ impl OccupancySummary {
         } else {
             observed_max.max(final_snapshot.max_frames_in_flight)
         };
+        let packed_delta = |current: u64, base: u64| current.saturating_sub(base);
         Self {
             mean_frames_in_flight_per_owner: mean,
             max_frames_in_flight_per_owner: max,
@@ -71,6 +88,22 @@ impl OccupancySummary {
             write_window_bound: final_snapshot
                 .write_window_bound
                 .or(baseline.write_window_bound),
+            leased_packed_page_deferrals: packed_delta(
+                final_snapshot.leased_packed_page_deferrals,
+                baseline.leased_packed_page_deferrals,
+            ),
+            leased_packed_page_deferral_ns: packed_delta(
+                final_snapshot.leased_packed_page_deferral_ns,
+                baseline.leased_packed_page_deferral_ns,
+            ),
+            leased_packed_page_overlap_waits: packed_delta(
+                final_snapshot.leased_packed_page_overlap_waits,
+                baseline.leased_packed_page_overlap_waits,
+            ),
+            leased_packed_page_overlap_wait_ns: packed_delta(
+                final_snapshot.leased_packed_page_overlap_wait_ns,
+                baseline.leased_packed_page_overlap_wait_ns,
+            ),
         }
     }
 }

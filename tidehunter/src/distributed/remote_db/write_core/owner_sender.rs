@@ -73,6 +73,11 @@ impl OwnerSender {
         let _ = self.worker.set(worker);
     }
 
+    /// The owner worker's thread token, bound when `start` returned.
+    pub(crate) fn worker_thread(&self) -> Option<Thread> {
+        self.worker.get().cloned()
+    }
+
     pub fn close(&self) {
         let sender = self.sender.lock().take();
         drop(sender);

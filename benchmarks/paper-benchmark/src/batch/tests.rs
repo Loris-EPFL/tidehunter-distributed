@@ -172,6 +172,10 @@ fn phase_report_records_batch_sizes_rates_and_native_label() {
         engine_samples: 100,
         write_window: Some(8),
         write_window_bound: Some(8),
+        leased_packed_page_deferrals: 7,
+        leased_packed_page_deferral_ns: 1_250,
+        leased_packed_page_overlap_waits: 3,
+        leased_packed_page_overlap_wait_ns: 640,
     };
     let report = PhaseReport {
         phase: "mixed",
@@ -208,6 +212,10 @@ fn phase_report_records_batch_sizes_rates_and_native_label() {
         "leased_window_frames_mean=1.500",
         "leased_window_frames_max=4",
         "leased_window_samples=100",
+        "leased_packed_page_deferrals=7",
+        "leased_packed_page_deferral_ns=1250",
+        "leased_packed_page_overlap_waits=3",
+        "leased_packed_page_overlap_wait_ns=640",
     ] {
         assert!(line.contains(field), "missing {field} in {line}");
     }

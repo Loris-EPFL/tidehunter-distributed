@@ -340,12 +340,16 @@ impl PhaseReport<'_> {
         );
         if let Some(occupancy) = self.occupancy {
             line.push_str(&format!(
-                " leased_write_window={} leased_window_bound={} leased_window_frames_mean={:.3} leased_window_frames_max={} leased_window_samples={}",
+                " leased_write_window={} leased_window_bound={} leased_window_frames_mean={:.3} leased_window_frames_max={} leased_window_samples={} leased_packed_page_deferrals={} leased_packed_page_deferral_ns={} leased_packed_page_overlap_waits={} leased_packed_page_overlap_wait_ns={}",
                 format_optional(occupancy.write_window),
                 format_optional(occupancy.write_window_bound),
                 occupancy.mean_frames_in_flight_per_owner,
                 occupancy.max_frames_in_flight_per_owner,
-                occupancy.engine_samples
+                occupancy.engine_samples,
+                occupancy.leased_packed_page_deferrals,
+                occupancy.leased_packed_page_deferral_ns,
+                occupancy.leased_packed_page_overlap_waits,
+                occupancy.leased_packed_page_overlap_wait_ns
             ));
         }
         line

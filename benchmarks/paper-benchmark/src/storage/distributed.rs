@@ -353,6 +353,10 @@ impl Storage for Arc<DistributedTidehunter> {
             max_frames_in_flight: counts.max_leased_slots_in_flight,
             write_window: self.write_window,
             write_window_bound: self.write_window_bound,
+            leased_packed_page_deferrals: counts.leased_packed_page_deferrals,
+            leased_packed_page_deferral_ns: counts.leased_packed_page_deferral_ns,
+            leased_packed_page_overlap_waits: counts.leased_packed_page_overlap_waits,
+            leased_packed_page_overlap_wait_ns: counts.leased_packed_page_overlap_wait_ns,
         })
     }
 

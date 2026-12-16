@@ -523,6 +523,19 @@ impl WriteCore {
         Ok(core)
     }
 
+    /// Binds each owner worker's wake channel to its publication budget. Called
+    /// once when the completion route binds the core, after the workers have
+    /// stored their thread tokens.
+    pub(in crate::distributed::remote_db) fn bind_publication_wakes(&self) {
+        for (owner, control) in &self.owner_controls {
+            let Some(thread) = control.worker_thread() else {
+                continue;
+            };
+            self.publisher
+                .bind_worker_wake(*owner, thread, control.worker_wake_handle());
+        }
+    }
+
     pub(in crate::distributed::remote_db) fn ensure_writable(&self) -> Result<(), LocalDbError> {
         self.ensure_healthy()?;
         // Acquire pairs with shutdown's Release store under every owner order.
@@ -920,8 +933,11 @@ impl WriteCore {
             cause,
         );
         // Release fences all later reads/admissions before a partial native
-        // index mutation can escape the publication critical section.
-        self.concurrent_failure.store(true, Ordering::Release);
+        // index mutation can escape the publication critical section. SeqCst
+        // pairs with a worker parked on receipt room: its closed predicate
+        // loads this flag with SeqCst, and the wake below closes the handshake.
+        self.concurrent_failure.store(true, Ordering::SeqCst);
+        self.publisher.wake_room_waiters();
         self.reads.begin_poison();
     }
 
