@@ -32,6 +32,14 @@ use std::sync::Arc;
 /// 1024 files of an epoch, one namespace each.
 pub const FILES_PER_SUBSYSTEM: u64 = 1024;
 
+/// Hard owner-side cap on live epoch pins (`NodeInventory::live_pins`).
+pub(crate) const LIVE_PIN_CAPACITY: usize = 1024;
+
+/// Pins kept below [`LIVE_PIN_CAPACITY`] for non-lane publication: recovery
+/// replay pages (`ReplayLiveWal`) and other transient coordinator sessions or
+/// their not-yet-released pins. Read lanes may claim only the remaining budget.
+pub(crate) const NON_LANE_LIVE_PIN_RESERVE: usize = 64;
+
 /// Deterministic active-epoch subsystem and namespace identity.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct WalExportName {

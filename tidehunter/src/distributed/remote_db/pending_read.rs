@@ -3034,7 +3034,7 @@ impl ReadService {
                     .map_err(transport_error)?;
                 live_cache.set_wal_file_bytes(wal_file_bytes);
                 live_cache.set_grant_capacity(config.read_grants_per_lane);
-                live_cache.set_pin_capacity(config.read_pins_per_lane);
+                live_cache.set_pin_capacity(config.effective_read_pins_per_lane());
                 live_cache.set_authority_handle(Arc::clone(&service.state.serving_generation));
                 live_cache.set_control_turn(control_turn.clone());
                 let driver = Arc::new(Mutex::new(ReactorLane {

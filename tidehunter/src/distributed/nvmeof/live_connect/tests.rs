@@ -385,6 +385,7 @@ fn batch_udev_settle_disconnect_skips_the_per_controller_wait() {
             device: metadata.dev(),
             queue: OnceLock::new(),
             controller_root: controllers,
+            block_root: PathBuf::from("/sys/class/block"),
             udev_queue: queue,
             keep_alive_tmo: KEEP_ALIVE_TMO_SECS,
         }),
@@ -2727,6 +2728,7 @@ fn resolver_verify_types_a_vanished_or_replaced_controller_as_lost() {
         device: metadata.dev(),
         queue: OnceLock::new(),
         controller_root: controllers.clone(),
+        block_root: PathBuf::from("/sys/class/block"),
         udev_queue: temp.path().join("no-udev-queue"),
         keep_alive_tmo: KEEP_ALIVE_TMO_SECS,
     };
@@ -2809,6 +2811,7 @@ fn resolver_waits_for_a_connecting_controller_and_keeps_identity_fatal() {
         device: metadata.dev(),
         queue: OnceLock::new(),
         controller_root: controllers.clone(),
+        block_root: PathBuf::from("/sys/class/block"),
         udev_queue: temp.path().join("no-udev-queue"),
         keep_alive_tmo: KEEP_ALIVE_TMO_SECS,
     };
@@ -2888,4 +2891,64 @@ fn a_dropped_registry_releases_its_lock_despite_an_inherited_description() {
             .expect("the dropped registry released the lock on the shared description");
     drop(reopened);
     drop(inherited);
+}
+
+#[test]
+fn live_controller_without_expected_namespace_fails_lost_before_connect_deadline() {
+    let temp = tempdir::TempDir::new("namespace-absent-live").unwrap();
+    let controllers = temp.path().join("controllers");
+    let controller = controllers.join("nvme7");
+    std::fs::create_dir_all(&controller).unwrap();
+    let block_root = temp.path().join("block");
+    std::fs::create_dir_all(&block_root).unwrap();
+    let target = LiveConnectTarget {
+        nqn: "nqn.2026-01.test:sub".into(),
+        uuid: [1; 16],
+        nsid: 1,
+        bytes: 4096,
+        block_size: 4096,
+        address: "127.0.0.1".into(),
+        service: 4420,
+        transport: NvmeofTransport::Tcp,
+        geometry: Default::default(),
+    };
+    for (name, value) in [
+        ("subsysnqn", "nqn.2026-01.test:sub\n"),
+        ("transport", "tcp\n"),
+        ("hostnqn", "nqn.2026-01.test:host\n"),
+        ("hostid", "02020202-0202-0202-0202-020202020202\n"),
+        ("address", "traddr=127.0.0.1,trsvcid=4420\n"),
+        ("state", "live\n"),
+    ] {
+        std::fs::write(controller.join(name), value).unwrap();
+    }
+    let directory = File::open(&controller).unwrap();
+    let metadata = directory.metadata().unwrap();
+    let resolver = LiveNamespaceResolver {
+        target,
+        host_nqn: "nqn.2026-01.test:host".into(),
+        host_id: [2; 16],
+        name: "nvme7".into(),
+        directory,
+        inode: metadata.ino(),
+        device: metadata.dev(),
+        queue: OnceLock::new(),
+        controller_root: controllers,
+        block_root,
+        udev_queue: temp.path().join("no-udev-queue"),
+        keep_alive_tmo: KEEP_ALIVE_TMO_SECS,
+    };
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let error = resolver
+        .resolve_namespace(1, [1; 16], LiveNamespaceAccess::ReadOnly, deadline)
+        .unwrap_err();
+    assert_eq!(
+        error.kind(),
+        io::ErrorKind::ConnectionAborted,
+        "a live controller whose expected namespace stays absent is a lost controller: {error}"
+    );
+    assert!(
+        crate::distributed::nvmeof::live_namespace::controller_lost(&error),
+        "the absent namespace must classify as the retryable lost cause: {error}"
+    );
 }

@@ -40,14 +40,15 @@ use crate::CellId;
 use crate::db::WalEntry;
 use crate::distributed::codec::{CompleteBatch, Mutation};
 use crate::distributed::storage::{LocalDbError, aligned_replay_start};
-use crate::distributed::tcp::{Client, RecoveryPage, TcpError};
+use crate::distributed::tcp::{Client, RecoveryControl, RecoveryPage, TcpError};
 use crate::distributed::types::{BatchVersion, PhysicalValueAddress, RecordDescriptor};
 use crate::key_shape::KeySpace;
 use crate::wal_replay::{ReplayFrame, ReplaySource};
 use std::cmp::Reverse;
 use std::collections::{BinaryHeap, VecDeque};
-use std::sync::Mutex;
 use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 /// `[len u32][checksum u32]` in front of every member frame of a batch payload.
 /// `RecordDescriptor::offset` points at it, so the member's own bytes start
@@ -67,6 +68,8 @@ pub(crate) struct ReplayTransport<'a> {
     pub(crate) page_limit: usize,
     pub(crate) authority_epoch: u64,
     pub(crate) fragment_bytes: u64,
+    /// One shared deadline/inactivity window for all replay producers.
+    pub(crate) recovery_timeout: Duration,
 }
 
 /// One owner's replayable WAL suffix.
@@ -198,6 +201,7 @@ impl PrefetchedPages {
         starts: &[StreamStart],
         page_limit: usize,
         authority_epoch: u64,
+        control: &Arc<RecoveryControl>,
     ) -> Result<Self, LocalDbError> {
         let mut pages: Vec<Option<Receiver<ProducedPage>>> =
             (0..starts.len()).map(|_| None).collect();
@@ -212,13 +216,21 @@ impl PrefetchedPages {
             let (sender, receiver) = sync_channel(REPLAY_PAGE_WINDOW);
             pages[index] = Some(receiver);
             let stream = *start;
+            let control = Arc::clone(control);
             std::thread::Builder::new()
                 .name(format!(
                     "th-replay-{}-{}",
                     stream.partition, stream.generation
                 ))
                 .spawn_scoped(scope, move || {
-                    produce_stream(client, stream, sender, page_limit, authority_epoch);
+                    produce_stream(
+                        client,
+                        stream,
+                        sender,
+                        page_limit,
+                        authority_epoch,
+                        &control,
+                    );
                 })
                 .map_err(LocalDbError::component)?;
         }
@@ -282,22 +294,32 @@ fn produce_stream(
     sender: SyncSender<ProducedPage>,
     page_limit: usize,
     authority_epoch: u64,
+    control: &RecoveryControl,
 ) {
     let mut cursor = Some(stream.from);
     while let Some(from) = cursor {
+        if control.cancelled() {
+            return;
+        }
         // The lock covers one page read only. A poisoned lock means another
         // producer panicked; this open fails through that panic, so recovering
         // the guard here only keeps the unrelated page from panicking too.
-        let result = client
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .replay_live_wal_page(
+        let result = {
+            let mut client = client
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if control.cancelled() {
+                return;
+            }
+            client.replay_live_wal_page_controlled(
                 authority_epoch,
                 stream.generation,
                 from,
                 page_limit,
                 stream.from,
-            );
+                control,
+            )
+        };
         match result {
             Ok(page) => {
                 let next = match page.next {
@@ -321,6 +343,7 @@ fn produce_stream(
                 }
             }
             Err(error) => {
+                control.cancel();
                 let _ = sender.send((from, Err(ReplaySourceError::Transport(error))));
                 return;
             }
@@ -867,6 +890,7 @@ pub(crate) fn replay_into(
     let fragment_bytes = transport.fragment_bytes;
     let authority_epoch = transport.authority_epoch;
     let partitions = transport.partitions;
+    let recovery_timeout = transport.recovery_timeout;
     let clients = &mut *transport.clients;
     // The merge and the producers must agree on the plan: the producer sends
     // the cursor it read, and the merge compares it with the cursor it asks
@@ -874,6 +898,7 @@ pub(crate) fn replay_into(
     let (starts, _) =
         stream_starts(fronts, live_streams, fragment_bytes).map_err(LocalDbError::component)?;
     let locks: Vec<Mutex<&mut Client>> = clients.iter_mut().map(Mutex::new).collect();
+    let control = Arc::new(RecoveryControl::new(recovery_timeout));
     std::thread::scope(|scope| {
         let pages = PrefetchedPages::spawn(
             scope,
@@ -882,6 +907,7 @@ pub(crate) fn replay_into(
             &starts,
             page_limit,
             authority_epoch,
+            &control,
         )?;
         replay_pages(
             table,

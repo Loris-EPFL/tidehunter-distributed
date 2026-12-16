@@ -2751,7 +2751,7 @@ impl super::Client {
                 LiveNamespaceAccess::ReadWrite,
             )
             .map_err(super::TcpError::component)?;
-            let mut io = LiveIo::new(
+            let mut io = LiveIo::new_exclusive(
                 namespace,
                 config.max_inflight_requests,
                 config.max_inflight_bytes,
@@ -2821,7 +2821,7 @@ impl super::Client {
             // evicts the dead lease and reconnects. A live identity mismatch
             // keeps its fatal class.
             .map_err(super::namespace_open_error)?;
-        let mut io = LiveIo::new(
+        let mut io = LiveIo::new_exclusive(
             namespace,
             config.max_inflight_requests,
             config.max_inflight_bytes,

@@ -536,8 +536,9 @@ pub struct RemoteDatabaseConfig {
     /// beyond this bound.
     #[serde(default = "default_read_grants_per_lane")]
     pub read_grants_per_lane: usize,
-    /// File pins per read lane (default 64). The read lanes of one owner must
-    /// stay within the owner's 1024 live-pin cap at open.
+    /// Requested file pins per read lane (default 64). The effective table is
+    /// capped so every lane's pins plus the non-lane reserve stay below the
+    /// owner's 1024 live-pin cap.
     #[serde(default = "default_read_pins_per_lane")]
     pub read_pins_per_lane: usize,
     /// Inline live reads one lane admits at the same time. Default 8; one is
@@ -780,7 +781,7 @@ impl RemoteDatabaseConfig {
             .read_grants_per_lane
             .saturating_mul(super::tcp::live_read::LIVE_READ_GRANT_METADATA_BYTES);
         let pins = self
-            .read_pins_per_lane
+            .effective_read_pins_per_lane()
             .saturating_mul(super::tcp::live_read::LIVE_READ_PIN_METADATA_BYTES);
         rings.saturating_add(grants).saturating_add(pins)
     }
@@ -815,6 +816,17 @@ impl RemoteDatabaseConfig {
             self.read_lanes,
             Self::auto_read_lanes(crate::parallelism::available()),
         )
+    }
+
+    /// Effective per-lane pin table. Leaves
+    /// [`NON_LANE_LIVE_PIN_RESERVE`] pins below the owner's
+    /// [`LIVE_PIN_CAPACITY`] for recovery replay pages and other transient
+    /// coordinator sessions, and caps the requested per-lane table.
+    pub fn effective_read_pins_per_lane(&self) -> usize {
+        let lanes = self.effective_read_lanes().max(1);
+        let available = crate::distributed::nvmeof::live_storage::LIVE_PIN_CAPACITY
+            .saturating_sub(crate::distributed::nvmeof::live_storage::NON_LANE_LIVE_PIN_RESERVE);
+        self.read_pins_per_lane.min(available / lanes)
     }
 
     /// The admission wait budget: [`Self::admission_timeout`] when configured,
@@ -889,7 +901,7 @@ impl RemoteDatabaseConfig {
                 "read lanes exceed the coordinator read memory allowance: {lanes} lanes per owner x {owners} owners x {rings} shared rings per lane x {ring_bytes} bytes per ring, plus {} grants x {} bytes + {} pins x {} bytes metadata per lane, {} cache and {} pending bytes, need {needed} bytes; the allowance is {} bytes",
                 self.read_grants_per_lane,
                 super::tcp::live_read::LIVE_READ_GRANT_METADATA_BYTES,
-                self.read_pins_per_lane,
+                self.effective_read_pins_per_lane(),
                 super::tcp::live_read::LIVE_READ_PIN_METADATA_BYTES,
                 self.read_cache_bytes,
                 self.max_pending_read_bytes,
@@ -1025,6 +1037,18 @@ impl RemoteDatabaseConfig {
             if let Some(read_lanes) = self.read_lanes {
                 self.validate_read_lane_pinning(read_lanes)?;
             }
+            let read_lanes = self.effective_read_lanes();
+            let pin_budget = crate::distributed::nvmeof::live_storage::LIVE_PIN_CAPACITY
+                .saturating_sub(
+                    crate::distributed::nvmeof::live_storage::NON_LANE_LIVE_PIN_RESERVE,
+                );
+            if read_lanes > pin_budget {
+                let reserve = crate::distributed::nvmeof::live_storage::NON_LANE_LIVE_PIN_RESERVE;
+                return Err(LocalDbError::new(format!(
+                    "read_lanes={read_lanes} leaves no live-pin reserve under the owner live-pin cap of {}: {reserve} pins are reserved for recovery/publication pins and at most {pin_budget} pins remain for read lanes; reduce read_lanes to at most {pin_budget}",
+                    crate::distributed::nvmeof::live_storage::LIVE_PIN_CAPACITY,
+                )));
+            }
             if !live.owner_identities.is_empty()
                 && (live.owner_identities.len() != self.storage.partitions.len()
                     || self
@@ -1144,10 +1168,6 @@ impl RemoteDatabaseConfig {
             || self.read_lanes.is_some_and(|lanes| !(1..=1024).contains(&lanes))
             || !(1..=256).contains(&self.read_grants_per_lane)
             || !(1..=256).contains(&self.read_pins_per_lane)
-            || self
-                .effective_read_lanes()
-                .checked_mul(self.read_pins_per_lane)
-                .is_none_or(|pins| pins > 1024)
             || self.max_pending_reads == 0
             || self.write_profile_limit > 65_536
             || !(ReadService::MIN_FLIGHT_BYTES..=256 * 1024 * 1024)
@@ -2149,6 +2169,7 @@ impl RemoteDatabase {
                 page_limit,
                 authority_epoch: epoch,
                 fragment_bytes: config.storage.fragment_bytes,
+                recovery_timeout: Duration::from_millis(config.live_nvme.connect_timeout_ms),
             };
             replay_into(
                 &table,

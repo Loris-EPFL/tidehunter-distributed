@@ -63,6 +63,7 @@ pub(crate) use reactor::HostClient;
 mod live_control;
 pub(super) mod live_read;
 mod live_recovery;
+pub(crate) use live_recovery::RecoveryControl;
 mod relocation_scan;
 pub use diagnostics::{ConnectionProfile, PollingProfile, SocketProfile, WorkProfile};
 pub use live_control::{LiveRecoveryEntry, LiveRecoveryPage};

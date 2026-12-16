@@ -23,6 +23,7 @@ const PARTITION_SHUTDOWN: u32 = u32::MAX - 11;
 const PARTITION_RETRY: u32 = u32::MAX - 12;
 const PARTITION_RECONNECT: u32 = u32::MAX - 13;
 const PARTITION_EVICT: u32 = u32::MAX - 14;
+const PARTITION_CONTROL: u32 = u32::MAX - 15;
 
 fn position_proof(
     node: &StorageNode,
@@ -832,5 +833,53 @@ fn replay_retry_retires_the_failed_lease_that_reads_live_again() {
         client.session_present(),
         Some(true),
         "a successful retry leaves the client usable"
+    );
+}
+
+#[test]
+fn replay_page_controlled_uses_one_shared_deadline_and_cancellation() {
+    let source = PageSource::new(PARTITION_CONTROL);
+    let mut client = source.client();
+    let control = crate::distributed::tcp::RecoveryControl::new(Duration::from_millis(100));
+    let first = control.deadline();
+    std::thread::sleep(Duration::from_millis(5));
+    assert_eq!(
+        control.deadline(),
+        first,
+        "reading the shared deadline must not re-arm the connect timeout"
+    );
+    control.progressed();
+    assert!(
+        control.deadline() > first,
+        "a successful page extends the shared inactivity deadline"
+    );
+    control.cancel();
+    let error = match client.replay_live_wal_page_controlled(2, 1, 0, 1, source.through, &control) {
+        Ok(_) => panic!("a cancelled replay run must not return a page"),
+        Err(error) => error,
+    };
+    assert_eq!(
+        error.kind(),
+        std::io::ErrorKind::Interrupted,
+        "cancellation keeps its own typed class: {error}"
+    );
+    assert!(
+        error.to_string().contains("cancelled"),
+        "the cancellation names the shared producer stop: {error}"
+    );
+    let expired = crate::distributed::tcp::RecoveryControl::new(Duration::from_millis(1));
+    std::thread::sleep(Duration::from_millis(5));
+    let error = match client.replay_live_wal_page_controlled(2, 1, 0, 1, source.through, &expired) {
+        Ok(_) => panic!("an expired shared deadline must not return a page"),
+        Err(error) => error,
+    };
+    assert_eq!(
+        error.kind(),
+        std::io::ErrorKind::TimedOut,
+        "an expired shared deadline keeps the timeout class: {error}"
+    );
+    assert!(
+        error.to_string().contains("deadline expired"),
+        "the timeout names the shared replay deadline: {error}"
     );
 }

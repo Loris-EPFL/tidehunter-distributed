@@ -34,7 +34,8 @@ impl ControlContext {
         let target = lifecycle
             .as_mut()
             .ok_or_else(|| TcpError::new("live target not configured"))?;
-        if inventory.live_pins.len() >= 1024 {
+        if inventory.live_pins.len() >= crate::distributed::nvmeof::live_storage::LIVE_PIN_CAPACITY
+        {
             return Err(TcpError::new("live pin capacity reached"));
         }
         let token = (0..16)
