@@ -92,6 +92,18 @@ impl RecoveryControl {
     }
 }
 
+/// Complete one healthy recovery wave: extend the shared inactivity deadline
+/// and refresh the local attempt deadline for the next wave. A cancelled
+/// control returns its stored primary failure without extending.
+fn wave_done(control: &RecoveryControl, deadline: &mut Instant) -> Result<(), TcpError> {
+    if control.cancelled() {
+        return Err(control.failure());
+    }
+    control.progressed();
+    *deadline = control.deadline();
+    Ok(())
+}
+
 /// One failed page read. `retryable` marks the only class a second read may
 /// replace; `failed_lease` is the exact lease the attempt used, so the retry
 /// retires that object instead of letting the pool reuse it.
@@ -531,10 +543,6 @@ impl Client {
                 if control.cancelled() || Instant::now() >= deadline {
                     return Err(RecoveryAttemptError::fatal(control.failure()));
                 }
-                #[cfg(test)]
-                if let Some(pause) = self.recovery_wave_pause {
-                    std::thread::sleep(pause);
-                }
                 let start = index;
                 let mut ranges = Vec::new();
                 let mut charge = 0usize;
@@ -671,11 +679,7 @@ impl Client {
                     batches.push((batch, durable));
                 }
                 drop(validation);
-                control.progressed();
-                deadline = control.deadline();
-                if control.cancelled() {
-                    return Err(RecoveryAttemptError::fatal(control.failure()));
-                }
+                wave_done(control, &mut deadline).map_err(RecoveryAttemptError::fatal)?;
                 if index < page.entries.len() && page.entries[index].binding == *binding {
                     let setup =
                         LiveReadTiming::start(&self.live_counters, LiveTimingStage::NamespaceSetup);
