@@ -1431,7 +1431,7 @@ impl<P: IndexPosition> LargeTable<P> {
             for entry in row.entries.iter_mut() {
                 // Important - read last_processed_wal_position before promote_pending.
                 // See also comments in unload_if_ks_enabled.
-                let loader_last_processed = loader.last_processed();
+                let (loader_last_processed, loader_flushed_at) = loader.last_processed_with_bytes();
                 entry.promote_pending();
                 // For clean entries, advance last_processed to the current WAL position so
                 // that replay_from in the snapshot reflects the actual WAL frontier rather
@@ -1444,10 +1444,7 @@ impl<P: IndexPosition> LargeTable<P> {
                     && !entry.state.is_empty()
                     && loader_last_processed >= entry.last_processed
                 {
-                    entry.set_last_processed(
-                        loader_last_processed,
-                        loader.flushed_at_bytes(loader_last_processed),
-                    );
+                    entry.set_last_processed(loader_last_processed, loader_flushed_at);
                 }
                 // `entry.levels()` is the full on-disk level list for this
                 // cell. Today it's always len 0 or 1; persisting it verbatim
@@ -1989,6 +1986,19 @@ impl<P: IndexPosition> LargeTable<P> {
         row.try_entry_mut(cell).map(|entry| entry.last_processed)
     }
 
+    /// Test-only view of a cell's pending async flush cut and its byte stamp;
+    /// `None` when no flush is pending.
+    #[cfg(all(test, feature = "experimental-distributed"))]
+    pub(crate) fn pending_flush_for_test(
+        &self,
+        context: &KsContext,
+        cell: &CellId,
+    ) -> Option<(P::Cut, u64)> {
+        self.with_entry_for_test(context, cell, |entry| {
+            Some((entry.pending_last_processed?, entry.pending_flushed_at?))
+        })
+    }
+
     /// Test-only access to a cell's entry under its row lock, mirroring the
     /// flusher-completion callbacks: like them it runs `promote_pending`
     /// before handing the entry to `f`.
@@ -2040,7 +2050,8 @@ impl<P: IndexPosition> LargeTable<P> {
                 for entry in row.entries.iter_mut() {
                     // Important - read last_processed before promote_pending.
                     // See also comments in unload_if_ks_enabled.
-                    let loader_last_processed = loader.last_processed();
+                    let (loader_last_processed, loader_flushed_at) =
+                        loader.last_processed_with_bytes();
                     entry.promote_pending();
                     for pos in entry.levels.iter() {
                         let file_id = layout.locate_file(pos.offset());
@@ -2049,7 +2060,7 @@ impl<P: IndexPosition> LargeTable<P> {
                     entry.request_flush_if_behind(
                         &self.flusher,
                         loader_last_processed,
-                        loader.flushed_at_bytes(loader_last_processed),
+                        loader_flushed_at,
                         threshold_position,
                     );
                 }
@@ -2072,12 +2083,13 @@ impl<P: IndexPosition> LargeTable<P> {
                 for mutex in ks_table.rows.mutexes() {
                     let mut row = mutex.lock();
                     for entry in row.entries.iter_mut() {
-                        let loader_last_processed = loader.last_processed();
+                        let (loader_last_processed, loader_flushed_at) =
+                            loader.last_processed_with_bytes();
                         entry.promote_pending();
                         entry.request_force_relocate(
                             &self.flusher,
                             loader_last_processed,
-                            loader.flushed_at_bytes(loader_last_processed),
+                            loader_flushed_at,
                             relocate_files,
                         );
                     }
@@ -2224,6 +2236,16 @@ pub trait Loader {
     /// Native: exactly `cut.byte_position()`. A versioned instantiation
     /// supplies its own value-byte counter (its cut has no byte meaning).
     fn flushed_at_bytes(&self, cut: <Self::Position as IndexPosition>::Cut) -> u64;
+
+    /// Combined cold read of the flush frontier and the byte position to stamp
+    /// with it. A version-carrying loader overrides this to read the composed
+    /// cut and its latch pin bytes from one consistent latch snapshot at
+    /// request time; the default composes the two existing reads for native
+    /// positions, where the cut is its own byte position.
+    fn last_processed_with_bytes(&self) -> (<Self::Position as IndexPosition>::Cut, u64) {
+        let cut = self.last_processed();
+        (cut, self.flushed_at_bytes(cut))
+    }
 
     /// The bound a cell's anchor must not exceed when its first write is
     /// inserted (see [`IndexPosition::anchor_cut`] and `mark_dirty`): a cut
@@ -3147,7 +3169,10 @@ impl<P: IndexPosition> LargeTableEntry<P> {
             self.pending_last_processed.is_none(),
             "sync_flush is called while async flush is in progress"
         );
-        let last_processed = loader.last_processed();
+        // Capture the frontier and its byte stamp together before any I/O:
+        // a latch that clamps the cut can release during handle_command, and a
+        // later flushed_at_bytes read would fall back to the live counter.
+        let (last_processed, flushed_at) = loader.last_processed_with_bytes();
         // Important: promote pending should be called after last_processed read from loader
         // See also comments in unload_if_ks_enabled.
         self.promote_pending();
@@ -3169,7 +3194,7 @@ impl<P: IndexPosition> LargeTableEntry<P> {
         };
 
         // Perform a synchronous flush
-        let Some((_original_index, new_levels)) = handle_command(
+        let Some((original_index, new_levels)) = handle_command(
             loader,
             &IndexFlushCommand::new(self.context.id(), self.cell.clone(), flush_kind),
             &self.context,
@@ -3177,7 +3202,11 @@ impl<P: IndexPosition> LargeTableEntry<P> {
         ) else {
             return Ok(());
         };
-        self.commit_flushed_cut(last_processed, loader.flushed_at_bytes(last_processed));
+        // Drop the command-completion reference before clear_after_flush: with
+        // only `self.data` left, ArcCow::make_mut mutates in place instead of
+        // cloning the whole cell table.
+        drop(original_index);
+        self.commit_flushed_cut(last_processed, flushed_at);
         if self.context.ks_config.unloading_disabled() && self.state.is_loaded() {
             // An unloading-disabled cell is never evicted, so its reads stay on
             // the in-memory overlay and never fall through to the freshly
@@ -3210,10 +3239,12 @@ impl<P: IndexPosition> LargeTableEntry<P> {
             if self.context.config.sync_flush {
                 self.sync_flush(loader, RelocationFlush::None)?;
             } else {
-                // Perform async flush - store the captured value for later
-                let loader_last_processed = loader.last_processed();
+                // Perform async flush - store the captured value and its byte
+                // stamp from one consistent latch snapshot, never re-read after
+                // the flush I/O.
+                let (loader_last_processed, loader_flushed_at) = loader.last_processed_with_bytes();
                 self.pending_last_processed = Some(loader_last_processed);
-                self.pending_flushed_at = Some(loader.flushed_at_bytes(loader_last_processed));
+                self.pending_flushed_at = Some(loader_flushed_at);
                 // Important - it is required to call promote_pending once
                 // more after acquiring Loader::last_processed.
                 // This ensures that all batch writes committed
@@ -3326,6 +3357,13 @@ impl<P: IndexPosition> LargeTableEntry<P> {
         // Now that flush is complete, commit pending_last_processed.
         let pending_last_processed = self.commit_pending_last_processed();
         if self.data.same_shared(&original_index) {
+            // Release the flush command's reference before `clear_after_flush`:
+            // `ArcCow::make_mut` clones the whole cell table while a second
+            // owner exists, and this branch is about to discard the processed
+            // entries anyway. Keeping the reference would copy every entry of
+            // a large cell on the flusher thread for no result, a transient
+            // allocation whose size is the cell's entire index.
+            drop(original_index);
             self.clear_after_flush(new_levels, pending_last_processed, true);
         } else {
             self.data
@@ -4839,3 +4877,6 @@ mod flush_cut_tests;
 
 #[cfg(all(test, feature = "experimental-distributed"))]
 mod cell_update_tests;
+
+#[cfg(all(test, feature = "experimental-distributed"))]
+mod flush_in_place_tests;

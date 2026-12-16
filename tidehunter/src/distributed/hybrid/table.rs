@@ -1658,6 +1658,31 @@ fn empty_snapshot(shape: &KeyShape) -> LargeTableContainer<SnapshotEntryData<Bat
     }
 }
 
+#[cfg(all(test, feature = "experimental-distributed"))]
+std::thread_local! {
+    /// Test-only hook run inside `TableInner::flushed_at_bytes`, i.e. between
+    /// the two reads of the default `Loader::last_processed_with_bytes`.
+    static BEFORE_FLUSHED_AT_BYTES: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(all(test, feature = "experimental-distributed"))]
+pub(crate) fn set_before_flushed_at_bytes_hook(hook: impl FnOnce() + 'static) {
+    BEFORE_FLUSHED_AT_BYTES.with(|slot| *slot.borrow_mut() = Some(Box::new(hook)));
+}
+
+#[cfg(all(test, feature = "experimental-distributed"))]
+pub(crate) fn clear_before_flushed_at_bytes_hook() {
+    BEFORE_FLUSHED_AT_BYTES.with(|slot| *slot.borrow_mut() = None);
+}
+
+#[cfg(all(test, feature = "experimental-distributed"))]
+fn run_before_flushed_at_bytes_hook() {
+    if let Some(hook) = BEFORE_FLUSHED_AT_BYTES.with(|slot| slot.borrow_mut().take()) {
+        hook();
+    }
+}
+
 impl Loader for TableInner {
     type Position = VersionPosition;
     type Error = LocalDbError;
@@ -1694,6 +1719,10 @@ impl Loader for TableInner {
         self.loader.last_processed()
     }
 
+    fn last_processed_with_bytes(&self) -> (BatchVersion, u64) {
+        self.loader.last_processed_with_bytes()
+    }
+
     fn current(&self) -> BatchVersion {
         self.loader.current()
     }
@@ -1707,6 +1736,8 @@ impl Loader for TableInner {
     }
 
     fn flushed_at_bytes(&self, cut: BatchVersion) -> u64 {
+        #[cfg(all(test, feature = "experimental-distributed"))]
+        run_before_flushed_at_bytes_hook();
         self.loader.flushed_at_bytes(cut)
     }
 }
