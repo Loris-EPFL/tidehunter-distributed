@@ -596,11 +596,12 @@ impl Client {
                 }
                 drop(validation);
                 let before = io.stats();
-                let wave_deadline =
-                    Instant::now() + Duration::from_millis(config.io_timeout_ms);
-                match io.submit_reads(1, &ranges, wave_deadline).map_err(|error| {
-                    RecoveryAttemptError::live_io(error, pool, &target.nqn).with_lease(&lease)
-                })? {
+                let wave_deadline = Instant::now() + Duration::from_millis(config.io_timeout_ms);
+                match io
+                    .submit_reads(1, &ranges, wave_deadline)
+                    .map_err(|error| {
+                        RecoveryAttemptError::live_io(error, pool, &target.nqn).with_lease(&lease)
+                    })? {
                     LiveSubmitOutcome::Submitted => {}
                     LiveSubmitOutcome::Full => {
                         return Err(RecoveryAttemptError::fatal(TcpError::new(
