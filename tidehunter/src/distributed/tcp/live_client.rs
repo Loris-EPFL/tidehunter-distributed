@@ -3649,6 +3649,33 @@ impl super::Client {
             // A CQE proves the kept queue still progresses, so a deadline that
             // expires later is a fresh probe, not an escalation (design 7.3).
             self.live_leased.probe_unhealed = false;
+            // Publish before the completion loop: an error completion returns
+            // early, and the terminal counters must still account for the
+            // write the kernel retired.
+            if let Some(counters) = &self.live_counters {
+                record_write_io(counters, &before, &after);
+            }
+            if let Some(accounting) = &mut writer.failed_accounting {
+                accounting.counters.record_write_eio(
+                    after
+                        .write_eio_retries
+                        .saturating_sub(writer.write_eio_published.0),
+                    after
+                        .write_eio_exhausted
+                        .saturating_sub(writer.write_eio_published.1),
+                );
+                writer.write_eio_published = (after.write_eio_retries, after.write_eio_exhausted);
+                accounting.counters.record_terminal_write_outcomes(
+                    after
+                        .failed_write_ops
+                        .saturating_sub(before.failed_write_ops),
+                    after.short_write_ops.saturating_sub(before.short_write_ops),
+                    after
+                        .short_write_bytes
+                        .saturating_sub(before.short_write_bytes),
+                );
+                accounting.before = after;
+            }
         }
         let mut packed_completed = false;
         for completion in self.live_leased.completions.drain(..) {
@@ -3872,14 +3899,6 @@ impl super::Client {
                 "leased write deadline expired",
             ));
         }
-        if harvested {
-            if let Some(counters) = &self.live_counters {
-                record_write_io(counters, &before, &after);
-            }
-            if let Some(accounting) = &mut writer.failed_accounting {
-                accounting.before = after;
-            }
-        }
         if self
             .live_leased
             .flush_in_flight
@@ -4031,7 +4050,9 @@ impl super::Client {
                 crate::failpoints::write_model::boundary("leased_receipt_released");
             }
         }
-        if self.live_leased.slots.is_empty() {
+        // Keep the baseline while the queue still owns a terminal completion:
+        // a late CQE harvested by the drain must publish its completed write.
+        if self.live_leased.slots.is_empty() && writer.io.outstanding() == 0 {
             writer.failed_accounting = None;
         }
         if packed_completed && self.live_leased.packed.can_flush(self.packed_page_inflight) {

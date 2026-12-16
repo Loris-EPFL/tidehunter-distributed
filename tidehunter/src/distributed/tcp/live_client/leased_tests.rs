@@ -1162,6 +1162,34 @@ fn leased_failed_short_and_timed_out_writes_are_unknown_and_never_retried() {
 }
 
 #[test]
+fn leased_error_completion_publishes_completed_counts_before_returning() {
+    let fixture = Fixture::new(DurabilityTier::Native, 16384);
+    let mut client = fixture.writer();
+    client.leased_test_hold_completions(&[]);
+    client
+        .live_writer
+        .as_mut()
+        .unwrap()
+        .io
+        .expire_after_submit();
+    assert!(
+        client
+            .submit_and_drain_leased_group(1, vec![fixture.batch(0)], &WriteTimeline::default(), 2)
+            .is_err(),
+        "a write observed past its deadline fails with an unknown outcome"
+    );
+    let counts = fixture.metrics.snapshot().counts;
+    assert_eq!(
+        counts.completed_write_ops, 1,
+        "the kernel completed the write before its error completion returned"
+    );
+    assert_eq!(counts.completed_write_bytes, 4096);
+    assert_eq!((counts.failed_write_ops, counts.short_write_ops), (0, 0));
+    let mut failed = client.take_failed_live_writer().unwrap();
+    failed.drain_failed().unwrap();
+}
+
+#[test]
 fn leased_client_drop_publishes_late_terminal_counts_without_latency() {
     let fixture = Fixture::new(DurabilityTier::Native, 16384);
     let mut client = fixture.writer();

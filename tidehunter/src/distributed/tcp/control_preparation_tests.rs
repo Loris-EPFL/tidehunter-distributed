@@ -25,7 +25,18 @@ fn preparation_triggers_coalesce_when_the_worker_is_busy() {
         ));
     }
     release.send(()).unwrap();
+    // The 128 busy triggers coalesced into one pending trigger, so the worker
+    // publishes the paused file and prepares exactly one successor before it
+    // goes idle.
+    let deadline = std::time::Instant::now() + crate::distributed::test_bounds::PROGRESS_CAP;
+    while log.live_file_preparation_stats().live_files_prepared < 2 {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the coalesced trigger did not prepare the successor file"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
     shared.retire_syncer(&log).unwrap();
     assert!(shared.preparers.lock().is_empty());
-    assert_eq!(log.live_file_preparation_stats().live_files_prepared, 1);
+    assert_eq!(log.live_file_preparation_stats().live_files_prepared, 2);
 }
