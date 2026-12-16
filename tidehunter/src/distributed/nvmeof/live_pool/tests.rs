@@ -868,16 +868,29 @@ fn a_fresh_acquisition_clears_a_quarantined_entry_but_adopt_fails_stop() {
 /// connect with a leftover intent is retryable.
 #[test]
 fn a_fresh_acquisition_does_not_clear_a_worker_uncertain_quarantine() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
     const HOST: &str = "nqn.2026-01.test:host";
     let dir = tempdir::TempDir::new("live-pool-worker-uncertain").unwrap();
     let registry =
         LiveConnectionRegistry::open(&dir.path().join("registry"), RegistryMode::Adopt).unwrap();
     let pool = LiveControllerPool::new(registry.clone(), 2, 1).unwrap();
     let target = fixture_target("nqn.2026-01.test:worker-uncertain", 1, [1; 16], 4096);
+    let base = Instant::now();
+    let deadline = base + PROGRESS_CAP;
+    let ticks = Arc::new(AtomicUsize::new(0));
+    let clock_ticks = Arc::clone(&ticks);
+    registry.set_connect_clock_for_test(Arc::new(move || {
+        let tick = clock_ticks.fetch_add(1, Ordering::SeqCst);
+        if tick < 2 {
+            base
+        } else {
+            // Entry and post-reserve checks pass; the post-spawn check sees
+            // an expired deadline without waiting for wall time, leaving the
+            // worker spawned and held.
+            base + PROGRESS_CAP + Duration::from_millis(1)
+        }
+    }));
     let (entered, release) = registry.block_next_connect_worker();
-    // Stimulus, not a measurement: the call must end by timing out while the
-    // worker is held. PROGRESS_CAP is only the hang guard.
-    let deadline = Instant::now() + Duration::from_millis(250);
     let error = match pool.acquire_file(
         &target,
         HOST,
@@ -897,9 +910,14 @@ fn a_fresh_acquisition_does_not_clear_a_worker_uncertain_quarantine() {
         io::ErrorKind::TimedOut,
         "the caller reports its own deadline: {error}"
     );
+    assert_eq!(
+        ticks.load(Ordering::SeqCst),
+        3,
+        "connect checks the deadline at entry, after reserve, and after spawn"
+    );
     entered
         .recv_timeout(PROGRESS_CAP)
-        .expect("the connect worker started before the caller timed out");
+        .expect("the connect worker must have spawned before the deadline check expired");
     assert!(
         matches!(
             pool.state.lock().unwrap().entries.get(&target.nqn),

@@ -494,6 +494,18 @@ impl LiveController {
         owner_incarnation: Option<[u8; 16]>,
         deadline: Instant,
     ) -> io::Result<Self> {
+        #[cfg(test)]
+        if let Some(clock) = registry.connect_clock_for_test() {
+            return Self::connect_controller_once_with_clock(
+                registry,
+                target,
+                host_nqn,
+                host_id,
+                owner_incarnation,
+                deadline,
+                move || clock(),
+            );
+        }
         Self::connect_controller_once_with_clock(
             registry,
             target,

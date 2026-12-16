@@ -87,6 +87,9 @@ pub(super) struct RegistryInner {
     /// Test only: connect workers to hold before they create a controller.
     #[cfg(test)]
     pub(super) worker_pauses: Mutex<std::collections::VecDeque<WorkerPause>>,
+    /// Test only: clock used by the connect deadline checks.
+    #[cfg(test)]
+    pub(super) connect_clock: Mutex<Option<Arc<dyn Fn() -> Instant + Send + Sync>>>,
 }
 
 #[derive(Clone)]
@@ -207,6 +210,8 @@ impl LiveConnectionRegistry {
                 after_reserve_lost: std::sync::atomic::AtomicU32::new(0),
                 #[cfg(test)]
                 worker_pauses: Mutex::new(std::collections::VecDeque::new()),
+                #[cfg(test)]
+                connect_clock: Mutex::new(None),
             }),
         };
         registry.reconcile()?;
@@ -526,6 +531,22 @@ impl LiveConnectionRegistry {
         let _ = pause.entered.send(());
         let _ = pause.release.recv();
         Err(worker_uncertain_error(io::ErrorKind::TimedOut))
+    }
+
+    /// Test only: replace the clock used by connect deadline checks.
+    #[cfg(test)]
+    pub(crate) fn set_connect_clock_for_test(&self, clock: Arc<dyn Fn() -> Instant + Send + Sync>) {
+        *self.inner.connect_clock.lock().expect("connect clock lock") = Some(clock);
+    }
+
+    /// Test only: the injected connect clock, if armed.
+    #[cfg(test)]
+    pub(super) fn connect_clock_for_test(&self) -> Option<Arc<dyn Fn() -> Instant + Send + Sync>> {
+        self.inner
+            .connect_clock
+            .lock()
+            .ok()
+            .and_then(|clock| clock.clone())
     }
 
     /// Test only: one armed after-reserve loss, if any.
