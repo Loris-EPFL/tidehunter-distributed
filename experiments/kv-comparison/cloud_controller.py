@@ -1941,6 +1941,10 @@ def cleanup_owner_slice(config, case, physical_index):
 def systemd_argv(config, case, role, cpus, memory, seconds, executable, setenv=None):
     if seconds < 1 or cpus <= 0 or memory <= 0:
         raise DeadlineError("no admitted runtime/budget remains")
+    extension = config.get("spec", {}).get("max_extension_seconds", 0)
+    if type(extension) is not int or extension < 0:
+        raise SafetyError("max_extension_seconds must be a nonnegative integer")
+    runtime_seconds = int(seconds) + extension
     env = environment(config)
     shared = role.startswith("storage-") and case_owner_job(config, case).get("owner_topology") == "colocated"
     cpu = (["--property=Slice=" + owner_slice_limits(config, case)[0]] if shared else
@@ -1948,7 +1952,7 @@ def systemd_argv(config, case, role, cpus, memory, seconds, executable, setenv=N
     return ["systemd-run", "--unit=" + unit_name(config, case, role), "--service-type=exec",
             *cpu, "--property=MemoryMax=" + str(int(memory)) + "M",
             "--property=MemorySwapMax=0", "--property=LimitMEMLOCK=infinity", "--property=LimitNOFILE=524288",
-            "--property=RuntimeMaxSec=" + str(int(seconds)), "--property=TimeoutStopSec=25",
+            "--property=RuntimeMaxSec=" + str(runtime_seconds), "--property=TimeoutStopSec=25",
             "--property=KillMode=control-group", "--property=RemainAfterExit=yes",
             "--property=CPUAccounting=yes", "--property=MemoryAccounting=yes", "--property=IOAccounting=yes",
             "--property=WorkingDirectory=" + config["repository_root"],
@@ -4870,6 +4874,7 @@ class Controller:
                 config["repository_root"], config["fleet"]["instance_type"])
         self.clients = clients
         self.clock = clock
+        self.vm_deadline_epoch = timestamp(config["deadline_utc"]).timestamp()
         deadline = timestamp(config["deadline_utc"])
         if platform_module(config):
             campaign_deadline = timestamp(config["platform"]["runtime"]["campaign_deadline_utc"])
@@ -4877,9 +4882,19 @@ class Controller:
                 raise SafetyError("campaign must leave time for retrieval before VM deletion")
             deadline = campaign_deadline
         seconds = (deadline - utc()).total_seconds()
+        self.export_reserve_seconds = int(config["spec"]["export_reserve_seconds"])
+        self.max_extension_seconds = config["spec"].get("max_extension_seconds", 0)
+        if (type(self.max_extension_seconds) is not int
+                or self.max_extension_seconds < 0):
+            raise SafetyError("max_extension_seconds must be a nonnegative integer")
         self.end = clock() + min(seconds, config["spec"]["hard_deadline_seconds"])
-        self.work_end = self.end - config["spec"]["export_reserve_seconds"]
+        self.work_end = self.end - self.export_reserve_seconds
         self.root = guarded(Path(config["fleet"]["data_root"]) / "results", Path(config["fleet"]["data_root"]))
+        self.deadline_file = self.root / "deadline.json"
+        self._deadline_stat = None
+        self._deadline_cache = None
+        if self.deadline_file.is_file():
+            self._refresh_deadline(force=True)
         self.ids = [h["instance_id"] for h in [config["fleet"]["coordinator"], *config["fleet"]["nodes"]]]
         self.sequence = 0
         self.sequence_lock = threading.Lock()
@@ -4905,7 +4920,77 @@ class Controller:
         self.skipped_case_ids = []
         self.case_checkpoints = {}
 
+    def _deadline_epoch(self, monotonic):
+        return utc().timestamp() + (monotonic - self.clock())
+
+    def _write_initial_deadline(self):
+        """Create the real-deadline file used by the controller and extend."""
+        if not hasattr(self, "deadline_file"):
+            return
+        base_epoch = self._deadline_epoch(self.end)
+        base_iso = datetime.fromtimestamp(base_epoch, timezone.utc).isoformat()
+        document = {
+            "schema_version": 1,
+            "base_deadline_utc": base_iso,
+            "deadline_utc": base_iso,
+            "max_extension_seconds": self.max_extension_seconds,
+            "export_reserve_seconds": self.export_reserve_seconds,
+            "vm_expiry_utc": self.config["deadline_utc"],
+            "updated_utc": utc().isoformat(),
+            "extensions": [],
+        }
+        if self.deadline_file.exists():
+            self._refresh_deadline(force=True)
+            return
+        dump(self.deadline_file, document)
+        stat = self.deadline_file.stat()
+        self._deadline_stat = (stat.st_mtime_ns, stat.st_size, stat.st_ino)
+        self._deadline_cache = document
+
+    def _refresh_deadline(self, *, force=False):
+        """Read the local deadline file when it changes; never poll a bucket."""
+        path = getattr(self, "deadline_file", None)
+        if path is None:
+            return
+        try:
+            stat = path.stat()
+        except OSError:
+            if force:
+                raise SafetyError("controller deadline file missing: " + str(path))
+            return
+        signature = (stat.st_mtime_ns, stat.st_size, stat.st_ino)
+        if not force and signature == getattr(self, "_deadline_stat", None):
+            return
+        try:
+            document = json.loads(path.read_text())
+        except (OSError, ValueError) as exc:
+            raise SafetyError("unreadable controller deadline file") from exc
+        if not isinstance(document, dict) or document.get("schema_version") != 1:
+            raise SafetyError("invalid controller deadline file")
+        try:
+            base_epoch = timestamp(document["base_deadline_utc"]).timestamp()
+            deadline_epoch = timestamp(document["deadline_utc"]).timestamp()
+        except (KeyError, TypeError) as exc:
+            raise SafetyError("controller deadline file lacks UTC deadlines") from exc
+        max_extension = document.get("max_extension_seconds")
+        reserve = document.get("export_reserve_seconds")
+        if (type(max_extension) is not int
+                or max_extension != self.max_extension_seconds
+                or type(reserve) is not int
+                or reserve != self.export_reserve_seconds):
+            raise SafetyError("controller deadline file limits differ from the reviewed spec")
+        if (deadline_epoch < base_epoch - 1e-6
+                or deadline_epoch > base_epoch + max_extension + 1e-6
+                or deadline_epoch > self.vm_deadline_epoch):
+            raise SafetyError("controller deadline file deadline is outside its bounds")
+        remaining = deadline_epoch - utc().timestamp()
+        self.end = self.clock() + remaining
+        self.work_end = self.end - self.export_reserve_seconds
+        self._deadline_stat = signature
+        self._deadline_cache = document
+
     def remaining(self, *, export=False):
+        self._refresh_deadline()
         remaining = (self.end if export else self.work_end) - self.clock()
         if remaining <= 0:
             raise DeadlineError("absolute deadline/export reserve reached")
@@ -5142,6 +5227,7 @@ class Controller:
     def bootstrap(self):
         self.root.mkdir(parents=True, exist_ok=False)
         self.root_owned = True
+        self._write_initial_deadline()
         monitor_module(self.config).validate_spec(monitoring_spec(self.config, self.root))
         identity = verify_local_identity(self.config, -1)
         platform = platform_module(self.config)

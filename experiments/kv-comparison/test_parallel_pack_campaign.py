@@ -504,10 +504,12 @@ class DeviceTierProfileTest(unittest.TestCase):
              "mix50-c8", "mix50-c16",
              "write-batch-k4-c16", "write-batch-k16-c16", "write-batch-k64-c16",
              "write-batch-k16-c1",
+             "read-c16-post",
              "read-batch-k4-c16", "read-batch-k16-c16", "read-batch-k64-c16",
              "read-batch-k16-c1"]
     CALLERS = [16, 8, 4, 1, 8, 16,
-               16, 16, 16, 1, 16, 16, 16, 1]
+               16, 16, 16, 1, 16,
+               16, 16, 16, 1]
     WINDOW_NAMES = ["write-window-k1-c16", "write-window-k16-c16"]
 
     def test_device_selections_map_to_the_device_profile(self):
@@ -666,10 +668,10 @@ class DeviceTierProfileTest(unittest.TestCase):
         self.assertTrue(document["budget"]["fits"])
         self.assertEqual(document["budget"]["cap_usd"], 700.0)
         self.assertEqual(document["budget"]["stop_usd"], 700.0)
-        self.assertEqual(document["cells"], 100)
+        self.assertEqual(document["cells"], 107)
         self.assertEqual(document["harness_cases"], 13)
         self.assertEqual(document["total_ceiling_usd"], 173.22)
-        self.assertEqual(document["estimated_usd"], 95.35)
+        self.assertEqual(document["estimated_usd"], 97.33)
         self.assertEqual([row["fleet"] for row in document["windows"]],
                          [device_tier_campaign.DIST,
                           device_tier_campaign.NATIVE,
@@ -696,9 +698,9 @@ class DeviceTierProfileTest(unittest.TestCase):
             self.assertEqual(admitted["spent_usd"],
                              row["budget"]["spent_cents"] / 100)
         dist = document["windows"][0]
-        self.assertEqual(dist["workloads"], 58)
+        self.assertEqual(dist["workloads"], 62)
         self.assertEqual(dist["case_count"], 4)
-        self.assertEqual(document["windows"][1]["workloads"], 42)
+        self.assertEqual(document["windows"][1]["workloads"], 45)
         self.assertEqual(document["windows"][1]["case_count"], 3)
         self.assertEqual(dist["host_setup"]["owner_page_cache_bytes"], 16 * 1024**3)
         self.assertIsNone(dist["host_setup"]["coordinator_page_cache_bytes"])
@@ -759,8 +761,9 @@ class DeviceTierProfileTest(unittest.TestCase):
                     names = [w["name"] for w in job["paper"]["workloads"]]
                     window = (job["value_size"] == 4096
                               and job["frame_packing"] == device_tier_campaign.PACK)
-                    self.assertEqual(len(names), 16 if window else 14)
+                    self.assertEqual(len(names), 17 if window else 15)
                     self.assertIn("write-batch-k64-c16", names)
+                    self.assertIn("read-c16-post", names)
                     self.assertIn("read-batch-k64-c16", names)
                     self.assertEqual("write-window-k16-c16" in names, window)
             if selection == device_tier_campaign.NATIVE:
@@ -789,11 +792,13 @@ class DeviceReadaheadProfileTest(unittest.TestCase):
         "mix50-c8", "mix50-c16",
         "write-batch-k4-c16", "write-batch-k16-c16",
         "write-batch-k64-c16", "write-batch-k16-c1",
+        "read-c16-post",
         "read-batch-k4-c16", "read-batch-k16-c16",
         "read-batch-k64-c16", "read-batch-k16-c1"]
-    BASE_CALLERS = [16, 8, 4, 1, 8, 16, 16, 16, 16, 1, 16, 16, 16, 1]
+    BASE_CALLERS = [16, 8, 4, 1, 8, 16, 16, 16, 16, 1, 16,
+                    16, 16, 16, 1]
     BASE_KINDS = ["read", "read", "read", "read", "mix50", "mix50",
-                  "write", "write", "write", "write",
+                  "write", "write", "write", "write", "read",
                   "read", "read", "read", "read"]
     WINDOW_NAMES = ["write-c16-k1", "write-c16-k1-window1",
                     "write-batch-c16-k16", "write-batch-c16-k16-window1"]
@@ -895,11 +900,11 @@ class DeviceReadaheadProfileTest(unittest.TestCase):
         self.assertTrue(document["budget"]["fits"])
         self.assertEqual(document["budget"]["cap_usd"], 700.0)
         self.assertEqual(document["budget"]["stop_usd"], 700.0)
-        self.assertEqual(document["cells"], 88)
+        self.assertEqual(document["cells"], 94)
         self.assertEqual(document["harness_cases"], 6)
         self.assertEqual(document["launchable_windows"], 2)
-        self.assertEqual(document["windows"][0]["workloads"], 46)
-        self.assertEqual(document["windows"][1]["workloads"], 42)
+        self.assertEqual(document["windows"][0]["workloads"], 49)
+        self.assertEqual(document["windows"][1]["workloads"], 45)
         self.assertEqual([row["reservation_hours"]
                           for row in document["windows"]], [5, 3])
         self.assertEqual([row["hosts"] for row in document["windows"]], [6, 1])
@@ -914,6 +919,33 @@ class DeviceReadaheadProfileTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "no drop order"):
             fair_campaign.plan("device-ra", spent_cents=54975,
                                forced_drops=("dist-16k",))
+
+    def test_window_extension_budget_gate_prices_full_extension_allowance(self):
+        spec = device_ra_campaign.cloud_spec(device_ra_campaign.DIST)
+        base = fair_campaign.fair_budget_document()["campaign"]
+        budget = {"campaign": {**base, "spent_usd": 549.75}}
+        decision = fair_campaign.admit_window_extension(
+            spec, (), budget_value=budget,
+            watch_stop_usd=base["watch_stop_usd"], extension_seconds=600)
+        expected = manual_campaign.reservation_quote(
+            spec, "z4m-highmem-16",
+            seconds=int(spec["reservation_hours"] * 3600)
+            + spec["max_extension_seconds"])
+        self.assertEqual(decision["extended_duration_seconds"],
+                         expected[0])
+        self.assertEqual(decision["extended_ceiling_cents"], expected[2])
+        self.assertEqual(decision["max_extension_seconds"], 1800)
+        with self.assertRaisesRegex(ValueError, "maximum"):
+            fair_campaign.admit_window_extension(
+                spec, (), budget_value=budget,
+                watch_stop_usd=base["watch_stop_usd"],
+                extension_seconds=1801)
+        expensive = {"campaign": {**budget["campaign"], "spent_usd": 600.0}}
+        with self.assertRaisesRegex(ValueError, "extended ceiling"):
+            fair_campaign.admit_window_extension(
+                spec, (), budget_value=expensive,
+                watch_stop_usd=base["watch_stop_usd"],
+                extension_seconds=600)
 
     def test_readahead_guest_dry_admission_accepts_every_job(self):
         for selection in device_ra_campaign.SELECTIONS:
@@ -937,7 +969,7 @@ class DeviceReadaheadProfileTest(unittest.TestCase):
             self.assertEqual(dry["selection"], selection)
             self.assertEqual(dry["harness_cases"], 3)
             self.assertEqual(dry["cells"],
-                             46 if selection == device_ra_campaign.DIST else 42)
+                             49 if selection == device_ra_campaign.DIST else 45)
             with self.assertRaisesRegex(ValueError, "exact reviewed"):
                 device_ra_campaign.admit_spec(dict(spec, job_count=99))
 

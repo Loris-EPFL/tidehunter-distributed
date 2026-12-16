@@ -1163,6 +1163,15 @@ class RunPhaseBracketTest(unittest.TestCase):
                 api.DeadlineError = TimeoutError
                 paper = {"client_backend": backend, "device_read_evidence": True,
                          "value_size": 4096}
+                read_before = {
+                    "grant_hits": 10.0, "grant_misses": 3.0,
+                    "grant_evictions": 1.0,
+                    "write_inline_fallback_queue_nonempty": 2.0,
+                    "submit_samples": 100.0, "submit_seconds": 1.0,
+                    "read_enters": 5.0,
+                }
+                read_after = {key: value + 5.0
+                              for key, value in read_before.items()}
                 # No pause in this synthetic log: the before snapshot still
                 # triggers on the open-complete marker and records its times.
                 job = {"case_id": "case", "selection": "fair_device_ra_"
@@ -1179,6 +1188,8 @@ class RunPhaseBracketTest(unittest.TestCase):
                                           side_effect=make_popen), \
                         mock.patch.object(paper_campaign, "_scrape_metrics",
                                           return_value=None), \
+                        mock.patch.object(paper_campaign, "_scrape_read_counters",
+                                          side_effect=[read_before, read_after]), \
                         mock.patch.object(paper_campaign, "_fabrics_controllers",
                                           return_value=set()), \
                         mock.patch.object(paper_campaign, "_await_fabrics_release",
@@ -1213,6 +1224,13 @@ class RunPhaseBracketTest(unittest.TestCase):
                 self.assertEqual(result["value_bytes_expected"], 400 * 4096)
                 self.assertAlmostEqual(result["owner_hit_ratio"],
                                        1.0 - 512000 / (400 * 4096))
+                self.assertEqual(result["grant_hits"], 5)
+                self.assertEqual(result["grant_misses"], 5)
+                self.assertEqual(result["write_inline_fallbacks"], 5)
+                self.assertEqual(result["submit_ns"], 5_000_000_000)
+                self.assertEqual(result["read_enters"], 5)
+                self.assertIn("before", result["read_counters"])
+                self.assertIn("after", result["read_counters"])
                 self.assertEqual(result["read_ahead_kb"], 0)
                 appeared = result["device_counter_changes"]["phase"]["appeared"]
                 self.assertEqual(
@@ -1616,6 +1634,148 @@ class DeviceReportTest(unittest.TestCase):
         self.assertAlmostEqual(row["device_read_bytes_per_key"],
                                480 * 4096 / 500)
         self.assertAlmostEqual(row["device_write_bytes_per_key"], 4096)
+
+
+class PerPhaseReadCounterTest(unittest.TestCase):
+    def test_parse_raw_reads_write_stall_counters(self):
+        raw = paper_campaign._parse_raw(
+            "[1] RAW phase=mixed ops=10 elapsed_ns=1000000 keys=10 "
+            "leased_packed_page_deferrals=3 "
+            "leased_packed_page_deferral_ns=1200 "
+            "leased_packed_page_overlap_waits=2 "
+            "leased_packed_page_overlap_wait_ns=800\n")
+        self.assertEqual(raw["leased_packed_page_deferrals"], 3)
+        self.assertEqual(raw["leased_packed_page_deferral_ns"], 1200)
+        self.assertEqual(raw["leased_packed_page_overlap_waits"], 2)
+        self.assertEqual(raw["leased_packed_page_overlap_wait_ns"], 800)
+
+    def test_scrape_read_counters_and_deltas_use_live_metric_names(self):
+        body = "\n".join([
+            "tidehunter_nvmeof_live_grant_hits_total 10",
+            "tidehunter_nvmeof_live_grant_misses_total 4",
+            "tidehunter_nvmeof_live_grant_evictions_total 2",
+            "tidehunter_nvmeof_live_inline_fallback_queue_nonempty_total 1",
+            "tidehunter_nvmeof_live_inline_fallback_actor_draining_total 2",
+            "tidehunter_nvmeof_live_inline_fallback_lock_busy_total 3",
+            "tidehunter_nvmeof_live_inline_fallback_not_frontier_total 4",
+            "tidehunter_nvmeof_live_lane_inflight_samples_total 100",
+            "tidehunter_nvmeof_live_submit_samples_total 500",
+            "tidehunter_nvmeof_live_submit_seconds_total 1.0",
+            "tidehunter_nvmeof_live_read_enters_total 20",
+            "tidehunter_nvmeof_live_read_io_samples_total 30",
+            "tidehunter_nvmeof_live_read_io_seconds_total 2.5",
+            "tidehunter_nvmeof_live_lane_inflight_requests_max 9",
+        ])
+        response = mock.MagicMock()
+        response.read.return_value = body.encode()
+        response.__enter__.return_value = response
+        with mock.patch.object(paper_campaign.urllib.request, "urlopen",
+                               return_value=response):
+            before = paper_campaign._scrape_read_counters()
+        self.assertEqual(before["grant_hits"], 10.0)
+        self.assertEqual(before["write_inline_fallback_not_frontier"], 4.0)
+        self.assertEqual(before["submit_seconds"], 1.0)
+        self.assertNotIn("lane_inflight_requests_max", before)
+        after = dict(before)
+        for key in list(after):
+            after[key] += 5
+        deltas, info = paper_campaign._read_counter_deltas(before, after)
+        self.assertIsNone(info["reason"])
+        self.assertEqual(deltas["grant_hits"], 5)
+        self.assertEqual(deltas["write_inline_fallbacks"], 20)
+        self.assertEqual(deltas["write_inline_fallback_queue_nonempty"], 5)
+        self.assertEqual(deltas["submit_ns"], 5_000_000_000)
+        self.assertEqual(deltas["read_io_ns"], 5_000_000_000)
+        self.assertEqual(deltas["submit_samples"], 5)
+
+    def test_thread_cpu_delta_reports_lane_share(self):
+        before = [
+            {"tid": 1, "name": "wal-live-read-0", "utime": 10, "stime": 5},
+            {"tid": 2, "name": "paper-benchmark", "utime": 20, "stime": 10},
+        ]
+        after = [
+            {"tid": 1, "name": "wal-live-read-0", "utime": 40, "stime": 5},
+            {"tid": 2, "name": "paper-benchmark", "utime": 70, "stime": 10},
+        ]
+        lane, share, total = paper_campaign._thread_cpu_delta(
+            before, after, 100)
+        self.assertAlmostEqual(lane, 0.3)
+        self.assertAlmostEqual(total, 0.8)
+        self.assertAlmostEqual(share, 0.3 / 0.8)
+
+    def test_phase_row_carries_read_and_write_stall_fields(self):
+        phase = {
+            "ops_per_second": 100.0, "read_fraction": 1.0,
+            "raw_phase": {"ops": 10, "keys": 10},
+            "workload": {"name": "read-c16-post", "kind": "read",
+                         "callers": 16},
+            "grant_hits": 9, "grant_misses": 2, "grant_evictions": 1,
+            "write_inline_fallbacks": 4,
+            "write_inline_fallback_queue_nonempty": 4,
+            "write_inline_fallback_actor_draining": 0,
+            "write_inline_fallback_lock_busy": 0,
+            "write_inline_fallback_not_frontier": 0,
+            "lane_cpu_share": 0.25, "lane_cpu_seconds": 0.5,
+            "submit_samples": 7, "submit_ns": 1234, "read_enters": 3,
+            "leased_packed_page_deferrals": 6,
+            "leased_packed_page_deferral_ns": 700,
+            "leased_packed_page_overlap_waits": 5,
+            "leased_packed_page_overlap_wait_ns": 600,
+        }
+        row = paper_campaign._paper_phase_rows(
+            {"fill": {}, "phases": [phase]},
+            {"machine_type": "z4m-highmem-16", "owner_hosts": 5},
+            {"case_id": "case", "backend": "tidehunter_nvme_rdma",
+             "value_size": 4096})[0]
+        self.assertEqual(row["grant_hits"], 9)
+        self.assertEqual(row["write_inline_fallback_queue_nonempty"], 4)
+        self.assertEqual(row["write_inline_fallbacks"], 4)
+        self.assertEqual(row["lane_cpu_share"], 0.25)
+        self.assertEqual(row["submit_samples"], 7)
+        self.assertEqual(row["leased_packed_page_deferral_ns"], 700)
+        self.assertNotIn("read_inline_fallback_grant", row)
+        for column in ("grant_hits", "grant_misses", "grant_evictions",
+                       "write_inline_fallbacks", "lane_cpu_share",
+                       "submit_samples", "leased_packed_page_deferrals"):
+            self.assertIn(column, paper_campaign.PARALLEL_REPORT_COLUMNS)
+
+    def test_device_workloads_add_post_read_and_fresh_batched_option(self):
+        names = [w["name"] for w in paper_campaign.parallel_device_workloads()]
+        self.assertIn("read-c16-post", names)
+        self.assertLess(names.index("write-batch-k16-c1"),
+                        names.index("read-c16-post"))
+        self.assertLess(names.index("read-c16-post"),
+                        names.index("read-batch-k4-c16"))
+        fresh = paper_campaign.parallel_device_workloads(
+            post_write_read=False, fresh_batched_reads=True)
+        self.assertEqual([w["name"] for w in fresh[:4]], [
+            "read-batch-k4-c16", "read-batch-k16-c16",
+            "read-batch-k64-c16", "read-batch-k16-c1"])
+        self.assertNotIn("read-c16-post", [w["name"] for w in fresh])
+        self.assertEqual(
+            [w["name"] for w in
+             paper_campaign.parallel_device_fresh_batched_read_workloads()],
+            ["read-batch-k4-c16", "read-batch-k16-c16",
+             "read-batch-k64-c16", "read-batch-k16-c1"])
+
+    def test_desktop_counter_ab_requires_more_than_eight_wal_files(self):
+        import desktop_counter_ab
+        with self.assertRaisesRegex(ValueError, "more than 8 WAL files"):
+            desktop_counter_ab.wal_plan(1024, 4096, 8 * 1024 * 1024)
+        plan = desktop_counter_ab.wal_plan(
+            desktop_counter_ab.DEFAULT_ENTRIES, 4096,
+            desktop_counter_ab.DEFAULT_WAL_FILE_BYTES)
+        self.assertGreater(plan["expected_wal_files"], 8)
+        for arm in ("after_writes", "fresh_fill"):
+            job = desktop_counter_ab.make_job(
+                arm, desktop_counter_ab.DEFAULT_ENTRIES, 4096,
+                desktop_counter_ab.DEFAULT_WAL_FILE_BYTES)
+            names = [w["name"] for w in job["paper"]["workloads"]]
+            self.assertIn("read-c16-post", names)
+            if arm == "fresh_fill":
+                self.assertTrue(names[0].startswith("read-batch-"))
+        with self.assertRaisesRegex(ValueError, "unknown A/B arm"):
+            desktop_counter_ab.counter_ab_workloads("neither")
 
 
 if __name__ == "__main__":

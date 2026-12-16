@@ -2300,6 +2300,46 @@ class ConfigTests(unittest.TestCase):
         argv = controller.systemd_argv(config, "0000-test", "storage-0", 4, 8192, 60, ["node"],
                                       setenv={"TIDEHUNTER_HISTORY_DIAGNOSTICS": "1"})
         self.assertIn("--setenv=TIDEHUNTER_HISTORY_DIAGNOSTICS=1", argv)
+        config["spec"]["max_extension_seconds"] = 1800
+        argv = controller.systemd_argv(config, "0000-test", "storage-0", 4, 8192, 60,
+                                      [config["binary"], "launch.yaml"])
+        self.assertIn("--property=RuntimeMaxSec=1860", argv)
+        config["spec"]["max_extension_seconds"] = -1
+        with self.assertRaises(controller.SafetyError):
+            controller.systemd_argv(config, "0000-test", "storage-0", 4, 8192, 60,
+                                    [config["binary"], "launch.yaml"])
+
+    def test_controller_reads_its_real_deadline_from_the_local_file(self):
+        config = config_fixture()
+        runtime = controller.Controller(config, clients_fixture(config), clock=lambda: 100.0)
+        runtime.max_extension_seconds = 1800
+        with tempfile.TemporaryDirectory() as tmp:
+            runtime.root = Path(tmp)
+            runtime.deadline_file = runtime.root / "deadline.json"
+            runtime.end = 100.0 + 3600
+            runtime.work_end = runtime.end - runtime.export_reserve_seconds
+            runtime._write_initial_deadline()
+            document = json.loads(runtime.deadline_file.read_text())
+            self.assertEqual(document["max_extension_seconds"], 1800)
+            self.assertEqual(document["export_reserve_seconds"],
+                             runtime.export_reserve_seconds)
+            self.assertEqual(document["base_deadline_utc"],
+                             document["deadline_utc"])
+            base = controller.timestamp(document["deadline_utc"]).timestamp()
+            extended = base + 600
+            document["deadline_utc"] = controller.datetime.fromtimestamp(
+                extended, controller.timezone.utc).isoformat()
+            runtime.deadline_file.write_text(json.dumps(document))
+            remaining = runtime.remaining()
+            self.assertAlmostEqual(
+                remaining,
+                (extended - controller.utc().timestamp())
+                - runtime.export_reserve_seconds, delta=1.0)
+            document["deadline_utc"] = controller.datetime.fromtimestamp(
+                base + 1801, controller.timezone.utc).isoformat()
+            runtime.deadline_file.write_text(json.dumps(document))
+            with self.assertRaisesRegex(controller.SafetyError, "outside its bounds"):
+                runtime.remaining()
 
 
 class FabricAdmissionTests(unittest.TestCase):
