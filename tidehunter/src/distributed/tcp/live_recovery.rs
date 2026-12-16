@@ -531,6 +531,10 @@ impl Client {
                 if control.cancelled() || Instant::now() >= deadline {
                     return Err(RecoveryAttemptError::fatal(control.failure()));
                 }
+                #[cfg(test)]
+                if let Some(pause) = self.recovery_wave_pause {
+                    std::thread::sleep(pause);
+                }
                 let start = index;
                 let mut ranges = Vec::new();
                 let mut charge = 0usize;

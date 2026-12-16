@@ -24,6 +24,7 @@ const PARTITION_RETRY: u32 = u32::MAX - 12;
 const PARTITION_RECONNECT: u32 = u32::MAX - 13;
 const PARTITION_EVICT: u32 = u32::MAX - 14;
 const PARTITION_CONTROL: u32 = u32::MAX - 15;
+const PARTITION_WAVES: u32 = u32::MAX - 16;
 
 fn position_proof(
     node: &StorageNode,
@@ -905,5 +906,31 @@ fn replay_page_controlled_uses_one_shared_deadline_and_cancellation() {
         surfaced.to_string(),
         "first producer lost its controller",
         "cancelled producers must surface the stored primary failure"
+    );
+}
+
+#[test]
+fn replay_page_multi_wave_extends_the_shared_deadline() {
+    let source = PageSource::new(PARTITION_WAVES);
+    let mut client = source.client();
+    {
+        let config = client
+            .live_config
+            .as_mut()
+            .expect("the replay page client is configured");
+        config.connect_timeout_ms = 1_000;
+        config.io_timeout_ms = 5_000;
+        config.max_inflight_requests = 1;
+    }
+    client.recovery_wave_pause = Some(Duration::from_millis(400));
+    let started = Instant::now();
+    let page = client
+        .replay_live_wal_page(2, 1, 0, 1, source.through)
+        .expect("three healthy waves must extend the shared deadline");
+    assert_eq!(page.batches.len(), 3);
+    assert!(
+        started.elapsed() > Duration::from_millis(1_000),
+        "the fixture must exceed the initial shared deadline: elapsed {:?}",
+        started.elapsed()
     );
 }

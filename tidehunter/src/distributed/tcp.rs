@@ -1762,6 +1762,9 @@ pub struct Client {
     /// Test only: the number of lifecycle retries this client has attempted.
     #[cfg(test)]
     lifecycle_retries: usize,
+    /// Test only: artificial per-wave delay for multi-wave recovery deadline tests.
+    #[cfg(test)]
+    recovery_wave_pause: Option<Duration>,
 }
 impl Client {
     /// Read counters and the transport I/O timeout a live read lane captures
