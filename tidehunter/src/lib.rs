@@ -1,3 +1,4 @@
+//! Tidehunter engine crate.
 #[cfg(feature = "experimental-distributed")]
 mod background_health;
 pub mod batch;
