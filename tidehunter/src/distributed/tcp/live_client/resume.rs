@@ -1253,12 +1253,6 @@ impl Client {
         self.live_leased.packed.written_end = appended;
         self.live_leased.packed.done.clear();
         self.live_leased.packed.trim_to(appended);
-        // The rewrite submitted the whole page range including every appended
-        // byte, so the submitted content frontier advances to `appended` and
-        // any frame deferred there resolves its wait now.
-        self.live_leased.packed.flushed_through =
-            self.live_leased.packed.flushed_through.max(appended);
-        self.resolve_packed_waits();
         Ok(())
     }
 
