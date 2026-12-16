@@ -122,15 +122,12 @@ def main():
     specs = [
         ("part_a_cluster", campaign.W1, 4096, None),
         ("part_b_cluster_subset", campaign.W1, 4096, [
-            "sweep-read-c1", "sweep-read-c16", "sweep-read-c32",
-            "sweep-write-c16", "sweep-mix50-c16",
+            "sweep-read-c1", "sweep-read-c16", "sweep-write-c16",
             "sweep-write-batch-k16-c16", "sweep-read-batch-k16-c16",
-            "sweep-read-c64-lanes8", "sweep-read-c64-lanes16",
-            "sweep-read-c1-interrupt", "sweep-read-c1-polled",
-            "sweep-write-c1-interrupt", "sweep-write-c1-polled"]),
+            "sweep-read-c64-lanes16", "sweep-read-c1-polled",
+            "sweep-write-c1-polled"]),
         ("part_b_native_subset", campaign.W3, 4096, [
-            "state-match-write-c16-k1-a", "read-c1", "sweep-read-c1",
-            "sweep-read-batch-k16-c16"]),
+            "state-match-write-c16-k1-a", "read-c1"]),
     ]
     try:
         for name, selection, size, names in specs:

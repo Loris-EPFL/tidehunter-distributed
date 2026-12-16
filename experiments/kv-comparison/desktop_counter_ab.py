@@ -502,6 +502,24 @@ def main():
                                 ignore=shutil.ignore_patterns(
                                     "database", "prepared", "coordinator"))
                 result["cases"].append(record)
+            except Exception:
+                failure = evidence / ("failure-" + job["case_id"])
+                if failure.exists():
+                    shutil.rmtree(failure)
+                if case_dir.exists():
+                    shutil.copytree(case_dir, failure,
+                                    ignore=shutil.ignore_patterns(
+                                        "database", "prepared", "coordinator"))
+                logs = failure / "logs"
+                logs.mkdir(parents=True, exist_ok=True)
+                dist_data = work / "dist-data"
+                if dist_data.is_dir():
+                    for path in dist_data.rglob("*.log"):
+                        if path.is_file() and path.stat().st_size <= 16 * 1024 ** 2:
+                            target = logs / path.relative_to(dist_data)
+                            target.parent.mkdir(parents=True, exist_ok=True)
+                            shutil.copy2(path, target)
+                raise
             finally:
                 controller.stop_tide()
                 shutil.rmtree(case_dir, ignore_errors=True)

@@ -82,7 +82,7 @@ W2_JOB = {
     "node_reopen": "skipped",
     "input_uri": "gs://mysten-research-bench-artifacts/sui-mainnet-1287",
     "input_sha256sums": "SHA256SUMS",
-    "input_manifest_sha256": None,
+    "input_manifest_sha256": "28673c925f29d6860829f6ff8232af705a75911b53ad5416928b0c574cd148b7",
     "snapshot_relpath": "snapshot",
     "ingestion_relpath": "checkpoints",
     "genesis_relpath": "genesis.blob",
@@ -492,15 +492,32 @@ def plan(*, value=None, spent_cents=0):
     launchable = [row for row in planned if row["launchable"]]
     total_ceiling = sum(row["budget"]["ceiling_cents"] for row in planned)
     estimated = sum(row["budget"]["estimated_cents"] for row in planned)
+    first_refused = next((row for row in planned if not row["launchable"]), None)
     return {
         "profile": PROFILE,
         "launch_order": [FLEET_BY_KEY[key]["selection"] for key in LAUNCH_ORDER],
+        "applied_drops": [], "drop_notes": {}, "rehearsal_cases": 0,
+        "budget": {"cap_usd": campaign["cap_usd"],
+                   "stop_usd": campaign["watch_stop_usd"],
+                   "spent_before_usd": spent_cents / 100,
+                   "spent_usd_document": campaign["spent_usd"],
+                   "fits": all(row["launchable"] for row in planned)},
+        "first_refused_window": first_refused,
+        "image_receipt": {"minted_by": W1, "pinned_by": [W3]},
         "fill_rate_basis": "Device-tier planning rates, default readahead, 30% reservation margin and 45 min fleet overhead (W2 uses its 170 min restore model including qualification).",
         "windows": planned,
         "cells": sum(row["workloads"] for row in planned),
         "harness_cases": sum(row["case_count"] for row in planned),
         "launchable_windows": len(launchable),
         "launchable_cells": sum(row["workloads"] for row in launchable),
+        "fill_rates": [
+            {"fleet": kind, "value_size": value_size, "packing": packing,
+             "entries_per_second": rate}
+            for (kind, value_size, packing), rate in sorted(FILL_RATES.items())
+            if (kind, value_size, packing) in {
+                ("dist", 4096, "pack"), ("dist", 1024, "pack"),
+                ("dist", 16384, "pack"), ("native", 4096, "off"),
+                ("native", 1024, "off")}],
         "total_host_hours": sum(row["host_hours"] for row in launchable),
         "total_ceiling_cents": total_ceiling,
         "total_ceiling_usd": total_ceiling / 100,

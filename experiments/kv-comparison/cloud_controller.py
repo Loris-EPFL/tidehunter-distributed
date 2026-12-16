@@ -3510,6 +3510,10 @@ def local_kernel_transport(local_mode):
 
 
 def guest_operation(config, request, clients, *, local_mode=None):
+    action = request.get("action")
+    if isinstance(action, str) and action.startswith("sui_restore_"):
+        import sui_restore_case
+        return sui_restore_case.guest_operation(config, request, clients)
     index = request.get("owner_index", request["index"])
     physical_index = request["index"]
     if type(physical_index) is not int or physical_index not in range(-1, len(config["fleet"]["nodes"])):
@@ -3530,9 +3534,6 @@ def guest_operation(config, request, clients, *, local_mode=None):
             raise SafetyError("kernel_log request keys")
         import kernel_logs
         return kernel_logs.document()
-    if isinstance(action, str) and action.startswith("sui_restore_"):
-        import sui_restore_case
-        return sui_restore_case.guest_operation(config, request, clients)
     if local_mode is not None and action in ("cold_trace_probe", "cold_trace_start", "cold_trace_stop",
                                              "nvme_trace_start", "nvme_trace_stop", "owner_ftrace_start", "owner_ftrace_stop"):
         raise SafetyError("local physical-device tracing is not permitted")
