@@ -2363,6 +2363,12 @@ def run_harness_case(controller, job, paper, binary, directory, api):
             result["reopen_stop"] = reopen_stop
         run_cache_off()
         failed = False
+    except BaseException as exc:
+        try:
+            exc.paper_result = result
+        except Exception:
+            pass
+        raise
     finally:
         if failed:
             _capture_failure_evidence(controller, job, directory)

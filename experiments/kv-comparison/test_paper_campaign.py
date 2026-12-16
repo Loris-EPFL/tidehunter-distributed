@@ -1801,6 +1801,137 @@ class PerPhaseReadCounterTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "unknown A/B arm"):
             desktop_counter_ab.counter_ab_workloads("neither")
 
+    def test_failed_harness_case_exposes_completed_phases(self):
+        paper = {"client_backend": "thdb", "threads": 12, "write_threads": 12,
+                 "writes_per_thread": 10, "value_size": 4096, "key_len": 32,
+                 "max_maps": 3, "entries": 1000, "cooldown_seconds": 0,
+                 "measurement_seconds": 60, "gap_seconds": 0, "measure_open": False,
+                 "fill_rate": 100000,
+                 "workloads": [
+                     {"name": "read-c1", "read_mode": "get", "read_percentage": 100,
+                      "zipf": 0.0, "kind": "read", "callers": 1},
+                     {"name": "read-c4", "read_mode": "get", "read_percentage": 100,
+                      "zipf": 0.0, "kind": "read", "callers": 4}]}
+        job = {"case_id": "FAIL-partial-r0-test",
+               "selection": "fair_parallel_native", "backend": "native",
+               "value_size": 4096}
+        controller = mock.MagicMock()
+        api = mock.MagicMock()
+        api.digest.return_value = "sha"
+
+        def fake_run_phase(ctrl, jb, sized, argv, log_path, api_, **kwargs):
+            log = Path(log_path)
+            log.parent.mkdir(parents=True, exist_ok=True)
+            log.write_text("")
+            (log.parent / "phase-rate.jsonl").write_text("")
+            name = log.parent.name if log.parent.name != "client.log" else "fill"
+            if name == "read-c4":
+                raise RuntimeError("read authority is poisoned or closed")
+            return {"clean_exit": True, "ops_per_second": 100.0,
+                    "mean_latency_micros": 50.0, "reopen_seconds": 1.0}
+
+        with tempfile.TemporaryDirectory() as tmp:
+            with mock.patch.object(paper_campaign, "run_phase", fake_run_phase):
+                with self.assertRaisesRegex(RuntimeError, "poisoned") as raised:
+                    paper_campaign.run_harness_case(
+                        controller, job, paper, "/bin/paper-benchmark",
+                        Path(tmp), api)
+        partial = raised.exception.paper_result
+        self.assertEqual([phase["workload"]["name"]
+                          for phase in partial["phases"]], ["read-c1"])
+
+    def test_failed_counter_ab_arm_writes_partial_rows_and_keeps_failure_dir(self):
+        import desktop_counter_ab
+        partial = {
+            "schema_version": 1,
+            "phases": [{
+                "ops_per_second": 100.0, "read_fraction": 1.0,
+                "raw_phase": {"ops": 10, "keys": 10},
+                "workload": {"name": "read-c16", "kind": "read",
+                             "callers": 16, "read_percentage": 100},
+                "grant_hits": 11, "grant_misses": 2, "grant_evictions": 1,
+                "write_inline_fallbacks": 4,
+                "lane_cpu_share": 0.5, "lane_cpu_seconds": 0.5,
+                "submit_samples": 3, "submit_ns": 1234, "read_enters": 4,
+                "leased_packed_page_deferrals": 6,
+                "leased_packed_page_deferral_ns": 700,
+                "leased_packed_page_overlap_waits": 5,
+                "leased_packed_page_overlap_wait_ns": 600,
+                "leased_write_ns": 9000, "leased_write_samples": 8,
+                "read_inline_fallbacks": 6,
+                "read_inline_fallback_drain": 2,
+                "read_inline_fallback_busy": 1,
+                "read_inline_fallback_ring": 1,
+                "read_inline_fallback_grant": 2,
+                "read_inline_fallback_credit": 0,
+                "read_inline_fallback_paused": 0,
+                "read_inline_fallback_coalesced": 0,
+            }],
+        }
+        kernel = {
+            "dmesg_lines": 0, "journal_lines": 0,
+            "dmesg_bad": {p: 0 for p in desktop_counter_ab.FORBIDDEN},
+            "journal_bad": {p: 0 for p in desktop_counter_ab.FORBIDDEN},
+            "journal_selftest_general_protection": 0,
+        }
+        calls = []
+
+        class Controller:
+            def __init__(self, work_root, owner_binary):
+                self.work_root = Path(work_root)
+                self.data_path = self.work_root
+                self.last_wal_files = None
+
+            def stop_tide(self):
+                self.last_wal_files = 9
+
+        def fake_run_harness_case(controller, job, paper, binary, directory, api):
+            calls.append(job["desktop_ab"]["arm"])
+            controller.last_wal_files = 9
+            error = RuntimeError("read authority is poisoned or closed")
+            error.paper_result = partial
+            raise error
+
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            evidence, work = base / "evidence", base / "work"
+            with (
+                mock.patch.object(desktop_counter_ab, "LocalHarnessController",
+                                  Controller),
+                mock.patch.object(desktop_counter_ab, "PAPER_BINARY", base / "p"),
+                mock.patch.object(desktop_counter_ab, "OWNER_BINARY", base / "o"),
+                mock.patch.object(desktop_counter_ab, "_sha256",
+                                  return_value="sha"),
+                mock.patch.object(desktop_counter_ab, "_read_ahead_for",
+                                  return_value=(128, {})),
+                mock.patch.object(desktop_counter_ab, "kernel_summary",
+                                  return_value=(kernel, "", "")),
+                mock.patch.object(paper_campaign, "run_harness_case",
+                                  fake_run_harness_case),
+                mock.patch.object(sys, "argv", [
+                    "desktop_counter_ab.py", "--evidence", str(evidence),
+                    "--work", str(work)]),
+            ):
+                code = desktop_counter_ab.main()
+            self.assertEqual(code, 1)
+            self.assertEqual(calls, ["after_writes"])
+            document = json.loads((evidence / "counter-ab.json").read_text())
+            self.assertFalse(document["complete"])
+            self.assertEqual(len(document["cases"]), 1)
+            case = document["cases"][0]
+            self.assertEqual(case["status"], "failed")
+            self.assertEqual(case["error"], "read authority is poisoned or closed")
+            self.assertEqual(case["rows"][0]["grant_hits"], 11)
+            self.assertEqual(case["rows"][0]["grant_misses"], 2)
+            self.assertEqual(case["rows"][0]["grant_evictions"], 1)
+            self.assertEqual(case["rows"][0]["lane_cpu_share"], 0.5)
+            failure = evidence / ("failure-" + case["case_id"])
+            self.assertTrue(failure.is_dir())
+            self.assertTrue((failure / "paper_result.partial.json").is_file())
+            self.assertTrue((failure / "rows.partial.json").is_file())
+            saved = json.loads((failure / "rows.partial.json").read_text())
+            self.assertEqual(saved["rows"][0]["grant_hits"], 11)
+
 
 if __name__ == "__main__":
     unittest.main()
