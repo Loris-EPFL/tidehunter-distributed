@@ -168,6 +168,22 @@ class FairPreFleetAdmission(unittest.TestCase):
         proof = qualify_observer_matrix.qualify_jobs(jobs)
         self.assertEqual(proof["planned_cases"], len(jobs))
 
+    def test_sui_restore_window_passes_frozen_observer_qualification(self):
+        import next_fleet_campaign
+        spec = next_fleet_campaign.cloud_spec(next_fleet_campaign.W2)
+        jobs = window_jobs(spec)
+        self.assertEqual(jobs, manual_campaign._reviewed_jobs(spec))
+        self.assertNotIn("value_size", jobs[0])
+        proof = qualify_observer_matrix.qualify_jobs(jobs)
+        self.assertEqual(proof["planned_cases"], 1)
+        with tempfile.TemporaryDirectory() as directory:
+            package = Path(directory) / "qualified"
+            source = package / "package/source"
+            source.mkdir(parents=True)
+            (source / "experiments").symlink_to(ROOT / "experiments", target_is_directory=True)
+            frozen = manual_campaign._qualify_observer(package, spec)
+        self.assertEqual(frozen, proof)
+
 
 if __name__ == "__main__":
     unittest.main()

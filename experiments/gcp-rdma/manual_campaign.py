@@ -1737,6 +1737,108 @@ def _qualify_observer(package_dir, spec):
     return proof
 
 
+def offline_preflight(go):
+    """Run the controller's local pre-resource admissions for one GO, offline.
+
+    This mirrors run-focused-gcp-campaign.py and the checks manual_campaign.run
+    performs before its credentials gate, package upload, lease or reservation:
+    budget/qualified package bindings, reviewed matrix, config/quote, package
+    admission, and the frozen observer qualification. It never contacts GCP and
+    never creates an output directory or resource.
+    """
+    if isinstance(go, (str, Path)):
+        go = json.loads(Path(go).read_text())
+    if not isinstance(go, dict) or go.get('execution_status') not in ('DRAFT', 'AUTHORIZED'):
+        raise ValueError('offline preflight requires a DRAFT or AUTHORIZED GO')
+    if not isinstance(go.get('arguments'), dict):
+        raise ValueError('GO requires an arguments object')
+    args = copy.deepcopy(go['arguments'])
+    for field in ('config', 'output', 'package_dir', 'revision', 'spec',
+                  'surcharge_cents', 'base_image', 'base_image_id', 'rdma_device'):
+        if field not in args:
+            raise ValueError('GO arguments lack ' + field)
+    config = copy.deepcopy(args.pop('config'))
+    if not isinstance(config, dict) or not isinstance(args['spec'], dict):
+        raise ValueError('GO config and spec must be objects')
+    spec = args['spec']
+    revision = args['revision']
+    if not re.fullmatch(r'[0-9a-f]{40}', revision):
+        raise ValueError('full source revision required')
+    package_dir = Path(args['package_dir']).resolve(strict=True)
+    watch_stop_usd = go.get('watch_stop_usd', CAMPAIGN_CAP_WATCH_STOP_USD)
+    budget_value = (json.loads(Path(go['budget_document']).read_text())
+                    if go.get('budget_document') else None)
+    if (isinstance(spec.get('selection'), str)
+            and spec['selection'].startswith('fair_')):
+        import fair_campaign
+        receipt = json.loads((package_dir / 'package-receipt.json').read_text())
+        budget_value = {'campaign': fair_campaign.admit_window_budget(
+            spec, args.get('skip_case_ids', ()), budget_value, watch_stop_usd,
+            resume_from=args.get('resume_from'),
+            binary_blake2b512=receipt.get('binary_blake2b512'),
+            source_tree_sha256=go.get('source_tree_sha256'))}
+    if 'rehearsal' in args or 'rehearsal' in spec:
+        raise ValueError('the local rehearsal flag is not admissible in a cloud campaign')
+    qualified = go.get('qualified_package')
+    if not isinstance(qualified, dict):
+        raise ValueError('GO requires a qualified_package object')
+    receipt, source = _admit_package(package_dir, revision, spec)
+    for field in ('source_sha256', 'binary_sha256', 'manifest_sha256', 'sha256'):
+        if receipt.get(field) != qualified.get(field):
+            raise ValueError('authorized package differs: ' + field)
+    if source.get('tree_sha256') != go.get('source_tree_sha256'):
+        raise ValueError('authorized source tree differs')
+    _check_config(config, spec, args['surcharge_cents'])
+    spec = copy.deepcopy(spec)
+    reviewed_jobs = _reviewed_jobs(spec)
+    expected_cases = expected_case_count(spec)
+    config = dict(config, machine_type=config.get('machine_type', 'z4m-highmem-16'))
+    if spec.get('native_twin') is not None:
+        pinned = config.get('image_qualification')
+        profile = config.get('qualification_profile', 'full')
+        if (config.get('image') != args['base_image'] or not isinstance(pinned, dict)
+                or set(pinned) != {'bucket', 'object', 'generation', 'sha256'}
+                or profile != 'full'):
+            raise ValueError('the native twin requires the pinned full-profile image qualification')
+    duration, compute, ceiling = reservation_quote(
+        spec, config['machine_type'],
+        seconds=QUALIFICATION_SECONDS if args.get('qualification_only') else None)
+    if spec.get('native_twin') is not None:
+        admit_planned_cap(spec, config['machine_type'], watch_stop_usd=watch_stop_usd,
+                          value=budget_value)
+    else:
+        admit_campaign_cap(ceiling, watch_stop_usd=watch_stop_usd, value=budget_value)
+    weekly_limit = json.loads(Path(__file__).with_name('budget.json').read_text()).get('weekly_limit_cents')
+    if type(weekly_limit) is not int or weekly_limit <= 0:
+        raise ValueError('budget.json requires a positive integer weekly_limit_cents')
+    if not re.fullmatch(r'[A-Za-z0-9_]+', args['rdma_device']):
+        raise ValueError('invalid RDMA device')
+    match = re.fullmatch(r'projects/mysten-research/global/images/[a-z0-9-]+', args['base_image'])
+    if not match or not re.fullmatch(r'[1-9][0-9]*', str(args['base_image_id'])):
+        raise ValueError('exact base image path and numeric ID required')
+    if json.loads((package_dir / 'spec.json').read_text()) != spec:
+        raise ValueError('package qualification specification differs from campaign')
+    receipt, frozen_source = _admit_package(package_dir, revision, spec)
+    if (receipt.get('source_revision') != revision
+            or not re.fullmatch(r'[0-9a-f]{64}', receipt.get('manifest_sha256', ''))):
+        raise ValueError('package source or sealed manifest mismatch')
+    spec['hard_deadline_seconds'] = duration
+    observer_qualification = _qualify_observer(package_dir, spec)
+    admit_image_trace(reviewed_jobs, None)
+    gcp_runtime._sha(receipt['source_sha256'])
+    _check_snapshot(frozen_source, revision)
+    return {
+        'case_ids': [job['case_id'] for job in reviewed_jobs],
+        'expected_cases': expected_cases,
+        'observer_qualification': observer_qualification,
+        'duration_seconds': duration,
+        'ceiling_cents': ceiling,
+        'spent_usd': (budget_value.get('campaign', {}).get('spent_usd')
+                      if isinstance(budget_value, dict) else None),
+        'scope': 'offline local admission; no credentials, lease, reservation, VM or mutation',
+    }
+
+
 
 def _put_json(store, key, value):
     raw = _json(value)
