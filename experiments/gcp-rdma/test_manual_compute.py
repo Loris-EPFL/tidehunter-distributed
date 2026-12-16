@@ -644,6 +644,34 @@ class ManualComputeTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(sum(m[:2] == ('instance', 'create') for m in self.api.mutations), 1)
         self.assertFalse(self.state['instances'][0]['uncertain'])
 
+    async def test_operation_wait_survives_a_183_second_insert(self):
+        self.api.operation_polls_before_done = 91
+        now = [0.0]
+        async def advance(seconds):
+            now[0] += seconds
+        with mock.patch('gcp_manual_compute.time.monotonic',
+                        side_effect=lambda: now[0]), \
+             mock.patch('gcp_manual_compute.asyncio.sleep', side_effect=advance):
+            fleet = await self.make_vm()
+        self.assertEqual(fleet['id'], '200')
+        self.assertTrue(self.state['instances'][0]['operation_done'])
+        self.assertGreaterEqual(now[0], 182)
+
+    def test_operation_deadline_is_configurable_and_clipped_by_export_reserve(self):
+        self.assertAlmostEqual(self.compute._operation_timeout_seconds(), 900, delta=5)
+        self.state['deadline'] = (dt.datetime.now(dt.timezone.utc)
+                                  + dt.timedelta(seconds=1000)).isoformat()
+        self.state['export_reserve_seconds'] = 900
+        self.assertLessEqual(self.compute._operation_timeout_seconds(), 101)
+        self.assertGreater(self.compute._operation_timeout_seconds(), 80)
+        self.config['operation_deadline_seconds'] = 1200
+        self.state['deadline'] = (dt.datetime.now(dt.timezone.utc)
+                                  + dt.timedelta(hours=1)).isoformat()
+        self.assertAlmostEqual(self.compute._operation_timeout_seconds(), 1200, delta=5)
+        self.config['operation_deadline_seconds'] = 0
+        with self.assertRaisesRegex(ComputeError, 'operation deadline'):
+            self.compute._operation_timeout_seconds()
+
     async def test_async_operation_and_visibility_are_waited_for(self):
         self.api.operation_polls_before_done = 2
         self.api.instance_lists_before_visible = 2
@@ -657,7 +685,7 @@ class ManualComputeTests(unittest.IsolatedAsyncioTestCase):
     async def test_pending_operation_retained_during_cleanup(self):
         self.api.operation_polls_before_done = 10
         with mock.patch('gcp_manual_compute.time') as clock:
-            clock.monotonic.side_effect = [0, 181]
+            clock.monotonic.side_effect = [0, 901]
             with self.assertRaises(ComputeError):
                 await self.make_vm()
         rec = self.state['instances'][0]
@@ -669,7 +697,7 @@ class ManualComputeTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(persisted['uncertain'])
         mutations = list(self.api.mutations)
         with mock.patch('gcp_manual_compute.time') as clock:
-            clock.monotonic.side_effect = [0, 0, 0, 181] + [181] * 20
+            clock.monotonic.side_effect = [0, 0, 0, 901] + [901] * 20
             with self.assertRaises(ComputeError):
                 await self.compute.cleanup()
         self.assertFalse(any(m[1] == 'delete' for m in self.api.mutations))
@@ -751,7 +779,7 @@ class ManualComputeTests(unittest.IsolatedAsyncioTestCase):
         before = len(self.api.calls)
         with mock.patch('gcp_manual_compute.asyncio.wait_for', side_effect=elapsed_command):
             await self.compute._delete('instance', self.state['instances'][0]['name'])
-        self.assertEqual(captured, [300, 30])
+        self.assertEqual(captured, [900, 30])
         self.assertEqual([argv[2] for argv in self.api.calls[before:]], ['delete', 'list'])
         self.assertNotIn('delete_reply_errors', self.state)
 
@@ -766,7 +794,7 @@ class ManualComputeTests(unittest.IsolatedAsyncioTestCase):
                 await asyncio.Event().wait()
             return result
         self.compute.execute = delayed_delete
-        with mock.patch('gcp_manual_compute.DELETE_CALL_SECONDS', 0.001):
+        with mock.patch('gcp_manual_compute.OPERATION_DEADLINE_SECONDS', 0.001):
             await self.compute._delete('instance', name)
         self.assertIn('timed out', self.state['delete_reply_errors']['instance:' + name])
         self.assertEqual(self.api.calls[-1][:3], ['compute', 'instances', 'list'])

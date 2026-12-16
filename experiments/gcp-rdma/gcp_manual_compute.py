@@ -42,9 +42,14 @@ ZONE = 'us-central1-a'
 REGION = 'us-central1'
 PROJECT = 'mysten-research'
 MCP_CALL_SECONDS = 30
+# One GCE operation can outlive a single MCP call. Poll/delete waits use this
+# configured bound, clipped to the fleet deadline less the export reserve.
+OPERATION_DEADLINE_SECONDS = 900
+OPERATION_EXPORT_RESERVE_SECONDS = 900
 # The operator CLI runs one gcloud process per call; the absolute deadline and
-# the per-call wait below still bound it.
-GCLOUD_SECONDS = 600
+# the per-call wait below still bound it. Match the 900 s operation window so a
+# slow instance create/delete is not cut short by the CLI wrapper.
+GCLOUD_SECONDS = 900
 FLEET_HOSTS = (2, 3)
 FLEET_ROLES = ('campaign', 'qualification')
 MAX_FLEET_HOURS = 6
@@ -204,8 +209,7 @@ def startup_script(config, state):
     return mailbox_exec.gate_script(config['bucket'], state)
 IMAGE_PATH = re.compile(r'projects/[a-z0-9-]+/global/images/[a-z0-9-]+')
 # F7 attempts 4/5: at most 146.140965 s from delete to observed absence.
-# Allow 153.859035 s margin; the whole cleanup remains bounded by 600 s.
-DELETE_CALL_SECONDS = 300
+# The whole cleanup remains bounded by CLEANUP_SECONDS.
 READ_ATTEMPTS = 3
 # Local gcloud transport failures before any response: retrying an idempotent
 # read is safe. Denials, invalid replies and every mutation stay fail-closed.
@@ -213,7 +217,7 @@ TRANSPORT_FAILURE = re.compile(
     r'gcloud crashed \((?:ConnectionError|SSLError|ProtocolError|ReadTimeout|TransportError)\)'
     r'|Connection aborted|RemoteDisconnected|Connection reset by peer'
     r'|Temporary failure in name resolution|Max retries exceeded')
-CLEANUP_SECONDS = 600
+CLEANUP_SECONDS = OPERATION_DEADLINE_SECONDS
 CREATE_ABSENCE_ROUNDS = 3
 CREATE_ABSENCE_SECONDS = 30
 TOCTOU = 'Name-based delete has a residual describe/delete TOCTOU race.'
@@ -603,6 +607,41 @@ class Compute:
         if parse_time(self.state['deadline']) <= dt.datetime.now(dt.timezone.utc):
             raise ComputeError('absolute deadline already passed')
 
+    def _configured_operation_deadline(self):
+        value = self.config.get('operation_deadline_seconds', OPERATION_DEADLINE_SECONDS)
+        if type(value) not in (int, float) or isinstance(value, bool) or value <= 0:
+            raise ComputeError('operation deadline must be a positive number')
+        return float(value)
+
+    def _export_reserve_seconds(self):
+        value = self.config.get(
+            'export_reserve_seconds',
+            self.state.get('export_reserve_seconds', OPERATION_EXPORT_RESERVE_SECONDS))
+        if type(value) not in (int, float) or isinstance(value, bool) or value < 0:
+            raise ComputeError('export reserve must be a nonnegative number')
+        return float(value)
+
+    def _operation_timeout_seconds(self, *, cleanup=False):
+        """Bound one operation wait without eating the fleet export reserve."""
+        configured = self._configured_operation_deadline()
+        fleet_remaining = (parse_time(self.state['deadline'])
+                           - dt.datetime.now(dt.timezone.utc)).total_seconds()
+        if cleanup:
+            # Deletes run during teardown/export reserve. Keep the generous
+            # operation bound, never past an explicit cleanup window or a still
+            # live absolute fleet deadline.
+            remaining = fleet_remaining if fleet_remaining > 0 else None
+            if self._cleanup_until is not None:
+                cleanup_remaining = self._cleanup_until - time.monotonic()
+                remaining = (cleanup_remaining if remaining is None
+                             else min(remaining, cleanup_remaining))
+            limit = configured if remaining is None else min(configured, remaining)
+        else:
+            limit = min(configured, fleet_remaining - self._export_reserve_seconds())
+            if self._cleanup_until is not None:
+                limit = min(limit, self._cleanup_until - time.monotonic())
+        return max(0.0, limit)
+
     async def _call(self, argv, *, guest=False, read_only=False, deadline=None, allow_empty=False, creation=False, timeout=None):
         args = argv + ['--project=' + PROJECT, '--quiet', '--format=json', '--verbosity=error']
         if guest:
@@ -676,7 +715,8 @@ class Compute:
         try:
             flags = ['--no-graceful-shutdown'] if kind == 'instance' else []
             await self._call(prefix + ['delete', name, location] + flags,
-                             allow_empty=True, timeout=DELETE_CALL_SECONDS)
+                             allow_empty=True,
+                             timeout=self._operation_timeout_seconds(cleanup=True))
         except ComputeError as exc:
             # MCP may combine JSON with stderr even when deletion took effect.
             # Preserve uncertainty; exact scoped absence, not this reply, proves cleanup.
@@ -776,7 +816,7 @@ class Compute:
         """Resolve a synchronous CLI failure by scoped observations, not its prose."""
         target = 'projects/' + PROJECT + '/zones/' + ZONE + '/instances/' + rec['name']
         target_url = 'https://www.googleapis.com/compute/v1/' + target
-        end = time.monotonic() + CREATE_ABSENCE_SECONDS
+        end = time.monotonic() + self._operation_timeout_seconds()
         for round_index in range(CREATE_ABSENCE_ROUNDS):
             try:
                 description = await self._call(
@@ -826,9 +866,9 @@ class Compute:
         rec['create_absence_verified'] = True
         self._save()
 
-    async def _operation_done(self, rec):
+    async def _operation_done(self, rec, *, cleanup=False):
         name = rec['operation_name']
-        end = time.monotonic() + 180
+        end = time.monotonic() + self._operation_timeout_seconds(cleanup=cleanup)
         while True:
             operation = await self._call(['compute', 'operations', 'describe', name, '--zone=' + ZONE], read_only=True, deadline=end)
             expected = 'projects/' + PROJECT + '/zones/' + ZONE + '/instances/' + rec['name']
@@ -853,7 +893,7 @@ class Compute:
             await asyncio.sleep(2)
 
     async def _ready_vm(self, rec):
-        end = time.monotonic() + 180
+        end = time.monotonic() + self._operation_timeout_seconds()
         while True:
             self._live()
             if await self._exists('instance', rec['name'], deadline=end):
@@ -1134,7 +1174,7 @@ class Compute:
         if rec.get('conflict'):
             raise ComputeError('refusing conflicting instance name')
         if rec.get('operation_name') and not rec.get('operation_done'):
-            await self._operation_done(rec)
+            await self._operation_done(rec, cleanup=True)
         issued = not rec.get('delete_requested')
         exists = await self._exists('instance', rec['name'])
         if exists:
