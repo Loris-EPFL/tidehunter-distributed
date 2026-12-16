@@ -4754,34 +4754,7 @@ impl super::Client {
         )?;
         let overlapped = !self.live_leased.packed.inflight.is_empty();
         self.live_leased.packed.record_submitted(base, through);
-        let mut deferrals = 0u64;
-        let mut deferral_ns = 0u64;
-        let mut overlaps = 0u64;
-        let mut overlap_ns = 0u64;
-        if !self.live_leased.packed_waits.is_empty() {
-            let resolved_at = Instant::now();
-            let frontier = self.live_leased.packed.flushed_through;
-            self.live_leased.packed_waits.retain(|wait| {
-                if wait.end > frontier {
-                    return true;
-                }
-                let ns = resolved_at
-                    .saturating_duration_since(wait.started)
-                    .as_nanos()
-                    .min(u64::MAX as u128) as u64;
-                match wait.kind {
-                    PackedWaitKind::Accumulation => {
-                        deferrals = deferrals.saturating_add(1);
-                        deferral_ns = deferral_ns.saturating_add(ns);
-                    }
-                    PackedWaitKind::Overlap => {
-                        overlaps = overlaps.saturating_add(1);
-                        overlap_ns = overlap_ns.saturating_add(ns);
-                    }
-                }
-                false
-            });
-        }
+        self.resolve_packed_waits();
         self.live_leased.packed.inflight.push(PackedPendingWrite {
             id,
             start: base,
@@ -4794,12 +4767,6 @@ impl super::Client {
             counters.record_leased_page(write_len as u64);
             if overlapped {
                 counters.record_leased_page_overlap();
-            }
-            if deferrals != 0 {
-                counters.record_leased_packed_page_deferrals(deferrals, deferral_ns);
-            }
-            if overlaps != 0 {
-                counters.record_leased_packed_page_overlap_waits(overlaps, overlap_ns);
             }
         }
         if self.resume_writes {
@@ -4823,6 +4790,50 @@ impl super::Client {
         // buffer still holds the bytes a rewrite of a covered page reproduces.
         // The completion that advances the contiguous frontier trims.
         Ok(())
+    }
+
+    /// Resolves packed frames whose last byte is at or below the current
+    /// submitted content frontier (`PackedPages::flushed_through`). Called
+    /// wherever a page write submits bytes: the normal flush and a resume
+    /// rewrite of unflushed packed bytes. No clock is read when nothing waits.
+    fn resolve_packed_waits(&mut self) {
+        if self.live_leased.packed_waits.is_empty() {
+            return;
+        }
+        let resolved_at = Instant::now();
+        let frontier = self.live_leased.packed.flushed_through;
+        let mut deferrals = 0u64;
+        let mut deferral_ns = 0u64;
+        let mut overlaps = 0u64;
+        let mut overlap_ns = 0u64;
+        self.live_leased.packed_waits.retain(|wait| {
+            if wait.end > frontier {
+                return true;
+            }
+            let ns = resolved_at
+                .saturating_duration_since(wait.started)
+                .as_nanos()
+                .min(u64::MAX as u128) as u64;
+            match wait.kind {
+                PackedWaitKind::Accumulation => {
+                    deferrals = deferrals.saturating_add(1);
+                    deferral_ns = deferral_ns.saturating_add(ns);
+                }
+                PackedWaitKind::Overlap => {
+                    overlaps = overlaps.saturating_add(1);
+                    overlap_ns = overlap_ns.saturating_add(ns);
+                }
+            }
+            false
+        });
+        if let Some(counters) = &self.live_counters {
+            if deferrals != 0 {
+                counters.record_leased_packed_page_deferrals(deferrals, deferral_ns);
+            }
+            if overlaps != 0 {
+                counters.record_leased_packed_page_overlap_waits(overlaps, overlap_ns);
+            }
+        }
     }
 
     /// `sampled` is the stage token of the put whose batch this group carries
