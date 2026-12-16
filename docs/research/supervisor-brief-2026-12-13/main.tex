@@ -1,0 +1,57 @@
+\documentclass[10pt,a4paper]{article}
+\usepackage[margin=0.72in]{geometry}
+\usepackage[T1]{fontenc}
+\usepackage[utf8]{inputenc}
+\usepackage{lmodern,microtype,graphicx,amsmath,amssymb,xcolor}
+\usepackage{float,placeins}
+\usepackage[hidelinks]{hyperref}
+\usepackage{xurl}
+\usepackage{etoolbox}
+\robustify{\path}
+\hypersetup{pdftitle={Distributed Tidehunter: Architecture and Evaluation}}
+\setlength{\parindent}{0pt}
+\setlength{\parskip}{6pt}
+\setlength{\emergencystretch}{3em}
+\renewcommand{\topfraction}{0.92}
+\renewcommand{\bottomfraction}{0.85}
+\renewcommand{\textfraction}{0.06}
+\renewcommand{\floatpagefraction}{0.85}
+\setcounter{topnumber}{3}
+\setcounter{bottomnumber}{2}
+\setcounter{totalnumber}{3}
+\makeatletter
+\setlength{\@fptop}{0pt}
+\setlength{\@fpsep}{8pt}
+\setlength{\@fpbot}{0pt plus 1fil}
+\makeatother
+
+\newcommand{\us}{\ensuremath{\mu\mathrm{s}}}
+\newcommand{\inference}{\textbf{[INFERENCE]}}
+\newcommand{\N}[1]{\ifcsname n@\detokenize{#1}\endcsname\csname n@\detokenize{#1}\endcsname\else\errmessage{Missing number #1}\fi}
+\DeclareRobustCommand{\src}[1]{\path{#1}}
+\newcommand{\inlinefig}[4]{%
+  \begin{figure}[H]
+    \centering
+    \includegraphics[width=#2\linewidth,height=.55\textheight,keepaspectratio]{figures/#1.pdf}
+    \caption{#3}\label{#4}
+  \end{figure}}
+\input{numbers.tex}
+\begin{document}
+\begin{center}
+{\LARGE\bfseries Distributed Tidehunter}\par\vspace{4pt}
+{\large Architecture and controlled comparison with single-node Tidehunter}\par\vspace{3pt}
+December 2026
+\end{center}
+
+\input{sec-intro.tex}
+\input{sec-background.tex}
+\input{sec-architecture.tex}
+\input{sec-resource.tex}
+\input{sec-implementation.tex}
+\input{sec-evaluation.tex}
+\input{sec-related.tex}
+\input{sec-limitations.tex}
+\input{sec-conclusion.tex}
+\bibliographystyle{plain}
+\bibliography{references}
+\end{document}

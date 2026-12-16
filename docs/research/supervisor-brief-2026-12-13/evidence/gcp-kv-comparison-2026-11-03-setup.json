@@ -1,0 +1,259 @@
+{
+  "source": "checkpoint-work/gcp-kv-comparison-2026-11-03-b35a62e24b47faaf/input/comparison.json",
+  "source_sha256": "08fa465b03c26d93a2da938b1f5f1c908b67e7d7b3dcd295a1f66dcc85a5c2ce",
+  "note": "Selected 1 KiB c16 job configurations, one per external store and profile, copied from the 3 November 2026 run.",
+  "jobs": [
+    {
+      "store": "foundationdb",
+      "profile": "write-concurrent",
+      "keys": 4096,
+      "concurrency": 16,
+      "value_size": 1024,
+      "cohort": "primary_rf1",
+      "case_id": "0011-foundationdb-1024-write-concurrent-primary_rf1-r0"
+    },
+    {
+      "store": "foundationdb",
+      "profile": "read-concurrent",
+      "keys": 4096,
+      "concurrency": 16,
+      "value_size": 1024,
+      "cohort": "primary_rf1",
+      "case_id": "0013-foundationdb-1024-read-concurrent-primary_rf1-r0"
+    },
+    {
+      "store": "foundationdb",
+      "profile": "read-many32",
+      "keys": 4096,
+      "concurrency": 16,
+      "value_size": 1024,
+      "cohort": "primary_rf1",
+      "case_id": "0018-foundationdb-1024-read-many32-primary_rf1-r0"
+    },
+    {
+      "store": "foundationdb",
+      "profile": "zipf-read",
+      "keys": 4096,
+      "concurrency": 16,
+      "value_size": 1024,
+      "cohort": "primary_rf1",
+      "case_id": "0020-foundationdb-1024-zipf-read-primary_rf1-r0"
+    },
+    {
+      "store": "valkey_rdma",
+      "profile": "write-concurrent",
+      "keys": 4096,
+      "concurrency": 16,
+      "value_size": 1024,
+      "cohort": "primary_rf1",
+      "case_id": "0036-valkey_rdma-1024-write-concurrent-primary_rf1-r0"
+    },
+    {
+      "store": "valkey_rdma",
+      "profile": "read-concurrent",
+      "keys": 4096,
+      "concurrency": 16,
+      "value_size": 1024,
+      "cohort": "primary_rf1",
+      "case_id": "0038-valkey_rdma-1024-read-concurrent-primary_rf1-r0"
+    },
+    {
+      "store": "valkey_rdma",
+      "profile": "read-many32",
+      "keys": 4096,
+      "concurrency": 16,
+      "value_size": 1024,
+      "cohort": "primary_rf1",
+      "case_id": "0043-valkey_rdma-1024-read-many32-primary_rf1-r0"
+    },
+    {
+      "store": "valkey_rdma",
+      "profile": "zipf-read",
+      "keys": 4096,
+      "concurrency": 16,
+      "value_size": 1024,
+      "cohort": "primary_rf1",
+      "case_id": "0045-valkey_rdma-1024-zipf-read-primary_rf1-r0"
+    },
+    {
+      "store": "cassandra",
+      "profile": "write-concurrent",
+      "keys": 4096,
+      "concurrency": 16,
+      "value_size": 1024,
+      "cohort": "primary_rf1",
+      "case_id": "0061-cassandra-1024-write-concurrent-primary_rf1-r0"
+    },
+    {
+      "store": "cassandra",
+      "profile": "read-concurrent",
+      "keys": 4096,
+      "concurrency": 16,
+      "value_size": 1024,
+      "cohort": "primary_rf1",
+      "case_id": "0063-cassandra-1024-read-concurrent-primary_rf1-r0"
+    },
+    {
+      "store": "cassandra",
+      "profile": "read-many32",
+      "keys": 4096,
+      "concurrency": 16,
+      "value_size": 1024,
+      "cohort": "primary_rf1",
+      "case_id": "0068-cassandra-1024-read-many32-primary_rf1-r0"
+    },
+    {
+      "store": "cassandra",
+      "profile": "zipf-read",
+      "keys": 4096,
+      "concurrency": 16,
+      "value_size": 1024,
+      "cohort": "primary_rf1",
+      "case_id": "0070-cassandra-1024-zipf-read-primary_rf1-r0"
+    },
+    {
+      "store": "garnet",
+      "profile": "write-concurrent",
+      "keys": 4096,
+      "concurrency": 16,
+      "value_size": 1024,
+      "cohort": "primary_rf1",
+      "case_id": "0086-garnet-1024-write-concurrent-primary_rf1-r0"
+    },
+    {
+      "store": "garnet",
+      "profile": "read-concurrent",
+      "keys": 4096,
+      "concurrency": 16,
+      "value_size": 1024,
+      "cohort": "primary_rf1",
+      "case_id": "0088-garnet-1024-read-concurrent-primary_rf1-r0"
+    },
+    {
+      "store": "garnet",
+      "profile": "read-many32",
+      "keys": 4096,
+      "concurrency": 16,
+      "value_size": 1024,
+      "cohort": "primary_rf1",
+      "case_id": "0093-garnet-1024-read-many32-primary_rf1-r0"
+    },
+    {
+      "store": "garnet",
+      "profile": "zipf-read",
+      "keys": 4096,
+      "concurrency": 16,
+      "value_size": 1024,
+      "cohort": "primary_rf1",
+      "case_id": "0095-garnet-1024-zipf-read-primary_rf1-r0"
+    },
+    {
+      "store": "kvrocks",
+      "profile": "write-concurrent",
+      "keys": 4096,
+      "concurrency": 16,
+      "value_size": 1024,
+      "cohort": "primary_rf1",
+      "case_id": "0139-kvrocks-1024-write-concurrent-primary_rf1-r0"
+    },
+    {
+      "store": "kvrocks",
+      "profile": "read-concurrent",
+      "keys": 4096,
+      "concurrency": 16,
+      "value_size": 1024,
+      "cohort": "primary_rf1",
+      "case_id": "0141-kvrocks-1024-read-concurrent-primary_rf1-r0"
+    },
+    {
+      "store": "kvrocks",
+      "profile": "read-many32",
+      "keys": 4096,
+      "concurrency": 16,
+      "value_size": 1024,
+      "cohort": "primary_rf1",
+      "case_id": "0146-kvrocks-1024-read-many32-primary_rf1-r0"
+    },
+    {
+      "store": "kvrocks",
+      "profile": "zipf-read",
+      "keys": 4096,
+      "concurrency": 16,
+      "value_size": 1024,
+      "cohort": "primary_rf1",
+      "case_id": "0148-kvrocks-1024-zipf-read-primary_rf1-r0"
+    },
+    {
+      "store": "tikv",
+      "profile": "write-concurrent",
+      "keys": 4096,
+      "concurrency": 16,
+      "value_size": 1024,
+      "cohort": "primary_rf1",
+      "case_id": "0164-tikv-1024-write-concurrent-primary_rf1-r0"
+    },
+    {
+      "store": "tikv",
+      "profile": "read-concurrent",
+      "keys": 4096,
+      "concurrency": 16,
+      "value_size": 1024,
+      "cohort": "primary_rf1",
+      "case_id": "0166-tikv-1024-read-concurrent-primary_rf1-r0"
+    },
+    {
+      "store": "tikv",
+      "profile": "read-many32",
+      "keys": 4096,
+      "concurrency": 16,
+      "value_size": 1024,
+      "cohort": "primary_rf1",
+      "case_id": "0171-tikv-1024-read-many32-primary_rf1-r0"
+    },
+    {
+      "store": "tikv",
+      "profile": "zipf-read",
+      "keys": 4096,
+      "concurrency": 16,
+      "value_size": 1024,
+      "cohort": "primary_rf1",
+      "case_id": "0173-tikv-1024-zipf-read-primary_rf1-r0"
+    },
+    {
+      "store": "valkey_tcp",
+      "profile": "write-concurrent",
+      "keys": 4096,
+      "concurrency": 16,
+      "value_size": 1024,
+      "cohort": "primary_rf1",
+      "case_id": "0253-valkey_tcp-1024-write-concurrent-primary_rf1-r0"
+    },
+    {
+      "store": "valkey_tcp",
+      "profile": "read-concurrent",
+      "keys": 4096,
+      "concurrency": 16,
+      "value_size": 1024,
+      "cohort": "primary_rf1",
+      "case_id": "0255-valkey_tcp-1024-read-concurrent-primary_rf1-r0"
+    },
+    {
+      "store": "valkey_tcp",
+      "profile": "read-many32",
+      "keys": 4096,
+      "concurrency": 16,
+      "value_size": 1024,
+      "cohort": "primary_rf1",
+      "case_id": "0260-valkey_tcp-1024-read-many32-primary_rf1-r0"
+    },
+    {
+      "store": "valkey_tcp",
+      "profile": "zipf-read",
+      "keys": 4096,
+      "concurrency": 16,
+      "value_size": 1024,
+      "cohort": "primary_rf1",
+      "case_id": "0262-valkey_tcp-1024-zipf-read-primary_rf1-r0"
+    }
+  ]
+}

@@ -1,0 +1,14 @@
+flowchart LR
+  A[Application] -->|batch| C["Coordinator<br/>Callers order + encode in parallel<br/>Per-owner queues; index; publication"]
+  C -->|reply| A
+  C -->|leased frame write over NVMe-oF/RDMA| O1["Owner 1<br/>Kernel NVMe-oF target<br/>Value WAL + SSD"]
+  C -->|leased frame write over NVMe-oF/RDMA| O2["Owner 2<br/>Kernel NVMe-oF target<br/>Value WAL + SSD"]
+  C -->|leased frame write over NVMe-oF/RDMA| ON["Owner N<br/>Kernel NVMe-oF target<br/>Value WAL + SSD"]
+  O1 -->|page-cache acknowledgement| C
+  O2 -->|page-cache acknowledgement| C
+  ON -->|page-cache acknowledgement| C
+  C -.->|lease grant / fence control| O1
+  C -.->|lease grant / fence control| O2
+  C -.->|lease grant / fence control| ON
+  classDef node fill:#f0f3f5,stroke:#8b989e,color:#17262d
+  class A,C,O1,O2,ON node

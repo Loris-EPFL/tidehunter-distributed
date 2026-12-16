@@ -1,0 +1,2 @@
+source_line,block_b,devwrite_lo,devwrite_hi,values_gb,write_ratio_lo,write_ratio_hi,kib_per_value,ctrl_dev_gb,ctrl_values_gb,ctrl_ratio,owner_cap_gb,fits_pct,owner_total_gb,cap_miss,device_miss,values64_per_owner_gb,data64_gb,nat16_ratio,nat16_gb,nat48_ratio,nat48_gb
+2340,4096,237.4,238.0,76.4,3.11,3.12,3.1,163.0,154.4,1.06,85.9,36,237.7,0.64,0.63,71.96,359.8,1.05,526.5,1.16,582.5

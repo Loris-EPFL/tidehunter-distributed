@@ -1,0 +1,4 @@
+source_line,arm,batches_s,keys_s,p50,p99,inflight
+1601,serial publication,9335.4,298731.0,1456.1,3436.3,15.65
+1602,parallel publication,10789.0,345248.0,1206.5,2968.3,15.61
+1603,native,24336.6,778771.0,422.9,2813.2,13.92

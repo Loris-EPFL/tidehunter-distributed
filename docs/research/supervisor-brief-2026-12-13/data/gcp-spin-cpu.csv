@@ -1,0 +1,3 @@
+source_line,arm,rate_mean,rate_min,rate_max,p50,p99,cpu_mean,cpu_min,cpu_max
+48,"control, live_poll_queues 0",95404.0,94653.4,96468.9,151.785,400.063,35.14,34.76,35.56
+49,inbox_spin_us 20,95893.8,94167.9,97331.7,151.181,401.247,35.1,34.81,35.26

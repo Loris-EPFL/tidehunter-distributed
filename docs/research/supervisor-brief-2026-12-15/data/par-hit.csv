@@ -1,0 +1,8 @@
+source_line,case,read_c1,read_c16,read_c64,read_c256,mix_c16
+2315,"dist 1+5, 1 KiB: field",0.0,0.0,0.0,0.0,0.0
+2317,"dist 1+5, 1 KiB: estimated miss",0.63,0.629,0.627,0.63,0.642
+2318,"dist 1+5, 64 KiB: field",1.0,1.0,1.0,1.0,0.795
+2319,"native -16, 1 KiB: field",0.0,0.0,0.0,0.0,0.0
+2321,"native -16, 64 KiB: field",0.0,0.108,0.086,0.056,0.0
+2322,"native -48, 1 KiB: field",0.411,0.413,0.464,0.511,0.252
+2324,"native -48, 64 KiB: field",0.992,0.992,0.993,0.994,0.837

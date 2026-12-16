@@ -1,0 +1,8 @@
+source_line,metric,value
+405,q5_b32_c16_callers,16
+405,q5_b32_c16_batches_s,10900.1
+405,q5_b32_c16_api_mean_us,1430.9
+405,q5_b32_c16_frames_inflight,1.5
+418,q5_b32_c16_callers,16
+444,max_inflight_requests,32
+444,measured_frame_occupancy,1.5

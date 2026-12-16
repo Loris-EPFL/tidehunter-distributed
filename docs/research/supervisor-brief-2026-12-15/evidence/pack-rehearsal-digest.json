@@ -1,0 +1,232 @@
+{
+  "backend": "tidehunter_nvme_rdma",
+  "binary_sha256": "1332b65877745647c58cdc0080873ba8919bcc08f7e51807de5800a6e1fa5c99",
+  "case_id": "PARREH-digest-r0-18d3f4849e245ed38435",
+  "digest_compare": true,
+  "dist": {
+    "argv": [
+      "/mnt/tidehunter/bench-38a1108050064b9a/package/runtime/bin/paper-benchmark",
+      "--backend",
+      "dist",
+      "--write-threads",
+      "12",
+      "--writes",
+      "1000",
+      "--write-size",
+      "64",
+      "--key-len",
+      "32",
+      "--max-maps",
+      "46",
+      "--max-dirty-keys",
+      "1024",
+      "--snapshot-written-bytes",
+      "137438953472",
+      "--pause-between-phases-secs",
+      "0",
+      "--distributed-config",
+      "/mnt/tidehunter-kv-comparison/bench-38a1108050064b9a/results/cases/PARREH-digest-r0-18d3f4849e245ed38435/paper-config.json",
+      "--db-path",
+      "/mnt/tidehunter-kv-comparison/bench-38a1108050064b9a/results/cases/PARREH-digest-r0-18d3f4849e245ed38435/database",
+      "--mixed-duration-secs",
+      "0",
+      "--digest-dir",
+      "/mnt/tidehunter-kv-comparison/bench-38a1108050064b9a/results/cases/PARREH-digest-r0-18d3f4849e245ed38435/dist-digest"
+    ],
+    "clean_exit": true,
+    "client_cpu_seconds": null,
+    "client_cpu_utilisation": 0.044240519159414314,
+    "client_cpu_window_seconds": null,
+    "client_peak_rss_anon_kib": 0,
+    "client_vcpus": 16,
+    "coordinator_cache_bytes": 1073741824,
+    "cpu_seconds": 3.54,
+    "cpu_utilisation_basis": "process_average",
+    "disk_read_bytes": null,
+    "disk_write_bytes": null,
+    "elapsed_seconds": 5.001106907999997,
+    "exit_status": 0,
+    "fabrics_leaked": [],
+    "fabrics_release_seconds": 7.042999993700505e-05,
+    "kernel_oom": [],
+    "latency_micros": {
+      "p50": 115.0,
+      "p90": 172.0,
+      "p99": 261.0,
+      "p99.9": 58623.0,
+      "p99.99": 58735.0,
+      "p99.999": 58735.0
+    },
+    "latency_micros_bucket": {
+      "p50": [
+        115.0,
+        115.0
+      ],
+      "p90": [
+        172.0,
+        172.0
+      ],
+      "p99": [
+        261.0,
+        261.0
+      ],
+      "p99.9": [
+        58616.0,
+        58623.0
+      ],
+      "p99.99": [
+        58728.0,
+        58735.0
+      ],
+      "p99.999": [
+        58728.0,
+        58735.0
+      ]
+    },
+    "mean_latency_micros": 184.828,
+    "memory_before_kib": {
+      "MemAvailable": 122621672,
+      "MemFree": 112706100
+    },
+    "ops_per_second": 64347.32662114215,
+    "owner_anon_samples": [],
+    "owner_cache_bytes": null,
+    "owner_cache_residency_bytes": null,
+    "owner_cache_served_bytes": null,
+    "owner_footprint_bytes_per_value_byte": null,
+    "owner_hit_ratio": null,
+    "owner_read_bytes": null,
+    "owner_write_bytes": null,
+    "rate_series_path": "phase-rate.jsonl",
+    "raw_phase": {
+      "elapsed_ns": 186487934,
+      "ops": 12000,
+      "phase": "write"
+    },
+    "reopen_seconds": 0.4,
+    "thread_cpu": [
+      {
+        "name": "paper-benchmark",
+        "stime": 76,
+        "tid": 7303,
+        "utime": 38
+      }
+    ],
+    "value_bytes_expected": null,
+    "value_bytes_written": null
+  },
+  "dist_sha256": "a16dfc7e74345cd6578e66c08a666440eb302d3d1c1043b377910fb4e42b97ca",
+  "native": {
+    "argv": [
+      "/mnt/tidehunter/bench-38a1108050064b9a/package/runtime/bin/paper-benchmark",
+      "--backend",
+      "thdb",
+      "--write-threads",
+      "12",
+      "--writes",
+      "1000",
+      "--write-size",
+      "64",
+      "--key-len",
+      "32",
+      "--max-maps",
+      "46",
+      "--max-dirty-keys",
+      "1024",
+      "--snapshot-written-bytes",
+      "137438953472",
+      "--pause-between-phases-secs",
+      "0",
+      "--db-path",
+      "/mnt/tidehunter-kv-comparison/bench-38a1108050064b9a/results/cases/PARREH-digest-r0-18d3f4849e245ed38435/native-database",
+      "--mixed-duration-secs",
+      "0",
+      "--digest-dir",
+      "/mnt/tidehunter-kv-comparison/bench-38a1108050064b9a/results/cases/PARREH-digest-r0-18d3f4849e245ed38435/native-digest"
+    ],
+    "clean_exit": true,
+    "client_cpu_seconds": null,
+    "client_cpu_utilisation": 0.032118986124547534,
+    "client_cpu_window_seconds": null,
+    "client_peak_rss_anon_kib": 0,
+    "client_vcpus": 16,
+    "coordinator_cache_bytes": 1073741824,
+    "cpu_seconds": 2.57,
+    "cpu_utilisation_basis": "process_average",
+    "disk_read_bytes": null,
+    "disk_write_bytes": null,
+    "elapsed_seconds": 5.0009649940000145,
+    "exit_status": 0,
+    "fabrics_leaked": [],
+    "fabrics_release_seconds": null,
+    "kernel_oom": [],
+    "latency_micros": {
+      "p50": 2.0,
+      "p90": 17.0,
+      "p99": 111.0,
+      "p99.9": 152.0,
+      "p99.99": 194.0,
+      "p99.999": 198.0
+    },
+    "latency_micros_bucket": {
+      "p50": [
+        2.0,
+        2.0
+      ],
+      "p90": [
+        17.0,
+        17.0
+      ],
+      "p99": [
+        111.0,
+        111.0
+      ],
+      "p99.9": [
+        152.0,
+        152.0
+      ],
+      "p99.99": [
+        194.0,
+        194.0
+      ],
+      "p99.999": [
+        198.0,
+        198.0
+      ]
+    },
+    "mean_latency_micros": 7.562,
+    "memory_before_kib": {
+      "MemAvailable": 122647440,
+      "MemFree": 119032012
+    },
+    "ops_per_second": 1291234.4976538268,
+    "owner_anon_samples": [],
+    "owner_cache_bytes": null,
+    "owner_cache_residency_bytes": null,
+    "owner_cache_served_bytes": null,
+    "owner_footprint_bytes_per_value_byte": null,
+    "owner_hit_ratio": null,
+    "owner_read_bytes": null,
+    "owner_write_bytes": null,
+    "rate_series_path": "phase-rate.jsonl",
+    "raw_phase": {
+      "elapsed_ns": 9293432,
+      "ops": 12000,
+      "phase": "write"
+    },
+    "reopen_seconds": 0.59,
+    "thread_cpu": [
+      {
+        "name": "paper-benchmark",
+        "stime": 51,
+        "tid": 7176,
+        "utime": 4
+      }
+    ],
+    "value_bytes_expected": null,
+    "value_bytes_written": null
+  },
+  "native_sha256": "a16dfc7e74345cd6578e66c08a666440eb302d3d1c1043b377910fb4e42b97ca",
+  "schema_version": 1,
+  "selection": "fair_parallelpack_rehearsal"
+}

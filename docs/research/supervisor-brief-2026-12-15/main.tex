@@ -1,0 +1,80 @@
+\documentclass[10pt,twocolumn,a4paper]{article}
+\usepackage[top=0.72in,bottom=0.78in,left=0.72in,right=0.72in,columnsep=0.26in]{geometry}
+\usepackage[T1]{fontenc}
+\usepackage[utf8]{inputenc}
+\usepackage{mathptmx}
+\usepackage{microtype}
+\usepackage{graphicx}
+\usepackage{amsmath,amssymb}
+\usepackage{xcolor}
+\usepackage{caption}
+\usepackage{float}
+\usepackage{placeins}
+\usepackage{balance}
+\usepackage{enumitem}
+\usepackage[numbers,sort&compress]{natbib}
+\usepackage{xurl}
+\usepackage[hidelinks]{hyperref}
+\hypersetup{pdftitle={Distributed Tidehunter: Scaling Value Storage Beyond One Host},
+            pdfauthor={The Tidehunter Project}}
+\captionsetup{font=small,labelfont=bf,justification=justified,singlelinecheck=false,
+              skip=4pt}
+\setlength{\parindent}{1em}
+\setlength{\parskip}{0pt}
+\setlength{\emergencystretch}{2em}
+\setlength{\columnsep}{0.26in}
+\renewcommand{\topfraction}{0.92}
+\renewcommand{\dbltopfraction}{0.92}
+\renewcommand{\dblfloatpagefraction}{0.85}
+\renewcommand{\bottomfraction}{0.85}
+\renewcommand{\textfraction}{0.06}
+\renewcommand{\floatpagefraction}{0.85}
+\setcounter{topnumber}{3}
+\setcounter{bottomnumber}{2}
+\setcounter{totalnumber}{3}
+\makeatletter
+\setlength{\@fptop}{0pt}
+\setlength{\@fpsep}{8pt}
+\setlength{\@fpbot}{0pt plus 1fil}
+\setlength{\@dblfptop}{0pt}
+\setlength{\@dblfpbot}{0pt plus 1fil}
+\makeatother
+\newcommand{\us}{\ensuremath{\mu\mathrm{s}}}
+\newcommand{\N}[1]{\ifcsname n@\detokenize{#1}\endcsname\csname n@\detokenize{#1}\endcsname\else\errmessage{Missing number #1}\fi}
+\DeclareRobustCommand{\src}[1]{\path{#1}}
+\newcommand{\widefig}[3]{%
+  \begin{figure*}[!tbp]
+    \centering
+    \includegraphics[width=\textwidth]{figures/#1.pdf}
+    \caption{#2}\label{#3}
+  \end{figure*}}
+\input{numbers.tex}
+\title{\bfseries Distributed Tidehunter: Scaling Value Storage Beyond One Host}
+\author{The Tidehunter Project\\[1pt]\small Technical Report}
+\date{December 2026}
+\begin{document}
+\twocolumn[
+\begin{@twocolumnfalse}
+\maketitle
+\vspace{-1.4em}
+\input{sec-abstract.tex}
+\vspace{1.1em}
+\hrule
+\vspace{0.6em}
+\end{@twocolumnfalse}
+]
+\input{sec-intro.tex}
+\input{sec-background.tex}
+\input{sec-architecture.tex}
+\input{sec-resource.tex}
+\input{sec-implementation.tex}
+\input{sec-evaluation.tex}
+\input{sec-related.tex}
+\input{sec-limitations.tex}
+\input{sec-conclusion.tex}
+\input{sec-provenance.tex}
+\input{sec-appendix-sweeps.tex}
+\balance
+\bibliographystyle{unsrtnat}
+\bibliography{references}
+\end{document}

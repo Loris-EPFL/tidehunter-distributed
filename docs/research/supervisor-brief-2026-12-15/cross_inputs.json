@@ -1,0 +1,24 @@
+{
+  "inputs": {
+    "evidence/nov10/populations.csv": "843b934587f81113af71b187bba218a7b3bd2211bd67c4f82481a087d04e3f6c",
+    "evidence/nov10/curve-runs.csv": "f7765d23368c9973839928a59f89835aad08b6afa4ba2bc494417114a46ed5b3",
+    "data/q1-latency.csv": "beca577046f4c0357d72093d98f8cc454f6b360a11a6e5dde7fecb605c2d07da",
+    "data/q1-rate.csv": "9f9630297ebcbc58ac25c3e330461fd0dce5e7221c957d763038f58fcfdedf99",
+    "data/cross-diag1.csv": "3444a48115d4f2e4db8d24462feac7be7e5222d0d1ac21dc6f437ef357b91f98",
+    "data/cross-native.csv": "77adaf912daf441092e598a54dd146dcbd47e7741d828e9d990e6a17dfa88f8b",
+    "data/cross-c1.csv": "1663975f0d0391bcbe238f80648d10c76f8093109f334fc56cdd347262521d84",
+    "data/cross-1kib.csv": "b6f84eb5f363f96aaecf9e193cd3937059fd8001c9a2925126ab172fde6c6be9"
+  },
+  "outputs": {
+    "cross_ext.csv": "aa85818c7f138f9894eeb2bf74699c0453a846e41c3e5c52efa08cb179c48bfc",
+    "cross_current.csv": "56efc2094ba8e76d8036b87620fd9be6957ac858e407e4a3806116f689edeee0",
+    "cross_score.csv": "aea4a64b554ba80a0e069871a5f250e82b3a811e28a4a2ea3d3ec3f38de5da38",
+    "cross_coherence.csv": "aa3741d46bcf9678e95260a532b553ff285ccffda298590704a1bf7be0a4ba01"
+  },
+  "rows": {
+    "cross_ext": 175,
+    "cross_current": 33,
+    "cross_score": 10,
+    "cross_coherence": 35
+  }
+}

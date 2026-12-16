@@ -1,0 +1,35 @@
+{
+  "backends": [
+    "tidehunter_nvme_rdma"
+  ],
+  "case_deadline_seconds": 7200,
+  "case_telemetry": true,
+  "continue_on_case_failure": true,
+  "direct_control_arm": true,
+  "drops": [],
+  "export_reserve_seconds": 900,
+  "fleet_memory_mib": 118784,
+  "hard_deadline_seconds": 12600.0,
+  "host_setup": {
+    "apply": true,
+    "coordinator_page_cache_bytes": 120259084288,
+    "dirty_background_bytes": 536870912,
+    "dirty_bytes": 2147483648,
+    "owner_page_cache_bytes": 85899345920,
+    "twin_page_cache_bytes": null
+  },
+  "job_count": 3,
+  "keys": 4096,
+  "machine_type": "z4m-highmem-16",
+  "matrix_sha256": "5b00e40e1c3a54fa4a4bd721c31a28156f5a46e1d1e97d936952e66195aafa5a",
+  "max_cases": 3,
+  "max_failed_cases": 0,
+  "mode": "standard-with-live-nvmeof",
+  "owner_hosts": 5,
+  "repeats": 1,
+  "reservation_hours": 3.5,
+  "schema_version": 1,
+  "seed": 1775,
+  "selection": "fair_parallelpack_wide_dist",
+  "suite": "kv"
+}

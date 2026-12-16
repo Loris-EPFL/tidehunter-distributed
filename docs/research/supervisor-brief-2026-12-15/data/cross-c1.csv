@@ -1,0 +1,15 @@
+source_line,store,operation,p50_us,p99_us,runs,contract,acknowledgement
+211,cassandra,put,202.71,448.135,4,"CQL Quorum, fsync unverified",CQL write acknowledged at Quorum; durable_writes=true observed; commitlog fsync policy and physical device persistence n
+212,cassandra,read,139.2265,220.1325,4,"CQL Quorum, fsync unverified",CQL write acknowledged at Quorum; durable_writes=true observed; commitlog fsync policy and physical device persistence n
+254,foundationdb,put,915.0360000000001,1070.358,2,"Txn commit, fsync unverified",successful FDB transaction commit using the observed cluster storage-replication configuration; physical device fsync po
+255,foundationdb,read,479.8825,4785.7525000000005,2,"Txn commit, fsync unverified",successful FDB transaction commit using the observed cluster storage-replication configuration; physical device fsync po
+299,valkey_rdma,put,126.798,169.544,5,"RDMA, AOF always","SET success; appendonly=yes, appendfsync=always, no-appendfsync-on-rewrite=no observed; RF1, no replica acknowledgement"
+300,valkey_rdma,read,43.243,55.31,5,"RDMA, AOF always","SET success; appendonly=yes, appendfsync=always, no-appendfsync-on-rewrite=no observed; RF1, no replica acknowledgement"
+344,kvrocks,put,135.3235,165.8125,2,RocksDB WAL sync,SET/DEL reply with RocksDB WAL enabled and write_options.sync=yes observed on every primary
+345,kvrocks,read,49.980000000000004,62.1485,2,RocksDB WAL sync,SET/DEL reply with RocksDB WAL enabled and write_options.sync=yes observed on every primary
+387,valkey_tcp,put,133.321,181.9955,6,"TCP, AOF always","SET success; appendonly=yes, appendfsync=always, no-appendfsync-on-rewrite=no observed; RF1, no replica acknowledgement"
+388,valkey_tcp,read,46.18,61.884499999999996,6,"TCP, AOF always","SET success; appendonly=yes, appendfsync=always, no-appendfsync-on-rewrite=no observed; RF1, no replica acknowledgement"
+589,garnet,put,101.364,164.20850000000002,4,AOF commit wait,"SET/DEL reply after AOF commit; CONFIG appendonly=yes, aof-commit-freq=0, aof-commit-wait=yes, aof-null-device=no observ"
+590,garnet,read,58.721000000000004,72.6155,4,AOF commit wait,"SET/DEL reply after AOF commit; CONFIG appendonly=yes, aof-commit-freq=0, aof-commit-wait=yes, aof-null-device=no observ"
+761,tikv,put,169.055,280.29200000000003,4,"RawKV, fsync unverified",RawKV request success; TiKV/PD acknowledgement policy is server-defined; device fsync is not independently verified
+762,tikv,read,90.95150000000001,121.6875,4,"RawKV, fsync unverified",RawKV request success; TiKV/PD acknowledgement policy is server-defined; device fsync is not independently verified

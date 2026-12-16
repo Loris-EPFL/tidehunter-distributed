@@ -1,0 +1,212 @@
+[
+  {
+    "backend": "foundationdb",
+    "profile": "write-concurrent",
+    "p50_us": 986.473,
+    "p99_us": 1224.14,
+    "calls_per_second": 15845.277059079443
+  },
+  {
+    "backend": "foundationdb",
+    "profile": "read-concurrent",
+    "p50_us": 276.804,
+    "p99_us": 398.37,
+    "calls_per_second": 53679.438150845584
+  },
+  {
+    "backend": "foundationdb",
+    "profile": "read-many32",
+    "p50_us": 5053.061,
+    "p99_us": 6484.934,
+    "calls_per_second": 3111.675768842474
+  },
+  {
+    "backend": "valkey_rdma",
+    "profile": "write-concurrent",
+    "p50_us": 166.238,
+    "p99_us": 397.094,
+    "calls_per_second": 83086.28382781675
+  },
+  {
+    "backend": "valkey_rdma",
+    "profile": "read-concurrent",
+    "p50_us": 36.841,
+    "p99_us": 55.467,
+    "calls_per_second": 165026.45106890184
+  },
+  {
+    "backend": "valkey_rdma",
+    "profile": "read-many32",
+    "p50_us": 273.185,
+    "p99_us": 707.14,
+    "calls_per_second": 41212.878098725974
+  },
+  {
+    "backend": "cassandra",
+    "profile": "write-concurrent",
+    "p50_us": 299.836,
+    "p99_us": 1311.125,
+    "calls_per_second": 37337.39489320516
+  },
+  {
+    "backend": "cassandra",
+    "profile": "read-concurrent",
+    "p50_us": 92.241,
+    "p99_us": 167.967,
+    "calls_per_second": 141741.9654997772
+  },
+  {
+    "backend": "cassandra",
+    "profile": "read-many32",
+    "p50_us": 1932.364,
+    "p99_us": 2360.747,
+    "calls_per_second": 7762.09400192979
+  },
+  {
+    "backend": "garnet",
+    "profile": "write-concurrent",
+    "p50_us": 140.076,
+    "p99_us": 63619.972,
+    "calls_per_second": 10783.82381354954
+  },
+  {
+    "backend": "garnet",
+    "profile": "read-concurrent",
+    "p50_us": 84.103,
+    "p99_us": 124.772,
+    "calls_per_second": 161509.08155392398
+  },
+  {
+    "backend": "garnet",
+    "profile": "read-many32",
+    "p50_us": 2230.417,
+    "p99_us": 7276.689,
+    "calls_per_second": 6098.634399324102
+  },
+  {
+    "backend": "tidehunter_verbs_native",
+    "profile": "write-concurrent",
+    "p50_us": 337.951,
+    "p99_us": 8824.484,
+    "calls_per_second": 26995.636975169986
+  },
+  {
+    "backend": "tidehunter_verbs_native",
+    "profile": "read-concurrent",
+    "p50_us": 38.629,
+    "p99_us": 180.803,
+    "calls_per_second": 233198.14084831803
+  },
+  {
+    "backend": "tidehunter_verbs_native",
+    "profile": "read-many32",
+    "p50_us": 2144.3,
+    "p99_us": 6488.509,
+    "calls_per_second": 6561.610456039039
+  },
+  {
+    "backend": "kvrocks",
+    "profile": "write-concurrent",
+    "p50_us": 255.513,
+    "p99_us": 897.903,
+    "calls_per_second": 50030.96032107564
+  },
+  {
+    "backend": "kvrocks",
+    "profile": "read-concurrent",
+    "p50_us": 84.112,
+    "p99_us": 123.338,
+    "calls_per_second": 164658.70282951268
+  },
+  {
+    "backend": "kvrocks",
+    "profile": "read-many32",
+    "p50_us": 1981.355,
+    "p99_us": 6705.709,
+    "calls_per_second": 6875.673834081026
+  },
+  {
+    "backend": "tikv",
+    "profile": "write-concurrent",
+    "p50_us": 277.439,
+    "p99_us": 549.912,
+    "calls_per_second": 8571.638952070429
+  },
+  {
+    "backend": "tikv",
+    "profile": "read-concurrent",
+    "p50_us": 191.175,
+    "p99_us": 318.431,
+    "calls_per_second": 78919.75882653486
+  },
+  {
+    "backend": "tikv",
+    "profile": "read-many32",
+    "p50_us": 3633.668,
+    "p99_us": 5856.784,
+    "calls_per_second": 4292.3086502741135
+  },
+  {
+    "backend": "native",
+    "profile": "write-concurrent",
+    "p50_us": 189.344,
+    "p99_us": 304.788,
+    "calls_per_second": 72551.11727480715
+  },
+  {
+    "backend": "native",
+    "profile": "read-concurrent",
+    "p50_us": 1.584,
+    "p99_us": 2.562,
+    "calls_per_second": 266548.5939691819
+  },
+  {
+    "backend": "native",
+    "profile": "read-many32",
+    "p50_us": 58.838,
+    "p99_us": 152.957,
+    "calls_per_second": 114554.41855074566
+  },
+  {
+    "backend": "tidehunter_tcp",
+    "profile": "write-concurrent",
+    "p50_us": 357.686,
+    "p99_us": 8411.261,
+    "calls_per_second": 26841.2555786283
+  },
+  {
+    "backend": "tidehunter_tcp",
+    "profile": "read-concurrent",
+    "p50_us": 66.717,
+    "p99_us": 269.743,
+    "calls_per_second": 159109.1287211691
+  },
+  {
+    "backend": "tidehunter_tcp",
+    "profile": "read-many32",
+    "p50_us": 2395.622,
+    "p99_us": 7628.39,
+    "calls_per_second": 5866.909131964954
+  },
+  {
+    "backend": "valkey_tcp",
+    "profile": "write-concurrent",
+    "p50_us": 170.957,
+    "p99_us": 430.729,
+    "calls_per_second": 79873.55641612032
+  },
+  {
+    "backend": "valkey_tcp",
+    "profile": "read-concurrent",
+    "p50_us": 49.351,
+    "p99_us": 112.067,
+    "calls_per_second": 201032.30283828065
+  },
+  {
+    "backend": "valkey_tcp",
+    "profile": "read-many32",
+    "p50_us": 356.464,
+    "p99_us": 702.354,
+    "calls_per_second": 32525.189830459432
+  }
+]

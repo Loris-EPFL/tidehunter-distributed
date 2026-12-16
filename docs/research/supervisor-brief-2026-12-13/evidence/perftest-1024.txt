@@ -1,0 +1,6 @@
+# perftest 1024 B, 1 QP, RC, depth 1, irdma0
+# source: out12/02-fair_cloudfit_mem_2/bench-7e2c18d4f5e04fd6-0-diagnostic.json .outputs
+# source sha256: b8f4f7283a83c193516122fbf49f273ec048782bde8c1045929934f28808b4d6
+# columns: bytes iterations t_min t_max t_typical t_mean t_stddev t_p99 t_p999
+rdma_read 1024 1000 7.21 11.31 7.27 7.32 0.15 7.61 11.31
+rdma_send 1024 1000 5.27 7.73 5.45 5.48 0.12 6.53 7.73
