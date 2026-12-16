@@ -290,12 +290,7 @@ impl OwnerPages for PrefetchedPages {
     }
 }
 
-/// Read one stream into its channel.
-///
-/// The request cursor is exactly the previous page's `next`, so the owner's
-/// boundary walk runs once per stream and every later page starts at a proven
-/// frame boundary. A cursor that does not advance is a malformed page: report
-/// it instead of reading the same page forever.
+/// Outcome of one producer step: advance to the next cursor or stop the stream.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum ProduceStep {
     Continue(u64),
@@ -404,6 +399,12 @@ where
     }
 }
 
+/// Read one stream into its channel.
+///
+/// The request cursor is exactly the previous page's `next`, so the owner's
+/// boundary walk runs once per stream and every later page starts at a proven
+/// frame boundary. A cursor that does not advance is a malformed page: report
+/// it instead of reading the same page forever.
 fn produce_stream(
     client: &Mutex<&mut Client>,
     stream: StreamStart,
