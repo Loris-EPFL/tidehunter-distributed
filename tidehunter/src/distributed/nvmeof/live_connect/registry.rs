@@ -87,6 +87,10 @@ pub(super) struct RegistryInner {
     /// Test only: connect workers to hold before they create a controller.
     #[cfg(test)]
     pub(super) worker_pauses: Mutex<std::collections::VecDeque<WorkerPause>>,
+    /// Test only: reserve calls to hold after publishing the intent, to model
+    /// a blocking fsync crossing the caller's deadline.
+    #[cfg(test)]
+    pub(super) reserve_pauses: Mutex<std::collections::VecDeque<WorkerPause>>,
 }
 
 #[derive(Clone)]
@@ -207,6 +211,8 @@ impl LiveConnectionRegistry {
                 after_reserve_lost: std::sync::atomic::AtomicU32::new(0),
                 #[cfg(test)]
                 worker_pauses: Mutex::new(std::collections::VecDeque::new()),
+                #[cfg(test)]
+                reserve_pauses: Mutex::new(std::collections::VecDeque::new()),
             }),
         };
         registry.reconcile()?;
@@ -526,6 +532,41 @@ impl LiveConnectionRegistry {
         let _ = pause.entered.send(());
         let _ = pause.release.recv();
         Err(worker_uncertain_error(io::ErrorKind::TimedOut))
+    }
+
+    /// Test only: hold the next reserve after it publishes its intent.
+    #[cfg(test)]
+    pub(crate) fn block_next_reserve(
+        &self,
+    ) -> (
+        std::sync::mpsc::Receiver<()>,
+        std::sync::mpsc::SyncSender<()>,
+    ) {
+        let (entered, entered_rx) = std::sync::mpsc::sync_channel(1);
+        let (release_tx, release) = std::sync::mpsc::sync_channel(1);
+        self.inner
+            .reserve_pauses
+            .lock()
+            .expect("reserve pause lock")
+            .push_back(WorkerPause { entered, release });
+        (entered_rx, release_tx)
+    }
+
+    /// Test only: hold a reserve after its durable intent is published.
+    #[cfg(test)]
+    pub(super) fn pause_reserve(&self) -> io::Result<()> {
+        let pause = self
+            .inner
+            .reserve_pauses
+            .lock()
+            .map_err(|_| invalid("reserve pause poisoned"))?
+            .pop_front();
+        let Some(pause) = pause else {
+            return Ok(());
+        };
+        let _ = pause.entered.send(());
+        let _ = pause.release.recv();
+        Ok(())
     }
 
     /// Test only: one armed after-reserve loss, if any.
@@ -856,6 +897,8 @@ impl LiveConnectionRegistry {
         }
         let path = self.write_intent(intent)?;
         self.remember_own_intent(&path);
+        #[cfg(test)]
+        self.pause_reserve()?;
         Ok(path)
     }
 

@@ -480,6 +480,17 @@ impl LiveController {
             owner_incarnation,
         };
         let intent_path = registry.reserve(&intent)?;
+        // `reserve` persists the intent with blocking fsyncs and has no
+        // deadline of its own. If the caller's deadline elapsed while it ran,
+        // roll the reservation back and return the deadline error: no worker
+        // exists yet, so this is not a worker-uncertain outcome.
+        let wait = match remaining(deadline) {
+            Ok(wait) => wait,
+            Err(error) => {
+                registry.remove_intent(&intent_path)?;
+                return Err(error);
+            }
+        };
         #[cfg(test)]
         if registry.take_after_reserve_loss() {
             // The controller this reserve created is gone. The intent stays
@@ -514,9 +525,8 @@ impl LiveController {
                     eprintln!("late NVMe controller cleanup failed; intent quarantined: {error}");
                 }
             })?;
-        // The worker exists from here on: an expired wait is a worker whose
-        // outcome is unknown, not a connect that completed without effect.
-        let wait = remaining(deadline).map_err(|error| worker_uncertain_error(error.kind()))?;
+        // The worker exists from here on: a timeout is a worker whose outcome
+        // is unknown, not a connect that completed without effect.
         let mut controller = match rx.recv_timeout(wait) {
             Ok(Ok(controller)) => controller,
             Ok(Err(error)) => {
@@ -966,6 +976,26 @@ impl LiveController {
         remaining(deadline)?;
         self.disconnect_inner(deadline)
     }
+    /// Whether this teardown will need the batch's udev settle. A controller
+    /// already retired or already holding teardown locks skips the pre-delete
+    /// wait in `retire`.
+    pub(super) fn needs_udev_settle(&self) -> bool {
+        self.deletion == DeletionState::NotStarted && self.teardown_locks.is_empty()
+    }
+    /// Wait once for the shared udev queue before a batch of controller
+    /// deletes. The per-controller delete waits in `retire` are skipped by
+    /// `disconnect_after_udev_settle`.
+    pub(super) fn settle_udev(&self, deadline: Instant) -> io::Result<()> {
+        wait_for_udev_idle_at(&self.resolver.udev_queue, deadline)
+    }
+    /// Disconnect after the caller settled the shared udev queue for the
+    /// batch, so one controller's event backlog cannot consume another
+    /// controller's deadline.
+    pub(super) fn disconnect_after_udev_settle(&mut self, deadline: Instant) -> io::Result<()> {
+        remaining(deadline)?;
+        self.retire_with_udev_settle(deadline, true)?;
+        self.registry.remove_intent(&self.intent_path)
+    }
     fn delete_owned(&mut self, deadline: Instant) -> io::Result<()> {
         let controller_path = self.resolver.controller_root.join(&self.resolver.name);
         let delete_path = self.pinned().join("delete_controller");
@@ -1027,6 +1057,9 @@ impl LiveController {
     /// Locks the namespace disks (see `lock_controller_disks`) before issuing
     /// the delete, and releases them once the controller is gone.
     fn retire(&mut self, deadline: Instant) -> io::Result<()> {
+        self.retire_with_udev_settle(deadline, false)
+    }
+    fn retire_with_udev_settle(&mut self, deadline: Instant, udev_settled: bool) -> io::Result<()> {
         let resolver = self.resolver.clone();
         let mut locks = std::mem::take(&mut self.teardown_locks);
         let result = retire_locked(
@@ -1034,8 +1067,12 @@ impl LiveController {
             self.deletion == DeletionState::NotStarted,
             || {
                 // A namespace change can leave a probe reading block 0 after
-                // the admin command returned. Let udev finish before locking.
-                wait_for_udev_idle_at(&resolver.udev_queue, deadline)?;
+                // the admin command returned. Let udev finish before locking;
+                // a batch shutdown settles the shared queue once before any
+                // worker starts.
+                if !udev_settled {
+                    wait_for_udev_idle_at(&resolver.udev_queue, deadline)?;
+                }
                 resolver.lock_owned_disks(deadline)
             },
             || self.delete_owned(deadline),

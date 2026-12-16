@@ -999,3 +999,118 @@ fn evict_lease_retires_the_failed_lease_even_when_it_reads_live_again() {
     drop(fresh);
     pool.shutdown(deadline).unwrap();
 }
+
+#[test]
+fn shutdown_disconnects_in_parallel_with_independent_controller_deadlines() {
+    let dir = tempdir::TempDir::new("live-pool-parallel-shutdown").unwrap();
+    let registry =
+        LiveConnectionRegistry::open(&dir.path().join("registry"), RegistryMode::Retire).unwrap();
+    let pool = LiveControllerPool::new(registry, 4, 1).unwrap();
+    let slow_key = "nqn.2026-01.test:slow".to_owned();
+    let fast_keys = [
+        "nqn.2026-01.test:fast-a".to_owned(),
+        "nqn.2026-01.test:fast-b".to_owned(),
+    ];
+    let _slow = ready_idle(&pool, dir.path(), &slow_key);
+    let _fast_a = ready_idle(&pool, dir.path(), &fast_keys[0]);
+    let _fast_b = ready_idle(&pool, dir.path(), &fast_keys[1]);
+    let per_controller = Duration::from_millis(400);
+    let start = Instant::now();
+    let gate = (
+        Mutex::new(()),
+        Condvar::new(),
+        std::sync::atomic::AtomicUsize::new(0),
+    );
+    let deadlines = Mutex::new(Vec::new());
+    let completions = Mutex::new(Vec::new());
+    let error = pool
+        .shutdown_with(
+            start + per_controller * 3,
+            Some(per_controller),
+            |key, _controller, deadline| {
+                deadlines.lock().unwrap().push((key.to_owned(), deadline));
+                {
+                    let (lock, condvar, arrived) = &gate;
+                    let mut guard = lock.lock().unwrap();
+                    arrived.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    condvar.notify_all();
+                    while arrived.load(std::sync::atomic::Ordering::SeqCst) < 2 {
+                        let remaining = deadline
+                            .checked_duration_since(Instant::now())
+                            .ok_or_else(|| {
+                                io::Error::new(io::ErrorKind::TimedOut, "gate deadline")
+                            })?;
+                        let (next, wait) = condvar.wait_timeout(guard, remaining).unwrap();
+                        guard = next;
+                        if wait.timed_out() && arrived.load(std::sync::atomic::Ordering::SeqCst) < 2
+                        {
+                            return Err(io::Error::new(
+                                io::ErrorKind::TimedOut,
+                                "controller teardown was serialized",
+                            ));
+                        }
+                    }
+                }
+                if key == slow_key.as_str() {
+                    let now = Instant::now();
+                    if deadline > now {
+                        std::thread::sleep(deadline - now);
+                    }
+                    completions
+                        .lock()
+                        .unwrap()
+                        .push((key.to_owned(), Instant::now()));
+                    Err(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        "slow controller deadline",
+                    ))
+                } else {
+                    completions
+                        .lock()
+                        .unwrap()
+                        .push((key.to_owned(), Instant::now()));
+                    Ok(())
+                }
+            },
+        )
+        .expect_err("the slow controller reports its own deadline");
+    assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+    let deadlines = deadlines.into_inner().unwrap();
+    assert_eq!(deadlines.len(), 3);
+    for (key, deadline) in deadlines {
+        let offset = deadline.saturating_duration_since(start);
+        assert!(
+            offset >= per_controller && offset <= per_controller * 2,
+            "{key}: each controller gets its own per-controller deadline, not a shared per-count budget ({offset:?})"
+        );
+    }
+    let completions = completions.into_inner().unwrap();
+    let slow_done = completions
+        .iter()
+        .find(|(key, _)| key == &slow_key)
+        .expect("the slow controller completed")
+        .1;
+    for fast_key in &fast_keys {
+        let fast_done = completions
+            .iter()
+            .find(|(key, _)| key == fast_key)
+            .expect("the fast controller completed")
+            .1;
+        assert!(
+            fast_done < slow_done,
+            "a fast controller retired while the slow controller was still running"
+        );
+    }
+    let state = pool.state.lock().unwrap();
+    assert!(state.closing);
+    assert!(matches!(
+        state.entries.get(&slow_key),
+        Some(Entry::Ready { usable: false, .. })
+    ));
+    for key in &fast_keys {
+        assert!(
+            !state.entries.contains_key(key),
+            "the fast controller completed within its own deadline and was removed"
+        );
+    }
+}

@@ -312,6 +312,58 @@ fn registry_excludes_duplicate_intents_and_holds_lock() {
 }
 
 #[test]
+fn expired_deadline_after_reserve_returns_deadline_without_spawning_worker() {
+    let temp = tempdir::TempDir::new("connect-reserve-deadline").unwrap();
+    let (registry, _controllers) = adoption_registry(temp.path());
+    let target = adoption_target("nqn.2026-01.test:reserve-expired", 1);
+    let (reserve_entered, reserve_release) = registry.block_next_reserve();
+    let (worker_entered, worker_release) = registry.block_next_connect_worker();
+    let deadline = Instant::now() + Duration::from_millis(100);
+    let connect_registry = registry.clone();
+    let connect_target = target.clone();
+    let error = std::thread::scope(|scope| {
+        let worker = scope.spawn(move || {
+            match LiveController::connect_controller(
+                &connect_registry,
+                &connect_target,
+                ADOPT_HOST,
+                ADOPT_HOST_ID,
+                None,
+                deadline,
+            ) {
+                Ok(_) => panic!("an expired connect must not return a controller"),
+                Err(error) => error,
+            }
+        });
+        reserve_entered
+            .recv_timeout(PROGRESS_CAP)
+            .expect("the reserve reached its post-publication pause");
+        std::thread::sleep(Duration::from_millis(150));
+        reserve_release.send(()).expect("release the reserve");
+        worker.join().expect("connect thread panicked")
+    });
+    assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+    assert!(
+        !connect_worker_uncertain(&error),
+        "an expired post-reserve connect is a deadline, not worker uncertainty: {error}"
+    );
+    assert!(
+        !registry
+            .has_intent(&target.nqn, ADOPT_HOST)
+            .expect("read registry intents"),
+        "the expired connect must roll back its durable intent"
+    );
+    let worker_started = worker_entered
+        .recv_timeout(Duration::from_millis(50))
+        .is_ok();
+    let _ = worker_release.try_send(());
+    assert!(
+        !worker_started,
+        "an expired deadline after reserve must not spawn a connect worker"
+    );
+}
+
+#[test]
 fn udev_settle_treats_absence_as_idle_and_honors_the_deadline() {
     let temp = tempdir::TempDir::new("udev-queue").unwrap();
     let queue = temp.path().join("queue");
