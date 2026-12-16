@@ -240,9 +240,7 @@ impl LiveReadCache {
                 )));
             };
             match io.plan_read_request_at(slot, &ranges) {
-                Ok(plan) => io.submit_planned_reads_traced_deferred(
-                    flight, plan, deadline, trace,
-                ),
+                Ok(plan) => io.submit_planned_reads_traced_deferred(flight, plan, deadline, trace),
                 Err(error) => Err(error),
             }
         };
@@ -844,10 +842,7 @@ impl LiveReadCache {
         deadline: Instant,
         trace: Option<&ReadTraceChild>,
     ) -> Result<InlineHandle, InlineBeginError> {
-        if positions.is_empty()
-            || !self.requests.is_empty()
-            || !self.unreleased.is_empty()
-        {
+        if positions.is_empty() || !self.requests.is_empty() || !self.unreleased.is_empty() {
             return Err(InlineBeginError::Busy);
         }
         let mut ranges = SmallVec::<[(usize, u64, usize); 8]>::new();
@@ -857,7 +852,8 @@ impl LiveReadCache {
             let index = self.find_grant(position).ok_or(InlineBeginError::Grant)?;
             let scope = &self.grants[index].scope;
             let slot = scope.slot(position).ok_or(InlineBeginError::Grant)?;
-            let (offset, len) = member_range(scope, position).map_err(|_| InlineBeginError::Grant)?;
+            let (offset, len) =
+                member_range(scope, position).map_err(|_| InlineBeginError::Grant)?;
             let grant_id = self.grants[index].id;
             if first_grant_index.is_none() {
                 first_grant_index = Some(index);
@@ -1020,10 +1016,7 @@ impl LiveReadCache {
             let id = completion.id;
             self.inline_pending_ids.remove(&id);
             let owner = self.inline_grants.iter().find_map(|(&grant_id, state)| {
-                state
-                    .find(id)
-                    .cloned()
-                    .map(|flight| (grant_id, flight))
+                state.find(id).cloned().map(|flight| (grant_id, flight))
             });
             let Some((grant_id, flight)) = owner else {
                 continue;

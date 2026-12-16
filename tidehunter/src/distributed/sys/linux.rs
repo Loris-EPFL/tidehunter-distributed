@@ -226,11 +226,7 @@ impl Ring {
     /// Replace fixed-file slots starting at `offset`. A `-1` entry clears the
     /// slot; the kernel keeps an old file referenced until requests already
     /// using it complete.
-    pub(crate) fn register_files_update(
-        &self,
-        offset: u32,
-        files: &[RawFd],
-    ) -> io::Result<usize> {
+    pub(crate) fn register_files_update(&self, offset: u32, files: &[RawFd]) -> io::Result<usize> {
         self.ring.submitter().register_files_update(offset, files)
     }
 

@@ -718,8 +718,7 @@ impl RemoteDatabaseConfig {
     /// handoff for the other callers of the same owner.
     pub const DEFAULT_MAX_READ_GRANTS_PER_LANE: usize =
         super::tcp::live_read::LIVE_READ_CACHE_CAPACITY;
-    pub const DEFAULT_MAX_READ_PINS_PER_LANE: usize =
-        super::tcp::live_read::LIVE_READ_PIN_TABLE;
+    pub const DEFAULT_MAX_READ_PINS_PER_LANE: usize = super::tcp::live_read::LIVE_READ_PIN_TABLE;
     pub const DEFAULT_MAX_INLINE_READS_PER_LANE: usize = 8;
     /// Upper bound of [`Self::max_inline_reads_per_lane`]. One lane admits at
     /// most this many read flights, and its ring credit bounds their bytes.

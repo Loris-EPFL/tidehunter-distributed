@@ -521,7 +521,13 @@ impl LiveIo {
         if !(512..=4096).contains(&block_size) || !block_size.is_power_of_two() {
             return Err(LiveIoError::Invalid("invalid block size"));
         }
-        Self::create(None, block_size, max_inflight_slots, max_inflight_bytes, polled)
+        Self::create(
+            None,
+            block_size,
+            max_inflight_slots,
+            max_inflight_bytes,
+            polled,
+        )
     }
 
     fn create(
@@ -660,10 +666,7 @@ impl LiveIo {
                 .namespace
                 .as_ref()
                 .ok_or(LiveIoError::Invalid("queue has no own namespace"))?;
-            return Ok(self.target(
-                self.own_registered.then_some(0usize),
-                &namespace.file,
-            ));
+            return Ok(self.target(self.own_registered.then_some(0usize), &namespace.file));
         }
         let slot = index - 1;
         let namespace = self
@@ -885,13 +888,7 @@ impl LiveIo {
         if entry.take().is_none() {
             return false;
         }
-        if self.fixed_table
-            && self
-                .slot_registered
-                .get(index)
-                .copied()
-                .unwrap_or(false)
-        {
+        if self.fixed_table && self.slot_registered.get(index).copied().unwrap_or(false) {
             let _ = self
                 .ring
                 .register_files_update(index as u32 + 1, &[-1 as RawFd]);

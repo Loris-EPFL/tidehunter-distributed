@@ -294,9 +294,9 @@ pub(crate) fn install_existing_local(
         )
         .unwrap(),
     );
-    let ring = cache.ring.get_or_insert_with(|| {
-        LiveIo::new_shared(segment.block_size, 4, 65536, false).unwrap()
-    });
+    let ring = cache
+        .ring
+        .get_or_insert_with(|| LiveIo::new_shared(segment.block_size, 4, 65536, false).unwrap());
     let slot = ring.attach(namespace).unwrap();
     let authority = location.segment.epoch;
     // The grant no longer owns the pin: the lane table does, so this fixture
@@ -397,17 +397,19 @@ fn cached_scalar_uses_separate_inline_queue_and_folds_stats() {
         "the inline read did not touch the lane ring"
     );
     assert_eq!(
-        lane.cache.inline_ring.as_ref().unwrap().stats().read_requests,
+        lane.cache
+            .inline_ring
+            .as_ref()
+            .unwrap()
+            .stats()
+            .read_requests,
         1
     );
     assert_eq!(lane.cache.grants[0].outstanding(), 0);
     lane.submit(vec![lane.a]);
     let mut done = lane.collect(1);
     assert_eq!(done.pop().unwrap().result.unwrap(), inline);
-    assert_eq!(
-        lane.cache.ring.as_ref().unwrap().stats().read_requests,
-        1
-    );
+    assert_eq!(lane.cache.ring.as_ref().unwrap().stats().read_requests, 1);
 }
 
 #[test]
@@ -508,8 +510,7 @@ fn cached_scalar_late_success_holds_credit_until_terminal_cqe() {
     assert_eq!(frames, vec![member_frame(&lane.first, &lane.a)]);
     assert_eq!(local_snapshot(&lane.cache), before);
     assert_eq!(
-        lane
-            .cache
+        lane.cache
             .ring
             .as_ref()
             .map_or(0, |ring| ring.stats().timeouts),
@@ -1000,9 +1001,17 @@ fn one_subsystem_grant_reuses_all_sixteen_namespaces_without_eviction() {
         let token = lane.submit(vec![position]);
         let done = lane.collect(1);
         assert_eq!(done[0].token, token);
-        assert!(done[0].result.is_ok(), "file {file} read failed: {:?}", done[0].result);
+        assert!(
+            done[0].result.is_ok(),
+            "file {file} read failed: {:?}",
+            done[0].result
+        );
     }
-    assert_eq!(lane.cache.grants.len(), 1, "every file shared the one subsystem grant");
+    assert_eq!(
+        lane.cache.grants.len(),
+        1,
+        "every file shared the one subsystem grant"
+    );
     let counts = lane.metrics.snapshot().counts;
     assert_eq!((counts.grant_hits, counts.grant_misses), (16, 0));
     assert_eq!(counts.grant_evictions, 0, "no capacity eviction occurred");
@@ -1098,7 +1107,10 @@ fn wait_ready_wakes_on_the_pool_capacity_eventfd() {
         started.elapsed() < Duration::from_millis(100),
         "the eventfd must wake immediately, not at the five-second timeout"
     );
-    assert!(!readable(fd), "the wait drains the capacity wake it consumed");
+    assert!(
+        !readable(fd),
+        "the wait drains the capacity wake it consumed"
+    );
 }
 
 /// A recreated shared ring starts slot numbers from zero; retiring a grant
@@ -1106,7 +1118,8 @@ fn wait_ready_wakes_on_the_pool_capacity_eventfd() {
 #[test]
 fn an_old_grant_never_detaches_a_slot_of_a_recreated_ring() {
     let mut lane = lane(4);
-    lane.cache.fail_ring(&lane.client, &TcpError::new("drop ring"));
+    lane.cache
+        .fail_ring(&lane.client, &TcpError::new("drop ring"));
     assert!(
         lane.cache
             .grants
@@ -1116,8 +1129,7 @@ fn an_old_grant_never_detaches_a_slot_of_a_recreated_ring() {
     );
     let path = lane._dir.path().join("wal-0");
     let namespace = Arc::new(
-        LiveNamespace::open_local_file(&path, 8192, 4096, LiveNamespaceAccess::ReadOnly)
-            .unwrap(),
+        LiveNamespace::open_local_file(&path, 8192, 4096, LiveNamespaceAccess::ReadOnly).unwrap(),
     );
     let mut ring = LiveIo::new_shared(4096, 4, 65536, false).unwrap();
     let slot = ring.attach(namespace).unwrap();
@@ -2181,8 +2193,8 @@ fn dedicated_inline_ring(lane: &mut Lane, _file: usize) {
     if lane.cache.inline_ring.is_some() {
         return;
     }
-    let mut io = LiveIo::new_shared(4096, 4, 16 * (4096 + 4095), false)
-        .expect("the inline ring builds");
+    let mut io =
+        LiveIo::new_shared(4096, 4, 16 * (4096 + 4095), false).expect("the inline ring builds");
     for file in 0..2 {
         let path = lane._dir.path().join(format!("wal-{file}"));
         let namespace =
@@ -2624,7 +2636,7 @@ fn wait_ready_times_out_when_nothing_completes() {
         None,
         timeout,
     )
-        .expect("the wait times out without an error");
+    .expect("the wait times out without an error");
     let elapsed = started.elapsed();
     assert_eq!(
         waited,
@@ -3161,9 +3173,10 @@ fn bench_wait_spin_hit_rate() {
     // What the worker's pre-park spin would test: a lane ring that still owes
     // an operation and already holds its CQE.
     let ready = |cache: &mut LiveReadCache| {
-        cache.ring.as_mut().is_some_and(|ring| {
-            ring_outstanding(ring) > 0 && ring.completion_ready()
-        })
+        cache
+            .ring
+            .as_mut()
+            .is_some_and(|ring| ring_outstanding(ring) > 0 && ring.completion_ready())
     };
     for depth in [1usize, 4] {
         const ROUNDS: usize = 200;

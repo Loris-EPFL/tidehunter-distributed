@@ -112,17 +112,13 @@ fn fixture_segment(lane: &Lane, file: u64) -> LiveWalSegment {
 fn fixture_grant(lane: &mut Lane, file: u64, _position: VersionPosition) {
     let segment = fixture_segment(lane, file);
     let namespace = Arc::new(
-        LiveNamespace::open_local_file(
-            &segment.path,
-            8192,
-            4096,
-            LiveNamespaceAccess::ReadOnly,
-        )
-        .unwrap(),
+        LiveNamespace::open_local_file(&segment.path, 8192, 4096, LiveNamespaceAccess::ReadOnly)
+            .unwrap(),
     );
-    let ring = lane.cache.ring.get_or_insert_with(|| {
-        LiveIo::new_shared(4096, 4, 65536, false).unwrap()
-    });
+    let ring = lane
+        .cache
+        .ring
+        .get_or_insert_with(|| LiveIo::new_shared(4096, 4, 65536, false).unwrap());
     let slot = ring.attach(namespace).unwrap();
     lane.cache.grants.push(Grant {
         id: lane.cache.next_grant,
@@ -341,13 +337,8 @@ fn pin_table_lru_bound_releases_the_victim() {
         let plan = ring
             .plan_read_request_at(slot, &[(0, 1)])
             .expect("the busy read plans");
-        ring.submit_planned_reads_traced(
-            99,
-            plan,
-            Instant::now() + Duration::from_secs(10),
-            None,
-        )
-        .unwrap();
+        ring.submit_planned_reads_traced(99, plan, Instant::now() + Duration::from_secs(10), None)
+            .unwrap();
     }
     lane.cache.grants[0].active = 1;
     assert_eq!(
@@ -594,13 +585,8 @@ fn a_subsystem_grant_serves_only_attached_slots() {
         let plan = ring
             .plan_read_request_at(attached_slot, &[(0, 1)])
             .expect("the busy read plans");
-        ring.submit_planned_reads_traced(
-            99,
-            plan,
-            Instant::now() + Duration::from_secs(10),
-            None,
-        )
-        .unwrap();
+        ring.submit_planned_reads_traced(99, plan, Instant::now() + Duration::from_secs(10), None)
+            .unwrap();
     }
     lane.cache.grants[0].active = 1;
     assert_eq!(lane.cache.grants[0].outstanding(), 1, "the grant is busy");

@@ -776,9 +776,8 @@ impl ReadBatch {
                     std::thread::yield_now();
                 } else {
                     let bounded = wait.min(Duration::from_millis(10));
-                    let _ = crate::distributed::tcp::live_read::inline_wait_fds(
-                        &fds, waker, bounded,
-                    );
+                    let _ =
+                        crate::distributed::tcp::live_read::inline_wait_fds(&fds, waker, bounded);
                 }
                 continue;
             }
@@ -971,8 +970,7 @@ fn try_submit_inline_batch(
             drop(lane_credit);
             return Ok(None);
         }
-        let Some(slot) =
-            registry.claim_slot(node, &positions[0], &service.state.flight_ready)
+        let Some(slot) = registry.claim_slot(node, &positions[0], &service.state.flight_ready)
         else {
             drop(reservation);
             drop(owner);
@@ -981,9 +979,9 @@ fn try_submit_inline_batch(
         };
         let mut claimed = FlightSlotClaim::new(&service.state, node, slot);
         let now = Instant::now();
-        let io_deadline = cache.lane_io_timeout().map_or(deadline, |io_timeout| {
-            deadline.min(now + io_timeout)
-        });
+        let io_deadline = cache
+            .lane_io_timeout()
+            .map_or(deadline, |io_timeout| deadline.min(now + io_timeout));
         let begun = cache.begin_inline_batch(positions, io_deadline, trace.as_ref());
         let handle = match begun {
             Ok(handle) => handle,
@@ -2775,8 +2773,8 @@ impl ReadService {
                 let mut live_cache = super::super::tcp::live_read::LiveReadCache::default();
                 live_cache.set_lane_context(counters, io_timeout, pool, connect_timeout_ms);
                 live_cache.set_wal_file_bytes(wal_file_bytes);
-        live_cache.set_grant_capacity(config.read_grants_per_lane);
-        live_cache.set_pin_capacity(config.read_pins_per_lane);
+                live_cache.set_grant_capacity(config.read_grants_per_lane);
+                live_cache.set_pin_capacity(config.read_pins_per_lane);
                 live_cache.set_authority_handle(Arc::clone(&service.state.serving_generation));
                 live_cache.set_control_turn(control_turn.clone());
                 let driver = Arc::new(Mutex::new(ReactorLane {
@@ -3410,11 +3408,11 @@ impl ReadService {
                 // The credit exists before any refusal can return, so every
                 // early exit below releases the lane's outstanding count.
                 Some(LaneAdmission {
-                        credit: LaneCredit {
-                            outstanding: lane.outstanding.clone(),
-                            work: Some(lane.scheduling.clone()),
-                            inline: false,
-                        },
+                    credit: LaneCredit {
+                        outstanding: lane.outstanding.clone(),
+                        work: Some(lane.scheduling.clone()),
+                        inline: false,
+                    },
                     lane,
                 })
             };

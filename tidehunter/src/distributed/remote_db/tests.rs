@@ -361,8 +361,7 @@ fn read_lane_memory_charge_refuses_an_oversized_lane_count() {
     let owners = config.endpoints.len();
     let grant_meta = crate::distributed::tcp::live_read::LIVE_READ_GRANT_METADATA_BYTES;
     let pin_meta = crate::distributed::tcp::live_read::LIVE_READ_PIN_METADATA_BYTES;
-    let meta = config.read_grants_per_lane * grant_meta
-        + config.read_pins_per_lane * pin_meta;
+    let meta = config.read_grants_per_lane * grant_meta + config.read_pins_per_lane * pin_meta;
     let lane_bytes = config.live_nvme.max_inflight_bytes + meta;
     let need = 2 * owners * lane_bytes + config.max_pending_read_bytes;
     config.read_memory_allowance_bytes = need;
@@ -440,7 +439,10 @@ fn campaign_lanes8_five_owner_cell_fits_its_planned_allowance() {
         "the reviewed lanes8 cell opens at its planned allowance"
     );
     config.read_memory_allowance_bytes = need as usize;
-    assert!(config.validate().is_ok(), "the exact shared-ring charge opens");
+    assert!(
+        config.validate().is_ok(),
+        "the exact shared-ring charge opens"
+    );
     config.read_memory_allowance_bytes = need as usize - 1;
     assert!(
         config.validate().is_err(),

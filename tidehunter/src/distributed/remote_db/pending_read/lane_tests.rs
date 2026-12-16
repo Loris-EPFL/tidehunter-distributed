@@ -522,7 +522,11 @@ fn get_many_uses_the_caller_inline_route_when_the_lane_is_free() {
     drop(parked);
     assert_eq!(batch.values[0], Some(case.frames[0].clone()));
     assert_eq!(batch.values[1], Some(case.frames[1].clone()));
-    assert_eq!(case.actor_reads(), 0, "the lane worker did not serve the wave");
+    assert_eq!(
+        case.actor_reads(),
+        0,
+        "the lane worker did not serve the wave"
+    );
 }
 
 /// With the lane token held by a peer, the same batch hands off to the lane

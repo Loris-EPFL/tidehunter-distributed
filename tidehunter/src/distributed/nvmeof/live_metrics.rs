@@ -1090,9 +1090,7 @@ impl LiveNvmeCounters {
             LiveTimingStage::NamespaceSetup => {
                 (&self.namespace_setup_ns, &self.namespace_setup_samples)
             }
-            LiveTimingStage::GrantResolve => {
-                (&self.grant_resolve_ns, &self.grant_resolve_samples)
-            }
+            LiveTimingStage::GrantResolve => (&self.grant_resolve_ns, &self.grant_resolve_samples),
             LiveTimingStage::ReadIo => (&self.read_io_ns, &self.read_io_samples),
             LiveTimingStage::ReadIoInline => {
                 (&self.read_io_inline_ns, &self.read_io_inline_samples)

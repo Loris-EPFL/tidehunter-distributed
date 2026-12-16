@@ -714,7 +714,10 @@ fn attached_files_read_the_selected_namespace_and_reject_wrong_block_size() {
             "the fixed file table and own namespace slot are registered"
         );
         assert!(
-            io.slot_registered.iter().take(slots.len()).all(|&used| used),
+            io.slot_registered
+                .iter()
+                .take(slots.len())
+                .all(|&used| used),
             "every attached descriptor fills its file table slot"
         );
     }
@@ -1076,10 +1079,7 @@ fn wait_times_out_idle_and_submits_without_harvesting() {
     let deadline = Instant::now() + Duration::from_secs(10);
     // Internal submit keeps SQEs queued, unlike the eager public read API.
     let reads = io
-        .plan_reads(
-            io.namespace.as_ref().unwrap().bytes,
-            &[(20, 4), (40, 4)],
-        )
+        .plan_reads(io.namespace.as_ref().unwrap().bytes, &[(20, 4), (40, 4)])
         .unwrap();
     assert_eq!(
         io.submit(0, reads, None, deadline, None).unwrap(),
