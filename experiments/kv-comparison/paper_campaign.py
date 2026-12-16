@@ -763,7 +763,8 @@ DEVICE_MARKER_PAUSE_SECONDS = 3
 METRICS_URL = "http://127.0.0.1:9092/metrics"
 # Live-engine counters bracketed at the same open-complete/RAW markers as the
 # device counters. The publisher's inline-fallback family is write-side; the
-# read-side inline fallback counters are not exported by paper-benchmark.
+# read-side ReadDiagnostics fallbacks arrive as paper-benchmark RAW-line keys
+# (see READ_INLINE_FALLBACK_RAW_KEYS).
 READ_COUNTER_METRICS = {
     "grant_hits": "tidehunter_nvmeof_live_grant_hits_total",
     "grant_misses": "tidehunter_nvmeof_live_grant_misses_total",
@@ -807,6 +808,17 @@ WRITE_STALL_RAW_KEYS = (
     "leased_packed_page_deferrals", "leased_packed_page_deferral_ns",
     "leased_packed_page_overlap_waits", "leased_packed_page_overlap_wait_ns",
 )
+READ_INLINE_FALLBACK_REASONS = (
+    "drain", "busy", "ring", "grant", "credit", "paused", "coalesced",
+)
+READ_INLINE_FALLBACK_FIELDS = tuple(
+    "read_inline_fallback_" + reason
+    for reason in READ_INLINE_FALLBACK_REASONS)
+# WriteStall's paper-benchmark RAW line emits the seven per-phase deltas and
+# their sum alongside the leased_packed_page_* keys. No Prometheus metric is
+# added for this read-side family.
+READ_INLINE_FALLBACK_RAW_KEYS = (
+    "read_inline_fallbacks", *READ_INLINE_FALLBACK_FIELDS)
 _REPORT_OPS = re.compile(r"(?:Write|Mixed) test done in .*?: ([\d.]+)([KMG])? ?(?:writes|ops)/s")
 # The client prints each percentile as its histogram bucket, a Rust inclusive
 # range `lo..=hi` (for example `p50: 131..=131`); a plain number is accepted too.
@@ -1131,7 +1143,8 @@ def _parse_raw(text):
         result["read_strategy"] = tokens["read_strategy"]
     for name in ("leased_write_window", "leased_window_bound",
                  "leased_window_frames_mean", "leased_window_frames_max",
-                 "leased_window_samples", *WRITE_STALL_RAW_KEYS):
+                 "leased_window_samples", *WRITE_STALL_RAW_KEYS,
+                 *READ_INLINE_FALLBACK_RAW_KEYS):
         if name in tokens:
             result[name] = _raw_token_value(tokens[name])
     return result
@@ -1759,7 +1772,8 @@ def run_phase(controller, job, paper, argv, log_path, api, *, deadline,
                     "write_batch_size", "read_batch_size", "read_strategy",
                     "leased_write_window", "leased_window_bound",
                     "leased_window_frames_mean", "leased_window_frames_max",
-                    "leased_window_samples", *WRITE_STALL_RAW_KEYS):
+                    "leased_window_samples", *WRITE_STALL_RAW_KEYS,
+                    *READ_INLINE_FALLBACK_RAW_KEYS):
             if key in raw:
                 parsed[key] = raw[key]
         if "mean_latency_micros" in raw:
@@ -2600,7 +2614,8 @@ PARALLEL_REPORT_COLUMNS = (
     "lane_inflight_operations_sum",
     "leased_packed_page_deferrals", "leased_packed_page_deferral_ns",
     "leased_packed_page_overlap_waits",
-    "leased_packed_page_overlap_wait_ns")
+    "leased_packed_page_overlap_wait_ns",
+    "read_inline_fallbacks", *READ_INLINE_FALLBACK_FIELDS)
 
 
 def _verdict(engine_share, utilisation):
@@ -2857,6 +2872,8 @@ def _paper_phase_rows(result, spec, job):
                 phase.get("leased_packed_page_overlap_waits"),
             "leased_packed_page_overlap_wait_ns":
                 phase.get("leased_packed_page_overlap_wait_ns"),
+            "read_inline_fallbacks": phase.get("read_inline_fallbacks"),
+            **{field: phase.get(field) for field in READ_INLINE_FALLBACK_FIELDS},
             "status": "completed",
         })
     for workload in result.get("skipped_workloads", ()):
