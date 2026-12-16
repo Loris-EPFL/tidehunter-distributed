@@ -80,6 +80,12 @@ def admit_rocky9_abi(abi):
             if cloud_package.version_tuple(version) > maximum:
                 raise ValueError(f'Rocky 9 build requires unsupported {family}_{version}')
 
+
+def admit_sui_tool_abi(path):
+    admit_rocky9_abi(cloud_package.abi_requirements(
+        [cloud_package.elf_identity(Path(path).resolve(strict=True),
+                                     provider='gcp')]))
+
 def qualification_backend_arguments(focused, admitted):
     """`--backends` for the packaged qualification run.
 
@@ -261,8 +267,7 @@ def prepare(engine, output, revision, fabric, deadline_seconds, spec_path=None, 
             ([built['admission_options']['binary']] if admission_options else []) +
             ([built['paper_client']['binary']] if paper_client else [])))
     if sui_tool is not None:
-        admit_rocky9_abi(cloud_package.abi_requirements(
-            [Path(sui_tool).resolve(strict=True)]))
+        admit_sui_tool_abi(sui_tool)
     package = output / 'package'
     cloud_package.stage(engine, snapshot, build, fdb, package,
                         valkey_source=valkey_source, nvmet_fix_prefix=nvmet_fix_prefix,
