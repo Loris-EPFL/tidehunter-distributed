@@ -66,14 +66,56 @@ writes, and all batched read rows ran after. Grant thrash plus phase-order
 contribution is a hypothesis until the A/B row in
 [read-row-order-confound.md](read-row-order-confound.md) runs.
 
+A second case shows the mechanism directly. Sources: `/tmp/ra2`, case
+`DRAD-paper-device-ra-dist-4096-pack-r0-179c5c433e44e42fd221` (4 KiB, readahead
+4096), against `/tmp/dc1`, case
+`DVCD-paper-device-dist-4096-pack-r0-47d4f027f92858f7985e` (4 KiB, readahead 0).
+
+- The four write rows before the reads in ra2 wrote 57,388,682 keys (about
+  235 GB). This is 66% of the 87,209,292-key fill if uniform. The write rows
+  add one nvmet subsystem per row: 6 subsystems per owner at `read-c16` against
+  2 in dc1, and 12 against 6 in the batched read rows. Active values thus span
+  more than 8 files per owner.
+- `ra2 read-c16` grant miss ratio is 58.8% (712,712 misses over 1,212,989
+  lookups, 623,312 evictions). The ratio is 32.5% in dc1 and 35.1% in ra1
+  (1 KiB).
+- `ra2 read-c16` reaches 74,996 ops/s with p99 524 µs and mean 209 µs. `dc1
+  read-c16` reaches 115,045 ops/s with p99 225 µs and mean 136 µs.
+- Client CPU is 348.1 s against 170.1 s (77.4 against 24.6 µs/key). Lane
+  workers (`wal-live-read-*`) total about 410 s, about 91% of thread CPU,
+  against about 1% in `ra1 read-c16`. `ra2` starts about 5 s before the
+  measurement, so its `thread_cpu` is effectively the measurement window.
+- Writeback is ruled out. Block-device writes are 1 to 4 ops/s during every
+  `read-*` row of ra2 and dc1. At the end of `ra2 read-c16`, per-owner `Dirty`
+  is 4 to 12 MB and `Writeback` is 0. Reads stay at about 380k per 5 s bucket
+  across the row, with no ramp or tail.
+- Readahead is not the cause. At 4 KiB, readahead 4096 uses the same device
+  bytes per key (6.16 KB) and half the device ops (0.77 against 1.54 reads per
+  key). Its p50 is 151 against 146 µs (a 5 to 12 µs difference, consistent
+  with an 8 KiB device read [INFERENCE]). At 1 KiB, readahead 4096 is faster:
+  `ra1 read-c16` reaches 148,816 ops/s with p50/p99 117/149 µs against `dc3`
+  138,946 ops/s and 120/213 µs.
+
+Inline reads run only when the lane already holds a matching grant
+(`tidehunter/src/distributed/tcp/live_read/inline.rs:677-694`; `begin_inline`
+returns `InlineBeginError::Grant` on a miss). On a grant miss, the caller falls
+back to the lane-worker path
+(`tidehunter/src/distributed/remote_db/pending_read/live_inline.rs:297-300`).
+That path pays owner control RPCs and grant eviction and ring setup. The
+harness does not count the fallback fraction per phase. A fallback share of
+about 40% to 50% is [INFERENCE] from the mean, p99 and CPU.
+
 ## Impact
 
 Each miss does a synchronous control RPC under the lane client lock, creates a
 new ring and drops the old ring. Each `NoCapacity` stops the read until another
 read completes. Coordinator CPU per key rises to 48.9 µs to 77.7 µs against
-17.6 µs for plain reads (see
-[batched-read-lane-path.md](batched-read-lane-path.md)). Doubling the grant
-count to 16 would exceed `read_memory_allowance_bytes`.
+17.6 µs for batched reads (see
+[batched-read-lane-path.md](batched-read-lane-path.md)). Plain reads also fall
+off the inline path when active values span more than 8 files per owner. In
+`ra2 read-c16` the mean and p99 rise to 209 µs and 524 µs against 136 µs and
+225 µs in `dc1`, and throughput falls to 74,996 against 115,045 ops/s. Doubling
+the grant count to 16 would exceed `read_memory_allowance_bytes`.
 
 ## Fix
 
@@ -100,12 +142,12 @@ Approved decision 1:
 Use rows `read-batch-k4-c16`, `read-batch-k16-c16`, `read-batch-k64-c16`,
 `read-batch-k16-c1` and the post-write `read-c16` row.
 
-Check per-phase `grant_hits`, `grant_misses` and `grant_evictions` (expect near
-zero steady-state misses and evictions), the residual miss count and miss ns per
-phase, `lock_lane_client_hold_ns`, `control_ns` / `control_samples`,
-`validation_ns`, `keys_per_second`, `client_cpu_seconds`, `device_counters`,
-and a unit test that the new memory bound does not exceed
-`read_memory_allowance_bytes`.
+Check per-phase `grant_hits`, `grant_misses`, `grant_evictions` and
+`live_inline_fallback_grant` (expect near zero steady-state misses and
+evictions), the residual miss count and miss ns per phase,
+`lock_lane_client_hold_ns`, `control_ns` / `control_samples`, `validation_ns`,
+`keys_per_second`, `client_cpu_seconds`, `device_counters`, and a unit test that
+the new memory bound does not exceed `read_memory_allowance_bytes`.
 
 ## Status
 

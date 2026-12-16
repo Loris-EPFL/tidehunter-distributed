@@ -46,12 +46,43 @@ The confound is thus a hypothesis until the A/B rows below run.
 counters increment only in `LiveReadCache`, so they cover the read rows only,
 but they are not bracketed per phase. The per-phase share is unknown.
 
+Case 2 shows the confound directly. Sources: `/tmp/ra2`, case
+`DRAD-paper-device-ra-dist-4096-pack-r0-179c5c433e44e42fd221` (4 KiB, readahead
+4096, write rows before the reads), against `/tmp/dc1`, case
+`DVCD-paper-device-dist-4096-pack-r0-47d4f027f92858f7985e` (4 KiB, readahead 0,
+no write rows before the reads).
+
+- The four write rows before the reads in ra2 wrote 57,388,682 keys (about
+  235 GB). This is 66% of the 87,209,292-key fill if uniform. They add one
+  nvmet subsystem per row: 6 subsystems per owner at `read-c16` against 2 in
+  dc1, and 12 against 6 in the batched read rows.
+- `ra2 read-c16` falls to 74,996 ops/s with p99 524 µs and mean 209 µs against
+  `dc1 read-c16` at 115,045 ops/s with p99 225 µs and mean 136 µs.
+- The `ra2 read-c16` grant miss ratio is 58.8% (712,712 misses over 1,212,989
+  lookups, 623,312 evictions) against 32.5% in dc1.
+- Lane workers (`wal-live-read-*`) total about 410 s, about 91% of thread CPU,
+  against about 1% in `ra1 read-c16`. `ra2` starts about 5 s before the
+  measurement, so its `thread_cpu` is effectively the measurement window.
+- Writeback is ruled out: block-device writes are 1 to 4 ops/s during every
+  `read-*` row; per-owner `Dirty` is 4 to 12 MB and `Writeback` is 0 at the end
+  of `read-c16`; reads stay at about 380k per 5 s bucket with no ramp.
+- Readahead is not the cause: at 4 KiB, readahead 4096 uses the same device
+  bytes per key (6.16 KB) and half the device ops (0.77 against 1.54 reads per
+  key), with p50 151 against 146 µs (about 5 to 12 µs, consistent with an 8 KiB
+  device read [INFERENCE]). At 1 KiB, readahead 4096 is faster: `ra1 read-c16`
+  reaches 148,816 ops/s with p50/p99 117/149 µs against `dc3` 138,946 ops/s
+  and 120/213 µs.
+
 ## Impact
 
 The plain-versus-batch gap in
 [batched-read-lane-path.md](batched-read-lane-path.md) and the grant thrash in
-[read-grant-thrash.md](read-grant-thrash.md) can include a WAL-age effect. The
+[read-grant-thrash.md](read-grant-thrash.md) can include a WAL-age effect. Case
+2 shows that write rows before a read row alone cause grant thrash, inline
+fallback to the lane workers, and a throughput and p99 loss on plain reads. The
 gap cannot be assigned fully to the lane path until the control rows run.
+Case 1's 24.8% write share is smaller than case 2's 66%; its batched-row share
+remains a hypothesis.
 
 ## Fix
 
@@ -69,7 +100,9 @@ Add control rows and per-phase counter brackets to the harness:
 - Compare a fresh-fill `read-batch-k16-c16` against the post-write
   `read-batch-k16-c16`. A lower miss rate on the fresh fill confirms the
   row-order confound.
-- Use the per-phase `grant_misses`, `grant_evictions` and fallback counters to
+- Compare the same 4 KiB case with readahead 0 after the same write rows, or
+  without the write rows, to isolate the readahead p99 effect. Snapshots of
+  `grant_misses`, `grant_evictions` and `live_inline_fallback_grant` per phase
   attribute grant thrash to each phase.
 
 ## Status
