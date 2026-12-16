@@ -46,11 +46,13 @@ The confound is thus a hypothesis until the A/B rows below run.
 counters increment only in `LiveReadCache`, so they cover the read rows only,
 but they are not bracketed per phase. The per-phase share is unknown.
 
-Case 2 shows the confound directly. Sources: `/tmp/ra2`, case
+Case 2 is consistent with the confound [INFERENCE]. Sources: `/tmp/ra2`, case
 `DRAD-paper-device-ra-dist-4096-pack-r0-179c5c433e44e42fd221` (4 KiB, readahead
 4096, write rows before the reads), against `/tmp/dc1`, case
 `DVCD-paper-device-dist-4096-pack-r0-47d4f027f92858f7985e` (4 KiB, readahead 0,
-no write rows before the reads).
+no write rows before the reads). The two cases differ in both write rows and
+readahead. Readahead alone is ruled out as the main cause by the readahead
+measurements below.
 
 - The four write rows before the reads in ra2 wrote 57,388,682 keys (about
   235 GB). This is 66% of the 87,209,292-key fill if uniform. They add one
@@ -78,11 +80,11 @@ no write rows before the reads).
 The plain-versus-batch gap in
 [batched-read-lane-path.md](batched-read-lane-path.md) and the grant thrash in
 [read-grant-thrash.md](read-grant-thrash.md) can include a WAL-age effect. Case
-2 shows that write rows before a read row alone cause grant thrash, inline
-fallback to the lane workers, and a throughput and p99 loss on plain reads. The
-gap cannot be assigned fully to the lane path until the control rows run.
-Case 1's 24.8% write share is smaller than case 2's 66%; its batched-row share
-remains a hypothesis.
+2 is consistent with write rows before a read row causing grant thrash, inline
+fallback to the lane workers, and a throughput and p99 loss on plain reads
+[INFERENCE; ra2 and dc1 also differ in readahead]. The gap cannot be assigned
+fully to the lane path until the control rows run. Case 1's 24.8% write share is
+smaller than case 2's 66%; its batched-row share remains a hypothesis.
 
 ## Fix
 

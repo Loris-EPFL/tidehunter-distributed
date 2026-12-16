@@ -66,10 +66,13 @@ writes, and all batched read rows ran after. Grant thrash plus phase-order
 contribution is a hypothesis until the A/B row in
 [read-row-order-confound.md](read-row-order-confound.md) runs.
 
-A second case shows the mechanism directly. Sources: `/tmp/ra2`, case
-`DRAD-paper-device-ra-dist-4096-pack-r0-179c5c433e44e42fd221` (4 KiB, readahead
-4096), against `/tmp/dc1`, case
-`DVCD-paper-device-dist-4096-pack-r0-47d4f027f92858f7985e` (4 KiB, readahead 0).
+A second case is consistent with this mechanism [INFERENCE]. Sources: `/tmp/ra2`,
+case `DRAD-paper-device-ra-dist-4096-pack-r0-179c5c433e44e42fd221` (4 KiB,
+readahead 4096, write rows before the reads), against `/tmp/dc1`, case
+`DVCD-paper-device-dist-4096-pack-r0-47d4f027f92858f7985e` (4 KiB, readahead 0,
+no write rows before the reads). The two cases differ in both write rows and
+readahead, so the numbers below do not isolate one cause. Readahead itself is
+ruled out as the main cause by its own measurements in the list below.
 
 - The four write rows before the reads in ra2 wrote 57,388,682 keys (about
   235 GB). This is 66% of the 87,209,292-key fill if uniform. The write rows
@@ -109,8 +112,8 @@ about 40% to 50% is [INFERENCE] from the mean, p99 and CPU.
 
 Each miss does a synchronous control RPC under the lane client lock, creates a
 new ring and drops the old ring. Each `NoCapacity` stops the read until another
-read completes. Coordinator CPU per key rises to 48.9 µs to 77.7 µs against
-17.6 µs for batched reads (see
+read completes. Coordinator CPU per key rises to 48.9 µs to 77.7 µs for batched reads against
+17.6 µs for plain reads (see
 [batched-read-lane-path.md](batched-read-lane-path.md)). Plain reads also fall
 off the inline path when active values span more than 8 files per owner. In
 `ra2 read-c16` the mean and p99 rise to 209 µs and 524 µs against 136 µs and
@@ -121,7 +124,7 @@ the grant count to 16 would exceed `read_memory_allowance_bytes`.
 
 Approved decision 1:
 
-- One grant per (lane, owner subsystem) covers all WAL namespaces of that owner.
+- A subsystem grant covers all WAL namespaces of that owner subsystem.
 - Use one ring and one in-flight buffer budget per (lane, owner), shared by all
   subsystem grants of that lane. This is the SPDK poll-group pattern
   (https://spdk.io/doc/nvme_8h.html). The ring stays private to one lane. One

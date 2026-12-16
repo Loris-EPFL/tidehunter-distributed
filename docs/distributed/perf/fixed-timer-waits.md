@@ -61,8 +61,6 @@ Approved decisions 4 and 5:
 - R3: an inline caller that finds the lane token busy hands its read to the
   lane at once, with no timed park.
 
-Adaptive seal stays off (`work_conserving`, `max_wait_us=0`).
-
 ## Verification
 
 - W4: a publication-backlog write row (maximise `max_publication_queue_depth`
