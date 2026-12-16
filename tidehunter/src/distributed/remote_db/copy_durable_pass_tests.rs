@@ -759,8 +759,9 @@ fn a_failed_owner_persist_of_the_copies_never_re_points_the_index() {
     );
     // The pass must not have ended as the retryable deferral. Its first
     // failure is one of the owner-terminal classes: the cut's failed class
-    // (the pass was in its copy wait) or the owner's Poisoned verdict (the
-    // copy write saw it first). Which thread records first is a race; both
+    // (the pass was in its copy wait), the owner's Poisoned verdict, or the
+    // leased adoption's failed durability frontier (a write worker observed
+    // the poisoned owner first). Which thread records first is a race; all
     // are fail-stop.
     assert_eq!(
         db.remote_for_test().relocation_copy_deferrals(),
@@ -772,7 +773,9 @@ fn a_failed_owner_persist_of_the_copies_never_re_points_the_index() {
         .get()
         .expect("the pass records its first failure");
     assert!(
-        failure.contains("durable cut failed") || failure.contains("Poisoned"),
+        failure.contains("durable cut failed")
+            || failure.contains("Poisoned")
+            || failure.contains("durability frontier failed"),
         "the pass ended on an owner-terminal class, not on the copy wait's bound: {failure}"
     );
     assert_eq!(
