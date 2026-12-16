@@ -127,6 +127,21 @@ class CheckoutAdmissionTest(unittest.TestCase):
             with self.subTest(family=family), self.assertRaisesRegex(ValueError, family):
                 prepare.admit_rocky9_abi(bad)
 
+    def test_sui_tool_abi_checks_elf_identity(self):
+        identity = {'needed': ['libc.so.6'],
+                    'version_requirements': {'GLIBC': ['2.34'], 'GLIBCXX': [],
+                                             'CXXABI': [], 'OPENSSL': []}}
+        with tempfile.TemporaryDirectory() as directory:
+            tool = Path(directory) / 'sui-tool'
+            tool.write_bytes(b'elf')
+            with patch.object(prepare.cloud_package, 'elf_identity',
+                              return_value=identity) as elf, \
+                 patch.object(prepare.cloud_package, 'abi_requirements',
+                              return_value={'version_requirements': identity['version_requirements']}) as abi:
+                prepare.admit_sui_tool_abi(tool)
+            elf.assert_called_once_with(tool.resolve(), provider='gcp')
+            abi.assert_called_once_with([identity])
+
 class BuildContainerOwnershipTest(unittest.TestCase):
     def inspect_result(self, owner):
         container = {'Id': 'a' * 64, 'Name': '/owned',
