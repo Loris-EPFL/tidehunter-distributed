@@ -14,6 +14,7 @@ fn inbox<'a>(state: &'a State, receiver: mpsc::Receiver<LiveLaneCommand>) -> Lan
         evictions: Vec::new(),
         done: Vec::new(),
         disconnected: false,
+        release_pin: false,
     }
 }
 

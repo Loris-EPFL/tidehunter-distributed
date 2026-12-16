@@ -33,6 +33,7 @@ impl State {
             serving_generation: Arc::new(AtomicU64::new(1)),
             live_drains: AtomicUsize::new(0),
             live_unreleased: Mutex::new(Vec::new()),
+            live_pool: Mutex::new(None),
             stopped: AtomicBool::new(false),
             admission: super::admission::Admission::new(owners),
             admission_paused: AtomicBool::new(false),

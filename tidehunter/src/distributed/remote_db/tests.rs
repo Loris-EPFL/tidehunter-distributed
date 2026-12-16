@@ -169,9 +169,7 @@ fn read_lanes_default_to_parallelism_and_validate_bounds() {
     // covers every lane so that this test covers the count bounds only.
     config.read_memory_allowance_bytes = usize::MAX;
     config.read_pins_per_lane = 1;
-    let pin_budget = crate::distributed::nvmeof::live_storage::LIVE_PIN_CAPACITY
-        - crate::distributed::nvmeof::live_storage::NON_LANE_LIVE_PIN_RESERVE;
-    for lanes in [1, pin_budget] {
+    for lanes in [1, 1024] {
         config.read_lanes = Some(lanes);
         assert_eq!(
             config.effective_read_lanes(),
@@ -180,15 +178,6 @@ fn read_lanes_default_to_parallelism_and_validate_bounds() {
         );
         config.validate().unwrap();
     }
-    config.read_lanes = Some(pin_budget + 1);
-    let error = config
-        .validate()
-        .expect_err("a lane count that leaves no non-lane pin reserve must be refused")
-        .to_string();
-    assert!(
-        error.contains("live-pin reserve") && error.contains(&pin_budget.to_string()),
-        "{error}"
-    );
     for lanes in [0, 1025] {
         config.read_lanes = Some(lanes);
         assert!(config.validate().is_err());
@@ -196,42 +185,16 @@ fn read_lanes_default_to_parallelism_and_validate_bounds() {
 }
 
 #[test]
-fn read_lane_pin_table_leaves_non_lane_reserve_below_owner_cap() {
+fn owner_live_pin_capacity_leaves_non_lane_reserve_below_owner_cap() {
     let fixture = Fixture::new();
-    let mut config = fixture.config.clone();
-    config.read_lanes = Some(16);
-    config.read_pins_per_lane = 64;
-    let effective = config.effective_read_pins_per_lane();
+    let config = fixture.config.clone();
     assert_eq!(
-        effective,
-        (crate::distributed::nvmeof::live_storage::LIVE_PIN_CAPACITY
-            - crate::distributed::nvmeof::live_storage::NON_LANE_LIVE_PIN_RESERVE)
-            / 16,
-        "the default per-lane request is capped by the reserve"
-    );
-    assert_eq!(
-        16 * effective + crate::distributed::nvmeof::live_storage::NON_LANE_LIVE_PIN_RESERVE,
-        crate::distributed::nvmeof::live_storage::LIVE_PIN_CAPACITY,
-        "lane pins plus the explicit reserve fill the owner cap"
+        config.owner_live_pin_capacity(),
+        crate::distributed::nvmeof::live_storage::LIVE_PIN_CAPACITY
+            - crate::distributed::nvmeof::live_storage::NON_LANE_LIVE_PIN_RESERVE,
+        "the shared owner pin set counts distinct files below the owner cap"
     );
     config.validate().unwrap();
-    config.read_lanes = Some(
-        crate::distributed::nvmeof::live_storage::LIVE_PIN_CAPACITY
-            - crate::distributed::nvmeof::live_storage::NON_LANE_LIVE_PIN_RESERVE
-            + 1,
-    );
-    config.read_pins_per_lane = 1;
-    let error = config
-        .validate()
-        .expect_err("lanes without one pin each below the reserve must fail")
-        .to_string();
-    assert!(
-        error.contains("owner live-pin cap")
-            && error.contains(
-                &crate::distributed::nvmeof::live_storage::NON_LANE_LIVE_PIN_RESERVE.to_string()
-            ),
-        "{error}"
-    );
 }
 
 #[test]
@@ -374,8 +337,9 @@ fn owner_connection_budget_covers_the_automatic_lane_cap() {
     assert_eq!(
         auto,
         2 * (RemoteDatabaseConfig::MAX_AUTO_READ_LANES
-            + RemoteDatabaseConfig::NON_READ_CONNECTIONS),
-        "an automatic coordinator must fit two session sets"
+            + RemoteDatabaseConfig::NON_READ_CONNECTIONS
+            + 1),
+        "an automatic coordinator must fit two session sets plus the owner pin-control session"
     );
     assert_eq!(
         RemoteDatabaseConfig::generated_owner_connection_limit(Some(
@@ -387,15 +351,15 @@ fn owner_connection_budget_covers_the_automatic_lane_cap() {
     );
     assert_eq!(
         RemoteDatabaseConfig::generated_owner_connection_limit(Some(1)).unwrap(),
-        2 * (1 + RemoteDatabaseConfig::NON_READ_CONNECTIONS),
-        "one lane still owns both session sets"
+        2 * (1 + RemoteDatabaseConfig::NON_READ_CONNECTIONS + 1),
+        "one lane still owns both session sets plus the pin-control session"
     );
     assert!(
-        RemoteDatabaseConfig::generated_owner_connection_limit(Some(125)).is_ok(),
-        "125 lanes keep two session sets within the owner ceiling"
+        RemoteDatabaseConfig::generated_owner_connection_limit(Some(124)).is_ok(),
+        "124 lanes keep two session sets plus the pin session within the owner ceiling"
     );
-    let error = RemoteDatabaseConfig::generated_owner_connection_limit(Some(126))
-        .expect_err("126 lanes exceed the owner max_connections ceiling")
+    let error = RemoteDatabaseConfig::generated_owner_connection_limit(Some(125))
+        .expect_err("125 lanes exceed the owner max_connections ceiling")
         .to_string();
     assert!(error.contains("ceiling 256"), "{error}");
 }
@@ -411,9 +375,10 @@ fn read_lane_memory_charge_refuses_an_oversized_lane_count() {
     let owners = config.endpoints.len();
     let grant_meta = crate::distributed::tcp::live_read::LIVE_READ_GRANT_METADATA_BYTES;
     let pin_meta = crate::distributed::tcp::live_read::LIVE_READ_PIN_METADATA_BYTES;
-    let meta = config.read_grants_per_lane * grant_meta + config.read_pins_per_lane * pin_meta;
+    let meta = config.read_grants_per_lane * grant_meta;
     let lane_bytes = config.live_nvme.max_inflight_bytes + meta;
-    let need = 2 * owners * lane_bytes + config.max_pending_read_bytes;
+    let owner_pin_bytes = config.owner_live_pin_capacity() * pin_meta;
+    let need = 2 * owners * lane_bytes + owners * owner_pin_bytes + config.max_pending_read_bytes;
     config.read_memory_allowance_bytes = need;
     assert!(
         config.validate().is_ok(),
@@ -451,7 +416,8 @@ fn read_lane_memory_charge_refuses_an_oversized_lane_count() {
     config.read_lanes = Some(2);
     config.live_nvme.queue_geometry.poll_queues = 2;
     let polled_lane = 2 * config.live_nvme.max_inflight_bytes + meta;
-    let polled_need = 2 * owners * polled_lane + config.max_pending_read_bytes;
+    let polled_need =
+        2 * owners * polled_lane + owners * owner_pin_bytes + config.max_pending_read_bytes;
     config.read_memory_allowance_bytes = polled_need;
     assert!(
         config.validate().is_ok(),
@@ -478,7 +444,11 @@ fn campaign_lanes8_five_owner_cell_fits_its_planned_allowance() {
     config.read_lanes = Some(8);
     let planned = 5 * 1024 * 1024 * 1024_u64 + 64 * 1024 * 1024;
     assert_eq!(config.endpoints.len(), 5, "the perf cell has five owners");
-    let need = (8 * 5 * config.read_lane_bytes() + config.max_pending_read_bytes) as u64;
+    let owner_pin_bytes = config.owner_live_pin_capacity()
+        * crate::distributed::tcp::live_read::LIVE_READ_PIN_METADATA_BYTES;
+    let need = (8 * 5 * config.read_lane_bytes()
+        + 5 * owner_pin_bytes
+        + config.max_pending_read_bytes) as u64;
     assert!(
         need < planned,
         "shared rings make the reviewed cell fit well inside its planned allowance"

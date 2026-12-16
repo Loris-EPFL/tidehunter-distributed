@@ -232,6 +232,8 @@ fn an_open_live_exports_deadline_does_not_quarantine_the_subsystem() {
         submitted_at: None,
         last_cqe: None,
         waiting_pool: false,
+        waiting_pins: false,
+        open_controller_loss: false,
         connect_since: None,
     };
     let error = match lane.cache.open_permanent(

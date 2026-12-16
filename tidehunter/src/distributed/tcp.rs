@@ -585,6 +585,12 @@ pub(crate) fn namespace_open_error(error: std::io::Error) -> TcpError {
             format!("live namespace lost its controller: {error}"),
         );
     }
+    if error.kind() == std::io::ErrorKind::TimedOut {
+        return TcpError::with_kind(
+            error.kind(),
+            format!("live namespace open timed out: {error}"),
+        );
+    }
     TcpError::component(error)
 }
 impl From<&str> for WireError {

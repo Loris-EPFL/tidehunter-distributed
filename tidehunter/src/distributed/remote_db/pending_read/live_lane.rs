@@ -81,6 +81,7 @@ struct LaneInbox<'a> {
     evictions: Vec<Arc<RetirementEviction>>,
     done: Vec<LiveReadDone>,
     disconnected: bool,
+    release_pin: bool,
 }
 impl LaneInbox<'_> {
     fn intake(&mut self, command: LiveLaneCommand) {
@@ -102,6 +103,7 @@ impl LaneInbox<'_> {
             // A stop wake carries nothing: the loop rechecks the authority
             // state before it waits again.
             LiveLaneCommand::Wake => {}
+            LiveLaneCommand::ReleasePin => self.release_pin = true,
         }
     }
     /// Take what is already queued without waiting; at most one channel's worth.
@@ -186,7 +188,10 @@ impl LaneInbox<'_> {
                     .state
                     .note_read_retries(request.flight.node, finished.retries);
             }
-            let slot = request.publish_completion(finished.result.map_err(super::transport_error));
+            let slot = request.publish_completion(
+                finished.result.map_err(super::transport_error),
+                finished.open_controller_loss,
+            );
             self.state.retire_flight(slot, &mut signals);
         }
         self.state.notify_completion_batch(signals);
@@ -198,12 +203,12 @@ impl LaneInbox<'_> {
         let mut signals = SmallVec::new();
         let mut completed = 0u64;
         for (_, request) in self.flying.drain() {
-            let slot = request.publish_completion(Err(LocalDbError::new(message)));
+            let slot = request.publish_completion(Err(LocalDbError::new(message)), false);
             state.retire_flight(slot, &mut signals);
             completed += 1;
         }
         for request in self.waiting.drain(..) {
-            let slot = request.publish_completion(Err(LocalDbError::new(message)));
+            let slot = request.publish_completion(Err(LocalDbError::new(message)), false);
             state.retire_flight(slot, &mut signals);
             completed += 1;
         }
@@ -220,7 +225,7 @@ impl LaneInbox<'_> {
         let mut signals = SmallVec::new();
         let mut completed = 0u64;
         for request in self.waiting.drain(..) {
-            let slot = request.publish_completion(Err(LocalDbError::new(message)));
+            let slot = request.publish_completion(Err(LocalDbError::new(message)), false);
             state.retire_flight(slot, &mut signals);
             completed += 1;
         }
@@ -334,6 +339,7 @@ pub(super) fn run(
         evictions: Vec::new(),
         done: Vec::new(),
         disconnected: false,
+        release_pin: false,
     };
     #[cfg(test)]
     let node = lane.driver.lock().node;
@@ -466,6 +472,9 @@ pub(super) fn run(
                 break 'lane;
             };
             inbox.drain_channel(max_requests);
+            if std::mem::take(&mut inbox.release_pin) || cache.owner_pins().take_release_request() {
+                cache.release_one_idle_slot(None);
+            }
             #[cfg(test)]
             {
                 if !inbox.drains.is_empty() {
@@ -524,9 +533,6 @@ pub(super) fn run(
                         request.positions = live.positions;
                         inbox.waiting.push_front(request);
                         break;
-                    }
-                    Err(LiveReadSubmitError::Failed(error)) => {
-                        request.complete_nvme(Err(super::transport_error(error)));
                     }
                 }
             }
