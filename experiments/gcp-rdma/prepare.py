@@ -260,6 +260,9 @@ def prepare(engine, output, revision, fabric, deadline_seconds, spec_path=None, 
               built['valkey_rdma']['benchmark_elf']] if valkey_source else []) +
             ([built['admission_options']['binary']] if admission_options else []) +
             ([built['paper_client']['binary']] if paper_client else [])))
+    if sui_tool is not None:
+        admit_rocky9_abi(cloud_package.abi_requirements(
+            [Path(sui_tool).resolve(strict=True)]))
     package = output / 'package'
     cloud_package.stage(engine, snapshot, build, fdb, package,
                         valkey_source=valkey_source, nvmet_fix_prefix=nvmet_fix_prefix,

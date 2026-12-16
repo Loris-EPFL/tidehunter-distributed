@@ -1,0 +1,187 @@
+key_spaces:
+- inner:
+    id: 0
+    name: checkpoint_content
+    key_indexing: !Fixed 32
+    mutexes: 1024
+    key_type: !Uniform
+      cells_per_mutex: 1
+    config:
+      disable_unload: false
+      max_dirty_keys: null
+      l0_max_entries: null
+      bloom_filter: null
+      value_cache_size: 0
+      index_format: Header
+      unloaded_iterator: true
+    destroyed: false
+- inner:
+    id: 1
+    name: checkpoint_sequence_by_contents_digest
+    key_indexing: !Fixed 32
+    mutexes: 1024
+    key_type: !Uniform
+      cells_per_mutex: 1
+    config:
+      disable_unload: false
+      max_dirty_keys: null
+      l0_max_entries: null
+      bloom_filter: null
+      value_cache_size: 0
+      index_format: Header
+      unloaded_iterator: true
+    destroyed: false
+- inner:
+    id: 2
+    name: full_checkpoint_content
+    key_indexing: !Fixed 8
+    mutexes: 1024
+    key_type: !PrefixedUniform
+      prefix_len_bytes: 6
+      cluster_bits: 0
+      reset_mask: 255
+    config:
+      disable_unload: false
+      max_dirty_keys: 16384
+      l0_max_entries: null
+      bloom_filter: null
+      value_cache_size: 1000
+      index_format: Header
+      unloaded_iterator: true
+    destroyed: false
+- inner:
+    id: 3
+    name: certified_checkpoints
+    key_indexing: !Fixed 8
+    mutexes: 1024
+    key_type: !PrefixedUniform
+      prefix_len_bytes: 6
+      cluster_bits: 0
+      reset_mask: 255
+    config:
+      disable_unload: false
+      max_dirty_keys: 16384
+      l0_max_entries: null
+      bloom_filter: null
+      value_cache_size: 1000
+      index_format: Header
+      unloaded_iterator: true
+    destroyed: false
+- inner:
+    id: 4
+    name: checkpoint_by_digest
+    key_indexing: !Fixed 32
+    mutexes: 1024
+    key_type: !Uniform
+      cells_per_mutex: 1
+    config:
+      disable_unload: false
+      max_dirty_keys: null
+      l0_max_entries: null
+      bloom_filter: null
+      value_cache_size: 100
+      index_format: Header
+      unloaded_iterator: true
+    destroyed: false
+- inner:
+    id: 5
+    name: locally_computed_checkpoints
+    key_indexing: !Fixed 8
+    mutexes: 1024
+    key_type: !PrefixedUniform
+      prefix_len_bytes: 6
+      cluster_bits: 0
+      reset_mask: 255
+    config:
+      disable_unload: false
+      max_dirty_keys: 16384
+      l0_max_entries: null
+      bloom_filter: null
+      value_cache_size: 1000
+      index_format: Header
+      unloaded_iterator: true
+    destroyed: false
+- inner:
+    id: 6
+    name: epoch_last_checkpoint_map
+    key_indexing: !Fixed 8
+    mutexes: 1024
+    key_type: !PrefixedUniform
+      prefix_len_bytes: 6
+      cluster_bits: 0
+      reset_mask: 255
+    config:
+      disable_unload: false
+      max_dirty_keys: 16384
+      l0_max_entries: null
+      bloom_filter: null
+      value_cache_size: 1000
+      index_format: Header
+      unloaded_iterator: true
+    destroyed: false
+- inner:
+    id: 7
+    name: watermarks
+    key_indexing: !Fixed 4
+    mutexes: 1
+    key_type: !Uniform
+      cells_per_mutex: 1
+    config:
+      disable_unload: true
+      max_dirty_keys: null
+      l0_max_entries: null
+      bloom_filter: null
+      value_cache_size: 10
+      index_format: Header
+      unloaded_iterator: true
+    destroyed: false
+- inner:
+    id: 8
+    name: transaction_fork_detected_v2
+    key_indexing: !Fixed 1
+    mutexes: 1
+    key_type: !Uniform
+      cells_per_mutex: 1
+    config:
+      disable_unload: true
+      max_dirty_keys: null
+      l0_max_entries: null
+      bloom_filter: null
+      value_cache_size: 10
+      index_format: Header
+      unloaded_iterator: true
+    destroyed: false
+- inner:
+    id: 9
+    name: full_checkpoint_content_v2
+    key_indexing: !Fixed 8
+    mutexes: 1024
+    key_type: !PrefixedUniform
+      prefix_len_bytes: 6
+      cluster_bits: 0
+      reset_mask: 255
+    config:
+      disable_unload: false
+      max_dirty_keys: 16384
+      l0_max_entries: null
+      bloom_filter: null
+      value_cache_size: 1000
+      index_format: Header
+      unloaded_iterator: true
+    destroyed: false
+- inner:
+    id: 10
+    name: checkpoint_fork_detected
+    key_indexing: !Fixed 1
+    mutexes: 1
+    key_type: !Uniform
+      cells_per_mutex: 1
+    config:
+      disable_unload: true
+      max_dirty_keys: null
+      l0_max_entries: null
+      bloom_filter: null
+      value_cache_size: 10
+      index_format: Header
+      unloaded_iterator: true
+    destroyed: false

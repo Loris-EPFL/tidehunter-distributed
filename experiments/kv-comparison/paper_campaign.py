@@ -807,6 +807,7 @@ READ_COUNTER_METRICS = {
 WRITE_STALL_RAW_KEYS = (
     "leased_packed_page_deferrals", "leased_packed_page_deferral_ns",
     "leased_packed_page_overlap_waits", "leased_packed_page_overlap_wait_ns",
+    "leased_write_ns", "leased_write_samples",
 )
 READ_INLINE_FALLBACK_REASONS = (
     "drain", "busy", "ring", "grant", "credit", "paused", "coalesced",
@@ -2637,6 +2638,7 @@ PARALLEL_REPORT_COLUMNS = (
     "leased_packed_page_deferrals", "leased_packed_page_deferral_ns",
     "leased_packed_page_overlap_waits",
     "leased_packed_page_overlap_wait_ns",
+    "leased_write_ns", "leased_write_samples",
     "read_inline_fallbacks", *READ_INLINE_FALLBACK_FIELDS)
 
 
@@ -2894,6 +2896,8 @@ def _paper_phase_rows(result, spec, job):
                 phase.get("leased_packed_page_overlap_waits"),
             "leased_packed_page_overlap_wait_ns":
                 phase.get("leased_packed_page_overlap_wait_ns"),
+            "leased_write_ns": phase.get("leased_write_ns"),
+            "leased_write_samples": phase.get("leased_write_samples"),
             "read_inline_fallbacks": phase.get("read_inline_fallbacks"),
             **{field: phase.get(field) for field in READ_INLINE_FALLBACK_FIELDS},
             "status": "completed",

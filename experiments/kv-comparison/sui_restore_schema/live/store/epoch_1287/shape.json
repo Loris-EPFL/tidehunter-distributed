@@ -1,0 +1,740 @@
+{
+  "key_spaces": [
+    {
+      "inner": {
+        "id": 0,
+        "name": "owned_object_locked_transactions",
+        "key_indexing": "Hash",
+        "mutexes": 8192,
+        "key_type": {
+          "Uniform": {
+            "cells_per_mutex": 1
+          }
+        },
+        "config": {
+          "disable_unload": false,
+          "max_dirty_keys": null,
+          "l0_max_entries": null,
+          "bloom_filter": {
+            "rate": 0.001,
+            "count": 32000
+          },
+          "value_cache_size": 0,
+          "index_format": "Header",
+          "unloaded_iterator": true
+        },
+        "destroyed": false
+      }
+    },
+    {
+      "inner": {
+        "id": 1,
+        "name": "effects_signatures",
+        "key_indexing": {
+          "Reduction": [
+            32,
+            {
+              "start": 0,
+              "end": 16
+            }
+          ]
+        },
+        "mutexes": 1024,
+        "key_type": {
+          "Uniform": {
+            "cells_per_mutex": 1
+          }
+        },
+        "config": {
+          "disable_unload": false,
+          "max_dirty_keys": null,
+          "l0_max_entries": null,
+          "bloom_filter": {
+            "rate": 0.001,
+            "count": 32000
+          },
+          "value_cache_size": 1000,
+          "index_format": "Header",
+          "unloaded_iterator": true
+        },
+        "destroyed": false
+      }
+    },
+    {
+      "inner": {
+        "id": 2,
+        "name": "signed_effects_digests",
+        "key_indexing": {
+          "Reduction": [
+            32,
+            {
+              "start": 0,
+              "end": 16
+            }
+          ]
+        },
+        "mutexes": 1024,
+        "key_type": {
+          "Uniform": {
+            "cells_per_mutex": 1
+          }
+        },
+        "config": {
+          "disable_unload": false,
+          "max_dirty_keys": null,
+          "l0_max_entries": null,
+          "bloom_filter": {
+            "rate": 0.001,
+            "count": 32000
+          },
+          "value_cache_size": 0,
+          "index_format": "Header",
+          "unloaded_iterator": true
+        },
+        "destroyed": false
+      }
+    },
+    {
+      "inner": {
+        "id": 3,
+        "name": "next_shared_object_versions_v2",
+        "key_indexing": {
+          "Fixed": 40
+        },
+        "mutexes": 1024,
+        "key_type": {
+          "Uniform": {
+            "cells_per_mutex": 1
+          }
+        },
+        "config": {
+          "disable_unload": false,
+          "max_dirty_keys": null,
+          "l0_max_entries": null,
+          "bloom_filter": null,
+          "value_cache_size": 1000,
+          "index_format": "Header",
+          "unloaded_iterator": true
+        },
+        "destroyed": false
+      }
+    },
+    {
+      "inner": {
+        "id": 4,
+        "name": "consensus_message_processed",
+        "key_indexing": "Hash",
+        "mutexes": 8192,
+        "key_type": {
+          "Uniform": {
+            "cells_per_mutex": 1
+          }
+        },
+        "config": {
+          "disable_unload": false,
+          "max_dirty_keys": null,
+          "l0_max_entries": null,
+          "bloom_filter": {
+            "rate": 0.001,
+            "count": 32000
+          },
+          "value_cache_size": 0,
+          "index_format": "Header",
+          "unloaded_iterator": true
+        },
+        "destroyed": false
+      }
+    },
+    {
+      "inner": {
+        "id": 5,
+        "name": "last_consensus_stats_v2",
+        "key_indexing": {
+          "Fixed": 8
+        },
+        "mutexes": 1,
+        "key_type": {
+          "Uniform": {
+            "cells_per_mutex": 1
+          }
+        },
+        "config": {
+          "disable_unload": false,
+          "max_dirty_keys": null,
+          "l0_max_entries": null,
+          "bloom_filter": null,
+          "value_cache_size": 0,
+          "index_format": "Header",
+          "unloaded_iterator": true
+        },
+        "destroyed": false
+      }
+    },
+    {
+      "inner": {
+        "id": 6,
+        "name": "reconfig_state",
+        "key_indexing": {
+          "Fixed": 8
+        },
+        "mutexes": 1,
+        "key_type": {
+          "Uniform": {
+            "cells_per_mutex": 1
+          }
+        },
+        "config": {
+          "disable_unload": false,
+          "max_dirty_keys": null,
+          "l0_max_entries": null,
+          "bloom_filter": null,
+          "value_cache_size": 0,
+          "index_format": "Header",
+          "unloaded_iterator": true
+        },
+        "destroyed": false
+      }
+    },
+    {
+      "inner": {
+        "id": 7,
+        "name": "end_of_publish",
+        "key_indexing": {
+          "Fixed": 104
+        },
+        "mutexes": 1,
+        "key_type": {
+          "Uniform": {
+            "cells_per_mutex": 1
+          }
+        },
+        "config": {
+          "disable_unload": false,
+          "max_dirty_keys": null,
+          "l0_max_entries": null,
+          "bloom_filter": null,
+          "value_cache_size": 0,
+          "index_format": "Header",
+          "unloaded_iterator": true
+        },
+        "destroyed": false
+      }
+    },
+    {
+      "inner": {
+        "id": 8,
+        "name": "transaction_key_to_digest",
+        "key_indexing": "Hash",
+        "mutexes": 1024,
+        "key_type": {
+          "Uniform": {
+            "cells_per_mutex": 1
+          }
+        },
+        "config": {
+          "disable_unload": false,
+          "max_dirty_keys": null,
+          "l0_max_entries": null,
+          "bloom_filter": null,
+          "value_cache_size": 0,
+          "index_format": "Header",
+          "unloaded_iterator": true
+        },
+        "destroyed": false
+      }
+    },
+    {
+      "inner": {
+        "id": 9,
+        "name": "builder_checkpoint_summary_v2",
+        "key_indexing": {
+          "Fixed": 8
+        },
+        "mutexes": 1024,
+        "key_type": {
+          "PrefixedUniform": {
+            "prefix_len_bytes": 7,
+            "cluster_bits": 4,
+            "reset_mask": 240
+          }
+        },
+        "config": {
+          "disable_unload": true,
+          "max_dirty_keys": null,
+          "l0_max_entries": null,
+          "bloom_filter": null,
+          "value_cache_size": 1000,
+          "index_format": "Header",
+          "unloaded_iterator": true
+        },
+        "destroyed": false
+      }
+    },
+    {
+      "inner": {
+        "id": 10,
+        "name": "state_hash_by_checkpoint",
+        "key_indexing": {
+          "Fixed": 8
+        },
+        "mutexes": 1024,
+        "key_type": {
+          "PrefixedUniform": {
+            "prefix_len_bytes": 7,
+            "cluster_bits": 4,
+            "reset_mask": 240
+          }
+        },
+        "config": {
+          "disable_unload": false,
+          "max_dirty_keys": null,
+          "l0_max_entries": null,
+          "bloom_filter": {
+            "rate": 0.001,
+            "count": 32000
+          },
+          "value_cache_size": 0,
+          "index_format": "Header",
+          "unloaded_iterator": true
+        },
+        "destroyed": false
+      }
+    },
+    {
+      "inner": {
+        "id": 11,
+        "name": "running_root_accumulators",
+        "key_indexing": {
+          "Fixed": 8
+        },
+        "mutexes": 1024,
+        "key_type": {
+          "PrefixedUniform": {
+            "prefix_len_bytes": 7,
+            "cluster_bits": 4,
+            "reset_mask": 240
+          }
+        },
+        "config": {
+          "disable_unload": false,
+          "max_dirty_keys": null,
+          "l0_max_entries": null,
+          "bloom_filter": {
+            "rate": 0.001,
+            "count": 32000
+          },
+          "value_cache_size": 0,
+          "index_format": "Header",
+          "unloaded_iterator": true
+        },
+        "destroyed": false
+      }
+    },
+    {
+      "inner": {
+        "id": 12,
+        "name": "authority_capabilities_v2",
+        "key_indexing": {
+          "Fixed": 104
+        },
+        "mutexes": 1,
+        "key_type": {
+          "Uniform": {
+            "cells_per_mutex": 1
+          }
+        },
+        "config": {
+          "disable_unload": false,
+          "max_dirty_keys": null,
+          "l0_max_entries": null,
+          "bloom_filter": null,
+          "value_cache_size": 0,
+          "index_format": "Header",
+          "unloaded_iterator": true
+        },
+        "destroyed": false
+      }
+    },
+    {
+      "inner": {
+        "id": 13,
+        "name": "override_protocol_upgrade_buffer_stake",
+        "key_indexing": {
+          "Fixed": 8
+        },
+        "mutexes": 1,
+        "key_type": {
+          "Uniform": {
+            "cells_per_mutex": 1
+          }
+        },
+        "config": {
+          "disable_unload": false,
+          "max_dirty_keys": null,
+          "l0_max_entries": null,
+          "bloom_filter": null,
+          "value_cache_size": 0,
+          "index_format": "Header",
+          "unloaded_iterator": true
+        },
+        "destroyed": false
+      }
+    },
+    {
+      "inner": {
+        "id": 14,
+        "name": "executed_transactions_to_checkpoint",
+        "key_indexing": {
+          "Reduction": [
+            32,
+            {
+              "start": 0,
+              "end": 16
+            }
+          ]
+        },
+        "mutexes": 4096,
+        "key_type": {
+          "Uniform": {
+            "cells_per_mutex": 1
+          }
+        },
+        "config": {
+          "disable_unload": false,
+          "max_dirty_keys": null,
+          "l0_max_entries": null,
+          "bloom_filter": {
+            "rate": 0.001,
+            "count": 32000
+          },
+          "value_cache_size": 1000,
+          "index_format": "Header",
+          "unloaded_iterator": true
+        },
+        "destroyed": false
+      }
+    },
+    {
+      "inner": {
+        "id": 15,
+        "name": "pending_jwks",
+        "key_indexing": "VariableLength",
+        "mutexes": 1,
+        "key_type": {
+          "Uniform": {
+            "cells_per_mutex": 1
+          }
+        },
+        "config": {
+          "disable_unload": false,
+          "max_dirty_keys": null,
+          "l0_max_entries": null,
+          "bloom_filter": null,
+          "value_cache_size": 0,
+          "index_format": "Header",
+          "unloaded_iterator": true
+        },
+        "destroyed": false
+      }
+    },
+    {
+      "inner": {
+        "id": 16,
+        "name": "active_jwks",
+        "key_indexing": "VariableLength",
+        "mutexes": 1,
+        "key_type": {
+          "Uniform": {
+            "cells_per_mutex": 1
+          }
+        },
+        "config": {
+          "disable_unload": false,
+          "max_dirty_keys": null,
+          "l0_max_entries": null,
+          "bloom_filter": null,
+          "value_cache_size": 0,
+          "index_format": "Header",
+          "unloaded_iterator": true
+        },
+        "destroyed": false
+      }
+    },
+    {
+      "inner": {
+        "id": 17,
+        "name": "dkg_processed_messages_v2",
+        "key_indexing": {
+          "Fixed": 2
+        },
+        "mutexes": 1,
+        "key_type": {
+          "Uniform": {
+            "cells_per_mutex": 1
+          }
+        },
+        "config": {
+          "disable_unload": false,
+          "max_dirty_keys": null,
+          "l0_max_entries": null,
+          "bloom_filter": null,
+          "value_cache_size": 0,
+          "index_format": "Header",
+          "unloaded_iterator": true
+        },
+        "destroyed": false
+      }
+    },
+    {
+      "inner": {
+        "id": 18,
+        "name": "dkg_used_messages_v2",
+        "key_indexing": {
+          "Fixed": 8
+        },
+        "mutexes": 1,
+        "key_type": {
+          "Uniform": {
+            "cells_per_mutex": 1
+          }
+        },
+        "config": {
+          "disable_unload": false,
+          "max_dirty_keys": null,
+          "l0_max_entries": null,
+          "bloom_filter": null,
+          "value_cache_size": 0,
+          "index_format": "Header",
+          "unloaded_iterator": true
+        },
+        "destroyed": false
+      }
+    },
+    {
+      "inner": {
+        "id": 19,
+        "name": "dkg_confirmations_v2",
+        "key_indexing": {
+          "Fixed": 2
+        },
+        "mutexes": 1,
+        "key_type": {
+          "Uniform": {
+            "cells_per_mutex": 1
+          }
+        },
+        "config": {
+          "disable_unload": false,
+          "max_dirty_keys": null,
+          "l0_max_entries": null,
+          "bloom_filter": null,
+          "value_cache_size": 0,
+          "index_format": "Header",
+          "unloaded_iterator": true
+        },
+        "destroyed": false
+      }
+    },
+    {
+      "inner": {
+        "id": 20,
+        "name": "randomness_next_round",
+        "key_indexing": {
+          "Fixed": 8
+        },
+        "mutexes": 1,
+        "key_type": {
+          "Uniform": {
+            "cells_per_mutex": 1
+          }
+        },
+        "config": {
+          "disable_unload": false,
+          "max_dirty_keys": null,
+          "l0_max_entries": null,
+          "bloom_filter": null,
+          "value_cache_size": 0,
+          "index_format": "Header",
+          "unloaded_iterator": true
+        },
+        "destroyed": false
+      }
+    },
+    {
+      "inner": {
+        "id": 21,
+        "name": "randomness_highest_completed_round",
+        "key_indexing": {
+          "Fixed": 8
+        },
+        "mutexes": 1,
+        "key_type": {
+          "Uniform": {
+            "cells_per_mutex": 1
+          }
+        },
+        "config": {
+          "disable_unload": false,
+          "max_dirty_keys": null,
+          "l0_max_entries": null,
+          "bloom_filter": null,
+          "value_cache_size": 0,
+          "index_format": "Header",
+          "unloaded_iterator": true
+        },
+        "destroyed": false
+      }
+    },
+    {
+      "inner": {
+        "id": 22,
+        "name": "randomness_last_round_timestamp",
+        "key_indexing": {
+          "Fixed": 8
+        },
+        "mutexes": 1,
+        "key_type": {
+          "Uniform": {
+            "cells_per_mutex": 1
+          }
+        },
+        "config": {
+          "disable_unload": false,
+          "max_dirty_keys": null,
+          "l0_max_entries": null,
+          "bloom_filter": null,
+          "value_cache_size": 0,
+          "index_format": "Header",
+          "unloaded_iterator": true
+        },
+        "destroyed": false
+      }
+    },
+    {
+      "inner": {
+        "id": 23,
+        "name": "congestion_control_object_debts",
+        "key_indexing": {
+          "Fixed": 32
+        },
+        "mutexes": 1024,
+        "key_type": {
+          "Uniform": {
+            "cells_per_mutex": 1
+          }
+        },
+        "config": {
+          "disable_unload": false,
+          "max_dirty_keys": null,
+          "l0_max_entries": null,
+          "bloom_filter": {
+            "rate": 0.001,
+            "count": 32000
+          },
+          "value_cache_size": 1000,
+          "index_format": "Header",
+          "unloaded_iterator": true
+        },
+        "destroyed": false
+      }
+    },
+    {
+      "inner": {
+        "id": 24,
+        "name": "congestion_control_randomness_object_debts",
+        "key_indexing": {
+          "Fixed": 32
+        },
+        "mutexes": 1024,
+        "key_type": {
+          "Uniform": {
+            "cells_per_mutex": 1
+          }
+        },
+        "config": {
+          "disable_unload": false,
+          "max_dirty_keys": null,
+          "l0_max_entries": null,
+          "bloom_filter": null,
+          "value_cache_size": 0,
+          "index_format": "Header",
+          "unloaded_iterator": true
+        },
+        "destroyed": false
+      }
+    },
+    {
+      "inner": {
+        "id": 25,
+        "name": "execution_time_observations",
+        "key_indexing": {
+          "Fixed": 12
+        },
+        "mutexes": 1024,
+        "key_type": {
+          "Uniform": {
+            "cells_per_mutex": 1
+          }
+        },
+        "config": {
+          "disable_unload": false,
+          "max_dirty_keys": null,
+          "l0_max_entries": null,
+          "bloom_filter": null,
+          "value_cache_size": 0,
+          "index_format": "Header",
+          "unloaded_iterator": true
+        },
+        "destroyed": false
+      }
+    },
+    {
+      "inner": {
+        "id": 26,
+        "name": "deferred_transactions_with_aliases_v3",
+        "key_indexing": "Hash",
+        "mutexes": 1024,
+        "key_type": {
+          "Uniform": {
+            "cells_per_mutex": 1
+          }
+        },
+        "config": {
+          "disable_unload": false,
+          "max_dirty_keys": null,
+          "l0_max_entries": null,
+          "bloom_filter": null,
+          "value_cache_size": 0,
+          "index_format": "Header",
+          "unloaded_iterator": true
+        },
+        "destroyed": false
+      }
+    },
+    {
+      "inner": {
+        "id": 27,
+        "name": "dkg_output_v2",
+        "key_indexing": {
+          "Fixed": 8
+        },
+        "mutexes": 1,
+        "key_type": {
+          "Uniform": {
+            "cells_per_mutex": 1
+          }
+        },
+        "config": {
+          "disable_unload": false,
+          "max_dirty_keys": null,
+          "l0_max_entries": null,
+          "bloom_filter": null,
+          "value_cache_size": 0,
+          "index_format": "Header",
+          "unloaded_iterator": true
+        },
+        "destroyed": false
+      }
+    }
+  ]
+}

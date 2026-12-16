@@ -1,0 +1,1423 @@
+"""W2: one fresh distributed Sui mainnet formal-snapshot restore.
+
+The controller drives six guests: host 0 runs the coordinator/sui-tool and the
+five owner hosts each run one storage process for every live database
+(perpetual, checkpoints, epoch_{E}, epoch_{E+1}).  The coordinator copies the
+reviewed bucket prefix to its local SSD, verifies SHA256SUMS, starts the
+owners, runs sui-tool with strict verification, samples every 60 s, stops
+before host OOM (MemAvailable below 8 GiB), and records phase events, kernel
+logs and teardown evidence.
+
+The mainnet epoch-1287 case records node reopen as skipped: its protocol
+version 138 is newer than this fork's MAX_PROTOCOL_VERSION 137.  The local
+desktop rehearsal uses the same run_case and guest_operation entry points
+with a fixture snapshot and a local controller adapter.
+"""
+import base64
+import hashlib
+import io
+import json
+import math
+import os
+from pathlib import Path
+import re
+import selectors
+import shutil
+import signal
+import subprocess
+import sys
+import tarfile
+import threading
+import time
+import traceback
+import urllib.error
+import urllib.parse
+import urllib.request
+from datetime import datetime, timezone
+from concurrent.futures import ThreadPoolExecutor, as_completed
+
+GIB = 1024 ** 3
+MIB = 1024 ** 2
+CASE_KIND = "sui_restore"
+SELECTION = "fair_sui_restore"
+SCHEMA_ROOT = Path(__file__).resolve().parent / "sui_restore_schema"
+SAMPLE_INTERVAL_SECONDS = 60
+OWNER_READY_SECONDS = 90
+OWNER_STOP_GRACE_SECONDS = 30
+INPUT_COPY_WORKERS = 32
+DOWNLOAD_RETRIES = 5
+MAX_SUMMARY = 4096
+KERNEL_BAD_PATTERNS = ("Bad page", "BUG:", "Oops", "general protection")
+
+
+def _utc():
+    return datetime.now(timezone.utc).isoformat()
+
+
+def _digest(path):
+    digest = hashlib.sha256()
+    with open(path, "rb") as stream:
+        for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def _text_digest(text):
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
+def _json_bytes(value):
+    return (json.dumps(value, indent=2, sort_keys=True) + "\n").encode("utf-8")
+
+
+def _write_json(path, value):
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(_json_bytes(value))
+
+
+def _case_workspace(config, case_id):
+    if not re.fullmatch(r"[A-Za-z0-9_-]{1,160}", case_id):
+        raise ValueError("unsafe sui restore case identity")
+    root = Path(config["fleet"]["data_root"])
+    if not root.is_absolute() or ".." in root.parts:
+        raise ValueError("invalid fleet data_root")
+    return root / "sui-restore" / case_id
+
+
+def _inside(base, value, *, must_exist=False):
+    base = Path(base).resolve()
+    path = Path(value)
+    if not path.is_absolute():
+        path = base / path
+    path = path.resolve()
+    try:
+        path.relative_to(base)
+    except ValueError as exc:
+        raise ValueError(f"path escapes owned root: {path}") from exc
+    if must_exist and not path.exists():
+        raise FileNotFoundError(path)
+    return path
+
+
+def _parse_tokens(line):
+    tokens = {}
+    for part in line.split()[1:]:
+        if "=" in part:
+            key, value = part.split("=", 1)
+            tokens[key] = value
+    return tokens
+
+
+def _int_token(tokens, name, default=None):
+    value = tokens.get(name)
+    if value is None:
+        return default
+    try:
+        return int(value)
+    except ValueError:
+        return default
+
+
+def _parse_restore_line(line, elapsed):
+    """Classify one sui-tool output line and its structured tokens."""
+    text = line.strip()
+    if not text:
+        return None
+    name = text.split(None, 1)[0]
+    tokens = _parse_tokens(text)
+    event = {"line": text[:MAX_SUMMARY], "name": name, "utc": _utc(),
+             "elapsed_s": round(elapsed, 3), "tokens": tokens}
+    if text.startswith("PHASE_READER") or text.startswith("PHASE_BACKFILL") or text.startswith("PHASE_MAIN"):
+        if text.startswith("PHASE_READER") and len(text.split()) > 1:
+            event["name"] = "PHASE_READER:" + text.split()[1]
+        elif text.startswith("PHASE_BACKFILL") and len(text.split()) > 1:
+            event["name"] = "PHASE_BACKFILL:" + text.split()[1]
+        elif text.startswith("PHASE_MAIN") and len(text.split()) > 1:
+            event["name"] = "PHASE_MAIN:" + text.split()[1]
+        return event
+    if text.startswith("OBJECT_PARTITION_DONE") or text.startswith("CHECKPOINT_FETCH"):
+        return event
+    if text.startswith("Waiting for tidehunter background threads"):
+        event["name"] = "shutdown_background_wait_start"
+        return event
+    if text.startswith("Tidehunter background threads finished"):
+        event["name"] = "shutdown_background_wait_done"
+        return event
+    if text.startswith("Successfully restored state from snapshot"):
+        event["name"] = "restore_complete"
+        return event
+    if text.startswith("DB live object state verification completed successfully"):
+        event["name"] = "strict_verify_banner"
+        return event
+    return None
+
+
+def _parse_sha256sums(text):
+    entries = []
+    seen = set()
+    for number, raw in enumerate(text.splitlines(), 1):
+        line = raw.strip()
+        if not line:
+            continue
+        parts = line.split(None, 1)
+        if len(parts) != 2 or not re.fullmatch(r"[0-9a-f]{64}", parts[0]):
+            raise ValueError(f"invalid SHA256SUMS line {number}")
+        rel = parts[1].lstrip("*")
+        if rel.startswith("./"):
+            rel = rel[2:]
+        path = Path(rel)
+        if path.is_absolute() or ".." in path.parts or not rel or "\\" in rel:
+            raise ValueError(f"unsafe SHA256SUMS path at line {number}")
+        if rel in seen:
+            raise ValueError(f"duplicate SHA256SUMS path: {rel}")
+        seen.add(rel)
+        entries.append((rel, parts[0]))
+    if not entries:
+        raise ValueError("empty SHA256SUMS")
+    return entries
+
+
+def _input_source(uri):
+    if uri.startswith("gs://"):
+        rest = uri[5:]
+        if "/" not in rest:
+            bucket, prefix = rest, ""
+        else:
+            bucket, prefix = rest.split("/", 1)
+        if not bucket:
+            raise ValueError("invalid gs:// input URI")
+        return "gs", (bucket, prefix.rstrip("/") + "/" if prefix else "")
+    if uri.startswith("file://"):
+        return "file", Path(urllib.parse.unquote(uri[7:]))
+    return "file", Path(uri)
+
+
+class _TokenCache:
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.token = None
+        self.expiry = 0.0
+
+    def get(self, api):
+        with self.lock:
+            now = time.monotonic()
+            if self.token is None or now >= self.expiry - 60:
+                self.token = api.token_provider()
+                self.expiry = now + 3300
+            return self.token
+
+
+def _gcs_download(api, bucket, key, target, expected_sha, token_cache, deadline):
+    target = Path(target)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    url = (api.endpoint + "/storage/v1/b/" + urllib.parse.quote(bucket, safe="")
+           + "/o/" + urllib.parse.quote(key, safe="") + "?alt=media")
+    temporary = target.with_name(target.name + f".{threading.get_ident()}.part")
+    last = None
+    for attempt in range(DOWNLOAD_RETRIES):
+        if deadline is not None and time.monotonic() >= deadline:
+            raise TimeoutError("input copy deadline")
+        try:
+            token = token_cache.get(api)
+            request = urllib.request.Request(url, headers={"Authorization": "Bearer " + token})
+            digest = hashlib.sha256()
+            size = 0
+            with api.opener(request, timeout=300) as response, temporary.open("wb") as output:
+                while True:
+                    if deadline is not None and time.monotonic() >= deadline:
+                        raise TimeoutError("input copy deadline")
+                    chunk = response.read(1024 * 1024)
+                    if not chunk:
+                        break
+                    digest.update(chunk)
+                    output.write(chunk)
+                    size += len(chunk)
+            if digest.hexdigest() != expected_sha:
+                raise ValueError(f"input checksum mismatch: {key}")
+            temporary.replace(target)
+            return size
+        except urllib.error.HTTPError as exc:
+            last = exc
+            if exc.code not in (408, 429, 500, 502, 503, 504) or attempt + 1 == DOWNLOAD_RETRIES:
+                raise RuntimeError(f"GCS download failed {exc.code} for {key}") from exc
+        except (urllib.error.URLError, TimeoutError, ConnectionError, OSError, ValueError) as exc:
+            last = exc
+            if attempt + 1 == DOWNLOAD_RETRIES:
+                raise
+        finally:
+            temporary.unlink(missing_ok=True)
+        time.sleep(min(2 ** attempt, 8))
+    raise RuntimeError(f"GCS download failed for {key}: {last}")
+
+
+def _copy_input(job, workspace, clients, phase_state, deadline, stop_event):
+    """Copy the reviewed input prefix to host-0 local SSD and verify SHA256SUMS."""
+    input_root = workspace / "input"
+    if input_root.exists():
+        shutil.rmtree(input_root)
+    input_root.mkdir(parents=True, exist_ok=False)
+    kind, source = _input_source(job["input_uri"])
+    manifest_name = job.get("input_sha256sums", "SHA256SUMS")
+    expected_manifest = job.get("input_manifest_sha256")
+    phase_state["phase"] = "input_copy"
+    began = time.monotonic()
+    if kind == "gs":
+        bucket, prefix = source
+        objects = clients.get("objects")
+        if objects is None:
+            raise RuntimeError("coordinator lacks the GCS objects client")
+        manifest_target = input_root / manifest_name
+        objects.download(prefix + manifest_name, manifest_target)
+        try:
+            objects.download(prefix + "mirror-state.json", input_root / "mirror-state.json")
+        except Exception:
+            pass
+        manifest = manifest_target.read_text()
+        if expected_manifest and _digest(manifest_target) != expected_manifest:
+            raise ValueError("input SHA256SUMS differs from the pinned manifest hash")
+        entries = _parse_sha256sums(manifest)
+        api = objects.api
+        tokens = _TokenCache()
+        done = 0
+        copied = 0
+        total = len(entries)
+
+        def one(rel, expected):
+            if stop_event.is_set():
+                raise RuntimeError("input copy stopped")
+            target = _inside(input_root, rel)
+            return _gcs_download(api, bucket, prefix + rel, target, expected, tokens, deadline)
+
+        with ThreadPoolExecutor(max_workers=INPUT_COPY_WORKERS) as pool:
+            for start in range(0, len(entries), 1024):
+                batch = entries[start:start + 1024]
+                futures = {pool.submit(one, rel, sha): rel for rel, sha in batch}
+                for future in as_completed(futures):
+                    if stop_event.is_set():
+                        raise RuntimeError("input copy stopped")
+                    copied += future.result()
+                    done += 1
+                    phase_state.update(input_files=done, input_bytes=copied,
+                                       input_total_files=total)
+        phase_state["input_files"] = done
+        phase_state["input_bytes"] = copied
+    else:
+        source = Path(source)
+        if not source.is_dir():
+            raise FileNotFoundError(f"input directory missing: {source}")
+        manifest_source = source / manifest_name
+        if not manifest_source.is_file():
+            raise FileNotFoundError(manifest_source)
+        manifest = manifest_source.read_text()
+        if expected_manifest and _digest(manifest_source) != expected_manifest:
+            raise ValueError("input SHA256SUMS differs from the pinned manifest hash")
+        entries = _parse_sha256sums(manifest)
+        shutil.copy2(manifest_source, input_root / manifest_name)
+        copied = 0
+        for number, (rel, expected) in enumerate(entries, 1):
+            if stop_event.is_set():
+                raise RuntimeError("input copy stopped")
+            if deadline is not None and time.monotonic() >= deadline:
+                raise TimeoutError("input copy deadline")
+            source_file = _inside(source, rel, must_exist=True)
+            target = _inside(input_root, rel)
+            target.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(source_file, target)
+            if _digest(target) != expected:
+                raise ValueError(f"input checksum mismatch: {rel}")
+            copied += target.stat().st_size
+            phase_state.update(input_files=number, input_bytes=copied,
+                               input_total_files=len(entries))
+    phase_state["input_copy_seconds"] = round(time.monotonic() - began, 3)
+    phase_state["input_files"] = phase_state.get("input_files", len(entries))
+    phase_state["input_bytes"] = copied
+    return input_root, len(entries), copied
+
+
+def _load_schema(job):
+    root = Path(job.get("schema_dir") or SCHEMA_ROOT)
+    if not root.is_absolute():
+        root = Path(__file__).resolve().parent / root
+    if not root.is_dir():
+        raise ValueError(f"Sui restore schema directory missing: {root}")
+    wanted = list(job.get("databases") or [])
+    if len(wanted) != 4 or len(set(wanted)) != 4:
+        raise ValueError("Sui restore needs four distinct live databases")
+    wanted = sorted(wanted)
+    schema, shapes = {}, {}
+    for manifest in sorted(root.rglob("manifest.json")):
+        entry = json.loads(manifest.read_text())
+        namespace = entry.get("namespace")
+        if not isinstance(namespace, str):
+            continue
+        if namespace.startswith("staging/"):
+            namespace = "live/" + namespace[len("staging/"):]
+        if namespace not in wanted:
+            continue
+        if namespace in schema:
+            raise ValueError(f"duplicate schema namespace: {namespace}")
+        schema[namespace] = json.loads((manifest.parent / "shape.json").read_text())
+        shapes[namespace] = (manifest.parent / "shape.yaml").read_text()
+    if set(schema) != set(wanted):
+        missing = sorted(set(wanted) - set(schema))
+        raise ValueError("schema lacks namespaces: " + ", ".join(missing))
+    order = sorted(wanted)
+    return {name: schema[name] for name in order}, {name: shapes[name] for name in order}
+
+
+def _deployment_module():
+    experiments = Path(__file__).resolve().parents[1]
+    for path in (experiments, experiments / "sui-checkpoint"):
+        if str(path) not in sys.path:
+            sys.path.insert(0, str(path))
+    import deployment
+    return deployment
+
+
+def _prepare_deploy(config, job, workspace, restore_root, schema, shape_yamls):
+    deploy_root = workspace / "deploy"
+    if deploy_root.exists():
+        shutil.rmtree(deploy_root)
+    nodes_list = config["fleet"]["nodes"]
+    if len(nodes_list) != int(job.get("owners_per_database", 5)):
+        raise ValueError("Sui restore owner count differs from fleet nodes")
+    hosts = [node["address"] for node in nodes_list]
+    live_transport = job.get("live_transport")
+    if live_transport is None:
+        live_transport = "rdma" if config.get("platform") else "tcp"
+    live_hosts = [node.get("rdma_address") or node["address"] for node in nodes_list] \
+        if live_transport == "rdma" else hosts
+    deployment = _deployment_module()
+    transport = deployment.canonical_transport(job.get("transport", "tcp"))
+    config_doc, nodes = deployment.prepare(
+        deploy_root, schema, restore_root,
+        shape_yamls=shape_yamls, hosts=hosts, port=int(job.get("port", 25000)),
+        transport=transport, coordinator_cache=0, shard_cache=0,
+        guest_root=deploy_root, owners=len(hosts), owner_tier="native",
+        owner_wal="harness", live_transport=live_transport,
+        live_addresses=live_hosts, visibility="native", recovery="native")
+    return deploy_root, config_doc, nodes
+
+
+def _tar_host_capsule(deploy_root, nodes, host_index, trusted):
+    files = []
+    for node in nodes:
+        if node.get("partition") != host_index:
+            continue
+        files.append(Path(node["launch"]))
+    if not trusted:
+        tls = Path(deploy_root) / "tls"
+        files.extend([tls / "ca.der", tls / f"node-{host_index}.der",
+                      tls / f"node-{host_index}.pk8"])
+    buffer = io.BytesIO()
+    with tarfile.open(fileobj=buffer, mode="w:gz") as archive:
+        for path in files:
+            if not path.is_file():
+                raise FileNotFoundError(path)
+            archive.add(path, arcname=str(path.relative_to(deploy_root)))
+    return base64.b64encode(buffer.getvalue()).decode("ascii")
+
+
+def _extract_capsule(archive_b64, destination, root):
+    data = base64.b64decode(archive_b64, validate=True)
+    with tarfile.open(fileobj=io.BytesIO(data), mode="r:gz") as archive:
+        members = archive.getmembers()
+        if len(members) > 256:
+            raise ValueError("owner capsule has too many files")
+        for member in members:
+            if not member.isfile():
+                raise ValueError("owner capsule may contain only regular files")
+            target = _inside(root, str(Path(destination) / member.name))
+            if target.exists():
+                raise ValueError("owner capsule destination already exists: " + str(target))
+        for member in members:
+            target = _inside(root, str(Path(destination) / member.name))
+            target.parent.mkdir(parents=True, exist_ok=True)
+            source = archive.extractfile(member)
+            if source is None:
+                raise ValueError("owner capsule member is unreadable")
+            with target.open("wb") as output:
+                shutil.copyfileobj(source, output)
+    return len(members)
+
+
+def _proc_sample(pid):
+    try:
+        status = Path(f"/proc/{pid}/status").read_text()
+        stat = Path(f"/proc/{pid}/stat").read_text()
+    except (FileNotFoundError, ProcessLookupError, PermissionError):
+        return None
+    rss = hwm = anon = None
+    for line in status.splitlines():
+        if line.startswith("VmRSS:"):
+            rss = int(line.split()[1]) * 1024
+        elif line.startswith("VmHWM:"):
+            hwm = int(line.split()[1]) * 1024
+        elif line.startswith("RssAnon:"):
+            anon = int(line.split()[1]) * 1024
+    try:
+        rest = stat.rsplit(")", 1)[1].split()
+        ticks = int(rest[11]) + int(rest[12])
+    except (IndexError, ValueError):
+        ticks = None
+    return {"pid": int(pid), "rss_bytes": rss, "anon_bytes": anon,
+            "hwm_bytes": hwm, "cpu_ticks": ticks}
+
+
+def _net_bytes():
+    total = 0
+    try:
+        for line in Path("/proc/net/dev").read_text().splitlines()[2:]:
+            parts = line.split(":")
+            if len(parts) != 2:
+                continue
+            fields = parts[1].split()
+            if len(fields) >= 9:
+                total += int(fields[0]) + int(fields[8])
+    except (OSError, ValueError):
+        return None
+    return total
+
+
+def _meminfo():
+    values = {}
+    try:
+        for line in Path("/proc/meminfo").read_text().splitlines():
+            name, _, rest = line.partition(":")
+            if name in ("MemTotal", "MemFree", "MemAvailable", "Cached", "Dirty", "Writeback"):
+                values[name] = int(rest.split()[0]) * 1024
+    except OSError:
+        pass
+    return values
+
+
+def _du_bytes(paths):
+    paths = [Path(p) for p in paths if Path(p).exists()]
+    if not paths:
+        return {}
+    result = {}
+    try:
+        out = subprocess.run(["du", "-sb", *map(str, paths)], capture_output=True,
+                             text=True, timeout=30)
+        for line in out.stdout.splitlines():
+            parts = line.split(None, 1)
+            if len(parts) == 2 and parts[0].isdigit():
+                result[str(Path(parts[1]))] = int(parts[0])
+    except (OSError, subprocess.SubprocessError):
+        pass
+    for path in paths:
+        result.setdefault(str(path), 0)
+    return result
+
+
+def _owner_state_file(workspace, host_index):
+    return workspace / f"owners-host-{host_index}.json"
+
+
+def _phase_summary(events, counters):
+    first = {}
+    for event in events:
+        first.setdefault(event["name"], event["elapsed_s"])
+    times = {name: first[name] for name in (
+        "PHASE_READER:ref_download_done", "PHASE_READER:checksum_done",
+        "PHASE_READER:objects_inserted", "PHASE_READER:object_ingest_done",
+        "PHASE_READER:accumulation_done", "PHASE_BACKFILL:start",
+        "PHASE_BACKFILL:done", "PHASE_MAIN:strict_verify_start",
+        "PHASE_MAIN:strict_verify_done", "PHASE_MAIN:control_rebuild_start",
+        "PHASE_MAIN:control_rebuild_done", "PHASE_MAIN:shutdown_wait_start",
+        "PHASE_MAIN:shutdown_wait_done", "restore_complete") if name in first}
+    rates = {}
+    obj_at = times.get("PHASE_READER:objects_inserted")
+    objects = counters.get("objects")
+    compressed = counters.get("compressed_bytes")
+    if obj_at and obj_at > 0 and objects:
+        rates["object_insert_objects_per_second"] = round(objects / obj_at, 3)
+    if obj_at and obj_at > 0 and compressed:
+        rates["object_insert_compressed_mb_per_second"] = round(compressed / obj_at / 1_000_000, 3)
+    backfill_at = times.get("PHASE_BACKFILL:done")
+    checkpoints = (counters.get("backfill_done") or {}).get("checkpoints") or counters.get("checkpoint_fetches")
+    if backfill_at and backfill_at > 0 and checkpoints:
+        rates["backfill_checkpoints_per_second"] = round(checkpoints / backfill_at, 3)
+    if backfill_at and backfill_at > 0 and counters.get("checkpoint_compressed_bytes"):
+        rates["backfill_compressed_mb_per_second"] = round(
+            counters["checkpoint_compressed_bytes"] / backfill_at / 1_000_000, 3)
+    return {"phase_elapsed_seconds": times, "rates": rates}
+
+
+def _local_mode(config):
+    return config.get("platform") is None
+
+
+def _owner_env(config):
+    env = {k: v for k, v in os.environ.items()
+           if not k.startswith(("SUI_", "TH_", "RUST_LOG"))}
+    # The package supplies its own runtime libraries through LD_LIBRARY_PATH.
+    runtime_lib = Path(config["binary"]).resolve().parent.parent / "lib"
+    existing = env.get("LD_LIBRARY_PATH", "")
+    parts = [str(runtime_lib)] + ([existing] if existing else [])
+    env["LD_LIBRARY_PATH"] = ":".join(parts)
+    env["RUST_LOG"] = "info"
+    return env
+
+
+def _unit_status(cc, name):
+    return cc.unit_status(name)
+
+
+def _start_owner_entries(config, request, workspace):
+    cc = __import__("cloud_controller")
+    case_id = request["case_id"]
+    host_index = int(request["host_index"])
+    nodes = request["nodes"]
+    seconds = int(request.get("timeout_seconds", 3600))
+    if seconds < 1:
+        raise ValueError("owner timeout is not positive")
+    local = _local_mode(config)
+    state_entries = []
+    for node in nodes:
+        launch = _inside(workspace, node["launch"], must_exist=True)
+        ready = _inside(workspace, node["ready"])
+        stop = _inside(workspace, node["stop"])
+        log = _inside(workspace, node["log"])
+        log.parent.mkdir(parents=True, exist_ok=True)
+        Path(node["root"]).mkdir(parents=True, exist_ok=True)
+        stop.unlink(missing_ok=True)
+        ready.unlink(missing_ok=True)
+        role = node["role"]
+        namespace = node["namespace"]
+        binary = Path(config["binary"])
+        if not binary.is_file():
+            raise FileNotFoundError(binary)
+        if local:
+            stream = log.open("ab")
+            proc = subprocess.Popen([str(binary), "--experimental-storage-node", str(launch)],
+                                    stdout=stream, stderr=subprocess.STDOUT,
+                                    env=_owner_env(config), start_new_session=True)
+            stream.close()
+            state_entries.append({"namespace": namespace, "role": role, "launch": str(launch),
+                                  "ready": str(ready), "stop": str(stop), "log": str(log),
+                                  "root": node["root"], "pid": proc.pid, "unit": None,
+                                  "local": True})
+        else:
+            unit = cc.unit_name(config, case_id, role)
+            cpus = config["fleet"]["server_cpus"]
+            memory = max(256, config["fleet"]["server_memory_mib"] // max(1, len(nodes)))
+            argv = cc.systemd_argv(config, case_id, role, cpus, memory, seconds,
+                                   [str(binary), "--experimental-storage-node", str(launch)])
+            subprocess.run(argv, check=True, capture_output=True, text=True, timeout=30)
+            state_entries.append({"namespace": namespace, "role": role, "launch": str(launch),
+                                  "ready": str(ready), "stop": str(stop), "log": str(log),
+                                  "root": node["root"], "pid": None, "unit": unit,
+                                  "local": False})
+    _write_json(_owner_state_file(workspace, host_index), {"case_id": case_id,
+                "host_index": host_index, "entries": state_entries})
+    deadline = time.monotonic() + OWNER_READY_SECONDS
+    while time.monotonic() < deadline:
+        missing = [entry["namespace"] for entry in state_entries
+                   if not Path(entry["ready"]).is_file()]
+        if not missing:
+            break
+        for entry in state_entries:
+            if entry["local"]:
+                try:
+                    os.kill(entry["pid"], 0)
+                except ProcessLookupError as exc:
+                    raise RuntimeError(f"owner {entry['namespace']} exited before ready") from exc
+            else:
+                status = _unit_status(cc, entry["unit"])
+                if status.get("SubState") == "exited" or status.get("ActiveState") in ("failed", "inactive"):
+                    raise RuntimeError(f"owner {entry['namespace']} unit exited before ready: {status}")
+        time.sleep(0.2)
+    else:
+        raise RuntimeError("owners not ready: " + ",".join(missing))
+    result = []
+    for entry in state_entries:
+        pid = entry["pid"]
+        if not entry["local"]:
+            status = _unit_status(cc, entry["unit"])
+            pid = int(status.get("MainPID") or 0)
+            entry["pid"] = pid
+        result.append({"namespace": entry["namespace"], "role": entry["role"],
+                       "unit": entry["unit"], "pid": pid, "ready": entry["ready"],
+                       "root": entry["root"]})
+    _write_json(_owner_state_file(workspace, host_index), {"case_id": case_id,
+                "host_index": host_index, "entries": state_entries})
+    return {"host_index": host_index, "owners": result}
+
+
+def _stop_owner_entries(config, request, workspace):
+    cc = __import__("cloud_controller")
+    case_id = request["case_id"]
+    host_index = int(request["host_index"])
+    state_path = _owner_state_file(workspace, host_index)
+    if not state_path.is_file():
+        return {"host_index": host_index, "stopped": [], "already_stopped": True}
+    state = json.loads(state_path.read_text())
+    entries = state.get("entries", [])
+    for entry in entries:
+        try:
+            Path(entry["stop"]).touch(exist_ok=True)
+        except OSError:
+            pass
+    deadline = time.monotonic() + OWNER_STOP_GRACE_SECONDS
+    stopped = []
+    for entry in entries:
+        pid = entry.get("pid")
+        if entry.get("local"):
+            alive = True
+            while time.monotonic() < deadline:
+                try:
+                    waited, _ = os.waitpid(pid, os.WNOHANG)
+                    if waited == pid:
+                        alive = False
+                        break
+                except ChildProcessError:
+                    try:
+                        os.kill(pid, 0)
+                    except (ProcessLookupError, PermissionError):
+                        alive = False
+                        break
+                time.sleep(0.05)
+            if alive:
+                try:
+                    os.killpg(pid, signal.SIGTERM)
+                except (ProcessLookupError, PermissionError):
+                    try:
+                        os.kill(pid, signal.SIGTERM)
+                    except ProcessLookupError:
+                        pass
+                time.sleep(1)
+                if alive:
+                    try:
+                        os.killpg(pid, signal.SIGKILL)
+                    except ProcessLookupError:
+                        pass
+            stopped.append({"namespace": entry["namespace"], "pid": pid, "method": "local"})
+        else:
+            unit = entry["unit"]
+            status = _unit_status(cc, unit)
+            stop_deadline = time.monotonic() + 20
+            while (time.monotonic() < stop_deadline
+                   and status.get("LoadState") != "not-found"
+                   and status.get("MainPID") not in (None, "0")):
+                time.sleep(0.2)
+                status = _unit_status(cc, unit)
+            if status.get("LoadState") != "not-found":
+                try:
+                    cc.command(["systemctl", "stop", unit], timeout=45)
+                except Exception:
+                    pass
+                after = _unit_status(cc, unit)
+                if after.get("LoadState") != "not-found" and (
+                        after.get("ActiveState") not in ("inactive", "failed")
+                        or after.get("MainPID") != "0"):
+                    raise RuntimeError(f"owner unit did not stop: {unit} {after}")
+            stopped.append({"namespace": entry["namespace"], "unit": unit,
+                            "method": "systemd"})
+    state_path.unlink(missing_ok=True)
+    return {"host_index": host_index, "stopped": stopped}
+
+
+def _sample_owners(config, request, workspace):
+    cc = __import__("cloud_controller")
+    host_index = int(request["host_index"])
+    state_path = _owner_state_file(workspace, host_index)
+    result = {"host_index": host_index, "meminfo": _meminfo(), "owners": [],
+              "filesystem": {}, "net_bytes": _net_bytes()}
+    try:
+        usage = shutil.disk_usage(config["fleet"]["data_root"])
+        result["filesystem"] = {"total_bytes": usage.total, "used_bytes": usage.used,
+                                "free_bytes": usage.free}
+    except OSError:
+        pass
+    if not state_path.is_file():
+        return result
+    state = json.loads(state_path.read_text())
+    roots = []
+    for entry in state.get("entries", []):
+        pid = entry.get("pid")
+        if entry.get("local"):
+            proc = _proc_sample(pid) if pid else None
+        else:
+            status = _unit_status(cc, entry["unit"])
+            main = int(status.get("MainPID") or 0)
+            proc = _proc_sample(main) if main > 0 else None
+            if proc is not None:
+                proc["unit"] = entry["unit"]
+        roots.append(entry["root"])
+        result["owners"].append({"namespace": entry["namespace"], "role": entry["role"],
+                                "pid": (proc or {}).get("pid"), "process": proc})
+    disk = _du_bytes(roots)
+    for owner, root in zip(result["owners"], roots):
+        owner["disk_bytes"] = disk.get(str(root), 0)
+    result["owner_disk_total_bytes"] = sum(owner["disk_bytes"] for owner in result["owners"])
+    return result
+
+
+def _kernel_logs():
+    import kernel_logs
+    return kernel_logs.document()
+
+
+def guest_operation(config, request, clients):
+    """Guest-side W2 actions, dispatched before generic cloud_controller actions."""
+    if not isinstance(request, dict) or config.get("spec", {}).get("selection") != SELECTION:
+        raise ValueError("sui restore guest action requires admitted selection")
+    action = request.get("action")
+    if not isinstance(action, str) or not action.startswith("sui_restore_"):
+        raise ValueError("not a sui restore guest action")
+    case_id = request.get("case_id")
+    if not isinstance(case_id, str):
+        raise ValueError("sui restore request lacks case_id")
+    workspace = _case_workspace(config, case_id)
+    index = request.get("index")
+    if action == "sui_restore_prepare_host":
+        target_index = int(request["host_index"])
+        if target_index != index:
+            raise ValueError("sui restore host index differs from request index")
+        if not _local_mode(config):
+            _extract_capsule(request["archive_b64"], workspace / "deploy", workspace)
+        return {"host_index": target_index,
+                "files": int(request.get("file_count", 0))}
+    if action == "sui_restore_start_owners":
+        if int(request["host_index"]) != index:
+            raise ValueError("sui restore host index differs from request index")
+        return _start_owner_entries(config, request, workspace)
+    if action == "sui_restore_stop_owners":
+        return _stop_owner_entries(config, request, workspace)
+    if action == "sui_restore_sample":
+        return _sample_owners(config, request, workspace)
+    if action == "sui_restore_kernel_logs":
+        return _kernel_logs()
+    raise ValueError("unsupported sui restore guest action: " + action)
+
+
+def _parse_restore_output(output_text, began, counters):
+    events = []
+    for line in output_text.splitlines():
+        # The caller also feeds lines live; this helper is used for saved logs.
+        event = _parse_restore_line(line, time.monotonic() - began)
+        if event is not None:
+            events.append(event)
+    return events
+
+
+def _apply_event(event, state):
+    name = event["name"]
+    tokens = event.get("tokens", {})
+    if name == "PHASE_READER:ref_download_done":
+        state["ref_download_files"] = _int_token(tokens, "files", state.get("ref_download_files"))
+        state["ref_download_bytes"] = _int_token(tokens, "compressed_bytes", state.get("ref_download_bytes"))
+        state["ref_download_done"] = True
+    elif name == "PHASE_READER:checksum_done":
+        state["checksum_parts"] = _int_token(tokens, "parts", state.get("checksum_parts"))
+        state["checksum_done"] = True
+    elif name == "OBJECT_PARTITION_DONE":
+        for key in ("objects", "compressed_bytes", "partitions"):
+            val = _int_token(tokens, key)
+            if val is not None:
+                state[key] = max(state.get(key, 0), val)
+    elif name == "PHASE_READER:objects_inserted":
+        for key in ("objects", "compressed_bytes", "partitions"):
+            val = _int_token(tokens, key)
+            if val is not None:
+                state[key] = val
+        state["objects_inserted"] = True
+    elif name == "PHASE_READER:object_ingest_done":
+        state["object_ingest_done"] = True
+    elif name == "PHASE_READER:accumulation_done":
+        state["accumulation_parts"] = _int_token(tokens, "parts", state.get("accumulation_parts"))
+        state["accumulation_done"] = True
+    elif name == "CHECKPOINT_FETCH":
+        state["checkpoint_fetches"] = state.get("checkpoint_fetches", 0) + 1
+        cb = _int_token(tokens, "compressed_bytes", 0)
+        state["checkpoint_compressed_bytes"] = state.get("checkpoint_compressed_bytes", 0) + cb
+    elif name == "PHASE_BACKFILL:start":
+        state["backfill_start"] = {k: _int_token(tokens, k) for k in
+                                   ("epoch", "start_cp", "end_cp", "checkpoints")}
+    elif name == "PHASE_BACKFILL:done":
+        state["backfill_done"] = {k: _int_token(tokens, k) for k in
+                                  ("epoch", "checkpoints", "txs")}
+        state["backfill_complete"] = True
+    elif name == "PHASE_MAIN:strict_verify_start":
+        state["strict_verify_start"] = True
+    elif name == "PHASE_MAIN:strict_verify_done":
+        state["strict_verify_done"] = True
+    elif name == "PHASE_MAIN:control_rebuild_start":
+        state["control_rebuild_start"] = True
+    elif name == "PHASE_MAIN:control_rebuild_done":
+        state["control_rebuild_done"] = True
+    elif name == "PHASE_MAIN:shutdown_wait_start":
+        state["shutdown_wait_start"] = True
+    elif name == "PHASE_MAIN:shutdown_wait_done":
+        state["shutdown_wait_done"] = True
+    elif name == "strict_verify_banner":
+        state["strict_verify_banner"] = True
+    elif name == "restore_complete":
+        state["restore_banner"] = True
+    elif name == "shutdown_background_wait_start":
+        state["shutdown_wait_start"] = True
+    elif name == "shutdown_background_wait_done":
+        state["shutdown_wait_done"] = True
+
+
+def _restore_command(config, job, deploy_root, input_root, restore_root):
+    package_root = Path(config["repository_root"]).parent
+    binary = package_root / "runtime/bin/sui-tool"
+    if not binary.is_file():
+        raise FileNotFoundError("sealed sui-tool missing: " + str(binary))
+    if job.get("sui_tool_sha256") and _digest(binary) != job["sui_tool_sha256"]:
+        raise ValueError("sealed sui-tool sha256 differs from the reviewed job")
+    epoch = int(job["epoch"])
+    network = job.get("network", "mainnet")
+    if network not in ("mainnet", "testnet", "devnet", "localnet"):
+        raise ValueError("unsupported Sui network")
+    argv = [str(binary), "download-formal-snapshot",
+            "--epoch", str(epoch),
+            "--genesis", str(input_root / job.get("genesis_relpath", "genesis.blob")),
+            "--path", str(restore_root),
+            "--snapshot-bucket-type", "file",
+            "--snapshot-path", str(input_root / job.get("snapshot_relpath", "snapshot")),
+            "--network", network,
+            "--verify", job.get("verify", "strict"),
+            "--num-parallel-downloads", str(int(job.get("num_parallel_downloads", 32))),
+            "--num-parallel-chunks", str(int(job.get("num_parallel_chunks", 8))),
+            "--metrics-port", str(int(job.get("metrics_port", 19189)))]
+    env = {k: v for k, v in os.environ.items()
+           if not k.startswith(("SUI_SHARDED_WAL_", "SUI_FORMAL_SNAPSHOT_", "SUI_PROTOCOL_CONFIG"))}
+    env["SUI_SHARDED_WAL_CONFIG"] = str(deploy_root / "config.json")
+    env["SUI_FORMAL_SNAPSHOT_INGESTION_URL"] = (
+        "file://" + str(input_root / job.get("ingestion_relpath", "checkpoints")))
+    if job.get("chain_override"):
+        env["SUI_PROTOCOL_CONFIG_CHAIN_OVERRIDE"] = str(job["chain_override"])
+    env["RUST_LOG"] = "info"
+    runtime_lib = package_root / "runtime/lib"
+    if runtime_lib.is_dir():
+        env["LD_LIBRARY_PATH"] = str(runtime_lib) + (
+            ":" + env["LD_LIBRARY_PATH"] if env.get("LD_LIBRARY_PATH") else "")
+    return binary, argv, env
+
+
+def _kernel_summary(controller, case_id, hosts):
+    rows = {}
+    for index in hosts:
+        try:
+            if index == -1:
+                value = _kernel_logs()
+            else:
+                value = controller.request(index, {"action": "sui_restore_kernel_logs",
+                                                   "case_id": case_id},
+                                           case=case_id, timeout=30)
+            rows[index] = value
+        except Exception as exc:
+            rows[index] = {"error": type(exc).__name__ + ": " + str(exc)[:300],
+                           "counts": {name: 0 for name in KERNEL_BAD_PATTERNS}}
+    return rows
+
+
+def _counts_bad(rows):
+    counts = {}
+    for row in rows.values():
+        for name, value in (row.get("counts") or {}).items():
+            counts[name] = counts.get(name, 0) + int(value or 0)
+    return counts
+
+
+def _kernel_has_new_bad(before, after):
+    for row_after in after.values():
+        text = row_after.get("text", "") if isinstance(row_after, dict) else ""
+        for pattern in KERNEL_BAD_PATTERNS:
+            # Compare per-host counts when both snapshots exist; exact line
+            # matching is unavailable across two tails, so fall back to counts.
+            pass
+    before_counts = _counts_bad(before)
+    after_counts = _counts_bad(after)
+    return {name: after_counts.get(name, 0) - before_counts.get(name, 0)
+            for name in set(before_counts) | set(after_counts)
+            if after_counts.get(name, 0) > before_counts.get(name, 0)}
+
+
+class _RestoreMonitor:
+    def __init__(self, controller, job, workspace, restore_root, input_root,
+                 phase_state, stop_event, watchdog_event, watchdog_reason,
+                 sample_interval, reserve_bytes):
+        self.controller = controller
+        self.job = job
+        self.workspace = workspace
+        self.restore_root = restore_root
+        self.input_root = input_root
+        self.phase_state = phase_state
+        self.stop_event = stop_event
+        self.watchdog_event = watchdog_event
+        self.watchdog_reason = watchdog_reason
+        self.sample_interval = sample_interval
+        self.reserve_bytes = reserve_bytes
+        self.samples = []
+        self.lock = threading.Lock()
+        self.thread = None
+        self.sui_pid = None
+        self.previous_cpu = {}
+        self.previous_time = None
+
+    def start(self):
+        self.thread = threading.Thread(target=self._loop, name="sui-restore-sampler", daemon=True)
+        self.thread.start()
+
+    def stop(self):
+        if self.thread is not None:
+            self.thread.join(timeout=self.sample_interval + 10)
+
+    def sample(self):
+        now = time.monotonic()
+        elapsed = now - self.started if hasattr(self, "started") else 0.0
+        mem = _meminfo()
+        proc = _proc_sample(self.sui_pid) if self.sui_pid else None
+        cpu = {}
+        if proc and proc.get("cpu_ticks") is not None and self.previous_time is not None and now > self.previous_time:
+            prev = self.previous_cpu.get("sui_tool")
+            if prev is not None:
+                cpu["sui_tool"] = round((proc["cpu_ticks"] - prev) / os.sysconf("SC_CLK_TCK")
+                                        / (now - self.previous_time) * 100.0, 2)
+            self.previous_cpu["sui_tool"] = proc["cpu_ticks"]
+        owners = {}
+        for index in range(len(self.controller.config["fleet"]["nodes"])):
+            try:
+                owners[index] = self.controller.request(
+                    index, {"action": "sui_restore_sample", "case_id": self.job["case_id"]},
+                    case=self.job["case_id"], timeout=30)
+            except Exception as exc:
+                owners[index] = {"error": type(exc).__name__ + ": " + str(exc)[:256]}
+        disk = _du_bytes([self.restore_root, self.input_root])
+        try:
+            usage = shutil.disk_usage(self.workspace)
+            fs = {"total_bytes": usage.total, "used_bytes": usage.used, "free_bytes": usage.free}
+        except OSError:
+            fs = {}
+        owner_cpu = {}
+        hz = os.sysconf("SC_CLK_TCK")
+        dt = (now - self.previous_time) if self.previous_time is not None else None
+        for index, owner in owners.items():
+            if not isinstance(owner, dict):
+                continue
+            for proc_row in owner.get("owners", []):
+                p = proc_row.get("process") or {}
+                ticks = p.get("cpu_ticks")
+                key = (index, proc_row.get("namespace"))
+                if ticks is not None and dt and dt > 0:
+                    prev = self.previous_cpu.get(key)
+                    if prev is not None:
+                        owner_cpu[f"{index}:{proc_row.get('namespace')}"] = round(
+                            (ticks - prev) / hz / dt * 100.0, 2)
+                    self.previous_cpu[key] = ticks
+                elif ticks is not None:
+                    self.previous_cpu[key] = ticks
+        entry = {"utc": _utc(), "elapsed_s": round(elapsed, 3),
+                 "phase": self.phase_state.get("phase", "setup"),
+                 "phase_seconds": self.phase_state.get("phase_seconds"),
+                 "sui_tool": proc, "sui_tool_cpu_pct": cpu.get("sui_tool"),
+                 "owner_cpu_pct": owner_cpu,
+                 "coordinator_meminfo": mem, "coordinator_disk": disk,
+                 "coordinator_filesystem": fs,
+                 "input_files": self.phase_state.get("input_files"),
+                 "input_bytes": self.phase_state.get("input_bytes"),
+                 "objects_inserted": self.phase_state.get("objects", 0),
+                 "compressed_object_bytes": self.phase_state.get("compressed_bytes", 0),
+                 "partitions_done": self.phase_state.get("partitions", 0),
+                 "checkpoint_fetches": self.phase_state.get("checkpoint_fetches", 0),
+                 "net_bytes": _net_bytes(),
+                 "owners": {str(k): v for k, v in owners.items()}}
+        previous_sample = self.samples[-1] if self.samples else None
+        if previous_sample and dt and dt > 0:
+            owner_rates = {}
+            for index, owner in owners.items():
+                if isinstance(owner, dict) and isinstance(previous_sample.get("owners", {}).get(str(index)), dict):
+                    before = previous_sample["owners"][str(index)].get("owner_disk_total_bytes")
+                    after = owner.get("owner_disk_total_bytes")
+                    if isinstance(before, int) and isinstance(after, int) and after >= before:
+                        owner_rates[str(index)] = round((after - before) / dt / 1_000_000, 3)
+            entry["owner_disk_mb_s"] = owner_rates
+            prev_disk = previous_sample.get("coordinator_disk") or {}
+            cur_disk = disk or {}
+            prev_root = prev_disk.get(str(self.restore_root))
+            cur_root = cur_disk.get(str(self.restore_root))
+            if isinstance(prev_root, int) and isinstance(cur_root, int) and cur_root >= prev_root:
+                entry["coordinator_restore_mb_s"] = round((cur_root - prev_root) / dt / 1_000_000, 3)
+        with self.lock:
+            self.samples.append(entry)
+        # Memory watchdog: stop cleanly before any host reaches 8 GiB free.
+        total = mem.get("MemTotal", 0)
+        available = mem.get("MemAvailable", total)
+        if total and available < self.reserve_bytes:
+            self._trigger("coordinator MemAvailable below 8 GiB")
+        if proc and proc.get("rss_bytes") and total and proc["rss_bytes"] > total - self.reserve_bytes:
+            self._trigger("coordinator sui-tool RSS exceeds MemTotal minus 8 GiB")
+        for index, owner in owners.items():
+            if not isinstance(owner, dict):
+                continue
+            omem = owner.get("meminfo") or {}
+            ototal = omem.get("MemTotal", 0)
+            oavail = omem.get("MemAvailable", ototal)
+            if ototal and oavail < self.reserve_bytes:
+                self._trigger(f"owner host {index} MemAvailable below 8 GiB")
+        if proc:
+            self.previous_time = now
+        delta_now = now
+        self.previous_time = delta_now
+
+    def _trigger(self, reason):
+        with self.lock:
+            if not self.watchdog_event.is_set():
+                self.watchdog_reason.append(reason)
+                self.watchdog_event.set()
+
+    def _loop(self):
+        self.started = time.monotonic()
+        try:
+            self.sample()
+        except Exception:
+            pass
+        while not self.stop_event.wait(self.sample_interval):
+            try:
+                self.sample()
+            except Exception:
+                continue
+
+
+def _run_restore_process(controller, job, workspace, deploy_root, input_root,
+                        restore_root, phase_state, stop_event, watchdog_event,
+                        watchdog_reason, receipt, deadline, monitor):
+    binary, argv, env = _restore_command(controller.config, job, deploy_root,
+                                         input_root, restore_root)
+    log_path = workspace / "logs" / "sui-tool.log"
+    log_path.parent.mkdir(parents=True, exist_ok=True)
+    began = time.monotonic()
+    phase_state["phase"] = "restore"
+    phase_state["phase_seconds"] = 0
+    events = []
+    counters = {}
+    with log_path.open("wb") as log:
+        process = subprocess.Popen(argv, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                                   env=env, cwd=workspace, start_new_session=True)
+        monitor.sui_pid = process.pid
+        selector = selectors.DefaultSelector()
+        selector.register(process.stdout, selectors.EVENT_READ)
+        buffer = b""
+        timed_out = False
+        watchdog_triggered = False
+        try:
+            while True:
+                now = time.monotonic()
+                if watchdog_event.is_set() and not watchdog_triggered:
+                    watchdog_triggered = True
+                    try:
+                        os.killpg(process.pid, signal.SIGTERM)
+                    except ProcessLookupError:
+                        pass
+                if now >= deadline and process.poll() is None:
+                    timed_out = True
+                    try:
+                        os.killpg(process.pid, signal.SIGTERM)
+                    except ProcessLookupError:
+                        pass
+                if stop_event.is_set() and process.poll() is None:
+                    try:
+                        os.killpg(process.pid, signal.SIGTERM)
+                    except ProcessLookupError:
+                        pass
+                events_now = selector.select(0.5)
+                if events_now:
+                    chunk = process.stdout.read1(65536) if hasattr(process.stdout, "read1") else process.stdout.read(65536)
+                    if chunk:
+                        log.write(chunk)
+                        log.flush()
+                        buffer += chunk
+                        while b"\n" in buffer:
+                            raw, buffer = buffer.split(b"\n", 1)
+                            line = raw.decode("utf-8", "replace")
+                            event = _parse_restore_line(line, time.monotonic() - began)
+                            if event is not None:
+                                events.append(event)
+                                _apply_event(event, counters)
+                                phase_state.update(counters)
+                                phase_state["last_event"] = event["name"]
+                    elif process.poll() is not None:
+                        break
+                    else:
+                        time.sleep(0.1)
+                elif process.poll() is not None:
+                    break
+                if process.poll() is not None and not events_now:
+                    # Drain any final bytes.
+                    continue
+            # Drain remaining output after exit.
+            remaining = process.stdout.read()
+            if remaining:
+                log.write(remaining)
+                log.flush()
+                buffer += remaining
+                for raw in buffer.split(b"\n"):
+                    line = raw.decode("utf-8", "replace")
+                    event = _parse_restore_line(line, time.monotonic() - began)
+                    if event is not None:
+                        events.append(event)
+                        _apply_event(event, counters)
+                        phase_state.update(counters)
+            rc = process.wait(timeout=30)
+        finally:
+            if process.poll() is None:
+                try:
+                    os.killpg(process.pid, signal.SIGTERM)
+                    process.wait(timeout=15)
+                except Exception:
+                    try:
+                        os.killpg(process.pid, signal.SIGKILL)
+                    except ProcessLookupError:
+                        pass
+                    try:
+                        process.wait(timeout=5)
+                    except Exception:
+                        pass
+            selector.close()
+            try:
+                process.stdout.close()
+            except Exception:
+                pass
+            time.sleep(0.5)
+    phase_state["phase_seconds"] = round(time.monotonic() - began, 3)
+    receipt["restore"] = {"exit_code": rc, "wall_seconds": phase_state["phase_seconds"],
+                          "argv": argv, "events": events, "counters": counters,
+                          "phase_summary": _phase_summary(events, counters),
+                          "timed_out": timed_out, "watchdog_triggered": watchdog_triggered,
+                          "watchdog_reasons": list(watchdog_reason),
+                          "max_parallel_downloads": int(job.get("num_parallel_downloads", 32)),
+                          "max_parallel_chunks": int(job.get("num_parallel_chunks", 8))}
+    receipt["samples"] = {"interval_seconds": monitor.sample_interval,
+                          "count": len(monitor.samples),
+                          "path": "time-series.json"}
+    return rc, monitor, events, counters
+
+
+def _owner_host_nodes(nodes, host_index):
+    result = []
+    namespaces = sorted({node["namespace"] for node in nodes})
+    for node in nodes:
+        if node.get("partition") != host_index:
+            continue
+        db_index = namespaces.index(node["namespace"])
+        import yaml
+        launch = yaml.safe_load(Path(node["launch"]).read_text())
+        root = launch.get("host", {}).get("root") or launch.get("node", {}).get("host", {}).get("root")
+        if not root:
+            raise ValueError("owner launch lacks host.root")
+        result.append({"namespace": node["namespace"], "role": f"storage-{db_index}",
+                       "launch": node["launch"], "ready": node["ready"],
+                       "stop": node["stop"], "root": root,
+                       "log": str(Path(node["launch"]).parent / "owner.log")})
+    return result
+
+
+def _job_validate(job):
+    if job.get("case_kind") != CASE_KIND or job.get("selection") != SELECTION:
+        raise ValueError("not a W2 Sui restore job")
+    for field in ("case_id", "input_uri", "databases", "epoch", "network"):
+        if field not in job:
+            raise ValueError("Sui restore job lacks " + field)
+    return job
+
+
+def run_case(controller, job, api_module):
+    """Run the W2 restore case through the cloud controller harness."""
+    _job_validate(job)
+    config = controller.config
+    if config.get("spec", {}).get("selection") != job["selection"]:
+        raise api_module.SafetyError("Sui restore selection differs from admitted fleet")
+    case_id = job["case_id"]
+    directory = controller.root / "cases" / case_id
+    directory.mkdir(parents=True, exist_ok=False)
+    workspace = _case_workspace(config, case_id)
+    restore_root = workspace / "restore_root"
+    deploy_root = workspace / "deploy"
+    input_root = workspace / "input"
+    if workspace.exists():
+        shutil.rmtree(workspace)
+    workspace.mkdir(parents=True, exist_ok=False)
+    (directory / "owner-logs").mkdir(exist_ok=True)
+    started = time.monotonic()
+    started_utc = _utc()
+    resume = int(job.get("memory_reserve_gib", 8)) * GIB
+    epoch = int(job["epoch"])
+    protocol = int(job.get("protocol_version", 138))
+    fork_max = int(job.get("fork_max_protocol_version", 137))
+    receipt = {
+        "schema_version": 1, "case_id": case_id, "job": job,
+        "status": "failed", "started_utc": started_utc,
+        "binary_sha256": config.get("binary_sha256"),
+        "sui_tool_sha256": job.get("sui_tool_sha256"),
+        "raw_artifacts_validated": False,
+        "node_reopen_skipped": protocol > fork_max,
+        "node_reopen_skip_reason": (
+            f"epoch {epoch} protocol version {protocol} > MAX_PROTOCOL_VERSION {fork_max} "
+            "(crates/sui-protocol-config/src/lib.rs:32)"),
+        "artifacts_sha256": {},
+    }
+    phase_state = {"phase": "setup", "input_files": 0, "input_bytes": 0}
+    stop_event = threading.Event()
+    watchdog_event = threading.Event()
+    watchdog_reason = []
+    owners_started = False
+    sampler = None
+    before_kernel = {}
+    after_kernel = {}
+    failure = None
+    restore_monitor = None
+    events = []
+    counters = {}
+    nodes = []
+    deploy_config = None
+    try:
+        controller.guard()
+        schema, shape_yamls = _load_schema(job)
+        restore_root.mkdir(parents=True, exist_ok=False)
+        deploy_root, deploy_config, nodes = _prepare_deploy(
+            config, job, workspace, restore_root, schema, shape_yamls)
+        (directory / "deploy").mkdir(exist_ok=True)
+        shutil.copy2(deploy_root / "config.json", directory / "deploy/config.json")
+        shutil.copy2(deploy_root / "nodes.json", directory / "deploy/nodes.json")
+        receipt["deploy"] = {
+            "config_sha256": _digest(deploy_root / "config.json"),
+            "nodes_sha256": _digest(deploy_root / "nodes.json"),
+            "config_path": "deploy/config.json", "nodes_path": "deploy/nodes.json",
+            "databases": sorted(schema), "nodes": len(nodes),
+            "launch_sha256": {node["namespace"] + ":" + str(node["partition"]):
+                              _digest(node["launch"]) for node in nodes},
+        }
+        if hasattr(controller, "remaining"):
+            restore_deadline = started + max(60, int(controller.remaining()) - 120)
+        else:
+            restore_deadline = started + 10800
+        before_kernel = _kernel_summary(controller, case_id, [-1, *range(len(config["fleet"]["nodes"]))])
+        # Prepare each owner host with its own TLS leaf and launch YAMLs.
+        deployment = _deployment_module()
+        trusted = deployment.is_trusted(deployment.canonical_transport(job.get("transport", "tcp")))
+        for host_index in range(len(config["fleet"]["nodes"])):
+            host_nodes = _owner_host_nodes(nodes, host_index)
+            archive_b64 = _tar_host_capsule(deploy_root, nodes, host_index, trusted)
+            controller.request(host_index, {
+                "action": "sui_restore_prepare_host", "case_id": case_id,
+                "host_index": host_index, "archive_b64": archive_b64,
+                "file_count": len(host_nodes)}, case=case_id, timeout=90)
+        for host_index in range(len(config["fleet"]["nodes"])):
+            host_nodes = _owner_host_nodes(nodes, host_index)
+            service_seconds = max(60, int(restore_deadline - time.monotonic()) + 60)
+            result = controller.request(host_index, {
+                "action": "sui_restore_start_owners", "case_id": case_id,
+                "host_index": host_index, "nodes": host_nodes,
+                "timeout_seconds": service_seconds}, case=case_id, timeout=120)
+            receipt.setdefault("owners", []).extend(result["owners"])
+        owners_started = True
+        restore_monitor = _RestoreMonitor(
+            controller, job, workspace, restore_root, workspace / "input",
+            phase_state, stop_event, watchdog_event, watchdog_reason,
+            int(job.get("sample_interval_seconds", SAMPLE_INTERVAL_SECONDS)),
+            int(job.get("memory_reserve_gib", 8)) * GIB)
+        restore_monitor.start()
+        phase_state["phase"] = "input_copy"
+        input_root, input_count, input_bytes = _copy_input(
+            job, workspace, getattr(controller, "clients", {}), phase_state,
+            restore_deadline, stop_event)
+        receipt["input"] = {"uri": job["input_uri"], "manifest_sha256": job.get("input_manifest_sha256"),
+                            "files": input_count, "bytes": input_bytes,
+                            "copy_seconds": phase_state.get("input_copy_seconds")}
+        mirror_state = input_root / "mirror-state.json"
+        if mirror_state.is_file():
+            receipt["input"]["mirror_state_sha256"] = _digest(mirror_state)
+        rc, restore_monitor, events, counters = _run_restore_process(
+            controller, job, workspace, deploy_root, input_root, restore_root,
+            phase_state, stop_event, watchdog_event, watchdog_reason,
+            receipt, restore_deadline, restore_monitor)
+        restore_info = receipt.get("restore") or {}
+        restore_ok = (rc == 0 and counters.get("strict_verify_banner")
+                      and counters.get("restore_banner")
+                      and counters.get("strict_verify_done")
+                      and counters.get("object_ingest_done")
+                      and counters.get("accumulation_done")
+                      and counters.get("backfill_complete")
+                      and not restore_info.get("timed_out")
+                      and not watchdog_event.is_set())
+        if not restore_ok:
+            raise RuntimeError("sui-tool restore did not complete strict verification")
+    except BaseException as exc:
+        failure = exc
+        receipt["error"] = (type(exc).__name__ + ": " + str(exc))[:MAX_SUMMARY]
+    finally:
+        stop_event.set()
+        if restore_monitor is not None:
+            restore_monitor.stop()
+        if owners_started:
+            stop_results = []
+            for host_index in range(len(config["fleet"]["nodes"])):
+                try:
+                    stop_results.append(controller.request(
+                        host_index, {"action": "sui_restore_stop_owners", "case_id": case_id,
+                                     "host_index": host_index},
+                        case=case_id, timeout=90, export=True))
+                except Exception as exc:
+                    stop_results.append({"host_index": host_index,
+                                         "error": type(exc).__name__ + ": " + str(exc)[:256]})
+            receipt["teardown"] = {"owners": stop_results,
+                                   "complete": all("error" not in item for item in stop_results)}
+        try:
+            after_kernel = _kernel_summary(controller, case_id,
+                                           [-1, *range(len(config["fleet"]["nodes"]))])
+            (directory / "kernel-logs").mkdir(exist_ok=True)
+            for index, value in after_kernel.items():
+                _write_json(directory / "kernel-logs" / f"host-{index + 2}.json", value)
+            new_bad = _kernel_has_new_bad(before_kernel, after_kernel)
+            receipt["kernel_logs"] = {
+                "before": _counts_bad(before_kernel), "after": _counts_bad(after_kernel),
+                "new_bad": new_bad, "hosts": sorted(after_kernel),
+                "path": "kernel-logs"}
+            if any(new_bad.values()):
+                receipt["kernel_errors"] = new_bad
+                if failure is None:
+                    failure = RuntimeError("new kernel bad-pattern counts during restore: " + str(new_bad))
+                    receipt["error"] = str(failure)
+        except Exception as exc:
+            receipt["kernel_logs"] = {"error": type(exc).__name__ + ": " + str(exc)[:256]}
+        if failure is None:
+            receipt["status"] = "completed"
+        receipt["finished_utc"] = _utc()
+        receipt["wall_seconds"] = round(time.monotonic() - started, 3)
+        if restore_monitor is not None:
+            restore_monitor.stop()
+            receipt["samples"] = {
+                "interval_seconds": restore_monitor.sample_interval,
+                "count": len(restore_monitor.samples),
+                "path": "time-series.json"}
+            _write_json(directory / "time-series.json", restore_monitor.samples)
+        _write_json(directory / "phase-events.json", events)
+        _write_json(directory / "run-summary.json", {
+            "counters": counters, "phase_state": {k: v for k, v in phase_state.items()
+                                                  if k not in ("phase_state",)},
+            "failure": None if failure is None else type(failure).__name__ + ": " + str(failure),
+        })
+        if (workspace / "logs/sui-tool.log").is_file():
+            shutil.copy2(workspace / "logs/sui-tool.log", directory / "sui-tool.log")
+        for name in ("config.json", "nodes.json"):
+            path = directory / "deploy" / name
+            if path.is_file():
+                receipt["artifacts_sha256"][f"deploy/{name}"] = _digest(path)
+        _write_json(directory / "receipt.json", receipt)
+        try:
+            if workspace.exists() and failure is None:
+                # Keep small evidence; restore_root/input/deploy are large and
+                # already live on ephemeral local SSD, so leave them for host teardown.
+                pass
+        except Exception:
+            pass
+    if failure is not None:
+        if isinstance(failure, (api_module.SafetyError, api_module.InfrastructureError)):
+            raise failure
+        raise RuntimeError(receipt.get("error", str(failure))) from failure
+    return receipt
