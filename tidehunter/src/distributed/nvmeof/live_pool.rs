@@ -1149,6 +1149,7 @@ impl LiveControllerPool {
                         .lock()
                         .map_err(|_| invalid("local target map poisoned"))?
                         .contains_key(&(target.nqn.clone(), target.nsid)),
+                    #[cfg(any(test, feature = "test-utils"))]
                     local_targets: Some(Arc::clone(&self.local_targets)),
                     #[cfg(test)]
                     controller_lost_override: std::sync::atomic::AtomicU8::new(0),
