@@ -135,6 +135,17 @@ pub(in crate::distributed::remote_db) struct ReceiptMsg {
     handed: Instant,
 }
 
+impl PublisherShared {
+    /// Wakes every owner worker parked for receipt room: a failure or stop
+    /// changes the waiter's closed predicate, and the releasing side then
+    /// notifies each budget with the same SeqCst handshake as `release_slots`.
+    fn notify_room_waiters(&self) {
+        for budget in &self.budgets {
+            budget.notify_waiter();
+        }
+    }
+}
+
 /// `(partition, fencing generation) → adopted callback start`.
 type CallbackStartSet = BTreeMap<(u32, u64), u64>;
 
@@ -679,7 +690,10 @@ struct ExitGuard(Arc<PublisherShared>);
 
 impl Drop for ExitGuard {
     fn drop(&mut self) {
-        self.0.exited.store(true, Ordering::Release);
+        // SeqCst pairs with a parked owner worker's closed-predicate load;
+        // notify after the store wakes any waiter armed before it.
+        self.0.exited.store(true, Ordering::SeqCst);
+        self.0.notify_room_waiters();
     }
 }
 
@@ -1352,6 +1366,84 @@ impl PublisherHandle {
         Ok(())
     }
 
+    /// Binds an owner worker's wake channel to its receipt budget so a slot
+    /// returned by the publication drain wakes the worker parked for room.
+    pub(in crate::distributed::remote_db) fn bind_worker_wake(
+        &self,
+        owner: u32,
+        thread: std::thread::Thread,
+        eventfd: Weak<std::os::fd::OwnedFd>,
+    ) {
+        if let Some(index) = self.partition_indexes.get(&owner)
+            && let Some(budget) = self.shared.budgets.get(*index)
+        {
+            budget.bind_worker_wake(thread, eventfd);
+        }
+    }
+
+    /// Blocks the owner worker until its receipt budget has room or the
+    /// publication route stopped gating batches (stop, exit, failure).
+    pub(in crate::distributed::remote_db) fn await_room(&self, owner: u32, failure: &AtomicBool) {
+        if self.shared.parallel {
+            // Parallel publication has no receipt inbox; room is unmetered.
+            return;
+        }
+        let Some(index) = self.partition_indexes.get(&owner) else {
+            return;
+        };
+        let Some(budget) = self.shared.budgets.get(*index) else {
+            return;
+        };
+        budget.wait_for_available(|| {
+            self.stopped.load(Ordering::SeqCst)
+                || self.shared.parallel
+                || self.shared.exited.load(Ordering::SeqCst)
+                || failure.load(Ordering::SeqCst)
+        });
+    }
+
+    /// Wakes every owner worker parked for receipt room. Called after a stop
+    /// or failure store; the same SeqCst handshake as a slot return closes the
+    /// store/park race.
+    pub(in crate::distributed::remote_db) fn wake_room_waiters(&self) {
+        self.shared.notify_room_waiters();
+    }
+
+    /// Arms the owner's wake channel around an io_uring flight wait. Returns
+    /// `false` when room is already free or the route stopped gating batches.
+    pub(in crate::distributed::remote_db) fn arm_room_wait(
+        &self,
+        owner: u32,
+        failure: &AtomicBool,
+    ) -> bool {
+        if self.shared.parallel {
+            return false;
+        }
+        let Some(index) = self.partition_indexes.get(&owner) else {
+            return false;
+        };
+        let Some(budget) = self.shared.budgets.get(*index) else {
+            return false;
+        };
+        budget.arm_waiter(|| {
+            self.stopped.load(Ordering::SeqCst)
+                || self.shared.exited.load(Ordering::SeqCst)
+                || failure.load(Ordering::SeqCst)
+        })
+    }
+
+    /// Disarms the owner's wake channel after that wait returns.
+    pub(in crate::distributed::remote_db) fn disarm_room_wait(&self, owner: u32) {
+        if self.shared.parallel {
+            return;
+        }
+        if let Some(index) = self.partition_indexes.get(&owner)
+            && let Some(budget) = self.shared.budgets.get(*index)
+        {
+            budget.disarm_waiter();
+        }
+    }
+
     /// Reserves `messages` receipt-inbox slots for one owner, or `None` when
     /// the bound is reached. Runs on the owner worker before it seals a frame:
     /// holding the slots is what makes its later hand-off unrefusable, so a
@@ -1801,9 +1893,12 @@ impl PublisherHandle {
     /// Drains, publishes the residue, fails the floor and joins. Idempotent;
     /// the only path that stops the thread.
     pub(in crate::distributed::remote_db) fn stop_and_join(&self) {
-        if self.stopped.swap(true, Ordering::AcqRel) {
+        if self.stopped.swap(true, Ordering::SeqCst) {
             return;
         }
+        // A worker parked on receipt room must observe the stop and return;
+        // the SeqCst store above pairs with its closed-predicate load.
+        self.wake_room_waiters();
         // Stop is a cold consumer of the tracker's progress: register while
         // waiting for the actor's reply, so a harvester still publishing
         // wakes the tracker between the drain and the join. No-op in

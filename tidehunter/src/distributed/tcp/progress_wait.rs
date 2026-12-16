@@ -222,6 +222,12 @@ impl WaitSet {
         self.add(wake.raw(), Role::Stop)
     }
 
+    /// Adds a caller-owned level-triggered wake descriptor (for example an
+    /// eventfd) whose readiness ends the wait as a local wake.
+    pub(super) fn wake_fd(&mut self, fd: RawFd) -> io::Result<()> {
+        self.add(fd, Role::Completion)
+    }
+
     /// One readiness wait. The timeout rounds up to whole milliseconds, so a
     /// timeout return is at or past the deadline and the caller never re-enters
     /// for a sub-millisecond remainder.

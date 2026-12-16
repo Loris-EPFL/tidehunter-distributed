@@ -1,7 +1,8 @@
 use super::super::{Command, LocalDbError};
 use super::owner_queue::OwnerQueue;
 use parking_lot::{Condvar, Mutex};
-use std::sync::{Arc, OnceLock, mpsc};
+use std::os::fd::OwnedFd;
+use std::sync::{Arc, OnceLock, Weak, mpsc};
 use std::thread::{self, Thread};
 use std::time::{Duration, Instant};
 
@@ -38,6 +39,7 @@ pub(in crate::distributed::remote_db) struct OwnerSender {
     capacity: Arc<Capacity>,
     timeout: Duration,
     worker: OnceLock<Thread>,
+    wake: OnceLock<Weak<OwnedFd>>,
     #[cfg(test)]
     waiting: Mutex<Option<mpsc::SyncSender<()>>>,
 }
@@ -62,6 +64,7 @@ impl OwnerSender {
                 capacity: Arc::clone(&capacity),
                 timeout,
                 worker: OnceLock::new(),
+                wake: OnceLock::new(),
                 #[cfg(test)]
                 waiting: Mutex::new(None),
             },
@@ -71,6 +74,17 @@ impl OwnerSender {
 
     pub fn set_worker(&self, worker: Thread) {
         let _ = self.worker.set(worker);
+    }
+
+    /// The owner worker's thread token, bound when `start` returned.
+    pub(crate) fn worker_thread(&self) -> Option<Thread> {
+        self.worker.get().cloned()
+    }
+
+    /// The owner worker's eventfd, signaled when this sender closes so a
+    /// worker parked in a readiness wait wakes without a timer.
+    pub fn set_worker_wake(&self, wake: Arc<OwnedFd>) {
+        let _ = self.wake.set(Arc::downgrade(&wake));
     }
 
     pub fn close(&self) {
@@ -83,6 +97,9 @@ impl OwnerSender {
         }
         if let Some(worker) = self.worker.get() {
             worker.unpark();
+        }
+        if let Some(wake) = self.wake.get().and_then(Weak::upgrade) {
+            let _ = super::super::signal_worker_wake(&wake);
         }
     }
 

@@ -347,12 +347,45 @@ impl Storage for Arc<DistributedTidehunter> {
         let db = self.db.as_ref()?;
         let stats = db.live_nvmeof_stats()?;
         let counts = stats.counts;
+        let mut read_inline_fallback_drain = 0u64;
+        let mut read_inline_fallback_busy = 0u64;
+        let mut read_inline_fallback_ring = 0u64;
+        let mut read_inline_fallback_grant = 0u64;
+        let mut read_inline_fallback_credit = 0u64;
+        let mut read_inline_fallback_paused = 0u64;
+        let mut read_inline_fallback_coalesced = 0u64;
+        db.visit_read_profile_partitions(|_, name, value| {
+            let slot = match name {
+                "read_profile_live_inline_fallback_drain" => &mut read_inline_fallback_drain,
+                "read_profile_live_inline_fallback_busy" => &mut read_inline_fallback_busy,
+                "read_profile_live_inline_fallback_ring" => &mut read_inline_fallback_ring,
+                "read_profile_live_inline_fallback_grant" => &mut read_inline_fallback_grant,
+                "read_profile_live_inline_fallback_credit" => &mut read_inline_fallback_credit,
+                "read_profile_live_inline_fallback_paused" => &mut read_inline_fallback_paused,
+                "read_profile_live_inline_fallback_coalesced" => {
+                    &mut read_inline_fallback_coalesced
+                }
+                _ => return,
+            };
+            *slot = (*slot).saturating_add(value);
+        });
         Some(OccupancySnapshot {
             frames_in_flight_sum: counts.leased_slots_in_flight,
             frames_in_flight_samples: counts.leased_slots_in_flight_samples,
             max_frames_in_flight: counts.max_leased_slots_in_flight,
             write_window: self.write_window,
             write_window_bound: self.write_window_bound,
+            leased_packed_page_deferrals: counts.leased_packed_page_deferrals,
+            leased_packed_page_deferral_ns: counts.leased_packed_page_deferral_ns,
+            leased_packed_page_overlap_waits: counts.leased_packed_page_overlap_waits,
+            leased_packed_page_overlap_wait_ns: counts.leased_packed_page_overlap_wait_ns,
+            read_inline_fallback_drain,
+            read_inline_fallback_busy,
+            read_inline_fallback_ring,
+            read_inline_fallback_grant,
+            read_inline_fallback_credit,
+            read_inline_fallback_paused,
+            read_inline_fallback_coalesced,
         })
     }
 

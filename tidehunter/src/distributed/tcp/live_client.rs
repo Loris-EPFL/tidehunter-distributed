@@ -814,6 +814,10 @@ struct PackedPages {
     written_end: u64,
     /// Page writes the device has not completed yet, in issue order.
     inflight: Vec<PackedPendingWrite>,
+    /// Highest appended byte included in a submitted page write with no
+    /// unsubmitted hole below it. Used only to attribute a deferred frame's
+    /// wait when a page write finally submits its bytes.
+    flushed_through: u64,
     /// Completed byte intervals above `written_end`, union-merged and sorted.
     /// Each one waits for an in-flight write below it, so the vector is bounded
     /// by the in-flight bound: at most one interval per unmerged hole.
@@ -829,6 +833,17 @@ impl PackedPages {
         self.written_end = start;
         self.inflight.clear();
         self.done.clear();
+        self.flushed_through = start;
+    }
+
+    /// Records a submitted page write of `[base, through]` for deferral
+    /// attribution. The content frontier advances only when the write starts at
+    /// or below the previous frontier, so a hole covered by an in-flight page
+    /// write never counts its bytes as submitted.
+    fn record_submitted(&mut self, base: u64, through: u64) {
+        if base <= self.flushed_through {
+            self.flushed_through = self.flushed_through.max(through);
+        }
     }
 
     /// Absolute offset at which the next frame starts.
@@ -1004,6 +1019,26 @@ impl PackedPages {
     }
 }
 
+/// Why a packed frame's page write was not issued at its submission.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum PackedWaitKind {
+    /// W2: the flush policy deferred the frame because the owner queue was
+    /// non-empty and fewer than one page of bytes was unwritten.
+    Accumulation,
+    /// W3: a flush was due, but an in-flight page write of the extent blocked
+    /// it (page overlap or the in-flight page-write bound).
+    Overlap,
+}
+
+/// One packed frame waiting for the page write that submits its last byte.
+struct PackedWait {
+    /// Absolute end of the frame; the wait ends once a submitted page write
+    /// advances the content frontier to this byte.
+    end: u64,
+    started: Instant,
+    kind: PackedWaitKind,
+}
+
 /// The earliest deadline of a packed page write the device still owes. A free
 /// function so a caller can borrow `packed` beside the writer's mutable queue
 /// borrow, exactly as `slot_has_flight` does.
@@ -1128,6 +1163,10 @@ pub(super) struct LeasedWriter {
     /// Packed frame assembly. Unused in the block layout, where `off` keeps the
     /// writer byte-identical to the earlier implementation.
     packed: PackedPages,
+    /// Packed frames whose covering page write has not been submitted yet,
+    /// with the gate that deferred them (W2/W3 evidence). Bounded by the
+    /// leased flight window; cleared when an extent is installed.
+    packed_waits: Vec<PackedWait>,
     /// A detached queue the reaper could not take. It is never dropped on the
     /// worker thread: `take_failed_writer` hands it to the shutdown drain.
     undrained: Option<LiveWriteQueue>,
@@ -1604,6 +1643,9 @@ impl LeasedWriter {
             prefixes,
         });
         self.packed.reset(token, start);
+        // A new grant has its own byte offsets: prior pending waits belong to
+        // the retired extent and are not counted.
+        self.packed_waits.clear();
     }
 
     fn recycle(&mut self, mut extent: Extent) {
@@ -4711,6 +4753,35 @@ impl super::Client {
             None,
         )?;
         let overlapped = !self.live_leased.packed.inflight.is_empty();
+        self.live_leased.packed.record_submitted(base, through);
+        let mut deferrals = 0u64;
+        let mut deferral_ns = 0u64;
+        let mut overlaps = 0u64;
+        let mut overlap_ns = 0u64;
+        if !self.live_leased.packed_waits.is_empty() {
+            let resolved_at = Instant::now();
+            let frontier = self.live_leased.packed.flushed_through;
+            self.live_leased.packed_waits.retain(|wait| {
+                if wait.end > frontier {
+                    return true;
+                }
+                let ns = resolved_at
+                    .saturating_duration_since(wait.started)
+                    .as_nanos()
+                    .min(u64::MAX as u128) as u64;
+                match wait.kind {
+                    PackedWaitKind::Accumulation => {
+                        deferrals = deferrals.saturating_add(1);
+                        deferral_ns = deferral_ns.saturating_add(ns);
+                    }
+                    PackedWaitKind::Overlap => {
+                        overlaps = overlaps.saturating_add(1);
+                        overlap_ns = overlap_ns.saturating_add(ns);
+                    }
+                }
+                false
+            });
+        }
         self.live_leased.packed.inflight.push(PackedPendingWrite {
             id,
             start: base,
@@ -4723,6 +4794,12 @@ impl super::Client {
             counters.record_leased_page(write_len as u64);
             if overlapped {
                 counters.record_leased_page_overlap();
+            }
+            if deferrals != 0 {
+                counters.record_leased_packed_page_deferrals(deferrals, deferral_ns);
+            }
+            if overlaps != 0 {
+                counters.record_leased_packed_page_overlap_waits(overlaps, overlap_ns);
             }
         }
         if self.resume_writes {
@@ -5211,10 +5288,25 @@ impl super::Client {
             // below an in-flight write's fill point wait for its completion,
             // and a page's worth above it starts a fresh page write at once.
             let unwritten = self.live_leased.packed.unwritten_bytes();
-            if (queue_empty || unwritten >= crate::distributed::group::packed::PACKED_PAGE_BYTES)
-                && self.live_leased.packed.can_flush(self.packed_page_inflight)
-            {
+            let flush_due =
+                queue_empty || unwritten >= crate::distributed::group::packed::PACKED_PAGE_BYTES;
+            if flush_due && self.live_leased.packed.can_flush(self.packed_page_inflight) {
                 self.flush_packed_page()?;
+            } else {
+                // The frame's page write was not issued now. Attribute the wait
+                // to the gate that stopped it: the accumulation policy (W2) or
+                // an in-flight page write blocking a due flush (W3). The flush
+                // that submits this frame's last byte resolves it.
+                let kind = if flush_due {
+                    PackedWaitKind::Overlap
+                } else {
+                    PackedWaitKind::Accumulation
+                };
+                self.live_leased.packed_waits.push(PackedWait {
+                    end,
+                    started: now,
+                    kind,
+                });
             }
             if let Some(counters) = &self.live_counters {
                 // The one seal-shape sample of this frame, after the page write

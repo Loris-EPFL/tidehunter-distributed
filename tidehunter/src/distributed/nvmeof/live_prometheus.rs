@@ -189,6 +189,30 @@ fn fields(s: &LiveNvmeStats) -> Vec<(&'static str, u64, bool, &'static str)> {
             "Packed page writes issued while another page write of the extent was in flight",
         ),
         (
+            "leased_packed_page_deferrals_total",
+            c.leased_packed_page_deferrals,
+            false,
+            "Packed frames whose page flush was deferred by the accumulation policy",
+        ),
+        (
+            "leased_packed_page_deferral_seconds_total",
+            c.leased_packed_page_deferral_ns,
+            false,
+            "Time from packed frames deferred by accumulation to the covering page write submission",
+        ),
+        (
+            "leased_packed_page_overlap_waits_total",
+            c.leased_packed_page_overlap_waits,
+            false,
+            "Packed frames whose flush was blocked by an in-flight page write of the extent",
+        ),
+        (
+            "leased_packed_page_overlap_wait_seconds_total",
+            c.leased_packed_page_overlap_wait_ns,
+            false,
+            "Time from packed frames blocked by an in-flight page write to the covering page write submission",
+        ),
+        (
             "leased_skip_markers_total",
             c.leased_skip_markers,
             false,

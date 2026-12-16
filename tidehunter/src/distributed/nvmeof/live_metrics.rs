@@ -227,6 +227,20 @@ counter_fields!(
     /// Page writes issued while another page write of the same extent was in
     /// flight: distinct pages overlapped, design §17.2.
     leased_packed_overlapped_writes,
+    /// Packed-mode frames whose page flush was deferred by the accumulation
+    /// policy: the owner queue was non-empty and fewer than one page of bytes
+    /// was unwritten. One event per deferred frame.
+    leased_packed_page_deferrals,
+    /// Total time from those frame appends until the page write covering each
+    /// frame's last byte was submitted, in nanoseconds.
+    leased_packed_page_deferral_ns,
+    /// Packed-mode frames whose flush was due but an in-flight page write of
+    /// the same extent blocked it (page overlap or the in-flight bound). One
+    /// event per blocked frame.
+    leased_packed_page_overlap_waits,
+    /// Total time from those frame appends until the covering page write was
+    /// submitted, in nanoseconds.
+    leased_packed_page_overlap_wait_ns,
     leased_skip_markers,
     extents_leased,
     adoption_async_exchanges,
@@ -861,6 +875,24 @@ impl LiveNvmeCounters {
         // Relaxed: evidence only, not a stream ordering barrier.
         self.leased_packed_overlapped_writes
             .fetch_add(1, Ordering::Relaxed);
+    }
+    /// Packed frames whose page flush the accumulation policy deferred, and the
+    /// summed append-to-covering-flush delay.
+    pub(crate) fn record_leased_packed_page_deferrals(&self, events: u64, ns: u64) {
+        // Relaxed: diagnostic evidence, never a stream ordering barrier.
+        self.leased_packed_page_deferrals
+            .fetch_add(events, Ordering::Relaxed);
+        self.leased_packed_page_deferral_ns
+            .fetch_add(ns, Ordering::Relaxed);
+    }
+    /// Packed frames whose flush an in-flight page write blocked, and the
+    /// summed append-to-covering-flush delay.
+    pub(crate) fn record_leased_packed_page_overlap_waits(&self, events: u64, ns: u64) {
+        // Relaxed: diagnostic evidence, never a stream ordering barrier.
+        self.leased_packed_page_overlap_waits
+            .fetch_add(events, Ordering::Relaxed);
+        self.leased_packed_page_overlap_wait_ns
+            .fetch_add(ns, Ordering::Relaxed);
     }
     pub fn record_leased_skip(&self) {
         // Relaxed: evidence only, not a stream ordering barrier.

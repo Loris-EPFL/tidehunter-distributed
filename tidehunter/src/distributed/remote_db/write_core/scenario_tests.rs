@@ -1063,6 +1063,9 @@ fn publication_failure_with_appended_successor_group_recovers_it_once() {
         let fixture = Fixture::new_with_config(128, shape(), 2, |config| {
             config.storage.fragment_bytes = 64 * 1024;
             config.storage.wal_file_bytes = 128 * 1024;
+            // This holds frame completion ids and counts reaped frame writes;
+            // packed pages add their own page-write ids.
+            config.frame_packing = Some(crate::distributed::remote_db::FramePacking::Off);
         });
         let db = fixture.open();
         let core = Arc::clone(&db.core);

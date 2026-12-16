@@ -1027,6 +1027,84 @@ fn two_frames_two_page_writes(fixture: &Fixture, client: &mut Client) -> Vec<(u6
     ranges
 }
 
+/// W2: a sub-page frame with a non-empty owner queue defers its page write;
+/// the flush that later submits its bytes records one deferral wait, and the
+/// wait is not counted twice.
+#[test]
+fn pack_mode_counts_accumulation_deferral_until_the_page_flushes() {
+    let fixture = Fixture::new(DurabilityTier::Native, 64 * 1024);
+    let mut client = fixture.writer();
+    client.set_frame_packing(FramePacking::Pack);
+    let before = client.live_counters().expect("live counters").counts();
+    assert!(
+        matches!(
+            submit_packed_batch(&mut client, fixture.batch(1), false),
+            LeasedSubmit::Submitted(_)
+        ),
+        "a small packed frame is accepted"
+    );
+    let deferred = client.live_counters().expect("live counters").counts();
+    assert_eq!(
+        deferred.leased_packed_page_deferrals, before.leased_packed_page_deferrals,
+        "the deferral is resolved when the covering page write is submitted"
+    );
+    let mut released = Vec::new();
+    client
+        .drain_leased_flights(&mut released, None)
+        .expect("the drain flushes the open page");
+    assert_eq!(released.len(), 1, "the deferred frame releases");
+    let after = client.live_counters().expect("live counters").counts();
+    assert_eq!(
+        after.leased_packed_page_deferrals,
+        before.leased_packed_page_deferrals + 1,
+        "one sub-page frame was deferred by accumulation"
+    );
+    assert_eq!(
+        after.leased_packed_page_overlap_waits, before.leased_packed_page_overlap_waits,
+        "an accumulation deferral is not an overlap wait"
+    );
+}
+
+/// W3: with one page write already in flight, a second flush-due frame waits
+/// for the overlap; the rewrite that submits its bytes records the wait once.
+#[test]
+fn pack_mode_counts_overlap_wait_when_a_page_write_is_in_flight() {
+    let fixture = Fixture::new(DurabilityTier::Native, 64 * 1024);
+    let mut client = fixture.writer();
+    client.set_frame_packing(FramePacking::Pack);
+    client.set_packed_page_inflight(1);
+    let before = client.live_counters().expect("live counters").counts();
+    assert!(
+        matches!(
+            submit_packed_batch(&mut client, fixture.big_batch(1), true),
+            LeasedSubmit::Submitted(_)
+        ),
+        "the first large frame starts a page write"
+    );
+    assert!(
+        matches!(
+            submit_packed_batch(&mut client, fixture.big_batch(2), true),
+            LeasedSubmit::Submitted(_)
+        ),
+        "the second frame is accepted while the first page write is in flight"
+    );
+    let mut released = Vec::new();
+    client
+        .drain_leased_flights(&mut released, None)
+        .expect("the overlapped page writes complete and release both frames");
+    assert_eq!(released.len(), 2, "both frames release");
+    let after = client.live_counters().expect("live counters").counts();
+    assert_eq!(
+        after.leased_packed_page_overlap_waits,
+        before.leased_packed_page_overlap_waits + 1,
+        "one flush-due frame was blocked by the in-flight page-write bound"
+    );
+    assert_eq!(
+        after.leased_packed_page_deferrals, before.leased_packed_page_deferrals,
+        "an overlap wait is not an accumulation deferral"
+    );
+}
+
 #[test]
 fn pack_mode_overlaps_a_fresh_page_and_releases_only_when_covered() {
     // §17.2: a write of a fresh page may be in flight while an older page's

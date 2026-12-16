@@ -1,6 +1,8 @@
 use crate::distributed::storage::{DurableBatch, LocalDbError};
+use std::os::fd::OwnedFd;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::thread::{self, Thread};
 
 use super::core::WriteCore;
 use super::publisher_actor::Offered;
@@ -14,21 +16,43 @@ use std::sync::{OnceLock, Weak};
 /// inbox full: the inbox bound is applied before the seal instead of after the
 /// harvest, so submission does not wait for publication.
 ///
-/// The count only gates a bounded channel; the channel's own synchronization
-/// carries the receipts, so the atomics are relaxed accounting. The owner worker
-/// is the only taker. One slot per message is spent at the hand-off; it returns
-/// when the actor consumes the message, or on the same owner worker after an
-/// inline pass that enqueued nothing. A reservation the frame does not spend
-/// returns through [`PublicationPermit`]'s `Drop`. Every reserved slot is
-/// returned exactly once, so a release never races another taker.
+/// The count gates a bounded channel, so the owner worker is the only taker
+/// and a release races only producers of tokens, never another taker. One slot
+/// per message is spent at the hand-off; it returns when the actor consumes
+/// the message, or on the same owner worker after an inline pass that enqueued
+/// nothing. A reservation the frame does not spend returns through
+/// [`PublicationPermit`]'s `Drop`. Every reserved slot is returned exactly
+/// once, so a release never races another taker.
+///
+/// Room wait: a worker that finds no room arms `waiting` and parks in
+/// `wait_for_available`. The releasing side returns slots with `SeqCst` and
+/// then swaps `waiting` to wake the bound worker (thread unpark and eventfd).
+/// The waiter stores `waiting = true` (SeqCst) before loading `available`
+/// (SeqCst) and its closed predicate, the other half of the Dekker handshake:
+/// either the waiter observes the returned slot, or the releaser observes the
+/// armed waiter and wakes it. `thread::park` keeps an unpark token that
+/// survives an early wake, so no wakeup is lost and no timer is used.
 pub(crate) struct PublicationBudget {
     available: AtomicUsize,
+    /// The owner worker is armed to park for room. See the type comment for
+    /// the SeqCst handshake with `release_slots` and `notify_waiter`.
+    waiting: AtomicBool,
+    /// Owner worker wake channel: the worker thread token and the eventfd its
+    /// io_uring wait registers. Bound once when the core binds its completion.
+    wake: OnceLock<PublicationWake>,
+}
+
+struct PublicationWake {
+    thread: Thread,
+    eventfd: Weak<OwnedFd>,
 }
 
 impl PublicationBudget {
     pub(crate) fn new(capacity: usize) -> Arc<Self> {
         Arc::new(Self {
             available: AtomicUsize::new(capacity),
+            waiting: AtomicBool::new(false),
+            wake: OnceLock::new(),
         })
     }
 
@@ -55,8 +79,81 @@ impl PublicationBudget {
 
     /// Returns the slot of one consumed message.
     pub(crate) fn release(&self) {
-        // Relaxed: accounting only, as in `take`.
-        self.available.fetch_add(1, Ordering::Relaxed);
+        self.release_slots(1);
+    }
+
+    /// Returns `slots` slots and wakes a parked owner worker.
+    ///
+    /// SeqCst pairs with the waiter's `waiting` store and `available` load:
+    /// see the type comment for the no-lost-wakeup Dekker protocol.
+    pub(crate) fn release_slots(&self, slots: usize) {
+        self.available.fetch_add(slots, Ordering::SeqCst);
+        self.notify_waiter();
+    }
+
+    /// Binds the owner worker's wake channel. Called once when the core binds
+    /// its completion route; later calls are ignored.
+    pub(in crate::distributed::remote_db) fn bind_worker_wake(
+        &self,
+        thread: Thread,
+        eventfd: Weak<OwnedFd>,
+    ) {
+        let _ = self.wake.set(PublicationWake { thread, eventfd });
+    }
+
+    /// Wakes the owner worker if it is armed on the room wait. `swap(false)`
+    /// coalesces the slot returns of one publication pass into one wake; the
+    /// worker re-arms before its next predicate load. SeqCst pairs with the
+    /// worker's `waiting` store so a release and a park cannot miss each other.
+    pub(in crate::distributed::remote_db) fn notify_waiter(&self) {
+        if self.waiting.load(Ordering::SeqCst)
+            && self.waiting.swap(false, Ordering::SeqCst)
+            && let Some(wake) = self.wake.get()
+        {
+            if let Some(fd) = wake.eventfd.upgrade() {
+                let _ = super::super::signal_worker_wake(&fd);
+            }
+            wake.thread.unpark();
+        }
+    }
+
+    /// Blocks the calling owner worker until a slot is available or the route
+    /// stops gating batches (`closed`). No timer is involved: a release or
+    /// close notifies the bound waiter, and the SeqCst handshake above closes
+    /// every interleaving.
+    pub(in crate::distributed::remote_db) fn wait_for_available(&self, closed: impl Fn() -> bool) {
+        loop {
+            // Arm before the predicate load: the releasing side's SeqCst
+            // increment and swap and this SeqCst load pair as a Dekker
+            // handshake, so at least one side observes the other.
+            self.waiting.store(true, Ordering::SeqCst);
+            if self.available.load(Ordering::SeqCst) > 0 || closed() {
+                self.waiting.store(false, Ordering::SeqCst);
+                return;
+            }
+            thread::park();
+            self.waiting.store(false, Ordering::SeqCst);
+        }
+    }
+
+    /// Arms the waiter flag around a wait that does not use `wait_for_available`
+    /// (the io_uring flight wait polls the bound eventfd). Returns `false` when
+    /// the predicate already admits the worker, after disarming: the same SeqCst
+    /// store-then-load handshake as `wait_for_available` closes the race with a
+    /// release or close that landed just before arming.
+    pub(in crate::distributed::remote_db) fn arm_waiter(&self, closed: impl Fn() -> bool) -> bool {
+        self.waiting.store(true, Ordering::SeqCst);
+        if self.available.load(Ordering::SeqCst) > 0 || closed() {
+            self.waiting.store(false, Ordering::SeqCst);
+            false
+        } else {
+            true
+        }
+    }
+
+    /// Clears the waiter flag after an armed wait returns.
+    pub(in crate::distributed::remote_db) fn disarm_waiter(&self) {
+        self.waiting.store(false, Ordering::SeqCst);
     }
 
     /// Slots a frame may reserve now. The owner worker caps one frame's
@@ -107,7 +204,7 @@ impl Drop for PublicationPermit {
         if self.held != 0
             && let Some(budget) = &self.budget
         {
-            budget.available.fetch_add(self.held, Ordering::Relaxed);
+            budget.release_slots(self.held);
         }
     }
 }
@@ -131,6 +228,10 @@ impl CoreCompletion {
             self.core.set(Arc::downgrade(core)).is_ok(),
             "write completion bound exactly once during open"
         );
+        // The workers are already running when the core binds: register their
+        // wake channels on their publication budgets so a consumed receipt
+        // wakes a worker parked for room.
+        core.bind_publication_wakes();
     }
 
     #[cfg(test)]
@@ -170,6 +271,27 @@ impl AppendCompletion for CoreCompletion {
     fn failed(&self, owner: u32, sequences: &[u64], error: LocalDbError) {
         if let Some(core) = self.core.get().and_then(Weak::upgrade) {
             core.on_append_failed(owner, sequences, error);
+        }
+    }
+
+    fn await_publication_room(&self, owner: u32) {
+        let Some(core) = self.core.get().and_then(Weak::upgrade) else {
+            return;
+        };
+        core.publisher.await_room(owner, &core.concurrent_failure);
+    }
+
+    fn arm_publication_wait(&self, owner: u32) -> bool {
+        let Some(core) = self.core.get().and_then(Weak::upgrade) else {
+            return false;
+        };
+        core.publisher
+            .arm_room_wait(owner, &core.concurrent_failure)
+    }
+
+    fn disarm_publication_wait(&self, owner: u32) {
+        if let Some(core) = self.core.get().and_then(Weak::upgrade) {
+            core.publisher.disarm_room_wait(owner);
         }
     }
 }
@@ -269,6 +391,22 @@ pub(crate) trait AppendCompletion: Send + Sync {
     /// frame with more group messages than this, so the reservation can never
     /// exceed the inbox capacity.
     fn publication_room(&self, owner: u32) -> usize;
+
+    /// Blocks the calling owner worker until its publication inbox has room or
+    /// the publication route stopped gating batches (parallel mode, stop or
+    /// failure). The worker must not hold its client mutex while blocked. The
+    /// releasing side wakes it through the wake channel bound when the core
+    /// bound its completion route; no timer is used.
+    fn await_publication_room(&self, owner: u32);
+
+    /// Arms the owner worker's wake channel around a wait that also polls flight
+    /// completions (the io_uring wait), so a slot return signals its eventfd.
+    /// Returns `false` when a slot is already free or the route stopped gating;
+    /// the channel is disarmed in that case.
+    fn arm_publication_wait(&self, owner: u32) -> bool;
+
+    /// Disarms the wake channel after that wait returns.
+    fn disarm_publication_wait(&self, owner: u32);
 
     /// Hands one frame's receipts to publication. `Offered::Retained` is an
     /// invariant break for a reserved hand-off (`hand_off` fails the stream);

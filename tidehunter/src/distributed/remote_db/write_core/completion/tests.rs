@@ -2,7 +2,19 @@ use super::*;
 use crate::distributed::remote_db::pipeline_tests::Fixture;
 use crate::distributed::remote_db::write_core::sequencer::Resolution;
 use crate::distributed::types::{BatchId, BatchVersion};
-use std::time::Instant;
+use std::sync::mpsc;
+use std::thread;
+use std::time::{Duration, Instant};
+
+/// Waits without a fixed sleep until `predicate` holds, bounded by a failure
+/// deadline so a lost wake fails the test instead of wedging the suite.
+fn wait_until(what: &str, predicate: impl Fn() -> bool) {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !predicate() {
+        assert!(Instant::now() < deadline, "timed out waiting for {what}");
+        thread::yield_now();
+    }
+}
 
 #[test]
 fn uncertain_append_fails_every_slot_without_reclaiming_a_generation() {
@@ -70,6 +82,71 @@ fn a_publication_budget_is_all_or_nothing_at_its_bound() {
         again.is_some(),
         "dropping an unspent permit did not return both slots"
     );
+}
+
+/// A slot returned before the waiter arms is observed by its predicate load
+/// and never parks: the release-before-wait ordering loses no wakeup.
+#[test]
+fn a_slot_returned_before_the_wait_is_observed_without_parking() {
+    let budget = PublicationBudget::new(1);
+    let _permit = budget.take(1).expect("one slot");
+    budget.release_slots(1);
+    let (done, receiver) = mpsc::sync_channel(1);
+    let waiting = Arc::clone(&budget);
+    let waiter = thread::spawn(move || {
+        waiting.bind_worker_wake(thread::current(), Weak::new());
+        waiting.wait_for_available(|| false);
+        let _ = done.send(());
+    });
+    receiver
+        .recv_timeout(Duration::from_secs(5))
+        .expect("a waiter must observe the returned slot without parking");
+    waiter.join().expect("wait thread joins");
+}
+
+/// The SeqCst waiter/releaser handshake wakes a parked worker on a slot
+/// return; the wait uses no timer and resolves promptly.
+#[test]
+fn a_parked_waiter_wakes_on_a_slot_return() {
+    let budget = PublicationBudget::new(1);
+    let _permit = budget.take(1).expect("one slot");
+    let (done, receiver) = mpsc::sync_channel(1);
+    let waiting = Arc::clone(&budget);
+    let waiter = thread::spawn(move || {
+        waiting.bind_worker_wake(thread::current(), Weak::new());
+        waiting.wait_for_available(|| false);
+        let _ = done.send(());
+    });
+    wait_until("waiter armed", || budget.waiting.load(Ordering::SeqCst));
+    budget.release_slots(1);
+    receiver
+        .recv_timeout(Duration::from_secs(5))
+        .expect("the slot return must wake the parked waiter");
+    waiter.join().expect("wait thread joins");
+}
+
+/// Closing the route (stop/failure/exit) wakes a waiter even when no slot is
+/// returned: the closed predicate is part of the same SeqCst handshake.
+#[test]
+fn a_parked_waiter_wakes_on_the_closed_predicate() {
+    let budget = PublicationBudget::new(1);
+    let _permit = budget.take(1).expect("one slot");
+    let closed = Arc::new(AtomicBool::new(false));
+    let (done, receiver) = mpsc::sync_channel(1);
+    let waiting = Arc::clone(&budget);
+    let wait_closed = Arc::clone(&closed);
+    let waiter = thread::spawn(move || {
+        waiting.bind_worker_wake(thread::current(), Weak::new());
+        waiting.wait_for_available(|| wait_closed.load(Ordering::SeqCst));
+        let _ = done.send(());
+    });
+    wait_until("waiter armed", || budget.waiting.load(Ordering::SeqCst));
+    closed.store(true, Ordering::SeqCst);
+    budget.notify_waiter();
+    receiver
+        .recv_timeout(Duration::from_secs(5))
+        .expect("the closed predicate wake must release the parked waiter");
+    waiter.join().expect("wait thread joins");
 }
 
 /// The actor returns a slot when it receives the message; the frame's drop

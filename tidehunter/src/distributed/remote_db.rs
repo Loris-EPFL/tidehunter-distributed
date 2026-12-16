@@ -3272,6 +3272,18 @@ struct ControlHandle {
     worker_wake: std::sync::Weak<std::os::fd::OwnedFd>,
 }
 impl ControlHandle {
+    /// The owner worker's thread token, bound when its thread started.
+    fn worker_thread(&self) -> Option<std::thread::Thread> {
+        self.sender
+            .upgrade()
+            .and_then(|sender| sender.worker_thread())
+    }
+
+    /// The owner worker wake eventfd, if the worker still owns it.
+    fn worker_wake_handle(&self) -> std::sync::Weak<std::os::fd::OwnedFd> {
+        self.worker_wake.clone()
+    }
+
     fn wake_worker(&self) -> Result<(), LocalDbError> {
         let fd = self
             .worker_wake

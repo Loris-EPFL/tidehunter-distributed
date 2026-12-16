@@ -92,6 +92,17 @@ impl AppendCompletion for TestCompletion {
         usize::MAX
     }
 
+    fn await_publication_room(&self, _owner: u32) {
+        // The test route has no publication inbox: `publication_room` is
+        // always `usize::MAX`, so the worker never parks on room.
+    }
+
+    fn arm_publication_wait(&self, _owner: u32) -> bool {
+        false
+    }
+
+    fn disarm_publication_wait(&self, _owner: u32) {}
+
     fn durable(&self, _owner: u32, batches: Vec<(u64, DurableBatch)>) -> Offered {
         for (sequence, receipt) in batches {
             let registered = {

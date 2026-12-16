@@ -76,6 +76,8 @@ LIVE_NVMEOF_EXTRA_FIELDS = (
     "leased_flushes", "leased_flush_ns", "leased_flush_samples", "leased_flush_covered_frames",
     "leased_flush_bytes",
     "leased_page_bytes", "leased_pages", "leased_packed_overlapped_writes",
+    "leased_packed_page_deferrals", "leased_packed_page_deferral_ns",
+    "leased_packed_page_overlap_waits", "leased_packed_page_overlap_wait_ns",
     "leased_copy_lane_jobs", "leased_copy_inline",
     "read_lane_pin_failures", "lane_poll_unsupported_grants",
     # Read-path io_uring enter calls (submit, wait or a polled reap); the
