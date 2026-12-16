@@ -5,6 +5,41 @@ on:
     branches: [feat/nvmeof-only]
   pull_request:
     types: [opened, synchronize, reopened, ready_for_review]
+    # Only run the external adapter/replay jobs when comparison code changes.
+    # The paths cover the kv-research comparison crate and its external
+    # backends (tikv, cassandra, foundationdb, industry/RESP, rocksdb,
+    # valkey_rdma and valkey_tcp), the local harness and its shared helpers,
+    # the workflow's scripts and their direct imports, and workspace build
+    # inputs. Tidehunter-only changes stay in the Rust Tests workflow.
+    paths:
+      - 'benchmarks/kv-research/**'
+      - 'experiments/kv-comparison/**'
+      - 'experiments/gcp-rdma/**'
+      - 'experiments/nvmeof/**'
+      - 'experiments/sui-checkpoint/deployment.py'
+      - 'experiments/sui-checkpoint/stage3_specs.py'
+      - 'experiments/sui-mainnet/fixture/**'
+      - 'experiments/portable_transport.py'
+      - 'experiments/read_allowance.py'
+      - 'experiments/resident_config.py'
+      - '.github/workflows/kv-comparison.yaml'
+      - '.github/scripts/install_ci_native.sh'
+      - '.github/scripts/checks.py'
+      - '.github/scripts/shard_tests.py'
+      - '.github/scripts/replay_stores_ci.py'
+      - '.github/scripts/test_replay_stores_ci.py'
+      - '.github/scripts/test_replay_ci.py'
+      - '.github/scripts/test_kernel_layout.py'
+      - '.github/scripts/distributed_mainnet_ci.py'
+      - '.github/scripts/kernel_nvme_tcp_ci.py'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - 'rust-toolchain.toml'
+      - '.cargo/**'
+  # GitHub runs scheduled workflows from the default branch; on a branch whose
+  # workflow file is the default, this is the nightly comparison run.
+  schedule:
+    - cron: '17 2 * * *'
   workflow_dispatch:
     inputs:
       backends:
@@ -24,6 +59,9 @@ env:
   CARGO_TERM_COLOR: always
   RUST_BACKTRACE: '1'
   RUST_TEST_THREADS: '1'
+  # GitHub fires schedules from the default branch's workflow copy; test the
+  # intended nightly comparison branch explicitly.
+  COMPARISON_REF: ${{ github.event_name == 'schedule' && 'w4/e2a-measurement' || github.sha }}
 
 jobs:
   qualification:
@@ -34,6 +72,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: ${{ env.COMPARISON_REF }}
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@4be9e76fd7c4901c61fb841f559994984270fce7
         with:
@@ -192,6 +231,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: ${{ env.COMPARISON_REF }}
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@4be9e76fd7c4901c61fb841f559994984270fce7
         with:
@@ -251,6 +291,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: ${{ env.COMPARISON_REF }}
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@4be9e76fd7c4901c61fb841f559994984270fce7
         with:
@@ -350,6 +391,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: ${{ env.COMPARISON_REF }}
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@4be9e76fd7c4901c61fb841f559994984270fce7
         with:
