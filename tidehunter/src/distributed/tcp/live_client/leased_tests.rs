@@ -1179,6 +1179,7 @@ fn leased_error_completion_publishes_completed_counts_before_returning() {
         "a write observed past its deadline fails with an unknown outcome"
     );
     let counts = fixture.metrics.snapshot().counts;
+    assert_eq!(leased_latencies(&counts), [(0, 0); 5]);
     assert_eq!(
         counts.completed_write_ops, 1,
         "the kernel completed the write before its error completion returned"

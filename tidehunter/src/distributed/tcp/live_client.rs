@@ -14,7 +14,9 @@ use committer::CommitCommitter;
 pub(crate) use resume::BreakKind;
 pub(crate) use resume_reaper::ResumeReaper;
 pub(crate) use write_accounting::LiveGroupBudget;
+#[cfg(test)]
 use write_accounting::record_write_io;
+use write_accounting::record_write_timing;
 
 use crate::distributed::nvmeof::live_metrics::LiveTimingStage;
 use crate::distributed::types::{BatchVersion, PhysicalValueAddress};
@@ -3649,13 +3651,20 @@ impl super::Client {
             // A CQE proves the kept queue still progresses, so a deadline that
             // expires later is a fresh probe, not an escalation (design 7.3).
             self.live_leased.probe_unhealed = false;
-            // Publish before the completion loop: an error completion returns
-            // early, and the terminal counters must still account for the
-            // write the kernel retired.
-            if let Some(counters) = &self.live_counters {
-                record_write_io(counters, &before, &after);
-            }
+            // Publish counts before the completion loop: an error completion
+            // returns early, and the terminal counters must still account for
+            // the write the kernel retired. Timing stays on the success-only
+            // path below so failed writes add no latency samples.
+            let completed_ops = after
+                .completed_write_ops
+                .saturating_sub(before.completed_write_ops);
+            let completed_bytes = after
+                .completed_write_bytes
+                .saturating_sub(before.completed_write_bytes);
             if let Some(accounting) = &mut writer.failed_accounting {
+                accounting
+                    .counters
+                    .record_write(completed_ops, completed_bytes);
                 accounting.counters.record_write_eio(
                     after
                         .write_eio_retries
@@ -3675,6 +3684,8 @@ impl super::Client {
                         .saturating_sub(before.short_write_bytes),
                 );
                 accounting.before = after;
+            } else if let Some(counters) = &self.live_counters {
+                counters.record_write(completed_ops, completed_bytes);
             }
         }
         let mut packed_completed = false;
@@ -3898,6 +3909,9 @@ impl super::Client {
                 std::io::ErrorKind::TimedOut,
                 "leased write deadline expired",
             ));
+        }
+        if harvested && let Some(counters) = &self.live_counters {
+            record_write_timing(counters, &before, &after);
         }
         if self
             .live_leased
