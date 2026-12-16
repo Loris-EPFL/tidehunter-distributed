@@ -1986,6 +1986,19 @@ impl<P: IndexPosition> LargeTable<P> {
         row.try_entry_mut(cell).map(|entry| entry.last_processed)
     }
 
+    /// Test-only view of a cell's pending async flush cut and its byte stamp;
+    /// `None` when no flush is pending.
+    #[cfg(test)]
+    pub(crate) fn pending_flush_for_test(
+        &self,
+        context: &KsContext,
+        cell: &CellId,
+    ) -> Option<(P::Cut, u64)> {
+        self.with_entry_for_test(context, cell, |entry| {
+            Some((entry.pending_last_processed?, entry.pending_flushed_at?))
+        })
+    }
+
     /// Test-only access to a cell's entry under its row lock, mirroring the
     /// flusher-completion callbacks: like them it runs `promote_pending`
     /// before handing the entry to `f`.
