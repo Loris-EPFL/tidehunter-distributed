@@ -11,8 +11,8 @@
 use super::position::VersionPosition;
 use super::region::StreamFront;
 use super::replay::{
-    HybridReplaySource, OwnerPages, ReplayOutcome, ReplaySourceError, replay_pages, replay_start,
-    stream_starts,
+    HybridReplaySource, OwnerPages, ReplayOutcome, ReplaySourceError, produce_step_with_hook,
+    replay_pages, replay_start, stream_starts,
 };
 use super::table::HybridTable;
 use crate::cell::CellId;
@@ -20,7 +20,7 @@ use crate::crc::CrcFrame;
 use crate::db::WalEntry;
 use crate::distributed::codec::{BatchLimits, CompleteBatch, Mutation};
 use crate::distributed::storage::{DurableBatch, aligned_replay_start};
-use crate::distributed::tcp::RecoveryPage;
+use crate::distributed::tcp::{RecoveryControl, RecoveryPage, TcpError};
 use crate::distributed::types::{
     BatchId, BatchVersion, MemberChecksum, PhysicalValueAddress, RecordDescriptor, RecordKind,
 };
@@ -28,7 +28,9 @@ use crate::key_shape::{KeyShape, KeyType};
 use crate::wal_replay::{ReplayFrame, ReplaySource};
 use minibytes::Bytes;
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::sync::mpsc::sync_channel;
+use std::sync::{Arc, Barrier, Mutex};
+use std::time::Duration;
 
 fn shape() -> KeyShape {
     KeyShape::new_single(4, 1, KeyType::uniform(1))
@@ -1328,4 +1330,57 @@ fn replay_spills_within_the_dirty_budget_and_reaches_the_same_index() {
             "key {key:?} must keep its newest version"
         );
     }
+}
+
+#[test]
+fn cancelled_producer_releases_client_lock_before_blocking_send() {
+    let client = Arc::new(Mutex::new(()));
+    let control = Arc::new(RecoveryControl::new(Duration::from_secs(5)));
+    let (sender, receiver) = sync_channel(0);
+    let guard = client.lock().expect("test holds the partition client lock");
+    let entered = Arc::new(Barrier::new(2));
+    let proceed = Arc::new(Barrier::new(2));
+    let producer_client = Arc::clone(&client);
+    let producer_control = Arc::clone(&control);
+    let producer_entered = Arc::clone(&entered);
+    let producer_proceed = Arc::clone(&proceed);
+    let producer = std::thread::spawn(move || {
+        let _ = produce_step_with_hook(
+            producer_client.as_ref(),
+            0,
+            &sender,
+            producer_control.as_ref(),
+            |_, _| -> Result<RecoveryPage, TcpError> {
+                panic!("a cancelled recovery step must not read the client")
+            },
+            move || {
+                producer_entered.wait();
+                producer_proceed.wait();
+            },
+        );
+    });
+    drop(guard);
+    entered.wait();
+    control.cancel_with(&TcpError::with_kind(
+        std::io::ErrorKind::ConnectionAborted,
+        "peer stream failed",
+    ));
+    proceed.wait();
+    let (signal, ready) = sync_channel::<()>(1);
+    let contender_client = Arc::clone(&client);
+    let contender = std::thread::spawn(move || {
+        let _guard = contender_client
+            .as_ref()
+            .lock()
+            .expect("the partition client lock must not be poisoned");
+        let _ = signal.send(());
+    });
+    let acquired = ready.recv_timeout(Duration::from_secs(5)).is_ok();
+    drop(receiver);
+    let _ = producer.join();
+    let _ = contender.join();
+    assert!(
+        acquired,
+        "a cancelled producer must release the client lock before blocking on its rendezvous send"
+    );
 }

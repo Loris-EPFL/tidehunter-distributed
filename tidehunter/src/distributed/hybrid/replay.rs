@@ -154,7 +154,7 @@ pub(crate) fn stream_starts(
 
 /// One page handed from a producer thread to the merge: the cursor it was
 /// requested from, and the owner's verdict.
-type ProducedPage = (u64, Result<RecoveryPage, ReplaySourceError>);
+pub(super) type ProducedPage = (u64, Result<RecoveryPage, ReplaySourceError>);
 
 /// Pages one producer may queue ahead of the merge.
 ///
@@ -296,6 +296,114 @@ impl OwnerPages for PrefetchedPages {
 /// boundary walk runs once per stream and every later page starts at a proven
 /// frame boundary. A cursor that does not advance is a malformed page: report
 /// it instead of reading the same page forever.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum ProduceStep {
+    Continue(u64),
+    Stop,
+}
+
+/// One producer step. The client guard is released before any channel send:
+/// the merge may wait on another stream of the same partition, whose producer
+/// needs this mutex, while this producer blocks on its rendezvous channel.
+fn produce_step<C, F>(
+    client: &Mutex<C>,
+    from: u64,
+    sender: &SyncSender<ProducedPage>,
+    control: &RecoveryControl,
+    read: F,
+) -> ProduceStep
+where
+    F: FnMut(&mut C, u64) -> Result<RecoveryPage, TcpError>,
+{
+    produce_step_inner(client, from, sender, control, read, || {})
+}
+
+#[cfg(test)]
+pub(super) fn produce_step_with_hook<C, F, H>(
+    client: &Mutex<C>,
+    from: u64,
+    sender: &SyncSender<ProducedPage>,
+    control: &RecoveryControl,
+    read: F,
+    after_lock: H,
+) -> ProduceStep
+where
+    F: FnMut(&mut C, u64) -> Result<RecoveryPage, TcpError>,
+    H: FnOnce(),
+{
+    produce_step_inner(client, from, sender, control, read, after_lock)
+}
+
+fn produce_step_inner<C, F, H>(
+    client: &Mutex<C>,
+    from: u64,
+    sender: &SyncSender<ProducedPage>,
+    control: &RecoveryControl,
+    mut read: F,
+    after_lock: H,
+) -> ProduceStep
+where
+    F: FnMut(&mut C, u64) -> Result<RecoveryPage, TcpError>,
+    H: FnOnce(),
+{
+    let result = {
+        // The lock covers one page read only. A poisoned lock means another
+        // producer panicked; this open fails through that panic, so recovering
+        // the guard here only keeps the unrelated page from panicking too.
+        let mut client = client
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        after_lock();
+        if control.cancelled() {
+            None
+        } else {
+            Some(read(&mut client, from))
+        }
+    };
+    let result = match result {
+        Some(result) => result,
+        None => {
+            let _ = sender.send((from, Err(ReplaySourceError::Transport(control.failure()))));
+            return ProduceStep::Stop;
+        }
+    };
+    match result {
+        Ok(page) => {
+            let next = match page.next {
+                Some(next) => match u64::try_from(next) {
+                    Ok(next) if next > from => Some(next),
+                    _ => {
+                        control.cancel_with(&TcpError::with_kind(
+                            std::io::ErrorKind::InvalidData,
+                            "page cursor does not advance",
+                        ));
+                        let _ = sender.send((
+                            from,
+                            Err(ReplaySourceError::InvalidPage(
+                                "page cursor does not advance",
+                            )),
+                        ));
+                        return ProduceStep::Stop;
+                    }
+                },
+                None => None,
+            };
+            if sender.send((from, Ok(page))).is_err() {
+                return ProduceStep::Stop;
+            }
+            match next {
+                Some(next) => ProduceStep::Continue(next),
+                None => ProduceStep::Stop,
+            }
+        }
+        Err(error) => {
+            control.cancel_with(&error);
+            let _ = sender.send((from, Err(ReplaySourceError::Transport(error))));
+            ProduceStep::Stop
+        }
+    }
+}
+
 fn produce_stream(
     client: &Mutex<&mut Client>,
     stream: StreamStart,
@@ -306,21 +414,7 @@ fn produce_stream(
 ) {
     let mut cursor = Some(stream.from);
     while let Some(from) = cursor {
-        if control.cancelled() {
-            let _ = sender.send((from, Err(ReplaySourceError::Transport(control.failure()))));
-            return;
-        }
-        // The lock covers one page read only. A poisoned lock means another
-        // producer panicked; this open fails through that panic, so recovering
-        // the guard here only keeps the unrelated page from panicking too.
-        let result = {
-            let mut client = client
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if control.cancelled() {
-                let _ = sender.send((from, Err(ReplaySourceError::Transport(control.failure()))));
-                return;
-            }
+        match produce_step(client, from, &sender, control, |client, from| {
             client.replay_live_wal_page_controlled(
                 authority_epoch,
                 stream.generation,
@@ -329,38 +423,9 @@ fn produce_stream(
                 stream.from,
                 control,
             )
-        };
-        match result {
-            Ok(page) => {
-                let next = match page.next {
-                    Some(next) => match u64::try_from(next) {
-                        Ok(next) if next > from => Some(next),
-                        _ => {
-                            control.cancel_with(&TcpError::with_kind(
-                                std::io::ErrorKind::InvalidData,
-                                "page cursor does not advance",
-                            ));
-                            let _ = sender.send((
-                                from,
-                                Err(ReplaySourceError::InvalidPage(
-                                    "page cursor does not advance",
-                                )),
-                            ));
-                            return;
-                        }
-                    },
-                    None => None,
-                };
-                cursor = next;
-                if sender.send((from, Ok(page))).is_err() {
-                    return;
-                }
-            }
-            Err(error) => {
-                control.cancel_with(&error);
-                let _ = sender.send((from, Err(ReplaySourceError::Transport(error))));
-                return;
-            }
+        }) {
+            ProduceStep::Continue(next) => cursor = Some(next),
+            ProduceStep::Stop => return,
         }
     }
 }

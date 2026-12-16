@@ -5,6 +5,7 @@ use crate::crc::CrcFrame;
 use crate::distributed::nvmeof::live_namespace::retryable_lost_read;
 use crate::distributed::tcp::TcpError;
 use std::io;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 #[test]
@@ -85,18 +86,23 @@ fn recovery_retries_a_lost_controller_but_never_a_live_read_verdict() {
 
 #[test]
 fn wave_done_extends_expired_deadline_and_cancellation_returns_first_failure() {
-    let control = RecoveryControl::new(Duration::from_millis(100));
+    let control = Arc::new(RecoveryControl::new(Duration::from_millis(100)));
     {
         let mut state = control.state.lock();
         state.deadline = Instant::now() - Duration::from_millis(1);
     }
     let expired = control.deadline();
-    let mut deadline = expired;
-    wave_done(&control, &mut deadline)
-        .expect("a completed healthy wave extends the shared deadline");
+    let peer = Arc::clone(&control);
+    let refreshed =
+        wave_done(control.as_ref()).expect("a completed healthy wave extends the shared deadline");
     assert!(
-        deadline > expired,
-        "wave completion must refresh an expired deadline: expired {expired:?}, refreshed {deadline:?}"
+        refreshed > expired,
+        "wave completion must refresh an expired deadline: expired {expired:?}, refreshed {refreshed:?}"
+    );
+    assert_eq!(
+        peer.deadline(),
+        refreshed,
+        "a peer's wave completion must be visible through the shared control"
     );
 
     let cancelled = RecoveryControl::new(Duration::from_secs(1));
@@ -106,8 +112,7 @@ fn wave_done_extends_expired_deadline_and_cancellation_returns_first_failure() {
     );
     cancelled.cancel_with(&first);
     let before = cancelled.deadline();
-    let mut unchanged = before;
-    let error = wave_done(&cancelled, &mut unchanged).expect_err("a cancelled wave must fail");
+    let error = wave_done(&cancelled).expect_err("a cancelled wave must fail");
     assert_eq!(
         error.kind(),
         io::ErrorKind::ConnectionAborted,
@@ -119,7 +124,8 @@ fn wave_done_extends_expired_deadline_and_cancellation_returns_first_failure() {
         "wave_done must preserve the first failure message"
     );
     assert_eq!(
-        unchanged, before,
-        "a cancelled wave must not extend its attempt deadline"
+        cancelled.deadline(),
+        before,
+        "a cancelled wave must not extend the shared deadline"
     );
 }

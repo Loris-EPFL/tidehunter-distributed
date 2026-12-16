@@ -108,11 +108,10 @@ impl RecoveryControl {
 }
 
 /// Complete one healthy recovery wave: extend the shared inactivity deadline
-/// and refresh the local attempt deadline for the next wave. A cancelled
-/// control returns its stored primary failure without extending.
-fn wave_done(control: &RecoveryControl, deadline: &mut Instant) -> Result<(), TcpError> {
-    *deadline = control.complete_wave()?;
-    Ok(())
+/// and return the refreshed deadline. A cancelled control returns its stored
+/// primary failure without extending.
+fn wave_done(control: &RecoveryControl) -> Result<Instant, TcpError> {
+    control.complete_wave()
 }
 
 /// One failed page read. `retryable` marks the only class a second read may
@@ -273,7 +272,6 @@ impl Client {
             if Instant::now() >= control.deadline() {
                 break Err(last_retryable.take().unwrap_or_else(|| control.failure()));
             }
-            let deadline = control.deadline();
             attempts += 1;
             let adoption = if attempts == 1 {
                 ControllerAdoption::Recovery { owner_incarnation }
@@ -293,7 +291,6 @@ impl Client {
                 &config,
                 &pool,
                 adoption,
-                deadline,
                 control,
             ) {
                 Ok(page) => break Ok(page),
@@ -356,7 +353,6 @@ impl Client {
         config: &LiveClientConfig,
         pool: &LiveControllerPool,
         adoption: ControllerAdoption,
-        deadline: Instant,
         control: &RecoveryControl,
     ) -> Result<RecoveryPage, RecoveryAttemptError> {
         if let Some(counters) = &self.live_counters {
@@ -391,7 +387,6 @@ impl Client {
             per_batch,
             source_epoch,
             adoption,
-            deadline,
             control,
         );
         if let Some(counters) = &self.live_counters {
@@ -434,7 +429,6 @@ impl Client {
         per_batch: usize,
         source_epoch: u64,
         adoption: ControllerAdoption,
-        mut deadline: Instant,
         control: &RecoveryControl,
     ) -> Result<Vec<(CompleteBatch, DurableBatch)>, RecoveryAttemptError> {
         // The owner stops a page at `max_frame_bytes - 32` of frame bytes, and
@@ -459,7 +453,7 @@ impl Client {
         let mut batches = Vec::with_capacity(page.entries.len());
         let mut index = 0;
         while index < page.entries.len() {
-            if control.cancelled() || Instant::now() >= deadline {
+            if control.cancelled() || Instant::now() >= control.deadline() {
                 return Err(RecoveryAttemptError::fatal(control.failure()));
             }
             let first = &page.entries[index];
@@ -502,7 +496,7 @@ impl Client {
                     // records against this owner incarnation; a retry always
                     // retires and connects fresh.
                     adoption,
-                    deadline,
+                    control.deadline(),
                     (
                         first.segment.partition,
                         first.segment.epoch,
@@ -512,7 +506,7 @@ impl Client {
                 .map(|(lease, acquisition, _)| (lease, acquisition))
                 .map_err(|error| RecoveryAttemptError::io(error, pool, &target.nqn))?;
             let (namespace, observed) = lease
-                .namespace(target.nsid, target.uuid, access, deadline)
+                .namespace(target.nsid, target.uuid, access, control.deadline())
                 .map_err(|error| {
                     RecoveryAttemptError::io(error, pool, &target.nqn).with_lease(&lease)
                 })?;
@@ -551,7 +545,7 @@ impl Client {
             .map_err(TcpError::component)
             .map_err(RecoveryAttemptError::fatal)?;
             while index < page.entries.len() && page.entries[index].binding == *binding {
-                if control.cancelled() || Instant::now() >= deadline {
+                if control.cancelled() || Instant::now() >= control.deadline() {
                     return Err(RecoveryAttemptError::fatal(control.failure()));
                 }
                 let start = index;
@@ -612,7 +606,7 @@ impl Client {
                 let read_io = LiveReadTiming::start(&self.live_counters, LiveTimingStage::ReadIo);
                 let records = loop {
                     let now = Instant::now();
-                    if control.cancelled() || now >= deadline {
+                    if control.cancelled() || now >= control.deadline() {
                         let _ = io.shutdown();
                         return Err(RecoveryAttemptError::fatal(control.failure()));
                     }
@@ -691,13 +685,13 @@ impl Client {
                     batches.push((batch, durable));
                 }
                 drop(validation);
-                wave_done(control, &mut deadline).map_err(RecoveryAttemptError::fatal)?;
+                wave_done(control).map_err(RecoveryAttemptError::fatal)?;
                 if index < page.entries.len() && page.entries[index].binding == *binding {
                     let setup =
                         LiveReadTiming::start(&self.live_counters, LiveTimingStage::NamespaceSetup);
                     io = LiveIo::new_exclusive(
                         lease
-                            .namespace(target.nsid, target.uuid, access, deadline)
+                            .namespace(target.nsid, target.uuid, access, control.deadline())
                             .map_err(|error| {
                                 RecoveryAttemptError::io(error, pool, &target.nqn)
                                     .with_lease(&lease)
