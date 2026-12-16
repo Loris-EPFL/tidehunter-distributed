@@ -1,6 +1,7 @@
 import tempfile
 import json
 import subprocess
+import sys
 from pathlib import Path
 import unittest
 from unittest.mock import patch
@@ -41,6 +42,18 @@ class CheckoutAdmissionTest(unittest.TestCase):
     def test_revision_must_be_full_commit(self):
         with self.assertRaises(ValueError):
             prepare.checkout(Path('.'), 'abc')
+
+    def test_cli_passes_sui_tool_path_to_prepare(self):
+        with tempfile.TemporaryDirectory() as directory:
+            tool = Path(directory) / 'sui-tool'
+            argv = ['prepare.py', '--output', str(Path(directory) / 'out'),
+                    '--revision', 'a' * 40, '--fabric-prefix', directory,
+                    '--sui-tool', str(tool)]
+            with patch.object(sys, 'argv', argv), \
+                 patch.object(prepare, 'prepare', return_value={}) as run, \
+                 patch('builtins.print'):
+                prepare.main()
+            self.assertEqual(run.call_args.kwargs['sui_tool'], tool)
 
     def test_selected_industry_features_are_required(self):
         backends = ['tikv', 'cassandra', 'foundationdb', 'garnet', 'kvrocks']

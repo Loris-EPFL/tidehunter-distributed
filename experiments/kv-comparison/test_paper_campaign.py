@@ -1647,7 +1647,8 @@ class PerPhaseReadCounterTest(unittest.TestCase):
             "read_inline_fallback_drain=4 read_inline_fallback_busy=2 "
             "read_inline_fallback_ring=1 read_inline_fallback_grant=5 "
             "read_inline_fallback_credit=3 read_inline_fallback_paused=1 "
-            "read_inline_fallback_coalesced=7 read_inline_fallbacks=23\n")
+            "read_inline_fallback_coalesced=7 read_inline_fallbacks=23 "
+            "leased_write_ns=5000 leased_write_samples=4\n")
         self.assertEqual(raw["leased_packed_page_deferrals"], 3)
         self.assertEqual(raw["leased_packed_page_deferral_ns"], 1200)
         self.assertEqual(raw["leased_packed_page_overlap_waits"], 2)
@@ -1655,6 +1656,8 @@ class PerPhaseReadCounterTest(unittest.TestCase):
         self.assertEqual(raw["read_inline_fallback_drain"], 4)
         self.assertEqual(raw["read_inline_fallback_coalesced"], 7)
         self.assertEqual(raw["read_inline_fallbacks"], 23)
+        self.assertEqual(raw["leased_write_ns"], 5000)
+        self.assertEqual(raw["leased_write_samples"], 4)
 
     def test_scrape_read_counters_and_deltas_use_live_metric_names(self):
         body = "\n".join([
@@ -1728,6 +1731,7 @@ class PerPhaseReadCounterTest(unittest.TestCase):
             "leased_packed_page_deferral_ns": 700,
             "leased_packed_page_overlap_waits": 5,
             "leased_packed_page_overlap_wait_ns": 600,
+            "leased_write_ns": 9000, "leased_write_samples": 8,
             "read_inline_fallbacks": 6,
             "read_inline_fallback_drain": 2,
             "read_inline_fallback_busy": 1,
@@ -1748,12 +1752,15 @@ class PerPhaseReadCounterTest(unittest.TestCase):
         self.assertEqual(row["lane_cpu_share"], 0.25)
         self.assertEqual(row["submit_samples"], 7)
         self.assertEqual(row["leased_packed_page_deferral_ns"], 700)
+        self.assertEqual(row["leased_write_ns"], 9000)
+        self.assertEqual(row["leased_write_samples"], 8)
         self.assertEqual(row["read_inline_fallback_grant"], 2)
         self.assertEqual(row["read_inline_fallbacks"], 6)
         for column in ("grant_hits", "grant_misses", "grant_evictions",
                        "write_inline_fallbacks", "lane_cpu_share",
                        "submit_samples", "leased_packed_page_deferrals",
-                       "read_inline_fallbacks", "read_inline_fallback_grant"):
+                       "read_inline_fallbacks", "read_inline_fallback_grant",
+                       "leased_write_ns", "leased_write_samples"):
             self.assertIn(column, paper_campaign.PARALLEL_REPORT_COLUMNS)
 
     def test_device_workloads_add_post_read_and_fresh_batched_option(self):

@@ -1,0 +1,5 @@
+{
+  "namespace": "live/store/epoch_1287",
+  "path": "/var/lib/th-reh/ext4/sui-mainnet-restore/restore_root/live/store/epoch_1287",
+  "backend": "sharded-wal"
+}

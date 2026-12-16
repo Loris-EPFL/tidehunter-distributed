@@ -1,0 +1,12 @@
+67a18a75ce00886574fc7a65b485b5231197fe6394856c6df14cc84febeef523  ./live/checkpoints/manifest.json
+4a20a05d5daf291193761787029339cb7fca214160946c3ded6ec67c608d126b  ./live/checkpoints/shape.json
+c183b0d6db8a4dea4048dad1dd53eaaefa2e31ec87640710e85b3e87bf65b377  ./live/checkpoints/shape.yaml
+60b53344b9e2d772d45a7463c5b2517bd1c543954fcc76c11094908600fb8eb7  ./live/store/epoch_1287/manifest.json
+bc2c710b37a796f232875bca7beb55933ec398e3b03b73316ec2fc56df5586ee  ./live/store/epoch_1287/shape.json
+8bb768afed8867b78f4e11566e69859bef4f672f1a3166fd390169b62cd2845b  ./live/store/epoch_1287/shape.yaml
+3f7a7afe8b4977fe80b53d6af750f50d2f836a286fc2ad04cdd9a4bc1ed7387d  ./live/store/epoch_1288/manifest.json
+bc2c710b37a796f232875bca7beb55933ec398e3b03b73316ec2fc56df5586ee  ./live/store/epoch_1288/shape.json
+8bb768afed8867b78f4e11566e69859bef4f672f1a3166fd390169b62cd2845b  ./live/store/epoch_1288/shape.yaml
+459b94a0c8258bffcf143bc8a801907e3509c2a69bba23568b672b6be5fa8fab  ./live/store/perpetual/manifest.json
+67b93a35fe5c6fd2692c0ba8ec16bba212f23f29a414eee350398033f2bfee10  ./live/store/perpetual/shape.json
+552af610f037c58df72128166cf8734c77d4a2ad430d893549d611223dce134f  ./live/store/perpetual/shape.yaml

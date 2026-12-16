@@ -284,6 +284,26 @@ PROFILES = {
         "selection_prefix": "fair_device_ra_",
         "windows": {"default": None},
     },
+    # Approved next fleet: W1 cluster validation/sweep and W3 native sweep.
+    "next-fleet": {
+        "name": "next-fleet",
+        "launchable": True,
+        "repeats": 1,
+        "owners": (0, 5),
+        "builder": "next-fleet",
+        "selection_prefix": "fair_nextfleet_",
+        "windows": {"default": None},
+    },
+    # W2 Sui mainnet restore window.
+    "sui-restore": {
+        "name": "sui-restore",
+        "launchable": True,
+        "repeats": 1,
+        "owners": (5,),
+        "builder": "sui-restore",
+        "selection_prefix": "fair_sui_restore",
+        "windows": {"default": None},
+    },
     "cloud": {
         "name": "cloud",
         "launchable": True,
@@ -1718,6 +1738,9 @@ def matrix(profile_name, *, include_pack=True):
     if profile_name == "device-ra":
         import device_ra_campaign
         return device_ra_campaign.matrix()
+    if profile_name in ("next-fleet", "sui-restore"):
+        import next_fleet_campaign
+        return next_fleet_campaign.matrix(profile_name)
     profile = profile_for(profile_name)
     omitted = set(profile.get("omit_questions", ()))
     jobs = []
@@ -1746,7 +1769,7 @@ def validate_matrix(profile_name, jobs=None):
     """Admit the matrix shape; refuse a cell the plan or the harness cannot run."""
     profile = profile_for(profile_name)
     jobs = matrix(profile_name) if jobs is None else jobs
-    if profile_name in ("device-tier", "device-ra"):
+    if profile_name in ("device-tier", "device-ra", "next-fleet", "sui-restore"):
         if not jobs:
             raise ValueError("fair matrix is empty")
         ids = [job["case_id"] for job in jobs]
@@ -2375,6 +2398,11 @@ def fleet_cells(selection, drops=()):
             raise ValueError("the device-ra profile has no drop order")
         import device_ra_campaign
         return device_ra_campaign.fleet_cells(selection)
+    if profile_name in ("next-fleet", "sui-restore"):
+        if drops:
+            raise ValueError("the next-fleet profile has no drop order")
+        import next_fleet_campaign
+        return next_fleet_campaign.fleet_cells(selection)
     if drops:
         raise ValueError("fair profile has no drop order: " + selection)
     jobs = [job for job in matrix(profile_name) if job["selection"] == selection]
@@ -2526,6 +2554,9 @@ def cloud_spec(selection):
     if selection_profile(selection) == "device-ra":
         import device_ra_campaign
         return device_ra_campaign.cloud_spec(selection)
+    if selection_profile(selection) in ("next-fleet", "sui-restore"):
+        import next_fleet_campaign
+        return next_fleet_campaign.cloud_spec(selection)
     cells = fleet_cells(selection)
     fleet = next(item for item in ordered_fleets(selection_profile(selection))
                  if item["selection"] == selection)
@@ -2584,6 +2615,9 @@ def admit_spec(spec):
     if selection_profile(selection) == "device-ra":
         import device_ra_campaign
         return device_ra_campaign.admit_spec(spec)
+    if selection_profile(selection) in ("next-fleet", "sui-restore"):
+        import next_fleet_campaign
+        return next_fleet_campaign.admit_spec(spec)
     base = cloud_spec(selection)
     hours = spec.get("reservation_hours")
     if type(hours) is not int or not WINDOW_MIN_HOURS <= hours <= WINDOW_MAX_HOURS:
@@ -3097,6 +3131,11 @@ def plan(profile_name="cloud", *, value=None, include_pack=True,
         import device_ra_campaign
         return device_ra_campaign.plan(
             value=value, spent_cents=spent_cents)
+    if profile_name in ("next-fleet", "sui-restore"):
+        if forced_drops:
+            raise ValueError("the next-fleet set has no drop order")
+        import next_fleet_campaign
+        return next_fleet_campaign.plan(value=value, spent_cents=spent_cents)
     profile = profile_for(profile_name)
     jobs = matrix(profile_name, include_pack=include_pack)
     validate_matrix(profile_name, jobs)
@@ -3224,6 +3263,9 @@ def format_plan(document):
     if document.get("profile") == "device-ra":
         import device_ra_campaign
         return device_ra_campaign.format_plan(document)
+    if document.get("profile") in ("next-fleet", "sui-restore"):
+        import next_fleet_campaign
+        return next_fleet_campaign.format_plan(document)
     lines = [f"fair campaign plan: profile {document['profile']}, "
              f"{document['cells']} cells, {document['launchable_windows']} windows",
              ""]

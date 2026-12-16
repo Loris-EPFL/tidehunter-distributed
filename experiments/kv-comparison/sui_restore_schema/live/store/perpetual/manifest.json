@@ -1,0 +1,5 @@
+{
+  "namespace": "live/store/perpetual",
+  "path": "/var/lib/th-reh/ext4/sui-mainnet-restore/restore_root/live/store/perpetual",
+  "backend": "sharded-wal"
+}
