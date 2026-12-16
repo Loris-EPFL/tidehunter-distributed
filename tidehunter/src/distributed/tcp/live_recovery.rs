@@ -26,9 +26,9 @@ const RECOVERY_PAGE_ATTEMPTS: u32 = 2;
 ///
 /// All retained-stream producers share one control. A page read uses the
 /// current shared deadline for every binding instead of re-arming the full
-/// connect timeout per binding; a successful page extends the deadline for
-/// the next page, while a final failure cancels the other producers so they
-/// do not start another blocking wait.
+/// connect timeout per binding; a successful page or completed recovery wave
+/// extends the deadline for the next step, while a final failure cancels the
+/// other producers so they do not start another blocking wait.
 pub(crate) struct RecoveryControl {
     timeout: Duration,
     state: parking_lot::Mutex<RecoveryState>,
@@ -411,7 +411,7 @@ impl Client {
         per_batch: usize,
         source_epoch: u64,
         adoption: ControllerAdoption,
-        deadline: Instant,
+        mut deadline: Instant,
         control: &RecoveryControl,
     ) -> Result<Vec<(CompleteBatch, DurableBatch)>, RecoveryAttemptError> {
         // The owner stops a page at `max_frame_bytes - 32` of frame bytes, and
@@ -573,8 +573,9 @@ impl Client {
                 }
                 drop(validation);
                 let before = io.stats();
-                let deadline = Instant::now() + Duration::from_millis(config.io_timeout_ms);
-                match io.submit_reads(1, &ranges, deadline).map_err(|error| {
+                let wave_deadline =
+                    Instant::now() + Duration::from_millis(config.io_timeout_ms);
+                match io.submit_reads(1, &ranges, wave_deadline).map_err(|error| {
                     RecoveryAttemptError::live_io(error, pool, &target.nqn).with_lease(&lease)
                 })? {
                     LiveSubmitOutcome::Submitted => {}
@@ -586,9 +587,17 @@ impl Client {
                 }
                 let read_io = LiveReadTiming::start(&self.live_counters, LiveTimingStage::ReadIo);
                 let records = loop {
-                    if control.cancelled() || Instant::now() >= deadline {
+                    let now = Instant::now();
+                    if control.cancelled() || now >= deadline {
                         let _ = io.shutdown();
                         return Err(RecoveryAttemptError::fatal(control.failure()));
+                    }
+                    if now >= wave_deadline {
+                        let _ = io.shutdown();
+                        return Err(RecoveryAttemptError::fatal(TcpError::with_kind(
+                            io::ErrorKind::TimedOut,
+                            "live recovery wave deadline expired",
+                        )));
                     }
                     let completions = match io.progress() {
                         Ok(completions) => completions,
@@ -658,10 +667,12 @@ impl Client {
                     batches.push((batch, durable));
                 }
                 drop(validation);
+                control.progressed();
+                deadline = control.deadline();
+                if control.cancelled() {
+                    return Err(RecoveryAttemptError::fatal(control.failure()));
+                }
                 if index < page.entries.len() && page.entries[index].binding == *binding {
-                    if control.cancelled() || Instant::now() >= deadline {
-                        return Err(RecoveryAttemptError::fatal(control.failure()));
-                    }
                     let setup =
                         LiveReadTiming::start(&self.live_counters, LiveTimingStage::NamespaceSetup);
                     io = LiveIo::new_exclusive(

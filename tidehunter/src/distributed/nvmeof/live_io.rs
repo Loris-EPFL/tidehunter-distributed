@@ -509,8 +509,8 @@ impl LiveIo {
         )
     }
 
-    /// A single-namespace production queue (write queues and recovery reads)
-    /// that never attaches another namespace. It registers only its dense
+    /// A single-namespace recovery read queue that never attaches another
+    /// namespace. It registers only its dense
     /// one-slot file table, avoiding the sparse 1025-slot table allocated by
     /// the attach-capable shared ring for every short-lived recovery queue.
     pub(crate) fn new_exclusive(
