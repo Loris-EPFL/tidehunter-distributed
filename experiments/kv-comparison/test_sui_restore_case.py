@@ -102,27 +102,56 @@ class SuiRestoreSchemaAndInputTest(unittest.TestCase):
             (source / "checkpoints").mkdir()
             (source / "genesis.blob").write_bytes(b"genesis")
             (source / "snapshot" / "epoch_1" / "MANIFEST").write_bytes(b"manifest")
-            (source / "checkpoints" / "epochs.json").write_bytes(b"[1]\n")
+            (source / "checkpoints" / "epochs.json").write_bytes(b"[1, 2]\n")
+            (source / "checkpoints" / "1.binpb.zst").write_bytes(b"one")
+            (source / "checkpoints" / "2.binpb.zst").write_bytes(b"two")
+            files = ("genesis.blob", "snapshot/epoch_1/MANIFEST", "checkpoints/epochs.json",
+                     "checkpoints/1.binpb.zst", "checkpoints/2.binpb.zst")
             rows = []
-            for rel in ("genesis.blob", "snapshot/epoch_1/MANIFEST", "checkpoints/epochs.json"):
+            for rel in files:
                 data = (source / rel).read_bytes()
                 rows.append(hashlib.sha256(data).hexdigest() + "  " + rel)
             manifest = source / "SHA256SUMS"
             manifest.write_text("\n".join(rows) + "\n")
             job = {"input_uri": str(source), "input_sha256sums": "SHA256SUMS",
+                   "epoch": 1,
                    "input_manifest_sha256": hashlib.sha256(manifest.read_bytes()).hexdigest()}
             workspace = root / "work"
             workspace.mkdir()
             phase_state = {}
             input_root, count, copied = sui._copy_input(
                 job, workspace, {}, phase_state, None, threading.Event())
-            self.assertEqual(count, 3)
-            self.assertEqual(copied, sum((source / rel).stat().st_size for rel in
-                                         ("genesis.blob", "snapshot/epoch_1/MANIFEST",
-                                          "checkpoints/epochs.json")))
+            self.assertEqual(count, 5)
+            self.assertEqual(copied, sum((source / rel).stat().st_size for rel in files))
             self.assertEqual((input_root / "genesis.blob").read_bytes(), b"genesis")
             self.assertTrue((input_root / "SHA256SUMS").is_file())
-            self.assertEqual(phase_state["input_files"], 3)
+            self.assertEqual(phase_state["input_files"], 5)
+            self.assertEqual(phase_state["checkpoint_validation"]["unique_required"], 2)
+            self.assertEqual(phase_state["checkpoint_validation"]["missing_count"], 0)
+
+    def test_input_check_rejects_missing_end_of_epoch_checkpoint_before_copy(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            source = root / "source"
+            (source / "checkpoints").mkdir(parents=True)
+            (source / "checkpoints" / "epochs.json").write_bytes(b"[1, 2]\n")
+            (source / "checkpoints" / "2.binpb.zst").write_bytes(b"two")
+            rows = []
+            for rel in ("checkpoints/epochs.json", "checkpoints/2.binpb.zst"):
+                data = (source / rel).read_bytes()
+                rows.append(hashlib.sha256(data).hexdigest() + "  " + rel)
+            manifest = source / "SHA256SUMS"
+            manifest.write_text("\n".join(rows) + "\n")
+            job = {"input_uri": str(source), "input_sha256sums": "SHA256SUMS",
+                   "epoch": 1,
+                   "input_manifest_sha256": hashlib.sha256(manifest.read_bytes()).hexdigest()}
+            workspace = root / "work"
+            workspace.mkdir()
+            phase_state = {}
+            with self.assertRaisesRegex(ValueError, "lacks 1 required checkpoints"):
+                sui._copy_input(job, workspace, {}, phase_state, None, threading.Event())
+            self.assertFalse((workspace / "input" / "checkpoints" / "2.binpb.zst").exists())
+            self.assertNotIn("input_files", phase_state)
 
 
 class SuiRestoreGuestLifecycleTest(unittest.TestCase):
