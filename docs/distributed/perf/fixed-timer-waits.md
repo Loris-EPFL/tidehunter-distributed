@@ -75,4 +75,5 @@ Approved decisions 4 and 5:
 
 Planned. W4 owner: WriteStall, branch `perf/write-stall`, PR
 https://github.com/Loris-EPFL/tidehunter-distributed/pull/371. R5 and R3 owner:
-ReadPath, branch `perf/read-path`, PR pending.
+ReadPath, branch `perf/read-path`, PR
+https://github.com/Loris-EPFL/tidehunter-distributed/pull/375.

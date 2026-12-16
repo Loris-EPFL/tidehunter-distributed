@@ -166,4 +166,5 @@ bounded metadata and stays within the allowance.
 
 ## Status
 
-Planned. Owner: ReadPath. Branch: `perf/read-path`. PR: pending.
+Planned. Owner: ReadPath. Branch: `perf/read-path`. PR:
+https://github.com/Loris-EPFL/tidehunter-distributed/pull/375.

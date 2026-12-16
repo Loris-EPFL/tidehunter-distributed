@@ -100,4 +100,5 @@ Compare `keys_per_second`, `client_cpu_seconds / keys`, per-key p50 and p99,
 
 ## Status
 
-Planned. Owner: ReadPath. Branch: `perf/read-path`. PR: pending.
+Planned. Owner: ReadPath. Branch: `perf/read-path`. PR:
+https://github.com/Loris-EPFL/tidehunter-distributed/pull/375.
