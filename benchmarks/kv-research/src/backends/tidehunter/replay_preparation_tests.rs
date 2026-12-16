@@ -145,7 +145,7 @@ fn generated_owner_connection_budget_covers_auto_and_explicit_lanes_with_overlap
     // The explicit 100-lane case needs room for its whole grant cache.
     config["coordinator_read_memory_allowance_bytes"] =
         serde_json::json!(8 * 1024_u64 * 1024 * 1024);
-    for (name, lanes, expected) in [("auto", None, 38), ("explicit", Some(100), 206)] {
+    for (name, lanes, expected) in [("auto", None, 40), ("explicit", Some(100), 208)] {
         if let Some(lanes) = lanes {
             config["read_lanes"] = serde_json::json!(lanes);
             // Keep the generated run inside the owner's 1024 live-pin cap;
@@ -164,7 +164,8 @@ fn generated_owner_connection_budget_covers_auto_and_explicit_lanes_with_overlap
         assert_eq!(
             expected,
             2 * (lanes.unwrap_or(RemoteDatabaseConfig::MAX_AUTO_READ_LANES as u64)
-                + RemoteDatabaseConfig::NON_READ_CONNECTIONS as u64)
+                + RemoteDatabaseConfig::NON_READ_CONNECTIONS as u64
+                + 1)
         );
     }
     config["read_lanes"] = serde_json::json!(127);
@@ -174,7 +175,7 @@ fn generated_owner_connection_budget_covers_auto_and_explicit_lanes_with_overlap
         .unwrap_err()
         .to_string();
     assert!(error.contains("read_lanes=127"));
-    assert!(error.contains("require 260 connections"));
+    assert!(error.contains("require 262 connections"));
     assert!(error.contains("ceiling 256"));
     assert!(!rejected.exists());
 }
