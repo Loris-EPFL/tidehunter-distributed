@@ -75,5 +75,6 @@ Adaptive seal stays off (`work_conserving`, `max_wait_us=0`).
 
 ## Status
 
-Planned. W4 owner: WriteStall, branch `perf/write-stall`, PR pending. R5 and
-R3 owner: ReadPath, branch `perf/read-path`, PR pending.
+Planned. W4 owner: WriteStall, branch `perf/write-stall`, PR
+https://github.com/Loris-EPFL/tidehunter-distributed/pull/371. R5 and R3 owner:
+ReadPath, branch `perf/read-path`, PR pending.

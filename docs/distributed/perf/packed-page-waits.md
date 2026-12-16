@@ -51,8 +51,10 @@ the existing live metrics. Padding is rejected.
 
 ## Verification
 
-- Export the W2 count and total ns, the W3 count and total ns, and the existing
-  `leased_page*` metrics.
+- Export the W2 count and total ns (`leased_packed_page_deferrals`,
+  `leased_packed_page_deferral_ns`), the W3 count and total ns
+  (`leased_packed_page_overlap_waits`, `leased_packed_page_overlap_wait_ns`),
+  and the existing `leased_page*` metrics.
 - Run `write-batch-k16-c16` and a sub-4 KiB row (for example k1 or k4 c16) with
   the new counters.
 - Run an A/B on `write-batch-k16-c16` with `queue_empty=true` or a forced flush
@@ -60,4 +62,5 @@ the existing live metrics. Padding is rejected.
 
 ## Status
 
-Planned. Owner: WriteStall. Branch: `perf/write-stall`. PR: pending.
+Planned. Owner: WriteStall. Branch: `perf/write-stall`. PR:
+https://github.com/Loris-EPFL/tidehunter-distributed/pull/371.
