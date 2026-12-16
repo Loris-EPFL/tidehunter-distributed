@@ -156,6 +156,8 @@ fn packed_page_wait_counters_are_row_deltas() {
         leased_packed_page_deferral_ns: 1_000,
         leased_packed_page_overlap_waits: 4,
         leased_packed_page_overlap_wait_ns: 500,
+        leased_write_ns: 2_000,
+        leased_write_samples: 10,
         write_window_bound: Some(8),
         ..OccupancySnapshot::default()
     };
@@ -167,6 +169,8 @@ fn packed_page_wait_counters_are_row_deltas() {
         leased_packed_page_deferral_ns: 4_500,
         leased_packed_page_overlap_waits: 6,
         leased_packed_page_overlap_wait_ns: 900,
+        leased_write_ns: 5_000,
+        leased_write_samples: 12,
         write_window_bound: Some(8),
         ..OccupancySnapshot::default()
     };
@@ -186,6 +190,14 @@ fn packed_page_wait_counters_are_row_deltas() {
     assert_eq!(
         summary.leased_packed_page_overlap_wait_ns, 400,
         "W3 total ns is the baseline-to-final delta"
+    );
+    assert_eq!(
+        summary.leased_write_ns, 3_000,
+        "owner write latency ns is the baseline-to-final delta"
+    );
+    assert_eq!(
+        summary.leased_write_samples, 2,
+        "owner write latency samples are the baseline-to-final delta"
     );
 }
 
