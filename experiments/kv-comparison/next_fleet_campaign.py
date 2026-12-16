@@ -1,0 +1,527 @@
+"""Approved next fleet: disk-bound validation, matching sweep, and Sui restore.
+
+W1 is the six-host cluster window: Part A validation at 1, 4 and 16 KiB
+(fresh fills), plus Part B's matching sweep appended to the 4 KiB and 1 KiB
+fills.  W3 is the one-host native matching arm, with the same Part A and Part
+B row sequence on its 4 KiB and 1 KiB fills; only the distributed window
+controls, lanes and polled rows differ (the four window controls are replaced
+by four native state-matching writes).  W2 is the single-case Sui mainnet
+epoch-1287 restore window.
+"""
+import copy
+import hashlib
+import json
+import math
+
+import cloud_campaign
+import device_tier_campaign as device_tier
+import fair_campaign
+import manual_campaign
+import paper_campaign
+import parallel_campaign
+import read_allowance
+
+W1 = "fair_nextfleet_w1"
+W3 = "fair_nextfleet_w3"
+W2 = "fair_sui_restore"
+SELECTIONS = (W1, W3, W2)
+PROFILE = "next-fleet"
+SUI_PROFILE = "sui-restore"
+LAUNCH_ORDER = ("w1", "w3", "w2")
+
+DIST_FLEET = {
+    "key": "w1", "selection": W1, "label": "next-w1", "hosts": 6, "owners": 5,
+    "machine": "z4m-highmem-16", "local_ssds": 1, "native": False,
+    "backend": "tidehunter_nvme_rdma", "client_backend": "dist",
+    "mode": "standard-with-live-nvmeof", "group": "NXW1",
+    "window": 1, "host_setup": dict(device_tier._DIST_HOST_SETUP),
+    "fills": ((4096, True), (1024, True), (16384, False)),
+}
+NATIVE_FLEET = {
+    "key": "w3", "selection": W3, "label": "next-w3", "hosts": 1, "owners": 0,
+    "machine": "z4m-highmem-16", "local_ssds": 1, "native": True,
+    "backend": "native", "client_backend": "thdb",
+    "mode": cloud_campaign.NATIVE_TWIN_MODE, "group": "NXW3",
+    "window": 3, "host_setup": dict(device_tier._NATIVE_HOST_SETUP),
+    "fills": ((4096, True), (1024, True)),
+}
+SUI_FLEET = {
+    "key": "w2", "selection": W2, "label": "sui-restore", "hosts": 6, "owners": 5,
+    "machine": "z4m-highmem-16", "local_ssds": 1, "native": False,
+    "backend": "tidehunter_nvme_rdma", "client_backend": None,
+    "mode": "standard-with-live-nvmeof", "group": "SUIR",
+    "window": 2, "host_setup": dict(device_tier._DIST_HOST_SETUP),
+    "fills": (),
+}
+FLEETS = (DIST_FLEET, NATIVE_FLEET, SUI_FLEET)
+FLEET_BY_KEY = {fleet["key"]: fleet for fleet in FLEETS}
+FLEET_BY_SELECTION = {fleet["selection"]: fleet for fleet in FLEETS}
+FILL_RATES = device_tier.DEVICE_FILL_RATES
+PLAN_CELL_SECONDS = (paper_campaign.PARALLEL_MEASUREMENT_SECONDS
+                     + device_tier.PLAN_CELL_OVERHEAD_SECONDS)
+PLAN_GROUP_SECONDS = device_tier.PLAN_GROUP_OVERHEAD_SECONDS
+PLAN_FLEET_SECONDS = device_tier.PLAN_FLEET_OVERHEAD_SECONDS
+PLAN_MARGIN = device_tier.PLAN_RESERVATION_MARGIN
+MIN_RESERVATION_HOURS = device_tier.PLAN_MIN_RESERVATION_HOURS
+MAX_RESERVATION_HOURS = device_tier.PLAN_MAX_RESERVATION_HOURS
+W2_MODELED_SECONDS = 170 * 60
+W2_RESERVATION_HOURS = 4
+W2_DEADLINE_SECONDS = 10800
+W2_JOB = {
+    "case_kind": "sui_restore",
+    "selection": W2,
+    "backend": "tidehunter_nvme_rdma",
+    "owner_count": 5,
+    "owners_per_database": 5,
+    "owner_hosts": 5,
+    "owner_topology": "separate",
+    "databases": ["live/store/perpetual", "live/checkpoints"],
+    "epoch": 1287,
+    "protocol_version": 138,
+    "fork_max_protocol_version": 137,
+    "node_reopen": "skipped",
+    "input_uri": "gs://mysten-research-bench-artifacts/sui-mainnet-1287",
+    "input_sha256sums": "SHA256SUMS",
+    "input_manifest_sha256": None,
+    "snapshot_relpath": "snapshot",
+    "ingestion_relpath": "checkpoints",
+    "genesis_relpath": "genesis.blob",
+    "network": "mainnet",
+    "verify": "strict",
+    "num_parallel_downloads": 32,
+    "num_parallel_chunks": 8,
+    "sample_interval_seconds": 60,
+    "memory_reserve_gib": 8,
+    "expected_objects": 772600000,
+    "sui_tool_sha256": None,
+}
+
+
+def _read_lanes_allowance():
+    """The allowance covering either 16 lanes (poll 0) or 8 lanes with a poll."""
+    return max(
+        read_allowance.coordinator_read_allowance_bytes(
+            owners=5, read_lanes=16, coordinator_cpus=16, requests=32,
+            poll_queues=0, cache_bytes=0),
+        read_allowance.coordinator_read_allowance_bytes(
+            owners=5, read_lanes=8, coordinator_cpus=16, requests=32,
+            poll_queues=1, cache_bytes=0))
+
+
+def _part_a_workloads(cluster, value_size):
+    """Part A's 17 measured rows; the four 4 KiB window-control rows lead."""
+    workloads = []
+    if cluster and value_size == 4096:
+        workloads.extend(paper_campaign.parallel_readahead_window_workloads())
+        workloads = workloads[:4]
+    elif not cluster and value_size == 4096:
+        # Native has no leased-write-window control; replace each with the
+        # same-shape write so native reaches the same post-write state.
+        for name, kind, k in (
+                ("state-match-write-c16-k1-a", "write", 1),
+                ("state-match-write-c16-k1-b", "write", 1),
+                ("state-match-write-batch-c16-k16-a", "write", 16),
+                ("state-match-write-batch-c16-k16-b", "write", 16)):
+            if kind == "write" and k == 1:
+                workload = paper_campaign._parallel_workload("write", 16)
+            else:
+                workload = paper_campaign._device_batch_workload("write", 16, k)
+            workload["name"] = name
+            workload["state_matching"] = True
+            workloads.append(workload)
+    workloads.extend([
+        paper_campaign._parallel_workload("read", 1),
+        paper_campaign._parallel_workload("read", 4),
+        paper_campaign._parallel_workload("read", 8),
+        paper_campaign._parallel_workload("read", 16),
+        paper_campaign._parallel_workload("write", 8),
+        paper_campaign._parallel_workload("write", 16),
+        paper_campaign._parallel_workload("mix50", 8),
+        paper_campaign._parallel_workload("mix50", 16),
+        paper_campaign._device_batch_workload("write", 16, 4),
+        paper_campaign._device_batch_workload("write", 16, 16),
+        paper_campaign._device_batch_workload("write", 16, 64),
+        paper_campaign._device_batch_workload("write", 1, 16),
+    ])
+    post = paper_campaign._parallel_workload("read", 16)
+    post["name"] = "read-c16-post"
+    workloads.append(post)
+    loads = [
+        paper_campaign._device_batch_workload("read", 16, 4),
+        paper_campaign._device_batch_workload("read", 16, 16),
+        paper_campaign._device_batch_workload("read", 16, 64),
+        paper_campaign._device_batch_workload("read", 1, 16),
+    ]
+    workloads.extend(loads)
+    return workloads
+
+
+def _part_b_workloads(cluster):
+    """Part B's matching sweep: 26 cluster rows, 18 native rows."""
+    workloads = []
+    for callers in (1, 16, 32, 64, 128, 256):
+        workload = paper_campaign._parallel_workload("read", callers)
+        workload["name"] = f"sweep-read-c{callers}"
+        workloads.append(workload)
+    for callers in (16, 64, 128):
+        workload = paper_campaign._parallel_workload("write", callers)
+        workload["name"] = f"sweep-write-c{callers}"
+        workloads.append(workload)
+    for callers in (16, 64, 128):
+        workload = paper_campaign._parallel_workload("mix50", callers)
+        workload["name"] = f"sweep-mix50-c{callers}"
+        workloads.append(workload)
+    for callers in (16, 64):
+        for k in (16, 64):
+            workload = paper_campaign._device_batch_workload("write", callers, k)
+            workload["name"] = f"sweep-write-batch-k{k}-c{callers}"
+            workloads.append(workload)
+    for callers in (16, 64):
+        workload = paper_campaign._device_batch_workload("read", callers, 16)
+        workload["name"] = f"sweep-read-batch-k16-c{callers}"
+        workloads.append(workload)
+    if cluster:
+        for callers in (64, 128):
+            for lanes in (8, 16):
+                workload = paper_campaign._parallel_workload("read", callers)
+                workload["name"] = f"sweep-read-c{callers}-lanes{lanes}"
+                workload["read_lanes"] = lanes
+                workloads.append(workload)
+        for mode, poll, polled_writes in (
+                ("interrupt", 0, False), ("polled", 1, False)):
+            workload = paper_campaign._parallel_workload("read", 1)
+            workload["name"] = f"sweep-read-c1-{mode}"
+            workload["live_poll_queues"] = poll
+            workload["live_polled_writes"] = polled_writes
+            workloads.append(workload)
+        for mode, poll, polled_writes in (
+                ("interrupt", 0, False), ("polled", 1, True)):
+            workload = paper_campaign._parallel_workload("write", 1)
+            workload["name"] = f"sweep-write-c1-{mode}"
+            workload["live_poll_queues"] = poll
+            workload["live_polled_writes"] = polled_writes
+            workloads.append(workload)
+    return workloads
+
+
+def _case_workloads(fleet, value_size, with_part_b):
+    workloads = _part_a_workloads(not fleet["native"], value_size)
+    if with_part_b:
+        workloads.extend(_part_b_workloads(not fleet["native"]))
+    names = [workload["name"] for workload in workloads]
+    if len(names) != len(set(names)):
+        raise ValueError(f"duplicate workload name in {fleet['selection']} {value_size}")
+    for workload in workloads:
+        for field in ("write_batch_size", "read_batch_size"):
+            k = workload.get(field)
+            if k is None:
+                continue
+            bound = device_tier.batch_k_bound(value_size)
+            if type(k) is not int or k <= 0 or k > bound:
+                raise ValueError(
+                    f"{workload['name']} batch size {k} exceeds {bound} at {value_size}")
+    return workloads
+
+
+def _device_jobs(fleet):
+    jobs = []
+    for value_size, with_part_b in fleet["fills"]:
+        kind = "native" if fleet["native"] else "dist"
+        packing = "pack" if not fleet["native"] else "off"
+        workloads = _case_workloads(fleet, value_size, with_part_b)
+        job = paper_campaign.parallel_job(
+            fleet["selection"], kind,
+            backend=fleet["backend"], value_size=value_size,
+            client_backend=fleet["client_backend"], group=fleet["group"],
+            label=f"paper-{fleet['label']}-{value_size}",
+            workloads=workloads, frame_packing=packing,
+            fill_rate=FILL_RATES[(kind, value_size, packing)],
+            coordinator_cache_bytes=(device_tier.COORDINATOR_READ_CACHE_BYTES
+                                     if not fleet["native"] else None),
+            fair_question="next-fleet", device_read_evidence=True,
+            batch_limits=(dict(device_tier.DEVICE_BATCH_LIMITS)
+                          if not fleet["native"] else None))
+        if not fleet["native"]:
+            job["coordinator_read_memory_allowance_bytes"] = _read_lanes_allowance()
+        jobs.append(job)
+    return jobs
+
+
+def _sui_jobs():
+    job = copy.deepcopy(W2_JOB)
+    job["group"] = SUI_FLEET["group"]
+    job["repeat"] = 0
+    job["profile"] = "SUIR-sui-restore-r0"
+    job["fair_question"] = "sui-restore"
+    job["fair_label"] = "paper-sui-restore-1287"
+    job["fair_role"] = "source"
+    job["fair_family"] = "sui"
+    job["input_manifest_sha256"] = W2_JOB["input_manifest_sha256"]
+    identity = hashlib.sha256(json.dumps(
+        job, sort_keys=True, separators=(",", ":")).encode()).hexdigest()[:20]
+    job["case_id"] = f"SUIR-restore-r0-{identity}"
+    return [job]
+
+
+_CACHE = {}
+
+
+def fleet_cells(selection):
+    fleet = FLEET_BY_SELECTION.get(selection)
+    if fleet is None:
+        raise ValueError("not a next-fleet selection: " + str(selection))
+    if selection not in _CACHE:
+        jobs = _sui_jobs() if fleet["key"] == "w2" else _device_jobs(fleet)
+        ids = [job["case_id"] for job in jobs]
+        if len(ids) != len(set(ids)):
+            raise ValueError("duplicate next-fleet case ID")
+        _CACHE[selection] = jobs
+    return [copy.deepcopy(job) for job in _CACHE[selection]]
+
+
+def matrix(profile_name=None):
+    jobs = []
+    for fleet in FLEETS:
+        fleet_profile = selection_profile(fleet["selection"])
+        if profile_name is None or fleet_profile == profile_name:
+            jobs.extend(fleet_cells(fleet["selection"]))
+    return jobs
+
+
+def _matrix_digest(selection):
+    return fair_campaign._canonical(fleet_cells(selection))
+
+
+def selection_profile(selection):
+    if selection == W2:
+        return SUI_PROFILE
+    if selection in (W1, W3):
+        return PROFILE
+    raise ValueError("not a next-fleet selection: " + str(selection))
+
+
+def _modeled_seconds(fleet):
+    if fleet["key"] == "w2":
+        return W2_MODELED_SECONDS
+    seconds = 0
+    for value_size, with_part_b in fleet["fills"]:
+        kind = "native" if fleet["native"] else "dist"
+        packing = "pack" if not fleet["native"] else "off"
+        workloads = _case_workloads(fleet, value_size, with_part_b)
+        seconds += paper_campaign.parallel_entries(value_size) / FILL_RATES[
+            (kind, value_size, packing)]
+        seconds += PLAN_GROUP_SECONDS + len(workloads) * PLAN_CELL_SECONDS
+    return seconds
+
+
+def _reservation_hours(fleet):
+    if fleet["key"] == "w2":
+        return W2_RESERVATION_HOURS
+    modeled_hours = (_modeled_seconds(fleet) + PLAN_FLEET_SECONDS) / 3600
+    hours = max(MIN_RESERVATION_HOURS, math.ceil(modeled_hours * PLAN_MARGIN))
+    if hours > MAX_RESERVATION_HOURS:
+        raise ValueError(
+            f"{fleet['key']} next-fleet window does not fit its reservation "
+            f"at planning rates ({modeled_hours:.2f} modeled hours)")
+    if hours + 1e-9 < modeled_hours * PLAN_MARGIN:
+        raise ValueError("next-fleet reservation lost its 30% margin")
+    return hours
+
+
+def cloud_spec(selection):
+    fleet = FLEET_BY_SELECTION.get(selection)
+    if fleet is None:
+        raise ValueError("not a next-fleet selection: " + str(selection))
+    cells = fleet_cells(selection)
+    hours = _reservation_hours(fleet)
+    spec = {
+        "schema_version": 1, "suite": "kv", "mode": fleet["mode"],
+        "selection": selection, "matrix_sha256": _matrix_digest(selection),
+        "drops": [], "job_count": len(cells), "max_cases": len(cells),
+        "seed": 1775, "repeats": 1, "backends": [fleet["backend"]],
+        "keys": 4096, "direct_control_arm": True,
+        "machine_type": fleet["machine"],
+        "case_deadline_seconds": (W2_DEADLINE_SECONDS if fleet["key"] == "w2" else 7200),
+        "hard_deadline_seconds": hours * 3600,
+        "export_reserve_seconds": fair_campaign.EXPORT_RESERVE_SECONDS,
+        "max_extension_seconds": fair_campaign.MAX_EXTENSION_SECONDS,
+        "reservation_hours": hours, "owner_hosts": fleet["owners"],
+        "continue_on_case_failure": True, "max_failed_cases": 0,
+        "case_telemetry": True,
+        "host_setup": {"apply": True,
+                       "dirty_bytes": 2 * fair_campaign.GIB,
+                       "dirty_background_bytes": 512 * 1024**2,
+                       **fleet["host_setup"]},
+    }
+    if fleet["key"] in ("w1", "w2"):
+        spec["fleet_memory_mib"] = device_tier.DIST_FLEET_MEMORY_MIB
+    else:
+        spec["fleet_memory_mib"] = device_tier.NATIVE_FLEET_MEMORY_MIB
+    if fleet["native"]:
+        spec["topology"] = cloud_campaign.NATIVE_TWIN_TOPOLOGY
+        spec["native_twin"] = {"native_wal_geometry": cloud_campaign.NATIVE_TWIN_WAL_GEOMETRY}
+    return spec
+
+
+def admit_spec(spec):
+    fleet = FLEET_BY_SELECTION.get(spec.get("selection") if isinstance(spec, dict) else None)
+    if fleet is None:
+        raise ValueError("next-fleet window specification required")
+    base = cloud_spec(fleet["selection"])
+    if json.dumps(spec, sort_keys=True, separators=(",", ":")) != json.dumps(
+            base, sort_keys=True, separators=(",", ":")):
+        raise ValueError("an exact reviewed next-fleet fleet specification is required")
+    cells = fleet_cells(fleet["selection"])
+    if len(cells) != spec["job_count"] or _matrix_digest(fleet["selection"]) != spec["matrix_sha256"]:
+        raise ValueError("next-fleet fleet matrix differs from the reviewed specification")
+    return cells
+
+
+def _window(fleet):
+    cells = fleet_cells(fleet["selection"])
+    modeled = _modeled_seconds(fleet)
+    hours = _reservation_hours(fleet)
+    spec = cloud_spec(fleet["selection"])
+    overhead = 0 if fleet["key"] == "w2" else PLAN_FLEET_SECONDS
+    window = {
+        "fleet": fleet["selection"], "window": fleet["window"],
+        "machine": fleet["machine"], "hosts": fleet["hosts"],
+        "owners": fleet["owners"], "native": fleet["native"],
+        "local_ssds": fleet["local_ssds"],
+        "local_ssd_gib": fleet["hosts"] * fleet["local_ssds"] * 14_000,
+        "reservation_hours": hours,
+        "cases": [cell["case_id"] for cell in cells],
+        "skip_case_ids": [], "case_count": len(cells),
+        "workloads": sum(len(cell.get("paper", {}).get("workloads", ())) for cell in cells)
+                      if fleet["key"] != "w2" else 1,
+        "host_setup": spec["host_setup"], "modeled_seconds": modeled,
+        "modeled_hours": modeled / 3600,
+        "modeled_hours_with_overhead": (modeled + overhead) / 3600,
+        "reservation_margin": hours / ((modeled + overhead) / 3600),
+        "host_hours": fleet["hosts"] * hours, "spec": spec,
+    }
+    if modeled + overhead > hours * 3600:
+        raise ValueError(
+            f"{fleet['key']} next-fleet window does not fit its {hours} h reservation")
+    return window
+
+
+def _quote(window):
+    return parallel_campaign.quote(window)
+
+
+def _estimated_cents(window, campaign):
+    seconds = window["modeled_seconds"] + (
+        0 if window["spec"].get("selection") == W2 else PLAN_FLEET_SECONDS)
+    return parallel_campaign._price_cents(
+        seconds, window["hosts"], window["machine"], campaign)
+
+
+def _admit_window(window, *, spent_cents=0, value=None):
+    campaign = fair_campaign.fair_budget_document(value)["campaign"]
+    ceiling = _quote(window)["ceiling_cents"]
+    estimate = _estimated_cents(window, campaign)
+    cap = int(round(campaign["cap_usd"] * 100))
+    stop = int(round(campaign["watch_stop_usd"] * 100))
+    if spent_cents + estimate > stop:
+        raise ValueError(
+            f"next-fleet cap: ${spent_cents / 100:.2f} estimated + "
+            f"${estimate / 100:.2f} window estimate exceeds the USD "
+            f"{stop / 100:.2f} stop")
+    if spent_cents + ceiling > stop:
+        raise ValueError(
+            f"next-fleet cap: ${spent_cents / 100:.2f} estimated + "
+            f"${ceiling / 100:.2f} window ceiling exceeds the USD "
+            f"{stop / 100:.2f} stop (cap ${cap / 100:.2f})")
+    extension = fair_campaign.max_extension_seconds(window["spec"])
+    _, _, extended_ceiling = manual_campaign.reservation_quote(
+        window["spec"], window["machine"],
+        seconds=window["reservation_hours"] * 3600 + extension)
+    return {"spent_cents": spent_cents, "estimated_cents": estimate,
+            "ceiling_cents": ceiling,
+            "extended_ceiling_cents": extended_ceiling,
+            "extended_host_hours": window["hosts"] * (
+                window["reservation_hours"] + extension / 3600),
+            "total_cents": spent_cents + estimate,
+            "cap_cents": cap, "stop_cents": stop,
+            "remaining_cents": stop - spent_cents - estimate}
+
+
+def dry_run(spec):
+    fleet = FLEET_BY_SELECTION.get(spec.get("selection") if isinstance(spec, dict) else None)
+    if fleet is None:
+        raise ValueError("a next-fleet window specification is required")
+    cells = fleet_cells(fleet["selection"])
+    window = _window(fleet)
+    quote_row = _quote(window)
+    minutes = window["modeled_hours_with_overhead"] * 60
+    return {
+        "cells": window["workloads"], "harness_cases": len(cells),
+        "ids": [cell["case_id"] for cell in cells],
+        "selection": fleet["selection"],
+        "executed_keys": {cell["case_id"]: cell.get("keys") for cell in cells},
+        "reservation_hours": window["reservation_hours"],
+        "reservation_seconds": window["reservation_hours"] * 3600,
+        "compute_cents": quote_row["compute_cents"],
+        "ceiling_cents": quote_row["ceiling_cents"],
+        "modeled_minutes": round(minutes, 1),
+        "spare_minutes": round(window["reservation_hours"] * 60 - minutes, 1),
+        "fits_window": minutes <= window["reservation_hours"] * 60,
+        "campaign": _admit_window(window, value=None),
+    }
+
+
+def plan(*, value=None, spent_cents=0):
+    campaign = fair_campaign.fair_budget_document(value)["campaign"]
+    planned, spent = [], spent_cents
+    for rank, key in enumerate(LAUNCH_ORDER, start=1):
+        fleet = FLEET_BY_KEY[key]
+        window = _window(fleet)
+        try:
+            decision = _admit_window(window, spent_cents=spent, value=value)
+        except ValueError as exc:
+            decision = {"error": str(exc),
+                        "ceiling_cents": _quote(window)["ceiling_cents"],
+                        "spent_cents": spent,
+                        "estimated_cents": _estimated_cents(window, campaign)}
+        window["launch_rank"] = rank
+        window["launchable"] = "error" not in decision
+        window["budget"] = decision
+        spent += decision["estimated_cents"]
+        planned.append(window)
+    launchable = [row for row in planned if row["launchable"]]
+    total_ceiling = sum(row["budget"]["ceiling_cents"] for row in planned)
+    estimated = sum(row["budget"]["estimated_cents"] for row in planned)
+    return {
+        "profile": PROFILE,
+        "launch_order": [FLEET_BY_KEY[key]["selection"] for key in LAUNCH_ORDER],
+        "fill_rate_basis": "Device-tier planning rates, default readahead, 30% reservation margin and 45 min fleet overhead (W2 uses its 170 min restore model including qualification).",
+        "windows": planned,
+        "cells": sum(row["workloads"] for row in planned),
+        "harness_cases": sum(row["case_count"] for row in planned),
+        "launchable_windows": len(launchable),
+        "launchable_cells": sum(row["workloads"] for row in launchable),
+        "total_host_hours": sum(row["host_hours"] for row in launchable),
+        "total_ceiling_cents": total_ceiling,
+        "total_ceiling_usd": total_ceiling / 100,
+        "total_extended_ceiling_cents": sum(
+            row["budget"].get("extended_ceiling_cents", 0) for row in launchable),
+        "total_extended_ceiling_usd": sum(
+            row["budget"].get("extended_ceiling_cents", 0) for row in launchable) / 100,
+        "admitted_ceiling_cents": sum(row["budget"]["ceiling_cents"] for row in launchable),
+        "admitted_ceiling_usd": sum(row["budget"]["ceiling_cents"] for row in launchable) / 100,
+        "estimated_cents": estimated,
+        "estimated_usd": estimated / 100,
+    }
+
+
+def format_plan(document):
+    lines = [f"next fleet plan: {document.get('harness_cases', 0)} harness cases, "
+             f"{document.get('total_ceiling_usd', 0):.2f} USD ceiling"]
+    for row in document.get("windows", ()):
+        lines.append(
+            f"{row['fleet']}: {row['reservation_hours']} h reservation, "
+            f"{row['host_hours']} host-hours, {row['case_count']} cases, "
+            f"{row['workloads']} rows, ceiling {row['budget'].get('ceiling_cents', 0) / 100:.2f} USD, "
+            f"estimated {row['budget'].get('estimated_cents', 0) / 100:.2f} USD")
+    return "\n".join(lines)

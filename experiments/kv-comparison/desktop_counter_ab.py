@@ -289,6 +289,11 @@ class LocalHarnessController:
         }
         if job.get("owner_wal_file_bytes") is not None:
             prep["owner_wal_file_bytes"] = job["owner_wal_file_bytes"]
+        if job.get("coordinator_read_memory_allowance_bytes") is not None:
+            prep["coordinator_read_memory_allowance_bytes"] = (
+                job["coordinator_read_memory_allowance_bytes"])
+        if job.get("read_lanes") is not None:
+            prep["read_lanes"] = job["read_lanes"]
         prep_path = run_root / "prepare.json"
         self.proof.dump(prep_path, prep)
         self.proof.run([self.owner_binary, "--prepare-external-case", prep_path,

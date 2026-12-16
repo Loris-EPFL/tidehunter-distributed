@@ -145,7 +145,7 @@ class OperatorExtendTests(unittest.TestCase):
 
     def test_extend_logs_budget_refusal_without_contacting_guest(self):
         with tempfile.TemporaryDirectory() as tmp:
-            go_path, out = self._go(Path(tmp), spent=600.0)
+            go_path, out = self._go(Path(tmp), spent=800.0)
             mailbox = FakeMailbox({"exit_code": 0, "stdout": "{}"})
             with self.assertRaisesRegex(window_extend.ExtensionError,
                                         "extended ceiling"):

@@ -96,8 +96,8 @@ class ParallelPackProfileTest(unittest.TestCase):
                          [parallel_pack_campaign.WIDE_DIST,
                           parallel_pack_campaign.WIDE_NATIVE])
         self.assertTrue(document["budget"]["fits"])
-        self.assertEqual(document["budget"]["cap_usd"], 700.0)
-        self.assertEqual(document["budget"]["stop_usd"], 700.0)
+        self.assertEqual(document["budget"]["cap_usd"], 900.0)
+        self.assertEqual(document["budget"]["stop_usd"], 900.0)
         self.assertEqual(document["cells"], 48)
         self.assertEqual(document["harness_cases"], 6)
         self.assertEqual([row["fleet"] for row in document["windows"]],
@@ -666,8 +666,8 @@ class DeviceTierProfileTest(unittest.TestCase):
                           device_tier_campaign.NATIVE,
                           device_tier_campaign.FLOOR])
         self.assertTrue(document["budget"]["fits"])
-        self.assertEqual(document["budget"]["cap_usd"], 700.0)
-        self.assertEqual(document["budget"]["stop_usd"], 700.0)
+        self.assertEqual(document["budget"]["cap_usd"], 900.0)
+        self.assertEqual(document["budget"]["stop_usd"], 900.0)
         self.assertEqual(document["cells"], 107)
         self.assertEqual(document["harness_cases"], 13)
         self.assertEqual(document["total_ceiling_usd"], 173.22)
@@ -898,8 +898,8 @@ class DeviceReadaheadProfileTest(unittest.TestCase):
         self.assertEqual(document["launch_order"],
                          [device_ra_campaign.DIST, device_ra_campaign.NATIVE])
         self.assertTrue(document["budget"]["fits"])
-        self.assertEqual(document["budget"]["cap_usd"], 700.0)
-        self.assertEqual(document["budget"]["stop_usd"], 700.0)
+        self.assertEqual(document["budget"]["cap_usd"], 900.0)
+        self.assertEqual(document["budget"]["stop_usd"], 900.0)
         self.assertEqual(document["cells"], 94)
         self.assertEqual(document["harness_cases"], 6)
         self.assertEqual(document["launchable_windows"], 2)
@@ -940,7 +940,7 @@ class DeviceReadaheadProfileTest(unittest.TestCase):
                 spec, (), budget_value=budget,
                 watch_stop_usd=base["watch_stop_usd"],
                 extension_seconds=1801)
-        expensive = {"campaign": {**budget["campaign"], "spent_usd": 600.0}}
+        expensive = {"campaign": {**budget["campaign"], "spent_usd": 800.0}}
         with self.assertRaisesRegex(ValueError, "extended ceiling"):
             fair_campaign.admit_window_extension(
                 spec, (), budget_value=expensive,

@@ -3530,6 +3530,9 @@ def guest_operation(config, request, clients, *, local_mode=None):
             raise SafetyError("kernel_log request keys")
         import kernel_logs
         return kernel_logs.document()
+    if isinstance(action, str) and action.startswith("sui_restore_"):
+        import sui_restore_case
+        return sui_restore_case.guest_operation(config, request, clients)
     if local_mode is not None and action in ("cold_trace_probe", "cold_trace_start", "cold_trace_stop",
                                              "nvme_trace_start", "nvme_trace_stop", "owner_ftrace_start", "owner_ftrace_stop"):
         raise SafetyError("local physical-device tracing is not permitted")
@@ -7178,6 +7181,11 @@ class Controller:
             if self.config["spec"].get("selection") != job["selection"]:
                 raise SafetyError("paper selection differs from admitted fleet")
             return paper_campaign.run_case(self, job, sys.modules[__name__])
+        if job.get("case_kind") == "sui_restore":
+            import sui_restore_case
+            if self.config["spec"].get("selection") != job["selection"]:
+                raise SafetyError("Sui restore selection differs from admitted fleet")
+            return sui_restore_case.run_case(self, job, sys.modules[__name__])
         admit_case_setup(self.config, job)
         host_count = len(self.config["fleet"]["nodes"])
         owner_count = job.get("owner_count", host_count)

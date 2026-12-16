@@ -794,7 +794,7 @@ def _stage_case_binaries(output, packages, seals):
 
 
 def stage(repo, snapshot_dir, build_dir, fdb_prefix, output, valkey_source=None, spdk_prefix=None, nvmet_fix_prefix=None,
-          *, focused=False, focused_valkey=False, case_packages=None, case_binaries=None):
+          *, focused=False, focused_valkey=False, case_packages=None, case_binaries=None, sui_tool=None):
     source, receipt = admit_build(snapshot_dir, build_dir, fdb_prefix, valkey_source,
                                   focused=focused, focused_valkey=focused_valkey)
     profile = "focused_valkey" if focused_valkey else "focused"
@@ -817,6 +817,12 @@ def stage(repo, snapshot_dir, build_dir, fdb_prefix, output, valkey_source=None,
     if receipt.get("paper_client") is not None:
         shutil.copyfile(build_dir / "paper-benchmark", output / "runtime/bin/paper-benchmark")
         (output / "runtime/bin/paper-benchmark").chmod(0o755)
+    if sui_tool is not None:
+        original = Path(sui_tool)
+        regular(original)
+        target = output / "runtime/bin/sui-tool"
+        shutil.copyfile(original, target)
+        target.chmod(0o755)
     if not focused:
         shutil.copyfile(fdb_prefix / "lib/libfdb_c.so", output / "runtime/lib/libfdb_c.so")
         dump(output / "runtime/fdb-client.json", receipt["fdb"])
@@ -1096,6 +1102,8 @@ def main():
     pack.add_argument("--valkey-source", type=Path)
     pack.add_argument("--spdk-prefix", type=Path)
     pack.add_argument("--nvmet-fix-prefix", type=Path)
+    pack.add_argument("--sui-tool", type=Path,
+                      help="seal the Sui fork mainnet restore binary as runtime/bin/sui-tool")
     verify = sub.add_parser("verify")
     choice = verify.add_mutually_exclusive_group(required=True)
     choice.add_argument("--directory", type=Path)
@@ -1118,7 +1126,8 @@ def main():
             parser.error("--fdb-prefix is required for a full package")
         result = stage(args.repo, args.snapshot, args.build, args.fdb_prefix, args.output,
                        args.valkey_source, args.spdk_prefix, args.nvmet_fix_prefix,
-                       focused=args.focused, focused_valkey=args.focused_valkey)
+                       focused=args.focused, focused_valkey=args.focused_valkey,
+                       sui_tool=args.sui_tool)
         result = {k: v for k, v in result.items() if k != "files"}
     else:
         if args.archive:
