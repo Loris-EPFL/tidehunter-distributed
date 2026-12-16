@@ -189,6 +189,13 @@ impl OwnerReceiver {
         thread::park();
     }
 
+    /// `park_full` for a worker that must still drive a pending leased
+    /// adoption and its deadline: wake after `timeout` at the latest.
+    pub fn park_full_timeout(&self, timeout: Duration) {
+        self.note_full_park();
+        thread::park_timeout(timeout);
+    }
+
     fn note_full_park(&self) {
         #[cfg(test)]
         if let Some(entered) = self.capacity.full_park.lock().take() {
@@ -238,6 +245,18 @@ impl OwnerReceiver {
 
     pub fn recv(&self) -> Result<OrderedCommand, mpsc::RecvError> {
         let result = self.receiver.recv();
+        if result.is_ok() {
+            self.notify_capacity();
+        }
+        result
+    }
+
+    /// Only the leased worker loop waits with a deadline on the control channel.
+    pub fn recv_timeout(
+        &self,
+        timeout: Duration,
+    ) -> Result<OrderedCommand, mpsc::RecvTimeoutError> {
+        let result = self.receiver.recv_timeout(timeout);
         if result.is_ok() {
             self.notify_capacity();
         }
