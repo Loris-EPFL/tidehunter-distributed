@@ -846,6 +846,12 @@ fn fields(s: &LiveNvmeStats) -> Vec<(&'static str, u64, bool, &'static str)> {
         "Aggregate namespace setup time in seconds"
     );
     stage!(
+        "grant_resolve",
+        grant_resolve_ns,
+        grant_resolve_samples,
+        "Residual WAL grant resolve exchanges (miss before a subsystem grant or file pin exists) in seconds"
+    );
+    stage!(
         "read_io",
         read_io_ns,
         read_io_samples,
@@ -922,7 +928,7 @@ fn fields(s: &LiveNvmeStats) -> Vec<(&'static str, u64, bool, &'static str)> {
             "grant_evictions_total",
             c.grant_evictions,
             false,
-            "Cached file grants retired to make room",
+            "Steady-state cached subsystem grants evicted by the per-lane grant capacity",
         ),
         (
             "lane_poll_unsupported_grants_total",

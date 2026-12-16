@@ -270,8 +270,10 @@ fn a_lost_controller_read_reconnects_and_returns_the_same_member() {
     // not live: a stopped controller, not a media verdict.
     lane.cache.grants[index].controller_lost = Some(true);
     let flight = lane.cache.next_flight;
-    lane.cache.grants[index]
-        .io
+    lane.cache
+        .ring
+        .as_mut()
+        .unwrap()
         .override_read_eio_exhausted(flight);
     lane.submit(vec![a]);
     let done = lane.collect(1);
@@ -324,8 +326,10 @@ fn a_live_controller_read_eio_stays_fatal() {
         .expect("the first read cached its grant");
     lane.cache.grants[index].controller_lost = Some(false);
     let flight = lane.cache.next_flight;
-    lane.cache.grants[index]
-        .io
+    lane.cache
+        .ring
+        .as_mut()
+        .unwrap()
         .override_read_eio_exhausted(flight);
     lane.submit(vec![a]);
     let done = lane.collect(1);
@@ -378,8 +382,10 @@ fn a_lost_controller_inline_read_declines_without_quarantining() {
         .clone();
     lane.cache.grants[index].controller_lost = Some(true);
     let flight = lane.cache.next_flight;
-    lane.cache.grants[index]
-        .io
+    lane.cache
+        .ring
+        .as_mut()
+        .unwrap()
         .override_read_eio_exhausted(flight);
     let error = lane
         .cache
@@ -486,11 +492,15 @@ fn one_controller_loss_requeues_every_flight_of_the_request() {
         .expect("the warm read cached its grant");
     lane.cache.grants[index].controller_lost = Some(true);
     let first = lane.cache.next_flight;
-    lane.cache.grants[index]
-        .io
+    lane.cache
+        .ring
+        .as_mut()
+        .unwrap()
         .override_read_eio_exhausted(first);
-    lane.cache.grants[index]
-        .io
+    lane.cache
+        .ring
+        .as_mut()
+        .unwrap()
         .override_read_eio_exhausted(first + 1);
     let (fa, fb) = (
         member_frame(&lane.first, &a),
@@ -637,8 +647,10 @@ fn a_short_read_on_a_lost_controller_reconnects_and_returns_the_same_member() {
     lane.cache.grants[index].controller_lost = Some(true);
     // A positive count below the buffer length is the short namespace read a
     // vanished controller leaves on the completion queue.
-    lane.cache.grants[index]
-        .io
+    lane.cache
+        .ring
+        .as_mut()
+        .unwrap()
         .override_next_completion_result(0);
     let before = lane.metrics.snapshot().counts.read_controller_resumes;
     lane.submit(vec![a]);
@@ -698,8 +710,10 @@ fn a_short_read_on_a_live_controller_stays_fatal() {
         .find_grant(&a)
         .expect("the first read cached its grant");
     lane.cache.grants[index].controller_lost = Some(false);
-    lane.cache.grants[index]
-        .io
+    lane.cache
+        .ring
+        .as_mut()
+        .unwrap()
         .override_next_completion_result(0);
     let before = lane.metrics.snapshot().counts.read_controller_resumes;
     lane.submit(vec![a]);
@@ -764,8 +778,10 @@ fn a_second_loss_in_one_request_is_not_retried() {
         .expect("the read cached its controller");
     cached.force_controller_lost(true);
     lane.cache.grants[index].controller_lost = Some(true);
-    lane.cache.grants[index]
-        .io
+    lane.cache
+        .ring
+        .as_mut()
+        .unwrap()
         .override_next_completion_result(0);
     // The one reconnect the request is allowed fails on its own connect.
     pool.fail_next_connect_lost();
@@ -836,8 +852,10 @@ fn a_short_read_inline_declines_without_quarantining() {
         cached.force_controller_lost(true);
     }
     lane.cache.grants[index].controller_lost = Some(true);
-    lane.cache.grants[index]
-        .io
+    lane.cache
+        .ring
+        .as_mut()
+        .unwrap()
         .override_next_completion_result(0);
     let before = lane.metrics.snapshot().counts.read_controller_resumes;
     let errors_before = lane.metrics.snapshot().counts.errors;

@@ -113,6 +113,8 @@ pub(super) fn coordinator_config(
         read_cache_bytes: 64 * 1024,
         read_memory_allowance_bytes: 512 * 1024 * 1024,
         read_lanes: Some(2),
+        read_grants_per_lane: RemoteDatabaseConfig::DEFAULT_MAX_READ_GRANTS_PER_LANE,
+        read_pins_per_lane: RemoteDatabaseConfig::DEFAULT_MAX_READ_PINS_PER_LANE,
         max_inline_reads_per_lane: RemoteDatabaseConfig::DEFAULT_MAX_INLINE_READS_PER_LANE,
         pin_read_lanes: false,
         cpu_dma_latency: false,

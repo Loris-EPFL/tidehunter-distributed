@@ -531,6 +531,15 @@ pub struct RemoteDatabaseConfig {
     /// [`Self::read_memory_allowance_bytes`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub read_lanes: Option<usize>,
+    /// Cached subsystem grants per read lane (default 32). One lane's shared
+    /// ring keeps serving every grant; only the grant metadata is evicted LRU
+    /// beyond this bound.
+    #[serde(default = "default_read_grants_per_lane")]
+    pub read_grants_per_lane: usize,
+    /// File pins per read lane (default 64). The read lanes of one owner must
+    /// stay within the owner's 1024 live-pin cap at open.
+    #[serde(default = "default_read_pins_per_lane")]
+    pub read_pins_per_lane: usize,
     /// Inline live reads one lane admits at the same time. Default 8; one is
     /// the exclusive-lane behavior. Each admitted flight holds one ring
     /// request credit (SQE slots and bytes) reserved before submission, so the
@@ -671,6 +680,12 @@ fn default_read_cache_bytes() -> usize {
 fn default_read_memory_allowance_bytes() -> usize {
     512 * 1024 * 1024
 }
+fn default_read_grants_per_lane() -> usize {
+    super::tcp::live_read::LIVE_READ_CACHE_CAPACITY
+}
+fn default_read_pins_per_lane() -> usize {
+    super::tcp::live_read::LIVE_READ_PIN_TABLE
+}
 fn default_write_profile_limit() -> usize {
     0
 }
@@ -701,6 +716,10 @@ impl RemoteDatabaseConfig {
     /// Default number of inline live reads one lane admits at the same time.
     /// One is the exclusive-lane behavior; more removes the lane-worker
     /// handoff for the other callers of the same owner.
+    pub const DEFAULT_MAX_READ_GRANTS_PER_LANE: usize =
+        super::tcp::live_read::LIVE_READ_CACHE_CAPACITY;
+    pub const DEFAULT_MAX_READ_PINS_PER_LANE: usize =
+        super::tcp::live_read::LIVE_READ_PIN_TABLE;
     pub const DEFAULT_MAX_INLINE_READS_PER_LANE: usize = 8;
     /// Upper bound of [`Self::max_inline_reads_per_lane`]. One lane admits at
     /// most this many read flights, and its ring credit bounds their bytes.
@@ -750,20 +769,26 @@ impl RemoteDatabaseConfig {
         (parallelism / 2).clamp(1, Self::MAX_AUTO_READ_LANES)
     }
 
-    /// Live read buffers charged for one lane: the lane's grant cache holds
-    /// `LIVE_READ_CACHE_CAPACITY` grants, each grant holds one `LiveIo` ring
-    /// bounded by `max_inflight_bytes` (see `LiveIo::new`), and a poll queue
-    /// adds a second ring per grant.
+    /// Live read memory charged for one lane: one shared ring and in-flight
+    /// buffer budget per `(lane, owner)` (two rings when a poll queue needs
+    /// the dedicated inline ring), plus bounded grant and pin metadata. The
+    /// grant count no longer multiplies ring bytes.
     fn read_lane_bytes(&self) -> usize {
-        const GRANTS: usize = super::tcp::live_read::LIVE_READ_CACHE_CAPACITY;
-        GRANTS
-            .saturating_mul(self.read_rings_per_grant())
-            .saturating_mul(self.live_nvme.max_inflight_bytes)
+        let rings = self
+            .read_rings_per_lane()
+            .saturating_mul(self.live_nvme.max_inflight_bytes);
+        let grants = self
+            .read_grants_per_lane
+            .saturating_mul(super::tcp::live_read::LIVE_READ_GRANT_METADATA_BYTES);
+        let pins = self
+            .read_pins_per_lane
+            .saturating_mul(super::tcp::live_read::LIVE_READ_PIN_METADATA_BYTES);
+        rings.saturating_add(grants).saturating_add(pins)
     }
 
-    /// Rings one grant opens: the completion ring, and the polled ring when the
-    /// queue geometry asks for poll queues.
-    fn read_rings_per_grant(&self) -> usize {
+    /// Shared rings one lane opens: the lane completion ring, and the
+    /// dedicated inline ring when the queue geometry asks for poll queues.
+    fn read_rings_per_lane(&self) -> usize {
         if self.live_nvme.queue_geometry.poll_queues > 0 {
             2
         } else {
@@ -851,8 +876,7 @@ impl RemoteDatabaseConfig {
     fn validate_lane_memory(&self) -> Result<(), LocalDbError> {
         let lanes = self.effective_read_lanes();
         let owners = self.endpoints.len();
-        let grants = super::tcp::live_read::LIVE_READ_CACHE_CAPACITY;
-        let rings = self.read_rings_per_grant();
+        let rings = self.read_rings_per_lane();
         let ring_bytes = self.live_nvme.max_inflight_bytes;
         let lane_bytes = self.read_lane_bytes();
         let needed = lanes
@@ -863,7 +887,11 @@ impl RemoteDatabaseConfig {
             .ok_or_else(|| LocalDbError::new("read lane memory charge overflows"))?;
         if needed > self.read_memory_allowance_bytes {
             return Err(LocalDbError::new(format!(
-                "read lanes exceed the coordinator read memory allowance: {lanes} lanes per owner x {owners} owners x {grants} grants per lane x {ring_bytes} bytes per ring x {rings} rings per grant, plus {} cache and {} pending bytes, need {needed} bytes; the allowance is {} bytes",
+                "read lanes exceed the coordinator read memory allowance: {lanes} lanes per owner x {owners} owners x {rings} shared rings per lane x {ring_bytes} bytes per ring, plus {} grants x {} bytes + {} pins x {} bytes metadata per lane, {} cache and {} pending bytes, need {needed} bytes; the allowance is {} bytes",
+                self.read_grants_per_lane,
+                super::tcp::live_read::LIVE_READ_GRANT_METADATA_BYTES,
+                self.read_pins_per_lane,
+                super::tcp::live_read::LIVE_READ_PIN_METADATA_BYTES,
                 self.read_cache_bytes,
                 self.max_pending_read_bytes,
                 self.read_memory_allowance_bytes
@@ -1115,6 +1143,12 @@ impl RemoteDatabaseConfig {
                 .checked_add(self.max_pending_read_bytes)
                 .is_none_or(|bytes| bytes > self.read_memory_allowance_bytes)
             || self.read_lanes.is_some_and(|lanes| !(1..=1024).contains(&lanes))
+            || !(1..=256).contains(&self.read_grants_per_lane)
+            || !(1..=256).contains(&self.read_pins_per_lane)
+            || self
+                .effective_read_lanes()
+                .checked_mul(self.read_pins_per_lane)
+                .is_none_or(|pins| pins > 1024)
             || self.max_pending_reads == 0
             || self.write_profile_limit > 65_536
             || !(ReadService::MIN_FLIGHT_BYTES..=256 * 1024 * 1024)
@@ -1806,7 +1840,7 @@ impl RemoteDatabase {
                 .checked_mul(config.effective_read_lanes() + 1)
                 .ok_or_else(|| LocalDbError::new("live client capacity overflow"))?;
             let controllers = clients
-                .checked_mul(super::tcp::live_read::LIVE_READ_CACHE_CAPACITY + 1)
+                .checked_mul(config.read_grants_per_lane + 1)
                 .ok_or_else(|| LocalDbError::new("live controller capacity overflow"))?;
             Some(Arc::new(
                 super::nvmeof::live_pool::LiveControllerPool::new(registry, controllers, clients)

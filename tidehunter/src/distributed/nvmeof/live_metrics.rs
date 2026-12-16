@@ -324,6 +324,10 @@ counter_fields!(
     publication_samples,
     namespace_setup_ns,
     namespace_setup_samples,
+    /// Residual WAL grant resolves: ResolveLiveRecords for a miss before a
+    /// subsystem grant or a file pin exists. Count and time only those.
+    grant_resolve_ns,
+    grant_resolve_samples,
     read_io_ns,
     read_io_samples,
     /// Inline read flight: submission to its terminal CQE harvest.
@@ -564,6 +568,7 @@ pub enum LiveTimingStage {
     Validation,
     Publication,
     NamespaceSetup,
+    GrantResolve,
     ReadIo,
     /// An inline read flight, timed from its submission to its CQE harvest.
     ReadIoInline,
@@ -1084,6 +1089,9 @@ impl LiveNvmeCounters {
             LiveTimingStage::Publication => (&self.publication_ns, &self.publication_samples),
             LiveTimingStage::NamespaceSetup => {
                 (&self.namespace_setup_ns, &self.namespace_setup_samples)
+            }
+            LiveTimingStage::GrantResolve => {
+                (&self.grant_resolve_ns, &self.grant_resolve_samples)
             }
             LiveTimingStage::ReadIo => (&self.read_io_ns, &self.read_io_samples),
             LiveTimingStage::ReadIoInline => {

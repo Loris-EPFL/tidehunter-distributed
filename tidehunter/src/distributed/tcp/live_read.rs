@@ -27,6 +27,7 @@
 //! credit of its grant is admitted in waves as credit returns. Verified member
 //! values are slices of the aligned I/O blocks (no copy); a retained value keeps
 //! its whole block alive, so a long-lived cache should copy before retaining.
+#[cfg(test)]
 use super::LiveRecordLocation;
 use super::{Client, TcpError};
 use crate::distributed::hybrid::position::VersionPosition;
@@ -42,9 +43,9 @@ use crate::distributed::nvmeof::live_namespace::LiveNamespaceAccess;
 use crate::distributed::nvmeof::live_pool::{
     LiveControllerLease, LiveControllerPool, LivePoolAcquisition,
 };
-use crate::distributed::nvmeof::live_storage::{
-    FILES_PER_SUBSYSTEM, LiveWalSegment, wal_export_name,
-};
+#[cfg(test)]
+use crate::distributed::nvmeof::live_storage::LiveWalSegment;
+use crate::distributed::nvmeof::live_storage::{FILES_PER_SUBSYSTEM, wal_export_name};
 use crate::distributed::remote_db::ReadTraceChild;
 use crate::distributed::remote_db::pending_read::PositionHashBuilder;
 use connect::{ConnectError, connect_budget, failed, failed_io, member_range, pool_deadline};
@@ -56,12 +57,18 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
-pub(crate) const LIVE_READ_CACHE_CAPACITY: usize = 8;
+pub(crate) const LIVE_READ_CACHE_CAPACITY: usize = 32;
 /// Default bound on requests one lane holds in flight.
 pub(crate) const LIVE_READ_LANE_REQUESTS: usize = 32;
-/// Owner pins one lane holds at once: two per cached grant, so a grant
-/// rollover never has to release a pin the new grant needs.
-pub(crate) const LIVE_READ_PIN_TABLE: usize = LIVE_READ_CACHE_CAPACITY * 2;
+/// Owner pins one lane holds at once. With the read lanes of one owner below
+/// the owner's 1024 live-pin cap, this covers every file of the observed
+/// subsystems without a per-request resolve.
+pub(crate) const LIVE_READ_PIN_TABLE: usize = 64;
+/// Bounded metadata charged for one cached grant: its 1024-slot namespace
+/// table plus the grant record itself.
+pub(crate) const LIVE_READ_GRANT_METADATA_BYTES: usize = 8192 + 256;
+/// Bounded metadata charged for one lane file pin.
+pub(crate) const LIVE_READ_PIN_METADATA_BYTES: usize = 128;
 /// Idle time after which a lane releases the owner pins no grant serves.
 ///
 /// The pin survives the idle grant close so a reopened grant runs no
@@ -72,8 +79,6 @@ pub(crate) const LIVE_READ_PIN_TABLE: usize = LIVE_READ_CACHE_CAPACITY * 2;
 pub(crate) const LANE_PIN_IDLE_RELEASE: Duration = Duration::from_secs(10);
 /// Longest drain in `shutdown`. `LiveIo` aborts the process at 30 s on its own.
 const DRAIN_BOUND: Duration = Duration::from_secs(35);
-/// Pause before a request retries a controller pool that had no free slot.
-const POOL_RETRY: Duration = Duration::from_millis(1);
 /// At most this many submission-time read retries per request. A retry is
 /// allowed only when no member of the request reached the ring, so no buffer
 /// can still receive DMA; the retry must also start before the call deadline.
@@ -349,7 +354,7 @@ pub(crate) fn polled_geometry_matches(
 }
 
 /// Blocks until a ring in `ios` has a CQE, the waker fires or `timeout` ends.
-/// At most `LIVE_READ_CACHE_CAPACITY` rings are watched.
+/// A lane has at most two shared rings (lane ring and polled inline ring).
 ///
 /// An IOPOLL ring posts CQEs only inside an `io_uring_enter`, so `poll(2)` on
 /// its ring fd never wakes. A polled lane therefore takes the spin branch:
@@ -359,18 +364,18 @@ pub(crate) fn polled_geometry_matches(
 fn wait_ready<'a>(
     ios: impl Iterator<Item = &'a mut LiveIo>,
     waker: Option<&LiveReadWaker>,
+    pool_wake: Option<RawFd>,
     timeout: Duration,
 ) -> Result<LiveReadWait, TcpError> {
-    let mut rings: SmallVec<[&'a mut LiveIo; LIVE_READ_CACHE_CAPACITY]> =
-        ios.take(LIVE_READ_CACHE_CAPACITY).collect();
+    let mut rings: SmallVec<[&'a mut LiveIo; 2]> = ios.take(2).collect();
     if rings.iter().any(|io| io.polled()) {
-        return wait_polled_ring(&mut rings, waker, timeout);
+        return wait_polled_ring(&mut rings, waker, pool_wake, timeout);
     }
     let mut fds = [libc::pollfd {
         fd: -1,
         events: 0,
         revents: 0,
-    }; LIVE_READ_CACHE_CAPACITY + 1];
+    }; 4];
     let ring_count = rings.len();
     let mut count = ring_count;
     for (index, io) in rings.iter_mut().enumerate() {
@@ -381,8 +386,15 @@ fn wait_ready<'a>(
         fds[index].fd = io.ring_fd();
         fds[index].events = libc::POLLIN;
     }
+    let waker_index = count;
     if let Some(waker) = waker {
         fds[count].fd = waker.0.as_raw_fd();
+        fds[count].events = libc::POLLIN;
+        count += 1;
+    }
+    let pool_index = count;
+    if let Some(pool) = pool_wake {
+        fds[count].fd = pool;
         fds[count].events = libc::POLLIN;
         count += 1;
     }
@@ -422,9 +434,14 @@ fn wait_ready<'a>(
     // Only the waker is left, and poll reported it readable: drain exactly that
     // wake. A waker poll did not report keeps its count for the next wait.
     if let Some(waker) = waker
-        && fds[ring_count].revents != 0
+        && fds[waker_index].revents != 0
     {
         waker.drain().map_err(TcpError::component)?;
+    }
+    if let Some(pool) = pool_wake
+        && fds[pool_index].revents != 0
+    {
+        drain_eventfd(pool).map_err(TcpError::component)?;
     }
     Ok(LiveReadWait::Woken)
 }
@@ -432,6 +449,7 @@ fn wait_ready<'a>(
 fn wait_polled_ring(
     rings: &mut [&mut LiveIo],
     waker: Option<&LiveReadWaker>,
+    pool_wake: Option<RawFd>,
     timeout: Duration,
 ) -> Result<LiveReadWait, TcpError> {
     let until = Instant::now() + timeout.min(LANE_POLL_SPIN);
@@ -445,7 +463,7 @@ fn wait_polled_ring(
         // A wake is rare; one zero-timeout poll every 64 spins (the same
         // chunk shape as INBOX_SPIN_CHUNK) keeps the syscall cost off the
         // IOPOLL reap loop and delays a close/wake by a few microseconds.
-        if spins.is_multiple_of(64) && waker_ready(waker)? {
+        if spins.is_multiple_of(64) && waker_ready(waker, pool_wake)? {
             return Ok(LiveReadWait::Woken);
         }
         if Instant::now() >= until {
@@ -456,30 +474,50 @@ fn wait_polled_ring(
     }
 }
 
-/// Zero-timeout check of the lane waker. The waker is drained only when
-/// `poll(2)` reports it readable; a failed drain stops the lane.
-fn waker_ready(waker: Option<&LiveReadWaker>) -> Result<bool, TcpError> {
-    let Some(waker) = waker else {
-        return Ok(false);
-    };
-    let mut fd = libc::pollfd {
-        fd: waker.0.as_raw_fd(),
+/// Zero-timeout check of the lane waker and the controller pool capacity wake.
+/// Each eventfd is drained only when `poll(2)` reports it readable; a failed
+/// drain stops the lane.
+fn waker_ready(waker: Option<&LiveReadWaker>, pool_wake: Option<RawFd>) -> Result<bool, TcpError> {
+    let mut fds = [libc::pollfd {
+        fd: -1,
         events: libc::POLLIN,
         revents: 0,
-    };
+    }; 2];
+    let mut count = 0;
+    if let Some(waker) = waker {
+        fds[count].fd = waker.0.as_raw_fd();
+        count += 1;
+    }
+    let pool_index = count;
+    if let Some(pool) = pool_wake {
+        fds[count].fd = pool;
+        count += 1;
+    }
+    if count == 0 {
+        return Ok(false);
+    }
     for _ in 0..EINTR_RETRIES {
-        // SAFETY: `fd` is one initialized pollfd for a live eventfd owned by
-        // `waker`, and `poll(2)` does not retain the pointer.
-        let ready = unsafe { libc::poll(&raw mut fd, 1, 0) };
+        // SAFETY: `fds[..count]` are initialized pollfds for live eventfds
+        // owned by `waker` and the controller pool; poll retains no pointer.
+        let ready = unsafe { libc::poll(fds.as_mut_ptr(), count as libc::nfds_t, 0) };
         if ready >= 0 {
             if ready == 0 {
                 return Ok(false);
             }
-            if fd.revents != 0 {
+            let mut woken = false;
+            if let Some(waker) = waker
+                && fds[0].revents != 0
+            {
                 waker.drain().map_err(TcpError::component)?;
-                return Ok(true);
+                woken = true;
             }
-            return Ok(false);
+            if let Some(pool) = pool_wake
+                && fds[pool_index].revents != 0
+            {
+                drain_eventfd(pool).map_err(TcpError::component)?;
+                woken = true;
+            }
+            return Ok(woken);
         }
         let error = std::io::Error::last_os_error();
         if error.kind() != std::io::ErrorKind::Interrupted {
@@ -487,6 +525,53 @@ fn waker_ready(waker: Option<&LiveReadWaker>) -> Result<bool, TcpError> {
         }
     }
     Ok(false)
+}
+
+/// Wait until any of `fds` is readable, the waker fires, or `timeout` passes.
+/// Used by a caller driving several batched inline flights on different lanes.
+pub(crate) fn inline_wait_fds(
+    fds: &[RawFd],
+    waker: Option<RawFd>,
+    timeout: Duration,
+) -> Result<(), TcpError> {
+    let mut entries: SmallVec<[libc::pollfd; 8]> = SmallVec::with_capacity(fds.len() + 1);
+    for &fd in fds {
+        entries.push(libc::pollfd {
+            fd,
+            events: libc::POLLIN,
+            revents: 0,
+        });
+    }
+    let waker_index = if let Some(waker) = waker {
+        entries.push(libc::pollfd {
+            fd: waker,
+            events: libc::POLLIN,
+            revents: 0,
+        });
+        Some(fds.len())
+    } else {
+        None
+    };
+    if entries.is_empty() {
+        std::thread::sleep(timeout);
+        return Ok(());
+    }
+    let millis = i32::try_from(timeout.as_nanos().div_ceil(1_000_000)).unwrap_or(i32::MAX);
+    // SAFETY: entries are initialized pollfds for descriptors held open by
+    // their owning rings for this call; poll retains no pointer.
+    let ready = unsafe { libc::poll(entries.as_mut_ptr(), entries.len() as libc::nfds_t, millis) };
+    if ready < 0 {
+        let error = std::io::Error::last_os_error();
+        if error.kind() != std::io::ErrorKind::Interrupted {
+            return Err(TcpError::component(error));
+        }
+    } else if let Some(index) = waker_index
+        && let Some(fd) = waker
+        && entries[index].revents != 0
+    {
+        drain_eventfd(fd).map_err(TcpError::component)?;
+    }
+    Ok(())
 }
 
 /// Blocks until an inline flight's ring has a CQE, the lane waker fires or
@@ -551,14 +636,17 @@ struct Grant {
     /// session's pins when that session closes, so a grant of an older session
     /// is never reused.
     session: u64,
-    io: LiveIo,
-    inline_io: Option<LiveIo>,
-    inline_recorded: LiveIoStats,
-    /// Statistics already folded into the lane counters.
-    recorded: LiveIoStats,
+    /// Lane flights admitted through this grant and not yet harvested. The
+    /// ring is shared by every grant of the lane; this per-grant count keeps
+    /// retirement from detaching a namespace that still has I/O.
+    active: usize,
+    /// Shared-ring epoch this grant's slots belong to. A dropped ring bumps
+    /// the cache epoch and clears every grant's slots, so a retiring old grant
+    /// can never detach a slot index from a recreated ring.
+    ring_epoch: u64,
     /// Lane clock value at the last use; the smallest is evicted first.
     last_used: u64,
-    /// Its ring failed: never submit again, retire when drained.
+    /// Its namespace failed: never submit again, retire when drained.
     broken: bool,
     /// Its controller was verifiably lost, so the broken grant must not poison
     /// `failed_subsystems`: the subsystem may reconnect through the pool.
@@ -567,79 +655,52 @@ struct Grant {
     /// kernel controller to inspect.
     #[cfg(test)]
     controller_lost: Option<bool>,
-    // Both rings drop first: the lease outlives every descriptor on it.
+    // The lease outlives every descriptor on the shared ring: retirement
+    // detaches the grant's namespace slots before dropping the lease.
     // `None` only for grants over local files in tests.
     lease: Option<Arc<LiveControllerLease>>,
 }
 
-// Keep the existing file grant inline; boxing adds an allocation at grant open.
-#[allow(clippy::large_enum_variant)]
-enum GrantScope {
-    File(LiveRecordLocation),
-    Subsystem {
-        /// Owner WAL file generation these exports belong to. Grants are keyed
-        /// by the address, never the batch epoch: a relocated position keeps its
-        /// logical batch and names the generation that holds its bytes.
-        generation: u64,
-        partition: u32,
-        subsystem: u64,
-        files_per_subsystem: u64,
-        file_bytes: u64,
-        slots: Vec<Option<NamespaceSlot>>,
-    },
+/// One owner WAL subsystem, keyed by `(generation, partition, subsystem)`.
+/// One grant covers all of that subsystem's WAL namespaces (up to
+/// [`FILES_PER_SUBSYSTEM`] files): namespaces attach lazily into `slots`, so
+/// reading more files of a generation never evicts the grant.
+type GrantKey = (u64, u32, u64);
+
+struct GrantScope {
+    /// Owner WAL file generation these exports belong to. Grants are keyed by
+    /// the address, never the batch epoch: a relocated position keeps its
+    /// logical batch and names the generation that holds its bytes.
+    generation: u64,
+    partition: u32,
+    subsystem: u64,
+    files_per_subsystem: u64,
+    file_bytes: u64,
+    slots: Vec<Option<NamespaceSlot>>,
 }
 
 impl GrantScope {
+    fn key(&self) -> GrantKey {
+        (self.generation, self.partition, self.subsystem)
+    }
     fn file_bytes(&self) -> u64 {
-        match self {
-            Self::File(location) => location.segment.bytes,
-            Self::Subsystem { file_bytes, .. } => *file_bytes,
-        }
+        self.file_bytes
     }
     fn covers(&self, position: &VersionPosition) -> bool {
-        match self {
-            Self::File(location) => grant_matches(&location.segment, position),
-            Self::Subsystem {
-                generation,
-                partition,
-                subsystem,
-                files_per_subsystem,
-                file_bytes,
-                ..
-            } => {
-                position.address.segment_generation == *generation
-                    && position.address.partition == *partition
-                    && position.address.offset / file_bytes / files_per_subsystem == *subsystem
-            }
-        }
+        position.address.segment_generation == self.generation
+            && position.address.partition == self.partition
+            && position.address.offset / self.file_bytes / self.files_per_subsystem
+                == self.subsystem
     }
     /// Whether retiring `generation`'s `files` reaches this grant. A pooled
     /// controller serves every namespace of one subsystem, so a grant of a
     /// victim file's subsystem must be released too: an idle sibling would
     /// otherwise keep the subsystem lease live and defer the retirement.
     fn covers_retirement(&self, generation: u64, files: &[u64]) -> bool {
-        let subsystem_of = |file: u64, files_per_subsystem: u64| file / files_per_subsystem;
-        match self {
-            Self::File(location) => {
-                location.segment.generation == generation
-                    && files.iter().any(|&start| {
-                        subsystem_of(start / location.segment.bytes, FILES_PER_SUBSYSTEM)
-                            == subsystem_of(location.segment.file_index, FILES_PER_SUBSYSTEM)
-                    })
-            }
-            Self::Subsystem {
-                generation: source,
-                subsystem,
-                files_per_subsystem,
-                file_bytes,
-                ..
-            } => {
-                *source == generation
-                    && files.iter().any(|&start| {
-                        subsystem_of(start / file_bytes, *files_per_subsystem) == *subsystem
-                    })
-            }
-        }
+        self.generation == generation
+            && files.iter().any(|&start| {
+                start / self.file_bytes / self.files_per_subsystem == self.subsystem
+            })
     }
     /// Whether this grant can serve bytes of `generation`'s WAL `file`. A live
     /// grant keeps that file's lane pin: releasing the pin first would let the
@@ -650,75 +711,33 @@ impl GrantScope {
     ///
     /// A subsystem grant counts only the files it attached. It is safe even
     /// though such a grant *could* attach any file of its subsystem later: one
-    /// lane serves its reads in order, `open_permanent` pins a file, attaches
-    /// that file's slot and submits the group before the next grant is opened
-    /// or evicted, and `evict_pin` never chooses the file it is ensuring. A
-    /// file whose slot is detached therefore has no read in flight or admitted
-    /// through this grant, and a later read pins it again before attaching.
+    /// lane serves its reads in order, `open_permanent` / `open_grant` pins a
+    /// file, attaches that file's slot and submits the group before the next
+    /// grant is opened or evicted, and `evict_pin` never chooses the file it
+    /// is ensuring. A file whose slot is detached therefore has no read in
+    /// flight or admitted through this grant, and a later read pins it again
+    /// before attaching.
     fn serves_file(&self, generation: u64, file: u64) -> bool {
-        match self {
-            Self::File(location) => {
-                location.segment.generation == generation && location.segment.file_index == file
-            }
-            Self::Subsystem {
-                generation: source,
-                subsystem,
-                files_per_subsystem,
-                slots,
-                ..
-            } => {
-                // Only an attached namespace can serve that file: a subsystem
-                // grant with a detached slot for `file` has never submitted
-                // I/O for it and cannot do so without first pinning it, so it
-                // must not keep that file's pin alive (that would mark every
-                // file of the subsystem as served and force a whole-grant
-                // retirement to free one pin).
-                *source == generation
-                    && file / files_per_subsystem == *subsystem
-                    && slots[(file % files_per_subsystem) as usize].is_some()
-            }
-        }
+        // Only an attached namespace can serve that file: a subsystem grant
+        // with a detached slot for `file` has never submitted I/O for it and
+        // cannot do so without first pinning it, so it must not keep that
+        // file's pin alive (that would mark every file of the subsystem as
+        // served and force a whole-grant retirement to free one pin).
+        self.generation == generation
+            && file / self.files_per_subsystem == self.subsystem
+            && self.slots[(file % self.files_per_subsystem) as usize].is_some()
     }
     fn slot(&self, position: &VersionPosition) -> Option<NamespaceSlot> {
-        match self {
-            Self::File(_) => None,
-            Self::Subsystem {
-                files_per_subsystem,
-                file_bytes,
-                slots,
-                ..
-            } => slots[(position.address.offset / file_bytes % files_per_subsystem) as usize],
-        }
+        self.slots[(position.address.offset / self.file_bytes % self.files_per_subsystem) as usize]
     }
     fn ready(&self, position: &VersionPosition) -> bool {
-        self.covers(position) && (matches!(self, Self::File(_)) || self.slot(position).is_some())
+        self.covers(position) && self.slot(position).is_some()
     }
 }
 
 impl Grant {
-    fn inline_io(&self) -> &LiveIo {
-        self.inline_io.as_ref().unwrap_or(&self.io)
-    }
-
-    fn inline_io_mut(&mut self) -> &mut LiveIo {
-        self.inline_io.as_mut().unwrap_or(&mut self.io)
-    }
-
-    /// A held terminal completion is not yet delivered; the read-path gates
-    /// must wait for it exactly like a CQE still in the ring. Test builds
-    /// count it, production counts the rings' operations only.
-    #[cfg(test)]
     fn outstanding(&self) -> usize {
-        self.io.outstanding_with_held()
-            + self
-                .inline_io
-                .as_ref()
-                .map_or(0, LiveIo::outstanding_with_held)
-    }
-
-    #[cfg(not(test))]
-    fn outstanding(&self) -> usize {
-        self.io.outstanding() + self.inline_io.as_ref().map_or(0, LiveIo::outstanding)
+        self.active
     }
 }
 
@@ -807,8 +826,9 @@ struct InFlightRequest {
     error: Option<TcpError>,
     submitted_at: Option<Instant>,
     last_cqe: Option<Instant>,
-    /// Do not retry admission before this time (controller pool was full).
-    retry_at: Option<Instant>,
+    /// The controller pool was full; the lane's wait polls the pool's
+    /// capacity wake instead of waking on a retry timer.
+    waiting_pool: bool,
     connect_since: Option<Instant>,
 }
 impl InFlightRequest {
@@ -828,26 +848,14 @@ enum Opened {
     Grant(usize),
     /// Every grant slot is busy; retry after a flight completes.
     NoCapacity,
-    /// The controller pool had no free slot; retry after `retry_at`.
+    /// This pass made no progress: a pin table entry is busy or the
+    /// controller pool had no free slot. The next progress pass retries.
     Retry,
 }
 enum Group {
     Submitted,
     /// The grant has no credit now; retry after one of its flights completes.
     Blocked,
-}
-
-/// A file grant covers a position when the position's address names a member of
-/// that grant's generation and file.
-///
-/// The batch epoch is deliberately not compared: relocation and owner
-/// compaction move a value between generations without changing its logical
-/// version, and the bytes live in the generation the address names.
-fn grant_matches(segment: &LiveWalSegment, position: &VersionPosition) -> bool {
-    segment.generation == position.address.segment_generation
-        && segment.partition == position.address.partition
-        && segment.bytes != 0
-        && segment.file_index == position.address.offset / segment.bytes
 }
 
 /// The grant to evict: the least recently used one that is idle and healthy.
@@ -859,16 +867,12 @@ fn lru_victim(grants: impl Iterator<Item = (usize, bool, u64)>) -> Option<usize>
         .map(|(index, _, _)| index)
 }
 
-fn fold_stats(counters: Option<&LiveNvmeCounters>, grant: &mut Grant) {
-    let delta = grant.io.fold_read_stats(&mut grant.recorded);
+fn record_io_delta(
+    counters: Option<&LiveNvmeCounters>,
+    delta: crate::distributed::nvmeof::live_io::ReadIoDelta,
+) {
     if let Some(counters) = counters {
         record_read_io_delta(counters, delta, false);
-    }
-    if let Some(io) = &mut grant.inline_io {
-        let delta = io.fold_read_stats(&mut grant.inline_recorded);
-        if let Some(counters) = counters {
-            record_read_io_delta(counters, delta, false);
-        }
     }
 }
 
@@ -887,27 +891,21 @@ fn ring_outstanding(io: &LiveIo) -> usize {
     io.outstanding()
 }
 
-/// Drain both rings and return the ids of the completions it harvested.
+/// Drain one ring and return the ids of the completions it harvested.
 ///
 /// A caller that keeps unharvested inline ids removes the returned ids: their
 /// CQEs no longer exist, so the ids must not stay reserved.
-fn drain_failed_io(grant: &mut Grant) -> SmallVec<[u64; 8]> {
+fn drain_failed_io(io: &mut LiveIo, label: &str) -> SmallVec<[u64; 8]> {
     let mut drained = SmallVec::new();
-    if let Ok(completions) = grant.io.shutdown() {
+    if let Ok(completions) = io.shutdown() {
         drained.extend(completions.into_iter().map(|completion| completion.id));
     }
-    if let Some(io) = &mut grant.inline_io
-        && let Ok(completions) = io.shutdown()
-    {
-        drained.extend(completions.into_iter().map(|completion| completion.id));
-    }
-    // Index/file pins may retire only after all terminal CQEs. A failed drain
+    // Namespace pins may retire only after all terminal CQEs. A failed drain
     // with outstanding DMA cannot return safely; match LiveIo's fail-stop rule.
-    if grant.outstanding() != 0 {
+    if ring_outstanding(io) != 0 {
         eprintln!(
-            "live read: grant {} still owns {} operations after its drain",
-            grant.id,
-            grant.outstanding()
+            "live read: {label} still owns {} operations after its drain",
+            ring_outstanding(io)
         );
         std::process::abort();
     }
@@ -1046,7 +1044,35 @@ impl Drop for ControlTurnGuard<'_> {
 /// grant's `LiveIo` credit. A full lane returns the request to the caller.
 pub(crate) struct LiveReadCache {
     grants: Vec<Grant>,
-    // At most one entry per failed subsystem of the current authority epoch.
+    /// The lane's one read ring and one in-flight buffer budget, shared by
+    /// every subsystem grant of this `(lane, owner)` pair. One progress owner
+    /// (the lane worker, or a caller holding the cache borrow) drives all
+    /// attached namespace slots, the SPDK poll-group pattern.
+    ring: Option<LiveIo>,
+    /// Polled lanes keep a second shared ring for inline flights so an inline
+    /// caller never drives the lane worker's polled ring; interrupt lanes
+    /// share `ring` between lane and inline work.
+    inline_ring: Option<LiveIo>,
+    /// Ring mode chosen by the first namespace; a second namespace with a
+    /// different io_poll capability is refused rather than silently changing
+    /// the shared ring's completion mode.
+    ring_polled: Option<bool>,
+    /// Bumped whenever a shared ring is dropped or replaced.
+    ring_epoch: u64,
+    /// Statistics already folded into the lane counters, per shared ring.
+    ring_recorded: LiveIoStats,
+    inline_ring_recorded: LiveIoStats,
+    /// Configurable grant capacity per `(lane, owner)`; LRU beyond it.
+    grant_capacity: usize,
+    /// Configurable pin-table capacity per lane.
+    pin_capacity: usize,
+    /// Direct index of the live grants by `(generation, partition, subsystem)`.
+    /// Kept in step by every cache mutation; a miss falls back to a bounded
+    /// scan so test fixtures that push grants directly stay valid.
+    grant_lookup: HashMap<GrantKey, usize>,
+    /// WAL file size of this lane's owner, for address-to-grant-key lookup.
+    wal_file_bytes: u64,
+    // At most one entry per failed subsystem of an authority epoch.
     // New authority drops old entries; database reopen creates a new lane.
     failed_subsystems: HashSet<(u64, u64)>,
     // A release error is ambiguous: owner revoke can fail while retaining the
@@ -1157,17 +1183,59 @@ impl LiveReadCache {
     /// Resolve while the caller exclusively owns the cache, before an inline
     /// borrower can retire a grant and allow its descriptor number to be reused.
     pub(crate) fn namespace_device(&self) -> Option<std::io::Result<std::path::PathBuf>> {
-        self.grants.first().map(|grant| {
-            let path = format!("/proc/self/fd/{}", grant.io.namespace().file.as_raw_fd());
-            std::fs::canonicalize(&path).map_err(|error| {
-                std::io::Error::new(error.kind(), format!("resolve namespace {path}: {error}"))
-            })
-        })
+        let namespace = self.ring.as_ref()?.first_namespace()?;
+        let path = format!("/proc/self/fd/{}", namespace.file.as_raw_fd());
+        Some(std::fs::canonicalize(&path).map_err(|error| {
+            std::io::Error::new(error.kind(), format!("resolve namespace {path}: {error}"))
+        }))
+    }
+
+    /// Fold both shared rings' read statistics into the lane counters.
+    fn fold_stats(&mut self, counters: Option<&LiveNvmeCounters>) {
+        if let Some(ring) = &self.ring {
+            let delta = ring.fold_read_stats(&mut self.ring_recorded);
+            record_io_delta(counters, delta);
+        }
+        if let Some(ring) = &self.inline_ring {
+            let delta = ring.fold_read_stats(&mut self.inline_ring_recorded);
+            record_io_delta(counters, delta);
+        }
+    }
+
+    /// Drain and drop the lane's shared rings after a ring-level failure.
+    fn shutdown_rings(&mut self) -> SmallVec<[u64; 8]> {
+        let mut drained = SmallVec::new();
+        if let Some(io) = &mut self.ring {
+            drained.extend(drain_failed_io(io, "lane ring"));
+        }
+        if let Some(io) = &mut self.inline_ring {
+            drained.extend(drain_failed_io(io, "inline ring"));
+        }
+        self.ring = None;
+        self.inline_ring = None;
+        self.ring_polled = None;
+        self.ring_epoch = self.ring_epoch.wrapping_add(1);
+        for grant in &mut self.grants {
+            grant.scope.slots.fill(None);
+        }
+        self.ring_recorded = LiveIoStats::default();
+        self.inline_ring_recorded = LiveIoStats::default();
+        drained
     }
 
     pub(crate) fn with_max_requests(max_requests: usize) -> Self {
         Self {
             grants: Vec::with_capacity(LIVE_READ_CACHE_CAPACITY),
+            ring: None,
+            inline_ring: None,
+            ring_polled: None,
+            ring_epoch: 0,
+            ring_recorded: LiveIoStats::default(),
+            inline_ring_recorded: LiveIoStats::default(),
+            grant_capacity: LIVE_READ_CACHE_CAPACITY,
+            pin_capacity: LIVE_READ_PIN_TABLE,
+            grant_lookup: HashMap::new(),
+            wal_file_bytes: 0,
             failed_subsystems: HashSet::new(),
             unreleased: Vec::new(),
             pins: Vec::with_capacity(LIVE_READ_PIN_TABLE),
@@ -1219,6 +1287,47 @@ impl LiveReadCache {
     /// Share the database's serving authority generation across all lanes.
     pub(crate) fn set_authority_handle(&mut self, authority: Arc<std::sync::atomic::AtomicU64>) {
         self.authority = authority;
+    }
+
+    /// The owner's WAL file size, captured so address-to-grant lookup and
+    /// subsystem scopes need no client lock on the inline path.
+    pub(crate) fn set_wal_file_bytes(&mut self, file_bytes: u64) {
+        self.wal_file_bytes = file_bytes;
+    }
+
+    pub(crate) fn set_grant_capacity(&mut self, capacity: usize) {
+        self.grant_capacity = capacity.max(1);
+    }
+
+    pub(crate) fn set_pin_capacity(&mut self, capacity: usize) {
+        self.pin_capacity = capacity.max(1);
+    }
+
+    fn sync_wal_layout(&mut self, client: &Client) {
+        self.wal_file_bytes = client.expected.wal_file_bytes;
+    }
+
+    /// Index a newly opened grant in the direct lookup table.
+    fn push_grant(&mut self, grant: Grant) -> usize {
+        let index = self.grants.len();
+        let key = grant.scope.key();
+        self.grants.push(grant);
+        self.grant_lookup.insert(key, index);
+        index
+    }
+
+    fn rebuild_grant_lookup(&mut self) {
+        self.grant_lookup.clear();
+        for (index, grant) in self.grants.iter().enumerate() {
+            self.grant_lookup.insert(grant.scope.key(), index);
+        }
+    }
+
+    /// Whether a grant may serve under the current authority and session.
+    fn grant_usable(&self, grant: &Grant, authority: u64, session: u64) -> bool {
+        !grant.broken
+            && (authority == 0 || grant.authority == authority)
+            && (session == 0 || grant.session == session)
     }
 
     /// The authority generation this lane currently serves.
@@ -1323,6 +1432,7 @@ impl LiveReadCache {
         // The block above may have replaced the control session, whose owner
         // pins are gone: adopt the new session before any grant can be reused.
         self.sync_client_session(client);
+        self.sync_wal_layout(client);
         let token = LiveReadToken(self.next_token);
         self.next_token += 1;
         let members = request.positions.len();
@@ -1341,7 +1451,7 @@ impl LiveReadCache {
             error: None,
             submitted_at: None,
             last_cqe: None,
-            retry_at: None,
+            waiting_pool: false,
             connect_since: None,
         };
         self.advance(client, epoch, token, &mut state);
@@ -1362,25 +1472,27 @@ impl LiveReadCache {
         }
         let epoch = self.ensure_authority(epoch);
         self.sync_client_session(client);
+        self.sync_wal_layout(client);
         // Inline reads whose owner already returned own no result slot here;
         // their CQEs only release the ring's buffers.
         self.reap_inline_residue(client.live_counters.as_deref());
-        for index in 0..self.grants.len() {
-            if ring_outstanding(&self.grants[index].io) == 0 {
-                continue;
-            }
-            match self.grants[index].io.progress() {
-                Ok(completions) => {
-                    fold_stats(client.live_counters.as_deref(), &mut self.grants[index]);
-                    for completion in completions {
-                        if self.inline_pending_ids.remove(&completion.id) {
-                            continue;
-                        }
-                        self.complete_flight(client, completion)?;
+        let ring_result = self
+            .ring
+            .as_mut()
+            .filter(|ring| ring_outstanding(ring) > 0)
+            .map(LiveIo::progress);
+        match ring_result {
+            Some(Ok(completions)) => {
+                self.fold_stats(client.live_counters.as_deref());
+                for completion in completions {
+                    if self.inline_pending_ids.remove(&completion.id) {
+                        continue;
                     }
+                    self.complete_flight(client, completion)?;
                 }
-                Err(error) => self.fail_grant(client, index, &error),
             }
+            Some(Err(error)) => self.fail_ring(client, &error),
+            None => {}
         }
         self.retire_broken(client);
         let mut tokens = std::mem::take(&mut self.scratch);
@@ -1401,32 +1513,41 @@ impl LiveReadCache {
         Ok(())
     }
 
-    /// Blocks until a CQE is ready, a waker fires or `max` passes, whichever is
-    /// first. An interrupt ring sleeps in `poll(2)`; a polled ring spins for a
-    /// bounded interval because its CQEs post only inside an `io_uring_enter`.
-    /// The timeout also stops at the nearest retry time of a request that
-    /// still has members to start. Pass a `max` of at most a second: `LiveIo`
-    /// expires overdue operations from its progress calls.
+    /// Blocks until a CQE is ready, a waker fires, controller pool capacity
+    /// wakes, or `max` passes, whichever is first. An interrupt ring sleeps in
+    /// `poll(2)`; a polled ring spins for a bounded interval because its CQEs
+    /// post only inside an `io_uring_enter`. There is no per-request retry
+    /// timer: a request waiting for pool capacity polls the pool's wake
+    /// eventfd, written by the side that releases a controller slot. Pass a
+    /// `max` of at most a second: `LiveIo` expires overdue operations from its
+    /// progress calls.
     /// EINTR is retried; any other `poll(2)` or eventfd failure is returned and
     /// means the lane cannot be trusted to wake: stop it.
     pub(crate) fn wait(&mut self, max: Duration) -> Result<LiveReadWait, TcpError> {
-        let now = Instant::now();
-        let mut timeout = max;
-        for state in self.requests.values() {
-            if state.error.is_none()
-                && state.pending > 0
-                && let Some(at) = state.retry_at
-            {
-                timeout = timeout.min(at.saturating_duration_since(now));
-            }
+        let waiting_pool = self.requests.values().any(|state| {
+            state.error.is_none() && state.pending > 0 && state.waiting_pool
+        });
+        let pool_wake = if waiting_pool {
+            self.lane_pool.as_ref().map(|pool| pool.wake_fd())
+        } else {
+            None
+        };
+        let mut rings: SmallVec<[&mut LiveIo; 2]> = SmallVec::new();
+        if let Some(ring) = &mut self.ring
+            && ring_outstanding(ring) > 0
+        {
+            rings.push(ring);
+        }
+        if let Some(ring) = &mut self.inline_ring
+            && ring_outstanding(ring) > 0
+        {
+            rings.push(ring);
         }
         wait_ready(
-            self.grants
-                .iter_mut()
-                .filter(|grant| ring_outstanding(&grant.io) > 0)
-                .map(|grant| &mut grant.io),
+            rings.into_iter(),
             self.waker.as_ref(),
-            timeout,
+            pool_wake,
+            max,
         )
     }
 
@@ -1491,9 +1612,12 @@ impl LiveReadCache {
         }
         self.inline_grants.clear();
         self.inline_pending_ids.clear();
-        for mut grant in self.grants.drain(..) {
-            let _ = drain_failed_io(&mut grant);
-            fold_stats(client.live_counters.as_deref(), &mut grant);
+        self.fold_stats(client.live_counters.as_deref());
+        let _ = self.shutdown_rings();
+        self.grants.clear();
+        self.grant_lookup.clear();
+        if let Some(pool) = &client.live_pool {
+            pool.wake_waiters();
         }
         self.release_pending(client)
     }
@@ -1612,11 +1736,25 @@ impl LiveReadCache {
     /// Whether this grant holds no I/O, so it can be retired or made room for.
     fn grant_idle(&self, index: usize) -> bool {
         let grant = &self.grants[index];
-        grant.outstanding() == 0
-            && self
-                .inline_grants
-                .get(&grant.id)
-                .is_none_or(inline::InlineGrant::is_empty)
+        let inline_uses = self.inline_grants.values().any(|state| {
+            state
+                .flights()
+                .iter()
+                .any(|flight| flight.grants().contains(&grant.id))
+        });
+        grant.outstanding() == 0 && !inline_uses
+    }
+
+    /// Detach every namespace slot a grant filled in the shared rings.
+    fn detach_grant_slots(&mut self, scope: &GrantScope) {
+        for slot in scope.slots.iter().flatten() {
+            if let Some(ring) = &mut self.ring {
+                ring.detach(*slot);
+            }
+            if let Some(ring) = &mut self.inline_ring {
+                ring.detach(*slot);
+            }
+        }
     }
 
     /// Grants that can still serve bytes of `generation`'s WAL `file`.
@@ -1633,23 +1771,24 @@ impl LiveReadCache {
             return Err(TcpError::new("live read grant has I/O in flight"));
         }
         let grant_id = self.grants[index].id;
-        let mut grant = self.grants.remove(index);
+        let grant = self.grants.remove(index);
         self.inline_grants.remove(&grant_id);
-        if grant.broken
-            && !grant.lost
-            && let GrantScope::Subsystem {
-                generation,
-                subsystem,
-                ..
-            } = &grant.scope
-        {
-            self.failed_subsystems.insert((*generation, *subsystem));
+        if grant.broken && !grant.lost {
+            self.failed_subsystems
+                .insert((grant.scope.generation, grant.scope.subsystem));
         }
-        fold_stats(client.live_counters.as_deref(), &mut grant);
-        // No operation remains: only drained grants are retired, and a drained
-        // ring has returned every CQE. The lane pin of the grant's file stays
-        // in the table for the next grant of that file.
+        // No operation remains on this grant: its namespaces can leave the
+        // shared ring while other grants keep their namespaces attached. A
+        // grant whose ring epoch was invalidated has no valid slots to detach.
+        if grant.ring_epoch == self.ring_epoch {
+            self.detach_grant_slots(&grant.scope);
+        }
+        self.fold_stats(client.live_counters.as_deref());
         drop(grant);
+        self.rebuild_grant_lookup();
+        if let Some(pool) = &client.live_pool {
+            pool.wake_waiters();
+        }
         self.release_pending(client)
     }
     fn release_pending(&mut self, client: &mut Client) -> Result<(), TcpError> {
@@ -1759,7 +1898,7 @@ impl LiveReadCache {
             self.release_pending(client)?;
             return Ok(true);
         }
-        if self.pins.len() >= LIVE_READ_PIN_TABLE {
+        if self.pins.len() >= self.pin_capacity {
             let room = self.evict_pin(client, generation, file);
             if !matches!(room, Ok(true)) {
                 // The freshly resolved pin has no table entry: hand it back
@@ -1838,15 +1977,56 @@ impl LiveReadCache {
     /// The cached grant that serves `position` under the current authority. A
     /// grant opened under an older authority is never reused: its owner pin
     /// belongs to a generation this database no longer serves.
+    ///
+    /// Lookup is direct through `grant_lookup`. The linear fallback is only
+    /// for unit fixtures that push grants into `grants` themselves; every
+    /// production mutation keeps the map in step.
     fn find_grant(&self, position: &VersionPosition) -> Option<usize> {
         let authority = self.authority();
+        let session = self.client_session;
+        if self.wal_file_bytes != 0 {
+            let file = position.address.offset / self.wal_file_bytes;
+            let key = (
+                position.address.segment_generation,
+                position.address.partition,
+                file / FILES_PER_SUBSYSTEM,
+            );
+            if let Some(&index) = self.grant_lookup.get(&key)
+                && let Some(grant) = self.grants.get(index)
+                && grant.scope.key() == key
+                && self.grant_usable(grant, authority, session)
+                && grant.scope.ready(position)
+            {
+                return Some(index);
+            }
+        }
         // A cache built without an authority handle or a client session (unit
         // tests) accepts every grant; production sets both at lane build.
         self.grants.iter().position(|grant| {
-            !grant.broken
-                && (authority == 0 || grant.authority == authority)
-                && (self.client_session == 0 || grant.session == self.client_session)
-                && grant.scope.ready(position)
+            self.grant_usable(grant, authority, session) && grant.scope.ready(position)
+        })
+    }
+
+    /// The cached grant for one `(generation, partition, subsystem)` under the
+    /// current authority and session, attached namespace or not.
+    fn find_grant_key(
+        &self,
+        generation: u64,
+        partition: u32,
+        subsystem: u64,
+    ) -> Option<usize> {
+        let authority = self.authority();
+        let session = self.client_session;
+        let key = (generation, partition, subsystem);
+        if let Some(&index) = self.grant_lookup.get(&key)
+            && let Some(grant) = self.grants.get(index)
+            && grant.scope.key() == key
+            && self.grant_usable(grant, authority, session)
+        {
+            return Some(index);
+        }
+        self.grants.iter().position(|grant| {
+            grant.scope.key() == key && self.grant_usable(grant, authority, session)
         })
     }
 
@@ -1869,11 +2049,7 @@ impl LiveReadCache {
         if state.error.is_some() || state.pending == 0 {
             return;
         }
-        let now = Instant::now();
-        if state.retry_at.is_some_and(|at| now < at) {
-            return;
-        }
-        state.retry_at = None;
+        state.waiting_pool = false;
         // Parked members never expire: each flight's deadline starts at its
         // submission (`submit_group`), as a native read waits for the disk.
         loop {
@@ -1943,7 +2119,7 @@ impl LiveReadCache {
         let mut blocked: Vec<u64> = Vec::new();
         let mut no_new_grant = false;
         // Each pass starts members, blocks one grant, or stops new grants.
-        for _ in 0..state.positions.len() + LIVE_READ_CACHE_CAPACITY + 2 {
+        for _ in 0..state.positions.len() + self.grant_capacity + 2 {
             let Some((position, found)) = self.next_group(state, &blocked, no_new_grant) else {
                 return Ok(());
             };
@@ -1957,11 +2133,15 @@ impl LiveReadCache {
                     Opened::Grant(index) => {
                         #[cfg(test)]
                         if let Some(lost) = self.short_read_after_open.take() {
-                            let grant = &mut self.grants[index];
-                            grant.io.override_next_completion_result(0);
-                            if lost && let Some(lease) = grant.lease.clone() {
+                            if let Some(ring) = &mut self.ring {
+                                ring.override_next_completion_result(0);
+                            }
+                            if let Some(ring) = &mut self.inline_ring {
+                                ring.override_next_completion_result(0);
+                            }
+                            if lost && let Some(lease) = self.grants[index].lease.clone() {
                                 lease.force_controller_lost(true);
-                                grant.controller_lost = Some(true);
+                                self.grants[index].controller_lost = Some(true);
                             }
                         }
                         if state.controller_losses > 0
@@ -2010,7 +2190,10 @@ impl LiveReadCache {
     }
 
     /// Resolves the owner grant for `position`, connects its controller and
-    /// caches it. An idle least recently used grant makes room when full.
+    /// caches it. One subsystem grant covers every WAL file of its
+    /// `(generation, partition, subsystem)`; a member of another file of an
+    /// already cached subsystem attaches that namespace lazily. An idle least
+    /// recently used grant makes room when full.
     fn open_grant(
         &mut self,
         client: &mut Client,
@@ -2022,15 +2205,90 @@ impl LiveReadCache {
         let authority = self.ensure_authority(epoch);
         // A member whose address names the generation the write core currently
         // serves is read through the permanent per-owner export; every other
-        // generation resolves a pinned grant. Selection is by the address and
-        // the current authority, never the batch epoch nor a lane epoch fixed
-        // when the read service was built.
+        // generation resolves its pinned subsystem. Selection is by the
+        // address and the current authority, never the batch epoch nor a lane
+        // epoch fixed when the read service was built.
         if client.live_config.is_some()
             && state.positions[position].address.segment_generation == authority
         {
             return self.open_permanent(client, authority, state, position, connect_timeout);
         }
-        if self.grants.len() >= LIVE_READ_CACHE_CAPACITY {
+        let address = state.positions[position].address;
+        let files = FILES_PER_SUBSYSTEM;
+        let file_bytes = client.expected.wal_file_bytes;
+        let file = address.offset / file_bytes;
+        let generation = address.segment_generation;
+        let partition = address.partition;
+        let subsystem = file / files;
+        // An older generation's files share the subsystem of their
+        // `(generation, partition, subsystem)`; attach a new namespace to the
+        // cached grant instead of opening a second grant for the same NQN.
+        // `ensure_pin` may retire an idle grant to make room for the pin, so
+        // the grant is looked up again after the pin is held and the slot is
+        // attached only if that grant survived.
+        if self
+            .find_grant_key(generation, partition, subsystem)
+            .is_some()
+        {
+            if self.failed_subsystems.contains(&(generation, subsystem)) {
+                return Err(TcpError::new("live subsystem failed; reopen the database"));
+            }
+            if !Self::synthetic_pin(client)
+                && self.ensure_pin(client, authority, address, generation, file)?
+                    != PinReady::Ready
+            {
+                return Ok(Opened::Retry);
+            }
+            let since = *state.connect_since.get_or_insert_with(Instant::now);
+            let deadline = connect_budget(state.deadline, since, connect_timeout);
+            let name = wal_export_name(
+                files,
+                client.expected.inventory.database,
+                client.expected.partition,
+                generation,
+                file,
+            );
+            if let Some(index) = self.find_grant_key(generation, partition, subsystem) {
+                if self.grants[index].scope.slots[(file % files) as usize].is_some() {
+                    return Ok(Opened::Grant(index));
+                }
+                match self.attach_grant_namespace(client, index, &name, file, files, deadline) {
+                Ok(()) => {
+                    if let Some(counters) = &client.live_counters {
+                        counters.record_grant_miss();
+                    }
+                    state.connect_since = None;
+                    return Ok(Opened::Grant(index));
+                }
+                Err(error) => {
+                    if error.kind() == std::io::ErrorKind::ConnectionAborted {
+                        if let Some(pool) = client.live_pool.as_ref() {
+                            let teardown = super::controller_teardown_deadline(
+                                client
+                                    .live_config
+                                    .as_ref()
+                                    .map_or(0, |config| config.connect_timeout_ms),
+                            );
+                            let _ = pool.evict_lost(&name.nqn, teardown);
+                        }
+                        let grant = &mut self.grants[index];
+                        grant.broken = true;
+                        grant.lost = true;
+                    } else if error.kind() != std::io::ErrorKind::TimedOut {
+                        self.fail_grant(client, index, &error);
+                    }
+                    let _ = self.release_pending(client);
+                    return Err(error);
+                }
+                }
+            }
+            // The grant was retired while its pin was being ensured: fall
+            // through and open a fresh subsystem grant, reusing the pin.
+        }
+        if self.failed_subsystems.contains(&(generation, subsystem)) {
+            return Err(TcpError::new("live subsystem failed; reopen the database"));
+        }
+        if self.grants.len() >= self.grant_capacity {
             let victim = lru_victim(self.grants.iter().enumerate().map(|(index, grant)| {
                 (
                     index,
@@ -2053,9 +2311,10 @@ impl LiveReadCache {
         if let Some(trace) = &state.trace {
             trace.event("live_resolve_started");
         }
-        let address = state.positions[position].address;
         let locations = {
             let _control = LiveReadTiming::start(&client.live_counters, LiveTimingStage::Control);
+            let _resolve =
+                LiveReadTiming::start(&client.live_counters, LiveTimingStage::GrantResolve);
             // A fenced coordinator fails stop: `observed_stale_epoch_read_*`
             // requires that a read which observes a stale authority errors
             // and poisons the core, never re-authorizing itself here.
@@ -2074,9 +2333,8 @@ impl LiveReadCache {
             self.release_pending(client)?;
             return Err(TcpError::new("missing live location"));
         };
-        // A file grant needs the resolved location, so this path always runs the
-        // owner exchange; the token it returns joins the lane pin table, which
-        // then keeps the file pinned beyond this grant.
+        // The token joins the lane pin table, which keeps the file pinned
+        // beyond this grant and across grant rollovers.
         if !self.adopt_pin(
             client,
             authority,
@@ -2086,36 +2344,151 @@ impl LiveReadCache {
         )? {
             // No pin-table entry is available; the member waits for a grant to
             // drain instead of being read unpinned.
-            state.retry_at = Some(Instant::now() + POOL_RETRY);
             return Ok(Opened::Retry);
         }
         let since = *state.connect_since.get_or_insert_with(Instant::now);
         let connect_deadline = connect_budget(state.deadline, since, connect_timeout);
         let id = self.next_grant;
-        match Self::connect_grant(client, authority, location, id, connect_deadline) {
+        let name = wal_export_name(
+            files,
+            client.expected.inventory.database,
+            client.expected.partition,
+            generation,
+            file,
+        );
+        let geometry = match &client.live_config {
+            Some(config) => config.queue_geometry,
+            None => {
+                return Err(TcpError::new(
+                    "live controller pool unavailable",
+                ));
+            }
+        };
+        let target = LiveConnectTarget {
+            nqn: name.nqn,
+            uuid: name.uuid,
+            nsid: name.nsid,
+            bytes: location.binding.bytes,
+            block_size: location.binding.block_size,
+            address: location.binding.address,
+            service: location.binding.service,
+            transport: location.binding.transport,
+            geometry,
+        };
+        let scope = GrantScope {
+            generation,
+            partition,
+            subsystem,
+            files_per_subsystem: files,
+            file_bytes,
+            slots: vec![None; files as usize],
+        };
+        match self.connect_scope(
+            client,
+            authority,
+            target,
+            scope,
+            id,
+            LiveNamespaceAccess::ReadShared,
+            connect_deadline,
+            true,
+        ) {
             Ok(mut grant) => {
                 self.next_grant += 1;
                 self.clock += 1;
                 grant.last_used = self.clock;
                 state.connect_since = None;
-                self.grants.push(grant);
-                Ok(Opened::Grant(self.grants.len() - 1))
+                let index = self.push_grant(grant);
+                Ok(Opened::Grant(index))
             }
             Err(error) => {
-                // The lane keeps the owner pin: the next attempt of this file
-                // reuses it instead of resolving a fresh one.
+                // The lane keeps the owner pin: the next attempt reuses it
+                // instead of resolving a fresh one.
                 match error {
                     ConnectError::PoolFull(_) if Instant::now() < connect_deadline => {
-                        // Other lanes retire idle grants on their own. Retry
-                        // later instead of sleeping with I/O in flight.
-                        state.retry_at = Some(Instant::now() + POOL_RETRY);
+                        // Wait on the pool capacity wake, not a retry timer.
+                        state.waiting_pool = true;
                         Ok(Opened::Retry)
                     }
                     ConnectError::PoolFull(error) => Err(pool_deadline(error)),
-                    ConnectError::Failed(error) => Err(error),
+                    ConnectError::Failed(error) => {
+                        if !matches!(
+                            error.kind(),
+                            std::io::ErrorKind::TimedOut | std::io::ErrorKind::ConnectionAborted
+                        ) {
+                            self.failed_subsystems.insert((generation, subsystem));
+                        }
+                        Err(error)
+                    }
                 }
             }
         }
+    }
+
+    /// Attach one WAL namespace of an already cached subsystem grant. The
+    /// caller has already pinned the file (`ensure_pin`), so the grant may
+    /// serve reads of this namespace without exposing the file to retirement.
+    fn attach_grant_namespace(
+        &mut self,
+        client: &Client,
+        index: usize,
+        name: &crate::distributed::nvmeof::live_storage::WalExportName,
+        file: u64,
+        files: u64,
+        deadline: Instant,
+    ) -> Result<(), TcpError> {
+        let lease = self.grants[index]
+            .lease
+            .clone()
+            .ok_or_else(|| TcpError::new("live controller lease unavailable"))?;
+        let _setup = LiveReadTiming::start(&client.live_counters, LiveTimingStage::NamespaceSetup);
+        let (handle, _) = lease
+            .namespace(
+                name.nsid,
+                name.uuid,
+                LiveNamespaceAccess::ReadShared,
+                deadline,
+            )
+            .map_err(|error| {
+                if error.kind() == std::io::ErrorKind::TimedOut {
+                    TcpError::with_kind(error.kind(), error.to_string())
+                } else {
+                    super::namespace_open_error(error)
+                }
+            })?;
+        let slot = {
+            let ring = self
+                .ring
+                .as_mut()
+                .ok_or_else(|| TcpError::new("shared lane ring missing"))?;
+            ring.attach(handle.clone()).map_err(TcpError::component)?
+        };
+        let inline_slot = if let Some(inline) = &mut self.inline_ring {
+            match inline.attach(handle) {
+                Ok(inline_slot) => Some(inline_slot),
+                Err(error) => {
+                    if let Some(ring) = &mut self.ring {
+                        ring.detach(slot);
+                    }
+                    return Err(TcpError::component(error));
+                }
+            }
+        } else {
+            None
+        };
+        if let Some(inline_slot) = inline_slot
+            && inline_slot != slot
+        {
+            if let Some(ring) = &mut self.ring {
+                ring.detach(slot);
+            }
+            if let Some(inline) = &mut self.inline_ring {
+                inline.detach(inline_slot);
+            }
+            return Err(TcpError::new("inline queue slot differs"));
+        }
+        self.grants[index].scope.slots[(file % files) as usize] = Some(slot);
+        Ok(())
     }
 
     /// Resolve one member through the current authority and return its owner
@@ -2138,6 +2511,8 @@ impl LiveReadCache {
             }
         }
         // Stale authority is fail-stop, not adopted: see `open_grant`.
+        let _resolve =
+            LiveReadTiming::start(&client.live_counters, LiveTimingStage::GrantResolve);
         let locations = client.resolve_live_records(authority, &[address])?;
         let pin = locations.epoch_pin_token;
         if locations.entries.is_empty() {
@@ -2191,6 +2566,19 @@ impl LiveReadCache {
             }
             return Err(error);
         }
+        if !covered {
+            // Rotating to a new current file reflects a fresh export set: warm
+            // connected grants for every exported file so later opens only
+            // pin and attach instead of connecting controllers.
+            let deadline = Instant::now()
+                + Duration::from_millis(
+                    client
+                        .live_config
+                        .as_ref()
+                        .map_or(0, |config| config.connect_timeout_ms),
+                );
+            self.prefetch_current_grants(client, authority, deadline);
+        }
         let (live_address, service, transport, exported, geometry) = {
             let (_, info, count) = client
                 .live_exports
@@ -2229,7 +2617,6 @@ impl LiveReadCache {
             && self.ensure_pin(client, authority, address, address.segment_generation, file)?
                 != PinReady::Ready
         {
-            state.retry_at = Some(Instant::now() + POOL_RETRY);
             return Ok(Opened::Retry);
         }
         // A grant's lease can be verified dead after the write path evicted it:
@@ -2261,14 +2648,14 @@ impl LiveReadCache {
             }
         }
         if let Some(index) = reusable {
-            let grant = &mut self.grants[index];
             let _setup =
                 LiveReadTiming::start(&client.live_counters, LiveTimingStage::NamespaceSetup);
             let result = (|| {
-                let (handle, _) = grant
+                let lease = self.grants[index]
                     .lease
-                    .as_ref()
-                    .ok_or_else(|| TcpError::new("live controller lease unavailable"))?
+                    .clone()
+                    .ok_or_else(|| TcpError::new("live controller lease unavailable"))?;
+                let (handle, _) = lease
                     .namespace(
                         name.nsid,
                         name.uuid,
@@ -2282,18 +2669,38 @@ impl LiveReadCache {
                             super::namespace_open_error(error)
                         }
                     })?;
-                let slot = grant
-                    .io
-                    .attach(handle.clone())
-                    .map_err(TcpError::component)?;
-                if let Some(inline) = &mut grant.inline_io
-                    && inline.attach(handle).map_err(TcpError::component)? != slot
+                let slot = {
+                    let ring = self
+                        .ring
+                        .as_mut()
+                        .ok_or_else(|| TcpError::new("shared lane ring missing"))?;
+                    ring.attach(handle.clone()).map_err(TcpError::component)?
+                };
+                let inline_slot = if let Some(inline) = &mut self.inline_ring {
+                    match inline.attach(handle) {
+                        Ok(inline_slot) => Some(inline_slot),
+                        Err(error) => {
+                            if let Some(ring) = &mut self.ring {
+                                ring.detach(slot);
+                            }
+                            return Err(TcpError::component(error));
+                        }
+                    }
+                } else {
+                    None
+                };
+                if let Some(inline_slot) = inline_slot
+                    && inline_slot != slot
                 {
+                    if let Some(ring) = &mut self.ring {
+                        ring.detach(slot);
+                    }
+                    if let Some(inline) = &mut self.inline_ring {
+                        inline.detach(inline_slot);
+                    }
                     return Err(TcpError::new("inline queue slot differs"));
                 }
-                if let GrantScope::Subsystem { slots, .. } = &mut grant.scope {
-                    slots[(file % files) as usize] = Some(slot);
-                }
+                self.grants[index].scope.slots[(file % files) as usize] = Some(slot);
                 Ok::<(), TcpError>(())
             })();
             if let Err(error) = result {
@@ -2340,7 +2747,7 @@ impl LiveReadCache {
             transport,
             geometry,
         };
-        if self.grants.len() >= LIVE_READ_CACHE_CAPACITY {
+        if self.grants.len() >= self.grant_capacity {
             let victim = lru_victim(self.grants.iter().enumerate().map(|(index, grant)| {
                 (
                     index,
@@ -2356,7 +2763,7 @@ impl LiveReadCache {
                 counters.record_grant_eviction();
             }
         }
-        let scope = GrantScope::Subsystem {
+        let scope = GrantScope {
             // Entering this path means the member's address names the
             // generation the write core currently serves.
             generation: authority,
@@ -2366,7 +2773,7 @@ impl LiveReadCache {
             file_bytes,
             slots: vec![None; files as usize],
         };
-        match Self::connect_scope(
+        match self.connect_scope(
             client,
             authority,
             target,
@@ -2384,13 +2791,13 @@ impl LiveReadCache {
                 if let Some(counters) = &client.live_counters {
                     counters.record_grant_miss();
                 }
-                self.grants.push(grant);
-                Ok(Opened::Grant(self.grants.len() - 1))
+                let index = self.push_grant(grant);
+                Ok(Opened::Grant(index))
             }
             Err(error) => {
                 match error {
                     ConnectError::PoolFull(_) if Instant::now() < deadline => {
-                        state.retry_at = Some(Instant::now() + POOL_RETRY);
+                        state.waiting_pool = true;
                         Ok(Opened::Retry)
                     }
                     // The connect budget is spent with the pool still full: a
@@ -2414,51 +2821,85 @@ impl LiveReadCache {
         }
     }
 
-    fn connect_grant(
-        client: &Client,
-        authority_epoch: u64,
-        location: LiveRecordLocation,
-        id: u64,
-        connect_deadline: Instant,
-    ) -> Result<Grant, ConnectError> {
-        let Some(config) = &client.live_config else {
-            return Err(ConnectError::Failed(TcpError::new(
-                "live controller pool unavailable",
-            )));
+    /// Warm connected grant skeletons for the current generation's exported
+    /// WAL files: controller and namespace are opened, but no slot is marked
+    /// ready until a real member pins its file, so no read can run unpinned.
+    /// Called at lane start and when a rotation refreshes `OpenLiveExports`.
+    pub(crate) fn prefetch_current_grants(
+        &mut self,
+        client: &mut Client,
+        authority: u64,
+        deadline: Instant,
+    ) {
+        let Some((_, info, count)) = client.live_exports.as_ref() else {
+            return;
         };
-        let binding = &location.binding;
-        let target = LiveConnectTarget {
-            nqn: binding.nqn.clone(),
-            uuid: binding.uuid,
-            nsid: binding.nsid,
-            bytes: binding.bytes,
-            block_size: binding.block_size,
-            address: binding.address.clone(),
-            service: binding.service,
-            transport: binding.transport,
-            geometry: config.queue_geometry,
+        let info = info.clone();
+        let count = *count;
+        let files = FILES_PER_SUBSYSTEM;
+        let file_bytes = client.expected.wal_file_bytes;
+        let partition = client.expected.partition;
+        let database = client.expected.inventory.database;
+        let geometry = match client.live_config.as_ref() {
+            Some(config) => config.queue_geometry,
+            None => return,
         };
-        let access = if binding.readonly {
-            LiveNamespaceAccess::ReadOnly
-        } else {
-            LiveNamespaceAccess::ReadWrite
-        };
-        Self::connect_scope(
-            client,
-            authority_epoch,
-            target,
-            GrantScope::File(location),
-            id,
-            access,
-            connect_deadline,
-            false,
-        )
+        for file in 0..count {
+            if self.grants.len() >= self.grant_capacity {
+                break;
+            }
+            let subsystem = file / files;
+            if self
+                .find_grant_key(authority, partition, subsystem)
+                .is_some()
+            {
+                continue;
+            }
+            let name = wal_export_name(files, database, partition, authority, file);
+            let target = LiveConnectTarget {
+                nqn: name.nqn,
+                uuid: name.uuid,
+                nsid: name.nsid,
+                bytes: file_bytes,
+                block_size: 4096,
+                address: info.address.clone(),
+                service: info.service,
+                transport: info.transport,
+                geometry,
+            };
+            let scope = GrantScope {
+                generation: authority,
+                partition,
+                subsystem,
+                files_per_subsystem: files,
+                file_bytes,
+                slots: vec![None; files as usize],
+            };
+            let id = self.next_grant;
+            match self.connect_scope(
+                client,
+                authority,
+                target,
+                scope,
+                id,
+                LiveNamespaceAccess::ReadShared,
+                deadline,
+                false,
+            ) {
+                Ok(grant) => {
+                    self.next_grant += 1;
+                    self.push_grant(grant);
+                }
+                Err(_) => break,
+            }
+        }
     }
 
-    // One setup path for file grants and subsystem grants. Each argument is a
-    // distinct input of the two callers; a parameter struct would only rename them.
+    // One setup path for every subsystem grant. Each argument is a distinct
+    // input of its caller; a parameter struct would only rename them.
     #[allow(clippy::too_many_arguments)]
     fn connect_scope(
+        &mut self,
         client: &Client,
         authority_epoch: u64,
         target: LiveConnectTarget,
@@ -2466,25 +2907,18 @@ impl LiveReadCache {
         id: u64,
         access: LiveNamespaceAccess,
         connect_deadline: Instant,
-        shared: bool,
+        attach: bool,
     ) -> Result<Grant, ConnectError> {
         let (Some(config), Some(pool)) = (&client.live_config, &client.live_pool) else {
             return Err(failed("live controller pool unavailable"));
         };
-        // The ordinary-file fixture has no kernel target: name the file behind
-        // a file grant, so reopened authorities read earlier WAL files too.
-        #[cfg(any(test, feature = "test-utils"))]
-        if client.live_write_local_fixture
-            && let GrantScope::File(location) = &scope
-        {
-            pool.register_local_target(&target, access, location.segment.path.clone())
-                .map_err(failed_io)?;
-        }
         let setup = LiveReadTiming::start(&client.live_counters, LiveTimingStage::NamespaceSetup);
         let adoption = ControllerAdoption::Adopt {
             owner_incarnation: Some(client.connected_status().incarnation),
         };
-        let acquisition = if shared {
+        let acquisition = if scope.generation == authority_epoch {
+            // The serving generation uses the permanent per-owner export; its
+            // controller is not a retirement-eviction target here.
             pool.acquire_shared(
                 &target,
                 &config.host_nqn,
@@ -2493,7 +2927,9 @@ impl LiveReadCache {
                 adoption,
                 connect_deadline,
             )
-        } else if let GrantScope::File(location) = &scope {
+        } else {
+            // Older generations are tagged with their WAL subsystem so the
+            // owner's retirement eviction (`evict_files`) disconnects them.
             pool.acquire_file(
                 &target,
                 &config.host_nqn,
@@ -2502,19 +2938,10 @@ impl LiveReadCache {
                 adoption,
                 connect_deadline,
                 (
-                    location.segment.partition,
-                    location.segment.epoch,
-                    location.segment.file_index,
+                    scope.partition,
+                    scope.generation,
+                    scope.subsystem * scope.files_per_subsystem,
                 ),
-            )
-        } else {
-            pool.acquire(
-                &target,
-                &config.host_nqn,
-                config.host_id,
-                access,
-                adoption,
-                connect_deadline,
             )
         };
         let (lease, acquisition, timings) = acquisition.map_err(|error| {
@@ -2609,87 +3036,122 @@ impl LiveReadCache {
                 config.queue_geometry.poll_queues
             )));
         }
-        let mut io = LiveIo::new(
-            namespace.clone(),
-            config.max_inflight_requests,
-            config.max_inflight_bytes,
-            lane_polled,
-        )
-        .map_err(|error| {
-            if lane_polled {
-                failed(format!(
-                    "polled lane ring refused for controller {} namespace {} (nr_poll_queues={}): {error}",
+        if self
+            .ring_polled
+            .is_some_and(|polled| polled != lane_polled)
+        {
+            return Err(failed(
+                "live lane namespace io_poll mode differs from the shared ring",
+            ));
+        }
+        if self.ring.is_none() {
+            let ring = LiveIo::new_shared(
+                namespace.block_size,
+                config.max_inflight_requests,
+                config.max_inflight_bytes,
+                lane_polled,
+            )
+            .map_err(|error| {
+                if lane_polled {
+                    failed(format!(
+                        "polled lane ring refused for controller {} namespace {} (nr_poll_queues={}): {error}",
+                        lease.binding().nqn,
+                        opened.namespace_path.display(),
+                        config.queue_geometry.poll_queues
+                    ))
+                } else {
+                    failed(error)
+                }
+            })?;
+            if poll_unsupported {
+                if let Some(counters) = &client.live_counters {
+                    counters.record_lane_poll_unsupported_grant();
+                }
+                static LOGGED: std::sync::Once = std::sync::Once::new();
+                LOGGED.call_once(|| {
+                    eprintln!(
+                        "live read lane: block device {} has queue/io_poll!=1; the lane uses the interrupt ring",
+                        opened.namespace_path.display()
+                    );
+                });
+            }
+            if lane_polled && !ring.stats().ring_iopoll {
+                return Err(failed(format!(
+                    "polled lane ring did not negotiate IOPOLL for controller {} namespace {} (nr_poll_queues={})",
                     lease.binding().nqn,
                     opened.namespace_path.display(),
                     config.queue_geometry.poll_queues
-                ))
-            } else {
-                failed(error)
+                )));
             }
-        })?;
-        if poll_unsupported {
-            if let Some(counters) = &client.live_counters {
-                counters.record_lane_poll_unsupported_grant();
-            }
-            static LOGGED: std::sync::Once = std::sync::Once::new();
-            LOGGED.call_once(|| {
-                eprintln!(
-                    "live read lane: block device {} has queue/io_poll!=1; this grant uses the interrupt ring",
-                    opened.namespace_path.display()
-                );
-            });
-        }
-        if lane_polled && !io.stats().ring_iopoll {
-            return Err(failed(format!(
-                "polled lane ring did not negotiate IOPOLL for controller {} namespace {} (nr_poll_queues={})",
-                lease.binding().nqn,
-                opened.namespace_path.display(),
-                config.queue_geometry.poll_queues
-            )));
-        }
-        let recorded = io.stats();
-        let mut inline_io = if lane_polled {
-            // The inline ring is the polled one. A kernel or namespace that
-            // refuses polled I/O fails here: name the controller and the
-            // option, and never fall back to the interrupt ring.
-            let poll_queues = config.queue_geometry.poll_queues;
-            Some(
-                LiveIo::new(
-                    namespace.clone(),
+            self.ring = Some(ring);
+            self.ring_polled = Some(lane_polled);
+            if lane_polled {
+                // The inline ring is the polled one. A kernel or namespace
+                // that refuses polled I/O fails here: name the controller and
+                // the option, and never fall back to the interrupt ring.
+                let poll_queues = config.queue_geometry.poll_queues;
+                let inline = match LiveIo::new_shared(
+                    namespace.block_size,
                     config.max_inflight_requests,
                     config.max_inflight_bytes,
-                    lane_polled,
-                )
-                .map_err(|error| {
-                    failed(format!(
-                        "polled inline ring refused for controller {} namespace {} \
-                         (nr_poll_queues={poll_queues}): {error}",
-                        lease.binding().nqn,
-                        opened.namespace_path.display()
-                    ))
-                })?,
-            )
-        } else {
-            None
-        };
-        if let GrantScope::Subsystem { slots, .. } = &mut scope {
-            let slot = io.attach(namespace.clone()).map_err(failed)?;
-            if let Some(inline) = &mut inline_io
-                && inline.attach(namespace).map_err(failed)? != slot
+                    true,
+                ) {
+                    Ok(inline) => inline,
+                    Err(error) => {
+                        self.ring = None;
+                        self.ring_polled = None;
+                        return Err(failed(format!(
+                            "polled inline ring refused for controller {} namespace {} \
+                             (nr_poll_queues={poll_queues}): {error}",
+                            lease.binding().nqn,
+                            opened.namespace_path.display()
+                        )));
+                    }
+                };
+                self.inline_ring = Some(inline);
+            }
+        }
+        if attach {
+            let slot = {
+                let ring = self
+                    .ring
+                    .as_mut()
+                    .ok_or_else(|| failed("shared lane ring missing"))?;
+                ring.attach(namespace.clone()).map_err(failed)?
+            };
+            let inline_slot = if let Some(inline) = &mut self.inline_ring {
+                match inline.attach(namespace) {
+                    Ok(inline_slot) => Some(inline_slot),
+                    Err(error) => {
+                        if let Some(ring) = &mut self.ring {
+                            ring.detach(slot);
+                        }
+                        return Err(failed(error));
+                    }
+                }
+            } else {
+                None
+            };
+            if let Some(inline_slot) = inline_slot
+                && inline_slot != slot
             {
+                if let Some(ring) = &mut self.ring {
+                    ring.detach(slot);
+                }
+                if let Some(inline) = &mut self.inline_ring {
+                    inline.detach(inline_slot);
+                }
                 return Err(failed("inline queue slot differs"));
             }
-            slots[(target.nsid - 1) as usize] = Some(slot);
+            scope.slots[(target.nsid - 1) as usize] = Some(slot);
         }
         Ok(Grant {
             id,
             scope,
             authority: authority_epoch,
             session: client.read_session(),
-            io,
-            inline_io,
-            inline_recorded: LiveIoStats::default(),
-            recorded,
+            active: 0,
+            ring_epoch: self.ring_epoch,
             last_used: 0,
             broken: false,
             lost: false,
@@ -2699,8 +3161,9 @@ impl LiveReadCache {
         })
     }
 
-    /// Selects the pending members of one grant's file that fit its free credit
-    /// and submits them as one flight.
+    /// Selects the pending members of one subsystem grant that fit its free
+    /// credit and submits them as one flight. Members of different WAL files
+    /// of the grant share one read plan and one `io_uring_enter`.
     fn submit_group(
         &mut self,
         client: &Client,
@@ -2718,48 +3181,60 @@ impl LiveReadCache {
             ));
         }
         self.clock += 1;
-        let grant = &mut self.grants[index];
-        grant.last_used = self.clock;
-        let (free_slots, free_bytes) = grant.io.credit();
+        self.grants[index].last_used = self.clock;
+        let grant_id = self.grants[index].id;
+        let (free_slots, free_bytes) = self
+            .ring
+            .as_ref()
+            .map_or((0, 0), LiveIo::credit);
         if free_slots == 0 {
             return Ok(Group::Blocked);
         }
-        let (slot_capacity, byte_capacity) = grant.io.capacity();
-        let mut selected_file = None;
+        let (slot_capacity, byte_capacity) = self
+            .ring
+            .as_ref()
+            .map_or((0, 0), LiveIo::capacity);
         let mut selected = SmallVec::<[usize; 1]>::new();
-        let mut ranges = SmallVec::<[(u64, usize); 1]>::new();
+        let mut ranges = SmallVec::<[(usize, u64, usize); 1]>::new();
         {
             let _validation =
                 LiveReadTiming::start(&client.live_counters, LiveTimingStage::Validation);
+            let scope = &self.grants[index].scope;
             for position in state.first_pending..state.slots.len() {
                 if state.slots[position] != Slot::Pending {
                     continue;
                 }
                 let member = &state.positions[position];
-                let file = member.address.offset / grant.scope.file_bytes();
-                if !grant.scope.ready(member) || selected_file.is_some_and(|first| first != file) {
+                // `ready` requires the member's namespace slot to be attached.
+                if !scope.ready(member) {
                     continue;
                 }
-                selected_file = Some(file);
-                let (offset, len) = member_range(grant, member)?;
+                let slot = scope
+                    .slot(member)
+                    .ok_or_else(|| TcpError::new("live member namespace is not attached"))?;
+                let (offset, len) = member_range(scope, member)?;
                 if selected.len() == 32 {
                     break;
                 }
                 selected.push(position);
-                ranges.push((offset, len));
+                ranges.push((slot.0 as usize + 1, offset, len));
             }
+        }
+        if selected.is_empty() {
+            return Ok(Group::Blocked);
         }
         // Usually the full group fits and needs one plan. Under pressure,
         // shorten at most 32 times. Do not binary-search: a later bridging
         // range can reduce the SQE count of an earlier prefix.
         let mut planned = None;
+        let ring = self
+            .ring
+            .as_ref()
+            .ok_or_else(|| TcpError::new("shared lane ring unavailable"))?;
         for _ in 0..ranges.len() {
-            let slot = grant.scope.slot(&state.positions[selected[0]]);
-            let plan = match slot {
-                Some(slot) => grant.io.plan_read_request_at(slot, &ranges),
-                None => grant.io.plan_read_request(&ranges),
-            }
-            .map_err(TcpError::component)?;
+            let plan = ring
+                .plan_read_request_files(&ranges)
+                .map_err(TcpError::component)?;
             if plan.slots() <= free_slots && plan.bytes() <= free_bytes {
                 planned = Some(plan);
                 break;
@@ -2784,19 +3259,11 @@ impl LiveReadCache {
         }
         let flight = self.next_flight;
         let deadline = Instant::now() + io_timeout.min(remaining);
-        let slot = grant.scope.slot(&state.positions[selected[0]]);
-        let submitted = match slot {
-            Some(slot) => {
-                grant
-                    .io
-                    .submit_planned_reads_at(flight, slot, plan, deadline, state.trace.as_ref())
-            }
-            None => {
-                grant
-                    .io
-                    .submit_planned_reads_traced(flight, plan, deadline, state.trace.as_ref())
-            }
-        };
+        let submitted = self
+            .ring
+            .as_mut()
+            .ok_or_else(|| TcpError::new("shared lane ring unavailable"))?
+            .submit_planned_reads_traced(flight, plan, deadline, state.trace.as_ref());
         // `submit_reads_*` reports only a request that never reached the ring
         // (closed queue, spent deadline, no credit) or a full ring. A submit
         // syscall failure is discarded there; `mark_submission_error` records it
@@ -2807,7 +3274,8 @@ impl LiveReadCache {
             LiveSubmitOutcome::Full => return Ok(Group::Blocked),
         }
         self.next_flight += 1;
-        fold_stats(client.live_counters.as_deref(), grant);
+        self.grants[index].active += 1;
+        self.fold_stats(client.live_counters.as_deref());
         for &position in &selected {
             state.slots[position] = Slot::InFlight;
         }
@@ -2827,12 +3295,19 @@ impl LiveReadCache {
             flight,
             Flight {
                 token,
-                grant: grant.id,
+                grant: grant_id,
                 positions: selected,
             },
         );
         if let Some(counters) = &client.live_counters {
-            let operations: usize = self.grants.iter().map(Grant::outstanding).sum();
+            let operations = self
+                .ring
+                .as_ref()
+                .map_or(0, ring_outstanding)
+                + self
+                    .inline_ring
+                    .as_ref()
+                    .map_or(0, ring_outstanding);
             counters.record_lane_inflight(self.active_requests as u64, operations as u64);
         }
         Ok(Group::Submitted)
@@ -2841,11 +3316,15 @@ impl LiveReadCache {
     /// Cancels the outstanding flights of `token`. Each still returns its CQE
     /// through `poll`; cancellation never frees a buffer early.
     fn cancel_flights(&mut self, token: LiveReadToken) {
-        for (&flight, entry) in &self.flights {
-            if entry.token == token
-                && let Some(grant) = self.grants.iter_mut().find(|g| g.id == entry.grant)
-            {
-                grant.io.cancel(flight);
+        let flights: SmallVec<[u64; 4]> = self
+            .flights
+            .iter()
+            .filter(|(_, entry)| entry.token == token)
+            .map(|(&flight, _)| flight)
+            .collect();
+        if let Some(ring) = &mut self.ring {
+            for flight in flights {
+                ring.cancel(flight);
             }
         }
     }
@@ -2875,6 +3354,9 @@ impl LiveReadCache {
         let Some(flight) = self.flights.remove(&completion.id) else {
             return Err(TcpError::new("unexpected live read completion"));
         };
+        if let Some(grant) = self.grants.iter_mut().find(|grant| grant.id == flight.grant) {
+            grant.active = grant.active.saturating_sub(1);
+        }
         if self.release_flight(flight.token).is_none() {
             return Err(TcpError::new("live read completion without a request"));
         }
@@ -2922,21 +3404,16 @@ impl LiveReadCache {
             self.cancel_flights(flight.token);
         }
         if io_failed
-            && let Some(grant) = self.grants.iter_mut().find(|grant| {
-                grant.id == flight.grant && matches!(grant.scope, GrantScope::Subsystem { .. })
-            })
+            && let Some(grant) = self
+                .grants
+                .iter_mut()
+                .find(|grant| grant.id == flight.grant)
         {
             // Other CQEs can already be in this poll's completion list. Keep
             // their flight records until that list and the ring are drained.
             grant.broken = true;
-            if let GrantScope::Subsystem {
-                generation,
-                subsystem,
-                ..
-            } = &grant.scope
-            {
-                self.failed_subsystems.insert((*generation, *subsystem));
-            }
+            self.failed_subsystems
+                .insert((grant.scope.generation, grant.scope.subsystem));
         }
         Ok(())
     }
@@ -3085,40 +3562,63 @@ impl LiveReadCache {
         Ok(())
     }
 
-    /// A ring error: drain the grant, fail its flights and stop using it.
-    fn fail_grant(&mut self, client: &Client, index: usize, error: &impl std::fmt::Display) {
+    /// A ring error on the shared lane ring: drain and drop the ring, stop
+    /// every grant that used it, and fail every lane flight still waiting on
+    /// it. A later request opens a fresh shared ring.
+    fn fail_ring(&mut self, client: &Client, error: &impl std::fmt::Display) {
         let message = error.to_string();
-        let grant = &mut self.grants[index];
-        // Drained completions are dropped: every flight on this grant fails.
-        // Do not release any flight's index pin until its terminal CQE retired.
-        let drained = drain_failed_io(grant);
-        grant.broken = true;
-        if let GrantScope::Subsystem {
-            generation,
-            subsystem,
-            ..
-        } = &grant.scope
-        {
-            self.failed_subsystems.insert((*generation, *subsystem));
-        }
-        fold_stats(client.live_counters.as_deref(), grant);
-        let id = grant.id;
-        // The drain harvested these CQEs; their ids must not stay reserved.
+        self.fold_stats(client.live_counters.as_deref());
+        let drained = self.shutdown_rings();
         for id in drained {
             self.inline_pending_ids.remove(&id);
         }
+        let failures: Vec<(u64, u64)> = self
+            .grants
+            .iter()
+            .map(|grant| (grant.scope.generation, grant.scope.subsystem))
+            .collect();
+        for key in failures {
+            self.failed_subsystems.insert(key);
+        }
+        for grant in &mut self.grants {
+            grant.broken = true;
+        }
+        let failed: Vec<u64> = self.flights.keys().copied().collect();
+        for flight in failed {
+            let Some(entry) = self.flights.remove(&flight) else {
+                continue;
+            };
+            if let Some(grant) = self.grants.iter_mut().find(|grant| grant.id == entry.grant) {
+                grant.active = grant.active.saturating_sub(1);
+            }
+            if let Some(state) = self.release_flight(entry.token) {
+                state.fail(TcpError::new(message.clone()));
+            }
+        }
+        self.inline_grants.clear();
+    }
+
+    /// A namespace setup error for one grant: stop using that grant for new
+    /// submissions and cancel the flights it owns on the shared ring, without
+    /// disturbing other grants' namespaces or operations.
+    fn fail_grant(&mut self, _client: &Client, index: usize, _error: &impl std::fmt::Display) {
+        let grant = &mut self.grants[index];
+        grant.broken = true;
+        let key = (grant.scope.generation, grant.scope.subsystem);
+        let id = grant.id;
+        self.failed_subsystems.insert(key);
         let failed: Vec<u64> = self
             .flights
             .iter()
             .filter(|(_, flight)| flight.grant == id)
             .map(|(&flight, _)| flight)
             .collect();
-        for flight in failed {
-            let Some(entry) = self.flights.remove(&flight) else {
-                continue;
-            };
-            if let Some(state) = self.release_flight(entry.token) {
-                state.fail(TcpError::new(message.clone()));
+        if failed.is_empty() {
+            return;
+        }
+        if let Some(ring) = &mut self.ring {
+            for flight in failed {
+                ring.cancel(flight);
             }
         }
     }

@@ -5,16 +5,6 @@ use crate::distributed::tcp::live_read::{
 };
 use crate::lock_metrics::{self, LockClass};
 
-/// Longest one inline caller may wait for a peer's inline turn to return the
-/// ring token before it declines to the admitted lane route. A peer's turn
-/// covers one submission; a longer hold means the transport, not the token, is
-/// slow, so the lane route owns the rest of the read deadline.
-const INLINE_TOKEN_BUDGET: Duration = Duration::from_millis(1);
-/// One bounded park between two token attempts. The token release notifies
-/// the same condition the lane worker parks on, so a caller arrives at the
-/// peer's next turn instead of polling.
-const INLINE_TOKEN_WAIT: Duration = Duration::from_micros(250);
-
 #[cfg(test)]
 mod test_support;
 
@@ -170,6 +160,7 @@ impl ReadService {
             let lane_credit = LaneCredit {
                 outstanding: lane.outstanding.clone(),
                 work: None,
+                inline: false,
             };
             let Some(admission) = self
                 .state
@@ -217,33 +208,12 @@ impl ReadService {
         }
         // Lane work and inline flights are exclusive, and the client lock is
         // not taken at all: the counters and the transport timeout were
-        // captured at lane build. The ring-owner token is tried, never parked
-        // on: a peer's short turn is waited for on the driver condition, and
-        // a cache the lane worker or a control turn owns takes the counted
-        // fallback below. The cache-state lending slot is never held across a
-        // syscall.
-        let token_deadline = deadline.min(Instant::now() + INLINE_TOKEN_BUDGET);
-        let mut owner = loop {
-            if let Some(owner) = CacheOwner::try_acquire(&lane) {
-                break Some(owner);
-            }
-            // Peers admitted means the token holder is another inline turn
-            // (a short submission or one reap pass). Park for its return
-            // instead of yielding: on a small CPU budget a spinner competes
-            // with the holder whose return it waits for, so the read spends
-            // its whole deadline here. When no peer is admitted, the lane
-            // worker or a control turn owns the cache, so take the counted
-            // fallback instead of waiting on a potentially long hold.
-            if lane.scheduling.inline_count() <= 1 {
-                break None;
-            }
-            let now = Instant::now();
-            if now >= token_deadline {
-                break None;
-            }
-            CacheOwner::wait_returned(&lane, INLINE_TOKEN_WAIT.min(token_deadline - now));
-        };
-        let Some(mut owner) = owner.take() else {
+        // captured at lane build. The ring-owner token is tried once, never
+        // parked on: a peer's turn, the lane worker or a control turn that
+        // holds the cache hands this read to the lane route at once, so no
+        // caller waits for a timed token slice while the device could serve
+        // it. The cache-state lending slot is never held across a syscall.
+        let Some(mut owner) = CacheOwner::try_acquire(&lane) else {
             return declined(
                 |d| &d.live_inline_fallback_ring,
                 "live_inline_fallback_ring",

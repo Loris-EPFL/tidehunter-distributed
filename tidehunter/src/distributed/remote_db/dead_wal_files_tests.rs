@@ -259,6 +259,8 @@ impl Fixture {
             read_cache_bytes: 0,
             read_memory_allowance_bytes: 128 * 1024 * KIB as usize,
             read_lanes: Some(1),
+            read_grants_per_lane: RemoteDatabaseConfig::DEFAULT_MAX_READ_GRANTS_PER_LANE,
+            read_pins_per_lane: RemoteDatabaseConfig::DEFAULT_MAX_READ_PINS_PER_LANE,
             max_inline_reads_per_lane: RemoteDatabaseConfig::DEFAULT_MAX_INLINE_READS_PER_LANE,
             pin_read_lanes: false,
             cpu_dma_latency: false,

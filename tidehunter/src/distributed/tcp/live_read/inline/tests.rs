@@ -13,6 +13,8 @@ fn a_busy_signal_lock_records_a_contended_wake() {
         INLINE_REQUEST_BASE,
         Instant::now() + Duration::from_secs(30),
         None,
+        1,
+        smallvec::smallvec![],
     );
     let before = lock_metrics::snapshot().values(class);
     let hold = lock_metrics::mutex_lock(class, &flight.signal);

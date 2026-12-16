@@ -5381,6 +5381,7 @@ impl super::Client {
                 .ok_or_else(|| super::TcpError::new("live queue missing"))?
                 .io
                 .namespace()
+                .ok_or_else(|| super::TcpError::new("live queue missing"))?
                 .block_size,
         );
         // The single sealer reserved exactly where it wrote. A second sealer

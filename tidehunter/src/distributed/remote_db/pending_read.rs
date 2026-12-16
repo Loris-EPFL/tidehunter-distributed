@@ -10,11 +10,15 @@
 //! immutable position; no index pin, cut or reference descriptor crosses it.
 use super::*;
 use crate::distributed::hybrid::position::VersionPosition;
-use crate::distributed::tcp::live_read::{ControlTurn, InlineFlight, LiveReadCache};
+use crate::distributed::nvmeof::live_metrics::LiveNvmeCounters;
+use crate::distributed::tcp::live_read::{
+    ControlTurn, InlineFlight, InlineHandle, InlineProgressError, LiveReadCache,
+};
 use crate::lock_metrics::{self, LockClass};
 use arc_swap::ArcSwapWeak;
 use smallvec::SmallVec;
 use std::hash::BuildHasher;
+use std::os::fd::RawFd;
 use std::sync::Weak;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 /// One member of a batch: its result slot, its immutable position and its plan.
@@ -448,6 +452,10 @@ pub(crate) struct ReadBatch {
     /// holds it. That refusal is not admission pressure: nothing it did
     /// publishes progress, so the wave waits on the lane's retirement instead.
     lane_inline_refused: Option<usize>,
+    /// Owner waves this caller admitted and drives inline on the shared lane
+    /// rings. Each has a corresponding `ReadRequest` in `reads`; driving
+    /// harvests its CQEs and publishes its flight completion.
+    inline_waves: Vec<InlineBatchWave>,
 }
 
 impl ReadBatch {
@@ -497,6 +505,7 @@ impl ReadBatch {
             wave_plans: SmallVec::new(),
             deadline,
             lane_inline_refused: None,
+            inline_waves: Vec::new(),
         })
     }
 
@@ -511,7 +520,7 @@ impl ReadBatch {
     }
 
     pub(crate) fn complete(&self) -> bool {
-        self.groups.is_empty() && self.reads.is_empty()
+        self.groups.is_empty() && self.reads.is_empty() && self.inline_waves.is_empty()
     }
 
     /// True when every admitted request finished and only unadmitted work is
@@ -550,6 +559,7 @@ impl ReadBatch {
             wave_plans,
             deadline,
             lane_inline_refused,
+            inline_waves,
             ..
         } = self;
         // The flag describes the dispatch that is running now.
@@ -591,6 +601,31 @@ impl ReadBatch {
             let child = trace.and_then(|trace| {
                 trace.child(*node, slots.iter().map(|slot| slot + offset).collect())
             });
+            if let Some((request, wave)) = try_submit_inline_batch(
+                service,
+                *node,
+                wave_positions.as_slice(),
+                wave_plans.as_slice(),
+                child.clone(),
+                *deadline,
+            )? {
+                let signal = signal.get_or_insert_with(|| Arc::new(BatchSignal::new()));
+                let mut request = request;
+                request.subscribe(signal);
+                drop(group.drain(..count));
+                skipped = 0;
+                service
+                    .state
+                    .diagnostics
+                    .batch_waves
+                    .fetch_add(1, Ordering::Relaxed);
+                reads.push_back((slots, request));
+                inline_waves.push(wave);
+                if group.is_empty() {
+                    groups.pop_front();
+                }
+                continue;
+            }
             let mut request = match service.submit_until_planned(
                 *node,
                 wave_positions.as_slice(),
@@ -650,6 +685,13 @@ impl ReadBatch {
         Ok(())
     }
 
+    fn drive_inline_waves(&mut self) {
+        for wave in &mut self.inline_waves {
+            wave.drive();
+        }
+        self.inline_waves.retain(InlineBatchWave::is_active);
+    }
+
     #[allow(
         clippy::expect_used,
         reason = "an admitted batch owns its signal, and the ready loop picked an existing request"
@@ -661,14 +703,15 @@ impl ReadBatch {
                 .front()
                 .ok_or_else(|| LocalDbError::new(BACKPRESSURE))?
                 .1;
-            (&request.credit.state, request.timeout)
+            (Arc::clone(&request.credit.state), request.timeout)
         };
-        let signal = self.signal.as_ref().expect("admitted batch has a signal");
+        let signal = Arc::clone(self.signal.as_ref().expect("admitted batch has a signal"));
         // No lock: readiness is the `flight_ready` atomics. The Acquire load of
         // `progress` is the handshake with `BatchSignal::notify`; park/unpark
         // token semantics make a notify that lands between the check and the
         // park return from the park immediately (see `BatchSignal`).
         let ready = loop {
+            self.drive_inline_waves();
             // Acquire: observe readiness stores published before a notify.
             let _progress = signal.progress.load(Ordering::Acquire);
             if let Some(index) = self.reads.iter().position(|(_, request)| {
@@ -716,6 +759,29 @@ impl ReadBatch {
             let wake = io_deadline
                 .map_or(now + timeout, |(deadline, _)| deadline.min(now + timeout))
                 .min(self.deadline);
+            let wait = wake.saturating_duration_since(Instant::now());
+            if self.inline_waves.iter().any(InlineBatchWave::is_active) {
+                // This caller is the progress owner of its inline waves: park
+                // on their ring descriptors, never on a completion signal that
+                // only this thread can publish.
+                let mut fds = SmallVec::<[RawFd; 4]>::new();
+                let mut waker = None;
+                for wave in &self.inline_waves {
+                    if let Some(fd) = wave.fd {
+                        fds.push(fd);
+                    }
+                    waker = waker.or(wave.waker);
+                }
+                if fds.is_empty() {
+                    std::thread::yield_now();
+                } else {
+                    let bounded = wait.min(Duration::from_millis(10));
+                    let _ = crate::distributed::tcp::live_read::inline_wait_fds(
+                        &fds, waker, bounded,
+                    );
+                }
+                continue;
+            }
             // Idempotent: the signal was created on this same thread.
             let _ = signal.waiter.set(std::thread::current());
             #[cfg(test)]
@@ -739,6 +805,253 @@ impl ReadBatch {
         }
         Ok(())
     }
+}
+
+/// One owner wave admitted on a caller-driven inline batch. The corresponding
+/// `ReadRequest` lives in `ReadBatch::reads`; this driver harvests the shared
+/// lane ring while the batch waits, then publishes that request's completion.
+struct InlineBatchWave {
+    lane: Lane,
+    handle: Option<InlineHandle>,
+    request: Option<Request>,
+    fd: Option<RawFd>,
+    waker: Option<RawFd>,
+    counters: Option<Arc<LiveNvmeCounters>>,
+}
+
+impl InlineBatchWave {
+    fn is_active(&self) -> bool {
+        self.request.is_some()
+    }
+
+    fn drive(&mut self) {
+        let Some(handle) = self.handle.as_ref() else {
+            return;
+        };
+        if self.request.is_none() {
+            return;
+        }
+        let Some(mut owner) = CacheOwner::try_acquire(&self.lane) else {
+            return;
+        };
+        let Some(cache) = owner.cache() else {
+            return;
+        };
+        let progress = cache.inline_progress(handle, self.counters.as_deref());
+        if let Err(InlineProgressError::Ring(error)) = progress {
+            let _ = cache.fail_inline_grant(handle, error);
+        }
+        if handle.flight.is_done() {
+            let (result, _handed) = cache.finish_inline(handle);
+            let completion = match result {
+                Some(Ok(records)) => Ok(records),
+                Some(Err(error)) => Err(transport_error(error)),
+                None => Err(LocalDbError::with_kind(
+                    std::io::ErrorKind::TimedOut,
+                    "remote read I/O deadline expired",
+                )),
+            };
+            drop(owner);
+            self.handle = None;
+            if let Some(request) = self.request.take() {
+                request.complete_nvme(completion);
+            }
+        }
+    }
+}
+
+impl Drop for InlineBatchWave {
+    fn drop(&mut self) {
+        if let Some(handle) = self.handle.take() {
+            if let Some(mut owner) = CacheOwner::try_acquire(&self.lane) {
+                if let Some(cache) = owner.cache() {
+                    let _ = cache.finish_inline(&handle);
+                }
+            } else {
+                let mut owner = CacheOwner::acquire(&self.lane);
+                if let Some(cache) = owner.cache() {
+                    let _ = cache.finish_inline(&handle);
+                }
+            }
+        }
+    }
+}
+
+/// Try to submit one wave as a caller-driven inline batch. Every position must
+/// hit an attached cached grant on a free lane; any refusal declines with no
+/// wait so the caller hands the wave to the lane inbox instead.
+fn try_submit_inline_batch(
+    service: &ReadService,
+    node: usize,
+    positions: &[VersionPosition],
+    plans: &[MemberPlan],
+    trace: Option<ReadTraceChild>,
+    deadline: Instant,
+) -> Result<Option<(ReadRequest, InlineBatchWave)>, LocalDbError> {
+    if positions.is_empty() || !service.live_inline_reads() {
+        return Ok(None);
+    }
+    if service.failed() || service.state.stopped.load(Ordering::Acquire) {
+        return Ok(None);
+    }
+    let Some(registry) = service.state.flights.get(node) else {
+        return Err(LocalDbError::new("read reactor stopped"));
+    };
+    if positions
+        .iter()
+        .any(|position| registry.find(node, position, false).is_some())
+    {
+        return Ok(None);
+    }
+    let bytes = plans.iter().try_fold(512usize, |bytes, plan| {
+        bytes
+            .checked_add(plan.charge)
+            .ok_or_else(|| LocalDbError::new("read budget overflow"))
+    })?;
+    if bytes > service.max_bytes() {
+        return Ok(None);
+    }
+    let Some(lane_set) = service.lanes.get(node) else {
+        return Err(LocalDbError::new("read reactor stopped"));
+    };
+    let lane_count = lock_metrics::rwlock_read(LockClass::ReadLanes, lane_set).len();
+    if lane_count == 0 {
+        return Ok(None);
+    }
+    // Relaxed: fairness hint, as in lane selection.
+    let start = service.next[node].load(Ordering::Relaxed);
+    let limit = service.state.max_inline_reads_per_lane;
+    for offset in 0..lane_count {
+        let lane = {
+            let guard = lock_metrics::rwlock_read(LockClass::ReadLanes, lane_set);
+            guard[(start.wrapping_add(offset)) % guard.len()].clone()
+        };
+        if lane.control_turn.held() {
+            continue;
+        }
+        let Some(_count) = lane.scheduling.try_admit_inline(limit) else {
+            continue;
+        };
+        // AcqRel: publish inline ownership before the reservation is released.
+        lane.outstanding.fetch_add(1, Ordering::AcqRel);
+        let lane_credit = LaneCredit {
+            outstanding: lane.outstanding.clone(),
+            work: Some(lane.scheduling.clone()),
+            inline: true,
+        };
+        let Some(mut owner) = CacheOwner::try_acquire(&lane) else {
+            drop(lane_credit);
+            continue;
+        };
+        let Some(cache) = owner.cache() else {
+            drop(owner);
+            drop(lane_credit);
+            continue;
+        };
+        let reservation = match service.state.reserve_for_owner(
+            node,
+            1,
+            bytes,
+            service.max_requests,
+            service.max_bytes(),
+        ) {
+            Ok(reservation) => reservation,
+            Err(_) => {
+                drop(owner);
+                drop(lane_credit);
+                return Ok(None);
+            }
+        };
+        if service.state.admission_paused.load(Ordering::SeqCst)
+            || service.failed()
+            || service.state.stopped.load(Ordering::Acquire)
+        {
+            drop(reservation);
+            drop(owner);
+            drop(lane_credit);
+            return Ok(None);
+        }
+        let Some(slot) =
+            registry.claim_slot(node, &positions[0], &service.state.flight_ready)
+        else {
+            drop(reservation);
+            drop(owner);
+            drop(lane_credit);
+            return Ok(None);
+        };
+        let mut claimed = FlightSlotClaim::new(&service.state, node, slot);
+        let now = Instant::now();
+        let io_deadline = cache.lane_io_timeout().map_or(deadline, |io_timeout| {
+            deadline.min(now + io_timeout)
+        });
+        let begun = cache.begin_inline_batch(positions, io_deadline, trace.as_ref());
+        let handle = match begun {
+            Ok(handle) => handle,
+            Err(_) => {
+                drop(claimed);
+                drop(reservation);
+                drop(owner);
+                drop(lane_credit);
+                continue;
+            }
+        };
+        let fd = if cache.inline_grant_polled(&handle) {
+            None
+        } else {
+            cache.inline_grant_fd(&handle)
+        };
+        let waker = cache.inline_waker_fd();
+        let counters = cache.lane_counters().cloned();
+        let credit = reservation.into_credit();
+        service.state.flight_ready[slot].begin();
+        let flight = Arc::new(ReadFlight {
+            node,
+            positions: SmallVec::from_slice(positions),
+            slot,
+            inline: true,
+            completion: FlightCompletion::new(),
+            io_deadline: IoDeadline::with(Some(io_deadline)),
+            _credit: credit.clone(),
+        });
+        registry.insert(&flight);
+        claimed.publish();
+        let inline_request = Request {
+            lane: lane.index,
+            positions: positions.to_vec(),
+            deadline,
+            io_deadline: Some(io_deadline),
+            submitted: now,
+            sampled: false,
+            trace: trace.clone(),
+            flight: flight.clone(),
+            _credit: credit.clone(),
+            _lane_credit: lane_credit,
+        };
+        let mut parts = SmallVec::with_capacity(positions.len());
+        for index in 0..positions.len() {
+            parts.push((flight.clone(), index));
+        }
+        let read_request = ReadRequest {
+            parts,
+            credit,
+            timeout: service.timeout(),
+            deadline,
+            trace,
+            subscription: None,
+        };
+        drop(owner);
+        service.next[node].fetch_add(1, Ordering::Relaxed);
+        let wave = InlineBatchWave {
+            lane,
+            handle: Some(handle),
+            request: Some(inline_request),
+            fd,
+            waker,
+            counters,
+        };
+        return Ok(Some((read_request, wave)));
+    }
+    Ok(None)
 }
 
 mod diagnostics;
@@ -1215,6 +1528,7 @@ impl LaneScheduling {
 
     /// Inline flights currently admitted on this lane, including the caller's
     /// own reservation when it calls this.
+    #[cfg(test)]
     pub(super) fn inline_count(&self) -> usize {
         // Acquire: observe admissions published before this check.
         self.state.load(Ordering::Acquire) & Self::INLINE_MASK
@@ -1229,14 +1543,20 @@ impl Drop for InlineLaneReservation {
 
 struct LaneCredit {
     outstanding: Arc<AtomicUsize>,
-    /// Present for a lane-worker request: releases the lane's work admission.
+    /// Present for a lane-worker request or inline batch: releases the lane's
+    /// work admission or inline reservation.
     work: Option<Arc<LaneScheduling>>,
+    inline: bool,
 }
 impl Drop for LaneCredit {
     fn drop(&mut self) {
         self.outstanding.fetch_sub(1, Ordering::Release);
         if let Some(work) = &self.work {
-            work.release_lane_work();
+            if self.inline {
+                work.release_inline();
+            } else {
+                work.release_lane_work();
+            }
         }
     }
 }
@@ -1670,22 +1990,6 @@ impl<'a> CacheOwner<'a> {
             cache: Some(cache),
             _hold: lock_metrics::sampled_hold(LockClass::ReadRing, acquisitions),
         })
-    }
-
-    /// Wait, bounded, for another owner to return the cache to the lending
-    /// slot.
-    ///
-    /// An inline caller waits here only while a peer's inline turn owns the
-    /// cache. The peer returns it from `Drop`, which notifies this condition,
-    /// so the caller arrives at the peer's next turn. The timeout covers a
-    /// lost notification. Waiting (rather than yielding in a retry loop)
-    /// leaves the CPU to the token holder, which a spinner can starve when the
-    /// client runs with a small CPU budget.
-    fn wait_returned(lane: &'a Lane, timeout: Duration) {
-        let mut slot = lock_metrics::mutex_lock_parking(LockClass::ReadDriver, &lane.driver);
-        if slot.live_cache.is_none() {
-            let _ = lane.driver_changed.wait_for(&mut slot, timeout);
-        }
     }
 
     /// Take the cache for the lane worker, parking while an inline turn owns
@@ -2463,12 +2767,16 @@ impl ReadService {
                 let client = clients.next().expect("sized client list");
                 recovery_stats.add_connection(client.connect_profile());
                 let (counters, io_timeout, pool, connect_timeout_ms) = client.read_lane_context();
+                let wal_file_bytes = config.storage.wal_file_bytes;
                 let client = Arc::new(Mutex::new(client));
                 let index = base + lanes.len();
                 let scheduling = Arc::new(LaneScheduling::new());
                 let control_turn = ControlTurn::default();
                 let mut live_cache = super::super::tcp::live_read::LiveReadCache::default();
                 live_cache.set_lane_context(counters, io_timeout, pool, connect_timeout_ms);
+                live_cache.set_wal_file_bytes(wal_file_bytes);
+        live_cache.set_grant_capacity(config.read_grants_per_lane);
+        live_cache.set_pin_capacity(config.read_pins_per_lane);
                 live_cache.set_authority_handle(Arc::clone(&service.state.serving_generation));
                 live_cache.set_control_turn(control_turn.clone());
                 let driver = Arc::new(Mutex::new(ReactorLane {
@@ -2513,6 +2821,7 @@ impl ReadService {
                     );
                     return Err(transport_error(error));
                 }
+                live_lane::prefetch_live_exports(&lane, epoch, service.state.as_ref());
                 lanes.push(lane);
             }
             // At most owners * (owner_flight_slots + 1) fixed reactor slots.
@@ -3101,10 +3410,11 @@ impl ReadService {
                 // The credit exists before any refusal can return, so every
                 // early exit below releases the lane's outstanding count.
                 Some(LaneAdmission {
-                    credit: LaneCredit {
-                        outstanding: lane.outstanding.clone(),
-                        work: Some(lane.scheduling.clone()),
-                    },
+                        credit: LaneCredit {
+                            outstanding: lane.outstanding.clone(),
+                            work: Some(lane.scheduling.clone()),
+                            inline: false,
+                        },
                     lane,
                 })
             };

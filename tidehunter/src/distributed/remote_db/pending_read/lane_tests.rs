@@ -494,6 +494,81 @@ fn inline_fallback_serves_through_the_lane_worker() {
     assert_eq!(case.actor_reads(), 1, "the lane worker served the read");
 }
 
+/// A batch whose lane is free and whose cached grants cover every member runs
+/// inline on the caller thread: one ring request for the whole wave, no lane
+/// worker completion, and the caller drives progress itself.
+#[test]
+fn get_many_uses_the_caller_inline_route_when_the_lane_is_free() {
+    let case = Case::new(2);
+    let parked = case.reads.bench_park_live_lane(0);
+    case.reads
+        .bench_install_owner_local(&case.fixture.node, case.positions[0]);
+    let groups = vec![vec![(0usize, case.positions[0]), (1, case.positions[1])]];
+    let mut batch = ReadBatch::new(
+        &case.reads,
+        vec![None; 2],
+        groups,
+        Instant::now() + case.reads.timeout(),
+    )
+    .unwrap();
+    batch.dispatch(&case.reads).unwrap();
+    assert!(
+        !batch.inline_waves.is_empty(),
+        "a free cached lane drives the batch inline"
+    );
+    while !batch.complete() {
+        batch.finish_one().unwrap();
+    }
+    drop(parked);
+    assert_eq!(batch.values[0], Some(case.frames[0].clone()));
+    assert_eq!(batch.values[1], Some(case.frames[1].clone()));
+    assert_eq!(case.actor_reads(), 0, "the lane worker did not serve the wave");
+}
+
+/// With the lane token held by a peer, the same batch hands off to the lane
+/// inbox with no timed wait and the lane worker completes it.
+#[test]
+fn get_many_hands_off_to_the_lane_when_the_token_is_busy() {
+    let case = Case::new(2);
+    let parked = case.reads.bench_park_live_lane(0);
+    case.reads
+        .bench_install_owner_local(&case.fixture.node, case.positions[0]);
+    let lane = {
+        let lanes = case.reads.lanes[0].read();
+        lanes[0].clone()
+    };
+    let token = loop {
+        if let Some(owner) = CacheOwner::try_acquire(&lane) {
+            break owner;
+        }
+        std::thread::yield_now();
+    };
+    let groups = vec![vec![(0usize, case.positions[0]), (1, case.positions[1])]];
+    let mut batch = ReadBatch::new(
+        &case.reads,
+        vec![None; 2],
+        groups,
+        Instant::now() + case.reads.timeout(),
+    )
+    .unwrap();
+    batch.dispatch(&case.reads).unwrap();
+    assert!(
+        batch.inline_waves.is_empty(),
+        "a held token declines inline and hands the wave to the lane"
+    );
+    drop(token);
+    drop(parked);
+    while !batch.complete() {
+        batch.finish_one().unwrap();
+    }
+    assert_eq!(batch.values[0], Some(case.frames[0].clone()));
+    assert_eq!(batch.values[1], Some(case.frames[1].clone()));
+    assert!(
+        case.actor_reads() >= 1,
+        "the lane worker completed the handed-off wave"
+    );
+}
+
 /// A caller that cannot be admitted parks on admission progress with the read
 /// deadline as its bound, and reports a typed timeout rather than waiting.
 #[test]

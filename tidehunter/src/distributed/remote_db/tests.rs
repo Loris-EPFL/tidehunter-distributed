@@ -168,6 +168,7 @@ fn read_lanes_default_to_parallelism_and_validate_bounds() {
     // An explicit count wins over the automatic per-owner share. The allowance
     // covers every lane so that this test covers the count bounds only.
     config.read_memory_allowance_bytes = usize::MAX;
+    config.read_pins_per_lane = 1;
     for lanes in [1, 1024] {
         config.read_lanes = Some(lanes);
         assert_eq!(
@@ -358,13 +359,16 @@ fn read_lane_memory_charge_refuses_an_oversized_lane_count() {
     config.live_nvme.max_inflight_bytes = 4 * 1024 * 1024;
     config.read_lanes = Some(2);
     let owners = config.endpoints.len();
-    let grants = crate::distributed::tcp::live_read::LIVE_READ_CACHE_CAPACITY;
-    let lane_bytes = grants * config.live_nvme.max_inflight_bytes;
+    let grant_meta = crate::distributed::tcp::live_read::LIVE_READ_GRANT_METADATA_BYTES;
+    let pin_meta = crate::distributed::tcp::live_read::LIVE_READ_PIN_METADATA_BYTES;
+    let meta = config.read_grants_per_lane * grant_meta
+        + config.read_pins_per_lane * pin_meta;
+    let lane_bytes = config.live_nvme.max_inflight_bytes + meta;
     let need = 2 * owners * lane_bytes + config.max_pending_read_bytes;
     config.read_memory_allowance_bytes = need;
     assert!(
         config.validate().is_ok(),
-        "the exact grant-cache charge fits the allowance"
+        "the exact shared-ring and metadata charge fits the allowance"
     );
     config.read_memory_allowance_bytes = need - 1;
     let error = config
@@ -380,9 +384,7 @@ fn read_lane_memory_charge_refuses_an_oversized_lane_count() {
         "{error}"
     );
     assert!(
-        error.contains(&format!(
-            "x {grants} grants per lane x 4194304 bytes per ring x 1 rings per grant"
-        )),
+        error.contains("x 1 shared rings per lane x 4194304 bytes per ring"),
         "{error}"
     );
     config.read_lanes = Some(8);
@@ -395,10 +397,12 @@ fn read_lane_memory_charge_refuses_an_oversized_lane_count() {
         error.contains(&format!("8 lanes per owner x {owners} owners")),
         "{error}"
     );
-    // A poll queue adds a second ring per grant, so the same lanes need twice.
+    // A poll queue adds the dedicated inline ring, so the same lanes need
+    // one more ring per lane.
     config.read_lanes = Some(2);
     config.live_nvme.queue_geometry.poll_queues = 2;
-    let polled_need = 4 * owners * lane_bytes + config.max_pending_read_bytes;
+    let polled_lane = 2 * config.live_nvme.max_inflight_bytes + meta;
+    let polled_need = 2 * owners * polled_lane + config.max_pending_read_bytes;
     config.read_memory_allowance_bytes = polled_need;
     assert!(
         config.validate().is_ok(),
@@ -409,7 +413,7 @@ fn read_lane_memory_charge_refuses_an_oversized_lane_count() {
         .validate()
         .expect_err("a polled grant set must charge both rings")
         .to_string();
-    assert!(error.contains("x 2 rings per grant"), "{error}");
+    assert!(error.contains("x 2 shared rings per lane"), "{error}");
 }
 
 #[test]
@@ -425,21 +429,22 @@ fn campaign_lanes8_five_owner_cell_fits_its_planned_allowance() {
     config.read_lanes = Some(8);
     let planned = 5 * 1024 * 1024 * 1024_u64 + 64 * 1024 * 1024;
     assert_eq!(config.endpoints.len(), 5, "the perf cell has five owners");
-    assert_eq!(
-        planned,
-        (8 * 5 * crate::distributed::tcp::live_read::LIVE_READ_CACHE_CAPACITY * 16 * 1024 * 1024
-            + 64 * 1024 * 1024) as u64,
-        "the planned budget is the whole grant-cache charge"
+    let need = (8 * 5 * config.read_lane_bytes() + config.max_pending_read_bytes) as u64;
+    assert!(
+        need < planned,
+        "shared rings make the reviewed cell fit well inside its planned allowance"
     );
     config.read_memory_allowance_bytes = planned as usize;
     assert!(
         config.validate().is_ok(),
         "the reviewed lanes8 cell opens at its planned allowance"
     );
-    config.read_memory_allowance_bytes = planned as usize - 1;
+    config.read_memory_allowance_bytes = need as usize;
+    assert!(config.validate().is_ok(), "the exact shared-ring charge opens");
+    config.read_memory_allowance_bytes = need as usize - 1;
     assert!(
         config.validate().is_err(),
-        "one byte below the plan must refuse the cell"
+        "one byte below the shared-ring charge must refuse the cell"
     );
 }
 
@@ -465,8 +470,11 @@ fn open_refuses_an_oversized_lane_count_before_authority_mutation() {
         server_name: "lane-budget".into(),
     });
     let shape = KeyShape::new_single(4, 1, crate::key_shape::KeyType::uniform(1));
-    // 1024 lanes of eight 4 MiB rings need 32 GiB, above the 512 MiB default.
+    // 1024 lanes of one shared ring need well above the 512 MiB default;
+    // one pin per lane keeps the owner pin cap satisfied so the memory
+    // validation is what refuses this configuration.
     config.read_lanes = Some(1024);
+    config.read_pins_per_lane = 1;
     let Err(error) = RemoteDatabase::open(&path, &shape, config, recovery_metrics()) else {
         panic!("an oversized lane count opened the database");
     };

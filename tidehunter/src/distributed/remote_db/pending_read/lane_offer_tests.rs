@@ -53,6 +53,7 @@ fn request(state: &Arc<State>, lane: usize, slot: usize) -> Request {
         _lane_credit: LaneCredit {
             outstanding: Arc::new(AtomicUsize::new(0)),
             work: None,
+            inline: false,
         },
     }
 }

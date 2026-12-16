@@ -10,6 +10,7 @@ use super::live_storage::FILES_PER_SUBSYSTEM;
 use crate::distributed::tcp::checkpoint::RetirementResult;
 use std::collections::{HashMap, VecDeque};
 use std::io;
+use std::os::fd::{AsRawFd, OwnedFd, RawFd};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
@@ -305,6 +306,10 @@ pub struct LiveControllerPool {
     max_pending: usize,
     state: Mutex<State>,
     changed: Condvar,
+    /// Capacity waiter wake: a read lane whose connect found the pool full
+    /// polls this eventfd instead of a retry timer, and the releasing side
+    /// writes it whenever a controller slot opens or closes.
+    wake: OwnedFd,
     #[cfg(any(test, feature = "test-utils"))]
     local_targets: Mutex<HashMap<LocalTargetKey, std::path::PathBuf>>,
     /// Test only: the next connects report a controller the kernel stopped,
@@ -434,6 +439,7 @@ impl LiveControllerPool {
                 parked_waiters: 0,
             }),
             changed: Condvar::new(),
+            wake: crate::distributed::sys::eventfd()?,
             #[cfg(any(test, feature = "test-utils"))]
             local_targets: Mutex::new(HashMap::new()),
             #[cfg(test)]
@@ -443,6 +449,29 @@ impl LiveControllerPool {
             #[cfg(test)]
             lost_connect_injections: std::sync::atomic::AtomicU32::new(0),
         })
+    }
+
+    /// Wake a read lane waiting for controller pool capacity.
+    ///
+    /// Called whenever a controller slot changes state: a connect completes or
+    /// fails, a controller is evicted or closed, or a read grant releases its
+    /// lease. A saturated eventfd already reads as ready, so a failed write
+    /// means notification is pending and is ignored.
+    pub(crate) fn wake_waiters(&self) {
+        let one = 1u64;
+        // SAFETY: the descriptor is a live eventfd owned by `self`, and the
+        // buffer is eight readable bytes.
+        let _ = unsafe { libc::write(self.wake.as_raw_fd(), (&raw const one).cast(), 8) };
+    }
+
+    /// The readiness descriptor a read lane polls while it waits for capacity.
+    pub(crate) fn wake_fd(&self) -> RawFd {
+        self.wake.as_raw_fd()
+    }
+
+    fn notify_changed(&self) {
+        self.changed.notify_all();
+        self.wake_waiters();
     }
 
     /// Poison cleanup on a bounded setup/lane worker, never an I/O reactor.
@@ -621,7 +650,7 @@ impl LiveControllerPool {
                 },
             );
         }
-        self.changed.notify_all();
+        self.notify_changed();
         drop(state);
         if result.is_ok() || remaining_lost {
             Ok(())
@@ -729,7 +758,7 @@ impl LiveControllerPool {
         }
     }
 
-    #[cfg(any(test, feature = "test-utils"))]
+    #[cfg(test)]
     pub(crate) fn register_local_target(
         &self,
         target: &LiveConnectTarget,
@@ -842,6 +871,7 @@ impl LiveControllerPool {
     /// `get_or_connect` that also reports the blocking connect and eviction
     /// durations. The pool lock is held only for map operations: a controller
     /// connect or delete never runs under it.
+    #[cfg(test)]
     pub(crate) fn acquire(
         &self,
         target: &LiveConnectTarget,
@@ -1068,7 +1098,7 @@ impl LiveControllerPool {
                         usable: true,
                     },
                 );
-                self.changed.notify_all();
+                self.notify_changed();
                 timings.connect = Some(connect_time);
                 Ok((lease, LivePoolAcquisition::Connected, timings))
             }
@@ -1091,7 +1121,7 @@ impl LiveControllerPool {
                                 .map_err(|_| invalid("controller pool poisoned"))?
                                 .entries
                                 .remove(&key);
-                            self.changed.notify_all();
+                            self.notify_changed();
                             return Err(error);
                         }
                         Ok(true) => QuarantineCause::Completed,
@@ -1099,7 +1129,7 @@ impl LiveControllerPool {
                     }
                 };
                 state.entries.insert(key, Entry::Quarantined(cause));
-                self.changed.notify_all();
+                self.notify_changed();
                 Err(error)
             }
         }
@@ -1161,7 +1191,7 @@ impl LiveControllerPool {
                 },
             );
         }
-        self.changed.notify_all();
+        self.notify_changed();
         Ok((state, result))
     }
     /// Test barrier: block until `count` park events happened on a `Pending` or `Closing`
