@@ -25,6 +25,8 @@ fn a_latched_cut_stamps_the_value_bytes_captured_at_the_pin() {
     let slots = &fixture.cuts;
     let loader = fixture.table.loader();
 
+    slots.set_applied(version(7));
+    slots.set_durable(version(7));
     slots.add_bytes(1_000);
     let latch = slots.pin_cut(version(7));
     slots.add_bytes(500);
@@ -33,12 +35,22 @@ fn a_latched_cut_stamps_the_value_bytes_captured_at_the_pin() {
         1_000,
         "a cut clamped by a held latch must carry its pin-time byte position",
     );
+    assert_eq!(
+        loader.last_processed_with_bytes(),
+        (version(7), 1_000),
+        "the composed frontier and its pin bytes are one consistent snapshot",
+    );
 
     drop(latch);
     assert_eq!(
         loader.flushed_at_bytes(version(7)),
         1_500,
         "with no latch holding the cut, the live byte counter is used",
+    );
+    assert_eq!(
+        loader.last_processed_with_bytes(),
+        (version(7), 1_500),
+        "without a latch the composed frontier carries the live counter",
     );
 }
 

@@ -445,3 +445,35 @@ fn a_paused_writer_never_yields_a_torn_cut() {
         );
     }
 }
+
+#[test]
+fn combined_frontier_and_pin_bytes_are_one_consistent_snapshot() {
+    let cuts = CutSources::new(1, DurabilityTier::Native);
+    cuts.add_bytes(1_000);
+    cuts.set_applied(v(1, 8));
+    cuts.set_durable(v(1, 5));
+
+    let low = cuts.pin_cut(v(1, 3));
+    cuts.add_bytes(500);
+    assert_eq!(
+        cuts.last_processed_with_bytes(),
+        (v(1, 3), 1_000),
+        "a latch-clamped composed cut keeps its pin-time byte position",
+    );
+
+    drop(low);
+    assert_eq!(
+        cuts.last_processed_with_bytes(),
+        (v(1, 5), 1_500),
+        "with no lower latch the durable cut composes and bytes are the live counter",
+    );
+
+    let high = cuts.pin_cut(v(1, 9));
+    cuts.add_bytes(100);
+    assert_eq!(
+        cuts.last_processed_with_bytes(),
+        (v(1, 5), 1_600),
+        "a latch above durable does not supply bytes when durable clamps the cut",
+    );
+    drop(high);
+}

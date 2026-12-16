@@ -405,6 +405,13 @@ impl CutSources {
 
     /// Pins a cut for a read view (plan invariant I6), recording the published
     /// value-byte position at the pin for cadence stamping.
+    ///
+    /// Approximation (I2b): a version cut has no intrinsic byte position, so
+    /// the recorded counter is the live published bytes at pin time. It can
+    /// include bytes published above the pinned cut while durable/applied
+    /// lags; that over-stamp is bounded by the publication/durable lag at pin
+    /// time (at Sui's settings about a fragment window plus the in-flight
+    /// pending window) and is accounted for in the resident-memory bound.
     pub(crate) fn pin_cut(&self, cut: BatchVersion) -> CutLatch {
         self.latches.pin(cut, self.bytes.get())
     }
@@ -428,6 +435,33 @@ impl CutSources {
     /// The lowest held cut and its pin-time value-byte position.
     pub(crate) fn lowest_held_with_bytes(&self) -> Option<(BatchVersion, u64)> {
         self.latches.min_held_with_bytes()
+    }
+
+    /// Cold combined read of the flush frontier and the value-byte position to
+    /// stamp with it: `min(durable, applied, lowest held latch)` and, when that
+    /// cut is the held latch, the byte counter captured when the latch was
+    /// pinned. One consistent latch snapshot; hot `last_processed()` stays
+    /// lock-free.
+    ///
+    /// Approximation (I2b): a version cut has no intrinsic byte position. A
+    /// latch's pin byte count is the published counter at pin time, so it can
+    /// include published bytes above the cut while a durable/publication cut
+    /// lags; when no latch clamps the composed cut the live counter is used.
+    /// The over-stamp is bounded by the publication/durable lag at pin time
+    /// and must be included in the resident-memory bound.
+    pub(crate) fn last_processed_with_bytes(&self) -> (BatchVersion, u64) {
+        let durable = self.durable();
+        let applied = self.applied();
+        // Match the Dekker ordering of `CutLatches::min_held`/`publish_min`:
+        // the latch read below must not be reordered before the front loads.
+        std::sync::atomic::fence(Ordering::SeqCst);
+        let held = self.latches.min_held_with_bytes();
+        let cut = compose_last_processed(durable, applied, held.map(|(cut, _)| cut));
+        let bytes = match held {
+            Some((held_cut, held_bytes)) if held_cut == cut => held_bytes,
+            _ => self.bytes.get(),
+        };
+        (cut, bytes)
     }
 
     pub(crate) fn bytes(&self) -> u64 {
@@ -751,6 +785,10 @@ impl Loader for HybridLoader {
             self.cuts.applied(),
             self.cuts.lowest_held(),
         )
+    }
+
+    fn last_processed_with_bytes(&self) -> (BatchVersion, u64) {
+        self.cuts.last_processed_with_bytes()
     }
 
     fn current(&self) -> BatchVersion {
