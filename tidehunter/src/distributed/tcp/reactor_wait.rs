@@ -290,6 +290,43 @@ impl Client {
         Ok(Some(woke))
     }
 
+    /// Park until the pending correlated session exchange's reply or `wake_fd`
+    /// becomes readable, bounded only by that exchange's existing deadline.
+    /// `Ok(false)` means the session is not quiet (buffered output or a
+    /// transport without a wait fd), so the caller must progress instead of
+    /// parking.
+    pub(crate) fn wait_session_reply_or_wake(
+        &mut self,
+        wake_fd: std::os::fd::RawFd,
+    ) -> Result<bool, TcpError> {
+        let deadline = match (self.reactor.control, self.reactor.position) {
+            (Some((_, left)), Some((_, right))) => left.min(right),
+            (Some((_, deadline)), None) | (None, Some((_, deadline))) => deadline,
+            (None, None) => return Ok(false),
+        };
+        if !self.stream.wait_quiet() {
+            return Ok(false);
+        }
+        let mut set = WaitSet::new(deadline);
+        let transport = match self.stream.add_transport(&mut set) {
+            Ok(transport) => transport,
+            Err(error) if error.is_wait_unavailable() => return Ok(false),
+            Err(error) => return Err(error),
+        };
+        if !transport {
+            return Ok(false);
+        }
+        set.wake_fd(wake_fd).map_err(TcpError::wait_unavailable)?;
+        match set.wait().map_err(TcpError::wait_unavailable)? {
+            Woke::Transport => self.stream.check_control_peer(true)?,
+            Woke::Completion => {
+                crate::distributed::sys::consume_eventfd(wake_fd).map_err(TcpError::component)?;
+            }
+            Woke::Stop | Woke::Deadline | Woke::Spurious => {}
+        }
+        Ok(true)
+    }
+
     /// Test hook: instrument this client's progress-lane waits.
     #[cfg(test)]
     pub(in crate::distributed::tcp) fn instrument_progress_wait(

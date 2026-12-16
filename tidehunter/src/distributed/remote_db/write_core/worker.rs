@@ -112,6 +112,7 @@ impl ClientWorker {
         let worker_client = Arc::clone(&client);
         let queue = Arc::new(OwnerQueue::new(policy.max_pending_batches));
         let (sender, receiver) = OwnerSender::channel(queue_capacity, Arc::clone(&queue), timeout);
+        sender.set_worker_wake(Arc::clone(&worker_wake));
         let worker_queue = Arc::clone(&queue);
         let accounting = Arc::new(WorkerAccounting::default());
         let worker_accounting = Arc::clone(&accounting);
@@ -124,7 +125,7 @@ impl ClientWorker {
         let thread = thread::Builder::new()
             .name("value-wal-tcp".into())
             .spawn(move || {
-                let _thread_wake = thread_wake;
+                let worker_wake_fd = std::os::fd::AsRawFd::as_raw_fd(&*thread_wake);
                 // The per-stream extent queue belongs to this thread alone (plan
                 // Amendment 14): it reserves on submission and drops extents only
                 // on a cold `DrainTo`, so it needs no lock.
@@ -808,31 +809,24 @@ impl ClientWorker {
                             if !worker_queue.park() && !queue_credit_blocked {
                                 continue;
                             }
-                            drop(client);
-                            if controls.len() == queue_capacity {
-                                // Receive no more controls while local metadata
-                                // is full, but keep the 1 ms cadence: no reply
-                                // wakes this thread, and this thread alone
-                                // drives and harvests the adoption and its
-                                // deadline.
-                                receiver.park_full_timeout(Duration::from_millis(1));
-                                worker_queue.unpark();
-                                continue;
-                            }
-                            if disconnected || queued.len() + controls.len() >= queue_capacity {
-                                // Keep the bounded FIFO intact while a command
-                                // waits for the adoption slot, without a CQ spin.
-                                thread::park_timeout(Duration::from_millis(1));
-                                worker_queue.unpark();
-                                continue;
-                            }
-                            match receiver.recv_timeout(Duration::from_millis(1)) {
-                                Ok(ordered) if matches!(ordered.command, Command::QueueReady) => {}
-                                Ok(ordered) => controls.push_back(ordered),
-                                Err(mpsc::RecvTimeoutError::Timeout) => {}
-                                Err(mpsc::RecvTimeoutError::Disconnected) => disconnected = true,
-                            }
+                            // The control exchange reply, a READY handoff, a
+                            // command, or shutdown signals the readiness wait;
+                            // the exchange's own deadline bounds a lost peer.
+                            let waited =
+                                client.wait_session_reply_or_wake(worker_wake_fd);
                             worker_queue.unpark();
+                            if let Err(error) = waited {
+                                client.record_live_write_error();
+                                record_first_failure(
+                                    &first_failure,
+                                    Some(partition),
+                                    first_unresolved_leased(&client, None),
+                                    "leased_adoption_wait",
+                                    &error,
+                                );
+                                failure.store(true, std::sync::atomic::Ordering::Release);
+                                break;
+                            }
                             continue;
                         }
                     }

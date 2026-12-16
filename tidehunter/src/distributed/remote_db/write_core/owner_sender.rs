@@ -1,7 +1,8 @@
 use super::super::{Command, LocalDbError};
 use super::owner_queue::OwnerQueue;
 use parking_lot::{Condvar, Mutex};
-use std::sync::{Arc, OnceLock, mpsc};
+use std::os::fd::OwnedFd;
+use std::sync::{Arc, OnceLock, Weak, mpsc};
 use std::thread::{self, Thread};
 use std::time::{Duration, Instant};
 
@@ -38,6 +39,7 @@ pub(in crate::distributed::remote_db) struct OwnerSender {
     capacity: Arc<Capacity>,
     timeout: Duration,
     worker: OnceLock<Thread>,
+    wake: OnceLock<Weak<OwnedFd>>,
     #[cfg(test)]
     waiting: Mutex<Option<mpsc::SyncSender<()>>>,
 }
@@ -62,6 +64,7 @@ impl OwnerSender {
                 capacity: Arc::clone(&capacity),
                 timeout,
                 worker: OnceLock::new(),
+                wake: OnceLock::new(),
                 #[cfg(test)]
                 waiting: Mutex::new(None),
             },
@@ -78,6 +81,12 @@ impl OwnerSender {
         self.worker.get().cloned()
     }
 
+    /// The owner worker's eventfd, signaled when this sender closes so a
+    /// worker parked in a readiness wait wakes without a timer.
+    pub fn set_worker_wake(&self, wake: Arc<OwnedFd>) {
+        let _ = self.wake.set(Arc::downgrade(&wake));
+    }
+
     pub fn close(&self) {
         let sender = self.sender.lock().take();
         drop(sender);
@@ -88,6 +97,9 @@ impl OwnerSender {
         }
         if let Some(worker) = self.worker.get() {
             worker.unpark();
+        }
+        if let Some(wake) = self.wake.get().and_then(Weak::upgrade) {
+            let _ = super::super::signal_worker_wake(&wake);
         }
     }
 
@@ -177,13 +189,6 @@ impl OwnerReceiver {
         thread::park();
     }
 
-    /// `park_full` for a worker that must still drive a pending leased
-    /// adoption and its deadline: wake after `timeout` at the latest.
-    pub fn park_full_timeout(&self, timeout: Duration) {
-        self.note_full_park();
-        thread::park_timeout(timeout);
-    }
-
     fn note_full_park(&self) {
         #[cfg(test)]
         if let Some(entered) = self.capacity.full_park.lock().take() {
@@ -233,18 +238,6 @@ impl OwnerReceiver {
 
     pub fn recv(&self) -> Result<OrderedCommand, mpsc::RecvError> {
         let result = self.receiver.recv();
-        if result.is_ok() {
-            self.notify_capacity();
-        }
-        result
-    }
-
-    /// Only the leased worker loop waits with a deadline on the control channel.
-    pub fn recv_timeout(
-        &self,
-        timeout: Duration,
-    ) -> Result<OrderedCommand, mpsc::RecvTimeoutError> {
-        let result = self.receiver.recv_timeout(timeout);
         if result.is_ok() {
             self.notify_capacity();
         }

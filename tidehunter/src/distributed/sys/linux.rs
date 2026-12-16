@@ -47,6 +47,27 @@ pub(crate) fn eventfd() -> io::Result<OwnedFd> {
     Ok(unsafe { OwnedFd::from_raw_fd(fd) })
 }
 
+/// Drain one readable eventfd counter without blocking. A missing signal
+/// (`WouldBlock`) is not an error; the caller has already observed readiness
+/// or is clearing a stale wake.
+pub(crate) fn consume_eventfd(fd: RawFd) -> io::Result<()> {
+    let mut value = 0u64;
+    // SAFETY: value is writable for eight bytes and fd is the caller's open
+    // eventfd, kept open for the duration of this call.
+    let read = unsafe { libc::read(fd, (&mut value as *mut u64).cast(), 8) };
+    if read < 0 {
+        let error = io::Error::last_os_error();
+        if matches!(
+            error.kind(),
+            io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
+        ) {
+            return Ok(());
+        }
+        return Err(error);
+    }
+    Ok(())
+}
+
 /// Wait until `fd` reports `POLLIN`, or `timeout` elapses.
 ///
 /// `Ok(true)` means `POLLIN` was reported and the wake counter can be read;
