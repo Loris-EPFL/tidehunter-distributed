@@ -401,6 +401,33 @@ async fn value_cache_option_is_admitted_recorded_and_bounded() {
     assert!(error.to_string().contains("value_cache_size"), "{error}");
 }
 
+/// Cap for background WAL mapping to settle before the residency sample.
+#[cfg(all(target_os = "linux", feature = "test-utils"))]
+const RESIDENCY_SETTLE_DEADLINE: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// Background WAL mapping can extend registered files after a write. Wait for
+/// two consecutive samples to agree, so the non-destructive assertion does not
+/// race the mapper.
+#[cfg(all(target_os = "linux", feature = "test-utils"))]
+async fn stable_read_observation(
+    backend: &NativeBackend,
+) -> (serde_json::Value, serde_json::Value) {
+    let deadline = std::time::Instant::now() + RESIDENCY_SETTLE_DEADLINE;
+    loop {
+        let first = backend.read_observation().unwrap();
+        let second = backend.read_observation().unwrap();
+        if first["file_bytes"] == second["file_bytes"] && first["wal_files"] == second["wal_files"]
+        {
+            return (first, second);
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "native WAL inventory did not settle: {first} then {second}"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+}
+
 #[cfg(all(target_os = "linux", feature = "test-utils"))]
 #[tokio::test]
 async fn read_observation_reports_the_page_cache_residency_of_the_open_wal() {
@@ -421,7 +448,7 @@ async fn read_observation_reports_the_page_cache_residency_of_the_open_wal() {
         )
         .await
         .unwrap();
-    let observation = backend.read_observation().unwrap();
+    let (observation, again) = stable_read_observation(&backend).await;
     assert_eq!(observation["available"], true);
     assert_eq!(observation["backend"], "native");
     let files = observation["wal_files"].as_u64().unwrap();
@@ -447,7 +474,6 @@ async fn read_observation_reports_the_page_cache_residency_of_the_open_wal() {
     assert_eq!(shard["resident_bytes"], resident);
     assert!(observation["process"]["read_bytes"].as_u64().is_some());
     // Observation is non-destructive: a second sample sees the same file bytes.
-    let again = backend.read_observation().unwrap();
     assert_eq!(again["file_bytes"], observation["file_bytes"]);
     assert_eq!(again["wal_files"], observation["wal_files"]);
     backend.shutdown().await.unwrap();

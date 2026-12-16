@@ -7,6 +7,7 @@ import sys
 import tempfile
 import tomllib
 import unittest
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / ".github/scripts"))
@@ -240,6 +241,24 @@ class BaselineParsingTests(RatchetFixture):
         self.baseline.write_text("a.rs\n")
         with self.assertRaisesRegex(RuntimeError, "malformed baseline line 'a.rs'"):
             checks.read_baseline(self.baseline, 1)
+
+
+class RunnerTests(unittest.TestCase):
+    def test_failing_shard_fails_the_check(self):
+        with mock.patch.object(checks, "run_shard", return_value=101):
+            with self.assertRaisesRegex(RuntimeError, "shard 1/4 of -p tidehunter failed with exit code 101"):
+                checks.cargo_test({}, ("-p", "tidehunter"), (1, 4))
+
+    def test_missing_outcome_fails_the_check(self):
+        with mock.patch.object(checks, "run_shard",
+                               side_effect=RuntimeError("shard 1/4 has no outcome for 1 selected tests")):
+            with self.assertRaisesRegex(RuntimeError, "no outcome"):
+                checks.cargo_test({}, ("-p", "tidehunter"), (1, 4))
+
+    def test_passing_shard_passes(self):
+        with mock.patch.object(checks, "run_shard", return_value=0) as run_shard:
+            self.assertEqual(checks.cargo_test({}, ("-p", "tidehunter"), (1, 4)), "")
+        run_shard.assert_called_once()
 
 
 class ProfileTests(unittest.TestCase):

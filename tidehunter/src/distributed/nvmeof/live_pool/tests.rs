@@ -324,6 +324,67 @@ fn idle_requires_released_lease_and_local_namespace_fd() {
     assert!(idle(&lease));
 }
 
+impl LiveControllerPool {
+    /// Test only: seed a Ready lease whose resolver names the deleted test
+    /// controller and which has no local-fixture sibling shortcut. Resolving
+    /// another member of the subsystem then reports the controller lost while
+    /// the lease itself can still read live at eviction.
+    pub(crate) fn cache_resolver_lease_for_test(
+        &self,
+        target: &LiveConnectTarget,
+        host_nqn: &str,
+        host_id: [u8; 16],
+        path: &std::path::Path,
+    ) -> io::Result<()> {
+        let parent = path
+            .parent()
+            .ok_or_else(|| invalid("fixture path has no parent"))?;
+        let controller = LiveController::deleted_for_test(&self.registry, parent, target)?;
+        let lease = Arc::new(LiveControllerLease {
+            binding: LiveNamespaceBinding {
+                namespace_path: path.to_owned(),
+                transport: target.transport,
+                nqn: target.nqn.clone(),
+                uuid: target.uuid,
+                nsid: target.nsid,
+                bytes: target.bytes,
+                block_size: target.block_size,
+                access: LiveNamespaceAccess::ReadShared,
+            },
+            pin: Arc::new(()),
+            instance: 0,
+            resolver: controller.resolver(),
+            namespaces: Mutex::new(HashMap::new()),
+            local_fixture: false,
+            local_targets: None,
+            controller_lost_override: std::sync::atomic::AtomicU8::new(0),
+        });
+        let mut identity = Identity {
+            target: target.clone(),
+            host_nqn: host_nqn.to_owned(),
+            host_id,
+            access: LiveNamespaceAccess::ReadWrite,
+            file: None,
+        };
+        identity.target.nsid = 0;
+        identity.target.uuid = [0; 16];
+        self.state
+            .lock()
+            .map_err(|_| invalid("controller pool poisoned"))?
+            .entries
+            .insert(
+                target.nqn.clone(),
+                Entry::Ready {
+                    identity,
+                    lease,
+                    controller,
+                    usable: true,
+                },
+            );
+        Ok(())
+    }
+}
+
 fn ready_idle(pool: &LiveControllerPool, dir: &std::path::Path, nqn: &str) -> LiveConnectTarget {
     let target = LiveConnectTarget {
         nqn: nqn.into(),

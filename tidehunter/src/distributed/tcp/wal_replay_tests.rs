@@ -799,7 +799,7 @@ fn replay_retry_retires_the_failed_lease_that_reads_live_again() {
     seed_target.nsid += 1;
     source
         .pool
-        .cache_local_shared_namespace(
+        .cache_resolver_lease_for_test(
             &seed_target,
             &source.live_config.host_nqn,
             source.live_config.host_id,

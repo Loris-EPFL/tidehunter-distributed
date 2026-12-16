@@ -1463,7 +1463,12 @@ impl Client {
                 through
             };
             for slot in self.live_leased.slots.iter_mut() {
-                if slot.start >= start && slot.end <= frontier {
+                // A skip marker carries no frame bytes and sits exactly at
+                // `written_end`, so the range test matches it at equality. A
+                // kept queue still owes its own CQE; settling it would release
+                // the slot before its completion arrives.
+                if slot.start >= start && slot.end <= frontier && (complete || slot.frame_len != 0)
+                {
                     slot.completed = true;
                 }
             }
