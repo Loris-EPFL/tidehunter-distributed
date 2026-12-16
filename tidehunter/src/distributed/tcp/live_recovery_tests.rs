@@ -1,9 +1,12 @@
 //! Frame checks of one live recovery page.
 
-use super::exact_frame_payload;
+use super::{RecoveryControl, exact_frame_payload, wave_done};
 use crate::crc::CrcFrame;
 use crate::distributed::nvmeof::live_namespace::retryable_lost_read;
+use crate::distributed::tcp::TcpError;
 use std::io;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 #[test]
 fn recovery_rejects_corrupt_or_nonexact_inner_frames() {
@@ -79,4 +82,50 @@ fn recovery_retries_a_lost_controller_but_never_a_live_read_verdict() {
             "an unclassified errno stays fatal even after a loss: {other}"
         );
     }
+}
+
+#[test]
+fn wave_done_extends_expired_deadline_and_cancellation_returns_first_failure() {
+    let control = Arc::new(RecoveryControl::new(Duration::from_millis(100)));
+    {
+        let mut state = control.state.lock();
+        state.deadline = Instant::now() - Duration::from_millis(1);
+    }
+    let expired = control.deadline();
+    let peer = Arc::clone(&control);
+    let refreshed =
+        wave_done(control.as_ref()).expect("a completed healthy wave extends the shared deadline");
+    assert!(
+        refreshed > expired,
+        "wave completion must refresh an expired deadline: expired {expired:?}, refreshed {refreshed:?}"
+    );
+    assert_eq!(
+        peer.deadline(),
+        refreshed,
+        "a peer's wave completion must be visible through the shared control"
+    );
+
+    let cancelled = RecoveryControl::new(Duration::from_secs(1));
+    let first = TcpError::with_kind(
+        io::ErrorKind::ConnectionAborted,
+        "first producer lost its controller",
+    );
+    cancelled.cancel_with(&first);
+    let before = cancelled.deadline();
+    let error = wave_done(&cancelled).expect_err("a cancelled wave must fail");
+    assert_eq!(
+        error.kind(),
+        io::ErrorKind::ConnectionAborted,
+        "wave_done must return the stored primary failure: {error}"
+    );
+    assert_eq!(
+        error.to_string(),
+        "first producer lost its controller",
+        "wave_done must preserve the first failure message"
+    );
+    assert_eq!(
+        cancelled.deadline(),
+        before,
+        "a cancelled wave must not extend the shared deadline"
+    );
 }

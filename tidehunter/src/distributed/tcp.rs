@@ -63,6 +63,7 @@ pub(crate) use reactor::HostClient;
 mod live_control;
 pub(super) mod live_read;
 mod live_recovery;
+pub(crate) use live_recovery::RecoveryControl;
 mod relocation_scan;
 pub use diagnostics::{ConnectionProfile, PollingProfile, SocketProfile, WorkProfile};
 pub use live_control::{LiveRecoveryEntry, LiveRecoveryPage};
@@ -458,6 +459,14 @@ impl TcpError {
             kind,
             wait_unavailable: false,
             owner_failed: false,
+        }
+    }
+    pub(crate) fn duplicate(&self) -> Self {
+        Self {
+            message: self.message.clone(),
+            kind: self.kind,
+            wait_unavailable: self.wait_unavailable,
+            owner_failed: self.owner_failed,
         }
     }
     fn component(error: impl fmt::Display) -> Self {

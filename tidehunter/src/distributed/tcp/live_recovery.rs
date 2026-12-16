@@ -22,6 +22,98 @@ use std::time::{Duration, Instant};
 /// the sysfs probe proved lost was retired.
 const RECOVERY_PAGE_ATTEMPTS: u32 = 2;
 
+/// One replay run's shared connect/read deadline and cancellation.
+///
+/// All retained-stream producers share one control. A page read uses the
+/// current shared deadline for every binding instead of re-arming the full
+/// connect timeout per binding; a successful page or completed recovery wave
+/// extends the deadline for the next step, while a final failure cancels the
+/// other producers so they do not start another blocking wait.
+pub(crate) struct RecoveryControl {
+    timeout: Duration,
+    state: parking_lot::Mutex<RecoveryState>,
+}
+
+struct RecoveryState {
+    deadline: Instant,
+    cancelled: bool,
+    first_error: Option<TcpError>,
+}
+
+impl RecoveryControl {
+    pub(crate) fn new(timeout: Duration) -> Self {
+        let timeout = timeout.max(Duration::from_millis(1));
+        Self {
+            timeout,
+            state: parking_lot::Mutex::new(RecoveryState {
+                deadline: Instant::now() + timeout,
+                cancelled: false,
+                first_error: None,
+            }),
+        }
+    }
+
+    pub(crate) fn deadline(&self) -> Instant {
+        self.state.lock().deadline
+    }
+
+    pub(crate) fn cancelled(&self) -> bool {
+        self.state.lock().cancelled
+    }
+
+    pub(crate) fn cancel_with(&self, error: &TcpError) {
+        let mut state = self.state.lock();
+        state.cancelled = true;
+        if state.first_error.is_none() {
+            state.first_error = Some(error.duplicate());
+        }
+    }
+
+    pub(crate) fn progressed(&self) {
+        let mut state = self.state.lock();
+        if !state.cancelled {
+            state.deadline = Instant::now() + self.timeout;
+        }
+    }
+
+    fn failure_for(state: &RecoveryState) -> TcpError {
+        if let Some(error) = &state.first_error {
+            return error.duplicate();
+        }
+        if state.cancelled {
+            TcpError::with_kind(
+                io::ErrorKind::Interrupted,
+                "owner replay cancelled after another stream failed",
+            )
+        } else {
+            TcpError::with_kind(io::ErrorKind::TimedOut, "owner replay deadline expired")
+        }
+    }
+
+    pub(crate) fn failure(&self) -> TcpError {
+        let state = self.state.lock();
+        Self::failure_for(&state)
+    }
+
+    /// Complete one healthy wave under a single state lock: either return the
+    /// stored failure if cancellation won, or extend and return the deadline.
+    fn complete_wave(&self) -> Result<Instant, TcpError> {
+        let mut state = self.state.lock();
+        if state.cancelled {
+            return Err(Self::failure_for(&state));
+        }
+        state.deadline = Instant::now() + self.timeout;
+        Ok(state.deadline)
+    }
+}
+
+/// Complete one healthy recovery wave: extend the shared inactivity deadline
+/// and return the refreshed deadline. A cancelled control returns its stored
+/// primary failure without extending.
+fn wave_done(control: &RecoveryControl) -> Result<Instant, TcpError> {
+    control.complete_wave()
+}
+
 /// One failed page read. `retryable` marks the only class a second read may
 /// replace; `failed_lease` is the exact lease the attempt used, so the retry
 /// retires that object instead of letting the pool reuse it.
@@ -92,6 +184,32 @@ impl Client {
         limit: usize,
         require_end: u64,
     ) -> Result<RecoveryPage, TcpError> {
+        let timeout = self
+            .live_config
+            .as_ref()
+            .map_or(Duration::from_secs(30), |config| {
+                Duration::from_millis(config.connect_timeout_ms)
+            });
+        let control = RecoveryControl::new(timeout);
+        self.replay_live_wal_page_controlled(
+            authority_epoch,
+            source_epoch,
+            from,
+            limit,
+            require_end,
+            &control,
+        )
+    }
+
+    pub(crate) fn replay_live_wal_page_controlled(
+        &mut self,
+        authority_epoch: u64,
+        source_epoch: u64,
+        from: u64,
+        limit: usize,
+        require_end: u64,
+        control: &RecoveryControl,
+    ) -> Result<RecoveryPage, TcpError> {
         let cursor = usize::try_from(from)
             .map_err(|_| TcpError::new("replay offset exceeds address space"))?;
         if limit == 0 || limit > 1024 {
@@ -146,7 +264,14 @@ impl Client {
         // against this same owner process.
         let owner_incarnation = Some(self.connected_status().incarnation);
         let mut attempts = 0;
+        let mut last_retryable = None;
         let result = loop {
+            if control.cancelled() {
+                break Err(control.failure());
+            }
+            if Instant::now() >= control.deadline() {
+                break Err(last_retryable.take().unwrap_or_else(|| control.failure()));
+            }
             attempts += 1;
             let adoption = if attempts == 1 {
                 ControllerAdoption::Recovery { owner_incarnation }
@@ -166,13 +291,15 @@ impl Client {
                 &config,
                 &pool,
                 adoption,
+                control,
             ) {
                 Ok(page) => break Ok(page),
                 Err(RecoveryAttemptError {
-                    error: _,
+                    error,
                     retryable: true,
                     failed_lease,
                 }) if attempts < RECOVERY_PAGE_ATTEMPTS => {
+                    last_retryable = Some(error);
                     // The failed attempt released its epoch pin before this
                     // point. Retire the exact lease it used: a liveness probe
                     // can read live again and veto a generic eviction, after
@@ -195,8 +322,12 @@ impl Client {
             }
         };
         match result {
-            Ok(page) => Ok(page),
+            Ok(page) => {
+                control.progressed();
+                Ok(page)
+            }
             Err(error) => {
+                control.cancel_with(&error);
                 self.broken = true;
                 if let Some(counters) = &self.live_counters {
                     counters.record_error();
@@ -222,6 +353,7 @@ impl Client {
         config: &LiveClientConfig,
         pool: &LiveControllerPool,
         adoption: ControllerAdoption,
+        control: &RecoveryControl,
     ) -> Result<RecoveryPage, RecoveryAttemptError> {
         if let Some(counters) = &self.live_counters {
             counters.record_metadata_request();
@@ -248,8 +380,15 @@ impl Client {
             .map_err(RecoveryAttemptError::fatal)?
         };
         let token = page.epoch_pin_token;
-        let read =
-            self.read_live_recovery_records(&page, config, pool, per_batch, source_epoch, adoption);
+        let read = self.read_live_recovery_records(
+            &page,
+            config,
+            pool,
+            per_batch,
+            source_epoch,
+            adoption,
+            control,
+        );
         if let Some(counters) = &self.live_counters {
             counters.record_metadata_request();
         }
@@ -281,6 +420,7 @@ impl Client {
     /// Read every binding of one validated page. Each binding opens through the
     /// attempt's recovery connection and releases its lease before the caller's
     /// page pin.
+    #[allow(clippy::too_many_arguments)]
     fn read_live_recovery_records(
         &mut self,
         page: &LiveRecoveryPage,
@@ -289,6 +429,7 @@ impl Client {
         per_batch: usize,
         source_epoch: u64,
         adoption: ControllerAdoption,
+        control: &RecoveryControl,
     ) -> Result<Vec<(CompleteBatch, DurableBatch)>, RecoveryAttemptError> {
         // The owner stops a page at `max_frame_bytes - 32` of frame bytes, and
         // returns a first group that exceeds that bound whole, so a legitimate
@@ -312,6 +453,9 @@ impl Client {
         let mut batches = Vec::with_capacity(page.entries.len());
         let mut index = 0;
         while index < page.entries.len() {
+            if control.cancelled() || Instant::now() >= control.deadline() {
+                return Err(RecoveryAttemptError::fatal(control.failure()));
+            }
             let first = &page.entries[index];
             let binding = &first.binding;
             let target = LiveConnectTarget {
@@ -342,7 +486,6 @@ impl Client {
                 .map_err(|error| RecoveryAttemptError::io(error, pool, &target.nqn))?;
             }
             let setup = LiveReadTiming::start(&self.live_counters, LiveTimingStage::NamespaceSetup);
-            let deadline = Instant::now() + Duration::from_millis(config.connect_timeout_ms);
             let (lease, acquisition) = pool
                 .acquire_file(
                     &target,
@@ -353,7 +496,7 @@ impl Client {
                     // records against this owner incarnation; a retry always
                     // retires and connects fresh.
                     adoption,
-                    deadline,
+                    control.deadline(),
                     (
                         first.segment.partition,
                         first.segment.epoch,
@@ -363,7 +506,7 @@ impl Client {
                 .map(|(lease, acquisition, _)| (lease, acquisition))
                 .map_err(|error| RecoveryAttemptError::io(error, pool, &target.nqn))?;
             let (namespace, observed) = lease
-                .namespace(target.nsid, target.uuid, access, deadline)
+                .namespace(target.nsid, target.uuid, access, control.deadline())
                 .map_err(|error| {
                     RecoveryAttemptError::io(error, pool, &target.nqn).with_lease(&lease)
                 })?;
@@ -393,7 +536,7 @@ impl Client {
                     },
                 });
             }
-            let mut io = LiveIo::new(
+            let mut io = LiveIo::new_exclusive(
                 namespace,
                 config.max_inflight_requests,
                 config.max_inflight_bytes,
@@ -402,6 +545,9 @@ impl Client {
             .map_err(TcpError::component)
             .map_err(RecoveryAttemptError::fatal)?;
             while index < page.entries.len() && page.entries[index].binding == *binding {
+                if control.cancelled() || Instant::now() >= control.deadline() {
+                    return Err(RecoveryAttemptError::fatal(control.failure()));
+                }
                 let start = index;
                 let mut ranges = Vec::new();
                 let mut charge = 0usize;
@@ -444,10 +590,12 @@ impl Client {
                 }
                 drop(validation);
                 let before = io.stats();
-                let deadline = Instant::now() + Duration::from_millis(config.io_timeout_ms);
-                match io.submit_reads(1, &ranges, deadline).map_err(|error| {
-                    RecoveryAttemptError::live_io(error, pool, &target.nqn).with_lease(&lease)
-                })? {
+                let wave_deadline = Instant::now() + Duration::from_millis(config.io_timeout_ms);
+                match io
+                    .submit_reads(1, &ranges, wave_deadline)
+                    .map_err(|error| {
+                        RecoveryAttemptError::live_io(error, pool, &target.nqn).with_lease(&lease)
+                    })? {
                     LiveSubmitOutcome::Submitted => {}
                     LiveSubmitOutcome::Full => {
                         return Err(RecoveryAttemptError::fatal(TcpError::new(
@@ -457,6 +605,18 @@ impl Client {
                 }
                 let read_io = LiveReadTiming::start(&self.live_counters, LiveTimingStage::ReadIo);
                 let records = loop {
+                    let now = Instant::now();
+                    if control.cancelled() || now >= control.deadline() {
+                        let _ = io.shutdown();
+                        return Err(RecoveryAttemptError::fatal(control.failure()));
+                    }
+                    if now >= wave_deadline {
+                        let _ = io.shutdown();
+                        return Err(RecoveryAttemptError::fatal(TcpError::with_kind(
+                            io::ErrorKind::TimedOut,
+                            "live recovery wave deadline expired",
+                        )));
+                    }
                     let completions = match io.progress() {
                         Ok(completions) => completions,
                         Err(error) => {
@@ -525,12 +685,13 @@ impl Client {
                     batches.push((batch, durable));
                 }
                 drop(validation);
+                wave_done(control).map_err(RecoveryAttemptError::fatal)?;
                 if index < page.entries.len() && page.entries[index].binding == *binding {
                     let setup =
                         LiveReadTiming::start(&self.live_counters, LiveTimingStage::NamespaceSetup);
-                    io = LiveIo::new(
+                    io = LiveIo::new_exclusive(
                         lease
-                            .namespace(target.nsid, target.uuid, access, deadline)
+                            .namespace(target.nsid, target.uuid, access, control.deadline())
                             .map_err(|error| {
                                 RecoveryAttemptError::io(error, pool, &target.nqn)
                                     .with_lease(&lease)

@@ -169,7 +169,9 @@ fn read_lanes_default_to_parallelism_and_validate_bounds() {
     // covers every lane so that this test covers the count bounds only.
     config.read_memory_allowance_bytes = usize::MAX;
     config.read_pins_per_lane = 1;
-    for lanes in [1, 1024] {
+    let pin_budget = crate::distributed::nvmeof::live_storage::LIVE_PIN_CAPACITY
+        - crate::distributed::nvmeof::live_storage::NON_LANE_LIVE_PIN_RESERVE;
+    for lanes in [1, pin_budget] {
         config.read_lanes = Some(lanes);
         assert_eq!(
             config.effective_read_lanes(),
@@ -178,10 +180,58 @@ fn read_lanes_default_to_parallelism_and_validate_bounds() {
         );
         config.validate().unwrap();
     }
+    config.read_lanes = Some(pin_budget + 1);
+    let error = config
+        .validate()
+        .expect_err("a lane count that leaves no non-lane pin reserve must be refused")
+        .to_string();
+    assert!(
+        error.contains("live-pin reserve") && error.contains(&pin_budget.to_string()),
+        "{error}"
+    );
     for lanes in [0, 1025] {
         config.read_lanes = Some(lanes);
         assert!(config.validate().is_err());
     }
+}
+
+#[test]
+fn read_lane_pin_table_leaves_non_lane_reserve_below_owner_cap() {
+    let fixture = Fixture::new();
+    let mut config = fixture.config.clone();
+    config.read_lanes = Some(16);
+    config.read_pins_per_lane = 64;
+    let effective = config.effective_read_pins_per_lane();
+    assert_eq!(
+        effective,
+        (crate::distributed::nvmeof::live_storage::LIVE_PIN_CAPACITY
+            - crate::distributed::nvmeof::live_storage::NON_LANE_LIVE_PIN_RESERVE)
+            / 16,
+        "the default per-lane request is capped by the reserve"
+    );
+    assert_eq!(
+        16 * effective + crate::distributed::nvmeof::live_storage::NON_LANE_LIVE_PIN_RESERVE,
+        crate::distributed::nvmeof::live_storage::LIVE_PIN_CAPACITY,
+        "lane pins plus the explicit reserve fill the owner cap"
+    );
+    config.validate().unwrap();
+    config.read_lanes = Some(
+        crate::distributed::nvmeof::live_storage::LIVE_PIN_CAPACITY
+            - crate::distributed::nvmeof::live_storage::NON_LANE_LIVE_PIN_RESERVE
+            + 1,
+    );
+    config.read_pins_per_lane = 1;
+    let error = config
+        .validate()
+        .expect_err("lanes without one pin each below the reserve must fail")
+        .to_string();
+    assert!(
+        error.contains("owner live-pin cap")
+            && error.contains(
+                &crate::distributed::nvmeof::live_storage::NON_LANE_LIVE_PIN_RESERVE.to_string()
+            ),
+        "{error}"
+    );
 }
 
 #[test]
@@ -472,10 +522,10 @@ fn open_refuses_an_oversized_lane_count_before_authority_mutation() {
         server_name: "lane-budget".into(),
     });
     let shape = KeyShape::new_single(4, 1, crate::key_shape::KeyType::uniform(1));
-    // 1024 lanes of one shared ring need well above the 512 MiB default;
-    // one pin per lane keeps the owner pin cap satisfied so the memory
+    // 900 lanes of one shared ring need well above the 512 MiB default;
+    // one pin per lane stays below the non-lane pin reserve so the memory
     // validation is what refuses this configuration.
-    config.read_lanes = Some(1024);
+    config.read_lanes = Some(900);
     config.read_pins_per_lane = 1;
     let Err(error) = RemoteDatabase::open(&path, &shape, config, recovery_metrics()) else {
         panic!("an oversized lane count opened the database");

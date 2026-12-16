@@ -689,6 +689,7 @@ impl LiveConnectionRegistry {
                 device: m.device,
                 queue: OnceLock::new(),
                 controller_root: self.inner.controller_root.clone(),
+                block_root: PathBuf::from("/sys/class/block"),
                 udev_queue: self.inner.udev_queue.clone(),
                 keep_alive_tmo: self.inner.keep_alive_tmo,
             }),

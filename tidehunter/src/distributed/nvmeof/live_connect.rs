@@ -369,6 +369,8 @@ pub(crate) struct LiveNamespaceResolver {
     queue: OnceLock<(u32, u32)>,
     /// Controller sysfs root; `/sys/class/nvme` in production.
     controller_root: PathBuf,
+    /// Block-device sysfs root; `/sys/class/block` in production.
+    block_root: PathBuf,
     /// systemd-udevd queue path; `/run/udev/queue` in production.
     udev_queue: PathBuf,
     /// The keep-alive the connect requested for this controller.
@@ -660,6 +662,7 @@ impl LiveController {
                 device: metadata.dev(),
                 queue: OnceLock::new(),
                 controller_root: PathBuf::from("/sys/class/nvme"),
+                block_root: PathBuf::from("/sys/class/block"),
                 udev_queue: PathBuf::from("/run/udev/queue"),
                 keep_alive_tmo,
             }),
@@ -806,15 +809,31 @@ impl LiveNamespaceResolver {
         access: LiveNamespaceAccess,
         deadline: Instant,
     ) -> io::Result<LiveNamespaceBinding> {
+        let mut namespace_deadline: Option<(Instant, bool)> = None;
         loop {
             // A leftover controller from a killed process can read live while
             // the kernel still connects its replacement; wait for readiness
             // instead of letting its disk reach the verify and fail fatally.
-            self.wait_live(deadline)?;
+            let live_deadline = namespace_deadline.map_or(deadline, |(window, _)| window);
+            let own_window = namespace_deadline.is_some_and(|(_, own)| own);
+            if let Err(error) = self.wait_live(live_deadline) {
+                if own_window && error.kind() == io::ErrorKind::TimedOut {
+                    return Err(controller_lost_error());
+                }
+                return Err(error);
+            }
+            let (search_deadline, own_window) = *namespace_deadline.get_or_insert_with(|| {
+                let appear = Instant::now() + NAMESPACE_APPEAR_TIMEOUT;
+                if appear < deadline {
+                    (appear, true)
+                } else {
+                    (deadline, false)
+                }
+            });
             let ctrl = std::fs::canonicalize(self.pinned()).map_err(lost_if_vanished)?;
             let mut candidates = Vec::new();
             for OwnedDisk { name, sysfs: p, .. } in
-                owned_visible_disks(Path::new("/sys/class/block"), &ctrl, &self.name)
+                owned_visible_disks(&self.block_root, &ctrl, &self.name)
                     .map_err(lost_if_vanished)?
             {
                 let Some(nsid) = scan_attribute(&p.join("nsid"))? else {
@@ -893,7 +912,27 @@ impl LiveNamespaceResolver {
                 self.verify()?;
                 return Ok(binding);
             }
-            std::thread::sleep(remaining(deadline)?.min(Duration::from_millis(20)));
+            let now = Instant::now();
+            if now >= search_deadline {
+                if own_window {
+                    // The controller is live but the expected namespace did
+                    // not appear within the bounded scan window. Treat it as
+                    // a lost controller so recovery reconnects once instead
+                    // of spending the whole connect deadline on an absent
+                    // block device.
+                    return Err(controller_lost_error());
+                }
+                // The caller's outer deadline was tighter than the appear
+                // window; preserve the plain timeout class instead of a
+                // retryable lost-controller verdict.
+                let _ = remaining(deadline)?;
+                return Err(controller_lost_error());
+            }
+            std::thread::sleep(
+                search_deadline
+                    .saturating_duration_since(now)
+                    .min(Duration::from_millis(20)),
+            );
         }
     }
     /// Locks every visible namespace disk of this controller for teardown. A
@@ -911,7 +950,7 @@ impl LiveNamespaceResolver {
             }
         };
         lock_controller_disks(
-            Path::new("/sys/class/block"),
+            &self.block_root,
             Path::new("/dev"),
             &ctrl,
             &self.name,
@@ -1098,8 +1137,7 @@ impl LiveController {
                     return Err(with_context("resolve owned controller", &pinned, error));
                 }
             };
-            for disk in
-                owned_visible_disks(Path::new("/sys/class/block"), &ctrl, &self.resolver.name)?
+            for disk in owned_visible_disks(&self.resolver.block_root, &ctrl, &self.resolver.name)?
             {
                 if scan_attribute(&disk.sysfs.join("nsid"))?.as_deref() == Some(nsid.as_str()) {
                     return Ok(());
@@ -1168,6 +1206,7 @@ impl LiveController {
                 directory,
                 queue: OnceLock::new(),
                 controller_root: PathBuf::from("/sys/class/nvme"),
+                block_root: PathBuf::from("/sys/class/block"),
                 udev_queue: PathBuf::from("/run/udev/queue"),
                 keep_alive_tmo: KEEP_ALIVE_TMO_SECS,
             }),
@@ -1212,6 +1251,7 @@ impl LiveController {
             device,
             queue: OnceLock::new(),
             controller_root: PathBuf::from("/sys/class/nvme"),
+            block_root: PathBuf::from("/sys/class/block"),
             udev_queue: registry.inner.udev_queue.clone(),
             keep_alive_tmo: KEEP_ALIVE_TMO_SECS,
         });

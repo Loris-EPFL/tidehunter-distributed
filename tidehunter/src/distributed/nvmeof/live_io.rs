@@ -505,6 +505,29 @@ impl LiveIo {
             max_inflight_slots,
             max_inflight_bytes,
             polled,
+            true,
+        )
+    }
+
+    /// A single-namespace recovery read queue that never attaches another
+    /// namespace. It registers only its dense
+    /// one-slot file table, avoiding the sparse 1025-slot table allocated by
+    /// the attach-capable shared ring for every short-lived recovery queue.
+    pub(crate) fn new_exclusive(
+        namespace: impl Into<Arc<LiveNamespace>>,
+        max_inflight_slots: usize,
+        max_inflight_bytes: usize,
+        polled: bool,
+    ) -> Result<Self, LiveIoError> {
+        let namespace = namespace.into();
+        let block_size = namespace.block_size;
+        Self::create(
+            Some(namespace),
+            block_size,
+            max_inflight_slots,
+            max_inflight_bytes,
+            polled,
+            false,
         )
     }
 
@@ -527,6 +550,7 @@ impl LiveIo {
             max_inflight_slots,
             max_inflight_bytes,
             polled,
+            true,
         )
     }
 
@@ -536,6 +560,7 @@ impl LiveIo {
         max_inflight_slots: usize,
         max_inflight_bytes: usize,
         polled: bool,
+        sparse_table: bool,
     ) -> Result<Self, LiveIoError> {
         if max_inflight_slots == 0 || max_inflight_slots > 32768 || max_inflight_bytes == 0 {
             return Err(LiveIoError::Invalid("invalid queue limits"));
@@ -622,12 +647,13 @@ impl LiveIo {
             #[cfg(test)]
             expire_after_submit: false,
         };
-        io.init_fixed_files();
+        io.init_fixed_files(sparse_table);
         Ok(io)
     }
 
-    /// Register the sparse fixed-file table once, then fill the own-namespace
-    /// slot if this queue has one.
+    /// Register the fixed-file table once and fill the own-namespace slot if
+    /// this queue has one. Attach-capable rings use the sparse table while a
+    /// single-namespace production ring registers only its own dense slot.
     ///
     /// `io_uring_register_files_sparse` (`IORING_REGISTER_FILES2` with
     /// `IORING_RSRC_REGISTER_SPARSE`) is available since Linux 5.19. A kernel
@@ -635,27 +661,39 @@ impl LiveIo {
     /// which produces the same empty table and the same slot updates; that
     /// fallback keeps an older backport kernel (RHEL 9's 5.14) working
     /// without ever re-registering the whole table.
-    fn init_fixed_files(&mut self) {
-        if self.ring.register_files_sparse(FIXED_FILE_TABLE).is_err() {
-            let empty = vec![-1 as RawFd; FIXED_FILE_TABLE as usize];
-            if self.ring.register_files(&empty).is_err() {
-                // Plain descriptor submits remain valid, just without the
-                // per-I/O fixed-file saving.
-                return;
+    fn init_fixed_files(&mut self, sparse_table: bool) {
+        if sparse_table {
+            if self.ring.register_files_sparse(FIXED_FILE_TABLE).is_err() {
+                let empty = vec![-1 as RawFd; FIXED_FILE_TABLE as usize];
+                if self.ring.register_files(&empty).is_err() {
+                    // Plain descriptor submits remain valid, just without the
+                    // per-I/O fixed-file saving.
+                    return;
+                }
             }
-        }
-        self.fixed_table = true;
-        if let Some(namespace) = &self.namespace {
-            let fd = namespace.file.as_raw_fd();
-            if self
-                .ring
-                .register_files_update(0, &[fd])
-                .is_ok_and(|updated| updated == 1)
-            {
-                self.own_registered = true;
+            self.fixed_table = true;
+            if let Some(namespace) = &self.namespace {
+                let fd = namespace.file.as_raw_fd();
+                if self
+                    .ring
+                    .register_files_update(0, &[fd])
+                    .is_ok_and(|updated| updated == 1)
+                {
+                    self.own_registered = true;
+                }
             }
+            self.stats.file_ring_registered = true;
+            return;
         }
-        self.stats.file_ring_registered = true;
+        let Some(namespace) = &self.namespace else {
+            return;
+        };
+        let fd = namespace.file.as_raw_fd();
+        if self.ring.register_files(&[fd]).is_ok() {
+            self.fixed_table = true;
+            self.own_registered = true;
+            self.stats.file_ring_registered = true;
+        }
     }
 
     /// Submission target of the namespace at `index`: `0` is this queue's own

@@ -40,14 +40,15 @@ use crate::CellId;
 use crate::db::WalEntry;
 use crate::distributed::codec::{CompleteBatch, Mutation};
 use crate::distributed::storage::{LocalDbError, aligned_replay_start};
-use crate::distributed::tcp::{Client, RecoveryPage, TcpError};
+use crate::distributed::tcp::{Client, RecoveryControl, RecoveryPage, TcpError};
 use crate::distributed::types::{BatchVersion, PhysicalValueAddress, RecordDescriptor};
 use crate::key_shape::KeySpace;
 use crate::wal_replay::{ReplayFrame, ReplaySource};
 use std::cmp::Reverse;
 use std::collections::{BinaryHeap, VecDeque};
-use std::sync::Mutex;
 use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 /// `[len u32][checksum u32]` in front of every member frame of a batch payload.
 /// `RecordDescriptor::offset` points at it, so the member's own bytes start
@@ -67,6 +68,8 @@ pub(crate) struct ReplayTransport<'a> {
     pub(crate) page_limit: usize,
     pub(crate) authority_epoch: u64,
     pub(crate) fragment_bytes: u64,
+    /// One shared deadline/inactivity window for all replay producers.
+    pub(crate) recovery_timeout: Duration,
 }
 
 /// One owner's replayable WAL suffix.
@@ -151,7 +154,7 @@ pub(crate) fn stream_starts(
 
 /// One page handed from a producer thread to the merge: the cursor it was
 /// requested from, and the owner's verdict.
-type ProducedPage = (u64, Result<RecoveryPage, ReplaySourceError>);
+pub(super) type ProducedPage = (u64, Result<RecoveryPage, ReplaySourceError>);
 
 /// Pages one producer may queue ahead of the merge.
 ///
@@ -183,6 +186,7 @@ struct PrefetchedPages {
     /// That plan index's pages; `None` when no connection serves its partition.
     pages: Vec<Option<Receiver<ProducedPage>>>,
     page_limit: usize,
+    control: Arc<RecoveryControl>,
 }
 
 impl PrefetchedPages {
@@ -198,6 +202,7 @@ impl PrefetchedPages {
         starts: &[StreamStart],
         page_limit: usize,
         authority_epoch: u64,
+        control: &Arc<RecoveryControl>,
     ) -> Result<Self, LocalDbError> {
         let mut pages: Vec<Option<Receiver<ProducedPage>>> =
             (0..starts.len()).map(|_| None).collect();
@@ -212,13 +217,21 @@ impl PrefetchedPages {
             let (sender, receiver) = sync_channel(REPLAY_PAGE_WINDOW);
             pages[index] = Some(receiver);
             let stream = *start;
+            let control = Arc::clone(control);
             std::thread::Builder::new()
                 .name(format!(
                     "th-replay-{}-{}",
                     stream.partition, stream.generation
                 ))
                 .spawn_scoped(scope, move || {
-                    produce_stream(client, stream, sender, page_limit, authority_epoch);
+                    produce_stream(
+                        client,
+                        stream,
+                        sender,
+                        page_limit,
+                        authority_epoch,
+                        &control,
+                    );
                 })
                 .map_err(LocalDbError::component)?;
         }
@@ -229,6 +242,7 @@ impl PrefetchedPages {
                 .collect(),
             pages,
             page_limit,
+            control: Arc::clone(control),
         })
     }
 }
@@ -258,8 +272,14 @@ impl OwnerPages for PrefetchedPages {
         // A producer that ended without a verdict for the merge's cursor broke
         // the pipeline invariant: the merge only asks for a cursor its own page
         // stream produced, and every page is followed by the next or an error.
+        // A cancelled or expired shared control is a real replay failure, not
+        // an invalid page, so surface its stored first cause.
         let (read_from, page) = pages.recv().map_err(|_| {
-            ReplaySourceError::InvalidPage("owner replay producer ended before its stream")
+            if self.control.cancelled() || std::time::Instant::now() >= self.control.deadline() {
+                ReplaySourceError::Transport(self.control.failure())
+            } else {
+                ReplaySourceError::InvalidPage("owner replay producer ended before its stream")
+            }
         })?;
         if read_from != from {
             return Err(ReplaySourceError::InvalidPage(
@@ -267,6 +287,115 @@ impl OwnerPages for PrefetchedPages {
             ));
         }
         page
+    }
+}
+
+/// Outcome of one producer step: advance to the next cursor or stop the stream.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum ProduceStep {
+    Continue(u64),
+    Stop,
+}
+
+/// One producer step. The client guard is released before any channel send:
+/// the merge may wait on another stream of the same partition, whose producer
+/// needs this mutex, while this producer blocks on its rendezvous channel.
+fn produce_step<C, F>(
+    client: &Mutex<C>,
+    from: u64,
+    sender: &SyncSender<ProducedPage>,
+    control: &RecoveryControl,
+    read: F,
+) -> ProduceStep
+where
+    F: FnMut(&mut C, u64) -> Result<RecoveryPage, TcpError>,
+{
+    produce_step_inner(client, from, sender, control, read, || {})
+}
+
+#[cfg(test)]
+pub(super) fn produce_step_with_hook<C, F, H>(
+    client: &Mutex<C>,
+    from: u64,
+    sender: &SyncSender<ProducedPage>,
+    control: &RecoveryControl,
+    read: F,
+    after_lock: H,
+) -> ProduceStep
+where
+    F: FnMut(&mut C, u64) -> Result<RecoveryPage, TcpError>,
+    H: FnOnce(),
+{
+    produce_step_inner(client, from, sender, control, read, after_lock)
+}
+
+fn produce_step_inner<C, F, H>(
+    client: &Mutex<C>,
+    from: u64,
+    sender: &SyncSender<ProducedPage>,
+    control: &RecoveryControl,
+    mut read: F,
+    after_lock: H,
+) -> ProduceStep
+where
+    F: FnMut(&mut C, u64) -> Result<RecoveryPage, TcpError>,
+    H: FnOnce(),
+{
+    let result = {
+        // The lock covers one page read only. A poisoned lock means another
+        // producer panicked; this open fails through that panic, so recovering
+        // the guard here only keeps the unrelated page from panicking too.
+        let mut client = client
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        after_lock();
+        if control.cancelled() {
+            None
+        } else {
+            Some(read(&mut client, from))
+        }
+    };
+    let result = match result {
+        Some(result) => result,
+        None => {
+            let _ = sender.send((from, Err(ReplaySourceError::Transport(control.failure()))));
+            return ProduceStep::Stop;
+        }
+    };
+    match result {
+        Ok(page) => {
+            let next = match page.next {
+                Some(next) => match u64::try_from(next) {
+                    Ok(next) if next > from => Some(next),
+                    _ => {
+                        control.cancel_with(&TcpError::with_kind(
+                            std::io::ErrorKind::InvalidData,
+                            "page cursor does not advance",
+                        ));
+                        let _ = sender.send((
+                            from,
+                            Err(ReplaySourceError::InvalidPage(
+                                "page cursor does not advance",
+                            )),
+                        ));
+                        return ProduceStep::Stop;
+                    }
+                },
+                None => None,
+            };
+            if sender.send((from, Ok(page))).is_err() {
+                return ProduceStep::Stop;
+            }
+            match next {
+                Some(next) => ProduceStep::Continue(next),
+                None => ProduceStep::Stop,
+            }
+        }
+        Err(error) => {
+            control.cancel_with(&error);
+            let _ = sender.send((from, Err(ReplaySourceError::Transport(error))));
+            ProduceStep::Stop
+        }
     }
 }
 
@@ -282,48 +411,22 @@ fn produce_stream(
     sender: SyncSender<ProducedPage>,
     page_limit: usize,
     authority_epoch: u64,
+    control: &RecoveryControl,
 ) {
     let mut cursor = Some(stream.from);
     while let Some(from) = cursor {
-        // The lock covers one page read only. A poisoned lock means another
-        // producer panicked; this open fails through that panic, so recovering
-        // the guard here only keeps the unrelated page from panicking too.
-        let result = client
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .replay_live_wal_page(
+        match produce_step(client, from, &sender, control, |client, from| {
+            client.replay_live_wal_page_controlled(
                 authority_epoch,
                 stream.generation,
                 from,
                 page_limit,
                 stream.from,
-            );
-        match result {
-            Ok(page) => {
-                let next = match page.next {
-                    Some(next) => match u64::try_from(next) {
-                        Ok(next) if next > from => Some(next),
-                        _ => {
-                            let _ = sender.send((
-                                from,
-                                Err(ReplaySourceError::InvalidPage(
-                                    "page cursor does not advance",
-                                )),
-                            ));
-                            return;
-                        }
-                    },
-                    None => None,
-                };
-                cursor = next;
-                if sender.send((from, Ok(page))).is_err() {
-                    return;
-                }
-            }
-            Err(error) => {
-                let _ = sender.send((from, Err(ReplaySourceError::Transport(error))));
-                return;
-            }
+                control,
+            )
+        }) {
+            ProduceStep::Continue(next) => cursor = Some(next),
+            ProduceStep::Stop => return,
         }
     }
 }
@@ -867,6 +970,7 @@ pub(crate) fn replay_into(
     let fragment_bytes = transport.fragment_bytes;
     let authority_epoch = transport.authority_epoch;
     let partitions = transport.partitions;
+    let recovery_timeout = transport.recovery_timeout;
     let clients = &mut *transport.clients;
     // The merge and the producers must agree on the plan: the producer sends
     // the cursor it read, and the merge compares it with the cursor it asks
@@ -874,6 +978,7 @@ pub(crate) fn replay_into(
     let (starts, _) =
         stream_starts(fronts, live_streams, fragment_bytes).map_err(LocalDbError::component)?;
     let locks: Vec<Mutex<&mut Client>> = clients.iter_mut().map(Mutex::new).collect();
+    let control = Arc::new(RecoveryControl::new(recovery_timeout));
     std::thread::scope(|scope| {
         let pages = PrefetchedPages::spawn(
             scope,
@@ -882,6 +987,7 @@ pub(crate) fn replay_into(
             &starts,
             page_limit,
             authority_epoch,
+            &control,
         )?;
         replay_pages(
             table,
