@@ -147,12 +147,12 @@ std::thread_local! {
     static INDEX_TABLE_CLONE_COUNT: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "experimental-distributed"))]
 pub(crate) fn reset_clone_count() {
     INDEX_TABLE_CLONE_COUNT.with(|count| count.set(0));
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "experimental-distributed"))]
 pub(crate) fn clone_count() -> u64 {
     INDEX_TABLE_CLONE_COUNT.with(std::cell::Cell::get)
 }
