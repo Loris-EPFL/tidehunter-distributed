@@ -32,6 +32,22 @@ pub(crate) use sysfs::{pin_current_thread, queue_cpus};
 use registry::*;
 use sysfs::*;
 
+#[cfg(test)]
+pub(super) fn open_registry_at_for_test(
+    directory: &Path,
+    controller_root: &Path,
+    udev_queue: &Path,
+    mode: RegistryMode,
+) -> io::Result<LiveConnectionRegistry> {
+    LiveConnectionRegistry::open_at(
+        directory,
+        controller_root,
+        udev_queue,
+        mode,
+        KEEP_ALIVE_TMO_SECS,
+    )
+}
+
 const CLEANUP_TIMEOUT: Duration = Duration::from_secs(30);
 /// How long a commissioning disconnect waits for the kernel's namespace scan
 /// to expose the expected disk. The scan runs on the driver's own workqueue
@@ -135,11 +151,14 @@ fn invalid(s: &'static str) -> io::Error {
 fn timeout() -> io::Error {
     io::Error::new(io::ErrorKind::TimedOut, "NVMe controller deadline")
 }
-fn remaining(deadline: Instant) -> io::Result<Duration> {
+fn remaining_at(deadline: Instant, now: Instant) -> io::Result<Duration> {
     deadline
-        .checked_duration_since(Instant::now())
+        .checked_duration_since(now)
         .filter(|d| !d.is_zero())
         .ok_or_else(timeout)
+}
+fn remaining(deadline: Instant) -> io::Result<Duration> {
+    remaining_at(deadline, Instant::now())
 }
 
 /// One failed operation with its path. The typed cause stays in the source
@@ -332,6 +351,10 @@ pub struct LiveController {
     /// Teardown `LOCK_EX` descriptors on this controller's namespace disks,
     /// held from just before the delete until deletion is confirmed.
     teardown_locks: Vec<File>,
+    /// Test-only stand-in for the teardown body, so pool tests can drive the
+    /// production `shutdown_each` path without kernel controllers.
+    #[cfg(test)]
+    disconnect_hook: Option<Arc<dyn Fn(Instant) -> io::Result<()> + Send + Sync>>,
 }
 
 pub(crate) struct LiveNamespaceResolver {
@@ -471,8 +494,27 @@ impl LiveController {
         owner_incarnation: Option<[u8; 16]>,
         deadline: Instant,
     ) -> io::Result<Self> {
+        Self::connect_controller_once_with_clock(
+            registry,
+            target,
+            host_nqn,
+            host_id,
+            owner_incarnation,
+            deadline,
+            Instant::now,
+        )
+    }
+    fn connect_controller_once_with_clock(
+        registry: &LiveConnectionRegistry,
+        target: &LiveConnectTarget,
+        host_nqn: &str,
+        host_id: [u8; 16],
+        owner_incarnation: Option<[u8; 16]>,
+        deadline: Instant,
+        mut now: impl FnMut() -> Instant,
+    ) -> io::Result<Self> {
         validate_connect_target(target, host_nqn, host_id)?;
-        remaining(deadline)?;
+        remaining_at(deadline, now())?;
         let intent = Intent {
             target: target.clone(),
             host_nqn: host_nqn.to_owned(),
@@ -480,6 +522,14 @@ impl LiveController {
             owner_incarnation,
         };
         let intent_path = registry.reserve(&intent)?;
+        // `reserve` persists the intent with blocking fsyncs and has no
+        // deadline of its own. If the caller's deadline elapsed while it ran,
+        // roll the reservation back and return the deadline error: no worker
+        // exists yet, so this is not a worker-uncertain outcome.
+        if let Err(error) = remaining_at(deadline, now()) {
+            registry.remove_intent(&intent_path)?;
+            return Err(error);
+        }
         #[cfg(test)]
         if registry.take_after_reserve_loss() {
             // The controller this reserve created is gone. The intent stays
@@ -514,9 +564,12 @@ impl LiveController {
                     eprintln!("late NVMe controller cleanup failed; intent quarantined: {error}");
                 }
             })?;
-        // The worker exists from here on: an expired wait is a worker whose
-        // outcome is unknown, not a connect that completed without effect.
-        let wait = remaining(deadline).map_err(|error| worker_uncertain_error(error.kind()))?;
+        // The worker exists from here on: a timeout is a worker whose outcome
+        // is unknown, not a connect that completed without effect. Recompute
+        // the wait after spawn, so thread startup time is charged to the
+        // caller's deadline.
+        let wait =
+            remaining_at(deadline, now()).map_err(|error| worker_uncertain_error(error.kind()))?;
         let mut controller = match rx.recv_timeout(wait) {
             Ok(Ok(controller)) => controller,
             Ok(Err(error)) => {
@@ -603,6 +656,8 @@ impl LiveController {
             registry,
             intent_path,
             teardown_locks: Vec::new(),
+            #[cfg(test)]
+            disconnect_hook: None,
         };
         if let Err(error) = controller.verify() {
             // An identity mismatch cannot authorize deletion of this object.
@@ -966,6 +1021,30 @@ impl LiveController {
         remaining(deadline)?;
         self.disconnect_inner(deadline)
     }
+    /// Whether this teardown will need the batch's udev settle. A controller
+    /// already retired or already holding teardown locks skips the pre-delete
+    /// wait in `retire`.
+    pub(super) fn needs_udev_settle(&self) -> bool {
+        self.deletion == DeletionState::NotStarted && self.teardown_locks.is_empty()
+    }
+    /// Wait once for the shared udev queue before a batch of controller
+    /// deletes. The per-controller delete waits in `retire` are skipped by
+    /// `disconnect_after_udev_settle`.
+    pub(super) fn settle_udev(&self, deadline: Instant) -> io::Result<()> {
+        wait_for_udev_idle_at(&self.resolver.udev_queue, deadline)
+    }
+    /// Disconnect after the caller settled the shared udev queue for the
+    /// batch, so one controller's event backlog cannot consume another
+    /// controller's deadline.
+    pub(super) fn disconnect_after_udev_settle(&mut self, deadline: Instant) -> io::Result<()> {
+        remaining(deadline)?;
+        #[cfg(test)]
+        if let Some(hook) = &self.disconnect_hook {
+            return hook(deadline);
+        }
+        self.retire_with_udev_settle(deadline, true)?;
+        self.registry.remove_intent(&self.intent_path)
+    }
     fn delete_owned(&mut self, deadline: Instant) -> io::Result<()> {
         let controller_path = self.resolver.controller_root.join(&self.resolver.name);
         let delete_path = self.pinned().join("delete_controller");
@@ -1027,6 +1106,9 @@ impl LiveController {
     /// Locks the namespace disks (see `lock_controller_disks`) before issuing
     /// the delete, and releases them once the controller is gone.
     fn retire(&mut self, deadline: Instant) -> io::Result<()> {
+        self.retire_with_udev_settle(deadline, false)
+    }
+    fn retire_with_udev_settle(&mut self, deadline: Instant, udev_settled: bool) -> io::Result<()> {
         let resolver = self.resolver.clone();
         let mut locks = std::mem::take(&mut self.teardown_locks);
         let result = retire_locked(
@@ -1034,8 +1116,12 @@ impl LiveController {
             self.deletion == DeletionState::NotStarted,
             || {
                 // A namespace change can leave a probe reading block 0 after
-                // the admin command returned. Let udev finish before locking.
-                wait_for_udev_idle_at(&resolver.udev_queue, deadline)?;
+                // the admin command returned. Let udev finish before locking;
+                // a batch shutdown settles the shared queue once before any
+                // worker starts.
+                if !udev_settled {
+                    wait_for_udev_idle_at(&resolver.udev_queue, deadline)?;
+                }
                 resolver.lock_owned_disks(deadline)
             },
             || self.delete_owned(deadline),
@@ -1078,7 +1164,46 @@ impl LiveController {
             registry: registry.clone(),
             intent_path: sysfs_stand_in.join("no-intent"),
             teardown_locks: Vec::new(),
+            #[cfg(test)]
+            disconnect_hook: None,
         })
+    }
+
+    #[cfg(test)]
+    pub(super) fn set_disconnect_hook_for_test(
+        &mut self,
+        hook: Arc<dyn Fn(Instant) -> io::Result<()> + Send + Sync>,
+    ) {
+        self.disconnect_hook = Some(hook);
+    }
+
+    /// A test controller whose delete would still wait for the batch udev
+    /// settle, but whose sysfs path is absent so the actual delete is a no-op.
+    #[cfg(test)]
+    pub(super) fn deferred_for_test(
+        registry: &LiveConnectionRegistry,
+        sysfs_stand_in: &Path,
+        target: &LiveConnectTarget,
+    ) -> io::Result<Self> {
+        let mut controller = Self::deleted_for_test(registry, sysfs_stand_in, target)?;
+        let directory = controller.resolver.directory.try_clone()?;
+        let inode = controller.resolver.inode;
+        let device = controller.resolver.device;
+        controller.deletion = DeletionState::NotStarted;
+        controller.resolver = Arc::new(LiveNamespaceResolver {
+            target: target.clone(),
+            host_nqn: "nqn.2026-01.test:host".into(),
+            host_id: [2; 16],
+            name: "nvme-test".into(),
+            directory,
+            inode,
+            device,
+            queue: OnceLock::new(),
+            controller_root: PathBuf::from("/sys/class/nvme"),
+            udev_queue: registry.inner.udev_queue.clone(),
+            keep_alive_tmo: KEEP_ALIVE_TMO_SECS,
+        });
+        Ok(controller)
     }
 }
 /// Identify Namespace (`cns` 0) or its Identification Descriptor List (`cns`

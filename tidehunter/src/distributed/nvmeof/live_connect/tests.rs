@@ -312,6 +312,100 @@ fn registry_excludes_duplicate_intents_and_holds_lock() {
 }
 
 #[test]
+fn expired_deadline_after_reserve_returns_deadline_without_spawning_worker() {
+    let temp = tempdir::TempDir::new("connect-reserve-deadline").unwrap();
+    let (registry, _controllers) = adoption_registry(temp.path());
+    let target = adoption_target("nqn.2026-01.test:reserve-expired", 1);
+    let base = Instant::now();
+    let deadline = base + Duration::from_millis(100);
+    let ticks = std::cell::Cell::new(0u32);
+    let error = match LiveController::connect_controller_once_with_clock(
+        &registry,
+        &target,
+        ADOPT_HOST,
+        ADOPT_HOST_ID,
+        None,
+        deadline,
+        || {
+            let tick = ticks.get();
+            ticks.set(tick + 1);
+            if tick == 0 {
+                base
+            } else {
+                // The clock advances past the deadline while reserve persists
+                // the intent; no worker may exist at the post-reserve check.
+                base + Duration::from_millis(200)
+            }
+        },
+    ) {
+        Ok(_) => panic!("an expired connect must not return a controller"),
+        Err(error) => error,
+    };
+    assert_eq!(ticks.get(), 2, "the deadline is rechecked after reserve");
+    assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+    assert!(
+        !connect_worker_uncertain(&error),
+        "an expired post-reserve connect is a deadline, not worker uncertainty: {error}"
+    );
+    assert!(
+        !registry
+            .has_intent(&target.nqn, ADOPT_HOST)
+            .expect("read registry intents"),
+        "the expired connect must roll back its durable intent"
+    );
+}
+
+#[test]
+fn batch_udev_settle_disconnect_skips_the_per_controller_wait() {
+    use std::os::unix::fs::MetadataExt;
+
+    let temp = tempdir::TempDir::new("udev-settled-disconnect").unwrap();
+    let queue = temp.path().join("queue");
+    std::fs::write(&queue, b"").unwrap();
+    let controllers = temp.path().join("controllers");
+    std::fs::create_dir_all(&controllers).unwrap();
+    let registry = LiveConnectionRegistry::open_at(
+        &temp.path().join("registry"),
+        &controllers,
+        &queue,
+        RegistryMode::Retire,
+        KEEP_ALIVE_TMO_SECS,
+    )
+    .unwrap();
+    let directory = File::open(temp.path()).unwrap();
+    let metadata = directory.metadata().unwrap();
+    let mut controller = LiveController {
+        resolver: Arc::new(LiveNamespaceResolver {
+            target: adoption_target("nqn.2026-01.test:udev-settled", 1),
+            host_nqn: ADOPT_HOST.into(),
+            host_id: ADOPT_HOST_ID,
+            name: "nvme-test".into(),
+            directory,
+            inode: metadata.ino(),
+            device: metadata.dev(),
+            queue: OnceLock::new(),
+            controller_root: controllers,
+            udev_queue: queue,
+            keep_alive_tmo: KEEP_ALIVE_TMO_SECS,
+        }),
+        instance: 0,
+        deletion: DeletionState::NotStarted,
+        registry,
+        intent_path: temp.path().join("no-intent"),
+        teardown_locks: Vec::new(),
+        #[cfg(test)]
+        disconnect_hook: None,
+    };
+    let error = controller
+        .disconnect(Instant::now() + EXPECTED_TIMEOUT)
+        .expect_err("a busy udev queue blocks the ordinary disconnect");
+    assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+    controller
+        .disconnect_after_udev_settle(Instant::now() + EXPECTED_TIMEOUT)
+        .expect("the batch-settled path must not wait on the busy queue again");
+}
+
+#[test]
 fn udev_settle_treats_absence_as_idle_and_honors_the_deadline() {
     let temp = tempdir::TempDir::new("udev-queue").unwrap();
     let queue = temp.path().join("queue");

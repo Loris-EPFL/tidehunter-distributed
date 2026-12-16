@@ -8,7 +8,7 @@ use super::live_metrics::LiveControllerEvidence;
 use super::live_namespace::{LiveNamespace, LiveNamespaceAccess, LiveNamespaceBinding};
 use super::live_storage::FILES_PER_SUBSYSTEM;
 use crate::distributed::tcp::checkpoint::RetirementResult;
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::io;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
@@ -28,6 +28,10 @@ fn full() -> io::Error {
 fn timeout() -> io::Error {
     io::Error::new(io::ErrorKind::TimedOut, "live controller pool deadline")
 }
+
+/// Bound the parallel controller teardown so a wide pool cannot spawn one
+/// thread per controller.
+const SHUTDOWN_WORKERS: usize = 8;
 
 #[derive(Clone)]
 struct Identity {
@@ -1189,10 +1193,33 @@ impl LiveControllerPool {
     /// every externally held lease released before shutdown. Failed disconnects
     /// retain their entry and durable intent for retry or startup reconciliation.
     pub fn shutdown(&self, deadline: Instant) -> io::Result<()> {
-        let mut state = self
+        self.shutdown_with(deadline, None)
+    }
+
+    /// [`Self::shutdown`] with `per_controller` for each tracked controller.
+    /// Idle controllers are disconnected in a bounded parallel batch: one
+    /// udev settle covers the batch and each controller gets its own deadline
+    /// when its worker starts its delete. A failed delete keeps its entry and
+    /// durable intent for retry or startup reconciliation.
+    pub fn shutdown_each(&self, per_controller: Duration) -> io::Result<()> {
+        let count = self
             .state
             .lock()
-            .map_err(|_| invalid("controller pool poisoned"))?;
+            .map_err(|_| invalid("controller pool poisoned"))?
+            .entries
+            .len();
+        let count = u32::try_from(count.max(1)).unwrap_or(u32::MAX);
+        self.shutdown_with(
+            Instant::now() + per_controller.saturating_mul(count),
+            Some(per_controller),
+        )
+    }
+
+    fn shutdown_worker_count(items: usize) -> usize {
+        items.min(SHUTDOWN_WORKERS)
+    }
+
+    fn validate_shutdown(state: &State) -> io::Result<()> {
         for entry in state.entries.values() {
             match entry {
                 Entry::Pending(_) | Entry::Quarantined(_) | Entry::Closing { .. } => {
@@ -1207,31 +1234,146 @@ impl LiveControllerPool {
                 Entry::Ready { .. } => {}
             }
         }
-        state.closing = true;
-        let keys: Vec<PoolKey> = state.entries.keys().cloned().collect();
-        for key in keys {
-            let controller = Self::begin_close(&mut state, &key)?;
-            let (next, result) =
-                self.finish_close(state, &key, controller, |c| c.disconnect(deadline))?;
-            state = next;
-            result?;
-        }
         Ok(())
     }
 
-    /// [`Self::shutdown`] with `per_controller` for each tracked controller.
-    /// Shutdown deletes controllers one by one and a kernel delete takes about
-    /// 0.3 s, so a single fixed deadline fails a pool that grew with the
-    /// owners' exports: 35 controllers missed a 10 s close deadline.
-    pub fn shutdown_each(&self, per_controller: Duration) -> io::Result<()> {
-        let count = self
+    fn shutdown_with(
+        &self,
+        settle_deadline: Instant,
+        per_controller: Option<Duration>,
+    ) -> io::Result<()> {
+        let items = {
+            let mut state = self
+                .state
+                .lock()
+                .map_err(|_| invalid("controller pool poisoned"))?;
+            Self::validate_shutdown(&state)?;
+            state.closing = true;
+            let keys: Vec<PoolKey> = state.entries.keys().cloned().collect();
+            let mut items = Vec::with_capacity(keys.len());
+            for key in keys {
+                let controller = Self::begin_close(&mut state, &key)?;
+                items.push((key, controller));
+            }
+            items
+        };
+        if items.is_empty() {
+            return Ok(());
+        }
+        // One udev settle for the batch; the pre-delete wait is shared, so one
+        // controller's event backlog cannot consume every other controller's
+        // deadline.
+        if let Some((_, controller)) = items
+            .iter()
+            .find(|(_, controller)| controller.needs_udev_settle())
+            && let Err(error) = controller.settle_udev(settle_deadline)
+        {
+            let mut state = self
+                .state
+                .lock()
+                .map_err(|_| invalid("controller pool poisoned"))?;
+            for (key, controller) in items {
+                if let Some(Entry::Closing { identity, lease }) = state.entries.remove(&key) {
+                    state.entries.insert(
+                        key,
+                        Entry::Ready {
+                            identity,
+                            lease,
+                            controller,
+                            usable: false,
+                        },
+                    );
+                }
+            }
+            self.changed.notify_all();
+            return Err(error);
+        }
+        let worker_count = Self::shutdown_worker_count(items.len());
+        let results_capacity = items.len();
+        let queue = Mutex::new(VecDeque::from(items));
+        let results = Mutex::new(Vec::with_capacity(results_capacity));
+        std::thread::scope(|scope| {
+            for _ in 1..worker_count {
+                let spawned = std::thread::Builder::new()
+                    .name("nvme-controller-shutdown".into())
+                    .spawn_scoped(scope, || {
+                        Self::drain_shutdown_queue(
+                            &queue,
+                            &results,
+                            settle_deadline,
+                            per_controller,
+                        );
+                    });
+                if spawned.is_err() {
+                    break;
+                }
+            }
+            // The caller always participates, so a spawn failure still drains
+            // every controller even with fewer workers.
+            Self::drain_shutdown_queue(&queue, &results, settle_deadline, per_controller);
+        });
+        let results = results
+            .into_inner()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut state = self
             .state
             .lock()
-            .map_err(|_| invalid("controller pool poisoned"))?
-            .entries
-            .len();
-        let count = u32::try_from(count.max(1)).unwrap_or(u32::MAX);
-        self.shutdown(Instant::now() + per_controller.saturating_mul(count))
+            .map_err(|_| invalid("controller pool poisoned"))?;
+        let mut first_error = None;
+        for (key, controller, result) in results {
+            match result {
+                Ok(()) => {
+                    state.entries.remove(&key);
+                }
+                Err(error) => {
+                    if let Some(Entry::Closing { identity, lease }) = state.entries.remove(&key) {
+                        state.entries.insert(
+                            key,
+                            Entry::Ready {
+                                identity,
+                                lease,
+                                controller,
+                                usable: false,
+                            },
+                        );
+                    }
+                    if first_error.is_none() {
+                        first_error = Some(error);
+                    }
+                }
+            }
+        }
+        self.changed.notify_all();
+        match first_error {
+            Some(error) => Err(error),
+            None => Ok(()),
+        }
+    }
+
+    fn drain_shutdown_queue(
+        queue: &Mutex<VecDeque<(PoolKey, LiveController)>>,
+        results: &Mutex<Vec<(PoolKey, LiveController, io::Result<()>)>>,
+        settle_deadline: Instant,
+        per_controller: Option<Duration>,
+    ) {
+        loop {
+            let item = queue
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .pop_front();
+            let Some((key, mut controller)) = item else {
+                break;
+            };
+            let deadline = match per_controller {
+                Some(per) => Instant::now() + per,
+                None => settle_deadline,
+            };
+            let result = controller.disconnect_after_udev_settle(deadline);
+            results
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .push((key, controller, result));
+        }
     }
 }
 

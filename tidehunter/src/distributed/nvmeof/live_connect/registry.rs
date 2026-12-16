@@ -676,6 +676,8 @@ impl LiveConnectionRegistry {
             registry: self.clone(),
             intent_path,
             teardown_locks: Vec::new(),
+            #[cfg(test)]
+            disconnect_hook: None,
         }
     }
 
