@@ -16,6 +16,8 @@ on:
       - 'experiments/kv-comparison/**'
       - 'experiments/gcp-rdma/**'
       - 'experiments/nvmeof/**'
+      - 'experiments/sui-checkpoint/deployment.py'
+      - 'experiments/sui-checkpoint/stage3_specs.py'
       - 'experiments/sui-mainnet/fixture/**'
       - 'experiments/portable_transport.py'
       - 'experiments/read_allowance.py'
