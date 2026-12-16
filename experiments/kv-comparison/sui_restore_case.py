@@ -998,10 +998,48 @@ def _kernel_has_new_bad(before, after):
             if after_counts.get(name, 0) > before_counts.get(name, 0)}
 
 
+def _campaign_stop_requested(controller):
+    root = getattr(controller, "root", None)
+    return root is not None and (Path(root) / "campaign-stop").is_file()
+
+
+def _start_stop_watcher(controller, stop_event):
+    """Stop the running restore/copy when the operator's stop marker appears."""
+    def watch():
+        while not stop_event.is_set():
+            if _campaign_stop_requested(controller):
+                stop_event.set()
+                return
+            stop_event.wait(0.5)
+    thread = threading.Thread(target=watch, name="sui-restore-stop-watcher", daemon=True)
+    thread.start()
+    return thread
+
+
+def _export_case_progress(controller, case_id, samples, phase_events):
+    """Persist the latest partial case telemetry without failing the case."""
+    root = getattr(controller, "root", None)
+    if root is not None:
+        directory = Path(root) / "cases" / case_id
+        directory.mkdir(parents=True, exist_ok=True)
+        for name, value in (("time-series.json", samples),
+                            ("phase-events.json", phase_events)):
+            path = directory / name
+            temporary = path.with_suffix(path.suffix + ".tmp")
+            temporary.write_text(json.dumps(value, indent=2, sort_keys=True) + "\n")
+            os.replace(temporary, path)
+    persist = getattr(controller, "persist", None)
+    if persist is None:
+        return
+    base = "cases/" + case_id
+    persist(base + "/time-series.json", samples)
+    persist(base + "/phase-events.json", phase_events)
+
+
 class _RestoreMonitor:
     def __init__(self, controller, job, workspace, restore_root, input_root,
                  phase_state, stop_event, watchdog_event, watchdog_reason,
-                 sample_interval, reserve_bytes):
+                 sample_interval, reserve_bytes, *, events=None, export_progress=None):
         self.controller = controller
         self.job = job
         self.workspace = workspace
@@ -1019,6 +1057,8 @@ class _RestoreMonitor:
         self.sui_pid = None
         self.previous_cpu = {}
         self.previous_time = None
+        self.events = events if events is not None else []
+        self.export_progress = export_progress
 
     def start(self):
         self.thread = threading.Thread(target=self._loop, name="sui-restore-sampler", daemon=True)
@@ -1105,6 +1145,12 @@ class _RestoreMonitor:
                 entry["coordinator_restore_mb_s"] = round((cur_root - prev_root) / dt / 1_000_000, 3)
         with self.lock:
             self.samples.append(entry)
+        if self.export_progress is not None:
+            try:
+                self.export_progress(list(self.samples), list(self.events))
+            except Exception as exc:
+                self.phase_state["telemetry_export_error"] = (
+                    type(exc).__name__ + ": " + str(exc)[:256])
         # Memory watchdog: stop cleanly before any host reaches 8 GiB free.
         total = mem.get("MemTotal", 0)
         available = mem.get("MemAvailable", total)
@@ -1146,7 +1192,7 @@ class _RestoreMonitor:
 
 def _run_restore_process(controller, job, workspace, deploy_root, input_root,
                         restore_root, phase_state, stop_event, watchdog_event,
-                        watchdog_reason, receipt, deadline, monitor):
+                        watchdog_reason, receipt, deadline, monitor, *, events=None):
     binary, argv, env = _restore_command(controller.config, job, deploy_root,
                                          input_root, restore_root)
     log_path = workspace / "logs" / "sui-tool.log"
@@ -1154,7 +1200,7 @@ def _run_restore_process(controller, job, workspace, deploy_root, input_root,
     began = time.monotonic()
     phase_state["phase"] = "restore"
     phase_state["phase_seconds"] = 0
-    events = []
+    events = events if events is not None else []
     counters = {}
     with log_path.open("wb") as log:
         process = subprocess.Popen(argv, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
@@ -1333,8 +1379,14 @@ def run_case(controller, job, api_module):
     restore_monitor = None
     events = []
     counters = {}
+    stop_watcher = None
     nodes = []
     deploy_config = None
+
+    def export_case_progress(samples, phase_events):
+        _export_case_progress(controller, case_id, samples, phase_events)
+
+    stop_watcher = _start_stop_watcher(controller, stop_event)
     try:
         controller.guard()
         schema, shape_yamls = _load_schema(job)
@@ -1380,7 +1432,8 @@ def run_case(controller, job, api_module):
             controller, job, workspace, restore_root, workspace / "input",
             phase_state, stop_event, watchdog_event, watchdog_reason,
             int(job.get("sample_interval_seconds", SAMPLE_INTERVAL_SECONDS)),
-            int(job.get("memory_reserve_gib", 8)) * GIB)
+            int(job.get("memory_reserve_gib", 8)) * GIB,
+            events=events, export_progress=export_case_progress)
         restore_monitor.start()
         phase_state["phase"] = "input_copy"
         input_root, input_count, input_bytes = _copy_input(
@@ -1396,7 +1449,7 @@ def run_case(controller, job, api_module):
         rc, restore_monitor, events, counters = _run_restore_process(
             controller, job, workspace, deploy_root, input_root, restore_root,
             phase_state, stop_event, watchdog_event, watchdog_reason,
-            receipt, restore_deadline, restore_monitor)
+            receipt, restore_deadline, restore_monitor, events=events)
         restore_info = receipt.get("restore") or {}
         restore_ok = (rc == 0 and counters.get("strict_verify_banner")
                       and counters.get("restore_banner")
@@ -1465,11 +1518,19 @@ def run_case(controller, job, api_module):
         })
         if (workspace / "logs/sui-tool.log").is_file():
             shutil.copy2(workspace / "logs/sui-tool.log", directory / "sui-tool.log")
+        try:
+            export_case_progress(
+                list(restore_monitor.samples) if restore_monitor is not None else [],
+                list(events))
+        except Exception as exc:
+            phase_state["telemetry_export_error"] = type(exc).__name__ + ": " + str(exc)[:256]
         for name in ("config.json", "nodes.json"):
             path = directory / "deploy" / name
             if path.is_file():
                 receipt["artifacts_sha256"][f"deploy/{name}"] = _digest(path)
         _write_json(directory / "receipt.json", receipt)
+        if stop_watcher is not None:
+            stop_watcher.join(timeout=1.0)
         try:
             if workspace.exists() and failure is None:
                 # Keep small evidence; restore_root/input/deploy are large and
@@ -1477,6 +1538,8 @@ def run_case(controller, job, api_module):
                 pass
         except Exception:
             pass
+    if stop_watcher is not None:
+        stop_watcher.join(timeout=1.0)
     if failure is not None:
         if isinstance(failure, (api_module.SafetyError, api_module.InfrastructureError)):
             raise failure

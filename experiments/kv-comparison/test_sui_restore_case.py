@@ -2,10 +2,13 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import sys
 import tempfile
 import threading
 import time
+import types
 import unittest
+from unittest import mock
 
 import sui_restore_case as sui
 
@@ -128,6 +131,101 @@ class SuiRestoreSchemaAndInputTest(unittest.TestCase):
             self.assertEqual(phase_state["input_files"], 5)
             self.assertEqual(phase_state["checkpoint_validation"]["unique_required"], 2)
             self.assertEqual(phase_state["checkpoint_validation"]["missing_count"], 0)
+
+    def test_stop_watcher_sets_stop_event_on_campaign_stop_marker(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            controller = types.SimpleNamespace(root=root)
+            stop_event = threading.Event()
+            watcher = sui._start_stop_watcher(controller, stop_event)
+            try:
+                (root / "campaign-stop").write_text("operator stop\n")
+                self.assertTrue(stop_event.wait(2))
+            finally:
+                stop_event.set()
+                watcher.join(2)
+            self.assertFalse(watcher.is_alive())
+
+    def test_case_progress_persists_time_series_and_phase_events(self):
+        calls = []
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            controller = types.SimpleNamespace(
+                root=root,
+                persist=lambda name, value: calls.append((name, value)))
+            samples = [{"elapsed_s": 1.0, "phase": "restore"}]
+            events = [{"name": "PHASE_READER:accumulation_done", "elapsed_s": 0.5}]
+            sui._export_case_progress(controller, "SUIR-test", samples, events)
+            self.assertEqual([name for name, _ in calls], [
+                "cases/SUIR-test/time-series.json",
+                "cases/SUIR-test/phase-events.json"])
+            self.assertEqual(calls[0][1], samples)
+            self.assertEqual(calls[1][1], events)
+            for name, value in (("time-series.json", samples),
+                                ("phase-events.json", events)):
+                self.assertEqual(
+                    json.loads((root / "cases" / "SUIR-test" / name).read_text()),
+                    value)
+
+    def test_monitor_exports_time_series_and_phase_events_every_sample(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            restore = root / "restore"
+            input_root = root / "input"
+            workspace = root / "workspace"
+            for path in (restore, input_root, workspace):
+                path.mkdir()
+            controller = types.SimpleNamespace(
+                config={"fleet": {"nodes": []}}, root=root)
+            events = []
+            exported = []
+
+            def export(samples, phase_events):
+                exported.append((len(samples), len(phase_events)))
+
+            monitor = sui._RestoreMonitor(
+                controller, {"case_id": "SUIR-test"}, workspace, restore,
+                input_root, {}, threading.Event(), threading.Event(), [], 5,
+                8 * 1024 ** 3, events=events, export_progress=export)
+            monitor.started = time.monotonic()
+            monitor.sample()
+            events.append({"name": "PHASE_READER:accumulation_done", "elapsed_s": 1.0})
+            monitor.sample()
+            self.assertEqual(exported, [(1, 0), (2, 1)])
+
+    def test_restore_process_stops_on_stop_event_and_shares_events(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            workspace = root / "workspace"
+            workspace.mkdir()
+            for name in ("deploy", "input", "restore"):
+                (root / name).mkdir()
+            controller = types.SimpleNamespace(config={})
+            phase_state, receipt = {}, {}
+            stop_event = threading.Event()
+            watchdog_event = threading.Event()
+            watchdog_reason = []
+            monitor = types.SimpleNamespace(
+                sui_pid=None, sample_interval=5, samples=[])
+            command = [
+                sys.executable, "-c",
+                "import time; print('PHASE_READER accumulation_done parts=1', flush=True); time.sleep(60)"]
+            events = []
+            timer = threading.Timer(0.2, stop_event.set)
+            timer.start()
+            with mock.patch.object(sui, "_restore_command",
+                                   return_value=("python", command, {})):
+                rc, _, returned_events, counters = sui._run_restore_process(
+                    controller, {}, workspace, root / "deploy", root / "input",
+                    root / "restore", phase_state, stop_event, watchdog_event,
+                    watchdog_reason, receipt, time.monotonic() + 30, monitor,
+                    events=events)
+            timer.cancel()
+            self.assertNotEqual(rc, 0)
+            self.assertIs(returned_events, events)
+            self.assertTrue(any(event.get("name") == "PHASE_READER:accumulation_done"
+                                for event in events))
+            self.assertEqual(receipt["restore"]["events"], events)
 
     def test_input_check_rejects_missing_end_of_epoch_checkpoint_before_copy(self):
         with tempfile.TemporaryDirectory() as temp:

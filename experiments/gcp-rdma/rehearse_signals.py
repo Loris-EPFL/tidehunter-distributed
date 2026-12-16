@@ -59,6 +59,7 @@ class MemoryStore:
         self.objects = {}
         self.generation = 0
         self.downloads = []
+        self.campaign_requests = {}
 
     def _write(self, key, data):
         self.generation += 1
@@ -75,7 +76,24 @@ class MemoryStore:
         meta = self._write(key, data)
         if '/mailbox/' in key and '/requests/' in key and key.endswith('.json'):
             request = json.loads(bytes(data))
-            if str(request.get('operation_id', '')).startswith('kernel-log-launcher-'):
+            operation = str(request.get('operation_id', ''))
+            if operation == 'campaign':
+                self.campaign_requests[key] = (bytes(data), request)
+            if operation == 'stop-request':
+                # The guest stops its running case, checkpoints and exports
+                # before the campaign mailbox operation terminates.
+                for campaign_key, (raw, campaign_request) in self.campaign_requests.items():
+                    response = {
+                        'schema_version': 1,
+                        'operation_id': campaign_request['operation_id'],
+                        'instance_id': campaign_request['instance_id'],
+                        'source_sha256': campaign_request['source_sha256'],
+                        'request_sha256': hashlib.sha256(raw).hexdigest(),
+                        'exit_code': 1, 'stdout': '',
+                        'stderr': 'campaign stopped by operator'}
+                    self._write(campaign_key.replace('/requests/', '/responses/'),
+                                json.dumps(response).encode())
+            if operation.startswith('kernel-log-launcher-'):
                 text = ('kernel: Bad page state in process kv-research\n'
                         if request.get('index') == 0 else 'kernel: clean boot\n')
                 document = {'schema_version': 1, 'source': 'journalctl', 'text': text,
