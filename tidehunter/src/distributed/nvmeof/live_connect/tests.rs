@@ -3168,6 +3168,138 @@ fn resolver_fails_fast_when_controller_vanishes_during_namespace_wait() {
 }
 
 #[test]
+fn wait_live_treats_terminal_controller_states_as_lost() {
+    for state in ["deleting", "deleting (no IO)", "dead"] {
+        let temp = tempdir::TempDir::new("resolver-terminal-state").unwrap();
+        let (resolver, controllers, _block_root) = namespace_resolver_fixture(&temp, "nvme7", None);
+        std::fs::write(controllers.join("nvme7/state"), format!("{state}\n")).unwrap();
+        let error = resolver
+            .wait_live(Instant::now() + EXPECTED_TIMEOUT)
+            .expect_err("a terminal controller state is the lost cause");
+        assert_eq!(
+            error.kind(),
+            io::ErrorKind::ConnectionAborted,
+            "state {state:?} must end the wait as the vanished controller: {error}"
+        );
+        assert!(
+            crate::distributed::nvmeof::live_namespace::controller_lost(&error),
+            "state {state:?} keeps the retryable lost cause: {error}"
+        );
+    }
+}
+
+#[test]
+fn wait_live_keeps_waiting_while_controller_is_resetting() {
+    let temp = tempdir::TempDir::new("resolver-resetting-wait").unwrap();
+    let (resolver, controllers, _block_root) = namespace_resolver_fixture(&temp, "nvme7", None);
+    std::fs::write(controllers.join("nvme7/state"), "resetting\n").unwrap();
+    let error = resolver
+        .wait_live(Instant::now() + EXPECTED_TIMEOUT)
+        .expect_err("a resetting controller stays in the bounded wait");
+    assert_eq!(
+        error.kind(),
+        io::ErrorKind::TimedOut,
+        "reset in progress is transient, not controller loss: {error}"
+    );
+    assert!(
+        !crate::distributed::nvmeof::live_namespace::controller_lost(&error),
+        "a resetting controller must not be evicted: {error}"
+    );
+}
+
+#[test]
+fn resolver_fails_fast_when_controller_becomes_deleting_during_watch_wait() {
+    let temp = tempdir::TempDir::new("namespace-deleting-watch").unwrap();
+    let events = TestNamespaceEvents::new();
+    let (waiting_tx, waiting_rx) = std::sync::mpsc::channel();
+    let events_for_factory = events.clone();
+    let waiting_for_factory = waiting_tx.clone();
+    let factory: super::sysfs::NamespaceWatchFactory = Arc::new(move || {
+        Ok(Box::new(TestNamespaceWatch {
+            events: events_for_factory.clone(),
+            waiting: Some(waiting_for_factory.clone()),
+        }) as Box<dyn super::sysfs::NamespaceWatch>)
+    });
+    let (resolver, controllers, _block_root) =
+        namespace_resolver_fixture(&temp, "nvme7", Some(factory));
+    let state = controllers.join("nvme7/state");
+    let helper = std::thread::spawn(move || {
+        waiting_rx
+            .recv()
+            .expect("resolver waits on the uevent watch");
+        std::fs::write(&state, "deleting\n").unwrap();
+        events.signal();
+    });
+    let start = Instant::now();
+    let deadline = start + Duration::from_secs(5);
+    let error = resolver
+        .resolve_namespace(1, [1; 16], LiveNamespaceAccess::ReadOnly, deadline)
+        .expect_err("a deleting controller must fail the namespace wait");
+    helper.join().unwrap();
+    assert!(
+        start.elapsed() < Duration::from_secs(2),
+        "the deleting controller must end the wait well before the 5 s deadline: {:?}",
+        start.elapsed()
+    );
+    assert_eq!(
+        error.kind(),
+        io::ErrorKind::ConnectionAborted,
+        "a deleting controller is the vanished-controller cause, not a timeout: {error}"
+    );
+    assert!(
+        crate::distributed::nvmeof::live_namespace::controller_lost(&error),
+        "a deleting controller keeps the retryable lost cause: {error}"
+    );
+}
+
+#[test]
+fn resolver_fails_fast_when_controller_becomes_deleting_during_degraded_rescan() {
+    let temp = tempdir::TempDir::new("namespace-deleting-degraded").unwrap();
+    let factory: super::sysfs::NamespaceWatchFactory =
+        Arc::new(|| -> io::Result<Box<dyn super::sysfs::NamespaceWatch>> {
+            Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "kernel uevent socket is unavailable",
+            ))
+        });
+    let (resolver, controllers, _block_root) =
+        namespace_resolver_fixture(&temp, "nvme7", Some(factory));
+    let state = controllers.join("nvme7/state");
+    // Start transient so the resolver enters its bounded degraded wait, then
+    // transition the controller to a terminal state while it polls.
+    std::fs::write(&state, "resetting\n").unwrap();
+    let (started_tx, started_rx) = std::sync::mpsc::channel();
+    let start = Instant::now();
+    let deadline = start + Duration::from_secs(5);
+    let wait = std::thread::spawn(move || {
+        started_tx.send(()).unwrap();
+        resolver.resolve_namespace(1, [1; 16], LiveNamespaceAccess::ReadOnly, deadline)
+    });
+    started_rx
+        .recv()
+        .expect("the degraded resolver thread started");
+    std::fs::write(&state, "deleting\n").unwrap();
+    let error = wait
+        .join()
+        .unwrap()
+        .expect_err("a deleting controller must fail the degraded namespace wait");
+    assert!(
+        start.elapsed() < Duration::from_secs(2),
+        "the deleting controller must end the degraded wait well before the 5 s deadline: {:?}",
+        start.elapsed()
+    );
+    assert_eq!(
+        error.kind(),
+        io::ErrorKind::ConnectionAborted,
+        "degraded rescans must classify a deleting controller as lost, not timed out: {error}"
+    );
+    assert!(
+        crate::distributed::nvmeof::live_namespace::controller_lost(&error),
+        "a deleting controller keeps the retryable lost cause in degraded mode: {error}"
+    );
+}
+
+#[test]
 fn uevent_filter_wakes_on_namespace_and_controller_events() {
     let namespace_add = b"add@/devices/virtual/nvme-fabrics/ctl/nvme7/nvme7n1\0ACTION=add\0SUBSYSTEM=block\0DEVNAME=nvme7n1\0";
     assert!(super::sysfs::uevent_relevant(namespace_add, "nvme7"));

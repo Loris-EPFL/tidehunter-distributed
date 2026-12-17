@@ -962,16 +962,25 @@ impl LiveNamespaceResolver {
 
     /// Waits, within `deadline`, until the pinned controller reports `live`.
     ///
-    /// A controller the kernel is still connecting or resetting cannot serve a
-    /// namespace open yet. Its identity is re-verified on every pass, so a
-    /// mismatch stays fatal, and a vanished controller stays the typed lost
-    /// cause; only a live object with a non-`live` state waits.
+    /// `nvme_sysfs_show_state` (drivers/nvme/host/sysfs.c, split out of
+    /// core.c) reports `new`, `live`, `resetting`, `connecting`, `deleting`,
+    /// `deleting (no IO)`, `dead`, or `unknown state`. A controller still
+    /// connecting, resetting or starting (`new`) cannot serve a namespace open
+    /// yet, and an unknown state is not proof of loss, so they keep waiting.
+    /// The terminal states (`deleting`, `deleting (no IO)`, `dead`) end the
+    /// wait immediately as the vanished-controller cause instead of polling
+    /// until the operation deadline. Identity is re-verified on every pass, so
+    /// a mismatch stays fatal, and a vanished sysfs entry stays the typed lost
+    /// cause.
     fn wait_live(&self, deadline: Instant) -> io::Result<()> {
         loop {
             remaining(deadline)?;
             self.verify()?;
             match attr(&self.pinned().join("state")) {
                 Ok(state) if state == "live" => return Ok(()),
+                Ok(state) if matches!(state.as_str(), "deleting" | "deleting (no IO)" | "dead") => {
+                    return Err(controller_lost_error());
+                }
                 Ok(_) => {}
                 Err(error) if vanished(&error) => return Err(controller_lost_error()),
                 Err(error) => return Err(error),
