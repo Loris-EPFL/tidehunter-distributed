@@ -1003,16 +1003,6 @@ impl LiveTargetManager {
             self.stats.readonly_commission_successes =
                 self.stats.readonly_commission_successes.saturating_add(1);
         }
-        self.remove_link(&private_link)?;
-        self.remove_link(&private_host_link)?;
-        let host = PathBuf::from("hosts").join(&self.config.host_nqn);
-        let host_link = sub.join("allowed_hosts").join(&self.config.host_nqn);
-        let public_link = PathBuf::from("ports")
-            .join(self.config.port_id.to_string())
-            .join("subsystems")
-            .join(nqn);
-        self.link_if_absent(&host_link, &host)?;
-        self.link_if_absent(&public_link, &sub)?;
         for (binding, file) in bindings.iter().zip(files) {
             self.exports.push(Export {
                 binding: binding.clone(),
@@ -1213,6 +1203,41 @@ impl LiveTargetManager {
     pub fn revoke(&mut self, binding: &LiveTargetBinding) -> io::Result<()> {
         self.revoke_all(&[binding])
     }
+    /// Publish one fully staged archive shard: remove its private commissioning
+    /// links and add the public host and port links once.
+    pub fn publish_archive_shard(&mut self, nqn: &str) -> io::Result<()> {
+        if self.poisoned {
+            return Err(invalid("target manager is quarantined"));
+        }
+        let sub = PathBuf::from("subsystems").join(nqn);
+        if fs::symlink_metadata(self.full(&sub)?).is_err() {
+            return Err(invalid("archive subsystem is not staged"));
+        }
+        let private_host_link = sub.join("allowed_hosts").join(self.commissioning_host());
+        let private_link = PathBuf::from("ports")
+            .join(self.config.commissioning_port_id.to_string())
+            .join("subsystems")
+            .join(nqn);
+        self.remove_link_if_present(&private_link)?;
+        self.remove_link_if_present(&private_host_link)?;
+        let host = PathBuf::from("hosts").join(&self.config.host_nqn);
+        let host_link = sub.join("allowed_hosts").join(&self.config.host_nqn);
+        let public_link = PathBuf::from("ports")
+            .join(self.config.port_id.to_string())
+            .join("subsystems")
+            .join(nqn);
+        let result = (|| {
+            self.link_if_absent(&host_link, &host)?;
+            self.link_if_absent(&public_link, &sub)
+        })();
+        if result.is_err() {
+            self.poisoned = true;
+            self.stats.errors = self.stats.errors.saturating_add(1);
+        }
+        result
+    }
+
+    /// Revoke every export whose subsystem is not in `keep_nqns`. Used after a
     /// Revoke every export whose subsystem is not in `keep_nqns`. Used after a
     /// new read-only archive is verified to disable all old incarnation
     /// subsystems in one catalog pass.

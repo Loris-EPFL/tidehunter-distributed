@@ -1411,6 +1411,14 @@ fn archive_shard_exports_readonly_namespaces_under_one_public_link() {
     assert!(subsystem.join("namespaces/1/enable").is_file());
     assert!(subsystem.join("namespaces/2/enable").is_file());
     assert!(
+        !f.configfs
+            .join("ports/42/subsystems")
+            .join(&names[0].nqn)
+            .exists(),
+        "staged archive shard must stay private until publish"
+    );
+    manager.publish_archive_shard(&names[0].nqn).unwrap();
+    assert!(
         f.configfs
             .join("ports/42/subsystems")
             .join(&names[0].nqn)
@@ -1435,14 +1443,9 @@ fn revoking_old_exports_keeps_shared_file_archive_namespace_and_pin() {
     let old = manager
         .export_permanent(&old_name, f.file.clone(), true)
         .unwrap();
-    let archive_name = super::super::live_storage::archive_export_name(
-        [1; 16], 0, 2, 0, 0, 1, 0,
-    );
+    let archive_name = super::super::live_storage::archive_export_name([1; 16], 0, 2, 0, 0, 1, 0);
     let archive_bindings = manager
-        .export_archive_shard(
-            &archive_name.nqn,
-            &[(archive_name.clone(), f.file.clone())],
-        )
+        .export_archive_shard(&archive_name.nqn, &[(archive_name.clone(), f.file.clone())])
         .unwrap();
     let archive_binding = &archive_bindings[0];
     assert_ne!(old.uuid, archive_binding.uuid);
@@ -1454,25 +1457,20 @@ fn revoking_old_exports_keeps_shared_file_archive_namespace_and_pin() {
         .unwrap();
     assert!(!manager.pins.contains_key(&old.uuid));
     assert!(manager.pins.contains_key(&archive_binding.uuid));
-    assert!(manager
-        .exports
-        .iter()
-        .any(|export| export.binding == *archive_binding));
-    assert!(manager
-        .exports
-        .iter()
-        .all(|export| export.binding != old));
+    assert!(
+        manager
+            .exports
+            .iter()
+            .any(|export| export.binding == *archive_binding)
+    );
+    assert!(manager.exports.iter().all(|export| export.binding != old));
     let ns = f
         .configfs
         .join("subsystems")
         .join(&archive_binding.nqn)
         .join(format!("namespaces/{}", archive_binding.nsid));
     assert_eq!(attribute(&ns.join("enable")).unwrap(), "1");
-    assert!(!f
-        .configfs
-        .join("subsystems")
-        .join(&old.nqn)
-        .exists());
+    assert!(!f.configfs.join("subsystems").join(&old.nqn).exists());
 }
 #[test]
 fn archive_shard_refuses_empty_or_foreign_nqn_items() {

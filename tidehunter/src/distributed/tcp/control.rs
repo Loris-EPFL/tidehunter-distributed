@@ -2348,7 +2348,13 @@ impl ControlContext {
                 limit,
             } => {
                 let inventory = self.inventory.lock();
-                let page = inventory.live_archive_page(epoch, map_revision, after, limit)?;
+                let page = inventory.live_archive_page(
+                    epoch,
+                    map_revision,
+                    after,
+                    limit,
+                    limits.max_frame_bytes,
+                )?;
                 Ok(Response::LiveArchiveMap(page))
             }
             Request::OpenLiveExports { authority_epoch } => {

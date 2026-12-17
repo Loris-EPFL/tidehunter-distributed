@@ -10,6 +10,7 @@ use crate::distributed::nvmeof::live_storage::{
 use crate::distributed::tcp::live_wire::{
     LiveArchiveEntry, LiveArchiveMapPage, LiveArchiveReady, LiveArchiveShard,
 };
+use bincode::Options;
 
 #[derive(Clone)]
 pub(super) struct LiveArchiveState {
@@ -104,6 +105,7 @@ impl NodeInventory {
         let partition = inventory.config.partition.partition;
         let mut shards = Vec::new();
         let mut entries = Vec::new();
+        let mut archive_bindings = Vec::new();
         let files_per_shard = usize::try_from(FILES_PER_SUBSYSTEM).unwrap_or(usize::MAX);
         for (shard_index, chunk) in segments.chunks(files_per_shard).enumerate() {
             let shard = u32::try_from(shard_index)
@@ -138,6 +140,9 @@ impl NodeInventory {
             if bindings.len() != chunk.len() {
                 return Err(TcpError::new("archive export binding count differs"));
             }
+            for (segment, binding) in chunk.iter().zip(bindings) {
+                archive_bindings.push((segment.clone(), binding));
+            }
             shards.push(LiveArchiveShard {
                 shard,
                 nqn,
@@ -147,6 +152,12 @@ impl NodeInventory {
                 geometry,
                 namespace_count: u32::try_from(chunk.len()).unwrap_or(u32::MAX),
             });
+        }
+        // All shards are staged privately and verified before any is public.
+        for shard in &shards {
+            inventory
+                .released(|| target.publish_archive_shard(&shard.nqn))
+                .map_err(TcpError::component)?;
         }
         // The archive is built and verified before any old subsystem is
         // disabled. Keep the active epoch's current subsystem and the new
@@ -163,6 +174,15 @@ impl NodeInventory {
         inventory
             .live_bindings
             .retain(|(binding_epoch, _), _| *binding_epoch >= epoch);
+        for (segment, binding) in archive_bindings {
+            let key = (segment.generation, segment.file_index);
+            if inventory.live_bindings.contains_key(&key) {
+                return Err(TcpError::new("duplicate archived live binding"));
+            }
+            inventory
+                .live_bindings
+                .insert(key, (segment, binding, false));
+        }
         let state = LiveArchiveState {
             epoch,
             map_revision: 1,
@@ -182,6 +202,7 @@ impl NodeInventory {
         map_revision: u64,
         after: Option<(u64, u64)>,
         limit: u16,
+        frame_limit: usize,
     ) -> Result<LiveArchiveMapPage, TcpError> {
         if limit == 0 || limit > 256 {
             return Err(TcpError::new("archive map page exceeds bound"));
@@ -197,18 +218,53 @@ impl NodeInventory {
         let start = archive.entries.partition_point(|entry| {
             after.is_some_and(|after| (entry.generation, entry.file_index) <= after)
         });
-        let end = start
-            .saturating_add(usize::from(limit))
-            .min(archive.entries.len());
-        let entries = archive.entries[start..end].to_vec();
-        let next = (end < archive.entries.len())
-            .then(|| archive.entries[end - 1].clone())
-            .map(|entry| (entry.generation, entry.file_index));
-        Ok(LiveArchiveMapPage {
-            epoch,
-            map_revision,
-            entries,
-            next,
-        })
+        let remaining = &archive.entries[start..];
+        if remaining.is_empty() {
+            return Ok(LiveArchiveMapPage {
+                epoch,
+                map_revision,
+                entries: Vec::new(),
+                next: None,
+            });
+        }
+        let page_size = |entries: Vec<LiveArchiveEntry>, next: Option<(u64, u64)>| {
+            let page = LiveArchiveMapPage {
+                epoch,
+                map_revision,
+                entries,
+                next,
+            };
+            let body = Response::LiveArchiveMap(page.clone());
+            wire_codec(frame_limit)
+                .serialized_size(&crate::distributed::tcp::reactor::Envelope {
+                    protocol: crate::distributed::tcp::PROTOCOL,
+                    id: u64::MAX,
+                    body: &body,
+                })
+                .map(|size| (size, page))
+        };
+        let first = remaining[0].clone();
+        let first_key = (first.generation, first.file_index);
+        let (first_size, _) =
+            page_size(vec![first.clone()], Some(first_key)).map_err(TcpError::component)?;
+        if first_size > frame_limit as u64 {
+            return Err(TcpError::new("archive map frame cannot carry one entry"));
+        }
+        let mut take = usize::from(limit).min(remaining.len());
+        loop {
+            let entries = remaining[..take].to_vec();
+            let next = (start + take < archive.entries.len()).then(|| {
+                let last = &remaining[take - 1];
+                (last.generation, last.file_index)
+            });
+            let (size, page) = page_size(entries, next).map_err(TcpError::component)?;
+            if size <= frame_limit as u64 {
+                return Ok(page);
+            }
+            if take == 1 {
+                return Err(TcpError::new("archive map frame cannot carry one entry"));
+            }
+            take -= 1;
+        }
     }
 }

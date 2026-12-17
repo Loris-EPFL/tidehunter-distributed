@@ -54,13 +54,16 @@ open `E+1` archives them.
 
 1. durably reserve `E` and reject old authority controls;
 2. write-protect every old-epoch writable namespace and verify read-only;
-3. sweep/disable/unlink every scoped subsystem with incarnation `< E`,
-   verifying old namespaces are gone;
-4. return a prepare report with `F_archive_owner` (retained sealed live files
+3. return a prepare report with `F_archive_owner` (retained sealed live files
    of older generations), the current-generation controller/shard count and
    write geometry, owner NIC limits `(max_mr, max_qp)`, and residual
    `old_attached_controllers` with per-geometry counts or a conservative
    `max(write, archive)` geometry charge.
+
+Old subsystems are not swept by `FenceTo(E)`: they remain write-protected
+until `OpenLiveArchive` has staged and verified every archive shard privately,
+published all archive shards, and then disables/unlinks all old-incarnation
+subsystems before returning `ArchiveReady`.
 
 If write-protection or the old sweep fails, `FenceTo(E)` returns an error and
 keeps the lifecycle gate closed; no archive build proceeds while old
@@ -82,11 +85,12 @@ On success the owner:
 1. creates each archive shard under a private commissioning link, with its
    up-to-1024 files as read-only namespaces;
 2. write-protects and individually reads back every namespace read-only;
-3. links the archive public once per non-empty shard;
-4. disables/unlinks every old-incarnation subsystem (the old current
+3. keeps every archive shard private until all shards are built and verified;
+4. links all archive shards public once;
+5. disables/unlinks every old-incarnation subsystem (the old current
    subsystems and any earlier archive subsystems), verifying old namespaces
    are gone;
-5. only after step 4 returns the single `ArchiveReady` barrier with the
+6. only after step 5 returns the single `ArchiveReady` barrier with the
    archive shard metadata and immutable open-snapshot map revision.
 
 There is no earlier map or ready reply. The coordinator does not page the map,
@@ -96,10 +100,10 @@ paths, late namespaces, and write geometry remain unchanged.
 
 ### Crash points
 
-* Crash before or during the private archive build: the archive is not public;
-  old writable files were already write-protected by `FenceTo(E)`;
-  reconcile/next `E+1` removes partial archive objects and rebuilds from
-  durable retained files.
+* Crash before or during the private archive build: every shard is still
+  private (no public archive link); old writable files were already
+  write-protected by `FenceTo(E)`; reconcile/next `E+1` removes partial
+  archive objects and rebuilds from durable retained files.
 * Crash after archive public link but before old subsystem disable: no
   `ArchiveReady` was sent; next coordinator `E+1` fences, rebuilds a fresh
   archive, and disables all old `<E+1` subsystems before its own ready

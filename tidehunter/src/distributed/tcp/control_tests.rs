@@ -3064,7 +3064,7 @@ fn protocol_rejects_the_previous_version() {
     let mut preface = std::io::Cursor::new(Vec::new());
     write_transport_mode(&mut preface, &Transport::TcpTrusted).unwrap();
     let mut preface = preface.into_inner();
-    assert_eq!(PROTOCOL, 39);
+    assert_eq!(PROTOCOL, 40);
     preface[4..6].copy_from_slice(&u16::try_from(PROTOCOL - 1).unwrap().to_be_bytes());
     assert!(read_transport_mode(&mut &preface[..], &Transport::TcpTrusted).is_err());
 }
@@ -3263,6 +3263,14 @@ fn open_live_archive_is_single_barrier_and_disables_old_subsystems() {
     };
     assert_eq!(page.entries.len(), 1);
     assert!(page.entries[0].uuid != [0; 16]);
+    let key = (page.entries[0].generation, page.entries[0].file_index);
+    assert!(
+        node.inventory
+            .lock()
+            .live_binding_snapshot_for(key)
+            .is_some(),
+        "archive namespace must be published in live_bindings"
+    );
     let after_stats = node.with_live_target(|target| target.stats()).unwrap();
     assert!(after_stats.owned_namespace_count >= ready.entry_count);
     assert!(
