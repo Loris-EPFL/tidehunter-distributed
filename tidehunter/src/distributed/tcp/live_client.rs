@@ -2918,9 +2918,8 @@ impl super::Client {
                         std::io::ErrorKind::ConnectionAborted,
                         format!("live controller pool lost the controller: {error}"),
                     )
-                } else if crate::distributed::nvmeof::live_pool::controller_budget_exhausted(
-                    &error,
-                ) {
+                } else if crate::distributed::nvmeof::live_pool::controller_budget_exhausted(&error)
+                {
                     // The pool's RDMA resource bound is a capacity condition,
                     // not a transient transport break: keep its class.
                     super::TcpError::with_kind(

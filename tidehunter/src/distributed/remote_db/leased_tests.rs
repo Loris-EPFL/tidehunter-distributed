@@ -1080,9 +1080,9 @@ fn leased_database_shutdown_detaches_failed_skip_without_waking_idle_worker() {
 #[test]
 fn leased_database_shutdown_drain_failure_closes_healthy_idle_controllers() {
     use super::pipeline_tests::{Fixture as DatabaseFixture, LIVE_HOST_NQN};
+    use crate::distributed::nvmeof::NvmeofTransport;
     use crate::distributed::nvmeof::live_connect::{ControllerAdoption, LiveConnectTarget};
     use crate::distributed::nvmeof::live_namespace::LiveNamespaceAccess;
-    use crate::distributed::nvmeof::NvmeofTransport;
     use crate::key_shape::KeyType;
     let fixture = DatabaseFixture::new_with_root(
         tempdir::TempDir::new("leased-drain-idle").unwrap(),
@@ -1166,12 +1166,8 @@ fn leased_database_shutdown_drain_failure_closes_healthy_idle_controllers() {
         .unwrap()
         .set_len(4096)
         .unwrap();
-    pool.register_local_target(
-        &healthy_target,
-        LiveNamespaceAccess::ReadOnly,
-        healthy_path,
-    )
-    .unwrap();
+    pool.register_local_target(&healthy_target, LiveNamespaceAccess::ReadOnly, healthy_path)
+        .unwrap();
     let (healthy_lease, _, _) = pool
         .acquire_file(
             &healthy_target,

@@ -1914,7 +1914,9 @@ fn kept_adopt_intents_count_against_the_pool_budget_before_a_fresh_connect() {
         "live",
         kept_target.geometry,
     );
-    let intent_path = registry.seed_intent(&adoption_intent(&kept_target)).unwrap();
+    let intent_path = registry
+        .seed_intent(&adoption_intent(&kept_target))
+        .unwrap();
     let (mr, qp) = controller_resources(kept_target.geometry);
     let budget = ControllerResourceBudget {
         max_mr: mr,
@@ -1969,7 +1971,9 @@ fn clean_close_preserves_own_and_adopted_intents() {
         "live",
         unowned_target.geometry,
     );
-    let unowned_intent = registry.seed_intent(&adoption_intent(&unowned_target)).unwrap();
+    let unowned_intent = registry
+        .seed_intent(&adoption_intent(&unowned_target))
+        .unwrap();
     let own_target = adoption_target("nqn.2026-01.test:own-preserve", 1);
     let own_intent = registry.reserve(&adoption_intent(&own_target)).unwrap();
     let adopted_target = adoption_target("nqn.2026-01.test:adopted-preserve", 1);
@@ -1982,7 +1986,9 @@ fn clean_close_preserves_own_and_adopted_intents() {
         "live",
         adopted_target.geometry,
     );
-    let adopted_intent = registry.seed_intent(&adoption_intent(&adopted_target)).unwrap();
+    let adopted_intent = registry
+        .seed_intent(&adoption_intent(&adopted_target))
+        .unwrap();
     let deadline = Instant::now() + PROGRESS_CAP;
     let mut controller = registry
         .try_adopt_controller(&adopted_target, ADOPT_HOST, ADOPT_HOST_ID, deadline)
@@ -2032,7 +2038,9 @@ fn assert_partial_shutdown_preserves_seeded_intent<G>(
         "live",
         seeded_target.geometry,
     );
-    let intent_path = registry.seed_intent(&adoption_intent(&seeded_target)).unwrap();
+    let intent_path = registry
+        .seed_intent(&adoption_intent(&seeded_target))
+        .unwrap();
     let pool = LiveControllerPool::new(registry.clone(), 4, 2).unwrap();
     let blocker_target = adoption_target("nqn.2026-01.test:blocker-partial", 1);
     let _guard = insert_blocker(&pool, &blocker_target);

@@ -42,9 +42,7 @@ fn state_resource_usage(state: &State) -> (u64, u64) {
             Entry::Pending(identity)
             | Entry::Closing { identity, .. }
             | Entry::Ready { identity, .. }
-            | Entry::Quarantined { identity, .. } => {
-                controller_resources(identity.target.geometry)
-            }
+            | Entry::Quarantined { identity, .. } => controller_resources(identity.target.geometry),
         })
         .fold((0u64, 0u64), |(mr, qp), (add_mr, add_qp)| {
             (mr.saturating_add(add_mr), qp.saturating_add(add_qp))
@@ -1319,11 +1317,9 @@ impl LiveControllerPool {
                         // controllers. Count them until this acquisition adopts
                         // or retires the matching identity.
                         let reserved = self.registry.adopt_reserved_resources()?;
-                        let matching = self.registry.adopt_reserved_for_identity(
-                            target,
-                            host_nqn,
-                            host_id,
-                        )?;
+                        let matching = self
+                            .registry
+                            .adopt_reserved_for_identity(target, host_nqn, host_id)?;
                         let state_used = state_resource_usage(&state);
                         let used = (
                             state_used
@@ -1460,13 +1456,9 @@ impl LiveControllerPool {
                         Err(_) => QuarantineCause::RegistryUnknown,
                     }
                 };
-                state.entries.insert(
-                    key,
-                    Entry::Quarantined {
-                        cause,
-                        identity,
-                    },
-                );
+                state
+                    .entries
+                    .insert(key, Entry::Quarantined { cause, identity });
                 self.notify_changed();
                 Err(error)
             }
@@ -1533,12 +1525,6 @@ impl LiveControllerPool {
         self.notify_changed();
         Ok((state, result))
     }
-    /// Test barrier: block until `count` park events happened on a `Pending` or `Closing`
-    /// entry. The count rises under the pool lock right before a caller parks, so a test
-    /// that sees it knows a caller is parked. A caller that wakes and parks again counts
-    /// again, so a test with more than one waiter must not read the count as a number of
-    /// distinct callers. Panics with a message if `deadline` (a hang guard, never a
-    /// premise) passes first.
     #[cfg(test)]
     pub(crate) fn entry_keys(&self) -> Vec<String> {
         self.state
@@ -1589,17 +1575,13 @@ impl LiveControllerPool {
         host_id: [u8; 16],
     ) {
         let identity = Self::identity_for_test(target, host_nqn, host_id);
-        self.state
-            .lock()
-            .expect("pool lock")
-            .entries
-            .insert(
-                identity.target.nqn.clone(),
-                Entry::Quarantined {
-                    cause: QuarantineCause::Completed,
-                    identity,
-                },
-            );
+        self.state.lock().expect("pool lock").entries.insert(
+            identity.target.nqn.clone(),
+            Entry::Quarantined {
+                cause: QuarantineCause::Completed,
+                identity,
+            },
+        );
     }
 
     #[cfg(test)]
@@ -1609,10 +1591,13 @@ impl LiveControllerPool {
 
     #[cfg(test)]
     pub(crate) fn hold_entry_lease(&self, key: &str) -> Option<Arc<LiveControllerLease>> {
-        self.state.lock().ok().and_then(|state| match state.entries.get(key) {
-            Some(Entry::Ready { lease, .. }) => Some(lease.clone()),
-            _ => None,
-        })
+        self.state
+            .lock()
+            .ok()
+            .and_then(|state| match state.entries.get(key) {
+                Some(Entry::Ready { lease, .. }) => Some(lease.clone()),
+                _ => None,
+            })
     }
 
     #[cfg(test)]
@@ -1623,6 +1608,12 @@ impl LiveControllerPool {
             .unwrap_or(false)
     }
 
+    /// Test barrier: block until `count` park events happened on a `Pending` or `Closing`
+    /// entry. The count rises under the pool lock right before a caller parks, so a test
+    /// that sees it knows a caller is parked. A caller that wakes and parks again counts
+    /// again, so a test with more than one waiter must not read the count as a number of
+    /// distinct callers. Panics with a message if `deadline` (a hang guard, never a
+    /// premise) passes first.
     #[cfg(test)]
     fn wait_parked_waiters(&self, count: u64, deadline: Instant) {
         let mut state = self.state.lock().expect("pool lock");
