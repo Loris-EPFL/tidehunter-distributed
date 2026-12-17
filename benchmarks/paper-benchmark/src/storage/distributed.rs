@@ -25,7 +25,7 @@ use minibytes::Bytes;
 use prometheus::Registry;
 use serde::Deserialize;
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use tidehunter::distributed::remote_db::{RecoveryContract, VisibilityMode};
 use tidehunter::distributed::sui::Db as SuiDb;
 use tidehunter::key_shape::{KeyShape, KeySpace};
@@ -111,6 +111,9 @@ pub struct DistributedTidehunter {
     /// The research backend owns the open; its `Drop` drains and closes the
     /// database. `None` appears only in tests that open a native `sui::Db`.
     _owner: Option<TidehunterBackend>,
+    /// First storage-operation failure. Worker threads set it and return a
+    /// neutral value; main drains and closes storage after joining them.
+    failure: OnceLock<String>,
 }
 
 impl DistributedTidehunter {
@@ -169,6 +172,7 @@ impl DistributedTidehunter {
             write_window,
             write_window_bound,
             _owner: Some(owner),
+            failure: OnceLock::new(),
         }))
     }
 
@@ -210,12 +214,31 @@ impl DistributedTidehunter {
             write_window: None,
             write_window_bound: None,
             _owner: None,
+            failure: OnceLock::new(),
         }
     }
 
-    fn fail(operation: &str, error: impl std::fmt::Debug) -> ! {
-        eprintln!("distributed storage {operation} failed: {error:?}");
-        std::process::exit(1);
+    fn record_failure(&self, operation: &str, error: impl std::fmt::Debug) {
+        let message = format!("distributed storage {operation} failed: {error:?}");
+        self.failure.get_or_init(|| {
+            eprintln!("{message}");
+            message.clone()
+        });
+    }
+
+    pub fn failure(&self) -> Option<String> {
+        self.failure.get().cloned()
+    }
+
+    fn closed(&self, operation: &str) -> bool {
+        if self.failure.get().is_some() {
+            return true;
+        }
+        if self.db.is_none() {
+            self.record_failure(operation, "database is closed");
+            return true;
+        }
+        false
     }
     /// Graceful close: release the database handle, then drain the coordinator
     /// and close the sessions through the research backend. The backend's own
@@ -232,68 +255,97 @@ impl DistributedTidehunter {
 
 impl Storage for Arc<DistributedTidehunter> {
     fn insert(&self, k: Bytes, v: Bytes) {
+        if self.closed("insert") {
+            return;
+        }
         let Some(db) = self.db.as_ref() else {
-            DistributedTidehunter::fail("insert", "database is closed");
+            return;
         };
         if let Err(error) = db.insert(self.ks, k, v) {
-            DistributedTidehunter::fail("insert", error);
+            self.record_failure("insert", error);
         }
     }
 
     fn insert_batch(&self, items: Vec<(Bytes, Bytes)>) {
+        if self.closed("insert_batch") {
+            return;
+        }
         let Some(db) = self.db.as_ref() else {
-            DistributedTidehunter::fail("insert_batch", "database is closed");
+            return;
         };
         let mut batch = db.write_batch();
         for (key, value) in items {
             batch.write(self.ks, key, value);
         }
         if let Err(error) = batch.commit() {
-            DistributedTidehunter::fail("insert_batch", error);
+            self.record_failure("insert_batch", error);
         }
     }
 
     fn delete_batch(&self, keys: Vec<Bytes>) {
+        if self.closed("delete_batch") {
+            return;
+        }
         let Some(db) = self.db.as_ref() else {
-            DistributedTidehunter::fail("delete_batch", "database is closed");
+            return;
         };
         let mut batch = db.write_batch();
         for key in keys {
             batch.delete(self.ks, key);
         }
         if let Err(error) = batch.commit() {
-            DistributedTidehunter::fail("delete_batch", error);
+            self.record_failure("delete_batch", error);
         }
     }
 
     fn get(&self, k: &[u8]) -> Option<Bytes> {
-        let Some(db) = self.db.as_ref() else {
-            DistributedTidehunter::fail("get", "database is closed");
-        };
+        if self.closed("get") {
+            return None;
+        }
+        let db = self.db.as_ref()?;
         match db.get(self.ks, k) {
             Ok(value) => value,
-            Err(error) => DistributedTidehunter::fail("get", error),
+            Err(error) => {
+                self.record_failure("get", error);
+                None
+            }
         }
     }
 
     fn get_many(&self, keys: &[Vec<u8>]) -> Vec<Option<Bytes>> {
+        if self.closed("get_many") {
+            return vec![None; keys.len()];
+        }
         let Some(db) = self.db.as_ref() else {
-            DistributedTidehunter::fail("get_many", "database is closed");
+            return vec![None; keys.len()];
         };
         // One Sui multi-key call: RemoteDatabase::get_many (one owner round
         // trip per batch, not k scalar gets).
-        db.multi_get(self.ks, keys)
-            .into_iter()
-            .map(|result| match result {
-                Ok(value) => value,
-                Err(error) => DistributedTidehunter::fail("get_many", error),
-            })
-            .collect()
+        let results = db.multi_get(self.ks, keys);
+        let mut values = Vec::with_capacity(results.len());
+        let mut failure = None;
+        for result in results {
+            match result {
+                Ok(value) => values.push(value),
+                Err(error) => {
+                    failure.get_or_insert(error);
+                    values.push(None);
+                }
+            }
+        }
+        if let Some(error) = failure {
+            self.record_failure("get_many", error);
+            return vec![None; keys.len()];
+        }
+        values
     }
 
     fn get_lt(&self, k: &[u8], iterations: usize) -> Vec<Bytes> {
+        if self.closed("get_lt") {
+            return Vec::new();
+        }
         let Some(db) = self.db.as_ref() else {
-            DistributedTidehunter::fail("get_lt", "database is closed");
+            return Vec::new();
         };
         let mut iterator = db.iterator(self.ks);
         iterator.set_upper_bound(k.to_vec());
@@ -302,7 +354,10 @@ impl Storage for Arc<DistributedTidehunter> {
         for _ in 0..iterations {
             match iterator.next() {
                 Some(Ok((_, value))) => result.push(value),
-                Some(Err(error)) => DistributedTidehunter::fail("get_lt", error),
+                Some(Err(error)) => {
+                    self.record_failure("get_lt", error);
+                    return Vec::new();
+                }
                 None => break,
             }
         }
@@ -310,22 +365,35 @@ impl Storage for Arc<DistributedTidehunter> {
     }
 
     fn exists(&self, k: &[u8]) -> bool {
+        if self.closed("exists") {
+            return false;
+        }
         let Some(db) = self.db.as_ref() else {
-            DistributedTidehunter::fail("exists", "database is closed");
+            return false;
         };
         match db.exists(self.ks, k) {
             Ok(exists) => exists,
-            Err(error) => DistributedTidehunter::fail("exists", error),
+            Err(error) => {
+                self.record_failure("exists", error);
+                false
+            }
         }
     }
 
     fn delete(&self, k: Bytes) {
+        if self.closed("delete") {
+            return;
+        }
         let Some(db) = self.db.as_ref() else {
-            DistributedTidehunter::fail("delete", "database is closed");
+            return;
         };
         if let Err(error) = db.remove(self.ks, k) {
-            DistributedTidehunter::fail("delete", error);
+            self.record_failure("delete", error);
         }
+    }
+
+    fn failure(&self) -> Option<String> {
+        DistributedTidehunter::failure(self.as_ref())
     }
 
     fn name(&self) -> &'static str {

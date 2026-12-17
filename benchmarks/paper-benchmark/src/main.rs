@@ -473,6 +473,7 @@ pub fn main() {
             std::process::exit(1);
         }
     }
+    let distributed = matches!(config.stress_client_parameters.backend, Backend::Dist);
     if measure_open {
         run_measure_open(
             &storage,
@@ -488,11 +489,8 @@ pub fn main() {
         // Close exactly as a measured run does: the distributed owner deletes
         // its NVMe-oF controllers on close, so a probe cannot leak them, and
         // the runner sees the same close marker and BENCHMARK_END.
-        let close_failed = !close_distributed_storage(
-            &mut storage,
-            matches!(config.stress_client_parameters.backend, Backend::Dist),
-            &mut report,
-        );
+        let failure = storage.failure();
+        let result = finalize_distributed_run(&mut storage, distributed, failure, &mut report);
         report!(report, "BENCHMARK_END");
         // Release the database handle (lock and mmaps) before the clean step
         // deletes its files; a closed distributed handle drops harmlessly.
@@ -507,7 +505,8 @@ pub fn main() {
             report!(report, "Writing report file");
             fs::write("report.txt", &report.lines).unwrap();
         }
-        if close_failed {
+        if let Err(error) = result {
+            eprintln!("{error}");
             std::process::exit(1);
         }
         if config.stress_client_parameters.preserve {
@@ -520,10 +519,13 @@ pub fn main() {
         parameters: Arc::new(config.stress_client_parameters),
         benchmark_metrics,
         app_bytes_written: app_bytes_written.clone(),
+        worker_failed: AtomicBool::new(false),
     };
+    let mut run_failure = None;
     report!(report, "Starting write test");
-    let write_sec;
-    if stress.parameters.reuse.is_none() {
+    let write_sec = if run_failure.is_some() {
+        String::new()
+    } else if stress.parameters.reuse.is_none() {
         let measured = stress.measure(
             stress.parameters.write_threads,
             StressThread::run_writes,
@@ -533,7 +535,7 @@ pub fn main() {
         let written = stress.parameters.writes * stress.parameters.write_threads;
         let written_bytes = written * stress.parameters.write_size;
         let msecs = (elapsed.as_millis() as usize).max(1);
-        write_sec = dec_div(written / msecs * 1000);
+        let write_sec = dec_div(written / msecs * 1000);
         report!(
             report,
             "Write test done in {elapsed:?}: {} writes/s, {}/sec",
@@ -553,15 +555,25 @@ pub fn main() {
             occupancy: measured.occupancy.as_ref(),
         };
         report!(report, "{}", phase_report.raw_line());
+        if stress.worker_failed.load(Ordering::Relaxed) && run_failure.is_none() {
+            run_failure = Some("benchmark worker thread panicked".to_owned());
+        }
+        if let Some(failure) = stress.storage.failure() {
+            run_failure = Some(failure);
+        }
+        write_sec
     } else {
-        write_sec = "".to_string();
         report!(report, "Skipping writes because reuse is specified");
-    }
-    if let Some(digest_dir) = &stress.parameters.digest_dir {
+        String::new()
+    };
+    if run_failure.is_none()
+        && let Some(digest_dir) = &stress.parameters.digest_dir
+    {
         if stress.parameters.mixed_duration_secs != 0 {
             panic!("--digest-dir requires --mixed-duration-secs 0");
         }
         run_digest(&stress.storage, &stress.parameters, digest_dir, &mut report);
+        run_failure = stress.storage.failure();
     }
     {
         let storage_len = fs_extra::dir::get_size(&path).unwrap();
@@ -571,7 +583,10 @@ pub fn main() {
             storage_len as f64 / 1024. / 1024. / 1024.
         );
     }
-    let ops_sec = if stress.parameters.mixed_duration_secs == 0 {
+    let ops_sec = if run_failure.is_some() {
+        report!(report, "Mixed phase skipped after storage failure");
+        String::new()
+    } else if stress.parameters.mixed_duration_secs == 0 {
         // Skip the mixed phase entirely. Running it with duration 0 produces
         // an empty latency histogram, and `Stress::measure`'s percentile
         // extraction unwraps a `None` and panics. Used by R6 fill-only entries
@@ -596,13 +611,13 @@ pub fn main() {
             stress.parameters.read_percentage,
             100 - stress.parameters.read_percentage
         );
-        let manual_stop = if stress.parameters.background_writes > 0 {
+        let (manual_stop, background_threads) = if stress.parameters.background_writes > 0 {
             stress.background(
                 stress.parameters.write_threads,
                 StressThread::run_background_writes,
             )
         } else {
-            Default::default()
+            (Default::default(), Vec::new())
         };
         let measured = stress.measure(
             stress.parameters.mixed_threads,
@@ -610,6 +625,17 @@ pub fn main() {
             &mut report,
         );
         manual_stop.store(true, Ordering::Relaxed);
+        for thread in background_threads {
+            if thread.join().is_err() {
+                stress.worker_failed.store(true, Ordering::Relaxed);
+            }
+        }
+        if stress.worker_failed.load(Ordering::Relaxed) && run_failure.is_none() {
+            run_failure = Some("benchmark worker thread panicked".to_owned());
+        }
+        if let Some(failure) = stress.storage.failure() {
+            run_failure = Some(failure);
+        }
         let elapsed = measured.elapsed;
         let total_calls = measured.calls;
         let total_keys = measured.keys;
@@ -673,16 +699,26 @@ pub fn main() {
         .unwrap();
     }
     // Graceful close at a known point: the run never exits unclean after a
-    // workload. A failed close fails the run, so the runner sees a non-zero
-    // exit instead of a silent unclean shutdown.
-    let close_failed = !close_distributed_storage(
+    // workload. A latched operation failure is reported only after all worker
+    // threads have joined and close still runs.
+    let failure = run_failure
+        .or_else(|| stress.storage.failure())
+        .or_else(|| {
+            stress
+                .worker_failed
+                .load(Ordering::Relaxed)
+                .then(|| "benchmark worker thread panicked".to_owned())
+        });
+    let result = finalize_distributed_run(
         &mut stress.storage,
         matches!(stress.parameters.backend, Backend::Dist),
+        failure,
         &mut report,
     );
     report!(report, "BENCHMARK_END");
 
-    if close_failed {
+    if let Err(error) = result {
+        eprintln!("{error}");
         std::process::exit(1);
     }
 
@@ -694,6 +730,22 @@ pub fn main() {
 /// Closes a distributed database before process exit and records the same
 /// close markers as the end-of-run path. Returns true when nothing needed
 /// closing or the close succeeded.
+fn finalize_distributed_run(
+    storage: &mut Arc<dyn Storage>,
+    distributed: bool,
+    failure: Option<String>,
+    report: &mut Report,
+) -> Result<(), String> {
+    let closed = close_distributed_storage(storage, distributed, report);
+    if let Some(failure) = failure {
+        return Err(format!("distributed storage failed: {failure}"));
+    }
+    if !closed {
+        return Err("distributed close failed".to_owned());
+    }
+    Ok(())
+}
+
 fn close_distributed_storage(
     storage: &mut Arc<dyn Storage>,
     distributed: bool,
@@ -1011,6 +1063,9 @@ struct Stress {
     /// Read by the relocation driver (bytes-based trigger) and reported
     /// at end-of-run as the foreground-WA denominator.
     app_bytes_written: Arc<AtomicU64>,
+    /// A measured worker panicked; main still joins every thread and closes
+    /// storage before reporting the failure.
+    worker_failed: AtomicBool,
 }
 
 #[derive(Default)]
@@ -1032,9 +1087,9 @@ impl Stress {
         &self,
         n: usize,
         f: F,
-    ) -> Arc<AtomicBool> {
-        let (_, manual_stop, _, _, _, _, _) = self.start_threads(n, f);
-        manual_stop
+    ) -> (Arc<AtomicBool>, Vec<JoinHandle<()>>) {
+        let (threads, manual_stop, _, _, _, _, _) = self.start_threads(n, f);
+        (manual_stop, threads)
     }
 
     pub fn measure<F: FnOnce(StressThread) + Clone + Send + 'static>(
@@ -1052,7 +1107,9 @@ impl Stress {
             self.start_threads(n, f);
         let start = Instant::now();
         for t in threads {
-            t.join().unwrap();
+            if t.join().is_err() {
+                self.worker_failed.store(true, Ordering::Relaxed);
+            }
         }
         let elapsed = start.elapsed();
         let occupancy = sampler.map(crate::occupancy::OccupancySampler::finish);

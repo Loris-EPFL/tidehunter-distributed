@@ -7,12 +7,16 @@ use super::live_connect::{
 use super::live_metrics::LiveControllerEvidence;
 use super::live_namespace::{LiveNamespace, LiveNamespaceAccess, LiveNamespaceBinding};
 use super::live_storage::FILES_PER_SUBSYSTEM;
+use super::{LiveQueueGeometry, NvmeofTransport};
 use crate::distributed::tcp::checkpoint::RetirementResult;
 use std::collections::{HashMap, VecDeque};
 use std::io;
 use std::os::fd::{AsRawFd, OwnedFd, RawFd};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, Weak};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, Weak};
 use std::time::{Duration, Instant};
+
+mod rdma;
+pub(crate) use rdma::{ControllerResourceBudget, controller_resources, probe_rdma_budget};
 
 #[cfg(test)]
 mod tests;
@@ -30,6 +34,66 @@ fn timeout() -> io::Error {
     io::Error::new(io::ErrorKind::TimedOut, "live controller pool deadline")
 }
 
+fn state_resource_usage(state: &State) -> (u64, u64) {
+    state
+        .entries
+        .values()
+        .filter_map(|entry| match entry {
+            Entry::Pending(identity)
+            | Entry::Closing { identity, .. }
+            | Entry::Ready { identity, .. } => Some(controller_resources(identity.target.geometry)),
+            Entry::Quarantined(_) => None,
+        })
+        .fold((0u64, 0u64), |(mr, qp), (add_mr, add_qp)| {
+            (mr.saturating_add(add_mr), qp.saturating_add(add_qp))
+        })
+}
+
+/// The least recently acquired idle non-serving controller, if one exists.
+fn idle_non_serving_lru(state: &State) -> Option<PoolKey> {
+    state
+        .entries
+        .iter()
+        .filter_map(|(name, entry)| match entry {
+            Entry::Ready {
+                identity,
+                lease,
+                usable: true,
+                last_used,
+                ..
+            } if !identity.serving && idle(lease) => Some((*last_used, name.clone())),
+            _ => None,
+        })
+        .min_by_key(|(last_used, _)| *last_used)
+        .map(|(_, name)| name)
+}
+
+fn resource_bound_error(
+    budget: ControllerResourceBudget,
+    used: (u64, u64),
+    requested: (u64, u64),
+    geometry: LiveQueueGeometry,
+) -> io::Error {
+    io::Error::new(
+        io::ErrorKind::OutOfMemory,
+        format!(
+            "live controller resource bound exhausted: adding controller geometry {io}/{poll}/{size} \
+             needs {add_mr} MRs and {add_qp} QPs; pool uses {used_mr}/{used_qp}; \
+             bound is {max_mr} MRs and {max_qp} QPs ({capacity} controllers of this geometry)",
+            io = geometry.io_queues,
+            poll = geometry.poll_queues,
+            size = geometry.queue_size,
+            add_mr = requested.0,
+            add_qp = requested.1,
+            used_mr = used.0,
+            used_qp = used.1,
+            max_mr = budget.max_mr,
+            max_qp = budget.max_qp,
+            capacity = budget.max_controllers(geometry),
+        ),
+    )
+}
+
 /// Bound the parallel controller teardown so a wide pool cannot spawn one
 /// thread per controller.
 const SHUTDOWN_WORKERS: usize = 8;
@@ -40,6 +104,10 @@ struct Identity {
     host_nqn: String,
     host_id: [u8; 16],
     access: LiveNamespaceAccess,
+    /// Whether this controller serves the current serving generation's full
+    /// geometry. Non-serving (sealed/read-only) generations are evictable
+    /// first when the RDMA MR/QP budget is tight.
+    serving: bool,
     // Retirement routing only, not part of the controller's transport identity:
     // partition, source epoch and WAL subsystem of the files it serves.
     file: Option<(u32, u64, u64)>,
@@ -311,10 +379,12 @@ enum Entry {
         lease: Arc<LiveControllerLease>,
         controller: LiveController,
         usable: bool,
+        last_used: u64,
     },
 }
 struct State {
     entries: HashMap<PoolKey, Entry>,
+    clock: u64,
     // One cold metadata connection per configured owner, independent of entry
     // count. Entry creation/eviction never borrows a caller's Client lock.
     closing: bool,
@@ -337,6 +407,14 @@ pub struct LiveControllerPool {
     registry: LiveConnectionRegistry,
     capacity: usize,
     max_pending: usize,
+    /// Explicit MR/QP budget override; `None` resolves lazily on the first
+    /// RDMA acquire and never probes for TCP targets.
+    resource_budget: Option<ControllerResourceBudget>,
+    /// Cached first RDMA probe result. The error is stored as `(kind, text)`
+    /// because `io::Error` is not `Clone`.
+    rdma_budget: OnceLock<Result<ControllerResourceBudget, (io::ErrorKind, String)>>,
+    /// Last budget for which pre-existing Adopt intents were bounded.
+    adopt_budget: Mutex<Option<Option<ControllerResourceBudget>>>,
     state: Mutex<State>,
     changed: Condvar,
     /// One eventfd per waiting read lane. The releasing side writes every live
@@ -417,6 +495,7 @@ impl LiveControllerPool {
             host_nqn: host_nqn.to_owned(),
             host_id,
             access: LiveNamespaceAccess::ReadWrite,
+            serving: true,
             file: None,
         };
         identity.target.nsid = 0;
@@ -432,6 +511,7 @@ impl LiveControllerPool {
                     lease,
                     controller,
                     usable: true,
+                    last_used: 0,
                 },
             );
         Ok(())
@@ -466,12 +546,29 @@ impl LiveControllerPool {
         if max_controllers == 0 || max_pending == 0 || max_pending > max_controllers {
             return Err(invalid("invalid controller pool limits"));
         }
+        Self::with_resource_budget(registry, max_controllers, max_pending, None)
+    }
+
+    pub(crate) fn with_resource_budget(
+        registry: LiveConnectionRegistry,
+        max_controllers: usize,
+        max_pending: usize,
+        resource_budget: Option<ControllerResourceBudget>,
+    ) -> io::Result<Self> {
+        if max_controllers == 0 || max_pending == 0 || max_pending > max_controllers {
+            return Err(invalid("invalid controller pool limits"));
+        }
+        registry.enforce_adopt_budget(resource_budget, max_controllers)?;
         Ok(Self {
             registry,
             capacity: max_controllers,
             max_pending,
+            resource_budget,
+            rdma_budget: OnceLock::new(),
+            adopt_budget: Mutex::new(Some(resource_budget)),
             state: Mutex::new(State {
                 entries: HashMap::new(),
+                clock: 0,
                 closing: false,
                 #[cfg(test)]
                 parked_waiters: 0,
@@ -702,6 +799,7 @@ impl LiveControllerPool {
                     lease,
                     controller,
                     usable: false,
+                    last_used: 0,
                 },
             );
         }
@@ -1023,6 +1121,44 @@ impl LiveControllerPool {
     }
 
     #[allow(clippy::too_many_arguments)]
+    fn resolve_resource_budget(
+        &self,
+        transport: NvmeofTransport,
+    ) -> io::Result<Option<ControllerResourceBudget>> {
+        if let Some(budget) = self.resource_budget {
+            return Ok(Some(budget));
+        }
+        if transport != NvmeofTransport::Rdma {
+            return Ok(None);
+        }
+        let cached = self.rdma_budget.get_or_init(|| match probe_rdma_budget() {
+            Ok(Some(budget)) => Ok(budget),
+            Ok(None) => Err((
+                io::ErrorKind::NotFound,
+                "RDMA controller budget unavailable: no RDMA device".to_owned(),
+            )),
+            Err(error) => Err((error.kind(), error.to_string())),
+        });
+        match cached {
+            Ok(budget) => Ok(Some(*budget)),
+            Err((kind, message)) => Err(io::Error::new(*kind, message.clone())),
+        }
+    }
+
+    fn enforce_adopt_budget(&self, budget: Option<ControllerResourceBudget>) -> io::Result<()> {
+        let mut checked = self
+            .adopt_budget
+            .lock()
+            .map_err(|_| invalid("controller pool poisoned"))?;
+        if *checked == Some(budget) {
+            return Ok(());
+        }
+        self.registry.enforce_adopt_budget(budget, self.capacity)?;
+        *checked = Some(budget);
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn acquire_inner(
         &self,
         target: &LiveConnectTarget,
@@ -1037,6 +1173,8 @@ impl LiveControllerPool {
         LivePoolAcquisition,
         LivePoolTimings,
     )> {
+        let resource_budget = self.resolve_resource_budget(target.transport)?;
+        self.enforce_adopt_budget(resource_budget)?;
         // One controller serves every namespace of a subsystem. Identity names
         // the subsystem, not the member that triggered this acquisition; the
         // member resolves through `LiveControllerLease::namespace`.
@@ -1045,6 +1183,7 @@ impl LiveControllerPool {
             host_nqn: host_nqn.to_owned(),
             host_id,
             access: LiveNamespaceAccess::ReadWrite,
+            serving: file.is_none(),
             file: file
                 .map(|(partition, epoch, file)| (partition, epoch, file / FILES_PER_SUBSYSTEM)),
         };
@@ -1076,7 +1215,20 @@ impl LiveControllerPool {
                     if *current != identity {
                         return Err(invalid("controller identity conflicts with cached target"));
                     }
-                    return Ok((lease.clone(), LivePoolAcquisition::Reused, timings));
+                    let lease = lease.clone();
+                    let serving = identity.serving;
+                    state.clock = state.clock.wrapping_add(1);
+                    let now = state.clock;
+                    if let Some(Entry::Ready {
+                        identity,
+                        last_used,
+                        ..
+                    }) = state.entries.get_mut(&key)
+                    {
+                        identity.serving |= serving;
+                        *last_used = now;
+                    }
+                    return Ok((lease, LivePoolAcquisition::Reused, timings));
                 }
                 Some(entry @ (Entry::Pending(_) | Entry::Closing { .. })) => {
                     if let Entry::Pending(current) = entry
@@ -1125,6 +1277,35 @@ impl LiveControllerPool {
                     {
                         return Err(full());
                     }
+                    let requested = controller_resources(identity.target.geometry);
+                    let exceeded = resource_budget.and_then(|budget| {
+                        let used = state_resource_usage(&state);
+                        (used.0.saturating_add(requested.0) > budget.max_mr
+                            || used.1.saturating_add(requested.1) > budget.max_qp)
+                            .then_some(budget)
+                    });
+                    if let Some(budget) = exceeded {
+                        let victim = idle_non_serving_lru(&state);
+                        let Some(victim) = victim else {
+                            let used = state_resource_usage(&state);
+                            return Err(resource_bound_error(
+                                budget,
+                                used,
+                                requested,
+                                identity.target.geometry,
+                            ));
+                        };
+                        let controller = Self::begin_close(&mut state, &victim)?;
+                        let started = Instant::now();
+                        let (next, result) =
+                            self.finish_close(state, &victim, controller, |c| {
+                                c.disconnect(deadline)
+                            })?;
+                        state = next;
+                        timings.disconnect = Some(started.elapsed());
+                        result?;
+                        continue;
+                    }
                     if state.entries.len() >= self.capacity {
                         let idle = state
                             .entries
@@ -1145,6 +1326,7 @@ impl LiveControllerPool {
                         // created, while the lock was released: decide again.
                         continue;
                     }
+                    state.clock = state.clock.wrapping_add(1);
                     state
                         .entries
                         .insert(key.clone(), Entry::Pending(identity.clone()));
@@ -1179,6 +1361,7 @@ impl LiveControllerPool {
                     #[cfg(test)]
                     controller_lost_override: std::sync::atomic::AtomicU8::new(0),
                 });
+                let last_used = state.clock;
                 state.entries.insert(
                     key,
                     Entry::Ready {
@@ -1186,6 +1369,7 @@ impl LiveControllerPool {
                         lease: lease.clone(),
                         controller,
                         usable: true,
+                        last_used,
                     },
                 );
                 self.notify_changed();
@@ -1278,6 +1462,7 @@ impl LiveControllerPool {
                     lease,
                     controller,
                     usable: false,
+                    last_used: 0,
                 },
             );
         }
@@ -1313,7 +1498,7 @@ impl LiveControllerPool {
     /// every externally held lease released before shutdown. Failed disconnects
     /// retain their entry and durable intent for retry or startup reconciliation.
     pub fn shutdown(&self, deadline: Instant) -> io::Result<()> {
-        self.shutdown_with(deadline, None)
+        self.shutdown_with(deadline, None, false)
     }
 
     /// [`Self::shutdown`] with `per_controller` for each tracked controller.
@@ -1332,6 +1517,26 @@ impl LiveControllerPool {
         self.shutdown_with(
             Instant::now() + per_controller.saturating_mul(count),
             Some(per_controller),
+            false,
+        )
+    }
+
+    /// Tear down every healthy idle controller while leaving busy, pending,
+    /// quarantined, or closing entries intact. Used when one writer drain
+    /// failed during shutdown: the failed client's controller keeps its
+    /// intent for recovery, while unrelated healthy controllers are deleted.
+    pub(crate) fn shutdown_idle_each(&self, per_controller: Duration) -> io::Result<()> {
+        let count = self
+            .state
+            .lock()
+            .map_err(|_| invalid("controller pool poisoned"))?
+            .entries
+            .len();
+        let count = u32::try_from(count.max(1)).unwrap_or(u32::MAX);
+        self.shutdown_with(
+            Instant::now() + per_controller.saturating_mul(count),
+            Some(per_controller),
+            true,
         )
     }
 
@@ -1361,15 +1566,30 @@ impl LiveControllerPool {
         &self,
         settle_deadline: Instant,
         per_controller: Option<Duration>,
+        only_idle: bool,
     ) -> io::Result<()> {
         let items = {
             let mut state = self
                 .state
                 .lock()
                 .map_err(|_| invalid("controller pool poisoned"))?;
-            Self::validate_shutdown(&state)?;
+            if !only_idle {
+                Self::validate_shutdown(&state)?;
+            }
             state.closing = true;
-            let keys: Vec<PoolKey> = state.entries.keys().cloned().collect();
+            let keys: Vec<PoolKey> = state
+                .entries
+                .iter()
+                .filter_map(|(key, entry)| {
+                    if !only_idle
+                        || matches!(entry, Entry::Ready { lease, usable: true, .. } if idle(lease))
+                    {
+                        Some(key.clone())
+                    } else {
+                        None
+                    }
+                })
+                .collect();
             let mut items = Vec::with_capacity(keys.len());
             for key in keys {
                 let controller = Self::begin_close(&mut state, &key)?;
@@ -1378,6 +1598,9 @@ impl LiveControllerPool {
             items
         };
         if items.is_empty() {
+            if !only_idle {
+                self.registry.retire_unowned_intents()?;
+            }
             return Ok(());
         }
         // One udev settle for the batch; the pre-delete wait is shared, so one
@@ -1401,6 +1624,7 @@ impl LiveControllerPool {
                             lease,
                             controller,
                             usable: false,
+                            last_used: 0,
                         },
                     );
                 }
@@ -1454,6 +1678,7 @@ impl LiveControllerPool {
                                 lease,
                                 controller,
                                 usable: false,
+                                last_used: 0,
                             },
                         );
                     }
@@ -1464,6 +1689,13 @@ impl LiveControllerPool {
             }
         }
         self.changed.notify_all();
+        drop(state);
+        if !only_idle
+            && let Err(error) = self.registry.retire_unowned_intents()
+            && first_error.is_none()
+        {
+            first_error = Some(error);
+        }
         match first_error {
             Some(error) => Err(error),
             None => Ok(()),

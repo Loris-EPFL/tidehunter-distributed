@@ -1827,6 +1827,76 @@ fn remove_controller_when_deleted(path: PathBuf) -> std::thread::JoinHandle<()> 
 }
 
 #[test]
+fn adopt_budget_bounds_kept_intents_and_clean_close_retires_unowned_intents() {
+    use crate::distributed::nvmeof::live_pool::{ControllerResourceBudget, controller_resources};
+    let temp = tempdir::TempDir::new("adopt-budget").unwrap();
+    let (registry, root) = adoption_registry(temp.path());
+    let mut seeded = Vec::new();
+    for index in 0..6u32 {
+        let target = adoption_target(&format!("nqn.2026-01.test:budget-{index}"), 1);
+        let controller_dir = fixture_controller(
+            &root,
+            index,
+            &target,
+            ADOPT_HOST,
+            ADOPT_HOST_ID,
+            "live",
+            target.geometry,
+        );
+        let intent_path = registry.seed_intent(&adoption_intent(&target)).unwrap();
+        seeded.push((intent_path, controller_dir));
+    }
+    seeded.sort_by(|left, right| left.0.cmp(&right.0));
+    let geometry = adoption_target("nqn.2026-01.test:geometry", 1).geometry;
+    let (mr, qp) = controller_resources(geometry);
+    let budget = ControllerResourceBudget {
+        max_mr: mr * 2,
+        max_qp: qp * 10,
+    };
+    let removers: Vec<_> = seeded[2..]
+        .iter()
+        .map(|(_, controller_dir)| remove_controller_when_deleted(controller_dir.clone()))
+        .collect();
+    registry.enforce_adopt_budget(Some(budget), 10).unwrap();
+    for remover in removers {
+        remover.join().unwrap();
+    }
+    let remaining: Vec<_> = seeded
+        .iter()
+        .filter(|(intent, _)| intent.exists())
+        .collect();
+    assert_eq!(
+        remaining.len(),
+        2,
+        "the budget keeps only two adopted intents"
+    );
+    assert!(
+        remaining.iter().all(|(_, controller)| controller.exists()),
+        "kept intents retain their live controllers"
+    );
+    assert!(
+        seeded[2..]
+            .iter()
+            .all(|(intent, controller)| !intent.exists() && !controller.exists()),
+        "excess intents and controllers are retired"
+    );
+    let kept_removers: Vec<_> = remaining
+        .iter()
+        .map(|(_, controller)| remove_controller_when_deleted(controller.clone()))
+        .collect();
+    registry.retire_unowned_intents().unwrap();
+    for remover in kept_removers {
+        remover.join().unwrap();
+    }
+    assert!(
+        seeded
+            .iter()
+            .all(|(intent, controller)| !intent.exists() && !controller.exists()),
+        "clean close retires every pre-existing intent this process never adopted"
+    );
+}
+
+#[test]
 fn adopt_reuses_the_live_controller_and_keeps_its_intent() {
     let temp = tempdir::TempDir::new("adopt-live").unwrap();
     let (registry, root) = adoption_registry(temp.path());

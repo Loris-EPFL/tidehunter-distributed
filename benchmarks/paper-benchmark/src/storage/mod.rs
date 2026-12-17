@@ -63,4 +63,12 @@ pub trait Storage: Sync + Send + 'static {
     fn close(&mut self) -> Result<(), String> {
         Ok(())
     }
+
+    /// First operation failure latched by a backend that cannot return a
+    /// `Result` through the hot benchmark trait. Main checks this only after
+    /// workload threads have joined, then still closes the database before
+    /// exiting non-zero.
+    fn failure(&self) -> Option<String> {
+        None
+    }
 }

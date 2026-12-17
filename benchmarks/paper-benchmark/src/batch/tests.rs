@@ -266,6 +266,7 @@ fn phase_report_records_batch_sizes_rates_and_native_label() {
 
 struct CloseFixture {
     closed: Arc<AtomicBool>,
+    failure: Option<String>,
 }
 
 impl Storage for CloseFixture {
@@ -287,6 +288,9 @@ impl Storage for CloseFixture {
         self.closed.store(true, Ordering::SeqCst);
         Ok(())
     }
+    fn failure(&self) -> Option<String> {
+        self.failure.clone()
+    }
 }
 
 #[test]
@@ -294,6 +298,7 @@ fn frame_cap_refusal_closes_distributed_storage() {
     let closed = Arc::new(AtomicBool::new(false));
     let mut storage: Arc<dyn Storage> = Arc::new(CloseFixture {
         closed: Arc::clone(&closed),
+        failure: None,
     });
     let mut report = Report::default();
     assert!(
@@ -322,6 +327,7 @@ fn frame_cap_refusal_closes_distributed_storage() {
 
     let shared: Arc<dyn Storage> = Arc::new(CloseFixture {
         closed: Arc::new(AtomicBool::new(false)),
+        failure: None,
     });
     let keep = Arc::clone(&shared);
     let mut shared_storage = shared;
@@ -337,6 +343,32 @@ fn frame_cap_refusal_closes_distributed_storage() {
         "shared handle failure marker must be recorded"
     );
     drop(keep);
+}
+
+#[test]
+fn a_latched_operation_failure_still_closes_distributed_storage() {
+    let closed = Arc::new(AtomicBool::new(false));
+    let mut storage: Arc<dyn Storage> = Arc::new(CloseFixture {
+        closed: Arc::clone(&closed),
+        failure: Some("injected operation failure".to_owned()),
+    });
+    let failure = storage.failure();
+    let mut report = Report::default();
+    let result = crate::finalize_distributed_run(&mut storage, true, failure, &mut report);
+    assert!(
+        closed.load(Ordering::SeqCst),
+        "close must run even when an operation latched a failure"
+    );
+    assert!(
+        report.lines.contains("DISTRIBUTED_CLOSE_OK"),
+        "the close marker must still be recorded: {}",
+        report.lines
+    );
+    let message = result.expect_err("a latched failure must fail the run");
+    assert!(
+        message.contains("injected operation failure"),
+        "the latched failure must be reported: {message}"
+    );
 }
 
 #[test]

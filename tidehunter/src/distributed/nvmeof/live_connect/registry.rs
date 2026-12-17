@@ -79,6 +79,9 @@ pub(super) struct RegistryInner {
     /// it to keep its own failed connects out of the pre-restart count.
     /// Lock order: `admission`, then this set.
     own_intents: Mutex<std::collections::HashSet<PathBuf>>,
+    /// Pre-existing intents this process adopted. Clean close retires only
+    /// intents that were neither published nor adopted here.
+    adopted_intents: Mutex<std::collections::HashSet<PathBuf>>,
     /// Test only: the next fabrics connect write returns ECONNRESET before it
     /// touches the kernel, with its intent already durable.
     #[cfg(test)]
@@ -210,6 +213,7 @@ impl LiveConnectionRegistry {
                 retired_leftover_controllers: std::sync::atomic::AtomicU64::new(0),
                 retired_adoptable_leftovers: std::sync::atomic::AtomicU64::new(0),
                 own_intents: Mutex::new(std::collections::HashSet::new()),
+                adopted_intents: Mutex::new(std::collections::HashSet::new()),
                 #[cfg(test)]
                 after_reserve_lost: std::sync::atomic::AtomicU32::new(0),
                 #[cfg(test)]
@@ -311,7 +315,72 @@ impl LiveConnectionRegistry {
         let deadline = Instant::now() + CLEANUP_TIMEOUT;
         for (path, intent) in self.intents()? {
             remaining(deadline)?;
-            self.keep_one_matching_controller(&path, &intent, deadline)?;
+            let _ = self.keep_one_matching_controller(&path, &intent, deadline)?;
+        }
+        Ok(())
+    }
+
+    /// Keep at most `capacity` adopted intents and only while their controller
+    /// resources fit `budget`. Excess or over-budget intents are retired with
+    /// their matching controllers before any new connect can use the pool.
+    pub(crate) fn enforce_adopt_budget(
+        &self,
+        budget: Option<crate::distributed::nvmeof::live_pool::ControllerResourceBudget>,
+        capacity: usize,
+    ) -> io::Result<()> {
+        if self.inner.mode != RegistryMode::Adopt {
+            return Ok(());
+        }
+        let deadline = Instant::now() + CLEANUP_TIMEOUT;
+        let mut used = (0u64, 0u64);
+        let mut kept = 0usize;
+        for (path, intent) in self.intents()? {
+            remaining(deadline)?;
+            let (mr, qp) =
+                crate::distributed::nvmeof::live_pool::controller_resources(intent.target.geometry);
+            let fits = kept < capacity
+                && budget.is_none_or(|budget| {
+                    used.0.saturating_add(mr) <= budget.max_mr
+                        && used.1.saturating_add(qp) <= budget.max_qp
+                });
+            if !fits {
+                self.reconcile_retire_intent(&path, &intent, deadline, false, false)?;
+                continue;
+            }
+            if self.keep_one_matching_controller(&path, &intent, deadline)? {
+                kept += 1;
+                used = (used.0.saturating_add(mr), used.1.saturating_add(qp));
+            }
+        }
+        Ok(())
+    }
+
+    /// Clean-close cleanup: retire durable intents and controllers left by
+    /// earlier processes that this process never adopted. Intents this process
+    /// published or adopted stay owned by the normal disconnect path.
+    pub(crate) fn retire_unowned_intents(&self) -> io::Result<()> {
+        if self.inner.mode != RegistryMode::Adopt {
+            return Ok(());
+        }
+        let own = self
+            .inner
+            .own_intents
+            .lock()
+            .map_err(|_| invalid("registry lock poisoned"))?
+            .clone();
+        let adopted = self
+            .inner
+            .adopted_intents
+            .lock()
+            .map_err(|_| invalid("registry lock poisoned"))?
+            .clone();
+        let deadline = Instant::now() + CLEANUP_TIMEOUT;
+        for (path, intent) in self.intents()? {
+            if own.contains(&path) || adopted.contains(&path) {
+                continue;
+            }
+            remaining(deadline)?;
+            self.reconcile_retire_intent(&path, &intent, deadline, false, false)?;
         }
         Ok(())
     }
@@ -321,7 +390,7 @@ impl LiveConnectionRegistry {
         intent_path: &Path,
         intent: &Intent,
         deadline: Instant,
-    ) -> io::Result<()> {
+    ) -> io::Result<bool> {
         let matches = self.matching_controllers(intent)?;
         let mut kept = false;
         for candidate in matches {
@@ -346,9 +415,10 @@ impl LiveConnectionRegistry {
             controller.retire(deadline)?;
         }
         if kept {
-            Ok(())
+            Ok(true)
         } else {
-            self.remove_intent(intent_path)
+            self.remove_intent(intent_path)?;
+            Ok(false)
         }
     }
 
@@ -387,7 +457,7 @@ impl LiveConnectionRegistry {
                     self.reconcile_retire_intent(&path, &intent, deadline, false, false)?;
                 }
                 RegistryMode::Adopt => {
-                    self.keep_one_matching_controller(&path, &intent, deadline)?;
+                    let _ = self.keep_one_matching_controller(&path, &intent, deadline)?;
                 }
             }
         }
@@ -474,6 +544,18 @@ impl LiveConnectionRegistry {
     fn forget_own_intent(&self, path: &Path) {
         if let Ok(mut own) = self.inner.own_intents.lock() {
             own.remove(path);
+        }
+    }
+
+    fn remember_adopted_intent(&self, path: &Path) {
+        if let Ok(mut adopted) = self.inner.adopted_intents.lock() {
+            adopted.insert(path.to_owned());
+        }
+    }
+
+    fn forget_adopted_intent(&self, path: &Path) {
+        if let Ok(mut adopted) = self.inner.adopted_intents.lock() {
+            adopted.remove(path);
         }
     }
 
@@ -841,13 +923,14 @@ impl LiveConnectionRegistry {
             AdoptionPlan::Adopt {
                 controller,
                 retire,
-                intent_path: _kept_intent,
+                intent_path,
             } => {
                 // Retire duplicate matches before any I/O on the adopted
                 // controller, so the one-controller invariant holds.
                 for mut controller in retire {
                     controller.retire(deadline)?;
                 }
+                self.remember_adopted_intent(&intent_path);
                 Ok(Some(*controller))
             }
             AdoptionPlan::Declined {
@@ -879,6 +962,7 @@ impl LiveConnectionRegistry {
             Err(e) => return Err(e),
         }
         self.forget_own_intent(path);
+        self.forget_adopted_intent(path);
         if let Err(error) = File::open(&self.inner.directory).and_then(|dir| dir.sync_all()) {
             self.inner.uncertain.store(true, Ordering::Release);
             return Err(error);
