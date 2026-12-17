@@ -1428,6 +1428,53 @@ fn archive_shard_exports_readonly_namespaces_under_one_public_link() {
 }
 
 #[test]
+fn revoking_old_exports_keeps_shared_file_archive_namespace_and_pin() {
+    let f = Fixture::new();
+    let mut manager = f.open().unwrap();
+    let old_name = f.name(0);
+    let old = manager
+        .export_permanent(&old_name, f.file.clone(), true)
+        .unwrap();
+    let archive_name = super::super::live_storage::archive_export_name(
+        [1; 16], 0, 2, 0, 0, 1, 0,
+    );
+    let archive_bindings = manager
+        .export_archive_shard(
+            &archive_name.nqn,
+            &[(archive_name.clone(), f.file.clone())],
+        )
+        .unwrap();
+    let archive_binding = &archive_bindings[0];
+    assert_ne!(old.uuid, archive_binding.uuid);
+    assert_ne!(old.nqn, archive_binding.nqn);
+    assert!(manager.pins.contains_key(&old.uuid));
+    assert!(manager.pins.contains_key(&archive_binding.uuid));
+    manager
+        .revoke_except_subsystems(std::slice::from_ref(&archive_binding.nqn))
+        .unwrap();
+    assert!(!manager.pins.contains_key(&old.uuid));
+    assert!(manager.pins.contains_key(&archive_binding.uuid));
+    assert!(manager
+        .exports
+        .iter()
+        .any(|export| export.binding == *archive_binding));
+    assert!(manager
+        .exports
+        .iter()
+        .all(|export| export.binding != old));
+    let ns = f
+        .configfs
+        .join("subsystems")
+        .join(&archive_binding.nqn)
+        .join(format!("namespaces/{}", archive_binding.nsid));
+    assert_eq!(attribute(&ns.join("enable")).unwrap(), "1");
+    assert!(!f
+        .configfs
+        .join("subsystems")
+        .join(&old.nqn)
+        .exists());
+}
+#[test]
 fn archive_shard_refuses_empty_or_foreign_nqn_items() {
     let f = Fixture::new();
     let mut manager = f.open().unwrap();

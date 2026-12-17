@@ -434,10 +434,18 @@ historical retired files.
   `limit <= min(256, page_capacity(max_frame_bytes))`; a frame too small for
   one entry is a typed refusal. A small-frame test (e.g. 1024) pages a
   >1024-file snapshot.
-* User-space file pins are held only for one archive shard's commissioning
-  window and dropped after the kernel holds the enabled namespace. If a pin
-  is shown to be necessary for lifetime, it is capped per shard (<=1024) and
-  included in the owner memory budget.
+* Each archive namespace retains its user-space file pin until that namespace
+  is revoked: the pin preserves the exact inode identity across retirement
+  checks and shutdown. The pin table is bounded by the archive's live
+  namespaces (<=1024 per shard, <= `A_owner * 1024` per owner) and is included
+  in the owner memory budget; the debug/text pins are not duplicated or
+  retained by the coordinator.
+* An archive namespace may share a backing file with an old read-only export
+  while the old subsystem is being disabled. Archive and current-generation
+  exports use distinct binding UUIDs and subsystem NQNs; revoking an old
+  export removes only its own namespace, export entry and pin. The archive
+  namespace, export entry and pin remain intact, and its subsystem is kept by
+  the old-subsystem sweep.
 * Open-time archive build, readback, and map paging are measured versus
   archived file count, generation count, and shard count, including >1024 and
   small frames.
