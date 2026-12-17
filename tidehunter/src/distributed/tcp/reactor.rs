@@ -1501,6 +1501,40 @@ impl Client {
             response => Ok(response),
         })
     }
+
+    /// Drain the reply of an accepted asynchronous control request before
+    /// closing the session, bounded by `deadline`. The owner accepted the
+    /// request, so dropping the session now would leave its control queue
+    /// with an outstanding request and force sealed recovery. A reply error
+    /// still means the owner answered; only an unreceived reply is drained
+    /// until the deadline.
+    pub(super) fn drain_control(&mut self, deadline: Instant) -> Result<(), TcpError> {
+        let mut polling = ActivePoll::default();
+        while let Some((id, _)) = self.reactor.control {
+            if self.take_control().is_some() {
+                return Ok(());
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                return Err(wait::correlated_deadline(self.reactor.control_request));
+            }
+            // The drain owns the shutdown window: allow the accepted reply
+            // until its deadline rather than the shorter exchange budget.
+            self.reactor.control = Some((id, deadline));
+            self.progress_correlated_at(now)?;
+            if self.take_control().is_some() {
+                return Ok(());
+            }
+            if !self.park_progress(id)? {
+                polling.pause(
+                    self.polling,
+                    self.stream.is_fabric(),
+                    self.reactor.progressed,
+                );
+            }
+        }
+        Ok(())
+    }
     pub(super) fn exchange_correlated(
         &mut self,
         request: &Request,

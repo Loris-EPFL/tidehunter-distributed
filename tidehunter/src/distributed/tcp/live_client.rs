@@ -618,6 +618,10 @@ impl SlotRing {
 
 struct Extent {
     lease: super::LiveLeased,
+    /// Whether a write queue was ever opened for this extent. A never-bound
+    /// extent has no written bytes and closes by control adoption without
+    /// opening a fabrics connection.
+    queue_bound: bool,
     /// Reservation front: the next byte no frame has claimed. One CAS per
     /// sealed frame (design §5.4); the assembler is the only writer today, and
     /// the atomic keeps a second sealer legal without a redesign.
@@ -1103,6 +1107,9 @@ pub(super) struct LeasedWriter {
     /// busy. Cleared by the successful submit that records the wait, and by a
     /// synchronous settle that closes the extent itself.
     pending_intent: Option<Instant>,
+    /// Deadline of the close currently running. A close that must rebind a
+    /// released queue retries connect rejection up to this deadline.
+    close_deadline: Option<Instant>,
     /// A retained-frame deferral asked the next adoption to flush the written
     /// prefix. Retained frames free only on adoption, and a legal frame above
     /// the remaining retention budget would otherwise defer forever below the
@@ -1525,13 +1532,29 @@ impl super::Client {
 
     /// Stop admission under the same client mutex used by the owner worker.
     /// A queued append cannot recreate a queue after shutdown drains this one.
+    #[cfg(test)]
     pub(crate) fn close_live_writer(
         &mut self,
         released: &mut Vec<(u64, Vec<super::DurableBatch>)>,
         timeline: Option<&crate::distributed::write_timeline::WriteTimeline>,
     ) -> Result<(), super::TcpError> {
+        let deadline = Instant::now() + self.timeout;
+        self.close_live_writer_until(released, timeline, deadline)
+    }
+
+    /// Close the writer with an explicit shutdown deadline for any unavoidable
+    /// queue rebind during the close.
+    pub(crate) fn close_live_writer_until(
+        &mut self,
+        released: &mut Vec<(u64, Vec<super::DurableBatch>)>,
+        timeline: Option<&crate::distributed::write_timeline::WriteTimeline>,
+        deadline: Instant,
+    ) -> Result<(), super::TcpError> {
         self.live_writer_closing = true;
-        self.drain_live_writer(released, timeline)
+        let previous = self.live_leased.close_deadline.replace(deadline);
+        let result = self.drain_live_writer(released, timeline);
+        self.live_leased.close_deadline = previous;
+        result
     }
 
     pub(crate) fn configure_live_nvme(
@@ -1616,6 +1639,7 @@ impl LeasedWriter {
         self.prefix_buffers.swap(0, 1);
         self.current = Some(Extent {
             lease: leased,
+            queue_bound: false,
             wal_cursor: std::sync::atomic::AtomicU64::new(start),
             written_end: start,
             acknowledged: LeasedPrefix {
@@ -2620,6 +2644,10 @@ impl super::Client {
         // second pass counts nothing rather than the wait twice.
         let mut adoption_wait = None;
         let mut counted = false;
+        let close_deadline = self
+            .live_leased
+            .close_deadline
+            .unwrap_or_else(|| Instant::now() + self.timeout);
         let result = self.leased_step(BreakKind::Session, "close_extent", |client| {
             client.ensure_leased_healthy()?;
             client.drain_leased_flights(released, timeline)?;
@@ -2640,16 +2668,30 @@ impl super::Client {
             // is independent: with lease-ahead the owner promoted the harvested
             // prelease when it applied that close, so leaving `next` installed
             // here would abandon an open extent and fail the next lease.
-            if client.live_leased.current.is_some() {
+            let needs_skip = client.live_leased.current.as_ref().is_some_and(|current| {
+                debug_assert!(
+                    current.queue_bound || current.written_end == current.lease.extent.start,
+                    "an extent wrote bytes without binding its queue"
+                );
+                current.cursor() != current.lease.extent.end
+                    && (current.queue_bound || current.written_end != current.lease.extent.start)
+            });
+            if needs_skip {
                 // The ring is empty here, so `write_leased_skip` reaps its marker
-                // before this close declares the prefix below it.
+                // before this close declares the prefix below it. Only a written
+                // extent has a queue (or rebinds a released one): a never-bound
+                // extent is closed by control adoption with through=start.
+                client.ensure_leased_queue_until(close_deadline)?;
                 client.write_leased_skip()?;
+            }
+            if client.live_leased.current.is_some() {
                 client.adopt_leased_sync(true, false)?;
             }
             if let Some(next) = client.live_leased.next.take() {
                 client.live_leased.install(next, &client.expected);
                 client.begin_leased_extent()?;
-                client.write_leased_skip()?;
+                // A preleased successor has never been bound: close it by
+                // control adoption with through=start and no skip frame.
                 client.adopt_leased_sync(true, false)?;
             }
             Ok(())
@@ -2663,6 +2705,16 @@ impl super::Client {
     }
 
     fn ensure_leased_queue(&mut self) -> Result<(), super::TcpError> {
+        let result = self.ensure_leased_queue_inner();
+        if result.is_ok()
+            && let Some(current) = self.live_leased.current.as_mut()
+        {
+            current.queue_bound = true;
+        }
+        result
+    }
+
+    fn ensure_leased_queue_inner(&mut self) -> Result<(), super::TcpError> {
         let bound = match self.live_leased.current.as_ref() {
             Some(current) => self
                 .live_writer
@@ -2699,6 +2751,38 @@ impl super::Client {
         let opened = self.open_leased_queue_with(&leased.lease);
         self.live_leased.current = Some(leased);
         opened
+    }
+
+    /// Bind the queue for a close whose released queue must be recreated,
+    /// retrying a definitive connect rejection until `deadline`. The wait uses
+    /// the #405 namespace/controller event watch when available and otherwise
+    /// the degraded exponential backoff; no fixed sleep ignores the deadline.
+    fn ensure_leased_queue_until(&mut self, deadline: Instant) -> Result<(), super::TcpError> {
+        let mut retry: Option<crate::distributed::nvmeof::live_connect::ConnectRetryWatch> = None;
+        let mut backoff = std::time::Duration::from_millis(1);
+        loop {
+            if Instant::now() >= deadline {
+                return Err(super::TcpError::with_kind(
+                    std::io::ErrorKind::TimedOut,
+                    "live close connect retry deadline expired",
+                ));
+            }
+            match self.ensure_leased_queue() {
+                Ok(()) => return Ok(()),
+                Err(error) if error.is_connect_rejected() => {
+                    let watch = retry.get_or_insert_with(
+                        crate::distributed::nvmeof::live_connect::ConnectRetryWatch::new,
+                    );
+                    if let Err(deadline_error) = watch.wait(deadline, &mut backoff) {
+                        return Err(super::TcpError::with_kind(
+                            deadline_error.kind(),
+                            format!("live close connect retry deadline expired: {error}"),
+                        ));
+                    }
+                }
+                Err(error) => return Err(error),
+            }
+        }
     }
 
     /// Resume one leased queue open that reported a transient break. The queue
@@ -5572,6 +5656,8 @@ impl super::Client {
 }
 
 #[cfg(test)]
+mod close_shutdown_tests;
+#[cfg(test)]
 pub(crate) mod leased_tests;
 #[cfg(test)]
 mod namespace_late_tests;
@@ -6072,6 +6158,12 @@ impl super::Client {
     }
     pub(crate) fn leased_test_flight_adoption_waits(&self) -> u64 {
         self.live_leased.flight_adoption_waits
+    }
+    pub(crate) fn leased_test_forget_extent_for_drain(&mut self) {
+        self.live_leased.current = None;
+        self.live_leased.closing = None;
+        self.live_leased.next = None;
+        self.live_leased.pending = None;
     }
     pub(crate) fn leased_test_corrupt_adoption(&mut self, bad_token: bool) {
         if bad_token {

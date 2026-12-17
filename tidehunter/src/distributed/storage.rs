@@ -2730,7 +2730,7 @@ impl PartitionLog {
         through: u64,
         profile: &mut super::tcp::AdoptProfile,
     ) -> Result<super::nvmeof::live_storage::LiveAdoption, StorageError> {
-        let (file, end, bytes, mut buffer) = {
+        let (file, start, end, bytes, mut buffer) = {
             let mut state = self.state.lock();
             if state.poison.is_some() {
                 return Err(StorageError::Poisoned);
@@ -2757,6 +2757,7 @@ impl PartitionLog {
             // the state keeps its guard and cannot regrant this physical range.
             (
                 Arc::clone(&open.allocation.file),
+                open.extent.start,
                 open.extent.end,
                 open.extent.segment.bytes,
                 std::mem::take(&mut open.buffer),
@@ -2765,7 +2766,21 @@ impl PartitionLog {
         #[cfg(test)]
         self.pause_live_at(LivePausePoint::CloseSuffix);
         let scan_started = Instant::now();
-        let result = self.validate_live_extent_close(&file, &mut buffer, through, end, bytes);
+        // A never-bound extent closes with through=start and no coordinator
+        // skip frame, but the WAL still needs its [255; 8] boundary marker for
+        // sealing and replay. The owner has the file open and writes and syncs
+        // the marker here before validating and acknowledging the close.
+        let result = if through == start {
+            let marker = crate::crc::CrcFrame::skip_marker();
+            std::os::unix::fs::FileExt::write_all_at(&*file, marker.as_ref(), start % bytes)
+                .and_then(|()| file.sync_data())
+                .map_err(StorageError::Io)
+                .and_then(|()| {
+                    self.validate_live_extent_close(&file, &mut buffer, through, end, bytes)
+                })
+        } else {
+            self.validate_live_extent_close(&file, &mut buffer, through, end, bytes)
+        };
         profile.close_scan_ns = duration_ns(scan_started.elapsed());
         profile.close_scan_bytes = end - through;
         let mut state = self.state.lock();

@@ -1033,9 +1033,10 @@ pub(super) fn uevent_relevant(message: &[u8], controller: &str) -> bool {
         } else if let Some(value) = token.strip_prefix(b"SUBSYSTEM=") {
             subsystem = Some(value);
         }
-        if token
-            .windows(controller.len())
-            .any(|window| window == controller.as_bytes())
+        if !controller.is_empty()
+            && token
+                .windows(controller.len())
+                .any(|window| window == controller.as_bytes())
         {
             related = true;
         }
