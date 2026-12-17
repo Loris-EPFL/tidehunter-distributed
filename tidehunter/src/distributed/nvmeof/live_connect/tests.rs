@@ -2013,6 +2013,100 @@ fn clean_close_preserves_own_and_adopted_intents() {
     registry.remove_intent(&own_intent).unwrap();
 }
 
+fn assert_partial_shutdown_preserves_seeded_intent<G>(
+    insert_blocker: impl FnOnce(
+        &crate::distributed::nvmeof::live_pool::LiveControllerPool,
+        &LiveConnectTarget,
+    ) -> G,
+) {
+    use crate::distributed::nvmeof::live_pool::LiveControllerPool;
+    let temp = tempdir::TempDir::new("adopt-partial-shutdown").unwrap();
+    let (registry, root) = adoption_registry(temp.path());
+    let seeded_target = adoption_target("nqn.2026-01.test:seeded-partial", 1);
+    let controller_dir = fixture_controller(
+        &root,
+        1,
+        &seeded_target,
+        ADOPT_HOST,
+        ADOPT_HOST_ID,
+        "live",
+        seeded_target.geometry,
+    );
+    let intent_path = registry.seed_intent(&adoption_intent(&seeded_target)).unwrap();
+    let pool = LiveControllerPool::new(registry.clone(), 4, 2).unwrap();
+    let blocker_target = adoption_target("nqn.2026-01.test:blocker-partial", 1);
+    let _guard = insert_blocker(&pool, &blocker_target);
+    let deadline = Instant::now() + PROGRESS_CAP;
+    let error = pool
+        .shutdown(deadline)
+        .expect_err("the blocker must fail shutdown");
+    assert_eq!(
+        error.kind(),
+        io::ErrorKind::WouldBlock,
+        "the blocker keeps its class: {error}"
+    );
+    assert!(
+        intent_path.exists(),
+        "a partial shutdown must preserve the seeded intent"
+    );
+    assert!(
+        controller_dir.exists(),
+        "a partial shutdown must preserve the seeded controller"
+    );
+    pool.clear_entries_for_test();
+    let remover = remove_controller_when_deleted(controller_dir.clone());
+    pool.shutdown(deadline)
+        .expect("a clean shutdown retires the seeded intent");
+    remover.join().unwrap();
+    assert!(
+        !intent_path.exists(),
+        "a clean shutdown retires the seeded intent"
+    );
+    assert!(
+        !controller_dir.exists(),
+        "a clean shutdown retires the seeded controller"
+    );
+}
+
+#[test]
+fn partial_shutdown_with_pending_entry_preserves_seeded_intent() {
+    assert_partial_shutdown_preserves_seeded_intent(|pool, target| {
+        pool.insert_pending_for_test(target, ADOPT_HOST, ADOPT_HOST_ID);
+    });
+}
+
+#[test]
+fn partial_shutdown_with_quarantined_entry_preserves_seeded_intent() {
+    assert_partial_shutdown_preserves_seeded_intent(|pool, target| {
+        pool.insert_quarantined_for_test(target, ADOPT_HOST, ADOPT_HOST_ID);
+    });
+}
+
+#[test]
+fn partial_shutdown_with_busy_entry_preserves_seeded_intent() {
+    assert_partial_shutdown_preserves_seeded_intent(|pool, target| {
+        let dir = tempdir::TempDir::new("busy-partial").unwrap();
+        let path = dir.path().join("wal");
+        std::fs::File::create(&path).unwrap().set_len(4096).unwrap();
+        pool.register_local_target(target, LiveNamespaceAccess::ReadWrite, path)
+            .unwrap();
+        let deadline = Instant::now() + PROGRESS_CAP;
+        let (lease, _, _) = pool
+            .acquire_shared(
+                target,
+                ADOPT_HOST,
+                ADOPT_HOST_ID,
+                LiveNamespaceAccess::ReadWrite,
+                ControllerAdoption::Adopt {
+                    owner_incarnation: None,
+                },
+                deadline,
+            )
+            .unwrap();
+        (dir, lease)
+    });
+}
+
 #[test]
 fn adopt_reuses_the_live_controller_and_keeps_its_intent() {
     let temp = tempdir::TempDir::new("adopt-live").unwrap();

@@ -1548,6 +1548,66 @@ impl LiveControllerPool {
     }
 
     #[cfg(test)]
+    fn identity_for_test(
+        target: &LiveConnectTarget,
+        host_nqn: &str,
+        host_id: [u8; 16],
+    ) -> Identity {
+        let mut identity = Identity {
+            target: target.clone(),
+            host_nqn: host_nqn.to_owned(),
+            host_id,
+            access: LiveNamespaceAccess::ReadWrite,
+            serving: false,
+            file: None,
+        };
+        identity.target.nsid = 0;
+        identity.target.uuid = [0; 16];
+        identity
+    }
+
+    #[cfg(test)]
+    pub(crate) fn insert_pending_for_test(
+        &self,
+        target: &LiveConnectTarget,
+        host_nqn: &str,
+        host_id: [u8; 16],
+    ) {
+        let identity = Self::identity_for_test(target, host_nqn, host_id);
+        self.state
+            .lock()
+            .expect("pool lock")
+            .entries
+            .insert(identity.target.nqn.clone(), Entry::Pending(identity));
+    }
+
+    #[cfg(test)]
+    pub(crate) fn insert_quarantined_for_test(
+        &self,
+        target: &LiveConnectTarget,
+        host_nqn: &str,
+        host_id: [u8; 16],
+    ) {
+        let identity = Self::identity_for_test(target, host_nqn, host_id);
+        self.state
+            .lock()
+            .expect("pool lock")
+            .entries
+            .insert(
+                identity.target.nqn.clone(),
+                Entry::Quarantined {
+                    cause: QuarantineCause::Completed,
+                    identity,
+                },
+            );
+    }
+
+    #[cfg(test)]
+    pub(crate) fn clear_entries_for_test(&self) {
+        self.state.lock().expect("pool lock").entries.clear();
+    }
+
+    #[cfg(test)]
     pub(crate) fn hold_entry_lease(&self, key: &str) -> Option<Arc<LiveControllerLease>> {
         self.state.lock().ok().and_then(|state| match state.entries.get(key) {
             Some(Entry::Ready { lease, .. }) => Some(lease.clone()),
@@ -1689,7 +1749,7 @@ impl LiveControllerPool {
             (items, validation_error)
         };
         if items.is_empty() {
-            let retire_error = if !only_idle {
+            let retire_error = if !only_idle && validation_error.is_none() {
                 self.registry.retire_unowned_intents().err()
             } else {
                 None
@@ -1791,8 +1851,9 @@ impl LiveControllerPool {
         self.changed.notify_all();
         drop(state);
         if !only_idle
-            && let Err(error) = self.registry.retire_unowned_intents()
+            && validation_error.is_none()
             && first_error.is_none()
+            && let Err(error) = self.registry.retire_unowned_intents()
         {
             first_error = Some(error);
         }
