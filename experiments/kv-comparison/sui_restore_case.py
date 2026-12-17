@@ -964,11 +964,12 @@ def _restore_command(config, job, deploy_root, input_root, restore_root):
     package_root = Path(config["repository_root"]).parent
     native_restore = _native_restore(job)
     binary = package_root / ("runtime/bin/sui-tool-native" if native_restore else "runtime/bin/sui-tool")
-    if native_restore and not binary.is_file():
-        binary = package_root / "runtime/bin/sui-tool"
     if not binary.is_file():
         raise FileNotFoundError("sealed sui-tool missing: " + str(binary))
-    if job.get("sui_tool_sha256") and _digest(binary) != job["sui_tool_sha256"]:
+    digest = job.get("sui_tool_sha256")
+    if not isinstance(digest, str) or not re.fullmatch(r"[0-9a-f]{64}", digest):
+        raise ValueError("Sui restore job requires a lowercase sui_tool_sha256")
+    if _digest(binary) != digest:
         raise ValueError("sealed sui-tool sha256 differs from the reviewed job")
     epoch = int(job["epoch"])
     network = job.get("network", "mainnet")
@@ -1612,6 +1613,9 @@ def _job_validate(job):
         value = job.get(field)
         if type(value) is not int or value <= 0:
             raise ValueError("Sui restore job requires positive " + field)
+    digest = job.get("sui_tool_sha256")
+    if not isinstance(digest, str) or not re.fullmatch(r"[0-9a-f]{64}", digest):
+        raise ValueError("Sui restore job requires a lowercase sui_tool_sha256")
     return job
 
 

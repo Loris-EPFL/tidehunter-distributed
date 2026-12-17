@@ -204,6 +204,42 @@ def admit_sui_tool_engines(tools, revision, repo):
     return primary
 
 
+def check_sui_tool_engine_metadata(manifest):
+    """Require every staged Sui restore tool to be bound to recorded engine metadata."""
+    files = manifest.get("files") or {}
+    present = [name for name in ("runtime/bin/sui-tool", "runtime/bin/sui-tool-native")
+               if name in files]
+    if not present:
+        return None
+    engine = manifest.get("sui_tool_engine")
+    if not isinstance(engine, dict):
+        raise ValueError("Sui restore package lacks recorded sui_tool_engine metadata")
+    required = {"embedded_revision", "embedded_commit", "package_revision",
+                "tree_sha256", "paths", "sha256"}
+    if (not required <= set(engine) or not isinstance(engine.get("paths"), dict)
+            or engine.get("package_revision") != manifest.get("revision")):
+        raise ValueError("Sui restore package engine metadata is incomplete or mismatched")
+    tool_meta = engine.get("tools")
+    if tool_meta is None and len(present) == 1:
+        tool_meta = {present[0].rsplit("/", 1)[-1]: engine}
+    if (not isinstance(tool_meta, dict)
+            or set(tool_meta) != {name.rsplit("/", 1)[-1] for name in present}):
+        raise ValueError("Sui restore package engine metadata does not cover its staged tools")
+    for tool in present:
+        meta = tool_meta[tool.rsplit("/", 1)[-1]]
+        if (not isinstance(meta, dict) or not required <= set(meta)
+                or not isinstance(meta.get("paths"), dict)
+                or meta.get("package_revision") != manifest.get("revision")):
+            raise ValueError(f"Sui restore {tool} engine metadata is incomplete or mismatched")
+        if meta.get("sha256") != files[tool].get("sha256"):
+            raise ValueError(f"Sui restore {tool} digest does not match engine metadata")
+        if meta.get("tree_sha256") != engine.get("tree_sha256") or meta.get("paths") != engine.get("paths"):
+            raise ValueError(f"Sui restore {tool} engine identity differs from the package engine identity")
+    if len(present) == 1 and engine.get("sha256") != files[present[0]].get("sha256"):
+        raise ValueError("Sui restore package engine metadata digest mismatch")
+    return engine
+
+
 def admit_sui_tool_engine(path, revision, repo):
     """Admit the Sui tool when its embedded engine code matches the package revision.
 
@@ -226,6 +262,7 @@ def admit_sui_tool_engine(path, revision, repo):
             "embedded_commit": embedded_commit,
             "package_revision": package_commit,
             "tree_sha256": package_sha,
+            "sha256": identity(path)["sha256"],
             "paths": package_paths}
 
 
@@ -1040,6 +1077,7 @@ def verify_directory(directory, runtime=False, provider="aws"):
     nvmet_fix = admit_nvmet_assets(directory, files, manifest.get("nvmet_fix"))
     if any(manifest.get(key) != source[key] for key in ("revision", "branch", "dirty")):
         raise ValueError("runtime source revision/branch/dirty metadata differs")
+    check_sui_tool_engine_metadata(manifest)
     build_receipt = json.loads((directory / "build.json").read_text())
     binary = directory / "runtime/bin/kv-research"
     library = directory / "runtime/lib/libfdb_c.so"

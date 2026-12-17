@@ -164,17 +164,28 @@ class SuiRestoreSchemaAndInputTest(unittest.TestCase):
             self.assertIn("--num-parallel-ingest", argv_native)
             self.assertNotIn("SUI_SHARDED_WAL_CONFIG", env_native)
             self.assertEqual(env_native["SUI_SHARDED_WAL_ROOT"], str(restore_root))
+            native_binary.unlink()
+            with self.assertRaisesRegex(FileNotFoundError, "sui-tool-native"):
+                sui._restore_command(config, native_job, None, input_root, restore_root)
             with self.assertRaisesRegex(ValueError, "native backend"):
                 sui._job_validate({"case_kind": "sui_restore", "selection": sui.NATIVE_SELECTION,
                                    "backend": "tidehunter_nvme_rdma", "case_id": "x",
                                    "input_uri": "file:///x", "databases": ["a", "b", "c", "d"],
                                    "epoch": 1287, "network": "mainnet",
-                                   "num_verify_threads": 16, "num_parallel_ingest": 8})
+                                   "num_verify_threads": 16, "num_parallel_ingest": 8,
+                                   "sui_tool_sha256": "a" * 64})
             with self.assertRaisesRegex(ValueError, "positive num_parallel_ingest"):
                 sui._job_validate({"case_kind": "sui_restore", "selection": sui.NATIVE_SELECTION,
                                    "backend": "native", "case_id": "x", "input_uri": "file:///x",
                                    "databases": ["a", "b", "c", "d"], "epoch": 1287,
-                                   "network": "mainnet", "num_verify_threads": 16})
+                                   "network": "mainnet", "num_verify_threads": 16,
+                                   "sui_tool_sha256": "a" * 64})
+            missing_digest = dict(native_job)
+            missing_digest.pop("sui_tool_sha256")
+            missing_digest.update(case_id="x", input_uri="file:///x",
+                                  databases=["a", "b", "c", "d"], epoch=1287, network="mainnet")
+            with self.assertRaisesRegex(ValueError, "sui_tool_sha256"):
+                sui._job_validate(missing_digest)
 
     def test_throughput_guard_stops_process_cleanly(self):
         with tempfile.TemporaryDirectory() as temp:
@@ -385,6 +396,7 @@ class SuiRestoreSchemaAndInputTest(unittest.TestCase):
                 "databases": ["live/store/perpetual", "live/checkpoints",
                               "live/store/epoch_1287", "live/store/epoch_1288"],
                 "num_verify_threads": 16, "num_parallel_ingest": 8,
+                "sui_tool_sha256": "a" * 64,
             }
             restore_calls = []
             kernel_calls = []

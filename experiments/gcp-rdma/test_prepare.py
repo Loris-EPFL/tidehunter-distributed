@@ -166,6 +166,33 @@ class CheckoutAdmissionTest(unittest.TestCase):
                 {"sui-tool": tool, "sui-tool-native": tool}, harness_rev, repo)
             self.assertEqual(set(pair["tools"]), {"sui-tool", "sui-tool-native"})
             self.assertEqual(pair["tree_sha256"], admitted["tree_sha256"])
+            manifest = {
+                "revision": harness_rev,
+                "files": {
+                    "runtime/bin/sui-tool": {"sha256": pair["sha256"]},
+                    "runtime/bin/sui-tool-native": {"sha256": pair["sha256"]},
+                },
+                "sui_tool_engine": pair,
+            }
+            self.assertEqual(prepare.cloud_package.check_sui_tool_engine_metadata(manifest), pair)
+            no_engine = dict(manifest)
+            no_engine.pop("sui_tool_engine")
+            with self.assertRaisesRegex(ValueError, "lacks recorded sui_tool_engine"):
+                prepare.cloud_package.check_sui_tool_engine_metadata(no_engine)
+            changed_digest = dict(manifest)
+            changed_digest["files"] = dict(manifest["files"],
+                                           **{"runtime/bin/sui-tool-native": {"sha256": "0" * 64}})
+            with self.assertRaisesRegex(ValueError, "digest does not match engine metadata"):
+                prepare.cloud_package.check_sui_tool_engine_metadata(changed_digest)
+            partial_pair = dict(pair, tools={"sui-tool": pair["tools"]["sui-tool"]})
+            partial_manifest = dict(manifest, sui_tool_engine=partial_pair)
+            with self.assertRaisesRegex(ValueError, "does not cover its staged tools"):
+                prepare.cloud_package.check_sui_tool_engine_metadata(partial_manifest)
+            single = {"revision": harness_rev,
+                      "files": {"runtime/bin/sui-tool": {"sha256": admitted["sha256"]}},
+                      "sui_tool_engine": admitted}
+            self.assertEqual(prepare.cloud_package.check_sui_tool_engine_metadata(single),
+                             admitted)
             (repo / "tidehunter" / "lib.rs").write_text("engine code changed\n")
             git("add", ".")
             git("commit", "-qm", "engine code change")
