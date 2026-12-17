@@ -127,6 +127,26 @@ class CheckoutAdmissionTest(unittest.TestCase):
             with self.subTest(family=family), self.assertRaisesRegex(ValueError, family):
                 prepare.admit_rocky9_abi(bad)
 
+    def test_sui_tool_engine_revision_must_match_package_revision(self):
+        revision = "cec86c8903294aba342abe25f1c6238dadb6ddee"
+        marker = (b"/home/builder/.cargo/git/checkouts/tidehunter-distributed-"
+                  b"b20caacb8256cb66/cec86c8/tidehunter/src/lib.rs\n")
+        with tempfile.TemporaryDirectory() as directory:
+            tool = Path(directory) / "sui-tool"
+            tool.write_bytes(b"elf" + marker)
+            self.assertEqual(prepare.cloud_package.embedded_tidehunter_revision(tool),
+                             "cec86c8")
+            prepare.cloud_package.admit_sui_tool_engine(tool, revision)
+            tool.write_bytes(b"elf" + marker.replace(b"cec86c8", b"7e3cb44"))
+            with self.assertRaisesRegex(ValueError, "differs from package revision"):
+                prepare.cloud_package.admit_sui_tool_engine(tool, revision)
+            tool.write_bytes(b"elf without engine path")
+            with self.assertRaisesRegex(ValueError, "lacks an embedded"):
+                prepare.cloud_package.admit_sui_tool_engine(tool, revision)
+            tool.write_bytes(marker + marker.replace(b"cec86c8", b"7e3cb44"))
+            with self.assertRaisesRegex(ValueError, "multiple TideHunter"):
+                prepare.cloud_package.admit_sui_tool_engine(tool, revision)
+
     def test_sui_tool_abi_checks_elf_identity(self):
         identity = {'needed': ['libc.so.6'],
                     'version_requirements': {'GLIBC': ['2.34'], 'GLIBCXX': [],

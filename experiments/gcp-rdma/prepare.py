@@ -183,6 +183,8 @@ def prepare(engine, output, revision, fabric, deadline_seconds, spec_path=None, 
     if engine != ROOT:
         raise ValueError('preparer must execute from the selected engine checkout')
     checkout(engine, revision, allow_dirty=manual_allow_dirty)
+    if sui_tool is not None:
+        cloud_package.admit_sui_tool_engine(Path(sui_tool).resolve(strict=True), revision)
     frozen_inventory = cloud_package.inventory(engine)
     if manual_allow_dirty:
         import manual_campaign

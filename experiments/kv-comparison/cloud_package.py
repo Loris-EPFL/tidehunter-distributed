@@ -137,6 +137,46 @@ def dump(path, value):
     path.write_bytes(encode(value))
 
 
+_ENGINE_CHECKOUT_RE = re.compile(rb"tidehunter-distributed-[0-9a-f]+/([0-9a-f]{7,40})/")
+
+
+def embedded_tidehunter_revision(path):
+    """Read the TideHunter git revision embedded by Cargo in a Sui tool binary."""
+    path = Path(path)
+    regular(path)
+    revisions = set()
+    overlap = b""
+    with path.open("rb") as stream:
+        while True:
+            chunk = stream.read(8 * 1024 * 1024)
+            if not chunk:
+                break
+            data = overlap + chunk
+            revisions.update(match.group(1).decode("ascii")
+                             for match in _ENGINE_CHECKOUT_RE.finditer(data))
+            overlap = data[-256:]
+    if not revisions:
+        raise ValueError("sui-tool binary lacks an embedded TideHunter engine revision")
+    if len(revisions) != 1:
+        raise ValueError(
+            "sui-tool binary embeds multiple TideHunter engine revisions: "
+            + ", ".join(sorted(revisions)))
+    return revisions.pop()
+
+
+def admit_sui_tool_engine(path, revision):
+    """Require the Sui tool's embedded TideHunter revision to match the package."""
+    if not isinstance(revision, str) or not re.fullmatch(r"[0-9a-f]{40}", revision):
+        raise ValueError("package revision must be a full lowercase commit")
+    embedded = embedded_tidehunter_revision(path)
+    matches = embedded == revision if len(embedded) == 40 else revision.startswith(embedded)
+    if not matches:
+        raise ValueError(
+            f"sui-tool embedded TideHunter engine {embedded} differs from "
+            f"package revision {revision[:7]}")
+    return embedded
+
+
 def identity(path):
     regular(path)
     sha, blake = hashlib.sha256(), hashlib.blake2b()
@@ -820,6 +860,7 @@ def stage(repo, snapshot_dir, build_dir, fdb_prefix, output, valkey_source=None,
     if sui_tool is not None:
         original = Path(sui_tool)
         regular(original)
+        admit_sui_tool_engine(original, source["revision"])
         target = output / "runtime/bin/sui-tool"
         shutil.copyfile(original, target)
         target.chmod(0o755)
