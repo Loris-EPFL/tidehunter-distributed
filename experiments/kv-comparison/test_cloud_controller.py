@@ -1679,6 +1679,42 @@ class OwnerCountTests(unittest.TestCase):
         self.assertGreater(result["rss_anon_bytes"], 0)
         self.assertIn("MemTotal", result["meminfo"])
 
+    def test_owner_anon_sample_records_hugepage_counts_unscaled(self):
+        config = config_fixture()
+        request = {"index": 0, "action": "owner_anon_sample", "case_id": "w4case"}
+        meminfo_text = "\n".join([
+            "MemTotal:       125178604 kB",
+            "MemAvailable:   120000000 kB",
+            "Cached:            1024 kB",
+            "HugePages_Total:   50285",
+            "HugePages_Free:      123",
+            "Hugepagesize:       2048 kB",
+        ])
+        original_read = Path.read_text
+
+        def read(path, *args, **kwargs):
+            if str(path) == "/proc/meminfo":
+                return meminfo_text
+            if str(path) == "/proc/sys/vm/min_free_kbytes":
+                return "4096\n"
+            return original_read(path, *args, **kwargs)
+
+        with patch.object(controller, "verify_local_identity", return_value={}), \
+                patch.object(controller, "guarded", side_effect=lambda path, *a, **k: Path(path)), \
+                patch.object(controller, "unit_name", return_value="kvcloud-test-storage-0"), \
+                patch.object(controller, "unit_status", return_value={"MainPID": str(os.getpid())}), \
+                patch.object(Path, "read_text", read):
+            result = controller.guest_operation(config, request, clients_fixture(config))
+        self.assertEqual(result["meminfo"]["HugePages_Total"], 50_285,
+                         "HugePages_Total is a page count, not KiB")
+        self.assertEqual(result["meminfo"]["HugePages_Free"], 123,
+                         "HugePages_Free is a page count, not KiB")
+        self.assertEqual(result["nr_hugepages"], 50_285,
+                         "nr_hugepages names the unscaled page count")
+        self.assertEqual(result["meminfo"]["MemTotal"], 125_178_604 * 1024,
+                         "memory-sized meminfo fields remain in bytes")
+        self.assertEqual(result["min_free_kbytes"], 4096)
+
     def test_owner_anon_sample_keeps_rdma_queue_failure_tail(self):
         config = config_fixture()
         request = {"index": 0, "action": "owner_anon_sample", "case_id": "w4case"}

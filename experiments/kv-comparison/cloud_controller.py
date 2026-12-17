@@ -4498,7 +4498,9 @@ def guest_operation(config, request, clients, *, local_mode=None):
                         "Slab", "SUnreclaim", "KernelStack", "PageTables", "Percpu",
                         "Unevictable", "Mlocked", "VmallocUsed", "HugePages_Total",
                         "HugePages_Free"):
-                meminfo[name] = int(rest.split()[0]) * 1024
+                value = int(rest.split()[0])
+                # HugePages_Total and HugePages_Free are counts, not KiB.
+                meminfo[name] = value if name.startswith("HugePages_") else value * 1024
         try:
             min_free_kbytes = int(
                 Path("/proc/sys/vm/min_free_kbytes").read_text().strip())
