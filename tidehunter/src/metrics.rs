@@ -750,6 +750,7 @@ pub(crate) struct AllocatorStats {
     pub(crate) mmap: u64,
 }
 
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
 static MALLINFO_LOCK: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
 
 impl AllocatorStats {

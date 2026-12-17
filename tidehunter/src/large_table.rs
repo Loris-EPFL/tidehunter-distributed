@@ -1980,14 +1980,8 @@ impl<P: IndexPosition> LargeTable<P> {
         ks_table.cell_index.write().clear();
     }
 
-    /// Walk every cell once and publish the logical index-memory gauges.
-    ///
-    /// The per-cell fields read here are O(1): the flat buffer length and
-    /// entry count, the overlay key count and key bytes, the level positions
-    /// and the Bloom filter bit length. The walk takes each row lock for the
-    /// cell pass and holds no lock across a caller operation; the caller is a
-    /// cold periodic reporter (native snapshot thread, hybrid snapshot thread,
-    /// or the Sui adapter sampler).
+    /// True when the database's metrics handles exist and the cold memory
+    /// snapshot can publish gauges.
     pub(crate) fn memory_stats_enabled(&self) -> bool {
         self.metrics.memory_stats_enabled()
     }
@@ -1999,6 +1993,14 @@ impl<P: IndexPosition> LargeTable<P> {
             .then(|| self.report_memory_stats())
     }
 
+    /// Walk every cell once and publish the logical index-memory gauges.
+    ///
+    /// The per-cell fields read here are O(1): the flat buffer length and
+    /// entry count, the overlay key count and key bytes, the level positions
+    /// and the Bloom filter bit length. The walk takes each row lock for the
+    /// cell pass and holds no lock across a caller operation; the caller is a
+    /// cold periodic reporter (native snapshot thread, hybrid snapshot thread,
+    /// or the Sui adapter sampler).
     pub(crate) fn report_memory_stats(&self) -> MemoryStats {
         let mut total = MemoryStats::default();
         for ks_table in &self.table {
