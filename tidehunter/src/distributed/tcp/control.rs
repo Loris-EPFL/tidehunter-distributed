@@ -2329,7 +2329,12 @@ impl ControlContext {
             ));
         }
         match request {
-            Request::OpenLiveArchive { epoch, geometry } => {
+            Request::OpenLiveArchive {
+                epoch,
+                geometry,
+                archive_shards,
+                write_geometry,
+            } => {
                 let _gate = self.live_control_gate.lock();
                 let mut lifecycle = self.lifecycle.lock();
                 let mut inventory = self.inventory.lock();
@@ -2338,6 +2343,8 @@ impl ControlContext {
                     &mut lifecycle,
                     epoch,
                     geometry,
+                    archive_shards,
+                    write_geometry,
                 )?;
                 Ok(Response::LiveArchiveReady(ready))
             }
@@ -2767,6 +2774,11 @@ impl ControlContext {
                 // The epoch is active and installed: from here its coordinator
                 // may renew. A new epoch starts with no holder and not lapsed.
                 self.coordinator_lease.activate(epoch);
+                status.fence_prepare = Some(Box::new(
+                    self.inventory
+                        .lock()
+                        .fence_prepare_report(epoch)?,
+                ));
                 status.max_frame_bytes = limits.max_frame_bytes;
                 status.max_reads = self.effective_max_reads(limits);
                 status.recovery_page_batches = limits.recovery_page_batches;

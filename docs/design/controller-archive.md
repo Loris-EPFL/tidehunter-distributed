@@ -74,11 +74,13 @@ namespaces remain writable.
 The coordinator computes `A_owner = ceil(F_archive_owner / 1024)` archive
 shards (0 when there are no archived files), selects the uniform archive read
 geometry and its shard count, validates the coordinator and owner MR/QP
-bounds, and sends `OpenLiveArchive { epoch, geometry }`. The owner validates
-the geometry against its own limits, the PR-1 target accounting constants, and
-the `LiveQueueGeometry` bounds (`1 <= io <= 16`, `0 <= poll <= 4`,
-`16 <= queue_size <= 128`; archive/current configured poll is `0` or `1`)
-before creating any archive configfs object.
+bounds, and sends `OpenLiveArchive { epoch, geometry, archive_shards,
+write_geometry }`. The owner validates `archive_shards` against its retained
+file count, the geometry against its own limits, the PR-1 target accounting
+constants, and the `LiveQueueGeometry` bounds (`1 <= io <= 16`,
+`0 <= poll <= 4`, `16 <= queue_size <= 128`; archive/current configured poll
+is `0` or `1`) before creating any archive configfs object. A budget refusal
+is the typed `ControllerBudgetExhausted` error.
 
 On success the owner:
 
@@ -232,7 +234,7 @@ write geometry (including its polled queue when polled)** in MR/QP accounting.
 This covers the next current shard when an incarnation exceeds 1024 current
 files. More than 2048 current files per owner within one incarnation (two
 current shards) is refused fast at the lease with typed
-`ControllerBudgetExhausted` before a third current shard, namespace or
+`CurrentFileCapExhausted` before a third current shard, namespace or
 controller is created. The same cap is enforced in the shared WAL
 preallocation and background publication path before any WAL file is
 preallocated or witnessed, so a background preparer cannot create a third

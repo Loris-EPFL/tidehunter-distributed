@@ -343,6 +343,11 @@ pub struct NodeInventory {
         ),
     >,
     live_archive: Option<archive::LiveArchiveState>,
+    /// Injectable owner archive MR/QP budget; defaults to the recorded target
+    /// accounting.
+    archive_budget: crate::distributed::nvmeof::target_accounting::ArchiveBudget,
+    /// Write geometry reported by the coordinator at the last archive open.
+    write_geometry: Option<super::super::nvmeof::LiveQueueGeometry>,
     /// Test-only `(epoch, start)` victims whose retirement revoke step reports
     /// nothing revoked, as if their binding were already gone. The revoke
     /// itself runs: a live file without a binding breaks `OpenLiveExports`.
@@ -720,6 +725,8 @@ impl NodeInventory {
             inline_exports: LiveInlineExportStats::default(),
             live_bindings: BTreeMap::new(),
             live_archive: None,
+            archive_budget: crate::distributed::nvmeof::target_accounting::ArchiveBudget::default(),
+            write_geometry: None,
             #[cfg(test)]
             retirement_revoke_report_skips: Vec::new(),
             live_pins: BTreeMap::new(),
@@ -793,7 +800,56 @@ impl NodeInventory {
                             .frontier()
                             .is_some_and(|frontier| frontier.failure().is_some())
                 }),
+            fence_prepare: None,
         })
+    }
+    /// Test-only: inject the owner archive budget.
+    #[cfg(test)]
+    pub(super) fn set_archive_budget(
+        &mut self,
+        budget: crate::distributed::nvmeof::target_accounting::ArchiveBudget,
+    ) {
+        self.archive_budget = budget;
+    }
+    /// Fence prepare report: retained sealed live files of older generations,
+    /// current-generation controller count and write geometry, owner NIC
+    /// limits, and residual old attached controllers.
+    pub(super) fn fence_prepare_report(
+        &self,
+        epoch: u64,
+    ) -> Result<crate::distributed::tcp::live_wire::FencePrepareReport, TcpError> {
+        let archive_owner_files = self.retained_archive_segments(epoch)?.len() as u64;
+        let current_controllers = self.current_controller_count(epoch)?;
+        let old_attached_controllers = self.old_attached_controller_count(epoch);
+        Ok(crate::distributed::tcp::live_wire::FencePrepareReport {
+            archive_owner_files,
+            current_controllers,
+            current_write_geometry: self.write_geometry,
+            max_mr: self.archive_budget.max_mr,
+            max_qp: self.archive_budget.max_qp,
+            old_attached_controllers,
+        })
+    }
+    /// Current-generation controller/shard count at the write geometry. A
+    /// fresh epoch reserves its first shard.
+    pub(super) fn current_controller_count(&self, epoch: u64) -> Result<u32, TcpError> {
+        let log = self.active(epoch)?;
+        let files = log.live_file_count().map_err(TcpError::component)?;
+        let shards = files
+            .div_ceil(super::super::nvmeof::live_storage::FILES_PER_SUBSYSTEM)
+            .max(1);
+        u32::try_from(shards).map_err(|_| TcpError::new("current controller count exceeds u32"))
+    }
+    /// Residual old attached controllers: distinct old-incarnation subsystem
+    /// NQNs still present in the live bindings.
+    pub(super) fn old_attached_controller_count(&self, epoch: u64) -> u32 {
+        let mut nqns = std::collections::BTreeSet::new();
+        for ((binding_epoch, _), (_, binding, _)) in &self.live_bindings {
+            if *binding_epoch < epoch {
+                nqns.insert(binding.nqn.as_str());
+            }
+        }
+        u32::try_from(nqns.len()).unwrap_or(u32::MAX)
     }
     /// Fence an exclusively owned inventory. A live inventory needs its target
     /// registry: use `fence` with the lifecycle gate instead.

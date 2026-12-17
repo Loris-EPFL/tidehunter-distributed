@@ -963,6 +963,14 @@ impl LiveTargetManager {
             if name.nqn != nqn {
                 return Err(invalid("archive namespace NQN differs from shard"));
             }
+            // A sealed marker is an identity record: an existing marker must
+            // name this exact file, and a replaced path is refused before any
+            // namespace is created.
+            if let Some(marker) = self.sealed_file(&file.path)?
+                && marker != *file
+            {
+                return Err(invalid("sealed WAL marker identity differs"));
+            }
             let pin = self.file(file)?;
             let ns = sub.join(format!("namespaces/{}", name.nsid));
             self.create_dir(&ns)?;
@@ -997,12 +1005,34 @@ impl LiveTargetManager {
             files.push(file.clone());
             pins.push((name.uuid, pin));
         }
-        if !self.fixture {
+        let fixture_attribute = {
+            #[cfg(test)]
+            {
+                self.fixture && self.commissioning_double.is_none()
+            }
+            #[cfg(not(test))]
+            {
+                self.fixture
+            }
+        };
+        if fixture_attribute {
+            for binding in &bindings {
+                let ns = sub.join(format!("namespaces/{}", binding.nsid));
+                self.put(&ns.join("write_protect"), "1")?;
+                if attribute(&self.full(&ns.join("write_protect"))?)? != "1" {
+                    return Err(invalid("archive namespace write-protect readback differs"));
+                }
+            }
+        } else {
             let refs: Vec<&LiveTargetBinding> = bindings.iter().collect();
             self.commission(&refs)?;
             self.stats.readonly_commission_successes =
                 self.stats.readonly_commission_successes.saturating_add(1);
         }
+        for file in &files {
+            self.write_sealed(file)?;
+        }
+        self.sealed_directory.sync_all()?;
         for (binding, file) in bindings.iter().zip(files) {
             self.exports.push(Export {
                 binding: binding.clone(),

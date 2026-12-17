@@ -3228,9 +3228,15 @@ fn open_live_archive_is_single_barrier_and_disables_old_subsystems() {
         "old subsystem must exist before archive"
     );
     let geometry = crate::distributed::nvmeof::LiveQueueGeometry::default();
-    let Response::LiveArchiveReady(ready) =
-        live_fencing::extent_exchange(&node, Request::OpenLiveArchive { epoch: 2, geometry })
-    else {
+    let Response::LiveArchiveReady(ready) = live_fencing::extent_exchange(
+        &node,
+        Request::OpenLiveArchive {
+            epoch: 2,
+            geometry,
+            archive_shards: 1,
+            write_geometry: geometry,
+        },
+    ) else {
         panic!("expected archive ready");
     };
     assert_eq!(ready.epoch, 2);
@@ -3274,7 +3280,235 @@ fn open_live_archive_is_single_barrier_and_disables_old_subsystems() {
     let after_stats = node.with_live_target(|target| target.stats()).unwrap();
     assert!(after_stats.owned_namespace_count >= ready.entry_count);
     assert!(
-        after_stats.owned_namespace_count < old_stats.owned_namespace_count + ready.entry_count
+        after_stats.owned_namespace_count < old_stats.owned_namespace_count + ready.entry_count,
+        "after={} old={} entries={}",
+        after_stats.owned_namespace_count,
+        old_stats.owned_namespace_count,
+        ready.entry_count
+    );
+    live_fencing::shutdown(&node, 2);
+}
+
+fn archive_exchange_error(node: &StorageNode, request: Request) -> TcpError {
+    let (completed, completions) = mpsc::sync_channel(1);
+    assert!(command(node, 1, request, 4096, &completed).is_ok());
+    match receive(&completions, 1).response {
+        Err(error) => error,
+        Ok(_) => panic!("expected an error reply"),
+    }
+}
+
+#[test]
+fn fence_prepare_report_carries_archive_and_budget_fields() {
+    let temp = tempdir::TempDir::new("archive-fence-report").unwrap();
+    let (_, node) = live_fencing::open_live(temp.path(), DurabilityTier::Native);
+    let Response::LiveLeased(_) =
+        live_fencing::extent_exchange(&node, Request::LeaseLiveExtent { epoch: 1 })
+    else {
+        panic!("expected live lease");
+    };
+    let Response::Status(StatusReply::Database(status)) =
+        live_fencing::extent_exchange(&node, Request::Fence { epoch: 2 })
+    else {
+        panic!("expected fence status");
+    };
+    let report = status
+        .fence_prepare
+        .expect("fence must carry a prepare report");
+    let retained = node
+        .inventory
+        .lock()
+        .retained_archive_segments(2)
+        .unwrap()
+        .len() as u64;
+    assert!(retained > 0, "the leased file must be retained");
+    assert_eq!(
+        report.archive_owner_files, retained,
+        "the report counts every retained sealed file"
+    );
+    assert_eq!(report.current_controllers, 1, "a fresh epoch reserves one shard");
+    assert_eq!(report.max_mr, 16383, "recorded irdma0 MR limit");
+    assert_eq!(report.max_qp, 2044, "recorded irdma0 QP limit");
+    assert_eq!(report.old_attached_controllers, 1, "one old subsystem");
+    assert_eq!(
+        report.current_write_geometry, None,
+        "no write geometry was reported before the first archive open"
+    );
+    let geometry = LiveQueueGeometry::default();
+    let Response::LiveArchiveReady(_) = live_fencing::extent_exchange(
+        &node,
+        Request::OpenLiveArchive {
+            epoch: 2,
+            geometry,
+            archive_shards: 1,
+            write_geometry: geometry,
+        },
+    ) else {
+        panic!("expected archive ready");
+    };
+    let Response::Status(StatusReply::Database(status)) =
+        live_fencing::extent_exchange(&node, Request::Fence { epoch: 3 })
+    else {
+        panic!("expected fence status");
+    };
+    let report = status
+        .fence_prepare
+        .expect("fence must carry a prepare report");
+    assert_eq!(
+        report.current_write_geometry,
+        Some(geometry),
+        "the next fence reports the write geometry from the archive open"
+    );
+    let retained_at_three = node
+        .inventory
+        .lock()
+        .retained_archive_segments(3)
+        .unwrap()
+        .len() as u64;
+    assert_eq!(
+        report.archive_owner_files, retained_at_three,
+        "the archived epoch-1 files and the sealed epoch-2 file are retained"
+    );
+    assert_eq!(
+        report.old_attached_controllers, 1,
+        "the epoch-2 archive shard is old at epoch 3"
+    );
+    live_fencing::shutdown(&node, 3);
+}
+
+#[test]
+fn archive_open_refuses_budget_exhaustion_before_configfs() {
+    let temp = tempdir::TempDir::new("archive-budget").unwrap();
+    let (_, node) = live_fencing::open_live(temp.path(), DurabilityTier::Native);
+    let Response::LiveLeased(_) =
+        live_fencing::extent_exchange(&node, Request::LeaseLiveExtent { epoch: 1 })
+    else {
+        panic!("expected live lease");
+    };
+    let Response::Status(_) =
+        live_fencing::extent_exchange(&node, Request::Fence { epoch: 2 })
+    else {
+        panic!("expected fence status");
+    };
+    node.inventory.lock().set_archive_budget(
+        crate::distributed::nvmeof::target_accounting::ArchiveBudget {
+            max_mr: 100,
+            max_qp: 10,
+            reserve_mr: 0,
+            reserve_qp: 1,
+        },
+    );
+    let before = node
+        .with_live_target(|target| target.stats().unwrap().owned_namespace_count);
+    let geometry = LiveQueueGeometry::default();
+    let error = archive_exchange_error(
+        &node,
+        Request::OpenLiveArchive {
+            epoch: 2,
+            geometry,
+            archive_shards: 1,
+            write_geometry: geometry,
+        },
+    );
+    assert_eq!(
+        error.kind(),
+        io::ErrorKind::OutOfMemory,
+        "budget refusal must be typed: {error}"
+    );
+    assert!(
+        error.to_string().contains("controller budget exhausted"),
+        "{error}"
+    );
+    let after = node
+        .with_live_target(|target| target.stats().unwrap().owned_namespace_count);
+    assert_eq!(
+        after, before,
+        "budget refusal must not create archive configfs objects"
+    );
+    assert!(
+        node.inventory
+            .lock()
+            .live_archive_page(2, 1, None, 1, 1024)
+            .is_err(),
+        "no archive snapshot may be installed"
+    );
+    live_fencing::shutdown(&node, 2);
+}
+
+#[test]
+fn zombie_controller_cannot_write_after_fence_and_archive() {
+    let temp = tempdir::TempDir::new("archive-zombie-write").unwrap();
+    let (_, node) = live_fencing::open_live(temp.path(), DurabilityTier::Native);
+    let Response::LiveLeased(leased) =
+        live_fencing::extent_exchange(&node, Request::LeaseLiveExtent { epoch: 1 })
+    else {
+        panic!("expected live lease");
+    };
+    let old_nqn = leased.binding.nqn.clone();
+    let segment = leased.extent.segment.clone();
+    let Response::Status(_) =
+        live_fencing::extent_exchange(&node, Request::Fence { epoch: 2 })
+    else {
+        panic!("expected fence status");
+    };
+    let snapshot = node
+        .inventory
+        .lock()
+        .live_binding_snapshot_for((1, 0))
+        .expect("old binding must remain");
+    assert!(
+        !snapshot.1 && snapshot.0.readonly,
+        "the fence must write-protect the old binding before any archive decision"
+    );
+    let write_protect = temp
+        .path()
+        .join("configfs/subsystems")
+        .join(&old_nqn)
+        .join("namespaces/1/write_protect");
+    assert_eq!(
+        fs::read_to_string(&write_protect).unwrap().trim(),
+        "1",
+        "the old namespace must be write-protected"
+    );
+    let identity = crate::distributed::nvmeof::live_target::LiveFileIdentity {
+        path: segment.path.clone(),
+        device: segment.device,
+        inode: segment.inode,
+        bytes: segment.bytes,
+        block_size: segment.block_size,
+    };
+    let name = crate::distributed::nvmeof::live_storage::wal_export_name(
+        1024,
+        segment.database,
+        segment.partition,
+        segment.epoch,
+        segment.file_index,
+    );
+    let error = node
+        .with_live_target(|target| target.export_permanent(&name, identity, false))
+        .unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("fenced WAL cannot be exported writable again"),
+        "a zombie controller must not regain a writable export: {error}"
+    );
+    let geometry = LiveQueueGeometry::default();
+    let Response::LiveArchiveReady(ready) = live_fencing::extent_exchange(
+        &node,
+        Request::OpenLiveArchive {
+            epoch: 2,
+            geometry,
+            archive_shards: 1,
+            write_geometry: geometry,
+        },
+    ) else {
+        panic!("expected archive ready");
+    };
+    assert!(
+        ready.archive_shards.iter().all(|shard| shard.state
+            == crate::distributed::tcp::live_wire::ArchiveShardState::Active),
+        "the open archive shard is active"
     );
     live_fencing::shutdown(&node, 2);
 }

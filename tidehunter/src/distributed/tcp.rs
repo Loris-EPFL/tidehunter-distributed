@@ -393,6 +393,8 @@ pub struct NodeStatus {
     /// frame with a valid frame after it (a hole below the recovered tail), or once
     /// this incarnation saw a persistence failure or a reader poison.
     pub recovery_clean: bool,
+    /// Fence prepare report, present only on a Fence reply.
+    pub fence_prepare: Option<Box<live_wire::FencePrepareReport>>,
 }
 pub struct RecoveryPage {
     pub batches: Vec<(CompleteBatch, DurableBatch)>,
@@ -923,10 +925,14 @@ enum Request {
         database: Option<[u8; 16]>,
     },
     /// Tag 33. Build/return the single ArchiveReady barrier for older sealed
-    /// files of `epoch`.
+    /// files of `epoch`. `archive_shards` is the coordinator's
+    /// `ceil(F_archive_owner / 1024)`; `write_geometry` is the current
+    /// generation's write geometry used for the owner budget inequality.
     OpenLiveArchive {
         epoch: u64,
         geometry: super::nvmeof::LiveQueueGeometry,
+        archive_shards: u32,
+        write_geometry: super::nvmeof::LiveQueueGeometry,
     },
     /// Tag 34. Bounded page of the immutable archive snapshot.
     LiveArchiveMapPage {

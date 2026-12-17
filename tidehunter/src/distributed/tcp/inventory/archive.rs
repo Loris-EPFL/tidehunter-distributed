@@ -5,10 +5,11 @@
 use super::*;
 use crate::distributed::nvmeof::LiveQueueGeometry;
 use crate::distributed::nvmeof::live_storage::{
-    FILES_PER_SUBSYSTEM, archive_export_name, archive_shard_nqn,
+    FILES_PER_SUBSYSTEM, LiveWalSegment, archive_export_name, archive_shard_nqn,
 };
+use crate::distributed::nvmeof::target_accounting::ControllerBudgetExhausted;
 use crate::distributed::tcp::live_wire::{
-    LiveArchiveEntry, LiveArchiveMapPage, LiveArchiveReady, LiveArchiveShard,
+    ArchiveShardState, LiveArchiveEntry, LiveArchiveMapPage, LiveArchiveReady, LiveArchiveShard,
 };
 use bincode::Options;
 
@@ -32,35 +33,14 @@ impl LiveArchiveState {
 }
 
 impl NodeInventory {
-    /// Build the read-only archive for `epoch` from retained sealed files of
-    /// older generations, verify it under private commissioning, then disable
-    /// every old incarnation subsystem and return the single ready barrier.
-    pub(in crate::distributed::tcp) fn open_live_archive<H: InventoryAccess>(
-        inventory: &mut H,
-        slot: &mut LifecycleSlot,
+    /// Retained sealed live files of generations older than `epoch`, sorted by
+    /// identity. Pending-retirement and absent files are excluded.
+    pub(in crate::distributed::tcp) fn retained_archive_segments(
+        &self,
         epoch: u64,
-        geometry: LiveQueueGeometry,
-    ) -> Result<LiveArchiveReady, TcpError> {
-        geometry.validate().map_err(TcpError::new)?;
-        if geometry.poll_queues > 1 {
-            return Err(TcpError::new(
-                "archive poll geometry exceeds configured mode",
-            ));
-        }
-        inventory.active(epoch)?;
-        if let Some(existing) = inventory
-            .live_archive
-            .as_ref()
-            .filter(|archive| archive.epoch == epoch)
-        {
-            return Ok(existing.ready());
-        }
-        let mut target_slot = live_target(inventory, slot)?;
-        let target = target_slot
-            .as_mut()
-            .ok_or_else(|| TcpError::new("live archive requires a configured live target"))?;
+    ) -> Result<Vec<LiveWalSegment>, TcpError> {
         let mut segments = Vec::new();
-        let sealed_epochs: Vec<u64> = inventory
+        let sealed_epochs: Vec<u64> = self
             .manifest
             .epochs
             .iter()
@@ -68,7 +48,7 @@ impl NodeInventory {
             .map(|entry| entry.epoch)
             .collect();
         for sealed_epoch in sealed_epochs {
-            let log = inventory
+            let log = self
                 .logs
                 .get(&sealed_epoch)
                 .cloned()
@@ -89,6 +69,11 @@ impl NodeInventory {
                         Ok(segment) => segments.push(segment),
                         Err(StorageError::Io(error)) if error.kind() == io::ErrorKind::NotFound => {
                         }
+                        // An unallocated successor file is empty or holds only
+                        // a preallocated fragment; it has no live segment. A
+                        // retained file with a sealed marker is identity-checked
+                        // before export, so a truncated marked file is refused.
+                        Err(StorageError::Invalid("invalid live namespace geometry")) => {}
                         Err(error) => return Err(TcpError::component(error)),
                     }
                 }
@@ -101,12 +86,77 @@ impl NodeInventory {
         }) {
             return Err(TcpError::new("duplicate archived file identity"));
         }
+        Ok(segments)
+    }
+
+    /// Build the read-only archive for `epoch` from retained sealed files of
+    /// older generations, verify it under private commissioning, then disable
+    /// every old incarnation subsystem and return the single ready barrier.
+    pub(in crate::distributed::tcp) fn open_live_archive<H: InventoryAccess>(
+        inventory: &mut H,
+        slot: &mut LifecycleSlot,
+        epoch: u64,
+        geometry: LiveQueueGeometry,
+        archive_shards: u32,
+        write_geometry: LiveQueueGeometry,
+    ) -> Result<LiveArchiveReady, TcpError> {
+        geometry.validate().map_err(TcpError::new)?;
+        write_geometry.validate().map_err(TcpError::new)?;
+        if geometry.poll_queues > 1 || write_geometry.poll_queues > 1 {
+            return Err(TcpError::new(
+                "archive poll geometry exceeds configured mode",
+            ));
+        }
+        inventory.active(epoch)?;
+        if let Some(existing) = inventory
+            .live_archive
+            .as_ref()
+            .filter(|archive| archive.epoch == epoch)
+        {
+            return Ok(existing.ready());
+        }
+        let segments = inventory.retained_archive_segments(epoch)?;
+        let files_per_shard = usize::try_from(FILES_PER_SUBSYSTEM).unwrap_or(usize::MAX);
+        let expected_shards = u32::try_from(segments.len().div_ceil(files_per_shard))
+            .map_err(|_| TcpError::new("archive shard count exceeds u32"))?;
+        if archive_shards != expected_shards {
+            return Err(TcpError::new(
+                "archive shard count differs from retained files",
+            ));
+        }
+        // Validate the owner MR/QP inequality before any archive configfs
+        // object is created. The old attached controllers are still linked
+        // until the archive is verified and published.
+        let current_shards = u64::from(inventory.current_controller_count(epoch)?);
+        let old_attached = u64::from(inventory.old_attached_controller_count(epoch));
+        let old_geometry = LiveQueueGeometry {
+            io_queues: write_geometry.io_queues.max(geometry.io_queues),
+            poll_queues: write_geometry.poll_queues.max(geometry.poll_queues),
+            queue_size: write_geometry.queue_size.max(geometry.queue_size),
+        };
+        inventory
+            .archive_budget
+            .validate_archive(
+                current_shards,
+                write_geometry,
+                u64::from(expected_shards),
+                geometry,
+                old_attached,
+                old_geometry,
+            )
+            .map_err(|error: ControllerBudgetExhausted| {
+                TcpError::with_kind(io::ErrorKind::OutOfMemory, error.to_string())
+            })?;
+        inventory.write_geometry = Some(write_geometry);
+        let mut target_slot = live_target(inventory, slot)?;
+        let target = target_slot
+            .as_mut()
+            .ok_or_else(|| TcpError::new("live archive requires a configured live target"))?;
         let database = inventory.config.partition.inventory.database;
         let partition = inventory.config.partition.partition;
         let mut shards = Vec::new();
         let mut entries = Vec::new();
         let mut archive_bindings = Vec::new();
-        let files_per_shard = usize::try_from(FILES_PER_SUBSYSTEM).unwrap_or(usize::MAX);
         for (shard_index, chunk) in segments.chunks(files_per_shard).enumerate() {
             let shard = u32::try_from(shard_index)
                 .map_err(|_| TcpError::new("archive shard index exceeds u32"))?;
@@ -128,9 +178,11 @@ impl NodeInventory {
                     generation: segment.generation,
                     file_index: segment.file_index,
                     shard,
+                    archive_nqn: nqn.clone(),
                     nsid: name.nsid,
                     uuid: name.uuid,
                     bytes: segment.bytes,
+                    readonly: true,
                 });
             }
             let (address, service, transport) = target.endpoint();
@@ -150,7 +202,9 @@ impl NodeInventory {
                 service,
                 transport,
                 geometry,
-                namespace_count: u32::try_from(chunk.len()).unwrap_or(u32::MAX),
+                allocated_namespaces: u32::try_from(chunk.len()).unwrap_or(u32::MAX),
+                live_namespaces: u32::try_from(chunk.len()).unwrap_or(u32::MAX),
+                state: ArchiveShardState::Active,
             });
         }
         // All shards are staged privately and verified before any is public.
@@ -224,6 +278,7 @@ impl NodeInventory {
                 epoch,
                 map_revision,
                 entries: Vec::new(),
+                shards: archive.shards.clone(),
                 next: None,
             });
         }
@@ -232,10 +287,13 @@ impl NodeInventory {
                 epoch,
                 map_revision,
                 entries,
+                shards: archive.shards.clone(),
                 next,
             };
             let body = Response::LiveArchiveMap(page.clone());
-            wire_codec(frame_limit)
+            // Size without the frame limit so an oversized page is reduced
+            // instead of failing the codec's size check.
+            wire_codec(usize::MAX)
                 .serialized_size(&crate::distributed::tcp::reactor::Envelope {
                     protocol: crate::distributed::tcp::PROTOCOL,
                     id: u64::MAX,
@@ -268,3 +326,7 @@ impl NodeInventory {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "archive_tests.rs"]
+mod tests;

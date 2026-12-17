@@ -21,6 +21,14 @@ pub struct LiveExportInfo {
     pub exported_files: u64,
 }
 
+/// Lifecycle state of one archive shard in the status overlay.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub enum ArchiveShardState {
+    Active,
+    TearingDown,
+    Deleted,
+}
+
 /// One non-empty archive shard built at open for older sealed generations.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct LiveArchiveShard {
@@ -30,7 +38,9 @@ pub struct LiveArchiveShard {
     pub service: u16,
     pub transport: NvmeofTransport,
     pub geometry: crate::distributed::nvmeof::LiveQueueGeometry,
-    pub namespace_count: u32,
+    pub allocated_namespaces: u32,
+    pub live_namespaces: u32,
+    pub state: ArchiveShardState,
 }
 
 /// One archived file entry in the immutable open snapshot.
@@ -39,9 +49,24 @@ pub struct LiveArchiveEntry {
     pub generation: u64,
     pub file_index: u64,
     pub shard: u32,
+    pub archive_nqn: String,
     pub nsid: u32,
     pub uuid: [u8; 16],
     pub bytes: u64,
+    pub readonly: bool,
+}
+
+/// Fence prepare report: the owner's retained archive files, current
+/// controller count and write geometry, NIC limits, and residual old attached
+/// controllers. Returned on a Fence reply before any archive decision.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct FencePrepareReport {
+    pub archive_owner_files: u64,
+    pub current_controllers: u32,
+    pub current_write_geometry: Option<crate::distributed::nvmeof::LiveQueueGeometry>,
+    pub max_mr: u64,
+    pub max_qp: u64,
+    pub old_attached_controllers: u32,
 }
 
 /// Single owner barrier: returned only after the archive is verified and all
@@ -60,6 +85,7 @@ pub struct LiveArchiveMapPage {
     pub epoch: u64,
     pub map_revision: u64,
     pub entries: Vec<LiveArchiveEntry>,
+    pub shards: Vec<LiveArchiveShard>,
     pub next: Option<(u64, u64)>,
 }
 
