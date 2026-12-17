@@ -6,6 +6,7 @@
 //! and cheap. A wait that must happen follows an observed counter or signal;
 //! no test uses a sleep as a premise.
 
+use super::admission::with_cas_attempt_limits;
 use super::*;
 use crate::distributed::types::{BatchVersion, PhysicalValueAddress};
 use std::sync::Barrier;
@@ -847,6 +848,72 @@ fn fast_progress_wake_observes_a_spent_deadline() {
         error.message().contains("admission deadline expired"),
         "unexpected error for a spent deadline: {}",
         error.message()
+    );
+}
+
+/// A global CAS exhaustion commits nothing and must not bump the generation;
+/// the caller parks with its deadline instead of self-waking.
+#[test]
+fn global_cas_exhaustion_does_not_advance_generation() {
+    let state = State::for_test(1, 8);
+    let observed = state.admission_generation();
+    let result = with_cas_attempt_limits(Some(0), None, || {
+        state.reserve_for_owner(0, 1, 4096, 8, 8 * 4096)
+    });
+    assert!(
+        matches!(result, Err(ReserveRefusal::Global)),
+        "exhausting the global CAS is global backpressure"
+    );
+    assert_eq!(
+        state.retained_bytes(),
+        0,
+        "an exhausted global CAS committed nothing"
+    );
+    assert_eq!(
+        state.retained_requests(),
+        0,
+        "an exhausted global CAS committed no request credit"
+    );
+    assert_eq!(
+        state.admission_generation(),
+        observed,
+        "an exhausted global CAS does not publish a spurious progress bump"
+    );
+}
+
+/// An owner CAS exhaustion happens after the global pair was committed and
+/// visible; releasing it must publish progress so a concurrent waiter does
+/// not park on the unchanged generation.
+#[test]
+fn owner_cas_exhaustion_releases_global_pair_and_publishes_progress() {
+    let state = State::for_test(1, 8);
+    let observed = state.admission_generation();
+    let result = with_cas_attempt_limits(None, Some(0), || {
+        state.reserve_for_owner(0, 1, 4096, 8, 8 * 4096)
+    });
+    assert!(
+        matches!(result, Err(ReserveRefusal::Owner)),
+        "exhausting the owner CAS is owner backpressure"
+    );
+    assert_eq!(
+        state.retained_bytes(),
+        0,
+        "the committed global pair is released on owner CAS exhaustion"
+    );
+    assert_eq!(
+        state.retained_requests(),
+        0,
+        "the committed request credit is released on owner CAS exhaustion"
+    );
+    assert_eq!(
+        state.retained_owner_bytes(0),
+        0,
+        "no owner charge was committed on exhaustion"
+    );
+    assert_eq!(
+        state.admission_generation(),
+        observed + 1,
+        "releasing the visible global pair publishes one progress bump"
     );
 }
 

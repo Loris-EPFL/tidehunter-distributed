@@ -53,6 +53,54 @@ mod test_support;
 /// on real progress.
 const MAX_ADMISSION_CAS_ATTEMPTS: usize = 256;
 
+#[cfg(test)]
+std::thread_local! {
+    static CAS_ATTEMPTS_GLOBAL: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+    static CAS_ATTEMPTS_OWNER: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+}
+
+fn global_cas_attempts() -> usize {
+    #[cfg(test)]
+    {
+        CAS_ATTEMPTS_GLOBAL.with(|limit| limit.get().unwrap_or(MAX_ADMISSION_CAS_ATTEMPTS))
+    }
+    #[cfg(not(test))]
+    {
+        MAX_ADMISSION_CAS_ATTEMPTS
+    }
+}
+
+fn owner_cas_attempts() -> usize {
+    #[cfg(test)]
+    {
+        CAS_ATTEMPTS_OWNER.with(|limit| limit.get().unwrap_or(MAX_ADMISSION_CAS_ATTEMPTS))
+    }
+    #[cfg(not(test))]
+    {
+        MAX_ADMISSION_CAS_ATTEMPTS
+    }
+}
+
+/// Run `f` with test-only CAS attempt limits, restored on exit.
+#[cfg(test)]
+pub(super) fn with_cas_attempt_limits<T>(
+    global: Option<usize>,
+    owner: Option<usize>,
+    f: impl FnOnce() -> T,
+) -> T {
+    struct Reset(Option<usize>, Option<usize>);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            CAS_ATTEMPTS_GLOBAL.with(|limit| limit.set(self.0));
+            CAS_ATTEMPTS_OWNER.with(|limit| limit.set(self.1));
+        }
+    }
+    let previous_global = CAS_ATTEMPTS_GLOBAL.with(|limit| limit.replace(global));
+    let previous_owner = CAS_ATTEMPTS_OWNER.with(|limit| limit.replace(owner));
+    let _reset = Reset(previous_global, previous_owner);
+    f()
+}
+
 /// Width of the request field in the packed global word. The byte field takes
 /// the remaining bits; the configured byte cap is at most 256 MiB and
 /// practical concurrent additions stay far below the 1 TiB byte field. The
@@ -236,10 +284,12 @@ impl Admission {
                     return Err(ReserveRefusal::Owner);
                 }
                 OwnerCharge::Contended => {
-                    // No capacity changed; release the global pair without a
-                    // spurious self-wake. The caller waits with its deadline
-                    // and wakes on real progress.
+                    // The global pair was already committed and visible before
+                    // the owner CAS exhausted, so releasing it changes capacity
+                    // observed by concurrent callers; publish that release so
+                    // none parks on the unchanged generation.
                     let _ = self.release_pair(requests, bytes);
+                    self.note_progress();
                     return Err(ReserveRefusal::Owner);
                 }
             }
@@ -267,7 +317,7 @@ impl Admission {
             return PairReserve::Reserved;
         }
         let mut current = self.retained.load(Ordering::SeqCst);
-        for _ in 0..MAX_ADMISSION_CAS_ATTEMPTS {
+        for _ in 0..global_cas_attempts() {
             let next_requests = match Self::packed_requests(current).checked_add(requests) {
                 Some(next) if next <= request_limit => next,
                 _ => return PairReserve::Refused,
@@ -499,7 +549,7 @@ fn add_owner(counter: &AtomicUsize, amount: usize, share: usize) -> OwnerCharge 
     // SeqCst: the owner counter takes part in the same admission handshake as
     // the global pair, so a pause that reads the counters observes it.
     let mut current = counter.load(Ordering::SeqCst);
-    for _ in 0..MAX_ADMISSION_CAS_ATTEMPTS {
+    for _ in 0..owner_cas_attempts() {
         let limit = if current == 0 { usize::MAX } else { share };
         let Some(next) = current.checked_add(amount).filter(|next| *next <= limit) else {
             return OwnerCharge::Refused;
