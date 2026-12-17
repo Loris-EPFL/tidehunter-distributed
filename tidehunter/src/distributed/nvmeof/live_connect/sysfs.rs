@@ -828,44 +828,38 @@ pub(crate) type NamespaceWatchFactory =
     std::sync::Arc<dyn Fn() -> io::Result<Box<dyn NamespaceWatch>> + Send + Sync>;
 
 /// Whether the kernel can broadcast untagged block/NVMe uevents to this
-/// process. `uevent_net_init` only puts a netns in `uevent_sock_list` when the
-/// netns is owned by the initial user namespace. The socket bind itself is
-/// checked when the watch opens.
+/// process. `uevent_net_init` adds a netns to `uevent_sock_list` only when
+/// `sock_net(ue_sk->sk)->user_ns == &init_user_ns`, and
+/// `uevent_net_broadcast_untagged` iterates that list. Membership of the
+/// initial user namespace, not equality of network namespaces, decides whether
+/// untagged uevents arrive; ordinary containers in their own netns still
+/// receive them. The socket bind itself is checked when the watch opens.
 #[cfg(target_os = "linux")]
 pub(super) fn uevents_reachable() -> bool {
-    let initial_user = std::fs::read_to_string("/proc/self/uid_map")
-        .ok()
-        .is_some_and(|map| {
-            let mut lines = map.lines().filter(|line| !line.trim().is_empty());
-            let Some(line) = lines.next() else {
-                return false;
-            };
-            if lines.next().is_some() {
-                return false;
-            }
-            let mut fields = line.split_whitespace();
-            matches!(
-                (
-                    fields.next().and_then(|v| v.parse::<u64>().ok()),
-                    fields.next().and_then(|v| v.parse::<u64>().ok()),
-                    fields.next().and_then(|v| v.parse::<u64>().ok()),
-                    fields.next(),
-                ),
-                (Some(0), Some(0), Some(count), None) if count >= u64::from(u32::MAX)
-            )
-        });
-    if !initial_user {
-        return false;
-    }
-    match (
-        std::fs::read_link("/proc/self/ns/net"),
-        std::fs::read_link("/proc/1/ns/net"),
-    ) {
-        (Ok(current), Ok(initial)) => current == initial,
-        // hidepid can hide PID 1's namespace links; the identity uid_map above
-        // still proves the initial user namespace, whose netns receives them.
-        _ => true,
-    }
+    static REACHABLE: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
+        std::fs::read_to_string("/proc/self/uid_map")
+            .ok()
+            .is_some_and(|map| {
+                let mut lines = map.lines().filter(|line| !line.trim().is_empty());
+                let Some(line) = lines.next() else {
+                    return false;
+                };
+                if lines.next().is_some() {
+                    return false;
+                }
+                let mut fields = line.split_whitespace();
+                matches!(
+                    (
+                        fields.next().and_then(|v| v.parse::<u64>().ok()),
+                        fields.next().and_then(|v| v.parse::<u64>().ok()),
+                        fields.next().and_then(|v| v.parse::<u64>().ok()),
+                        fields.next(),
+                    ),
+                    (Some(0), Some(0), Some(count), None) if count >= u64::from(u32::MAX)
+                )
+            })
+    });
+    *REACHABLE
 }
 
 #[cfg(not(target_os = "linux"))]

@@ -1064,7 +1064,7 @@ impl LiveNamespaceResolver {
                 if !sysfs::uevents_reachable() {
                     Err(io::Error::new(
                         io::ErrorKind::Unsupported,
-                        "kernel uevents are not delivered to this process's network namespace",
+                        "kernel uevents are not delivered to this process's user namespace",
                     ))
                 } else {
                     sysfs::kernel_namespace_watch()
