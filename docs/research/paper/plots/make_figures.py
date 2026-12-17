@@ -133,6 +133,28 @@ def set_log_callers(ax, ticks):
     ax.tick_params(axis="x", which="minor", bottom=False)
 
 
+def mark_better(ax, better: str, axis: str = "y"):
+    """Place a direction-of-goodness label inside the panel near the metric axis."""
+    symbol = "↑" if better == "higher" else "↓"
+    label = f"{symbol} {better} is better"
+    if axis == "y":
+        x, y, ha, va = 0.02, 0.98, "left", "top"
+    else:
+        x, y, ha, va = 0.98, 0.98, "right", "top"
+    ax.text(
+        x,
+        y,
+        label,
+        transform=ax.transAxes,
+        ha=ha,
+        va=va,
+        fontsize=6.2,
+        color="#222222",
+        zorder=10,
+        bbox={"facecolor": "white", "edgecolor": "none", "alpha": 0.78, "pad": 1.2},
+    )
+
+
 # ---------------------------------------------------------------------------
 # Sui restore helpers
 # ---------------------------------------------------------------------------
@@ -264,6 +286,7 @@ def plot_teaser(src, out: Path):
         ax.set_xlabel("Callers", fontsize=7.5)
         ax.set_ylabel("Calls/s", fontsize=7.5)
         ax.tick_params(labelsize=6.8)
+        mark_better(ax, "higher", "y")
 
     h, l = axes[0].get_legend_handles_labels()
     fig.legend(
@@ -392,6 +415,7 @@ def plot_read_cost(src, out: Path):
         ax.set_title(title, pad=4)
         ax.set_xlabel("Latency (µs)")
         ax.grid(axis="y", visible=False)
+        mark_better(ax, "lower", "x")
     axes[0].set_yticks(y)
     axes[0].set_yticklabels(labels)
     axes[0].invert_yaxis()
@@ -463,16 +487,8 @@ def plot_scaling(src, out: Path):
         ax_l.set_ylabel("Latency (µs, log)" if j == 0 else "")
         ax_l.set_xlabel("Callers")
         ax_t.tick_params(labelbottom=False)
-    axes[1, 0].text(
-        0.04,
-        0.94,
-        "solid = p50\ndashed = p99",
-        transform=axes[1, 0].transAxes,
-        va="top",
-        ha="left",
-        fontsize=6.6,
-        bbox={"facecolor": "white", "edgecolor": "none", "alpha": 0.75, "pad": 1.5},
-    )
+        mark_better(ax_t, "higher", "y")
+        mark_better(ax_l, "lower", "y")
     handles = [
         Line2D([0], [0], color=COLORS["dist"], marker="o", label="Distributed"),
         Line2D([0], [0], color=COLORS["native"], marker="s", label="Native"),
@@ -543,16 +559,8 @@ def plot_batched_reads(src, out: Path):
     axes[0].set_ylim(bottom=0)
     axes[1].set_yscale("log")
     axes[1].set_ylabel("Per-call latency (µs, log)")
-    axes[1].text(
-        0.04,
-        0.94,
-        "solid = p50\ndashed = p99",
-        transform=axes[1].transAxes,
-        va="top",
-        ha="left",
-        fontsize=6.8,
-        bbox={"facecolor": "white", "edgecolor": "none", "alpha": 0.75, "pad": 1.5},
-    )
+    mark_better(axes[0], "higher", "y")
+    mark_better(axes[1], "lower", "y")
     handles = [
         Line2D([0], [0], color=COLORS["dist"], marker="o", label="Distributed"),
         Line2D([0], [0], color=COLORS["native"], marker="s", label="Native"),
@@ -611,6 +619,9 @@ def plot_after_write(src, out: Path):
         ax.set_ylabel(ylabel)
         ax.set_ylim(bottom=0)
         ax.grid(axis="x", visible=False)
+        mark_better(
+            ax, "higher" if metric == "calls_per_second" else "lower", "y"
+        )
     handles = [
         Patch(facecolor="0.75", edgecolor="black", label="Before write phase"),
         Patch(facecolor="0.75", edgecolor="black", hatch="///", label="After write phase"),
@@ -666,7 +677,8 @@ def plot_sui_restore(src, out: Path):
     ax2.set_xlabel("Elapsed time (min)")
     ax2.set_ylim(bottom=0)
     ax2.set_xlim(0, total_s / 60.0 * 1.02)
-    ax2.legend(loc="upper left", frameon=False)
+    mark_better(ax2, "higher", "y")
+    ax2.legend(loc="lower left", frameon=False)
     fig.savefig(out, bbox_inches="tight", pad_inches=0.03)
     plt.close(fig)
 

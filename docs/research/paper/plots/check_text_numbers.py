@@ -8,7 +8,8 @@ phrase (million, billion, thousand, fold, percent), or a comparative rate word
   * figure and table environments (captions belong to plots/tables),
   * lines annotated with a '% config' comment inside the Setup subsection,
   * the bibliography region,
-  * LaTeX comment-only lines.
+  * LaTeX comment-only lines,
+  * visible TODO blocks written with \\todo{...}.
 
 Every exempted config line is printed verbatim, and a '% config' marker outside
 the Setup subsection is reported as a violation.
@@ -55,6 +56,33 @@ def strip_latex_comments(line: str) -> str:
     return line.split("%", 1)[0]
 
 
+def strip_todo_segments(line: str, depth: int):
+    """Remove balanced \\todo{...} content so TODO text is not scanned."""
+    out = []
+    i = 0
+    n = len(line)
+    while i < n:
+        if depth == 0:
+            if line.startswith("\\todo", i):
+                j = i + 5
+                while j < n and line[j].isspace():
+                    j += 1
+                if j < n and line[j] == "{":
+                    depth = 1
+                    i = j + 1
+                    continue
+            out.append(line[i])
+            i += 1
+        else:
+            ch = line[i]
+            if ch == "{":
+                depth += 1
+            elif ch == "}":
+                depth -= 1
+            i += 1
+    return "".join(out), depth
+
+
 def main(argv=None) -> int:
     argv = list(sys.argv[1:] if argv is None else argv)
     tex_path = Path(argv[0]) if argv else DEFAULT_TEX
@@ -64,12 +92,14 @@ def main(argv=None) -> int:
     in_table = False
     in_bib = False
     current_subsection = None
+    todo_depth = 0
     violations = []
     ignored = {"figure_table": 0, "config": 0, "bibliography": 0, "comment": 0}
     exempted_config = []
 
     for idx, raw in enumerate(lines, start=1):
         stripped = raw.strip()
+        clean_line, todo_depth = strip_todo_segments(raw, todo_depth)
         m = re.match(r"\\subsection\{([^}]*)\}", stripped)
         if m:
             current_subsection = m.group(1)
@@ -91,7 +121,7 @@ def main(argv=None) -> int:
 
         is_config = raw.rstrip().endswith("% config")
         is_comment = stripped.startswith("%")
-        body = raw
+        body = clean_line
         if is_config:
             body = raw[: raw.rfind("% config")]
             exempted_config.append((idx, raw.rstrip()))
