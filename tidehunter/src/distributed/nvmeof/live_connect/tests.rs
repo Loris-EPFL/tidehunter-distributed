@@ -149,10 +149,37 @@ fn old_connect_target_defaults_geometry_and_pins_connect_options() {
         expected
     );
     target.geometry = LiveQueueGeometry {
-        io_queues: 1,
+        io_queues: 4,
         queue_size: 32,
         poll_queues: 1,
     };
+    let polled = connect_options(
+        &target,
+        "nqn.2026-01.test:host",
+        [2; 16],
+        KEEP_ALIVE_TMO_SECS,
+    );
+    assert!(polled.contains("nr_io_queues=4,queue_size=32,nr_poll_queues=1"));
+    target.geometry = target.geometry.non_serving_read();
+    assert_eq!(
+        connect_options(
+            &target,
+            "nqn.2026-01.test:host",
+            [2; 16],
+            KEEP_ALIVE_TMO_SECS
+        ),
+        polled.replace(
+            "nr_io_queues=4,queue_size=32,nr_poll_queues=1",
+            "nr_io_queues=1,queue_size=32,nr_poll_queues=1"
+        ),
+        "a sealed controller keeps one poll queue so a polled lane ring can serve it"
+    );
+    target.geometry = LiveQueueGeometry {
+        io_queues: 4,
+        queue_size: 128,
+        poll_queues: 0,
+    };
+    target.geometry = target.geometry.non_serving_read();
     assert_eq!(
         connect_options(
             &target,
@@ -162,8 +189,9 @@ fn old_connect_target_defaults_geometry_and_pins_connect_options() {
         ),
         expected.replace(
             "nr_io_queues=4,queue_size=128",
-            "nr_io_queues=1,queue_size=32,nr_poll_queues=1"
-        )
+            "nr_io_queues=1,queue_size=128"
+        ),
+        "an interrupt sealed controller drops to one I/O queue and no poll queue"
     );
     let other = connect_options(
         &target,

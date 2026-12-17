@@ -1847,9 +1847,33 @@ impl RemoteDatabase {
             let controllers = clients
                 .checked_mul(config.read_grants_per_lane + 1)
                 .ok_or_else(|| LocalDbError::new("live controller capacity overflow"))?;
+            #[cfg(any(test, feature = "test-utils"))]
+            let resource_budget = if local_fixture.is_some() {
+                None
+            } else {
+                super::nvmeof::live_pool::probe_rdma_budget().map_err(|error| {
+                    LocalDbError::with_kind(
+                        error.kind(),
+                        format!("RDMA controller budget: {error}"),
+                    )
+                })?
+            };
+            #[cfg(not(any(test, feature = "test-utils")))]
+            let resource_budget =
+                super::nvmeof::live_pool::probe_rdma_budget().map_err(|error| {
+                    LocalDbError::with_kind(
+                        error.kind(),
+                        format!("RDMA controller budget: {error}"),
+                    )
+                })?;
             Some(Arc::new(
-                super::nvmeof::live_pool::LiveControllerPool::new(registry, controllers, clients)
-                    .map_err(|error| {
+                super::nvmeof::live_pool::LiveControllerPool::with_resource_budget(
+                    registry,
+                    controllers,
+                    clients,
+                    resource_budget,
+                )
+                .map_err(|error| {
                     LocalDbError::with_kind(error.kind(), format!("controller pool: {error}"))
                 })?,
             ))

@@ -228,6 +228,7 @@ fn pending_and_capacity_are_bounded_without_connecting() {
         host_nqn: "nqn.2026-01.test:host".into(),
         host_id: [2; 16],
         access: LiveNamespaceAccess::ReadWrite,
+        serving: false,
         file: None,
     };
     // The pool keys a subsystem, not one of its members.
@@ -364,6 +365,7 @@ impl LiveControllerPool {
             host_nqn: host_nqn.to_owned(),
             host_id,
             access: LiveNamespaceAccess::ReadWrite,
+            serving: false,
             file: None,
         };
         identity.target.nsid = 0;
@@ -379,6 +381,7 @@ impl LiveControllerPool {
                     lease,
                     controller,
                     usable: true,
+                    last_used: 0,
                 },
             );
         Ok(())
@@ -422,6 +425,7 @@ fn ready_idle(pool: &LiveControllerPool, dir: &std::path::Path, nqn: &str) -> Li
         host_nqn: "nqn.2026-01.test:host".into(),
         host_id: [2; 16],
         access: LiveNamespaceAccess::ReadWrite,
+        serving: false,
         file: None,
     };
     identity.target.nsid = 0;
@@ -433,9 +437,195 @@ fn ready_idle(pool: &LiveControllerPool, dir: &std::path::Path, nqn: &str) -> Li
             lease,
             controller: LiveController::deleted_for_test(&pool.registry, dir, &target).unwrap(),
             usable: true,
+            last_used: 0,
         },
     );
     target
+}
+
+fn sealed_target(nqn: &str) -> LiveConnectTarget {
+    let mut target = fixture_target(nqn, 1, [1; 16], 4096);
+    target.geometry = LiveQueueGeometry {
+        io_queues: 1,
+        queue_size: 32,
+        poll_queues: 0,
+    };
+    target
+}
+
+fn acquire_local_sealed(
+    pool: &LiveControllerPool,
+    dir: &std::path::Path,
+    target: &LiveConnectTarget,
+) -> Arc<LiveControllerLease> {
+    let path = dir.join(format!("{}-wal", target.nqn));
+    std::fs::File::create(&path).unwrap().set_len(4096).unwrap();
+    pool.register_local_target(target, LiveNamespaceAccess::ReadOnly, path)
+        .unwrap();
+    let (lease, how, _) = pool
+        .acquire_file(
+            target,
+            "nqn.2026-01.test:host",
+            [2; 16],
+            LiveNamespaceAccess::ReadOnly,
+            ControllerAdoption::Adopt {
+                owner_incarnation: None,
+            },
+            Instant::now() + PROGRESS_CAP,
+            (0, 1, 0),
+        )
+        .unwrap();
+    assert_eq!(how, LivePoolAcquisition::Connected);
+    lease
+}
+
+#[test]
+fn resource_budget_evicts_lru_non_serving_controller_before_refusing() {
+    let dir = tempdir::TempDir::new("live-pool-resource-evict").unwrap();
+    let registry =
+        LiveConnectionRegistry::open(&dir.path().join("registry"), RegistryMode::Retire).unwrap();
+    let pool = LiveControllerPool::with_resource_budget(
+        registry,
+        4,
+        2,
+        Some(ControllerResourceBudget {
+            max_mr: 128,
+            max_qp: 4,
+        }),
+    )
+    .unwrap();
+    let first_target = sealed_target("nqn.2026-01.test:sealed-one");
+    let second_target = sealed_target("nqn.2026-01.test:sealed-two");
+    let third_target = sealed_target("nqn.2026-01.test:sealed-three");
+    let first = acquire_local_sealed(&pool, dir.path(), &first_target);
+    drop(first);
+    let second = acquire_local_sealed(&pool, dir.path(), &second_target);
+    drop(second);
+    let third = acquire_local_sealed(&pool, dir.path(), &third_target);
+    drop(third);
+    let state = pool.state.lock().unwrap();
+    assert!(
+        !state.entries.contains_key(&first_target.nqn),
+        "the least recently used sealed controller is evicted for the new controller"
+    );
+    assert!(
+        state.entries.contains_key(&second_target.nqn)
+            && state.entries.contains_key(&third_target.nqn),
+        "the newer sealed and current controllers stay cached"
+    );
+    drop(state);
+    pool.shutdown(Instant::now() + PROGRESS_CAP).unwrap();
+}
+
+#[test]
+fn resource_budget_refuses_before_evicting_a_serving_controller() {
+    let dir = tempdir::TempDir::new("live-pool-resource-serving").unwrap();
+    let registry =
+        LiveConnectionRegistry::open(&dir.path().join("registry"), RegistryMode::Retire).unwrap();
+    let pool = LiveControllerPool::with_resource_budget(
+        registry,
+        4,
+        2,
+        Some(ControllerResourceBudget {
+            max_mr: 64,
+            max_qp: 2,
+        }),
+    )
+    .unwrap();
+    let serving_target = sealed_target("nqn.2026-01.test:serving");
+    let path = dir.path().join("serving-wal");
+    std::fs::File::create(&path).unwrap().set_len(4096).unwrap();
+    pool.register_local_target(&serving_target, LiveNamespaceAccess::ReadOnly, path)
+        .unwrap();
+    let deadline = Instant::now() + PROGRESS_CAP;
+    let (serving, _, _) = pool
+        .acquire_shared(
+            &serving_target,
+            "nqn.2026-01.test:host",
+            [2; 16],
+            LiveNamespaceAccess::ReadOnly,
+            ControllerAdoption::Adopt {
+                owner_incarnation: None,
+            },
+            deadline,
+        )
+        .unwrap();
+    drop(serving);
+    let other = sealed_target("nqn.2026-01.test:other-sealed");
+    let path = dir.path().join("other-wal");
+    std::fs::File::create(&path).unwrap().set_len(4096).unwrap();
+    pool.register_local_target(&other, LiveNamespaceAccess::ReadOnly, path)
+        .unwrap();
+    let error = match pool.acquire_file(
+        &other,
+        "nqn.2026-01.test:host",
+        [2; 16],
+        LiveNamespaceAccess::ReadOnly,
+        ControllerAdoption::Adopt {
+            owner_incarnation: None,
+        },
+        deadline,
+        (0, 1, 0),
+    ) {
+        Ok(_) => panic!("a serving controller cannot be evicted to fit another role"),
+        Err(error) => error,
+    };
+    assert_eq!(
+        error.kind(),
+        io::ErrorKind::OutOfMemory,
+        "the resource bound keeps its error class: {error}"
+    );
+    assert!(
+        error.to_string().contains("bound is 64 MRs and 2 QPs"),
+        "the error names the device-derived bound: {error}"
+    );
+    assert!(
+        pool.state
+            .lock()
+            .unwrap()
+            .entries
+            .contains_key(&serving_target.nqn),
+        "the serving controller stays cached"
+    );
+    pool.shutdown(deadline).unwrap();
+}
+
+#[test]
+fn shutdown_idle_each_keeps_busy_controllers_and_disconnects_idle_ones() {
+    let dir = tempdir::TempDir::new("live-pool-idle-shutdown").unwrap();
+    let registry =
+        LiveConnectionRegistry::open(&dir.path().join("registry"), RegistryMode::Retire).unwrap();
+    let pool = LiveControllerPool::new(registry, 4, 2).unwrap();
+    let busy_target = ready_idle(&pool, dir.path(), "nqn.2026-01.test:busy-idle");
+    let idle_target = ready_idle(&pool, dir.path(), "nqn.2026-01.test:idle-only");
+    let deadline = Instant::now() + PROGRESS_CAP;
+    let (busy, _, _) = pool
+        .acquire_shared(
+            &busy_target,
+            "nqn.2026-01.test:host",
+            [2; 16],
+            LiveNamespaceAccess::ReadWrite,
+            ControllerAdoption::Adopt {
+                owner_incarnation: None,
+            },
+            deadline,
+        )
+        .unwrap();
+    pool.shutdown_idle_each(Duration::from_secs(1))
+        .expect("idle controllers disconnect despite a busy one");
+    {
+        let state = pool.state.lock().unwrap();
+        assert!(
+            state.entries.contains_key(&busy_target.nqn),
+            "the busy controller is retained for recovery"
+        );
+        assert!(
+            !state.entries.contains_key(&idle_target.nqn),
+            "the idle controller is disconnected"
+        );
+    }
+    drop(busy);
+    pool.shutdown(deadline).unwrap();
 }
 
 #[test]
@@ -1416,6 +1606,7 @@ fn shutdown_settles_udev_once_for_batch_and_restores_entries_on_settle_failure()
             host_nqn: "nqn.2026-01.test:host".into(),
             host_id: [2; 16],
             access: LiveNamespaceAccess::ReadWrite,
+            serving: false,
             file: None,
         };
         identity.target.nsid = 0;
@@ -1427,6 +1618,7 @@ fn shutdown_settles_udev_once_for_batch_and_restores_entries_on_settle_failure()
                 lease,
                 controller,
                 usable: true,
+                last_used: 0,
             },
         );
         targets.push(target);

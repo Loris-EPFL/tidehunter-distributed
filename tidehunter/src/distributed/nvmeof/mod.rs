@@ -44,6 +44,20 @@ impl Default for LiveQueueGeometry {
 }
 
 impl LiveQueueGeometry {
+    /// Geometry for a controller that serves only sealed/non-serving
+    /// generations: one I/O queue and, only when the configured workload is
+    /// polled, one poll queue. The polled variant keeps the lane's shared ring
+    /// mode identical between the serving and older-generation controllers; an
+    /// interrupt workload pays `(1 admin + 1 I/O) * queue_size` and a polled
+    /// one `(2 + 1) * queue_size`.
+    pub const fn non_serving_read(&self) -> Self {
+        Self {
+            io_queues: 1,
+            queue_size: self.queue_size,
+            poll_queues: if self.poll_queues > 0 { 1 } else { 0 },
+        }
+    }
+
     pub fn validate(self) -> Result<(), &'static str> {
         if !(1..=16).contains(&self.io_queues)
             || !(16..=128).contains(&self.queue_size)

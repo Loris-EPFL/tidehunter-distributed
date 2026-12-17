@@ -2344,7 +2344,7 @@ impl LiveReadCache {
             file,
         );
         let geometry = match &client.live_config {
-            Some(config) => config.queue_geometry,
+            Some(config) => config.queue_geometry.non_serving_read(),
             None => {
                 return Err(TcpError::new("live controller pool unavailable"));
             }
@@ -3026,7 +3026,11 @@ impl LiveReadCache {
                 },
             });
         }
-        let poll_requested = config.queue_geometry.poll_queues > 0;
+        // Queue geometry belongs to the controller's role: a non-serving
+        // controller has one I/O queue and no poll queue, while the current
+        // serving controller carries the full configured geometry.
+        let geometry = target.geometry;
+        let poll_requested = geometry.poll_queues > 0;
         let device_poll = if poll_requested {
             block_io_poll_at(std::path::Path::new("/sys/block"), &opened.namespace_path)
         } else {
@@ -3041,7 +3045,7 @@ impl LiveReadCache {
         let poll_unsupported = poll_requested && device_poll != Some(true) && !fixture_missing;
         if lane_polled
             && let Some(controller) = lease.evidence()
-            && !polled_geometry_matches(&config.queue_geometry, &controller)
+            && !polled_geometry_matches(&geometry, &controller)
         {
             return Err(failed(format!(
                 "polled lane ring refused for controller {} namespace {}: controller has queue_count={} sqsize={}, expected {} and {} (nr_poll_queues={})",
@@ -3049,9 +3053,9 @@ impl LiveReadCache {
                 opened.namespace_path.display(),
                 controller.queue_count,
                 controller.sqsize,
-                config.queue_geometry.io_queues + config.queue_geometry.poll_queues + 1,
-                config.queue_geometry.queue_size - 1,
-                config.queue_geometry.poll_queues
+                geometry.io_queues + geometry.poll_queues + 1,
+                geometry.queue_size - 1,
+                geometry.poll_queues
             )));
         }
         if self.ring_polled.is_some_and(|polled| polled != lane_polled) {
@@ -3072,7 +3076,7 @@ impl LiveReadCache {
                         "polled lane ring refused for controller {} namespace {} (nr_poll_queues={}): {error}",
                         lease.binding().nqn,
                         opened.namespace_path.display(),
-                        config.queue_geometry.poll_queues
+                        geometry.poll_queues
                     ))
                 } else {
                     failed(error)
@@ -3095,7 +3099,7 @@ impl LiveReadCache {
                     "polled lane ring did not negotiate IOPOLL for controller {} namespace {} (nr_poll_queues={})",
                     lease.binding().nqn,
                     opened.namespace_path.display(),
-                    config.queue_geometry.poll_queues
+                    geometry.poll_queues
                 )));
             }
             self.ring = Some(ring);
@@ -3104,7 +3108,7 @@ impl LiveReadCache {
                 // The inline ring is the polled one. A kernel or namespace
                 // that refuses polled I/O fails here: name the controller and
                 // the option, and never fall back to the interrupt ring.
-                let poll_queues = config.queue_geometry.poll_queues;
+                let poll_queues = geometry.poll_queues;
                 let inline = match LiveIo::new_shared(
                     namespace.block_size,
                     config.max_inflight_requests,
