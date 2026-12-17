@@ -473,10 +473,11 @@ fn a_stale_owner_handle_fails_after_close() {
 /// Every thread starts at one barrier and performs a fixed number of
 /// reserve/release attempts, so the test has no rendezvous, no sleep and no
 /// wall-clock bound. Each reservation asks for three units of a budget that
-/// holds eight, so successes and refusals both occur. A wait-free reservation
-/// can transiently overshoot and roll back before it reports admission; the
-/// committed live credits counted by the test are the bound the engine
-/// guarantees, and they never exceed the budget.
+/// holds eight, so successes and refusals both occur on the compare-exchange
+/// pair. A compare-exchange commits only a pair that fits the committed word,
+/// so the live byte and request counters never exceed their limits; the state
+/// counters are sampled after every attempt while the charge is live, and each
+/// sample must stay within the budget.
 #[test]
 fn byte_budget_is_never_over_reserved_under_contention() {
     const THREADS: usize = 8;
@@ -501,8 +502,8 @@ fn byte_budget_is_never_over_reserved_under_contention() {
                 start.wait();
                 for _ in 0..ATTEMPTS {
                     let Some(reservation) = state.reserve(1, CHARGE, THREADS, max_bytes) else {
-                        // A refusal is load: the reservation was rolled back
-                        // instead of over-admitting.
+                        // A refusal is load: the committed word did not fit
+                        // the reservation.
                         continue;
                     };
                     let credit = reservation.into_credit();
@@ -529,6 +530,16 @@ fn byte_budget_is_never_over_reserved_under_contention() {
     assert!(
         observed_bytes.load(Ordering::Relaxed) >= CHARGE,
         "the live byte counter reflects the held credits"
+    );
+    assert!(
+        observed_bytes.load(Ordering::Relaxed) <= max_bytes,
+        "the live byte counter never exceeded the budget: {} > {max_bytes}",
+        observed_bytes.load(Ordering::Relaxed)
+    );
+    assert!(
+        observed_requests.load(Ordering::Relaxed) <= THREADS,
+        "the live request counter never exceeded its limit: {} > {THREADS}",
+        observed_requests.load(Ordering::Relaxed)
     );
     assert_eq!(
         state.retained_bytes(),

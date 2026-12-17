@@ -43,6 +43,13 @@ use super::*;
 #[cfg(test)]
 mod test_support;
 
+/// Fixed upper bound for each admission compare-and-exchange loop. A CAS
+/// failure means another updater committed a different word; the bound keeps
+/// one admission call short even under release churn. Exhaustion is retryable
+/// backpressure, not a permanent refusal: the caller retries against its
+/// deadline and the waiter generation advances so no waiter parks unchanged.
+const MAX_ADMISSION_CAS_ATTEMPTS: usize = 256;
+
 /// Width of the request field in the packed global word. The byte field takes
 /// the remaining bits; the configured byte cap is at most 256 MiB and
 /// practical concurrent additions stay far below the 1 TiB byte field. The
@@ -101,6 +108,17 @@ pub(super) struct Admission {
     /// successful reservation takes only the counters.
     park: Mutex<()>,
     changed: parking_lot::Condvar,
+}
+
+/// Result of one global compare-and-exchange loop.
+enum PairReserve {
+    /// The pair was committed against a word that fits both limits.
+    Reserved,
+    /// The committed word itself refused the pair.
+    Refused,
+    /// The bounded loop exhausted its attempts against concurrent updates;
+    /// the caller reports retryable pressure and publishes progress.
+    Contended,
 }
 
 /// Why a reservation was refused.
@@ -189,11 +207,19 @@ impl Admission {
                 return Err(ReserveRefusal::Owner);
             }
         }
-        // One compare-exchange reserves both global limits only when both
+        // One compare-exchange loop reserves both global limits only when both
         // committed limits fit, so a refused reservation holds no owner charge
         // to roll back and no transient charge can refuse another caller.
-        if !self.reserve_pair(requests, bytes, request_limit, byte_limit) {
-            return Err(ReserveRefusal::Global);
+        match self.reserve_pair(requests, bytes, request_limit, byte_limit) {
+            PairReserve::Reserved => {}
+            PairReserve::Refused => return Err(ReserveRefusal::Global),
+            PairReserve::Contended => {
+                // Exhaustion is retryable pressure, not a free-budget refusal
+                // that strands a waiter: advance the generation so the caller's
+                // next attempt never parks on the state it just observed.
+                self.note_progress();
+                return Err(ReserveRefusal::Global);
+            }
         }
         if let Some(counter) = owner_counter
             && !add_owner(counter, bytes, share)
@@ -208,42 +234,47 @@ impl Admission {
         Ok(())
     }
 
-    /// Add a request count and a byte charge to the packed word with a
-    /// compare-and-exchange loop that only commits a pair inside both limits.
+    /// Add a request count and a byte charge to the packed word in an explicit
+    /// bounded compare-and-exchange loop that only commits a pair inside both
+    /// limits.
     ///
     /// `SeqCst`: the test-only admission pause sets `admission_paused` and
     /// then reads the word; one side of that handshake must observe the other,
     /// and only a total order over the flag and the word gives that on every
-    /// architecture. A refused closure runs against a committed word, so its
-    /// refusal never depends on another caller's temporary charge.
+    /// architecture. A refused comparison runs against a committed word, so
+    /// its refusal never depends on another caller's temporary charge.
     fn reserve_pair(
         &self,
         requests: usize,
         bytes: usize,
         request_limit: usize,
         byte_limit: usize,
-    ) -> bool {
+    ) -> PairReserve {
         if requests == 0 && bytes == 0 {
-            return true;
+            return PairReserve::Reserved;
         }
-        let delta = Self::packed(requests, bytes);
-        // Bounded CAS loop: every failed compare-exchange implies another
-        // updater committed a successful update between our load and CAS, and
-        // the number of concurrent updaters is bounded by the admitted callers
-        // (the request and byte limits cap them). The loop therefore retries
-        // at most once per concurrent successful update; a refusal is decided
-        // only against a committed word and never spins on a transient charge.
-        self.retained
-            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |current| {
-                let next_requests = Self::packed_requests(current).checked_add(requests)?;
-                let next_bytes = Self::packed_bytes(current).checked_add(bytes)?;
-                if next_requests <= request_limit && next_bytes <= byte_limit {
-                    current.checked_add(delta)
-                } else {
-                    None
-                }
-            })
-            .is_ok()
+        let mut current = self.retained.load(Ordering::SeqCst);
+        for _ in 0..MAX_ADMISSION_CAS_ATTEMPTS {
+            let next_requests = match Self::packed_requests(current).checked_add(requests) {
+                Some(next) if next <= request_limit => next,
+                _ => return PairReserve::Refused,
+            };
+            let next_bytes = match Self::packed_bytes(current).checked_add(bytes) {
+                Some(next) if next <= byte_limit => next,
+                _ => return PairReserve::Refused,
+            };
+            let next = Self::packed(next_requests, next_bytes);
+            match self.retained.compare_exchange_weak(
+                current,
+                next,
+                Ordering::SeqCst,
+                Ordering::SeqCst,
+            ) {
+                Ok(_) => return PairReserve::Reserved,
+                Err(actual) => current = actual,
+            }
+        }
+        PairReserve::Contended
     }
 
     /// Release a request count and a byte charge from the packed word in one
@@ -447,16 +478,18 @@ fn add_owner(counter: &AtomicUsize, amount: usize, share: usize) -> bool {
     }
     // SeqCst: the owner counter takes part in the same admission handshake as
     // the global pair, so a pause that reads the counters observes it.
-    // Bounded CAS loop: each failed compare-exchange implies another admitted
-    // caller for this owner committed an owner-charge update; the concurrent
-    // updaters are bounded by the global request limit, so the loop retries at
-    // most once per concurrent owner update.
-    counter
-        .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |current| {
-            let limit = if current == 0 { usize::MAX } else { share };
-            current.checked_add(amount).filter(|next| *next <= limit)
-        })
-        .is_ok()
+    let mut current = counter.load(Ordering::SeqCst);
+    for _ in 0..MAX_ADMISSION_CAS_ATTEMPTS {
+        let limit = if current == 0 { usize::MAX } else { share };
+        let Some(next) = current.checked_add(amount).filter(|next| *next <= limit) else {
+            return false;
+        };
+        match counter.compare_exchange_weak(current, next, Ordering::SeqCst, Ordering::SeqCst) {
+            Ok(_) => return true,
+            Err(actual) => current = actual,
+        }
+    }
+    false
 }
 
 impl State {
