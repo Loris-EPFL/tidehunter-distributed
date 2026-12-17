@@ -1521,9 +1521,7 @@ impl Client {
             // The drain owns the shutdown window: allow the accepted reply
             // until its deadline rather than the shorter exchange budget.
             self.reactor.control = Some((id, deadline));
-            if let Err(error) = self.progress_correlated_at(now) {
-                return Err(error);
-            }
+            self.progress_correlated_at(now)?;
             if self.take_control().is_some() {
                 return Ok(());
             }

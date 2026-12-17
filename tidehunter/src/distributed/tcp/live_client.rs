@@ -1532,6 +1532,7 @@ impl super::Client {
 
     /// Stop admission under the same client mutex used by the owner worker.
     /// A queued append cannot recreate a queue after shutdown drains this one.
+    #[cfg(test)]
     pub(crate) fn close_live_writer(
         &mut self,
         released: &mut Vec<(u64, Vec<super::DurableBatch>)>,
