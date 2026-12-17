@@ -1212,7 +1212,7 @@ class RunPhaseBracketTest(unittest.TestCase):
         api.DeadlineError = TimeoutError
         paper = {"client_backend": "dist", "device_read_evidence": False,
                  "value_size": 4096}
-        job = {"case_id": "case", "selection": "fair_nextfleet_w1",
+        job = {"case_id": "case", "selection": "fair_nextfleet_w1a",
                "backend": "tidehunter_nvme_rdma"}
         with tempfile.TemporaryDirectory() as tmp, \
                 mock.patch.object(paper_campaign.subprocess, "Popen",
@@ -1453,7 +1453,7 @@ class RunPhaseBracketTest(unittest.TestCase):
         api.DeadlineError = TimeoutError
         paper = {"client_backend": "dist", "device_read_evidence": False,
                  "value_size": 4096}
-        job = {"case_id": "case", "selection": "fair_nextfleet_w1",
+        job = {"case_id": "case", "selection": "fair_nextfleet_w1a",
                "backend": "tidehunter_nvme_rdma"}
 
         def make_popen(argv, **kwargs):

@@ -1085,6 +1085,23 @@ class FairFleetRuntimeTests(unittest.TestCase):
             with self.subTest(mode=spec['mode'], hosts=fleet['hosts']):
                 config = self.build(spec, fleet['hosts'])
                 self.assertIs(runtime.validate_runtime(config), config)
+    def test_w1b_live_binding_uses_its_own_receipt_run_id(self):
+        import next_fleet_campaign as campaign
+        spec = campaign.cloud_spec(campaign.W1B)
+        config = self.build(spec, 6)
+        binding = config['live_qualification']
+        self.assertEqual(binding['image_qualification']['object'],
+                         f'runs/{self.RUN}/qualification/image-receipt.json')
+        self.assertEqual({host['name'] for host in binding['pair_hosts']},
+                         {f'{self.RUN}-0', f'{self.RUN}-1'})
+        # W1-a's receipt names a different run id than W1-b's pair hosts.
+        other = json.loads(json.dumps(config))
+        other['live_qualification']['image_qualification']['object'] = (
+            'runs/bench-' + '2' * 16 + '/qualification/image-receipt.json')
+        with self.assertRaisesRegex(runtime.RuntimeSafetyError,
+                                    'live pair guests and addresses'):
+            runtime.validate_runtime(other)
+
 
 class SuiRuntimeTests(unittest.TestCase):
     """The worker admits the Sui campaign runtime without a KV matrix."""

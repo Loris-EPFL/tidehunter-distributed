@@ -2870,8 +2870,8 @@ def fair_budget_document(value=None, *, selection=None):
     """The fair campaign cap as a budget document (`campaign` block).
 
     A reviewed selection may carry its own cap and stop under
-    `selection_caps`; W1 and W3 keep the USD 900 stop while the W2 and W2N
-    restore selections are gated at USD 1000.
+    `selection_caps`; the five approved next-fleet windows carry their own
+    USD 1250 cap and stop while other fair selections keep the USD 900 base.
     """
     import gcp_budget
     document = gcp_budget.load() if value is None else value
@@ -3422,6 +3422,8 @@ def emit_launch(directory, profile_name, template, *, spent_cents=0,
         costs = quote(window)
         prepared.append((stem, window, budget, budget_path, costs))
         spent_cents += window["budget"]["estimated_cents"]
+    image_receipt = document.get("image_receipt") or {}
+    pinned_by = set(image_receipt.get("pinned_by") or ())
     for stem, window, budget, budget_path, costs in prepared:
         config = copy.deepcopy(template["config"])
         # A window may use a different machine from the template (the parallel
@@ -3431,10 +3433,10 @@ def emit_launch(directory, profile_name, template, *, spent_cents=0,
         # Compact placement is the reviewed default; an operator may raise it to
         # 2, then 3, only after GCP refuses capacity at create time.
         config["max_distance"] = 1
-        if window["native"]:
-            # The one-host window boots the same image and pins the full receipt
-            # minted by the first distributed window; the operator fills the
-            # reference before this run.
+        if window["native"] or window["fleet"] in pinned_by:
+            # Pinned windows boot the same image and pin the full receipt
+            # minted by the plan's minting window; the operator fills the
+            # reference before each run.
             config["image"] = template["base_image"]
             config["qualification_profile"] = "full"
             config.setdefault("image_qualification", None)
