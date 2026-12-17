@@ -73,8 +73,9 @@ COORDINATOR_READ_CACHE_BYTES = 0
 # 360 GB dataset index (about 14-17 GB resident at 1 KiB) plus page cache, so
 # it needs the whole host budget rather than the owner cap + 4 GiB.
 DIST_FLEET_MEMORY_MIB = 108 * 1024
-# Normal memory must hold the value page cache plus the measured process anon
-# and a 4 GiB reserve. Measured 2026-12-15 wide windows:
+# Normal memory must hold the value page cache plus the measured process anon,
+# a 4 GiB kernel reserve, and the owner kswapd free floor. Measured 2026-12-15
+# wide windows:
 # - native read-phase peak RssAnon in
 #   /home/hybr1d/th/fc/out-pack-wide/02-fair_parallelpack_wide_native/results/
 #   case-checkpoints/*.tar.gz paper_result.json: 1 KiB 16,820,888 KiB,
@@ -83,13 +84,20 @@ DIST_FLEET_MEMORY_MIB = 108 * 1024
 # - owner peak rss_anon_bytes in out-pack-wide/01-.../results/cells/*/storage/
 #   *-owner_anon_sample.json and owners-after.json: 177,889,280 bytes (owner 3,
 #   1 KiB write-c16; max read/mix 88,535,040 bytes). Use the window maximum:
-#   normal memory = 16 GiB cache + 177,889,280 bytes + 4 GiB.
+#   normal memory = 16 GiB cache + 177,889,280 bytes + 4 GiB + min_free.
+# - RDMA target queue pairs are order-7 (512 KiB) kernel allocations. With the
+#   4 x 32 queue geometry (one admin + four I/O queues) the observed 15
+#   retained controllers per owner are 75 QPs = 37.5 MiB; 1 GiB is the kswapd
+#   free floor (vm.min_free_kbytes) that keeps that headroom free of page cache
+#   and gives compaction room for higher-order blocks. The coordinator and the
+#   native twin run no RDMA target and keep no min_free floor.
 NATIVE_PROCESS_RESERVE_BYTES = 17 * GIB
 OWNER_PROCESS_RESERVE_BYTES = 177_889_280
+OWNER_MIN_FREE_BYTES = 1 * GIB
 NATIVE_FLEET_MEMORY_MIB = (NATIVE_PAGE_CACHE_BYTES + NATIVE_PROCESS_RESERVE_BYTES
                            + 4 * GIB) // (1024 ** 2)
 OWNER_NORMAL_MEMORY_BYTES = (OWNER_PAGE_CACHE_BYTES + OWNER_PROCESS_RESERVE_BYTES
-                             + 4 * GIB)
+                             + 4 * GIB + OWNER_MIN_FREE_BYTES)
 # Storage hosts leave the kernel readahead at the host default; every measured
 # row records the data-device read_ahead_kb from the case telemetry. The
 # coordinator and the floor fleet are not storage devices for the device-tier
@@ -129,6 +137,9 @@ _DIST_HOST_SETUP = {
     "owner_process_reserve_bytes": OWNER_PROCESS_RESERVE_BYTES,
     "coordinator_process_reserve_bytes": None,
     "twin_process_reserve_bytes": None,
+    "owner_min_free_bytes": OWNER_MIN_FREE_BYTES,
+    "coordinator_min_free_bytes": None,
+    "twin_min_free_bytes": None,
 }
 _NATIVE_HOST_SETUP = {
     "owner_page_cache_bytes": None,

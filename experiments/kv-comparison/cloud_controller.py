@@ -161,6 +161,25 @@ def host_setup_process_reserve(host_setup, twin, index):
     return stated
 
 
+def host_setup_min_free(host_setup, twin, index):
+    """kswapd free-memory floor in bytes for one host role; 0 disables it.
+
+    The floor is kept free of page cache by kswapd, so high-order kernel
+    allocations (NVMe-oF RDMA target queue pairs) do not depend on reclaiming
+    the page-cache budget. It is subtracted from the hugepage reservation, so
+    the page-cache total stays the stated budget.
+    """
+    key = ("twin_min_free_bytes" if twin
+           else "coordinator_min_free_bytes") \
+        if index == -1 else "owner_min_free_bytes"
+    stated = host_setup.get(key)
+    if stated is None:
+        return 0
+    if type(stated) is not int or stated < 0:
+        raise SafetyError("host_setup min_free_bytes must be None or nonnegative byte counts")
+    return stated
+
+
 def host_setup_read_ahead(host_setup, twin, index):
     """Read-ahead KiB for a storage host's whole-disk queue, else None.
 
@@ -177,15 +196,23 @@ def host_setup_read_ahead(host_setup, twin, index):
     return stated
 
 
+# Exact kernel OOM-killer patterns; a bare "oom" substring matches "headroom".
+KERNEL_OOM_RE = re.compile(
+    r"(?<![A-Za-z0-9])oom(?:[-_](?:killer|reaper))?(?![A-Za-z0-9])"
+    r"|out of memory|killed process",
+    re.IGNORECASE)
+
+
 HOST_SETUP_RESERVE_BYTES = 4 * 1024**3
 
 
-def host_setup_pages(mem_total_bytes, hugepage_bytes, page_cache_bytes, process_reserve_bytes):
-    """Hugepages to reserve so normal memory is cache + process reserve + 4 GiB."""
+def host_setup_pages(mem_total_bytes, hugepage_bytes, page_cache_bytes,
+                     process_reserve_bytes, min_free_bytes=0):
+    """Hugepages to reserve so normal memory is cache + process + kernel + min_free."""
     if page_cache_bytes is None:
         return 0
     return (mem_total_bytes - page_cache_bytes - process_reserve_bytes
-            - HOST_SETUP_RESERVE_BYTES) // hugepage_bytes
+            - HOST_SETUP_RESERVE_BYTES - min_free_bytes) // hugepage_bytes
 
 
 def admit_case_setup(config, job):
@@ -4309,19 +4336,21 @@ def guest_operation(config, request, clients, *, local_mode=None):
     if action == "host_setup":
         base_keys = {"index", "action", "apply", "dirty_bytes", "dirty_background_bytes",
                      "page_cache_bytes"}
-        allowed = [base_keys | {"process_reserve_bytes"}, base_keys | {"read_ahead_kb"},
-                   base_keys | {"process_reserve_bytes", "read_ahead_kb"}]
-        if set(request) not in [base_keys, *allowed]:
+        optional_keys = {"process_reserve_bytes", "read_ahead_kb", "min_free_bytes"}
+        if (not base_keys <= set(request)
+                or set(request) - base_keys - optional_keys):
             raise SafetyError("host_setup request keys")
         stated_apply = request["apply"]
         dirty_bytes = request["dirty_bytes"]
         dirty_background_bytes = request["dirty_background_bytes"]
         page_cache_bytes = request["page_cache_bytes"]
         process_reserve_bytes = request.get("process_reserve_bytes", 0)
+        min_free_bytes = request.get("min_free_bytes", 0)
         read_ahead_kb = request.get("read_ahead_kb")
         if (type(stated_apply) is not bool or type(dirty_bytes) is not int or dirty_bytes <= 0
                 or type(dirty_background_bytes) is not int or dirty_background_bytes <= 0
                 or type(process_reserve_bytes) is not int or process_reserve_bytes < 0
+                or type(min_free_bytes) is not int or min_free_bytes < 0
                 or ("read_ahead_kb" in request
                     and (type(read_ahead_kb) is not int or read_ahead_kb < 0))
                 or (page_cache_bytes is not None
@@ -4342,7 +4371,7 @@ def guest_operation(config, request, clients, *, local_mode=None):
         def vm_values():
             values = {}
             for name in ("dirty_bytes", "dirty_background_bytes", "dirty_ratio",
-                         "dirty_background_ratio", "swappiness"):
+                         "dirty_background_ratio", "swappiness", "min_free_kbytes"):
                 values[name] = int((Path("/proc/sys/vm") / name).read_text().strip())
             return values
 
@@ -4382,7 +4411,10 @@ def guest_operation(config, request, clients, *, local_mode=None):
                   "run_root_fstype": command(["findmnt", "-T", str(root), "-no", "FSTYPE"],
                                              timeout=10).strip(),
               "apply": stated_apply, "process_reserve_bytes": process_reserve_bytes,
+              "min_free_bytes": min_free_bytes,
               "page_cache_bytes": page_cache_bytes}
+        record["min_free_kbytes"] = record["vm"]["min_free_kbytes"]
+        record["nr_hugepages"] = record["meminfo"]["HugePages_Total"]
         if read_ahead is not None:
             record["read_ahead"] = read_ahead
         if stated_apply:
@@ -4407,17 +4439,35 @@ def guest_operation(config, request, clients, *, local_mode=None):
                 meminfo_before = record["meminfo"]
                 pages = host_setup_pages(meminfo_before["MemTotal"] * 1024,
                                          meminfo_before["Hugepagesize"] * 1024,
-                                         page_cache_bytes, process_reserve_bytes)
+                                         page_cache_bytes, process_reserve_bytes,
+                                         min_free_bytes)
                 record["hugepages_requested"] = pages
                 if pages > 0:
                     Path("/proc/sys/vm/nr_hugepages").write_text(str(pages))
                     record["meminfo_after"] = meminfo()
+                    record["nr_hugepages"] = record["meminfo_after"]["HugePages_Total"]
                 # Evidence first: a short reservation must not lose the pages
                 # it requested and the meminfo it read back.
                 (root / "host-setup.json").write_text(
                     json.dumps(record, indent=2, sort_keys=True) + "\n")
                 if pages <= 0 or record["meminfo_after"]["HugePages_Total"] < 0.98 * pages:
                     raise SafetyError("hugepage reservation short")
+            if min_free_bytes > 0:
+                requested_kbytes = (min_free_bytes + 1023) // 1024
+                try:
+                    Path("/proc/sys/vm/min_free_kbytes").write_text(str(requested_kbytes))
+                    applied_kbytes = int(
+                        Path("/proc/sys/vm/min_free_kbytes").read_text().strip())
+                except (OSError, ValueError) as exc:
+                    (root / "host-setup.json").write_text(
+                        json.dumps(record, indent=2, sort_keys=True) + "\n")
+                    raise SafetyError("host_setup min_free_kbytes failed: " + str(exc))
+                record["min_free_kbytes"] = applied_kbytes
+                record["vm_after"] = vm_values()
+                (root / "host-setup.json").write_text(
+                    json.dumps(record, indent=2, sort_keys=True) + "\n")
+                if applied_kbytes != requested_kbytes:
+                    raise SafetyError("host_setup min_free_kbytes readback mismatch")
         (root / "host-setup.json").write_text(json.dumps(record, indent=2, sort_keys=True) + "\n")
         return record
     if action == "owner_anon_sample":
@@ -4446,9 +4496,34 @@ def guest_operation(config, request, clients, *, local_mode=None):
             name, _, rest = line.partition(":")
             if name in ("MemTotal", "MemFree", "MemAvailable", "Cached", "Dirty", "Writeback",
                         "Slab", "SUnreclaim", "KernelStack", "PageTables", "Percpu",
-                        "Unevictable", "Mlocked", "VmallocUsed"):
-                meminfo[name] = int(rest.split()[0]) * 1024
+                        "Unevictable", "Mlocked", "VmallocUsed", "HugePages_Total",
+                        "HugePages_Free"):
+                value = int(rest.split()[0])
+                # HugePages_Total and HugePages_Free are counts, not KiB.
+                meminfo[name] = value if name.startswith("HugePages_") else value * 1024
+        try:
+            min_free_kbytes = int(
+                Path("/proc/sys/vm/min_free_kbytes").read_text().strip())
+        except (OSError, ValueError):
+            min_free_kbytes = None
         nvmet = Path("/sys/kernel/config/nvmet/subsystems")
+        nvmet_ports = Path("/sys/kernel/config/nvmet/ports")
+        nvmet_port_subsystems = (
+            sum(1 for port in nvmet_ports.iterdir()
+                if port.is_dir() and (port / "subsystems").is_dir()
+                for _ in (port / "subsystems").iterdir())
+            if nvmet_ports.is_dir() else None)
+        rdma_counts = None
+        if Path("/sys/class/infiniband").is_dir():
+            try:
+                capture = rdma_diagnostics.capture_resources()
+                resources = capture.get("resources") or {}
+                if resources.get("available"):
+                    rdma_counts = {
+                        row["device"]: row["counts"]
+                        for row in resources.get("devices", ())}
+            except Exception:
+                rdma_counts = None
         try:
             dmesg_text = command(["dmesg"], timeout=10)
         except Exception:
@@ -4457,14 +4532,21 @@ def guest_operation(config, request, clients, *, local_mode=None):
                 "rss_anon_bytes": rss_anon,
                 "memory_peak_bytes": int(status.get("MemoryPeak") or 0),
                 "meminfo": meminfo,
+                "min_free_kbytes": min_free_kbytes,
+                "nr_hugepages": meminfo.get("HugePages_Total"),
                 # Free blocks per order and zone: a high-order kernel
                 # allocation fails on fragmentation with MemFree left.
                 "buddyinfo": Path("/proc/buddyinfo").read_text(),
                 "open_fds": len(os.listdir(f"/proc/{pid}/fd")),
                 "nvmet_subsystems": len(os.listdir(nvmet)) if nvmet.is_dir() else None,
+                "nvmet_port_subsystems": nvmet_port_subsystems,
                 "nvme_controllers": len(list(Path("/sys/class/nvme").glob("nvme*"))),
+                "rdma_resource_counts": rdma_counts,
+                "kernel_oom": [line for line in dmesg_text.splitlines()
+                               if KERNEL_OOM_RE.search(line)][-10:],
                 "dmesg_nvme_tail": [line for line in dmesg_text.splitlines()
-                                    if re.search(r"nvme|alloc|oom", line)][-20:]}
+                                    if re.search(r"nvme|alloc", line)
+                                    or KERNEL_OOM_RE.search(line)][-20:]}
     if action == "case_telemetry":
         if set(request) != {"index", "action", "case_id", "phase"}:
             raise SafetyError("case_telemetry request keys")
@@ -8664,11 +8746,13 @@ class Controller:
                     # a value that is not None or a positive byte count.
                     page_cache_bytes = host_setup_cap(host_setup, twin, index)
                     process_reserve_bytes = host_setup_process_reserve(host_setup, twin, index)
+                    min_free_bytes = host_setup_min_free(host_setup, twin, index)
                     request = {"action": "host_setup", "apply": host_setup["apply"],
                                "dirty_bytes": host_setup["dirty_bytes"],
                                "dirty_background_bytes": host_setup["dirty_background_bytes"],
                                "page_cache_bytes": page_cache_bytes,
-                               "process_reserve_bytes": process_reserve_bytes}
+                               "process_reserve_bytes": process_reserve_bytes,
+                               "min_free_bytes": min_free_bytes}
                     read_ahead_kb = host_setup_read_ahead(host_setup, twin, index)
                     if read_ahead_kb is not None:
                         request["read_ahead_kb"] = read_ahead_kb
