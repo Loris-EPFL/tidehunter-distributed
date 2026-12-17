@@ -70,7 +70,11 @@ impl ReadService {
                     "live_inline_fallback_busy",
                 );
             }
-            if owner_routes_lane(&lanes, self.state.max_inline_reads_per_lane) {
+            if owner_routes_lane(
+                &lanes,
+                self.state.max_inline_reads_per_lane,
+                self.state.lane_work.get(node),
+            ) {
                 return fallback(
                     |d| &d.live_inline_fallback_busy,
                     "live_inline_fallback_busy",

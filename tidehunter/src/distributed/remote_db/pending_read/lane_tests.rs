@@ -3160,6 +3160,12 @@ fn high_inline_occupancy_routes_to_lane_work_and_resumes_inline_when_clear() {
         ring_before,
         "the owner occupancy bias declines before claiming a ring token"
     );
+    assert!(
+        case.reads.state.lane_work[0]
+            .lane_bias
+            .load(Ordering::Acquire),
+        "high inline occupancy sets the owner lane bias"
+    );
     drop(reservations);
     let grant_before = case.grant_fallbacks();
     let result = case
@@ -3174,6 +3180,12 @@ fn high_inline_occupancy_routes_to_lane_work_and_resumes_inline_when_clear() {
         case.grant_fallbacks(),
         grant_before + 1,
         "the cleared occupancy returned the read to the inline route"
+    );
+    assert!(
+        !case.reads.state.lane_work[0]
+            .lane_bias
+            .load(Ordering::Acquire),
+        "the lane bias clears once inline load and lane-routed outstanding retire"
     );
 }
 
@@ -3212,6 +3224,89 @@ fn low_inline_occupancy_keeps_the_inline_route_with_lane_work_active() {
         "the read selected the free inline sibling lane"
     );
     lane.scheduling.release_lane_work();
+}
+
+/// Once high occupancy sets the lane bias, an active lane-work flight keeps
+/// reads on the lane route even below three quarters inline occupancy, and
+/// the bias clears only after that lane work retires.
+#[test]
+fn lane_bias_persists_while_lane_work_is_active_and_clears_when_idle() {
+    let case = Case::with_lanes(1, WAIT, 8, 2);
+    let lanes = {
+        let lanes = case.reads.lanes[0].read();
+        lanes.clone()
+    };
+    let mut reservations = Vec::new();
+    for lane in &lanes {
+        for _ in 0..6 {
+            assert!(
+                lane.scheduling.try_admit_inline(8).is_some(),
+                "the lane has inline capacity for six reservations"
+            );
+            reservations.push(InlineLaneReservation(Arc::clone(&lane.scheduling)));
+        }
+    }
+    let result = case
+        .reads
+        .read_inline_before(0, &case.positions[0], 0, Instant::now() + WAIT)
+        .expect("a high-occupancy inline attempt is a decline, not an error");
+    assert!(
+        result.is_none(),
+        "the high-occupancy read routes to the lane route"
+    );
+    drop(reservations);
+    assert_eq!(
+        lanes[0].scheduling.try_admit_lane_work(),
+        LaneWork::Admitted,
+        "the lane admits one lane-worker request"
+    );
+    lanes[0].outstanding.fetch_add(1, Ordering::AcqRel);
+    let lane_credit = LaneCredit {
+        outstanding: lanes[0].outstanding.clone(),
+        work: Some(lanes[0].scheduling.clone()),
+        inline: false,
+    };
+    let busy_before = case.busy_fallbacks();
+    let ring_before = case.ring_fallbacks();
+    let result = case
+        .reads
+        .read_inline_before(0, &case.positions[0], 0, Instant::now() + WAIT)
+        .expect("a biased inline attempt is a decline, not an error");
+    assert!(
+        result.is_none(),
+        "the lane bias keeps the read on the lane route while lane work is active"
+    );
+    assert_eq!(
+        case.busy_fallbacks(),
+        busy_before + 1,
+        "the active lane bias takes the busy fallback arm"
+    );
+    assert_eq!(
+        case.ring_fallbacks(),
+        ring_before,
+        "the active lane bias does not touch the ring token"
+    );
+    drop(lane_credit);
+    let grant_before = case.grant_fallbacks();
+    let result = case
+        .reads
+        .read_inline_before(0, &case.positions[0], 0, Instant::now() + WAIT)
+        .expect("the cleared bias returns to the inline route");
+    assert!(
+        result.is_none(),
+        "the inline route declines at the missing grant"
+    );
+    assert_eq!(
+        case.grant_fallbacks(),
+        grant_before + 1,
+        "the cleared lane bias returned the read to the inline route"
+    );
+    assert!(
+        !case.reads.state.lane_work[0]
+            .lane_bias
+            .load(Ordering::Acquire),
+        "the lane bias clears once lane-routed outstanding retires"
+    );
 }
 
 /// High current inline occupancy routes an inline batch to the lane-worker
