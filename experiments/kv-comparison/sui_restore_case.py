@@ -1244,6 +1244,9 @@ class _RestoreMonitor:
         self.events = events if events is not None else []
         self.export_progress = export_progress
         self.adapter_metrics = None
+        self.owner_telemetry_errors = {
+            str(index): 0
+            for index in range(len(controller.config.get("fleet", {}).get("nodes", [])))}
 
     def start(self):
         self.thread = threading.Thread(target=self._loop, name="sui-restore-sampler", daemon=True)
@@ -1274,9 +1277,12 @@ class _RestoreMonitor:
         for index in range(len(self.controller.config["fleet"]["nodes"])):
             try:
                 owners[index] = self.controller.request(
-                    index, {"action": "sui_restore_sample", "case_id": self.job["case_id"]},
+                    index, {"action": "sui_restore_sample", "case_id": self.job["case_id"],
+                            "host_index": index},
                     case=self.job["case_id"], timeout=30)
             except Exception as exc:
+                key = str(index)
+                self.owner_telemetry_errors[key] = self.owner_telemetry_errors.get(key, 0) + 1
                 owners[index] = {"error": type(exc).__name__ + ": " + str(exc)[:256]}
         disk = _du_bytes([self.restore_root, self.input_root])
         try:
@@ -1809,7 +1815,8 @@ def run_case(controller, job, api_module):
             receipt["samples"] = {
                 "interval_seconds": restore_monitor.sample_interval,
                 "count": len(restore_monitor.samples),
-                "path": "time-series.json"}
+                "path": "time-series.json",
+                "owner_telemetry_errors": dict(restore_monitor.owner_telemetry_errors)}
             _write_json(directory / "time-series.json", restore_monitor.samples)
         _write_json(directory / "phase-events.json", events)
         _write_json(directory / "run-summary.json", {

@@ -341,6 +341,36 @@ class SuiRestoreSchemaAndInputTest(unittest.TestCase):
             monitor.sample()
             self.assertEqual(exported, [(1, 0), (2, 1)])
 
+    def test_monitor_sends_host_index_and_counts_telemetry_errors(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            restore = root / "restore"
+            input_root = root / "input"
+            workspace = root / "workspace"
+            for path in (restore, input_root, workspace):
+                path.mkdir()
+            requests = []
+
+            def request(index, payload, **_kwargs):
+                requests.append((index, payload))
+                if index == 1:
+                    raise RuntimeError("guest RPC failed: KeyError: 'host_index'")
+                return {"host_index": index, "owners": [], "owner_disk_total_bytes": 0}
+
+            controller = types.SimpleNamespace(
+                config={"fleet": {"nodes": [{}, {}]}}, root=root, request=request)
+            monitor = sui._RestoreMonitor(
+                controller, {"case_id": "SUIR-test"}, workspace, restore,
+                input_root, {}, threading.Event(), threading.Event(), [], 5,
+                8 * 1024 ** 3)
+            monitor.started = time.monotonic()
+            monitor.sample()
+            self.assertEqual(
+                [(index, payload["action"], payload["host_index"]) for index, payload in requests],
+                [(0, "sui_restore_sample", 0), (1, "sui_restore_sample", 1)])
+            self.assertEqual(monitor.owner_telemetry_errors, {"0": 0, "1": 1})
+            self.assertIn("KeyError: 'host_index'", monitor.samples[-1]["owners"]["1"]["error"])
+
     def test_restore_process_stops_on_stop_event_and_shares_events(self):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
@@ -425,6 +455,7 @@ class SuiRestoreSchemaAndInputTest(unittest.TestCase):
             class FakeMonitor:
                 sample_interval = 60
                 samples = []
+                owner_telemetry_errors = {"0": 0, "1": 2}
 
                 def start(self):
                     pass
@@ -442,6 +473,8 @@ class SuiRestoreSchemaAndInputTest(unittest.TestCase):
             self.assertTrue(receipt["native_restore"])
             self.assertNotIn("deploy", receipt)
             self.assertNotIn("owners", receipt)
+            self.assertEqual(
+                receipt["samples"]["owner_telemetry_errors"], {"0": 0, "1": 2})
             self.assertIsNone(restore_calls[0][0][3])
             self.assertEqual(kernel_calls, [[-1], [-1]])
             controller.request.assert_not_called()
