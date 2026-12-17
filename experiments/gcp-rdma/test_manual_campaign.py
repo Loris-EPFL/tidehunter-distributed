@@ -3450,6 +3450,15 @@ class NativeTwinCampaignTest(unittest.TestCase):
                          'image': {'path': image, 'id': '42'}}
         manual.validate_pinned_qualification(
             qualification, 'b' * 64, {'path': image, 'id': '42'})
+        manual.validate_pinned_window_receipt(
+            {'image': {'path': image, 'id': '42'}, 'runtime_sha256': 'b' * 64},
+            {'image': {'path': image, 'id': '42'}, 'runtime_sha256': 'b' * 64})
+        with self.assertRaisesRegex(ValueError, 'differs from the minted'):
+            manual.validate_pinned_window_receipt(
+                {'image': {'path': image, 'id': '42'},
+                 'runtime_sha256': '0' * 64},
+                {'image': {'path': image, 'id': '42'},
+                 'runtime_sha256': 'b' * 64})
         with self.assertRaisesRegex(ValueError, 'does not bind the sealed package'):
             manual.validate_pinned_qualification(
                 {**qualification, 'runtime_sha256': '0' * 64},

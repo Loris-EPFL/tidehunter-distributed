@@ -1358,6 +1358,16 @@ def validate_pinned_qualification(qualification, manifest_sha256, image):
     return qualification
 
 
+def validate_pinned_window_receipt(minted, pinned):
+    """Distributed pinned windows mint their own receipt; it must match the pin."""
+    if (not isinstance(minted, dict) or not isinstance(pinned, dict)
+            or minted.get('image') != pinned.get('image')
+            or minted.get('runtime_sha256') != pinned.get('runtime_sha256')):
+        raise ValueError(
+            'pinned image qualification differs from the minted window receipt')
+    return minted
+
+
 def _check_config(config, spec, surcharge_cents):
     if (config.get('project_id') != 'mysten-research'
             or config.get('bucket') != 'mysten-research-bench-artifacts'
@@ -3195,15 +3205,16 @@ async def run(config, *, package_dir, revision, spec, wheels, base_image,
               'observer_qualification': observer_qualification,
               'artifact_transport': 'injected' if artifacts is not None else TRANSPORT}
     store = artifacts or DelegatedArtifacts(config['bucket'], deadline=start + lifetime + 1800)
+    pinned_qualification = None
     if pinned_reference is not None:
         pinned_image = {'path': base_image, 'id': str(base_image_id)}
-        qualification = await _blocking(
+        pinned_qualification = await _blocking(
             gcp_image.admit_image, _StoreApi(store, config['bucket']),
             {**config, 'image': base_image,
              'image_qualification': pinned_reference,
              'qualification_profile': 'full'}, image_info)
         validate_pinned_qualification(
-            qualification, receipt['manifest_sha256'], pinned_image)
+            pinned_qualification, receipt['manifest_sha256'], pinned_image)
     path = campaign.StateFile(out / 'state.json', store, parent['run_id'])
     await _blocking(campaign.save, path, parent)
     error = None
@@ -3261,7 +3272,7 @@ async def run(config, *, package_dir, revision, spec, wheels, base_image,
             config['bucket'], fleet_state['run_id'], source, fleet_state['deadline'],
             receipt['manifest_sha256'], prep_sha, members=fleet, rdma_device=rdma_device,
             machine_type=config['machine_type'], lifetime_seconds=lifetime,
-            live_transports=live_transports, pinned=pinned_reference is not None,
+            live_transports=live_transports,
             **({'qualification_profile': 'focused', 'selection': spec.get('selection')}
                if spec.get('mode') == 'focused' else {}))
         await _blocking(_record, path, parent, 'preparation')
@@ -3297,18 +3308,17 @@ async def run(config, *, package_dir, revision, spec, wheels, base_image,
                 _wait_status(store, fleet_state, host['name'], receipt['manifest_sha256'], host=host)
                 for host in fleet)
             for index, status in enumerate(statuses):
-                expected_pair = (not single and pinned_reference is None
-                                 and index < 2)
+                expected_pair = not single and index < 2
                 if (status.get('cleanup_complete') is not True
                         or status.get('pair') is not expected_pair):
                     raise ValueError('guest qualification cleanup proof missing or mismatched')
-            evidence = ([] if single or pinned_reference is not None else
+            evidence = ([] if single else
                         [await _blocking(_evidence, store, config['bucket'], fleet_state,
                                          host['name'], out)
                          for host in pair_hosts])
         fleet_state['cleanup_evidence'] = [dict(bucket=config['bucket'], **item['_reference']) for item in statuses]
         await _blocking(campaign.save, fleet_path, fleet_state)
-        if single or pinned_reference is not None:
+        if single:
             reference = dict(config['image_qualification'])
             fleet_state['qualification_receipt'] = reference
             await _blocking(campaign.save, fleet_path, fleet_state)
@@ -3326,6 +3336,8 @@ async def run(config, *, package_dir, revision, spec, wheels, base_image,
                  'service_account': config['service_account'], 'evidence': evidence},
                 **({'qualification_profile': 'focused'} if spec.get('mode') == 'focused'
                    else {'qualification_profile': 'rehearsal'} if rehearsal is not None else {}))
+            if pinned_qualification is not None:
+                validate_pinned_window_receipt(image_receipt, pinned_qualification)
             reference = await _blocking(_put_json, store, 'runs/' + fleet_state['run_id'] + '/qualification/image-receipt.json', image_receipt)
             reference['bucket'] = config['bucket']
             fleet_state['qualification_receipt'] = reference
@@ -3357,7 +3369,7 @@ async def run(config, *, package_dir, revision, spec, wheels, base_image,
                      '--project=' + config['project_id'], '--quiet', '--format=json']),
             timeout=min(30, remaining - EXPORT_RESERVE_SECONDS)))
         qualification = await _blocking(gcp_image.admit_image, _StoreApi(store, config['bucket']), admitted_config, info)
-        if single or pinned_reference is not None:
+        if single:
             validate_pinned_qualification(
                 qualification, receipt['manifest_sha256'], image)
             (out / 'image-receipt.json').write_bytes(

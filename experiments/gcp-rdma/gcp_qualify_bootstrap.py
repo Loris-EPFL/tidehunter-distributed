@@ -224,7 +224,7 @@ def pair_startup_script(bucket, run_id, source_sha256, deadline_utc, manifest_sh
 def fleet_startup_script(bucket, run_id, source_sha256, deadline_utc, manifest_sha256,
                          preparation_sha256, *, members, rdma_device, machine_type,
                          lifetime_seconds, live_transports=(), live_spdk=False,
-                         qualification_profile='full', selection=None, pinned=False):
+                         qualification_profile='full', selection=None):
     """Prepare and qualify the admitted fleet before starting its ordinary worker."""
     gcp_runtime._sha(preparation_sha256)
     startup_bound_seconds('fleet', lifetime_seconds)
@@ -244,8 +244,6 @@ def fleet_startup_script(bucket, run_id, source_sha256, deadline_utc, manifest_s
                 or list(live_transports) != ['rdma'] or live_spdk
                 or (len(members) != 2 and selection not in M3_FLEETS)):
             raise ValueError('focused qualification forbids unreviewed live and Valkey probes')
-    if type(pinned) is not bool:
-        raise ValueError('pinned must be a boolean')
     normalized = []
     for member in members:
         if not isinstance(member, dict):
@@ -268,7 +266,6 @@ def fleet_startup_script(bucket, run_id, source_sha256, deadline_utc, manifest_s
                             peer_instance_id=normalized[1]['id'], machine_type=machine_type,
                             live_transports=live_transports, live_spdk=live_spdk)
     extra = {'qualification_profile': 'focused', 'selection': selection} if qualification_profile == 'focused' else {}
-    extra['pinned'] = pinned
     return _script(bucket, run_id, source_sha256, deadline_utc, manifest_sha256, 'fleet',
                    lifetime_seconds=lifetime_seconds,
                    preparation_sha256=preparation_sha256, members=normalized,
@@ -643,7 +640,7 @@ def _fleet_guest(cfg, package, deadline, store, own, identity, metadata):
     if nvmet_fix is not None:
         proof['nvmet_fix'] = nvmet_fix
     _put(store, prefix + 'preparation.json', {**host_identity, 'complete': True, 'proof': proof})
-    paired = len(cfg["members"]) > 1 and index < 2 and not cfg.get('pinned', False)
+    paired = len(cfg["members"]) > 1 and index < 2
     if paired:
         peer = cfg["members"][1 - index]
         pair_cfg = {**cfg, "peer_instance": peer["name"], "peer_instance_id": peer["id"],
