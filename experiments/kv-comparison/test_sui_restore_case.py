@@ -10,6 +10,9 @@ import types
 import unittest
 from unittest import mock
 
+import analyze
+import cloud_campaign
+import next_fleet_campaign
 import sui_restore_case as sui
 
 
@@ -478,6 +481,89 @@ class SuiRestoreSchemaAndInputTest(unittest.TestCase):
             self.assertIsNone(restore_calls[0][0][3])
             self.assertEqual(kernel_calls, [[-1], [-1]])
             controller.request.assert_not_called()
+
+    def test_native_run_case_writes_phase_timing_and_reports_complete(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            data_root = root / "data"
+            data_root.mkdir()
+            job = next_fleet_campaign.fleet_cells(sui.NATIVE_SELECTION)[0]
+            config = {
+                "repository_root": str(root / "package/source"),
+                "fleet": {"nodes": [], "data_root": str(data_root)},
+                "spec": {"selection": job["selection"]},
+            }
+            controller = types.SimpleNamespace(
+                root=root, config=config, guard=lambda: None,
+                remaining=lambda: 3600, persist=lambda name, value: None,
+                request=mock.Mock(side_effect=AssertionError("native path contacted an owner")))
+            def fake_copy(job, workspace, clients, phase_state, deadline, stop_event):
+                input_root = workspace / "input"
+                input_root.mkdir(parents=True, exist_ok=True)
+                return input_root, 1, 10
+            def fake_restore(*args, **kwargs):
+                receipt = args[10]
+                receipt["restore"] = {"strict_verify": {"guard": {"triggered": False}},
+                                      "timed_out": False, "watchdog_triggered": False}
+                return 0, args[12], [], {
+                    "strict_verify_banner": True, "restore_banner": True,
+                    "strict_verify_done": True, "object_ingest_done": True,
+                    "accumulation_done": True, "backfill_complete": True}
+            def fake_kernel(controller, case_id, hosts):
+                return {-1: {"counts": {"Bad page": 0, "BUG:": 0, "Oops": 0,
+                                        "general protection": 0}}}
+            class FakeMonitor:
+                sample_interval = 60
+                samples = []
+                owner_telemetry_errors = {"0": 0}
+                def start(self):
+                    pass
+                def stop(self):
+                    pass
+            api = types.SimpleNamespace(SafetyError=Exception, InfrastructureError=Exception)
+            with mock.patch.object(sui, "_copy_input", side_effect=fake_copy), \
+                 mock.patch.object(sui, "_run_restore_process", side_effect=fake_restore), \
+                 mock.patch.object(sui, "_kernel_summary", side_effect=fake_kernel), \
+                 mock.patch.object(sui, "_RestoreMonitor", return_value=FakeMonitor()):
+                receipt = sui.run_case(controller, job, api)
+            self.assertEqual(receipt["status"], "completed")
+            directory = root / "cases" / job["case_id"]
+            self.assertEqual(receipt["phase_timing"]["path"], "phase_timing.json")
+            admitted = analyze.admit_focused_artifacts(directory, job, receipt, completed=True)
+            self.assertIn("phase_timing", admitted)
+            (root / "matrix.json").write_text(json.dumps({
+                "spec": {"selection": job["selection"], "mode": config["spec"].get("mode")},
+                "jobs": [job]}))
+            report = cloud_campaign.report(root)
+            self.assertTrue(report["complete"])
+            self.assertEqual(report["cases"][0]["status"], "completed")
+            self.assertEqual(report["cases"][0]["metrics_unavailable"],
+                             "standalone evidence; no KV samples")
+
+    def test_both_restore_selections_report_completed_standalone(self):
+        for selection in (sui.SELECTION, sui.NATIVE_SELECTION):
+            with self.subTest(selection=selection), tempfile.TemporaryDirectory() as temp:
+                root = Path(temp)
+                job = next_fleet_campaign.fleet_cells(selection)[0]
+                directory = root / "cases" / job["case_id"]
+                directory.mkdir(parents=True)
+                phase = directory / "phase_timing.json"
+                phase.write_text(json.dumps({
+                    "schema_version": 1, "case_id": job["case_id"], "spans": [{
+                        "operation": "standalone_case", "host_index": 0,
+                        "monotonic_start_ns": 1, "monotonic_end_ns": 2,
+                        "status": "completed"}]}))
+                receipt = {"job": job, "status": "completed",
+                           "phase_timing": {
+                               "path": phase.name,
+                               "sha256": hashlib.sha256(phase.read_bytes()).hexdigest()}}
+                (directory / "receipt.json").write_text(json.dumps(receipt))
+                (root / "matrix.json").write_text(json.dumps({
+                    "spec": {"selection": selection}, "jobs": [job]}))
+                report = cloud_campaign.report(root)
+                self.assertTrue(report["complete"])
+                self.assertEqual(report["cases"][0]["metrics_unavailable"],
+                                 "standalone evidence; no KV samples")
 
     def test_input_check_rejects_missing_end_of_epoch_checkpoint_before_copy(self):
         with tempfile.TemporaryDirectory() as temp:

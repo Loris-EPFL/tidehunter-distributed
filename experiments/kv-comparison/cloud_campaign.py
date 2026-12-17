@@ -5354,7 +5354,7 @@ def summarize_case(directory, *, local_mode=False):
         value["focused_evidence"] = focused
     standalone = job.get("case_kind") in ("fio_floor", "block_trace", "net_floor", "ssd_floor", "ssd_write_floor",
                                           "nvmeof_floor", "nvmeof_stage_trace",
-                                          "nvmeof_write_ceiling", "admission_options")
+                                          "nvmeof_write_ceiling", "admission_options", "sui_restore")
     owner_layout = job["backend"] in TRANSPORTS and "owner_count" in job
     owner_bindings = receipt.get("owner_durability_receipts")
     if (owner_layout and not standalone and receipt.get("status") == "completed"
@@ -6080,7 +6080,7 @@ def write_csv_report(root, results):
                 "direct_kernel_buffered_io_0_no_target_pagecache" if job.get("target_io") == "direct" else
                 "direct_file_bdev_no_OS_pagecache" if row["nvmeof_target"] == "spdk" else
                 "buffered_file_page_cache" if row["nvmeof_target"] == "kernel" else None)
-            row.update(case_id=result["case_id"], status=result["status"], value_bytes=job["value_size"],
+            row.update(case_id=result["case_id"], status=result["status"], value_bytes=job.get("value_size"),
                        generator_bound=metrics.get("generator_bound"),
                        mean_inflight_calls=metrics.get("mean_inflight_calls"),
                        mean_dispatch_gap_us=metrics.get("mean_dispatch_gap_us"),
@@ -6570,7 +6570,7 @@ def report(root):
                       "Capability is not evidence of block I/O or qualified device latency; consult trace-capability.json for host gaps.", ""]
     for row in results:
         if "metrics" not in row:
-            lines.append(f"| {row['case_id']} | {comparison_backend(row['job'])} | {row['job']['value_size']} | {row['job']['cohort']} | {row['status']} | — | — | — | — | — | — | — |")
+            lines.append(f"| {row['case_id']} | {comparison_backend(row['job'])} | {row['job'].get('value_size', '—')} | {row['job'].get('cohort', '—')} | {row['status']} | — | — | — | — | — | — | — |")
             continue
         for population in row["metrics"]["populations"]:
             def us(value):

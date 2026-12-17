@@ -1808,6 +1808,15 @@ def run_case(controller, job, api_module):
             receipt["kernel_logs"] = {"error": type(exc).__name__ + ": " + str(exc)[:256]}
         if failure is None:
             receipt["status"] = "completed"
+        phase_path = directory / "phase_timing.json"
+        _write_json(phase_path, {
+            "schema_version": 1, "case_id": case_id, "spans": [{
+                "operation": "standalone_case", "host_index": 0,
+                "monotonic_start_ns": int(started * 1e9),
+                "monotonic_end_ns": time.monotonic_ns(),
+                "status": receipt["status"]}]})
+        receipt["phase_timing"] = {"path": phase_path.name,
+                                   "sha256": _digest(phase_path)}
         receipt["finished_utc"] = _utc()
         receipt["wall_seconds"] = round(time.monotonic() - started, 3)
         if restore_monitor is not None:
