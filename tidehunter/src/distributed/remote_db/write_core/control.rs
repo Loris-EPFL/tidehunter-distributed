@@ -486,6 +486,7 @@ impl WriteCore {
             ));
         }
         let mut drain_failed = false;
+        let shutdown_deadline = Instant::now() + self.config.timeout;
         if self.live_pool.is_some() {
             for worker in &self.clients {
                 let (closed, failed_writer) = {
@@ -493,7 +494,8 @@ impl WriteCore {
                     if self.concurrent_failure.load(Ordering::Acquire) {
                         client.record_live_write_error();
                     }
-                    let closed = client.close_live_writer(&mut Vec::new(), None);
+                    let closed =
+                        client.close_live_writer_until(&mut Vec::new(), None, shutdown_deadline);
                     let failed_writer = if closed.is_err() {
                         client.take_failed_live_writer()
                     } else {
@@ -527,6 +529,16 @@ impl WriteCore {
                         )),
                     });
                 }
+            }
+        }
+        // Every accepted asynchronous control request must receive its reply
+        // before a session closes; otherwise the owner sees a peer close with
+        // accepted requests outstanding and must fail-stop into sealed
+        // recovery. Drain after closing writers and before pool teardown.
+        for worker in &self.clients {
+            let mut client = worker.client.lock();
+            if let Err(error) = client.drain_pending_control(shutdown_deadline) {
+                combine_error(&mut result, LocalDbError::component(error));
             }
         }
         // A failed close or drain retains the poisoned clients' controllers in

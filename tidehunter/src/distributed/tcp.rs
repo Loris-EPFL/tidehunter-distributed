@@ -1955,6 +1955,12 @@ impl Client {
     fn request(&mut self, request: Request) -> Result<Response, TcpError> {
         self.request_inner(request, None)
     }
+
+    /// Drain the reply of an accepted asynchronous control request before
+    /// closing the control session, bounded by `deadline`.
+    pub(crate) fn drain_pending_control(&mut self, deadline: Instant) -> Result<(), TcpError> {
+        self.drain_control(deadline)
+    }
     fn request_inner(
         &mut self,
         request: Request,

@@ -391,6 +391,65 @@ pub(crate) fn is_transient_fabrics_rejection(error: &io::Error) -> bool {
     error_chain_contains::<DefinitiveFabricsRejection>(error)
 }
 
+/// Wait for one connect-retry turn within `deadline`.
+///
+/// Uses the kernel namespace/controller uevent watch from #405 while it is
+/// available, resetting the backoff on an event; otherwise it falls back to
+/// the same degraded exponential backoff (1 ms doubling to 20 ms) bounded by
+/// the deadline. There is no fixed sleep independent of the deadline.
+pub(crate) struct ConnectRetryWatch {
+    watch: Option<Box<dyn sysfs::NamespaceWatch>>,
+}
+
+impl ConnectRetryWatch {
+    pub(crate) fn new() -> Self {
+        let watch = if !sysfs::uevents_reachable() {
+            None
+        } else {
+            match sysfs::kernel_namespace_watch() {
+                Ok(watch) => Some(watch),
+                Err(error) => {
+                    sysfs::note_namespace_watch_degraded(&error.to_string());
+                    None
+                }
+            }
+        };
+        Self { watch }
+    }
+
+    pub(crate) fn wait(&mut self, deadline: Instant, backoff: &mut Duration) -> io::Result<()> {
+        let remaining = remaining(deadline)?;
+        if let Some(watch) = self.watch.as_deref_mut() {
+            // A connect rejection such as the target's queue-install ENOMEM
+            // has no namespace/controller event until a retry succeeds. Wake
+            // on the event when it arrives, but cap the parked turn by the
+            // degraded backoff so the retry itself can make progress.
+            let turn = Instant::now() + remaining.min(*backoff);
+            match watch.wait("", turn) {
+                Ok(()) => {
+                    *backoff = Duration::from_millis(1);
+                    return Ok(());
+                }
+                Err(error) if error.kind() == io::ErrorKind::TimedOut => {
+                    if Instant::now() >= deadline {
+                        return Err(error);
+                    }
+                    *backoff = (*backoff * 2).min(Duration::from_millis(20));
+                    return Ok(());
+                }
+                Err(error) => {
+                    sysfs::note_namespace_watch_degraded(&error.to_string());
+                    self.watch = None;
+                }
+            }
+        }
+        let wait = remaining.min(*backoff);
+        std::thread::sleep(wait);
+        *backoff = (*backoff * 2).min(Duration::from_millis(20));
+        Ok(())
+    }
+}
+
 /// Test only: mirror the production marker for injected pool rejections.
 #[cfg(test)]
 pub(crate) fn definitive_rejection_for_test() -> io::Error {
