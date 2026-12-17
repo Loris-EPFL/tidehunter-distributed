@@ -297,3 +297,151 @@ fn an_open_live_exports_deadline_does_not_quarantine_the_subsystem() {
         "the fixture grants still serve the member"
     );
 }
+
+/// A polled lane opens the permanent serving controller and an older sealed
+/// generation controller with the same shared ring mode. The sealed controller
+/// keeps one poll queue so its namespace reports io_poll=1 and can attach to
+/// the polled lane ring instead of failing the ring-mode check.
+#[test]
+fn polled_lane_serves_serving_and_older_generation_controllers_together() {
+    use crate::distributed::nvmeof::live_connect::{
+        LiveConnectTarget, LiveConnectionRegistry, RegistryMode,
+    };
+    use crate::distributed::nvmeof::live_pool::LiveControllerPool;
+    use crate::distributed::nvmeof::{LiveQueueGeometry, NvmeofTransport};
+
+    let mut lane = subsystem_lane();
+    lane.cache.grants.clear();
+    lane.cache.ring = None;
+    lane.cache.ring_polled = None;
+    lane.cache.ring_recorded = LiveIoStats::default();
+    lane.cache.inline_ring_recorded = LiveIoStats::default();
+    lane.client.synthetic_permanent_pin = true;
+    let geometry = LiveQueueGeometry {
+        io_queues: 4,
+        queue_size: 32,
+        poll_queues: 1,
+    };
+    lane.client
+        .live_config
+        .as_mut()
+        .expect("the lane client is configured")
+        .queue_geometry = geometry;
+    lane.client.expected.wal_file_bytes = 8192;
+    let info = crate::distributed::tcp::LiveExportInfo {
+        address: "127.0.0.1".into(),
+        service: 4420,
+        transport: NvmeofTransport::Tcp,
+        wal_file_bytes: 8192,
+        block_size: 4096,
+        exported_files: 2,
+    };
+    lane.client.live_exports = Some((1, info, 2));
+    let dir = lane._dir.path().to_path_buf();
+    let database = lane.client.expected.inventory.database;
+    let pool = Arc::new(
+        LiveControllerPool::new(
+            LiveConnectionRegistry::open(&dir.join("registry"), RegistryMode::Retire).unwrap(),
+            8,
+            4,
+        )
+        .unwrap(),
+    );
+    let target = |generation: u64, geometry| {
+        let name = wal_export_name(1024, database, 2, generation, 0);
+        LiveConnectTarget {
+            nqn: name.nqn,
+            uuid: name.uuid,
+            nsid: name.nsid,
+            bytes: 8192,
+            block_size: 4096,
+            address: "127.0.0.1".into(),
+            service: 4420,
+            transport: NvmeofTransport::Tcp,
+            geometry,
+        }
+    };
+    let serving = target(1, geometry);
+    let sealed = target(0, geometry.non_serving_read());
+    pool.register_local_target(&serving, LiveNamespaceAccess::ReadShared, dir.join("wal-0"))
+        .unwrap();
+    pool.register_local_target(&sealed, LiveNamespaceAccess::ReadShared, dir.join("wal-0"))
+        .unwrap();
+    lane.client.set_live_pool(pool.clone());
+    let request = |position| InFlightRequest {
+        positions: vec![position],
+        deadline: Instant::now() + Duration::from_secs(10),
+        retries: 0,
+        controller_losses: 0,
+        io_deadline: None,
+        trace: None,
+        slots: vec![Slot::Pending],
+        output: vec![None],
+        pending: 1,
+        first_pending: 0,
+        flights: 0,
+        error: None,
+        submitted_at: None,
+        last_cqe: None,
+        waiting_pool: false,
+        waiting_pins: false,
+        open_controller_loss: false,
+        connect_retries: 0,
+        connect_since: None,
+    };
+    let mut serving_position = lane.a;
+    serving_position.address.segment_generation = 1;
+    let mut serving_state = request(serving_position);
+    match lane.cache.open_permanent(
+        &mut lane.client,
+        1,
+        &mut serving_state,
+        0,
+        Duration::from_millis(1000),
+    ) {
+        Ok(Opened::Grant(_)) => {}
+        Ok(_) => panic!("the serving grant must open"),
+        Err(error) if error.to_string().contains("polled lane ring refused") => {
+            pool.shutdown(Instant::now() + Duration::from_secs(1))
+                .unwrap();
+            return;
+        }
+        Err(error) => panic!("the polled serving grant failed: {error}"),
+    }
+    assert_eq!(
+        lane.cache.ring_polled,
+        Some(true),
+        "the serving grant creates the polled shared ring"
+    );
+    let mut old_position = lane.a;
+    old_position.address.segment_generation = 0;
+    let mut old_state = request(old_position);
+    let opened = match lane.cache.open_grant(
+        &mut lane.client,
+        1,
+        &mut old_state,
+        0,
+        Duration::from_millis(1000),
+    ) {
+        Ok(opened) => opened,
+        Err(error) => panic!("the older-generation grant failed: {error}"),
+    };
+    assert!(
+        matches!(opened, Opened::Grant(_)),
+        "the older-generation grant must attach to the same polled lane"
+    );
+    assert_eq!(
+        lane.cache.grants.len(),
+        2,
+        "the lane keeps the serving and older-generation grants"
+    );
+    lane.cache.grants.clear();
+    lane.cache.ring = None;
+    lane.cache.inline_ring = None;
+    lane.cache.ring_polled = None;
+    lane.cache.ring_recorded = LiveIoStats::default();
+    lane.cache.inline_ring_recorded = LiveIoStats::default();
+    lane.client.live_pool = None;
+    pool.shutdown(Instant::now() + Duration::from_secs(1))
+        .unwrap();
+}

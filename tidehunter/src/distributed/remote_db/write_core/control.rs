@@ -544,11 +544,15 @@ impl WriteCore {
         // A failed close or drain retains the poisoned clients' controllers in
         // the pool for recovery; a failed retirement stays owned by its queue's
         // fail-stop Drop, so the pool is not shut down underneath it.
-        if !drain_failed
-            && let Some(pool) = &self.live_pool
-            && let Err(error) = pool.shutdown_each(self.config.timeout)
-        {
-            combine_error(&mut result, LocalDbError::component(error));
+        if let Some(pool) = &self.live_pool {
+            let teardown = if drain_failed {
+                pool.shutdown_idle_each(self.config.timeout)
+            } else {
+                pool.shutdown_each(self.config.timeout)
+            };
+            if let Err(error) = teardown {
+                combine_error(&mut result, LocalDbError::component(error));
+            }
         }
         let started = Instant::now();
         // A fail-stopped database never seals: its exports stay for recovery

@@ -467,7 +467,11 @@ impl Client {
                 address: binding.address.clone(),
                 service: binding.service,
                 transport: binding.transport,
-                geometry: config.queue_geometry,
+                geometry: if binding.readonly {
+                    config.queue_geometry.non_serving_read()
+                } else {
+                    config.queue_geometry
+                },
             };
             let access = if binding.readonly {
                 LiveNamespaceAccess::ReadOnly
