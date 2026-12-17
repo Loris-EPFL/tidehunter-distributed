@@ -1688,7 +1688,7 @@ impl RemoteDatabase {
     }
     /// [`Self::open_with_local_live_fixture`] with caller-owned metrics, so a
     /// local benchmark can scrape the engine gauges from its own registry.
-    #[cfg(any(test, feature = "test-utils"))]
+    #[cfg(feature = "test-utils")]
     pub(crate) fn open_with_local_live_fixture_metrics(
         path: &Path,
         shape: &KeyShape,
