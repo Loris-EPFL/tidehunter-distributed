@@ -63,12 +63,12 @@ class NextFleetCampaignTest(unittest.TestCase):
                              or "-lanes" in w["name"])])
 
     def test_host_setup_min_free_is_owner_only(self):
-        w1 = campaign.cloud_spec(campaign.W1)["host_setup"]
+        w1 = campaign.FLEET_BY_SELECTION[campaign.W1]["host_setup"]
         self.assertEqual(w1["owner_min_free_bytes"], 1024**3)
         self.assertIsNone(w1["coordinator_min_free_bytes"])
         self.assertIsNone(w1["twin_min_free_bytes"])
         for selection in (campaign.W3, campaign.W2N):
-            setup = campaign.cloud_spec(selection)["host_setup"]
+            setup = campaign.FLEET_BY_SELECTION[selection]["host_setup"]
             self.assertIsNone(setup.get("owner_min_free_bytes"))
             self.assertIsNone(setup.get("twin_min_free_bytes"))
 
@@ -113,15 +113,28 @@ class NextFleetCampaignTest(unittest.TestCase):
         self.assertNotEqual(campaign.W2_SUI_TOOL_SHA256, campaign.W2N_SUI_TOOL_SHA256)
         self.assertEqual(w2n["databases"], w2["databases"])
         prices = {}
-        for selection in (campaign.W1, campaign.W3, campaign.W2, campaign.W2N):
+        for selection in (campaign.W2, campaign.W2N):
             spec = campaign.cloud_spec(selection)
             dry = campaign.dry_run(spec)
             prices[selection] = (dry["reservation_hours"], dry["ceiling_cents"],
                                  dry["campaign"]["estimated_cents"])
             self.assertTrue(dry["fits_window"])
             self.assertEqual(campaign.admit_spec(spec), campaign.fleet_cells(selection))
-        self.assertEqual(prices[campaign.W1], (6, 14500, 8766))
-        self.assertEqual(prices[campaign.W3], (5, 2015, 1048))
+        # The measured next-fleet model prices W1 and W3 above the 6 h route
+        # ceiling: the specs stay constructible, dry_run reports the non-fit
+        # and admission refuses the window.
+        for selection in (campaign.W1, campaign.W3):
+            spec = campaign.cloud_spec(selection)
+            self.assertEqual(campaign.admit_spec(spec), campaign.fleet_cells(selection))
+            self.assertGreater(spec["reservation_hours"], campaign.MAX_RESERVATION_HOURS)
+            fleet = campaign.FLEET_BY_SELECTION[selection]
+            for value_size, _ in fleet["fills"]:
+                self.assertGreaterEqual(
+                    spec["case_deadline_seconds"],
+                    campaign.modeled_case_seconds(selection, value_size))
+            dry = campaign.dry_run(spec)
+            self.assertFalse(dry["fits_window"])
+            self.assertIn("route admits at most 6 h", dry["campaign"]["error"])
         self.assertEqual(prices[campaign.W2], (4, 9668, 3616))
         self.assertEqual(prices[campaign.W2N], (4, 1612, 603))
         n2 = campaign.cloud_spec(campaign.W2N)
@@ -130,12 +143,18 @@ class NextFleetCampaignTest(unittest.TestCase):
         self.assertEqual(n2["backends"], ["native"])
         self.assertIsNotNone(n2["native_twin"])
         self.assertEqual(campaign.cloud_spec(campaign.W2)["owner_hosts"], 5)
-        dry = manual_campaign.dry_run(campaign.cloud_spec(campaign.W1))
-        self.assertEqual(dry["reservation_hours"], 6)
+        dry = manual_campaign.dry_run(campaign.cloud_spec(campaign.W2N))
+        self.assertEqual(dry["reservation_hours"], 4)
         plan = campaign.plan(spent_cents=72503)
         self.assertEqual([row["fleet"] for row in plan["windows"]],
                          [campaign.W1, campaign.W3, campaign.W2, campaign.W2N])
-        self.assertTrue(all(row["launchable"] for row in plan["windows"]))
+        self.assertEqual([row["launchable"] for row in plan["windows"]],
+                         [False, False, True, True])
+        self.assertEqual(plan["first_refused_window"]["fleet"], campaign.W1)
+        text = campaign.format_plan(plan)
+        self.assertIn("NOT LAUNCHABLE fair_nextfleet_w1:", text)
+        self.assertIn("NOT LAUNCHABLE fair_nextfleet_w3:", text)
+        self.assertIn("route admits at most 6 h", text)
         base = fair_campaign.fair_budget_document()["campaign"]
         self.assertEqual((base["cap_usd"], base["watch_stop_usd"]), (900.0, 900.0))
         for selection in (campaign.W1, campaign.W3):
@@ -165,12 +184,52 @@ class NextFleetCampaignTest(unittest.TestCase):
                 spec, (), {"campaign": {**budget, "spent_usd": 823.17}}, 1000.0)
             self.assertEqual((admitted["cap_usd"], admitted["watch_stop_usd"]),
                              (1000.0, 1000.0))
+        fresh_plan = campaign.plan(spent_cents=0)
+        rows = {row["fleet"]: row for row in fresh_plan["windows"]}
+        self.assertEqual(rows[campaign.W2]["budget"]["spent_cents"], 0)
+        self.assertEqual(rows[campaign.W2N]["budget"]["spent_cents"], 3616)
+        fresh = fair_campaign.admit_window_budget(
+            campaign.cloud_spec(campaign.W2), (),
+            {"campaign": {**fair_campaign.fair_budget_document(
+                selection=campaign.W2)["campaign"], "spent_usd": 0}}, 1000.0)
+        self.assertEqual((fresh["cap_usd"], fresh["watch_stop_usd"]), (1000.0, 1000.0))
         for selection in (campaign.W1, campaign.W3):
             spec = campaign.cloud_spec(selection)
             with self.assertRaisesRegex(ValueError, "watch stop"):
                 fair_campaign.admit_window_budget(
                     spec, (), {"campaign": {**fair_campaign.fair_budget_document(
                         selection=selection)["campaign"], "spent_usd": 725.03}}, 1000.0)
+
+    def test_duration_model_matches_measured_next_window(self):
+        # out-next-w1w3-cec86c89 measured wall time: completed phase elapsed
+        # plus the 30 s gap before each row.
+        w1 = campaign.fleet_cells(campaign.W1)[0]["paper"]["workloads"]
+        measured_w1_32 = 986.98 + 24.916 + 4948.2 + 32 * 30
+        modeled_w1_32 = campaign.modeled_case_seconds(campaign.W1, 4096, w1[:32])
+        self.assertLess(abs(modeled_w1_32 - measured_w1_32) / measured_w1_32, 0.01)
+
+        measured_w3_4k = 7549.8
+        modeled_w3_4k = campaign.modeled_case_seconds(campaign.W3, 4096)
+        self.assertLess(abs(modeled_w3_4k - measured_w3_4k) / measured_w3_4k, 0.01)
+        self.assertGreater(modeled_w3_4k, 7000)
+
+        w3_1k = campaign.fleet_cells(campaign.W3)[1]["paper"]["workloads"]
+        # The partial run completed matrix rows 0..10 and 12..18 (row 11 was
+        # skipped by the 200 s reopen bound, then the window deadline stopped
+        # it at row 19).
+        completed = [w for i, w in enumerate(w3_1k) if i <= 18 and i != 11]
+        self.assertEqual(len(completed), 18)
+        measured_w3_1k = 465.368 + 80.035 + 7030.9 + 18 * 30
+        modeled_w3_1k = campaign.modeled_case_seconds(campaign.W3, 1024, completed)
+        self.assertLess(abs(modeled_w3_1k - measured_w3_1k) / measured_w3_1k, 0.02)
+
+        # The measured model also exposes the full-window overrun: neither
+        # W1 nor W3 fits one six-hour reservation.
+        self.assertGreater(campaign.modeled_case_seconds(campaign.W1, 1024) / 3600, 2.5)
+        for selection in (campaign.W1, campaign.W3):
+            modeled = sum(campaign.modeled_case_seconds(selection, value_size)
+                          for value_size, _ in campaign.FLEET_BY_SELECTION[selection]["fills"])
+            self.assertGreater((modeled + campaign.PLAN_FLEET_SECONDS) / 3600, 6.0)
 
     def test_workload_document_overrides_lanes_and_polled_queues(self):
         options = {"path": "/tmp/db", "external_remote_config": {

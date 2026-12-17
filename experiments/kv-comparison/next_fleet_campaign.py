@@ -67,9 +67,34 @@ FLEETS = (DIST_FLEET, NATIVE_FLEET, SUI_FLEET, SUI_NATIVE_FLEET)
 FLEET_BY_KEY = {fleet["key"]: fleet for fleet in FLEETS}
 FLEET_BY_SELECTION = {fleet["selection"]: fleet for fleet in FLEETS}
 FILL_RATES = device_tier.DEVICE_FILL_RATES
-PLAN_CELL_SECONDS = (paper_campaign.PARALLEL_MEASUREMENT_SECONDS
-                     + device_tier.PLAN_CELL_OVERHEAD_SECONDS)
-PLAN_GROUP_SECONDS = device_tier.PLAN_GROUP_OVERHEAD_SECONDS
+# Measured next-fleet duration model (out-next-w1w3-cec86c89, 2026-12-17):
+# W1 4 KiB ran 32 rows (4948 s row elapsed, 951 s reopen, 987 s fill, 25 s
+# fill-tail reopen probe, 30 s gap between rows); W3 4 KiB ran 23 rows before
+# the 200 s reopen bound skipped the remaining write cells (6459 s row
+# elapsed, 4943 s reopen, 330 s fill, 70 s probe); W3 1 KiB ran 18 rows
+# (7031 s row elapsed, 5830 s reopen, 465 s fill, 80 s probe).  A row costs
+# its 60 s measurement window plus the per-fleet slot/telemetry overhead
+# (65 s distributed: two host snapshots and the owner RPCs; 6 s native), the
+# 30 s inter-row gap, and its reopen: ~30 s per distributed row, while native
+# reopen starts at the fill-tail replay and grows ~31 s (4/16 KiB) or ~24 s
+# (1 KiB) per preceding write row, plus the measured 1 KiB write-batch-k64
+# replay step.  These price the window and never enter a measured row.
+PLAN_MEASUREMENT_SECONDS = paper_campaign.PARALLEL_MEASUREMENT_SECONDS
+PLAN_ROW_GAP_SECONDS = paper_campaign.PARALLEL_GAP_SECONDS
+PLAN_ROW_OVERHEAD_SECONDS = {"w1": 65.0, "w3": 6.0}
+PLAN_DIST_REOPEN_SECONDS = 30.0
+PLAN_FILL_SECONDS = {
+    ("dist", 4096, "pack"): 986.98,
+    ("native", 4096, "off"): 330.229,
+    ("native", 1024, "off"): 465.368,
+}
+PLAN_CASE_REOPEN_PROBE_SECONDS = {
+    ("w1", 4096): 24.916, ("w1", 1024): 25.0, ("w1", 16384): 25.0,
+    ("w3", 4096): 70.034, ("w3", 1024): 80.035, ("w3", 16384): 70.0,
+}
+PLAN_NATIVE_REOPEN_SECONDS = {4096: 66.684, 1024: 75.748, 16384: 70.0}
+PLAN_NATIVE_WRITE_REOPEN_SECONDS = {4096: 31.0, 1024: 24.15, 16384: 31.0}
+PLAN_NATIVE_K64_REOPEN_SECONDS = {1024: 411.8}
 PLAN_FLEET_SECONDS = device_tier.PLAN_FLEET_OVERHEAD_SECONDS
 PLAN_MARGIN = device_tier.PLAN_RESERVATION_MARGIN
 MIN_RESERVATION_HOURS = device_tier.PLAN_MIN_RESERVATION_HOURS
@@ -331,18 +356,63 @@ def selection_profile(selection):
     raise ValueError("not a next-fleet selection: " + str(selection))
 
 
+def modeled_case_seconds(selection, value_size, workloads=None):
+    """Modeled wall seconds of one next-fleet paper case.
+
+    `workloads` defaults to the case's full ordered workload list; a reduced
+    run may pass the ordered subset it will execute.  The model covers the
+    fill, the fill-tail reopen probe, every executed row's measurement window,
+    inter-row gap, slot/telemetry overhead and reopen, and the native reopen
+    bound that skips the remaining write cells of a group.
+    """
+    fleet = FLEET_BY_SELECTION.get(selection)
+    if fleet is None or fleet["key"] in ("w2", "w2n"):
+        raise ValueError(f"not a next-fleet paper selection: {selection!r}")
+    fills = dict(fleet["fills"])
+    if value_size not in fills:
+        raise ValueError(f"{selection} has no {value_size} B fill")
+    if workloads is None:
+        workloads = _case_workloads(fleet, value_size, fills[value_size])
+    else:
+        workloads = list(workloads)
+    kind = "native" if fleet["native"] else "dist"
+    packing = "off" if fleet["native"] else "pack"
+    fill = PLAN_FILL_SECONDS.get((kind, value_size, packing))
+    if fill is None:
+        fill = (paper_campaign.parallel_entries(value_size)
+                / FILL_RATES[(kind, value_size, packing)])
+    total = fill + PLAN_CASE_REOPEN_PROBE_SECONDS[(fleet["key"], value_size)]
+    if fleet["native"]:
+        reopen = PLAN_NATIVE_REOPEN_SECONDS[value_size]
+        stopped = False
+        for workload in workloads:
+            if stopped and workload.get("kind") != "read":
+                continue
+            total += (PLAN_MEASUREMENT_SECONDS
+                      + PLAN_ROW_OVERHEAD_SECONDS[fleet["key"]]
+                      + PLAN_ROW_GAP_SECONDS + reopen)
+            if (not stopped and reopen
+                    > paper_campaign.PARALLEL_REOPEN_BOUND_SECONDS):
+                stopped = True
+            if workload.get("kind") != "read":
+                if value_size in PLAN_NATIVE_K64_REOPEN_SECONDS and workload.get(
+                        "write_batch_size") == 64:
+                    reopen += PLAN_NATIVE_K64_REOPEN_SECONDS[value_size]
+                else:
+                    reopen += PLAN_NATIVE_WRITE_REOPEN_SECONDS[value_size]
+    else:
+        row = (PLAN_MEASUREMENT_SECONDS
+               + PLAN_ROW_OVERHEAD_SECONDS[fleet["key"]]
+               + PLAN_ROW_GAP_SECONDS + PLAN_DIST_REOPEN_SECONDS)
+        total += len(workloads) * row
+    return total
+
+
 def _modeled_seconds(fleet):
     if fleet["key"] in ("w2", "w2n"):
         return W2_MODELED_SECONDS
-    seconds = 0
-    for value_size, with_part_b in fleet["fills"]:
-        kind = "native" if fleet["native"] else "dist"
-        packing = "pack" if not fleet["native"] else "off"
-        workloads = _case_workloads(fleet, value_size, with_part_b)
-        seconds += paper_campaign.parallel_entries(value_size) / FILL_RATES[
-            (kind, value_size, packing)]
-        seconds += PLAN_GROUP_SECONDS + len(workloads) * PLAN_CELL_SECONDS
-    return seconds
+    return sum(modeled_case_seconds(fleet["selection"], value_size)
+               for value_size, _ in fleet["fills"])
 
 
 def _reservation_hours(fleet):
@@ -350,13 +420,21 @@ def _reservation_hours(fleet):
         return W2_RESERVATION_HOURS
     modeled_hours = (_modeled_seconds(fleet) + PLAN_FLEET_SECONDS) / 3600
     hours = max(MIN_RESERVATION_HOURS, math.ceil(modeled_hours * PLAN_MARGIN))
-    if hours > MAX_RESERVATION_HOURS:
-        raise ValueError(
-            f"{fleet['key']} next-fleet window does not fit its reservation "
-            f"at planning rates ({modeled_hours:.2f} modeled hours)")
     if hours + 1e-9 < modeled_hours * PLAN_MARGIN:
         raise ValueError("next-fleet reservation lost its 30% margin")
+    # Keep the spec constructible even when the corrected model exceeds the
+    # route's 6 h maximum; dry_run reports fits_window=false and admission
+    # refuses the window.
     return hours
+
+
+def _case_deadline_seconds(selection):
+    fleet = FLEET_BY_SELECTION[selection]
+    if fleet["key"] in ("w2", "w2n"):
+        return W2_DEADLINE_SECONDS
+    modeled = max(modeled_case_seconds(selection, value_size)
+                  for value_size, _ in fleet["fills"])
+    return max(7200, math.ceil(modeled * 1.05))
 
 
 def cloud_spec(selection):
@@ -372,8 +450,7 @@ def cloud_spec(selection):
         "seed": 1775, "repeats": 1, "backends": [fleet["backend"]],
         "keys": 4096, "direct_control_arm": True,
         "machine_type": fleet["machine"],
-        "case_deadline_seconds": (
-            W2_DEADLINE_SECONDS if fleet["key"] in ("w2", "w2n") else 7200),
+        "case_deadline_seconds": _case_deadline_seconds(selection),
         "hard_deadline_seconds": hours * 3600,
         "export_reserve_seconds": fair_campaign.EXPORT_RESERVE_SECONDS,
         "max_extension_seconds": fair_campaign.MAX_EXTENSION_SECONDS,
@@ -439,7 +516,13 @@ def _window(fleet):
 
 
 def _quote(window):
-    return parallel_campaign.quote(window)
+    if window["reservation_hours"] <= MAX_RESERVATION_HOURS:
+        return parallel_campaign.quote(window)
+    _, compute, ceiling = manual_campaign.reservation_quote(
+        window["spec"], window["machine"],
+        seconds=window["reservation_hours"] * 3600)
+    return {"duration_seconds": window["reservation_hours"] * 3600,
+            "compute_cents": compute, "ceiling_cents": ceiling}
 
 
 def _estimated_cents(window, campaign):
@@ -450,6 +533,10 @@ def _estimated_cents(window, campaign):
 
 
 def _admit_window(window, *, spent_cents=0, value=None):
+    if window["reservation_hours"] > MAX_RESERVATION_HOURS:
+        raise ValueError(
+            f"next-fleet window requires {window['reservation_hours']} h; "
+            f"the route admits at most {MAX_RESERVATION_HOURS} h")
     campaign = fair_campaign.fair_budget_document(
         value, selection=window["spec"].get("selection"))["campaign"]
     ceiling = _quote(window)["ceiling_cents"]
@@ -488,6 +575,22 @@ def dry_run(spec):
     window = _window(fleet)
     quote_row = _quote(window)
     minutes = window["modeled_hours_with_overhead"] * 60
+    fits_window = (
+        window["reservation_hours"] <= MAX_RESERVATION_HOURS
+        and minutes <= window["reservation_hours"] * 60)
+    try:
+        campaign_decision = _admit_window(window, value=None)
+    except ValueError as exc:
+        campaign = fair_campaign.fair_budget_document(
+            None, selection=fleet["selection"])["campaign"]
+        estimate = _estimated_cents(window, campaign)
+        cap = int(round(campaign["cap_usd"] * 100))
+        stop = int(round(campaign["watch_stop_usd"] * 100))
+        campaign_decision = {
+            "error": str(exc), "ceiling_cents": quote_row["ceiling_cents"],
+            "spent_cents": 0, "estimated_cents": estimate,
+            "total_cents": estimate, "cap_cents": cap, "stop_cents": stop,
+            "remaining_cents": stop - estimate}
     return {
         "cells": window["workloads"], "harness_cases": len(cells),
         "ids": [cell["case_id"] for cell in cells],
@@ -499,8 +602,8 @@ def dry_run(spec):
         "ceiling_cents": quote_row["ceiling_cents"],
         "modeled_minutes": round(minutes, 1),
         "spare_minutes": round(window["reservation_hours"] * 60 - minutes, 1),
-        "fits_window": minutes <= window["reservation_hours"] * 60,
-        "campaign": _admit_window(window, value=None),
+        "fits_window": fits_window,
+        "campaign": campaign_decision,
     }
 
 
@@ -513,14 +616,23 @@ def plan(*, value=None, spent_cents=0):
         try:
             decision = _admit_window(window, spent_cents=spent, value=value)
         except ValueError as exc:
-            decision = {"error": str(exc),
-                        "ceiling_cents": _quote(window)["ceiling_cents"],
-                        "spent_cents": spent,
-                        "estimated_cents": _estimated_cents(window, campaign)}
+            selection_campaign = fair_campaign.fair_budget_document(
+                value, selection=fleet["selection"])["campaign"]
+            estimate = _estimated_cents(window, selection_campaign)
+            cap = int(round(selection_campaign["cap_usd"] * 100))
+            stop = int(round(selection_campaign["watch_stop_usd"] * 100))
+            decision = {
+                "error": str(exc),
+                "ceiling_cents": _quote(window)["ceiling_cents"],
+                "spent_cents": spent, "estimated_cents": estimate,
+                "total_cents": spent + estimate, "cap_cents": cap,
+                "stop_cents": stop,
+                "remaining_cents": stop - spent - estimate}
         window["launch_rank"] = rank
         window["launchable"] = "error" not in decision
         window["budget"] = decision
-        spent += decision["estimated_cents"]
+        if window["launchable"]:
+            spent += decision["estimated_cents"]
         planned.append(window)
     launchable = [row for row in planned if row["launchable"]]
     total_ceiling = sum(row["budget"]["ceiling_cents"] for row in planned)
@@ -537,7 +649,7 @@ def plan(*, value=None, spent_cents=0):
                    "fits": all(row["launchable"] for row in planned)},
         "first_refused_window": first_refused,
         "image_receipt": {"minted_by": W1, "pinned_by": [W3]},
-        "fill_rate_basis": "Device-tier planning rates, default readahead, 30% reservation margin and 45 min fleet overhead (W2 and W2N use their 110 min parallel restore model: 45 min ingest and 65 min verify).",
+        "fill_rate_basis": "Measured next-fleet 4/1 KiB fill, row, gap, reopen and probe timings from out-next-w1w3-cec86c89 (unmeasured sizes keep the device-tier fill rates), 30% reservation margin and 45 min fleet overhead (W2 and W2N use their 110 min parallel restore model: 45 min ingest and 65 min verify).",
         "windows": planned,
         "cells": sum(row["workloads"] for row in planned),
         "harness_cases": sum(row["case_count"] for row in planned),
@@ -569,6 +681,16 @@ def format_plan(document):
     lines = [f"next fleet plan: {document.get('harness_cases', 0)} harness cases, "
              f"{document.get('total_ceiling_usd', 0):.2f} USD ceiling"]
     for row in document.get("windows", ()):
+        if not row["launchable"]:
+            lines.append(
+                f"NOT LAUNCHABLE {row['fleet']}: "
+                f"{row['budget'].get('error')}; {row['case_count']} cases, "
+                f"{row['workloads']} rows, {row['host_hours']} host-hours, "
+                f"ceiling {row['budget'].get('ceiling_cents', 0) / 100:.2f} USD, "
+                f"estimated {row['budget'].get('estimated_cents', 0) / 100:.2f} USD")
+            for case in row.get("cases", ()):
+                lines.append("  " + case)
+            continue
         lines.append(
             f"{row['fleet']}: {row['reservation_hours']} h reservation, "
             f"{row['host_hours']} host-hours, {row['case_count']} cases, "
