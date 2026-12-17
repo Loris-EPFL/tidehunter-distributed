@@ -162,6 +162,10 @@ class CheckoutAdmissionTest(unittest.TestCase):
             self.assertEqual(admitted["embedded_commit"], engine_rev)
             self.assertEqual(admitted["package_revision"], harness_rev)
             self.assertRegex(admitted["tree_sha256"], r"^[0-9a-f]{64}$")
+            pair = prepare.cloud_package.admit_sui_tool_engines(
+                {"sui-tool": tool, "sui-tool-native": tool}, harness_rev, repo)
+            self.assertEqual(set(pair["tools"]), {"sui-tool", "sui-tool-native"})
+            self.assertEqual(pair["tree_sha256"], admitted["tree_sha256"])
             (repo / "tidehunter" / "lib.rs").write_text("engine code changed\n")
             git("add", ".")
             git("commit", "-qm", "engine code change")

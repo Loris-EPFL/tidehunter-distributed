@@ -125,12 +125,16 @@ class SuiRestoreSchemaAndInputTest(unittest.TestCase):
             binary.parent.mkdir(parents=True)
             binary.write_bytes(b"sui-tool")
             binary.chmod(0o755)
+            native_binary = package_root / "runtime/bin/sui-tool-native"
+            native_binary.write_bytes(b"sui-tool-native")
+            native_binary.chmod(0o755)
             input_root = root / "input"
             restore_root = root / "restore"
             deploy_root = root / "deploy"
             for path in (input_root, restore_root, deploy_root):
                 path.mkdir()
             digest = sui._digest(binary)
+            native_digest = sui._digest(native_binary)
             base_job = {
                 "selection": sui.SELECTION, "backend": "tidehunter_nvme_rdma",
                 "epoch": 1287, "network": "mainnet", "verify": "strict",
@@ -138,8 +142,9 @@ class SuiRestoreSchemaAndInputTest(unittest.TestCase):
                 "sui_tool_sha256": digest, "metrics_port": 19189,
             }
             config = {"repository_root": str(source)}
-            _, argv, env = sui._restore_command(
+            tool, argv, env = sui._restore_command(
                 config, base_job, deploy_root, input_root, restore_root)
+            self.assertEqual(tool, binary)
             self.assertIn("--num-verify-threads", argv)
             self.assertEqual(argv[argv.index("--num-verify-threads") + 1], "16")
             self.assertIn("--num-parallel-ingest", argv)
@@ -147,12 +152,14 @@ class SuiRestoreSchemaAndInputTest(unittest.TestCase):
             self.assertEqual(env["SUI_SHARDED_WAL_CONFIG"],
                              str(deploy_root / "config.json"))
             native_job = {**base_job, "selection": sui.NATIVE_SELECTION,
-                          "backend": "native", "case_kind": "sui_restore"}
+                          "backend": "native", "case_kind": "sui_restore",
+                          "sui_tool_sha256": native_digest}
             sui._job_validate({**native_job, "case_id": "x", "input_uri": "file:///x",
                                "databases": ["a", "b", "c", "d"], "epoch": 1287,
                                "network": "mainnet"})
-            _, argv_native, env_native = sui._restore_command(
+            tool_native, argv_native, env_native = sui._restore_command(
                 config, native_job, None, input_root, restore_root)
+            self.assertEqual(tool_native, native_binary)
             self.assertIn("--num-verify-threads", argv_native)
             self.assertIn("--num-parallel-ingest", argv_native)
             self.assertNotIn("SUI_SHARDED_WAL_CONFIG", env_native)

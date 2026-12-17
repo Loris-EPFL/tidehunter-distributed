@@ -178,15 +178,19 @@ def wants_paper_client(spec, paper_client=None):
 
 
 def prepare(engine, output, revision, fabric, deadline_seconds, spec_path=None, build_container=None,
-            manual_allow_dirty=False, nvmet_fix_prefix=None, paper_client=None, sui_tool=None):
+            manual_allow_dirty=False, nvmet_fix_prefix=None, paper_client=None, sui_tool=None,
+            sui_tool_native=None):
     engine = Path(engine).resolve(strict=True)
     if engine != ROOT:
         raise ValueError('preparer must execute from the selected engine checkout')
     checkout(engine, revision, allow_dirty=manual_allow_dirty)
-    sui_tool_engine = None
+    sui_tool_paths = {}
     if sui_tool is not None:
-        sui_tool_engine = cloud_package.admit_sui_tool_engine(
-            Path(sui_tool).resolve(strict=True), revision, engine)
+        sui_tool_paths["sui-tool"] = Path(sui_tool).resolve(strict=True)
+    if sui_tool_native is not None:
+        sui_tool_paths["sui-tool-native"] = Path(sui_tool_native).resolve(strict=True)
+    sui_tool_engine = (cloud_package.admit_sui_tool_engines(sui_tool_paths, revision, engine)
+                       if sui_tool_paths else None)
     frozen_inventory = cloud_package.inventory(engine)
     if manual_allow_dirty:
         import manual_campaign
@@ -272,10 +276,12 @@ def prepare(engine, output, revision, fabric, deadline_seconds, spec_path=None, 
             ([built['paper_client']['binary']] if paper_client else [])))
     if sui_tool is not None:
         admit_sui_tool_abi(sui_tool)
+    if sui_tool_native is not None:
+        admit_sui_tool_abi(sui_tool_native)
     package = output / 'package'
     cloud_package.stage(engine, snapshot, build, fdb, package,
                         valkey_source=valkey_source, nvmet_fix_prefix=nvmet_fix_prefix,
-                        sui_tool=sui_tool, **profile_args)
+                        sui_tool=sui_tool, sui_tool_native=sui_tool_native, **profile_args)
     if nvmet_fix_prefix is not None:
         staged = json.loads((package / 'manifest.json').read_text()).get('nvmet_fix') or {}
         if staged.get('module_sha256') != NVMET_FIX_MODULE_SHA256:
@@ -381,6 +387,8 @@ def main():
     parser.add_argument('--spec', type=Path)
     parser.add_argument('--sui-tool', type=Path,
                         help='optional Sui fork sui-tool binary to seal at runtime/bin/sui-tool')
+    parser.add_argument('--sui-tool-native', type=Path,
+                        help='optional native single-host Sui tool to seal at runtime/bin/sui-tool-native')
     parser.add_argument(
         '--nvmet-fix-prefix', type=Path,
         help='statically admitted nvmet kernel fix prefix; the campaign reseal uses '
@@ -401,7 +409,8 @@ def main():
             parser.error('KV preparation requires exactly one of --fabric-prefix and --build-container')
         result = prepare(args.engine, args.output, args.revision, args.fabric_prefix, args.deadline, args.spec,
                          args.build_container, manual_allow_dirty=args.manual_allow_dirty,
-                         nvmet_fix_prefix=args.nvmet_fix_prefix, sui_tool=args.sui_tool)
+                         nvmet_fix_prefix=args.nvmet_fix_prefix, sui_tool=args.sui_tool,
+                         sui_tool_native=args.sui_tool_native)
     print(json.dumps(result, sort_keys=True))
 
 

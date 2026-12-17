@@ -962,7 +962,10 @@ def _native_restore(job):
 
 def _restore_command(config, job, deploy_root, input_root, restore_root):
     package_root = Path(config["repository_root"]).parent
-    binary = package_root / "runtime/bin/sui-tool"
+    native_restore = _native_restore(job)
+    binary = package_root / ("runtime/bin/sui-tool-native" if native_restore else "runtime/bin/sui-tool")
+    if native_restore and not binary.is_file():
+        binary = package_root / "runtime/bin/sui-tool"
     if not binary.is_file():
         raise FileNotFoundError("sealed sui-tool missing: " + str(binary))
     if job.get("sui_tool_sha256") and _digest(binary) != job["sui_tool_sha256"]:
@@ -994,7 +997,7 @@ def _restore_command(config, job, deploy_root, input_root, restore_root):
         argv += ["--num-parallel-ingest", str(value)]
     env = {k: v for k, v in os.environ.items()
            if not k.startswith(("SUI_SHARDED_WAL_", "SUI_FORMAL_SNAPSHOT_", "SUI_PROTOCOL_CONFIG"))}
-    if _native_restore(job):
+    if native_restore:
         env["SUI_SHARDED_WAL_ROOT"] = str(restore_root)
     else:
         if deploy_root is None:
