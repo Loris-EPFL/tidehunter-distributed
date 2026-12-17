@@ -65,7 +65,7 @@ class QualificationBootstrapTests(unittest.TestCase):
         args = ('test-bucket', 'run-1', 'a' * 64, '2030-01-01T00:00:00Z', 'b' * 64, 'c' * 64)
         script = bootstrap.fleet_startup_script(
             *args, members=members[:2], rdma_device='irdma0',
-            machine_type='z4m-highmem-16')
+            machine_type='z4m-highmem-16', lifetime_seconds=21600)
         self.assertIn('gcp_poweroff.py', script)
         self.assertIn("'serve-idle'", script)
         self.assertLess(script.index('gcp_worker.py'), script.index("'serve-idle'"))
@@ -77,20 +77,23 @@ class QualificationBootstrapTests(unittest.TestCase):
         for count in (2, 3, 5, 6):
             self.assertIn('TIDEHUNTER_BOOTSTRAP', bootstrap.fleet_startup_script(
                 *args, members=members[:count], rdma_device='irdma0', machine_type='z4m-highmem-16',
-                qualification_profile='focused'))
+                lifetime_seconds=21600, qualification_profile='focused'))
         # One host is the native twin's full-profile fleet; four is unreviewed.
         self.assertIn('TIDEHUNTER_BOOTSTRAP', bootstrap.fleet_startup_script(
-            *args, members=members[:1], rdma_device='irdma0', machine_type='z4m-highmem-16'))
+            *args, members=members[:1], rdma_device='irdma0', machine_type='z4m-highmem-16',
+            lifetime_seconds=21600))
         with self.assertRaisesRegex(ValueError, 'full qualification profile'):
             bootstrap.fleet_startup_script(*args, members=members[:1],
                 rdma_device='irdma0', machine_type='z4m-highmem-16',
-                qualification_profile='focused')
+                lifetime_seconds=21600, qualification_profile='focused')
         with self.assertRaises(ValueError):
             bootstrap.fleet_startup_script(*args, members=members[:4],
-                rdma_device='irdma0', machine_type='z4m-highmem-16')
+                rdma_device='irdma0', machine_type='z4m-highmem-16',
+                lifetime_seconds=21600)
         with self.assertRaises(ValueError):
             bootstrap.fleet_startup_script(*args, members=[members[0], members[0]],
-                rdma_device='irdma0', machine_type='z4m-highmem-16')
+                rdma_device='irdma0', machine_type='z4m-highmem-16',
+                lifetime_seconds=21600)
     def test_one_member_fleet_never_indexes_the_peer(self):
         def metadata(key):
             return {'instance/id': '1'}.get(key)
@@ -140,6 +143,7 @@ class QualificationBootstrapTests(unittest.TestCase):
                    for i in range(6)]
         args = ('test-bucket', 'run-1', 'a' * 64, '2030-01-01T00:00:00Z', 'b' * 64, 'c' * 64)
         options = {'members': members[:2], 'rdma_device': 'irdma0', 'machine_type': 'z4m-highmem-16',
+                   'lifetime_seconds': 21600,
                    'qualification_profile': 'focused', 'selection': 'nvmeof_path_core', 'live_transports': ['rdma']}
         self.assertIn('TIDEHUNTER_BOOTSTRAP', bootstrap.fleet_startup_script(*args, **options))
         for change in ({'selection': 'parity_compact'}, {'members': members},
@@ -147,25 +151,65 @@ class QualificationBootstrapTests(unittest.TestCase):
             with self.subTest(change=change), self.assertRaises(ValueError):
                 bootstrap.fleet_startup_script(*args, **{**options, **change})
 
-    def test_fleet_startup_accepts_six_hours_but_rejects_more(self):
+    def test_fleet_startup_accepts_configured_lifetime_but_rejects_more(self):
         import datetime
         import signal
         import urllib.request
         deadline = '2030-01-01T00:00:00Z'
         deadline_seconds = datetime.datetime.fromisoformat(deadline.replace('Z', '+00:00')).timestamp()
-        script = bootstrap._script('test-bucket', 'run-1', 'a' * 64, deadline, 'b' * 64, 'fleet')
-        program = script.split("<<'TIDEHUNTER_BOOTSTRAP'\n", 1)[1].rsplit('\nTIDEHUNTER_BOOTSTRAP', 1)[0]
-        opener = mock.Mock()
-        opener.open.side_effect = RuntimeError('metadata reached')
-        for remaining, error, message in ((21600, RuntimeError, 'metadata reached'),
-                                          (21601, ValueError, 'qualification lifetime exceeds bound')):
-            with self.subTest(remaining=remaining), \
-                 mock.patch.object(time, 'time', return_value=deadline_seconds - remaining), \
-                 mock.patch.object(signal, 'signal'), mock.patch.object(signal, 'setitimer'), \
-                 mock.patch.object(urllib.request, 'build_opener', return_value=opener), \
-                 mock.patch.object(sys, 'stderr', new_callable=io.StringIO), \
-                 self.assertRaisesRegex(error, message):
-                exec(compile(program, '<fleet-startup>', 'exec'), {})
+        members = [{'name': f'run-1-{i}', 'id': str(i + 1), 'rdma_ip': f'10.0.0.{i + 1}'}
+                   for i in range(2)]
+        for lifetime in (6 * 3600, 6 * 3600 + 1800):
+            script = bootstrap.fleet_startup_script(
+                'test-bucket', 'run-1', 'a' * 64, deadline, 'b' * 64, 'c' * 64,
+                members=members, rdma_device='irdma0', machine_type='z4m-highmem-16',
+                lifetime_seconds=lifetime)
+            config = json.loads(ast.literal_eval(
+                script.split("BOOTSTRAP_CONFIG = ", 1)[1].splitlines()[0]))
+            self.assertEqual(config['lifetime_seconds'], lifetime)
+            program = script.split("<<'TIDEHUNTER_BOOTSTRAP'\n", 1)[1].rsplit('\nTIDEHUNTER_BOOTSTRAP', 1)[0]
+            opener = mock.Mock()
+            opener.open.side_effect = RuntimeError('metadata reached')
+            for remaining, error, message in ((lifetime, RuntimeError, 'metadata reached'),
+                                              (lifetime + 1, ValueError, 'qualification lifetime exceeds bound')):
+                with self.subTest(lifetime=lifetime, remaining=remaining), \
+                     mock.patch.object(time, 'time', return_value=deadline_seconds - remaining), \
+                     mock.patch.object(signal, 'signal'), mock.patch.object(signal, 'setitimer'), \
+                     mock.patch.object(urllib.request, 'build_opener', return_value=opener), \
+                     mock.patch.object(sys, 'stderr', new_callable=io.StringIO), \
+                     self.assertRaisesRegex(error, message):
+                    exec(compile(program, '<fleet-startup>', 'exec'), {})
+        for bad in (0, -1, bootstrap.MAX_FLEET_LIFETIME_SECONDS + 1, 21600.0, '21600'):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                bootstrap.startup_bound_seconds('fleet', bad)
+
+    def test_bake_and_pair_startup_bounds_are_enforced(self):
+        import datetime
+        import signal
+        import urllib.request
+        deadline = '2030-01-01T00:00:00Z'
+        deadline_seconds = datetime.datetime.fromisoformat(deadline.replace('Z', '+00:00')).timestamp()
+        factories = (
+            ('bake', lambda: bootstrap.bake_startup_script(
+                'test-bucket', 'run-1', 'a' * 64, deadline, 'b' * 64, 'c' * 64), 900),
+            ('pair', lambda: bootstrap.pair_startup_script(
+                'test-bucket', 'run-1', 'a' * 64, deadline, 'b' * 64,
+                'peer-1', '10.0.0.2', 'irdma0'), 1200),
+        )
+        for name, build, bound in factories:
+            script = build()
+            program = script.split("<<'TIDEHUNTER_BOOTSTRAP'\n", 1)[1].rsplit('\nTIDEHUNTER_BOOTSTRAP', 1)[0]
+            opener = mock.Mock()
+            opener.open.side_effect = RuntimeError('metadata reached')
+            for remaining, error, message in ((bound, RuntimeError, 'metadata reached'),
+                                              (bound + 1, ValueError, 'qualification lifetime exceeds bound')):
+                with self.subTest(mode=name, remaining=remaining), \
+                     mock.patch.object(time, 'time', return_value=deadline_seconds - remaining), \
+                     mock.patch.object(signal, 'signal'), mock.patch.object(signal, 'setitimer'), \
+                     mock.patch.object(urllib.request, 'build_opener', return_value=opener), \
+                     mock.patch.object(sys, 'stderr', new_callable=io.StringIO), \
+                     self.assertRaisesRegex(error, message):
+                    exec(compile(program, f'<{name}-startup>', 'exec'), {})
 
     def test_peer_barrier_rejects_mismatched_source(self):
         store = Store({'ready': json.dumps({'source_sha256': 'wrong'}).encode()})
@@ -809,6 +853,7 @@ class FleetBootstrapTests(unittest.TestCase):
         script = bootstrap.fleet_startup_script('test-bucket', 'run-1', source_sha, deadline,
                                                 'b' * 64, 'c' * 64, members=self.members,
                                                 rdma_device='irdma0', machine_type='z4m-highmem-16',
+                                                lifetime_seconds=3600,
                                                 live_transports=['rdma'], live_spdk=True)
         program = script.split("<<'TIDEHUNTER_BOOTSTRAP'\n", 1)[1].rsplit('\nTIDEHUNTER_BOOTSTRAP', 1)[0]
 
@@ -882,20 +927,21 @@ class FleetBootstrapTests(unittest.TestCase):
     def test_startup_is_valid_and_rejects_duplicate_identity(self):
         args = ('test-bucket', 'run-1', 'a' * 64, '2030-01-01T00:00:00Z', 'b' * 64, 'c' * 64)
         script = bootstrap.fleet_startup_script(*args, members=self.members, rdma_device='irdma0',
-                                               machine_type='z4m-highmem-16', live_transports=['rdma'],
-                                               live_spdk=True)
+                                               machine_type='z4m-highmem-16', lifetime_seconds=21600,
+                                               live_transports=['rdma'], live_spdk=True)
         program = script.split("<<'TIDEHUNTER_BOOTSTRAP'\n", 1)[1].rsplit('\nTIDEHUNTER_BOOTSTRAP', 1)[0]
         compile(program, '<fleet-startup>', 'exec')
         duplicate = [dict(member) for member in self.members]
         duplicate[2]['id'] = duplicate[0]['id']
         with self.assertRaisesRegex(ValueError, 'distinct'):
             bootstrap.fleet_startup_script(*args, members=duplicate, rdma_device='irdma0',
-                                            machine_type='z4m-highmem-16')
+                                            machine_type='z4m-highmem-16', lifetime_seconds=21600)
 
     def test_focused_startup_binds_profile_and_rejects_live_probes(self):
         args = ('test-bucket', 'run-1', 'a' * 64, '2030-01-01T00:00:00Z', 'b' * 64, 'c' * 64)
         script = bootstrap.fleet_startup_script(*args, members=self.members, rdma_device='irdma0',
-                                                machine_type='z4m-highmem-16', qualification_profile='focused')
+                                                machine_type='z4m-highmem-16', lifetime_seconds=21600,
+                                                qualification_profile='focused')
         program = script.split("<<'TIDEHUNTER_BOOTSTRAP'\n", 1)[1].rsplit('\nTIDEHUNTER_BOOTSTRAP', 1)[0]
         config = json.loads(ast.literal_eval(program.splitlines()[0].split(' = ', 1)[1]))
         self.assertEqual(config['qualification_profile'], 'focused')
@@ -903,8 +949,8 @@ class FleetBootstrapTests(unittest.TestCase):
         self.assertFalse(config['live_spdk'])
         with self.assertRaisesRegex(ValueError, 'forbids'):
             bootstrap.fleet_startup_script(*args, members=self.members, rdma_device='irdma0',
-                                           machine_type='z4m-highmem-16', qualification_profile='focused',
-                                           live_transports=['rdma'])
+                                           machine_type='z4m-highmem-16', lifetime_seconds=21600,
+                                           qualification_profile='focused', live_transports=['rdma'])
 
 
 

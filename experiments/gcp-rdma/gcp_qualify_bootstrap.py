@@ -45,15 +45,52 @@ WRITE_ENGINE_FLEETS = ('nvmeof_p9_write_engine', 'nvmeof_p13_write_engine', 'nvm
                        'nvmeof_q0')
 M3_FLEETS = ('nvmeof_m3_t1', 'nvmeof_m3_t2_2', 'nvmeof_m3_t2_5',
              'nvmeof_p9_small_put', *WRITE_ENGINE_FLEETS)
+# Reservation hours are capped at 6 and max_extension_seconds at 6 by
+# manual_campaign; the guest-side startup bound accepts that configured
+# lifetime, with a hard upper maximum independent of any single window.
+MAX_FLEET_LIFETIME_SECONDS = 12 * 3600
+_STARTUP_BOUNDS = {'bake': 900, 'pair': 1200}
 
 
-def _script(bucket, run_id, source_sha256, deadline_utc, manifest_sha256, mode, **fields):
+def startup_bound_seconds(mode, lifetime_seconds=None):
+    """Return and validate the guest startup admission bound for one mode."""
+    if mode == 'fleet':
+        if (type(lifetime_seconds) is not int
+                or lifetime_seconds <= 0
+                or lifetime_seconds > MAX_FLEET_LIFETIME_SECONDS):
+            raise ValueError(
+                'fleet lifetime_seconds must be an integer from 1 to '
+                f'{MAX_FLEET_LIFETIME_SECONDS} seconds')
+        return lifetime_seconds
+    if mode not in _STARTUP_BOUNDS:
+        raise ValueError('unknown qualification mode: ' + str(mode))
+    if lifetime_seconds is not None:
+        raise ValueError('lifetime_seconds is only valid for fleet startup')
+    return _STARTUP_BOUNDS[mode]
+
+
+def admit_fleet_startup(deadline_utc, lifetime_seconds, now=None):
+    """Run the guest startup admission check locally for one fleet lifetime."""
+    bound = startup_bound_seconds('fleet', lifetime_seconds)
+    deadline = gcp_runtime._deadline(deadline_utc)
+    current = time.time() if now is None else now
+    remaining = deadline - current
+    if remaining <= 0:
+        raise TimeoutError('startup expired')
+    if remaining > bound:
+        raise ValueError('qualification lifetime exceeds bound')
+    return remaining
+
+
+def _script(bucket, run_id, source_sha256, deadline_utc, manifest_sha256, mode, *,
+            lifetime_seconds=None, **fields):
     gcp_runtime._sha(manifest_sha256)
+    bound = startup_bound_seconds(mode, lifetime_seconds)
     deadline_setup = (
         "import signal\n"
         "remaining_startup = deadline - time.time()\n"
         "if remaining_startup <= 0: raise TimeoutError('startup expired')\n"
-        "if remaining_startup > " + str(21600 if mode == 'fleet' else 900 if mode == 'bake' else 1200) + ": raise ValueError('qualification lifetime exceeds bound')\n"
+        "if remaining_startup > " + str(bound) + ": raise ValueError('qualification lifetime exceeds bound')\n"
         "def startup_expired(signum, frame): raise TimeoutError('qualification absolute deadline expired')\n"
         "signal.signal(signal.SIGALRM, startup_expired)\n"
         "signal.setitimer(signal.ITIMER_REAL, remaining_startup)\n")
@@ -68,6 +105,8 @@ def _script(bucket, run_id, source_sha256, deadline_utc, manifest_sha256, mode, 
     arguments = dict(bucket=bucket, run_id=run_id, source_sha256=source_sha256,
                      deadline_utc=deadline_utc, manifest_sha256=manifest_sha256,
                      mode=mode, **fields)
+    if mode == 'fleet':
+        arguments['lifetime_seconds'] = bound
     body = (prefix + "\nargs = " + repr(json.dumps(arguments, sort_keys=True)) + "\n"
             "module = target / 'source/experiments/gcp-rdma/gcp_qualify_bootstrap.py'\n"
             "subprocess.run(['mount', '--bind', str(target), str(target)], check=True, timeout=30)\n"
@@ -184,9 +223,11 @@ def pair_startup_script(bucket, run_id, source_sha256, deadline_utc, manifest_sh
 
 def fleet_startup_script(bucket, run_id, source_sha256, deadline_utc, manifest_sha256,
                          preparation_sha256, *, members, rdma_device, machine_type,
-                         live_transports=(), live_spdk=False, qualification_profile='full', selection=None):
+                         lifetime_seconds, live_transports=(), live_spdk=False,
+                         qualification_profile='full', selection=None):
     """Prepare and qualify the admitted fleet before starting its ordinary worker."""
     gcp_runtime._sha(preparation_sha256)
+    startup_bound_seconds('fleet', lifetime_seconds)
     if qualification_profile not in ('full', 'focused'):
         raise ValueError('unknown qualification profile')
     if not isinstance(members, (list, tuple)):
@@ -226,6 +267,7 @@ def fleet_startup_script(bucket, run_id, source_sha256, deadline_utc, manifest_s
                             live_transports=live_transports, live_spdk=live_spdk)
     extra = {'qualification_profile': 'focused', 'selection': selection} if qualification_profile == 'focused' else {}
     return _script(bucket, run_id, source_sha256, deadline_utc, manifest_sha256, 'fleet',
+                   lifetime_seconds=lifetime_seconds,
                    preparation_sha256=preparation_sha256, members=normalized,
                    rdma_device=rdma_device, machine_type=machine_type,
                    live_transports=list(live_transports), live_spdk=live_spdk, **extra)
