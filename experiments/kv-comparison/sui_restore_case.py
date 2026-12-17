@@ -1112,6 +1112,16 @@ MEMORY_STAT_NAMES = (
     "index_unloaded_cells",
     "index_loaded_bytes",
     "index_dirty_bytes",
+    "entry_state_empty",
+    "entry_state_unloaded",
+    "entry_state_loaded",
+    "entry_state_dirty_unloaded",
+    "entry_state_dirty_loaded",
+    "entry_state_bytes_empty",
+    "entry_state_bytes_unloaded",
+    "entry_state_bytes_loaded",
+    "entry_state_bytes_dirty_unloaded",
+    "entry_state_bytes_dirty_loaded",
 )
 ALLOCATOR_STAT_NAMES = (
     "allocator_arena_bytes",
@@ -1119,9 +1129,12 @@ ALLOCATOR_STAT_NAMES = (
     "allocator_free_bytes",
     "allocator_mmap_bytes",
 )
-ENGINE_GAUGE_NAMES = frozenset(MEMORY_STAT_NAMES) | {
-    "flat_index_bytes", "loaded_key_bytes", "dirty_keys", "value_cache_size",
-}
+ENTRY_STATE_GAUGE_NAMES = ("entry_state", "entry_state_bytes")
+ENGINE_GAUGE_NAMES = (
+    frozenset(MEMORY_STAT_NAMES)
+    | frozenset(ENTRY_STATE_GAUGE_NAMES)
+    | {"flat_index_bytes", "loaded_key_bytes", "dirty_keys", "value_cache_size"}
+)
 
 
 def _parse_engine_memory(text):
@@ -1155,6 +1168,12 @@ def _parse_engine_memory(text):
             kind = labels.get("kind")
             if kind:
                 allocator[f"allocator_{kind}_bytes"] = value
+        elif base in ENTRY_STATE_GAUGE_NAMES:
+            labels = dict(labels_pattern.findall(name_part))
+            state = labels.get("state")
+            if state:
+                key = f"{base}_{state}"
+                gauges[key] = gauges.get(key, 0.0) + value
         else:
             gauges[base] = gauges.get(base, 0.0) + value
     if not gauges and not allocator:
@@ -1216,7 +1235,12 @@ def _parse_adapter_metrics(text):
                 continue
             if not math.isfinite(value):
                 continue
-        totals[stat] = totals.get(stat, 0) + value
+        if stat in ALLOCATOR_STAT_NAMES:
+            # Process-global glibc state is repeated under every database
+            # namespace; keep one copy instead of summing it N times.
+            totals[stat] = max(totals.get(stat, value), value)
+        else:
+            totals[stat] = totals.get(stat, 0) + value
         namespace = labels.get("namespace")
         if namespace:
             namespaces.setdefault(namespace, {})[stat] = value

@@ -959,6 +959,12 @@ impl ConcurrentRemoteDatabase {
         &self.table
     }
 
+    /// Cold snapshot of the coordinator index's logical memory gauges,
+    /// skipped when metrics are disabled.
+    pub(crate) fn report_memory_stats_if_enabled(&self) -> Option<crate::large_table::MemoryStats> {
+        self.hybrid_table().report_memory_stats_if_enabled()
+    }
+
     /// The value path: a position names an owner member frame; the reader
     /// fetches it, verifies the native CRC and decodes the entry.
     pub(crate) fn value_reader(&self) -> &ValueReader {

@@ -1137,17 +1137,21 @@ PAPER_MEMORY_GAUGES = frozenset({
     "index_unloaded_cells",
     "index_loaded_bytes",
     "index_dirty_bytes",
+    "entry_state",
+    "entry_state_bytes",
     "flat_index_bytes",
     "loaded_key_bytes",
     "dirty_keys",
     "value_cache_size",
 })
+PAPER_ENTRY_STATE_GAUGES = ("entry_state", "entry_state_bytes")
 
 
 def _scrape_memory_metrics(body):
     """Engine memory gauges and glibc allocator state from the client scrape."""
     engine_memory, process_allocator = {}, {}
     kind_pattern = re.compile(r'kind="([^"]+)"')
+    state_pattern = re.compile(r'state="([^"]+)"')
     for line in body.splitlines():
         line = line.strip()
         if not line or line.startswith("#"):
@@ -1167,7 +1171,12 @@ def _scrape_memory_metrics(body):
         if base == "process_allocator_bytes":
             match = kind_pattern.search(name)
             if match:
-                process_allocator[match.group(1)] = value
+                process_allocator[f"allocator_{match.group(1)}_bytes"] = value
+        elif base in PAPER_ENTRY_STATE_GAUGES:
+            match = state_pattern.search(name)
+            if match:
+                key = f"{base}_{match.group(1)}"
+                engine_memory[key] = engine_memory.get(key, 0.0) + value
         else:
             engine_memory[base] = engine_memory.get(base, 0.0) + value
     return engine_memory, process_allocator
@@ -3315,6 +3324,8 @@ def _paper_phase_rows(result, spec, job):
             "system_cpu_user_ns": phase.get("system_cpu_user_ns"),
             "system_cpu_sys_ns": phase.get("system_cpu_sys_ns"),
             "system_cpu_softirq_ns": phase.get("system_cpu_softirq_ns"),
+            "engine_memory": phase.get("engine_memory"),
+            "process_allocator": phase.get("process_allocator"),
             "status": "completed",
         })
     for workload in result.get("skipped_workloads", ()):
@@ -3328,6 +3339,8 @@ def _paper_phase_rows(result, spec, job):
             "fill_ops_per_second": fill.get("ops_per_second"),
             "hosts": hosts,
             "frame_packing": job.get("frame_packing", "off"),
+            "engine_memory": None,
+            "process_allocator": None,
         })
     return rows
 

@@ -104,7 +104,7 @@ pub(crate) fn spawn_snapshot_thread(
                     }
                     thread::sleep(config.poll);
                     if let Some(db) = db.upgrade() {
-                        db.report_memory_stats();
+                        let _ = db.report_memory_stats_if_enabled();
                     }
                 }
                 let Some(db) = db.upgrade() else {

@@ -341,6 +341,11 @@ class ReportParseTest(unittest.TestCase):
             'index_blob_bytes{ks="root"} 480\n'
             'data_map_entries{ks="root"} 10\n'
             'data_map_bytes{ks="root"} 1040\n'
+            'entry_state_bytes{ks="root",state="loaded"} 500\n'
+            'entry_state_bytes{ks="other",state="loaded"} 25\n'
+            'entry_state_bytes{ks="root",state="empty"} 0\n'
+            'entry_state{ks="root",state="loaded"} 2\n'
+            'entry_state{ks="other",state="loaded"} 1\n'
             'process_allocator_bytes{kind="arena"} 4096\n'
             'process_allocator_bytes{kind="in_use"} 2048\n'
         ).encode("utf-8")
@@ -352,13 +357,47 @@ class ReportParseTest(unittest.TestCase):
             point = paper_campaign._scrape_metrics("tidehunter")
         self.assertEqual(point["engine_memory"]["index_flat_bytes"], 52)
         self.assertEqual(point["engine_memory"]["data_map_bytes"], 1040)
-        self.assertEqual(point["process_allocator"], {"arena": 4096, "in_use": 2048})
+        self.assertEqual(point["engine_memory"]["entry_state_bytes_loaded"], 525)
+        self.assertEqual(point["engine_memory"]["entry_state_bytes_empty"], 0)
+        self.assertEqual(point["engine_memory"]["entry_state_loaded"], 3)
+        self.assertEqual(
+            point["process_allocator"],
+            {"allocator_arena_bytes": 4096, "allocator_in_use_bytes": 2048})
         summary = paper_campaign._memory_series_summary(
             [point, {"engine_memory": {"index_flat_bytes": 80}}],
             "engine_memory")
         self.assertEqual(summary["peak"]["index_flat_bytes"], 80)
         self.assertEqual(summary["last"], {"index_flat_bytes": 80})
         self.assertEqual(summary["samples"], 2)
+
+    def test_paper_phase_rows_carry_engine_memory_and_process_allocator(self):
+        engine_memory = {"last": {"index_flat_bytes": 52}, "peak": {},
+                         "samples": 1}
+        process_allocator = {"last": {"allocator_arena_bytes": 4096},
+                             "peak": {}, "samples": 1}
+        result = {
+            "fill": {},
+            "phases": [{
+                "ops_per_second": 100.0, "read_fraction": 1.0,
+                "raw_phase": {"ops": 1000},
+                "device_read_ops": 950, "device_read_bytes": 950 * 4096,
+                "workload": {"name": "read-c16", "kind": "read", "callers": 16},
+                "engine_memory": engine_memory,
+                "process_allocator": process_allocator,
+            }],
+            "skipped_workloads": [{
+                "name": "write-c16", "kind": "write", "callers": 16,
+                "reason": "reopen exceeds",
+            }],
+        }
+        rows = paper_campaign._paper_phase_rows(
+            result,
+            {"machine_type": "z4m-highmem-16", "owner_hosts": 0},
+            {"case_id": "case", "backend": "native", "value_size": 4096})
+        self.assertEqual(rows[0]["engine_memory"], engine_memory)
+        self.assertEqual(rows[0]["process_allocator"], process_allocator)
+        self.assertIsNone(rows[1]["engine_memory"])
+        self.assertIsNone(rows[1]["process_allocator"])
 
     def test_parse_raw_phase_line_is_the_exact_rate(self):
         text = "[1733123456789] RAW phase=mixed ops=9060000 elapsed_ns=180000000000\n"

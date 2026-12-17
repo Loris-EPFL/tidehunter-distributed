@@ -152,6 +152,8 @@ impl MetricIntGaugeVec {
 }
 
 pub struct Metrics {
+    /// Whether the underlying Prometheus gauges and counters exist.
+    enabled: bool,
     pub replayed_wal_records: MetricIntCounter,
     pub index_size: MetricHistogram,
     pub max_index_size: AtomicUsize,
@@ -466,6 +468,7 @@ impl Metrics {
         let lookup_iterations_buckets = linear_buckets(1., 1.0, 10).unwrap();
 
         let this = Metrics {
+            enabled,
             replayed_wal_records: counter!("replayed_wal_records", registry, enabled),
             max_index_size: AtomicUsize::new(0),
             index_size: histogram!("index_size", index_size_buckets, registry, enabled),
@@ -747,12 +750,21 @@ pub(crate) struct AllocatorStats {
     pub(crate) mmap: u64,
 }
 
+static MALLINFO_LOCK: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
+
 impl AllocatorStats {
     #[cfg(all(target_os = "linux", target_env = "gnu"))]
     pub(crate) fn get() -> Option<Self> {
+        // Serialize reporters so two cold snapshot threads do not call
+        // `mallinfo2` concurrently.
+        let _guard = MALLINFO_LOCK.lock();
         // SAFETY: `mallinfo2` takes no pointers and returns a by-value snapshot
-        // of the glibc allocator's bookkeeping. It has no caller preconditions;
-        // glibc serializes access to the state it reads internally.
+        // of the glibc allocator's bookkeeping. glibc documents it as
+        // MT-Unsafe init const:mallopt: the first call initializes internal
+        // accounting and it reads global state that `mallopt` may modify
+        // without atomics. TideHunter never calls `mallopt`; a process that
+        // links this crate must not call `mallopt` concurrently with a
+        // reporter.
         let info = unsafe { libc::mallinfo2() };
         Some(Self {
             arena: u64::try_from(info.arena).unwrap_or(u64::MAX),
@@ -777,6 +789,11 @@ impl AllocatorStats {
 }
 
 impl Metrics {
+    /// True when the underlying Prometheus metric handles exist.
+    pub(crate) fn memory_stats_enabled(&self) -> bool {
+        self.enabled
+    }
+
     /// Refresh the process-wide glibc allocator gauges. The caller is a cold
     /// periodic reporter; no hot path calls this.
     pub(crate) fn report_process_allocator(&self) {

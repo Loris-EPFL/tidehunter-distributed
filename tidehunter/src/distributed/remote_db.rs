@@ -1616,9 +1616,10 @@ impl RemoteDatabase {
     pub(crate) fn index_value_bytes(&self) -> u64 {
         self.core.table.index_value_bytes()
     }
-    /// Cold snapshot of the coordinator index's logical memory gauges.
-    pub(crate) fn report_memory_stats(&self) -> crate::large_table::MemoryStats {
-        self.core.table.report_memory_stats()
+    /// Cold snapshot of the coordinator index's logical memory gauges,
+    /// skipped when metrics are disabled.
+    pub(crate) fn report_memory_stats_if_enabled(&self) -> Option<crate::large_table::MemoryStats> {
+        self.core.table.report_memory_stats_if_enabled()
     }
 
     /// One native snapshot pass (the cadence thread's call).

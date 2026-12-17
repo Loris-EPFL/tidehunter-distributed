@@ -529,10 +529,11 @@ impl Db {
         })
     }
 
-    /// Cold snapshot of the logical index-memory gauges for this native Db.
+    /// Cold snapshot of the logical index-memory gauges for this native Db,
+    /// skipped when metrics are disabled.
     #[cfg(feature = "experimental-distributed")]
-    pub(crate) fn report_memory_stats(&self) -> crate::large_table::MemoryStats {
-        self.large_table.report_memory_stats()
+    pub(crate) fn report_memory_stats_if_enabled(&self) -> Option<crate::large_table::MemoryStats> {
+        self.large_table.report_memory_stats_if_enabled()
     }
 
     pub fn start_periodic_snapshot(self: &Arc<Self>) {
@@ -570,7 +571,7 @@ impl Db {
                 }
                 thread::sleep(Duration::from_secs(1));
                 if let Some(db) = weak.upgrade() {
-                    db.large_table.report_memory_stats();
+                    let _ = db.large_table.report_memory_stats_if_enabled();
                 }
             }
 

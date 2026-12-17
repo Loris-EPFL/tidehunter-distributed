@@ -1049,11 +1049,15 @@ impl Db {
     }
     /// Publish the cold index-memory snapshot and the process allocator state
     /// into the caller's timing-metric visitor. The snapshot walk is O(cells)
-    /// and runs only when a metrics scraper samples the database.
+    /// and runs only when a metrics scraper samples an enabled-metrics
+    /// database; disabled metrics skip both the walk and the emission.
     fn visit_memory_metrics(&self, set: &mut impl FnMut(&'static str, u64)) {
         let stats = match &self.backend {
-            Backend::Native(db) => db.report_memory_stats(),
-            Backend::Remote(remote) => remote.db.hybrid_table().report_memory_stats(),
+            Backend::Native(db) => db.report_memory_stats_if_enabled(),
+            Backend::Remote(remote) => remote.db.report_memory_stats_if_enabled(),
+        };
+        let Some(stats) = stats else {
+            return;
         };
         stats.visit(set);
         if let Some(allocator) = crate::metrics::AllocatorStats::get() {
