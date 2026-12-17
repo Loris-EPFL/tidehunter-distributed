@@ -1854,7 +1854,11 @@ impl Request {
             && !member_read_is_retired(error)
             && !((self.flight.inline_handback.load(Ordering::Acquire))
                 && error.kind() == std::io::ErrorKind::ConnectionAborted)
-            && !(allow_controller_loss && error.kind() == std::io::ErrorKind::ConnectionAborted)
+            && !(allow_controller_loss
+                && matches!(
+                    error.kind(),
+                    std::io::ErrorKind::ConnectionAborted | std::io::ErrorKind::ConnectionReset
+                ))
         {
             // A retired member is the one retryable read class: the value path
             // re-resolves it once (`hybrid::read::retry_once`). It must reach

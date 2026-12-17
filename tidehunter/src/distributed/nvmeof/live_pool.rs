@@ -359,6 +359,10 @@ pub struct LiveControllerPool {
     /// budget test reads it to prove every expected attempt saw its loss.
     #[cfg(test)]
     lost_connect_injections: std::sync::atomic::AtomicU32,
+    /// Test only: the next connect returns a definitive target rejection
+    /// (`ConnectionReset`) before any fixture or kernel connect runs.
+    #[cfg(test)]
+    inject_connect_rejected: std::sync::atomic::AtomicU32,
 }
 impl LiveControllerPool {
     /// Local-file pool fixture. It does not create or qualify a kernel controller.
@@ -482,6 +486,8 @@ impl LiveControllerPool {
             connect_attempts: std::sync::atomic::AtomicU32::new(0),
             #[cfg(test)]
             lost_connect_injections: std::sync::atomic::AtomicU32::new(0),
+            #[cfg(test)]
+            inject_connect_rejected: std::sync::atomic::AtomicU32::new(0),
         })
     }
 
@@ -769,6 +775,13 @@ impl LiveControllerPool {
             .load(std::sync::atomic::Ordering::Relaxed)
     }
 
+    /// Test only: arm one definitive target rejection on the next connect.
+    #[cfg(test)]
+    pub(crate) fn fail_next_connect_rejected_for_test(&self) {
+        self.inject_connect_rejected
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+
     /// Controllers a fresh recovery acquisition retired from intents that
     /// predate this registry process.
     pub(crate) fn retired_leftover_controllers(&self) -> u64 {
@@ -864,6 +877,21 @@ impl LiveControllerPool {
         #[cfg(test)]
         self.connect_attempts
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        #[cfg(test)]
+        if self
+            .inject_connect_rejected
+            .fetch_update(
+                std::sync::atomic::Ordering::Relaxed,
+                std::sync::atomic::Ordering::Relaxed,
+                |armed| armed.checked_sub(1),
+            )
+            .is_ok()
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::ConnectionReset,
+                "test definitive target connect rejection",
+            ));
+        }
         // Exactly one armed loss per connect: a retry budget must be able to
         // spend several without swallowing the rest.
         #[cfg(test)]

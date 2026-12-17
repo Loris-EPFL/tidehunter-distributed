@@ -86,6 +86,9 @@ const MAX_READ_START_RETRIES: u8 = 2;
 /// absolute deadline bounds them; a second lost controller in one request is a
 /// transient error for the caller, not a silent third attempt.
 const MAX_READ_CONTROLLER_LOSSES: u8 = 1;
+/// At most this many connect attempts in one read request after a definitive
+/// controller rejection. The request's absolute deadline bounds them too.
+const MAX_READ_CONNECT_RETRIES: u8 = 2;
 pub(super) struct LiveReadTiming {
     counters: Arc<crate::distributed::nvmeof::live_metrics::LiveNvmeCounters>,
     stage: LiveTimingStage,
@@ -812,9 +815,11 @@ struct InFlightRequest {
     waiting_pool: bool,
     /// The owner pin set was full and a lane release wake is awaited.
     waiting_pins: bool,
-    /// The exhausted controller-loss class came from admission/open, not from
-    /// an in-flight data completion: keep the typed error without poisoning.
+    /// The exhausted retryable admission/open error (lost controller or
+    /// definitive connect rejection): keep the typed error without poisoning.
     open_controller_loss: bool,
+    /// Connect attempts already spent on a definitive controller rejection.
+    connect_retries: u8,
     connect_since: Option<Instant>,
 }
 impl InFlightRequest {
@@ -1434,6 +1439,7 @@ impl LiveReadCache {
             waiting_pool: false,
             waiting_pins: false,
             open_controller_loss: false,
+            connect_retries: 0,
             connect_since: None,
         };
         if session_lost {
@@ -1948,10 +1954,12 @@ impl LiveReadCache {
     ///
     /// One class is retried: a `TimedOut` submission that left
     /// `state.flights == 0`, so no SQE reached the ring and no buffer can
-    /// still receive DMA. The retry is bounded by
-    /// [`MAX_READ_START_RETRIES`] and must start before the absolute call
-    /// deadline. Every other failure is final; a deadline that passes with
-    /// I/O outstanding is never retried here.
+    /// still receive DMA, bounded by [`MAX_READ_START_RETRIES`] before the
+    /// absolute call deadline. A definitive controller connect rejection
+    /// (`ConnectionReset`) is retried within the same deadline, bounded by
+    /// [`MAX_READ_CONNECT_RETRIES`], and an exhausted open retry keeps its
+    /// typed error without poisoning. Every other failure is final; a
+    /// deadline that passes with I/O outstanding is never retried here.
     fn advance(
         &mut self,
         client: &mut Client,
@@ -1991,6 +1999,21 @@ impl LiveReadCache {
                 // The one reconnect for a namespace open is spent. Keep the
                 // typed transient class and mark it non-poisoning: it is a
                 // retryable open failure, not a corrupt authority.
+                state.open_controller_loss = true;
+                state.fail(error);
+                self.cancel_flights(token);
+                return;
+            }
+            if error.kind() == std::io::ErrorKind::ConnectionReset {
+                if state.connect_retries < MAX_READ_CONNECT_RETRIES
+                    && Instant::now() < state.deadline
+                {
+                    state.connect_retries += 1;
+                    if let Some(trace) = &state.trace {
+                        trace.event("live_member_retried_controller_connect");
+                    }
+                    continue;
+                }
                 state.open_controller_loss = true;
                 state.fail(error);
                 self.cancel_flights(token);
@@ -2375,7 +2398,9 @@ impl LiveReadCache {
                     ConnectError::Failed(error) => {
                         if !matches!(
                             error.kind(),
-                            std::io::ErrorKind::TimedOut | std::io::ErrorKind::ConnectionAborted
+                            std::io::ErrorKind::TimedOut
+                                | std::io::ErrorKind::ConnectionAborted
+                                | std::io::ErrorKind::ConnectionReset
                         ) {
                             self.failed_subsystems.insert((generation, subsystem));
                         }
@@ -2773,11 +2798,14 @@ impl LiveReadCache {
                     ConnectError::Failed(error) => {
                         // A connect that hit its deadline is retried inside the
                         // call; caching it would fail-stop the authority on the
-                        // retry. A verifiably lost controller is the same: the
-                        // request retries and reconnects through a new lease.
+                        // retry. A verifiably lost controller or a definitive
+                        // controller rejection is the same: the request retries
+                        // and reconnects through a new lease.
                         if !matches!(
                             error.kind(),
-                            std::io::ErrorKind::TimedOut | std::io::ErrorKind::ConnectionAborted
+                            std::io::ErrorKind::TimedOut
+                                | std::io::ErrorKind::ConnectionAborted
+                                | std::io::ErrorKind::ConnectionReset
                         ) {
                             self.failed_subsystems.insert((authority, name.subsystem));
                         }

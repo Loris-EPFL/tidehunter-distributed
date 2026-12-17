@@ -50,6 +50,7 @@ fn pending_state(position: VersionPosition) -> InFlightRequest {
         waiting_pool: false,
         waiting_pins: false,
         open_controller_loss: false,
+        connect_retries: 0,
         connect_since: None,
     }
 }

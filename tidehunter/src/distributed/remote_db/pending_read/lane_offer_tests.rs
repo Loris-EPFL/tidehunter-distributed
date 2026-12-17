@@ -338,6 +338,26 @@ fn a_handback_decline_is_exempt_but_a_lane_completion_abort_poisons() {
     );
 }
 
+/// An exhausted definitive controller rejection on admission/open is a typed
+/// retryable error: its ConnectionReset must not poison the authority.
+#[test]
+fn a_definitive_connect_reset_does_not_poison() {
+    let state = State::for_test(1, 1);
+    let request = request(&state, 0, 0);
+    let flight_slot = request.publish_completion(
+        Err(LocalDbError::with_kind(
+            std::io::ErrorKind::ConnectionReset,
+            "exhausted definitive controller connect rejection",
+        )),
+        true,
+    );
+    state.retire_flight(flight_slot, &mut SmallVec::new());
+    assert!(
+        !state.failed.load(Ordering::Acquire),
+        "an exhausted connect rejection returns the typed transient error without poisoning"
+    );
+}
+
 /// An exhausted controller reconnect on admission/open is a typed retryable
 /// error: its ConnectionAborted must not poison the authority.
 #[test]

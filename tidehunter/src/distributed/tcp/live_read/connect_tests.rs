@@ -75,6 +75,16 @@ fn a_connect_timeout_keeps_its_class() {
         std::io::ErrorKind::TimedOut,
         "only a deadline keeps the timeout class: {other}"
     );
+    let ConnectError::Failed(reset) =
+        failed_io(std::io::Error::from(std::io::ErrorKind::ConnectionReset))
+    else {
+        panic!("a definite rejection is a failed setup, not a full pool");
+    };
+    assert_eq!(
+        reset.kind(),
+        std::io::ErrorKind::ConnectionReset,
+        "a definitive connect rejection keeps its transient class: {reset}"
+    );
 }
 
 #[test]

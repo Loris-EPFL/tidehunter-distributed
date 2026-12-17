@@ -926,6 +926,159 @@ fn a_fresh_acquisition_clears_a_quarantined_entry_but_adopt_fails_stop() {
     );
 }
 
+/// A definitive fabrics rejection with no matching controller resolves the
+/// durable intent to absent, so the pool leaves no quarantine and a retry
+/// connects.
+#[test]
+fn definitive_connect_rejection_resolves_absent_and_retry_succeeds() {
+    const HOST: &str = "nqn.2026-01.test:host";
+    let dir = tempdir::TempDir::new("live-pool-definitive-reject").unwrap();
+    let controllers = dir.path().join("controllers");
+    std::fs::create_dir_all(&controllers).unwrap();
+    let registry = crate::distributed::nvmeof::live_connect::open_registry_at_for_test(
+        &dir.path().join("registry"),
+        &controllers,
+        &dir.path().join("no-udev-queue"),
+        RegistryMode::Adopt,
+    )
+    .unwrap();
+    let pool = LiveControllerPool::new(registry.clone(), 2, 1).unwrap();
+    let target = fixture_target("nqn.2026-01.test:definitive-reject", 1, [1; 16], 4096);
+    registry.fail_next_connect_rejected();
+    let deadline = Instant::now() + PROGRESS_CAP;
+    let error = match pool.acquire_shared(
+        &target,
+        HOST,
+        [2; 16],
+        LiveNamespaceAccess::ReadWrite,
+        ControllerAdoption::Adopt {
+            owner_incarnation: None,
+        },
+        deadline,
+    ) {
+        Ok(_) => panic!("the definitive rejection must fail the first connect"),
+        Err(error) => error,
+    };
+    assert_eq!(
+        error.kind(),
+        io::ErrorKind::ConnectionReset,
+        "a definitive rejection is typed transient: {error}"
+    );
+    assert!(
+        !registry
+            .has_intent(&target.nqn, HOST)
+            .expect("read registry intents"),
+        "an absent controller resolves the durable intent"
+    );
+    assert!(
+        !matches!(
+            pool.state.lock().unwrap().entries.get(&target.nqn),
+            Some(Entry::Quarantined(_))
+        ),
+        "the pool clears the entry instead of quarantining it"
+    );
+    let path = dir.path().join("wal");
+    std::fs::File::create(&path).unwrap().set_len(4096).unwrap();
+    pool.register_local_target(&target, LiveNamespaceAccess::ReadWrite, path)
+        .unwrap();
+    let (lease, how, _) = pool
+        .acquire_shared(
+            &target,
+            HOST,
+            [2; 16],
+            LiveNamespaceAccess::ReadWrite,
+            ControllerAdoption::Adopt {
+                owner_incarnation: None,
+            },
+            deadline,
+        )
+        .expect("the retry after a definitive rejection connects");
+    assert_eq!(how, LivePoolAcquisition::Connected);
+    assert!(
+        !lease.controller_lost(),
+        "the retry connected a live fixture"
+    );
+    drop(lease);
+    pool.shutdown(deadline).unwrap();
+}
+
+/// A definitive connect rejection whose controller state is ambiguous keeps
+/// the durable intent and the Adopt quarantine fail-stop.
+#[test]
+fn ambiguous_connect_rejection_stays_quarantined() {
+    const HOST: &str = "nqn.2026-01.test:host";
+    let dir = tempdir::TempDir::new("live-pool-ambiguous-reject").unwrap();
+    let controllers = dir.path().join("controllers");
+    std::fs::create_dir_all(&controllers).unwrap();
+    let registry = crate::distributed::nvmeof::live_connect::open_registry_at_for_test(
+        &dir.path().join("registry"),
+        &controllers,
+        &dir.path().join("no-udev-queue"),
+        RegistryMode::Adopt,
+    )
+    .unwrap();
+    let pool = LiveControllerPool::new(registry.clone(), 2, 1).unwrap();
+    let target = fixture_target("nqn.2026-01.test:ambiguous-reject", 1, [1; 16], 4096);
+    let controller = controllers.join("nvme7");
+    std::fs::create_dir(&controller).unwrap();
+    for (name, value) in [
+        ("subsysnqn", target.nqn.as_str()),
+        ("hostnqn", HOST),
+        ("hostid", "02020202-0202-0202-0202-020202020202"),
+        ("state", "live"),
+    ] {
+        std::fs::write(controller.join(name), value).unwrap();
+    }
+    registry.fail_next_connect_rejected();
+    let deadline = Instant::now() + PROGRESS_CAP;
+    let error = match pool.acquire_shared(
+        &target,
+        HOST,
+        [2; 16],
+        LiveNamespaceAccess::ReadWrite,
+        ControllerAdoption::Adopt {
+            owner_incarnation: None,
+        },
+        deadline,
+    ) {
+        Ok(_) => panic!("the ambiguous rejection must fail the connect"),
+        Err(error) => error,
+    };
+    assert_eq!(
+        error.kind(),
+        io::ErrorKind::InvalidData,
+        "an ambiguous rejection stays a fail-stop: {error}"
+    );
+    assert!(
+        registry
+            .has_intent(&target.nqn, HOST)
+            .expect("read registry intents"),
+        "a matching controller keeps the durable intent"
+    );
+    assert!(
+        matches!(
+            pool.state.lock().unwrap().entries.get(&target.nqn),
+            Some(Entry::Quarantined(QuarantineCause::Completed))
+        ),
+        "an ambiguous rejection quarantines the entry"
+    );
+    let error = match pool.acquire_shared(
+        &target,
+        HOST,
+        [2; 16],
+        LiveNamespaceAccess::ReadWrite,
+        ControllerAdoption::Adopt {
+            owner_incarnation: None,
+        },
+        deadline,
+    ) {
+        Ok(_) => panic!("an Adopt retry must not clear the quarantine"),
+        Err(error) => error,
+    };
+    assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+    assert!(error.to_string().contains("quarantined"));
+}
+
 /// A worker held past the caller's deadline may still create a controller.
 /// A Fresh acquisition must not clear that quarantine: only a completed
 /// connect with a leftover intent is retryable.

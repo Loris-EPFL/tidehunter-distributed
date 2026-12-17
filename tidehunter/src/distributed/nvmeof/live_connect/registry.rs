@@ -79,6 +79,10 @@ pub(super) struct RegistryInner {
     /// it to keep its own failed connects out of the pre-restart count.
     /// Lock order: `admission`, then this set.
     own_intents: Mutex<std::collections::HashSet<PathBuf>>,
+    /// Test only: the next fabrics connect write returns ECONNRESET before it
+    /// touches the kernel, with its intent already durable.
+    #[cfg(test)]
+    pub(super) connect_rejected: std::sync::atomic::AtomicU32,
     /// Test only: the next connects fail after writing their durable intent,
     /// exactly as a `create` whose verify finds the new controller stopped
     /// does. The intent is left for reconciliation.
@@ -208,6 +212,8 @@ impl LiveConnectionRegistry {
                 own_intents: Mutex::new(std::collections::HashSet::new()),
                 #[cfg(test)]
                 after_reserve_lost: std::sync::atomic::AtomicU32::new(0),
+                #[cfg(test)]
+                connect_rejected: std::sync::atomic::AtomicU32::new(0),
                 #[cfg(test)]
                 worker_pauses: Mutex::new(std::collections::VecDeque::new()),
                 #[cfg(test)]
@@ -484,6 +490,23 @@ impl LiveConnectionRegistry {
         self.inner
             .retired_adoptable_leftovers
             .load(Ordering::Relaxed)
+    }
+
+    /// Test only: the next fabrics connect write returns ECONNRESET.
+    #[cfg(test)]
+    pub(crate) fn fail_next_connect_rejected(&self) {
+        self.inner.connect_rejected.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Test only: consume one armed definitive connect rejection.
+    #[cfg(test)]
+    pub(super) fn take_connect_rejected_for_test(&self) -> bool {
+        self.inner
+            .connect_rejected
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |armed| {
+                armed.checked_sub(1)
+            })
+            .is_ok()
     }
 
     /// Test only: the next connect fails after its durable intent is written,
@@ -843,6 +866,10 @@ impl LiveConnectionRegistry {
             .admission
             .lock()
             .map_err(|_| invalid("registry lock poisoned"))?;
+        self.remove_intent_locked(path)
+    }
+
+    fn remove_intent_locked(&self, path: &Path) -> io::Result<()> {
         match std::fs::remove_file(path) {
             Ok(()) => {}
             Err(e) if e.kind() == io::ErrorKind::NotFound => {}
@@ -854,6 +881,40 @@ impl LiveConnectionRegistry {
             return Err(error);
         }
         Ok(())
+    }
+
+    /// A fabrics connect write failed definitively: when sysfs proves no
+    /// controller exists for this subsystem and host identity, resolve the
+    /// durable intent to absent so the pool clears its entry and the caller
+    /// may retry. Any matching controller, unreadable sysfs or a registry
+    /// problem is ambiguous: the intent stays quarantined.
+    pub(super) fn resolve_definitive_connect_failure(
+        &self,
+        target: &LiveConnectTarget,
+        host_nqn: &str,
+        host_id: [u8; 16],
+    ) -> io::Result<bool> {
+        let _guard = self
+            .inner
+            .admission
+            .lock()
+            .map_err(|_| invalid("registry lock poisoned"))?;
+        if self.inner.uncertain.load(Ordering::Acquire) {
+            return Err(invalid("registry durability is uncertain"));
+        }
+        let probe = Intent {
+            target: target.clone(),
+            host_nqn: host_nqn.to_owned(),
+            host_id,
+            owner_incarnation: None,
+        };
+        if !self.matching_controllers(&probe)?.is_empty() {
+            return Ok(false);
+        }
+        for (path, _) in self.identity_intents(target, host_nqn, host_id)? {
+            self.remove_intent_locked(&path)?;
+        }
+        Ok(true)
     }
     pub(super) fn reserve(&self, intent: &Intent) -> io::Result<PathBuf> {
         let _guard = self
