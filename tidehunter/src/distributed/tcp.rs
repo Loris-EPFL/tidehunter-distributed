@@ -1791,6 +1791,9 @@ pub struct Client {
     /// Test only: the number of lifecycle retries this client has attempted.
     #[cfg(test)]
     lifecycle_retries: usize,
+    /// Test only: stand-in for the namespace-resolution wait on the write path.
+    #[cfg(test)]
+    late_namespace_wait: Option<std::sync::Arc<dyn Fn(Instant) -> io::Result<()> + Send + Sync>>,
 }
 impl Client {
     /// Read counters and the transport I/O timeout a live read lane captures

@@ -23,11 +23,51 @@ mod registry;
 mod sysfs;
 
 #[cfg(test)]
+pub(crate) fn resolve_namespace_fixture_for_test(
+    controller_root: PathBuf,
+    block_root: PathBuf,
+    target: LiveConnectTarget,
+    namespace_watch: NamespaceWatchFactory,
+    test_binding_file: PathBuf,
+    deadline: Instant,
+) -> io::Result<LiveNamespaceBinding> {
+    let controller = controller_root.join("nvme7");
+    let directory = File::open(&controller)?;
+    let metadata = directory.metadata()?;
+    let (expected_nsid, expected_uuid) = (target.nsid, target.uuid);
+    let resolver = LiveNamespaceResolver {
+        target,
+        host_nqn: "nqn.2026-01.test:host".into(),
+        host_id: [2; 16],
+        name: "nvme7".into(),
+        directory,
+        inode: metadata.ino(),
+        device: metadata.dev(),
+        queue: OnceLock::new(),
+        controller_root,
+        block_root,
+        udev_queue: PathBuf::from("/nonexistent-udev-queue"),
+        namespace_watch: Some(namespace_watch),
+        test_binding_file: Some(test_binding_file),
+        keep_alive_tmo: KEEP_ALIVE_TMO_SECS,
+    };
+    resolver.resolve_namespace(
+        expected_nsid,
+        expected_uuid,
+        LiveNamespaceAccess::ReadWrite,
+        deadline,
+    )
+}
+
+#[cfg(test)]
 mod tests;
 
 pub use registry::LiveConnectionRegistry;
 pub(crate) use registry::RegistryMode;
-pub(crate) use sysfs::{pin_current_thread, queue_cpus};
+pub(crate) use sysfs::{
+    NamespaceWatch, NamespaceWatchFactory, namespace_watch_degraded_total, pin_current_thread,
+    queue_cpus,
+};
 
 use registry::*;
 use sysfs::*;
@@ -49,19 +89,12 @@ pub(super) fn open_registry_at_for_test(
 }
 
 const CLEANUP_TIMEOUT: Duration = Duration::from_secs(30);
-/// How long a commissioning disconnect waits for the kernel's namespace scan
-/// to expose the expected disk. The scan runs on the driver's own workqueue
-/// after the fabrics connect returns, so the disk can appear after the caller
-/// already asked to remove the controller. A namespace that never appears is
-/// not an error: the removal then leaves nothing to scan.
-const NAMESPACE_APPEAR_TIMEOUT: Duration = Duration::from_secs(2);
-
-fn namespace_appear_timeout() -> io::Error {
-    io::Error::new(
-        io::ErrorKind::TimedOut,
-        "live namespace did not appear within the appear window",
-    )
-}
+/// Short best-effort cap for teardown's namespace settle, never a namespace
+/// open gate. The scan runs on the driver's own workqueue after the fabrics
+/// connect returns, so the disk can appear after the caller already asked to
+/// remove the controller. A namespace that never appears is not an error: the
+/// removal then leaves nothing to scan.
+const NAMESPACE_SETTLE_CAP: Duration = Duration::from_secs(2);
 
 #[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct LiveConnectTarget {
@@ -487,6 +520,14 @@ pub(crate) struct LiveNamespaceResolver {
     block_root: PathBuf,
     /// systemd-udevd queue path; `/run/udev/queue` in production.
     udev_queue: PathBuf,
+    /// Test-only factory for a namespace event watch; production opens the
+    /// kernel kobject uevent socket.
+    namespace_watch: Option<NamespaceWatchFactory>,
+    /// Test-only binding returned after the production candidate wait, so a
+    /// resolver test can exercise `resolve_namespace` without creating a
+    /// block device under `/dev`.
+    #[cfg(test)]
+    test_binding_file: Option<PathBuf>,
     /// The keep-alive the connect requested for this controller.
     keep_alive_tmo: u32,
 }
@@ -802,6 +843,9 @@ impl LiveController {
                 controller_root: PathBuf::from("/sys/class/nvme"),
                 block_root: PathBuf::from("/sys/class/block"),
                 udev_queue: PathBuf::from("/run/udev/queue"),
+                namespace_watch: None,
+                #[cfg(test)]
+                test_binding_file: None,
                 keep_alive_tmo,
             }),
             instance,
@@ -918,16 +962,25 @@ impl LiveNamespaceResolver {
 
     /// Waits, within `deadline`, until the pinned controller reports `live`.
     ///
-    /// A controller the kernel is still connecting or resetting cannot serve a
-    /// namespace open yet. Its identity is re-verified on every pass, so a
-    /// mismatch stays fatal, and a vanished controller stays the typed lost
-    /// cause; only a live object with a non-`live` state waits.
+    /// `nvme_sysfs_show_state` (drivers/nvme/host/sysfs.c, split out of
+    /// core.c) reports `new`, `live`, `resetting`, `connecting`, `deleting`,
+    /// `deleting (no IO)`, `dead`, or `unknown state`. A controller still
+    /// connecting, resetting or starting (`new`) cannot serve a namespace open
+    /// yet, and an unknown state is not proof of loss, so they keep waiting.
+    /// The terminal states (`deleting`, `deleting (no IO)`, `dead`) end the
+    /// wait immediately as the vanished-controller cause instead of polling
+    /// until the operation deadline. Identity is re-verified on every pass, so
+    /// a mismatch stays fatal, and a vanished sysfs entry stays the typed lost
+    /// cause.
     fn wait_live(&self, deadline: Instant) -> io::Result<()> {
         loop {
             remaining(deadline)?;
             self.verify()?;
             match attr(&self.pinned().join("state")) {
                 Ok(state) if state == "live" => return Ok(()),
+                Ok(state) if matches!(state.as_str(), "deleting" | "deleting (no IO)" | "dead") => {
+                    return Err(controller_lost_error());
+                }
                 Ok(_) => {}
                 Err(error) if vanished(&error) => return Err(controller_lost_error()),
                 Err(error) => return Err(error),
@@ -947,27 +1000,131 @@ impl LiveNamespaceResolver {
         access: LiveNamespaceAccess,
         deadline: Instant,
     ) -> io::Result<LiveNamespaceBinding> {
-        let mut namespace_deadline: Option<(Instant, bool)> = None;
+        let (path, dev) =
+            self.wait_for_namespace_watch_and_disk(expected_nsid, expected_uuid, deadline)?;
+        #[cfg(test)]
+        if let Some(test_file) = &self.test_binding_file {
+            return Ok(LiveNamespaceBinding {
+                namespace_path: test_file.clone(),
+                transport: self.target.transport,
+                nqn: self.target.nqn.clone(),
+                uuid: expected_uuid,
+                nsid: expected_nsid,
+                bytes: self.target.bytes,
+                block_size: self.target.block_size,
+                access,
+            });
+        }
+        let file = wait_for_device(
+            "open namespace device",
+            &path,
+            &self.name,
+            DeviceNode::Namespace,
+            deadline,
+            || self.verify(),
+            || OpenOptions::new().read(true).open(&path),
+        )?;
+        let meta = file.metadata()?;
+        if !meta.file_type().is_block_device() || sys::device_number(meta.rdev()) != dev {
+            return Err(invalid("namespace device number mismatch"));
+        }
+        if access == LiveNamespaceAccess::ReadOnly {
+            let readonly: libc::c_int = 1;
+            // SAFETY: BLKROSET reads an initialized integer while fd is live.
+            if unsafe { libc::ioctl(file.as_raw_fd(), 0x125d, &readonly) } < 0 {
+                return Err(with_context(
+                    "set namespace read-only",
+                    &path,
+                    io::Error::last_os_error(),
+                ));
+            }
+        }
+        drop(file);
+        let binding = LiveNamespaceBinding {
+            namespace_path: path,
+            transport: self.target.transport,
+            nqn: self.target.nqn.clone(),
+            uuid: expected_uuid,
+            nsid: expected_nsid,
+            bytes: self.target.bytes,
+            block_size: self.target.block_size,
+            access,
+        };
+        let file = wait_for_device(
+            "open verified namespace",
+            &binding.namespace_path,
+            &self.name,
+            DeviceNode::Namespace,
+            deadline,
+            || self.verify(),
+            || LiveNamespace::open_device(&binding),
+        )?;
+        drop(LiveNamespace::verify_opened_device(&binding, file)?);
+        self.verify()?;
+        Ok(binding)
+    }
+
+    /// Open the namespace event watch, or enter bounded-rescan degraded mode
+    /// when the kernel cannot deliver block/NVMe uevents to this process.
+    fn open_namespace_watch(&self) -> Option<Box<dyn NamespaceWatch>> {
+        let opened = match &self.namespace_watch {
+            Some(factory) => factory(),
+            None => {
+                if !sysfs::uevents_reachable() {
+                    Err(io::Error::new(
+                        io::ErrorKind::Unsupported,
+                        "kernel uevents are not delivered to this process's user namespace",
+                    ))
+                } else {
+                    sysfs::kernel_namespace_watch()
+                }
+            }
+        };
+        match opened {
+            Ok(watch) => Some(watch),
+            Err(error) => {
+                sysfs::note_namespace_watch_degraded(&error.to_string());
+                None
+            }
+        }
+    }
+
+    fn wait_for_namespace_watch_and_disk(
+        &self,
+        expected_nsid: u32,
+        expected_uuid: [u8; 16],
+        deadline: Instant,
+    ) -> io::Result<(PathBuf, String)> {
+        let mut watch = self.open_namespace_watch();
+        self.wait_for_namespace_disk(expected_nsid, expected_uuid, deadline, watch.as_deref_mut())
+    }
+
+    /// Wait for this controller's expected namespace disk and return its
+    /// `/dev` path and sysfs device number. Every pass proves the pinned
+    /// controller is still `live`; a vanish is the typed lost cause and fails
+    /// immediately. With a kernel watch between passes it blocks until a
+    /// namespace/controller event or the operation deadline; when the watch is
+    /// unavailable it rescans with exponential backoff capped at 20 ms until
+    /// the operation deadline. There is no fixed appear window.
+    fn wait_for_namespace_disk(
+        &self,
+        expected_nsid: u32,
+        expected_uuid: [u8; 16],
+        deadline: Instant,
+        mut watch: Option<&mut (dyn NamespaceWatch + 'static)>,
+    ) -> io::Result<(PathBuf, String)> {
+        let mut backoff = Duration::from_millis(1);
         loop {
+            remaining(deadline).map_err(|_| namespace_appear_timeout())?;
             // A leftover controller from a killed process can read live while
             // the kernel still connects its replacement; wait for readiness
             // instead of letting its disk reach the verify and fail fatally.
-            let live_deadline = namespace_deadline.map_or(deadline, |(window, _)| window);
-            let own_window = namespace_deadline.is_some_and(|(_, own)| own);
-            if let Err(error) = self.wait_live(live_deadline) {
-                if own_window && error.kind() == io::ErrorKind::TimedOut {
+            if let Err(error) = self.wait_live(deadline) {
+                if error.kind() == io::ErrorKind::TimedOut {
                     return Err(namespace_appear_timeout());
                 }
                 return Err(error);
             }
-            let (search_deadline, own_window) = *namespace_deadline.get_or_insert_with(|| {
-                let appear = Instant::now() + NAMESPACE_APPEAR_TIMEOUT;
-                if appear < deadline {
-                    (appear, true)
-                } else {
-                    (deadline, false)
-                }
-            });
             let ctrl = std::fs::canonicalize(self.pinned()).map_err(lost_if_vanished)?;
             let mut candidates = Vec::new();
             for OwnedDisk { name, sysfs: p, .. } in
@@ -1001,75 +1158,30 @@ impl LiveNamespaceResolver {
             if candidates.len() > 1 {
                 return Err(invalid("ambiguous namespace"));
             }
-            if let Some((path, dev)) = candidates.pop() {
-                let file = wait_for_device(
-                    "open namespace device",
-                    &path,
-                    &self.name,
-                    DeviceNode::Namespace,
-                    deadline,
-                    || self.verify(),
-                    || OpenOptions::new().read(true).open(&path),
-                )?;
-                let meta = file.metadata()?;
-                if !meta.file_type().is_block_device() || sys::device_number(meta.rdev()) != dev {
-                    return Err(invalid("namespace device number mismatch"));
-                }
-                if access == LiveNamespaceAccess::ReadOnly {
-                    let readonly: libc::c_int = 1;
-                    // SAFETY: BLKROSET reads an initialized integer while fd is live.
-                    if unsafe { libc::ioctl(file.as_raw_fd(), 0x125d, &readonly) } < 0 {
-                        return Err(with_context(
-                            "set namespace read-only",
-                            &path,
-                            io::Error::last_os_error(),
-                        ));
-                    }
-                }
-                drop(file);
-                let binding = LiveNamespaceBinding {
-                    namespace_path: path,
-                    transport: self.target.transport,
-                    nqn: self.target.nqn.clone(),
-                    uuid: expected_uuid,
-                    nsid: expected_nsid,
-                    bytes: self.target.bytes,
-                    block_size: self.target.block_size,
-                    access,
-                };
-                let file = wait_for_device(
-                    "open verified namespace",
-                    &binding.namespace_path,
-                    &self.name,
-                    DeviceNode::Namespace,
-                    deadline,
-                    || self.verify(),
-                    || LiveNamespace::open_device(&binding),
-                )?;
-                drop(LiveNamespace::verify_opened_device(&binding, file)?);
-                self.verify()?;
-                return Ok(binding);
+            if let Some(candidate) = candidates.pop() {
+                return Ok(candidate);
             }
-            let now = Instant::now();
-            if now >= search_deadline {
-                // The controller is live but the expected namespace has not
-                // appeared within the bounded scan window. This is a timeout,
-                // never a lost-controller verdict: the controller may still be
-                // rescanning namespaces, and evicting it would turn a slow
-                // kernel scan into a poisoned read authority.
-                if own_window {
+            // Prove the controller is still alive before blocking; a vanish
+            // during the scan fails fast as the lost-controller cause.
+            if let Err(error) = self.wait_live(deadline) {
+                if error.kind() == io::ErrorKind::TimedOut {
                     return Err(namespace_appear_timeout());
                 }
-                // The caller's outer deadline was tighter than the appear
-                // window; preserve the plain timeout class.
-                let _ = remaining(deadline)?;
-                return Err(namespace_appear_timeout());
+                return Err(error);
             }
-            std::thread::sleep(
-                search_deadline
-                    .saturating_duration_since(now)
-                    .min(Duration::from_millis(20)),
-            );
+            match watch.as_deref_mut() {
+                Some(watch) => {
+                    watch.wait(&self.name, deadline)?;
+                    backoff = Duration::from_millis(1);
+                }
+                None => {
+                    let wait = remaining(deadline)
+                        .map_err(|_| namespace_appear_timeout())?
+                        .min(backoff);
+                    std::thread::sleep(wait);
+                    backoff = (backoff * 2).min(Duration::from_millis(20));
+                }
+            }
         }
     }
     /// Locks every visible namespace disk of this controller for teardown. A
@@ -1263,7 +1375,7 @@ impl LiveController {
     /// kernel's deferred namespace scan has created the disk, or the scan's
     /// partition reads can find the last path gone.
     pub(super) fn settle_namespace(&mut self, deadline: Instant) -> io::Result<()> {
-        let cap = deadline.min(Instant::now() + NAMESPACE_APPEAR_TIMEOUT);
+        let cap = deadline.min(Instant::now() + NAMESPACE_SETTLE_CAP);
         let nsid = self.resolver.target.nsid.to_string();
         loop {
             let pinned = self.pinned();
@@ -1345,6 +1457,9 @@ impl LiveController {
                 controller_root: PathBuf::from("/sys/class/nvme"),
                 block_root: PathBuf::from("/sys/class/block"),
                 udev_queue: PathBuf::from("/run/udev/queue"),
+                namespace_watch: None,
+                #[cfg(test)]
+                test_binding_file: None,
                 keep_alive_tmo: KEEP_ALIVE_TMO_SECS,
             }),
             instance: 0,
@@ -1390,6 +1505,9 @@ impl LiveController {
             controller_root: PathBuf::from("/sys/class/nvme"),
             block_root: PathBuf::from("/sys/class/block"),
             udev_queue: registry.inner.udev_queue.clone(),
+            namespace_watch: None,
+            #[cfg(test)]
+            test_binding_file: None,
             keep_alive_tmo: KEEP_ALIVE_TMO_SECS,
         });
         Ok(controller)
