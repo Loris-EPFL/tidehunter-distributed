@@ -21,7 +21,7 @@
         "~/th/fc-replay/r1/root/cases/fair_diag1_mem_1-q1-kernel-floor-read-poll0-r0-7722f7e46a7c13f67e3d/nvmeof_floor_result.json",
         "~/th/fc-replay/r1/root/cases/fair_diag1_mem_1-q1-kernel-floor-read-poll4-r0-4979d3f56990210eb630/nvmeof_floor_result.json"
       ],
-      "notes": "Earlier GCP z4m-highmem-16 device-tier floor controls. The local SSD floor accesses device media directly; the NVMe-oF floor reads a page-cache-resident file through the kernel target and fabric."
+      "notes": "Separate GCP z4m-highmem-16 device-tier floor controls. The local SSD floor accesses device media directly; the NVMe-oF floor reads a page-cache-resident file through the kernel target and fabric."
     },
     "sui_native_restore": {
       "time_series": "data/w2n-time-series.json",
@@ -33,11 +33,6 @@
         "~/th/fc/out-next-w2w2n-3eee100c/02-fair_sui_restore_native-report-fixed/cases/SUIRN-restore-r0-5f74d3117f2f36c077e6/"
       ],
       "notes": "Native single-host Sui mainnet epoch-1287 restore. time-series samples progress; run-summary and phase-timing give phase and verification boundaries; phase-events-summary retains non-repetitive phase log events plus first/last partition completion."
-    },
-    "matched_cross_store": {
-      "data": "data/f2b-cross-512-4k.json",
-      "source_path": "docs/research/supervisor-brief-v5/data/cross-figure-manifest-v3.json at source commit 657145db02682bf1aa705a12fd95d02c5f053e02",
-      "notes": "F2b cohort only, 512 B and 4 KiB, five storage machines, 16 callers. Contains raw per-repetition values for TideHunter, Kvrocks, and Valkey RDMA. Excludes F2 and the later five-owner points so every comparison stays within one matched GCP campaign and one engine revision."
     }
   },
   "figures": {
@@ -72,13 +67,6 @@
         "w3_rows": "w3-native-rows.json"
       }
     },
-    "value_size": {
-      "plot": "value_size",
-      "output": "eval-value-size.pdf",
-      "sources": {
-        "cross": "f2b-cross-512-4k.json"
-      }
-    },
     "batched_reads": {
       "plot": "batched_reads",
       "output": "eval-batched-reads.pdf",
@@ -103,13 +91,6 @@
         "run_summary": "w2n-run-summary.json",
         "phase_timing": "w2n-phase-timing.json",
         "phase_events": "w2n-phase-events-summary.json"
-      }
-    },
-    "cross_store": {
-      "plot": "cross_store",
-      "output": "eval-cross-store.pdf",
-      "sources": {
-        "cross": "f2b-cross-512-4k.json"
       }
     }
   }

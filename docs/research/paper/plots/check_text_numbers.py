@@ -2,11 +2,16 @@
 """Scan main.tex body text for numeric measurement claims outside plots.
 
 The check looks for a number followed by a measurement unit or multiplier
-(us, µs, ms, s, ops/s, keys/s, GB/s, MB/s, x, ×, %). It ignores:
+(us, µs, ms, s, ops/s, keys/s, GB/s, MB/s, x, ×, %), a magnitude/fold/percent
+phrase (million, billion, thousand, fold, percent), or a comparative rate word
+(twice, half, doubles). It ignores:
   * figure and table environments (captions belong to plots/tables),
-  * lines annotated with a '% config' comment (configuration sentences),
+  * lines annotated with a '% config' comment inside the Setup subsection,
   * the bibliography region,
   * LaTeX comment-only lines.
+
+Every exempted config line is printed verbatim, and a '% config' marker outside
+the Setup subsection is reported as a violation.
 
 Run from the paper directory:
 
@@ -22,16 +27,17 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_TEX = ROOT / "main.tex"
 
-# Number followed by a listed unit or multiplier. Keep the unit boundary tight
-# so words such as "bytes" or "since" do not match.
+# Number followed by a listed unit, multiplier, magnitude, fold, or percent
+# token. Keep the unit boundary tight so words such as "bytes" do not match.
 PATTERN = re.compile(
     r"(?<![\w.])"
     r"(?P<num>(?:\d+(?:\.\d+)?|\.\d+))"
-    r"(?P<sep>\s|~|\\,|\\ |\$\$)?"
+    r"(?P<sep>\s|~|\\,|\\ |\$\$|-)?"
     r"(?P<unit>"
     r"\\mu\s*\\mathrm\{s\}|\\us\b|µs\b|us\b|ms\b|ns\b|"
     r"ops/s\b|keys/s\b|calls/s\b|GB/s\b|MB/s\b|MiB/s\b|KiB/s\b|"
-    r"x\b|×|\\times\b|%"
+    r"x\b|×|\\times\b|\\?%|"
+    r"percent\b|million\b|billion\b|thousand\b|fold\b"
     r")"
 )
 
@@ -40,6 +46,9 @@ PATTERN = re.compile(
 SECOND_PATTERN = re.compile(
     r"(?<![\w.])(?P<num>\d+(?:\.\d+)?)(?P<sep>\s|~|\\,|\\ )s(?![A-Za-z])"
 )
+
+# Comparative rate words that carry a quantitative claim without a numeral.
+WORD_PATTERN = re.compile(r"\b(?:twice|half|doubles?|doubled|halves)\b", re.IGNORECASE)
 
 
 def strip_latex_comments(line: str) -> str:
@@ -54,11 +63,18 @@ def main(argv=None) -> int:
     in_figure = False
     in_table = False
     in_bib = False
+    current_subsection = None
     violations = []
     ignored = {"figure_table": 0, "config": 0, "bibliography": 0, "comment": 0}
+    exempted_config = []
 
     for idx, raw in enumerate(lines, start=1):
         stripped = raw.strip()
+        m = re.match(r"\\subsection\{([^}]*)\}", stripped)
+        if m:
+            current_subsection = m.group(1)
+        elif re.match(r"\\section\{", stripped):
+            current_subsection = None
         if re.match(r"\\begin\{(figure\*?|table\*?)\}", stripped):
             in_figure = in_figure or stripped.startswith("\\begin{figure")
             in_table = in_table or stripped.startswith("\\begin{table")
@@ -78,9 +94,19 @@ def main(argv=None) -> int:
         body = raw
         if is_config:
             body = raw[: raw.rfind("% config")]
+            exempted_config.append((idx, raw.rstrip()))
+            if current_subsection != "Setup":
+                violations.append(
+                    (
+                        idx,
+                        "config marker outside Setup",
+                        f"subsection={current_subsection!r}: {raw.rstrip()}",
+                    )
+                )
 
         matches = list(PATTERN.finditer(strip_latex_comments(body)))
         matches += list(SECOND_PATTERN.finditer(strip_latex_comments(body)))
+        matches += list(WORD_PATTERN.finditer(strip_latex_comments(body)))
         if not matches:
             continue
 
@@ -93,8 +119,8 @@ def main(argv=None) -> int:
         elif is_comment:
             ignored["comment"] += len(matches)
         else:
-            for m in matches:
-                violations.append((idx, m.group(0), raw.rstrip()))
+            for match in matches:
+                violations.append((idx, match.group(0), raw.rstrip()))
 
     print(f"scanned: {tex_path}")
     print(f"violations: {len(violations)}")
@@ -107,6 +133,9 @@ def main(argv=None) -> int:
         f"bibliography={ignored['bibliography']}, "
         f"comment={ignored['comment']}"
     )
+    print(f"exempted config lines: {len(exempted_config)}")
+    for idx, text in exempted_config:
+        print(f"  line {idx}: {text}")
     return 1 if violations else 0
 
 

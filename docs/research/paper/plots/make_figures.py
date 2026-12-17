@@ -25,7 +25,7 @@ matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 from matplotlib.lines import Line2D
 from matplotlib.patches import Patch
-from matplotlib.ticker import NullFormatter, NullLocator, ScalarFormatter
+from matplotlib.ticker import NullLocator
 
 ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_MANIFEST = ROOT / "data" / "manifest.json"
@@ -33,8 +33,6 @@ DEFAULT_MANIFEST = ROOT / "data" / "manifest.json"
 COLORS = {
     "dist": "#1f77b4",
     "native": "#d95f02",
-    "kvrocks": "#2ca02c",
-    "valkey": "#9467bd",
     "floor_ssd": "#4d4d4d",
     "floor_nvme": "#7f7f7f",
     "ingest": "#1f77b4",
@@ -186,6 +184,10 @@ def sui_rates(ts):
                 mid = (float(prev["elapsed_s"]) + float(r["elapsed_s"])) / 2.0 / 60.0
                 ingest.append((mid, dobj / dt / 1e6))
         prev = r
+    # The first and last nonzero intervals can straddle the start or completion
+    # of object insertion; omit them rather than plot boundary-rate artifacts.
+    if len(ingest) > 2:
+        ingest = ingest[1:-1]
     verify = []
     for r in ts:
         v = float(r.get("verify_objects") or 0)
@@ -486,122 +488,6 @@ def plot_scaling(src, out: Path):
     plt.close(fig)
 
 
-def agg_cross_entry(entry):
-    runs = entry.get("runs") or []
-    vals = runs if runs else [entry]
-    out = {}
-    for key in ("rate_per_device", "p50", "p99"):
-        xs = [float(v[key]) for v in vals if v.get(key) is not None]
-        out[key] = (fmean(xs), min(xs), max(xs))
-    return out
-
-
-def tier_kind(tier):
-    return "native" if tier in ("page cache", "OS-buffered") else "sync"
-
-
-def plot_value_size(src, out: Path):
-    cross = src["cross"]
-    stores = [
-        ("tidehunter_nvme_rdma", "TideHunter", COLORS["dist"], "o"),
-        ("kvrocks", "Kvrocks", COLORS["kvrocks"], "s"),
-        ("valkey_rdma", "Valkey RDMA", COLORS["valkey"], "^"),
-    ]
-    fig, axes = plt.subplots(2, 2, figsize=(7.0, 4.5), constrained_layout=True)
-    panel_specs = [
-        (axes[0, 0], "writes", "rate_per_device", "Throughput per machine\n(calls/s)", "Writes"),
-        (axes[0, 1], "reads", "rate_per_device", "Throughput per machine\n(calls/s)", "Reads"),
-        (axes[1, 0], "writes", "p50", "Median latency (µs)", "Writes"),
-        (axes[1, 1], "reads", "p50", "Median latency (µs)", "Reads"),
-    ]
-
-    for ax, op, metric, ylabel, title in panel_specs:
-        entries = cross.get(op, [])
-        for backend, label, color, marker in stores:
-            for kind, linestyle, face in [
-                ("native", "-", color),
-                ("sync", "--", "none"),
-            ]:
-                if op == "reads" and kind == "native":
-                    continue
-                pts = []
-                for size in (512, 4096):
-                    match = next(
-                        (
-                            e
-                            for e in entries
-                            if e["backend"] == backend
-                            and int(e["size"]) == size
-                            and tier_kind(e["tier"]) == kind
-                        ),
-                        None,
-                    )
-                    if match is None:
-                        break
-                    stats = agg_cross_entry(match)[metric]
-                    pts.append((size, *stats))
-                if len(pts) != 2:
-                    continue
-                xs = [p[0] for p in pts]
-                means = [p[1] for p in pts]
-                los = [p[2] for p in pts]
-                his = [p[3] for p in pts]
-                yerr = [
-                    [max(m - lo, 0) for m, lo in zip(means, los)],
-                    [max(hi - m, 0) for m, hi in zip(means, his)],
-                ]
-                ax.errorbar(
-                    xs,
-                    means,
-                    yerr=yerr,
-                    color=color,
-                    linestyle=linestyle,
-                    marker=marker,
-                    markerfacecolor=face,
-                    markeredgecolor=color,
-                    capsize=2,
-                    elinewidth=0.7,
-                    linewidth=1.25,
-                    markersize=4.0,
-                )
-        ax.set_xscale("log", base=2)
-        ax.set_xticks([512, 4096])
-        ax.set_xticklabels(["512", "4096"])
-        ax.xaxis.set_minor_locator(NullLocator())
-        ax.set_xlim(350, 6000)
-        ax.set_xlabel("Value size (B)")
-        ax.set_ylabel(ylabel)
-        ax.set_ylim(bottom=0)
-        if title:
-            ax.set_title(title, pad=4)
-
-    handles = [
-        Line2D([0], [0], color=color, marker=marker, label=label)
-        for _, label, color, marker in stores
-    ] + [
-        Line2D([0], [0], color="0.3", linestyle="-", label="page-cache / OS-buffered ack"),
-        Line2D(
-            [0],
-            [0],
-            color="0.3",
-            linestyle="--",
-            marker="o",
-            markerfacecolor="none",
-            label="synchronous / synced ack",
-        ),
-    ]
-    fig.legend(
-        handles=handles,
-        loc="outside lower center",
-        ncol=3,
-        frameon=False,
-        handlelength=1.6,
-        columnspacing=1.1,
-    )
-    fig.savefig(out, bbox_inches="tight", pad_inches=0.03)
-    plt.close(fig)
-
-
 def plot_batched_reads(src, out: Path):
     w1 = workload_index(src["w1_rows"])
     w3 = workload_index(src["w3_rows"])
@@ -785,101 +671,13 @@ def plot_sui_restore(src, out: Path):
     plt.close(fig)
 
 
-def plot_cross_store(src, out: Path):
-    cross = src["cross"]
-    stores = [
-        ("tidehunter_nvme_rdma", "TideHunter", COLORS["dist"]),
-        ("kvrocks", "Kvrocks", COLORS["kvrocks"]),
-        ("valkey_rdma", "Valkey RDMA", COLORS["valkey"]),
-    ]
-    writes = cross["writes"]
-    reads = cross["reads"]
-
-    def get_entry(entries, backend, tier=None):
-        found = [
-            e
-            for e in entries
-            if e["backend"] == backend
-            and int(e["size"]) == 4096
-            and (tier is None or tier_kind(e["tier"]) == tier)
-        ]
-        return found[0] if found else None
-
-    fig, axes = plt.subplots(2, 2, figsize=(7.0, 4.3), constrained_layout=True)
-    x = np.arange(len(stores))
-    width = 0.34
-
-    def draw_grouped(ax, entries, metric, tier_mode):
-        for i, (backend, _, color) in enumerate(stores):
-            if tier_mode == "both":
-                tiers = [("native", -width / 2, 0.92, None), ("sync", width / 2, 0.62, "///")]
-            else:
-                tiers = [("sync", 0.0, 0.62, "///")]
-            for kind, offset, alpha, hatch in tiers:
-                e = get_entry(entries, backend, kind)
-                if e is None:
-                    continue
-                mean, lo, hi = agg_cross_entry(e)[metric]
-                ax.bar(
-                    i + offset,
-                    mean,
-                    width if tier_mode == "both" else width * 1.35,
-                    color=color,
-                    alpha=alpha,
-                    hatch=hatch,
-                    edgecolor="black",
-                    linewidth=0.4,
-                    yerr=[[max(mean - lo, 0)], [max(hi - mean, 0)]],
-                    error_kw={"elinewidth": 0.7, "capthick": 0.7, "capsize": 2},
-                )
-        ax.set_xticks(x)
-        ax.set_xticklabels([s[1] for s in stores])
-        ax.set_ylim(bottom=0)
-        ax.grid(axis="x", visible=False)
-
-    draw_grouped(axes[0, 0], writes, "rate_per_device", "both")
-    axes[0, 0].set_title("Writes", pad=4)
-    axes[0, 0].set_ylabel("Throughput per machine\n(calls/s)")
-
-    draw_grouped(axes[1, 0], writes, "p99", "both")
-    axes[1, 0].set_ylabel("p99 latency (µs)")
-
-    draw_grouped(axes[0, 1], reads, "rate_per_device", "sync")
-    axes[0, 1].set_title("Reads", pad=4)
-    axes[0, 1].set_ylabel("Throughput per machine\n(calls/s)")
-
-    draw_grouped(axes[1, 1], reads, "p50", "sync")
-    axes[1, 1].set_ylabel("Median latency (µs)")
-
-    handles = [
-        Patch(facecolor="0.75", edgecolor="black", label="page-cache / OS-buffered ack"),
-        Patch(
-            facecolor="0.75",
-            edgecolor="black",
-            hatch="///",
-            label="synchronous / synced / FUA ack",
-        ),
-    ]
-    fig.legend(
-        handles=handles,
-        loc="outside lower center",
-        ncol=2,
-        frameon=False,
-        handlelength=1.4,
-    )
-    fig.savefig(out, bbox_inches="tight", pad_inches=0.03)
-    plt.close(fig)
-
-
 PLOT_FUNCS = {
     "teaser": plot_teaser,
     "read_cost": plot_read_cost,
     "scaling": plot_scaling,
-    "value_size": plot_value_size,
     "batched_reads": plot_batched_reads,
     "after_write": plot_after_write,
     "sui_restore": plot_sui_restore,
-    "cross_store": plot_cross_store,
 }
 
 
