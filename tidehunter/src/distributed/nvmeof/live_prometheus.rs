@@ -1200,6 +1200,12 @@ fn fields(s: &LiveNvmeStats) -> Vec<(&'static str, u64, bool, &'static str)> {
             false,
             "Fence evidence entries dropped due to bounded capacity",
         ),
+        (
+            "namespace_watch_degraded_total",
+            crate::distributed::nvmeof::live_connect::namespace_watch_degraded_total(),
+            false,
+            "Namespace resolutions that fell back from kernel uevents to bounded sysfs rescans",
+        ),
     ]);
     // Always-on lock evidence of the whole process: one row per class and part,
     // named exactly as the JSON delta fields, so a scrape and an artifact rank

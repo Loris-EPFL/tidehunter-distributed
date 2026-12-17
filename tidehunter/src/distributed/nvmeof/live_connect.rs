@@ -23,11 +23,51 @@ mod registry;
 mod sysfs;
 
 #[cfg(test)]
+pub(crate) fn resolve_namespace_fixture_for_test(
+    controller_root: PathBuf,
+    block_root: PathBuf,
+    target: LiveConnectTarget,
+    namespace_watch: NamespaceWatchFactory,
+    test_binding_file: PathBuf,
+    deadline: Instant,
+) -> io::Result<LiveNamespaceBinding> {
+    let controller = controller_root.join("nvme7");
+    let directory = File::open(&controller)?;
+    let metadata = directory.metadata()?;
+    let (expected_nsid, expected_uuid) = (target.nsid, target.uuid);
+    let resolver = LiveNamespaceResolver {
+        target,
+        host_nqn: "nqn.2026-01.test:host".into(),
+        host_id: [2; 16],
+        name: "nvme7".into(),
+        directory,
+        inode: metadata.ino(),
+        device: metadata.dev(),
+        queue: OnceLock::new(),
+        controller_root,
+        block_root,
+        udev_queue: PathBuf::from("/nonexistent-udev-queue"),
+        namespace_watch: Some(namespace_watch),
+        test_binding_file: Some(test_binding_file),
+        keep_alive_tmo: KEEP_ALIVE_TMO_SECS,
+    };
+    resolver.resolve_namespace(
+        expected_nsid,
+        expected_uuid,
+        LiveNamespaceAccess::ReadWrite,
+        deadline,
+    )
+}
+
+#[cfg(test)]
 mod tests;
 
 pub use registry::LiveConnectionRegistry;
 pub(crate) use registry::RegistryMode;
-pub(crate) use sysfs::{pin_current_thread, queue_cpus};
+pub(crate) use sysfs::{
+    NamespaceWatch, NamespaceWatchFactory, namespace_watch_degraded_total, pin_current_thread,
+    queue_cpus,
+};
 
 use registry::*;
 use sysfs::*;
@@ -482,7 +522,12 @@ pub(crate) struct LiveNamespaceResolver {
     udev_queue: PathBuf,
     /// Test-only factory for a namespace event watch; production opens the
     /// kernel kobject uevent socket.
-    namespace_watch: Option<sysfs::NamespaceWatchFactory>,
+    namespace_watch: Option<NamespaceWatchFactory>,
+    /// Test-only binding returned after the production candidate wait, so a
+    /// resolver test can exercise `resolve_namespace` without creating a
+    /// block device under `/dev`.
+    #[cfg(test)]
+    test_binding_file: Option<PathBuf>,
     /// The keep-alive the connect requested for this controller.
     keep_alive_tmo: u32,
 }
@@ -799,6 +844,8 @@ impl LiveController {
                 block_root: PathBuf::from("/sys/class/block"),
                 udev_queue: PathBuf::from("/run/udev/queue"),
                 namespace_watch: None,
+                #[cfg(test)]
+                test_binding_file: None,
                 keep_alive_tmo,
             }),
             instance,
@@ -944,12 +991,21 @@ impl LiveNamespaceResolver {
         access: LiveNamespaceAccess,
         deadline: Instant,
     ) -> io::Result<LiveNamespaceBinding> {
-        let mut watch = match &self.namespace_watch {
-            Some(factory) => factory()?,
-            None => sysfs::kernel_namespace_watch()?,
-        };
         let (path, dev) =
-            self.wait_for_namespace_disk(expected_nsid, expected_uuid, deadline, watch.as_mut())?;
+            self.wait_for_namespace_watch_and_disk(expected_nsid, expected_uuid, deadline)?;
+        #[cfg(test)]
+        if let Some(test_file) = &self.test_binding_file {
+            return Ok(LiveNamespaceBinding {
+                namespace_path: test_file.clone(),
+                transport: self.target.transport,
+                nqn: self.target.nqn.clone(),
+                uuid: expected_uuid,
+                nsid: expected_nsid,
+                bytes: self.target.bytes,
+                block_size: self.target.block_size,
+                access,
+            });
+        }
         let file = wait_for_device(
             "open namespace device",
             &path,
@@ -999,19 +1055,56 @@ impl LiveNamespaceResolver {
         Ok(binding)
     }
 
+    /// Open the namespace event watch, or enter bounded-rescan degraded mode
+    /// when the kernel cannot deliver block/NVMe uevents to this process.
+    fn open_namespace_watch(&self) -> Option<Box<dyn NamespaceWatch>> {
+        let opened = match &self.namespace_watch {
+            Some(factory) => factory(),
+            None => {
+                if !sysfs::uevents_reachable() {
+                    Err(io::Error::new(
+                        io::ErrorKind::Unsupported,
+                        "kernel uevents are not delivered to this process's network namespace",
+                    ))
+                } else {
+                    sysfs::kernel_namespace_watch()
+                }
+            }
+        };
+        match opened {
+            Ok(watch) => Some(watch),
+            Err(error) => {
+                sysfs::note_namespace_watch_degraded(&error.to_string());
+                None
+            }
+        }
+    }
+
+    fn wait_for_namespace_watch_and_disk(
+        &self,
+        expected_nsid: u32,
+        expected_uuid: [u8; 16],
+        deadline: Instant,
+    ) -> io::Result<(PathBuf, String)> {
+        let mut watch = self.open_namespace_watch();
+        self.wait_for_namespace_disk(expected_nsid, expected_uuid, deadline, watch.as_deref_mut())
+    }
+
     /// Wait for this controller's expected namespace disk and return its
     /// `/dev` path and sysfs device number. Every pass proves the pinned
     /// controller is still `live`; a vanish is the typed lost cause and fails
-    /// immediately. Between passes the kernel uevent watch blocks until a
-    /// namespace/controller event or the operation deadline, so there is no
-    /// fixed appear window.
+    /// immediately. With a kernel watch between passes it blocks until a
+    /// namespace/controller event or the operation deadline; when the watch is
+    /// unavailable it rescans with exponential backoff capped at 20 ms until
+    /// the operation deadline. There is no fixed appear window.
     fn wait_for_namespace_disk(
         &self,
         expected_nsid: u32,
         expected_uuid: [u8; 16],
         deadline: Instant,
-        watch: &mut dyn sysfs::NamespaceWatch,
+        mut watch: Option<&mut (dyn NamespaceWatch + 'static)>,
     ) -> io::Result<(PathBuf, String)> {
+        let mut backoff = Duration::from_millis(1);
         loop {
             remaining(deadline).map_err(|_| namespace_appear_timeout())?;
             // A leftover controller from a killed process can read live while
@@ -1067,7 +1160,19 @@ impl LiveNamespaceResolver {
                 }
                 return Err(error);
             }
-            watch.wait(&self.name, deadline)?;
+            match watch.as_deref_mut() {
+                Some(watch) => {
+                    watch.wait(&self.name, deadline)?;
+                    backoff = Duration::from_millis(1);
+                }
+                None => {
+                    let wait = remaining(deadline)
+                        .map_err(|_| namespace_appear_timeout())?
+                        .min(backoff);
+                    std::thread::sleep(wait);
+                    backoff = (backoff * 2).min(Duration::from_millis(20));
+                }
+            }
         }
     }
     /// Locks every visible namespace disk of this controller for teardown. A
@@ -1344,6 +1449,8 @@ impl LiveController {
                 block_root: PathBuf::from("/sys/class/block"),
                 udev_queue: PathBuf::from("/run/udev/queue"),
                 namespace_watch: None,
+                #[cfg(test)]
+                test_binding_file: None,
                 keep_alive_tmo: KEEP_ALIVE_TMO_SECS,
             }),
             instance: 0,
@@ -1390,6 +1497,8 @@ impl LiveController {
             block_root: PathBuf::from("/sys/class/block"),
             udev_queue: registry.inner.udev_queue.clone(),
             namespace_watch: None,
+            #[cfg(test)]
+            test_binding_file: None,
             keep_alive_tmo: KEEP_ALIVE_TMO_SECS,
         });
         Ok(controller)

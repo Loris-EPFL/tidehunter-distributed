@@ -388,6 +388,8 @@ fn batch_udev_settle_disconnect_skips_the_per_controller_wait() {
             block_root: PathBuf::from("/sys/class/block"),
             udev_queue: queue,
             namespace_watch: None,
+            #[cfg(test)]
+            test_binding_file: None,
             keep_alive_tmo: KEEP_ALIVE_TMO_SECS,
         }),
         instance: 0,
@@ -2732,6 +2734,8 @@ fn resolver_verify_types_a_vanished_or_replaced_controller_as_lost() {
         block_root: PathBuf::from("/sys/class/block"),
         udev_queue: temp.path().join("no-udev-queue"),
         namespace_watch: None,
+        #[cfg(test)]
+        test_binding_file: None,
         keep_alive_tmo: KEEP_ALIVE_TMO_SECS,
     };
     resolver.verify().expect("the matching controller verifies");
@@ -2816,6 +2820,8 @@ fn resolver_waits_for_a_connecting_controller_and_keeps_identity_fatal() {
         block_root: PathBuf::from("/sys/class/block"),
         udev_queue: temp.path().join("no-udev-queue"),
         namespace_watch: None,
+        #[cfg(test)]
+        test_binding_file: None,
         keep_alive_tmo: KEEP_ALIVE_TMO_SECS,
     };
     // The bounded wait ends at its own deadline and never reports a loss.
@@ -3002,6 +3008,8 @@ fn namespace_resolver_fixture(
         block_root: block_root.clone(),
         udev_queue: temp.path().join("no-udev-queue"),
         namespace_watch,
+        #[cfg(test)]
+        test_binding_file: None,
         keep_alive_tmo: KEEP_ALIVE_TMO_SECS,
     };
     (resolver, controllers, block_root)
@@ -3040,12 +3048,85 @@ fn resolver_waits_for_a_late_namespace_event_past_the_old_window() {
         events.signal();
     });
     let deadline = Instant::now() + Duration::from_secs(5);
+    let watch_ref: &mut dyn NamespaceWatch = &mut watch;
     let (path, dev) = resolver
-        .wait_for_namespace_disk(1, [1; 16], deadline, &mut watch)
+        .wait_for_namespace_disk(1, [1; 16], deadline, Some(watch_ref))
         .expect("a late namespace event resolves within the operation deadline");
     helper.join().unwrap();
     assert_eq!(path, PathBuf::from("/dev/nvme7n1"));
     assert_eq!(dev, "259:7");
+}
+
+#[test]
+fn resolver_falls_back_to_rescan_when_watch_open_fails_and_namespace_is_visible() {
+    let temp = tempdir::TempDir::new("namespace-watch-open-fails").unwrap();
+    let factory: NamespaceWatchFactory = Arc::new(|| -> io::Result<Box<dyn NamespaceWatch>> {
+        Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "kernel uevent socket is unavailable",
+        ))
+    });
+    let (mut resolver, controllers, block_root) =
+        namespace_resolver_fixture(&temp, "nvme7", Some(factory));
+    let disk = block_root.join("nvme7n1");
+    std::fs::create_dir_all(&disk).unwrap();
+    std::os::unix::fs::symlink(controllers.join("nvme7"), disk.join("device")).unwrap();
+    let uuid = "01010101-0101-0101-0101-010101010101";
+    for (attribute, value) in [
+        ("hidden", "0\n".to_owned()),
+        ("nsid", "1\n".to_owned()),
+        ("uuid", format!("{uuid}\n")),
+        ("wwid", format!("uuid.{uuid}\n")),
+        ("dev", "259:7\n".to_owned()),
+    ] {
+        std::fs::write(disk.join(attribute), value).unwrap();
+    }
+    let test_binding = temp.path().join("resolved-binding");
+    resolver.test_binding_file = Some(test_binding.clone());
+    let before = namespace_watch_degraded_total();
+    let deadline = Instant::now() + Duration::from_secs(1);
+    let binding = resolver
+        .resolve_namespace(1, [1; 16], LiveNamespaceAccess::ReadOnly, deadline)
+        .expect("a visible namespace resolves even when the uevent watch cannot open");
+    assert_eq!(
+        binding.namespace_path, test_binding,
+        "the resolver still waited for and returned the visible namespace"
+    );
+    assert!(
+        namespace_watch_degraded_total() > before,
+        "the fallback resolution increments the degraded watch metric"
+    );
+}
+
+#[test]
+fn resolver_degrades_when_watch_open_fails_and_absent_namespace_times_out() {
+    let temp = tempdir::TempDir::new("namespace-degraded-timeout").unwrap();
+    let factory: NamespaceWatchFactory = Arc::new(|| -> io::Result<Box<dyn NamespaceWatch>> {
+        Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "kernel uevent socket is unavailable",
+        ))
+    });
+    let (resolver, _controllers, _block_root) =
+        namespace_resolver_fixture(&temp, "nvme7", Some(factory));
+    let before = namespace_watch_degraded_total();
+    let deadline = Instant::now() + Duration::from_millis(100);
+    let error = resolver
+        .resolve_namespace(1, [1; 16], LiveNamespaceAccess::ReadOnly, deadline)
+        .expect_err("an absent namespace times out in degraded rescan mode");
+    assert_eq!(
+        error.kind(),
+        io::ErrorKind::TimedOut,
+        "the degraded rescan loop stays bounded by the operation deadline: {error}"
+    );
+    assert!(
+        !crate::distributed::nvmeof::live_namespace::controller_lost(&error),
+        "a degraded-watch timeout must not evict a live controller: {error}"
+    );
+    assert!(
+        namespace_watch_degraded_total() > before,
+        "the degraded resolution increments the watch metric"
+    );
 }
 
 #[test]
@@ -3092,6 +3173,12 @@ fn uevent_filter_wakes_on_namespace_and_controller_events() {
     assert!(super::sysfs::uevent_relevant(namespace_add, "nvme7"));
     let controller_remove = b"remove@/devices/virtual/nvme-fabrics/ctl/nvme7\0ACTION=remove\0SUBSYSTEM=nvme\0DEVNAME=nvme7\0";
     assert!(super::sysfs::uevent_relevant(controller_remove, "nvme7"));
+    let controller_state_change =
+        b"change@/devices/virtual/nvme-fabrics/ctl/nvme7\0ACTION=change\0SUBSYSTEM=nvme\0DEVNAME=nvme7\0";
+    assert!(super::sysfs::uevent_relevant(
+        controller_state_change,
+        "nvme7"
+    ));
     let unrelated =
         b"change@/devices/virtual/block/loop0\0ACTION=change\0SUBSYSTEM=block\0DEVNAME=loop0\0";
     assert!(
@@ -3146,6 +3233,8 @@ fn live_controller_without_expected_namespace_times_out_before_connect_deadline(
         block_root,
         udev_queue: temp.path().join("no-udev-queue"),
         namespace_watch: None,
+        #[cfg(test)]
+        test_binding_file: None,
         keep_alive_tmo: KEEP_ALIVE_TMO_SECS,
     };
     let deadline = Instant::now() + EXPECTED_TIMEOUT;
@@ -3209,6 +3298,8 @@ fn live_controller_without_expected_namespace_short_deadline_stays_timeout() {
         block_root,
         udev_queue: temp.path().join("no-udev-queue"),
         namespace_watch: None,
+        #[cfg(test)]
+        test_binding_file: None,
         keep_alive_tmo: KEEP_ALIVE_TMO_SECS,
     };
     let deadline = Instant::now() + Duration::from_millis(100);

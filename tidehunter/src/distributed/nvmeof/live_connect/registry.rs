@@ -715,6 +715,8 @@ impl LiveConnectionRegistry {
                 block_root: PathBuf::from("/sys/class/block"),
                 udev_queue: self.inner.udev_queue.clone(),
                 namespace_watch: None,
+                #[cfg(test)]
+                test_binding_file: None,
                 keep_alive_tmo: self.inner.keep_alive_tmo,
             }),
             instance: m.instance,

@@ -1,5 +1,22 @@
 use super::*;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+
+static NAMESPACE_WATCH_DEGRADED: AtomicU64 = AtomicU64::new(0);
+static NAMESPACE_WATCH_DEGRADED_LOGGED: AtomicBool = AtomicBool::new(false);
+
+pub(crate) fn namespace_watch_degraded_total() -> u64 {
+    NAMESPACE_WATCH_DEGRADED.load(Ordering::Relaxed)
+}
+
+/// Count one resolution that entered the degraded rescan mode and log the
+/// transition once per process.
+pub(super) fn note_namespace_watch_degraded(reason: &str) {
+    NAMESPACE_WATCH_DEGRADED.fetch_add(1, Ordering::Relaxed);
+    if !NAMESPACE_WATCH_DEGRADED_LOGGED.swap(true, Ordering::AcqRel) {
+        eprintln!("live namespace watch degraded to sysfs rescans: {reason}");
+    }
+}
 
 /// CPUs serving each hardware queue, in numeric queue-index order.
 /// Native multipath heads have no `mq`: use the first per-path disk in sorted
@@ -802,13 +819,59 @@ pub(super) fn namespace_visible(path: &Path) -> io::Result<bool> {
     }
 }
 /// Waits for a kernel namespace/controller uevent, bounded only by `deadline`.
-pub(super) trait NamespaceWatch {
+pub(crate) trait NamespaceWatch {
     fn wait(&mut self, controller: &str, deadline: Instant) -> io::Result<()>;
 }
 
 /// Opens one watch for the duration of a namespace resolution.
-pub(super) type NamespaceWatchFactory =
+pub(crate) type NamespaceWatchFactory =
     std::sync::Arc<dyn Fn() -> io::Result<Box<dyn NamespaceWatch>> + Send + Sync>;
+
+/// Whether the kernel can broadcast untagged block/NVMe uevents to this
+/// process. `uevent_net_init` only puts a netns in `uevent_sock_list` when the
+/// netns is owned by the initial user namespace. The socket bind itself is
+/// checked when the watch opens.
+#[cfg(target_os = "linux")]
+pub(super) fn uevents_reachable() -> bool {
+    let initial_user = std::fs::read_to_string("/proc/self/uid_map")
+        .ok()
+        .is_some_and(|map| {
+            let mut lines = map.lines().filter(|line| !line.trim().is_empty());
+            let Some(line) = lines.next() else {
+                return false;
+            };
+            if lines.next().is_some() {
+                return false;
+            }
+            let mut fields = line.split_whitespace();
+            matches!(
+                (
+                    fields.next().and_then(|v| v.parse::<u64>().ok()),
+                    fields.next().and_then(|v| v.parse::<u64>().ok()),
+                    fields.next().and_then(|v| v.parse::<u64>().ok()),
+                    fields.next(),
+                ),
+                (Some(0), Some(0), Some(count), None) if count >= u64::from(u32::MAX)
+            )
+        });
+    if !initial_user {
+        return false;
+    }
+    match (
+        std::fs::read_link("/proc/self/ns/net"),
+        std::fs::read_link("/proc/1/ns/net"),
+    ) {
+        (Ok(current), Ok(initial)) => current == initial,
+        // hidepid can hide PID 1's namespace links; the identity uid_map above
+        // still proves the initial user namespace, whose netns receives them.
+        _ => true,
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+pub(super) fn uevents_reachable() -> bool {
+    false
+}
 
 pub(super) fn namespace_appear_timeout() -> io::Error {
     io::Error::new(
@@ -900,7 +963,10 @@ impl NamespaceWatch for UeventWatch {
             if result == 0 {
                 return Err(namespace_appear_timeout());
             }
-            let mut relevant = false;
+            // POLLERR with no payload (or a dropped-message overrun) is a
+            // wake to rescan sysfs and re-verify the controller, never a fatal
+            // namespace-open error.
+            let mut relevant = descriptor.revents & libc::POLLERR != 0;
             let mut buffer = [0u8; 4096];
             loop {
                 // SAFETY: fd is live, buffer is writable for its length, and
@@ -919,6 +985,12 @@ impl NamespaceWatch for UeventWatch {
                         continue;
                     }
                     if error.kind() == io::ErrorKind::WouldBlock {
+                        break;
+                    }
+                    if error.raw_os_error() == Some(libc::ENOBUFS) {
+                        // The kernel dropped one or more uevents after queue
+                        // overflow; rescan sysfs instead of failing the open.
+                        relevant = true;
                         break;
                     }
                     return Err(with_context(
