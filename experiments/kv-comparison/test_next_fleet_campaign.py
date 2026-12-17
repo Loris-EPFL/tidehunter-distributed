@@ -127,6 +127,11 @@ class NextFleetCampaignTest(unittest.TestCase):
             spec = campaign.cloud_spec(selection)
             self.assertEqual(campaign.admit_spec(spec), campaign.fleet_cells(selection))
             self.assertGreater(spec["reservation_hours"], campaign.MAX_RESERVATION_HOURS)
+            fleet = campaign.FLEET_BY_SELECTION[selection]
+            for value_size, _ in fleet["fills"]:
+                self.assertGreaterEqual(
+                    spec["case_deadline_seconds"],
+                    campaign.modeled_case_seconds(selection, value_size))
             dry = campaign.dry_run(spec)
             self.assertFalse(dry["fits_window"])
             self.assertIn("route admits at most 6 h", dry["campaign"]["error"])
@@ -146,6 +151,10 @@ class NextFleetCampaignTest(unittest.TestCase):
         self.assertEqual([row["launchable"] for row in plan["windows"]],
                          [False, False, True, True])
         self.assertEqual(plan["first_refused_window"]["fleet"], campaign.W1)
+        text = campaign.format_plan(plan)
+        self.assertIn("NOT LAUNCHABLE fair_nextfleet_w1:", text)
+        self.assertIn("NOT LAUNCHABLE fair_nextfleet_w3:", text)
+        self.assertIn("route admits at most 6 h", text)
         base = fair_campaign.fair_budget_document()["campaign"]
         self.assertEqual((base["cap_usd"], base["watch_stop_usd"]), (900.0, 900.0))
         for selection in (campaign.W1, campaign.W3):
@@ -175,6 +184,15 @@ class NextFleetCampaignTest(unittest.TestCase):
                 spec, (), {"campaign": {**budget, "spent_usd": 823.17}}, 1000.0)
             self.assertEqual((admitted["cap_usd"], admitted["watch_stop_usd"]),
                              (1000.0, 1000.0))
+        fresh_plan = campaign.plan(spent_cents=0)
+        rows = {row["fleet"]: row for row in fresh_plan["windows"]}
+        self.assertEqual(rows[campaign.W2]["budget"]["spent_cents"], 0)
+        self.assertEqual(rows[campaign.W2N]["budget"]["spent_cents"], 3616)
+        fresh = fair_campaign.admit_window_budget(
+            campaign.cloud_spec(campaign.W2), (),
+            {"campaign": {**fair_campaign.fair_budget_document(
+                selection=campaign.W2)["campaign"], "spent_usd": 0}}, 1000.0)
+        self.assertEqual((fresh["cap_usd"], fresh["watch_stop_usd"]), (1000.0, 1000.0))
         for selection in (campaign.W1, campaign.W3):
             spec = campaign.cloud_spec(selection)
             with self.assertRaisesRegex(ValueError, "watch stop"):

@@ -428,6 +428,15 @@ def _reservation_hours(fleet):
     return hours
 
 
+def _case_deadline_seconds(selection):
+    fleet = FLEET_BY_SELECTION[selection]
+    if fleet["key"] in ("w2", "w2n"):
+        return W2_DEADLINE_SECONDS
+    modeled = max(modeled_case_seconds(selection, value_size)
+                  for value_size, _ in fleet["fills"])
+    return max(7200, math.ceil(modeled * 1.05))
+
+
 def cloud_spec(selection):
     fleet = FLEET_BY_SELECTION.get(selection)
     if fleet is None:
@@ -441,8 +450,7 @@ def cloud_spec(selection):
         "seed": 1775, "repeats": 1, "backends": [fleet["backend"]],
         "keys": 4096, "direct_control_arm": True,
         "machine_type": fleet["machine"],
-        "case_deadline_seconds": (
-            W2_DEADLINE_SECONDS if fleet["key"] in ("w2", "w2n") else 7200),
+        "case_deadline_seconds": _case_deadline_seconds(selection),
         "hard_deadline_seconds": hours * 3600,
         "export_reserve_seconds": fair_campaign.EXPORT_RESERVE_SECONDS,
         "max_extension_seconds": fair_campaign.MAX_EXTENSION_SECONDS,
@@ -623,7 +631,8 @@ def plan(*, value=None, spent_cents=0):
         window["launch_rank"] = rank
         window["launchable"] = "error" not in decision
         window["budget"] = decision
-        spent += decision["estimated_cents"]
+        if window["launchable"]:
+            spent += decision["estimated_cents"]
         planned.append(window)
     launchable = [row for row in planned if row["launchable"]]
     total_ceiling = sum(row["budget"]["ceiling_cents"] for row in planned)
@@ -672,6 +681,16 @@ def format_plan(document):
     lines = [f"next fleet plan: {document.get('harness_cases', 0)} harness cases, "
              f"{document.get('total_ceiling_usd', 0):.2f} USD ceiling"]
     for row in document.get("windows", ()):
+        if not row["launchable"]:
+            lines.append(
+                f"NOT LAUNCHABLE {row['fleet']}: "
+                f"{row['budget'].get('error')}; {row['case_count']} cases, "
+                f"{row['workloads']} rows, {row['host_hours']} host-hours, "
+                f"ceiling {row['budget'].get('ceiling_cents', 0) / 100:.2f} USD, "
+                f"estimated {row['budget'].get('estimated_cents', 0) / 100:.2f} USD")
+            for case in row.get("cases", ()):
+                lines.append("  " + case)
+            continue
         lines.append(
             f"{row['fleet']}: {row['reservation_hours']} h reservation, "
             f"{row['host_hours']} host-hours, {row['case_count']} cases, "
