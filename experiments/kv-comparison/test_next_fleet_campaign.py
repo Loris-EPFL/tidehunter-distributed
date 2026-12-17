@@ -121,11 +121,15 @@ class NextFleetCampaignTest(unittest.TestCase):
             self.assertTrue(dry["fits_window"])
             self.assertEqual(campaign.admit_spec(spec), campaign.fleet_cells(selection))
         # The measured next-fleet model prices W1 and W3 above the 6 h route
-        # ceiling, so the full three-case selections cannot be emitted as one
-        # window until they are reduced or split.
+        # ceiling: the specs stay constructible, dry_run reports the non-fit
+        # and admission refuses the window.
         for selection in (campaign.W1, campaign.W3):
-            with self.assertRaisesRegex(ValueError, "does not fit its reservation"):
-                campaign.cloud_spec(selection)
+            spec = campaign.cloud_spec(selection)
+            self.assertEqual(campaign.admit_spec(spec), campaign.fleet_cells(selection))
+            self.assertGreater(spec["reservation_hours"], campaign.MAX_RESERVATION_HOURS)
+            dry = campaign.dry_run(spec)
+            self.assertFalse(dry["fits_window"])
+            self.assertIn("route admits at most 6 h", dry["campaign"]["error"])
         self.assertEqual(prices[campaign.W2], (4, 9668, 3616))
         self.assertEqual(prices[campaign.W2N], (4, 1612, 603))
         n2 = campaign.cloud_spec(campaign.W2N)
@@ -172,8 +176,11 @@ class NextFleetCampaignTest(unittest.TestCase):
             self.assertEqual((admitted["cap_usd"], admitted["watch_stop_usd"]),
                              (1000.0, 1000.0))
         for selection in (campaign.W1, campaign.W3):
-            with self.assertRaisesRegex(ValueError, "does not fit its reservation"):
-                campaign.cloud_spec(selection)
+            spec = campaign.cloud_spec(selection)
+            with self.assertRaisesRegex(ValueError, "watch stop"):
+                fair_campaign.admit_window_budget(
+                    spec, (), {"campaign": {**fair_campaign.fair_budget_document(
+                        selection=selection)["campaign"], "spent_usd": 725.03}}, 1000.0)
 
     def test_duration_model_matches_measured_next_window(self):
         # out-next-w1w3-cec86c89 measured wall time: completed phase elapsed

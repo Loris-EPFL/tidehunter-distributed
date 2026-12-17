@@ -420,12 +420,11 @@ def _reservation_hours(fleet):
         return W2_RESERVATION_HOURS
     modeled_hours = (_modeled_seconds(fleet) + PLAN_FLEET_SECONDS) / 3600
     hours = max(MIN_RESERVATION_HOURS, math.ceil(modeled_hours * PLAN_MARGIN))
-    if hours > MAX_RESERVATION_HOURS:
-        raise ValueError(
-            f"{fleet['key']} next-fleet window does not fit its reservation "
-            f"at planning rates ({modeled_hours:.2f} modeled hours)")
     if hours + 1e-9 < modeled_hours * PLAN_MARGIN:
         raise ValueError("next-fleet reservation lost its 30% margin")
+    # Keep the spec constructible even when the corrected model exceeds the
+    # route's 6 h maximum; dry_run reports fits_window=false and admission
+    # refuses the window.
     return hours
 
 
@@ -509,7 +508,13 @@ def _window(fleet):
 
 
 def _quote(window):
-    return parallel_campaign.quote(window)
+    if window["reservation_hours"] <= MAX_RESERVATION_HOURS:
+        return parallel_campaign.quote(window)
+    _, compute, ceiling = manual_campaign.reservation_quote(
+        window["spec"], window["machine"],
+        seconds=window["reservation_hours"] * 3600)
+    return {"duration_seconds": window["reservation_hours"] * 3600,
+            "compute_cents": compute, "ceiling_cents": ceiling}
 
 
 def _estimated_cents(window, campaign):
@@ -520,6 +525,10 @@ def _estimated_cents(window, campaign):
 
 
 def _admit_window(window, *, spent_cents=0, value=None):
+    if window["reservation_hours"] > MAX_RESERVATION_HOURS:
+        raise ValueError(
+            f"next-fleet window requires {window['reservation_hours']} h; "
+            f"the route admits at most {MAX_RESERVATION_HOURS} h")
     campaign = fair_campaign.fair_budget_document(
         value, selection=window["spec"].get("selection"))["campaign"]
     ceiling = _quote(window)["ceiling_cents"]
@@ -558,6 +567,22 @@ def dry_run(spec):
     window = _window(fleet)
     quote_row = _quote(window)
     minutes = window["modeled_hours_with_overhead"] * 60
+    fits_window = (
+        window["reservation_hours"] <= MAX_RESERVATION_HOURS
+        and minutes <= window["reservation_hours"] * 60)
+    try:
+        campaign_decision = _admit_window(window, value=None)
+    except ValueError as exc:
+        campaign = fair_campaign.fair_budget_document(
+            None, selection=fleet["selection"])["campaign"]
+        estimate = _estimated_cents(window, campaign)
+        cap = int(round(campaign["cap_usd"] * 100))
+        stop = int(round(campaign["watch_stop_usd"] * 100))
+        campaign_decision = {
+            "error": str(exc), "ceiling_cents": quote_row["ceiling_cents"],
+            "spent_cents": 0, "estimated_cents": estimate,
+            "total_cents": estimate, "cap_cents": cap, "stop_cents": stop,
+            "remaining_cents": stop - estimate}
     return {
         "cells": window["workloads"], "harness_cases": len(cells),
         "ids": [cell["case_id"] for cell in cells],
@@ -569,8 +594,8 @@ def dry_run(spec):
         "ceiling_cents": quote_row["ceiling_cents"],
         "modeled_minutes": round(minutes, 1),
         "spare_minutes": round(window["reservation_hours"] * 60 - minutes, 1),
-        "fits_window": minutes <= window["reservation_hours"] * 60,
-        "campaign": _admit_window(window, value=None),
+        "fits_window": fits_window,
+        "campaign": campaign_decision,
     }
 
 
@@ -579,55 +604,22 @@ def plan(*, value=None, spent_cents=0):
     planned, spent = [], spent_cents
     for rank, key in enumerate(LAUNCH_ORDER, start=1):
         fleet = FLEET_BY_KEY[key]
+        window = _window(fleet)
         try:
-            window = _window(fleet)
+            decision = _admit_window(window, spent_cents=spent, value=value)
         except ValueError as exc:
-            modeled = _modeled_seconds(fleet)
-            modeled_hours = (modeled + PLAN_FLEET_SECONDS) / 3600
-            hours = max(MIN_RESERVATION_HOURS,
-                        math.ceil(modeled_hours * PLAN_MARGIN))
-            _, _, ceiling = manual_campaign.reservation_quote(
-                {"owner_hosts": fleet["owners"]}, fleet["machine"],
-                seconds=hours * 3600)
-            cells = fleet_cells(fleet["selection"])
-            workloads = (sum(len(cell.get("paper", {}).get("workloads", ()))
-                             for cell in cells)
-                         if fleet["key"] not in ("w2", "w2n") else 1)
-            window = {
-                "fleet": fleet["selection"], "window": fleet["window"],
-                "machine": fleet["machine"], "hosts": fleet["hosts"],
-                "owners": fleet["owners"], "native": fleet["native"],
-                "local_ssds": fleet["local_ssds"],
-                "local_ssd_gib": fleet["hosts"] * fleet["local_ssds"] * 14_000,
-                "reservation_hours": hours,
-                "cases": [cell["case_id"] for cell in cells],
-                "skip_case_ids": [], "case_count": len(cells),
-                "workloads": workloads, "host_setup": dict(fleet["host_setup"]),
-                "modeled_seconds": modeled,
-                "modeled_hours": modeled / 3600,
-                "modeled_hours_with_overhead": modeled_hours,
-                "reservation_margin": hours / modeled_hours,
-                "host_hours": fleet["hosts"] * hours, "spec": None,
-            }
-            estimate = parallel_campaign._price_cents(
-                modeled + PLAN_FLEET_SECONDS, fleet["hosts"],
-                fleet["machine"], campaign)
-            cap = int(round(campaign["cap_usd"] * 100))
-            stop = int(round(campaign["watch_stop_usd"] * 100))
+            selection_campaign = fair_campaign.fair_budget_document(
+                value, selection=fleet["selection"])["campaign"]
+            estimate = _estimated_cents(window, selection_campaign)
+            cap = int(round(selection_campaign["cap_usd"] * 100))
+            stop = int(round(selection_campaign["watch_stop_usd"] * 100))
             decision = {
-                "error": str(exc), "ceiling_cents": ceiling,
+                "error": str(exc),
+                "ceiling_cents": _quote(window)["ceiling_cents"],
                 "spent_cents": spent, "estimated_cents": estimate,
                 "total_cents": spent + estimate, "cap_cents": cap,
                 "stop_cents": stop,
                 "remaining_cents": stop - spent - estimate}
-        else:
-            try:
-                decision = _admit_window(window, spent_cents=spent, value=value)
-            except ValueError as exc:
-                decision = {"error": str(exc),
-                            "ceiling_cents": _quote(window)["ceiling_cents"],
-                            "spent_cents": spent,
-                            "estimated_cents": _estimated_cents(window, campaign)}
         window["launch_rank"] = rank
         window["launchable"] = "error" not in decision
         window["budget"] = decision
