@@ -256,9 +256,22 @@ fn pending_and_capacity_are_bounded_without_connecting() {
         matches!(pool.get_or_connect(&other, "nqn.2026-01.test:host", [2;16], LiveNamespaceAccess::ReadWrite, deadline), Err(e) if e.kind() == io::ErrorKind::WouldBlock)
     );
     assert!(matches!(pool.shutdown(deadline), Err(e) if e.kind() == io::ErrorKind::WouldBlock));
+    let mut quarantined_identity = Identity {
+        target: target.clone(),
+        host_nqn: "nqn.2026-01.test:host".into(),
+        host_id: [2; 16],
+        access: LiveNamespaceAccess::ReadWrite,
+        serving: false,
+        file: None,
+    };
+    quarantined_identity.target.nsid = 0;
+    quarantined_identity.target.uuid = [0; 16];
     pool.state.lock().unwrap().entries.insert(
         target.nqn.clone(),
-        Entry::Quarantined(QuarantineCause::Completed),
+        Entry::Quarantined {
+            cause: QuarantineCause::Completed,
+            identity: quarantined_identity,
+        },
     );
     assert!(
         matches!(pool.get_or_connect(&other, "nqn.2026-01.test:host", [2;16], LiveNamespaceAccess::ReadWrite, deadline), Err(e) if e.kind() == io::ErrorKind::WouldBlock)
@@ -280,7 +293,7 @@ fn pending_and_capacity_are_bounded_without_connecting() {
     );
     assert!(matches!(
         pool.state.lock().unwrap().entries.get(&target.nqn),
-        Some(Entry::Quarantined(_))
+        Some(Entry::Quarantined { .. })
     ));
     assert!(matches!(pool.shutdown(deadline), Err(e) if e.kind() == io::ErrorKind::WouldBlock));
     std::fs::remove_file(journal).unwrap();
@@ -453,6 +466,16 @@ fn sealed_target(nqn: &str) -> LiveConnectTarget {
     target
 }
 
+fn budget_exhausted(error: &io::Error) -> Option<&ControllerBudgetExhausted> {
+    let mut current: &(dyn std::error::Error + 'static) = error.get_ref()?;
+    loop {
+        if let Some(marker) = current.downcast_ref::<ControllerBudgetExhausted>() {
+            return Some(marker);
+        }
+        current = current.source()?;
+    }
+}
+
 fn acquire_local_sealed(
     pool: &LiveControllerPool,
     dir: &std::path::Path,
@@ -575,6 +598,20 @@ fn resource_budget_refuses_before_evicting_a_serving_controller() {
         io::ErrorKind::OutOfMemory,
         "the resource bound keeps its error class: {error}"
     );
+    let marker = budget_exhausted(&error).expect("the bound carries its typed marker");
+    assert_eq!(
+        marker.budget.max_mr, 64,
+        "the marker carries the MR bound: {marker}"
+    );
+    assert_eq!(
+        marker.budget.max_qp, 2,
+        "the marker carries the QP bound: {marker}"
+    );
+    assert_eq!(
+        marker.requested,
+        controller_resources(serving_target.geometry),
+        "the marker carries the requested geometry cost: {marker}"
+    );
     assert!(
         error.to_string().contains("bound is 64 MRs and 2 QPs"),
         "the error names the device-derived bound: {error}"
@@ -587,6 +624,115 @@ fn resource_budget_refuses_before_evicting_a_serving_controller() {
             .contains_key(&serving_target.nqn),
         "the serving controller stays cached"
     );
+    pool.shutdown(deadline).unwrap();
+}
+
+#[test]
+fn shutdown_closes_healthy_idle_controllers_despite_a_busy_entry() {
+    let dir = tempdir::TempDir::new("live-pool-shutdown-busy").unwrap();
+    let registry =
+        LiveConnectionRegistry::open(&dir.path().join("registry"), RegistryMode::Retire).unwrap();
+    let pool = LiveControllerPool::new(registry, 4, 2).unwrap();
+    let busy_target = ready_idle(&pool, dir.path(), "nqn.2026-01.test:busy-shutdown");
+    let idle_target = ready_idle(&pool, dir.path(), "nqn.2026-01.test:idle-shutdown");
+    let deadline = Instant::now() + PROGRESS_CAP;
+    let (busy, _, _) = pool
+        .acquire_shared(
+            &busy_target,
+            "nqn.2026-01.test:host",
+            [2; 16],
+            LiveNamespaceAccess::ReadWrite,
+            ControllerAdoption::Adopt {
+                owner_incarnation: None,
+            },
+            deadline,
+        )
+        .unwrap();
+    let error = pool
+        .shutdown(deadline)
+        .expect_err("the busy entry must be reported");
+    assert_eq!(
+        error.kind(),
+        io::ErrorKind::WouldBlock,
+        "the busy entry keeps its class: {error}"
+    );
+    {
+        let state = pool.state.lock().unwrap();
+        assert!(
+            state.entries.contains_key(&busy_target.nqn),
+            "the busy controller is retained for recovery"
+        );
+        assert!(
+            !state.entries.contains_key(&idle_target.nqn),
+            "the healthy idle controller is closed despite the busy entry"
+        );
+    }
+    drop(busy);
+    pool.shutdown(deadline).unwrap();
+}
+
+#[test]
+fn quarantined_entry_counts_against_the_resource_budget() {
+    let dir = tempdir::TempDir::new("live-pool-quarantine-budget").unwrap();
+    let registry =
+        LiveConnectionRegistry::open(&dir.path().join("registry"), RegistryMode::Retire).unwrap();
+    let geometry = sealed_target("nqn.2026-01.test:quarantine-budget").geometry;
+    let (mr, qp) = controller_resources(geometry);
+    let pool = LiveControllerPool::with_resource_budget(
+        registry,
+        4,
+        2,
+        Some(ControllerResourceBudget {
+            max_mr: mr,
+            max_qp: qp,
+        }),
+    )
+    .unwrap();
+    let quarantined_target = sealed_target("nqn.2026-01.test:quarantined");
+    let mut identity = Identity {
+        target: quarantined_target.clone(),
+        host_nqn: "nqn.2026-01.test:host".into(),
+        host_id: [2; 16],
+        access: LiveNamespaceAccess::ReadWrite,
+        serving: false,
+        file: None,
+    };
+    identity.target.nsid = 0;
+    identity.target.uuid = [0; 16];
+    pool.state.lock().unwrap().entries.insert(
+        quarantined_target.nqn.clone(),
+        Entry::Quarantined {
+            cause: QuarantineCause::Completed,
+            identity,
+        },
+    );
+    let fresh = sealed_target("nqn.2026-01.test:fresh-after-quarantine");
+    let deadline = Instant::now() + PROGRESS_CAP;
+    let error = match pool.acquire_shared(
+        &fresh,
+        "nqn.2026-01.test:host",
+        [2; 16],
+        LiveNamespaceAccess::ReadWrite,
+        ControllerAdoption::Adopt {
+            owner_incarnation: None,
+        },
+        deadline,
+    ) {
+        Ok(_) => panic!("a quarantined controller still consumes the device budget"),
+        Err(error) => error,
+    };
+    let marker = budget_exhausted(&error).expect("the bound is typed");
+    assert_eq!(
+        marker.used,
+        (mr, qp),
+        "the quarantined entry's resources are counted: {marker}"
+    );
+    assert_eq!(
+        marker.requested,
+        (mr, qp),
+        "the fresh controller's cost is reported: {marker}"
+    );
+    pool.state.lock().unwrap().entries.clear();
     pool.shutdown(deadline).unwrap();
 }
 
@@ -1034,7 +1180,10 @@ fn a_fresh_acquisition_clears_a_quarantined_entry_but_adopt_fails_stop() {
     assert!(
         matches!(
             pool.state.lock().unwrap().entries.get(&target.nqn),
-            Some(Entry::Quarantined(QuarantineCause::Completed))
+            Some(Entry::Quarantined {
+                cause: QuarantineCause::Completed,
+                ..
+            })
         ),
         "a completed lost connect with a remaining intent quarantines the entry"
     );
@@ -1163,7 +1312,7 @@ fn definitive_connect_rejection_resolves_absent_and_retry_succeeds() {
     assert!(
         !matches!(
             pool.state.lock().unwrap().entries.get(&target.nqn),
-            Some(Entry::Quarantined(_))
+            Some(Entry::Quarantined { .. })
         ),
         "the pool clears the entry instead of quarantining it"
     );
@@ -1248,7 +1397,10 @@ fn ambiguous_connect_rejection_stays_quarantined() {
     assert!(
         matches!(
             pool.state.lock().unwrap().entries.get(&target.nqn),
-            Some(Entry::Quarantined(QuarantineCause::Completed))
+            Some(Entry::Quarantined {
+                cause: QuarantineCause::Completed,
+                ..
+            })
         ),
         "an ambiguous rejection quarantines the entry"
     );
@@ -1327,7 +1479,10 @@ fn a_fresh_acquisition_does_not_clear_a_worker_uncertain_quarantine() {
     assert!(
         matches!(
             pool.state.lock().unwrap().entries.get(&target.nqn),
-            Some(Entry::Quarantined(QuarantineCause::WorkerUncertain))
+            Some(Entry::Quarantined {
+                cause: QuarantineCause::WorkerUncertain,
+                ..
+            })
         ),
         "a live worker quarantines the entry as uncertain, not completed"
     );

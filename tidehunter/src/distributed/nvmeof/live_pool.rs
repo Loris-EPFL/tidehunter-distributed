@@ -38,11 +38,13 @@ fn state_resource_usage(state: &State) -> (u64, u64) {
     state
         .entries
         .values()
-        .filter_map(|entry| match entry {
+        .map(|entry| match entry {
             Entry::Pending(identity)
             | Entry::Closing { identity, .. }
-            | Entry::Ready { identity, .. } => Some(controller_resources(identity.target.geometry)),
-            Entry::Quarantined(_) => None,
+            | Entry::Ready { identity, .. }
+            | Entry::Quarantined { identity, .. } => {
+                controller_resources(identity.target.geometry)
+            }
         })
         .fold((0u64, 0u64), |(mr, qp), (add_mr, add_qp)| {
             (mr.saturating_add(add_mr), qp.saturating_add(add_qp))
@@ -68,6 +70,43 @@ fn idle_non_serving_lru(state: &State) -> Option<PoolKey> {
         .map(|(_, name)| name)
 }
 
+#[derive(Debug)]
+pub(crate) struct ControllerBudgetExhausted {
+    pub(crate) geometry: LiveQueueGeometry,
+    pub(crate) used: (u64, u64),
+    pub(crate) requested: (u64, u64),
+    pub(crate) budget: ControllerResourceBudget,
+}
+
+impl std::fmt::Display for ControllerBudgetExhausted {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "live controller resource bound exhausted: adding controller geometry {io}/{poll}/{size} \
+             needs {add_mr} MRs and {add_qp} QPs; pool uses {used_mr}/{used_qp}; \
+             bound is {max_mr} MRs and {max_qp} QPs ({capacity} controllers of this geometry)",
+            io = self.geometry.io_queues,
+            poll = self.geometry.poll_queues,
+            size = self.geometry.queue_size,
+            add_mr = self.requested.0,
+            add_qp = self.requested.1,
+            used_mr = self.used.0,
+            used_qp = self.used.1,
+            max_mr = self.budget.max_mr,
+            max_qp = self.budget.max_qp,
+            capacity = self.budget.max_controllers(self.geometry),
+        )
+    }
+}
+
+impl std::error::Error for ControllerBudgetExhausted {}
+
+/// Whether `error` carries the typed pool resource-bound marker, walking the
+/// source chain so a context wrapper still classifies.
+pub(crate) fn controller_budget_exhausted(error: &io::Error) -> bool {
+    super::live_connect::error_chain_contains::<ControllerBudgetExhausted>(error)
+}
+
 fn resource_bound_error(
     budget: ControllerResourceBudget,
     used: (u64, u64),
@@ -76,21 +115,12 @@ fn resource_bound_error(
 ) -> io::Error {
     io::Error::new(
         io::ErrorKind::OutOfMemory,
-        format!(
-            "live controller resource bound exhausted: adding controller geometry {io}/{poll}/{size} \
-             needs {add_mr} MRs and {add_qp} QPs; pool uses {used_mr}/{used_qp}; \
-             bound is {max_mr} MRs and {max_qp} QPs ({capacity} controllers of this geometry)",
-            io = geometry.io_queues,
-            poll = geometry.poll_queues,
-            size = geometry.queue_size,
-            add_mr = requested.0,
-            add_qp = requested.1,
-            used_mr = used.0,
-            used_qp = used.1,
-            max_mr = budget.max_mr,
-            max_qp = budget.max_qp,
-            capacity = budget.max_controllers(geometry),
-        ),
+        ControllerBudgetExhausted {
+            geometry,
+            used,
+            requested,
+            budget,
+        },
     )
 }
 
@@ -366,7 +396,13 @@ enum QuarantineCause {
 #[allow(clippy::large_enum_variant)]
 enum Entry {
     Pending(Identity),
-    Quarantined(QuarantineCause),
+    /// A failed connect whose durable intent or late worker may still hold a
+    /// kernel controller. The identity keeps its geometry in resource
+    /// accounting until the entry is reconciled.
+    Quarantined {
+        cause: QuarantineCause,
+        identity: Identity,
+    },
     /// An idle controller whose deletion runs outside the pool lock. The entry
     /// still counts against capacity; waiters block until it is removed or, on
     /// a failed delete, restored as an unusable `Ready` entry.
@@ -719,7 +755,7 @@ impl LiveControllerPool {
                 Entry::Ready {
                     identity, lease, ..
                 } => matches(identity) && !idle(lease),
-                Entry::Quarantined(_) => false,
+                Entry::Quarantined { .. } => false,
             }) {
                 return Ok(RetirementResult::Busy);
             }
@@ -758,7 +794,7 @@ impl LiveControllerPool {
                 None => return Ok(()),
                 // A pending connect owns its entry, a closing one is already
                 // being retired, and a quarantined outcome has no controller.
-                Some(Entry::Pending(_) | Entry::Closing { .. } | Entry::Quarantined(_)) => {
+                Some(Entry::Pending(_) | Entry::Closing { .. } | Entry::Quarantined { .. }) => {
                     return Ok(());
                 }
                 Some(Entry::Ready { lease, .. }) => lease.clone(),
@@ -1253,7 +1289,7 @@ impl LiveControllerPool {
                         return Err(timeout());
                     }
                 }
-                Some(Entry::Quarantined(cause)) => {
+                Some(Entry::Quarantined { cause, .. }) => {
                     // A fresh recovery connect may clear only a completed
                     // outcome. A worker that may still run, or an unreadable
                     // registry, can hold a controller whose intent must stay
@@ -1271,23 +1307,41 @@ impl LiveControllerPool {
                     if state
                         .entries
                         .values()
-                        .filter(|e| matches!(e, Entry::Pending(_) | Entry::Quarantined(_)))
+                        .filter(|e| matches!(e, Entry::Pending(_) | Entry::Quarantined { .. }))
                         .count()
                         >= self.max_pending
                     {
                         return Err(full());
                     }
                     let requested = controller_resources(identity.target.geometry);
-                    let exceeded = resource_budget.and_then(|budget| {
-                        let used = state_resource_usage(&state);
+                    let exceeded = if let Some(budget) = resource_budget {
+                        // Kept pre-existing intents still own live kernel
+                        // controllers. Count them until this acquisition adopts
+                        // or retires the matching identity.
+                        let reserved = self.registry.adopt_reserved_resources()?;
+                        let matching = self.registry.adopt_reserved_for_identity(
+                            target,
+                            host_nqn,
+                            host_id,
+                        )?;
+                        let state_used = state_resource_usage(&state);
+                        let used = (
+                            state_used
+                                .0
+                                .saturating_add(reserved.0.saturating_sub(matching.0)),
+                            state_used
+                                .1
+                                .saturating_add(reserved.1.saturating_sub(matching.1)),
+                        );
                         (used.0.saturating_add(requested.0) > budget.max_mr
                             || used.1.saturating_add(requested.1) > budget.max_qp)
-                            .then_some(budget)
-                    });
-                    if let Some(budget) = exceeded {
+                            .then_some((budget, used))
+                    } else {
+                        None
+                    };
+                    if let Some((budget, used)) = exceeded {
                         let victim = idle_non_serving_lru(&state);
                         let Some(victim) = victim else {
-                            let used = state_resource_usage(&state);
                             return Err(resource_bound_error(
                                 budget,
                                 used,
@@ -1326,6 +1380,10 @@ impl LiveControllerPool {
                         // created, while the lock was released: decide again.
                         continue;
                     }
+                    // The pool entry now accounts for this identity's
+                    // resources; release any kept pre-existing reservation.
+                    self.registry
+                        .take_adopt_reserved_for_identity(target, host_nqn, host_id)?;
                     state.clock = state.clock.wrapping_add(1);
                     state
                         .entries
@@ -1402,7 +1460,13 @@ impl LiveControllerPool {
                         Err(_) => QuarantineCause::RegistryUnknown,
                     }
                 };
-                state.entries.insert(key, Entry::Quarantined(cause));
+                state.entries.insert(
+                    key,
+                    Entry::Quarantined {
+                        cause,
+                        identity,
+                    },
+                );
                 self.notify_changed();
                 Err(error)
             }
@@ -1476,6 +1540,30 @@ impl LiveControllerPool {
     /// distinct callers. Panics with a message if `deadline` (a hang guard, never a
     /// premise) passes first.
     #[cfg(test)]
+    pub(crate) fn entry_keys(&self) -> Vec<String> {
+        self.state
+            .lock()
+            .map(|state| state.entries.keys().cloned().collect())
+            .unwrap_or_default()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn hold_entry_lease(&self, key: &str) -> Option<Arc<LiveControllerLease>> {
+        self.state.lock().ok().and_then(|state| match state.entries.get(key) {
+            Some(Entry::Ready { lease, .. }) => Some(lease.clone()),
+            _ => None,
+        })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_closing(&self) -> bool {
+        self.state
+            .lock()
+            .map(|state| state.closing)
+            .unwrap_or(false)
+    }
+
+    #[cfg(test)]
     fn wait_parked_waiters(&self, count: u64, deadline: Instant) {
         let mut state = self.state.lock().expect("pool lock");
         while state.parked_waiters < count {
@@ -1547,7 +1635,7 @@ impl LiveControllerPool {
     fn validate_shutdown(state: &State) -> io::Result<()> {
         for entry in state.entries.values() {
             match entry {
-                Entry::Pending(_) | Entry::Quarantined(_) | Entry::Closing { .. } => {
+                Entry::Pending(_) | Entry::Quarantined { .. } | Entry::Closing { .. } => {
                     return Err(full());
                 }
                 Entry::Ready { lease, .. } if !idle(lease) => {
@@ -1568,26 +1656,29 @@ impl LiveControllerPool {
         per_controller: Option<Duration>,
         only_idle: bool,
     ) -> io::Result<()> {
-        let items = {
+        let (items, validation_error) = {
             let mut state = self
                 .state
                 .lock()
                 .map_err(|_| invalid("controller pool poisoned"))?;
-            if !only_idle {
-                Self::validate_shutdown(&state)?;
+            let validation_error = if only_idle {
+                None
+            } else {
+                Self::validate_shutdown(&state).err()
+            };
+            if validation_error.is_none() {
+                state.closing = true;
             }
-            state.closing = true;
             let keys: Vec<PoolKey> = state
                 .entries
                 .iter()
-                .filter_map(|(key, entry)| {
-                    if !only_idle
-                        || matches!(entry, Entry::Ready { lease, usable: true, .. } if idle(lease))
+                .filter_map(|(key, entry)| match entry {
+                    Entry::Ready { lease, usable, .. }
+                        if idle(lease) && (!only_idle || *usable) =>
                     {
                         Some(key.clone())
-                    } else {
-                        None
                     }
+                    _ => None,
                 })
                 .collect();
             let mut items = Vec::with_capacity(keys.len());
@@ -1595,13 +1686,22 @@ impl LiveControllerPool {
                 let controller = Self::begin_close(&mut state, &key)?;
                 items.push((key, controller));
             }
-            items
+            (items, validation_error)
         };
         if items.is_empty() {
-            if !only_idle {
-                self.registry.retire_unowned_intents()?;
-            }
-            return Ok(());
+            let retire_error = if !only_idle {
+                self.registry.retire_unowned_intents().err()
+            } else {
+                None
+            };
+            return match (validation_error, retire_error) {
+                (Some(primary), Some(secondary)) => Err(io::Error::new(
+                    primary.kind(),
+                    format!("{primary}; unowned intent retirement failed: {secondary}"),
+                )),
+                (Some(error), None) | (None, Some(error)) => Err(error),
+                (None, None) => Ok(()),
+            };
         }
         // One udev settle for the batch; the pre-delete wait is shared, so one
         // controller's event backlog cannot consume every other controller's
@@ -1696,9 +1796,13 @@ impl LiveControllerPool {
         {
             first_error = Some(error);
         }
-        match first_error {
-            Some(error) => Err(error),
-            None => Ok(()),
+        match (validation_error, first_error) {
+            (Some(primary), Some(secondary)) => Err(io::Error::new(
+                primary.kind(),
+                format!("{primary}; {secondary}"),
+            )),
+            (Some(error), None) | (None, Some(error)) => Err(error),
+            (None, None) => Ok(()),
         }
     }
 
@@ -1744,7 +1848,7 @@ impl Drop for LiveControllerPool {
         if state.entries.values().any(|entry| match entry {
             Entry::Pending(_) => true,
             // Nothing can open I/O on a controller whose delete was started.
-            Entry::Quarantined(_) | Entry::Closing { .. } => false,
+            Entry::Quarantined { .. } | Entry::Closing { .. } => false,
             Entry::Ready { lease, .. } => !idle(lease),
         }) {
             std::process::abort();

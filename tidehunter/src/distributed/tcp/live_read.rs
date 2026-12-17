@@ -2405,6 +2405,12 @@ impl LiveReadCache {
                         Ok(Opened::Retry)
                     }
                     ConnectError::PoolFull(error) => Err(pool_deadline(error)),
+                    ConnectError::BudgetExhausted(error) => {
+                        // The pool's RDMA resource bound is a capacity
+                        // condition, not a broken subsystem: report it without
+                        // poisoning the subsystem.
+                        Err(TcpError::with_kind(error.kind(), error.to_string()))
+                    }
                     ConnectError::Failed(error) => {
                         if !matches!(
                             error.kind(),
@@ -2804,6 +2810,12 @@ impl LiveReadCache {
                     // The connect budget is spent with the pool still full: a
                     // deadline, not a broken subsystem.
                     ConnectError::PoolFull(error) => Err(pool_deadline(error)),
+                    ConnectError::BudgetExhausted(error) => {
+                        // The pool's RDMA resource bound is a capacity
+                        // condition, not a broken subsystem: report it without
+                        // poisoning the subsystem.
+                        Err(TcpError::with_kind(error.kind(), error.to_string()))
+                    }
                     ConnectError::Failed(error) => {
                         // A connect that hit its deadline is retried inside the
                         // call; caching it would fail-stop the authority on the

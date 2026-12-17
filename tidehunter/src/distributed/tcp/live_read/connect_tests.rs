@@ -114,3 +114,39 @@ fn a_spent_pool_budget_is_a_timeout() {
         "a full pool at its connect deadline is a timeout: {error}"
     );
 }
+
+#[test]
+fn a_pool_resource_bound_is_a_distinct_connect_class() {
+    use crate::distributed::nvmeof::live_pool::{
+        ControllerBudgetExhausted, ControllerResourceBudget, controller_budget_exhausted,
+    };
+    let geometry = crate::distributed::nvmeof::LiveQueueGeometry {
+        io_queues: 1,
+        queue_size: 32,
+        poll_queues: 0,
+    };
+    let error = std::io::Error::new(
+        std::io::ErrorKind::OutOfMemory,
+        ControllerBudgetExhausted {
+            geometry,
+            used: (64, 2),
+            requested: (64, 2),
+            budget: ControllerResourceBudget {
+                max_mr: 64,
+                max_qp: 2,
+            },
+        },
+    );
+    let ConnectError::BudgetExhausted(bound) = failed_io(error) else {
+        panic!("a pool resource bound must not be a generic failed setup");
+    };
+    assert_eq!(
+        bound.kind(),
+        std::io::ErrorKind::OutOfMemory,
+        "the bound keeps its error class: {bound}"
+    );
+    assert!(
+        controller_budget_exhausted(&bound),
+        "the bound keeps its typed marker: {bound}"
+    );
+}

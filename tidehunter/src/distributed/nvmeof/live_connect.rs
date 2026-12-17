@@ -356,7 +356,7 @@ impl std::error::Error for DefinitiveFabricsRejection {
     }
 }
 
-fn error_chain_contains<T: 'static + std::error::Error>(error: &io::Error) -> bool {
+pub(crate) fn error_chain_contains<T: 'static + std::error::Error>(error: &io::Error) -> bool {
     let Some(cause) = error.get_ref() else {
         return false;
     };

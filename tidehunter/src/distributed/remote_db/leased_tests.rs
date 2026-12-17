@@ -1077,6 +1077,164 @@ fn leased_database_shutdown_detaches_failed_skip_without_waking_idle_worker() {
     }
 }
 
+#[test]
+fn leased_database_shutdown_drain_failure_closes_healthy_idle_controllers() {
+    use super::pipeline_tests::{Fixture as DatabaseFixture, LIVE_HOST_NQN};
+    use crate::distributed::nvmeof::live_connect::{ControllerAdoption, LiveConnectTarget};
+    use crate::distributed::nvmeof::live_namespace::LiveNamespaceAccess;
+    use crate::distributed::nvmeof::NvmeofTransport;
+    use crate::key_shape::KeyType;
+    let fixture = DatabaseFixture::new_with_root(
+        tempdir::TempDir::new("leased-drain-idle").unwrap(),
+        1,
+        4096,
+        KeyShape::new_single(4, 1, KeyType::uniform(1)),
+        8,
+        |config| {
+            config.storage.batch_limits.max_operations = 8;
+            config.storage.batch_limits.max_encoded_bytes = 8192;
+            config.storage.group_limits.max_encoded_bytes = 16376;
+            config.storage.fragment_bytes = 16384;
+            config.storage.wal_file_bytes = 32768;
+            config.storage.max_reference_metadata_bytes = 64 * 1024 * 1024;
+            config.timeout = Duration::from_secs(5);
+            config.max_admitted_batches = 16;
+            config.max_pending_batches = 16;
+            config.max_pending_bytes = 4 * 1024 * 1024;
+            config.owner_append_occupancy = 1;
+            config.read_cache_bytes = 0;
+            config.read_memory_allowance_bytes = 64 * 1024 * 1024;
+            config.read_lanes = Some(1);
+            config.max_pending_reads = 4;
+            config.max_pending_read_bytes = 128 * 1024;
+            config.live_nvme.leased_write_window = Some(1);
+            config.live_nvme.leased_flush_min_frame_bytes = 0;
+            config.live_nvme.max_inflight_requests = 4;
+            config.live_nvme.max_inflight_bytes = 128 * 1024;
+            config.live_nvme.connect_timeout_ms = 1000;
+            config.live_nvme.io_timeout_ms = 1000;
+        },
+        |_| {},
+    );
+    let database = fixture.open();
+    let client = database.core.clients[0].client.clone();
+    client.lock().leased_test_coalesce_every_frame();
+    let operation = fixture.operation(0, 0);
+    database
+        .write_batch(
+            operation,
+            vec![Mutation::Put {
+                keyspace: KeySpace(0),
+                key: b"key1"[..].into(),
+                value: vec![0; 32].into(),
+            }],
+        )
+        .unwrap();
+    let metrics = database.core.live_metrics.as_ref().unwrap().clone();
+    let deadline = Instant::now() + PROGRESS_CAP;
+    loop {
+        if metrics.snapshot().counts.adoption_async_exchanges == 1
+            && !client.lock().leased_adoption_pending()
+        {
+            break;
+        }
+        assert!(Instant::now() < deadline);
+        thread::sleep(Duration::from_millis(1));
+    }
+    let pool = database.core.live_pool.as_ref().expect("live pool");
+    let busy_key = pool
+        .entry_keys()
+        .into_iter()
+        .next()
+        .expect("the writer's controller is cached");
+    let busy_lease = pool
+        .hold_entry_lease(&busy_key)
+        .expect("the writer's controller lease is cached");
+    let healthy_target = LiveConnectTarget {
+        nqn: "nqn.2026-01.test:healthy-idle".into(),
+        uuid: [9; 16],
+        nsid: 1,
+        bytes: 4096,
+        block_size: 4096,
+        address: "127.0.0.1".into(),
+        service: 4420,
+        transport: NvmeofTransport::Tcp,
+        geometry: Default::default(),
+    };
+    let healthy_path = fixture.temp.path().join("healthy-wal");
+    std::fs::File::create(&healthy_path)
+        .unwrap()
+        .set_len(4096)
+        .unwrap();
+    pool.register_local_target(
+        &healthy_target,
+        LiveNamespaceAccess::ReadOnly,
+        healthy_path,
+    )
+    .unwrap();
+    let (healthy_lease, _, _) = pool
+        .acquire_file(
+            &healthy_target,
+            LIVE_HOST_NQN,
+            [1; 16],
+            LiveNamespaceAccess::ReadOnly,
+            ControllerAdoption::Adopt {
+                owner_incarnation: None,
+            },
+            deadline,
+            (0, 1, 0),
+        )
+        .unwrap();
+    drop(healthy_lease);
+    assert!(
+        pool.entry_keys().contains(&healthy_target.nqn),
+        "the healthy idle controller is cached before shutdown"
+    );
+    let (entered, draining) = mpsc::sync_channel(1);
+    let (release, resume) = mpsc::sync_channel(1);
+    {
+        let mut client = client.lock();
+        client.leased_test_fail_write(-libc::EIO);
+        client.leased_test_pause_drain(entered, resume);
+    }
+    database.core.test_hooks.lock().skip_shutdown_checkpoint = true;
+    database.core.reads.poison();
+    thread::scope(|scope| {
+        let shutdown = scope.spawn(|| {
+            database
+                .core
+                .shutdown_with(|_| panic!("a failed close must not seal"))
+        });
+        draining.recv_timeout(PROGRESS_CAP).unwrap();
+        let mut guard = client
+            .try_lock_for(Duration::from_secs(1))
+            .expect("shutdown drain must release the client mutex");
+        assert!(guard.take_failed_live_writer().is_none());
+        guard.close_live_writer(&mut Vec::new(), None).unwrap();
+        drop(guard);
+        release.send(()).unwrap();
+        let error = shutdown.join().unwrap().unwrap_err();
+        assert!(
+            error.to_string().contains("live writer drain failed"),
+            "{error}"
+        );
+    });
+    let keys_after = pool.entry_keys();
+    assert!(
+        !keys_after.contains(&healthy_target.nqn),
+        "the healthy idle controller is closed despite the failed writer drain"
+    );
+    assert!(
+        keys_after.contains(&busy_key),
+        "the failed writer's controller is retained for recovery"
+    );
+    assert!(
+        pool.is_closing(),
+        "the drain-failed shutdown closes the pool to new acquisitions"
+    );
+    drop(busy_lease);
+}
+
 /// Local-file io_uring profile, not a hardware NVMe-oF measurement.
 #[test]
 #[ignore = "allocates a 10 GiB WAL file; requires at least 11 GiB free"]

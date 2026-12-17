@@ -503,7 +503,9 @@ pub fn main() {
         }
         if print_report {
             report!(report, "Writing report file");
-            fs::write("report.txt", &report.lines).unwrap();
+            if let Err(error) = fs::write("report.txt", &report.lines) {
+                eprintln!("report.txt: {error}");
+            }
         }
         if let Err(error) = result {
             eprintln!("{error}");
@@ -570,13 +572,28 @@ pub fn main() {
         && let Some(digest_dir) = &stress.parameters.digest_dir
     {
         if stress.parameters.mixed_duration_secs != 0 {
-            panic!("--digest-dir requires --mixed-duration-secs 0");
+            run_failure = Some("--digest-dir requires --mixed-duration-secs 0".to_owned());
+        } else {
+            if let Err(error) =
+                run_digest(&stress.storage, &stress.parameters, digest_dir, &mut report)
+            {
+                run_failure = Some(error);
+            }
+            if let Some(failure) = stress.storage.failure() {
+                run_failure = Some(failure);
+            }
         }
-        run_digest(&stress.storage, &stress.parameters, digest_dir, &mut report);
-        run_failure = stress.storage.failure();
     }
     {
-        let storage_len = fs_extra::dir::get_size(&path).unwrap();
+        let storage_len = match fs_extra::dir::get_size(&path) {
+            Ok(len) => len,
+            Err(error) => {
+                if run_failure.is_none() {
+                    run_failure = Some(format!("storage size {}: {error}", path.display()));
+                }
+                0
+            }
+        };
         report!(
             report,
             "Storage used {:.1} Gb",
@@ -674,29 +691,40 @@ pub fn main() {
     }
     if print_report {
         report!(report, "Writing report file");
-        fs::write("report.txt", &report.lines).unwrap();
+        if let Err(error) = fs::write("report.txt", &report.lines)
+            && run_failure.is_none()
+        {
+            run_failure = Some(format!("report.txt: {error}"));
+        }
     }
     if !stress.parameters.tldr.is_empty() {
-        let mut file = OpenOptions::new()
-            .append(true)
-            .create(true)
-            .open("tldr.txt")
-            .unwrap();
-        let start_time = start_time
-            .duration_since(SystemTime::UNIX_EPOCH)
-            .unwrap()
-            .as_millis();
-        let end_time = SystemTime::now();
-        let end_time = end_time
-            .duration_since(SystemTime::UNIX_EPOCH)
-            .unwrap()
-            .as_millis();
-        writeln!(
-            file,
-            "{: <15}|{: <15}|{: <24}|{: <8}|{: <8}",
-            start_time, end_time, stress.parameters.tldr, write_sec, ops_sec
-        )
-        .unwrap();
+        let write_tldr = || -> Result<(), String> {
+            let mut file = OpenOptions::new()
+                .append(true)
+                .create(true)
+                .open("tldr.txt")
+                .map_err(|error| format!("tldr.txt: {error}"))?;
+            let start_time = start_time
+                .duration_since(SystemTime::UNIX_EPOCH)
+                .map_err(|error| format!("start time: {error}"))?
+                .as_millis();
+            let end_time = SystemTime::now()
+                .duration_since(SystemTime::UNIX_EPOCH)
+                .map_err(|error| format!("end time: {error}"))?
+                .as_millis();
+            writeln!(
+                file,
+                "{: <15}|{: <15}|{: <24}|{: <8}|{: <8}",
+                start_time, end_time, stress.parameters.tldr, write_sec, ops_sec
+            )
+            .map_err(|error| format!("tldr.txt: {error}"))?;
+            Ok(())
+        };
+        if let Err(error) = write_tldr()
+            && run_failure.is_none()
+        {
+            run_failure = Some(error);
+        }
     }
     // Graceful close at a known point: the run never exits unclean after a
     // workload. A latched operation failure is reported only after all worker
@@ -899,7 +927,7 @@ fn run_digest(
     params: &StressClientParameters,
     digest_dir: &str,
     report: &mut Report,
-) {
+) -> Result<(), String> {
     let total_keys = (params.writes as u64).saturating_mul(params.write_threads as u64);
     // Missing keys beyond the fill: probes whose answers must be absent on
     // both backends.
@@ -947,24 +975,21 @@ fn run_digest(
         .map(|byte| format!("{byte:02x}"))
         .collect();
     let directory = std::path::Path::new(digest_dir);
-    if let Err(error) = fs::create_dir_all(directory) {
-        eprintln!("digest directory {digest_dir}: {error}");
-        std::process::exit(1);
-    }
+    fs::create_dir_all(directory)
+        .map_err(|error| format!("digest directory {digest_dir}: {error}"))?;
     for (name, bytes) in [
         ("digest-answers.bin", answers.as_slice()),
         ("digest.sha256", hex.as_bytes()),
     ] {
-        if let Err(error) = fs::write(directory.join(name), bytes) {
-            eprintln!("digest {name}: {error}");
-            std::process::exit(1);
-        }
+        fs::write(directory.join(name), bytes)
+            .map_err(|error| format!("digest {name}: {error}"))?;
     }
     report!(
         report,
         "DIGEST: queries={queries} answers_bytes={} sha256={hex}",
         answers.len()
     );
+    Ok(())
 }
 
 /// Args for the byte-counting relocation filter (R2-D6).
@@ -1118,10 +1143,22 @@ impl Stress {
         let latency = latency.drain();
         let percentiles = latency
             .percentiles(&[50., 90., 99., 99.9, 99.99, 99.999])
-            .unwrap()
-            .unwrap();
-        let p = |i: usize| percentiles.get(i).unwrap().1.range();
-        let p_upper = |i: usize| *percentiles.get(i).unwrap().1.range().end();
+            .ok()
+            .flatten();
+        let p = |i: usize| {
+            percentiles
+                .as_ref()
+                .and_then(|percentiles| percentiles.get(i))
+                .map(|(_, range)| range.range())
+                .unwrap_or(0..=0)
+        };
+        let p_upper = |i: usize| {
+            percentiles
+                .as_ref()
+                .and_then(|percentiles| percentiles.get(i))
+                .map(|(_, range)| *range.range().end())
+                .unwrap_or(0)
+        };
         // The mean is the exact closed-loop in-flight source: Little's law
         // states in-flight = ops/s x mean latency. Each thread adds its exact
         // microsecond sum at the record site; the log-linear histogram buckets

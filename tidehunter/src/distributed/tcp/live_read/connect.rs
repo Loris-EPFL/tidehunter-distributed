@@ -15,6 +15,9 @@ use std::time::{Duration, Instant};
 pub(super) enum ConnectError {
     /// The controller pool has no free slot; may clear soon.
     PoolFull(io::Error),
+    /// The pool's RDMA resource bound refused the controller before any
+    /// fabrics connect. A capacity condition, not a broken subsystem.
+    BudgetExhausted(io::Error),
     Failed(TcpError),
 }
 
@@ -29,6 +32,8 @@ pub(super) fn failed(error: impl std::fmt::Display) -> ConnectError {
 pub(super) fn failed_io(error: io::Error) -> ConnectError {
     if error.kind() == io::ErrorKind::TimedOut {
         ConnectError::Failed(TcpError::with_kind(error.kind(), error.to_string()))
+    } else if crate::distributed::nvmeof::live_pool::controller_budget_exhausted(&error) {
+        ConnectError::BudgetExhausted(error)
     } else if is_transient_fabrics_rejection(&error) {
         ConnectError::Failed(TcpError::connect_rejected(error.to_string()))
     } else {

@@ -1897,6 +1897,123 @@ fn adopt_budget_bounds_kept_intents_and_clean_close_retires_unowned_intents() {
 }
 
 #[test]
+fn kept_adopt_intents_count_against_the_pool_budget_before_a_fresh_connect() {
+    use crate::distributed::nvmeof::live_pool::{
+        ControllerResourceBudget, LiveControllerPool, controller_budget_exhausted,
+        controller_resources,
+    };
+    let temp = tempdir::TempDir::new("adopt-budget-fresh").unwrap();
+    let (registry, root) = adoption_registry(temp.path());
+    let kept_target = adoption_target("nqn.2026-01.test:kept-budget", 1);
+    let controller_dir = fixture_controller(
+        &root,
+        1,
+        &kept_target,
+        ADOPT_HOST,
+        ADOPT_HOST_ID,
+        "live",
+        kept_target.geometry,
+    );
+    let intent_path = registry.seed_intent(&adoption_intent(&kept_target)).unwrap();
+    let (mr, qp) = controller_resources(kept_target.geometry);
+    let budget = ControllerResourceBudget {
+        max_mr: mr,
+        max_qp: qp,
+    };
+    let pool = LiveControllerPool::with_resource_budget(registry.clone(), 4, 2, Some(budget))
+        .expect("pool with the device budget");
+    assert!(intent_path.exists(), "the kept intent stays durable");
+    assert!(controller_dir.exists(), "the kept controller stays live");
+    let fresh = adoption_target("nqn.2026-01.test:fresh-budget", 1);
+    let deadline = Instant::now() + PROGRESS_CAP;
+    let error = match pool.acquire_shared(
+        &fresh,
+        ADOPT_HOST,
+        ADOPT_HOST_ID,
+        LiveNamespaceAccess::ReadWrite,
+        ControllerAdoption::Adopt {
+            owner_incarnation: None,
+        },
+        deadline,
+    ) {
+        Ok(_) => panic!("a fresh connect must not exceed the device budget"),
+        Err(error) => error,
+    };
+    assert!(
+        controller_budget_exhausted(&error),
+        "the bound is typed before touching fabrics: {error}"
+    );
+    assert_eq!(error.kind(), io::ErrorKind::OutOfMemory);
+    assert!(
+        !registry.has_intent(&fresh.nqn, ADOPT_HOST).unwrap(),
+        "the bound refuses before publishing a fresh intent"
+    );
+    let remover = remove_controller_when_deleted(controller_dir.clone());
+    registry.retire_unowned_intents().unwrap();
+    remover.join().unwrap();
+    assert!(!intent_path.exists(), "clean close retires the kept intent");
+    pool.shutdown(deadline).unwrap();
+}
+
+#[test]
+fn clean_close_preserves_own_and_adopted_intents() {
+    let temp = tempdir::TempDir::new("adopt-preserve").unwrap();
+    let (registry, root) = adoption_registry(temp.path());
+    let unowned_target = adoption_target("nqn.2026-01.test:unowned-preserve", 1);
+    let unowned_controller = fixture_controller(
+        &root,
+        1,
+        &unowned_target,
+        ADOPT_HOST,
+        ADOPT_HOST_ID,
+        "live",
+        unowned_target.geometry,
+    );
+    let unowned_intent = registry.seed_intent(&adoption_intent(&unowned_target)).unwrap();
+    let own_target = adoption_target("nqn.2026-01.test:own-preserve", 1);
+    let own_intent = registry.reserve(&adoption_intent(&own_target)).unwrap();
+    let adopted_target = adoption_target("nqn.2026-01.test:adopted-preserve", 1);
+    let adopted_controller = fixture_controller(
+        &root,
+        2,
+        &adopted_target,
+        ADOPT_HOST,
+        ADOPT_HOST_ID,
+        "live",
+        adopted_target.geometry,
+    );
+    let adopted_intent = registry.seed_intent(&adoption_intent(&adopted_target)).unwrap();
+    let deadline = Instant::now() + PROGRESS_CAP;
+    let mut controller = registry
+        .try_adopt_controller(&adopted_target, ADOPT_HOST, ADOPT_HOST_ID, deadline)
+        .unwrap()
+        .expect("the pre-existing controller is adoptable");
+    let remover = remove_controller_when_deleted(unowned_controller.clone());
+    registry.retire_unowned_intents().unwrap();
+    remover.join().unwrap();
+    assert!(
+        !unowned_intent.exists() && !unowned_controller.exists(),
+        "clean close retires the unowned pre-existing intent and controller"
+    );
+    assert!(
+        own_intent.exists(),
+        "clean close preserves an intent this process published"
+    );
+    assert!(
+        adopted_intent.exists() && adopted_controller.exists(),
+        "clean close preserves an intent this process adopted"
+    );
+    let remover = remove_controller_when_deleted(adopted_controller.clone());
+    controller.disconnect(deadline).unwrap();
+    remover.join().unwrap();
+    assert!(
+        !adopted_intent.exists(),
+        "disconnect removes the adopted intent"
+    );
+    registry.remove_intent(&own_intent).unwrap();
+}
+
+#[test]
 fn adopt_reuses_the_live_controller_and_keeps_its_intent() {
     let temp = tempdir::TempDir::new("adopt-live").unwrap();
     let (registry, root) = adoption_registry(temp.path());

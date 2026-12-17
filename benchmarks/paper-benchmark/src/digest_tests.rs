@@ -72,7 +72,8 @@ fn digest_hex(storage: &Arc<dyn Storage>, params: &StressClientParameters) -> St
         params,
         dir.path().to_str().expect("utf-8 path"),
         &mut report,
-    );
+    )
+    .expect("digest written");
     fs::read_to_string(dir.path().join("digest.sha256")).expect("digest written")
 }
 
