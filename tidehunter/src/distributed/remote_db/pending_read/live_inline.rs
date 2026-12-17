@@ -70,33 +70,11 @@ impl ReadService {
                     "live_inline_fallback_busy",
                 );
             }
-            if let Some(work) = self.state.lane_work.get(node)
-                && !lanes.is_empty()
-            {
-                let max_inline = lanes
-                    .len()
-                    .saturating_mul(self.state.max_inline_reads_per_lane);
-                let inline_load: usize = lanes
-                    .iter()
-                    .map(|lane| lane.scheduling.inline_count())
-                    .sum();
-                let lane_work_active = lanes.iter().any(|lane| lane.scheduling.has_lane_work());
-                let high = max_inline != 0
-                    && inline_load.saturating_mul(4) >= max_inline.saturating_mul(3);
-                if high {
-                    work.lane_bias.store(true, Ordering::Release);
-                } else if work.lane_bias.load(Ordering::Acquire)
-                    && !lane_work_active
-                    && inline_load == 0
-                {
-                    work.lane_bias.store(false, Ordering::Release);
-                }
-                if work.lane_bias.load(Ordering::Acquire) && (high || lane_work_active) {
-                    return fallback(
-                        |d| &d.live_inline_fallback_busy,
-                        "live_inline_fallback_busy",
-                    );
-                }
+            if owner_routes_lane(&lanes, self.state.max_inline_reads_per_lane) {
+                return fallback(
+                    |d| &d.live_inline_fallback_busy,
+                    "live_inline_fallback_busy",
+                );
             }
         }
         let Some(registry) = self.state.flights.get(node) else {
@@ -117,7 +95,7 @@ impl ReadService {
             );
         };
         let mut claimed = FlightSlotClaim::new(&self.state, node, slot);
-        let (lane, reservation, lane_credit, admission, inline_count, owner_saturated) = {
+        let (lane, reservation, lane_credit, admission, inline_count) = {
             // Acquire: pair with close/poison and admission-pause publication.
             if self.failed() || self.state.stopped.load(Ordering::Acquire) {
                 return Err(LocalDbError::new("read authority is poisoned or closed"));
@@ -152,14 +130,6 @@ impl ReadService {
             // Relaxed: round robin is only a fairness hint, not ownership.
             let next = self.next[node].load(Ordering::Relaxed);
             let limit = self.state.max_inline_reads_per_lane;
-            let max_inline = lanes.len().saturating_mul(limit);
-            let inline_load: usize = lanes
-                .iter()
-                .map(|lane| lane.scheduling.inline_count())
-                .sum::<usize>()
-                .saturating_add(1);
-            let owner_saturated =
-                max_inline != 0 && inline_load.saturating_mul(4) >= max_inline.saturating_mul(3);
             let mut selected = None;
             // First try lanes whose ring token is free; if none is free,
             // select a capacity-admitted lane as before and let the real
@@ -237,14 +207,7 @@ impl ReadService {
             if self.failed() || self.state.stopped.load(Ordering::Acquire) {
                 return Err(LocalDbError::new("read authority is poisoned or closed"));
             }
-            (
-                lane,
-                reservation,
-                lane_credit,
-                admission,
-                inline_count,
-                owner_saturated,
-            )
+            (lane, reservation, lane_credit, admission, inline_count)
         };
         // Re-check under the registry: a control turn can start between the
         // selection above and this lock, and waiting for it here would hold
@@ -255,7 +218,7 @@ impl ReadService {
                 "live_inline_fallback_busy",
             );
         }
-        let saturated = owner_saturated || inline_count >= self.state.max_inline_reads_per_lane;
+        let saturated = inline_count >= self.state.max_inline_reads_per_lane;
         let inline_count = inline_count as u64;
         for diagnostics in [
             &self.state.diagnostics,

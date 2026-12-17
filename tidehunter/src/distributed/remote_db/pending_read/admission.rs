@@ -44,11 +44,10 @@ use super::*;
 mod test_support;
 
 /// Width of the request field in the packed global word. The byte field takes
-/// the remaining bits, so concurrent wait-free overshoots cannot carry from
-/// the byte charge into the request count: the configured byte cap is at most
-/// 256 MiB and practical concurrent additions stay far below the 1 TiB byte
-/// field. The flight-slot metadata bound keeps the request count far below
-/// the 16M request field.
+/// the remaining bits; the configured byte cap is at most 256 MiB and
+/// practical concurrent additions stay far below the 1 TiB byte field. The
+/// flight-slot metadata bound keeps the request count far below the 16M
+/// request field.
 const REQUEST_BITS: u32 = 24;
 const REQUEST_MASK: u64 = (1 << REQUEST_BITS) - 1;
 pub(super) const REQUEST_LIMIT: usize = REQUEST_MASK as usize;
@@ -84,9 +83,9 @@ impl<T> std::ops::Deref for CacheLine<T> {
 /// bytes.
 pub(super) struct Admission {
     /// Reserved request count in the low 24 bits and byte charge in the high
-    /// 40 bits. One `fetch_add` reserves the pair, checks both limits, and
-    /// rolls it back with one `fetch_sub` when either limit is reached; the
-    /// release is one `fetch_sub`, so both limits share one read-modify-write.
+    /// 40 bits. One compare-and-exchange loop reserves the pair only when both
+    /// limits fit; the release is one `fetch_sub`, so both limits share one
+    /// read-modify-write and an uncommitted charge is never visible.
     retained: CacheLine<AtomicU64>,
     /// Byte charge held per owner, indexed by the owner's node index. A
     /// reservation without an owner never touches these.
@@ -168,40 +167,55 @@ impl Admission {
         if requests > request_limit || bytes > byte_limit {
             return Err(ReserveRefusal::Global);
         }
-        // One fetch_add reserves both global limits. It is the larger shared
-        // step, so a refused reservation holds no owner charge to roll back.
+        let current = self.retained.load(Ordering::SeqCst);
+        let global_requests = Self::packed_requests(current).checked_add(requests);
+        let global_bytes = Self::packed_bytes(current).checked_add(bytes);
+        if global_requests.is_none_or(|next| next > request_limit)
+            || global_bytes.is_none_or(|next| next > byte_limit)
+        {
+            return Err(ReserveRefusal::Global);
+        }
+        let owner_counter = match owner {
+            Some(owner) => match self.owner_bytes.get(owner) {
+                Some(counter) => Some(counter),
+                None => return Err(ReserveRefusal::Global),
+            },
+            None => None,
+        };
+        let share = max_bytes / self.owner_bytes.len();
+        if let Some(counter) = owner_counter {
+            let current = counter.load(Ordering::Acquire);
+            if current != 0 && current.checked_add(bytes).is_none_or(|next| next > share) {
+                return Err(ReserveRefusal::Owner);
+            }
+        }
+        // One compare-exchange reserves both global limits only when both
+        // committed limits fit, so a refused reservation holds no owner charge
+        // to roll back and no transient charge can refuse another caller.
         if !self.reserve_pair(requests, bytes, request_limit, byte_limit) {
             return Err(ReserveRefusal::Global);
         }
-        if let Some(owner) = owner {
-            let Some(counter) = self.owner_bytes.get(owner) else {
-                // Cannot occur: `owners` is the endpoint count and a node
-                // index comes from the endpoint lookup. Refuse rather than
-                // index, because a panic here would take down a caller with
-                // live credits.
-                let _ = self.release_pair(requests, bytes);
-                return Err(ReserveRefusal::Global);
-            };
-            if !add_owner(counter, bytes, max_bytes / self.owner_bytes.len()) {
-                // Return the global reservation without a wake. This request
-                // published no availability, so no waiter made progress.
-                let _ = self.release_pair(requests, bytes);
-                return Err(ReserveRefusal::Owner);
-            }
+        if let Some(counter) = owner_counter
+            && !add_owner(counter, bytes, share)
+        {
+            // The global charge was committed even though this owner was
+            // refused; publish its release so a caller refused against it
+            // retries instead of parking on an unchanged generation.
+            let _ = self.release_pair(requests, bytes);
+            self.note_progress();
+            return Err(ReserveRefusal::Owner);
         }
         Ok(())
     }
 
-    /// Add a request count and a byte charge to the packed word with one
-    /// wait-free `fetch_add`, checking both limits and rolling back with
-    /// `fetch_sub` when either is reached.
+    /// Add a request count and a byte charge to the packed word with a
+    /// compare-and-exchange loop that only commits a pair inside both limits.
     ///
     /// `SeqCst`: the test-only admission pause sets `admission_paused` and
     /// then reads the word; one side of that handshake must observe the other,
     /// and only a total order over the flag and the word gives that on every
-    /// architecture. The transient overshoot is immediately rolled back, so
-    /// another thread can observe it only while deciding whether the same
-    /// limit is reached; no committed reservation exceeds either limit.
+    /// architecture. A refused closure runs against a committed word, so its
+    /// refusal never depends on another caller's temporary charge.
     fn reserve_pair(
         &self,
         requests: usize,
@@ -213,15 +227,17 @@ impl Admission {
             return true;
         }
         let delta = Self::packed(requests, bytes);
-        let previous = self.retained.fetch_add(delta, Ordering::SeqCst);
-        let next_requests = Self::packed_requests(previous).checked_add(requests);
-        let next_bytes = Self::packed_bytes(previous).checked_add(bytes);
-        let fits = next_requests.is_some_and(|next| next <= request_limit)
-            && next_bytes.is_some_and(|next| next <= byte_limit);
-        if !fits {
-            self.retained.fetch_sub(delta, Ordering::SeqCst);
-        }
-        fits
+        self.retained
+            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |current| {
+                let next_requests = Self::packed_requests(current).checked_add(requests)?;
+                let next_bytes = Self::packed_bytes(current).checked_add(bytes)?;
+                if next_requests <= request_limit && next_bytes <= byte_limit {
+                    current.checked_add(delta)
+                } else {
+                    None
+                }
+            })
+            .is_ok()
     }
 
     /// Release a request count and a byte charge from the packed word in one
@@ -380,6 +396,10 @@ impl Drop for Reservation {
         {
             self.state
                 .fail_accounting_drift("read admission credit refunded below zero");
+        } else {
+            // The pair was visible to concurrent checkers while it was held;
+            // publish its release before any refused caller can park.
+            self.state.note_admission_progress();
         }
     }
 }
@@ -412,23 +432,21 @@ fn subtract(counter: &AtomicUsize, amount: usize) -> bool {
 ///
 /// An owner that holds nothing may take up to the whole remaining global
 /// budget (the progress rule), because the global reservation already checked
-/// that budget. An owner that holds bytes is limited to its share. The add is
-/// one wait-free `fetch_add`; an overshoot is rolled back with `fetch_sub`.
+/// that budget. An owner that holds bytes is limited to its share. The
+/// compare-and-exchange commits only a fitting charge, so no owner refusal
+/// depends on an uncommitted charge.
 fn add_owner(counter: &AtomicUsize, amount: usize, share: usize) -> bool {
     if amount == 0 {
         return true;
     }
     // SeqCst: the owner counter takes part in the same admission handshake as
     // the global pair, so a pause that reads the counters observes it.
-    let previous = counter.fetch_add(amount, Ordering::SeqCst);
-    let limit = if previous == 0 { usize::MAX } else { share };
-    let fits = previous
-        .checked_add(amount)
-        .is_some_and(|next| next <= limit);
-    if !fits {
-        counter.fetch_sub(amount, Ordering::SeqCst);
-    }
-    fits
+    counter
+        .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |current| {
+            let limit = if current == 0 { usize::MAX } else { share };
+            current.checked_add(amount).filter(|next| *next <= limit)
+        })
+        .is_ok()
 }
 
 impl State {

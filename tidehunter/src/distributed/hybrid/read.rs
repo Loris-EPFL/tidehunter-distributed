@@ -427,7 +427,10 @@ impl ValueReader {
                     .ok_or_else(|| LocalDbError::new("inline member read returned no value"));
             }
             match self.lanes.submit_member_before(node, position, deadline) {
-                Ok(request) => return request.finish_member(),
+                Ok(request) => {
+                    drop(lane_priority.take());
+                    return request.finish_member();
+                }
                 Err(error) if lane_inline_refusal(&error) => {
                     // A peer's inline flight holds this lane. Publish lane-work
                     // priority, then wait event-driven until a lane retires its
@@ -685,7 +688,7 @@ impl ValueReader {
         // The batch owns the single absolute deadline of this call, so a
         // dispatch wave, an admission park and a member retry all share it.
         let deadline = batch.deadline();
-        let mut lane_priority: Option<LaneWorkPriority> = None;
+        let mut lane_priority: Option<(usize, LaneWorkPriority)> = None;
         while !batch.complete() {
             let generation = self.lanes.admission_generation();
             match batch.dispatch(&self.lanes) {
@@ -693,19 +696,25 @@ impl ValueReader {
                     if batch.is_idle() {
                         if let Some(node) = batch.take_lane_inline_refusal() {
                             // A peer's inline flight held this owner's lane.
-                            // Publish lane-work priority and wait event-driven
-                            // until a lane retires its inline flight or the
-                            // page deadline expires; no fixed retry slice.
-                            if lane_priority.is_none() {
-                                lane_priority = self.lanes.lane_work_priority(node);
+                            // Rebuild priority when the refused owner changes:
+                            // its predicate belongs to that owner's lane.
+                            if !matches!(
+                                lane_priority.as_ref(),
+                                Some((owner, _)) if *owner == node
+                            ) {
+                                lane_priority = self
+                                    .lanes
+                                    .lane_work_priority(node)
+                                    .map(|priority| (node, priority));
                             }
-                            let Some(priority) = lane_priority.as_mut() else {
+                            let Some((_, priority)) = lane_priority.as_mut() else {
                                 return Err(deadline_error("remote read deadline expired"));
                             };
                             if !self.lanes.wait_lane_work_ready(node, priority, deadline) {
                                 return Err(deadline_error("remote read deadline expired"));
                             }
                         } else {
+                            lane_priority = None;
                             self.lanes.wait_admission(generation, Some(deadline))?;
                         }
                     } else {

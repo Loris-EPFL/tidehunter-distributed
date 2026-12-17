@@ -756,29 +756,36 @@ fn flight_slots_are_not_divided_across_owners() {
 /// Concurrent reservations of a free budget all succeed: contention alone is
 /// never a refusal, and the limit is reached only when the committed credits
 /// actually fill it.
+///
+/// 128 contending callers exceed the 64-attempt bound of the old
+/// compare-exchange loop, so that implementation could refuse a free budget
+/// and fail this test.
 #[test]
 fn contention_never_refuses_a_free_admission_budget() {
-    const THREADS: usize = 32;
+    const THREADS: usize = 128;
+    const ROUNDS: usize = 4;
     let state = State::for_test(1, THREADS);
-    let barrier = Barrier::new(THREADS);
-    let admitted = AtomicUsize::new(0);
-    std::thread::scope(|scope| {
-        for _ in 0..THREADS {
-            scope.spawn(|| {
-                barrier.wait();
-                let reservation = state
-                    .reserve(1, 4096, THREADS, THREADS * 4096)
-                    .expect("a free request budget admits every concurrent caller");
-                admitted.fetch_add(1, Ordering::Relaxed);
-                drop(reservation);
-            });
-        }
-    });
-    assert_eq!(
-        admitted.load(Ordering::Relaxed),
-        THREADS,
-        "every caller admitted exactly once"
-    );
+    for _ in 0..ROUNDS {
+        let barrier = Barrier::new(THREADS);
+        let admitted = AtomicUsize::new(0);
+        std::thread::scope(|scope| {
+            for _ in 0..THREADS {
+                scope.spawn(|| {
+                    barrier.wait();
+                    let reservation = state
+                        .reserve(1, 4096, THREADS, THREADS * 4096)
+                        .expect("a free request budget admits every concurrent caller");
+                    admitted.fetch_add(1, Ordering::Relaxed);
+                    drop(reservation);
+                });
+            }
+        });
+        assert_eq!(
+            admitted.load(Ordering::Relaxed),
+            THREADS,
+            "every caller admitted exactly once"
+        );
+    }
     assert_eq!(state.retained_requests(), 0, "all credits were released");
 
     // While the single request credit is held, every contender is refused;
@@ -850,6 +857,30 @@ fn a_release_before_registration_is_not_lost() {
         "the reader leaves the wait unregistered"
     );
     assert_eq!(state.retained_bytes(), 0, "the release returned every byte");
+}
+
+/// An uncommitted reservation that is refused after its charge was taken
+/// publishes its release, so a concurrent checker cannot park on an unchanged
+/// generation.
+#[test]
+fn a_refused_reservation_release_advances_the_generation() {
+    let state = State::for_test(1, 4);
+    let observed = state.admission_generation();
+    let reservation = state
+        .reserve(1, 4096, 4, 4 * 4096)
+        .expect("a free budget reserves one credit");
+    assert_eq!(state.retained_bytes(), 4096);
+    drop(reservation);
+    assert_ne!(
+        state.admission_generation(),
+        observed,
+        "refusing the uncommitted reservation advanced the generation"
+    );
+    assert_eq!(
+        (state.retained_requests(), state.retained_bytes()),
+        (0, 0),
+        "the refused reservation returned both packed fields"
+    );
 }
 
 /// The packed word keeps both limits: a full request budget refuses a

@@ -1032,13 +1032,16 @@ fn try_submit_inline_batch(
     let Some(lane_set) = service.lanes.get(node) else {
         return Err(LocalDbError::new("read reactor stopped"));
     };
-    let lane_count = lock_metrics::rwlock_read(LockClass::ReadLanes, lane_set).len();
-    if lane_count == 0 {
-        return Ok(None);
-    }
+    let limit = service.state.max_inline_reads_per_lane;
+    let lane_count = {
+        let lanes = lock_metrics::rwlock_read(LockClass::ReadLanes, lane_set);
+        if lanes.is_empty() || owner_routes_lane(&lanes, limit) {
+            return Ok(None);
+        }
+        lanes.len()
+    };
     // Relaxed: fairness hint, as in lane selection.
     let start = service.next[node].load(Ordering::Relaxed);
-    let limit = service.state.max_inline_reads_per_lane;
     for offset in 0..lane_count {
         let lane = {
             let guard = lock_metrics::rwlock_read(LockClass::ReadLanes, lane_set);
@@ -1461,6 +1464,14 @@ impl State {
         self.notify_batches();
         self.wake_inline_flights();
         self.wake_all_admission_waiters();
+        self.wake_lane_work();
+    }
+    /// Wake lane-work waiters with the poison/stop predicate changed.
+    fn wake_lane_work(&self) {
+        for wait in &self.lane_work {
+            let _gate = wait.gate.lock();
+            wait.changed.notify_all();
+        }
     }
     /// Wake every registered inline flight. Bounded by the fixed slot array.
     fn wake_inline_flights(&self) {
@@ -1555,16 +1566,12 @@ enum LaneWork {
 struct LaneWorkWait {
     gate: parking_lot::Mutex<()>,
     changed: parking_lot::Condvar,
-    /// High occupancy switched this owner's reads to the batched lane route.
-    /// It clears only when no lane work or inline flight remains.
-    lane_bias: AtomicBool,
 }
 impl LaneWorkWait {
     fn new() -> Self {
         Self {
             gate: parking_lot::Mutex::new(()),
             changed: parking_lot::Condvar::new(),
-            lane_bias: AtomicBool::new(false),
         }
     }
 
@@ -1586,6 +1593,24 @@ impl LaneWorkWait {
             let _ = self.changed.wait_until(&mut gate, deadline);
         }
     }
+}
+
+/// Whether this owner's current inline occupancy routes new admissions to the
+/// batched lane route. Derived at each admission; no state is latched, so
+/// occupancy below the threshold returns to the inline route immediately.
+fn owner_routes_lane(lanes: &[Lane], max_inline_reads_per_lane: usize) -> bool {
+    if lanes.is_empty() {
+        return false;
+    }
+    let max_inline = lanes.len().saturating_mul(max_inline_reads_per_lane);
+    if max_inline == 0 {
+        return false;
+    }
+    let inline_load: usize = lanes
+        .iter()
+        .map(|lane| lane.scheduling.inline_count())
+        .sum();
+    inline_load.saturating_mul(4) >= max_inline.saturating_mul(3)
 }
 
 /// Priority held by a lane-work caller while it waits for inline flights to
@@ -1781,11 +1806,6 @@ impl LaneScheduling {
     /// SeqCst variant used by the lane-work wait predicate handshake.
     fn has_inline_ordered(&self) -> bool {
         self.state.load(Ordering::SeqCst) & Self::INLINE_MASK != 0
-    }
-
-    /// Whether a lane-worker request currently owns this lane's admission.
-    fn has_lane_work(&self) -> bool {
-        self.state.load(Ordering::Acquire) & !(Self::INLINE_MASK | Self::CLOSED) != 0
     }
 
     /// Inline flights currently admitted on this lane, including the caller's
@@ -2106,6 +2126,10 @@ struct Lane {
     /// returned cache wakes them so they can decline instead of waiting for a
     /// token it will keep.
     driver_waiters: Arc<AtomicUsize>,
+    /// Test-only count of entries into the driver-token park. A decline on a
+    /// foreign owner must never increment this.
+    #[cfg(test)]
+    driver_park_count: Arc<AtomicUsize>,
     /// True while an inline caller owns the ring token. Inline waiters park
     /// while a peer inline turn holds it; a worker or control owner makes them
     /// decline at once.
@@ -2436,6 +2460,8 @@ impl<'a> CacheOwner<'a> {
                 lock_metrics::contended(LockClass::ReadRing);
                 waited = true;
             }
+            #[cfg(test)]
+            lane.driver_park_count.fetch_add(1, Ordering::Relaxed);
             lane.driver_waiters.fetch_add(1, Ordering::SeqCst);
             let _ = lane.driver_changed.wait_until(&mut slot, deadline);
             lane.driver_waiters.fetch_sub(1, Ordering::SeqCst);
@@ -3326,6 +3352,8 @@ impl ReadService {
                     driver,
                     driver_changed,
                     driver_waiters: Arc::new(AtomicUsize::new(0)),
+                    #[cfg(test)]
+                    driver_park_count: Arc::new(AtomicUsize::new(0)),
                     inline_owner: Arc::new(AtomicBool::new(false)),
                     control_turn,
                     inbox,
@@ -3610,6 +3638,7 @@ impl ReadService {
         self.state.notify_batches();
         self.state.wake_inline_flights();
         self.notify_admission();
+        self.state.wake_lane_work();
         // A lane keeps its inbox sender alive (the worker holds its lane), so
         // its channel never disconnects. One wake per lane makes an idle
         // worker recheck `stopped` at once instead of after its grant-release
@@ -3695,11 +3724,7 @@ impl ReadService {
         if lanes.is_empty() {
             return None;
         }
-        let biased = self
-            .state
-            .lane_work
-            .get(node)
-            .is_some_and(|work| work.lane_bias.load(Ordering::Acquire));
+        let biased = owner_routes_lane(&lanes, self.state.max_inline_reads_per_lane);
         let limit = if biased {
             self.state.lane_bias_limit.min(lanes.len())
         } else {
@@ -3728,11 +3753,7 @@ impl ReadService {
         if !priority.scheduling.is_open() {
             let replacement = {
                 let lanes = lock_metrics::rwlock_read(LockClass::ReadLanes, lanes);
-                let biased = self
-                    .state
-                    .lane_work
-                    .get(node)
-                    .is_some_and(|work| work.lane_bias.load(Ordering::Acquire));
+                let biased = owner_routes_lane(&lanes, self.state.max_inline_reads_per_lane);
                 let limit = if biased {
                     self.state.lane_bias_limit.min(lanes.len())
                 } else {
@@ -3954,11 +3975,7 @@ impl ReadService {
             // work but ask their caller to hand progress back to the actor.
             // Relaxed: round robin is only a fairness hint, not ownership.
             let next = self.next[node].fetch_add(1, Ordering::Relaxed);
-            let biased = self
-                .state
-                .lane_work
-                .get(node)
-                .is_some_and(|work| work.lane_bias.load(Ordering::Acquire));
+            let biased = owner_routes_lane(&lane_guard, self.state.max_inline_reads_per_lane);
             let lane_count = if biased {
                 self.state.lane_bias_limit.min(lane_guard.len())
             } else {
