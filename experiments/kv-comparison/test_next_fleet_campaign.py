@@ -62,6 +62,16 @@ class NextFleetCampaignTest(unittest.TestCase):
                              w["name"].endswith(("-interrupt", "-polled"))
                              or "-lanes" in w["name"])])
 
+    def test_host_setup_min_free_is_owner_only(self):
+        w1 = campaign.cloud_spec(campaign.W1)["host_setup"]
+        self.assertEqual(w1["owner_min_free_bytes"], 1024**3)
+        self.assertIsNone(w1["coordinator_min_free_bytes"])
+        self.assertIsNone(w1["twin_min_free_bytes"])
+        for selection in (campaign.W3, campaign.W2N):
+            setup = campaign.cloud_spec(selection)["host_setup"]
+            self.assertIsNone(setup.get("owner_min_free_bytes"))
+            self.assertIsNone(setup.get("twin_min_free_bytes"))
+
     def test_job_settings_and_pricing(self):
         for job in campaign.fleet_cells(campaign.W1):
             self.assertEqual(job["frame_packing"], "pack")

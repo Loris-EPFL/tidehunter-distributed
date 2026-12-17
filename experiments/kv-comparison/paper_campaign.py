@@ -990,6 +990,55 @@ def _scrape_metrics(db_label):
     return {"writes": writes, "reads": reads}
 
 
+# Exact kernel OOM-killer patterns. A bare "oom" substring also matches
+# "headroom", so the token is bounded and the kernel's named forms are listed.
+KERNEL_OOM_RE = re.compile(
+    r"(?<![A-Za-z0-9])oom(?:[-_](?:killer|reaper))?(?![A-Za-z0-9])"
+    r"|out of memory|killed process",
+    re.IGNORECASE)
+
+
+def _kernel_oom_lines(lines):
+    """The last kernel OOM-killer lines, never a substring like headroom."""
+    return [line for line in lines if KERNEL_OOM_RE.search(line)][-10:]
+
+
+def _nvme_alloc_tail(lines):
+    """The last nvme/alloc/OOM kernel lines, keeping rdma queue-failure text."""
+    return [line for line in lines
+            if re.search(r"nvme|alloc", line) or KERNEL_OOM_RE.search(line)][-20:]
+
+
+def _owner_kernel_queues(owners):
+    """Compact per-owner memory/queue evidence from one row's samples."""
+    rows = []
+    for owner_index, sample in enumerate(owners):
+        if not isinstance(sample, dict) or "error" in sample:
+            error = (sample.get("error") if isinstance(sample, dict)
+                     else "owner sample unavailable")
+            rows.append({"owner_index": owner_index, "error": error})
+            continue
+        resources = sample.get("rdma_resource_counts")
+        qps_by_device = None
+        qps = None
+        if isinstance(resources, dict):
+            qps_by_device = {
+                device: counts.get("qp")
+                for device, counts in resources.items()
+                if isinstance(counts, dict) and type(counts.get("qp")) is int}
+            qps = sum(qps_by_device.values()) if qps_by_device else None
+        rows.append({
+            "owner_index": owner_index,
+            "min_free_kbytes": sample.get("min_free_kbytes"),
+            "nr_hugepages": sample.get("nr_hugepages"),
+            "controllers": sample.get("nvmet_subsystems"),
+            "port_controllers": sample.get("nvmet_port_subsystems"),
+            "qps": qps,
+            "qps_by_device": qps_by_device,
+        })
+    return rows
+
+
 FABRICS_RELEASE_SECONDS = 60
 
 
@@ -1732,6 +1781,7 @@ def run_phase(controller, job, paper, argv, log_path, api, *, deadline,
             "paper phase deadline reached; preserving cleanup reserve")
     clean = status == 0 and "BENCHMARK_END" in output
     fabrics_release_seconds, fabrics_leaked = None, []
+    owner_queues = []
     if is_dist:
         clean = clean and "DISTRIBUTED_CLOSE_OK" in output
         if (directory / "lifecycle-errors.txt").exists():
@@ -1750,16 +1800,17 @@ def run_phase(controller, job, paper, argv, log_path, api, *, deadline,
                         case=job["case_id"], timeout=30))
                 except Exception as exc:
                     owners.append({"error": repr(exc)[:256]})
+            owner_queues = _owner_kernel_queues(owners)
             dmesg = subprocess.run(["dmesg"], capture_output=True, text=True,
                                    timeout=10).stdout.splitlines()
             coordinator = {
                 "meminfo_kib": _meminfo_kib(("MemFree", "MemAvailable", "Cached", "Slab",
                                              "SUnreclaim", "PageTables", "Percpu")),
                 "buddyinfo": Path("/proc/buddyinfo").read_text(),
-                "dmesg_nvme_tail": [line for line in dmesg
-                                    if re.search(r"nvme|alloc|oom", line)][-20:]}
+                "dmesg_nvme_tail": _nvme_alloc_tail(dmesg)}
             (directory / "owners-after.json").write_text(
-                json.dumps({"coordinator": coordinator, "owners": owners}))
+                json.dumps({"coordinator": coordinator, "owners": owners,
+                            "owner_kernel_queues": owner_queues}))
     parsed = _parse_report(output)
     raw = _parse_raw(output)
     if raw is not None:
@@ -1936,8 +1987,7 @@ def run_phase(controller, job, paper, argv, log_path, api, *, deadline,
     kernel_oom = []
     if status != 0:
         dmesg = subprocess.run(["dmesg"], capture_output=True, text=True, timeout=10).stdout
-        kernel_oom = [line for line in dmesg.splitlines()
-                      if re.search(r"oom|out of memory|killed process", line, re.IGNORECASE)][-10:]
+        kernel_oom = _kernel_oom_lines(dmesg.splitlines())
     result = {"argv": argv, "exit_status": status, "clean_exit": clean,
               "elapsed_seconds": time.monotonic() - started,
               "cpu_seconds": cpu_seconds, "thread_cpu": thread_cpu,
@@ -1948,6 +1998,7 @@ def run_phase(controller, job, paper, argv, log_path, api, *, deadline,
               "cpu_utilisation_basis": cpu_basis,
               "rate_series_path": "phase-rate.jsonl",
               "owner_anon_samples": anon_samples,
+              "owner_kernel_queues": owner_queues,
               "memory_before_kib": memory_before,
               "client_peak_rss_anon_kib": peak_rss_anon_kib,
               "kernel_oom": kernel_oom,
@@ -2867,6 +2918,7 @@ def _paper_phase_rows(result, spec, job):
                 phase_view, read_fraction, write_bytes),
             "read_ahead_kb": phase.get("read_ahead_kb"),
             "read_ahead_kb_by_host": phase.get("read_ahead_kb_by_host"),
+            "owner_kernel_queues": phase.get("owner_kernel_queues"),
             "write_batch_size": phase.get("write_batch_size"),
             "read_batch_size": phase.get("read_batch_size"),
             "calls_per_second": (phase.get("calls_per_second")

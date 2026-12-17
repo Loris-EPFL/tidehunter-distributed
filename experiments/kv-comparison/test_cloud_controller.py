@@ -1265,6 +1265,7 @@ class OwnerCountTests(unittest.TestCase):
                     controller.guest_operation(config, request, clients_fixture(config))
 
     def test_host_setup_records_host_state_and_validates_its_request(self):
+        # Request-only and apply receipts both record the role floor and pages.
         config = config_fixture()
         with tempfile.TemporaryDirectory() as tmp:
             config["fleet"]["data_root"] = tmp
@@ -1297,16 +1298,69 @@ class OwnerCountTests(unittest.TestCase):
                 reserved_record = controller.guest_operation(
                     config, reserved, clients_fixture(config))
                 self.assertEqual(reserved_record["process_reserve_bytes"], 1024)
+                floored = {**request, "min_free_bytes": 1024}
+                floored_record = controller.guest_operation(
+                    config, floored, clients_fixture(config))
+                self.assertEqual(floored_record["min_free_bytes"], 1024)
                 for bad in ({**request, "apply": "yes"}, {**request, "dirty_bytes": 0},
                             {**request, "dirty_background_bytes": -1},
                             {**request, "page_cache_bytes": -5},
                             {**request, "process_reserve_bytes": -1},
+                            {**request, "min_free_bytes": -1},
+                            {**request, "min_free_bytes": True},
                             {**request, "read_ahead_kb": -1},
                             {**request, "read_ahead_kb": True},
                             {**request, "read_ahead_kb": "0"},
                             {**request, "read_ahead_kb": None}):
                     with self.assertRaisesRegex(controller.SafetyError, "host_setup values"):
                         controller.guest_operation(config, bad, clients_fixture(config))
+
+    def test_guest_host_setup_applies_min_free_kbytes_with_readback(self):
+        for apply in (False, True):
+            with self.subTest(apply=apply), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                config = config_fixture()
+                config["fleet"]["data_root"] = str(root)
+                request = {"index": 0, "action": "host_setup", "apply": apply,
+                           "dirty_bytes": 2147483648,
+                           "dirty_background_bytes": 536870912,
+                           "page_cache_bytes": None, "min_free_bytes": 2048 * 1024}
+                original_write = Path.write_text
+                original_read = Path.read_text
+                written = {}
+
+                def write(path, data, *args, **kwargs):
+                    if str(path) == "/proc/sys/vm/min_free_kbytes":
+                        written["value"] = str(data)
+                    if str(path).startswith("/proc/"):
+                        target = root / Path(str(path).lstrip("/"))
+                        target.parent.mkdir(parents=True, exist_ok=True)
+                        return original_write(target, data, *args, **kwargs)
+                    return original_write(path, data, *args, **kwargs)
+
+                def read(path, *args, **kwargs):
+                    if str(path) == "/proc/sys/vm/min_free_kbytes" and "value" in written:
+                        return written["value"]
+                    return original_read(path, *args, **kwargs)
+
+                with patch.object(controller, "verify_local_identity", return_value={}), \
+                        patch.object(controller, "guarded",
+                                     side_effect=lambda path, *a, **k: Path(path)), \
+                        patch.object(Path, "write_text", write), \
+                        patch.object(Path, "read_text", read):
+                    record = controller.guest_operation(
+                        config, request, clients_fixture(config))
+                self.assertEqual(record["min_free_bytes"], 2048 * 1024)
+                if apply:
+                    self.assertEqual(written["value"], "2048")
+                    self.assertEqual(record["min_free_kbytes"], 2048)
+                    self.assertIn("vm_after", record)
+                else:
+                    self.assertNotIn("value", written)
+                    self.assertNotIn("vm_after", record)
+                self.assertIn("nr_hugepages", record)
+                setup = json.loads((root / "host-setup.json").read_text())
+                self.assertEqual(setup["min_free_bytes"], 2048 * 1024)
 
     def _fake_block_sysfs(self, root, kind):
         data = root / "tidehunter"
@@ -1573,6 +1627,32 @@ class OwnerCountTests(unittest.TestCase):
                 controller.host_setup_process_reserve(
                     {"owner_process_reserve_bytes": bad}, False, 0)
 
+    def test_host_setup_min_free_selects_the_role_and_sizes_hugepages(self):
+        floors = {"owner_min_free_bytes": 11,
+                  "coordinator_min_free_bytes": None,
+                  "twin_min_free_bytes": 22}
+        self.assertEqual(controller.host_setup_min_free(floors, False, -1), 0)
+        self.assertEqual(controller.host_setup_min_free(floors, False, 0), 11)
+        self.assertEqual(controller.host_setup_min_free(floors, True, -1), 22)
+        self.assertEqual(controller.host_setup_min_free({}, False, 0), 0)
+        for bad in (-1, 1.5, True):
+            with self.subTest(bad=bad), self.assertRaises(controller.SafetyError):
+                controller.host_setup_min_free(
+                    {"owner_min_free_bytes": bad}, False, 0)
+        gib = 1024**3
+        mem_total = 125_178_604 * 1024
+        hugepage = 2 * 1024**2
+        cache, anon, floor = 16 * gib, 177_889_280, 1 * gib
+        without = controller.host_setup_pages(mem_total, hugepage, cache, anon)
+        with_floor = controller.host_setup_pages(
+            mem_total, hugepage, cache, anon, floor)
+        self.assertEqual(without - with_floor, floor // hugepage)
+        normal = mem_total - with_floor * hugepage
+        target = cache + anon + controller.HOST_SETUP_RESERVE_BYTES + floor
+        self.assertGreaterEqual(normal, target)
+        self.assertLess(normal - target, hugepage)
+        self.assertEqual(with_floor, 50_285)
+
     def test_host_setup_cap_allows_none_and_rejects_bad_values(self):
         # A missing key and an explicit None both mean unlimited.
         self.assertIsNone(controller.host_setup_cap({}, False, -1))
@@ -1598,6 +1678,29 @@ class OwnerCountTests(unittest.TestCase):
         self.assertEqual(result["pid"], os.getpid())
         self.assertGreater(result["rss_anon_bytes"], 0)
         self.assertIn("MemTotal", result["meminfo"])
+
+    def test_owner_anon_sample_keeps_rdma_queue_failure_tail(self):
+        config = config_fixture()
+        request = {"index": 0, "action": "owner_anon_sample", "case_id": "w4case"}
+        lines = [
+            "nvmet_rdma: failed to create_qp ret= -12",
+            "nvmet_rdma_alloc_queue: creating RDMA queue failed (-12)",
+            "page allocation failure: order:7, mode:0xcc0(GFP_KERNEL)",
+            "nvmet_rdma: queue headroom check passed",
+            "unrelated driver headroom message",
+        ]
+        with patch.object(controller, "verify_local_identity", return_value={}), \
+                patch.object(controller, "guarded", side_effect=lambda path, *a, **k: Path(path)), \
+                patch.object(controller, "unit_name", return_value="kvcloud-test-storage-0"), \
+                patch.object(controller, "unit_status", return_value={"MainPID": str(os.getpid())}), \
+                patch.object(controller, "command", return_value="\n".join(lines)):
+            result = controller.guest_operation(config, request, clients_fixture(config))
+        self.assertIn(lines[0], result["dmesg_nvme_tail"])
+        self.assertIn(lines[1], result["dmesg_nvme_tail"])
+        self.assertIn(lines[2], result["dmesg_nvme_tail"])
+        self.assertIn(lines[3], result["dmesg_nvme_tail"])
+        self.assertNotIn(lines[4], result["dmesg_nvme_tail"])
+        self.assertEqual(result["kernel_oom"], [])
 
     def test_owner_anon_sample_rejects_bad_requests(self):
         config = config_fixture()

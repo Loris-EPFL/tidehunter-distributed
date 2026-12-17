@@ -1088,6 +1088,60 @@ class ReopenProbeTest(unittest.TestCase):
         self.assertEqual(result["fills"][0]["reopen_seconds_after_rate"], 1.5)
 
 
+class KernelOomAndOwnerQueueTests(unittest.TestCase):
+    def test_kernel_oom_filter_ignores_headroom_and_matches_oom_killer(self):
+        lines = [
+            "nvmet_rdma: headroom available for queue allocation",
+            "vm.min_free_kbytes headroom check passed",
+            "Out of memory: Killed process 4242 (paper-benchmark)",
+            "oom-killer: invoked oom-killer",
+            "oom_reaper: reaped process 4242",
+            "Memory cgroup out of memory: Killed process 99 (worker)",
+            "zoom: unrelated driver message",
+        ]
+        matched = paper_campaign._kernel_oom_lines(lines)
+        self.assertEqual(matched, lines[2:6])
+
+    def test_nvme_alloc_tail_keeps_queue_failure_and_headroom_is_not_oom(self):
+        lines = [
+            "nvmet_rdma: failed to create_qp ret= -12",
+            "nvmet_rdma_alloc_queue: creating RDMA queue failed (-12)",
+            "page allocation failure: order:7, mode:0xcc0(GFP_KERNEL)",
+            "nvmet_rdma: queue headroom check passed",
+            "unrelated driver headroom message",
+        ]
+        tail = paper_campaign._nvme_alloc_tail(lines)
+        self.assertIn(lines[0], tail)
+        self.assertIn(lines[1], tail)
+        self.assertIn(lines[2], tail)
+        self.assertIn(lines[3], tail)
+        self.assertNotIn(lines[4], tail)
+        self.assertEqual(paper_campaign._kernel_oom_lines(lines), [])
+
+    def test_owner_kernel_queues_summarises_per_owner_evidence(self):
+        owners = [
+            {"min_free_kbytes": 1048576, "nr_hugepages": 50285,
+             "nvmet_subsystems": 3, "nvmet_port_subsystems": 3,
+             "rdma_resource_counts": {
+                 "irdma0": {"mr": 12, "qp": 15, "cq": 15, "pd": 1}}},
+            {"min_free_kbytes": 1048576, "nr_hugepages": 50285,
+             "nvmet_subsystems": 2, "nvmet_port_subsystems": 2,
+             "rdma_resource_counts": None},
+            {"error": "owner sample unavailable"},
+        ]
+        rows = paper_campaign._owner_kernel_queues(owners)
+        self.assertEqual(rows[0]["owner_index"], 0)
+        self.assertEqual(rows[0]["min_free_kbytes"], 1048576)
+        self.assertEqual(rows[0]["nr_hugepages"], 50285)
+        self.assertEqual(rows[0]["controllers"], 3)
+        self.assertEqual(rows[0]["qps"], 15)
+        self.assertEqual(rows[0]["qps_by_device"], {"irdma0": 15})
+        self.assertEqual(rows[1]["controllers"], 2)
+        self.assertIsNone(rows[1]["qps"])
+        self.assertEqual(rows[2]["owner_index"], 2)
+        self.assertEqual(rows[2]["error"], "owner sample unavailable")
+
+
 class RunPhaseBracketTest(unittest.TestCase):
     """Measured-phase device counters exclude open/replay and close."""
 

@@ -229,30 +229,42 @@ class SelectedBackendRuntimeTests(unittest.TestCase):
             self.assertEqual(controller['fleet']['client_memory_mib'], expected)
             self.assertEqual(controller['fleet']['server_memory_mib'], expected)
         # Reservation math with the wide host's measured MemTotal and 2 MiB
-        # hugepages: normal memory left is cache + measured process reserve + 4 GiB.
+        # hugepages: normal memory left is cache + measured process reserve +
+        # 4 GiB kernel + the owner kswapd free floor.
         mem_total = 128_182_878_208
         hugepage = 2 * 1024**2
         dist = device_tier_campaign.cloud_spec(device_tier_campaign.DIST)
         owner = dist['host_setup']
         self.assertEqual(cloud_controller.host_setup_process_reserve(
             owner, False, 0), device_tier_campaign.OWNER_PROCESS_RESERVE_BYTES)
+        self.assertEqual(cloud_controller.host_setup_min_free(owner, False, 0),
+                         device_tier_campaign.OWNER_MIN_FREE_BYTES)
+        self.assertEqual(device_tier_campaign.OWNER_MIN_FREE_BYTES, 1024**3)
         pages = cloud_controller.host_setup_pages(
             mem_total, hugepage, owner['owner_page_cache_bytes'],
-            cloud_controller.host_setup_process_reserve(owner, False, 0))
+            cloud_controller.host_setup_process_reserve(owner, False, 0),
+            cloud_controller.host_setup_min_free(owner, False, 0))
         self.assertGreater(pages, 0)
         normal = mem_total - pages * hugepage
         target = (device_tier_campaign.OWNER_PAGE_CACHE_BYTES
-                  + device_tier_campaign.OWNER_PROCESS_RESERVE_BYTES + 4 * 1024**3)
+                  + device_tier_campaign.OWNER_PROCESS_RESERVE_BYTES
+                  + 4 * 1024**3 + device_tier_campaign.OWNER_MIN_FREE_BYTES)
         self.assertGreaterEqual(normal, target)
         self.assertLess(normal - target, hugepage)
         self.assertEqual(target, device_tier_campaign.OWNER_NORMAL_MEMORY_BYTES)
+        self.assertEqual(cloud_controller.host_setup_min_free(
+            dist['host_setup'], False, -1), 0)
+        self.assertEqual(cloud_controller.host_setup_min_free(
+            device_tier_campaign.cloud_spec(device_tier_campaign.NATIVE)['host_setup'],
+            True, 0), 0)
         native = device_tier_campaign.cloud_spec(device_tier_campaign.NATIVE)
         twin = native['host_setup']
         self.assertEqual(cloud_controller.host_setup_process_reserve(
             twin, True, -1), device_tier_campaign.NATIVE_PROCESS_RESERVE_BYTES)
         pages = cloud_controller.host_setup_pages(
             mem_total, hugepage, twin['twin_page_cache_bytes'],
-            cloud_controller.host_setup_process_reserve(twin, True, -1))
+            cloud_controller.host_setup_process_reserve(twin, True, -1),
+            cloud_controller.host_setup_min_free(twin, True, -1))
         normal = mem_total - pages * hugepage
         target = (device_tier_campaign.NATIVE_PAGE_CACHE_BYTES
                   + device_tier_campaign.NATIVE_PROCESS_RESERVE_BYTES + 4 * 1024**3)
