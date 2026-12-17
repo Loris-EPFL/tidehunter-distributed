@@ -2701,6 +2701,34 @@ impl super::Client {
         opened
     }
 
+    /// Resume one leased queue open that reported a transient break. The queue
+    /// is not bound and no frame of this call is on the device yet; the resume
+    /// rewrites any earlier unadopted suffix identically before the open retry.
+    fn resume_leased_queue_open(
+        &mut self,
+        error: super::TcpError,
+        request: &'static str,
+    ) -> Result<(), super::TcpError> {
+        let mut error = error;
+        let mut attempt = 1u32;
+        loop {
+            if attempt < resume::MAX_RESUME_ATTEMPTS && self.break_kind(&error).is_some() {
+                attempt += 1;
+                self.live_leased.probe_unhealed = false;
+                self.record_original_break(BreakKind::Data, request, &error);
+                self.resume_after_break(BreakKind::Data)?;
+                match self.ensure_leased_queue() {
+                    Ok(()) => return Ok(()),
+                    Err(next) => {
+                        error = next;
+                        continue;
+                    }
+                }
+            }
+            return Err(error);
+        }
+    }
+
     /// Open a write queue on `leased`'s binding. No flight deque precondition:
     /// the caller owns the decision that no live DMA remains on an older queue.
     fn open_leased_queue_with(
@@ -2806,6 +2834,15 @@ impl super::Client {
                         std::io::ErrorKind::ConnectionAborted,
                         format!("live controller pool lost the controller: {error}"),
                     )
+                } else if crate::distributed::nvmeof::live_connect::is_transient_fabrics_rejection(
+                    &error,
+                ) {
+                    // A definitive target rejection with no controller present:
+                    // keep the typed transient class so the write takes the
+                    // existing transient-break resume path.
+                    super::TcpError::connect_rejected(format!(
+                        "live controller connect rejected: {error}"
+                    ))
                 } else {
                     super::TcpError::component(error)
                 });
@@ -5232,6 +5269,17 @@ impl super::Client {
         if std::mem::take(&mut self.live_leased.corrupt_next_digest) {
             prefix.digest[0] ^= 1;
         }
+        if self.frame_packing.is_pack() {
+            // Bind the queue before the prefix or this frame's slot exists. A
+            // rebind refuses to replace a queue that still owns DMA, and the
+            // slot below is a record for a page write that has not been
+            // submitted yet, so it must never be the reason that check fires
+            // after a switch. A definitive controller rejection here is
+            // resumed before any byte of this frame is reserved or recorded.
+            if let Err(error) = self.ensure_leased_queue() {
+                self.resume_leased_queue_open(error, "bind_queue")?;
+            }
+        }
         // Record before submission: owner self-adoption may observe a complete
         // frame before the initiator has harvested its CQE.
         self.live_leased
@@ -5241,11 +5289,6 @@ impl super::Client {
             .prefixes
             .push_back(prefix);
         if self.frame_packing.is_pack() {
-            // Bind the queue before this frame's slot exists. A rebind refuses
-            // to replace a queue that still owns DMA, and the slot below is a
-            // record for a page write that has not been submitted yet, so it
-            // must never be the reason that check fires after a switch.
-            self.ensure_leased_queue()?;
             // Packed path: the exact frame is appended at the reservation
             // front, bytes before position (I5), and the page write is
             // deferred until the flush policy says so. The frame's slot is

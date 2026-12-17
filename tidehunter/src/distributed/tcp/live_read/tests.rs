@@ -1529,6 +1529,7 @@ fn failed_subsystem_is_not_reopened_and_new_epoch_drops_old_failures() {
         waiting_pool: false,
         waiting_pins: false,
         open_controller_loss: false,
+        connect_retries: 0,
         connect_since: None,
     };
     state.positions[0].address.segment_generation = 2;

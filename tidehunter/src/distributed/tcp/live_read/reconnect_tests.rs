@@ -78,6 +78,61 @@ fn cached_permanent_pool(lane: &Lane) -> (Arc<LiveControllerPool>, LiveExportInf
     (pool, info)
 }
 
+/// A pool with local-file targets registered for both epoch-1 permanent
+/// namespaces, but no cached controller lease: every connect goes through the
+/// pool's local target path and is counted.
+fn permanent_pool_local_targets(lane: &Lane) -> (Arc<LiveControllerPool>, LiveExportInfo) {
+    let config = lane
+        .client
+        .live_config
+        .as_ref()
+        .expect("the lane client is configured");
+    let registry = LiveConnectionRegistry::open(
+        &lane._dir.path().join("registry-local"),
+        crate::distributed::nvmeof::live_connect::RegistryMode::Retire,
+    )
+    .unwrap();
+    let pool = Arc::new(LiveControllerPool::new(registry, 8, 4).unwrap());
+    let mut first = None;
+    for file in 0..2 {
+        let name = wal_export_name(
+            FILES_PER_SUBSYSTEM,
+            lane.client.expected.inventory.database,
+            lane.client.expected.partition,
+            1,
+            file,
+        );
+        let target = LiveConnectTarget {
+            nqn: name.nqn.clone(),
+            uuid: name.uuid,
+            nsid: name.nsid,
+            bytes: 8192,
+            block_size: 4096,
+            address: "127.0.0.1".into(),
+            service: 4420,
+            transport: NvmeofTransport::Tcp,
+            geometry: config.queue_geometry,
+        };
+        pool.register_local_target(
+            &target,
+            crate::distributed::nvmeof::live_namespace::LiveNamespaceAccess::ReadShared,
+            lane._dir.path().join(format!("wal-{file}")),
+        )
+        .unwrap();
+        first.get_or_insert(target);
+    }
+    let first = first.expect("file 0 exists");
+    let info = LiveExportInfo {
+        address: first.address,
+        service: first.service,
+        transport: first.transport,
+        wal_file_bytes: 8192,
+        block_size: 4096,
+        exported_files: 2,
+    };
+    (pool, info)
+}
+
 /// The lane replaces the session the forced failure left unusable, and the
 /// read is served after that one connection setup.
 #[test]
@@ -221,6 +276,48 @@ fn a_refused_replacement_keeps_its_kind_and_the_next_read_recovers() {
         lane.client.session_present(),
         Some(true),
         "the recovered read installed a usable session"
+    );
+    lane.cache.close(&mut lane.client).unwrap();
+    lane.client.live_pool = None;
+    pool.shutdown(Instant::now() + Duration::from_secs(1))
+        .unwrap();
+}
+
+/// A read that meets a definitive controller connect rejection retries within
+/// its request deadline, succeeds on the next connect, and never poisons the
+/// subsystem.
+#[test]
+fn a_definitive_connect_reset_retries_and_succeeds_without_poison() {
+    let mut lane = subsystem_lane();
+    lane.cache.grants.clear();
+    let (pool, info) = permanent_pool_local_targets(&lane);
+    lane.client.live_exports = Some((1, info, 2));
+    lane.client.live_pool = Some(pool.clone());
+    pool.fail_next_connect_rejected_for_test();
+    let a = lane.a;
+    let frame = member_frame(&lane.first, &a);
+    lane.submit(vec![a]);
+    let done = lane.collect(1);
+    assert_eq!(
+        done[0]
+            .result
+            .as_ref()
+            .expect("the retry after a definitive connect rejection serves the member"),
+        &vec![frame],
+        "the read returns the identical member bytes"
+    );
+    assert!(
+        lane.cache.failed_subsystems.is_empty(),
+        "a definitive connect rejection must not quarantine the subsystem"
+    );
+    assert!(
+        !done[0].open_controller_loss,
+        "a healed connect retry leaves no poisoned open class"
+    );
+    assert_eq!(
+        pool.connect_attempts(),
+        2,
+        "the read retried the connect once within its deadline"
     );
     lane.cache.close(&mut lane.client).unwrap();
     lane.client.live_pool = None;

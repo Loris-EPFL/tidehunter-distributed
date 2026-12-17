@@ -258,19 +258,126 @@ fn already_connected(error: &io::Error) -> bool {
     error.raw_os_error() == Some(libc::EALREADY)
 }
 
+/// A fabrics control write the kernel answered with an error. The marker lets
+/// the caller resolve a definitive rejection without matching message text.
+#[derive(Debug)]
+struct FabricsWriteError {
+    message: String,
+    cause: io::Error,
+}
+
+impl std::fmt::Display for FabricsWriteError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for FabricsWriteError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&self.cause)
+    }
+}
+
 /// The fabrics control write is the call that returns `-EALREADY`. Keep that
 /// errno so the bounded reconcile and the typed fail-stop can recognise it;
-/// every other failure gets the control-device path context.
+/// every other failure gets a typed control-write marker and path context.
 fn fabrics_connect_error(error: io::Error) -> io::Error {
     if already_connected(&error) {
         error
     } else {
-        with_context(
-            "connect fabrics control",
-            Path::new("/dev/nvme-fabrics"),
-            error,
+        io::Error::new(
+            error.kind(),
+            FabricsWriteError {
+                message: format!(
+                    "connect fabrics control {}: {error}",
+                    Path::new("/dev/nvme-fabrics").display()
+                ),
+                cause: error,
+            },
         )
     }
+}
+
+/// Whether `error` is the fabrics control write the kernel answered with an
+/// error, walking the source chain so a context wrapper still classifies it.
+fn fabrics_write_failed(error: &io::Error) -> bool {
+    error_chain_contains::<FabricsWriteError>(error)
+}
+
+/// Marker for a definitive fabrics rejection with proven controller absence.
+#[derive(Debug)]
+struct DefinitiveFabricsRejection {
+    message: String,
+    cause: io::Error,
+}
+
+impl std::fmt::Display for DefinitiveFabricsRejection {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for DefinitiveFabricsRejection {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&self.cause)
+    }
+}
+
+fn error_chain_contains<T: 'static + std::error::Error>(error: &io::Error) -> bool {
+    let Some(cause) = error.get_ref() else {
+        return false;
+    };
+    let mut current: &(dyn std::error::Error + 'static) = cause;
+    loop {
+        if current.is::<T>() {
+            return true;
+        }
+        match current.source() {
+            Some(next) => current = next,
+            None => return false,
+        }
+    }
+}
+
+/// A definitive target rejection with no controller present is a bounded
+/// transient condition: the caller may retry. The kind is always
+/// `ConnectionReset` so `is_transient_break` and the write resume see it.
+fn transient_fabrics_rejection(error: io::Error) -> io::Error {
+    io::Error::new(
+        io::ErrorKind::ConnectionReset,
+        DefinitiveFabricsRejection {
+            message: format!("transient fabrics connect failure; no controller present: {error}"),
+            cause: error,
+        },
+    )
+}
+
+/// Whether `error` is the typed definitive fabrics rejection, walking the
+/// source chain so a context wrapper still classifies it.
+pub(crate) fn is_transient_fabrics_rejection(error: &io::Error) -> bool {
+    error_chain_contains::<DefinitiveFabricsRejection>(error)
+}
+
+/// Test only: mirror the production marker for injected pool rejections.
+#[cfg(test)]
+pub(crate) fn definitive_rejection_for_test() -> io::Error {
+    transient_fabrics_rejection(fabrics_connect_error(io::Error::from_raw_os_error(
+        libc::ECONNRESET,
+    )))
+}
+
+/// A fabrics rejection whose controller state is ambiguous keeps the durable
+/// intent and stays a fail-stop: a non-transient kind so no retry can loop.
+fn ambiguous_fabrics_failure(error: io::Error) -> io::Error {
+    io::Error::new(
+        io::ErrorKind::InvalidData,
+        ContextError {
+            message: format!(
+                "fabrics connect failure with an ambiguous controller state; quarantine kept: {error}"
+            ),
+            cause: error,
+        },
+    )
 }
 
 fn write_connect_options(control: &mut impl Write, options: &str) -> io::Result<()> {
@@ -563,21 +670,30 @@ impl LiveController {
         let intent_cleanup = intent_path.clone();
         let worker_registry = registry.clone();
         let target_copy = intent.target;
-        let host_nqn = intent.host_nqn;
+        let worker_host_nqn = intent.host_nqn;
         let (tx, rx) = mpsc::sync_channel(0);
         std::thread::Builder::new()
             .name("live-nvme-connect".into())
             .spawn(move || {
                 #[cfg(test)]
                 let result = match worker_registry.pause_worker() {
-                    Ok(()) => {
-                        Self::create(target_copy, host_nqn, host_id, worker_registry, intent_path)
-                    }
+                    Ok(()) => Self::create(
+                        target_copy,
+                        worker_host_nqn,
+                        host_id,
+                        worker_registry,
+                        intent_path,
+                    ),
                     Err(error) => Err(error),
                 };
                 #[cfg(not(test))]
-                let result =
-                    Self::create(target_copy, host_nqn, host_id, worker_registry, intent_path);
+                let result = Self::create(
+                    target_copy,
+                    worker_host_nqn,
+                    host_id,
+                    worker_registry,
+                    intent_path,
+                );
                 if let Err(mpsc::SendError(Ok(mut controller))) = tx.send(result)
                     && let Err(error) =
                         controller.disconnect_inner(Instant::now() + CLEANUP_TIMEOUT)
@@ -596,6 +712,15 @@ impl LiveController {
             Ok(Err(error)) => {
                 if already_connected(&error) {
                     registry.remove_intent(&intent_cleanup)?;
+                    return Err(error);
+                }
+                if fabrics_write_failed(&error) {
+                    match registry.resolve_definitive_connect_failure(target, host_nqn, host_id) {
+                        Ok(true) => return Err(transient_fabrics_rejection(error)),
+                        // A controller exists or sysfs could not prove absence:
+                        // keep the durable intent so the pool keeps its quarantine.
+                        Ok(false) | Err(_) => return Err(ambiguous_fabrics_failure(error)),
+                    }
                 }
                 return Err(error);
             }
@@ -623,6 +748,12 @@ impl LiveController {
         registry: LiveConnectionRegistry,
         intent_path: PathBuf,
     ) -> io::Result<Self> {
+        #[cfg(test)]
+        if registry.take_connect_rejected_for_test() {
+            return Err(fabrics_connect_error(io::Error::from_raw_os_error(
+                libc::ECONNRESET,
+            )));
+        }
         let mut control = OpenOptions::new()
             .read(true)
             .write(true)

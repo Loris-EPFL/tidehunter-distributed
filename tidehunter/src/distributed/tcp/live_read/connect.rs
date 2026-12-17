@@ -7,6 +7,7 @@
 use super::TcpError;
 use super::{GrantScope, VersionPosition};
 use crate::crc::CrcFrame;
+use crate::distributed::nvmeof::live_connect::is_transient_fabrics_rejection;
 use std::io;
 use std::time::{Duration, Instant};
 
@@ -21,11 +22,15 @@ pub(super) fn failed(error: impl std::fmt::Display) -> ConnectError {
     ConnectError::Failed(TcpError::component(error))
 }
 
-/// A setup that hit its deadline is transient, not a broken ring. Keep the
-/// class so a slow connect does not poison the read authority.
+/// A setup that hit its deadline or a definitive controller rejection is
+/// transient, not a broken ring. Keep the class so the read retries within its
+/// deadline without poisoning the read authority. A generic `ConnectionReset`
+/// from a control exchange is not a controller rejection.
 pub(super) fn failed_io(error: io::Error) -> ConnectError {
     if error.kind() == io::ErrorKind::TimedOut {
         ConnectError::Failed(TcpError::with_kind(error.kind(), error.to_string()))
+    } else if is_transient_fabrics_rejection(&error) {
+        ConnectError::Failed(TcpError::connect_rejected(error.to_string()))
     } else {
         failed(error)
     }
