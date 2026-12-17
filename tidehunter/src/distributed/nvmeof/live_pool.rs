@@ -887,10 +887,7 @@ impl LiveControllerPool {
             )
             .is_ok()
         {
-            return Err(io::Error::new(
-                io::ErrorKind::ConnectionReset,
-                "test definitive target connect rejection",
-            ));
+            return Err(super::live_connect::definitive_rejection_for_test());
         }
         // Exactly one armed loss per connect: a retry budget must be able to
         // spend several without swallowing the rest.

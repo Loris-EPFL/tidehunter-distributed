@@ -902,13 +902,7 @@ impl LiveConnectionRegistry {
         if self.inner.uncertain.load(Ordering::Acquire) {
             return Err(invalid("registry durability is uncertain"));
         }
-        let probe = Intent {
-            target: target.clone(),
-            host_nqn: host_nqn.to_owned(),
-            host_id,
-            owner_incarnation: None,
-        };
-        if !self.matching_controllers(&probe)?.is_empty() {
+        if self.has_identity_controller(target, host_nqn, host_id)? {
             return Ok(false);
         }
         for (path, _) in self.identity_intents(target, host_nqn, host_id)? {

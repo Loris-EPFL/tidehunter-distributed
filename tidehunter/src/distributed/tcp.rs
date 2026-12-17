@@ -449,6 +449,10 @@ pub struct TcpError {
     /// failure. The request never ran and the owner cannot serve this epoch
     /// again; a caller must fail closed instead of retrying.
     owner_failed: bool,
+    /// A definitive NVMe fabrics connect rejection with proven controller
+    /// absence. The read path retries it without poisoning; a generic
+    /// `ConnectionReset` from a control exchange keeps its fatal verdict.
+    connect_rejected: bool,
 }
 impl TcpError {
     fn new(message: impl Into<String>) -> Self {
@@ -461,6 +465,17 @@ impl TcpError {
             kind,
             wait_unavailable: false,
             owner_failed: false,
+            connect_rejected: false,
+        }
+    }
+    /// A definitive NVMe fabrics connect rejection with proven controller
+    /// absence. Keeps `ConnectionReset` so the write resume sees a transient
+    /// transport break, while the flag lets the read path distinguish it from a
+    /// generic control-session reset.
+    pub(crate) fn connect_rejected(message: impl Into<String>) -> Self {
+        Self {
+            connect_rejected: true,
+            ..Self::with_kind(io::ErrorKind::ConnectionReset, message)
         }
     }
     pub(crate) fn duplicate(&self) -> Self {
@@ -469,10 +484,16 @@ impl TcpError {
             kind: self.kind,
             wait_unavailable: self.wait_unavailable,
             owner_failed: self.owner_failed,
+            connect_rejected: self.connect_rejected,
         }
     }
     fn component(error: impl fmt::Display) -> Self {
         Self::new(error.to_string())
+    }
+    /// True only for a definitive controller connect rejection with proven
+    /// absence, not every transport `ConnectionReset`.
+    pub(crate) fn is_connect_rejected(&self) -> bool {
+        self.connect_rejected
     }
     /// Typed class: local I/O kind, or the remote error code of the owner.
     pub fn kind(&self) -> io::ErrorKind {

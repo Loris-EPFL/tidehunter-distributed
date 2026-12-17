@@ -75,15 +75,33 @@ fn a_connect_timeout_keeps_its_class() {
         std::io::ErrorKind::TimedOut,
         "only a deadline keeps the timeout class: {other}"
     );
-    let ConnectError::Failed(reset) =
-        failed_io(std::io::Error::from(std::io::ErrorKind::ConnectionReset))
+    let ConnectError::Failed(rejected) =
+        failed_io(crate::distributed::nvmeof::live_connect::definitive_rejection_for_test())
     else {
         panic!("a definite rejection is a failed setup, not a full pool");
     };
     assert_eq!(
-        reset.kind(),
+        rejected.kind(),
         std::io::ErrorKind::ConnectionReset,
-        "a definitive connect rejection keeps its transient class: {reset}"
+        "a definitive connect rejection keeps its transient class: {rejected}"
+    );
+    assert!(
+        rejected.is_connect_rejected(),
+        "the definite rejection carries its typed marker: {rejected}"
+    );
+    let ConnectError::Failed(plain) =
+        failed_io(std::io::Error::from(std::io::ErrorKind::ConnectionReset))
+    else {
+        panic!("a plain reset is a failed setup, not a full pool");
+    };
+    assert!(
+        !plain.is_connect_rejected(),
+        "a generic control-session reset is not a connect rejection: {plain}"
+    );
+    assert_ne!(
+        plain.kind(),
+        std::io::ErrorKind::ConnectionReset,
+        "a generic reset keeps its fatal class: {plain}"
     );
 }
 

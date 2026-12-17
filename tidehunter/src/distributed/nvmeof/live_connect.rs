@@ -301,12 +301,35 @@ fn fabrics_connect_error(error: io::Error) -> io::Error {
 /// Whether `error` is the fabrics control write the kernel answered with an
 /// error, walking the source chain so a context wrapper still classifies it.
 fn fabrics_write_failed(error: &io::Error) -> bool {
+    error_chain_contains::<FabricsWriteError>(error)
+}
+
+/// Marker for a definitive fabrics rejection with proven controller absence.
+#[derive(Debug)]
+struct DefinitiveFabricsRejection {
+    message: String,
+    cause: io::Error,
+}
+
+impl std::fmt::Display for DefinitiveFabricsRejection {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for DefinitiveFabricsRejection {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&self.cause)
+    }
+}
+
+fn error_chain_contains<T: 'static + std::error::Error>(error: &io::Error) -> bool {
     let Some(cause) = error.get_ref() else {
         return false;
     };
     let mut current: &(dyn std::error::Error + 'static) = cause;
     loop {
-        if current.downcast_ref::<FabricsWriteError>().is_some() {
+        if current.is::<T>() {
             return true;
         }
         match current.source() {
@@ -318,15 +341,29 @@ fn fabrics_write_failed(error: &io::Error) -> bool {
 
 /// A definitive target rejection with no controller present is a bounded
 /// transient condition: the caller may retry. The kind is always
-/// `ConnectionReset` so `is_transient_break` and the read retry path see it.
+/// `ConnectionReset` so `is_transient_break` and the write resume see it.
 fn transient_fabrics_rejection(error: io::Error) -> io::Error {
     io::Error::new(
         io::ErrorKind::ConnectionReset,
-        ContextError {
+        DefinitiveFabricsRejection {
             message: format!("transient fabrics connect failure; no controller present: {error}"),
             cause: error,
         },
     )
+}
+
+/// Whether `error` is the typed definitive fabrics rejection, walking the
+/// source chain so a context wrapper still classifies it.
+pub(crate) fn is_transient_fabrics_rejection(error: &io::Error) -> bool {
+    error_chain_contains::<DefinitiveFabricsRejection>(error)
+}
+
+/// Test only: mirror the production marker for injected pool rejections.
+#[cfg(test)]
+pub(crate) fn definitive_rejection_for_test() -> io::Error {
+    transient_fabrics_rejection(fabrics_connect_error(io::Error::from_raw_os_error(
+        libc::ECONNRESET,
+    )))
 }
 
 /// A fabrics rejection whose controller state is ambiguous keeps the durable

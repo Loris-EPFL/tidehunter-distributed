@@ -2834,14 +2834,15 @@ impl super::Client {
                         std::io::ErrorKind::ConnectionAborted,
                         format!("live controller pool lost the controller: {error}"),
                     )
-                } else if error.kind() == std::io::ErrorKind::ConnectionReset {
+                } else if crate::distributed::nvmeof::live_connect::is_transient_fabrics_rejection(
+                    &error,
+                ) {
                     // A definitive target rejection with no controller present:
                     // keep the typed transient class so the write takes the
                     // existing transient-break resume path.
-                    super::TcpError::with_kind(
-                        error.kind(),
-                        format!("live controller connect rejected: {error}"),
-                    )
+                    super::TcpError::connect_rejected(format!(
+                        "live controller connect rejected: {error}"
+                    ))
                 } else {
                     super::TcpError::component(error)
                 });

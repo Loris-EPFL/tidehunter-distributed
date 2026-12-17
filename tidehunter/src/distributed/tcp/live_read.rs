@@ -1956,7 +1956,7 @@ impl LiveReadCache {
     /// `state.flights == 0`, so no SQE reached the ring and no buffer can
     /// still receive DMA, bounded by [`MAX_READ_START_RETRIES`] before the
     /// absolute call deadline. A definitive controller connect rejection
-    /// (`ConnectionReset`) is retried within the same deadline, bounded by
+    /// (`is_connect_rejected`) is retried within the same deadline, bounded by
     /// [`MAX_READ_CONNECT_RETRIES`], and an exhausted open retry keeps its
     /// typed error without poisoning. Every other failure is final; a
     /// deadline that passes with I/O outstanding is never retried here.
@@ -2004,7 +2004,7 @@ impl LiveReadCache {
                 self.cancel_flights(token);
                 return;
             }
-            if error.kind() == std::io::ErrorKind::ConnectionReset {
+            if error.is_connect_rejected() {
                 if state.connect_retries < MAX_READ_CONNECT_RETRIES
                     && Instant::now() < state.deadline
                 {
@@ -2398,10 +2398,9 @@ impl LiveReadCache {
                     ConnectError::Failed(error) => {
                         if !matches!(
                             error.kind(),
-                            std::io::ErrorKind::TimedOut
-                                | std::io::ErrorKind::ConnectionAborted
-                                | std::io::ErrorKind::ConnectionReset
-                        ) {
+                            std::io::ErrorKind::TimedOut | std::io::ErrorKind::ConnectionAborted
+                        ) && !error.is_connect_rejected()
+                        {
                             self.failed_subsystems.insert((generation, subsystem));
                         }
                         Err(error)
@@ -2803,10 +2802,9 @@ impl LiveReadCache {
                         // and reconnects through a new lease.
                         if !matches!(
                             error.kind(),
-                            std::io::ErrorKind::TimedOut
-                                | std::io::ErrorKind::ConnectionAborted
-                                | std::io::ErrorKind::ConnectionReset
-                        ) {
+                            std::io::ErrorKind::TimedOut | std::io::ErrorKind::ConnectionAborted
+                        ) && !error.is_connect_rejected()
+                        {
                             self.failed_subsystems.insert((authority, name.subsystem));
                         }
                         Err(error)
