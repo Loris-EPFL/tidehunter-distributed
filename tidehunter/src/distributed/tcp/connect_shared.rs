@@ -180,6 +180,8 @@ fn connect_session(
         resume_reaper: None,
         #[cfg(test)]
         lifecycle_retries: 0,
+        #[cfg(test)]
+        late_namespace_wait: None,
     };
     let budget = deadline.saturating_duration_since(Instant::now());
     if budget.is_zero() {

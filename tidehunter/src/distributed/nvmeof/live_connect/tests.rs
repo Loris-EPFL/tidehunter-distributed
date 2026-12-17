@@ -387,6 +387,7 @@ fn batch_udev_settle_disconnect_skips_the_per_controller_wait() {
             controller_root: controllers,
             block_root: PathBuf::from("/sys/class/block"),
             udev_queue: queue,
+            namespace_watch: None,
             keep_alive_tmo: KEEP_ALIVE_TMO_SECS,
         }),
         instance: 0,
@@ -2730,6 +2731,7 @@ fn resolver_verify_types_a_vanished_or_replaced_controller_as_lost() {
         controller_root: controllers.clone(),
         block_root: PathBuf::from("/sys/class/block"),
         udev_queue: temp.path().join("no-udev-queue"),
+        namespace_watch: None,
         keep_alive_tmo: KEEP_ALIVE_TMO_SECS,
     };
     resolver.verify().expect("the matching controller verifies");
@@ -2813,6 +2815,7 @@ fn resolver_waits_for_a_connecting_controller_and_keeps_identity_fatal() {
         controller_root: controllers.clone(),
         block_root: PathBuf::from("/sys/class/block"),
         udev_queue: temp.path().join("no-udev-queue"),
+        namespace_watch: None,
         keep_alive_tmo: KEEP_ALIVE_TMO_SECS,
     };
     // The bounded wait ends at its own deadline and never reports a loss.
@@ -2893,6 +2896,212 @@ fn a_dropped_registry_releases_its_lock_despite_an_inherited_description() {
     drop(inherited);
 }
 
+#[derive(Clone)]
+struct TestNamespaceEvents {
+    pending: Arc<std::sync::atomic::AtomicUsize>,
+    wake: Arc<(Mutex<()>, std::sync::Condvar)>,
+}
+
+impl TestNamespaceEvents {
+    fn new() -> Self {
+        Self {
+            pending: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            wake: Arc::new((Mutex::new(()), std::sync::Condvar::new())),
+        }
+    }
+    fn signal(&self) {
+        self.pending
+            .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        let (lock, cv) = &*self.wake;
+        let _guard = lock.lock().expect("test namespace watch lock");
+        cv.notify_all();
+    }
+}
+
+struct TestNamespaceWatch {
+    events: TestNamespaceEvents,
+    waiting: Option<std::sync::mpsc::Sender<()>>,
+}
+
+impl super::sysfs::NamespaceWatch for TestNamespaceWatch {
+    fn wait(&mut self, _controller: &str, deadline: Instant) -> io::Result<()> {
+        if let Some(waiting) = self.waiting.take() {
+            let _ = waiting.send(());
+        }
+        let (lock, cv) = &*self.events.wake;
+        let guard = lock.lock().expect("test namespace watch lock");
+        let timeout = deadline.saturating_duration_since(Instant::now());
+        let (_guard, result) = cv
+            .wait_timeout_while(guard, timeout, |_| {
+                self.events
+                    .pending
+                    .load(std::sync::atomic::Ordering::Acquire)
+                    == 0
+            })
+            .expect("test namespace watch condvar");
+        if result.timed_out()
+            || self
+                .events
+                .pending
+                .fetch_update(
+                    std::sync::atomic::Ordering::AcqRel,
+                    std::sync::atomic::Ordering::Acquire,
+                    |pending| pending.checked_sub(1),
+                )
+                .is_err()
+        {
+            return Err(super::sysfs::namespace_appear_timeout());
+        }
+        Ok(())
+    }
+}
+
+fn namespace_resolver_fixture(
+    temp: &tempdir::TempDir,
+    name: &str,
+    namespace_watch: Option<super::sysfs::NamespaceWatchFactory>,
+) -> (LiveNamespaceResolver, PathBuf, PathBuf) {
+    let controllers = temp.path().join("controllers");
+    let controller = controllers.join("nvme7");
+    std::fs::create_dir_all(&controller).unwrap();
+    let block_root = temp.path().join("block");
+    std::fs::create_dir_all(&block_root).unwrap();
+    let target = LiveConnectTarget {
+        nqn: "nqn.2026-01.test:sub".into(),
+        uuid: [1; 16],
+        nsid: 1,
+        bytes: 4096,
+        block_size: 4096,
+        address: "127.0.0.1".into(),
+        service: 4420,
+        transport: NvmeofTransport::Tcp,
+        geometry: Default::default(),
+    };
+    for (attribute, value) in [
+        ("subsysnqn", "nqn.2026-01.test:sub\n"),
+        ("transport", "tcp\n"),
+        ("hostnqn", "nqn.2026-01.test:host\n"),
+        ("hostid", "02020202-0202-0202-0202-020202020202\n"),
+        ("address", "traddr=127.0.0.1,trsvcid=4420\n"),
+        ("state", "live\n"),
+    ] {
+        std::fs::write(controller.join(attribute), value).unwrap();
+    }
+    let directory = File::open(&controller).unwrap();
+    let metadata = directory.metadata().unwrap();
+    let resolver = LiveNamespaceResolver {
+        target,
+        host_nqn: "nqn.2026-01.test:host".into(),
+        host_id: [2; 16],
+        name: name.into(),
+        directory,
+        inode: metadata.ino(),
+        device: metadata.dev(),
+        queue: OnceLock::new(),
+        controller_root: controllers.clone(),
+        block_root: block_root.clone(),
+        udev_queue: temp.path().join("no-udev-queue"),
+        namespace_watch,
+        keep_alive_tmo: KEEP_ALIVE_TMO_SECS,
+    };
+    (resolver, controllers, block_root)
+}
+
+#[test]
+fn resolver_waits_for_a_late_namespace_event_past_the_old_window() {
+    let temp = tempdir::TempDir::new("namespace-late-event").unwrap();
+    let (resolver, controllers, block_root) = namespace_resolver_fixture(&temp, "nvme7", None);
+    let events = TestNamespaceEvents::new();
+    let (waiting_tx, waiting_rx) = std::sync::mpsc::channel();
+    let mut watch = TestNamespaceWatch {
+        events: events.clone(),
+        waiting: Some(waiting_tx),
+    };
+    let helper = std::thread::spawn(move || {
+        waiting_rx
+            .recv()
+            .expect("resolver waits on the uevent watch");
+        // Stimulus: reproduce the kernel rescan/disk-add latency observed in
+        // W2, beyond the removed fixed 2 s appear window.
+        std::thread::sleep(Duration::from_millis(2_100));
+        let disk = block_root.join("nvme7n1");
+        std::fs::create_dir_all(&disk).unwrap();
+        std::os::unix::fs::symlink(controllers.join("nvme7"), disk.join("device")).unwrap();
+        let uuid = "01010101-0101-0101-0101-010101010101";
+        for (attribute, value) in [
+            ("hidden", "0\n".to_owned()),
+            ("nsid", "1\n".to_owned()),
+            ("uuid", format!("{uuid}\n")),
+            ("wwid", format!("uuid.{uuid}\n")),
+            ("dev", "259:7\n".to_owned()),
+        ] {
+            std::fs::write(disk.join(attribute), value).unwrap();
+        }
+        events.signal();
+    });
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let (path, dev) = resolver
+        .wait_for_namespace_disk(1, [1; 16], deadline, &mut watch)
+        .expect("a late namespace event resolves within the operation deadline");
+    helper.join().unwrap();
+    assert_eq!(path, PathBuf::from("/dev/nvme7n1"));
+    assert_eq!(dev, "259:7");
+}
+
+#[test]
+fn resolver_fails_fast_when_controller_vanishes_during_namespace_wait() {
+    let temp = tempdir::TempDir::new("namespace-vanish-wait").unwrap();
+    let events = TestNamespaceEvents::new();
+    let (waiting_tx, waiting_rx) = std::sync::mpsc::channel();
+    let events_for_factory = events.clone();
+    let waiting_for_factory = waiting_tx.clone();
+    let factory: super::sysfs::NamespaceWatchFactory = Arc::new(move || {
+        Ok(Box::new(TestNamespaceWatch {
+            events: events_for_factory.clone(),
+            waiting: Some(waiting_for_factory.clone()),
+        }) as Box<dyn super::sysfs::NamespaceWatch>)
+    });
+    let (resolver, controllers, _block_root) =
+        namespace_resolver_fixture(&temp, "nvme7", Some(factory));
+    let helper = std::thread::spawn(move || {
+        waiting_rx
+            .recv()
+            .expect("resolver waits on the uevent watch");
+        std::fs::remove_dir_all(controllers.join("nvme7")).unwrap();
+        events.signal();
+    });
+    let deadline = Instant::now() + Duration::from_secs(2);
+    let error = resolver
+        .resolve_namespace(1, [1; 16], LiveNamespaceAccess::ReadOnly, deadline)
+        .expect_err("a vanished controller must fail the namespace wait");
+    helper.join().unwrap();
+    assert_eq!(
+        error.kind(),
+        io::ErrorKind::ConnectionAborted,
+        "a vanished controller is the typed lost cause, not a timeout: {error}"
+    );
+    assert!(
+        crate::distributed::nvmeof::live_namespace::controller_lost(&error),
+        "the vanished controller keeps its retryable lost cause: {error}"
+    );
+}
+
+#[test]
+fn uevent_filter_wakes_on_namespace_and_controller_events() {
+    let namespace_add = b"add@/devices/virtual/nvme-fabrics/ctl/nvme7/nvme7n1\0ACTION=add\0SUBSYSTEM=block\0DEVNAME=nvme7n1\0";
+    assert!(super::sysfs::uevent_relevant(namespace_add, "nvme7"));
+    let controller_remove = b"remove@/devices/virtual/nvme-fabrics/ctl/nvme7\0ACTION=remove\0SUBSYSTEM=nvme\0DEVNAME=nvme7\0";
+    assert!(super::sysfs::uevent_relevant(controller_remove, "nvme7"));
+    let unrelated =
+        b"change@/devices/virtual/block/loop0\0ACTION=change\0SUBSYSTEM=block\0DEVNAME=loop0\0";
+    assert!(
+        super::sysfs::uevent_relevant(unrelated, "nvme7"),
+        "a block change wakes and re-verifies/rescans the controller"
+    );
+    let headroom = b"change@/devices/virtual/misc/headroom\0ACTION=change\0SUBSYSTEM=misc\0";
+    assert!(!super::sysfs::uevent_relevant(headroom, "nvme7"));
+}
+
 #[test]
 fn live_controller_without_expected_namespace_times_out_before_connect_deadline() {
     let temp = tempdir::TempDir::new("namespace-absent-live").unwrap();
@@ -2936,9 +3145,10 @@ fn live_controller_without_expected_namespace_times_out_before_connect_deadline(
         controller_root: controllers,
         block_root,
         udev_queue: temp.path().join("no-udev-queue"),
+        namespace_watch: None,
         keep_alive_tmo: KEEP_ALIVE_TMO_SECS,
     };
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + EXPECTED_TIMEOUT;
     let error = resolver
         .resolve_namespace(1, [1; 16], LiveNamespaceAccess::ReadOnly, deadline)
         .unwrap_err();
@@ -2998,6 +3208,7 @@ fn live_controller_without_expected_namespace_short_deadline_stays_timeout() {
         controller_root: controllers,
         block_root,
         udev_queue: temp.path().join("no-udev-queue"),
+        namespace_watch: None,
         keep_alive_tmo: KEEP_ALIVE_TMO_SECS,
     };
     let deadline = Instant::now() + Duration::from_millis(100);

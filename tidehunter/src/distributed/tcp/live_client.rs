@@ -2848,6 +2848,10 @@ impl super::Client {
                 });
             }
         };
+        #[cfg(test)]
+        if let Some(wait) = self.late_namespace_wait.take() {
+            wait(deadline)?;
+        }
         let (namespace, opened) = lease
             .namespace(
                 binding.nsid,
@@ -5570,6 +5574,8 @@ impl super::Client {
 #[cfg(test)]
 pub(crate) mod leased_tests;
 #[cfg(test)]
+mod namespace_late_tests;
+#[cfg(test)]
 mod recovery_contract_tests;
 #[cfg(test)]
 mod resume_tests;
@@ -5852,6 +5858,14 @@ impl super::Client {
     pub(crate) fn leased_test_fail_next_queue_open(&mut self) {
         self.live_leased.fail_next_queue_open = true;
     }
+    /// Test only: run `wait` at the write queue's namespace-open point before
+    /// opening the fixture namespace.
+    pub(crate) fn leased_test_late_namespace_wait(
+        &mut self,
+        wait: std::sync::Arc<dyn Fn(Instant) -> std::io::Result<()> + Send + Sync>,
+    ) {
+        self.late_namespace_wait = Some(wait);
+    }
     /// Fail the next submission before any SQE, as a lost controller does.
     pub(crate) fn leased_test_fail_submit(&mut self, errno: i32) {
         self.live_leased.next_submit_result = Some(errno);
@@ -6001,6 +6015,13 @@ impl super::Client {
             .as_ref()
             .map(|writer| writer.io.submitted_writes().to_vec())
             .unwrap_or_default()
+    }
+    /// Number of recorded frame prefixes on the current extent.
+    pub(crate) fn leased_test_prefix_count(&self) -> usize {
+        self.live_leased
+            .current
+            .as_ref()
+            .map_or(0, |extent| extent.prefixes.len())
     }
     /// `(extent start, cursor, written end, adopted end)` of the current extent.
     pub(crate) fn leased_test_extent_ends(&self) -> Option<(u64, u64, u64, u64)> {
