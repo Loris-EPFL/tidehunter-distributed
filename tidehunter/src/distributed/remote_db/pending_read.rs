@@ -1420,6 +1420,12 @@ struct State {
     /// work never share an owner's slots across owners. The registry is
     /// lock-free: see [`FlightRegistry`].
     flights: Box<[FlightRegistry]>,
+    /// One lane-work wait state per owner, shared by all its lanes.
+    lane_work: Box<[Arc<LaneWorkWait>]>,
+    /// Lanes per owner the biased high-load route concentrates on, so the
+    /// fleet's active lane workers stay proportional to the global pending
+    /// window instead of multiplying with the owner count.
+    lane_bias_limit: usize,
     coalesced_members: AtomicU64,
     flight_metadata_bytes: usize,
     #[cfg(test)]
@@ -1542,15 +1548,85 @@ enum LaneWork {
     Refused,
 }
 
+/// One owner's lane-work wait state shared by every lane of that owner.
+///
+/// The condition wakes when a lane's last inline flight retires or a lane
+/// closes; the predicate is checked under the condition's mutex.
+struct LaneWorkWait {
+    gate: parking_lot::Mutex<()>,
+    changed: parking_lot::Condvar,
+    /// High occupancy switched this owner's reads to the batched lane route.
+    /// It clears only when no lane work or inline flight remains.
+    lane_bias: AtomicBool,
+}
+impl LaneWorkWait {
+    fn new() -> Self {
+        Self {
+            gate: parking_lot::Mutex::new(()),
+            changed: parking_lot::Condvar::new(),
+            lane_bias: AtomicBool::new(false),
+        }
+    }
+
+    fn wait_until_ready(&self, lane: &LaneScheduling, state: &State, deadline: Instant) -> bool {
+        let mut gate = self.gate.lock();
+        loop {
+            // SeqCst loads pair with the inline admission's SeqCst fetch_add
+            // and priority-counter load: either the admission observes the
+            // waiter or this predicate observes the inline flight.
+            if state.failed.load(Ordering::Acquire) || state.stopped.load(Ordering::Acquire) {
+                return true;
+            }
+            if !lane.is_open() || !lane.has_inline_ordered() {
+                return true;
+            }
+            if Instant::now() >= deadline {
+                return false;
+            }
+            let _ = self.changed.wait_until(&mut gate, deadline);
+        }
+    }
+}
+
+/// Priority held by a lane-work caller while it waits for inline flights to
+/// retire on one lane. Other lanes continue admitting inline reads.
+pub(crate) struct LaneWorkPriority {
+    scheduling: Arc<LaneScheduling>,
+}
+impl LaneWorkPriority {
+    fn new(scheduling: Arc<LaneScheduling>) -> Self {
+        // SeqCst: pairs with inline admission's SeqCst state fetch_add and
+        // priority-counter load (Dekker).
+        scheduling.priority_waiters.fetch_add(1, Ordering::SeqCst);
+        Self { scheduling }
+    }
+
+    fn retarget(&mut self, scheduling: Arc<LaneScheduling>) {
+        self.scheduling
+            .priority_waiters
+            .fetch_sub(1, Ordering::SeqCst);
+        scheduling.priority_waiters.fetch_add(1, Ordering::SeqCst);
+        self.scheduling = scheduling;
+    }
+}
+impl Drop for LaneWorkPriority {
+    fn drop(&mut self) {
+        self.scheduling
+            .priority_waiters
+            .fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
 /// One lane's admission gate: lane-worker requests and inline flights are
 /// mutually exclusive, and inline flights are bounded by the configured
 /// per-lane limit. Both counts live in one atomic so an admission of either
-/// kind is a single compare-and-exchange: a lane-worker request cannot land
-/// while an inline flight runs, and an inline flight cannot land while lane
-/// work is admitted.
+/// kind is one wait-free add plus a rollback when the state refuses it: a
+/// lane-worker request cannot land while an inline flight runs, and an inline
+/// flight cannot land while lane work is admitted.
 ///
 /// The low half counts inline flights; the high half counts admitted
-/// lane-worker requests. Every CAS loop is bounded.
+/// lane-worker requests. Every admission is wait-free `fetch_add`/`fetch_sub`;
+/// no bounded compare-exchange loop can turn contention into a refusal.
 struct LaneScheduling {
     state: AtomicUsize,
     /// Serializes the inline-retirement check with its wakeup, so a caller
@@ -1559,6 +1635,10 @@ struct LaneScheduling {
     inline_gate: parking_lot::Mutex<()>,
     /// Signals that the last inline flight of this lane retired.
     inline_retired: parking_lot::Condvar,
+    /// Shared owner lane-work wakeup.
+    lane_work: Arc<LaneWorkWait>,
+    /// Lane-work callers waiting for this lane's inline flights to retire.
+    priority_waiters: AtomicUsize,
 }
 impl LaneScheduling {
     const WORK_STEP: usize = 1 << (usize::BITS / 2);
@@ -1567,49 +1647,51 @@ impl LaneScheduling {
     /// inline flight can start after the worker decides to take the cache for
     /// its final drain.
     const CLOSED: usize = 1 << (usize::BITS - 2);
-    /// Bounded CAS attempts per admission. Contention on one lane is bounded
-    /// by its callers, so exhausting the attempts means the lane is busy.
-    const ATTEMPTS: usize = 64;
 
+    #[cfg(test)]
     fn new() -> Self {
+        Self::new_shared(Arc::new(LaneWorkWait::new()))
+    }
+
+    fn new_shared(lane_work: Arc<LaneWorkWait>) -> Self {
         Self {
             state: AtomicUsize::new(0),
             inline_gate: parking_lot::Mutex::new(()),
             inline_retired: parking_lot::Condvar::new(),
+            lane_work,
+            priority_waiters: AtomicUsize::new(0),
         }
     }
 
-    /// Admit one inline flight when no lane work is admitted and fewer than
-    /// `limit` flights are running. Returns the new inline count.
+    /// Admit one inline flight when no lane work is admitted, fewer than
+    /// `limit` flights are running, and no lane-work caller is waiting for
+    /// priority. Returns the new inline count.
     fn try_admit_inline(&self, limit: usize) -> Option<usize> {
-        for _ in 0..Self::ATTEMPTS {
-            // Acquire: observe a released lane-work admission before admitting.
-            let state = self.state.load(Ordering::Acquire);
-            if state >= Self::WORK_STEP {
-                return None;
-            }
-            let inline = state & Self::INLINE_MASK;
-            if inline >= limit {
-                return None;
-            }
-            // AcqRel: publish this flight and observe the previous admission.
-            if self
-                .state
-                .compare_exchange_weak(state, state + 1, Ordering::AcqRel, Ordering::Acquire)
-                .is_ok()
-            {
-                return Some(inline + 1);
-            }
+        // SeqCst: pairs with the lane-work waiter's priority increment and
+        // inline check (Dekker), so a new inline flight cannot slip past a
+        // waiter that has already published its priority.
+        let previous = self.state.fetch_add(1, Ordering::SeqCst);
+        let inline = previous & Self::INLINE_MASK;
+        let refused = previous >= Self::WORK_STEP
+            || inline >= limit
+            || self.priority_waiters.load(Ordering::SeqCst) != 0;
+        if refused {
+            // Roll back the inline count. A transient 0 -> 1 -> 0 must wake
+            // any waiter that observed the temporary inline flight.
+            self.release_inline();
+            return None;
         }
-        None
+        Some(inline + 1)
     }
 
     fn release_inline(&self) {
         // Release: pair with the Acquire load of the next admission.
-        self.state.fetch_sub(1, Ordering::Release);
-        if self.state.load(Ordering::Acquire) & Self::INLINE_MASK == 0 {
+        let previous = self.state.fetch_sub(1, Ordering::Release);
+        if previous & Self::INLINE_MASK == 1 {
             let _gate = self.inline_gate.lock();
             self.inline_retired.notify_all();
+            let _owner_gate = self.lane_work.gate.lock();
+            self.lane_work.changed.notify_all();
         }
     }
 
@@ -1619,10 +1701,15 @@ impl LaneScheduling {
     /// changes on every credit release, so a caller that only waits on it
     /// returns at once and spins; this waits on the condition that actually
     /// gates the lane.
+    #[cfg(test)]
     fn wait_inline_retired(&self, timeout: Duration) {
         let mut gate = self.inline_gate.lock();
-        if self.has_inline() {
-            let _ = self.inline_retired.wait_for(&mut gate, timeout);
+        let deadline = Instant::now() + timeout;
+        while self.has_inline() {
+            if Instant::now() >= deadline {
+                break;
+            }
+            let _ = self.inline_retired.wait_until(&mut gate, deadline);
         }
     }
 
@@ -1633,65 +1720,35 @@ impl LaneScheduling {
     /// the inline flight's retirement: the later read can miss the flight and
     /// leave the caller parked on admission progress that no refusal moved.
     fn try_admit_lane_work(&self) -> LaneWork {
-        for _ in 0..Self::ATTEMPTS {
-            // Acquire: observe a released inline flight before admitting work.
-            let state = self.state.load(Ordering::Acquire);
-            if state & Self::CLOSED != 0 {
-                return LaneWork::Refused;
-            }
-            if state & Self::INLINE_MASK != 0 {
-                return LaneWork::Inline;
-            }
-            let Some(next) = state.checked_add(Self::WORK_STEP) else {
-                return LaneWork::Refused;
-            };
-            // AcqRel: publish this request and observe the previous admission.
-            if self
-                .state
-                .compare_exchange_weak(state, next, Ordering::AcqRel, Ordering::Acquire)
-                .is_ok()
-            {
-                return LaneWork::Admitted;
-            }
+        // SeqCst: publish lane work and observe the previous inline count.
+        let previous = self.state.fetch_add(Self::WORK_STEP, Ordering::SeqCst);
+        if previous & Self::CLOSED != 0 {
+            self.release_lane_work();
+            return LaneWork::Refused;
         }
-        LaneWork::Refused
+        if previous & Self::INLINE_MASK != 0 {
+            self.release_lane_work();
+            return LaneWork::Inline;
+        }
+        LaneWork::Admitted
     }
 
     /// Atomically convert this caller's admitted inline flight into lane-work
-    /// admission. The single compare-and-exchange removes its inline
-    /// reservation and adds its lane-work reservation even when other inline
-    /// flights still hold the lane, so a concurrent inline admission cannot
-    /// turn a handback into a refusal.
+    /// admission. The wait-free add publishes the lane-work reservation first,
+    /// so a concurrent inline admission cannot turn a handback into a refusal;
+    /// the inline count is then released, and events are ordered as the swap's
+    /// single compare-exchange did before.
     fn swap_inline_for_lane_work(&self) -> bool {
-        loop {
-            // Acquire: observe close and earlier admissions before swapping.
-            let state = self.state.load(Ordering::Acquire);
-            if state & Self::CLOSED != 0 {
-                return false;
-            }
-            let inline = state & Self::INLINE_MASK;
-            if inline == 0 {
-                return false;
-            }
-            let Some(next) = state
-                .checked_sub(1)
-                .and_then(|state| state.checked_add(Self::WORK_STEP))
-            else {
-                return false;
-            };
-            // AcqRel: publish lane work and observe the previous inline count.
-            if self
-                .state
-                .compare_exchange_weak(state, next, Ordering::AcqRel, Ordering::Acquire)
-                .is_ok()
-            {
-                if inline == 1 {
-                    let _gate = self.inline_gate.lock();
-                    self.inline_retired.notify_all();
-                }
-                return true;
-            }
+        // SeqCst: observe close and earlier admissions before swapping.
+        let previous = self.state.fetch_add(Self::WORK_STEP, Ordering::SeqCst);
+        let closed = previous & Self::CLOSED != 0;
+        let inline = previous & Self::INLINE_MASK;
+        if closed || inline == 0 {
+            self.release_lane_work();
+            return false;
         }
+        self.release_inline();
+        true
     }
 
     fn release_lane_work(&self) {
@@ -1705,6 +1762,8 @@ impl LaneScheduling {
     pub(super) fn close_inline(&self) {
         // AcqRel: publish the refusal and observe earlier admissions.
         self.state.fetch_or(Self::CLOSED, Ordering::AcqRel);
+        let _gate = self.lane_work.gate.lock();
+        self.lane_work.changed.notify_all();
     }
 
     /// Whether an inline flight holds this lane. The lane worker must not take
@@ -1714,9 +1773,23 @@ impl LaneScheduling {
         self.state.load(Ordering::Acquire) & Self::INLINE_MASK != 0
     }
 
+    /// Whether this lane still admits lane work (not closed).
+    fn is_open(&self) -> bool {
+        self.state.load(Ordering::Acquire) & Self::CLOSED == 0
+    }
+
+    /// SeqCst variant used by the lane-work wait predicate handshake.
+    fn has_inline_ordered(&self) -> bool {
+        self.state.load(Ordering::SeqCst) & Self::INLINE_MASK != 0
+    }
+
+    /// Whether a lane-worker request currently owns this lane's admission.
+    fn has_lane_work(&self) -> bool {
+        self.state.load(Ordering::Acquire) & !(Self::INLINE_MASK | Self::CLOSED) != 0
+    }
+
     /// Inline flights currently admitted on this lane, including the caller's
     /// own reservation when it calls this.
-    #[cfg(test)]
     pub(super) fn inline_count(&self) -> usize {
         // Acquire: observe admissions published before this check.
         self.state.load(Ordering::Acquire) & Self::INLINE_MASK
@@ -2029,6 +2102,14 @@ struct Lane {
     /// cache, and an inline caller parks on it (bounded) while a peer's inline
     /// turn owns the cache.
     driver_changed: Arc<parking_lot::Condvar>,
+    /// Callers parked on `driver_changed`. A non-inline owner that takes a
+    /// returned cache wakes them so they can decline instead of waiting for a
+    /// token it will keep.
+    driver_waiters: Arc<AtomicUsize>,
+    /// True while an inline caller owns the ring token. Inline waiters park
+    /// while a peer inline turn holds it; a worker or control owner makes them
+    /// decline at once.
+    inline_owner: Arc<AtomicBool>,
     /// Long driver holds of this lane (worker close or drain, inline leader
     /// eviction). Read by a caller outside the lane before it waits on the
     /// driver; shared with the lane's cache so an inline leader publishes its
@@ -2233,8 +2314,24 @@ struct CacheOwner<'a> {
 }
 
 impl<'a> CacheOwner<'a> {
+    /// Whether the lane's ring token is currently free without taking it.
+    /// A selection hint only: the real acquisition still owns the cache.
+    fn token_available(lane: &Lane) -> bool {
+        lane.driver
+            .try_lock()
+            .is_some_and(|slot| slot.live_cache.is_some())
+    }
+
+    fn wake_inline_waiters(lane: &Lane) {
+        if lane.driver_waiters.load(Ordering::Acquire) != 0 {
+            lane.driver_changed.notify_all();
+        }
+    }
+
     /// Take the cache without blocking. `None` means another thread owns it
-    /// or the lane has not built one yet.
+    /// or the lane has not built one yet. This acquisition is unmarked: a
+    /// waiter treats it as a non-inline owner and declines rather than
+    /// parking behind it.
     fn try_acquire(lane: &'a Lane) -> Option<Self> {
         let acquisitions = lock_metrics::acquisition(LockClass::ReadRing);
         let mut slot = match lock_metrics::try_mutex_lock(LockClass::ReadDriver, &lane.driver) {
@@ -2250,6 +2347,32 @@ impl<'a> CacheOwner<'a> {
             lock_metrics::contended(LockClass::ReadRing);
             return None;
         };
+        lane.inline_owner.store(false, Ordering::Release);
+        drop(slot);
+        Self::wake_inline_waiters(lane);
+        Some(Self {
+            lane,
+            cache: Some(cache),
+            _hold: lock_metrics::sampled_hold(LockClass::ReadRing, acquisitions),
+        })
+    }
+
+    /// Take the cache for an inline turn without blocking, marking the turn
+    /// as inline so a waiting inline caller may park for its return.
+    fn try_acquire_inline(lane: &'a Lane) -> Option<Self> {
+        let acquisitions = lock_metrics::acquisition(LockClass::ReadRing);
+        let mut slot = match lock_metrics::try_mutex_lock(LockClass::ReadDriver, &lane.driver) {
+            Some(slot) => slot,
+            None => {
+                lock_metrics::contended(LockClass::ReadRing);
+                return None;
+            }
+        };
+        let Some(cache) = slot.live_cache.take() else {
+            lock_metrics::contended(LockClass::ReadRing);
+            return None;
+        };
+        lane.inline_owner.store(true, Ordering::Release);
         drop(slot);
         Some(Self {
             lane,
@@ -2258,16 +2381,99 @@ impl<'a> CacheOwner<'a> {
         })
     }
 
-    /// Take the cache for the lane worker, parking while an inline turn owns
-    /// it. The driver slot is released while parked; the waiting time is
-    /// charged to the ring token's `wait_ns`.
+    /// Take the cache for a new inline turn, parking on the driver condition
+    /// while a peer inline turn owns it or the deadline passes. A cache owned
+    /// by a non-inline turn makes the inline caller decline at once.
+    fn acquire_inline_until(lane: &'a Lane, deadline: Instant) -> Option<Self> {
+        Self::acquire_until_kind(lane, deadline, true, true)
+    }
+
+    /// Take the cache for an admitted inline flight's reap/finish turn: it
+    /// parks while any owner holds the cache until the turn returns or the
+    /// deadline passes, and marks the turn inline on acquisition.
+    fn acquire_inline_wait_until(lane: &'a Lane, deadline: Instant) -> Option<Self> {
+        Self::acquire_until_kind(lane, deadline, true, false)
+    }
+
+    /// Take the cache, parking on the driver condition until a peer returns
+    /// it or `deadline` passes. The predicate (`slot.live_cache.is_some()`) is
+    /// checked under the driver mutex; [`Self::drop`] returns the cache under
+    /// that same mutex before it notifies, so a wake cannot be lost.
+    #[cfg(test)]
+    fn acquire_until(lane: &'a Lane, deadline: Instant) -> Option<Self> {
+        Self::acquire_until_kind(lane, deadline, false, false)
+    }
+
+    fn acquire_until_kind(
+        lane: &'a Lane,
+        deadline: Instant,
+        inline: bool,
+        decline_on_foreign: bool,
+    ) -> Option<Self> {
+        let acquisitions = lock_metrics::acquisition(LockClass::ReadRing);
+        let started = Instant::now();
+        let mut slot = lock_metrics::mutex_lock_parking(LockClass::ReadDriver, &lane.driver);
+        let mut waited = false;
+        let cache = loop {
+            if Instant::now() >= deadline {
+                let pass_wake = slot.live_cache.is_some();
+                drop(slot);
+                if pass_wake {
+                    lane.driver_changed.notify_one();
+                }
+                return None;
+            }
+            if let Some(cache) = slot.live_cache.take() {
+                lane.inline_owner.store(inline, Ordering::Release);
+                break cache;
+            }
+            if decline_on_foreign && !lane.inline_owner.load(Ordering::Acquire) {
+                // The token owner is not an inline turn: decline immediately
+                // instead of parking behind a worker or control hold.
+                return None;
+            }
+            if !waited {
+                lock_metrics::contended(LockClass::ReadRing);
+                waited = true;
+            }
+            lane.driver_waiters.fetch_add(1, Ordering::SeqCst);
+            let _ = lane.driver_changed.wait_until(&mut slot, deadline);
+            lane.driver_waiters.fetch_sub(1, Ordering::SeqCst);
+        };
+        drop(slot);
+        if !inline {
+            Self::wake_inline_waiters(lane);
+        }
+        if waited {
+            lock_metrics::waited(LockClass::ReadRing, started.elapsed());
+        }
+        Some(Self {
+            lane,
+            cache: Some(cache),
+            _hold: lock_metrics::sampled_hold(LockClass::ReadRing, acquisitions),
+        })
+    }
+
+    /// Take the cache for the lane worker or a non-inline caller, parking
+    /// while an inline turn owns it. The driver slot is released while parked;
+    /// the waiting time is charged to the ring token's `wait_ns`.
     fn acquire(lane: &'a Lane) -> Self {
+        Self::acquire_as(lane, false)
+    }
+
+    /// Blocking inline acquisition for the flight's final finish fail-safe.
+    fn acquire_inline(lane: &'a Lane) -> Self {
+        Self::acquire_as(lane, true)
+    }
+
+    fn acquire_as(lane: &'a Lane, inline: bool) -> Self {
         let acquisitions = lock_metrics::acquisition(LockClass::ReadRing);
         let started = Instant::now();
         let mut slot = lock_metrics::mutex_lock_parking(LockClass::ReadDriver, &lane.driver);
         let mut waited = false;
         let cache = loop {
             if let Some(cache) = slot.live_cache.take() {
+                lane.inline_owner.store(inline, Ordering::Release);
                 break cache;
             }
             if !waited {
@@ -2277,6 +2483,9 @@ impl<'a> CacheOwner<'a> {
             lane.driver_changed.wait(&mut slot);
         };
         drop(slot);
+        if !inline {
+            Self::wake_inline_waiters(lane);
+        }
         if waited {
             lock_metrics::waited(LockClass::ReadRing, started.elapsed());
         }
@@ -2309,6 +2518,7 @@ impl Drop for CacheOwner<'_> {
             eprintln!("live read lane: second cache returned to the lending slot");
             std::process::abort();
         }
+        self.lane.inline_owner.store(false, Ordering::Release);
         slot.live_cache = Some(cache);
         drop(slot);
         self.lane.driver_changed.notify_one();
@@ -2898,6 +3108,40 @@ impl ReadService {
         + MIN_MEMBER_BYTES
         + 3 * 256;
 
+    /// Per-owner flight slots are capped only by the global request and byte
+    /// budget, never divided by the owner count: a skewed read load must use
+    /// the global pending budget instead of refusing one owner while another
+    /// owner's slots are idle.
+    fn flight_slot_layout(
+        max_pending_reads: usize,
+        max_pending_read_bytes: usize,
+        owners: usize,
+    ) -> Result<(usize, usize, usize), LocalDbError> {
+        let owners = owners.max(1);
+        let registry_bytes = owners * std::mem::size_of::<FlightRegistry>();
+        let per_slot = Self::FLIGHT_SLOT_BYTES + FlightRegistry::SLOT_BYTES + 512;
+        let metadata_budget = max_pending_read_bytes
+            .saturating_sub(registry_bytes)
+            .saturating_sub(MIN_MEMBER_BYTES)
+            .saturating_sub(3 * 256);
+        let owner_flight_slots = max_pending_reads
+            .min(metadata_budget / owners.saturating_mul(per_slot))
+            .max(1);
+        let flight_slots = owner_flight_slots.saturating_mul(owners);
+        let flight_metadata_bytes = flight_slots
+            .saturating_mul(per_slot)
+            .saturating_add(registry_bytes);
+        if flight_metadata_bytes >= max_pending_read_bytes {
+            // Per-owner registries make this reachable at the configured
+            // minimum budget with many owners. Fail the open by name instead
+            // of opening an authority whose every read is refused.
+            return Err(LocalDbError::new(
+                "read flight metadata exceeds the pending read byte budget",
+            ));
+        }
+        Ok((owner_flight_slots, flight_slots, flight_metadata_bytes))
+    }
+
     #[allow(
         clippy::expect_used,
         reason = "the client list is sized to endpoints times read lanes before this loop"
@@ -2910,33 +3154,23 @@ impl ReadService {
         first_failure: Arc<std::sync::OnceLock<super::FirstFailure>>,
     ) -> Result<Self, LocalDbError> {
         let owners = config.endpoints.len().max(1);
-        // Slot allowances divide by owner because each owner owns its own
-        // registry. The byte cap below stays one global number: it charges
-        // coordinator memory, not per-owner work. Admission also keeps one
-        // byte counter per owner as a fairness reservation inside that cap, so
-        // one page wave is not split by another owner's charge.
-        let registry_bytes = owners * std::mem::size_of::<FlightRegistry>();
-        let per_slot = Self::FLIGHT_SLOT_BYTES + FlightRegistry::SLOT_BYTES + 512;
-        let flight_slots = config.max_pending_reads.min(
-            config
-                .max_pending_read_bytes
-                .saturating_sub(registry_bytes)
-                .saturating_sub(MIN_MEMBER_BYTES)
-                .saturating_sub(3 * 256)
-                / per_slot,
-        );
-        let owner_flight_slots = (flight_slots / owners).max(1);
-        let flight_slots = owner_flight_slots * owners;
-        let flight_metadata_bytes = flight_slots * per_slot + registry_bytes;
-        if flight_metadata_bytes >= config.max_pending_read_bytes {
-            // Per-owner registries make this reachable at the configured
-            // minimum budget with many owners. Fail the open by name instead
-            // of opening an authority whose every read is refused.
-            return Err(LocalDbError::new(
-                "read flight metadata exceeds the pending read byte budget",
-            ));
-        }
+        // Each owner may use up to the configured global request bound of
+        // flight slots, so a skewed owner is limited only by the admission
+        // budget, not by an equal split of slots. The global request and byte
+        // limits stay the plateau. Admission also keeps one byte counter per
+        // owner as a fairness reservation inside the global byte cap, so one
+        // page wave is not split by another owner's charge.
+        let (owner_flight_slots, flight_slots, flight_metadata_bytes) = Self::flight_slot_layout(
+            config.max_pending_reads,
+            config.max_pending_read_bytes,
+            owners,
+        )?;
         let read_lanes = config.effective_read_lanes();
+        let fleet_lanes = config
+            .max_pending_reads
+            .div_ceil(crate::distributed::tcp::live_read::LIVE_READ_LANE_REQUESTS)
+            .max(1);
+        let lane_bias_limit = fleet_lanes.div_ceil(owners).clamp(1, read_lanes);
         let state = Arc::new(State {
             failed: AtomicBool::new(false),
             first_failure,
@@ -2976,6 +3210,11 @@ impl ReadService {
                 .map(|node| FlightRegistry::new(node * owner_flight_slots, owner_flight_slots))
                 .collect::<Vec<_>>()
                 .into_boxed_slice(),
+            lane_work: (0..owners)
+                .map(|_| Arc::new(LaneWorkWait::new()))
+                .collect::<Vec<_>>()
+                .into_boxed_slice(),
+            lane_bias_limit,
             coalesced_members: AtomicU64::new(0),
             flight_metadata_bytes,
             #[cfg(test)]
@@ -3049,7 +3288,9 @@ impl ReadService {
                 let wal_file_bytes = config.storage.wal_file_bytes;
                 let client = Arc::new(Mutex::new(client));
                 let index = base + lanes.len();
-                let scheduling = Arc::new(LaneScheduling::new());
+                let scheduling = Arc::new(LaneScheduling::new_shared(Arc::clone(
+                    &service.state.lane_work[node],
+                )));
                 let control_turn = ControlTurn::default();
                 let mut live_cache = super::super::tcp::live_read::LiveReadCache::default();
                 live_cache
@@ -3084,6 +3325,8 @@ impl ReadService {
                     scheduling,
                     driver,
                     driver_changed,
+                    driver_waiters: Arc::new(AtomicUsize::new(0)),
+                    inline_owner: Arc::new(AtomicBool::new(false)),
                     control_turn,
                     inbox,
                 };
@@ -3441,30 +3684,71 @@ impl ReadService {
     ) -> Result<(), LocalDbError> {
         self.state.wait_admission(observed, deadline)
     }
-    /// Park, bounded, while a lane of `node` has an inline flight admitted.
-    ///
-    /// Lane work is refused while one runs. This waits on the lane's own
-    /// retirement signal: the admission progress counter changes on every
-    /// credit release, so a caller that only waits on it returns at once and
-    /// spins, and on a small CPU budget that spin starves the inline leader
-    /// whose completion releases the lane.
-    pub(crate) fn wait_inline_retired(&self, node: usize, timeout: Duration) {
-        let Some(lanes) = self.lanes.get(node) else {
-            return;
-        };
-        // Clone the lane's handle and release the lane-set guard before the
-        // park: a teardown takes that guard for writing, and this wait can
-        // spend a whole slice in the park.
-        let scheduling = {
-            let lanes = lock_metrics::rwlock_read(LockClass::ReadLanes, lanes);
-            lanes
-                .iter()
-                .find(|lane| lane.scheduling.has_inline())
-                .map(|lane| Arc::clone(&lane.scheduling))
-        };
-        if let Some(scheduling) = scheduling {
-            scheduling.wait_inline_retired(timeout);
+    /// Mark one lane of this owner as waiting for lane work: new inline
+    /// admissions on that lane are refused until the returned guard drops.
+    /// Other lanes of the owner keep admitting inline reads. The guard is held
+    /// across the lane-work retry so a new inline flight cannot take the lane
+    /// the waiter just drained.
+    pub(crate) fn lane_work_priority(&self, node: usize) -> Option<LaneWorkPriority> {
+        let lanes = self.lanes.get(node)?;
+        let lanes = lock_metrics::rwlock_read(LockClass::ReadLanes, lanes);
+        if lanes.is_empty() {
+            return None;
         }
+        let biased = self
+            .state
+            .lane_work
+            .get(node)
+            .is_some_and(|work| work.lane_bias.load(Ordering::Acquire));
+        let limit = if biased {
+            self.state.lane_bias_limit.min(lanes.len())
+        } else {
+            lanes.len()
+        };
+        // Relaxed: round robin is only a fairness hint, not ownership.
+        let index = self.next[node].load(Ordering::Relaxed) % limit;
+        Some(LaneWorkPriority::new(Arc::clone(&lanes[index].scheduling)))
+    }
+
+    /// Wait event-driven, bounded only by the request deadline, until the
+    /// priority lane can admit lane work or the authority stops. If the lane
+    /// closed, retarget the priority to another open lane of `node`.
+    pub(crate) fn wait_lane_work_ready(
+        &self,
+        node: usize,
+        priority: &mut LaneWorkPriority,
+        deadline: Instant,
+    ) -> bool {
+        let Some(lanes) = self.lanes.get(node) else {
+            return false;
+        };
+        let Some(wait) = self.state.lane_work.get(node) else {
+            return false;
+        };
+        if !priority.scheduling.is_open() {
+            let replacement = {
+                let lanes = lock_metrics::rwlock_read(LockClass::ReadLanes, lanes);
+                let biased = self
+                    .state
+                    .lane_work
+                    .get(node)
+                    .is_some_and(|work| work.lane_bias.load(Ordering::Acquire));
+                let limit = if biased {
+                    self.state.lane_bias_limit.min(lanes.len())
+                } else {
+                    lanes.len()
+                };
+                lanes[..limit]
+                    .iter()
+                    .find(|lane| lane.scheduling.is_open())
+                    .map(|lane| Arc::clone(&lane.scheduling))
+            };
+            let Some(replacement) = replacement else {
+                return false;
+            };
+            priority.retarget(replacement);
+        }
+        wait.wait_until_ready(&priority.scheduling, &self.state, deadline)
     }
     /// A blocking scalar caller can own an idle lane directly. Deferred reads
     /// retain the reactor path; no active lane or outstanding credit is stolen.
@@ -3670,6 +3954,16 @@ impl ReadService {
             // work but ask their caller to hand progress back to the actor.
             // Relaxed: round robin is only a fairness hint, not ownership.
             let next = self.next[node].fetch_add(1, Ordering::Relaxed);
+            let biased = self
+                .state
+                .lane_work
+                .get(node)
+                .is_some_and(|work| work.lane_bias.load(Ordering::Acquire));
+            let lane_count = if biased {
+                self.state.lane_bias_limit.min(lane_guard.len())
+            } else {
+                lane_guard.len()
+            };
             let lane = if new_request == 0 {
                 None
             } else {
@@ -3680,8 +3974,8 @@ impl ReadService {
                 let mut inline_held = false;
                 let mut admitted = None;
                 for idle_only in [true, false] {
-                    for offset in 0..lane_guard.len() {
-                        let lane = &lane_guard[next.wrapping_add(offset) % lane_guard.len()];
+                    for offset in 0..lane_count {
+                        let lane = &lane_guard[next.wrapping_add(offset) % lane_count];
                         if idle_only && lane.outstanding.load(Ordering::Acquire) != 0 {
                             continue;
                         }

@@ -43,26 +43,18 @@ use super::*;
 #[cfg(test)]
 mod test_support;
 
-/// Bounded compare-and-exchange attempts for one reservation: the global pair
-/// and, when named, the owner's byte counter. A retry loses only a race with
-/// another reservation, so the bound keeps one call inside the caller's
-/// deadline. Exhausting it is backpressure, not failure.
-const MAX_RESERVE_ATTEMPTS: usize = 64;
-
-/// Width of one packed field: the request count in the low half of the word,
-/// the byte charge in the high half.
-///
-/// One compare-and-exchange reserves both fields and one `fetch_sub` releases
-/// both, so a read takes one read-modify-write on the global line instead of
-/// three. The width is safe under the configured limits:
-/// `max_pending_read_bytes` is at most 256 MiB, which is below 2^32, and a
-/// request count is bounded by the flight-slot budget that the same bytes pay
-/// for, also below 2^32. A caller that passes a wider limit is clamped to the
-/// field width, so neither packed field can overflow; a charge above the
-/// clamp is refused as global pressure, and no configured limit reaches it.
-const FIELD_BITS: u32 = 32;
-const FIELD_MASK: u64 = (1 << FIELD_BITS) - 1;
-const FIELD_LIMIT: usize = FIELD_MASK as usize;
+/// Width of the request field in the packed global word. The byte field takes
+/// the remaining bits, so concurrent wait-free overshoots cannot carry from
+/// the byte charge into the request count: the configured byte cap is at most
+/// 256 MiB and practical concurrent additions stay far below the 1 TiB byte
+/// field. The flight-slot metadata bound keeps the request count far below
+/// the 16M request field.
+const REQUEST_BITS: u32 = 24;
+const REQUEST_MASK: u64 = (1 << REQUEST_BITS) - 1;
+pub(super) const REQUEST_LIMIT: usize = REQUEST_MASK as usize;
+const BYTE_BITS: u32 = 64 - REQUEST_BITS;
+const BYTE_MASK: u64 = (1 << BYTE_BITS) - 1;
+pub(super) const BYTE_LIMIT: usize = BYTE_MASK as usize;
 
 /// One cache line of hot state.
 ///
@@ -91,10 +83,10 @@ impl<T> std::ops::Deref for CacheLine<T> {
 /// reservation that keeps one page wave from being split by others' retained
 /// bytes.
 pub(super) struct Admission {
-    /// Reserved request count in the low 32 bits and byte charge in the high
-    /// 32 bits. One compare-and-exchange reserves the pair and one
-    /// `fetch_sub` releases it, so the two global limits share one
-    /// read-modify-write.
+    /// Reserved request count in the low 24 bits and byte charge in the high
+    /// 40 bits. One `fetch_add` reserves the pair, checks both limits, and
+    /// rolls it back with one `fetch_sub` when either limit is reached; the
+    /// release is one `fetch_sub`, so both limits share one read-modify-write.
     retained: CacheLine<AtomicU64>,
     /// Byte charge held per owner, indexed by the owner's node index. A
     /// reservation without an owner never touches these.
@@ -139,17 +131,17 @@ impl Admission {
 
     /// One packed word from a request count and a byte charge.
     fn packed(requests: usize, bytes: usize) -> u64 {
-        ((bytes as u64) << FIELD_BITS) | requests as u64
+        ((bytes as u64) << REQUEST_BITS) | requests as u64
     }
 
     /// Request count of one packed word.
     fn packed_requests(packed: u64) -> usize {
-        (packed & FIELD_MASK) as usize
+        (packed & REQUEST_MASK) as usize
     }
 
     /// Byte charge of one packed word.
     fn packed_bytes(packed: u64) -> usize {
-        (packed >> FIELD_BITS) as usize
+        (packed >> REQUEST_BITS) as usize
     }
 
     /// Reserve `requests` request credits and `bytes` bytes together, and
@@ -171,14 +163,13 @@ impl Admission {
         }
         // Clamp to the packed field width, so neither field can overflow even
         // when a caller passes an unclamped limit.
-        let request_limit = max_requests.min(FIELD_LIMIT);
-        let byte_limit = max_bytes.min(FIELD_LIMIT);
+        let request_limit = max_requests.min(REQUEST_LIMIT);
+        let byte_limit = max_bytes.min(BYTE_LIMIT);
         if requests > request_limit || bytes > byte_limit {
             return Err(ReserveRefusal::Global);
         }
-        // One compare-and-exchange reserves both global limits. It is the
-        // larger shared step, so a refused reservation holds no owner charge
-        // to roll back.
+        // One fetch_add reserves both global limits. It is the larger shared
+        // step, so a refused reservation holds no owner charge to roll back.
         if !self.reserve_pair(requests, bytes, request_limit, byte_limit) {
             return Err(ReserveRefusal::Global);
         }
@@ -191,7 +182,7 @@ impl Admission {
                 let _ = self.release_pair(requests, bytes);
                 return Err(ReserveRefusal::Global);
             };
-            if !cas_add_owner(counter, bytes, max_bytes / self.owner_bytes.len()) {
+            if !add_owner(counter, bytes, max_bytes / self.owner_bytes.len()) {
                 // Return the global reservation without a wake. This request
                 // published no availability, so no waiter made progress.
                 let _ = self.release_pair(requests, bytes);
@@ -201,13 +192,16 @@ impl Admission {
         Ok(())
     }
 
-    /// Add a request count and a byte charge to the packed word in one bounded
-    /// compare-and-exchange loop.
+    /// Add a request count and a byte charge to the packed word with one
+    /// wait-free `fetch_add`, checking both limits and rolling back with
+    /// `fetch_sub` when either is reached.
     ///
     /// `SeqCst`: the test-only admission pause sets `admission_paused` and
     /// then reads the word; one side of that handshake must observe the other,
     /// and only a total order over the flag and the word gives that on every
-    /// architecture. The failure load is only a retry hint.
+    /// architecture. The transient overshoot is immediately rolled back, so
+    /// another thread can observe it only while deciding whether the same
+    /// limit is reached; no committed reservation exceeds either limit.
     fn reserve_pair(
         &self,
         requests: usize,
@@ -218,28 +212,16 @@ impl Admission {
         if requests == 0 && bytes == 0 {
             return true;
         }
-        let mut current = self.retained.load(Ordering::Relaxed);
-        for _ in 0..MAX_RESERVE_ATTEMPTS {
-            let Some(next_requests) = Self::packed_requests(current).checked_add(requests) else {
-                return false;
-            };
-            let Some(next_bytes) = Self::packed_bytes(current).checked_add(bytes) else {
-                return false;
-            };
-            if next_requests > request_limit || next_bytes > byte_limit {
-                return false;
-            }
-            match self.retained.compare_exchange_weak(
-                current,
-                Self::packed(next_requests, next_bytes),
-                Ordering::SeqCst,
-                Ordering::Relaxed,
-            ) {
-                Ok(_) => return true,
-                Err(actual) => current = actual,
-            }
+        let delta = Self::packed(requests, bytes);
+        let previous = self.retained.fetch_add(delta, Ordering::SeqCst);
+        let next_requests = Self::packed_requests(previous).checked_add(requests);
+        let next_bytes = Self::packed_bytes(previous).checked_add(bytes);
+        let fits = next_requests.is_some_and(|next| next <= request_limit)
+            && next_bytes.is_some_and(|next| next <= byte_limit);
+        if !fits {
+            self.retained.fetch_sub(delta, Ordering::SeqCst);
         }
-        false
+        fits
     }
 
     /// Release a request count and a byte charge from the packed word in one
@@ -422,39 +404,31 @@ fn subtract(counter: &AtomicUsize, amount: usize) -> bool {
         return true;
     }
     // AcqRel: publish the release to readers that check for idle state.
-    counter
-        .fetch_update(Ordering::AcqRel, Ordering::Relaxed, |current| {
-            current.checked_sub(amount)
-        })
-        .is_ok()
+    let previous = counter.fetch_sub(amount, Ordering::AcqRel);
+    previous >= amount
 }
 
 /// Add `amount` to one owner's byte counter.
 ///
 /// An owner that holds nothing may take up to the whole remaining global
 /// budget (the progress rule), because the global reservation already checked
-/// that budget. An owner that holds bytes is limited to its share.
-fn cas_add_owner(counter: &AtomicUsize, amount: usize, share: usize) -> bool {
+/// that budget. An owner that holds bytes is limited to its share. The add is
+/// one wait-free `fetch_add`; an overshoot is rolled back with `fetch_sub`.
+fn add_owner(counter: &AtomicUsize, amount: usize, share: usize) -> bool {
     if amount == 0 {
         return true;
     }
-    let mut current = counter.load(Ordering::Relaxed);
-    for _ in 0..MAX_RESERVE_ATTEMPTS {
-        let limit = if current == 0 { usize::MAX } else { share };
-        let Some(next) = current.checked_add(amount) else {
-            return false;
-        };
-        if next > limit {
-            return false;
-        }
-        // SeqCst: the owner counter takes part in the same admission handshake
-        // as the global pair, so a pause that reads the counters observes it.
-        match counter.compare_exchange_weak(current, next, Ordering::SeqCst, Ordering::Relaxed) {
-            Ok(_) => return true,
-            Err(actual) => current = actual,
-        }
+    // SeqCst: the owner counter takes part in the same admission handshake as
+    // the global pair, so a pause that reads the counters observes it.
+    let previous = counter.fetch_add(amount, Ordering::SeqCst);
+    let limit = if previous == 0 { usize::MAX } else { share };
+    let fits = previous
+        .checked_add(amount)
+        .is_some_and(|next| next <= limit);
+    if !fits {
+        counter.fetch_sub(amount, Ordering::SeqCst);
     }
-    false
+    fits
 }
 
 impl State {

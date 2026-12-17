@@ -398,7 +398,48 @@ fn an_open_controller_loss_abort_does_not_poison() {
     );
 }
 
-/// Inline-to-lane conversion is one CAS: it succeeds while another inline
+/// Waiting lane work gets priority over new inline admissions on that lane;
+/// a sibling lane of the same owner keeps admitting inline reads, and dropping
+/// the priority guard restores inline admission on the waiting lane.
+#[test]
+fn waiting_lane_work_blocks_new_inline_admission() {
+    let wait = Arc::new(LaneWorkWait::new());
+    let scheduling = Arc::new(LaneScheduling::new_shared(Arc::clone(&wait)));
+    let sibling = Arc::new(LaneScheduling::new_shared(Arc::clone(&wait)));
+    assert_eq!(
+        scheduling.try_admit_inline(4),
+        Some(1),
+        "the first inline flight admits"
+    );
+    let priority = LaneWorkPriority::new(Arc::clone(&scheduling));
+    assert!(
+        scheduling.try_admit_inline(4).is_none(),
+        "new inline admission is refused while lane work waits"
+    );
+    assert_eq!(
+        scheduling.inline_count(),
+        1,
+        "the refused inline attempt leaves the existing flight counted"
+    );
+    assert_eq!(
+        sibling.try_admit_inline(4),
+        Some(1),
+        "a sibling lane of the same owner keeps admitting inline reads"
+    );
+    drop(priority);
+    assert_eq!(
+        scheduling.try_admit_inline(4),
+        Some(2),
+        "inline admission resumes after the lane-work wait ends"
+    );
+    scheduling.release_inline();
+    scheduling.release_inline();
+    sibling.release_inline();
+    assert_eq!(scheduling.inline_count(), 0);
+    assert_eq!(sibling.inline_count(), 0);
+}
+
+/// Inline-to-lane conversion is wait-free: it succeeds while another inline
 /// flight still holds the lane, and it refuses only a closed lane.
 #[test]
 fn an_inline_to_lane_swap_is_atomic_under_peer_inline_contention() {

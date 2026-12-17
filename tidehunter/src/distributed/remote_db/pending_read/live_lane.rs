@@ -511,6 +511,9 @@ pub(super) fn run(
                 }
             }
             let mut client = lock_metrics::mutex_lock(LockClass::ReadClient, &lane.client);
+            // Queue every waiting request's SQEs, then let `poll` post the
+            // whole lane batch in one ring enter instead of one per request.
+            cache.set_defer_submissions(true);
             while let Some(mut request) = inbox.waiting.pop_front() {
                 // Time spent in the inbox is not I/O time and never expires a
                 // request: the cache bounds each member from its device submission.
@@ -538,6 +541,7 @@ pub(super) fn run(
                     }
                 }
             }
+            cache.set_defer_submissions(false);
             // Harvest CQEs, start parked members, and collect requests that
             // failed admission (they come back from poll with their error).
             let polled = cache.poll(&mut client, epoch, &mut inbox.done);

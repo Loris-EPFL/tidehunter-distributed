@@ -1663,6 +1663,51 @@ fn a_planned_read_carries_the_credit_and_submits_its_blocks() {
     assert_eq!(&records[1][..], &second[4..12]);
 }
 
+/// Deferred lane-worker read submissions queue their SQEs and share one ring
+/// enter, so a batch of scalar requests costs one kernel submission.
+#[test]
+fn deferred_planned_reads_share_one_ring_enter() {
+    let (_dir, mut io) = fixture_limits(16384, 4, 4 * (4096 + 4095));
+    let _first = write_pattern(&mut io, 0, 1);
+    let _second = write_pattern(&mut io, 4096, 2);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let first_plan = io.plan_read_request(&[(20, 8)]).unwrap();
+    let second_plan = io.plan_read_request(&[(4100, 8)]).unwrap();
+    let before = io.stats();
+    io.submit_planned_reads_traced_or_deferred(1, first_plan, deadline, None, true)
+        .unwrap();
+    io.submit_planned_reads_traced_or_deferred(2, second_plan, deadline, None, true)
+        .unwrap();
+    assert_eq!(
+        io.stats().enters,
+        before.enters,
+        "deferred submissions made no kernel enter"
+    );
+    let mut completed = io.progress().unwrap().len();
+    let after = io.stats();
+    assert_eq!(
+        after.enters,
+        before.enters + 1,
+        "the two deferred reads shared one ring enter"
+    );
+    assert_eq!(
+        after.submissions,
+        before.submissions + 2,
+        "both planned reads were posted by the shared enter"
+    );
+    let wait_deadline = Instant::now() + Duration::from_secs(5);
+    while completed < 2 {
+        assert!(
+            Instant::now() < wait_deadline,
+            "deferred reads did not retire"
+        );
+        completed += io.progress().unwrap().len();
+        if completed < 2 {
+            let _ = io.wait(Duration::from_millis(10)).unwrap();
+        }
+    }
+}
+
 /// S3: each write CQE keeps its own errno.
 ///
 /// A pass can reap several write CQEs, and the queue-level `last_write_errno`
