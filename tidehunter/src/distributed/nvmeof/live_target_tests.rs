@@ -1385,3 +1385,66 @@ fn public_port_is_linked_only_after_the_namespace_is_enabled() {
     );
     manager.shutdown().unwrap();
 }
+
+#[test]
+fn archive_shard_exports_readonly_namespaces_under_one_public_link() {
+    let f = Fixture::new();
+    let second = f.extra_wal("wal-archive-1");
+    let mut manager = f.open().unwrap();
+    let database = [1; 16];
+    let names = [
+        super::super::live_storage::archive_export_name(database, 0, 2, 0, 0, 1, 0),
+        super::super::live_storage::archive_export_name(database, 0, 2, 0, 1, 1, 1),
+    ];
+    let items = vec![
+        (names[0].clone(), f.file.clone()),
+        (names[1].clone(), second),
+    ];
+    let bindings = manager.export_archive_shard(&names[0].nqn, &items).unwrap();
+    assert_eq!(bindings.len(), 2);
+    assert!(
+        bindings
+            .iter()
+            .all(|binding| binding.readonly && binding.permanent)
+    );
+    let subsystem = f.configfs.join("subsystems").join(&names[0].nqn);
+    assert!(subsystem.join("namespaces/1/enable").is_file());
+    assert!(subsystem.join("namespaces/2/enable").is_file());
+    assert!(
+        f.configfs
+            .join("ports/42/subsystems")
+            .join(&names[0].nqn)
+            .exists()
+    );
+    assert!(
+        subsystem
+            .join("allowed_hosts")
+            .join(&f.config.host_nqn)
+            .exists()
+    );
+    manager.revoke_except_subsystems(&[]).unwrap();
+    assert!(!f.configfs.join("subsystems").join(&names[0].nqn).exists());
+    assert_eq!(manager.stats().unwrap().owned_namespace_count, 0);
+}
+
+#[test]
+fn archive_shard_refuses_empty_or_foreign_nqn_items() {
+    let f = Fixture::new();
+    let mut manager = f.open().unwrap();
+    assert!(
+        manager
+            .export_archive_shard(
+                "nqn.2026-01.local.tidehunter:fake:sub-arch-0000000000000002-s0000",
+                &[]
+            )
+            .is_err()
+    );
+    let name = super::super::live_storage::archive_export_name([1; 16], 0, 2, 0, 0, 1, 0);
+    let mut foreign = name.clone();
+    foreign.nqn = "nqn.2026-01.local.tidehunter:other:sub-arch-0000000000000002-s0000".into();
+    assert!(
+        manager
+            .export_archive_shard(&name.nqn, &[(foreign, f.file.clone())])
+            .is_err()
+    );
+}

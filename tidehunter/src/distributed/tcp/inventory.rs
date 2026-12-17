@@ -12,6 +12,7 @@ use std::fs::File;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 
+mod archive;
 mod capacity;
 mod file_maintenance;
 pub(super) mod lease;
@@ -341,6 +342,7 @@ pub struct NodeInventory {
             bool,
         ),
     >,
+    live_archive: Option<archive::LiveArchiveState>,
     /// Test-only `(epoch, start)` victims whose retirement revoke step reports
     /// nothing revoked, as if their binding were already gone. The revoke
     /// itself runs: a live file without a binding breaks `OpenLiveExports`.
@@ -717,6 +719,7 @@ impl NodeInventory {
             retired_prewrite_files: 0,
             inline_exports: LiveInlineExportStats::default(),
             live_bindings: BTreeMap::new(),
+            live_archive: None,
             #[cfg(test)]
             retirement_revoke_report_skips: Vec::new(),
             live_pins: BTreeMap::new(),
@@ -973,6 +976,7 @@ impl NodeInventory {
         }
         // The high-water and Preparing are installed together, before the
         // generation directory is touched.
+        inventory.live_archive = None;
         inventory.manifest.highest_fenced_generation = epoch;
         inventory.manifest.epochs.push(Epoch {
             epoch,

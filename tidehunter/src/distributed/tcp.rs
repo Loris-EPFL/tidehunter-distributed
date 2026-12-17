@@ -152,7 +152,7 @@ pub use inventory::{FileMaintenanceStats, NodeInventory};
 /// version is bumped with the payload change, as 29 shipped the transport
 /// field, so a mixed fleet refuses at the preface instead of decoding a reply
 /// with one extra field.
-const PROTOCOL: u32 = 39;
+const PROTOCOL: u32 = 40;
 pub(crate) const HARD_FRAME_LIMIT: usize = 64 * 1024 * 1024;
 /// Leave one protocol request slot available for ordered checkpoint control.
 pub(super) const APPEND_COMMAND_WINDOW: usize = reactor::SESSION_REQUESTS - 1;
@@ -922,6 +922,19 @@ enum Request {
         protocol: u32,
         database: Option<[u8; 16]>,
     },
+    /// Tag 33. Build/return the single ArchiveReady barrier for older sealed
+    /// files of `epoch`.
+    OpenLiveArchive {
+        epoch: u64,
+        geometry: super::nvmeof::LiveQueueGeometry,
+    },
+    /// Tag 34. Bounded page of the immutable archive snapshot.
+    LiveArchiveMapPage {
+        epoch: u64,
+        map_revision: u64,
+        after: Option<(u64, u64)>,
+        limit: u16,
+    },
 }
 impl Request {
     /// Startup/recovery negotiation, durable epoch/retirement maintenance and
@@ -961,6 +974,8 @@ impl Request {
             }
             Self::ShutdownLiveTarget { .. }
             | Self::OpenLiveExports { .. }
+            | Self::OpenLiveArchive { .. }
+            | Self::LiveArchiveMapPage { .. }
             | Self::ReplayLiveWal { .. }
             | Self::ResolveLiveRecords { .. }
             | Self::PreleaseLiveExtent { .. }
@@ -1169,6 +1184,10 @@ enum Response {
     DropDatabase { database: [u8; 16], generation: u64 },
     /// Tag 29. The clamped lease duration this owner granted.
     CoordinatorLease { granted_ms: u32 },
+    /// Tag 30. Single ArchiveReady barrier after old subsystems are disabled.
+    LiveArchiveReady(live_wire::LiveArchiveReady),
+    /// Tag 31. Bounded page of the archive snapshot.
+    LiveArchiveMap(live_wire::LiveArchiveMapPage),
 }
 
 /// Named error of a benchmark evidence request this owner build cannot serve.

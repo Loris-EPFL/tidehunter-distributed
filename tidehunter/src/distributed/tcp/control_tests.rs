@@ -3207,3 +3207,66 @@ fn release_live_epoch_pin_takes_no_owner_wide_flush_barrier() {
     assert!(!held, "the released pin is still held");
     live_fencing::shutdown(&node, 1);
 }
+
+#[test]
+fn open_live_archive_is_single_barrier_and_disables_old_subsystems() {
+    let temp = tempdir::TempDir::new("archive-open-barrier").unwrap();
+    let (_, node) = live_fencing::open_live(temp.path(), DurabilityTier::Native);
+    let Response::LiveLeased(leased) =
+        live_fencing::extent_exchange(&node, Request::LeaseLiveExtent { epoch: 1 })
+    else {
+        panic!("expected live lease");
+    };
+    let old_nqn = leased.binding.nqn.clone();
+    assert!(matches!(
+        live_fencing::extent_exchange(&node, Request::Fence { epoch: 2 }),
+        Response::Status(_)
+    ));
+    let old_stats = node.with_live_target(|target| target.stats()).unwrap();
+    assert!(
+        old_stats.owned_namespace_count > 0,
+        "old subsystem must exist before archive"
+    );
+    let geometry = crate::distributed::nvmeof::LiveQueueGeometry::default();
+    let Response::LiveArchiveReady(ready) =
+        live_fencing::extent_exchange(&node, Request::OpenLiveArchive { epoch: 2, geometry })
+    else {
+        panic!("expected archive ready");
+    };
+    assert_eq!(ready.epoch, 2);
+    assert!(!ready.archive_shards.is_empty());
+    assert!(ready.entry_count > 0);
+    assert!(
+        ready
+            .archive_shards
+            .iter()
+            .all(|shard| shard.nqn.contains("sub-arch-"))
+    );
+    assert!(
+        !temp
+            .path()
+            .join("configfs/subsystems")
+            .join(&old_nqn)
+            .exists(),
+        "old subsystem must be disabled before ArchiveReady"
+    );
+    let Response::LiveArchiveMap(page) = live_fencing::extent_exchange(
+        &node,
+        Request::LiveArchiveMapPage {
+            epoch: 2,
+            map_revision: ready.map_revision,
+            after: None,
+            limit: 1,
+        },
+    ) else {
+        panic!("expected archive page");
+    };
+    assert_eq!(page.entries.len(), 1);
+    assert!(page.entries[0].uuid != [0; 16]);
+    let after_stats = node.with_live_target(|target| target.stats()).unwrap();
+    assert!(after_stats.owned_namespace_count >= ready.entry_count);
+    assert!(
+        after_stats.owned_namespace_count < old_stats.owned_namespace_count + ready.entry_count
+    );
+    live_fencing::shutdown(&node, 2);
+}

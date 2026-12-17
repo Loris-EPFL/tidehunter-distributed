@@ -1583,6 +1583,8 @@ fn run(shared: &Shared) {
             Request::CheckpointPosition { .. }
             | Request::ResolveLiveRecords { .. }
             | Request::OpenLiveExports { .. }
+            | Request::OpenLiveArchive { .. }
+            | Request::LiveArchiveMapPage { .. }
             | Request::ReleaseLiveEpochPin { .. }
             | Request::Status { .. } => true,
             request => is_maintenance_request(request),
@@ -2327,6 +2329,28 @@ impl ControlContext {
             ));
         }
         match request {
+            Request::OpenLiveArchive { epoch, geometry } => {
+                let _gate = self.live_control_gate.lock();
+                let mut lifecycle = self.lifecycle.lock();
+                let mut inventory = self.inventory.lock();
+                let ready = NodeInventory::open_live_archive(
+                    &mut inventory,
+                    &mut lifecycle,
+                    epoch,
+                    geometry,
+                )?;
+                Ok(Response::LiveArchiveReady(ready))
+            }
+            Request::LiveArchiveMapPage {
+                epoch,
+                map_revision,
+                after,
+                limit,
+            } => {
+                let inventory = self.inventory.lock();
+                let page = inventory.live_archive_page(epoch, map_revision, after, limit)?;
+                Ok(Response::LiveArchiveMap(page))
+            }
             Request::OpenLiveExports { authority_epoch } => {
                 // Relaxed: a test-only counter of served exchanges. It is
                 // evidence, not a synchronization point.

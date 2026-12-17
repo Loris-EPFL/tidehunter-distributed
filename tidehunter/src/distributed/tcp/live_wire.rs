@@ -21,6 +21,48 @@ pub struct LiveExportInfo {
     pub exported_files: u64,
 }
 
+/// One non-empty archive shard built at open for older sealed generations.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct LiveArchiveShard {
+    pub shard: u32,
+    pub nqn: String,
+    pub address: String,
+    pub service: u16,
+    pub transport: NvmeofTransport,
+    pub geometry: crate::distributed::nvmeof::LiveQueueGeometry,
+    pub namespace_count: u32,
+}
+
+/// One archived file entry in the immutable open snapshot.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct LiveArchiveEntry {
+    pub generation: u64,
+    pub file_index: u64,
+    pub shard: u32,
+    pub nsid: u32,
+    pub uuid: [u8; 16],
+    pub bytes: u64,
+}
+
+/// Single owner barrier: returned only after the archive is verified and all
+/// old incarnation subsystems are disabled. No map or connect precedes it.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct LiveArchiveReady {
+    pub epoch: u64,
+    pub map_revision: u64,
+    pub archive_shards: Vec<LiveArchiveShard>,
+    pub entry_count: u64,
+}
+
+/// Bounded page of the immutable archive snapshot.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct LiveArchiveMapPage {
+    pub epoch: u64,
+    pub map_revision: u64,
+    pub entries: Vec<LiveArchiveEntry>,
+    pub next: Option<(u64, u64)>,
+}
+
 /// Writable binding for one fragment remainder; never a durability proof.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct LiveLeased {
