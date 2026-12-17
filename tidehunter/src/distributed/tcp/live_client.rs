@@ -2761,17 +2761,23 @@ impl super::Client {
         let mut retry: Option<crate::distributed::nvmeof::live_connect::ConnectRetryWatch> = None;
         let mut backoff = std::time::Duration::from_millis(1);
         loop {
+            if Instant::now() >= deadline {
+                return Err(super::TcpError::with_kind(
+                    std::io::ErrorKind::TimedOut,
+                    "live close connect retry deadline expired",
+                ));
+            }
             match self.ensure_leased_queue() {
                 Ok(()) => return Ok(()),
                 Err(error) if error.is_connect_rejected() => {
-                    if Instant::now() >= deadline {
-                        return Err(error);
-                    }
                     let watch = retry.get_or_insert_with(
                         crate::distributed::nvmeof::live_connect::ConnectRetryWatch::new,
                     );
-                    if watch.wait(deadline, &mut backoff).is_err() {
-                        return Err(error);
+                    if let Err(deadline_error) = watch.wait(deadline, &mut backoff) {
+                        return Err(super::TcpError::with_kind(
+                            deadline_error.kind(),
+                            format!("live close connect retry deadline expired: {error}"),
+                        ));
                     }
                 }
                 Err(error) => return Err(error),
@@ -6152,6 +6158,12 @@ impl super::Client {
     }
     pub(crate) fn leased_test_flight_adoption_waits(&self) -> u64 {
         self.live_leased.flight_adoption_waits
+    }
+    pub(crate) fn leased_test_forget_extent_for_drain(&mut self) {
+        self.live_leased.current = None;
+        self.live_leased.closing = None;
+        self.live_leased.next = None;
+        self.live_leased.pending = None;
     }
     pub(crate) fn leased_test_corrupt_adoption(&mut self, bad_token: bool) {
         if bad_token {

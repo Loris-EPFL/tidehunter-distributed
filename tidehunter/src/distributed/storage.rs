@@ -2770,13 +2770,17 @@ impl PartitionLog {
         // skip frame, but the WAL still needs its [255; 8] boundary marker for
         // sealing and replay. The owner has the file open and writes and syncs
         // the marker here before validating and acknowledging the close.
-        if through == start {
+        let result = if through == start {
             let marker = crate::crc::CrcFrame::skip_marker();
             std::os::unix::fs::FileExt::write_all_at(&*file, marker.as_ref(), start % bytes)
-                .map_err(StorageError::Io)?;
-            file.sync_data().map_err(StorageError::Io)?;
-        }
-        let result = self.validate_live_extent_close(&file, &mut buffer, through, end, bytes);
+                .and_then(|()| file.sync_data())
+                .map_err(StorageError::Io)
+                .and_then(|()| {
+                    self.validate_live_extent_close(&file, &mut buffer, through, end, bytes)
+                })
+        } else {
+            self.validate_live_extent_close(&file, &mut buffer, through, end, bytes)
+        };
         profile.close_scan_ns = duration_ns(scan_started.elapsed());
         profile.close_scan_bytes = end - through;
         let mut state = self.state.lock();

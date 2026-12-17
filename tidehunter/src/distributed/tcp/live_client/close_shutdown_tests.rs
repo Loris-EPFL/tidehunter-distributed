@@ -189,3 +189,52 @@ fn accepted_asynchronous_control_reply_is_drained_before_session_close() {
     );
     assert!(client.take_control().is_none());
 }
+
+#[test]
+fn drain_pending_control_times_out_at_the_deadline_without_a_reply() {
+    let fixture = Fixture::new(DurabilityTier::Native, 64 * 1024);
+    let mut client = fixture.writer();
+    write(&mut client, &fixture, 0);
+    client.wait_leased_control(&mut Vec::new(), None).unwrap();
+    assert!(
+        !client.checkpoint_control_pending(),
+        "the initial prelease reply was harvested"
+    );
+    let (entered, entered_rx) = std::sync::mpsc::channel::<u8>();
+    let (release, release_rx) = std::sync::mpsc::channel::<()>();
+    let release_rx = Arc::new(Mutex::new(release_rx));
+    let pause: Arc<dyn Fn(u8) + Send + Sync> = Arc::new(move |kind: u8| {
+        let _ = entered.send(kind);
+        if let Ok(release) = release_rx.lock() {
+            let _ = release.recv();
+        }
+    });
+    fixture.node.set_adopt_pause_for_test(Some(pause));
+    client.submit_leased_adoption(true).unwrap();
+    client.progress_session().unwrap();
+    assert!(
+        client.checkpoint_control_pending(),
+        "the adoption request is awaiting its reply"
+    );
+    assert_eq!(
+        entered_rx.recv_timeout(Duration::from_secs(2)).unwrap(),
+        34,
+        "the owner accepted the adoption request"
+    );
+    let deadline = Instant::now() + Duration::from_millis(50);
+    let started = Instant::now();
+    let error = client
+        .drain_pending_control(deadline)
+        .expect_err("an unreplied accepted request must time out");
+    assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+    assert!(
+        started.elapsed() < Duration::from_secs(1),
+        "the drain stays bounded by its deadline"
+    );
+    release.send(()).unwrap();
+    client
+        .drain_pending_control(Instant::now() + Duration::from_secs(2))
+        .expect("the reply drains after release");
+    assert!(!client.checkpoint_control_pending());
+    fixture.node.set_adopt_pause_for_test(None);
+}

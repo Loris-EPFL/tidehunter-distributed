@@ -418,22 +418,21 @@ impl ConnectRetryWatch {
     }
 
     pub(crate) fn wait(&mut self, deadline: Instant, backoff: &mut Duration) -> io::Result<()> {
-        let remaining = remaining(deadline)?;
+        let left = remaining(deadline)?;
         if let Some(watch) = self.watch.as_deref_mut() {
             // A connect rejection such as the target's queue-install ENOMEM
             // has no namespace/controller event until a retry succeeds. Wake
             // on the event when it arrives, but cap the parked turn by the
             // degraded backoff so the retry itself can make progress.
-            let turn = Instant::now() + remaining.min(*backoff);
+            let turn = Instant::now() + left.min(*backoff);
             match watch.wait("", turn) {
                 Ok(()) => {
+                    remaining(deadline)?;
                     *backoff = Duration::from_millis(1);
                     return Ok(());
                 }
                 Err(error) if error.kind() == io::ErrorKind::TimedOut => {
-                    if Instant::now() >= deadline {
-                        return Err(error);
-                    }
+                    remaining(deadline)?;
                     *backoff = (*backoff * 2).min(Duration::from_millis(20));
                     return Ok(());
                 }
@@ -443,8 +442,9 @@ impl ConnectRetryWatch {
                 }
             }
         }
-        let wait = remaining.min(*backoff);
+        let wait = remaining(deadline)?.min(*backoff);
         std::thread::sleep(wait);
+        remaining(deadline)?;
         *backoff = (*backoff * 2).min(Duration::from_millis(20));
         Ok(())
     }

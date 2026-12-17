@@ -3823,3 +3823,5 @@ mod reduced_key_batch_tests;
 
 #[cfg(test)]
 mod sealed_read_pin_tests;
+#[cfg(test)]
+mod shutdown_drain_tests;
