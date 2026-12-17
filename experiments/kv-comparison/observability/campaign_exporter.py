@@ -276,13 +276,23 @@ def _sui_restore_context(job):
                    or item.startswith("/") or ".." in item.split("/")
                    for item in databases)):
         raise ValueError("sui restore databases must be distinct relative namespace names")
-    for field in ("owner_count", "owners_per_database", "owner_hosts",
-                  "protocol_version", "fork_max_protocol_version", "expected_objects",
+    native_restore = (job.get("backend") == "native"
+                      or job.get("selection") == "fair_sui_restore_native")
+    owner_fields = ("owner_count", "owners_per_database", "owner_hosts")
+    for field in ("protocol_version", "fork_max_protocol_version", "expected_objects",
                   "sample_interval_seconds", "memory_reserve_gib",
                   "num_parallel_downloads", "num_parallel_chunks"):
         _sui_restore_field(job, field)
+    if not native_restore:
+        for field in owner_fields:
+            _sui_restore_field(job, field)
     for field in ("network", "verify", "owner_topology", "node_reopen"):
+        if field == "owner_topology" and native_restore:
+            continue
         _sui_restore_text(job, field)
+    for field in ("num_verify_threads", "num_parallel_ingest"):
+        if job.get(field) is not None:
+            _sui_restore_field(job, field)
     for field in ("snapshot_relpath", "ingestion_relpath", "genesis_relpath"):
         _sui_restore_relative_path(job, field)
     for field in ("input_manifest_sha256", "sui_tool_sha256"):

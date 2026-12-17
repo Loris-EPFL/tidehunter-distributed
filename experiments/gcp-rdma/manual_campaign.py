@@ -1456,7 +1456,7 @@ def dry_run(spec=None, *, machine='z4m-highmem-16'):
     if (isinstance(submitted, dict)
             and isinstance(submitted.get('selection'), str)
             and (submitted['selection'].startswith('fair_nextfleet_')
-                 or submitted['selection'] == 'fair_sui_restore')):
+                 or submitted['selection'].startswith('fair_sui_restore'))):
         import next_fleet_campaign
         return next_fleet_campaign.dry_run(submitted)
     if (isinstance(submitted, dict)
@@ -1692,7 +1692,8 @@ def _admit_package(package_dir, revision, spec):
     if (workflow_input.cloud_campaign.requires_paper_client(spec.get('selection'))
             and 'runtime/bin/paper-benchmark' not in manifest.get('files', {})):
         raise ValueError('paper windows require sealed runtime/bin/paper-benchmark')
-    if (spec.get('selection') == 'fair_sui_restore'
+    if (isinstance(spec.get('selection'), str)
+            and spec['selection'].startswith('fair_sui_restore')
             and 'runtime/bin/sui-tool' not in manifest.get('files', {})):
         raise ValueError('Sui restore window requires sealed runtime/bin/sui-tool')
     if focused and expected_profile != 'focused_valkey' and (

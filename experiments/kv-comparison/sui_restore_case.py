@@ -15,6 +15,7 @@ with a fixture snapshot and a local controller adapter.
 """
 import base64
 import hashlib
+import http.client
 import io
 import json
 import math
@@ -40,8 +41,17 @@ GIB = 1024 ** 3
 MIB = 1024 ** 2
 CASE_KIND = "sui_restore"
 SELECTION = "fair_sui_restore"
+NATIVE_SELECTION = "fair_sui_restore_native"
+SELECTIONS = (SELECTION, NATIVE_SELECTION)
 SCHEMA_ROOT = Path(__file__).resolve().parent / "sui_restore_schema"
 SAMPLE_INTERVAL_SECONDS = 60
+STRICT_VERIFY_GUARD_SECONDS = 10 * 60
+STRICT_VERIFY_PROJECTED_LIMIT_SECONDS = 2 * 60 * 60
+ADAPTER_METRICS_TIMEOUT_SECONDS = 2.0
+ADAPTER_METRICS_EVENTS = (
+    "PHASE_MAIN:strict_verify_start", "PHASE_VERIFY:start",
+    "PHASE_VERIFY:done", "PHASE_MAIN:strict_verify_done",
+)
 OWNER_READY_SECONDS = 90
 OWNER_STOP_GRACE_SECONDS = 30
 INPUT_COPY_WORKERS = 32
@@ -135,6 +145,14 @@ def _parse_restore_line(line, elapsed):
             event["name"] = "PHASE_BACKFILL:" + text.split()[1]
         elif text.startswith("PHASE_MAIN") and len(text.split()) > 1:
             event["name"] = "PHASE_MAIN:" + text.split()[1]
+        return event
+    if text.startswith("PHASE_VERIFY"):
+        parts = text.split()
+        if len(parts) > 1:
+            if parts[1] in ("start", "done"):
+                event["name"] = "PHASE_VERIFY:" + parts[1]
+            elif parts[1].startswith("shard="):
+                event["name"] = "PHASE_VERIFY:progress"
         return event
     if text.startswith("OBJECT_PARTITION_DONE") or text.startswith("CHECKPOINT_FETCH"):
         return event
@@ -821,8 +839,8 @@ def _kernel_logs():
 
 
 def guest_operation(config, request, clients):
-    """Guest-side W2 actions, dispatched before generic cloud_controller actions."""
-    if not isinstance(request, dict) or config.get("spec", {}).get("selection") != SELECTION:
+    """Guest-side W2/W2N actions, dispatched before generic cloud_controller actions."""
+    if not isinstance(request, dict) or config.get("spec", {}).get("selection") not in SELECTIONS:
         raise ValueError("sui restore guest action requires admitted selection")
     action = request.get("action")
     if not isinstance(action, str) or not action.startswith("sui_restore_"):
@@ -904,6 +922,20 @@ def _apply_event(event, state):
         state["strict_verify_start"] = True
     elif name == "PHASE_MAIN:strict_verify_done":
         state["strict_verify_done"] = True
+    elif name == "PHASE_VERIFY:start":
+        state["strict_verify_start"] = True
+        state["verify_shards_expected"] = _int_token(tokens, "shards")
+        state["verify_threads"] = _int_token(tokens, "threads")
+    elif name == "PHASE_VERIFY:progress":
+        shard = tokens.get("shard")
+        objects = _int_token(tokens, "objects")
+        if shard is not None and objects is not None:
+            state.setdefault("verify_shards", {})[shard] = objects
+            state["verify_objects"] = sum(state["verify_shards"].values())
+    elif name == "PHASE_VERIFY:done":
+        state["strict_verify_done"] = True
+        state["verify_objects"] = _int_token(tokens, "objects", state.get("verify_objects"))
+        state["verify_done_elapsed_s"] = tokens.get("elapsed_s")
     elif name == "PHASE_MAIN:control_rebuild_start":
         state["control_rebuild_start"] = True
     elif name == "PHASE_MAIN:control_rebuild_done":
@@ -920,6 +952,12 @@ def _apply_event(event, state):
         state["shutdown_wait_start"] = True
     elif name == "shutdown_background_wait_done":
         state["shutdown_wait_done"] = True
+
+
+def _native_restore(job):
+    return (job.get("selection") == NATIVE_SELECTION
+            or job.get("backend") == "native"
+            or job.get("native_restore") is True)
 
 
 def _restore_command(config, job, deploy_root, input_root, restore_root):
@@ -944,9 +982,24 @@ def _restore_command(config, job, deploy_root, input_root, restore_root):
             "--num-parallel-downloads", str(int(job.get("num_parallel_downloads", 32))),
             "--num-parallel-chunks", str(int(job.get("num_parallel_chunks", 8))),
             "--metrics-port", str(int(job.get("metrics_port", 19189)))]
+    if job.get("num_verify_threads") is not None:
+        value = job["num_verify_threads"]
+        if type(value) is not int or value <= 0:
+            raise ValueError("num_verify_threads must be a positive integer")
+        argv += ["--num-verify-threads", str(value)]
+    if job.get("num_parallel_ingest") is not None:
+        value = job["num_parallel_ingest"]
+        if type(value) is not int or value <= 0:
+            raise ValueError("num_parallel_ingest must be a positive integer")
+        argv += ["--num-parallel-ingest", str(value)]
     env = {k: v for k, v in os.environ.items()
            if not k.startswith(("SUI_SHARDED_WAL_", "SUI_FORMAL_SNAPSHOT_", "SUI_PROTOCOL_CONFIG"))}
-    env["SUI_SHARDED_WAL_CONFIG"] = str(deploy_root / "config.json")
+    if _native_restore(job):
+        env["SUI_SHARDED_WAL_ROOT"] = str(restore_root)
+    else:
+        if deploy_root is None:
+            raise ValueError("distributed Sui restore requires a deploy root")
+        env["SUI_SHARDED_WAL_CONFIG"] = str(deploy_root / "config.json")
     env["SUI_FORMAL_SNAPSHOT_INGESTION_URL"] = (
         "file://" + str(input_root / job.get("ingestion_relpath", "checkpoints")))
     if job.get("chain_override"):
@@ -1036,6 +1089,133 @@ def _export_case_progress(controller, case_id, samples, phase_events):
     persist(base + "/phase-events.json", phase_events)
 
 
+def _parse_adapter_metrics(text):
+    """Parse tidehunter_adapter Prometheus gauges into totals and namespaces."""
+    labels_pattern = re.compile(r'([A-Za-z_][A-Za-z0-9_]*)="((?:\\.|[^"\\])*)"')
+    totals, namespaces = {}, {}
+    for line in text.splitlines():
+        line = line.strip()
+        if not line.startswith("tidehunter_adapter{"):
+            continue
+        match = re.match(r"^tidehunter_adapter\{([^}]*)\}\s+(\S+)", line)
+        if match is None:
+            continue
+        labels = dict(labels_pattern.findall(match.group(1)))
+        stat = labels.get("stat")
+        if not stat:
+            continue
+        raw = match.group(2)
+        if re.fullmatch(r"-?\d+", raw):
+            value = int(raw)
+        else:
+            try:
+                value = float(raw)
+            except ValueError:
+                continue
+            if not math.isfinite(value):
+                continue
+        totals[stat] = totals.get(stat, 0) + value
+        namespace = labels.get("namespace")
+        if namespace:
+            namespaces.setdefault(namespace, {})[stat] = value
+    if not totals:
+        return None
+    return {"totals": totals, "namespaces": namespaces}
+
+
+def _scrape_adapter_metrics(port, *, timeout=ADAPTER_METRICS_TIMEOUT_SECONDS):
+    """Read the local Sui tool Prometheus endpoint once; missing means unavailable."""
+    try:
+        connection = http.client.HTTPConnection("127.0.0.1", int(port), timeout=timeout)
+        try:
+            connection.request("GET", "/metrics")
+            response = connection.getresponse()
+            if response.status != 200:
+                return None
+            body = response.read(8 * 1024 * 1024)
+        finally:
+            connection.close()
+        text = body.decode("utf-8")
+    except (OSError, ValueError, UnicodeError, http.client.HTTPException):
+        return None
+    parsed = _parse_adapter_metrics(text)
+    if parsed is not None:
+        parsed["collected_utc"] = _utc()
+    return parsed
+
+
+def _verify_progress_event(event, state, now):
+    """Track strict verification progress and elapsed wall time from events."""
+    name = event.get("name")
+    tokens = event.get("tokens") or {}
+    if name in ("PHASE_MAIN:strict_verify_start", "PHASE_VERIFY:start"):
+        if state.get("started") is None:
+            state["started"] = now
+        if name == "PHASE_VERIFY:start":
+            state["shards_expected"] = _int_token(
+                tokens, "shards", state.get("shards_expected"))
+            state["threads"] = _int_token(tokens, "threads", state.get("threads"))
+    elif name == "PHASE_VERIFY:progress":
+        shard = tokens.get("shard")
+        objects = _int_token(tokens, "objects")
+        if shard is not None and objects is not None and objects >= 0:
+            state.setdefault("shards", {})[str(shard)] = objects
+            state["objects"] = sum(state["shards"].values())
+    elif name == "PHASE_VERIFY:done":
+        objects = _int_token(tokens, "objects")
+        if objects is not None and objects >= 0:
+            state["objects"] = objects
+        state["done"] = True
+        state["done_elapsed_s"] = tokens.get("elapsed_s")
+    elif name == "PHASE_MAIN:strict_verify_done":
+        state["done"] = True
+    if state.get("started") is not None:
+        elapsed = max(0.0, now - state["started"])
+        objects = state.get("objects", 0)
+        rate = objects / elapsed if elapsed > 0 else None
+        state["elapsed_s"] = round(elapsed, 3)
+        state["rate_objects_per_s"] = round(rate, 3) if rate is not None else None
+    return state
+
+
+def _strict_verify_snapshot(state, expected_objects, now):
+    """Project strict verification from measured progress and decide the guard."""
+    started = state.get("started")
+    threshold = STRICT_VERIFY_GUARD_SECONDS
+    limit = STRICT_VERIFY_PROJECTED_LIMIT_SECONDS
+    if started is None:
+        return {"triggered": False, "reason": None, "elapsed_s": None,
+                "objects": state.get("objects", 0), "rate_objects_per_s": None,
+                "projected_seconds": None, "threshold_seconds": threshold,
+                "projected_limit_seconds": limit}
+    elapsed = max(0.0, now - started)
+    objects = state.get("objects", 0)
+    rate = objects / elapsed if elapsed > 0 else None
+    projected = (expected_objects / rate
+                 if expected_objects and rate and rate > 0 else None)
+    state["elapsed_s"] = round(elapsed, 3)
+    state["rate_objects_per_s"] = round(rate, 3) if rate is not None else None
+    state["projected_seconds"] = round(projected, 3) if projected is not None else None
+    triggered = False
+    reason = None
+    if not state.get("done") and elapsed >= threshold and expected_objects:
+        if rate is None or rate <= 0:
+            triggered = True
+            reason = (
+                f"strict verification made no measurable progress after "
+                f"{threshold / 60:g} min")
+        elif projected > limit:
+            triggered = True
+            reason = (
+                f"projected strict verification {projected:.0f}s exceeds {limit}s "
+                f"at {rate:.0f} objects/s")
+    return {"triggered": triggered, "reason": reason,
+            "elapsed_s": state["elapsed_s"], "objects": objects,
+            "rate_objects_per_s": state["rate_objects_per_s"],
+            "projected_seconds": state["projected_seconds"],
+            "threshold_seconds": threshold, "projected_limit_seconds": limit}
+
+
 class _RestoreMonitor:
     def __init__(self, controller, job, workspace, restore_root, input_root,
                  phase_state, stop_event, watchdog_event, watchdog_reason,
@@ -1059,6 +1239,7 @@ class _RestoreMonitor:
         self.previous_time = None
         self.events = events if events is not None else []
         self.export_progress = export_progress
+        self.adapter_metrics = None
 
     def start(self):
         self.thread = threading.Thread(target=self._loop, name="sui-restore-sampler", daemon=True)
@@ -1073,6 +1254,11 @@ class _RestoreMonitor:
         elapsed = now - self.started if hasattr(self, "started") else 0.0
         mem = _meminfo()
         proc = _proc_sample(self.sui_pid) if self.sui_pid else None
+        adapter = None
+        if self.sui_pid:
+            adapter = _scrape_adapter_metrics(self.job.get("metrics_port", 19189))
+            if adapter is not None:
+                self.adapter_metrics = adapter
         cpu = {}
         if proc and proc.get("cpu_ticks") is not None and self.previous_time is not None and now > self.previous_time:
             prev = self.previous_cpu.get("sui_tool")
@@ -1115,6 +1301,12 @@ class _RestoreMonitor:
         entry = {"utc": _utc(), "elapsed_s": round(elapsed, 3),
                  "phase": self.phase_state.get("phase", "setup"),
                  "phase_seconds": self.phase_state.get("phase_seconds"),
+                 "verify_objects": self.phase_state.get("verify_objects"),
+                 "verify_rate_objects_s": self.phase_state.get("verify_rate_objects_s"),
+                 "verify_elapsed_s": self.phase_state.get("verify_elapsed_s"),
+                 "verify_projected_seconds": self.phase_state.get("verify_projected_seconds"),
+                 "strict_verify_guard_triggered":
+                     bool(self.phase_state.get("strict_verify_guard_triggered", False)),
                  "sui_tool": proc, "sui_tool_cpu_pct": cpu.get("sui_tool"),
                  "owner_cpu_pct": owner_cpu,
                  "coordinator_meminfo": mem, "coordinator_disk": disk,
@@ -1127,6 +1319,11 @@ class _RestoreMonitor:
                  "checkpoint_fetches": self.phase_state.get("checkpoint_fetches", 0),
                  "net_bytes": _net_bytes(),
                  "owners": {str(k): v for k, v in owners.items()}}
+        if adapter is not None:
+            entry["adapter_metrics"] = adapter["totals"]
+            entry["iterator_metrics"] = {
+                name: value for name, value in sorted(adapter["totals"].items())
+                if name.startswith("iterator_")}
         previous_sample = self.samples[-1] if self.samples else None
         if previous_sample and dt and dt > 0:
             owner_rates = {}
@@ -1202,6 +1399,19 @@ def _run_restore_process(controller, job, workspace, deploy_root, input_root,
     phase_state["phase_seconds"] = 0
     events = events if events is not None else []
     counters = {}
+    verify_state = {}
+    verify_guard = None
+    throughput_triggered = False
+    throughput_stop_time = None
+    expected_objects = int(job.get("expected_objects") or 0)
+    adapter_snapshots = {}
+
+    def _capture_adapter(event_name):
+        snapshot = _scrape_adapter_metrics(job.get("metrics_port", 19189))
+        if snapshot is not None:
+            snapshot["event"] = event_name
+            adapter_snapshots[event_name] = snapshot
+        return snapshot
     with log_path.open("wb") as log:
         process = subprocess.Popen(argv, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                                    env=env, cwd=workspace, start_new_session=True)
@@ -1214,6 +1424,30 @@ def _run_restore_process(controller, job, workspace, deploy_root, input_root,
         try:
             while True:
                 now = time.monotonic()
+                snapshot = _strict_verify_snapshot(verify_state, expected_objects, now)
+                if snapshot["triggered"] and not throughput_triggered:
+                    throughput_triggered = True
+                    throughput_stop_time = now
+                    verify_guard = dict(snapshot)
+                    try:
+                        os.killpg(process.pid, signal.SIGTERM)
+                    except ProcessLookupError:
+                        pass
+                if verify_state.get("started") is not None:
+                    phase_state.update(
+                        verify_objects=snapshot["objects"],
+                        verify_rate_objects_s=snapshot["rate_objects_per_s"],
+                        verify_elapsed_s=snapshot["elapsed_s"],
+                        verify_projected_seconds=snapshot["projected_seconds"],
+                        strict_verify_guard_triggered=bool(
+                            throughput_triggered or snapshot["triggered"]))
+                if (throughput_triggered and process.poll() is None
+                        and throughput_stop_time is not None
+                        and now - throughput_stop_time > 30):
+                    try:
+                        os.killpg(process.pid, signal.SIGKILL)
+                    except ProcessLookupError:
+                        pass
                 if watchdog_event.is_set() and not watchdog_triggered:
                     watchdog_triggered = True
                     try:
@@ -1245,6 +1479,9 @@ def _run_restore_process(controller, job, workspace, deploy_root, input_root,
                             if event is not None:
                                 events.append(event)
                                 _apply_event(event, counters)
+                                _verify_progress_event(event, verify_state, time.monotonic())
+                                if event["name"] in ADAPTER_METRICS_EVENTS:
+                                    _capture_adapter(event["name"])
                                 phase_state.update(counters)
                                 phase_state["last_event"] = event["name"]
                     elif process.poll() is not None:
@@ -1268,6 +1505,9 @@ def _run_restore_process(controller, job, workspace, deploy_root, input_root,
                     if event is not None:
                         events.append(event)
                         _apply_event(event, counters)
+                        _verify_progress_event(event, verify_state, time.monotonic())
+                        if event["name"] in ADAPTER_METRICS_EVENTS:
+                            _capture_adapter(event["name"])
                         phase_state.update(counters)
             rc = process.wait(timeout=30)
         finally:
@@ -1291,13 +1531,47 @@ def _run_restore_process(controller, job, workspace, deploy_root, input_root,
                 pass
             time.sleep(0.5)
     phase_state["phase_seconds"] = round(time.monotonic() - began, 3)
+    final_snapshot = _strict_verify_snapshot(
+        verify_state, expected_objects, time.monotonic())
+    final_guard = dict(final_snapshot)
+    if throughput_triggered:
+        final_guard["triggered"] = True
+        final_guard["reason"] = ((verify_guard or {}).get("reason")
+                                 or final_guard.get("reason"))
+    if verify_state.get("started") is not None:
+        phase_state.update(
+            verify_objects=final_snapshot["objects"],
+            verify_rate_objects_s=final_snapshot["rate_objects_per_s"],
+            verify_elapsed_s=final_snapshot["elapsed_s"],
+            verify_projected_seconds=final_snapshot["projected_seconds"],
+            strict_verify_guard_triggered=bool(final_guard.get("triggered")))
+    adapter_metrics = (
+        adapter_snapshots.get("PHASE_MAIN:strict_verify_done")
+        or adapter_snapshots.get("PHASE_VERIFY:done")
+        or getattr(monitor, "adapter_metrics", None))
     receipt["restore"] = {"exit_code": rc, "wall_seconds": phase_state["phase_seconds"],
                           "argv": argv, "events": events, "counters": counters,
                           "phase_summary": _phase_summary(events, counters),
                           "timed_out": timed_out, "watchdog_triggered": watchdog_triggered,
                           "watchdog_reasons": list(watchdog_reason),
                           "max_parallel_downloads": int(job.get("num_parallel_downloads", 32)),
-                          "max_parallel_chunks": int(job.get("num_parallel_chunks", 8))}
+                          "max_parallel_chunks": int(job.get("num_parallel_chunks", 8)),
+                          "num_verify_threads": job.get("num_verify_threads"),
+                          "num_parallel_ingest": job.get("num_parallel_ingest"),
+                          "adapter_metrics": adapter_metrics,
+                          "adapter_metrics_snapshots": adapter_snapshots,
+                          "strict_verify": {
+                              "started": verify_state.get("started") is not None,
+                              "done": bool(verify_state.get("done")),
+                              "objects": final_snapshot["objects"],
+                              "elapsed_s": final_snapshot["elapsed_s"],
+                              "rate_objects_per_s": final_snapshot["rate_objects_per_s"],
+                              "projected_seconds": final_snapshot["projected_seconds"],
+                              "expected_objects": expected_objects,
+                              "shards_expected": verify_state.get("shards_expected"),
+                              "shards": dict(verify_state.get("shards", {})),
+                              "threads": verify_state.get("threads"),
+                              "guard": final_guard}}
     receipt["samples"] = {"interval_seconds": monitor.sample_interval,
                           "count": len(monitor.samples),
                           "path": "time-series.json"}
@@ -1324,11 +1598,17 @@ def _owner_host_nodes(nodes, host_index):
 
 
 def _job_validate(job):
-    if job.get("case_kind") != CASE_KIND or job.get("selection") != SELECTION:
-        raise ValueError("not a W2 Sui restore job")
+    if job.get("case_kind") != CASE_KIND or job.get("selection") not in SELECTIONS:
+        raise ValueError("not a W2/W2N Sui restore job")
     for field in ("case_id", "input_uri", "databases", "epoch", "network"):
         if field not in job:
             raise ValueError("Sui restore job lacks " + field)
+    if _native_restore(job) and job.get("backend") not in (None, "native"):
+        raise ValueError("native Sui restore requires the native backend")
+    for field in ("num_verify_threads", "num_parallel_ingest"):
+        value = job.get(field)
+        if type(value) is not int or value <= 0:
+            raise ValueError("Sui restore job requires positive " + field)
     return job
 
 
@@ -1338,6 +1618,7 @@ def run_case(controller, job, api_module):
     config = controller.config
     if config.get("spec", {}).get("selection") != job["selection"]:
         raise api_module.SafetyError("Sui restore selection differs from admitted fleet")
+    native_restore = _native_restore(job)
     case_id = job["case_id"]
     directory = controller.root / "cases" / case_id
     directory.mkdir(parents=True, exist_ok=False)
@@ -1389,45 +1670,54 @@ def run_case(controller, job, api_module):
     stop_watcher = _start_stop_watcher(controller, stop_event)
     try:
         controller.guard()
-        schema, shape_yamls = _load_schema(job)
         restore_root.mkdir(parents=True, exist_ok=False)
-        deploy_root, deploy_config, nodes = _prepare_deploy(
-            config, job, workspace, restore_root, schema, shape_yamls)
-        (directory / "deploy").mkdir(exist_ok=True)
-        shutil.copy2(deploy_root / "config.json", directory / "deploy/config.json")
-        shutil.copy2(deploy_root / "nodes.json", directory / "deploy/nodes.json")
-        receipt["deploy"] = {
-            "config_sha256": _digest(deploy_root / "config.json"),
-            "nodes_sha256": _digest(deploy_root / "nodes.json"),
-            "config_path": "deploy/config.json", "nodes_path": "deploy/nodes.json",
-            "databases": sorted(schema), "nodes": len(nodes),
-            "launch_sha256": {node["namespace"] + ":" + str(node["partition"]):
-                              _digest(node["launch"]) for node in nodes},
-        }
+        if native_restore:
+            if config.get("fleet", {}).get("nodes"):
+                raise ValueError("native Sui restore requires the zero-owner single-host fleet")
+            receipt["native_restore"] = True
+            deploy_root = None
+            deploy_config = None
+            nodes = []
+        else:
+            schema, shape_yamls = _load_schema(job)
+            deploy_root, deploy_config, nodes = _prepare_deploy(
+                config, job, workspace, restore_root, schema, shape_yamls)
+            (directory / "deploy").mkdir(exist_ok=True)
+            shutil.copy2(deploy_root / "config.json", directory / "deploy/config.json")
+            shutil.copy2(deploy_root / "nodes.json", directory / "deploy/nodes.json")
+            receipt["deploy"] = {
+                "config_sha256": _digest(deploy_root / "config.json"),
+                "nodes_sha256": _digest(deploy_root / "nodes.json"),
+                "config_path": "deploy/config.json", "nodes_path": "deploy/nodes.json",
+                "databases": sorted(schema), "nodes": len(nodes),
+                "launch_sha256": {node["namespace"] + ":" + str(node["partition"]):
+                                  _digest(node["launch"]) for node in nodes},
+            }
         if hasattr(controller, "remaining"):
             restore_deadline = started + max(60, int(controller.remaining()) - 120)
         else:
             restore_deadline = started + 10800
         before_kernel = _kernel_summary(controller, case_id, [-1, *range(len(config["fleet"]["nodes"]))])
-        # Prepare each owner host with its own TLS leaf and launch YAMLs.
-        deployment = _deployment_module()
-        trusted = deployment.is_trusted(deployment.canonical_transport(job.get("transport", "tcp")))
-        for host_index in range(len(config["fleet"]["nodes"])):
-            host_nodes = _owner_host_nodes(nodes, host_index)
-            archive_b64 = _tar_host_capsule(deploy_root, nodes, host_index, trusted)
-            controller.request(host_index, {
-                "action": "sui_restore_prepare_host", "case_id": case_id,
-                "host_index": host_index, "archive_b64": archive_b64,
-                "file_count": len(host_nodes)}, case=case_id, timeout=90)
-        for host_index in range(len(config["fleet"]["nodes"])):
-            host_nodes = _owner_host_nodes(nodes, host_index)
-            service_seconds = max(60, int(restore_deadline - time.monotonic()) + 60)
-            result = controller.request(host_index, {
-                "action": "sui_restore_start_owners", "case_id": case_id,
-                "host_index": host_index, "nodes": host_nodes,
-                "timeout_seconds": service_seconds}, case=case_id, timeout=120)
-            receipt.setdefault("owners", []).extend(result["owners"])
-        owners_started = True
+        if not native_restore:
+            # Prepare each owner host with its own TLS leaf and launch YAMLs.
+            deployment = _deployment_module()
+            trusted = deployment.is_trusted(deployment.canonical_transport(job.get("transport", "tcp")))
+            for host_index in range(len(config["fleet"]["nodes"])):
+                host_nodes = _owner_host_nodes(nodes, host_index)
+                archive_b64 = _tar_host_capsule(deploy_root, nodes, host_index, trusted)
+                controller.request(host_index, {
+                    "action": "sui_restore_prepare_host", "case_id": case_id,
+                    "host_index": host_index, "archive_b64": archive_b64,
+                    "file_count": len(host_nodes)}, case=case_id, timeout=90)
+            for host_index in range(len(config["fleet"]["nodes"])):
+                host_nodes = _owner_host_nodes(nodes, host_index)
+                service_seconds = max(60, int(restore_deadline - time.monotonic()) + 60)
+                result = controller.request(host_index, {
+                    "action": "sui_restore_start_owners", "case_id": case_id,
+                    "host_index": host_index, "nodes": host_nodes,
+                    "timeout_seconds": service_seconds}, case=case_id, timeout=120)
+                receipt.setdefault("owners", []).extend(result["owners"])
+            owners_started = True
         restore_monitor = _RestoreMonitor(
             controller, job, workspace, restore_root, workspace / "input",
             phase_state, stop_event, watchdog_event, watchdog_reason,
@@ -1460,6 +1750,10 @@ def run_case(controller, job, api_module):
                       and not restore_info.get("timed_out")
                       and not watchdog_event.is_set())
         if not restore_ok:
+            guard = ((restore_info.get("strict_verify") or {}).get("guard") or {})
+            if guard.get("triggered"):
+                raise RuntimeError(
+                    "strict verification throughput guard: " + str(guard.get("reason")))
             raise RuntimeError("sui-tool restore did not complete strict verification")
     except BaseException as exc:
         failure = exc

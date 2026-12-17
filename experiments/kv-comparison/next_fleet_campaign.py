@@ -25,10 +25,11 @@ import read_allowance
 W1 = "fair_nextfleet_w1"
 W3 = "fair_nextfleet_w3"
 W2 = "fair_sui_restore"
-SELECTIONS = (W1, W3, W2)
+W2N = "fair_sui_restore_native"
+SELECTIONS = (W1, W3, W2, W2N)
 PROFILE = "next-fleet"
 SUI_PROFILE = "sui-restore"
-LAUNCH_ORDER = ("w1", "w3", "w2")
+LAUNCH_ORDER = ("w1", "w3", "w2", "w2n")
 
 DIST_FLEET = {
     "key": "w1", "selection": W1, "label": "next-w1", "hosts": 6, "owners": 5,
@@ -54,7 +55,15 @@ SUI_FLEET = {
     "window": 2, "host_setup": dict(device_tier._DIST_HOST_SETUP),
     "fills": (),
 }
-FLEETS = (DIST_FLEET, NATIVE_FLEET, SUI_FLEET)
+SUI_NATIVE_FLEET = {
+    "key": "w2n", "selection": W2N, "label": "sui-restore-native",
+    "hosts": 1, "owners": 0, "machine": "z4m-highmem-16", "local_ssds": 1,
+    "native": True, "backend": "native", "client_backend": None,
+    "mode": cloud_campaign.NATIVE_TWIN_MODE, "group": "SUIRN",
+    "window": 4, "host_setup": dict(device_tier._NATIVE_HOST_SETUP),
+    "fills": (),
+}
+FLEETS = (DIST_FLEET, NATIVE_FLEET, SUI_FLEET, SUI_NATIVE_FLEET)
 FLEET_BY_KEY = {fleet["key"]: fleet for fleet in FLEETS}
 FLEET_BY_SELECTION = {fleet["selection"]: fleet for fleet in FLEETS}
 FILL_RATES = device_tier.DEVICE_FILL_RATES
@@ -65,9 +74,11 @@ PLAN_FLEET_SECONDS = device_tier.PLAN_FLEET_OVERHEAD_SECONDS
 PLAN_MARGIN = device_tier.PLAN_RESERVATION_MARGIN
 MIN_RESERVATION_HOURS = device_tier.PLAN_MIN_RESERVATION_HOURS
 MAX_RESERVATION_HOURS = device_tier.PLAN_MAX_RESERVATION_HOURS
-W2_MODELED_SECONDS = 170 * 60
-W2_RESERVATION_HOURS = 4
+W2_MODELED_SECONDS = (45 + 65) * 60
+W2_RESERVATION_HOURS = 3
 W2_DEADLINE_SECONDS = 10800
+W2_SUI_TOOL_SHA256 = "9b21211b987044f125fd3695539958d0582e5b027148bcf7c32240e61a986081"
+W2N_SUI_TOOL_SHA256 = "493eb4ff821ae61a17b2b96e04cec32484b08a5c025ab55106f3897a6c160273"
 W2_JOB = {
     "case_kind": "sui_restore",
     "selection": W2,
@@ -92,11 +103,22 @@ W2_JOB = {
     "verify": "strict",
     "num_parallel_downloads": 32,
     "num_parallel_chunks": 8,
+    "num_verify_threads": 16,
+    "num_parallel_ingest": 8,
     "sample_interval_seconds": 60,
     "memory_reserve_gib": 8,
     "expected_objects": 772600000,
-    "sui_tool_sha256": "88ebefc28c4aa4c16a4008a014b11e009e6f35f6877321cf8ab0509a9a361d5d",
+    "sui_tool_sha256": W2_SUI_TOOL_SHA256,
 }
+W2N_JOB = copy.deepcopy(W2_JOB)
+for _field in ("owner_count", "owners_per_database", "owner_hosts", "owner_topology"):
+    W2N_JOB.pop(_field, None)
+W2N_JOB.update({
+    "selection": W2N,
+    "backend": "native",
+    "group": SUI_NATIVE_FLEET["group"],
+    "sui_tool_sha256": W2N_SUI_TOOL_SHA256,
+})
 
 
 def _read_lanes_allowance():
@@ -253,19 +275,21 @@ def _device_jobs(fleet):
     return jobs
 
 
-def _sui_jobs():
-    job = copy.deepcopy(W2_JOB)
-    job["group"] = SUI_FLEET["group"]
+def _sui_jobs(fleet):
+    native = fleet["key"] == "w2n"
+    job = copy.deepcopy(W2N_JOB if native else W2_JOB)
+    prefix = "SUIRN" if native else "SUIR"
+    job["group"] = fleet["group"]
     job["repeat"] = 0
-    job["profile"] = "SUIR-sui-restore-r0"
+    job["profile"] = f"{prefix}-sui-restore{'-native' if native else ''}-r0"
     job["fair_question"] = "sui-restore"
-    job["fair_label"] = "paper-sui-restore-1287"
+    job["fair_label"] = "paper-sui-restore-1287" + ("-native" if native else "")
     job["fair_role"] = "source"
     job["fair_family"] = "sui"
     job["input_manifest_sha256"] = W2_JOB["input_manifest_sha256"]
     identity = hashlib.sha256(json.dumps(
         job, sort_keys=True, separators=(",", ":")).encode()).hexdigest()[:20]
-    job["case_id"] = f"SUIR-restore-r0-{identity}"
+    job["case_id"] = f"{prefix}-restore-r0-{identity}"
     return [job]
 
 
@@ -277,7 +301,8 @@ def fleet_cells(selection):
     if fleet is None:
         raise ValueError("not a next-fleet selection: " + str(selection))
     if selection not in _CACHE:
-        jobs = _sui_jobs() if fleet["key"] == "w2" else _device_jobs(fleet)
+        jobs = (_sui_jobs(fleet) if fleet["key"] in ("w2", "w2n")
+                else _device_jobs(fleet))
         ids = [job["case_id"] for job in jobs]
         if len(ids) != len(set(ids)):
             raise ValueError("duplicate next-fleet case ID")
@@ -299,7 +324,7 @@ def _matrix_digest(selection):
 
 
 def selection_profile(selection):
-    if selection == W2:
+    if selection in (W2, W2N):
         return SUI_PROFILE
     if selection in (W1, W3):
         return PROFILE
@@ -307,7 +332,7 @@ def selection_profile(selection):
 
 
 def _modeled_seconds(fleet):
-    if fleet["key"] == "w2":
+    if fleet["key"] in ("w2", "w2n"):
         return W2_MODELED_SECONDS
     seconds = 0
     for value_size, with_part_b in fleet["fills"]:
@@ -321,7 +346,7 @@ def _modeled_seconds(fleet):
 
 
 def _reservation_hours(fleet):
-    if fleet["key"] == "w2":
+    if fleet["key"] in ("w2", "w2n"):
         return W2_RESERVATION_HOURS
     modeled_hours = (_modeled_seconds(fleet) + PLAN_FLEET_SECONDS) / 3600
     hours = max(MIN_RESERVATION_HOURS, math.ceil(modeled_hours * PLAN_MARGIN))
@@ -347,7 +372,8 @@ def cloud_spec(selection):
         "seed": 1775, "repeats": 1, "backends": [fleet["backend"]],
         "keys": 4096, "direct_control_arm": True,
         "machine_type": fleet["machine"],
-        "case_deadline_seconds": (W2_DEADLINE_SECONDS if fleet["key"] == "w2" else 7200),
+        "case_deadline_seconds": (
+            W2_DEADLINE_SECONDS if fleet["key"] in ("w2", "w2n") else 7200),
         "hard_deadline_seconds": hours * 3600,
         "export_reserve_seconds": fair_campaign.EXPORT_RESERVE_SECONDS,
         "max_extension_seconds": fair_campaign.MAX_EXTENSION_SECONDS,
@@ -388,7 +414,7 @@ def _window(fleet):
     modeled = _modeled_seconds(fleet)
     hours = _reservation_hours(fleet)
     spec = cloud_spec(fleet["selection"])
-    overhead = 0 if fleet["key"] == "w2" else PLAN_FLEET_SECONDS
+    overhead = 0 if fleet["key"] in ("w2", "w2n") else PLAN_FLEET_SECONDS
     window = {
         "fleet": fleet["selection"], "window": fleet["window"],
         "machine": fleet["machine"], "hosts": fleet["hosts"],
@@ -399,7 +425,7 @@ def _window(fleet):
         "cases": [cell["case_id"] for cell in cells],
         "skip_case_ids": [], "case_count": len(cells),
         "workloads": sum(len(cell.get("paper", {}).get("workloads", ())) for cell in cells)
-                      if fleet["key"] != "w2" else 1,
+                      if fleet["key"] not in ("w2", "w2n") else 1,
         "host_setup": spec["host_setup"], "modeled_seconds": modeled,
         "modeled_hours": modeled / 3600,
         "modeled_hours_with_overhead": (modeled + overhead) / 3600,
@@ -418,13 +444,14 @@ def _quote(window):
 
 def _estimated_cents(window, campaign):
     seconds = window["modeled_seconds"] + (
-        0 if window["spec"].get("selection") == W2 else PLAN_FLEET_SECONDS)
+        0 if window["spec"].get("selection") in (W2, W2N) else PLAN_FLEET_SECONDS)
     return parallel_campaign._price_cents(
         seconds, window["hosts"], window["machine"], campaign)
 
 
 def _admit_window(window, *, spent_cents=0, value=None):
-    campaign = fair_campaign.fair_budget_document(value)["campaign"]
+    campaign = fair_campaign.fair_budget_document(
+        value, selection=window["spec"].get("selection"))["campaign"]
     ceiling = _quote(window)["ceiling_cents"]
     estimate = _estimated_cents(window, campaign)
     cap = int(round(campaign["cap_usd"] * 100))
@@ -510,7 +537,7 @@ def plan(*, value=None, spent_cents=0):
                    "fits": all(row["launchable"] for row in planned)},
         "first_refused_window": first_refused,
         "image_receipt": {"minted_by": W1, "pinned_by": [W3]},
-        "fill_rate_basis": "Device-tier planning rates, default readahead, 30% reservation margin and 45 min fleet overhead (W2 uses its 170 min restore model including qualification).",
+        "fill_rate_basis": "Device-tier planning rates, default readahead, 30% reservation margin and 45 min fleet overhead (W2 and W2N use their 110 min parallel restore model: 45 min ingest and 65 min verify).",
         "windows": planned,
         "cells": sum(row["workloads"] for row in planned),
         "harness_cases": sum(row["case_count"] for row in planned),

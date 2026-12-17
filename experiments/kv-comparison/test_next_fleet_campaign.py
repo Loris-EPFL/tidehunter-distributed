@@ -14,9 +14,12 @@ class NextFleetCampaignTest(unittest.TestCase):
         self.assertEqual(fair_campaign.selection_profile(campaign.W1), "next-fleet")
         self.assertEqual(fair_campaign.selection_profile(campaign.W3), "next-fleet")
         self.assertEqual(fair_campaign.selection_profile(campaign.W2), "sui-restore")
+        self.assertEqual(fair_campaign.selection_profile(campaign.W2N), "sui-restore")
         self.assertTrue(cloud_campaign.is_parallel_selection(campaign.W1))
         self.assertTrue(cloud_campaign.is_parallel_selection(campaign.W3))
         self.assertFalse(cloud_campaign.requires_paper_client(campaign.W2))
+        self.assertFalse(cloud_campaign.requires_paper_client(campaign.W2N))
+        self.assertEqual(cloud_campaign.selection_owner_hosts(campaign.W2N), 0)
         w1 = campaign.fleet_cells(campaign.W1)
         self.assertEqual([len(job["paper"]["workloads"]) for job in w1], [47, 43, 17])
         self.assertEqual(len(w1), 3)
@@ -81,11 +84,26 @@ class NextFleetCampaignTest(unittest.TestCase):
         self.assertEqual(w2["selection"], campaign.W2)
         self.assertEqual(w2["epoch"], 1287)
         self.assertEqual(w2["owners_per_database"], 5)
+        self.assertEqual(w2["num_verify_threads"], 16)
+        self.assertEqual(w2["num_parallel_ingest"], 8)
+        self.assertEqual(w2["sui_tool_sha256"], campaign.W2_SUI_TOOL_SHA256)
         self.assertEqual(w2["databases"], [
             "live/store/perpetual", "live/checkpoints",
             "live/store/epoch_1287", "live/store/epoch_1288"])
+        w2n = campaign.fleet_cells(campaign.W2N)[0]
+        self.assertEqual(w2n["case_kind"], "sui_restore")
+        self.assertEqual(w2n["selection"], campaign.W2N)
+        self.assertEqual(w2n["backend"], "native")
+        self.assertNotIn("owner_count", w2n)
+        self.assertNotIn("owner_hosts", w2n)
+        self.assertNotIn("owner_topology", w2n)
+        self.assertEqual(w2n["num_verify_threads"], 16)
+        self.assertEqual(w2n["num_parallel_ingest"], 8)
+        self.assertEqual(w2n["sui_tool_sha256"], campaign.W2N_SUI_TOOL_SHA256)
+        self.assertNotEqual(campaign.W2_SUI_TOOL_SHA256, campaign.W2N_SUI_TOOL_SHA256)
+        self.assertEqual(w2n["databases"], w2["databases"])
         prices = {}
-        for selection in (campaign.W1, campaign.W3, campaign.W2):
+        for selection in (campaign.W1, campaign.W3, campaign.W2, campaign.W2N):
             spec = campaign.cloud_spec(selection)
             dry = campaign.dry_run(spec)
             prices[selection] = (dry["reservation_hours"], dry["ceiling_cents"],
@@ -94,9 +112,55 @@ class NextFleetCampaignTest(unittest.TestCase):
             self.assertEqual(campaign.admit_spec(spec), campaign.fleet_cells(selection))
         self.assertEqual(prices[campaign.W1], (6, 14500, 8766))
         self.assertEqual(prices[campaign.W3], (5, 2015, 1048))
-        self.assertEqual(prices[campaign.W2], (4, 9668, 5589))
+        self.assertEqual(prices[campaign.W2], (3, 7250, 3616))
+        self.assertEqual(prices[campaign.W2N], (3, 1210, 603))
+        n2 = campaign.cloud_spec(campaign.W2N)
+        self.assertEqual(n2["mode"], cloud_campaign.NATIVE_TWIN_MODE)
+        self.assertEqual(n2["owner_hosts"], 0)
+        self.assertEqual(n2["backends"], ["native"])
+        self.assertIsNotNone(n2["native_twin"])
+        self.assertEqual(campaign.cloud_spec(campaign.W2)["owner_hosts"], 5)
         dry = manual_campaign.dry_run(campaign.cloud_spec(campaign.W1))
         self.assertEqual(dry["reservation_hours"], 6)
+        plan = campaign.plan(spent_cents=72503)
+        self.assertEqual([row["fleet"] for row in plan["windows"]],
+                         [campaign.W1, campaign.W3, campaign.W2, campaign.W2N])
+        self.assertTrue(all(row["launchable"] for row in plan["windows"]))
+        base = fair_campaign.fair_budget_document()["campaign"]
+        self.assertEqual((base["cap_usd"], base["watch_stop_usd"]), (900.0, 900.0))
+        for selection in (campaign.W1, campaign.W3):
+            self.assertEqual(fair_campaign.fair_budget_document(selection=selection)["campaign"],
+                             base)
+        for selection in (campaign.W2, campaign.W2N):
+            budget = fair_campaign.fair_budget_document(selection=selection)["campaign"]
+            self.assertEqual((budget["cap_usd"], budget["watch_stop_usd"]), (1000.0, 1000.0))
+        rows = {row["fleet"]: row for row in plan["windows"]}
+        for selection in (campaign.W1, campaign.W3):
+            self.assertEqual((rows[selection]["budget"]["cap_cents"],
+                              rows[selection]["budget"]["stop_cents"]), (90000, 90000))
+        for selection in (campaign.W2, campaign.W2N):
+            self.assertEqual((rows[selection]["budget"]["cap_cents"],
+                              rows[selection]["budget"]["stop_cents"]), (100000, 100000))
+
+    def test_restore_selection_caps_admit_only_at_1000(self):
+        base = fair_campaign.fair_budget_document()["campaign"]
+        for selection in (campaign.W2, campaign.W2N):
+            spec = campaign.cloud_spec(selection)
+            budget = fair_campaign.fair_budget_document(selection=selection)["campaign"]
+            self.assertNotEqual(base["cap_usd"], budget["cap_usd"])
+            with self.assertRaisesRegex(ValueError, "reviewed budget"):
+                fair_campaign.admit_window_budget(
+                    spec, (), {"campaign": {**base, "spent_usd": 823.17}}, 1000.0)
+            admitted = fair_campaign.admit_window_budget(
+                spec, (), {"campaign": {**budget, "spent_usd": 823.17}}, 1000.0)
+            self.assertEqual((admitted["cap_usd"], admitted["watch_stop_usd"]),
+                             (1000.0, 1000.0))
+        for selection in (campaign.W1, campaign.W3):
+            spec = campaign.cloud_spec(selection)
+            with self.assertRaisesRegex(ValueError, "watch stop"):
+                fair_campaign.admit_window_budget(
+                    spec, (), {"campaign": {**fair_campaign.fair_budget_document(
+                        selection=selection)["campaign"], "spent_usd": 725.03}}, 1000.0)
 
     def test_workload_document_overrides_lanes_and_polled_queues(self):
         options = {"path": "/tmp/db", "external_remote_config": {
