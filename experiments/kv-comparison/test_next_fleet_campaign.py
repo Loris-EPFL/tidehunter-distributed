@@ -71,7 +71,7 @@ class NextFleetCampaignTest(unittest.TestCase):
         self.assertEqual(len(campaign.fleet_cells(campaign.W2)), 1)
         self.assertEqual(len(campaign.fleet_cells(campaign.W2N)), 1)
         self.assertEqual(campaign.LAUNCH_ORDER,
-                         ("w2", "w1a", "w1b", "w3a", "w3b"))
+                         ("w2", "w2n", "w1a", "w1b", "w3a", "w3b"))
 
     def test_part_a_part_b_order_and_native_replacement(self):
         w1_4k = campaign.fleet_cells(campaign.W1A)[0]["paper"]["workloads"]
@@ -177,6 +177,8 @@ class NextFleetCampaignTest(unittest.TestCase):
                 campaign.cloud_spec(selection)["image_receipt_from"], campaign.W1A)
         for selection in (campaign.W2, campaign.W1A):
             self.assertNotIn("image_receipt_from", campaign.cloud_spec(selection))
+        self.assertEqual(
+            campaign.cloud_spec(campaign.W2N)["image_receipt_from"], campaign.W2)
         n2 = campaign.cloud_spec(campaign.W2N)
         self.assertEqual(n2["mode"], cloud_campaign.NATIVE_TWIN_MODE)
         self.assertEqual(n2["owner_hosts"], 0)
@@ -187,30 +189,32 @@ class NextFleetCampaignTest(unittest.TestCase):
         self.assertEqual(dry["reservation_hours"], 4)
         plan = campaign.plan(spent_cents=80542)
         self.assertEqual([row["fleet"] for row in plan["windows"]],
-                         [campaign.W2, campaign.W1A, campaign.W1B,
-                          campaign.W3A, campaign.W3B])
+                         [campaign.W2, campaign.W2N, campaign.W1A,
+                          campaign.W1B, campaign.W3A, campaign.W3B])
         self.assertEqual([row["launchable"] for row in plan["windows"]],
-                         [True] * 5)
+                         [True] * 6)
         self.assertEqual([row["budget"]["spent_cents"] for row in plan["windows"]],
-                         [80542, 84158, 92892, 100349, 101671])
+                         [80542, 84158, 84761, 93495, 100952, 102274])
         self.assertEqual([row["budget"]["estimated_cents"] for row in plan["windows"]],
-                         [3616, 8734, 7457, 1322, 1380])
+                         [3616, 603, 8734, 7457, 1322, 1380])
         self.assertEqual([row["budget"]["ceiling_cents"] for row in plan["windows"]],
-                         [9668, 14500, 12084, 2418, 2418])
+                         [9668, 1612, 14500, 12084, 2418, 2418])
         self.assertEqual(plan["image_receipt"], {
             "minted_by": campaign.W1A,
             "pinned_by": [campaign.W1B, campaign.W3A, campaign.W3B]})
+        self.assertEqual(plan["restore_image_receipt"], {
+            "minted_by": campaign.W2, "pinned_by": [campaign.W2N]})
         self.assertEqual((plan["budget"]["cap_usd"], plan["budget"]["stop_usd"]),
                          (1250.0, 1250.0))
         self.assertEqual((plan["estimated_cents"], plan["admitted_ceiling_cents"]),
-                         (22509, 41088))
-        self.assertEqual(plan["launchable_windows"], 5)
+                         (23112, 42700))
+        self.assertEqual(plan["launchable_windows"], 6)
         text = campaign.format_plan(plan)
         self.assertNotIn("NOT LAUNCHABLE", text)
         refused = campaign.format_plan(campaign.plan(spent_cents=120000))
         self.assertIn("NOT LAUNCHABLE fair_sui_restore:", refused)
 
-    def test_caps_and_admission_for_all_five_windows(self):
+    def test_caps_and_admission_for_all_six_windows(self):
         base = fair_campaign.fair_budget_document()["campaign"]
         self.assertEqual((base["cap_usd"], base["watch_stop_usd"]),
                          (900.0, 900.0))
@@ -300,10 +304,11 @@ class NextFleetCampaignTest(unittest.TestCase):
                     spent_cents=80542)
             expected = [
                 ("01-fair_sui_restore", False),
-                ("02-fair_nextfleet_w1a", False),
-                ("03-fair_nextfleet_w1b", True),
-                ("04-fair_nextfleet_w3a", True),
-                ("05-fair_nextfleet_w3b", True),
+                ("02-fair_sui_restore_native", True),
+                ("03-fair_nextfleet_w1a", False),
+                ("04-fair_nextfleet_w1b", True),
+                ("05-fair_nextfleet_w3a", True),
+                ("06-fair_nextfleet_w3b", True),
             ]
             self.assertEqual([Path(path).name for path in paths],
                              [stem + "-go.json" for stem, _ in expected])
@@ -329,8 +334,10 @@ class NextFleetCampaignTest(unittest.TestCase):
                 "minted_by": campaign.W1A,
                 "pinned_by": [campaign.W1B, campaign.W3A, campaign.W3B]})
             self.assertEqual(document["launch_order"],
-                             [campaign.W2, campaign.W1A, campaign.W1B,
-                              campaign.W3A, campaign.W3B])
+                             [campaign.W2, campaign.W2N, campaign.W1A,
+                              campaign.W1B, campaign.W3A, campaign.W3B])
+            self.assertEqual(document["restore_image_receipt"], {
+                "minted_by": campaign.W2, "pinned_by": [campaign.W2N]})
             self.assertEqual((document["budget"]["cap_usd"],
                               document["budget"]["stop_usd"]),
                              (1250.0, 1250.0))
