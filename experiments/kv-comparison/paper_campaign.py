@@ -1776,8 +1776,9 @@ def run_phase(controller, job, paper, argv, log_path, api, *, deadline,
             read_counters = _scrape_read_counters()
             return read_counters, threads, kernel
 
-        def start_host_snapshot(wait_for=None):
-            requested = time.monotonic() - started
+        def start_host_snapshot(wait_for=None, requested=None):
+            if requested is None:
+                requested = time.monotonic() - started
             holder = {}
 
             def collect():
@@ -1841,17 +1842,21 @@ def run_phase(controller, job, paper, argv, log_path, api, *, deadline,
                                     for marker in OPEN_COMPLETE_MARKERS)
                             and (pause_seconds <= 0
                                  or "Pausing for " in tail)):
+                        marker_requested = time.monotonic() - started
                         (phase_read_counters_before, phase_threads_before,
                          phase_kernel_before) = sample_client_local()
-                        phase_pending_host_before = start_host_snapshot()
+                        phase_pending_host_before = start_host_snapshot(
+                            requested=marker_requested)
                         tail = read_marker_tail()
                     if (phase_snapshots_after is None
                             and phase_pending_host_after is None
                             and PHASE_END_MARKER in tail):
+                        marker_requested = time.monotonic() - started
                         (phase_read_counters_after, phase_threads_after,
                          phase_kernel_after) = sample_client_local()
                         phase_pending_host_after = start_host_snapshot(
-                            wait_for=phase_pending_host_before)
+                            wait_for=phase_pending_host_before,
+                            requested=marker_requested)
                         tail = read_marker_tail()
                     if (cpu_at_mixed is None
                             and "Starting mixed read/write test" in tail):

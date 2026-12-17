@@ -1240,14 +1240,18 @@ class RunPhaseBracketTest(unittest.TestCase):
             events.append(("host-end", 1))
             return self._telemetry_snapshot()
 
-        result = self._run_scenario(
-            holder=holder, request=request, scrape=scrape, threads=threads,
-            kernel=kernel, exit_after=0.30)
+        with mock.patch.object(
+                paper_campaign, "DEVICE_SNAPSHOT_AFTER_MAX_DELAY_SECONDS", 0.05):
+            result = self._run_scenario(
+                holder=holder, request=request, scrape=scrape, threads=threads,
+                kernel=kernel, exit_after=0.30)
         self.assertAlmostEqual(result["lane_cpu_seconds"], 0.3)
         self.assertAlmostEqual(result["thread_cpu_seconds"], 1.0)
         self.assertAlmostEqual(result["lane_cpu_share"], 0.3)
         self.assertEqual(result["softirq_net_rx"], 15)
         self.assertEqual(result["rdma_interrupts"], 10)
+        self.assertGreaterEqual(result["device_snapshot_after_delay_seconds"], 0.3)
+        self.assertIs(result["device_snapshot_bracket_valid"], False)
         self.assertLess(events.index(("threads", 2)),
                         events.index(("scrape-start", 2)))
         self.assertLess(events.index(("kernel", 2)),
