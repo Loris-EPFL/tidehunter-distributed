@@ -1747,20 +1747,25 @@ def run_phase(controller, job, paper, argv, log_path, api, *, deadline,
             return marker_tail
 
         def sample_client_local():
-            # Client-local evidence is taken at the marker instant: the Prometheus
-            # endpoint and the client's /proc entries disappear when it exits,
-            # and the owner telemetry RPCs take seconds per host on GCP.
-            read_counters = _scrape_read_counters()
+            # Client-local evidence is taken at the marker instant: the
+            # client's /proc entries disappear when it exits and the
+            # coordinator /proc must bracket the same instant, so read them
+            # before the blocking Prometheus HTTP scrape (2 s timeout).
             threads = _thread_cpu(proc.pid)
             kernel = _coordinator_kernel_snapshot()
+            read_counters = _scrape_read_counters()
             return read_counters, threads, kernel
 
-        def start_host_snapshot():
+        def start_host_snapshot(wait_for=None):
             snapshot_started = time.monotonic() - started
             holder = {}
 
             def collect():
                 try:
+                    if wait_for is not None:
+                        # Preserve single-outstanding host RPC ordering while
+                        # letting the marker loop continue without a join.
+                        wait_for["thread"].join()
                     snapshots = _host_snapshots(controller, job, diskstats_hosts)
                     counters = (_host_device_counters(snapshots, diskstats_hosts)
                                 if want_counters else None)
@@ -1822,12 +1827,8 @@ def run_phase(controller, job, paper, argv, log_path, api, *, deadline,
                             and PHASE_END_MARKER in tail):
                         (phase_read_counters_after, phase_threads_after,
                          phase_kernel_after) = sample_client_local()
-                        if phase_pending_host_before is not None:
-                            (phase_snapshots_before, phase_counters_before,
-                             phase_before_snapshot_seconds) = finish_host_snapshot(
-                                 phase_pending_host_before)
-                            phase_pending_host_before = None
-                        phase_pending_host_after = start_host_snapshot()
+                        phase_pending_host_after = start_host_snapshot(
+                            wait_for=phase_pending_host_before)
                         tail = read_marker_tail()
                     if (cpu_at_mixed is None
                             and "Starting mixed read/write test" in tail):
@@ -1886,17 +1887,26 @@ def run_phase(controller, job, paper, argv, log_path, api, *, deadline,
                     timed_out = True
                     break
         finally:
-            final_cpu = _process_cpu(proc.pid)
-            if final_cpu is not None:
-                cpu_last = final_cpu
-            if proc.poll() is None:
-                # A spent deadline stops the client: kill its process group so
-                # no child survives. The phase is not clean and fails below.
-                try:
-                    os.killpg(proc.pid, signal.SIGKILL)
-                except (ProcessLookupError, PermissionError):
-                    pass
-            status = proc.wait(timeout=30)
+            try:
+                final_cpu = _process_cpu(proc.pid)
+                if final_cpu is not None:
+                    cpu_last = final_cpu
+                if proc.poll() is None:
+                    # A spent deadline stops the client: kill its process group so
+                    # no child survives. The phase is not clean and fails below.
+                    try:
+                        os.killpg(proc.pid, signal.SIGKILL)
+                    except (ProcessLookupError, PermissionError):
+                        pass
+                status = proc.wait(timeout=30)
+            finally:
+                # Join outstanding host telemetry threads on every exit path
+                # (including proc.wait/kill/flush failures) so their RPCs cannot
+                # overlap the caller's failure cleanup.
+                for pending in (phase_pending_host_before,
+                                phase_pending_host_after):
+                    if pending is not None:
+                        pending["thread"].join()
         rate_log.flush()
         os.fsync(rate_log.fileno())
     if phase_pending_host_before is not None:

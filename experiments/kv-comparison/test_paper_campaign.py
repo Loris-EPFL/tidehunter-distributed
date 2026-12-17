@@ -3,6 +3,7 @@ the report parser and the dry-run time model. No fleet, no cloud, no binary."""
 import json
 import sys
 import tempfile
+import threading
 import time
 import unittest
 from unittest import mock
@@ -1130,6 +1131,184 @@ class RunPhaseBracketTest(unittest.TestCase):
         def wait(self, timeout=None):
             return self.returncode or 0
 
+    @staticmethod
+    def _telemetry_snapshot():
+        data_line = "259 0 nvme0n1 0 0 1000 0 0 0 1000 0 0 0"
+        return {"diskstats_nvme": [data_line],
+                "diskstats_data": [data_line],
+                "read_ahead_kb": 0, "meminfo": {"Cached": 100}}
+
+    def _run_scenario(self, *, holder, request, scrape, threads, kernel,
+                      exit_after=0.12, popen_cls=None,
+                      deadline_seconds=5):
+        fake_cls = popen_cls or self.FakePopen
+
+        def make_popen(argv, **kwargs):
+            fake = fake_cls("dist", kwargs["stdout"])
+            fake.exit_after = exit_after
+            holder["fake"] = fake
+            return fake
+
+        controller = mock.MagicMock()
+        controller.config = {}
+        controller.request.side_effect = request
+        api = mock.MagicMock()
+        api.environment.return_value = {}
+        api.SafetyError = ValueError
+        api.DeadlineError = TimeoutError
+        paper = {"client_backend": "dist", "device_read_evidence": False,
+                 "value_size": 4096}
+        job = {"case_id": "case", "selection": "fair_nextfleet_w1",
+               "backend": "tidehunter_nvme_rdma"}
+        with tempfile.TemporaryDirectory() as tmp, \
+                mock.patch.object(paper_campaign.subprocess, "Popen",
+                                  side_effect=make_popen), \
+                mock.patch.object(paper_campaign, "_scrape_metrics",
+                                  return_value=None), \
+                mock.patch.object(paper_campaign, "_scrape_read_counters",
+                                  side_effect=scrape), \
+                mock.patch.object(paper_campaign, "_thread_cpu",
+                                  side_effect=threads), \
+                mock.patch.object(paper_campaign, "_coordinator_kernel_snapshot",
+                                  side_effect=kernel), \
+                mock.patch.object(paper_campaign, "_fabrics_controllers",
+                                  return_value=set()), \
+                mock.patch.object(paper_campaign, "_await_fabrics_release",
+                                  return_value=(0.0, [])), \
+                mock.patch.object(paper_campaign.os, "kill",
+                                  side_effect=AssertionError(
+                                      "run_phase must not signal the client")), \
+                mock.patch.object(paper_campaign, "MARKER_POLL_SECONDS", 0.001), \
+                mock.patch.object(paper_campaign, "SAMPLE_INTERVAL_SECONDS", 60):
+            return paper_campaign.run_phase(
+                controller, job, paper, ["/bin/true"],
+                Path(tmp) / "client.log", api,
+                deadline=time.monotonic() + deadline_seconds,
+                db_label="tidehunter", diskstats_hosts=[0], read_fraction=1.0)
+
+    def test_proc_snapshots_capture_before_blocking_http_scrape(self):
+        holder, events = {}, []
+        read_calls, thread_calls, kernel_calls = [], [], []
+        read_before = {"grant_hits": 10.0, "grant_misses": 3.0}
+        read_after = {"grant_hits": 15.0, "grant_misses": 8.0}
+        kernel_before = {"softirqs": {"softirq_net_rx": 10},
+                         "rdma_interrupts": 5,
+                         "cpu_ticks": {"user": 100, "system": 20, "softirq": 5}}
+        kernel_after = {"softirqs": {"softirq_net_rx": 25},
+                        "rdma_interrupts": 15,
+                        "cpu_ticks": {"user": 150, "system": 30, "softirq": 9}}
+
+        def live():
+            fake = holder["fake"]
+            return time.monotonic() - fake.started < fake.exit_after
+
+        def scrape():
+            number = len(read_calls) + 1
+            read_calls.append(number)
+            events.append(("scrape-start", number))
+            if number == 2:
+                time.sleep(0.40)
+                events.append(("scrape-end", number))
+                return read_after if live() else None
+            events.append(("scrape-end", number))
+            return read_before
+
+        def threads(pid):
+            if not live():
+                return None
+            number = len(thread_calls) + 1
+            thread_calls.append(number)
+            events.append(("threads", number))
+            if number == 1:
+                return [{"tid": 1, "name": "wal-live-read-0",
+                         "utime": 0, "stime": 0},
+                        {"tid": 2, "name": "paper-benchmark",
+                         "utime": 0, "stime": 0}]
+            return [{"tid": 1, "name": "wal-live-read-0",
+                     "utime": 30, "stime": 0},
+                    {"tid": 2, "name": "paper-benchmark",
+                     "utime": 70, "stime": 0}]
+
+        def kernel():
+            number = len(kernel_calls) + 1
+            kernel_calls.append(number)
+            events.append(("kernel", number))
+            return kernel_before if number == 1 else kernel_after
+
+        def request(index, payload, **kwargs):
+            events.append(("host-start", 1))
+            events.append(("host-end", 1))
+            return self._telemetry_snapshot()
+
+        result = self._run_scenario(
+            holder=holder, request=request, scrape=scrape, threads=threads,
+            kernel=kernel, exit_after=0.30)
+        self.assertAlmostEqual(result["lane_cpu_seconds"], 0.3)
+        self.assertAlmostEqual(result["thread_cpu_seconds"], 1.0)
+        self.assertAlmostEqual(result["lane_cpu_share"], 0.3)
+        self.assertEqual(result["softirq_net_rx"], 15)
+        self.assertEqual(result["rdma_interrupts"], 10)
+        self.assertLess(events.index(("threads", 2)),
+                        events.index(("scrape-start", 2)))
+        self.assertLess(events.index(("kernel", 2)),
+                        events.index(("scrape-start", 2)))
+
+    def test_after_host_snapshot_is_queued_at_raw_marker(self):
+        holder, events = {}, []
+        host_calls = []
+
+        def request(index, payload, **kwargs):
+            number = len(host_calls) + 1
+            host_calls.append(payload)
+            events.append(("host-start", number))
+            if number == 2:
+                time.sleep(0.40)
+            events.append(("host-end", number))
+            return self._telemetry_snapshot()
+
+        result = self._run_scenario(
+            holder=holder, request=request,
+            scrape=lambda: {"grant_hits": 1.0},
+            threads=lambda pid: None,
+            kernel=lambda: None, exit_after=0.10)
+        before_times = result["device_before_snapshot_seconds"]
+        after_times = result["device_after_snapshot_seconds"]
+        self.assertLess(after_times["started"], before_times["finished"])
+        self.assertLess(after_times["started"] - before_times["started"], 0.2)
+        self.assertLess(events.index(("host-end", 2)),
+                        events.index(("host-start", 3)))
+
+    def test_pending_host_snapshot_is_joined_when_wait_fails(self):
+        holder = {}
+        host_done = threading.Event()
+
+        class Boom(Exception):
+            pass
+
+        class WaitRaisesPopen(self.FakePopen):
+            def wait(self, timeout=None):
+                raise Boom("wait failed")
+
+        events, host_calls = [], []
+
+        def request(index, payload, **kwargs):
+            number = len(host_calls) + 1
+            host_calls.append(payload)
+            events.append(("host-start", number))
+            if number == 2:
+                time.sleep(0.30)
+                host_done.set()
+            events.append(("host-end", number))
+            return self._telemetry_snapshot()
+
+        with self.assertRaises(Boom):
+            self._run_scenario(
+                holder=holder, request=request,
+                scrape=lambda: None, threads=lambda pid: None,
+                kernel=lambda: None, exit_after=0.05,
+                popen_cls=WaitRaisesPopen)
+        self.assertTrue(host_done.is_set())
+
     def test_client_local_snapshots_precede_slow_host_telemetry(self):
         events, host_calls, read_calls, thread_calls = [], [], [], []
         read_before = {
@@ -1372,7 +1551,7 @@ class RunPhaseBracketTest(unittest.TestCase):
                                      before_times["finished"])
                 self.assertLessEqual(after_times["started"],
                                      after_times["finished"])
-                self.assertLessEqual(before_times["finished"],
+                self.assertLessEqual(before_times["started"],
                                      after_times["started"])
 
     def test_device_evidence_jobs_pause_after_open_before_the_loop(self):
