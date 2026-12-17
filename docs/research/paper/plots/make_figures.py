@@ -133,12 +133,15 @@ def set_log_callers(ax, ticks):
     ax.tick_params(axis="x", which="minor", bottom=False)
 
 
-def mark_better(ax, better: str, axis: str = "y"):
+def mark_better(ax, better: str, axis: str = "y", side: str = "left"):
     """Place a direction-of-goodness label inside the panel near the metric axis."""
     symbol = "↑" if better == "higher" else "↓"
     label = f"{symbol} {better} is better"
     if axis == "y":
-        x, y, ha, va = 0.02, 0.98, "left", "top"
+        if side == "right":
+            x, y, ha, va = 0.98, 0.98, "right", "top"
+        else:
+            x, y, ha, va = 0.02, 0.98, "left", "top"
     else:
         x, y, ha, va = 0.98, 0.98, "right", "top"
     ax.text(
@@ -262,9 +265,9 @@ def plot_teaser(src, out: Path):
         constrained_layout=True,
     )
 
-    for ax, title, names_d, names_n, ticks in [
-        (axes[0], "4 KiB reads", READ_NAMES, READ_NAMES, [1, 16, 256]),
-        (axes[1], "4 KiB writes", WRITE_NAMES_DIST, WRITE_NAMES_NAT, [8, 16, 128]),
+    for ax, title, names_d, names_n, ticks, side in [
+        (axes[0], "4 KiB reads", READ_NAMES, READ_NAMES, [1, 16, 256], "left"),
+        (axes[1], "4 KiB writes", WRITE_NAMES_DIST, WRITE_NAMES_NAT, [8, 16, 128], "right"),
     ]:
         for idx, names, color, marker, arm in [
             (w1, names_d, COLORS["dist"], "o", "Distributed"),
@@ -286,7 +289,7 @@ def plot_teaser(src, out: Path):
         ax.set_xlabel("Callers", fontsize=7.5)
         ax.set_ylabel("Calls/s", fontsize=7.5)
         ax.tick_params(labelsize=6.8)
-        mark_better(ax, "higher", "y")
+        mark_better(ax, "higher", "y", side=side)
 
     h, l = axes[0].get_legend_handles_labels()
     fig.legend(
@@ -487,7 +490,8 @@ def plot_scaling(src, out: Path):
         ax_l.set_ylabel("Latency (µs, log)" if j == 0 else "")
         ax_l.set_xlabel("Callers")
         ax_t.tick_params(labelbottom=False)
-        mark_better(ax_t, "higher", "y")
+        top_side = "right" if title == "Writes" else "left"
+        mark_better(ax_t, "higher", "y", side=top_side)
         mark_better(ax_l, "lower", "y")
     handles = [
         Line2D([0], [0], color=COLORS["dist"], marker="o", label="Distributed"),
