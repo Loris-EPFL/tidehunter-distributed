@@ -140,7 +140,7 @@ class NextFleetCampaignTest(unittest.TestCase):
         self.assertEqual(w2["epoch"], 1287)
         self.assertEqual(w2["owners_per_database"], 5)
         self.assertEqual(w2["num_verify_threads"], 16)
-        self.assertEqual(w2["num_parallel_ingest"], 8)
+        self.assertEqual(w2["num_parallel_ingest"], 10)
         self.assertEqual(w2["sui_tool_sha256"], campaign.W2_SUI_TOOL_SHA256)
         self.assertEqual(w2["databases"], [
             "live/store/perpetual", "live/checkpoints",
@@ -153,7 +153,7 @@ class NextFleetCampaignTest(unittest.TestCase):
         self.assertNotIn("owner_hosts", w2n)
         self.assertNotIn("owner_topology", w2n)
         self.assertEqual(w2n["num_verify_threads"], 16)
-        self.assertEqual(w2n["num_parallel_ingest"], 8)
+        self.assertEqual(w2n["num_parallel_ingest"], 10)
         self.assertEqual(w2n["sui_tool_sha256"], campaign.W2N_SUI_TOOL_SHA256)
         self.assertNotEqual(campaign.W2_SUI_TOOL_SHA256, campaign.W2N_SUI_TOOL_SHA256)
         self.assertEqual(w2n["databases"], w2["databases"])
