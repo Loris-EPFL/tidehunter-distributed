@@ -202,6 +202,29 @@ fn packed_page_wait_counters_are_row_deltas() {
 }
 
 #[test]
+fn inline_reap_counters_are_row_deltas() {
+    let baseline = OccupancySnapshot {
+        live_inline_reap_contentions: 4,
+        live_inline_reap_handoffs: 9,
+        ..OccupancySnapshot::default()
+    };
+    let final_snapshot = OccupancySnapshot {
+        live_inline_reap_contentions: 17,
+        live_inline_reap_handoffs: 9,
+        ..OccupancySnapshot::default()
+    };
+    let summary = OccupancySummary::from_snapshots(baseline, final_snapshot, 0);
+    assert_eq!(
+        summary.live_inline_reap_contentions, 13,
+        "reap contentions are the baseline-to-final delta"
+    );
+    assert_eq!(
+        summary.live_inline_reap_handoffs, 0,
+        "unchanged reap handoffs have a zero delta"
+    );
+}
+
+#[test]
 fn read_inline_fallback_counters_are_row_deltas_and_sum() {
     let baseline = OccupancySnapshot {
         read_inline_fallback_drain: 1,

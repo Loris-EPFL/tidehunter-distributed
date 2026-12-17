@@ -354,6 +354,8 @@ impl Storage for Arc<DistributedTidehunter> {
         let mut read_inline_fallback_credit = 0u64;
         let mut read_inline_fallback_paused = 0u64;
         let mut read_inline_fallback_coalesced = 0u64;
+        let mut live_inline_reap_contentions = 0u64;
+        let mut live_inline_reap_handoffs = 0u64;
         db.visit_read_profile_partitions(|_, name, value| {
             let slot = match name {
                 "read_profile_live_inline_fallback_drain" => &mut read_inline_fallback_drain,
@@ -365,6 +367,8 @@ impl Storage for Arc<DistributedTidehunter> {
                 "read_profile_live_inline_fallback_coalesced" => {
                     &mut read_inline_fallback_coalesced
                 }
+                "read_profile_live_inline_reap_contentions" => &mut live_inline_reap_contentions,
+                "read_profile_live_inline_reap_handoffs" => &mut live_inline_reap_handoffs,
                 _ => return,
             };
             *slot = (*slot).saturating_add(value);
@@ -388,6 +392,8 @@ impl Storage for Arc<DistributedTidehunter> {
             read_inline_fallback_credit,
             read_inline_fallback_paused,
             read_inline_fallback_coalesced,
+            live_inline_reap_contentions,
+            live_inline_reap_handoffs,
         })
     }
 

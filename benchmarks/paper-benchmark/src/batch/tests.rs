@@ -186,6 +186,8 @@ fn phase_report_records_batch_sizes_rates_and_native_label() {
         read_inline_fallback_paused: 6,
         read_inline_fallback_coalesced: 7,
         read_inline_fallbacks: 28,
+        live_inline_reap_contentions: 11,
+        live_inline_reap_handoffs: 3,
     };
     let report = PhaseReport {
         phase: "mixed",
@@ -236,6 +238,8 @@ fn phase_report_records_batch_sizes_rates_and_native_label() {
         "read_inline_fallback_paused=6",
         "read_inline_fallback_coalesced=7",
         "read_inline_fallbacks=28",
+        "live_inline_reap_contentions=11",
+        "live_inline_reap_handoffs=3",
     ] {
         assert!(line.contains(field), "missing {field} in {line}");
     }
