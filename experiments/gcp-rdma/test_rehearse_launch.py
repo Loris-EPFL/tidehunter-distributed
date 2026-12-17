@@ -654,7 +654,8 @@ class LaunchPlanTests(unittest.TestCase):
             members=[{'index': 0, 'role': 'coordinator', 'name': run + '-0',
                       'id': '9100', 'zone': 'us-central1-a',
                       'internal_ip': '198.18.0.10', 'rdma_ip': '198.19.0.10'}],
-            rdma_device='none', machine_type='z4m-highmem-16', live_transports=[])
+            rdma_device='none', machine_type='z4m-highmem-16', lifetime_seconds=21600,
+            live_transports=[])
         gate = {'run_id': run, 'source_sha256': identity['source_sha256'],
                 'instance_id': '9100', 'deadline_utc': identity['deadline_utc'],
                 'script': script,

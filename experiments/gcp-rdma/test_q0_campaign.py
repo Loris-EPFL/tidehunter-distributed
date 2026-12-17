@@ -69,6 +69,7 @@ class SelectionTests(unittest.TestCase):
         args = ('test-bucket', 'bench-0123456789abcdef', 'a' * 64,
                 '2030-01-01T04:00:00Z', 'b' * 64, 'c' * 64)
         options = {'members': members, 'rdma_device': 'irdma0', 'machine_type': spec['machine_type'],
+                   'lifetime_seconds': 21600,
                    'live_transports': ['rdma'], 'live_spdk': bool(spec.get('spdk_comparison')),
                    'qualification_profile': spec['mode'], 'selection': spec['selection']}
         self.assertTrue(manual.gcp_runtime.live_mode(spec))

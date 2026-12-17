@@ -1825,6 +1825,10 @@ def offline_preflight(go):
             or not re.fullmatch(r'[0-9a-f]{64}', receipt.get('manifest_sha256', ''))):
         raise ValueError('package source or sealed manifest mismatch')
     spec['hard_deadline_seconds'] = duration
+    lifetime_seconds = _fleet_lifetime_seconds(spec, duration)
+    startup_now = time.time()
+    qualify.admit_fleet_startup(_utc(startup_now + lifetime_seconds),
+                               lifetime_seconds, now=startup_now)
     observer_qualification = _qualify_observer(package_dir, spec)
     admit_image_trace(reviewed_jobs, None)
     gcp_runtime._sha(receipt['source_sha256'])
@@ -1834,6 +1838,7 @@ def offline_preflight(go):
         'expected_cases': expected_cases,
         'observer_qualification': observer_qualification,
         'duration_seconds': duration,
+        'lifetime_seconds': lifetime_seconds,
         'ceiling_cents': ceiling,
         'spent_usd': (budget_value.get('campaign', {}).get('spent_usd')
                       if isinstance(budget_value, dict) else None),
@@ -2635,6 +2640,15 @@ def _max_extension_seconds(spec):
     return value
 
 
+def _fleet_lifetime_seconds(spec, duration):
+    """The one configured fleet lifetime used by expiry and guest startup."""
+    if spec.get('hard_deadline_seconds') != duration:
+        raise ValueError('spec hard deadline differs from reservation duration')
+    lifetime = duration + _max_extension_seconds(spec)
+    qualify.startup_bound_seconds('fleet', lifetime)
+    return lifetime
+
+
 def _fleet_runtime(config, fleet, package, spec, state):
     """The one admitted runtime document of a qualification fleet.
 
@@ -3046,7 +3060,6 @@ async def run(config, *, package_dir, revision, spec, wheels, base_image,
     duration, compute, ceiling = reservation_quote(
         spec, config['machine_type'],
         seconds=QUALIFICATION_SECONDS if qualification_only else None)
-    extension_seconds = _max_extension_seconds(spec)
     # Campaign cap and watch stop, before any output directory, lease or
     # reservation exists; the wrapper refuses earlier with the same function.
     # The native twin is bought beside the five-owner fleet it mirrors.
@@ -3098,7 +3111,7 @@ async def run(config, *, package_dir, revision, spec, wheels, base_image,
     admit_image_trace(reviewed_jobs, image_info)
     await _blocking(_check_snapshot, frozen_source, revision)
     start = time.time()
-    lifetime = duration + extension_seconds
+    lifetime = _fleet_lifetime_seconds(spec, duration)
     parent = {'run_id': _run_id(), 'project_id': config['project_id'], 'source_sha256': source,
               'deadline': _utc(start + lifetime),
               'children': {}, 'phase': 'initial', 'cleanup_verified': False,
@@ -3173,7 +3186,8 @@ async def run(config, *, package_dir, revision, spec, wheels, base_image,
         script = qualify.fleet_startup_script(
             config['bucket'], fleet_state['run_id'], source, fleet_state['deadline'],
             receipt['manifest_sha256'], prep_sha, members=fleet, rdma_device=rdma_device,
-            machine_type=config['machine_type'], live_transports=live_transports,
+            machine_type=config['machine_type'], lifetime_seconds=lifetime,
+            live_transports=live_transports,
             **({'qualification_profile': 'focused', 'selection': spec.get('selection')}
                if spec.get('mode') == 'focused' else {}))
         await _blocking(_record, path, parent, 'preparation')

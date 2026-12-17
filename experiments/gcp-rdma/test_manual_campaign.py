@@ -4014,5 +4014,70 @@ class WindowExtensionRuntimeTest(unittest.TestCase):
             with self.subTest(bad=bad), self.assertRaises(ValueError):
                 manual._max_extension_seconds({'max_extension_seconds': bad})
 
+    def test_fleet_lifetime_includes_extension_and_offline_preflight_checks_guest(self):
+        revision = 'a' * 40
+        spec = {'suite': 'kv', 'owner_hosts': 0, 'reservation_hours': 6,
+                'hard_deadline_seconds': 21600, 'max_extension_seconds': 1800,
+                'max_cases': 1, 'job_count': 1}
+        self.assertEqual(manual._fleet_lifetime_seconds(spec, 21600), 23400)
+        with tempfile.TemporaryDirectory() as tmp:
+            package = Path(tmp) / 'package'
+            package.mkdir()
+            (package / 'spec.json').write_text(json.dumps(spec))
+            receipt = {'source_revision': revision, 'manifest_sha256': 'b' * 64,
+                       'source_sha256': 'c' * 64, 'sha256': 'd' * 64,
+                       'binary_sha256': 'e' * 64}
+            source = {'tree_sha256': 'f' * 64}
+            go = {
+                'execution_status': 'DRAFT',
+                'watch_stop_usd': 900.0,
+                'source_tree_sha256': 'f' * 64,
+                'qualified_package': {key: receipt[key] for key in (
+                    'source_sha256', 'binary_sha256', 'manifest_sha256', 'sha256')},
+                'arguments': {
+                    'config': {'machine_type': 'z4m-highmem-16'},
+                    'output': str(Path(tmp) / 'out'),
+                    'package_dir': str(package),
+                    'revision': revision,
+                    'spec': spec,
+                    'surcharge_cents': 0,
+                    'base_image': 'projects/mysten-research/global/images/test-image',
+                    'base_image_id': '1',
+                    'rdma_device': 'irdma0',
+                },
+            }
+            def run_preflight(admit_patch):
+                with ExitStack() as stack:
+                    for item in (
+                        patch.object(manual, '_admit_package',
+                                     return_value=(receipt, source)),
+                        patch.object(manual, '_reviewed_jobs',
+                                     return_value=[{'case_id': 'case'}]),
+                        patch.object(manual, 'expected_case_count', return_value=1),
+                        patch.object(manual, '_check_config'),
+                        patch.object(manual, '_qualify_observer', return_value={}),
+                        patch.object(manual, 'admit_image_trace'),
+                        patch.object(manual, '_check_snapshot'),
+                    ):
+                        stack.enter_context(item)
+                    stack.enter_context(admit_patch)
+                    return manual.offline_preflight(go)
+
+            calls = []
+            def fake_admit(*args, **kwargs):
+                calls.append((args, kwargs))
+                return 23400
+            result = run_preflight(patch.object(
+                manual.qualify, 'admit_fleet_startup', side_effect=fake_admit))
+            self.assertEqual(result['duration_seconds'], 21600)
+            self.assertEqual(result['lifetime_seconds'], 23400)
+            self.assertEqual(len(calls), 1)
+            self.assertEqual(calls[0][0][1], 23400)
+            self.assertIn('now', calls[0][1])
+            with self.assertRaisesRegex(ValueError, 'lifetime exceeds bound'):
+                run_preflight(patch.object(
+                    manual.qualify, 'admit_fleet_startup',
+                    side_effect=ValueError('qualification lifetime exceeds bound')))
+
 if __name__ == '__main__':
     unittest.main()
