@@ -138,6 +138,14 @@ def dump(path, value):
 
 
 _ENGINE_CHECKOUT_RE = re.compile(rb"tidehunter-distributed-[0-9a-f]+/([0-9a-f]{7,40})/")
+ENGINE_COMPILED_PATHS = (
+    "Cargo.toml",
+    "Cargo.lock",
+    "tidehunter",
+    "tidehunter-fabric",
+    "tidehunter-sync-core",
+    "third-party/minibytes",
+)
 
 
 def embedded_tidehunter_revision(path):
@@ -164,17 +172,49 @@ def embedded_tidehunter_revision(path):
     return revisions.pop()
 
 
-def admit_sui_tool_engine(path, revision):
-    """Require the Sui tool's embedded TideHunter revision to match the package."""
+def _engine_code_identity(repo, revision):
+    repo = Path(repo).resolve(strict=True)
+    try:
+        commit = command(["git", "rev-parse", "--verify", f"{revision}^{{commit}}"], cwd=repo)
+    except (OSError, subprocess.CalledProcessError) as exc:
+        raise ValueError(f"cannot resolve engine revision {revision}") from exc
+    if not re.fullmatch(r"[0-9a-f]{40}", commit):
+        raise ValueError(f"engine revision {revision} did not resolve to one commit")
+    paths = {}
+    for path in ENGINE_COMPILED_PATHS:
+        try:
+            paths[path] = command(
+                ["git", "rev-parse", "--verify", f"{commit}:{path}"], cwd=repo)
+        except (OSError, subprocess.CalledProcessError) as exc:
+            raise ValueError(f"engine revision {commit[:7]} lacks {path}") from exc
+    tree_sha256 = hashlib.sha256(json.dumps(
+        paths, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+    return commit, paths, tree_sha256
+
+
+def admit_sui_tool_engine(path, revision, repo):
+    """Admit the Sui tool when its embedded engine code matches the package revision.
+
+    The tool may have been built from an earlier engine commit (for example a
+    harness-only commit after the Sui build); compare the compiled engine paths
+    at both revisions instead of requiring equal commit ids.
+    """
     if not isinstance(revision, str) or not re.fullmatch(r"[0-9a-f]{40}", revision):
         raise ValueError("package revision must be a full lowercase commit")
     embedded = embedded_tidehunter_revision(path)
-    matches = embedded == revision if len(embedded) == 40 else revision.startswith(embedded)
-    if not matches:
+    embedded_commit, embedded_paths, _ = _engine_code_identity(repo, embedded)
+    package_commit, package_paths, package_sha = _engine_code_identity(repo, revision)
+    if embedded_paths != package_paths:
+        changed = ", ".join(path for path in ENGINE_COMPILED_PATHS
+                            if embedded_paths[path] != package_paths[path])
         raise ValueError(
-            f"sui-tool embedded TideHunter engine {embedded} differs from "
-            f"package revision {revision[:7]}")
-    return embedded
+            f"sui-tool embedded TideHunter engine {embedded_commit[:7]} differs from "
+            f"package revision {package_commit[:7]} on: {changed}")
+    return {"embedded_revision": embedded,
+            "embedded_commit": embedded_commit,
+            "package_revision": package_commit,
+            "tree_sha256": package_sha,
+            "paths": package_paths}
 
 
 def identity(path):
@@ -857,10 +897,11 @@ def stage(repo, snapshot_dir, build_dir, fdb_prefix, output, valkey_source=None,
     if receipt.get("paper_client") is not None:
         shutil.copyfile(build_dir / "paper-benchmark", output / "runtime/bin/paper-benchmark")
         (output / "runtime/bin/paper-benchmark").chmod(0o755)
+    sui_tool_engine = None
     if sui_tool is not None:
         original = Path(sui_tool)
         regular(original)
-        admit_sui_tool_engine(original, source["revision"])
+        sui_tool_engine = admit_sui_tool_engine(original, source["revision"], repo)
         target = output / "runtime/bin/sui-tool"
         shutil.copyfile(original, target)
         target.chmod(0o755)
@@ -909,6 +950,8 @@ def stage(repo, snapshot_dir, build_dir, fdb_prefix, output, valkey_source=None,
                 "files": {name: identity(path) for name, path in sorted(files.items())}}
     if focused:
         manifest["build_profile"] = profile
+    if sui_tool_engine is not None:
+        manifest["sui_tool_engine"] = sui_tool_engine
     if case_binaries is not None:
         manifest["case_binaries"] = case_binaries
         _case_binary_inventory(output, manifest, case_binaries)

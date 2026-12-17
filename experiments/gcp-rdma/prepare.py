@@ -183,8 +183,10 @@ def prepare(engine, output, revision, fabric, deadline_seconds, spec_path=None, 
     if engine != ROOT:
         raise ValueError('preparer must execute from the selected engine checkout')
     checkout(engine, revision, allow_dirty=manual_allow_dirty)
+    sui_tool_engine = None
     if sui_tool is not None:
-        cloud_package.admit_sui_tool_engine(Path(sui_tool).resolve(strict=True), revision)
+        sui_tool_engine = cloud_package.admit_sui_tool_engine(
+            Path(sui_tool).resolve(strict=True), revision, engine)
     frozen_inventory = cloud_package.inventory(engine)
     if manual_allow_dirty:
         import manual_campaign
@@ -333,6 +335,8 @@ def prepare(engine, output, revision, fabric, deadline_seconds, spec_path=None, 
                'manifest_sha256': verified['manifest_sha256'], 'abi': verified['abi']}
     if 'nvmet_fix' in verified:
         receipt['nvmet_fix'] = verified['nvmet_fix']
+    if sui_tool_engine is not None:
+        receipt['sui_tool_engine'] = sui_tool_engine
     cloud_package.dump(output / 'package-receipt.json', receipt)
     return receipt
 
