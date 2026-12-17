@@ -1125,6 +1125,9 @@ pub(crate) struct LiveReadCache {
     #[cfg(test)]
     inline_wake_slice: Option<Duration>,
     max_requests: usize,
+    /// The lane worker is queueing a batch: planned reads only enqueue SQEs
+    /// until `poll` flushes the whole batch once.
+    defer_submissions: bool,
     next_token: u64,
     next_flight: u64,
     next_grant: u64,
@@ -1205,6 +1208,12 @@ impl LiveReadCache {
         drained
     }
 
+    /// Queue planned reads instead of flushing each one, so the lane worker
+    /// posts one ring enter for its waiting batch.
+    pub(crate) fn set_defer_submissions(&mut self, defer: bool) {
+        self.defer_submissions = defer;
+    }
+
     pub(crate) fn with_max_requests(max_requests: usize) -> Self {
         Self {
             grants: Vec::with_capacity(LIVE_READ_CACHE_CAPACITY),
@@ -1240,6 +1249,7 @@ impl LiveReadCache {
             #[cfg(test)]
             inline_wake_slice: None,
             max_requests,
+            defer_submissions: false,
             next_token: 1,
             next_flight: 1,
             next_grant: 1,
@@ -3259,11 +3269,18 @@ impl LiveReadCache {
         }
         let flight = self.next_flight;
         let deadline = Instant::now() + io_timeout.min(remaining);
+        let defer = self.defer_submissions;
         let submitted = self
             .ring
             .as_mut()
             .ok_or_else(|| TcpError::new("shared lane ring unavailable"))?
-            .submit_planned_reads_traced(flight, plan, deadline, state.trace.as_ref());
+            .submit_planned_reads_traced_or_deferred(
+                flight,
+                plan,
+                deadline,
+                state.trace.as_ref(),
+                defer,
+            );
         // `submit_reads_*` reports only a request that never reached the ring
         // (closed queue, spent deadline, no credit) or a full ring. A submit
         // syscall failure is discarded there; `mark_submission_error` records it

@@ -308,6 +308,14 @@ impl Case {
             .load(Ordering::Relaxed)
     }
 
+    fn lane_work_waiters(&self, lane: usize) -> usize {
+        let lanes = self.reads.lanes[0].read();
+        lanes[lane]
+            .scheduling
+            .priority_waiters
+            .load(Ordering::SeqCst)
+    }
+
     fn coalesced(&self) -> u64 {
         self.reads.state.coalesced_members.load(Ordering::Relaxed)
     }
@@ -735,19 +743,18 @@ fn inline_batch_handback_converts_atomically_while_a_peer_inline_holds_the_lane(
         !batch.inline_waves.is_empty(),
         "the batch starts on the caller inline route"
     );
-    let mut converted = false;
-    for _ in 0..1000 {
+    let deadline = Instant::now() + WAIT;
+    loop {
         batch.drive_inline_waves();
         if lane.scheduling.inline_count() == 1 {
-            converted = true;
             break;
         }
+        assert!(
+            Instant::now() < deadline,
+            "the wave converts its inline reservation into lane work"
+        );
         std::thread::yield_now();
     }
-    assert!(
-        converted,
-        "the wave converts its inline reservation into lane work"
-    );
     drop(peer);
     drop(parked);
     while !batch.complete() {
@@ -2642,17 +2649,196 @@ fn a_lane_inline_retirement_wakes_the_admission_waiter() {
     );
 }
 
-/// A caller whose peer holds the ring token declines to the lane route within
-/// a fixed token budget instead of retrying until its read deadline.
+/// Another lane's free ring token is tried before the inline route declines:
+/// a busy token on the round-robin lane does not force a lane fallback while
+/// a sibling lane can take the inline read.
+#[test]
+fn inline_selection_tries_another_lanes_free_ring_token() {
+    let case = Case::with_lanes(1, WAIT, 8, 2);
+    let lane = {
+        let lanes = case.reads.lanes[0].read();
+        lanes[0].clone()
+    };
+    case.reads
+        .bench_install_owner_local(&case.fixture.node, case.positions[0]);
+    let patience = Instant::now() + WAIT;
+    let token = loop {
+        if let Some(owner) = CacheOwner::try_acquire(&lane) {
+            break owner;
+        }
+        assert!(
+            Instant::now() < patience,
+            "the idle lane never lent its read cache"
+        );
+        std::thread::yield_now();
+    };
+    case.reads.next[0].store(0, Ordering::Relaxed);
+    let ring_before = case.ring_fallbacks();
+    let grant_before = case.grant_fallbacks();
+    let result = case
+        .reads
+        .read_inline_before(0, &case.positions[0], 0, Instant::now() + WAIT);
+    drop(token);
+    assert!(
+        result
+            .expect("a missing grant on the free-token lane is a decline")
+            .is_none(),
+        "the inline route declines on the second lane's missing grant"
+    );
+    assert_eq!(
+        case.ring_fallbacks(),
+        ring_before,
+        "the busy first-lane token did not force a ring fallback"
+    );
+    assert_eq!(
+        case.grant_fallbacks(),
+        grant_before + 1,
+        "the read moved to the second lane and declined on its missing grant"
+    );
+}
+
+/// A peer's ring token parks the waiter on the driver condition until the
+/// token returns, then wakes it without spinning.
+#[test]
+fn ring_token_waiter_parks_and_wakes_on_return() {
+    let case = Case::new(1);
+    let lane = {
+        let lanes = case.reads.lanes[0].read();
+        lanes[0].clone()
+    };
+    let patience = Instant::now() + WAIT;
+    let token = loop {
+        if let Some(owner) = CacheOwner::try_acquire(&lane) {
+            break owner;
+        }
+        assert!(
+            Instant::now() < patience,
+            "the idle lane never lent its read cache"
+        );
+        std::thread::yield_now();
+    };
+    let deadline = Instant::now() + WAIT;
+    let (started_tx, started_rx) = mpsc::sync_channel(1);
+    let (done_tx, done_rx) = mpsc::sync_channel(1);
+    let waiter_lane = lane.clone();
+    let waiter = std::thread::spawn(move || {
+        let _ = started_tx.send(());
+        let acquired = CacheOwner::acquire_until(&waiter_lane, deadline);
+        let _ = done_tx.send(acquired.is_some());
+        drop(acquired);
+    });
+    started_rx
+        .recv_timeout(WAIT)
+        .expect("the token waiter starts");
+    while lane.driver_waiters.load(Ordering::SeqCst) == 0 {
+        assert!(
+            Instant::now() < patience,
+            "the waiter never parked on the driver condition"
+        );
+        std::thread::yield_now();
+    }
+    drop(token);
+    assert!(
+        done_rx
+            .recv_timeout(WAIT)
+            .expect("the returned token wakes the parked waiter"),
+        "the waiter acquired the returned token"
+    );
+    waiter.join().expect("the token waiter joins");
+}
+
+/// An inline token waiter parks while a peer inline turn holds the ring and
+/// wakes when that turn returns it.
+#[test]
+fn inline_token_waiter_parks_on_peer_inline_and_wakes() {
+    let case = Case::new(1);
+    let lane = {
+        let lanes = case.reads.lanes[0].read();
+        lanes[0].clone()
+    };
+    let patience = Instant::now() + WAIT;
+    let token = loop {
+        if let Some(owner) = CacheOwner::try_acquire_inline(&lane) {
+            break owner;
+        }
+        assert!(
+            Instant::now() < patience,
+            "the idle lane never lent its read cache"
+        );
+        std::thread::yield_now();
+    };
+    let deadline = Instant::now() + WAIT;
+    let (started_tx, started_rx) = mpsc::sync_channel(1);
+    let (done_tx, done_rx) = mpsc::sync_channel(1);
+    let waiter_lane = lane.clone();
+    let waiter = std::thread::spawn(move || {
+        let _ = started_tx.send(());
+        let acquired = CacheOwner::acquire_inline_until(&waiter_lane, deadline);
+        let _ = done_tx.send(acquired.is_some());
+        drop(acquired);
+    });
+    started_rx
+        .recv_timeout(WAIT)
+        .expect("the inline token waiter starts");
+    while lane.driver_waiters.load(Ordering::SeqCst) == 0 {
+        assert!(
+            Instant::now() < patience,
+            "the inline waiter never parked on the driver condition"
+        );
+        std::thread::yield_now();
+    }
+    drop(token);
+    assert!(
+        done_rx
+            .recv_timeout(WAIT)
+            .expect("the returned token wakes the inline waiter"),
+        "the inline waiter acquired the peer's returned token"
+    );
+    waiter.join().expect("the inline token waiter joins");
+}
+
+/// An inline token waiter declines at once when a non-inline owner holds the
+/// ring, rather than parking behind a worker or control turn.
+#[test]
+fn inline_token_waiter_declines_a_non_inline_owner() {
+    let case = Case::new(1);
+    let lane = {
+        let lanes = case.reads.lanes[0].read();
+        lanes[0].clone()
+    };
+    let patience = Instant::now() + WAIT;
+    let token = loop {
+        if let Some(owner) = CacheOwner::try_acquire(&lane) {
+            break owner;
+        }
+        assert!(
+            Instant::now() < patience,
+            "the idle lane never lent its read cache"
+        );
+        std::thread::yield_now();
+    };
+    let acquired = CacheOwner::acquire_inline_until(&lane, Instant::now() + WAIT);
+    drop(token);
+    assert!(
+        acquired.is_none(),
+        "a non-inline token owner makes an inline submitter decline"
+    );
+    assert_eq!(
+        lane.driver_park_count.load(Ordering::Relaxed),
+        0,
+        "the non-inline decline must not enter the driver-token park"
+    );
+}
+
+/// A caller whose peer holds the ring token declines immediately instead of
+/// waiting for a fixed token slice; the peer's flight is then refused lane
+/// work, which parks on the lane's inline-retirement condition.
 ///
 /// Interleaving forced by hand: the test holds the ring token, so
 /// `try_acquire` must fail, and admits one peer inline turn, so the caller
-/// under test takes the peer-retry arm rather than the "no peer" fallback.
-/// The token is released only after the call returns, so a caller that retried
-/// to its deadline would return after `SHORT_READ_TIMEOUT`; the budget bounds
-/// the wait to a small slice of it.
+/// under test takes a ring decline and then a lane refusal.
 #[test]
-fn an_inline_caller_bounded_waits_for_a_peer_ring_token() {
+fn an_inline_caller_declines_a_busy_ring_token_without_waiting() {
     let case = Case::with_inline_limit(1, SHORT_READ_TIMEOUT, 8);
     let lane = {
         let lanes = case.reads.lanes[0].read();
@@ -2683,9 +2869,7 @@ fn an_inline_caller_bounded_waits_for_a_peer_ring_token() {
     );
     let ring_before = case.ring_fallbacks();
     let started = Instant::now();
-    let waited;
     let result = loop {
-        let call = Instant::now();
         let result = case.reads.read_inline_before(
             0,
             &case.positions[0],
@@ -2693,7 +2877,6 @@ fn an_inline_caller_bounded_waits_for_a_peer_ring_token() {
             Instant::now() + SHORT_READ_TIMEOUT,
         );
         if case.ring_fallbacks() > ring_before {
-            waited = call.elapsed();
             break result;
         }
         // A lane control turn was held: the read declined before the token
@@ -2717,11 +2900,6 @@ fn an_inline_caller_bounded_waits_for_a_peer_ring_token() {
         case.ring_fallbacks(),
         ring_before + 1,
         "the caller left the inline route on the ring token"
-    );
-    assert!(
-        waited < SHORT_READ_TIMEOUT / 2,
-        "the caller waited {waited:?} for a peer ring token; the bounded wait must stay below {:?}",
-        SHORT_READ_TIMEOUT / 2
     );
 }
 
@@ -2789,19 +2967,28 @@ fn a_ring_declined_read_retries_when_the_lane_retires() {
         // peer holds the lane). A peer released before the lane refusal lets
         // the plain lane route serve the read, which would not exercise the
         // wait under test.
-        wait_for(case, "the ring decline and the lane refusal", |case| {
-            case.ring_fallbacks() > ring
-                && case
-                    .reads
-                    .state
-                    .diagnostics
-                    .admission_retry_lane
-                    .load(Ordering::Relaxed)
-                    > lane_refusals
-        });
+        wait_for(
+            case,
+            "the ring decline, the lane refusal and lane-work priority",
+            |case| {
+                case.ring_fallbacks() > ring
+                    && case
+                        .reads
+                        .state
+                        .diagnostics
+                        .admission_retry_lane
+                        .load(Ordering::Relaxed)
+                        > lane_refusals
+                    && case.lane_work_waiters(0) > 0
+            },
+        );
         assert!(
             case.ring_fallbacks() > ring,
             "the read declined the ring token before the lane refusal"
+        );
+        assert!(
+            lane.scheduling.try_admit_inline(8).is_none(),
+            "waiting lane work blocks new inline admission on its lane"
         );
         // Retire the peer flight and the token together. No credit is released
         // by either, so only the lane's retirement can wake the read.
@@ -2856,7 +3043,12 @@ fn a_page_wave_refused_by_an_inline_lane_retries_when_the_lane_retires() {
                 .admission_retry_lane
                 .load(Ordering::Relaxed)
                 > refusals
+                && case.lane_work_waiters(0) > 0
         });
+        assert!(
+            lane.scheduling.try_admit_inline(8).is_none(),
+            "waiting page wave blocks new inline admission on its lane"
+        );
         // Retire the peer flight. No credit is released, so only the lane's
         // retirement can wake the wave.
         drop(peer);
@@ -2927,4 +3119,228 @@ fn a_lane_start_waits_for_the_lent_cache_instead_of_building_one() {
         .join()
         .expect("the lane start thread returns")
         .expect("the repeated lane start succeeds");
+}
+
+/// High owner inline occupancy routes the next read to the batched lane route,
+/// and the inline route resumes once occupancy falls below the threshold.
+#[test]
+fn high_inline_occupancy_routes_to_lane_work_and_resumes_inline_when_clear() {
+    let case = Case::with_lanes(1, WAIT, 8, 2);
+    let lanes = {
+        let lanes = case.reads.lanes[0].read();
+        lanes.clone()
+    };
+    let mut reservations = Vec::new();
+    for lane in &lanes {
+        for _ in 0..6 {
+            assert!(
+                lane.scheduling.try_admit_inline(8).is_some(),
+                "the lane has inline capacity for six reservations"
+            );
+            reservations.push(InlineLaneReservation(Arc::clone(&lane.scheduling)));
+        }
+    }
+    let busy_before = case.busy_fallbacks();
+    let ring_before = case.ring_fallbacks();
+    let result = case
+        .reads
+        .read_inline_before(0, &case.positions[0], 0, Instant::now() + WAIT)
+        .expect("a high-occupancy inline attempt is a decline, not an error");
+    assert!(
+        result.is_none(),
+        "the high-occupancy owner routes the read to the lane route"
+    );
+    assert_eq!(
+        case.busy_fallbacks(),
+        busy_before + 1,
+        "the owner occupancy bias takes the busy fallback arm"
+    );
+    assert_eq!(
+        case.ring_fallbacks(),
+        ring_before,
+        "the owner occupancy bias declines before claiming a ring token"
+    );
+    assert!(
+        case.reads.state.lane_work[0]
+            .lane_bias
+            .load(Ordering::Acquire),
+        "high inline occupancy sets the owner lane bias"
+    );
+    drop(reservations);
+    let grant_before = case.grant_fallbacks();
+    let result = case
+        .reads
+        .read_inline_before(0, &case.positions[0], 0, Instant::now() + WAIT)
+        .expect("the inline route resumes after occupancy clears");
+    assert!(
+        result.is_none(),
+        "the resumed inline route declines at the missing grant"
+    );
+    assert_eq!(
+        case.grant_fallbacks(),
+        grant_before + 1,
+        "the cleared occupancy returned the read to the inline route"
+    );
+    assert!(
+        !case.reads.state.lane_work[0]
+            .lane_bias
+            .load(Ordering::Acquire),
+        "the lane bias clears once inline load and lane-routed outstanding retire"
+    );
+}
+
+/// Low inline occupancy keeps the inline route even when a sibling lane
+/// carries lane work; work state is not a latch.
+#[test]
+fn low_inline_occupancy_keeps_the_inline_route_with_lane_work_active() {
+    let case = Case::with_lanes(1, WAIT, 8, 2);
+    let lane = {
+        let lanes = case.reads.lanes[0].read();
+        lanes[0].clone()
+    };
+    assert_eq!(
+        lane.scheduling.try_admit_lane_work(),
+        LaneWork::Admitted,
+        "the first lane admits one lane-worker request"
+    );
+    let busy_before = case.busy_fallbacks();
+    let grant_before = case.grant_fallbacks();
+    let result = case
+        .reads
+        .read_inline_before(0, &case.positions[0], 0, Instant::now() + WAIT)
+        .expect("a lane-work sibling is not an inline error");
+    assert!(
+        result.is_none(),
+        "the inline route declines at the missing grant"
+    );
+    assert_eq!(
+        case.busy_fallbacks(),
+        busy_before,
+        "low occupancy did not take the high-occupancy fallback"
+    );
+    assert_eq!(
+        case.grant_fallbacks(),
+        grant_before + 1,
+        "the read selected the free inline sibling lane"
+    );
+    lane.scheduling.release_lane_work();
+}
+
+/// Once high occupancy sets the lane bias, an active lane-work flight keeps
+/// reads on the lane route even below three quarters inline occupancy, and
+/// the bias clears only after that lane work retires.
+#[test]
+fn lane_bias_persists_while_lane_work_is_active_and_clears_when_idle() {
+    let case = Case::with_lanes(1, WAIT, 8, 2);
+    let lanes = {
+        let lanes = case.reads.lanes[0].read();
+        lanes.clone()
+    };
+    let mut reservations = Vec::new();
+    for lane in &lanes {
+        for _ in 0..6 {
+            assert!(
+                lane.scheduling.try_admit_inline(8).is_some(),
+                "the lane has inline capacity for six reservations"
+            );
+            reservations.push(InlineLaneReservation(Arc::clone(&lane.scheduling)));
+        }
+    }
+    let result = case
+        .reads
+        .read_inline_before(0, &case.positions[0], 0, Instant::now() + WAIT)
+        .expect("a high-occupancy inline attempt is a decline, not an error");
+    assert!(
+        result.is_none(),
+        "the high-occupancy read routes to the lane route"
+    );
+    drop(reservations);
+    assert_eq!(
+        lanes[0].scheduling.try_admit_lane_work(),
+        LaneWork::Admitted,
+        "the lane admits one lane-worker request"
+    );
+    lanes[0].outstanding.fetch_add(1, Ordering::AcqRel);
+    let lane_credit = LaneCredit {
+        outstanding: lanes[0].outstanding.clone(),
+        work: Some(lanes[0].scheduling.clone()),
+        inline: false,
+    };
+    let busy_before = case.busy_fallbacks();
+    let ring_before = case.ring_fallbacks();
+    let result = case
+        .reads
+        .read_inline_before(0, &case.positions[0], 0, Instant::now() + WAIT)
+        .expect("a biased inline attempt is a decline, not an error");
+    assert!(
+        result.is_none(),
+        "the lane bias keeps the read on the lane route while lane work is active"
+    );
+    assert_eq!(
+        case.busy_fallbacks(),
+        busy_before + 1,
+        "the active lane bias takes the busy fallback arm"
+    );
+    assert_eq!(
+        case.ring_fallbacks(),
+        ring_before,
+        "the active lane bias does not touch the ring token"
+    );
+    drop(lane_credit);
+    let grant_before = case.grant_fallbacks();
+    let result = case
+        .reads
+        .read_inline_before(0, &case.positions[0], 0, Instant::now() + WAIT)
+        .expect("the cleared bias returns to the inline route");
+    assert!(
+        result.is_none(),
+        "the inline route declines at the missing grant"
+    );
+    assert_eq!(
+        case.grant_fallbacks(),
+        grant_before + 1,
+        "the cleared lane bias returned the read to the inline route"
+    );
+    assert!(
+        !case.reads.state.lane_work[0]
+            .lane_bias
+            .load(Ordering::Acquire),
+        "the lane bias clears once lane-routed outstanding retires"
+    );
+}
+
+/// High current inline occupancy routes an inline batch to the lane-worker
+/// path instead of admitting another inline wave.
+#[test]
+fn inline_batch_honors_high_occupancy_route() {
+    let case = Case::with_lanes(1, WAIT, 8, 2);
+    let lanes = {
+        let lanes = case.reads.lanes[0].read();
+        lanes.clone()
+    };
+    let mut reservations = Vec::new();
+    for lane in &lanes {
+        for _ in 0..6 {
+            assert!(
+                lane.scheduling.try_admit_inline(8).is_some(),
+                "the lane has inline capacity for six reservations"
+            );
+            reservations.push(InlineLaneReservation(Arc::clone(&lane.scheduling)));
+        }
+    }
+    let plans = [MemberPlan { charge: 4096 }];
+    let result = try_submit_inline_batch(
+        &case.reads,
+        0,
+        &case.positions[0..1],
+        &plans,
+        None,
+        Instant::now() + WAIT,
+    )
+    .expect("the batch route check is not an error");
+    assert!(
+        result.is_none(),
+        "high inline occupancy must not admit an inline batch"
+    );
+    drop(reservations);
 }

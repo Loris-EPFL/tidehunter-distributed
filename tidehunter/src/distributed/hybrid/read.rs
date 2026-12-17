@@ -20,7 +20,8 @@ use crate::db::decode_record_frame;
 use crate::distributed::hybrid::position::VersionPosition;
 use crate::distributed::hybrid::table::ResolvedValue;
 use crate::distributed::remote_db::pending_read::{
-    ReadBatch, ReadRequest, ReadService, admission_error, deadline_error, lane_inline_refusal,
+    LaneWorkPriority, ReadBatch, ReadRequest, ReadService, admission_error, deadline_error,
+    lane_inline_refusal,
 };
 use crate::distributed::remote_db::read_cache::ReadCache;
 use crate::distributed::storage::LocalDbError;
@@ -43,11 +44,6 @@ const MEMBER_HEADER_LEN: usize = 8;
 /// Rows one `read_many` call may hold as fetched frames, the same page size the
 /// exact scan builder used.
 const MAX_PAGE_RECORDS: usize = 256;
-
-/// Longest one admission retry parks on a lane that an inline flight holds.
-/// The park ends early when the lane's last inline flight retires, and the
-/// next retry re-checks lane admission.
-const INLINE_RETIRE_WAIT: Duration = Duration::from_micros(500);
 
 /// A failure the value path may retry once.
 ///
@@ -415,38 +411,49 @@ impl ValueReader {
     fn fetch(&self, position: VersionPosition, extra_bytes: usize) -> Result<Bytes, LocalDbError> {
         let node = self.node(position)?;
         let deadline = Instant::now() + self.read_timeout;
+        // Held after a lane refusal until lane work is admitted or the read
+        // takes another route: new inline admissions on this owner are refused
+        // while it is held, so the waiting lane request is not starved.
+        let mut lane_priority: Option<LaneWorkPriority> = None;
         loop {
             let generation = self.lanes.admission_generation();
-            if let Some(mut frames) =
-                self.lanes
-                    .read_inline_before(node, &position, extra_bytes, deadline)?
+            if lane_priority.is_none()
+                && let Some(mut frames) =
+                    self.lanes
+                        .read_inline_before(node, &position, extra_bytes, deadline)?
             {
                 return frames
                     .pop()
                     .ok_or_else(|| LocalDbError::new("inline member read returned no value"));
             }
             match self.lanes.submit_member_before(node, position, deadline) {
-                Ok(request) => return request.finish_member(),
+                Ok(request) => {
+                    drop(lane_priority.take());
+                    return request.finish_member();
+                }
                 Err(error) if lane_inline_refusal(&error) => {
-                    // A peer's inline flight holds this lane, and lane work is
-                    // exclusive with it. That flight publishes its retirement
-                    // on the lane's own condition before its credit is
-                    // dropped; waiting on the admission generation instead
-                    // parks on the later credit release, which can outlast
-                    // this read's remaining budget. Park on the retirement,
-                    // then retry the inline route.
-                    let remaining = deadline.saturating_duration_since(Instant::now());
-                    if remaining.is_zero() {
+                    // A peer's inline flight holds this lane. Publish lane-work
+                    // priority, then wait event-driven until a lane retires its
+                    // inline flight or the request deadline expires; no fixed
+                    // retry slice. New inline admissions are refused meanwhile.
+                    if lane_priority.is_none() {
+                        lane_priority = self.lanes.lane_work_priority(node);
+                    }
+                    let Some(priority) = lane_priority.as_mut() else {
+                        return Err(deadline_error("remote read admission deadline expired"));
+                    };
+                    if !self.lanes.wait_lane_work_ready(node, priority, deadline) {
                         return Err(deadline_error("remote read admission deadline expired"));
                     }
-                    self.lanes
-                        .wait_inline_retired(node, INLINE_RETIRE_WAIT.min(remaining));
                 }
                 Err(error) if admission_error(&error) => {
                     // Admission credit (or a paused/closed authority) refused
-                    // the lane route. Every release that can clear it bumps
-                    // the admission generation before it notifies, so park on
-                    // that progress instead of retrying in a spin.
+                    // the lane route. Drop lane-work priority so inline
+                    // admissions are not blocked behind an unrelated wait.
+                    lane_priority = None;
+                    // Every release that can clear admission bumps the
+                    // generation before it notifies, so park on that progress
+                    // instead of retrying in a spin.
                     self.lanes.wait_admission(generation, Some(deadline))?;
                 }
                 Err(error) => return Err(error),
@@ -681,32 +688,45 @@ impl ValueReader {
         // The batch owns the single absolute deadline of this call, so a
         // dispatch wave, an admission park and a member retry all share it.
         let deadline = batch.deadline();
+        let mut lane_priority: Option<(usize, LaneWorkPriority)> = None;
         while !batch.complete() {
             let generation = self.lanes.admission_generation();
             match batch.dispatch(&self.lanes) {
                 Ok(()) => {
                     if batch.is_idle() {
                         if let Some(node) = batch.take_lane_inline_refusal() {
-                            // A peer's inline flight held this owner's lane,
-                            // and lane work is exclusive with it. The lane
-                            // publishes that flight's retirement before its
-                            // credit; waiting on the generation would wait for
-                            // the later release and can outlast this page's
-                            // budget. Park on the lane, then retry the wave.
-                            let remaining = deadline.saturating_duration_since(Instant::now());
-                            if remaining.is_zero() {
+                            // A peer's inline flight held this owner's lane.
+                            // Rebuild priority when the refused owner changes:
+                            // its predicate belongs to that owner's lane.
+                            if !matches!(
+                                lane_priority.as_ref(),
+                                Some((owner, _)) if *owner == node
+                            ) {
+                                lane_priority = self
+                                    .lanes
+                                    .lane_work_priority(node)
+                                    .map(|priority| (node, priority));
+                            }
+                            let Some((_, priority)) = lane_priority.as_mut() else {
+                                return Err(deadline_error("remote read deadline expired"));
+                            };
+                            if !self.lanes.wait_lane_work_ready(node, priority, deadline) {
                                 return Err(deadline_error("remote read deadline expired"));
                             }
-                            self.lanes
-                                .wait_inline_retired(node, INLINE_RETIRE_WAIT.min(remaining));
                         } else {
+                            lane_priority = None;
                             self.lanes.wait_admission(generation, Some(deadline))?;
                         }
                     } else {
+                        // A wave was admitted: lane work got its turn, so let
+                        // new inline admissions use the lanes again while the
+                        // batch waits for completion.
+                        lane_priority = None;
                         batch.finish_one()?;
                     }
                 }
                 Err(error) if admission_error(&error) => {
+                    lane_priority = None;
                     self.lanes.wait_admission(generation, Some(deadline))?;
                 }
                 Err(error) => return Err(error),

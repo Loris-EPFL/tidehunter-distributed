@@ -6,6 +6,7 @@
 //! and cheap. A wait that must happen follows an observed counter or signal;
 //! no test uses a sleep as a premise.
 
+use super::admission::with_cas_attempt_limits;
 use super::*;
 use crate::distributed::types::{BatchVersion, PhysicalValueAddress};
 use std::sync::Barrier;
@@ -57,6 +58,11 @@ impl State {
                 .map(|owner| FlightRegistry::new(owner * slots_per_owner, slots_per_owner))
                 .collect::<Vec<_>>()
                 .into_boxed_slice(),
+            lane_work: (0..owners)
+                .map(|_| Arc::new(LaneWorkWait::new()))
+                .collect::<Vec<_>>()
+                .into_boxed_slice(),
+            lane_bias_limit: 1,
             coalesced_members: AtomicU64::new(0),
             flight_metadata_bytes: 0,
             inline_leader_pause: Mutex::new(None),
@@ -462,15 +468,17 @@ fn a_stale_owner_handle_fails_after_close() {
     );
 }
 
-/// Concurrent byte reservations never exceed the budget under fixed
-/// contention.
+/// Concurrent byte reservations never commit more than the budget under
+/// fixed contention.
 ///
 /// Every thread starts at one barrier and performs a fixed number of
 /// reserve/release attempts, so the test has no rendezvous, no sleep and no
 /// wall-clock bound. Each reservation asks for three units of a budget that
-/// holds eight, so successes and refusals both occur on the compare-and-exchange
-/// pair. The state counters are sampled after every attempt while the charge is
-/// live, and each sample must stay within the budget.
+/// holds eight, so successes and refusals both occur on the compare-exchange
+/// pair. A compare-exchange commits only a pair that fits the committed word,
+/// so the live byte and request counters never exceed their limits; the state
+/// counters are sampled after every attempt while the charge is live, and each
+/// sample must stay within the budget.
 #[test]
 fn byte_budget_is_never_over_reserved_under_contention() {
     const THREADS: usize = 8;
@@ -495,10 +503,8 @@ fn byte_budget_is_never_over_reserved_under_contention() {
                 start.wait();
                 for _ in 0..ATTEMPTS {
                     let Some(reservation) = state.reserve(1, CHARGE, THREADS, max_bytes) else {
-                        // A refusal is load: the pair refused instead of
-                        // over-reserving, which the samples below prove.
-                        observed_bytes.fetch_max(state.retained_bytes(), Ordering::Relaxed);
-                        observed_requests.fetch_max(state.retained_requests(), Ordering::Relaxed);
+                        // A refusal is load: the committed word did not fit
+                        // the reservation.
                         continue;
                     };
                     let credit = reservation.into_credit();
@@ -514,10 +520,6 @@ fn byte_budget_is_never_over_reserved_under_contention() {
         }
     });
     assert!(
-        observed_bytes.load(Ordering::Relaxed) <= max_bytes,
-        "the observed live byte charge never exceeds the budget"
-    );
-    assert!(
         admitted.load(Ordering::Relaxed) > 0,
         "the contended pair must admit at least one reservation"
     );
@@ -527,8 +529,18 @@ fn byte_budget_is_never_over_reserved_under_contention() {
         observed_live.load(Ordering::Relaxed)
     );
     assert!(
+        observed_bytes.load(Ordering::Relaxed) >= CHARGE,
+        "the live byte counter reflects the held credits"
+    );
+    assert!(
+        observed_bytes.load(Ordering::Relaxed) <= max_bytes,
+        "the live byte counter never exceeded the budget: {} > {max_bytes}",
+        observed_bytes.load(Ordering::Relaxed)
+    );
+    assert!(
         observed_requests.load(Ordering::Relaxed) <= THREADS,
-        "the observed live request charge never exceeds its limit"
+        "the live request counter never exceeded its limit: {} > {THREADS}",
+        observed_requests.load(Ordering::Relaxed)
     );
     assert_eq!(
         state.retained_bytes(),
@@ -727,6 +739,184 @@ fn two_owners_never_exceed_the_cap_or_their_share() {
     );
 }
 
+/// Per-owner flight slots are not divided by the owner count: each owner may
+/// use the configured global request bound, while metadata remains inside the
+/// pending-read byte budget.
+#[test]
+fn flight_slots_are_not_divided_across_owners() {
+    let (owner_slots, total_slots, metadata) =
+        ReadService::flight_slot_layout(256, 64 * 1024 * 1024, 5).expect("the layout fits");
+    assert_eq!(
+        owner_slots, 256,
+        "one owner may use the full configured request bound"
+    );
+    assert_eq!(
+        total_slots,
+        256 * 5,
+        "each owner's registry reserves its own slot allowance"
+    );
+    assert!(
+        metadata < 64 * 1024 * 1024,
+        "the five owner registries stay inside the pending byte budget: {metadata}"
+    );
+    assert!(
+        ReadService::flight_slot_layout(1, ReadService::MIN_FLIGHT_BYTES, 5).is_err(),
+        "five owner registries must still fail closed when the byte budget cannot hold them"
+    );
+}
+
+/// Concurrent reservations of a free budget all succeed: contention alone is
+/// never a refusal, and the limit is reached only when the committed credits
+/// actually fill it.
+///
+/// 128 contending callers exceed the 64-attempt bound of the old
+/// compare-exchange loop, so that implementation could refuse a free budget
+/// and fail this test.
+#[test]
+fn contention_never_refuses_a_free_admission_budget() {
+    const THREADS: usize = 128;
+    const ROUNDS: usize = 4;
+    let state = State::for_test(1, THREADS);
+    for _ in 0..ROUNDS {
+        let barrier = Barrier::new(THREADS);
+        let admitted = AtomicUsize::new(0);
+        std::thread::scope(|scope| {
+            for _ in 0..THREADS {
+                scope.spawn(|| {
+                    barrier.wait();
+                    let reservation = state
+                        .reserve(1, 4096, THREADS, THREADS * 4096)
+                        .expect("a free request budget admits every concurrent caller");
+                    admitted.fetch_add(1, Ordering::Relaxed);
+                    drop(reservation);
+                });
+            }
+        });
+        assert_eq!(
+            admitted.load(Ordering::Relaxed),
+            THREADS,
+            "every caller admitted exactly once"
+        );
+    }
+    assert_eq!(state.retained_requests(), 0, "all credits were released");
+
+    // While the single request credit is held, every contender is refused;
+    // after its release, one reservation is admitted again.
+    const HELD_BYTES: usize = 4096;
+    let held = state
+        .reserve(1, HELD_BYTES, 1, HELD_BYTES)
+        .expect("the empty budget admits one credit")
+        .into_credit();
+    let contended = AtomicUsize::new(0);
+    std::thread::scope(|scope| {
+        for _ in 0..THREADS {
+            scope.spawn(|| {
+                assert!(
+                    state.reserve(1, HELD_BYTES, 1, HELD_BYTES).is_none(),
+                    "a full request budget refuses every contender"
+                );
+                contended.fetch_add(1, Ordering::Relaxed);
+            });
+        }
+    });
+    assert_eq!(
+        contended.load(Ordering::Relaxed),
+        THREADS,
+        "every contender observed the reached limit"
+    );
+    drop(held);
+    assert!(
+        state.reserve(1, HELD_BYTES, 1, HELD_BYTES).is_some(),
+        "the released credit admits a new reservation"
+    );
+}
+
+/// A progress wake on the fast path must still report a spent deadline
+/// instead of returning success and retrying past it.
+#[test]
+fn fast_progress_wake_observes_a_spent_deadline() {
+    let state = State::for_test(1, 8);
+    let observed = state.admission_generation();
+    assert!(
+        !state.note_admission_progress(),
+        "no waiter is registered, so the progress bump publishes without a park wake"
+    );
+    let error = state
+        .wait_admission(observed, Some(Instant::now()))
+        .expect_err("the fast path must report the spent admission deadline");
+    assert!(
+        error.message().contains("admission deadline expired"),
+        "unexpected error for a spent deadline: {}",
+        error.message()
+    );
+}
+
+/// A global CAS exhaustion commits nothing and must not bump the generation;
+/// the caller parks with its deadline instead of self-waking.
+#[test]
+fn global_cas_exhaustion_does_not_advance_generation() {
+    let state = State::for_test(1, 8);
+    let observed = state.admission_generation();
+    let result = with_cas_attempt_limits(Some(0), None, || {
+        state.reserve_for_owner(0, 1, 4096, 8, 8 * 4096)
+    });
+    assert!(
+        matches!(result, Err(ReserveRefusal::Global)),
+        "exhausting the global CAS is global backpressure"
+    );
+    assert_eq!(
+        state.retained_bytes(),
+        0,
+        "an exhausted global CAS committed nothing"
+    );
+    assert_eq!(
+        state.retained_requests(),
+        0,
+        "an exhausted global CAS committed no request credit"
+    );
+    assert_eq!(
+        state.admission_generation(),
+        observed,
+        "an exhausted global CAS does not publish a spurious progress bump"
+    );
+}
+
+/// An owner CAS exhaustion happens after the global pair was committed and
+/// visible; releasing it must publish progress so a concurrent waiter does
+/// not park on the unchanged generation.
+#[test]
+fn owner_cas_exhaustion_releases_global_pair_and_publishes_progress() {
+    let state = State::for_test(1, 8);
+    let observed = state.admission_generation();
+    let result = with_cas_attempt_limits(None, Some(0), || {
+        state.reserve_for_owner(0, 1, 4096, 8, 8 * 4096)
+    });
+    assert!(
+        matches!(result, Err(ReserveRefusal::Owner)),
+        "exhausting the owner CAS is owner backpressure"
+    );
+    assert_eq!(
+        state.retained_bytes(),
+        0,
+        "the committed global pair is released on owner CAS exhaustion"
+    );
+    assert_eq!(
+        state.retained_requests(),
+        0,
+        "the committed request credit is released on owner CAS exhaustion"
+    );
+    assert_eq!(
+        state.retained_owner_bytes(0),
+        0,
+        "no owner charge was committed on exhaustion"
+    );
+    assert_eq!(
+        state.admission_generation(),
+        observed + 1,
+        "releasing the visible global pair publishes one progress bump"
+    );
+}
+
 /// A release that lands between a reader's refused reservation and its
 /// registration is not lost.
 ///
@@ -765,6 +955,30 @@ fn a_release_before_registration_is_not_lost() {
         "the reader leaves the wait unregistered"
     );
     assert_eq!(state.retained_bytes(), 0, "the release returned every byte");
+}
+
+/// An uncommitted reservation that is refused after its charge was taken
+/// publishes its release, so a concurrent checker cannot park on an unchanged
+/// generation.
+#[test]
+fn a_refused_reservation_release_advances_the_generation() {
+    let state = State::for_test(1, 4);
+    let observed = state.admission_generation();
+    let reservation = state
+        .reserve(1, 4096, 4, 4 * 4096)
+        .expect("a free budget reserves one credit");
+    assert_eq!(state.retained_bytes(), 4096);
+    drop(reservation);
+    assert_ne!(
+        state.admission_generation(),
+        observed,
+        "refusing the uncommitted reservation advanced the generation"
+    );
+    assert_eq!(
+        (state.retained_requests(), state.retained_bytes()),
+        (0, 0),
+        "the refused reservation returned both packed fields"
+    );
 }
 
 /// The packed word keeps both limits: a full request budget refuses a
@@ -809,23 +1023,27 @@ fn each_packed_field_refuses_on_its_own() {
 #[test]
 fn a_charge_wider_than_the_packed_field_is_refused() {
     let state = State::for_test(1, 8);
-    let field = u32::MAX as usize;
     let wide = state
-        .reserve(1, field, usize::MAX, usize::MAX)
+        .reserve(1, super::admission::BYTE_LIMIT, usize::MAX, usize::MAX)
         .expect("a field-wide byte charge fits exactly");
-    assert_eq!(state.retained_bytes(), field);
+    assert_eq!(state.retained_bytes(), super::admission::BYTE_LIMIT);
     drop(wide);
     assert!(
         state
-            .reserve(1, field + 1, usize::MAX, usize::MAX)
+            .reserve(1, super::admission::BYTE_LIMIT + 1, usize::MAX, usize::MAX)
             .is_none(),
-        "one byte above the field is refused"
+        "one byte above the byte field is refused"
     );
     assert!(
         state
-            .reserve(field + 1, 0, usize::MAX, usize::MAX)
+            .reserve(
+                super::admission::REQUEST_LIMIT + 1,
+                0,
+                usize::MAX,
+                usize::MAX
+            )
             .is_none(),
-        "one request above the field is refused"
+        "one request above the request field is refused"
     );
     assert_eq!(
         (state.retained_requests(), state.retained_bytes()),

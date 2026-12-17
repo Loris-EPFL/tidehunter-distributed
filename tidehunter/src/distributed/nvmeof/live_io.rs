@@ -1034,6 +1034,19 @@ impl LiveIo {
         self.submit_planned(id, plan, deadline, trace, true)
     }
 
+    /// Submit now for an ordinary lane, or enqueue the SQEs for a deferred
+    /// lane-worker batch without entering the kernel.
+    pub(crate) fn submit_planned_reads_traced_or_deferred(
+        &mut self,
+        id: u64,
+        plan: ReadPlan,
+        deadline: Instant,
+        trace: Option<&crate::distributed::remote_db::ReadTraceChild>,
+        defer: bool,
+    ) -> Result<LiveSubmitOutcome, LiveIoError> {
+        self.submit_planned(id, plan, deadline, trace, !defer)
+    }
+
     fn submit_planned(
         &mut self,
         id: u64,

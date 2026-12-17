@@ -70,6 +70,16 @@ impl ReadService {
                     "live_inline_fallback_busy",
                 );
             }
+            if owner_routes_lane(
+                &lanes,
+                self.state.max_inline_reads_per_lane,
+                self.state.lane_work.get(node),
+            ) {
+                return fallback(
+                    |d| &d.live_inline_fallback_busy,
+                    "live_inline_fallback_busy",
+                );
+            }
         }
         let Some(registry) = self.state.flights.get(node) else {
             return Err(LocalDbError::new("read reactor stopped"));
@@ -125,30 +135,55 @@ impl ReadService {
             let next = self.next[node].load(Ordering::Relaxed);
             let limit = self.state.max_inline_reads_per_lane;
             let mut selected = None;
-            for offset in 0..lanes.len() {
-                let lane = &lanes[next.wrapping_add(offset) % lanes.len()];
-                // A lane in a control turn would block this caller on a driver
-                // its hold can keep for the whole teardown bound: try the next
-                // lane. Acquire, as in the pre-registry check.
-                if lane.control_turn.held() {
-                    continue;
+            // First try lanes whose ring token is free; if none is free,
+            // select a capacity-admitted lane as before and let the real
+            // acquisition after reservation decide whether to decline ring.
+            for prefer_free_token in [true, false] {
+                for offset in 0..lanes.len() {
+                    let lane = &lanes[next.wrapping_add(offset) % lanes.len()];
+                    // A lane in a control turn would block this caller on a
+                    // driver its hold can keep for the whole teardown bound:
+                    // try the next lane. Acquire, as in the pre-registry check.
+                    if lane.control_turn.held() {
+                        continue;
+                    }
+                    if prefer_free_token && !CacheOwner::token_available(lane) {
+                        continue;
+                    }
+                    // One atomic admission: no lane-worker request is admitted
+                    // while an inline flight runs, and no inline flight is
+                    // admitted past `limit`.
+                    let Some(inline_count) = lane.scheduling.try_admit_inline(limit) else {
+                        continue;
+                    };
+                    // AcqRel: publish inline ownership before the reservation is
+                    // released at the end of the read.
+                    lane.outstanding.fetch_add(1, Ordering::AcqRel);
+                    let reservation = InlineLaneReservation(lane.scheduling.clone());
+                    let lane_credit = LaneCredit {
+                        outstanding: lane.outstanding.clone(),
+                        work: None,
+                        inline: false,
+                    };
+                    // A control turn can start between the check above and the
+                    // admission; drop this candidate and try the next lane
+                    // rather than waiting on the held driver.
+                    if lane.control_turn.held() {
+                        drop(lane_credit);
+                        drop(reservation);
+                        continue;
+                    }
+                    // Relaxed, as above: the claim is a fairness hint.
+                    self.next[node].fetch_add(1, Ordering::Relaxed);
+                    selected = Some((lane.clone(), reservation, lane_credit, inline_count));
+                    break;
                 }
-                // One atomic admission: no lane-worker request is admitted
-                // while an inline flight runs, and no inline flight is
-                // admitted past `limit`.
-                let Some(inline_count) = lane.scheduling.try_admit_inline(limit) else {
-                    continue;
-                };
-                // AcqRel: publish inline ownership before the reservation is
-                // released at the end of the read.
-                lane.outstanding.fetch_add(1, Ordering::AcqRel);
-                // Relaxed, as above: the claim is a fairness hint.
-                self.next[node].fetch_add(1, Ordering::Relaxed);
-                selected = Some((lane.clone(), inline_count));
-                break;
+                if selected.is_some() {
+                    break;
+                }
             }
             drop(lanes);
-            let Some((lane, inline_count)) = selected else {
+            let Some((lane, reservation, lane_credit, inline_count)) = selected else {
                 return fallback(
                     |d| &d.live_inline_fallback_busy,
                     "live_inline_fallback_busy",
@@ -156,12 +191,6 @@ impl ReadService {
             };
             // Both guards exist before any refusal can return, so every early
             // exit releases the lane's reservation and outstanding count.
-            let reservation = InlineLaneReservation(lane.scheduling.clone());
-            let lane_credit = LaneCredit {
-                outstanding: lane.outstanding.clone(),
-                work: None,
-                inline: false,
-            };
             let Some(admission) = self
                 .state
                 .reserve(1, bytes, self.max_requests, self.max_bytes())
@@ -193,6 +222,7 @@ impl ReadService {
                 "live_inline_fallback_busy",
             );
         }
+        let saturated = inline_count >= self.state.max_inline_reads_per_lane;
         let inline_count = inline_count as u64;
         for diagnostics in [
             &self.state.diagnostics,
@@ -208,16 +238,31 @@ impl ReadService {
         }
         // Lane work and inline flights are exclusive, and the client lock is
         // not taken at all: the counters and the transport timeout were
-        // captured at lane build. The ring-owner token is tried once, never
-        // parked on: a peer's turn, the lane worker or a control turn that
-        // holds the cache hands this read to the lane route at once, so no
-        // caller waits for a timed token slice while the device could serve
-        // it. The cache-state lending slot is never held across a syscall.
-        let Some(mut owner) = CacheOwner::try_acquire(&lane) else {
-            return declined(
-                |d| &d.live_inline_fallback_ring,
-                "live_inline_fallback_ring",
-            );
+        // captured at lane build. Lane selection probed the other lanes' free
+        // ring tokens before choosing this one; a lost race against a peer
+        // inline turn parks on the driver condition until that turn returns
+        // the cache or the deadline passes. A worker or control owner makes
+        // this decline at once.
+        let mut owner = match CacheOwner::try_acquire_inline(&lane) {
+            Some(owner) => owner,
+            None if saturated => {
+                // At the inline cap, extra callers belong on the lane worker,
+                // which batches submissions and completions; parking here
+                // would hold a capped slot and add one token handoff per read.
+                return declined(
+                    |d| &d.live_inline_fallback_ring,
+                    "live_inline_fallback_ring",
+                );
+            }
+            None => match CacheOwner::acquire_inline_until(&lane, deadline) {
+                Some(owner) => owner,
+                None => {
+                    return declined(
+                        |d| &d.live_inline_fallback_ring,
+                        "live_inline_fallback_ring",
+                    );
+                }
+            },
         };
         let Some(cache) = owner.cache() else {
             return declined(
@@ -463,22 +508,26 @@ impl ReadService {
             if now >= handle.deadline {
                 break;
             }
-            // Never wait on the ring-owner token: an inline peer or the
-            // worker owns it for one turn. Yield and recheck; the flight's own
-            // deadline bounds this.
-            let Some(mut owner) = CacheOwner::try_acquire(lane) else {
-                if Instant::now() >= handle.deadline {
-                    break;
+            // A peer or the lane worker owns the ring for one turn. Park on
+            // the driver condition until it returns the cache or the flight
+            // deadline passes: the predicate and the return are ordered by
+            // the driver mutex, so no wake is lost.
+            let mut owner = match CacheOwner::try_acquire_inline(lane) {
+                Some(owner) => owner,
+                None => {
+                    let Some(owner) = CacheOwner::acquire_inline_wait_until(lane, handle.deadline)
+                    else {
+                        break;
+                    };
+                    owner
                 }
-                std::thread::yield_now();
-                continue;
             };
             let Some(cache) = owner.cache() else {
-                if Instant::now() >= handle.deadline {
-                    break;
-                }
-                std::thread::yield_now();
-                continue;
+                local_error = Some(crate::distributed::tcp::TcpError::with_kind(
+                    std::io::ErrorKind::Other,
+                    "inline live cache disappeared",
+                ));
+                break;
             };
             match cache.claim_inline_leader(handle) {
                 InlineReapRole::Follower => {
@@ -594,22 +643,19 @@ impl ReadService {
             }
         }
         // Finishing needs the cache briefly (result, leadership handoff).
-        // Try without parking first; after the deadline a blocking acquire is
-        // the fail-safe that cannot leave the flight registered forever.
-        let finished = loop {
-            if let Some(mut owner) = CacheOwner::try_acquire(lane) {
-                let finished = owner.cache().map(|cache| cache.finish_inline(handle));
-                drop(owner);
-                break finished;
-            }
-            if Instant::now() >= handle.deadline {
-                let mut owner = CacheOwner::acquire(lane);
-                let finished = owner.cache().map(|cache| cache.finish_inline(handle));
-                drop(owner);
-                break finished;
-            }
-            std::thread::yield_now();
+        // Try without parking first, then park event-driven until the deadline;
+        // after the deadline a blocking acquire is the fail-safe that cannot
+        // leave the flight registered forever.
+        let mut owner = match CacheOwner::try_acquire_inline(lane) {
+            Some(owner) => owner,
+            None if Instant::now() >= handle.deadline => CacheOwner::acquire_inline(lane),
+            None => match CacheOwner::acquire_inline_until(lane, handle.deadline) {
+                Some(owner) => owner,
+                None => CacheOwner::acquire_inline(lane),
+            },
         };
+        let finished = owner.cache().map(|cache| cache.finish_inline(handle));
+        drop(owner);
         let (result, handed) = finished.unwrap_or((None, false));
         if handed {
             // Relaxed: operator counter; the handoff is published by the

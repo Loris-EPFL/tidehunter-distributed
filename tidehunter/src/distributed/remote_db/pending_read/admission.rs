@@ -43,26 +43,76 @@ use super::*;
 #[cfg(test)]
 mod test_support;
 
-/// Bounded compare-and-exchange attempts for one reservation: the global pair
-/// and, when named, the owner's byte counter. A retry loses only a race with
-/// another reservation, so the bound keeps one call inside the caller's
-/// deadline. Exhausting it is backpressure, not failure.
-const MAX_RESERVE_ATTEMPTS: usize = 64;
+/// Fixed upper bound for each admission compare-and-exchange loop. A CAS
+/// failure means another updater committed a different word; the bound keeps
+/// one admission call short even under release churn. Exhaustion is retryable
+/// backpressure. Global CAS exhaustion commits nothing and does not bump the
+/// generation (which would self-wake a caller and bypass its park/deadline
+/// path); the successful updates that caused failures either hold their credit
+/// or advance the generation when released. Owner CAS exhaustion happens
+/// after the global pair was committed and visible, so releasing it must
+/// publish progress before returning.
+const MAX_ADMISSION_CAS_ATTEMPTS: usize = 256;
 
-/// Width of one packed field: the request count in the low half of the word,
-/// the byte charge in the high half.
-///
-/// One compare-and-exchange reserves both fields and one `fetch_sub` releases
-/// both, so a read takes one read-modify-write on the global line instead of
-/// three. The width is safe under the configured limits:
-/// `max_pending_read_bytes` is at most 256 MiB, which is below 2^32, and a
-/// request count is bounded by the flight-slot budget that the same bytes pay
-/// for, also below 2^32. A caller that passes a wider limit is clamped to the
-/// field width, so neither packed field can overflow; a charge above the
-/// clamp is refused as global pressure, and no configured limit reaches it.
-const FIELD_BITS: u32 = 32;
-const FIELD_MASK: u64 = (1 << FIELD_BITS) - 1;
-const FIELD_LIMIT: usize = FIELD_MASK as usize;
+#[cfg(test)]
+std::thread_local! {
+    static CAS_ATTEMPTS_GLOBAL: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+    static CAS_ATTEMPTS_OWNER: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+}
+
+fn global_cas_attempts() -> usize {
+    #[cfg(test)]
+    {
+        CAS_ATTEMPTS_GLOBAL.with(|limit| limit.get().unwrap_or(MAX_ADMISSION_CAS_ATTEMPTS))
+    }
+    #[cfg(not(test))]
+    {
+        MAX_ADMISSION_CAS_ATTEMPTS
+    }
+}
+
+fn owner_cas_attempts() -> usize {
+    #[cfg(test)]
+    {
+        CAS_ATTEMPTS_OWNER.with(|limit| limit.get().unwrap_or(MAX_ADMISSION_CAS_ATTEMPTS))
+    }
+    #[cfg(not(test))]
+    {
+        MAX_ADMISSION_CAS_ATTEMPTS
+    }
+}
+
+/// Run `f` with test-only CAS attempt limits, restored on exit.
+#[cfg(test)]
+pub(super) fn with_cas_attempt_limits<T>(
+    global: Option<usize>,
+    owner: Option<usize>,
+    f: impl FnOnce() -> T,
+) -> T {
+    struct Reset(Option<usize>, Option<usize>);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            CAS_ATTEMPTS_GLOBAL.with(|limit| limit.set(self.0));
+            CAS_ATTEMPTS_OWNER.with(|limit| limit.set(self.1));
+        }
+    }
+    let previous_global = CAS_ATTEMPTS_GLOBAL.with(|limit| limit.replace(global));
+    let previous_owner = CAS_ATTEMPTS_OWNER.with(|limit| limit.replace(owner));
+    let _reset = Reset(previous_global, previous_owner);
+    f()
+}
+
+/// Width of the request field in the packed global word. The byte field takes
+/// the remaining bits; the configured byte cap is at most 256 MiB and
+/// practical concurrent additions stay far below the 1 TiB byte field. The
+/// flight-slot metadata bound keeps the request count far below the 16M
+/// request field.
+const REQUEST_BITS: u32 = 24;
+const REQUEST_MASK: u64 = (1 << REQUEST_BITS) - 1;
+pub(super) const REQUEST_LIMIT: usize = REQUEST_MASK as usize;
+const BYTE_BITS: u32 = 64 - REQUEST_BITS;
+const BYTE_MASK: u64 = (1 << BYTE_BITS) - 1;
+pub(super) const BYTE_LIMIT: usize = BYTE_MASK as usize;
 
 /// One cache line of hot state.
 ///
@@ -91,10 +141,10 @@ impl<T> std::ops::Deref for CacheLine<T> {
 /// reservation that keeps one page wave from being split by others' retained
 /// bytes.
 pub(super) struct Admission {
-    /// Reserved request count in the low 32 bits and byte charge in the high
-    /// 32 bits. One compare-and-exchange reserves the pair and one
-    /// `fetch_sub` releases it, so the two global limits share one
-    /// read-modify-write.
+    /// Reserved request count in the low 24 bits and byte charge in the high
+    /// 40 bits. One compare-and-exchange loop reserves the pair only when both
+    /// limits fit; the release is one `fetch_sub`, so both limits share one
+    /// read-modify-write and an uncommitted charge is never visible.
     retained: CacheLine<AtomicU64>,
     /// Byte charge held per owner, indexed by the owner's node index. A
     /// reservation without an owner never touches these.
@@ -110,6 +160,17 @@ pub(super) struct Admission {
     /// successful reservation takes only the counters.
     park: Mutex<()>,
     changed: parking_lot::Condvar,
+}
+
+/// Result of one global compare-and-exchange loop.
+enum PairReserve {
+    /// The pair was committed against a word that fits both limits.
+    Reserved,
+    /// The committed word itself refused the pair.
+    Refused,
+    /// The bounded loop exhausted its attempts against concurrent updates;
+    /// the caller reports retryable pressure and publishes progress.
+    Contended,
 }
 
 /// Why a reservation was refused.
@@ -139,17 +200,17 @@ impl Admission {
 
     /// One packed word from a request count and a byte charge.
     fn packed(requests: usize, bytes: usize) -> u64 {
-        ((bytes as u64) << FIELD_BITS) | requests as u64
+        ((bytes as u64) << REQUEST_BITS) | requests as u64
     }
 
     /// Request count of one packed word.
     fn packed_requests(packed: u64) -> usize {
-        (packed & FIELD_MASK) as usize
+        (packed & REQUEST_MASK) as usize
     }
 
     /// Byte charge of one packed word.
     fn packed_bytes(packed: u64) -> usize {
-        (packed >> FIELD_BITS) as usize
+        (packed >> REQUEST_BITS) as usize
     }
 
     /// Reserve `requests` request credits and `bytes` bytes together, and
@@ -171,75 +232,113 @@ impl Admission {
         }
         // Clamp to the packed field width, so neither field can overflow even
         // when a caller passes an unclamped limit.
-        let request_limit = max_requests.min(FIELD_LIMIT);
-        let byte_limit = max_bytes.min(FIELD_LIMIT);
+        let request_limit = max_requests.min(REQUEST_LIMIT);
+        let byte_limit = max_bytes.min(BYTE_LIMIT);
         if requests > request_limit || bytes > byte_limit {
             return Err(ReserveRefusal::Global);
         }
-        // One compare-and-exchange reserves both global limits. It is the
-        // larger shared step, so a refused reservation holds no owner charge
-        // to roll back.
-        if !self.reserve_pair(requests, bytes, request_limit, byte_limit) {
+        let current = self.retained.load(Ordering::SeqCst);
+        let global_requests = Self::packed_requests(current).checked_add(requests);
+        let global_bytes = Self::packed_bytes(current).checked_add(bytes);
+        if global_requests.is_none_or(|next| next > request_limit)
+            || global_bytes.is_none_or(|next| next > byte_limit)
+        {
             return Err(ReserveRefusal::Global);
         }
-        if let Some(owner) = owner {
-            let Some(counter) = self.owner_bytes.get(owner) else {
-                // Cannot occur: `owners` is the endpoint count and a node
-                // index comes from the endpoint lookup. Refuse rather than
-                // index, because a panic here would take down a caller with
-                // live credits.
-                let _ = self.release_pair(requests, bytes);
-                return Err(ReserveRefusal::Global);
-            };
-            if !cas_add_owner(counter, bytes, max_bytes / self.owner_bytes.len()) {
-                // Return the global reservation without a wake. This request
-                // published no availability, so no waiter made progress.
-                let _ = self.release_pair(requests, bytes);
+        let owner_counter = match owner {
+            Some(owner) => match self.owner_bytes.get(owner) {
+                Some(counter) => Some(counter),
+                None => return Err(ReserveRefusal::Global),
+            },
+            None => None,
+        };
+        let share = max_bytes / self.owner_bytes.len();
+        if let Some(counter) = owner_counter {
+            let current = counter.load(Ordering::Acquire);
+            if current != 0 && current.checked_add(bytes).is_none_or(|next| next > share) {
                 return Err(ReserveRefusal::Owner);
+            }
+        }
+        // One compare-exchange loop reserves both global limits only when both
+        // committed limits fit, so a refused reservation holds no owner charge
+        // to roll back and no transient charge can refuse another caller.
+        match self.reserve_pair(requests, bytes, request_limit, byte_limit) {
+            PairReserve::Reserved => {}
+            PairReserve::Refused => return Err(ReserveRefusal::Global),
+            PairReserve::Contended => {
+                // No capacity changed: do not publish a spurious generation
+                // bump. The caller's wait_admission parks with its deadline
+                // intact and wakes on a real release or poison/stop.
+                return Err(ReserveRefusal::Global);
+            }
+        }
+        if let Some(counter) = owner_counter {
+            match add_owner(counter, bytes, share) {
+                OwnerCharge::Charged => {}
+                OwnerCharge::Refused => {
+                    // The global charge was committed even though this owner's
+                    // share was full; publish its release so a caller refused
+                    // against that transient charge retries instead of parking
+                    // on an unchanged generation.
+                    let _ = self.release_pair(requests, bytes);
+                    self.note_progress();
+                    return Err(ReserveRefusal::Owner);
+                }
+                OwnerCharge::Contended => {
+                    // The global pair was already committed and visible before
+                    // the owner CAS exhausted, so releasing it changes capacity
+                    // observed by concurrent callers; publish that release so
+                    // none parks on the unchanged generation.
+                    let _ = self.release_pair(requests, bytes);
+                    self.note_progress();
+                    return Err(ReserveRefusal::Owner);
+                }
             }
         }
         Ok(())
     }
 
-    /// Add a request count and a byte charge to the packed word in one bounded
-    /// compare-and-exchange loop.
+    /// Add a request count and a byte charge to the packed word in an explicit
+    /// bounded compare-and-exchange loop that only commits a pair inside both
+    /// limits.
     ///
     /// `SeqCst`: the test-only admission pause sets `admission_paused` and
     /// then reads the word; one side of that handshake must observe the other,
     /// and only a total order over the flag and the word gives that on every
-    /// architecture. The failure load is only a retry hint.
+    /// architecture. A refused comparison runs against a committed word, so
+    /// its refusal never depends on another caller's temporary charge.
     fn reserve_pair(
         &self,
         requests: usize,
         bytes: usize,
         request_limit: usize,
         byte_limit: usize,
-    ) -> bool {
+    ) -> PairReserve {
         if requests == 0 && bytes == 0 {
-            return true;
+            return PairReserve::Reserved;
         }
-        let mut current = self.retained.load(Ordering::Relaxed);
-        for _ in 0..MAX_RESERVE_ATTEMPTS {
-            let Some(next_requests) = Self::packed_requests(current).checked_add(requests) else {
-                return false;
+        let mut current = self.retained.load(Ordering::SeqCst);
+        for _ in 0..global_cas_attempts() {
+            let next_requests = match Self::packed_requests(current).checked_add(requests) {
+                Some(next) if next <= request_limit => next,
+                _ => return PairReserve::Refused,
             };
-            let Some(next_bytes) = Self::packed_bytes(current).checked_add(bytes) else {
-                return false;
+            let next_bytes = match Self::packed_bytes(current).checked_add(bytes) {
+                Some(next) if next <= byte_limit => next,
+                _ => return PairReserve::Refused,
             };
-            if next_requests > request_limit || next_bytes > byte_limit {
-                return false;
-            }
+            let next = Self::packed(next_requests, next_bytes);
             match self.retained.compare_exchange_weak(
                 current,
-                Self::packed(next_requests, next_bytes),
+                next,
                 Ordering::SeqCst,
-                Ordering::Relaxed,
+                Ordering::SeqCst,
             ) {
-                Ok(_) => return true,
+                Ok(_) => return PairReserve::Reserved,
                 Err(actual) => current = actual,
             }
         }
-        false
+        PairReserve::Contended
     }
 
     /// Release a request count and a byte charge from the packed word in one
@@ -398,6 +497,10 @@ impl Drop for Reservation {
         {
             self.state
                 .fail_accounting_drift("read admission credit refunded below zero");
+        } else {
+            // The pair was visible to concurrent checkers while it was held;
+            // publish its release before any refused caller can park.
+            self.state.note_admission_progress();
         }
     }
 }
@@ -422,39 +525,42 @@ fn subtract(counter: &AtomicUsize, amount: usize) -> bool {
         return true;
     }
     // AcqRel: publish the release to readers that check for idle state.
-    counter
-        .fetch_update(Ordering::AcqRel, Ordering::Relaxed, |current| {
-            current.checked_sub(amount)
-        })
-        .is_ok()
+    let previous = counter.fetch_sub(amount, Ordering::AcqRel);
+    previous >= amount
+}
+
+/// Outcome of one owner-charge compare-and-exchange loop.
+enum OwnerCharge {
+    Charged,
+    Refused,
+    Contended,
 }
 
 /// Add `amount` to one owner's byte counter.
 ///
 /// An owner that holds nothing may take up to the whole remaining global
 /// budget (the progress rule), because the global reservation already checked
-/// that budget. An owner that holds bytes is limited to its share.
-fn cas_add_owner(counter: &AtomicUsize, amount: usize, share: usize) -> bool {
+/// that budget. An owner that holds bytes is limited to its share. The
+/// bounded compare-and-exchange commits only a fitting charge, so no owner
+/// refusal depends on an uncommitted charge.
+fn add_owner(counter: &AtomicUsize, amount: usize, share: usize) -> OwnerCharge {
     if amount == 0 {
-        return true;
+        return OwnerCharge::Charged;
     }
-    let mut current = counter.load(Ordering::Relaxed);
-    for _ in 0..MAX_RESERVE_ATTEMPTS {
+    // SeqCst: the owner counter takes part in the same admission handshake as
+    // the global pair, so a pause that reads the counters observes it.
+    let mut current = counter.load(Ordering::SeqCst);
+    for _ in 0..owner_cas_attempts() {
         let limit = if current == 0 { usize::MAX } else { share };
-        let Some(next) = current.checked_add(amount) else {
-            return false;
+        let Some(next) = current.checked_add(amount).filter(|next| *next <= limit) else {
+            return OwnerCharge::Refused;
         };
-        if next > limit {
-            return false;
-        }
-        // SeqCst: the owner counter takes part in the same admission handshake
-        // as the global pair, so a pause that reads the counters observes it.
-        match counter.compare_exchange_weak(current, next, Ordering::SeqCst, Ordering::Relaxed) {
-            Ok(_) => return true,
+        match counter.compare_exchange_weak(current, next, Ordering::SeqCst, Ordering::SeqCst) {
+            Ok(_) => return OwnerCharge::Charged,
             Err(actual) => current = actual,
         }
     }
-    false
+    OwnerCharge::Contended
 }
 
 impl State {
@@ -582,7 +688,7 @@ impl State {
         // Fast path: the progress is already visible, so no registration and
         // no park is needed.
         if self.admission_generation() != observed {
-            return self.admission_wait_result();
+            return self.admission_wait_result(deadline);
         }
         let _waiter = AdmissionWaiter::register(&self.admission);
         loop {
@@ -594,7 +700,7 @@ impl State {
                 return Err(deadline_error("remote read admission deadline expired"));
             }
             if self.admission_generation() != observed {
-                return self.admission_wait_result();
+                return self.admission_wait_result(deadline);
             }
             // The predicate lock of the park protocol. A producer adds to the
             // generation before it takes this lock, so the recheck below
@@ -605,7 +711,7 @@ impl State {
                 return Err(LocalDbError::new("read authority is poisoned or closed"));
             }
             if self.admission_generation() != observed {
-                return self.admission_wait_result();
+                return self.admission_wait_result(deadline);
             }
             if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
                 return Err(deadline_error("remote read admission deadline expired"));
@@ -634,10 +740,15 @@ impl State {
     /// End a wait whose observed progress is visible.
     ///
     /// A poison or close that raced the progress must surface as that failure,
-    /// not as a successful wait. Acquire pairs with the poison and stop stores.
-    fn admission_wait_result(&self) -> Result<(), LocalDbError> {
+    /// not as a successful wait; a progress wake after the deadline must still
+    /// report the spent admission deadline instead of retrying forever.
+    /// Acquire pairs with the poison and stop stores.
+    fn admission_wait_result(&self, deadline: Option<Instant>) -> Result<(), LocalDbError> {
         if self.failed.load(Ordering::Acquire) || self.stopped.load(Ordering::Acquire) {
             return Err(LocalDbError::new("read authority is poisoned or closed"));
+        }
+        if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
+            return Err(deadline_error("remote read admission deadline expired"));
         }
         Ok(())
     }
