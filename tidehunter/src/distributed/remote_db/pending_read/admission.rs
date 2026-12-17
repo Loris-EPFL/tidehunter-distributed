@@ -46,11 +46,12 @@ mod test_support;
 /// Fixed upper bound for each admission compare-and-exchange loop. A CAS
 /// failure means another updater committed a different word; the bound keeps
 /// one admission call short even under release churn. Exhaustion is retryable
-/// backpressure: no capacity changed, so it does not bump the generation
-/// (which would self-wake a caller and bypass its park/deadline path); the
-/// successful updates that caused the failures either hold their credit or
-/// advance the generation when released, so a refused waiter parks and wakes
-/// on real progress.
+/// backpressure. Global CAS exhaustion commits nothing and does not bump the
+/// generation (which would self-wake a caller and bypass its park/deadline
+/// path); the successful updates that caused failures either hold their credit
+/// or advance the generation when released. Owner CAS exhaustion happens
+/// after the global pair was committed and visible, so releasing it must
+/// publish progress before returning.
 const MAX_ADMISSION_CAS_ATTEMPTS: usize = 256;
 
 #[cfg(test)]
