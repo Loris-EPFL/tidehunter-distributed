@@ -1,0 +1,1 @@
+{"schema_version": 1, "case_id": "SUIRN-restore-r0-5f74d3117f2f36c077e6", "spans": [{"operation": "standalone_case", "host_index": 0, "monotonic_start_ns": 0, "monotonic_end_ns": 3796914000000, "status": "completed"}]}

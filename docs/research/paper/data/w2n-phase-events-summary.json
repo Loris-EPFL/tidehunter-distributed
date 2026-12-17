@@ -1,0 +1,67 @@
+{
+ "non_repetitive_events": [
+  {
+   "elapsed_s": 1.36,
+   "line": "PHASE_BACKFILL start epoch=1287 start_cp=336293758 end_cp=336655497 checkpoints=361740",
+   "name": "PHASE_BACKFILL:start",
+   "tokens": {
+    "checkpoints": "361740",
+    "end_cp": "336655497",
+    "epoch": "1287",
+    "start_cp": "336293758"
+   },
+   "utc": "2026-12-17T10:16:00.977756+00:00"
+  },
+  {
+   "elapsed_s": 19.182,
+   "line": "PHASE_READER ref_download_done files=1446 compressed_bytes=54537714554",
+   "name": "PHASE_READER:ref_download_done",
+   "tokens": {
+    "compressed_bytes": "54537714554",
+    "files": "1446"
+   },
+   "utc": "2026-12-17T10:16:18.799471+00:00"
+  },
+  {
+   "elapsed_s": 30.809,
+   "line": "PHASE_READER checksum_done parts=1446",
+   "name": "PHASE_READER:checksum_done",
+   "tokens": {
+    "parts": "1446"
+   },
+   "utc": "2026-12-17T10:16:30.425927+00:00"
+  },
+  {
+   "elapsed_s": 904.269,
+   "line": "PHASE_READER accumulation_done parts=1446",
+   "name": "PHASE_READER:accumulation_done",
+   "tokens": {
+    "parts": "1446"
+   },
+   "utc": "2026-12-17T10:31:03.886539+00:00"
+  }
+ ],
+ "object_partition_done_count": 1305,
+ "object_partition_done_first": {
+  "elapsed_s": 40.913,
+  "line": "OBJECT_PARTITION_DONE objects=546149 compressed_bytes=83691370 partitions=1",
+  "name": "OBJECT_PARTITION_DONE",
+  "tokens": {
+   "compressed_bytes": "83691370",
+   "objects": "546149",
+   "partitions": "1"
+  },
+  "utc": "2026-12-17T10:16:40.530231+00:00"
+ },
+ "object_partition_done_last": {
+  "elapsed_s": 1304.853,
+  "line": "OBJECT_PARTITION_DONE objects=697189021 compressed_bytes=108951141338 partitions=1305",
+  "name": "OBJECT_PARTITION_DONE",
+  "tokens": {
+   "compressed_bytes": "108951141338",
+   "objects": "697189021",
+   "partitions": "1305"
+  },
+  "utc": "2026-12-17T10:37:44.470363+00:00"
+ }
+}
