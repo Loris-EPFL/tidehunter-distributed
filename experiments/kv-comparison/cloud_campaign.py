@@ -97,7 +97,7 @@ def is_parallel_selection(selection):
         return selection in device_tier_campaign.SELECTIONS
     if selection.startswith("fair_nextfleet_"):
         import next_fleet_campaign
-        return selection in (next_fleet_campaign.W1, next_fleet_campaign.W3)
+        return selection in next_fleet_campaign.PAPER_SELECTIONS
     if not selection.startswith("fair_parallel_"):
         return False
     import parallel_campaign
@@ -1840,9 +1840,9 @@ def selection_owner_hosts(selection):
         return 5
     if selection == "fair_sui_restore_native":
         return 0
-    if selection == "fair_nextfleet_w1":
+    if selection in ("fair_nextfleet_w1a", "fair_nextfleet_w1b"):
         return 5
-    if selection == "fair_nextfleet_w3":
+    if selection in ("fair_nextfleet_w3a", "fair_nextfleet_w3b"):
         return 0
     return 1
 

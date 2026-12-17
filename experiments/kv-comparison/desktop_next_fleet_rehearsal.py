@@ -31,7 +31,7 @@ def _small_job(selection, value_size, names):
     job = copy.deepcopy(source)
     workloads = job["paper"]["workloads"]
     if names is None:
-        if selection == campaign.W1 and value_size == 4096:
+        if selection == campaign.W1A and value_size == 4096:
             workloads = workloads[:21]
         else:
             workloads = workloads[:4]
@@ -120,13 +120,13 @@ def main():
               "owner_binary_sha256": base._sha256(base.OWNER_BINARY)}
     controller = base.LocalHarnessController(work, base.OWNER_BINARY)
     specs = [
-        ("part_a_cluster", campaign.W1, 4096, None),
-        ("part_b_cluster_subset", campaign.W1, 4096, [
+        ("part_a_cluster", campaign.W1A, 4096, None),
+        ("part_b_cluster_subset", campaign.W1A, 4096, [
             "sweep-read-c1", "sweep-read-c16", "sweep-write-c16",
             "sweep-write-batch-k16-c16", "sweep-read-batch-k16-c16",
             "sweep-read-c64-lanes16", "sweep-read-c1-polled",
             "sweep-write-c1-polled"]),
-        ("part_b_native_subset", campaign.W3, 4096, [
+        ("part_b_native_subset", campaign.W3A, 4096, [
             "state-match-write-c16-k1-a", "read-c1"]),
     ]
     try:
