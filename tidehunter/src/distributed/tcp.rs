@@ -615,8 +615,8 @@ impl fmt::Display for WireError {
 
 /// `Response::Error` body: an explicit `u8` class and the message. Codes:
 /// 0 Other, 1 InvalidInput, 2 InvalidData, 3 PermissionDenied, 4 NotFound,
-/// 5 AlreadyExists, 6 WouldBlock, 7 TimedOut, 8 OwnerFailed. Unknown codes
-/// decode as Other.
+/// 5 AlreadyExists, 6 WouldBlock, 7 TimedOut, 8 OwnerFailed, 9 OutOfMemory.
+/// Unknown codes decode as Other.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub(crate) struct WireError {
     pub code: u8,
@@ -647,6 +647,7 @@ impl WireError {
             io::ErrorKind::AlreadyExists => 5,
             io::ErrorKind::WouldBlock => 6,
             io::ErrorKind::TimedOut => 7,
+            io::ErrorKind::OutOfMemory => 9,
             _ => 0,
         }
     }
@@ -659,6 +660,7 @@ impl WireError {
             5 => io::ErrorKind::AlreadyExists,
             6 => io::ErrorKind::WouldBlock,
             7 => io::ErrorKind::TimedOut,
+            9 => io::ErrorKind::OutOfMemory,
             // Code 8 (OwnerFailed) carries no distinct `ErrorKind`; the flag
             // on `TcpError` preserves it across the wire.
             _ => io::ErrorKind::Other,

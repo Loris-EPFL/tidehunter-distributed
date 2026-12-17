@@ -4457,6 +4457,13 @@ impl PartitionLog {
             .div_ceil(self.config().wal_file_bytes))
     }
 
+    /// Path of one live WAL file.
+    pub fn live_file_path(&self, file_index: u64) -> PathBuf {
+        self.config()
+            .layout()
+            .wal_file_name(&self.path, crate::wal::position::WalFileId::from_u64(file_index))
+    }
+
     pub fn live_segment(
         &self,
         file_index: u64,

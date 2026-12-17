@@ -259,8 +259,22 @@ fn owner_failed_error_class_round_trips_and_unknown_codes_stay_other() {
         "code 0 is not owner-failed"
     );
 
-    let future = TcpError::from(WireError {
+    let budget = TcpError::from(WireError {
         code: 9,
+        message: "controller budget exhausted".into(),
+    });
+    assert_eq!(
+        budget.kind(),
+        std::io::ErrorKind::OutOfMemory,
+        "code 9 decodes to the typed budget class"
+    );
+    assert!(
+        !budget.is_owner_failed(),
+        "code 9 does not set the owner-failed flag"
+    );
+
+    let future = TcpError::from(WireError {
+        code: 10,
         message: "future".into(),
     });
     assert_eq!(

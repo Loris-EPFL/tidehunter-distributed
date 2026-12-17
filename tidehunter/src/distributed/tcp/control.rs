@@ -2747,12 +2747,17 @@ impl ControlContext {
                     return Err(TcpError::new("database closed for drop"));
                 }
                 let mut status = if self.recoverable_live_failure.load(Ordering::Acquire) {
-                    let status = NodeInventory::fence_recoverable_live(
+                    let mut status = NodeInventory::fence_recoverable_live(
                         &mut self.inventory.lock(),
                         &mut lifecycle,
                         epoch,
                         _drain_log,
                     )?;
+                    status.fence_prepare = Some(Box::new(
+                        self.inventory
+                            .lock()
+                            .fence_prepare_report(&mut lifecycle, epoch)?,
+                    ));
                     drop(lifecycle);
                     let _gate = self.poison_gate.lock();
                     if !self.recoverable_live_failure.swap(false, Ordering::AcqRel) {
@@ -2763,22 +2768,23 @@ impl ControlContext {
                     self.poison_pending.store(false, Ordering::Release);
                     status
                 } else {
-                    NodeInventory::fence(
+                    let mut status = NodeInventory::fence(
                         &mut self.inventory.lock(),
                         &mut lifecycle,
                         epoch,
                         false,
                         _drain_log,
-                    )?
+                    )?;
+                    status.fence_prepare = Some(Box::new(
+                        self.inventory
+                            .lock()
+                            .fence_prepare_report(&mut lifecycle, epoch)?,
+                    ));
+                    status
                 };
                 // The epoch is active and installed: from here its coordinator
                 // may renew. A new epoch starts with no holder and not lapsed.
                 self.coordinator_lease.activate(epoch);
-                status.fence_prepare = Some(Box::new(
-                    self.inventory
-                        .lock()
-                        .fence_prepare_report(epoch)?,
-                ));
                 status.max_frame_bytes = limits.max_frame_bytes;
                 status.max_reads = self.effective_max_reads(limits);
                 status.recovery_page_batches = limits.recovery_page_batches;

@@ -803,6 +803,23 @@ impl NodeInventory {
             fence_prepare: None,
         })
     }
+    /// Test-only: persist the installed live target marker so a reopened node
+    /// can recover the same target identity.
+    #[cfg(test)]
+    pub(super) fn save_live_target_marker(&self) -> Result<(), TcpError> {
+        let slot = self.lifecycle.lock();
+        let target = slot
+            .as_ref()
+            .ok_or_else(|| TcpError::new("live target not installed"))?;
+        let saved = LiveTargetMarker {
+            config: target.config().clone(),
+            identity: target.identity().map_err(TcpError::component)?,
+        };
+        let bytes = encode_metadata(&saved).map_err(TcpError::component)?;
+        install_metadata(&self.config.root, LIVE_TARGET_CONFIG, &bytes)
+            .map_err(TcpError::component)
+    }
+
     /// Test-only: inject the owner archive budget.
     #[cfg(test)]
     pub(super) fn set_archive_budget(
@@ -816,9 +833,13 @@ impl NodeInventory {
     /// limits, and residual old attached controllers.
     pub(super) fn fence_prepare_report(
         &self,
+        slot: &mut LifecycleSlot,
         epoch: u64,
     ) -> Result<crate::distributed::tcp::live_wire::FencePrepareReport, TcpError> {
-        let archive_owner_files = self.retained_archive_segments(epoch)?.len() as u64;
+        let target = live_target(self, slot)?;
+        let archive_owner_files = self
+            .retained_archive_segments(epoch, target.as_deref())?
+            .len() as u64;
         let current_controllers = self.current_controller_count(epoch)?;
         let old_attached_controllers = self.old_attached_controller_count(epoch);
         Ok(crate::distributed::tcp::live_wire::FencePrepareReport {
@@ -834,7 +855,12 @@ impl NodeInventory {
     /// fresh epoch reserves its first shard.
     pub(super) fn current_controller_count(&self, epoch: u64) -> Result<u32, TcpError> {
         let log = self.active(epoch)?;
-        let files = log.live_file_count().map_err(TcpError::component)?;
+        let files = match log.live_file_count() {
+            Ok(files) => files,
+            // A TCP-only/non-live stream has no live controllers.
+            Err(StorageError::Invalid("not a live WAL stream")) => return Ok(0),
+            Err(error) => return Err(TcpError::component(error)),
+        };
         let shards = files
             .div_ceil(super::super::nvmeof::live_storage::FILES_PER_SUBSYSTEM)
             .max(1);

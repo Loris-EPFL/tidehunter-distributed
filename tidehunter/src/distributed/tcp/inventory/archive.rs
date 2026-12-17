@@ -38,6 +38,7 @@ impl NodeInventory {
     pub(in crate::distributed::tcp) fn retained_archive_segments(
         &self,
         epoch: u64,
+        target: Option<&LiveTarget>,
     ) -> Result<Vec<LiveWalSegment>, TcpError> {
         let mut segments = Vec::new();
         let sealed_epochs: Vec<u64> = self
@@ -71,9 +72,20 @@ impl NodeInventory {
                         }
                         // An unallocated successor file is empty or holds only
                         // a preallocated fragment; it has no live segment. A
-                        // retained file with a sealed marker is identity-checked
-                        // before export, so a truncated marked file is refused.
-                        Err(StorageError::Invalid("invalid live namespace geometry")) => {}
+                        // marked file with another length is a damaged retained
+                        // file and is refused before it can disappear silently.
+                        Err(StorageError::Invalid("invalid live namespace geometry")) => {
+                            if let Some(target) = target
+                                && target
+                                    .sealed_file(&log.live_file_path(file_index))
+                                    .map_err(TcpError::component)?
+                                    .is_some()
+                            {
+                                return Err(TcpError::new(
+                                    "marked sealed WAL file has invalid geometry",
+                                ));
+                            }
+                        }
                         Err(error) => return Err(TcpError::component(error)),
                     }
                 }
@@ -115,7 +127,11 @@ impl NodeInventory {
         {
             return Ok(existing.ready());
         }
-        let segments = inventory.retained_archive_segments(epoch)?;
+        let mut target_slot = live_target(inventory, slot)?;
+        let target = target_slot
+            .as_mut()
+            .ok_or_else(|| TcpError::new("live archive requires a configured live target"))?;
+        let segments = inventory.retained_archive_segments(epoch, Some(target))?;
         let files_per_shard = usize::try_from(FILES_PER_SUBSYSTEM).unwrap_or(usize::MAX);
         let expected_shards = u32::try_from(segments.len().div_ceil(files_per_shard))
             .map_err(|_| TcpError::new("archive shard count exceeds u32"))?;
@@ -148,10 +164,6 @@ impl NodeInventory {
                 TcpError::with_kind(io::ErrorKind::OutOfMemory, error.to_string())
             })?;
         inventory.write_geometry = Some(write_geometry);
-        let mut target_slot = live_target(inventory, slot)?;
-        let target = target_slot
-            .as_mut()
-            .ok_or_else(|| TcpError::new("live archive requires a configured live target"))?;
         let database = inventory.config.partition.inventory.database;
         let partition = inventory.config.partition.partition;
         let mut shards = Vec::new();

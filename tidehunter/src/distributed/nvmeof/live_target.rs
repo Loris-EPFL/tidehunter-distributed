@@ -547,6 +547,11 @@ impl LiveTargetManager {
         Ok(manager)
     }
     /// Caller must durably bind this identity to the node before export.
+    #[cfg(test)]
+    pub(crate) fn config(&self) -> &LiveTargetConfig {
+        &self.config
+    }
+
     pub fn identity(&self) -> io::Result<LiveTargetIdentity> {
         let meta = self.directory.metadata()?;
         Ok(LiveTargetIdentity {

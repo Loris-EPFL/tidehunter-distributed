@@ -9,7 +9,6 @@ use super::LiveQueueGeometry;
 use std::fmt;
 
 /// One recorded target RDMA measurement row.
-#[cfg(test)]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct TargetQueueRow {
     pub geometry: LiveQueueGeometry,
@@ -36,7 +35,6 @@ impl TargetQueueAccounting {
     };
 }
 
-#[cfg(test)]
 pub const TARGET_QUEUE_ACCOUNTING: &[TargetQueueRow] = &[
     TargetQueueRow {
         geometry: LiveQueueGeometry {
@@ -76,9 +74,17 @@ pub const TARGET_QUEUE_ACCOUNTING: &[TargetQueueRow] = &[
     },
 ];
 
-/// `(MRs, QPs)` one controller consumes for `geometry`: one admin queue plus
-/// every I/O and poll queue, each with an MR pool of `queue_size` entries.
+/// `(MRs, QPs)` one controller consumes for `geometry`. The recorded target
+/// rows are the runtime source of truth; a geometry outside the table
+/// extrapolates from the recorded per-queue cost (one admin queue plus every
+/// I/O and poll queue, each with an MR pool of `queue_size` entries).
 pub fn controller_resources(geometry: LiveQueueGeometry) -> (u64, u64) {
+    if let Some(row) = TARGET_QUEUE_ACCOUNTING
+        .iter()
+        .find(|row| row.geometry == geometry)
+    {
+        return (row.mr, row.qp);
+    }
     let queues = u64::from(geometry.io_queues)
         .saturating_add(u64::from(geometry.poll_queues))
         .saturating_add(1);
