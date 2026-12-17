@@ -58,6 +58,10 @@ pub struct OccupancySnapshot {
     pub read_inline_fallback_paused: u64,
     /// Caller-inline reads that joined an existing coalesced flight.
     pub read_inline_fallback_coalesced: u64,
+    /// Contended attempts to reap a shared inline flight (leader contention).
+    pub live_inline_reap_contentions: u64,
+    /// Handoffs of an inline reap from one caller to another.
+    pub live_inline_reap_handoffs: u64,
 }
 
 /// Occupancy of one measured row.
@@ -97,6 +101,10 @@ pub struct OccupancySummary {
     pub read_inline_fallback_coalesced: u64,
     /// Sum of all caller-inline fallback deltas in the row.
     pub read_inline_fallbacks: u64,
+    /// Row delta of contended inline-flight reap attempts.
+    pub live_inline_reap_contentions: u64,
+    /// Row delta of inline reap handoffs between callers.
+    pub live_inline_reap_handoffs: u64,
 }
 
 impl OccupancySummary {
@@ -207,6 +215,14 @@ impl OccupancySummary {
                 final_snapshot.read_inline_fallback_coalesced,
                 baseline.read_inline_fallback_coalesced,
             )),
+            live_inline_reap_contentions: packed_delta(
+                final_snapshot.live_inline_reap_contentions,
+                baseline.live_inline_reap_contentions,
+            ),
+            live_inline_reap_handoffs: packed_delta(
+                final_snapshot.live_inline_reap_handoffs,
+                baseline.live_inline_reap_handoffs,
+            ),
         }
     }
 }

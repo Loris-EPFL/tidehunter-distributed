@@ -340,7 +340,7 @@ impl PhaseReport<'_> {
         );
         if let Some(occupancy) = self.occupancy {
             line.push_str(&format!(
-                " leased_write_window={} leased_window_bound={} leased_window_frames_mean={:.3} leased_window_frames_max={} leased_window_samples={} leased_packed_page_deferrals={} leased_packed_page_deferral_ns={} leased_packed_page_overlap_waits={} leased_packed_page_overlap_wait_ns={} leased_write_ns={} leased_write_samples={} read_inline_fallback_drain={} read_inline_fallback_busy={} read_inline_fallback_ring={} read_inline_fallback_grant={} read_inline_fallback_credit={} read_inline_fallback_paused={} read_inline_fallback_coalesced={} read_inline_fallbacks={}",
+                " leased_write_window={} leased_window_bound={} leased_window_frames_mean={:.3} leased_window_frames_max={} leased_window_samples={} leased_packed_page_deferrals={} leased_packed_page_deferral_ns={} leased_packed_page_overlap_waits={} leased_packed_page_overlap_wait_ns={} leased_write_ns={} leased_write_samples={} read_inline_fallback_drain={} read_inline_fallback_busy={} read_inline_fallback_ring={} read_inline_fallback_grant={} read_inline_fallback_credit={} read_inline_fallback_paused={} read_inline_fallback_coalesced={} read_inline_fallbacks={} live_inline_reap_contentions={} live_inline_reap_handoffs={}",
                 format_optional(occupancy.write_window),
                 format_optional(occupancy.write_window_bound),
                 occupancy.mean_frames_in_flight_per_owner,
@@ -359,7 +359,9 @@ impl PhaseReport<'_> {
                 occupancy.read_inline_fallback_credit,
                 occupancy.read_inline_fallback_paused,
                 occupancy.read_inline_fallback_coalesced,
-                occupancy.read_inline_fallbacks
+                occupancy.read_inline_fallbacks,
+                occupancy.live_inline_reap_contentions,
+                occupancy.live_inline_reap_handoffs
             ));
         }
         line

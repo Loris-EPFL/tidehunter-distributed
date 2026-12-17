@@ -25,6 +25,7 @@ import re
 import signal
 import statistics
 import subprocess
+import threading
 import time
 import urllib.request
 from pathlib import Path
@@ -820,6 +821,27 @@ READ_INLINE_FALLBACK_FIELDS = tuple(
 # added for this read-side family.
 READ_INLINE_FALLBACK_RAW_KEYS = (
     "read_inline_fallbacks", *READ_INLINE_FALLBACK_FIELDS)
+# Engine diagnostics exported on the same RAW line: inline-flight leader
+# contention and handoffs between callers reaping one shared flight.
+READ_INLINE_REAP_RAW_KEYS = (
+    "live_inline_reap_contentions", "live_inline_reap_handoffs")
+# Coordinator-host kernel counters bracketed at the same measured-phase
+# markers as the engine and device counters.
+COORDINATOR_KERNEL_FIELDS = (
+    "softirq_net_rx", "softirq_block", "softirq_tasklet",
+    "rdma_interrupts",
+    "system_cpu_user_ns", "system_cpu_sys_ns", "system_cpu_softirq_ns")
+COORDINATOR_SOFTIRQ_FIELDS = {
+    "NET_RX": "softirq_net_rx",
+    "BLOCK": "softirq_block",
+    "TASKLET": "softirq_tasklet",
+}
+# The same RDMA completion-vector rule as gcp_runtime.CEQ_ACTION: irdma action
+# names differ by kernel generation (`CEQ`, `irdma0-CEQ0`,
+# `irdma-<BDF>-CEQ-<n>`, with an optional AEQ prefix for the combined vector),
+# while the admin AEQ and the colocated LAN driver's lowercase ice-ceq do not
+# match.
+CEQ_ACTION = re.compile(r"(?:^|[-_])(?:AEQ)?CEQ(?:-?\d+)?$")
 _REPORT_OPS = re.compile(r"(?:Write|Mixed) test done in .*?: ([\d.]+)([KMG])? ?(?:writes|ops)/s")
 # The client prints each percentile as its histogram bucket, a Rust inclusive
 # range `lo..=hi` (for example `p50: 131..=131`); a plain number is accepted too.
@@ -959,6 +981,120 @@ def _thread_cpu_delta(before, after, clock):
     lane_seconds = lane_ticks / clock
     share = (lane_ticks / total_ticks) if total_ticks > 0 else None
     return lane_seconds, share, total_seconds
+
+
+def _parse_softirqs(text):
+    """Sum the named per-CPU softirq counters of one /proc/softirqs text."""
+    values = {}
+    for line in text.splitlines():
+        name, separator, rest = line.partition(":")
+        if not separator:
+            continue
+        field = COORDINATOR_SOFTIRQ_FIELDS.get(name.strip())
+        if field is None or field in values:
+            continue
+        try:
+            values[field] = sum(int(token) for token in rest.split())
+        except ValueError:
+            continue
+    return values or None
+
+
+def _parse_rdma_interrupts(text):
+    """Sum the per-CPU counts of RDMA completion vectors, else None.
+
+    The vector-action match is identical to `gcp_runtime.CEQ_ACTION` so this
+    delta and the IRQ-affinity evidence count the same interrupts.
+    """
+    matched = False
+    total = 0
+    for line in text.splitlines():
+        label, separator, rest = line.partition(":")
+        label = label.strip()
+        if not separator or not label.isdigit():
+            continue
+        actions = [token for token in rest.replace(",", " ").split()
+                   if not token.isdigit()]
+        if not any(CEQ_ACTION.search(name) for name in actions):
+            continue
+        matched = True
+        for token in rest.split():
+            if not token.isdigit():
+                break
+            total += int(token)
+    return total if matched else None
+
+
+def _parse_proc_stat_cpu(text):
+    """Coordinator-wide CPU ticks from the aggregate `cpu` /proc/stat line."""
+    for line in text.splitlines():
+        fields = line.split()
+        if not fields or fields[0] != "cpu":
+            continue
+        try:
+            ticks = [int(value) for value in fields[1:]]
+        except ValueError:
+            return None
+        if len(ticks) < 7:
+            return None
+        return {"user": ticks[0], "nice": ticks[1], "system": ticks[2],
+                "idle": ticks[3], "iowait": ticks[4], "irq": ticks[5],
+                "softirq": ticks[6]}
+    return None
+
+
+def _read_proc_text(path):
+    try:
+        return Path(path).read_text()
+    except OSError:
+        return None
+
+
+def _coordinator_kernel_snapshot():
+    """Coordinator-host softirq, RDMA interrupt and system CPU counters."""
+    softirqs_text = _read_proc_text("/proc/softirqs")
+    interrupts_text = _read_proc_text("/proc/interrupts")
+    stat_text = _read_proc_text("/proc/stat")
+    snapshot = {}
+    if softirqs_text is not None:
+        snapshot["softirqs"] = _parse_softirqs(softirqs_text)
+    if interrupts_text is not None:
+        snapshot["rdma_interrupts"] = _parse_rdma_interrupts(interrupts_text)
+    if stat_text is not None:
+        snapshot["cpu_ticks"] = _parse_proc_stat_cpu(stat_text)
+    return snapshot or None
+
+
+def _bounded_counter_delta(before, after):
+    if before is None or after is None or after < before:
+        return None
+    return after - before
+
+
+def _coordinator_kernel_deltas(before, after, clock):
+    """Row deltas of the coordinator-host kernel counters over one bracket."""
+    result = {field: None for field in COORDINATOR_KERNEL_FIELDS}
+    if not isinstance(before, dict) or not isinstance(after, dict):
+        return result, {"reason": "coordinator kernel snapshots unavailable"}
+    before_softirqs = before.get("softirqs") or {}
+    after_softirqs = after.get("softirqs") or {}
+    for field in ("softirq_net_rx", "softirq_block", "softirq_tasklet"):
+        result[field] = _bounded_counter_delta(
+            before_softirqs.get(field), after_softirqs.get(field))
+    result["rdma_interrupts"] = _bounded_counter_delta(
+        before.get("rdma_interrupts"), after.get("rdma_interrupts"))
+    before_cpu = before.get("cpu_ticks") or {}
+    after_cpu = after.get("cpu_ticks") or {}
+    for source, field in (("user", "system_cpu_user_ns"),
+                          ("system", "system_cpu_sys_ns"),
+                          ("softirq", "system_cpu_softirq_ns")):
+        delta = _bounded_counter_delta(before_cpu.get(source),
+                                       after_cpu.get(source))
+        if delta is not None and clock:
+            result[field] = int(round(delta / clock * 1e9))
+    if all(value is None for value in result.values()):
+        return result, {"reason": "coordinator kernel counters unavailable"}
+    return result, {"reason": None}
 
 
 def _scrape_metrics(db_label):
@@ -1145,7 +1281,8 @@ def _parse_raw(text):
     for name in ("leased_write_window", "leased_window_bound",
                  "leased_window_frames_mean", "leased_window_frames_max",
                  "leased_window_samples", *WRITE_STALL_RAW_KEYS,
-                 *READ_INLINE_FALLBACK_RAW_KEYS):
+                 *READ_INLINE_FALLBACK_RAW_KEYS,
+                 *READ_INLINE_REAP_RAW_KEYS):
         if name in tokens:
             result[name] = _raw_token_value(tokens[name])
     return result
@@ -1566,12 +1703,16 @@ def run_phase(controller, job, paper, argv, log_path, api, *, deadline,
     phase_counters_before = None
     phase_read_counters_before = None
     phase_threads_before = None
+    phase_kernel_before = None
     phase_snapshots_after = None
     phase_counters_after = None
     phase_read_counters_after = None
     phase_threads_after = None
+    phase_kernel_after = None
     phase_before_snapshot_seconds = None
     phase_after_snapshot_seconds = None
+    phase_pending_host_before = None
+    phase_pending_host_after = None
     rate_path = directory / "phase-rate.jsonl"
     with open(rate_path, "w") as rate_log, open(log_path, "wb") as log:
         last_flush = time.monotonic()
@@ -1605,16 +1746,46 @@ def run_phase(controller, job, paper, argv, log_path, api, *, deadline,
                     "utf-8", "ignore"))[-8192:]
             return marker_tail
 
-        def sample_phase():
-            snapshot_started = time.monotonic() - started
-            snapshots = _host_snapshots(controller, job, diskstats_hosts)
-            counters = (_host_device_counters(snapshots, diskstats_hosts)
-                        if want_counters else None)
+        def sample_client_local():
+            # Client-local evidence is taken at the marker instant: the Prometheus
+            # endpoint and the client's /proc entries disappear when it exits,
+            # and the owner telemetry RPCs take seconds per host on GCP.
             read_counters = _scrape_read_counters()
             threads = _thread_cpu(proc.pid)
-            snapshot_finished = time.monotonic() - started
-            return (snapshots, counters, read_counters, threads,
-                    {"started": snapshot_started, "finished": snapshot_finished})
+            kernel = _coordinator_kernel_snapshot()
+            return read_counters, threads, kernel
+
+        def start_host_snapshot():
+            snapshot_started = time.monotonic() - started
+            holder = {}
+
+            def collect():
+                try:
+                    snapshots = _host_snapshots(controller, job, diskstats_hosts)
+                    counters = (_host_device_counters(snapshots, diskstats_hosts)
+                                if want_counters else None)
+                    holder["snapshots"] = snapshots
+                    holder["counters"] = counters
+                    holder["finished"] = time.monotonic() - started
+                except BaseException as exc:  # preserve the phase's failure
+                    holder["error"] = exc
+
+            thread = threading.Thread(target=collect,
+                                      name="paper-host-snapshot", daemon=True)
+            thread.start()
+            return {"thread": thread, "holder": holder,
+                    "started": snapshot_started}
+
+        def finish_host_snapshot(pending):
+            if pending is None:
+                return None, None, None
+            pending["thread"].join()
+            holder = pending["holder"]
+            if "error" in holder:
+                raise holder["error"]
+            return (holder.get("snapshots"), holder.get("counters"),
+                    {"started": pending["started"],
+                     "finished": holder.get("finished")})
 
         cpu_start = _process_cpu(proc.pid)
         cpu_last = cpu_start
@@ -1637,19 +1808,26 @@ def run_phase(controller, job, paper, argv, log_path, api, *, deadline,
                     pause_seconds = paper.get(
                         "pause_between_phases_seconds", 0)
                     if (phase_snapshots_before is None
+                            and phase_pending_host_before is None
                             and any(marker in tail
                                     for marker in OPEN_COMPLETE_MARKERS)
                             and (pause_seconds <= 0
                                  or "Pausing for " in tail)):
-                        (phase_snapshots_before, phase_counters_before,
-                         phase_read_counters_before, phase_threads_before,
-                         phase_before_snapshot_seconds) = sample_phase()
+                        (phase_read_counters_before, phase_threads_before,
+                         phase_kernel_before) = sample_client_local()
+                        phase_pending_host_before = start_host_snapshot()
                         tail = read_marker_tail()
                     if (phase_snapshots_after is None
+                            and phase_pending_host_after is None
                             and PHASE_END_MARKER in tail):
-                        (phase_snapshots_after, phase_counters_after,
-                         phase_read_counters_after, phase_threads_after,
-                         phase_after_snapshot_seconds) = sample_phase()
+                        (phase_read_counters_after, phase_threads_after,
+                         phase_kernel_after) = sample_client_local()
+                        if phase_pending_host_before is not None:
+                            (phase_snapshots_before, phase_counters_before,
+                             phase_before_snapshot_seconds) = finish_host_snapshot(
+                                 phase_pending_host_before)
+                            phase_pending_host_before = None
+                        phase_pending_host_after = start_host_snapshot()
                         tail = read_marker_tail()
                     if (cpu_at_mixed is None
                             and "Starting mixed read/write test" in tail):
@@ -1721,6 +1899,16 @@ def run_phase(controller, job, paper, argv, log_path, api, *, deadline,
             status = proc.wait(timeout=30)
         rate_log.flush()
         os.fsync(rate_log.fileno())
+    if phase_pending_host_before is not None:
+        (phase_snapshots_before, phase_counters_before,
+         phase_before_snapshot_seconds) = finish_host_snapshot(
+             phase_pending_host_before)
+        phase_pending_host_before = None
+    if phase_pending_host_after is not None:
+        (phase_snapshots_after, phase_counters_after,
+         phase_after_snapshot_seconds) = finish_host_snapshot(
+             phase_pending_host_after)
+        phase_pending_host_after = None
     if cpu_last is None:
         cpu_last = cpu_start
     output = Path(log_path).read_text(errors="ignore")
@@ -1774,7 +1962,8 @@ def run_phase(controller, job, paper, argv, log_path, api, *, deadline,
                     "leased_write_window", "leased_window_bound",
                     "leased_window_frames_mean", "leased_window_frames_max",
                     "leased_window_samples", *WRITE_STALL_RAW_KEYS,
-                    *READ_INLINE_FALLBACK_RAW_KEYS):
+                    *READ_INLINE_FALLBACK_RAW_KEYS,
+                    *READ_INLINE_REAP_RAW_KEYS):
             if key in raw:
                 parsed[key] = raw[key]
         if "mean_latency_micros" in raw:
@@ -1917,6 +2106,8 @@ def run_phase(controller, job, paper, argv, log_path, api, *, deadline,
                               "recovery": recovery_changes}
     read_counter_deltas, read_counter_info = _read_counter_deltas(
         phase_read_counters_before, phase_read_counters_after)
+    kernel_deltas, kernel_info = _coordinator_kernel_deltas(
+        phase_kernel_before, phase_kernel_after, clock)
     lane_cpu_seconds, lane_cpu_share, thread_cpu_seconds = _thread_cpu_delta(
         phase_threads_before, phase_threads_after, clock)
     read_ahead_before = (phase_snapshots_before
@@ -2011,10 +2202,16 @@ def run_phase(controller, job, paper, argv, log_path, api, *, deadline,
                         "after": phase_read_counters_after}),
               "read_counter_deltas": read_counter_deltas,
               "read_counter_evidence": read_counter_info,
+              "coordinator_kernel": {
+                  "before": phase_kernel_before,
+                  "after": phase_kernel_after,
+                  "deltas": kernel_deltas,
+                  "reason": kernel_info.get("reason")},
               "lane_cpu_seconds": lane_cpu_seconds,
               "lane_cpu_share": lane_cpu_share,
               "thread_cpu_seconds": thread_cpu_seconds,
               **(read_counter_deltas or {}),
+              **kernel_deltas,
               "coordinator_cache_bytes":
                   0 if cache_off else job.get("coordinator_cache_bytes"),
               **parsed}
@@ -2662,7 +2859,11 @@ PARALLEL_REPORT_COLUMNS = (
     "leased_packed_page_overlap_waits",
     "leased_packed_page_overlap_wait_ns",
     "leased_write_ns", "leased_write_samples",
-    "read_inline_fallbacks", *READ_INLINE_FALLBACK_FIELDS)
+    "read_inline_fallbacks", *READ_INLINE_FALLBACK_FIELDS,
+    "live_inline_reap_contentions", "live_inline_reap_handoffs",
+    "softirq_net_rx", "softirq_block", "softirq_tasklet",
+    "rdma_interrupts",
+    "system_cpu_user_ns", "system_cpu_sys_ns", "system_cpu_softirq_ns")
 
 
 def _verdict(engine_share, utilisation):
@@ -2923,6 +3124,17 @@ def _paper_phase_rows(result, spec, job):
             "leased_write_samples": phase.get("leased_write_samples"),
             "read_inline_fallbacks": phase.get("read_inline_fallbacks"),
             **{field: phase.get(field) for field in READ_INLINE_FALLBACK_FIELDS},
+            "live_inline_reap_contentions":
+                phase.get("live_inline_reap_contentions"),
+            "live_inline_reap_handoffs":
+                phase.get("live_inline_reap_handoffs"),
+            "softirq_net_rx": phase.get("softirq_net_rx"),
+            "softirq_block": phase.get("softirq_block"),
+            "softirq_tasklet": phase.get("softirq_tasklet"),
+            "rdma_interrupts": phase.get("rdma_interrupts"),
+            "system_cpu_user_ns": phase.get("system_cpu_user_ns"),
+            "system_cpu_sys_ns": phase.get("system_cpu_sys_ns"),
+            "system_cpu_softirq_ns": phase.get("system_cpu_softirq_ns"),
             "status": "completed",
         })
     for workload in result.get("skipped_workloads", ()):
@@ -3053,7 +3265,17 @@ def report(root):
                 "mixed row; latency columns are per timed call.",
                 "leased_write_window, leased_window_bound and the frames-in-flight "
                 "mean/max/samples are the distributed client's per-owner leased "
-                "window occupancy during the row."]}
+                "window occupancy during the row.",
+                "live_inline_reap_contentions and live_inline_reap_handoffs are the "
+                "engine's inline-flight leader contention and reap-handoff deltas "
+                "over the measured phase.",
+                "softirq_net_rx, softirq_block and softirq_tasklet are the summed "
+                "per-CPU /proc/softirqs deltas, and rdma_interrupts is the summed "
+                "RDMA/irdma vector delta from /proc/interrupts, both on the "
+                "coordinator host over the measured phase.",
+                "system_cpu_user_ns, system_cpu_sys_ns and system_cpu_softirq_ns "
+                "are the coordinator-wide /proc/stat user/system/softirq CPU time "
+                "deltas over the measured phase."]}
 
 
 def format_report(document):

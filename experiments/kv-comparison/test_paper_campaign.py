@@ -1097,6 +1097,7 @@ class RunPhaseBracketTest(unittest.TestCase):
             self.log = log
             self.pid = 424242
             self.started = time.monotonic()
+            self.exit_after = 0.12
             self.returncode = None
             self.events = [
                 (0.01, ("Distributed effective configuration: {}"
@@ -1121,13 +1122,140 @@ class RunPhaseBracketTest(unittest.TestCase):
                 _, line = self.events.pop(0)
                 self.log.write(line.encode())
                 self.log.flush()
-            if now >= 0.12:
+            if now >= self.exit_after:
                 self.returncode = 0
                 return 0
             return None
 
         def wait(self, timeout=None):
             return self.returncode or 0
+
+    def test_client_local_snapshots_precede_slow_host_telemetry(self):
+        events, host_calls, read_calls, thread_calls = [], [], [], []
+        read_before = {
+            "grant_hits": 10.0, "grant_misses": 3.0,
+            "grant_evictions": 1.0,
+            "write_inline_fallback_queue_nonempty": 2.0,
+            "submit_samples": 100.0, "submit_seconds": 1.0,
+            "read_enters": 5.0,
+        }
+        read_after = {key: value + 5.0 for key, value in read_before.items()}
+        kernel_before = {
+            "softirqs": {"softirq_net_rx": 100, "softirq_block": 10,
+                         "softirq_tasklet": 5},
+            "rdma_interrupts": 50,
+            "cpu_ticks": {"user": 1000, "system": 200, "softirq": 30},
+        }
+        kernel_after = {
+            "softirqs": {"softirq_net_rx": 170, "softirq_block": 14,
+                         "softirq_tasklet": 9},
+            "rdma_interrupts": 80,
+            "cpu_ticks": {"user": 1300, "system": 240, "softirq": 50},
+        }
+        fake_holder = {}
+
+        def live():
+            fake = fake_holder["fake"]
+            return time.monotonic() - fake.started < fake.exit_after
+
+        def scrape():
+            if not fake_holder or not live():
+                return None
+            read_calls.append(time.monotonic())
+            events.append(("read", len(read_calls)))
+            return read_before if len(read_calls) == 1 else read_after
+
+        def threads(pid):
+            if not fake_holder or not live():
+                return None
+            thread_calls.append(time.monotonic())
+            events.append(("threads", len(thread_calls)))
+            if len(thread_calls) == 1:
+                return [{"tid": 1, "name": "wal-live-read-0",
+                         "utime": 0, "stime": 0},
+                        {"tid": 2, "name": "paper-benchmark",
+                         "utime": 0, "stime": 0}]
+            return [{"tid": 1, "name": "wal-live-read-0",
+                     "utime": 30, "stime": 0},
+                    {"tid": 2, "name": "paper-benchmark",
+                     "utime": 70, "stime": 0}]
+
+        def request(index, payload, **kwargs):
+            number = len(host_calls) + 1
+            host_calls.append(payload)
+            events.append(("host-start", number))
+            time.sleep(0.45)
+            events.append(("host-end", number))
+            data_line = "259 0 nvme0n1 0 0 1000 0 0 0 1000 0 0 0"
+            return {"diskstats_nvme": [data_line],
+                    "diskstats_data": [data_line],
+                    "read_ahead_kb": 0, "meminfo": {"Cached": 100}}
+
+        controller = mock.MagicMock()
+        controller.config = {}
+        controller.request.side_effect = request
+        api = mock.MagicMock()
+        api.environment.return_value = {}
+        api.SafetyError = ValueError
+        api.DeadlineError = TimeoutError
+        paper = {"client_backend": "dist", "device_read_evidence": False,
+                 "value_size": 4096}
+        job = {"case_id": "case", "selection": "fair_nextfleet_w1",
+               "backend": "tidehunter_nvme_rdma"}
+
+        def make_popen(argv, **kwargs):
+            fake = self.FakePopen("dist", kwargs["stdout"])
+            fake.exit_after = 0.30
+            fake_holder["fake"] = fake
+            return fake
+
+        with tempfile.TemporaryDirectory() as tmp, \
+                mock.patch.object(paper_campaign.subprocess, "Popen",
+                                  side_effect=make_popen), \
+                mock.patch.object(paper_campaign, "_scrape_metrics",
+                                  return_value=None), \
+                mock.patch.object(paper_campaign, "_scrape_read_counters",
+                                  side_effect=scrape), \
+                mock.patch.object(paper_campaign, "_thread_cpu",
+                                  side_effect=threads), \
+                mock.patch.object(paper_campaign, "_coordinator_kernel_snapshot",
+                                  side_effect=[kernel_before, kernel_after]), \
+                mock.patch.object(paper_campaign, "_fabrics_controllers",
+                                  return_value=set()), \
+                mock.patch.object(paper_campaign, "_await_fabrics_release",
+                                  return_value=(0.0, [])), \
+                mock.patch.object(paper_campaign.os, "kill",
+                                  side_effect=AssertionError(
+                                      "run_phase must not signal the client")), \
+                mock.patch.object(paper_campaign, "MARKER_POLL_SECONDS", 0.001), \
+                mock.patch.object(paper_campaign, "SAMPLE_INTERVAL_SECONDS", 60):
+            result = paper_campaign.run_phase(
+                controller, job, paper, ["/bin/true"],
+                Path(tmp) / "client.log", api,
+                deadline=time.monotonic() + 5, db_label="tidehunter",
+                diskstats_hosts=[0], read_fraction=1.0)
+        self.assertIsNotNone(result["read_counters"])
+        self.assertEqual(result["grant_hits"], 5)
+        self.assertEqual(result["softirq_net_rx"], 70)
+        self.assertEqual(result["softirq_block"], 4)
+        self.assertEqual(result["softirq_tasklet"], 4)
+        self.assertEqual(result["rdma_interrupts"], 30)
+        self.assertEqual(result["system_cpu_user_ns"], 3_000_000_000)
+        self.assertAlmostEqual(result["lane_cpu_seconds"], 0.3)
+        self.assertAlmostEqual(result["thread_cpu_seconds"], 1.0)
+        self.assertAlmostEqual(result["lane_cpu_share"], 0.3)
+        self.assertIsNone(result["coordinator_kernel"]["reason"])
+        # The process-start host snapshot is 1; the phase bracket's are 2 and 3.
+        self.assertLess(events.index(("read", 1)),
+                        events.index(("host-start", 2)))
+        self.assertLess(events.index(("threads", 1)),
+                        events.index(("host-start", 2)))
+        self.assertLess(events.index(("read", 2)),
+                        events.index(("host-start", 3)))
+        self.assertLess(events.index(("threads", 2)),
+                        events.index(("host-start", 3)))
+        self.assertLess(events.index(("host-end", 2)),
+                        events.index(("host-start", 3)))
 
     def test_brackets_device_counters_and_keeps_whole_process_fields(self):
         for backend, hosts in (("thdb", [-1]), ("dist", [0])):
@@ -1659,6 +1787,67 @@ class PerPhaseReadCounterTest(unittest.TestCase):
         self.assertEqual(raw["leased_write_ns"], 5000)
         self.assertEqual(raw["leased_write_samples"], 4)
 
+    def test_parse_raw_reads_inline_reap_counters(self):
+        raw = paper_campaign._parse_raw(
+            "[1] RAW phase=mixed ops=10 elapsed_ns=1000000 keys=10 "
+            "live_inline_reap_contentions=11 live_inline_reap_handoffs=3\n")
+        self.assertEqual(raw["live_inline_reap_contentions"], 11)
+        self.assertEqual(raw["live_inline_reap_handoffs"], 3)
+
+    def test_coordinator_kernel_snapshot_parses_and_brackets_deltas(self):
+        softirqs = (
+            "          CPU0       CPU1\n"
+            "TIMER:        1          2\n"
+            "BLOCK:       10         20\n"
+            "NET_RX:      30         40\n"
+            "TASKLET:      5          7\n")
+        self.assertEqual(
+            paper_campaign._parse_softirqs(softirqs),
+            {"softirq_block": 30, "softirq_net_rx": 70,
+             "softirq_tasklet": 12})
+        interrupts = (
+            "           CPU0       CPU1\n"
+            " 128:  1  2  IR-PCI-MSIX-0000:3b:00.0  0-edge  irdma0-AEQ\n"
+            " 129:  3  4  IR-PCI-MSIX-0000:3b:00.0  1-edge  irdma0-CEQ0\n"
+            " 130:  5  6  IR-PCI-MSIX-0000:3b:00.0  2-edge  irdma0-AEQCEQ1\n"
+            " 131:  9  9  IR-PCI-MSIX-0000:3b:00.0  3-edge  ice-ceq0\n"
+            " 132:  7  8  IR-PCI-MSIX-0000:3b:00.0  4-edge  irdma-0000:3b:00.0-CEQ-0\n"
+            " 133:  2  1  IR-PCI-MSIX-0000:3b:00.0  5-edge  irdma-0000:3b:00.0-AEQCEQ-0\n"
+            " 134:  4  3  IR-PCI-MSIX-0000:3b:00.0  6-edge  CEQ\n")
+        self.assertEqual(paper_campaign._parse_rdma_interrupts(interrupts), 43)
+        stat = (
+            "cpu  100 5 20 1000 0 3 7 0 0 0\n"
+            "cpu0 50 2 10 500 0 1 3 0 0 0\n")
+        self.assertEqual(
+            paper_campaign._parse_proc_stat_cpu(stat),
+            {"user": 100, "nice": 5, "system": 20, "idle": 1000,
+             "iowait": 0, "irq": 3, "softirq": 7})
+        before = {
+            "softirqs": {"softirq_net_rx": 70, "softirq_block": 30,
+                         "softirq_tasklet": 12},
+            "rdma_interrupts": 10,
+            "cpu_ticks": {"user": 100, "system": 20, "softirq": 7}}
+        after = {
+            "softirqs": {"softirq_net_rx": 140, "softirq_block": 34,
+                         "softirq_tasklet": 16},
+            "rdma_interrupts": 40,
+            "cpu_ticks": {"user": 150, "system": 30, "softirq": 17}}
+        deltas, info = paper_campaign._coordinator_kernel_deltas(
+            before, after, 100)
+        self.assertIsNone(info["reason"])
+        self.assertEqual(deltas["softirq_net_rx"], 70)
+        self.assertEqual(deltas["softirq_block"], 4)
+        self.assertEqual(deltas["softirq_tasklet"], 4)
+        self.assertEqual(deltas["rdma_interrupts"], 30)
+        self.assertEqual(deltas["system_cpu_user_ns"], 500_000_000)
+        self.assertEqual(deltas["system_cpu_sys_ns"], 100_000_000)
+        self.assertEqual(deltas["system_cpu_softirq_ns"], 100_000_000)
+        missing, info = paper_campaign._coordinator_kernel_deltas(
+            None, after, 100)
+        self.assertTrue(all(value is None for value in missing.values()))
+        self.assertEqual(info["reason"],
+                         "coordinator kernel snapshots unavailable")
+
     def test_scrape_read_counters_and_deltas_use_live_metric_names(self):
         body = "\n".join([
             "tidehunter_nvmeof_live_grant_hits_total 10",
@@ -1740,6 +1929,13 @@ class PerPhaseReadCounterTest(unittest.TestCase):
             "read_inline_fallback_credit": 0,
             "read_inline_fallback_paused": 0,
             "read_inline_fallback_coalesced": 0,
+            "live_inline_reap_contentions": 13,
+            "live_inline_reap_handoffs": 4,
+            "softirq_net_rx": 70, "softirq_block": 4, "softirq_tasklet": 4,
+            "rdma_interrupts": 30,
+            "system_cpu_user_ns": 500_000_000,
+            "system_cpu_sys_ns": 100_000_000,
+            "system_cpu_softirq_ns": 100_000_000,
         }
         row = paper_campaign._paper_phase_rows(
             {"fill": {}, "phases": [phase]},
@@ -1756,11 +1952,21 @@ class PerPhaseReadCounterTest(unittest.TestCase):
         self.assertEqual(row["leased_write_samples"], 8)
         self.assertEqual(row["read_inline_fallback_grant"], 2)
         self.assertEqual(row["read_inline_fallbacks"], 6)
+        self.assertEqual(row["live_inline_reap_contentions"], 13)
+        self.assertEqual(row["live_inline_reap_handoffs"], 4)
+        self.assertEqual(row["softirq_net_rx"], 70)
+        self.assertEqual(row["rdma_interrupts"], 30)
+        self.assertEqual(row["system_cpu_softirq_ns"], 100_000_000)
         for column in ("grant_hits", "grant_misses", "grant_evictions",
                        "write_inline_fallbacks", "lane_cpu_share",
                        "submit_samples", "leased_packed_page_deferrals",
                        "read_inline_fallbacks", "read_inline_fallback_grant",
-                       "leased_write_ns", "leased_write_samples"):
+                       "leased_write_ns", "leased_write_samples",
+                       "live_inline_reap_contentions",
+                       "live_inline_reap_handoffs", "softirq_net_rx",
+                       "softirq_block", "softirq_tasklet", "rdma_interrupts",
+                       "system_cpu_user_ns", "system_cpu_sys_ns",
+                       "system_cpu_softirq_ns"):
             self.assertIn(column, paper_campaign.PARALLEL_REPORT_COLUMNS)
 
     def test_device_workloads_add_post_read_and_fresh_batched_option(self):
