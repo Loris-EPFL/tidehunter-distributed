@@ -60,6 +60,49 @@ class SuiRestoreParsingTest(unittest.TestCase):
         self.assertTrue(state["control_rebuild_done"])
         self.assertTrue(state["shutdown_wait_done"])
 
+    def test_adapter_metrics_parse_totals_and_namespaces(self):
+        text = (
+            "# HELP tidehunter_adapter cumulative adapter counters\n"
+            'tidehunter_adapter{namespace="live/checkpoints",stat="iterator_total_ns"} 123\n'
+            'tidehunter_adapter{namespace="live/checkpoints",stat="iterator_fetch_ns"} 45\n'
+            'tidehunter_adapter{namespace="live/store/perpetual",stat="iterator_total_ns"} 7\n'
+            'tidehunter_adapter{namespace="live/store/perpetual",stat="cache_hits"} 4\n'
+            'tidehunter_adapter{namespace="live/store/perpetual",stat="local_sample_available"} 1\n'
+            "some_other_metric 9\n"
+        )
+        parsed = sui._parse_adapter_metrics(text)
+        self.assertEqual(parsed["totals"]["iterator_total_ns"], 130)
+        self.assertEqual(parsed["totals"]["iterator_fetch_ns"], 45)
+        self.assertEqual(parsed["totals"]["cache_hits"], 4)
+        self.assertEqual(parsed["namespaces"]["live/checkpoints"]["iterator_total_ns"], 123)
+        self.assertEqual(parsed["namespaces"]["live/store/perpetual"]["iterator_total_ns"], 7)
+        self.assertIsNone(sui._parse_adapter_metrics("no adapter metrics\n"))
+        self.assertIsNone(sui._scrape_adapter_metrics(0, timeout=0.1))
+
+    def test_phase_verify_progress_and_throughput_guard(self):
+        verify = {}
+        start = sui._parse_restore_line("PHASE_MAIN strict_verify_start", 0.0)
+        begin = sui._parse_restore_line("PHASE_VERIFY start shards=32 threads=16", 0.0)
+        progress = sui._parse_restore_line(
+            "PHASE_VERIFY shard=0 objects=1000 elapsed_s=1.0", 0.0)
+        done = sui._parse_restore_line("PHASE_VERIFY done objects=1000 elapsed_s=2.0", 0.0)
+        self.assertEqual(start["name"], "PHASE_MAIN:strict_verify_start")
+        self.assertEqual(begin["name"], "PHASE_VERIFY:start")
+        self.assertEqual(progress["name"], "PHASE_VERIFY:progress")
+        self.assertEqual(done["name"], "PHASE_VERIFY:done")
+        for event, now in ((start, 0.0), (begin, 0.0), (progress, 10.0)):
+            sui._verify_progress_event(event, verify, now)
+        slow = sui._strict_verify_snapshot(verify, 1_000_000, 600.0)
+        self.assertTrue(slow["triggered"])
+        self.assertIn("projected strict verification", slow["reason"])
+        self.assertEqual(slow["objects"], 1000)
+        fast = {}
+        for event, now in ((start, 0.0), (begin, 0.0), (progress, 1.0)):
+            sui._verify_progress_event(event, fast, now)
+        self.assertFalse(sui._strict_verify_snapshot(fast, 1000, 600.0)["triggered"])
+        sui._verify_progress_event(done, fast, 601.0)
+        self.assertFalse(sui._strict_verify_snapshot(fast, 1000, 700.0)["triggered"])
+
     def test_sha256sums_validation_and_traversal_refusal(self):
         entries = sui._parse_sha256sums("a" * 64 + "  checkpoint/1\n" + "b" * 64 + "  snapshot/2\n")
         self.assertEqual(entries, [("checkpoint/1", "a" * 64), ("snapshot/2", "b" * 64)])
@@ -72,6 +115,111 @@ class SuiRestoreParsingTest(unittest.TestCase):
 
 
 class SuiRestoreSchemaAndInputTest(unittest.TestCase):
+    def test_restore_command_parallel_flags_and_native_mode(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            package_root = root / "package"
+            source = package_root / "source"
+            source.mkdir(parents=True)
+            binary = package_root / "runtime/bin/sui-tool"
+            binary.parent.mkdir(parents=True)
+            binary.write_bytes(b"sui-tool")
+            binary.chmod(0o755)
+            native_binary = package_root / "runtime/bin/sui-tool-native"
+            native_binary.write_bytes(b"sui-tool-native")
+            native_binary.chmod(0o755)
+            input_root = root / "input"
+            restore_root = root / "restore"
+            deploy_root = root / "deploy"
+            for path in (input_root, restore_root, deploy_root):
+                path.mkdir()
+            digest = sui._digest(binary)
+            native_digest = sui._digest(native_binary)
+            base_job = {
+                "selection": sui.SELECTION, "backend": "tidehunter_nvme_rdma",
+                "epoch": 1287, "network": "mainnet", "verify": "strict",
+                "num_verify_threads": 16, "num_parallel_ingest": 8,
+                "sui_tool_sha256": digest, "metrics_port": 19189,
+            }
+            config = {"repository_root": str(source)}
+            tool, argv, env = sui._restore_command(
+                config, base_job, deploy_root, input_root, restore_root)
+            self.assertEqual(tool, binary)
+            self.assertIn("--num-verify-threads", argv)
+            self.assertEqual(argv[argv.index("--num-verify-threads") + 1], "16")
+            self.assertIn("--num-parallel-ingest", argv)
+            self.assertEqual(argv[argv.index("--num-parallel-ingest") + 1], "8")
+            self.assertEqual(env["SUI_SHARDED_WAL_CONFIG"],
+                             str(deploy_root / "config.json"))
+            native_job = {**base_job, "selection": sui.NATIVE_SELECTION,
+                          "backend": "native", "case_kind": "sui_restore",
+                          "sui_tool_sha256": native_digest}
+            sui._job_validate({**native_job, "case_id": "x", "input_uri": "file:///x",
+                               "databases": ["a", "b", "c", "d"], "epoch": 1287,
+                               "network": "mainnet"})
+            tool_native, argv_native, env_native = sui._restore_command(
+                config, native_job, None, input_root, restore_root)
+            self.assertEqual(tool_native, native_binary)
+            self.assertIn("--num-verify-threads", argv_native)
+            self.assertIn("--num-parallel-ingest", argv_native)
+            self.assertNotIn("SUI_SHARDED_WAL_CONFIG", env_native)
+            self.assertEqual(env_native["SUI_SHARDED_WAL_ROOT"], str(restore_root))
+            native_binary.unlink()
+            with self.assertRaisesRegex(FileNotFoundError, "sui-tool-native"):
+                sui._restore_command(config, native_job, None, input_root, restore_root)
+            with self.assertRaisesRegex(ValueError, "native backend"):
+                sui._job_validate({"case_kind": "sui_restore", "selection": sui.NATIVE_SELECTION,
+                                   "backend": "tidehunter_nvme_rdma", "case_id": "x",
+                                   "input_uri": "file:///x", "databases": ["a", "b", "c", "d"],
+                                   "epoch": 1287, "network": "mainnet",
+                                   "num_verify_threads": 16, "num_parallel_ingest": 8,
+                                   "sui_tool_sha256": "a" * 64})
+            with self.assertRaisesRegex(ValueError, "positive num_parallel_ingest"):
+                sui._job_validate({"case_kind": "sui_restore", "selection": sui.NATIVE_SELECTION,
+                                   "backend": "native", "case_id": "x", "input_uri": "file:///x",
+                                   "databases": ["a", "b", "c", "d"], "epoch": 1287,
+                                   "network": "mainnet", "num_verify_threads": 16,
+                                   "sui_tool_sha256": "a" * 64})
+            missing_digest = dict(native_job)
+            missing_digest.pop("sui_tool_sha256")
+            missing_digest.update(case_id="x", input_uri="file:///x",
+                                  databases=["a", "b", "c", "d"], epoch=1287, network="mainnet")
+            with self.assertRaisesRegex(ValueError, "sui_tool_sha256"):
+                sui._job_validate(missing_digest)
+
+    def test_throughput_guard_stops_process_cleanly(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            workspace = root / "workspace"
+            workspace.mkdir()
+            for name in ("deploy", "input", "restore"):
+                (root / name).mkdir()
+            phase_state, receipt = {}, {}
+            stop_event = threading.Event()
+            watchdog_event = threading.Event()
+            watchdog_reason = []
+            monitor = types.SimpleNamespace(sui_pid=None, sample_interval=5, samples=[])
+            command = [
+                sys.executable, "-c",
+                "import time\n"
+                "print('PHASE_MAIN strict_verify_start', flush=True)\n"
+                "print('PHASE_VERIFY start shards=32 threads=16', flush=True)\n"
+                "time.sleep(60)\n",
+            ]
+            job = {"expected_objects": 1000}
+            with mock.patch.object(sui, "_restore_command",
+                                   return_value=("python", command, {})), \
+                 mock.patch.object(sui, "STRICT_VERIFY_GUARD_SECONDS", 0.2):
+                rc, _, events, _ = sui._run_restore_process(
+                    types.SimpleNamespace(config={}), job, workspace,
+                    root / "deploy", root / "input", root / "restore",
+                    phase_state, stop_event, watchdog_event, watchdog_reason,
+                    receipt, time.monotonic() + 30, monitor, events=[])
+            self.assertNotEqual(rc, 0)
+            self.assertTrue(receipt["restore"]["strict_verify"]["guard"]["triggered"])
+            self.assertTrue(phase_state["strict_verify_guard_triggered"])
+            self.assertTrue(any(event["name"] == "PHASE_VERIFY:start" for event in events))
+
     def _schema_dir(self, root):
         for index, name in enumerate(("live/store/perpetual", "live/checkpoints",
                                       "live/store/epoch_1287", "live/store/epoch_1288")):
@@ -226,6 +374,77 @@ class SuiRestoreSchemaAndInputTest(unittest.TestCase):
             self.assertTrue(any(event.get("name") == "PHASE_READER:accumulation_done"
                                 for event in events))
             self.assertEqual(receipt["restore"]["events"], events)
+
+    def test_native_run_case_skips_deploy_and_owner_control(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            data_root = root / "data"
+            data_root.mkdir()
+            config = {
+                "repository_root": str(root / "package/source"),
+                "fleet": {"nodes": [], "data_root": str(data_root)},
+                "spec": {"selection": sui.NATIVE_SELECTION},
+            }
+            controller = types.SimpleNamespace(
+                root=root, config=config, guard=lambda: None,
+                remaining=lambda: 3600, persist=lambda name, value: None,
+                request=mock.Mock(side_effect=AssertionError("native path contacted an owner")))
+            job = {
+                "case_kind": "sui_restore", "selection": sui.NATIVE_SELECTION,
+                "backend": "native", "case_id": "SUIRN-native-test", "epoch": 1287,
+                "network": "mainnet", "input_uri": "file:///input",
+                "databases": ["live/store/perpetual", "live/checkpoints",
+                              "live/store/epoch_1287", "live/store/epoch_1288"],
+                "num_verify_threads": 16, "num_parallel_ingest": 8,
+                "sui_tool_sha256": "a" * 64,
+            }
+            restore_calls = []
+            kernel_calls = []
+
+            def fake_copy(job, workspace, clients, phase_state, deadline, stop_event):
+                input_root = workspace / "input"
+                input_root.mkdir(parents=True, exist_ok=True)
+                return input_root, 1, 10
+
+            def fake_restore(*args, **kwargs):
+                restore_calls.append((args, kwargs))
+                receipt = args[10]
+                receipt["restore"] = {"strict_verify": {"guard": {"triggered": False}},
+                                      "timed_out": False, "watchdog_triggered": False}
+                monitor = args[12]
+                return 0, monitor, [], {
+                    "strict_verify_banner": True, "restore_banner": True,
+                    "strict_verify_done": True, "object_ingest_done": True,
+                    "accumulation_done": True, "backfill_complete": True}
+
+            def fake_kernel(controller, case_id, hosts):
+                kernel_calls.append(list(hosts))
+                return {-1: {"counts": {"Bad page": 0, "BUG:": 0, "Oops": 0,
+                                        "general protection": 0}}}
+
+            class FakeMonitor:
+                sample_interval = 60
+                samples = []
+
+                def start(self):
+                    pass
+
+                def stop(self):
+                    pass
+
+            api = types.SimpleNamespace(SafetyError=Exception, InfrastructureError=Exception)
+            with mock.patch.object(sui, "_copy_input", side_effect=fake_copy), \
+                 mock.patch.object(sui, "_run_restore_process", side_effect=fake_restore), \
+                 mock.patch.object(sui, "_kernel_summary", side_effect=fake_kernel), \
+                 mock.patch.object(sui, "_RestoreMonitor", return_value=FakeMonitor()):
+                receipt = sui.run_case(controller, job, api)
+            self.assertEqual(receipt["status"], "completed")
+            self.assertTrue(receipt["native_restore"])
+            self.assertNotIn("deploy", receipt)
+            self.assertNotIn("owners", receipt)
+            self.assertIsNone(restore_calls[0][0][3])
+            self.assertEqual(kernel_calls, [[-1], [-1]])
+            controller.request.assert_not_called()
 
     def test_input_check_rejects_missing_end_of_epoch_checkpoint_before_copy(self):
         with tempfile.TemporaryDirectory() as temp:

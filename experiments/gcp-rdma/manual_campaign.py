@@ -1456,7 +1456,7 @@ def dry_run(spec=None, *, machine='z4m-highmem-16'):
     if (isinstance(submitted, dict)
             and isinstance(submitted.get('selection'), str)
             and (submitted['selection'].startswith('fair_nextfleet_')
-                 or submitted['selection'] == 'fair_sui_restore')):
+                 or submitted['selection'].startswith('fair_sui_restore'))):
         import next_fleet_campaign
         return next_fleet_campaign.dry_run(submitted)
     if (isinstance(submitted, dict)
@@ -1692,9 +1692,20 @@ def _admit_package(package_dir, revision, spec):
     if (workflow_input.cloud_campaign.requires_paper_client(spec.get('selection'))
             and 'runtime/bin/paper-benchmark' not in manifest.get('files', {})):
         raise ValueError('paper windows require sealed runtime/bin/paper-benchmark')
-    if (spec.get('selection') == 'fair_sui_restore'
-            and 'runtime/bin/sui-tool' not in manifest.get('files', {})):
-        raise ValueError('Sui restore window requires sealed runtime/bin/sui-tool')
+    restore_selection = (isinstance(spec.get('selection'), str)
+                         and spec['selection'].startswith('fair_sui_restore'))
+    if restore_selection:
+        required_tool = ('runtime/bin/sui-tool-native'
+                         if spec['selection'] == 'fair_sui_restore_native'
+                         else 'runtime/bin/sui-tool')
+        if required_tool not in manifest.get('files', {}):
+            raise ValueError('Sui restore window requires sealed ' + required_tool)
+    package_engine = package.check_sui_tool_engine_metadata(manifest)
+    if package_engine is not None:
+        if receipt.get('sui_tool_engine') != package_engine:
+            raise ValueError('Sui restore package receipt engine metadata differs from manifest')
+    elif restore_selection:
+        raise ValueError('Sui restore package lacks recorded sui_tool_engine metadata')
     if focused and expected_profile != 'focused_valkey' and (
             'valkey-rdma' in manifest.get('features', [])
             or any(name.startswith('runtime/bin/valkey-') or name == 'runtime/valkey-rdma.json'

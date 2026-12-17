@@ -137,6 +137,135 @@ def dump(path, value):
     path.write_bytes(encode(value))
 
 
+_ENGINE_CHECKOUT_RE = re.compile(rb"tidehunter-distributed-[0-9a-f]+/([0-9a-f]{7,40})/")
+ENGINE_COMPILED_PATHS = (
+    "Cargo.toml",
+    "Cargo.lock",
+    "tidehunter",
+    "tidehunter-fabric",
+    "tidehunter-sync-core",
+    "third-party/minibytes",
+)
+
+
+def embedded_tidehunter_revision(path):
+    """Read the TideHunter git revision embedded by Cargo in a Sui tool binary."""
+    path = Path(path)
+    regular(path)
+    revisions = set()
+    overlap = b""
+    with path.open("rb") as stream:
+        while True:
+            chunk = stream.read(8 * 1024 * 1024)
+            if not chunk:
+                break
+            data = overlap + chunk
+            revisions.update(match.group(1).decode("ascii")
+                             for match in _ENGINE_CHECKOUT_RE.finditer(data))
+            overlap = data[-256:]
+    if not revisions:
+        raise ValueError("sui-tool binary lacks an embedded TideHunter engine revision")
+    if len(revisions) != 1:
+        raise ValueError(
+            "sui-tool binary embeds multiple TideHunter engine revisions: "
+            + ", ".join(sorted(revisions)))
+    return revisions.pop()
+
+
+def _engine_code_identity(repo, revision):
+    repo = Path(repo).resolve(strict=True)
+    try:
+        commit = command(["git", "rev-parse", "--verify", f"{revision}^{{commit}}"], cwd=repo)
+    except (OSError, subprocess.CalledProcessError) as exc:
+        raise ValueError(f"cannot resolve engine revision {revision}") from exc
+    if not re.fullmatch(r"[0-9a-f]{40}", commit):
+        raise ValueError(f"engine revision {revision} did not resolve to one commit")
+    paths = {}
+    for path in ENGINE_COMPILED_PATHS:
+        try:
+            paths[path] = command(
+                ["git", "rev-parse", "--verify", f"{commit}:{path}"], cwd=repo)
+        except (OSError, subprocess.CalledProcessError) as exc:
+            raise ValueError(f"engine revision {commit[:7]} lacks {path}") from exc
+    tree_sha256 = hashlib.sha256(json.dumps(
+        paths, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+    return commit, paths, tree_sha256
+
+
+def admit_sui_tool_engines(tools, revision, repo):
+    """Admit one or more named Sui tools and report their shared engine identity."""
+    admitted = {}
+    for name in sorted(tools):
+        admitted[name] = admit_sui_tool_engine(Path(tools[name]), revision, repo)
+    if not admitted:
+        return None
+    primary = dict(next(iter(admitted.values())))
+    primary["tools"] = admitted
+    return primary
+
+
+def check_sui_tool_engine_metadata(manifest):
+    """Require every staged Sui restore tool to be bound to recorded engine metadata."""
+    files = manifest.get("files") or {}
+    present = [name for name in ("runtime/bin/sui-tool", "runtime/bin/sui-tool-native")
+               if name in files]
+    if not present:
+        return None
+    engine = manifest.get("sui_tool_engine")
+    if not isinstance(engine, dict):
+        raise ValueError("Sui restore package lacks recorded sui_tool_engine metadata")
+    required = {"embedded_revision", "embedded_commit", "package_revision",
+                "tree_sha256", "paths", "sha256"}
+    if (not required <= set(engine) or not isinstance(engine.get("paths"), dict)
+            or engine.get("package_revision") != manifest.get("revision")):
+        raise ValueError("Sui restore package engine metadata is incomplete or mismatched")
+    tool_meta = engine.get("tools")
+    if tool_meta is None and len(present) == 1:
+        tool_meta = {present[0].rsplit("/", 1)[-1]: engine}
+    if (not isinstance(tool_meta, dict)
+            or set(tool_meta) != {name.rsplit("/", 1)[-1] for name in present}):
+        raise ValueError("Sui restore package engine metadata does not cover its staged tools")
+    for tool in present:
+        meta = tool_meta[tool.rsplit("/", 1)[-1]]
+        if (not isinstance(meta, dict) or not required <= set(meta)
+                or not isinstance(meta.get("paths"), dict)
+                or meta.get("package_revision") != manifest.get("revision")):
+            raise ValueError(f"Sui restore {tool} engine metadata is incomplete or mismatched")
+        if meta.get("sha256") != files[tool].get("sha256"):
+            raise ValueError(f"Sui restore {tool} digest does not match engine metadata")
+        if meta.get("tree_sha256") != engine.get("tree_sha256") or meta.get("paths") != engine.get("paths"):
+            raise ValueError(f"Sui restore {tool} engine identity differs from the package engine identity")
+    if len(present) == 1 and engine.get("sha256") != files[present[0]].get("sha256"):
+        raise ValueError("Sui restore package engine metadata digest mismatch")
+    return engine
+
+
+def admit_sui_tool_engine(path, revision, repo):
+    """Admit the Sui tool when its embedded engine code matches the package revision.
+
+    The tool may have been built from an earlier engine commit (for example a
+    harness-only commit after the Sui build); compare the compiled engine paths
+    at both revisions instead of requiring equal commit ids.
+    """
+    if not isinstance(revision, str) or not re.fullmatch(r"[0-9a-f]{40}", revision):
+        raise ValueError("package revision must be a full lowercase commit")
+    embedded = embedded_tidehunter_revision(path)
+    embedded_commit, embedded_paths, _ = _engine_code_identity(repo, embedded)
+    package_commit, package_paths, package_sha = _engine_code_identity(repo, revision)
+    if embedded_paths != package_paths:
+        changed = ", ".join(path for path in ENGINE_COMPILED_PATHS
+                            if embedded_paths[path] != package_paths[path])
+        raise ValueError(
+            f"sui-tool embedded TideHunter engine {embedded_commit[:7]} differs from "
+            f"package revision {package_commit[:7]} on: {changed}")
+    return {"embedded_revision": embedded,
+            "embedded_commit": embedded_commit,
+            "package_revision": package_commit,
+            "tree_sha256": package_sha,
+            "sha256": identity(path)["sha256"],
+            "paths": package_paths}
+
+
 def identity(path):
     regular(path)
     sha, blake = hashlib.sha256(), hashlib.blake2b()
@@ -794,7 +923,8 @@ def _stage_case_binaries(output, packages, seals):
 
 
 def stage(repo, snapshot_dir, build_dir, fdb_prefix, output, valkey_source=None, spdk_prefix=None, nvmet_fix_prefix=None,
-          *, focused=False, focused_valkey=False, case_packages=None, case_binaries=None, sui_tool=None):
+          *, focused=False, focused_valkey=False, case_packages=None, case_binaries=None, sui_tool=None,
+          sui_tool_native=None):
     source, receipt = admit_build(snapshot_dir, build_dir, fdb_prefix, valkey_source,
                                   focused=focused, focused_valkey=focused_valkey)
     profile = "focused_valkey" if focused_valkey else "focused"
@@ -817,12 +947,19 @@ def stage(repo, snapshot_dir, build_dir, fdb_prefix, output, valkey_source=None,
     if receipt.get("paper_client") is not None:
         shutil.copyfile(build_dir / "paper-benchmark", output / "runtime/bin/paper-benchmark")
         (output / "runtime/bin/paper-benchmark").chmod(0o755)
+    sui_tool_paths = {}
     if sui_tool is not None:
-        original = Path(sui_tool)
+        sui_tool_paths["sui-tool"] = Path(sui_tool)
+    if sui_tool_native is not None:
+        sui_tool_paths["sui-tool-native"] = Path(sui_tool_native)
+    sui_tool_engine = None
+    for name, original in sorted(sui_tool_paths.items()):
         regular(original)
-        target = output / "runtime/bin/sui-tool"
+        target = output / "runtime/bin" / name
         shutil.copyfile(original, target)
         target.chmod(0o755)
+    if sui_tool_paths:
+        sui_tool_engine = admit_sui_tool_engines(sui_tool_paths, source["revision"], repo)
     if not focused:
         shutil.copyfile(fdb_prefix / "lib/libfdb_c.so", output / "runtime/lib/libfdb_c.so")
         dump(output / "runtime/fdb-client.json", receipt["fdb"])
@@ -868,6 +1005,8 @@ def stage(repo, snapshot_dir, build_dir, fdb_prefix, output, valkey_source=None,
                 "files": {name: identity(path) for name, path in sorted(files.items())}}
     if focused:
         manifest["build_profile"] = profile
+    if sui_tool_engine is not None:
+        manifest["sui_tool_engine"] = sui_tool_engine
     if case_binaries is not None:
         manifest["case_binaries"] = case_binaries
         _case_binary_inventory(output, manifest, case_binaries)
@@ -938,6 +1077,7 @@ def verify_directory(directory, runtime=False, provider="aws"):
     nvmet_fix = admit_nvmet_assets(directory, files, manifest.get("nvmet_fix"))
     if any(manifest.get(key) != source[key] for key in ("revision", "branch", "dirty")):
         raise ValueError("runtime source revision/branch/dirty metadata differs")
+    check_sui_tool_engine_metadata(manifest)
     build_receipt = json.loads((directory / "build.json").read_text())
     binary = directory / "runtime/bin/kv-research"
     library = directory / "runtime/lib/libfdb_c.so"
@@ -1104,6 +1244,8 @@ def main():
     pack.add_argument("--nvmet-fix-prefix", type=Path)
     pack.add_argument("--sui-tool", type=Path,
                       help="seal the Sui fork mainnet restore binary as runtime/bin/sui-tool")
+    pack.add_argument("--sui-tool-native", type=Path,
+                      help="seal the native single-host Sui restore binary as runtime/bin/sui-tool-native")
     verify = sub.add_parser("verify")
     choice = verify.add_mutually_exclusive_group(required=True)
     choice.add_argument("--directory", type=Path)
@@ -1127,7 +1269,7 @@ def main():
         result = stage(args.repo, args.snapshot, args.build, args.fdb_prefix, args.output,
                        args.valkey_source, args.spdk_prefix, args.nvmet_fix_prefix,
                        focused=args.focused, focused_valkey=args.focused_valkey,
-                       sui_tool=args.sui_tool)
+                       sui_tool=args.sui_tool, sui_tool_native=args.sui_tool_native)
         result = {k: v for k, v in result.items() if k != "files"}
     else:
         if args.archive:

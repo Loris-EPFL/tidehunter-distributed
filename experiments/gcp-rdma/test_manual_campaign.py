@@ -546,6 +546,73 @@ class ManualCampaignTest(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, 'archive differs'):
                     manual._admit_package(tmp, revision, manual.REVIEWED_SPEC)
 
+    def test_sui_package_admission_requires_native_tool_and_engine_binding(self):
+        revision = 'a' * 40
+        verified = {'source_sha256': 'b' * 64, 'binary_sha256': 'c' * 64,
+                    'binary_blake2b512': 'd' * 128, 'manifest_sha256': 'e' * 64, 'abi': {}}
+        proof = {'engine_sha': revision, 'binary_sha256': verified['binary_sha256'],
+                 'binary_blake2b512': verified['binary_blake2b512']}
+        source = {'dirty': False}
+        tool_digest = '1' * 64
+        meta = {'embedded_revision': 'cec86c8', 'embedded_commit': '2' * 40,
+                'package_revision': revision, 'tree_sha256': '3' * 64,
+                'sha256': tool_digest, 'paths': {'tidehunter': '4' * 40}}
+        engine = {**meta, 'tools': {'sui-tool-native': meta}}
+        files = ('source/experiments/kv-comparison/nvme_campaign_owner.py',
+                 'runtime/bin/kv-research', 'runtime/bin/valkey-server',
+                 'runtime/bin/valkey-cli', 'runtime/bin/valkey-benchmark',
+                 'runtime/valkey-rdma.json', 'runtime/bin/sui-tool-native')
+        spec = {'selection': 'fair_sui_restore_native', 'mode': 'standard',
+                'backends': ['native'], 'owner_hosts': 0}
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / 'package'
+            root.mkdir()
+            (root / 'bundle.tar.gz').write_bytes(b'archive')
+            manifest = {'revision': revision,
+                        'features': ['valkey-rdma', 'tikv', 'cassandra',
+                                     'foundationdb', 'garnet', 'kvrocks'],
+                        'files': {name: {} for name in files},
+                        'sui_tool_engine': engine}
+            manifest['files']['runtime/bin/sui-tool-native'] = {'sha256': tool_digest}
+            receipt = {**verified, 'source_revision': revision, 'qualification': proof,
+                       'sha256': hashlib.sha256(b'archive').hexdigest(),
+                       'sui_tool_engine': engine}
+            (root / 'manifest.json').write_text(json.dumps(manifest))
+            (Path(tmp) / 'package-receipt.json').write_text(json.dumps(receipt))
+            package = manual.prepare.cloud_package
+
+            def admit():
+                with patch.object(package, 'verify_directory', return_value=verified), \
+                     patch.object(package, 'admit_source', return_value=source), \
+                     patch.object(package, 'verify_archive', return_value=verified), \
+                     patch.object(manual, '_check_snapshot'), \
+                     patch.object(manual.prepare.ci_prepare, 'admit_qualification'):
+                    return manual._admit_package(tmp, revision, spec)
+
+            self.assertEqual(admit()[0]['sui_tool_engine'], engine)
+            missing_tool = json.loads(json.dumps(manifest))
+            missing_tool['files'].pop('runtime/bin/sui-tool-native')
+            (root / 'manifest.json').write_text(json.dumps(missing_tool))
+            with self.assertRaisesRegex(ValueError, 'requires sealed runtime/bin/sui-tool-native'):
+                admit()
+            no_engine = json.loads(json.dumps(manifest))
+            no_engine.pop('sui_tool_engine')
+            (root / 'manifest.json').write_text(json.dumps(no_engine))
+            with self.assertRaisesRegex(ValueError, 'lacks recorded sui_tool_engine'):
+                admit()
+            (root / 'manifest.json').write_text(json.dumps(manifest))
+            wrong_receipt = dict(receipt, sui_tool_engine=dict(
+                engine, tree_sha256='5' * 64))
+            (Path(tmp) / 'package-receipt.json').write_text(json.dumps(wrong_receipt))
+            with self.assertRaisesRegex(ValueError, 'receipt engine metadata differs'):
+                admit()
+            (Path(tmp) / 'package-receipt.json').write_text(json.dumps(receipt))
+            wrong_digest = json.loads(json.dumps(manifest))
+            wrong_digest['files']['runtime/bin/sui-tool-native'] = {'sha256': '6' * 64}
+            (root / 'manifest.json').write_text(json.dumps(wrong_digest))
+            with self.assertRaisesRegex(ValueError, 'digest does not match engine metadata'):
+                admit()
+
     def test_child_phase_is_durable_with_nonce_and_no_retry(self):
         store, state = Store(), parent()
         with tempfile.TemporaryDirectory() as tmp:

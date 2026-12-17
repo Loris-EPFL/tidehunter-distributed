@@ -299,7 +299,7 @@ PROFILES = {
         "name": "sui-restore",
         "launchable": True,
         "repeats": 1,
-        "owners": (5,),
+        "owners": (0, 5),
         "builder": "sui-restore",
         "selection_prefix": "fair_sui_restore",
         "windows": {"default": None},
@@ -2866,19 +2866,37 @@ def estimated_cents(window, campaign):
                         window["hosts"], campaign)
 
 
-def fair_budget_document(value=None):
-    """The fair campaign cap as a budget document (`campaign` block)."""
+def fair_budget_document(value=None, *, selection=None):
+    """The fair campaign cap as a budget document (`campaign` block).
+
+    A reviewed selection may carry its own cap and stop under
+    `selection_caps`; W1 and W3 keep the USD 900 stop while the W2 and W2N
+    restore selections are gated at USD 1000.
+    """
     import gcp_budget
     document = gcp_budget.load() if value is None else value
     fair = document.get("fair")
     if not isinstance(fair, dict):
         raise ValueError("budget.json carries no fair campaign block")
     gcp_budget._campaign({"campaign": fair})
-    if (type(fair.get("watch_stop_usd")) not in (int, float)
-            or fair["watch_stop_usd"] < 0
-            or fair["watch_stop_usd"] > fair["cap_usd"]):
+    campaign = dict(fair)
+    overrides = fair.get("selection_caps")
+    if overrides is not None:
+        if not isinstance(overrides, dict):
+            raise ValueError("fair selection caps must be an object")
+        for name, override in overrides.items():
+            if (not isinstance(name, str) or not name or not isinstance(override, dict)
+                    or set(override) != {"cap_usd", "watch_stop_usd"}):
+                raise ValueError("fair selection cap must name cap_usd and watch_stop_usd")
+            gcp_budget._campaign({"campaign": {**fair, **override}})
+        if selection in overrides:
+            campaign.update(overrides[selection])
+            gcp_budget._campaign({"campaign": campaign})
+    if (type(campaign.get("watch_stop_usd")) not in (int, float)
+            or campaign["watch_stop_usd"] < 0
+            or campaign["watch_stop_usd"] > campaign["cap_usd"]):
         raise ValueError("fair watch stop must be a USD amount inside the cap")
-    return {"campaign": fair}
+    return {"campaign": campaign}
 
 
 def _job_digest(job):
@@ -2945,7 +2963,8 @@ def admit_window_budget(spec, skip_case_ids=(), budget_value=None, watch_stop_us
         raise ValueError("a fair window requires its own budget document")
     import gcp_budget
     gcp_budget._campaign({"campaign": campaign})
-    reviewed = fair_budget_document()["campaign"]
+    reviewed = fair_budget_document(
+        selection=spec.get("selection") if isinstance(spec, dict) else None)["campaign"]
     for key in ("cap_usd", "watch_stop_usd", "hosts",
                 "nanodollars_per_host_hour", "machine_nanodollars_per_host_hour",
                 "ceiling_numer", "ceiling_denom"):
@@ -3374,7 +3393,8 @@ def emit_launch(directory, profile_name, template, *, spent_cents=0,
         stem = f"{index:02d}-{window['fleet']}"
         spec_path = directory / (stem + "-spec.json")
         spec_path.write_text(json.dumps(window["spec"], indent=2, sort_keys=True) + "\n")
-        budget = fair_budget_document()["campaign"]
+        budget = fair_budget_document(
+            selection=window["spec"].get("selection"))["campaign"]
         budget = {**budget, "spent_usd": spent_cents / 100}
         budget_path = directory / (stem + "-budget.json")
         budget_path.write_text(json.dumps({"campaign": budget}, indent=2, sort_keys=True) + "\n")

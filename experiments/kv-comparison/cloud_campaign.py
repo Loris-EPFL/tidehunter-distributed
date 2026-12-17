@@ -1838,6 +1838,8 @@ def selection_owner_hosts(selection):
         return 0
     if selection == "fair_sui_restore":
         return 5
+    if selection == "fair_sui_restore_native":
+        return 0
     if selection == "fair_nextfleet_w1":
         return 5
     if selection == "fair_nextfleet_w3":
