@@ -54,6 +54,10 @@ PAPER_KEY_BYTES = 32          # the paper's fixed key size
 # least this fraction.
 DEVICE_READ_RATIO_MIN = cloud_campaign.COLD_DEVICE_READ_RATIO
 DEVICE_READ_RATIO_REASON = "cold_read_ratio_below_threshold"
+# A measured-phase after host snapshot starts at the RAW marker; if owner
+# telemetry is still in flight behind an earlier snapshot and delays the actual
+# request beyond this bound, the device bracket is flagged instead of claimed.
+DEVICE_SNAPSHOT_AFTER_MAX_DELAY_SECONDS = 1.0
 # Batch client frame contract (FRAME_CAP and RAW fields). The client checks a
 # batch against the prepared owner limits before any phase and prints the same
 # bounds; the planner admits its emitted k values against this formula.
@@ -1071,6 +1075,22 @@ def _bounded_counter_delta(before, after):
     return after - before
 
 
+def _device_snapshot_bracket(after_timing, max_delay=None):
+    """(delay_seconds, valid) of the after host snapshot from its RAW marker."""
+    if not isinstance(after_timing, dict):
+        return None, None
+    if after_timing.get("marker_observed") is False:
+        return None, False
+    requested = after_timing.get("requested")
+    started = after_timing.get("started")
+    if not isinstance(requested, (int, float)) or not isinstance(started, (int, float)):
+        return None, None
+    delay = max(0.0, float(started) - float(requested))
+    limit = (DEVICE_SNAPSHOT_AFTER_MAX_DELAY_SECONDS
+             if max_delay is None else max_delay)
+    return delay, delay <= limit
+
+
 def _coordinator_kernel_deltas(before, after, clock):
     """Row deltas of the coordinator-host kernel counters over one bracket."""
     result = {field: None for field in COORDINATOR_KERNEL_FIELDS}
@@ -1757,7 +1777,7 @@ def run_phase(controller, job, paper, argv, log_path, api, *, deadline,
             return read_counters, threads, kernel
 
         def start_host_snapshot(wait_for=None):
-            snapshot_started = time.monotonic() - started
+            requested = time.monotonic() - started
             holder = {}
 
             def collect():
@@ -1766,6 +1786,7 @@ def run_phase(controller, job, paper, argv, log_path, api, *, deadline,
                         # Preserve single-outstanding host RPC ordering while
                         # letting the marker loop continue without a join.
                         wait_for["thread"].join()
+                    holder["started"] = time.monotonic() - started
                     snapshots = _host_snapshots(controller, job, diskstats_hosts)
                     counters = (_host_device_counters(snapshots, diskstats_hosts)
                                 if want_counters else None)
@@ -1779,7 +1800,7 @@ def run_phase(controller, job, paper, argv, log_path, api, *, deadline,
                                       name="paper-host-snapshot", daemon=True)
             thread.start()
             return {"thread": thread, "holder": holder,
-                    "started": snapshot_started}
+                    "requested": requested}
 
         def finish_host_snapshot(pending):
             if pending is None:
@@ -1789,8 +1810,10 @@ def run_phase(controller, job, paper, argv, log_path, api, *, deadline,
             if "error" in holder:
                 raise holder["error"]
             return (holder.get("snapshots"), holder.get("counters"),
-                    {"started": pending["started"],
-                     "finished": holder.get("finished")})
+                    {"requested": pending["requested"],
+                     "started": holder.get("started"),
+                     "finished": holder.get("finished"),
+                     "marker_observed": True})
 
         cpu_start = _process_cpu(proc.pid)
         cpu_last = cpu_start
@@ -2025,8 +2048,10 @@ def run_phase(controller, job, paper, argv, log_path, api, *, deadline,
             phase_counters_after = _host_device_counters(
                 phase_snapshots_after, diskstats_hosts)
         phase_after_snapshot_seconds = {
+            "requested": None,
             "started": snapshot_started,
-            "finished": time.monotonic() - started}
+            "finished": time.monotonic() - started,
+            "marker_observed": False}
     # H8: owner page-cache evidence. Expected value bytes are the reads the
     # caller asked the owners for; the SSD bytes are the misses.
     process_snapshots_after = (_host_snapshots(controller, job, diskstats_hosts)
@@ -2118,6 +2143,8 @@ def run_phase(controller, job, paper, argv, log_path, api, *, deadline,
         phase_read_counters_before, phase_read_counters_after)
     kernel_deltas, kernel_info = _coordinator_kernel_deltas(
         phase_kernel_before, phase_kernel_after, clock)
+    after_snapshot_delay, snapshot_bracket_valid = _device_snapshot_bracket(
+        phase_after_snapshot_seconds)
     lane_cpu_seconds, lane_cpu_share, thread_cpu_seconds = _thread_cpu_delta(
         phase_threads_before, phase_threads_after, clock)
     read_ahead_before = (phase_snapshots_before
@@ -2205,6 +2232,8 @@ def run_phase(controller, job, paper, argv, log_path, api, *, deadline,
               "process_disk_write_bytes": process_disk_write_bytes,
               "device_before_snapshot_seconds": phase_before_snapshot_seconds,
               "device_after_snapshot_seconds": phase_after_snapshot_seconds,
+              "device_snapshot_after_delay_seconds": after_snapshot_delay,
+              "device_snapshot_bracket_valid": snapshot_bracket_valid,
               "read_counters": (
                   None if phase_read_counters_before is None
                   or phase_read_counters_after is None
@@ -2847,7 +2876,9 @@ PARALLEL_REPORT_COLUMNS = (
     "device_read_bytes_per_key", "device_recovery_read_bytes",
     "device_before_snapshot_seconds", "device_after_snapshot_seconds",
     "device_read_qualification",
-    "device_read_qualification_reason", "device_write_bytes",
+    "device_read_qualification_reason",
+    "device_snapshot_bracket_valid",
+    "device_snapshot_after_delay_seconds", "device_write_bytes",
     "device_write_ops", "device_write_bytes_per_call",
     "device_write_bytes_per_key", "read_ahead_kb",
     "write_batch_size", "read_batch_size", "calls_per_second",
@@ -3067,6 +3098,10 @@ def _paper_phase_rows(result, spec, job):
                 "device_before_snapshot_seconds"),
             "device_after_snapshot_seconds": phase.get(
                 "device_after_snapshot_seconds"),
+            "device_snapshot_bracket_valid": phase.get(
+                "device_snapshot_bracket_valid"),
+            "device_snapshot_after_delay_seconds": phase.get(
+                "device_snapshot_after_delay_seconds"),
             "device_read_qualification": read_qualification,
             "device_read_qualification_reason": read_reason,
             "device_write_bytes": write_bytes,
@@ -3262,6 +3297,13 @@ def report(root):
                 "or vanished between the before/after snapshots; device totals "
                 "use the common owner-data devices and are re-derived offline "
                 "from the stored device_counters snapshots.",
+                "device_after_snapshot_seconds records the RAW request time "
+                "(`requested`), the actual start (`started`) and end (`finished`) "
+                "of the after host telemetry; device_snapshot_bracket_valid is "
+                "false when the after snapshot started more than "
+                f"{DEVICE_SNAPSHOT_AFTER_MAX_DELAY_SECONDS} s after the RAW marker "
+                "or was only an exit fallback, and "
+                "device_snapshot_after_delay_seconds records that lag.",
                 "page_cache_residency_bytes is the measured host Cached/page-cache "
                 "residency at the end of the measured phase (native host or owner sum).",
                 "device_write_bytes is the summed device write bytes (owner diskstats "

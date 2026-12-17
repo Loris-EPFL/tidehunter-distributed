@@ -1256,25 +1256,41 @@ class RunPhaseBracketTest(unittest.TestCase):
     def test_after_host_snapshot_is_queued_at_raw_marker(self):
         holder, events = {}, []
         host_calls = []
+        release_before = threading.Event()
+
+        class TrackingThread(threading.Thread):
+            snapshot_starts = 0
+
+            def start(self):
+                super().start()
+                if self.name == "paper-host-snapshot":
+                    type(self).snapshot_starts += 1
+                    if type(self).snapshot_starts == 2:
+                        release_before.set()
 
         def request(index, payload, **kwargs):
             number = len(host_calls) + 1
             host_calls.append(payload)
             events.append(("host-start", number))
             if number == 2:
-                time.sleep(0.40)
+                self.assertTrue(release_before.wait(timeout=0.50))
+                time.sleep(0.10)
             events.append(("host-end", number))
             return self._telemetry_snapshot()
 
-        result = self._run_scenario(
-            holder=holder, request=request,
-            scrape=lambda: {"grant_hits": 1.0},
-            threads=lambda pid: None,
-            kernel=lambda: None, exit_after=0.10)
+        with mock.patch.object(paper_campaign, "DEVICE_SNAPSHOT_AFTER_MAX_DELAY_SECONDS", 0.05), \
+                mock.patch.object(paper_campaign.threading, "Thread", TrackingThread):
+            result = self._run_scenario(
+                holder=holder, request=request,
+                scrape=lambda: {"grant_hits": 1.0},
+                threads=lambda pid: None,
+                kernel=lambda: None, exit_after=0.10)
         before_times = result["device_before_snapshot_seconds"]
         after_times = result["device_after_snapshot_seconds"]
-        self.assertLess(after_times["started"], before_times["finished"])
-        self.assertLess(after_times["started"] - before_times["started"], 0.2)
+        self.assertLess(after_times["requested"], before_times["finished"])
+        self.assertLessEqual(before_times["finished"], after_times["started"])
+        self.assertGreaterEqual(result["device_snapshot_after_delay_seconds"], 0.09)
+        self.assertIs(result["device_snapshot_bracket_valid"], False)
         self.assertLess(events.index(("host-end", 2)),
                         events.index(("host-start", 3)))
 
@@ -2027,6 +2043,21 @@ class PerPhaseReadCounterTest(unittest.TestCase):
         self.assertEqual(info["reason"],
                          "coordinator kernel snapshots unavailable")
 
+    def test_device_snapshot_bracket_flags_delay_and_fallback(self):
+        delay, valid = paper_campaign._device_snapshot_bracket(
+            {"requested": 1.0, "started": 1.01, "finished": 2.0,
+             "marker_observed": True}, max_delay=0.05)
+        self.assertAlmostEqual(delay, 0.01)
+        self.assertTrue(valid)
+        delay, valid = paper_campaign._device_snapshot_bracket(
+            {"requested": 1.0, "started": 1.20, "finished": 2.0,
+             "marker_observed": True}, max_delay=0.05)
+        self.assertAlmostEqual(delay, 0.20)
+        self.assertFalse(valid)
+        self.assertEqual(
+            paper_campaign._device_snapshot_bracket({"marker_observed": False}),
+            (None, False))
+
     def test_scrape_read_counters_and_deltas_use_live_metric_names(self):
         body = "\n".join([
             "tidehunter_nvmeof_live_grant_hits_total 10",
@@ -2115,6 +2146,8 @@ class PerPhaseReadCounterTest(unittest.TestCase):
             "system_cpu_user_ns": 500_000_000,
             "system_cpu_sys_ns": 100_000_000,
             "system_cpu_softirq_ns": 100_000_000,
+            "device_snapshot_bracket_valid": False,
+            "device_snapshot_after_delay_seconds": 0.2,
         }
         row = paper_campaign._paper_phase_rows(
             {"fill": {}, "phases": [phase]},
@@ -2136,6 +2169,8 @@ class PerPhaseReadCounterTest(unittest.TestCase):
         self.assertEqual(row["softirq_net_rx"], 70)
         self.assertEqual(row["rdma_interrupts"], 30)
         self.assertEqual(row["system_cpu_softirq_ns"], 100_000_000)
+        self.assertIs(row["device_snapshot_bracket_valid"], False)
+        self.assertEqual(row["device_snapshot_after_delay_seconds"], 0.2)
         for column in ("grant_hits", "grant_misses", "grant_evictions",
                        "write_inline_fallbacks", "lane_cpu_share",
                        "submit_samples", "leased_packed_page_deferrals",
@@ -2145,7 +2180,9 @@ class PerPhaseReadCounterTest(unittest.TestCase):
                        "live_inline_reap_handoffs", "softirq_net_rx",
                        "softirq_block", "softirq_tasklet", "rdma_interrupts",
                        "system_cpu_user_ns", "system_cpu_sys_ns",
-                       "system_cpu_softirq_ns"):
+                       "system_cpu_softirq_ns",
+                       "device_snapshot_bracket_valid",
+                       "device_snapshot_after_delay_seconds"):
             self.assertIn(column, paper_campaign.PARALLEL_REPORT_COLUMNS)
 
     def test_device_workloads_add_post_read_and_fresh_batched_option(self):
