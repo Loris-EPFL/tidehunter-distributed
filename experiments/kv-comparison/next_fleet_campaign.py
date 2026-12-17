@@ -1,12 +1,14 @@
 """Approved next fleet: disk-bound validation, matching sweep, and Sui restore.
 
-The five same-revision windows launch in order W2, W1-a, W1-b, W3-a, W3-b:
-W2 is the single-case Sui mainnet epoch-1287 restore window.  W1-a is the
-six-host cluster window with the 4 KiB validation/sweep case and the 16 KiB
-Part A case; W1-b is the six-host cluster window with the 1 KiB validation/
-sweep case.  W3-a is the one-host native matching arm with the 4 KiB case and
-the native 16 KiB device-ra case; W3-b is the one-host native 1 KiB case.
-W1-a mints the full image receipt; W1-b, W3-a and W3-b pin it.
+The six same-revision windows launch in order W2, W2N, W1-a, W1-b, W3-a, W3-b:
+W2 is the single-case Sui mainnet epoch-1287 restore window and W2N is its
+one-host native twin pinned to W2's image receipt.  W1-a is the six-host
+cluster window with the 4 KiB validation/sweep case and the 16 KiB Part A
+case; W1-b is the six-host cluster window with the 1 KiB validation/sweep
+case.  W3-a is the one-host native matching arm with the 4 KiB case and the
+native 16 KiB device-ra case; W3-b is the one-host native 1 KiB case.
+W1-a mints the full image receipt for the paper windows; W1-b, W3-a and W3-b
+pin it.
 """
 import copy
 import hashlib
@@ -31,8 +33,9 @@ PAPER_SELECTIONS = (W1A, W1B, W3A, W3B)
 SELECTIONS = (W2, W1A, W1B, W3A, W3B, W2N)
 PROFILE = "next-fleet"
 SUI_PROFILE = "sui-restore"
-LAUNCH_ORDER = ("w2", "w1a", "w1b", "w3a", "w3b")
+LAUNCH_ORDER = ("w2", "w2n", "w1a", "w1b", "w3a", "w3b")
 PINNED_IMAGE_RECEIPT = {W1B: W1A, W3A: W1A, W3B: W1A}
+RESTORE_PINNED_IMAGE_RECEIPT = {W2N: W2}
 
 DIST_BASE = {
     "label": "next-w1", "hosts": 6, "owners": 5,
@@ -49,19 +52,19 @@ NATIVE_BASE = {
     "host_setup": dict(device_tier._NATIVE_HOST_SETUP),
 }
 DIST_FLEET = {
-    "key": "w1a", "selection": W1A, "window": 2,
+    "key": "w1a", "selection": W1A, "window": 3,
     "fills": ((4096, True), (16384, False)), **DIST_BASE,
 }
 W1B_FLEET = {
-    "key": "w1b", "selection": W1B, "window": 3,
+    "key": "w1b", "selection": W1B, "window": 4,
     "fills": ((1024, True),), **DIST_BASE,
 }
 NATIVE_FLEET = {
-    "key": "w3a", "selection": W3A, "window": 4,
+    "key": "w3a", "selection": W3A, "window": 5,
     "fills": ((4096, True), (16384, "device-ra")), **NATIVE_BASE,
 }
 W3B_FLEET = {
-    "key": "w3b", "selection": W3B, "window": 5,
+    "key": "w3b", "selection": W3B, "window": 6,
     "fills": ((1024, True),), **NATIVE_BASE,
 }
 SUI_FLEET = {
@@ -77,7 +80,7 @@ SUI_NATIVE_FLEET = {
     "hosts": 1, "owners": 0, "machine": "z4m-highmem-16", "local_ssds": 1,
     "native": True, "backend": "native", "client_backend": None,
     "mode": cloud_campaign.NATIVE_TWIN_MODE, "group": "SUIRN",
-    "window": 6, "host_setup": dict(device_tier._NATIVE_HOST_SETUP),
+    "window": 2, "host_setup": dict(device_tier._NATIVE_HOST_SETUP),
     "fills": (),
 }
 FLEETS = (SUI_FLEET, DIST_FLEET, W1B_FLEET, NATIVE_FLEET, W3B_FLEET,
@@ -120,8 +123,8 @@ MAX_RESERVATION_HOURS = device_tier.PLAN_MAX_RESERVATION_HOURS
 W2_MODELED_SECONDS = (45 + 65) * 60
 W2_RESERVATION_HOURS = 4
 W2_DEADLINE_SECONDS = 4 * 3600
-W2_SUI_TOOL_SHA256 = "d6c14b582b8c6ab78d4a9755b60a2325da128337614d62f32b44111365e815df"
-W2N_SUI_TOOL_SHA256 = "40261bb4f9e31670c65923c3b5e5bb420bd0623ec56a3cddbae5873ffa520528"
+W2_SUI_TOOL_SHA256 = "5dfb7921be861350ebc2d32da12d9e987126de6d7e86d862b877f4cf8f904de9"
+W2N_SUI_TOOL_SHA256 = "f969c209b5b71fa1078bcf7a0b78d2a5ea3a398ae88c83c980b7e4297ae7b887"
 W2_JOB = {
     "case_kind": "sui_restore",
     "selection": W2,
@@ -494,6 +497,8 @@ def cloud_spec(selection):
         spec["native_twin"] = {"native_wal_geometry": cloud_campaign.NATIVE_TWIN_WAL_GEOMETRY}
     if selection in PINNED_IMAGE_RECEIPT:
         spec["image_receipt_from"] = PINNED_IMAGE_RECEIPT[selection]
+    if selection in RESTORE_PINNED_IMAGE_RECEIPT:
+        spec["image_receipt_from"] = RESTORE_PINNED_IMAGE_RECEIPT[selection]
     return spec
 
 
@@ -676,6 +681,9 @@ def plan(*, value=None, spent_cents=0):
         "first_refused_window": first_refused,
         "image_receipt": {"minted_by": W1A,
                           "pinned_by": list(PINNED_IMAGE_RECEIPT)},
+        "restore_image_receipt": {
+            "minted_by": W2,
+            "pinned_by": list(RESTORE_PINNED_IMAGE_RECEIPT)},
         "fill_rate_basis": "Measured next-fleet 4/1 KiB fill, row, gap, reopen and probe timings from out-next-w1w3-cec86c89 (unmeasured sizes keep the device-tier fill rates), 30% reservation margin and 45 min fleet overhead (W2 and W2N use their 110 min parallel restore model: 45 min ingest and 65 min verify).",
         "windows": planned,
         "cells": sum(row["workloads"] for row in planned),
