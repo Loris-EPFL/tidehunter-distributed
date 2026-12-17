@@ -78,6 +78,9 @@ are placeholders for the later rewrite.
   long identifiers (`k_inline_reads_share_one_lane_without_the_worker` and
   `a_corrupt_member_frame_fails_the_whole_reduced_batch`) to prevent column overflow.
   No characters, numbers, or wording were changed.
+- Disabled the typewriter `--` ligature with
+  `\DisableLigatures[-]{encoding=T1,family=tt*}` so that CLI flags and code tokens such as
+  `--skip` render as two literal hyphens; en dashes in normal text are unchanged.
 - Connected the empty `references.bib` with `\bibliographystyle{plain}` and
   `\bibliography{references}` before `\end{document}`.
 
