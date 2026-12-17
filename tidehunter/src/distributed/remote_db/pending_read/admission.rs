@@ -227,6 +227,12 @@ impl Admission {
             return true;
         }
         let delta = Self::packed(requests, bytes);
+        // Bounded CAS loop: every failed compare-exchange implies another
+        // updater committed a successful update between our load and CAS, and
+        // the number of concurrent updaters is bounded by the admitted callers
+        // (the request and byte limits cap them). The loop therefore retries
+        // at most once per concurrent successful update; a refusal is decided
+        // only against a committed word and never spins on a transient charge.
         self.retained
             .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |current| {
                 let next_requests = Self::packed_requests(current).checked_add(requests)?;
@@ -441,6 +447,10 @@ fn add_owner(counter: &AtomicUsize, amount: usize, share: usize) -> bool {
     }
     // SeqCst: the owner counter takes part in the same admission handshake as
     // the global pair, so a pause that reads the counters observes it.
+    // Bounded CAS loop: each failed compare-exchange implies another admitted
+    // caller for this owner committed an owner-charge update; the concurrent
+    // updaters are bounded by the global request limit, so the loop retries at
+    // most once per concurrent owner update.
     counter
         .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |current| {
             let limit = if current == 0 { usize::MAX } else { share };
