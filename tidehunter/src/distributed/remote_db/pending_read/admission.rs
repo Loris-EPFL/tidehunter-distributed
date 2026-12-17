@@ -46,8 +46,11 @@ mod test_support;
 /// Fixed upper bound for each admission compare-and-exchange loop. A CAS
 /// failure means another updater committed a different word; the bound keeps
 /// one admission call short even under release churn. Exhaustion is retryable
-/// backpressure, not a permanent refusal: the caller retries against its
-/// deadline and the waiter generation advances so no waiter parks unchanged.
+/// backpressure: no capacity changed, so it does not bump the generation
+/// (which would self-wake a caller and bypass its park/deadline path); the
+/// successful updates that caused the failures either hold their credit or
+/// advance the generation when released, so a refused waiter parks and wakes
+/// on real progress.
 const MAX_ADMISSION_CAS_ATTEMPTS: usize = 256;
 
 /// Width of the request field in the packed global word. The byte field takes
@@ -214,22 +217,32 @@ impl Admission {
             PairReserve::Reserved => {}
             PairReserve::Refused => return Err(ReserveRefusal::Global),
             PairReserve::Contended => {
-                // Exhaustion is retryable pressure, not a free-budget refusal
-                // that strands a waiter: advance the generation so the caller's
-                // next attempt never parks on the state it just observed.
-                self.note_progress();
+                // No capacity changed: do not publish a spurious generation
+                // bump. The caller's wait_admission parks with its deadline
+                // intact and wakes on a real release or poison/stop.
                 return Err(ReserveRefusal::Global);
             }
         }
-        if let Some(counter) = owner_counter
-            && !add_owner(counter, bytes, share)
-        {
-            // The global charge was committed even though this owner was
-            // refused; publish its release so a caller refused against it
-            // retries instead of parking on an unchanged generation.
-            let _ = self.release_pair(requests, bytes);
-            self.note_progress();
-            return Err(ReserveRefusal::Owner);
+        if let Some(counter) = owner_counter {
+            match add_owner(counter, bytes, share) {
+                OwnerCharge::Charged => {}
+                OwnerCharge::Refused => {
+                    // The global charge was committed even though this owner's
+                    // share was full; publish its release so a caller refused
+                    // against that transient charge retries instead of parking
+                    // on an unchanged generation.
+                    let _ = self.release_pair(requests, bytes);
+                    self.note_progress();
+                    return Err(ReserveRefusal::Owner);
+                }
+                OwnerCharge::Contended => {
+                    // No capacity changed; release the global pair without a
+                    // spurious self-wake. The caller waits with its deadline
+                    // and wakes on real progress.
+                    let _ = self.release_pair(requests, bytes);
+                    return Err(ReserveRefusal::Owner);
+                }
+            }
         }
         Ok(())
     }
@@ -465,16 +478,23 @@ fn subtract(counter: &AtomicUsize, amount: usize) -> bool {
     previous >= amount
 }
 
+/// Outcome of one owner-charge compare-and-exchange loop.
+enum OwnerCharge {
+    Charged,
+    Refused,
+    Contended,
+}
+
 /// Add `amount` to one owner's byte counter.
 ///
 /// An owner that holds nothing may take up to the whole remaining global
 /// budget (the progress rule), because the global reservation already checked
 /// that budget. An owner that holds bytes is limited to its share. The
-/// compare-and-exchange commits only a fitting charge, so no owner refusal
-/// depends on an uncommitted charge.
-fn add_owner(counter: &AtomicUsize, amount: usize, share: usize) -> bool {
+/// bounded compare-and-exchange commits only a fitting charge, so no owner
+/// refusal depends on an uncommitted charge.
+fn add_owner(counter: &AtomicUsize, amount: usize, share: usize) -> OwnerCharge {
     if amount == 0 {
-        return true;
+        return OwnerCharge::Charged;
     }
     // SeqCst: the owner counter takes part in the same admission handshake as
     // the global pair, so a pause that reads the counters observes it.
@@ -482,14 +502,14 @@ fn add_owner(counter: &AtomicUsize, amount: usize, share: usize) -> bool {
     for _ in 0..MAX_ADMISSION_CAS_ATTEMPTS {
         let limit = if current == 0 { usize::MAX } else { share };
         let Some(next) = current.checked_add(amount).filter(|next| *next <= limit) else {
-            return false;
+            return OwnerCharge::Refused;
         };
         match counter.compare_exchange_weak(current, next, Ordering::SeqCst, Ordering::SeqCst) {
-            Ok(_) => return true,
+            Ok(_) => return OwnerCharge::Charged,
             Err(actual) => current = actual,
         }
     }
-    false
+    OwnerCharge::Contended
 }
 
 impl State {
@@ -617,7 +637,7 @@ impl State {
         // Fast path: the progress is already visible, so no registration and
         // no park is needed.
         if self.admission_generation() != observed {
-            return self.admission_wait_result();
+            return self.admission_wait_result(deadline);
         }
         let _waiter = AdmissionWaiter::register(&self.admission);
         loop {
@@ -629,7 +649,7 @@ impl State {
                 return Err(deadline_error("remote read admission deadline expired"));
             }
             if self.admission_generation() != observed {
-                return self.admission_wait_result();
+                return self.admission_wait_result(deadline);
             }
             // The predicate lock of the park protocol. A producer adds to the
             // generation before it takes this lock, so the recheck below
@@ -640,7 +660,7 @@ impl State {
                 return Err(LocalDbError::new("read authority is poisoned or closed"));
             }
             if self.admission_generation() != observed {
-                return self.admission_wait_result();
+                return self.admission_wait_result(deadline);
             }
             if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
                 return Err(deadline_error("remote read admission deadline expired"));
@@ -669,10 +689,15 @@ impl State {
     /// End a wait whose observed progress is visible.
     ///
     /// A poison or close that raced the progress must surface as that failure,
-    /// not as a successful wait. Acquire pairs with the poison and stop stores.
-    fn admission_wait_result(&self) -> Result<(), LocalDbError> {
+    /// not as a successful wait; a progress wake after the deadline must still
+    /// report the spent admission deadline instead of retrying forever.
+    /// Acquire pairs with the poison and stop stores.
+    fn admission_wait_result(&self, deadline: Option<Instant>) -> Result<(), LocalDbError> {
         if self.failed.load(Ordering::Acquire) || self.stopped.load(Ordering::Acquire) {
             return Err(LocalDbError::new("read authority is poisoned or closed"));
+        }
+        if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
+            return Err(deadline_error("remote read admission deadline expired"));
         }
         Ok(())
     }

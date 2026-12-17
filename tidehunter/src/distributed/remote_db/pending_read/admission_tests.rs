@@ -830,6 +830,26 @@ fn contention_never_refuses_a_free_admission_budget() {
     );
 }
 
+/// A progress wake on the fast path must still report a spent deadline
+/// instead of returning success and retrying past it.
+#[test]
+fn fast_progress_wake_observes_a_spent_deadline() {
+    let state = State::for_test(1, 8);
+    let observed = state.admission_generation();
+    assert!(
+        !state.note_admission_progress(),
+        "no waiter is registered, so the progress bump publishes without a park wake"
+    );
+    let error = state
+        .wait_admission(observed, Some(Instant::now()))
+        .expect_err("the fast path must report the spent admission deadline");
+    assert!(
+        error.message().contains("admission deadline expired"),
+        "unexpected error for a spent deadline: {}",
+        error.message()
+    );
+}
+
 /// A release that lands between a reader's refused reservation and its
 /// registration is not lost.
 ///
