@@ -20,6 +20,7 @@ import csv
 from datetime import datetime, timezone
 import hashlib
 import json
+import math
 import os
 import re
 import signal
@@ -1117,6 +1118,75 @@ def _coordinator_kernel_deltas(before, after, clock):
     return result, {"reason": None}
 
 
+PAPER_MEMORY_GAUGES = frozenset({
+    "index_flat_bytes",
+    "index_blob_bytes",
+    "index_flat_entries",
+    "data_map_entries",
+    "data_map_key_bytes",
+    "data_map_bytes",
+    "index_resident_bytes",
+    "bloom_bytes",
+    "value_cache_bytes",
+    "index_loaded_cells",
+    "index_loaded_clean_cells",
+    "index_dirty_loaded_cells",
+    "index_dirty_unloaded_cells",
+    "index_dirty_cells",
+    "index_empty_cells",
+    "index_unloaded_cells",
+    "index_loaded_bytes",
+    "index_dirty_bytes",
+    "flat_index_bytes",
+    "loaded_key_bytes",
+    "dirty_keys",
+    "value_cache_size",
+})
+
+
+def _scrape_memory_metrics(body):
+    """Engine memory gauges and glibc allocator state from the client scrape."""
+    engine_memory, process_allocator = {}, {}
+    kind_pattern = re.compile(r'kind="([^"]+)"')
+    for line in body.splitlines():
+        line = line.strip()
+        if not line or line.startswith("#"):
+            continue
+        name, _, rest = line.rpartition(" ")
+        if not name or not rest:
+            continue
+        base = name.split("{", 1)[0]
+        if base not in PAPER_MEMORY_GAUGES and base != "process_allocator_bytes":
+            continue
+        try:
+            value = float(rest)
+        except ValueError:
+            continue
+        if not math.isfinite(value):
+            continue
+        if base == "process_allocator_bytes":
+            match = kind_pattern.search(name)
+            if match:
+                process_allocator[match.group(1)] = value
+        else:
+            engine_memory[base] = engine_memory.get(base, 0.0) + value
+    return engine_memory, process_allocator
+
+
+def _memory_series_summary(series, field):
+    """Last and peak values of one memory field over the sampled phase series."""
+    rows = [point.get(field) for point in series
+            if isinstance(point.get(field), dict)]
+    if not rows:
+        return None
+    peak = {}
+    for row in rows:
+        for key, value in row.items():
+            if isinstance(value, (int, float)) and math.isfinite(value):
+                peak[key] = max(peak.get(key, value), value)
+    return {"last": rows[-1], "peak": peak, "samples": len(rows)}
+
+
 def _scrape_metrics(db_label):
     """One (writes, reads) counter sample from the client's Prometheus endpoint."""
     try:
@@ -1143,7 +1213,13 @@ def _scrape_metrics(db_label):
             writes += value
         elif base == "bench_reads_count":
             reads += value
-    return {"writes": writes, "reads": reads}
+    point = {"writes": writes, "reads": reads}
+    engine_memory, process_allocator = _scrape_memory_metrics(body)
+    if engine_memory:
+        point["engine_memory"] = engine_memory
+    if process_allocator:
+        point["process_allocator"] = process_allocator
+    return point
 
 
 # Exact kernel OOM-killer patterns. A bare "oom" substring also matches
@@ -2234,6 +2310,8 @@ def run_phase(controller, job, paper, argv, log_path, api, *, deadline,
               "owner_kernel_queues": owner_queues,
               "memory_before_kib": memory_before,
               "client_peak_rss_anon_kib": peak_rss_anon_kib,
+              "engine_memory": _memory_series_summary(series, "engine_memory"),
+              "process_allocator": _memory_series_summary(series, "process_allocator"),
               "kernel_oom": kernel_oom,
               "fabrics_release_seconds": fabrics_release_seconds,
               "fabrics_leaked": fabrics_leaked,

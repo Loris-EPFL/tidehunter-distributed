@@ -1093,6 +1093,104 @@ def _export_case_progress(controller, case_id, samples, phase_events):
     persist(base + "/phase-events.json", phase_events)
 
 
+MEMORY_STAT_NAMES = (
+    "index_flat_bytes",
+    "index_blob_bytes",
+    "index_flat_entries",
+    "data_map_entries",
+    "data_map_key_bytes",
+    "data_map_bytes",
+    "index_resident_bytes",
+    "bloom_bytes",
+    "value_cache_bytes",
+    "index_loaded_cells",
+    "index_loaded_clean_cells",
+    "index_dirty_loaded_cells",
+    "index_dirty_unloaded_cells",
+    "index_dirty_cells",
+    "index_empty_cells",
+    "index_unloaded_cells",
+    "index_loaded_bytes",
+    "index_dirty_bytes",
+)
+ALLOCATOR_STAT_NAMES = (
+    "allocator_arena_bytes",
+    "allocator_in_use_bytes",
+    "allocator_free_bytes",
+    "allocator_mmap_bytes",
+)
+ENGINE_GAUGE_NAMES = frozenset(MEMORY_STAT_NAMES) | {
+    "flat_index_bytes", "loaded_key_bytes", "dirty_keys", "value_cache_size",
+}
+
+
+def _parse_engine_memory(text):
+    """Parse the engine's per-keyspace memory gauges from the same scrape.
+
+    The engine registers these families on the database registry; the adapter
+    also publishes the aggregate per database through `tidehunter_adapter`.
+    Both forms are recorded when present. `process_allocator_bytes` is
+    process-global, not per database, and is keyed by `kind`.
+    """
+    labels_pattern = re.compile(r'([A-Za-z_][A-Za-z0-9_]*)="((?:\\.|[^"\\])*)"')
+    gauges, allocator = {}, {}
+    for line in text.splitlines():
+        line = line.strip()
+        if not line or line.startswith("#"):
+            continue
+        name_part, _, rest = line.rpartition(" ")
+        if not name_part or not rest:
+            continue
+        base = name_part.split("{", 1)[0]
+        if base not in ENGINE_GAUGE_NAMES and base != "process_allocator_bytes":
+            continue
+        try:
+            value = float(rest)
+        except ValueError:
+            continue
+        if not math.isfinite(value):
+            continue
+        if base == "process_allocator_bytes":
+            labels = dict(labels_pattern.findall(name_part))
+            kind = labels.get("kind")
+            if kind:
+                allocator[f"allocator_{kind}_bytes"] = value
+        else:
+            gauges[base] = gauges.get(base, 0.0) + value
+    if not gauges and not allocator:
+        return None
+    return {"gauges": gauges, "process_allocator": allocator}
+
+
+def _memory_summary(adapter):
+    """Index-memory components and one process-allocator copy from a scrape.
+
+    Index totals sum over database namespaces (per database metrics). The
+    process allocator is the same glibc process state under every namespace,
+    so it is taken once instead of summed.
+    """
+    if not isinstance(adapter, dict):
+        return None
+    totals = adapter.get("totals") or {}
+    index = {name: totals[name] for name in MEMORY_STAT_NAMES if name in totals}
+    allocator = {}
+    for row in (adapter.get("namespaces") or {}).values():
+        if not isinstance(row, dict):
+            continue
+        for name in ALLOCATOR_STAT_NAMES:
+            value = row.get(name)
+            if isinstance(value, (int, float)) and math.isfinite(value):
+                allocator[name] = max(allocator.get(name, value), value)
+    engine = adapter.get("engine_memory") or {}
+    for name, value in (engine.get("process_allocator") or {}).items():
+        allocator.setdefault(name, value)
+    return {
+        "index": index,
+        "process_allocator": allocator,
+        "engine_memory": engine.get("gauges") or {},
+    }
+
+
 def _parse_adapter_metrics(text):
     """Parse tidehunter_adapter Prometheus gauges into totals and namespaces."""
     labels_pattern = re.compile(r'([A-Za-z_][A-Za-z0-9_]*)="((?:\\.|[^"\\])*)"')
@@ -1143,7 +1241,12 @@ def _scrape_adapter_metrics(port, *, timeout=ADAPTER_METRICS_TIMEOUT_SECONDS):
     except (OSError, ValueError, UnicodeError, http.client.HTTPException):
         return None
     parsed = _parse_adapter_metrics(text)
+    engine_memory = _parse_engine_memory(text)
+    if parsed is None and engine_memory is not None:
+        parsed = {"totals": {}, "namespaces": {}}
     if parsed is not None:
+        if engine_memory is not None:
+            parsed["engine_memory"] = engine_memory
         parsed["collected_utc"] = _utc()
     return parsed
 
@@ -1331,6 +1434,9 @@ class _RestoreMonitor:
                  "owners": {str(k): v for k, v in owners.items()}}
         if adapter is not None:
             entry["adapter_metrics"] = adapter["totals"]
+            memory = _memory_summary(adapter)
+            if memory is not None:
+                entry["memory"] = memory
             entry["iterator_metrics"] = {
                 name: value for name, value in sorted(adapter["totals"].items())
                 if name.startswith("iterator_")}
@@ -1569,6 +1675,7 @@ def _run_restore_process(controller, job, workspace, deploy_root, input_root,
                           "num_verify_threads": job.get("num_verify_threads"),
                           "num_parallel_ingest": job.get("num_parallel_ingest"),
                           "adapter_metrics": adapter_metrics,
+                          "memory": _memory_summary(adapter_metrics),
                           "adapter_metrics_snapshots": adapter_snapshots,
                           "strict_verify": {
                               "started": verify_state.get("started") is not None,

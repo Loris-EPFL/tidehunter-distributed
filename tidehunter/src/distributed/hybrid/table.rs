@@ -945,6 +945,10 @@ impl TableInner {
     pub(crate) fn large_table(&self) -> &LargeTable<VersionPosition> {
         &self.table
     }
+    /// Cold snapshot of the coordinator index's logical memory gauges.
+    pub(crate) fn report_memory_stats(&self) -> crate::large_table::MemoryStats {
+        self.table.report_memory_stats()
+    }
 
     pub(crate) fn config(&self) -> &HybridIndexConfig {
         &self.config

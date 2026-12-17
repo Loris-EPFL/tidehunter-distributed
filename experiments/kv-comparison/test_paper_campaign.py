@@ -335,6 +335,31 @@ class ReportParseTest(unittest.TestCase):
             point = paper_campaign._scrape_metrics("tidehunter")
         self.assertEqual(point, {"writes": 1200, "reads": 340})
 
+    def test_scrape_metrics_reads_engine_memory_and_allocator_gauges(self):
+        body = (
+            'index_flat_bytes{ks="root"} 52\n'
+            'index_blob_bytes{ks="root"} 480\n'
+            'data_map_entries{ks="root"} 10\n'
+            'data_map_bytes{ks="root"} 1040\n'
+            'process_allocator_bytes{kind="arena"} 4096\n'
+            'process_allocator_bytes{kind="in_use"} 2048\n'
+        ).encode("utf-8")
+        response = mock.MagicMock()
+        response.read.return_value = body
+        response.__enter__.return_value = response
+        with mock.patch.object(paper_campaign.urllib.request, "urlopen",
+                               return_value=response):
+            point = paper_campaign._scrape_metrics("tidehunter")
+        self.assertEqual(point["engine_memory"]["index_flat_bytes"], 52)
+        self.assertEqual(point["engine_memory"]["data_map_bytes"], 1040)
+        self.assertEqual(point["process_allocator"], {"arena": 4096, "in_use": 2048})
+        summary = paper_campaign._memory_series_summary(
+            [point, {"engine_memory": {"index_flat_bytes": 80}}],
+            "engine_memory")
+        self.assertEqual(summary["peak"]["index_flat_bytes"], 80)
+        self.assertEqual(summary["last"], {"index_flat_bytes": 80})
+        self.assertEqual(summary["samples"], 2)
+
     def test_parse_raw_phase_line_is_the_exact_rate(self):
         text = "[1733123456789] RAW phase=mixed ops=9060000 elapsed_ns=180000000000\n"
         raw = paper_campaign._parse_raw(text)

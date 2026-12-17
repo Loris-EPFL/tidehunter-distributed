@@ -529,6 +529,12 @@ impl Db {
         })
     }
 
+    /// Cold snapshot of the logical index-memory gauges for this native Db.
+    #[cfg(feature = "experimental-distributed")]
+    pub(crate) fn report_memory_stats(&self) -> crate::large_table::MemoryStats {
+        self.large_table.report_memory_stats()
+    }
+
     pub fn start_periodic_snapshot(self: &Arc<Self>) {
         // todo account number of bytes read during wal replay
         let position = self.wal_writer.position();
@@ -563,6 +569,9 @@ impl Db {
                     return None;
                 }
                 thread::sleep(Duration::from_secs(1));
+                if let Some(db) = weak.upgrade() {
+                    db.large_table.report_memory_stats();
+                }
             }
 
             let db = weak.upgrade()?;

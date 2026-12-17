@@ -81,6 +81,36 @@ class SuiRestoreParsingTest(unittest.TestCase):
         self.assertEqual(parsed["namespaces"]["live/store/perpetual"]["iterator_total_ns"], 7)
         self.assertIsNone(sui._parse_adapter_metrics("no adapter metrics\n"))
         self.assertIsNone(sui._scrape_adapter_metrics(0, timeout=0.1))
+    def test_memory_gauges_parse_without_adapter_metrics(self):
+        text = (
+            'index_flat_bytes{db="perpetual",ks="objects"} 100\n'
+            'index_blob_bytes{db="perpetual",ks="objects"} 200\n'
+            'data_map_entries{db="perpetual",ks="objects"} 4\n'
+            'data_map_key_bytes{db="perpetual",ks="objects"} 160\n'
+            'data_map_bytes{db="perpetual",ks="objects"} 416\n'
+            'process_allocator_bytes{kind="arena"} 5000\n'
+            'process_allocator_bytes{kind="in_use"} 3000\n'
+            "some_other_metric 9\n"
+        )
+        parsed = sui._parse_engine_memory(text)
+        self.assertEqual(parsed["gauges"]["index_flat_bytes"], 100)
+        self.assertEqual(parsed["gauges"]["index_blob_bytes"], 200)
+        self.assertEqual(parsed["gauges"]["data_map_bytes"], 416)
+        self.assertEqual(parsed["process_allocator"]["allocator_arena_bytes"], 5000)
+        self.assertEqual(parsed["process_allocator"]["allocator_in_use_bytes"], 3000)
+        adapter = {
+            "totals": {"data_map_bytes": 416, "index_flat_bytes": 100,
+                       "allocator_arena_bytes": 5000},
+            "namespaces": {
+                "live/store/perpetual": {"allocator_arena_bytes": 5000},
+                "live/checkpoints": {"allocator_arena_bytes": 5000},
+            },
+            "engine_memory": parsed,
+        }
+        summary = sui._memory_summary(adapter)
+        self.assertEqual(summary["index"]["data_map_bytes"], 416)
+        self.assertEqual(summary["index"]["index_flat_bytes"], 100)
+        self.assertEqual(summary["process_allocator"]["allocator_arena_bytes"], 5000)
 
     def test_phase_verify_progress_and_throughput_guard(self):
         verify = {}

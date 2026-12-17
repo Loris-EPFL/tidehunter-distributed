@@ -327,6 +327,91 @@ impl<P: IndexPosition> CellAsOfView<P> {
     }
 }
 
+/// Logical index-memory accounting for one database or keyspace.
+///
+/// These are cold snapshot numbers: the periodic reporter walks the cell
+/// rows under their locks and sets the gauges. No data-path operation
+/// updates them.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(crate) struct MemoryStats {
+    pub(crate) flat_bytes: u64,
+    pub(crate) flat_entries: u64,
+    pub(crate) blob_bytes: u64,
+    pub(crate) data_entries: u64,
+    pub(crate) data_key_bytes: u64,
+    pub(crate) data_map_bytes: u64,
+    pub(crate) resident_bytes: u64,
+    pub(crate) bloom_bytes: u64,
+    pub(crate) value_cache_bytes: u64,
+    pub(crate) loaded_cells: u64,
+    pub(crate) dirty_cells: u64,
+    pub(crate) loaded_clean_cells: u64,
+    pub(crate) dirty_loaded_cells: u64,
+    pub(crate) dirty_unloaded_cells: u64,
+    pub(crate) empty_cells: u64,
+    pub(crate) unloaded_cells: u64,
+    pub(crate) loaded_bytes: u64,
+    pub(crate) dirty_bytes: u64,
+}
+
+impl MemoryStats {
+    fn add(&mut self, other: &Self) {
+        self.flat_bytes = self.flat_bytes.saturating_add(other.flat_bytes);
+        self.flat_entries = self.flat_entries.saturating_add(other.flat_entries);
+        self.blob_bytes = self.blob_bytes.saturating_add(other.blob_bytes);
+        self.data_entries = self.data_entries.saturating_add(other.data_entries);
+        self.data_key_bytes = self.data_key_bytes.saturating_add(other.data_key_bytes);
+        self.data_map_bytes = self.data_map_bytes.saturating_add(other.data_map_bytes);
+        self.resident_bytes = self.resident_bytes.saturating_add(other.resident_bytes);
+        self.bloom_bytes = self.bloom_bytes.saturating_add(other.bloom_bytes);
+        self.value_cache_bytes = self
+            .value_cache_bytes
+            .saturating_add(other.value_cache_bytes);
+        self.loaded_cells = self.loaded_cells.saturating_add(other.loaded_cells);
+        self.dirty_cells = self.dirty_cells.saturating_add(other.dirty_cells);
+        self.loaded_clean_cells = self
+            .loaded_clean_cells
+            .saturating_add(other.loaded_clean_cells);
+        self.dirty_loaded_cells = self
+            .dirty_loaded_cells
+            .saturating_add(other.dirty_loaded_cells);
+        self.dirty_unloaded_cells = self
+            .dirty_unloaded_cells
+            .saturating_add(other.dirty_unloaded_cells);
+        self.empty_cells = self.empty_cells.saturating_add(other.empty_cells);
+        self.unloaded_cells = self.unloaded_cells.saturating_add(other.unloaded_cells);
+        self.loaded_bytes = self.loaded_bytes.saturating_add(other.loaded_bytes);
+        self.dirty_bytes = self.dirty_bytes.saturating_add(other.dirty_bytes);
+    }
+
+    /// Publish the aggregate under the names the Sui adapter visitor uses.
+    #[cfg(feature = "experimental-distributed")]
+    pub(crate) fn visit(&self, set: &mut impl FnMut(&'static str, u64)) {
+        set("index_flat_bytes", self.flat_bytes);
+        set("index_blob_bytes", self.blob_bytes);
+        set("index_flat_entries", self.flat_entries);
+        set("data_map_entries", self.data_entries);
+        set("data_map_key_bytes", self.data_key_bytes);
+        set("data_map_bytes", self.data_map_bytes);
+        set("index_resident_bytes", self.resident_bytes);
+        set("bloom_bytes", self.bloom_bytes);
+        set("value_cache_bytes", self.value_cache_bytes);
+        set("index_loaded_cells", self.loaded_cells);
+        set("index_dirty_cells", self.dirty_cells);
+        set("index_loaded_clean_cells", self.loaded_clean_cells);
+        set("index_dirty_loaded_cells", self.dirty_loaded_cells);
+        set("index_dirty_unloaded_cells", self.dirty_unloaded_cells);
+        set("index_empty_cells", self.empty_cells);
+        set("index_unloaded_cells", self.unloaded_cells);
+        set("index_loaded_bytes", self.loaded_bytes);
+        set("index_dirty_bytes", self.dirty_bytes);
+    }
+}
+
+fn saturating_i64(value: u64) -> i64 {
+    i64::try_from(value).unwrap_or(i64::MAX)
+}
+
 impl<P: IndexPosition> LargeTable<P> {
     pub(crate) fn from_unloaded<L: Loader<Position = P> + Sync>(
         key_shape: &KeyShape,
@@ -1855,6 +1940,151 @@ impl<P: IndexPosition> LargeTable<P> {
         // but a destroyed keyspace is never iterated again — release the
         // memory.
         ks_table.cell_index.write().clear();
+    }
+
+    /// Walk every cell once and publish the logical index-memory gauges.
+    ///
+    /// The per-cell fields read here are O(1): the flat buffer length and
+    /// entry count, the overlay key count and key bytes, the level positions
+    /// and the Bloom filter bit length. The walk takes each row lock for the
+    /// cell pass and holds no lock across a caller operation; the caller is a
+    /// cold periodic reporter (native snapshot thread, hybrid snapshot thread,
+    /// or the Sui adapter sampler).
+    pub(crate) fn report_memory_stats(&self) -> MemoryStats {
+        let mut total = MemoryStats::default();
+        for ks_table in &self.table {
+            let mut stats = MemoryStats::default();
+            let mut state_bytes = [0u64; 5];
+            let mut state_counts = [0u64; 5];
+            for mutex in ks_table.rows.mutexes() {
+                let lock = mutex.lock();
+                for entry in lock.entries.iter() {
+                    let flat_bytes = u64::try_from(entry.data.flat_key_bytes()).unwrap_or(u64::MAX);
+                    let flat_entries =
+                        u64::try_from(entry.data.flat_entry_count()).unwrap_or(u64::MAX);
+                    let data_entries =
+                        u64::try_from(entry.data.data_map_entries()).unwrap_or(u64::MAX);
+                    let data_key_bytes =
+                        u64::try_from(entry.data.data_map_key_bytes()).unwrap_or(u64::MAX);
+                    let data_map_bytes =
+                        u64::try_from(entry.data.data_map_bytes()).unwrap_or(u64::MAX);
+                    let resident_bytes = flat_bytes.saturating_add(data_map_bytes);
+                    let blob_bytes = entry
+                        .levels
+                        .iter()
+                        .map(|position| {
+                            u64::from(
+                                position
+                                    .frame_len_u32()
+                                    .saturating_sub(crate::crc::CrcFrame::CRC_HEADER_LENGTH as u32),
+                            )
+                        })
+                        .fold(0u64, u64::saturating_add);
+                    let bloom_bytes = entry.bloom_filter.as_ref().map_or(0, |filter| {
+                        let bits = filter.num_bits();
+                        u64::try_from(bits.div_ceil(64).saturating_mul(8)).unwrap_or(u64::MAX)
+                    });
+                    stats.flat_bytes = stats.flat_bytes.saturating_add(flat_bytes);
+                    stats.flat_entries = stats.flat_entries.saturating_add(flat_entries);
+                    stats.blob_bytes = stats.blob_bytes.saturating_add(blob_bytes);
+                    stats.data_entries = stats.data_entries.saturating_add(data_entries);
+                    stats.data_key_bytes = stats.data_key_bytes.saturating_add(data_key_bytes);
+                    stats.data_map_bytes = stats.data_map_bytes.saturating_add(data_map_bytes);
+                    stats.resident_bytes = stats.resident_bytes.saturating_add(resident_bytes);
+                    stats.bloom_bytes = stats.bloom_bytes.saturating_add(bloom_bytes);
+                    let state_index = match entry.state {
+                        LargeTableEntryState::Empty => 0,
+                        LargeTableEntryState::Unloaded => 1,
+                        LargeTableEntryState::Loaded => 2,
+                        LargeTableEntryState::DirtyUnloaded => 3,
+                        LargeTableEntryState::DirtyLoaded => 4,
+                    };
+                    state_bytes[state_index] =
+                        state_bytes[state_index].saturating_add(resident_bytes);
+                    state_counts[state_index] = state_counts[state_index].saturating_add(1);
+                    match entry.state {
+                        LargeTableEntryState::Empty => {
+                            stats.empty_cells = stats.empty_cells.saturating_add(1);
+                        }
+                        LargeTableEntryState::Unloaded => {
+                            stats.unloaded_cells = stats.unloaded_cells.saturating_add(1);
+                        }
+                        LargeTableEntryState::Loaded => {
+                            stats.loaded_cells = stats.loaded_cells.saturating_add(1);
+                            stats.loaded_clean_cells = stats.loaded_clean_cells.saturating_add(1);
+                            stats.loaded_bytes = stats.loaded_bytes.saturating_add(resident_bytes);
+                        }
+                        LargeTableEntryState::DirtyUnloaded => {
+                            stats.dirty_cells = stats.dirty_cells.saturating_add(1);
+                            stats.dirty_unloaded_cells =
+                                stats.dirty_unloaded_cells.saturating_add(1);
+                            stats.dirty_bytes = stats.dirty_bytes.saturating_add(resident_bytes);
+                        }
+                        LargeTableEntryState::DirtyLoaded => {
+                            stats.loaded_cells = stats.loaded_cells.saturating_add(1);
+                            stats.dirty_cells = stats.dirty_cells.saturating_add(1);
+                            stats.dirty_loaded_cells = stats.dirty_loaded_cells.saturating_add(1);
+                            stats.loaded_bytes = stats.loaded_bytes.saturating_add(resident_bytes);
+                            stats.dirty_bytes = stats.dirty_bytes.saturating_add(resident_bytes);
+                        }
+                    }
+                }
+            }
+            stats.value_cache_bytes =
+                u64::try_from(ks_table.context.value_cache_size.get().max(0)).unwrap_or(0);
+            let ks_name = ks_table.context.name();
+            let set = |gauge: &crate::metrics::MetricIntGaugeVec, value: u64| {
+                gauge
+                    .with_label_values(&[ks_name])
+                    .set(saturating_i64(value));
+            };
+            set(&self.metrics.index_flat_bytes, stats.flat_bytes);
+            set(&self.metrics.index_blob_bytes, stats.blob_bytes);
+            set(&self.metrics.index_flat_entries, stats.flat_entries);
+            set(&self.metrics.data_map_entries, stats.data_entries);
+            set(&self.metrics.data_map_key_bytes, stats.data_key_bytes);
+            set(&self.metrics.data_map_bytes, stats.data_map_bytes);
+            set(&self.metrics.index_resident_bytes, stats.resident_bytes);
+            set(&self.metrics.bloom_bytes, stats.bloom_bytes);
+            set(&self.metrics.index_loaded_cells, stats.loaded_cells);
+            set(&self.metrics.index_dirty_cells, stats.dirty_cells);
+            set(
+                &self.metrics.index_loaded_clean_cells,
+                stats.loaded_clean_cells,
+            );
+            set(
+                &self.metrics.index_dirty_loaded_cells,
+                stats.dirty_loaded_cells,
+            );
+            set(
+                &self.metrics.index_dirty_unloaded_cells,
+                stats.dirty_unloaded_cells,
+            );
+            set(&self.metrics.index_empty_cells, stats.empty_cells);
+            set(&self.metrics.index_unloaded_cells, stats.unloaded_cells);
+            set(&self.metrics.index_loaded_bytes, stats.loaded_bytes);
+            set(&self.metrics.index_dirty_bytes, stats.dirty_bytes);
+            let state_names = [
+                "empty",
+                "unloaded",
+                "loaded",
+                "dirty_unloaded",
+                "dirty_loaded",
+            ];
+            for ((name, bytes), count) in state_names.iter().zip(state_bytes).zip(state_counts) {
+                self.metrics
+                    .entry_state_bytes
+                    .with_label_values(&[ks_name, name])
+                    .set(saturating_i64(bytes));
+                self.metrics
+                    .entry_state
+                    .with_label_values(&[ks_name, name])
+                    .set(saturating_i64(count));
+            }
+            total.add(&stats);
+        }
+        self.metrics.report_process_allocator();
+        total
     }
 
     pub fn report_entries_state(&self) {
@@ -4871,6 +5101,9 @@ mod tests {
 
 #[cfg(test)]
 mod cadence_tests;
+
+#[cfg(test)]
+mod memory_stats_tests;
 
 #[cfg(test)]
 mod flush_cut_tests;
