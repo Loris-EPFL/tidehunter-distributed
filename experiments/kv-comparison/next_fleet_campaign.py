@@ -32,6 +32,7 @@ SELECTIONS = (W2, W1A, W1B, W3A, W3B, W2N)
 PROFILE = "next-fleet"
 SUI_PROFILE = "sui-restore"
 LAUNCH_ORDER = ("w2", "w1a", "w1b", "w3a", "w3b")
+PINNED_IMAGE_RECEIPT = {W1B: W1A, W3A: W1A, W3B: W1A}
 
 DIST_BASE = {
     "label": "next-w1", "hosts": 6, "owners": 5,
@@ -491,6 +492,8 @@ def cloud_spec(selection):
     if fleet["native"]:
         spec["topology"] = cloud_campaign.NATIVE_TWIN_TOPOLOGY
         spec["native_twin"] = {"native_wal_geometry": cloud_campaign.NATIVE_TWIN_WAL_GEOMETRY}
+    if selection in PINNED_IMAGE_RECEIPT:
+        spec["image_receipt_from"] = PINNED_IMAGE_RECEIPT[selection]
     return spec
 
 
@@ -672,7 +675,7 @@ def plan(*, value=None, spent_cents=0):
                    "fits": all(row["launchable"] for row in planned)},
         "first_refused_window": first_refused,
         "image_receipt": {"minted_by": W1A,
-                          "pinned_by": [W1B, W3A, W3B]},
+                          "pinned_by": list(PINNED_IMAGE_RECEIPT)},
         "fill_rate_basis": "Measured next-fleet 4/1 KiB fill, row, gap, reopen and probe timings from out-next-w1w3-cec86c89 (unmeasured sizes keep the device-tier fill rates), 30% reservation margin and 45 min fleet overhead (W2 and W2N use their 110 min parallel restore model: 45 min ingest and 65 min verify).",
         "windows": planned,
         "cells": sum(row["workloads"] for row in planned),

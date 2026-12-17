@@ -172,6 +172,11 @@ class NextFleetCampaignTest(unittest.TestCase):
         self.assertEqual(prices[campaign.W3A], (6, 2418, 1322))
         self.assertEqual(prices[campaign.W3B], (6, 2418, 1380))
         self.assertEqual(prices[campaign.W2N], (4, 1612, 603))
+        for selection in (campaign.W1B, campaign.W3A, campaign.W3B):
+            self.assertEqual(
+                campaign.cloud_spec(selection)["image_receipt_from"], campaign.W1A)
+        for selection in (campaign.W2, campaign.W1A):
+            self.assertNotIn("image_receipt_from", campaign.cloud_spec(selection))
         n2 = campaign.cloud_spec(campaign.W2N)
         self.assertEqual(n2["mode"], cloud_campaign.NATIVE_TWIN_MODE)
         self.assertEqual(n2["owner_hosts"], 0)

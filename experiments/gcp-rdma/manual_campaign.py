@@ -1307,6 +1307,57 @@ def expected_case_count(spec):
         {k: v for k, v in reviewed_window_spec(spec).items() if k != 'suite'}))
 
 
+def pinned_image_receipt(spec, config, base_image=None):
+    """Admit a pinned window's full-profile image receipt before any spend.
+
+    Next-fleet windows whose spec names `image_receipt_from` pin the minting
+    window's receipt.  They fail closed until the config carries that receipt
+    and boots the exact base image; the receipt content is then admitted
+    against the sealed package and image at run time.
+    """
+    source = spec.get('image_receipt_from') if isinstance(spec, dict) else None
+    if source is None:
+        return None
+    if (not isinstance(source, str) or not source.startswith('fair_')
+            or not isinstance(config, dict)):
+        raise ValueError('pinned image receipt source is invalid')
+    pinned = config.get('image_qualification')
+    if (not isinstance(pinned, dict)
+            or set(pinned) != {'bucket', 'object', 'generation', 'sha256'}):
+        raise ValueError(
+            f"{spec.get('selection')} requires the pinned full-profile image "
+            f"qualification from {source}")
+    if pinned.get('bucket') != config.get('bucket'):
+        raise ValueError('pinned image receipt bucket differs from the configured bucket')
+    if not re.fullmatch(r'runs/bench-[0-9a-f]{16}/qualification/image-receipt\.json',
+                        str(pinned.get('object'))):
+        raise ValueError('pinned image receipt object is invalid')
+    if not re.fullmatch(r'[1-9][0-9]*', str(pinned.get('generation'))):
+        raise ValueError('pinned image receipt generation is invalid')
+    if (not isinstance(pinned.get('sha256'), str)
+            or not re.fullmatch(r'[0-9a-f]{64}', pinned['sha256'])):
+        raise ValueError('pinned image receipt sha256 is invalid')
+    if config.get('qualification_profile', 'full') != 'full':
+        raise ValueError(
+            f"{spec.get('selection')} requires the pinned full-profile image "
+            f"qualification from {source}")
+    if base_image is not None and config.get('image') != base_image:
+        raise ValueError(
+            f"{spec.get('selection')} requires the pinned full-profile image "
+            f"qualification from {source}; image differs from the boot base image")
+    return dict(pinned)
+
+
+def validate_pinned_qualification(qualification, manifest_sha256, image):
+    """Require a loaded pinned receipt to bind the package runtime and image."""
+    if (not isinstance(qualification, dict)
+            or qualification.get('runtime_sha256') != manifest_sha256
+            or qualification.get('image') != image):
+        raise ValueError(
+            'pinned image qualification does not bind the sealed package runtime and image')
+    return qualification
+
+
 def _check_config(config, spec, surcharge_cents):
     if (config.get('project_id') != 'mysten-research'
             or config.get('bucket') != 'mysten-research-bench-artifacts'
@@ -1317,6 +1368,7 @@ def _check_config(config, spec, surcharge_cents):
             or len(config.get('candidates', [])) != 1
             or config['candidates'][0].get('zone') != 'us-central1-a'):
         raise ValueError('manual campaign requires the reviewed single zonal configuration')
+    pinned_image_receipt(spec, config)
     if spec.get('perf_variant') == PERF_SPEC['perf_variant']:
         # The perf plan resolves automatic lanes from the reviewed coordinator
         # machine, so any other machine type would resolve a different count
@@ -1774,6 +1826,7 @@ def offline_preflight(go):
     if not isinstance(config, dict) or not isinstance(args['spec'], dict):
         raise ValueError('GO config and spec must be objects')
     spec = args['spec']
+    pinned_image_receipt(spec, config, args.get('base_image'))
     revision = args['revision']
     if not re.fullmatch(r'[0-9a-f]{40}', revision):
         raise ValueError('full source revision required')
@@ -3017,6 +3070,7 @@ async def run(config, *, package_dir, revision, spec, wheels, base_image,
 
     shutdown = shutdown or Shutdown()
     shutdown.install()
+    pinned_reference = pinned_image_receipt(spec, config, base_image)
     fair = (isinstance(spec.get('selection'), str)
             and spec['selection'].startswith('fair_'))
     if fair:
@@ -3141,6 +3195,15 @@ async def run(config, *, package_dir, revision, spec, wheels, base_image,
               'observer_qualification': observer_qualification,
               'artifact_transport': 'injected' if artifacts is not None else TRANSPORT}
     store = artifacts or DelegatedArtifacts(config['bucket'], deadline=start + lifetime + 1800)
+    if pinned_reference is not None:
+        pinned_image = {'path': base_image, 'id': str(base_image_id)}
+        qualification = await _blocking(
+            gcp_image.admit_image, _StoreApi(store, config['bucket']),
+            {**config, 'image': base_image,
+             'image_qualification': pinned_reference,
+             'qualification_profile': 'full'}, image_info)
+        validate_pinned_qualification(
+            qualification, receipt['manifest_sha256'], pinned_image)
     path = campaign.StateFile(out / 'state.json', store, parent['run_id'])
     await _blocking(campaign.save, path, parent)
     error = None
@@ -3198,7 +3261,7 @@ async def run(config, *, package_dir, revision, spec, wheels, base_image,
             config['bucket'], fleet_state['run_id'], source, fleet_state['deadline'],
             receipt['manifest_sha256'], prep_sha, members=fleet, rdma_device=rdma_device,
             machine_type=config['machine_type'], lifetime_seconds=lifetime,
-            live_transports=live_transports,
+            live_transports=live_transports, pinned=pinned_reference is not None,
             **({'qualification_profile': 'focused', 'selection': spec.get('selection')}
                if spec.get('mode') == 'focused' else {}))
         await _blocking(_record, path, parent, 'preparation')
@@ -3234,17 +3297,18 @@ async def run(config, *, package_dir, revision, spec, wheels, base_image,
                 _wait_status(store, fleet_state, host['name'], receipt['manifest_sha256'], host=host)
                 for host in fleet)
             for index, status in enumerate(statuses):
-                expected_pair = not single and index < 2
+                expected_pair = (not single and pinned_reference is None
+                                 and index < 2)
                 if (status.get('cleanup_complete') is not True
                         or status.get('pair') is not expected_pair):
                     raise ValueError('guest qualification cleanup proof missing or mismatched')
-            evidence = ([] if single else
+            evidence = ([] if single or pinned_reference is not None else
                         [await _blocking(_evidence, store, config['bucket'], fleet_state,
                                          host['name'], out)
                          for host in pair_hosts])
         fleet_state['cleanup_evidence'] = [dict(bucket=config['bucket'], **item['_reference']) for item in statuses]
         await _blocking(campaign.save, fleet_path, fleet_state)
-        if single:
+        if single or pinned_reference is not None:
             reference = dict(config['image_qualification'])
             fleet_state['qualification_receipt'] = reference
             await _blocking(campaign.save, fleet_path, fleet_state)
@@ -3293,10 +3357,9 @@ async def run(config, *, package_dir, revision, spec, wheels, base_image,
                      '--project=' + config['project_id'], '--quiet', '--format=json']),
             timeout=min(30, remaining - EXPORT_RESERVE_SECONDS)))
         qualification = await _blocking(gcp_image.admit_image, _StoreApi(store, config['bucket']), admitted_config, info)
-        if single and (qualification.get('runtime_sha256') != receipt['manifest_sha256']
-                       or qualification.get('image') != image):
-            raise ValueError('pinned image qualification does not bind the sealed package and image')
-        if single:
+        if single or pinned_reference is not None:
+            validate_pinned_qualification(
+                qualification, receipt['manifest_sha256'], image)
             (out / 'image-receipt.json').write_bytes(
                 _json({key: value for key, value in qualification.items() if key != '_records'}))
         gcp_image.admit_nvme_transports(qualification, spec['backends'],

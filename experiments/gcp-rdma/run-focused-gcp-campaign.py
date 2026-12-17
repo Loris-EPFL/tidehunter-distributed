@@ -63,6 +63,8 @@ if args['spec'].get('native_twin') is not None:
     manual_campaign.admit_planned_cap(
         args['spec'], config.get('machine_type', 'z4m-highmem-16'),
         watch_stop_usd=watch_stop_usd, value=budget_value)
+manual_campaign.pinned_image_receipt(
+    args['spec'], config, args.get('base_image'))
 logs = output.parent / (output.name + '-control-log')
 logs.mkdir(exist_ok=False)
 sequence = 0

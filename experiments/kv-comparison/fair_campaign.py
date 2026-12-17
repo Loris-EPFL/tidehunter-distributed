@@ -2870,8 +2870,8 @@ def fair_budget_document(value=None, *, selection=None):
     """The fair campaign cap as a budget document (`campaign` block).
 
     A reviewed selection may carry its own cap and stop under
-    `selection_caps`; W1 and W3 keep the USD 900 stop while the W2 and W2N
-    restore selections are gated at USD 1000.
+    `selection_caps`; the five approved next-fleet windows carry their own
+    USD 1250 cap and stop while other fair selections keep the USD 900 base.
     """
     import gcp_budget
     document = gcp_budget.load() if value is None else value

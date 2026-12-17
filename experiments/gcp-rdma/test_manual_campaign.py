@@ -3397,6 +3397,68 @@ class NativeTwinCampaignTest(unittest.TestCase):
                                            surcharge_cents=250))
             self.assertEqual(list(root.iterdir()), [])
 
+    def test_pinned_fair_windows_require_the_minting_receipt(self):
+        image = 'projects/mysten-research/global/images/img'
+        for selection in ('fair_nextfleet_w1b', 'fair_nextfleet_w3a',
+                          'fair_nextfleet_w3b'):
+            spec = {'suite': 'kv', 'selection': selection,
+                    'image_receipt_from': 'fair_nextfleet_w1a'}
+            good = self.image_config()
+            self.assertEqual(
+                manual.pinned_image_receipt(spec, good, image),
+                good['image_qualification'])
+            bad_configs = (
+                {**good, 'image_qualification': None},
+                {**good, 'image_qualification': {'bucket': 'wrong'}},
+                {**good, 'qualification_profile': 'focused'},
+                {**good, 'image': 'projects/mysten-research/global/images/other'},
+            )
+            for bad in bad_configs:
+                with self.subTest(selection=selection, bad=bad), \
+                        self.assertRaisesRegex(ValueError, 'pinned full-profile'):
+                    manual.pinned_image_receipt(spec, bad, image)
+            with self.assertRaisesRegex(ValueError, 'pinned full-profile'):
+                manual.pinned_image_receipt(
+                    spec, good, 'projects/mysten-research/global/images/other')
+            root = Path(tempfile.mkdtemp())
+            self.addCleanup(shutil.rmtree, root)
+            with self.assertRaisesRegex(ValueError, 'pinned full-profile'):
+                asyncio.run(manual.run(
+                    {**good, 'image_qualification': None},
+                    package_dir=str(root / 'package'), revision='b' * 40,
+                    spec=spec, wheels=[], base_image=image,
+                    base_image_id='42', rdma_device='irdma0',
+                    output=root / 'out', execute=None, surcharge_cents=250))
+            self.assertEqual(list(root.iterdir()), [])
+            go = {
+                'execution_status': 'DRAFT', 'watch_stop_usd': 1250.0,
+                'source_tree_sha256': 'f' * 64,
+                'qualified_package': {'sha256': 'd' * 64,
+                                      'manifest_sha256': 'b' * 64,
+                                      'binary_sha256': 'e' * 64,
+                                      'source_sha256': 'c' * 64},
+                'arguments': {
+                    'config': {**good, 'image_qualification': None},
+                    'output': str(root / 'out'),
+                    'package_dir': str(root / 'package'),
+                    'revision': 'b' * 40, 'spec': spec,
+                    'surcharge_cents': 250, 'base_image': image,
+                    'base_image_id': '42', 'rdma_device': 'irdma0'}}
+            with self.assertRaisesRegex(ValueError, 'pinned full-profile'):
+                manual.offline_preflight(go)
+        qualification = {'runtime_sha256': 'b' * 64,
+                         'image': {'path': image, 'id': '42'}}
+        manual.validate_pinned_qualification(
+            qualification, 'b' * 64, {'path': image, 'id': '42'})
+        with self.assertRaisesRegex(ValueError, 'does not bind the sealed package'):
+            manual.validate_pinned_qualification(
+                {**qualification, 'runtime_sha256': '0' * 64},
+                'b' * 64, {'path': image, 'id': '42'})
+        with self.assertRaisesRegex(ValueError, 'does not bind the sealed package'):
+            manual.validate_pinned_qualification(
+                qualification, 'b' * 64,
+                {'path': image, 'id': '43'})
+
     def test_run_requires_the_rehearsal_flag_for_a_solo_receipt(self):
         root = Path(tempfile.mkdtemp())
         self.addCleanup(shutil.rmtree, root)

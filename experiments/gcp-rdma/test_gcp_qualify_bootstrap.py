@@ -133,6 +133,32 @@ class QualificationBootstrapTests(unittest.TestCase):
                                    {'run_id': 'run-1'}, metadata)
         pair.assert_called_once()
         self.assertIs(writes['runs/run-1/qualification/run-1-1/status.json']['pair'], True)
+    def test_pinned_fleet_skips_the_pair(self):
+        def metadata(key):
+            return {'instance/id': '2'}.get(key)
+
+        members = [{'name': 'run-1-0', 'id': '1', 'rdma_ip': '10.0.0.1'},
+                   {'name': 'run-1-1', 'id': '2', 'rdma_ip': '10.0.0.2'}]
+        writes = {}
+        with mock.patch.object(bootstrap, '_fleet_phase',
+                               side_effect=[None, {'kind': 'bake-software-diagnostic'}]), \
+                mock.patch.object(bootstrap, '_put',
+                                  side_effect=lambda store, key, value: writes.__setitem__(key, value)), \
+                mock.patch.object(bootstrap, '_fleet_cleanup'), \
+                mock.patch.object(bootstrap, '_fleet_pair') as pair:
+            bootstrap._fleet_guest(
+                {'run_id': 'run-1', 'members': members, 'pinned': True},
+                Path('/package'), time.time() + 600, Store(), 'run-1-1',
+                {'run_id': 'run-1'}, metadata)
+        pair.assert_not_called()
+        self.assertIs(writes['runs/run-1/qualification/run-1-1/status.json']['pair'], False)
+        script = bootstrap.fleet_startup_script(
+            'test-bucket', 'run-1', 'a' * 64, '2030-01-01T00:00:00Z',
+            'b' * 64, 'c' * 64, members=members, rdma_device='irdma0',
+            machine_type='z4m-highmem-16', lifetime_seconds=3600, pinned=True)
+        config = json.loads(ast.literal_eval(
+            script.split("BOOTSTRAP_CONFIG = ", 1)[1].splitlines()[0]))
+        self.assertIs(config['pinned'], True)
 
     def test_absolute_deadline_is_enforced(self):
         with self.assertRaises(TimeoutError):
