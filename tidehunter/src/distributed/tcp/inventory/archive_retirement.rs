@@ -350,7 +350,10 @@ impl NodeInventory {
         }
         let bytes = inventory.config.partition.wal_file_bytes;
         let pending = archive.pending.get(&request_id).cloned();
-        let already_removed: Vec<(u64, u64)> = identities
+        let mut requested: Vec<(u64, u64)> = identities.to_vec();
+        requested.sort_unstable();
+        requested.dedup();
+        let already_removed: Vec<(u64, u64)> = requested
             .iter()
             .copied()
             .filter(|key| {
@@ -360,7 +363,7 @@ impl NodeInventory {
                     .is_some_and(|(entry, _)| entry.state == ArchiveRetirementState::Removed)
             })
             .collect();
-        let to_process: Vec<(u64, u64)> = identities
+        let to_process: Vec<(u64, u64)> = requested
             .iter()
             .copied()
             .filter(|key| !already_removed.contains(key))
@@ -391,14 +394,7 @@ impl NodeInventory {
                 || pending
                     .as_ref()
                     .is_some_and(|pending| pending.durable_victims.contains(identity));
-            if durable {
-                continue;
-            }
-            let absent = !archive
-                .entries
-                .iter()
-                .any(|entry| (entry.generation, entry.file_index) == *identity);
-            if !absent {
+            if !durable {
                 return Err(TcpError::new(
                     "archive retirement durable root is not installed",
                 ));

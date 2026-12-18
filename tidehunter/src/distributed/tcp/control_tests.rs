@@ -4449,19 +4449,26 @@ fn archive_retirement_crash_after_root_install_cleans_up_on_restart() {
         panic!("expected fence status");
     };
     let geometry = LiveQueueGeometry::default();
+    let retained = reopened
+        .inventory
+        .lock()
+        .retained_archive_segments(3, None)
+        .unwrap()
+        .len();
+    let archive_shards = u32::try_from(retained.div_ceil(1024)).unwrap();
     let Response::LiveArchiveReady(ready) = live_fencing::extent_exchange(
         &reopened,
         Request::OpenLiveArchive {
             epoch: 3,
             geometry,
-            archive_shards: 0,
+            archive_shards,
             write_geometry: geometry,
         },
     ) else {
         panic!("expected archive ready");
     };
     assert_eq!(
-        ready.entry_count, 0,
+        ready.entry_count, retained as u64,
         "the retired files must not be archived"
     );
     live_fencing::shutdown(&reopened, 3);
