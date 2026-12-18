@@ -16,7 +16,7 @@ use tidehunter::distributed::types::{BatchVersion, MutationVersion, PhysicalValu
 use tidehunter::key_shape::{KeyShape, KeySpaceDesc, KeyType};
 use tidehunter::minibytes::Bytes;
 use tidehunter::test_utils::{
-    IndexCut, IndexEntryKind, IndexFormat, IndexPosition, IndexTable, LocationTable,
+    IndexCut, IndexEntryKind, IndexFormat, IndexPosition, IndexTable, LocationTable, ReadCache,
     StreamLocation, VersionPosition,
 };
 
@@ -374,82 +374,79 @@ fn bench_read_resolve(c: &mut Criterion) {
 
 fn bench_relocation(c: &mut Criterion) {
     let mut group = c.benchmark_group("hybrid_relocation");
+    let stored: Vec<StreamLocation> = (0..1024)
+        .map(|i| StreamLocation {
+            partition: i,
+            generation: 1,
+        })
+        .collect();
+    let partitions: Vec<u32> = (0..1024).collect();
+    let locations = LocationTable::from_stored(&stored, &partitions).expect("location table");
     let v4: Vec<V4Position> = (0..LOOKUP_KEYS).map(v4_position).collect();
     let v5: Vec<VersionPosition> = (0..LOOKUP_KEYS).map(v5_position).collect();
     let value = Bytes::from(vec![0u8; 64]);
-    let mut v4_cache: HashMap<MutationVersion, Bytes> = HashMap::new();
-    let mut v5_cache: HashMap<CacheAddress, Bytes> = HashMap::new();
-    for position in &v4 {
-        v4_cache.insert(
-            MutationVersion {
-                batch: position.batch,
-                operation_index: position.operation_index,
-            },
-            value.clone(),
-        );
-    }
-    for position in &v5 {
-        v5_cache.insert(CacheAddress::from(*position), value.clone());
-    }
+    let seed_cache = || {
+        let cache = ReadCache::new(1 << 20);
+        for position in &v5 {
+            let version = MutationVersion {
+                batch: position.batch(),
+                operation_index: position.operation_index(),
+            };
+            let prepared = cache.prepare(CacheAddress::from(*position), version, 0, &value);
+            assert!(
+                cache.insert_prepared(prepared),
+                "cache admits the seed entry"
+            );
+        }
+        cache
+    };
     group.throughput(Throughput::Elements(LOOKUP_KEYS as u64));
+    // V4 relocation did no cache work: the cache key was the logical identity,
+    // which a re-point does not change. The V4 side is the CAS alone.
     group.bench_function(BenchmarkId::new("v4_48b", LOOKUP_KEYS), |b| {
-        b.iter_batched(
-            || v4_cache.clone(),
-            |mut cache| {
-                let mut acc = 0usize;
-                for (i, old) in v4.iter().enumerate() {
-                    let new = V4Position {
-                        address: PhysicalValueAddress {
-                            partition: (i % 1024) as u32,
-                            segment_generation: 2,
-                            offset: (i as u64) * 64 + 4096,
-                            len: 64,
-                        },
-                        ..*old
-                    };
-                    let same = V4Position::tagged_same_physical(
-                        old.tag(IndexEntryKind::Clean),
-                        new.tag(IndexEntryKind::Clean),
-                    );
-                    let hit = cache
-                        .get(&MutationVersion {
-                            batch: old.batch,
-                            operation_index: old.operation_index,
-                        })
-                        .is_some();
-                    acc += usize::from(same) + usize::from(hit);
-                }
-                black_box(acc)
-            },
-            criterion::BatchSize::SmallInput,
-        );
+        b.iter(|| {
+            let mut acc = 0usize;
+            for (i, old) in v4.iter().enumerate() {
+                let new = V4Position {
+                    address: PhysicalValueAddress {
+                        partition: (i % 1024) as u32,
+                        segment_generation: 1,
+                        offset: (i as u64) * 64 + 4096,
+                        len: 64,
+                    },
+                    ..*old
+                };
+                let same = V4Position::tagged_same_physical(
+                    old.tag(IndexEntryKind::Clean),
+                    new.tag(IndexEntryKind::Clean),
+                );
+                acc += usize::from(same);
+            }
+            black_box(acc)
+        });
     });
+    // V5 relocation is the CAS plus the new cache rekey (extra work the V4
+    // cache did not need).
     group.bench_function(BenchmarkId::new("v5_28b", LOOKUP_KEYS), |b| {
         b.iter_batched(
-            || v5_cache.clone(),
-            |mut cache| {
+            seed_cache,
+            |cache| {
                 let mut acc = 0usize;
                 for (i, old) in v5.iter().enumerate() {
-                    let new = VersionPosition::from_parts(
-                        old.batch(),
-                        (i % 1024) as u32,
-                        (i as u64) * 64 + 4096,
-                        64,
-                        old.operation_index(),
-                        old.payload_crc(),
-                    )
-                    .expect("valid relocated position");
+                    let address = PhysicalValueAddress {
+                        partition: (i % 1024) as u32,
+                        segment_generation: 1,
+                        offset: (i as u64) * 64 + 4096,
+                        len: 64,
+                    };
+                    let new = VersionPosition::repointed(old, address, &locations)
+                        .expect("valid relocated position");
                     let same = <VersionPosition as IndexPosition>::tagged_same_physical(
                         old.tag(IndexEntryKind::Clean),
                         new.tag(IndexEntryKind::Clean),
                     );
-                    let old_address = CacheAddress::from(*old);
-                    let new_address = CacheAddress::from(new);
-                    let hit = cache.get(&old_address).is_some();
-                    if let Some(value) = cache.remove(&old_address) {
-                        cache.insert(new_address, value);
-                    }
-                    acc += usize::from(same) + usize::from(hit);
+                    cache.rekey(CacheAddress::from(*old), CacheAddress::from(new), 0);
+                    acc += usize::from(same);
                 }
                 black_box(acc)
             },
@@ -522,27 +519,42 @@ fn bench_read_cache(c: &mut Criterion) {
     let v4: Vec<V4Position> = (0..LOOKUP_KEYS).map(v4_position).collect();
     let v5: Vec<VersionPosition> = (0..LOOKUP_KEYS).map(v5_position).collect();
     let value = Bytes::from(vec![0u8; 64]);
-    let mut v4_cache: HashMap<MutationVersion, Bytes> = HashMap::new();
-    let mut v5_cache: HashMap<CacheAddress, Bytes> = HashMap::new();
+    // V4 cache key: (MutationVersion, keyspace). V5 cache key: CacheAddress.
+    let mut v4_cache: HashMap<(MutationVersion, u8), Bytes> = HashMap::new();
     for position in &v4 {
         v4_cache.insert(
-            MutationVersion {
-                batch: position.batch,
-                operation_index: position.operation_index,
-            },
+            (
+                MutationVersion {
+                    batch: position.batch,
+                    operation_index: position.operation_index,
+                },
+                0,
+            ),
             value.clone(),
         );
     }
+    let v5_cache = ReadCache::new(1 << 20);
     for position in &v5 {
-        v5_cache.insert(CacheAddress::from(*position), value.clone());
+        let version = MutationVersion {
+            batch: position.batch(),
+            operation_index: position.operation_index(),
+        };
+        let prepared = v5_cache.prepare(CacheAddress::from(*position), version, 0, &value);
+        assert!(
+            v5_cache.insert_prepared(prepared),
+            "cache admits the seed entry"
+        );
     }
-    let v4_miss = MutationVersion {
-        batch: BatchVersion {
-            epoch: 99,
-            sequence: 99,
+    let v4_miss = (
+        MutationVersion {
+            batch: BatchVersion {
+                epoch: 99,
+                sequence: 99,
+            },
+            operation_index: 0,
         },
-        operation_index: 0,
-    };
+        0,
+    );
     let v5_miss = CacheAddress::from(
         VersionPosition::from_parts(
             BatchVersion {
@@ -562,10 +574,13 @@ fn bench_read_cache(c: &mut Criterion) {
         b.iter(|| {
             let mut acc = 0usize;
             for position in &v4 {
-                let key = MutationVersion {
-                    batch: position.batch,
-                    operation_index: position.operation_index,
-                };
+                let key = (
+                    MutationVersion {
+                        batch: position.batch,
+                        operation_index: position.operation_index,
+                    },
+                    0,
+                );
                 acc += usize::from(v4_cache.get(&key).is_some());
             }
             black_box(acc)
@@ -575,7 +590,11 @@ fn bench_read_cache(c: &mut Criterion) {
         b.iter(|| {
             let mut acc = 0usize;
             for position in &v5 {
-                acc += usize::from(v5_cache.get(&CacheAddress::from(*position)).is_some());
+                acc += usize::from(
+                    v5_cache
+                        .get(CacheAddress::from(*position), 0)
+                        .is_some(),
+                );
             }
             black_box(acc)
         });
@@ -593,7 +612,7 @@ fn bench_read_cache(c: &mut Criterion) {
         b.iter(|| {
             let mut acc = 0usize;
             for _ in 0..LOOKUP_KEYS {
-                acc += usize::from(v5_cache.get(&v5_miss).is_some());
+                acc += usize::from(v5_cache.get(v5_miss, 0).is_some());
             }
             black_box(acc)
         });

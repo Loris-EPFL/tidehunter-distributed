@@ -45,11 +45,11 @@ impl FileRange {
 
     /// Returns a range over the same reader starting `offset` bytes into this
     /// range.
-    pub fn skip(&self, offset: usize) -> Self {
+    pub fn skip(self, offset: usize) -> Self {
         let start = self.range.start + offset as u64;
         assert!(start <= self.range.end, "skip past the end of the range");
         Self {
-            reader: self.reader.clone(),
+            reader: self.reader,
             range: start..self.range.end,
         }
     }

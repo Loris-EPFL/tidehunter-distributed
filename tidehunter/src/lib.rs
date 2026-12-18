@@ -96,4 +96,6 @@ pub mod test_utils {
     pub use crate::distributed::hybrid::position::{
         CacheAddress, TaggedVersionPosition, VersionPosition,
     };
+    #[cfg(feature = "experimental-distributed")]
+    pub use crate::distributed::remote_db::read_cache::{ReadCache, ShardedPreparation};
 }

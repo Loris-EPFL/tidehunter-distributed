@@ -180,6 +180,7 @@ fn flat_round_trip_is_28_bytes_for_every_kind() {
 #[test]
 fn flat_tombstone_preserves_kind_and_is_not_a_live_key() {
     use crate::index::index_table::IndexTable;
+    use crate::key_shape::{KeyIndexing, KeyShape, KeySpace, KeyType};
     use minibytes::Bytes;
 
     let mut buf = BytesMut::with_capacity(28);
@@ -195,13 +196,33 @@ fn flat_tombstone_preserves_kind_and_is_not_a_live_key() {
     );
     assert_eq!(decoded.len(), 0, "the flat sentinel normalises len to 0");
 
+    // A tombstone round-tripped through a fixed-size index blob takes the
+    // decode-and-rebuild path and lands in the flat buffer. `keys()` must omit
+    // it and `get()` must return the sentinel.
+    let shape = KeyShape::new_single_config_indexing(
+        KeyIndexing::fixed(4),
+        1,
+        KeyType::uniform(4),
+        Default::default(),
+    );
+    let ks = shape.ks(KeySpace::first());
     let mut table = IndexTable::<VersionPosition>::default();
-    let key = Bytes::copy_from_slice(&[7; 4]);
-    table.remove(key, VersionPosition::INVALID);
+    let put = Bytes::copy_from_slice(&[1; 4]);
+    let removed = Bytes::copy_from_slice(&[2; 4]);
+    table.insert(put.clone(), position(3, 100));
+    table.remove(removed.clone(), position(4, 200));
+    let mut blob = BytesMut::new();
+    table.serialize_index_entries(ks, &mut blob);
+    let loaded = IndexTable::deserialize_index_entries(ks, Bytes::from(blob.freeze()));
     assert_eq!(
-        table.keys().collect::<Vec<_>>(),
-        Vec::<Bytes>::new(),
+        loaded.keys().collect::<Vec<_>>(),
+        vec![put],
         "a flat tombstone is not a live key"
+    );
+    assert_eq!(
+        loaded.get(&removed),
+        Some(VersionPosition::INVALID),
+        "the tombstone surfaces as the sentinel"
     );
 }
 

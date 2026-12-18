@@ -1695,7 +1695,7 @@ impl WalRandomRead {
 
     /// Returns a reader over the same bytes starting at `offset`, without
     /// reopening the underlying file.
-    pub fn skip(&self, offset: usize) -> WalRandomRead {
+    pub fn skip(self, offset: usize) -> WalRandomRead {
         match self {
             WalRandomRead::Mapped(bytes) => WalRandomRead::Mapped(bytes.slice(offset..)),
             WalRandomRead::Cached(bytes) => WalRandomRead::Cached(bytes.slice(offset..)),
