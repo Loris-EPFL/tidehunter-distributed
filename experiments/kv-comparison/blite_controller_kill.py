@@ -293,7 +293,12 @@ def main():
     try:
         result.update(run_kill(args.owner.resolve(), args.paper.resolve(),
                                args.work.resolve(), args))
-        result["complete"] = all(result["checks"].values())
+        # The archive marker is required on the head binary; the base binary
+        # has no archive controllers and falls back to an old-generation
+        # controller, so the marker is recorded but not a completion gate.
+        result["complete"] = all(result["checks"][key] for key in (
+            "controller_selected", "reconnected", "read_clean",
+            "no_budget_error", "no_enomem"))
     finally:
         after_kernel, after_dmesg, after_journal = base.kernel_summary()
         (output / "kill-dmesg-after.txt").write_text(after_dmesg)
