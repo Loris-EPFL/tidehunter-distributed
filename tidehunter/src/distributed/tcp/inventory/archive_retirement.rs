@@ -1,0 +1,461 @@
+//! Owner side of archive retirement and shard teardown.
+//!
+//! The durable retirement root is installed before any archive namespace is
+//! revoked. The coordinator detaches every holder and acknowledges; only then
+//! does the owner disable/remove the namespace, unlink the file and clear the
+//! cleanup root. An empty archive shard is deleted after its controller is
+//! disconnected.
+
+use super::archive::PendingArchiveRetirement;
+use super::*;
+use crate::distributed::storage::RetireProof;
+use crate::distributed::tcp::live_wire::{
+    ArchiveRetiredEntry, ArchiveRetirementAcked, ArchiveRetirementPhase, ArchiveRetirementState,
+    ArchiveRetirementVictim, ArchiveShardDeleted, ArchiveShardState,
+    LiveArchiveRetirementStatusReply, RetireArchiveFilesAccepted,
+};
+use std::collections::BTreeMap;
+
+impl NodeInventory {
+    /// Accept an archive retirement request: validate eligibility and proofs,
+    /// install the durable retirement root before any namespace revoke, and
+    /// return accepted/pending.
+    pub(in crate::distributed::tcp) fn retire_archive_files<H: InventoryAccess>(
+        inventory: &mut H,
+        epoch: u64,
+        request_id: u64,
+        victims: &[ArchiveRetirementVictim],
+        proofs: &[RetireProof],
+    ) -> Result<RetireArchiveFilesAccepted, TcpError> {
+        if victims.is_empty() || victims.len() > 256 {
+            return Err(TcpError::new(
+                "archive retirement victim count exceeds bound",
+            ));
+        }
+        if proofs.len() != victims.len() {
+            return Err(TcpError::new(
+                "archive retirement proofs differ from victims",
+            ));
+        }
+        let bytes = inventory.config.partition.wal_file_bytes;
+        let archive = inventory
+            .live_archive
+            .as_ref()
+            .filter(|archive| archive.epoch == epoch)
+            .ok_or_else(|| TcpError::new("archive snapshot is not open for this epoch"))?;
+        let mut by_generation: BTreeMap<u64, Vec<RetireProof>> = BTreeMap::new();
+        for (victim, proof) in victims.iter().zip(proofs) {
+            let key = (victim.generation, victim.file_index);
+            let entry = archive
+                .entries
+                .iter()
+                .find(|entry| (entry.generation, entry.file_index) == key)
+                .ok_or_else(|| TcpError::new("archive retirement victim is not in the snapshot"))?;
+            if archive
+                .retired
+                .get(&key)
+                .is_some_and(|(entry, _)| entry.state == ArchiveRetirementState::Removed)
+            {
+                return Err(TcpError::new("archive retirement victim is already removed"));
+            }
+            if proof.file_start != victim.file_index.saturating_mul(bytes) {
+                return Err(TcpError::new("archive retirement proof start differs"));
+            }
+            let _ = entry;
+            by_generation
+                .entry(victim.generation)
+                .or_default()
+                .push(*proof);
+        }
+        // Install the durable root for every generation before any namespace
+        // revoke. A Busy reservation leaves the request pending with no root.
+        let mut durable_root = true;
+        for (generation, generation_proofs) in &by_generation {
+            let log = inventory
+                .logs
+                .get(generation)
+                .cloned()
+                .ok_or_else(|| TcpError::new("archive retirement generation missing"))?;
+            let reservation = inventory
+                .released(|| log.reserve_sealed_retirement(generation_proofs))
+                .map_err(TcpError::component)?;
+            let Some(reservation) = reservation else {
+                durable_root = false;
+                continue;
+            };
+            inventory
+                .released(|| log.install_sealed_retirement_root(reservation))
+                .map_err(TcpError::component)?;
+        }
+        let archive = inventory
+            .live_archive
+            .as_mut()
+            .expect("archive snapshot checked above");
+        let pending_ids: Vec<(u64, u64)> = victims
+            .iter()
+            .map(|victim| (victim.generation, victim.file_index))
+            .collect();
+        let phase = if durable_root {
+            ArchiveRetirementPhase::PendingDetach
+        } else {
+            ArchiveRetirementPhase::RetirePending
+        };
+        for victim in victims {
+            let key = (victim.generation, victim.file_index);
+            let nsid = archive
+                .entries
+                .iter()
+                .find(|entry| (entry.generation, entry.file_index) == key)
+                .map(|entry| entry.nsid)
+                .unwrap_or(0);
+            archive.status_revision = archive.status_revision.saturating_add(1);
+            let revision = archive.status_revision;
+            archive.retired.insert(
+                key,
+                (
+                    ArchiveRetiredEntry {
+                        generation: victim.generation,
+                        file_index: victim.file_index,
+                        nsid,
+                        state: ArchiveRetirementState::Retiring,
+                    },
+                    revision,
+                ),
+            );
+        }
+        archive.pending.insert(
+            request_id,
+            PendingArchiveRetirement {
+                request_id,
+                victims: pending_ids.clone(),
+                durable_root,
+                phase,
+            },
+        );
+        Ok(RetireArchiveFilesAccepted {
+            request_id,
+            pending_ids,
+            state: phase,
+            durable_root,
+        })
+    }
+
+    /// Incremental or carryover archive retirement status, bounded by the
+    /// negotiated frame.
+    pub(in crate::distributed::tcp) fn live_archive_retirement_status(
+        &self,
+        epoch: u64,
+        include_carryover: bool,
+        after_status_revision: Option<u64>,
+        after_retired: Option<(u64, u64)>,
+        limit: u16,
+        frame_limit: usize,
+    ) -> Result<LiveArchiveRetirementStatusReply, TcpError> {
+        if limit == 0 || limit > 256 {
+            return Err(TcpError::new("archive retirement status limit exceeds bound"));
+        }
+        let archive = self
+            .live_archive
+            .as_ref()
+            .filter(|archive| archive.epoch == epoch)
+            .ok_or_else(|| TcpError::new("archive snapshot is not open for this epoch"))?;
+        let mut retired: Vec<ArchiveRetiredEntry> = if include_carryover {
+            let mut entries: Vec<ArchiveRetiredEntry> = archive
+                .retired
+                .iter()
+                .filter(|(key, _)| after_retired.is_none_or(|after| **key > after))
+                .map(|(_, (entry, _))| entry.clone())
+                .collect();
+            // Durable roots survive an owner restart: include pending
+            // retirements from sealed logs that are not in the in-memory map.
+            let bytes = self.config.partition.wal_file_bytes;
+            for (generation, log) in &self.logs {
+                if *generation >= archive.epoch {
+                    continue;
+                }
+                for pending in log.pending_file_retirements() {
+                    let file_index = pending.start / bytes;
+                    let key = (*generation, file_index);
+                    if archive.retired.contains_key(&key)
+                        || after_retired.is_some_and(|after| key <= after)
+                    {
+                        continue;
+                    }
+                    let nsid = archive
+                        .entries
+                        .iter()
+                        .find(|entry| (entry.generation, entry.file_index) == key)
+                        .map(|entry| entry.nsid)
+                        .unwrap_or(0);
+                    entries.push(ArchiveRetiredEntry {
+                        generation: *generation,
+                        file_index,
+                        nsid,
+                        state: ArchiveRetirementState::Retiring,
+                    });
+                }
+            }
+            entries.sort_by_key(|entry| (entry.generation, entry.file_index));
+            entries.truncate(usize::from(limit));
+            entries
+        } else {
+            archive
+                .retired
+                .iter()
+                .filter(|(_, (_, revision))| {
+                    after_status_revision.is_none_or(|after| *revision > after)
+                })
+                .map(|(_, (entry, _))| entry.clone())
+                .take(usize::from(limit))
+                .collect()
+        };
+        let reply = |retired: Vec<ArchiveRetiredEntry>| {
+            let next_retired = if include_carryover {
+                retired
+                    .last()
+                    .map(|entry| (entry.generation, entry.file_index))
+            } else {
+                None
+            };
+            let next_status = if !include_carryover && retired.len() == usize::from(limit) {
+                Some(archive.status_revision)
+            } else {
+                None
+            };
+            LiveArchiveRetirementStatusReply {
+                status_revision: archive.status_revision,
+                retired,
+                shards: archive.shards.clone(),
+                next_status,
+                next_retired,
+                archive_map_revision: archive.map_revision,
+            }
+        };
+        loop {
+            let candidate = reply(retired.clone());
+            let body = Response::LiveArchiveRetirementStatus(candidate.clone());
+            let size = wire_codec(usize::MAX)
+                .serialized_size(&crate::distributed::tcp::reactor::Envelope {
+                    protocol: crate::distributed::tcp::PROTOCOL,
+                    id: u64::MAX,
+                    body: &body,
+                })
+                .map_err(TcpError::component)?;
+            if size <= frame_limit as u64 {
+                return Ok(candidate);
+            }
+            if retired.is_empty() {
+                return Err(TcpError::new(
+                    "archive retirement status frame cannot carry one entry",
+                ));
+            }
+            retired.pop();
+        }
+    }
+
+    /// Acknowledge an archive retirement after every holder detached: revoke
+    /// the archive namespace, unlink the file, and clear the cleanup root.
+    pub(in crate::distributed::tcp) fn ack_archive_retirement<H: InventoryAccess>(
+        inventory: &mut H,
+        slot: &mut LifecycleSlot,
+        epoch: u64,
+        request_id: u64,
+        identities: &[(u64, u64)],
+        map_revision: u64,
+    ) -> Result<ArchiveRetirementAcked, TcpError> {
+        let archive = inventory
+            .live_archive
+            .as_ref()
+            .filter(|archive| archive.epoch == epoch)
+            .ok_or_else(|| TcpError::new("archive snapshot is not open for this epoch"))?;
+        if archive.map_revision != map_revision {
+            return Err(TcpError::new("archive map revision differs"));
+        }
+        let bytes = inventory.config.partition.wal_file_bytes;
+        let pending = archive.pending.get(&request_id).cloned();
+        let durable_victims: Vec<(u64, u64)> = identities
+            .iter()
+            .copied()
+            .filter(|(generation, file_index)| {
+                inventory.logs.get(generation).is_some_and(|log| {
+                    log.pending_file_retirements()
+                        .iter()
+                        .any(|entry| entry.start == file_index.saturating_mul(bytes))
+                })
+            })
+            .collect();
+        let victims: Vec<(u64, u64)> = match &pending {
+            Some(pending) => pending.victims.clone(),
+            None => durable_victims,
+        };
+        if victims.is_empty() {
+            return Ok(ArchiveRetirementAcked {
+                request_id,
+                identities: Vec::new(),
+            });
+        }
+        for identity in identities {
+            if !victims.contains(identity) {
+                return Err(TcpError::new(
+                    "archive retirement identity is not pending",
+                ));
+            }
+        }
+        let pinned: Vec<(u64, u64)> = identities
+            .iter()
+            .copied()
+            .filter(|(generation, file_index)| {
+                inventory.victims_pinned(*generation, &[file_index.saturating_mul(bytes)])
+            })
+            .collect();
+        if !pinned.is_empty() {
+            // Busy: the durable root remains and the coordinator retries after
+            // its holders detach.
+            return Ok(ArchiveRetirementAcked {
+                request_id,
+                identities: Vec::new(),
+            });
+        }
+        let mut target_slot = live_target(inventory, slot)?;
+        let target = target_slot
+            .as_mut()
+            .ok_or_else(|| TcpError::new("archive retirement requires a configured live target"))?;
+        let mut removed = Vec::new();
+        for (generation, file_index) in identities {
+            let key = (*generation, *file_index);
+            let binding = inventory
+                .live_bindings
+                .get(&key)
+                .map(|(_, binding, _)| binding.clone());
+            if let Some(binding) = binding {
+                inventory
+                    .released(|| target.revoke(&binding))
+                    .map_err(TcpError::component)?;
+                inventory.live_bindings.remove(&key);
+            }
+            let archive = inventory
+                .live_archive
+                .as_mut()
+                .expect("archive snapshot checked above");
+            archive.status_revision = archive.status_revision.saturating_add(1);
+            let revision = archive.status_revision;
+            let nsid = archive
+                .entries
+                .iter()
+                .find(|entry| (entry.generation, entry.file_index) == key)
+                .map(|entry| entry.nsid)
+                .unwrap_or(0);
+            archive
+                .retired
+                .entry(key)
+                .and_modify(|(entry, rev)| {
+                    entry.state = ArchiveRetirementState::Removed;
+                    *rev = revision;
+                })
+                .or_insert((
+                    ArchiveRetiredEntry {
+                        generation: *generation,
+                        file_index: *file_index,
+                        nsid,
+                        state: ArchiveRetirementState::Removed,
+                    },
+                    revision,
+                ));
+            if let Some(entry) = archive
+                .entries
+                .iter()
+                .find(|entry| (entry.generation, entry.file_index) == key)
+                && let Some(shard) = archive
+                    .shards
+                    .iter_mut()
+                    .find(|shard| shard.shard == entry.shard)
+            {
+                shard.live_namespaces = shard.live_namespaces.saturating_sub(1);
+            }
+            removed.push(key);
+        }
+        for (generation, file_index) in &removed {
+            let log = inventory
+                .logs
+                .get(generation)
+                .cloned()
+                .ok_or_else(|| TcpError::new("archive retirement generation missing"))?;
+            let start = file_index.saturating_mul(bytes);
+            let pending_entries: Vec<_> = log
+                .pending_file_retirements()
+                .into_iter()
+                .filter(|entry| entry.start == start)
+                .collect();
+            inventory
+                .released(|| log.unlink_pending_retirements(&pending_entries))
+                .map_err(TcpError::component)?;
+            let target = target_slot
+                .as_mut()
+                .ok_or_else(|| TcpError::new("archive retirement requires a configured live target"))?;
+            super::retirement::finish_tombstones(target, &log, &pending_entries, |_| {})?;
+            inventory
+                .released(|| log.clear_retirement_cleanup(&pending_entries))
+                .map_err(TcpError::component)?;
+        }
+        let archive = inventory
+            .live_archive
+            .as_mut()
+            .expect("archive snapshot checked above");
+        let remaining: Vec<(u64, u64)> = victims
+            .iter()
+            .filter(|identity| !removed.contains(identity))
+            .copied()
+            .collect();
+        if remaining.is_empty() {
+            archive.pending.remove(&request_id);
+        } else if let Some(pending) = archive.pending.get_mut(&request_id) {
+            pending.victims = remaining;
+        }
+        Ok(ArchiveRetirementAcked {
+            request_id,
+            identities: removed,
+        })
+    }
+
+    /// Delete an empty archive shard after its controller disconnected.
+    pub(in crate::distributed::tcp) fn delete_archive_shard<H: InventoryAccess>(
+        inventory: &mut H,
+        slot: &mut LifecycleSlot,
+        epoch: u64,
+        shard: u32,
+        request_id: u64,
+    ) -> Result<ArchiveShardDeleted, TcpError> {
+        let archive = inventory
+            .live_archive
+            .as_ref()
+            .filter(|archive| archive.epoch == epoch)
+            .ok_or_else(|| TcpError::new("archive snapshot is not open for this epoch"))?;
+        let meta = archive
+            .shards
+            .iter()
+            .find(|meta| meta.shard == shard)
+            .ok_or_else(|| TcpError::new("archive shard is not in the snapshot"))?;
+        if meta.live_namespaces != 0 {
+            return Err(TcpError::new(
+                "archive shard still has live namespaces",
+            ));
+        }
+        let nqn = meta.nqn.clone();
+        let mut target_slot = live_target(inventory, slot)?;
+        let target = target_slot
+            .as_mut()
+            .ok_or_else(|| TcpError::new("archive shard deletion requires a configured live target"))?;
+        inventory
+            .released(|| target.delete_archive_shard(&nqn))
+            .map_err(TcpError::component)?;
+        let archive = inventory
+            .live_archive
+            .as_mut()
+            .expect("archive snapshot checked above");
+        if let Some(meta) = archive.shards.iter_mut().find(|meta| meta.shard == shard) {
+            meta.state = ArchiveShardState::Deleted;
+        }
+        archive.status_revision = archive.status_revision.saturating_add(1);
+        Ok(ArchiveShardDeleted { shard, request_id })
+    }
+}

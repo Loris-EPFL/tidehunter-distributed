@@ -13,6 +13,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 
 mod archive;
+mod archive_retirement;
 mod capacity;
 mod file_maintenance;
 pub(super) mod lease;

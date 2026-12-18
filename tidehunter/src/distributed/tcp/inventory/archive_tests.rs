@@ -1,6 +1,7 @@
 use super::*;
 use crate::distributed::tcp::live_wire::ArchiveShardState;
 use crate::distributed::tcp::tests::{config, metrics};
+use std::collections::BTreeMap;
 
 fn archive_state(entries: usize) -> LiveArchiveState {
     let shards = entries.div_ceil(1024);
@@ -36,6 +37,9 @@ fn archive_state(entries: usize) -> LiveArchiveState {
         map_revision: 1,
         shards: shard_meta,
         entries,
+        status_revision: 0,
+        retired: BTreeMap::new(),
+        pending: BTreeMap::new(),
     }
 }
 
@@ -93,6 +97,64 @@ fn archive_page_refuses_a_frame_too_small_for_one_entry() {
         error
             .to_string()
             .contains("archive map frame cannot carry one entry"),
+        "{error}"
+    );
+}
+
+#[test]
+fn archive_retirement_status_pages_and_bounds_by_frame() {
+    let temp = tempdir::TempDir::new("archive-retirement-status").unwrap();
+    let mut inventory = NodeInventory::open(config(&temp.path().join("node")), metrics()).unwrap();
+    let mut state = archive_state(2);
+    state.status_revision = 2;
+    state.retired.insert(
+        (1, 0),
+        (
+            crate::distributed::tcp::live_wire::ArchiveRetiredEntry {
+                generation: 1,
+                file_index: 0,
+                nsid: 1,
+                state: crate::distributed::tcp::live_wire::ArchiveRetirementState::Retiring,
+            },
+            1,
+        ),
+    );
+    state.retired.insert(
+        (1, 1),
+        (
+            crate::distributed::tcp::live_wire::ArchiveRetiredEntry {
+                generation: 1,
+                file_index: 1,
+                nsid: 2,
+                state: crate::distributed::tcp::live_wire::ArchiveRetirementState::Removed,
+            },
+            2,
+        ),
+    );
+    inventory.live_archive = Some(state);
+    let page = inventory
+        .live_archive_retirement_status(2, true, None, None, 1, 1024)
+        .expect("one retired entry fits a 1024-byte frame");
+    assert_eq!(page.retired.len(), 1);
+    assert_eq!(page.next_retired, Some((1, 0)));
+    let next = inventory
+        .live_archive_retirement_status(2, true, None, page.next_retired, 1, 1024)
+        .expect("the second retired entry fits");
+    assert_eq!(next.retired.len(), 1);
+    assert_eq!(next.retired[0].file_index, 1);
+    assert_eq!(next.next_retired, Some((1, 1)));
+    let incremental = inventory
+        .live_archive_retirement_status(2, false, Some(1), None, 256, 1024)
+        .expect("incremental status fits");
+    assert_eq!(incremental.retired.len(), 1);
+    assert_eq!(incremental.retired[0].file_index, 1);
+    let error = inventory
+        .live_archive_retirement_status(2, true, None, None, 1, 32)
+        .expect_err("a frame too small for one entry must be refused");
+    assert!(
+        error
+            .to_string()
+            .contains("archive retirement status frame cannot carry one entry"),
         "{error}"
     );
 }

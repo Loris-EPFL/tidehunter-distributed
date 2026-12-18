@@ -371,6 +371,23 @@ retirement remains today's mechanism.
 Archive retirement preserves durable-root-before-revoke ordering and bounded
 detach:
 
+```text
+RetireArchiveFiles { epoch, request_id, victims, proofs }
+-> RetireArchiveFilesAccepted { request_id, pending_ids,
+                                state: PendingDetach | RetirePending,
+                                durable_root }
+LiveArchiveRetirementStatus { epoch, include_carryover,
+                              after_status_revision, after_retired, limit }
+-> { status_revision,
+     retired: Vec<{ generation, file_index, nsid,
+                    state: Retiring | Removed }>,
+     shards, next_status, next_retired, archive_map_revision }
+AckArchiveRetirement { epoch, request_id, identities, map_revision }
+-> ArchiveRetirementAcked { request_id, identities }
+DeleteArchiveShard { epoch, shard, request_id }
+-> ArchiveShardDeleted { shard, request_id }
+```
+
 1. **Proofs and durable root first:** the coordinator sends
    `RetireArchiveFiles { epoch, request_id, victims, proofs }` with the
    existing watermarks, adopted-cut and witness proofs. The owner validates

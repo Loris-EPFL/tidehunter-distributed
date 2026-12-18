@@ -141,6 +141,10 @@ request_kind_codes! {
     Request::SessionProbe { .. } => (54, "session_probe"),
     Request::OpenLiveArchive { .. } => (55, "open_live_archive"),
     Request::LiveArchiveMapPage { .. } => (56, "live_archive_map_page"),
+    Request::RetireArchiveFiles { .. } => (57, "retire_archive_files"),
+    Request::LiveArchiveRetirementStatus { .. } => (58, "live_archive_retirement_status"),
+    Request::AckArchiveRetirement { .. } => (59, "ack_archive_retirement"),
+    Request::DeleteArchiveShard { .. } => (60, "delete_archive_shard"),
 }
 
 pub(super) fn queue_response(

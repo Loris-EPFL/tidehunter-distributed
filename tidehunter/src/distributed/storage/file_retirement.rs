@@ -813,11 +813,13 @@ impl PartitionLog {
         Ok(Some(reservation))
     }
 
-    /// Commit a reserved sealed retirement, then unlink its pending files.
-    pub(crate) fn finish_sealed_retirement(
+    /// Install the durable retirement root for reserved sealed victims without
+    /// unlinking. The caller revokes archive namespaces, then calls
+    /// `unlink_pending_retirements`.
+    pub(crate) fn install_sealed_retirement_root(
         &self,
         mut reservation: SealedRetirement<'_>,
-    ) -> Result<RetirementOutcome, StorageError> {
+    ) -> Result<Vec<PendingRetirement>, StorageError> {
         let size = self.config().wal_file_bytes;
         let pending = if reservation.entries.is_empty() {
             reservation.root_started = true;
@@ -836,12 +838,21 @@ impl PartitionLog {
             self.state.lock().wal_root = Some(Arc::new(root));
             pending
         };
+        Ok(pending)
+    }
+
+    /// Unlink the pending files of an installed sealed retirement root.
+    pub(crate) fn unlink_pending_retirements(
+        &self,
+        pending: &[PendingRetirement],
+    ) -> Result<(), StorageError> {
+        let size = self.config().wal_file_bytes;
         #[cfg(test)]
         if self.fail_wal_retire.swap(false, Ordering::AcqRel) {
             return Err(StorageError::Invalid("injected crash before WAL unlink"));
         }
         let mut present = Vec::with_capacity(pending.len());
-        for entry in &pending {
+        for entry in pending {
             if self.check_unlink_target(entry)? {
                 present.push(crate::wal::position::WalFileId::from_u64(
                     entry.start / size,
@@ -852,6 +863,16 @@ impl PartitionLog {
         if present.is_empty() && !pending.is_empty() {
             File::open(&self.path)?.sync_all()?;
         }
+        Ok(())
+    }
+
+    /// Commit a reserved sealed retirement, then unlink its pending files.
+    pub(crate) fn finish_sealed_retirement(
+        &self,
+        reservation: SealedRetirement<'_>,
+    ) -> Result<RetirementOutcome, StorageError> {
+        let pending = self.install_sealed_retirement_root(reservation)?;
+        self.unlink_pending_retirements(&pending)?;
         Ok(RetirementOutcome::Completed)
     }
 

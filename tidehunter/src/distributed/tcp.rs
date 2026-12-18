@@ -152,7 +152,7 @@ pub use inventory::{FileMaintenanceStats, NodeInventory};
 /// version is bumped with the payload change, as 29 shipped the transport
 /// field, so a mixed fleet refuses at the preface instead of decoding a reply
 /// with one extra field.
-const PROTOCOL: u32 = 40;
+const PROTOCOL: u32 = 41;
 pub(crate) const HARD_FRAME_LIMIT: usize = 64 * 1024 * 1024;
 /// Leave one protocol request slot available for ordered checkpoint control.
 pub(super) const APPEND_COMMAND_WINDOW: usize = reactor::SESSION_REQUESTS - 1;
@@ -989,6 +989,34 @@ enum Request {
         after: Option<(u64, u64)>,
         limit: u16,
     },
+    /// Tag 35. Retire archived files: durable root before any namespace revoke.
+    RetireArchiveFiles {
+        epoch: u64,
+        request_id: u64,
+        victims: Vec<live_wire::ArchiveRetirementVictim>,
+        proofs: Vec<super::storage::RetireProof>,
+    },
+    /// Tag 36. Incremental or carryover archive retirement status.
+    LiveArchiveRetirementStatus {
+        epoch: u64,
+        include_carryover: bool,
+        after_status_revision: Option<u64>,
+        after_retired: Option<(u64, u64)>,
+        limit: u16,
+    },
+    /// Tag 37. Coordinator acknowledgement after every holder detached.
+    AckArchiveRetirement {
+        epoch: u64,
+        request_id: u64,
+        identities: Vec<(u64, u64)>,
+        map_revision: u64,
+    },
+    /// Tag 38. Delete an empty archive shard after its controller disconnected.
+    DeleteArchiveShard {
+        epoch: u64,
+        shard: u32,
+        request_id: u64,
+    },
 }
 impl Request {
     /// Startup/recovery negotiation, durable epoch/retirement maintenance and
@@ -1030,6 +1058,10 @@ impl Request {
             | Self::OpenLiveExports { .. }
             | Self::OpenLiveArchive { .. }
             | Self::LiveArchiveMapPage { .. }
+            | Self::RetireArchiveFiles { .. }
+            | Self::LiveArchiveRetirementStatus { .. }
+            | Self::AckArchiveRetirement { .. }
+            | Self::DeleteArchiveShard { .. }
             | Self::ReplayLiveWal { .. }
             | Self::ResolveLiveRecords { .. }
             | Self::PreleaseLiveExtent { .. }
@@ -1242,6 +1274,14 @@ enum Response {
     LiveArchiveReady(live_wire::LiveArchiveReady),
     /// Tag 31. Bounded page of the archive snapshot.
     LiveArchiveMap(live_wire::LiveArchiveMapPage),
+    /// Tag 32. Archive retirement accepted/pending.
+    RetireArchiveFilesAccepted(live_wire::RetireArchiveFilesAccepted),
+    /// Tag 33. Archive retirement status.
+    LiveArchiveRetirementStatus(live_wire::LiveArchiveRetirementStatusReply),
+    /// Tag 34. Archive retirement acknowledged.
+    ArchiveRetirementAcked(live_wire::ArchiveRetirementAcked),
+    /// Tag 35. Archive shard deleted.
+    ArchiveShardDeleted(live_wire::ArchiveShardDeleted),
 }
 
 /// Named error of a benchmark evidence request this owner build cannot serve.

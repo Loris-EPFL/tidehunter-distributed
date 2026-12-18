@@ -2390,6 +2390,78 @@ impl ControlContext {
                 )?;
                 Ok(Response::LiveArchiveMap(page))
             }
+            Request::RetireArchiveFiles {
+                epoch,
+                request_id,
+                victims,
+                proofs,
+            } => {
+                let _gate = self.live_control_gate.lock();
+                let _lifecycle = self.lifecycle.lock();
+                let mut inventory = self.inventory.lock();
+                let accepted = NodeInventory::retire_archive_files(
+                    &mut inventory,
+                    epoch,
+                    request_id,
+                    &victims,
+                    &proofs,
+                )?;
+                Ok(Response::RetireArchiveFilesAccepted(accepted))
+            }
+            Request::LiveArchiveRetirementStatus {
+                epoch,
+                include_carryover,
+                after_status_revision,
+                after_retired,
+                limit,
+            } => {
+                let inventory = self.inventory.lock();
+                let reply = inventory.live_archive_retirement_status(
+                    epoch,
+                    include_carryover,
+                    after_status_revision,
+                    after_retired,
+                    limit,
+                    limits.max_frame_bytes,
+                )?;
+                Ok(Response::LiveArchiveRetirementStatus(reply))
+            }
+            Request::AckArchiveRetirement {
+                epoch,
+                request_id,
+                identities,
+                map_revision,
+            } => {
+                let _gate = self.live_control_gate.lock();
+                let mut lifecycle = self.lifecycle.lock();
+                let mut inventory = self.inventory.lock();
+                let acked = NodeInventory::ack_archive_retirement(
+                    &mut inventory,
+                    &mut lifecycle,
+                    epoch,
+                    request_id,
+                    &identities,
+                    map_revision,
+                )?;
+                Ok(Response::ArchiveRetirementAcked(acked))
+            }
+            Request::DeleteArchiveShard {
+                epoch,
+                shard,
+                request_id,
+            } => {
+                let _gate = self.live_control_gate.lock();
+                let mut lifecycle = self.lifecycle.lock();
+                let mut inventory = self.inventory.lock();
+                let deleted = NodeInventory::delete_archive_shard(
+                    &mut inventory,
+                    &mut lifecycle,
+                    epoch,
+                    shard,
+                    request_id,
+                )?;
+                Ok(Response::ArchiveShardDeleted(deleted))
+            }
             Request::OpenLiveExports { authority_epoch } => {
                 // Relaxed: a test-only counter of served exchanges. It is
                 // evidence, not a synchronization point.
