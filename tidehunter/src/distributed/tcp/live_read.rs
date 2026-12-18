@@ -639,6 +639,14 @@ pub(crate) fn inline_wait_ready(
     Ok(())
 }
 
+/// Victim files of an archive grant that could not be detached while the
+/// grant had I/O in flight. Detached when the grant becomes idle.
+#[derive(Clone, Debug, Default)]
+struct PendingRetirement {
+    generation: u64,
+    files: Vec<u64>,
+}
+
 struct Grant {
     id: u64,
     scope: GrantScope,
@@ -664,6 +672,8 @@ struct Grant {
     last_used: u64,
     /// Its namespace failed: never submit again, retire when drained.
     broken: bool,
+    /// Archive retirement victims waiting for this grant to become idle.
+    retirement: Option<PendingRetirement>,
     /// Its controller was verifiably lost, so the broken grant must not poison
     /// `failed_subsystems`: the subsystem may reconnect through the pool.
     lost: bool,
@@ -1787,17 +1797,39 @@ impl LiveReadCache {
         generation: u64,
         files: &WalFileOffsets,
     ) -> Result<bool, TcpError> {
+        {
+            let grant = &mut self.grants[index];
+            let pending = grant
+                .retirement
+                .get_or_insert_with(PendingRetirement::default);
+            pending.generation = generation;
+            for &offset in files.as_slice() {
+                let file = offset / grant.scope.file_bytes;
+                if !pending.files.contains(&file) {
+                    pending.files.push(file);
+                }
+            }
+        }
         if !self.grant_idle(index) {
             return Ok(false);
         }
+        self.detach_pending_retirement(index);
+        Ok(true)
+    }
+
+    /// Detach the victim slots of a grant whose pending retirement is now
+    /// idle, release their owner pins, and wake the retirement waiter.
+    fn detach_pending_retirement(&mut self, index: usize) {
+        let Some(pending) = self.grants[index].retirement.take() else {
+            return;
+        };
         let grant = &mut self.grants[index];
         let Some(map) = &grant.scope.archive_slots else {
-            return Ok(true);
+            return;
         };
         let mut victims = Vec::new();
-        for &offset in files.as_slice() {
-            let file = offset / grant.scope.file_bytes;
-            if let Some(&slot) = map.get(&(generation, file)) {
+        for &file in &pending.files {
+            if let Some(&slot) = map.get(&(pending.generation, file)) {
                 let slot_index = slot as usize;
                 if grant.scope.slots.get(slot_index).is_some_and(Option::is_some) {
                     victims.push((file, slot_index));
@@ -1815,12 +1847,12 @@ impl LiveReadCache {
                 self.owner_pins.detach((
                     grant.authority,
                     grant.scope.partition,
-                    generation,
+                    pending.generation,
                     file,
                 ));
             }
         }
-        Ok(true)
+        self.owner_pins.wake_retirement_waiter();
     }
 
     /// Releases every lane pin no grant can serve any more, through the owning
@@ -3537,6 +3569,7 @@ impl LiveReadCache {
             ring_epoch: self.ring_epoch,
             last_used: 0,
             broken: false,
+            retirement: None,
             lost: false,
             #[cfg(test)]
             controller_lost: None,
@@ -3732,12 +3765,15 @@ impl LiveReadCache {
         let Some(flight) = self.flights.remove(&completion.id) else {
             return Err(TcpError::new("unexpected live read completion"));
         };
-        if let Some(grant) = self
+        if let Some(index) = self
             .grants
-            .iter_mut()
-            .find(|grant| grant.id == flight.grant)
+            .iter()
+            .position(|grant| grant.id == flight.grant)
         {
-            grant.active = grant.active.saturating_sub(1);
+            self.grants[index].active = self.grants[index].active.saturating_sub(1);
+            if self.grant_idle(index) && self.grants[index].retirement.is_some() {
+                self.detach_pending_retirement(index);
+            }
         }
         if self.release_flight(flight.token).is_none() {
             return Err(TcpError::new("live read completion without a request"));
@@ -3964,8 +4000,11 @@ impl LiveReadCache {
             let Some(entry) = self.flights.remove(&flight) else {
                 continue;
             };
-            if let Some(grant) = self.grants.iter_mut().find(|grant| grant.id == entry.grant) {
-                grant.active = grant.active.saturating_sub(1);
+            if let Some(index) = self.grants.iter().position(|grant| grant.id == entry.grant) {
+                self.grants[index].active = self.grants[index].active.saturating_sub(1);
+                if self.grants[index].active == 0 && self.grants[index].retirement.is_some() {
+                    self.detach_pending_retirement(index);
+                }
             }
             if let Some(state) = self.release_flight(entry.token) {
                 state.fail(TcpError::new(message.clone()));
