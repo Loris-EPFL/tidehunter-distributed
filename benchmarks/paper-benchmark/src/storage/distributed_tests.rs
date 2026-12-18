@@ -132,6 +132,32 @@ fn batch_write_and_multi_key_read_round_trip() {
 }
 
 #[test]
+fn an_operation_failure_latches_and_returns_neutral_values() {
+    let (_directory, mut storage, _registry) = open_fixture();
+    Arc::get_mut(&mut storage)
+        .expect("fixture handle is exclusive")
+        .close()
+        .expect("fixture closes");
+    assert_eq!(storage.get(b"key-0001"), None);
+    let failure = storage
+        .failure()
+        .expect("the closed database latches a failure");
+    assert!(
+        failure.contains("database is closed"),
+        "the latch names the failed operation: {failure}"
+    );
+    assert_eq!(
+        storage.get_many(&[b"key-0001".to_vec(), b"key-0002".to_vec()]),
+        vec![None, None],
+        "later operations fail fast with neutral values"
+    );
+    assert!(!storage.exists(b"key-0001"));
+    assert!(storage.get_lt(b"key-0003", 4).is_empty());
+    storage.insert(b"key-0001".to_vec().into(), vec![1u8; 8].into());
+    storage.delete(b"key-0001".to_vec().into());
+}
+
+#[test]
 fn contract_modes_default_native_and_honour_explicit_arms() {
     assert_eq!(
         contract_modes(&serde_json::json!({})).unwrap(),
