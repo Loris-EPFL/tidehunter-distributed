@@ -352,7 +352,7 @@ def run_kill(owner_binary, paper_binary, work_root, args, before_dmesg):
         # controller per archive shard; a read-write open also connects the
         # current-generation controller.
         expected_archive = blite_sweep._expected_archive_shards({
-            "entries": args.entries, "value_size": 4096,
+            "entries": args.entries, "value_size": paper["value_size"],
             "wal_file_bytes": args.wal_file_bytes})
         deadline = time.monotonic() + 120
         rows = []
