@@ -116,6 +116,52 @@ pub struct RemoteEndpoint {
     pub server_name: String,
 }
 
+/// The controller NQNs this open expects to keep: each endpoint's new-epoch
+/// current-generation NQN plus its new-epoch archive shard NQNs. Also returns
+/// the database/partition NQN scope prefixes used to keep other databases out
+/// of retirement.
+pub(crate) fn expected_controller_nqns(
+    database: [u8; 16],
+    endpoints: &[RemoteEndpoint],
+    reports: &[super::tcp::FencePrepareReport],
+    epoch: u64,
+) -> (
+    std::collections::BTreeSet<String>,
+    std::collections::BTreeSet<String>,
+) {
+    let mut expected = std::collections::BTreeSet::new();
+    let mut scope_prefixes = std::collections::BTreeSet::new();
+    for (endpoint, report) in endpoints.iter().zip(reports) {
+        let partition = endpoint.partition;
+        scope_prefixes.insert(format!(
+            "nqn.2026-01.local.tidehunter:{}",
+            crate::distributed::tcp::host::identity::subsystem_scope(&database, partition)
+        ));
+        expected.insert(
+            crate::distributed::nvmeof::live_storage::wal_export_name(
+                crate::distributed::nvmeof::live_storage::FILES_PER_SUBSYSTEM,
+                database,
+                partition,
+                epoch,
+                0,
+            )
+            .nqn,
+        );
+        let archive_shards = report
+            .archive_owner_files
+            .div_ceil(crate::distributed::nvmeof::live_storage::FILES_PER_SUBSYSTEM);
+        for shard in 0..archive_shards {
+            expected.insert(crate::distributed::nvmeof::live_storage::archive_shard_nqn(
+                database,
+                partition,
+                epoch,
+                u32::try_from(shard).unwrap_or(u32::MAX),
+            ));
+        }
+    }
+    (expected, scope_prefixes)
+}
+
 /// Recovery contract of a crashed owner stream: what a reopen keeps of a
 /// stream whose previous coordinator epoch ended without a checkpoint.
 ///
@@ -2171,37 +2217,12 @@ impl RemoteDatabase {
             // generation plus its archive shards), before any new controller
             // connects, so the old controllers stop counting against the
             // budget and are never reused. A same-NQN orphan stays adoptable.
-            let database = config.storage.database;
-            let mut expected = std::collections::BTreeSet::new();
-            let mut scope_prefixes = std::collections::BTreeSet::new();
-            for (endpoint, report) in config.endpoints.iter().zip(&reports) {
-                let partition = endpoint.partition;
-                scope_prefixes.insert(format!(
-                    "nqn.2026-01.local.tidehunter:{}",
-                    crate::distributed::tcp::host::identity::subsystem_scope(&database, partition,)
-                ));
-                expected.insert(
-                    crate::distributed::nvmeof::live_storage::wal_export_name(
-                        crate::distributed::nvmeof::live_storage::FILES_PER_SUBSYSTEM,
-                        database,
-                        partition,
-                        epoch,
-                        0,
-                    )
-                    .nqn,
-                );
-                let archive_shards = report
-                    .archive_owner_files
-                    .div_ceil(crate::distributed::nvmeof::live_storage::FILES_PER_SUBSYSTEM);
-                for shard in 0..archive_shards {
-                    expected.insert(crate::distributed::nvmeof::live_storage::archive_shard_nqn(
-                        database,
-                        partition,
-                        epoch,
-                        u32::try_from(shard).unwrap_or(u32::MAX),
-                    ));
-                }
-            }
+            let (expected, scope_prefixes) = expected_controller_nqns(
+                config.storage.database,
+                &config.endpoints,
+                &reports,
+                epoch,
+            );
             pool.retire_intents_where(|nqn| {
                 scope_prefixes.iter().any(|prefix| nqn.starts_with(prefix))
                     && !expected.contains(nqn)

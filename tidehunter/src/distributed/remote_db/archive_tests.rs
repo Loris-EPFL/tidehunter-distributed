@@ -363,6 +363,62 @@ fn crash_with_archive_controllers_attached_retires_them_before_reconnect() {
 }
 
 #[test]
+fn expected_controller_nqns_excludes_old_epoch_current_and_archive() {
+    let database = [0xab; 16];
+    let endpoint = RemoteEndpoint {
+        partition: 0,
+        address: "127.0.0.1".to_owned(),
+        server_name: "owner".to_owned(),
+    };
+    let report = super::super::tcp::FencePrepareReport {
+        archive_owner_files: 2 * FILES_PER_SUBSYSTEM,
+        current_controllers: 1,
+        current_write_geometry: None,
+        max_mr: 0,
+        max_qp: 0,
+        old_attached_controllers: 0,
+    };
+    let epoch = 4;
+    let old_current = wal_export_name(FILES_PER_SUBSYSTEM, database, 0, epoch - 1, 0).nqn;
+    let old_archive = archive_shard_nqn(database, 0, epoch - 1, 0);
+    let new_current = wal_export_name(FILES_PER_SUBSYSTEM, database, 0, epoch, 0).nqn;
+    let new_archive = archive_shard_nqn(database, 0, epoch, 0);
+    let second_new_archive = archive_shard_nqn(database, 0, epoch, 1);
+    let (expected, scope_prefixes) =
+        expected_controller_nqns(database, &[endpoint], &[report], epoch);
+    assert!(
+        expected.contains(&new_current),
+        "the new current-generation NQN is expected"
+    );
+    assert!(
+        expected.contains(&new_archive) && expected.contains(&second_new_archive),
+        "the new epoch's archive shard NQNs are expected"
+    );
+    assert!(
+        !expected.contains(&old_current),
+        "the previous-generation current NQN is retired"
+    );
+    assert!(
+        !expected.contains(&old_archive),
+        "the previous-epoch archive NQN is retired"
+    );
+    assert!(
+        scope_prefixes
+            .iter()
+            .any(|prefix| old_current.starts_with(prefix) && !expected.contains(&old_current)),
+        "the scope prefix matches the old current NQN, so the open retires it"
+    );
+    let other_database = [0xcd; 16];
+    let other = wal_export_name(FILES_PER_SUBSYSTEM, other_database, 0, epoch, 0).nqn;
+    assert!(
+        !scope_prefixes
+            .iter()
+            .any(|prefix| other.starts_with(prefix)),
+        "another database's controller is outside this open's scope"
+    );
+}
+
+#[test]
 fn crash_with_current_and_archive_controllers_attached_retires_old_current() {
     let fixture = Fixture::new_with_budget(
         1,

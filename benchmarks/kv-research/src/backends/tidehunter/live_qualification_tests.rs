@@ -365,7 +365,7 @@ fn churn_after_child_excludes_async_own_creation() {
 [ 100.0] nvme nvme1: new ctrl: NQN \"nqn.2026-01.test:sub\", addr 127.0.0.1:4420, hostnqn: nqn.2026-01.test:p0-host
 [ 101.0] nvmet: Created nvm controller 1 for subsystem nqn.2026-01.test:sub for NQN nqn.2026-01.test:p0-host.
 [ 102.0] nvme nvme1: Removing ctrl: NQN \"nqn.2026-01.test:sub\"";
-    let (churn, removed, created) = split_churn_since(&window, 1, &child, log);
+    let (churn, removed, created) = split_churn_since(&window, 100_500_000, &child, log);
     assert_eq!(churn, 1, "only the removal is churn");
     assert_eq!(
         removed,
@@ -375,6 +375,54 @@ fn churn_after_child_excludes_async_own_creation() {
         created.is_empty(),
         "the child's own asynchronous creation is not churn"
     );
+}
+
+#[test]
+fn churn_cursor_uses_timestamp_across_lag_and_rotation() {
+    let window = AdoptionWindow {
+        nqns: ["nqn.2026-01.test:sub".to_string()].into(),
+        host_nqns: ["nqn.2026-01.test:p0-host".to_string()].into(),
+        services: ["addr 127.0.0.1:4420".to_string()].into(),
+        instances: ["nvme1".to_string()].into(),
+    };
+    let child = BTreeMap::from([("nqn.2026-01.test:sub".to_string(), (1, 200))]);
+    // Ring rotation dropped the child's earlier creation; the removal after
+    // the cursor is still counted even though it is now the first line.
+    let rotated = "\
+[ 102.000000] nvme nvme1: Removing ctrl: NQN \"nqn.2026-01.test:sub\"
+";
+    let (churn, removed, created) = split_churn_since(&window, 101_000_000, &child, rotated);
+    assert_eq!(churn, 1, "a rotated ring still counts post-cursor churn");
+    assert_eq!(
+        removed,
+        BTreeSet::from(["nqn.2026-01.test:sub".to_string()])
+    );
+    assert!(created.is_empty());
+    // A late-ingested line carries its kernel timestamp; only timestamps
+    // after the cursor count, regardless of file position.
+    let lagging = "\
+[ 100.900000] nvme nvme1: Removing ctrl: NQN \"nqn.2026-01.test:sub\"
+[ 102.100000] nvme nvme1: Removing ctrl: NQN \"nqn.2026-01.test:sub\"";
+    let (churn, removed, created) = split_churn_since(&window, 101_000_000, &child, lagging);
+    assert_eq!(churn, 1, "only the post-cursor timestamp is churn");
+    assert_eq!(
+        removed,
+        BTreeSet::from(["nqn.2026-01.test:sub".to_string()])
+    );
+    assert!(created.is_empty());
+}
+
+#[test]
+fn kernel_line_timestamp_parses_dmesg_and_short_monotonic_prefixes() {
+    assert_eq!(
+        kernel_line_timestamp("[  125.674917] host kernel: x"),
+        Some(125_674_917)
+    );
+    assert_eq!(
+        kernel_line_timestamp("[  125] host kernel: x"),
+        Some(125_000_000)
+    );
+    assert_eq!(kernel_line_timestamp("no timestamp"), None);
 }
 
 #[test]

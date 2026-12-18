@@ -5857,6 +5857,10 @@ class Controller:
                         or route["host_id"] != owner["host_id"]
                         or not cloud_campaign.scoped_live_subsystem(ns.get("nqn"), owner["subsystem_scope"])):
                     raise SafetyError("full-inventory logical owner write/read admission failed: wrong route identity")
+                if (route.get("writer") is not None
+                        and not cloud_campaign.scoped_live_subsystem_current(
+                            ns.get("nqn"), owner["subsystem_scope"])):
+                    raise SafetyError("full-inventory logical owner write/read admission failed: writer route is not the current subsystem")
         read_nqns = {route.get("host_nqn") for route in routes if route.get("writer") is None}
         write_nqns = {route.get("host_nqn") for route in routes if route.get("writer") is not None}
         with (cell / "result/samples.csv").open() as stream:

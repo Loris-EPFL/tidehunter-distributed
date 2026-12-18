@@ -428,9 +428,14 @@ def admit(proof, transport, owner_fabric, coordinator_fabric, owner_control, coo
                                   and host_identity in (None, host_nqn))
                 else:
                     effective = initiators[database]
+                    ident_nqn = ident.get('nqn') if isinstance(ident, dict) else None
                     consistent = (host_nqn == effective['host_nqn'] and host_id == effective['host_id']
-                                  and isinstance(ident, dict) and cloud_campaign.scoped_live_subsystem(
-                                      ident.get('nqn'), effective['subsystem_scope']))
+                                  and isinstance(ident, dict)
+                                  and cloud_campaign.scoped_live_subsystem(
+                                      ident_nqn, effective['subsystem_scope'])
+                                  and (route.get('writer') is None
+                                       or cloud_campaign.scoped_live_subsystem_current(
+                                           ident_nqn, effective['subsystem_scope'])))
                 if not consistent:
                     raise ValueError('observed initiator identity is inconsistent')
                 host_identity = host_nqn

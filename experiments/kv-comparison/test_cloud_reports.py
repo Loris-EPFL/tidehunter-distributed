@@ -2559,3 +2559,46 @@ class TimedExposureEvidenceTests(unittest.TestCase):
                     self.assertRaisesRegex(ValueError, "invalid timed measurement exposure"):
                 cloud.measurement_row_accounting(
                     self.config(), self.manifest(value), 153, 9.552069809)
+
+
+class ScopedLiveSubsystemTests(unittest.TestCase):
+    scope = "nqn.2026-01.local.tidehunter:db-" + "aa" * 16 + "-p00000000-"
+    current = scope + "sub-00000000-0000-0000-0000-000000000001"
+    archive = scope + "sub-arch-0000000000000004-s0000"
+
+    def test_current_and_archive_forms_are_scoped_subsystems(self):
+        self.assertTrue(cloud.scoped_live_subsystem(self.current, self.scope))
+        self.assertTrue(cloud.scoped_live_subsystem(self.archive, self.scope))
+        self.assertTrue(cloud.scoped_live_subsystem_current(self.current, self.scope))
+        self.assertFalse(cloud.scoped_live_subsystem_current(self.archive, self.scope))
+
+    def test_near_miss_subsystem_names_are_rejected(self):
+        wrong_scope = self.scope.replace("aa" * 16, "bb" * 16)
+        rejected = [
+            self.scope + "sub-arch-0000000000000004-s000",
+            self.scope + "sub-arch-0000000000000004-s00000",
+            self.scope + "sub-arch-000000000000000-s0000",
+            self.scope + "sub-arch-00000000000000004-s0000",
+            self.scope + "sub-arch-0000000000000004-s0000x",
+            self.scope + "sub-arch-0000000000000004-x0000",
+            self.scope + "sub-arch-0000000000000004-s000g",
+            self.scope + "sub-arch-0000000000000004-s0000-extra",
+            self.scope + "sub-arch-00000000-0000-0000-0000-000000000004-s0000",
+            self.scope + "sub-00000000-0000-0000-0000-000000000001-extra",
+            self.scope + "sub-00000000-0000-0000-0000-00000000000",
+            self.scope + "sub-arb-0000000000000004-s0000",
+            self.scope + "arch-0000000000000004-s0000",
+            self.scope + "sub-arch-AAAAAAAAAAAAAAAA-s0000",
+            self.scope + "sub-arch-0000000000000004-S0000",
+            self.current[len(self.scope):],
+            self.archive[len(self.scope):],
+            wrong_scope + self.current[len(self.scope):],
+            wrong_scope + self.archive[len(self.scope):],
+            self.current + "/1",
+            None,
+            7,
+        ]
+        for value in rejected:
+            with self.subTest(value=value):
+                self.assertFalse(cloud.scoped_live_subsystem(value, self.scope))
+                self.assertFalse(cloud.scoped_live_subsystem_current(value, self.scope))

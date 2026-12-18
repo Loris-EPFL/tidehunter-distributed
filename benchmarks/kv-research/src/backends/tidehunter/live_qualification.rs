@@ -275,7 +275,10 @@ enum ChurnKind {
 fn kernel_log() -> Option<String> {
     for (program, args) in [
         ("dmesg", Vec::new()),
-        ("journalctl", vec!["-k", "--no-pager", "-o", "cat"]),
+        (
+            "journalctl",
+            vec!["-k", "--no-pager", "-o", "short-monotonic"],
+        ),
     ] {
         if let Ok(output) = std::process::Command::new(program).args(args).output()
             && output.status.success()
@@ -286,14 +289,42 @@ fn kernel_log() -> Option<String> {
     None
 }
 
-/// Number of kernel-log lines at the child exit. Churn checks count only lines
+/// Parse the kernel monotonic `[seconds.micros]` prefix shared by `dmesg` and
+/// `journalctl -k -o short-monotonic` into microseconds.
+fn kernel_line_timestamp(line: &str) -> Option<u64> {
+    let rest = line.strip_prefix('[')?;
+    let (seconds, _) = rest.split_once(']')?;
+    let seconds = seconds.trim();
+    let (whole, frac) = match seconds.split_once('.') {
+        Some((whole, frac)) => (whole, frac),
+        None => (seconds, ""),
+    };
+    let whole: u64 = whole.parse().ok()?;
+    let mut micros = 0u64;
+    let mut scale = 100_000u64;
+    for byte in frac.bytes().take(6) {
+        if !byte.is_ascii_digit() {
+            return None;
+        }
+        micros += u64::from(byte - b'0') * scale;
+        scale /= 10;
+    }
+    Some(whole * 1_000_000 + micros)
+}
+
+/// Kernel monotonic timestamp at the child exit. Churn checks count only lines
 /// after this cursor, so the child's own controller creations and the
-/// commissioning controllers that ran during its lifetime are not churn.
-fn kernel_log_cursor() -> BackendResult<usize> {
+/// commissioning controllers that ran during its lifetime are not churn. A
+/// timestamp cursor survives journald lag and ring rotation, unlike a line
+/// count.
+fn kernel_log_cursor() -> BackendResult<u64> {
     let log = kernel_log().ok_or(
         "kernel log unavailable for the abrupt-adoption proof; run the live qualification as root",
     )?;
-    Ok(log.lines().count())
+    log.lines()
+        .filter_map(kernel_line_timestamp)
+        .max()
+        .ok_or_else(|| "kernel log has no monotonic timestamp".into())
 }
 
 /// Filter lines after `cursor` into churn removals (all NQNs) and creations
@@ -301,14 +332,17 @@ fn kernel_log_cursor() -> BackendResult<usize> {
 /// settle asynchronously after the child exit cursor; it is not churn.
 fn split_churn_since(
     window: &AdoptionWindow,
-    cursor: usize,
+    cursor: u64,
     child_controllers: &BTreeMap<String, (u64, u64)>,
     log: &str,
 ) -> (usize, BTreeSet<String>, BTreeSet<String>) {
     let mut churn = 0usize;
     let mut removed = BTreeSet::new();
     let mut created = BTreeSet::new();
-    for line in log.lines().skip(cursor) {
+    for line in log.lines() {
+        if kernel_line_timestamp(line).is_none_or(|timestamp| timestamp <= cursor) {
+            continue;
+        }
         if let Some((nqn, kind)) = window.churn(line) {
             match kind {
                 ChurnKind::Created => {
@@ -329,7 +363,7 @@ fn split_churn_since(
 
 fn controller_churn_since(
     window: &AdoptionWindow,
-    cursor: usize,
+    cursor: u64,
     child_controllers: &BTreeMap<String, (u64, u64)>,
 ) -> BackendResult<usize> {
     let log = kernel_log().ok_or(
@@ -343,7 +377,7 @@ fn controller_churn_since(
 /// Asynchronous creations of the child's own controllers are not churn.
 fn churn_by_nqn_since(
     window: &AdoptionWindow,
-    cursor: usize,
+    cursor: u64,
     child_controllers: &BTreeMap<String, (u64, u64)>,
 ) -> BackendResult<(BTreeSet<String>, BTreeSet<String>)> {
     let log = kernel_log().ok_or(
@@ -1252,7 +1286,7 @@ fn qualify_abrupt_child(
     input_bytes: &[u8],
     output: &Path,
     progress: &mut QualificationProgress,
-) -> BackendResult<(serde_json::Value, usize)> {
+) -> BackendResult<(serde_json::Value, u64)> {
     let frozen_input = output.join("abrupt-child-input.json");
     let child_ready = output.join("abrupt-child-ready.json");
     fs::write(&frozen_input, input_bytes)?;
