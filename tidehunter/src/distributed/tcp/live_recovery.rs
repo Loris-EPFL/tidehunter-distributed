@@ -382,6 +382,7 @@ impl Client {
         let token = page.epoch_pin_token;
         let read = self.read_live_recovery_records(
             &page,
+            authority_epoch,
             config,
             pool,
             per_batch,
@@ -424,6 +425,7 @@ impl Client {
     fn read_live_recovery_records(
         &mut self,
         page: &LiveRecoveryPage,
+        authority_epoch: u64,
         config: &LiveClientConfig,
         pool: &LiveControllerPool,
         per_batch: usize,
@@ -458,21 +460,49 @@ impl Client {
             }
             let first = &page.entries[index];
             let binding = &first.binding;
-            let target = LiveConnectTarget {
-                nqn: binding.nqn.clone(),
-                uuid: binding.uuid,
-                nsid: binding.nsid,
-                bytes: binding.bytes,
-                block_size: binding.block_size,
-                address: binding.address.clone(),
-                service: binding.service,
-                transport: binding.transport,
-                geometry: config.queue_geometry,
-            };
-            let access = if binding.readonly {
-                LiveNamespaceAccess::ReadOnly
+            let generation = first.segment.epoch;
+            let file = first.segment.file_index;
+            let (target, access, archived) = if generation == authority_epoch
+                || self.live_config.is_none()
+            {
+                let target = LiveConnectTarget {
+                    nqn: binding.nqn.clone(),
+                    uuid: binding.uuid,
+                    nsid: binding.nsid,
+                    bytes: binding.bytes,
+                    block_size: binding.block_size,
+                    address: binding.address.clone(),
+                    service: binding.service,
+                    transport: binding.transport,
+                    geometry: config.queue_geometry,
+                };
+                let access = if binding.readonly {
+                    LiveNamespaceAccess::ReadOnly
+                } else {
+                    LiveNamespaceAccess::ReadWrite
+                };
+                (target, access, false)
             } else {
-                LiveNamespaceAccess::ReadWrite
+                let archive = self.live_archive(authority_epoch).ok_or_else(|| {
+                    RecoveryAttemptError::fatal(TcpError::new("live archive snapshot is not open"))
+                })?;
+                let archive_binding = archive.resolve(generation, file).ok_or_else(|| {
+                    RecoveryAttemptError::fatal(TcpError::new(format!(
+                        "live WAL file ({generation}, {file}) is not in the archive snapshot"
+                    )))
+                })?;
+                let target = LiveConnectTarget {
+                    nqn: archive_binding.nqn.clone(),
+                    uuid: archive_binding.uuid,
+                    nsid: archive_binding.nsid,
+                    bytes: archive_binding.bytes,
+                    block_size: binding.block_size,
+                    address: archive_binding.address.clone(),
+                    service: archive_binding.service,
+                    transport: archive_binding.transport,
+                    geometry: archive_binding.geometry,
+                };
+                (target, LiveNamespaceAccess::ReadOnly, true)
             };
             #[cfg(any(test, feature = "test-utils"))]
             if self.live_write_local_fixture {
@@ -486,8 +516,19 @@ impl Client {
                 .map_err(|error| RecoveryAttemptError::io(error, pool, &target.nqn))?;
             }
             let setup = LiveReadTiming::start(&self.live_counters, LiveTimingStage::NamespaceSetup);
-            let (lease, acquisition) = pool
-                .acquire_file(
+            let (lease, acquisition) = if archived {
+                pool.acquire_shared(
+                    &target,
+                    &config.host_nqn,
+                    config.host_id,
+                    access,
+                    adoption,
+                    control.deadline(),
+                )
+                .map(|(lease, acquisition, _)| (lease, acquisition))
+                .map_err(|error| RecoveryAttemptError::io(error, pool, &target.nqn))?
+            } else {
+                pool.acquire_file(
                     &target,
                     &config.host_nqn,
                     config.host_id,
@@ -497,14 +538,11 @@ impl Client {
                     // retires and connects fresh.
                     adoption,
                     control.deadline(),
-                    (
-                        first.segment.partition,
-                        first.segment.epoch,
-                        first.segment.file_index,
-                    ),
+                    (first.segment.partition, generation, file),
                 )
                 .map(|(lease, acquisition, _)| (lease, acquisition))
-                .map_err(|error| RecoveryAttemptError::io(error, pool, &target.nqn))?;
+                .map_err(|error| RecoveryAttemptError::io(error, pool, &target.nqn))?
+            };
             let (namespace, observed) = lease
                 .namespace(target.nsid, target.uuid, access, control.deadline())
                 .map_err(|error| {
@@ -519,8 +557,8 @@ impl Client {
             if let Some(metrics) = &self.live_metrics {
                 metrics.record_route(LiveRouteEvidence {
                     transport: observed.transport,
-                    address: binding.address.clone(),
-                    service: binding.service,
+                    address: target.address.clone(),
+                    service: target.service,
                     host_nqn: config.host_nqn.clone(),
                     host_id: config.host_id,
                     writer: None,

@@ -99,6 +99,10 @@ pub struct LiveClientConfig {
     pub inline_reads: bool,
     #[serde(default)]
     pub queue_geometry: LiveQueueGeometry,
+    /// Optional cap on the archive read I/O queue count. The archive geometry
+    /// otherwise matches the base read geometry; this cap can only lower it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub archive_read_io_cap: Option<u32>,
 }
 fn default_inline_reads() -> bool {
     true
@@ -226,6 +230,7 @@ impl LiveClientConfig {
             polled_writes: self.polled_writes,
             inline_reads: self.inline_reads,
             queue_geometry: self.queue_geometry,
+            archive_read_io_cap: self.archive_read_io_cap,
         }))
     }
 

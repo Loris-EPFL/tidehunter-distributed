@@ -2,7 +2,7 @@ use super::*;
 use crate::distributed::codec::CompleteBatch;
 use crate::distributed::nvmeof::live_namespace::LiveNamespace;
 use crate::distributed::test_bounds::PROGRESS_CAP;
-use crate::distributed::types::PhysicalValueAddress;
+use crate::distributed::types::{BatchVersion, PhysicalValueAddress};
 use std::io::{Seek, SeekFrom, Write};
 use std::os::unix::fs::FileExt;
 
@@ -66,6 +66,7 @@ pub(crate) fn configure_local_client(client: &mut Client) {
         leased_durability: crate::distributed::durability::DurabilityTier::Native,
         inline_reads: true,
         queue_geometry: Default::default(),
+        archive_read_io_cap: None,
     });
 }
 
@@ -337,6 +338,7 @@ pub(crate) fn install_existing_local(
             files_per_subsystem: 1,
             file_bytes: segment.bytes,
             slots: vec![Some(slot)],
+            archive_slots: None,
         },
         authority,
         session,
@@ -765,6 +767,7 @@ fn lane(slots: usize) -> Lane {
         leased_durability: crate::distributed::durability::DurabilityTier::Native,
         inline_reads: true,
         queue_geometry: Default::default(),
+        archive_read_io_cap: None,
     });
     let mut cache = LiveReadCache::with_max_requests(4);
     let mut shared_ring = LiveIo::new_shared(4096, slots, 16 * (4096 + 4095), false).unwrap();
@@ -790,6 +793,7 @@ fn lane(slots: usize) -> Lane {
                 files_per_subsystem: 1,
                 file_bytes: 8192,
                 slots: vec![Some(namespace_slot)],
+                archive_slots: None,
             },
             authority: 1,
             session: 1,
@@ -932,6 +936,7 @@ fn subsystem_lane() -> Lane {
             files_per_subsystem: 1024,
             file_bytes: 8192,
             slots,
+            archive_slots: None,
         },
         authority: 1,
         session: 1,
@@ -988,6 +993,7 @@ fn one_subsystem_grant_reuses_all_sixteen_namespaces_without_eviction() {
             files_per_subsystem: 1024,
             file_bytes: 8192,
             slots,
+            archive_slots: None,
         },
         authority: 1,
         session: 1,
@@ -1054,6 +1060,7 @@ fn twelve_live_subsystems_under_load_stay_within_capacity() {
                 files_per_subsystem: 1,
                 file_bytes: 8192,
                 slots: vec![Some(slot)],
+                archive_slots: None,
             },
             authority: 1,
             session: 1,
@@ -1153,6 +1160,7 @@ fn an_old_grant_never_detaches_a_slot_of_a_recreated_ring() {
             files_per_subsystem: 1,
             file_bytes: 8192,
             slots: vec![Some(slot)],
+            archive_slots: None,
         },
         authority: 1,
         session: 1,
@@ -1177,6 +1185,7 @@ fn an_old_grant_never_detaches_a_slot_of_a_recreated_ring() {
             files_per_subsystem: 1,
             file_bytes: 8192,
             slots: vec![Some(slot)],
+            archive_slots: None,
         },
         authority: 1,
         session: 1,
@@ -1400,6 +1409,7 @@ fn shared_grant_route_names_the_opened_member() {
             files_per_subsystem: 1024,
             file_bytes: 8192,
             slots: vec![None; 1024],
+            archive_slots: None,
         },
         7,
         LiveNamespaceAccess::ReadShared,
@@ -1447,6 +1457,7 @@ fn subsystem_grant_reads_two_files_in_one_flight_and_checks_generation() {
         files_per_subsystem: 1024,
         file_bytes: 8192,
         slots: vec![None; 1024],
+        archive_slots: None,
     };
     let second = Grant {
         id: lane.cache.grants[0].id + 100,
@@ -2109,6 +2120,7 @@ fn pooled_file_grants() -> (
         files_per_subsystem: FILES_PER_SUBSYSTEM,
         file_bytes: 8192,
         slots: vec![None; FILES_PER_SUBSYSTEM as usize],
+        archive_slots: None,
     };
     let Ok(mut grant) = lane.cache.connect_scope(
         &lane.client,
@@ -3519,4 +3531,83 @@ fn a_grant_without_a_poll_capable_device_uses_the_interrupt_ring() {
     let counters = crate::distributed::nvmeof::live_metrics::LiveNvmeCounters::default();
     counters.record_lane_poll_unsupported_grant();
     assert_eq!(counters.counts().lane_poll_unsupported_grants, 1);
+}
+
+#[test]
+fn archive_grant_is_keyed_by_shard_and_serves_every_generation() {
+    let mut cache = LiveReadCache::with_max_requests(4);
+    cache.wal_file_bytes = 8192;
+    cache.archive_lookup.insert((2, 0), 0);
+    cache.archive_lookup.insert((3, 0), 0);
+    let scope = GrantScope {
+        generation: ARCHIVE_GENERATION,
+        partition: 1,
+        subsystem: 0,
+        files_per_subsystem: 1024,
+        file_bytes: 8192,
+        slots: vec![None; 1024],
+        archive_slots: Some([((2, 0), 0), ((3, 0), 1)].into_iter().collect()),
+    };
+    let grant = Grant {
+        id: 1,
+        scope,
+        authority: 4,
+        session: 1,
+        active: 0,
+        inline_ops: 0,
+        ring_epoch: 0,
+        last_used: 0,
+        broken: false,
+        lost: false,
+        #[cfg(test)]
+        controller_lost: None,
+        lease: None,
+    };
+    cache.push_grant(grant);
+    cache.grants[0].scope.slots[0] = Some(NamespaceSlot(0));
+    cache.grants[0].scope.slots[1] = Some(NamespaceSlot(1));
+    let position = |generation: u64, file: u64| VersionPosition {
+        batch: BatchVersion {
+            epoch: generation,
+            sequence: 1,
+        },
+        operation_index: 0,
+        payload_crc: 0,
+        address: PhysicalValueAddress {
+            partition: 1,
+            segment_generation: generation,
+            offset: file * 8192,
+            len: 64,
+        },
+    };
+    assert_eq!(cache.find_grant(&position(2, 0)), Some(0));
+    assert_eq!(cache.find_grant(&position(3, 0)), Some(0));
+    assert_eq!(
+        cache.grants.len(),
+        1,
+        "one archive shard grant serves every generation in the shard"
+    );
+}
+
+#[test]
+fn archive_grant_scope_maps_file_indices_to_archive_nsid_slots() {
+    let scope = GrantScope {
+        generation: ARCHIVE_GENERATION,
+        partition: 1,
+        subsystem: 4,
+        files_per_subsystem: 1024,
+        file_bytes: 8192,
+        slots: vec![None; 1024],
+        archive_slots: Some([((2, 7), 7), ((3, 900), 1023)].into_iter().collect()),
+    };
+    assert_eq!(scope.slot_index(2, 7), Some(7));
+    assert_eq!(scope.slot_index(3, 900), Some(1023));
+    assert_eq!(scope.slot_index(2, 900), None);
+    assert!(!scope.has_slot(2, 7));
+    assert_eq!(scope.slot_identity(7), Some((2, 7)));
+    assert_eq!(scope.slot_identity(1023), Some((3, 900)));
+    assert!(
+        !scope.covers_retirement(2, &[7]),
+        "archive retirement revokes namespaces, never the shard controller"
+    );
 }
