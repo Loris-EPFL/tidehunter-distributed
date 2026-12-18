@@ -430,6 +430,21 @@ DeleteArchiveShard { epoch, shard, request_id }
    and the next coordinator polls `CleanupDone`. Crash tests cover coordinator
    and owner restart at every cut and concurrent admitted victim read versus
    retirement.
+5. **Post-restart stale requests:** after an owner restart, a stale
+   `AckArchiveRetirement` or `RetireArchiveFiles` for an identity that the
+   owner already cleaned up returns a typed `NotFound` error. `NotFound` means
+   the owner has no archive state left for that identity; the coordinator
+   treats it as already retired and continues its trim. It is not a fatal
+   error and does not require a retry.
+6. **Revision-based wait:** the coordinator must not spin-poll retirement
+   status. It sends `WaitLiveArchiveRetirementStatus { epoch,
+   include_carryover, after_status_revision, after_retired, limit,
+   wait_after_revision, max_wait_ms }` with the last status revision it saw.
+   The owner replies immediately when `status_revision > wait_after_revision`;
+   otherwise it parks the request without holding a control FIFO slot and
+   replies when the revision moves past `wait_after_revision` or at the
+   deadline (`max_wait_ms`, capped at 5 s) with the current status. The
+   coordinator re-issues the wait with the new revision.
 
 Owner lifecycle serialization holds the lifecycle gate; the inventory mutex is
 released across configfs I/O. The open archive snapshot is immutable, while

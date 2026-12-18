@@ -27,6 +27,7 @@ pub(crate) use owner_transport::OwnerTransportCounters;
 pub use owner_transport::OwnerTransportStats;
 #[cfg(feature = "experimental-fabric")]
 pub use tidehunter_fabric::ProviderInfo;
+mod archive_retirement_wait;
 mod client_profile;
 mod control;
 mod coordinator_lease;
@@ -1021,6 +1022,16 @@ enum Request {
         shard: u32,
         request_id: u64,
     },
+    /// Tag 39. Revision-based wait for archive retirement status.
+    WaitLiveArchiveRetirementStatus {
+        epoch: u64,
+        include_carryover: bool,
+        after_status_revision: Option<u64>,
+        after_retired: Option<(u64, u64)>,
+        limit: u16,
+        wait_after_revision: u64,
+        max_wait_ms: u32,
+    },
 }
 impl Request {
     /// Startup/recovery negotiation, durable epoch/retirement maintenance and
@@ -1057,6 +1068,10 @@ impl Request {
             // A long-poll parks for its capped wait on top of the data-path SLA.
             Self::DurableProgress { max_wait_ms, .. } => {
                 return data_timeout.saturating_add(durable_progress::capped_wait(*max_wait_ms));
+            }
+            Self::WaitLiveArchiveRetirementStatus { max_wait_ms, .. } => {
+                return data_timeout
+                    .saturating_add(archive_retirement_wait::capped_wait(*max_wait_ms));
             }
             Self::ShutdownLiveTarget { .. }
             | Self::OpenLiveExports { .. }

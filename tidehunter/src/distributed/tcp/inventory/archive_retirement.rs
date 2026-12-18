@@ -96,20 +96,26 @@ impl NodeInventory {
         let mut by_generation: BTreeMap<u64, Vec<RetireProof>> = BTreeMap::new();
         for (victim, proof) in victims.iter().zip(proofs) {
             let key = (victim.generation, victim.file_index);
-            let entry = archive
-                .entries
-                .iter()
-                .find(|entry| (entry.generation, entry.file_index) == key)
-                .ok_or_else(|| TcpError::new("archive retirement victim is not in the snapshot"))?;
             if archive
                 .retired
                 .get(&key)
                 .is_some_and(|(entry, _)| entry.state == ArchiveRetirementState::Removed)
             {
-                return Err(TcpError::new(
-                    "archive retirement victim is already removed",
+                return Err(TcpError::with_kind(
+                    io::ErrorKind::NotFound,
+                    "archive retirement identity has no archive state left",
                 ));
             }
+            let entry = archive
+                .entries
+                .iter()
+                .find(|entry| (entry.generation, entry.file_index) == key)
+                .ok_or_else(|| {
+                    TcpError::with_kind(
+                        io::ErrorKind::NotFound,
+                        "archive retirement identity has no archive state left",
+                    )
+                })?;
             if proof.file_start != victim.file_index.saturating_mul(bytes) {
                 return Err(TcpError::new("archive retirement proof start differs"));
             }
@@ -408,7 +414,7 @@ impl NodeInventory {
             }
             return Err(TcpError::with_kind(
                 io::ErrorKind::NotFound,
-                "archive retirement identity was never archived",
+                "archive retirement identity has no archive state left",
             ));
         }
         let pinned: Vec<(u64, u64)> = to_process

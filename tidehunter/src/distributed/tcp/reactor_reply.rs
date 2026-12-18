@@ -145,6 +145,7 @@ request_kind_codes! {
     Request::LiveArchiveRetirementStatus { .. } => (58, "live_archive_retirement_status"),
     Request::AckArchiveRetirement { .. } => (59, "ack_archive_retirement"),
     Request::DeleteArchiveShard { .. } => (60, "delete_archive_shard"),
+    Request::WaitLiveArchiveRetirementStatus { .. } => (61, "wait_live_archive_retirement_status"),
 }
 
 pub(super) fn queue_response(
