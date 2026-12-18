@@ -688,6 +688,28 @@ type GrantKey = (u64, u32, u64);
 /// generation; `archive_slots` maps each `(generation, file)` to its slot.
 const ARCHIVE_GENERATION: u64 = 0;
 
+/// Byte offsets of retired WAL files, one per file start. The eviction API
+/// takes offsets, not file indices, so callers cannot mix the two units.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct WalFileOffsets(Vec<u64>);
+
+impl WalFileOffsets {
+    pub(crate) fn from_offsets(offsets: Vec<u64>) -> Self {
+        Self(offsets)
+    }
+    pub(crate) fn from_file_indices(indices: &[u64], file_bytes: u64) -> Self {
+        Self(
+            indices
+                .iter()
+                .map(|&file| file.saturating_mul(file_bytes))
+                .collect(),
+        )
+    }
+    pub(crate) fn as_slice(&self) -> &[u64] {
+        &self.0
+    }
+}
+
 struct GrantScope {
     /// Owner WAL file generation these exports belong to. Grants are keyed by
     /// the address, never the batch epoch: a relocated position keeps its
@@ -1716,17 +1738,27 @@ impl LiveReadCache {
         &mut self,
         client: &mut Client,
         generation: u64,
-        files: &[u64],
-    ) -> Result<(), TcpError> {
+        files: &WalFileOffsets,
+    ) -> Result<bool, TcpError> {
         self.sync_client_session(client);
+        let mut all_detached = true;
         let mut index = 0;
         while index < self.grants.len() {
-            if self.grants[index]
+            if self.grants[index].scope.archive_slots.is_some() {
+                if !self.detach_archive_retirement_slots(client, index, generation, files)? {
+                    all_detached = false;
+                }
+                index += 1;
+            } else if self.grants[index]
                 .scope
-                .covers_retirement(generation, files)
-                && self.grant_idle(index)
+                .covers_retirement(generation, files.as_slice())
             {
-                self.retire(client, index)?;
+                if self.grant_idle(index) {
+                    self.retire(client, index)?;
+                } else {
+                    all_detached = false;
+                    index += 1;
+                }
             } else {
                 index += 1;
             }
@@ -1734,9 +1766,61 @@ impl LiveReadCache {
         // Release the owner pins of retired files that no lane still holds
         // by an attached namespace slot.
         let bytes = client.expected.wal_file_bytes;
-        self.owner_pins
-            .release_retired_files(client, generation, bytes, files)?;
-        self.release_pending(client)
+        let pins_released = self.owner_pins.release_retired_files(
+            client,
+            generation,
+            bytes,
+            files.as_slice(),
+        )?;
+        self.release_pending(client)?;
+        Ok(all_detached && pins_released)
+    }
+
+    /// Detach the victim `(generation, file)` slots of one archive grant once
+    /// the grant has no I/O in flight. The grant stays for other generations'
+    /// files; only the victim slots and their owner pin references are
+    /// released. Returns `false` when the grant still has I/O in flight.
+    fn detach_archive_retirement_slots(
+        &mut self,
+        _client: &mut Client,
+        index: usize,
+        generation: u64,
+        files: &WalFileOffsets,
+    ) -> Result<bool, TcpError> {
+        if !self.grant_idle(index) {
+            return Ok(false);
+        }
+        let grant = &mut self.grants[index];
+        let Some(map) = &grant.scope.archive_slots else {
+            return Ok(true);
+        };
+        let mut victims = Vec::new();
+        for &offset in files.as_slice() {
+            let file = offset / grant.scope.file_bytes;
+            if let Some(&slot) = map.get(&(generation, file)) {
+                let slot_index = slot as usize;
+                if grant.scope.slots.get(slot_index).is_some_and(Option::is_some) {
+                    victims.push((file, slot_index));
+                }
+            }
+        }
+        for (file, slot_index) in victims {
+            if let Some(slot) = grant.scope.slots[slot_index].take() {
+                if let Some(ring) = &mut self.ring {
+                    ring.detach(slot);
+                }
+                if let Some(ring) = &mut self.inline_ring {
+                    ring.detach(slot);
+                }
+                self.owner_pins.detach((
+                    grant.authority,
+                    grant.scope.partition,
+                    generation,
+                    file,
+                ));
+            }
+        }
+        Ok(true)
     }
 
     /// Releases every lane pin no grant can serve any more, through the owning

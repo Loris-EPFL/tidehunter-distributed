@@ -1930,7 +1930,7 @@ enum LiveLaneCommand {
 /// One bounded retirement request shared by the lanes of an owner.
 struct RetirementEviction {
     generation: u64,
-    files: Vec<u64>,
+    files: super::super::tcp::live_read::WalFileOffsets,
     reply: mpsc::SyncSender<bool>,
 }
 
@@ -2836,6 +2836,9 @@ pub(crate) struct ReadService {
     lanes: Box<[RwLock<Vec<Lane>>]>,
     /// One submission handle per owner.
     reactors: Box<[ReactorHandle]>,
+    /// One owner pin set per owner, shared by that owner's lanes. The
+    /// retirement eviction waits on its release notification.
+    owner_pins: Vec<Arc<super::super::tcp::live_read::OwnerPins>>,
     thread: Mutex<Vec<JoinHandle<()>>>,
     next: Vec<AtomicUsize>,
     max_requests: usize,
@@ -3328,6 +3331,7 @@ impl ReadService {
             state,
             lanes: Vec::new().into_boxed_slice(),
             reactors: Vec::new().into_boxed_slice(),
+            owner_pins: Vec::with_capacity(owners),
             thread: Mutex::new(Vec::new()),
             next: (0..owners).map(|_| AtomicUsize::new(0)).collect(),
             max_requests: config.max_pending_reads,
@@ -3361,6 +3365,7 @@ impl ReadService {
                 )
                 .map_err(transport_error)?,
             );
+            service.owner_pins.push(Arc::clone(&owner_pins));
             for _ in 0..read_lanes {
                 let client = clients.next().expect("sized client list");
                 recovery_stats.add_connection(client.connect_profile());
@@ -3519,37 +3524,74 @@ impl ReadService {
 
     /// Ask one owner's bounded lane actors to release idle victim grants.
     /// Full, closed, failed or timed-out lanes defer this retirement pass.
+    /// When a victim is still pinned, wait on the owner pin set's release
+    /// notification and retry; no spin loop or sleep.
     pub(super) fn evict_retirement_grants(
         &self,
         node: usize,
         generation: u64,
-        files: &[u64],
+        files: &super::super::tcp::live_read::WalFileOffsets,
     ) -> bool {
         let lanes = self.lanes.get(node).map_or(0, |lanes| lanes.read().len());
         let sender = self.reactors.get(node).and_then(ReactorHandle::sender);
         let Some(sender) = sender.filter(|_| lanes != 0) else {
             return false;
         };
-        let (reply, responses) = mpsc::sync_channel(lanes);
-        let request = Arc::new(RetirementEviction {
-            generation,
-            files: files.to_vec(),
-            reply,
-        });
-        if sender
-            .try_send(ReadCommand::EvictRetirement(request))
-            .is_err()
-        {
-            return false;
-        }
         let deadline = Instant::now() + self.timeout();
-        for _ in 0..lanes {
+        loop {
+            let (reply, responses) = mpsc::sync_channel(lanes);
+            let request = Arc::new(RetirementEviction {
+                generation,
+                files: files.clone(),
+                reply,
+            });
+            if sender
+                .try_send(ReadCommand::EvictRetirement(request))
+                .is_err()
+            {
+                return false;
+            }
+            let mut all_released = true;
+            for _ in 0..lanes {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() || !matches!(responses.recv_timeout(remaining), Ok(true)) {
+                    all_released = false;
+                    break;
+                }
+            }
+            if all_released {
+                return true;
+            }
+            if Instant::now() >= deadline {
+                return false;
+            }
+            let Some(fd) = self
+                .owner_pins
+                .get(node)
+                .and_then(|pins| pins.wake_fd())
+            else {
+                return false;
+            };
             let remaining = deadline.saturating_duration_since(Instant::now());
-            if remaining.is_zero() || !matches!(responses.recv_timeout(remaining), Ok(true)) {
+            if !wait_fd_readable(fd, remaining) {
                 return false;
             }
         }
-        true
+    }
+
+    /// Wait until `fd` is readable or `timeout` elapses. The owner pin set
+    /// wakes this eventfd when a pin reference drops to zero.
+    fn wait_fd_readable(fd: std::os::unix::io::RawFd, timeout: Duration) -> bool {
+        let mut pollfd = libc::pollfd {
+            fd,
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        let millis = timeout.as_millis().min(i32::MAX as u128) as i32;
+        // SAFETY: `pollfd` is a valid stack value and `fd` is a live eventfd
+        // owned by the owner pin set for the duration of this call.
+        let result = unsafe { libc::poll(&mut pollfd, 1, millis) };
+        result > 0 && (pollfd.revents & libc::POLLIN) != 0
     }
 
     /// Pause new admissions and retire every lane's cached live file grants.

@@ -517,7 +517,7 @@ pub(super) fn run(
                 for request in inbox.evictions.drain(..) {
                     let released = cache
                         .evict_retirement_files(&mut client, request.generation, &request.files)
-                        .is_ok();
+                        .unwrap_or(false);
                     let _ = request.reply.try_send(released);
                 }
             }

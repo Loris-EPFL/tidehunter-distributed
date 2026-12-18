@@ -895,8 +895,9 @@ impl OwnerPins {
         generation: u64,
         file_bytes: u64,
         files: &[u64],
-    ) -> Result<(), TcpError> {
+    ) -> Result<bool, TcpError> {
         let mut removed = Vec::new();
+        let mut remaining = false;
         for shard in self.shards.iter() {
             let Ok(mut entries) = shard.lock() else {
                 continue;
@@ -906,8 +907,16 @@ impl OwnerPins {
                 .filter_map(|(key, entry)| {
                     let file = key.3;
                     let offset = file.saturating_mul(file_bytes);
-                    (key.2 == generation && entry.refs == 0 && files.contains(&offset))
-                        .then_some(*key)
+                    if key.2 == generation && files.contains(&offset) {
+                        if entry.refs == 0 {
+                            Some(*key)
+                        } else {
+                            remaining = true;
+                            None
+                        }
+                    } else {
+                        None
+                    }
                 })
                 .collect();
             for key in keys {
@@ -932,7 +941,7 @@ impl OwnerPins {
             self.enqueue_unreleased(pin);
         }
         let _ = self.flush_unreleased_until(lane_client, Instant::now() + PIN_RELEASE_DEADLINE);
-        Ok(())
+        Ok(!remaining)
     }
 
     /// Release every unreferenced cached entry (an idle lane's grant close).

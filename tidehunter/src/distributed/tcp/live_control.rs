@@ -171,6 +171,34 @@ impl Client {
         };
         Ok(status)
     }
+    pub(crate) fn wait_live_archive_retirement_status(
+        &mut self,
+        epoch: u64,
+        include_carryover: bool,
+        after_status_revision: Option<u64>,
+        after_retired: Option<(u64, u64)>,
+        limit: u16,
+        wait_after_revision: u64,
+        max_wait_ms: u32,
+    ) -> Result<super::live_wire::LiveArchiveRetirementStatusReply, TcpError> {
+        let response = self.request(Request::WaitLiveArchiveRetirementStatus {
+            epoch,
+            include_carryover,
+            after_status_revision,
+            after_retired,
+            limit,
+            wait_after_revision,
+            max_wait_ms,
+        })?;
+        let Response::LiveArchiveRetirementStatus(status) = response else {
+            return self.wrong_variant(
+                "WaitLiveArchiveRetirementStatus",
+                &response,
+                "LiveArchiveRetirementStatus",
+            );
+        };
+        Ok(status)
+    }
     pub(crate) fn ack_archive_retirement(
         &mut self,
         epoch: u64,
