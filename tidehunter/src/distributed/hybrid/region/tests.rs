@@ -609,7 +609,6 @@ fn location_allocation_fails_closed_at_the_19_bit_bound() {
     let partitions: Vec<u32> = (0..1024).collect();
     let error = store
         .allocate_locations(&[], 1000, &partitions)
-        .err()
-        .expect("a full location table must refuse a new stream");
+        .expect_err("a full location table must refuse a new stream");
     assert!(error.to_string().contains("exhausted"), "{error}");
 }
