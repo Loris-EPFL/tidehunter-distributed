@@ -3246,6 +3246,7 @@ fn open_live_archive_is_single_barrier_and_disables_old_subsystems() {
         live_fencing::extent_exchange(&node, Request::Fence { epoch: 2 }),
         Response::Status(_)
     ));
+    node.stop_file_preparers_for_test();
     let old_stats = node.with_live_target(|target| target.stats()).unwrap();
     assert!(
         old_stats.owned_namespace_count > 0,
@@ -3363,6 +3364,7 @@ fn fence_prepare_report_carries_archive_and_budget_fields() {
     else {
         panic!("expected fence status");
     };
+    node.stop_file_preparers_for_test();
     let report = status
         .fence_prepare
         .expect("fence must carry a prepare report");
@@ -3386,7 +3388,7 @@ fn fence_prepare_report_carries_archive_and_budget_fields() {
         "no write geometry was reported before the first archive open"
     );
     let geometry = LiveQueueGeometry::default();
-    let Response::LiveArchiveReady(_) = live_fencing::extent_exchange(
+    let Response::LiveArchiveReady(ready) = live_fencing::extent_exchange(
         &node,
         Request::OpenLiveArchive {
             epoch: 2,
@@ -3420,8 +3422,24 @@ fn fence_prepare_report_carries_archive_and_budget_fields() {
         report.archive_owner_files, retained_at_three,
         "the archived epoch-1 files and the sealed epoch-2 file are retained"
     );
+    let old_nqns: std::collections::BTreeSet<String> = node
+        .inventory
+        .lock()
+        .live_binding_snapshot()
+        .into_iter()
+        .filter(|((binding_epoch, _), _, _)| *binding_epoch < 3)
+        .map(|(_, binding, _)| binding.nqn)
+        .collect();
     assert_eq!(
-        report.old_attached_controllers, 1,
+        report.old_attached_controllers,
+        u32::try_from(old_nqns.len()).unwrap(),
+        "the report counts every old-incarnation subsystem still bound"
+    );
+    assert!(
+        ready
+            .archive_shards
+            .iter()
+            .all(|shard| old_nqns.contains(&shard.nqn)),
         "the epoch-2 archive shard is old at epoch 3"
     );
     live_fencing::shutdown(&node, 3);
@@ -3470,6 +3488,7 @@ fn archive_open_refuses_budget_exhaustion_before_configfs() {
     else {
         panic!("expected fence status");
     };
+    node.stop_file_preparers_for_test();
     node.inventory.lock().set_archive_budget(
         crate::distributed::nvmeof::target_accounting::ArchiveBudget {
             max_mr: 100,
@@ -3647,6 +3666,7 @@ fn archive_open_crash_cuts_recover_and_retry_returns_same_snapshot() {
         else {
             panic!("expected fence status");
         };
+        node.stop_file_preparers_for_test();
         let count = Arc::new(AtomicUsize::new(0));
         let counter = count.clone();
         node.with_live_target(|target| {
@@ -3702,6 +3722,7 @@ fn archive_open_crash_cuts_recover_and_retry_returns_same_snapshot() {
         else {
             panic!("expected fence status");
         };
+        node.stop_file_preparers_for_test();
         let mut seen = 0usize;
         let mut crashed = false;
         node.with_live_target(|target| {
