@@ -142,7 +142,7 @@ impl VersionPosition {
     }
 
     /// The member frame length.
-    pub fn len(&self) -> u32 {
+    pub(crate) fn len(&self) -> u32 {
         self.len
     }
 
@@ -182,11 +182,12 @@ impl VersionPosition {
         }
     }
 
-    /// Resolves the location ID to the full owner address. One array load.
-    pub fn resolve_address(
+    /// Resolves the location ID to its owner lane and full owner address with
+    /// one array load of the frozen location table.
+    pub fn resolve(
         &self,
         locations: &LocationTable,
-    ) -> Result<PhysicalValueAddress, LocalDbError> {
+    ) -> Result<(usize, PhysicalValueAddress), LocalDbError> {
         let entry = locations.resolve(self.location_id()).ok_or_else(|| {
             LocalDbError::new(format!(
                 "position names location {} outside the {} entry table",
@@ -194,12 +195,23 @@ impl VersionPosition {
                 locations.len()
             ))
         })?;
-        Ok(PhysicalValueAddress {
-            partition: entry.partition,
-            segment_generation: entry.generation,
-            offset: self.offset(),
-            len: self.len,
-        })
+        Ok((
+            entry.owner_slot as usize,
+            PhysicalValueAddress {
+                partition: entry.partition,
+                segment_generation: entry.generation,
+                offset: self.offset(),
+                len: self.len,
+            },
+        ))
+    }
+
+    /// Resolves the location ID to the full owner address. One array load.
+    pub fn resolve_address(
+        &self,
+        locations: &LocationTable,
+    ) -> Result<PhysicalValueAddress, LocalDbError> {
+        self.resolve(locations).map(|(_, address)| address)
     }
 
     /// Builds a position from already-validated parts, enforcing every cap.
@@ -325,7 +337,7 @@ impl VersionPosition {
 
     /// Re-points `expected` at a relocated copy address, keeping its logical
     /// version, operation index and payload CRC.
-    pub(crate) fn repointed(
+    pub fn repointed(
         expected: &Self,
         address: PhysicalValueAddress,
         locations: &LocationTable,

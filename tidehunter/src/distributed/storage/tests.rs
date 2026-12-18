@@ -2387,6 +2387,40 @@ fn the_owner_refuses_a_wal_file_size_above_the_45_bit_bound() {
 }
 
 #[test]
+fn the_owner_refuses_a_wal_file_geometry_that_reaches_the_45_bit_bound() {
+    let dir = tempdir::TempDir::new("owner-offset-geometry").expect("temp dir");
+    let mut cfg = live_config();
+    // 2048 files of 16 GiB end exactly at 2^45, which the 45-bit offset
+    // space forbids.
+    cfg.wal_file_bytes = 16 * (1 << 30);
+    let error = PartitionLog::create_live_with_prewrite(
+        dir.path(),
+        cfg,
+        &shape(),
+        Metrics::new(),
+        false,
+    )
+    .expect_err("a WAL geometry ending at the offset bound must be refused");
+    assert!(
+        error.to_string().contains("invalid live WAL geometry"),
+        "{error}"
+    );
+
+    // 8 GiB per file ends at 2^44, below the bound, and is accepted.
+    let dir = tempdir::TempDir::new("owner-offset-geometry-ok").expect("temp dir");
+    let mut cfg = live_config();
+    cfg.wal_file_bytes = 8 * (1 << 30);
+    PartitionLog::create_live_with_prewrite(
+        dir.path(),
+        cfg,
+        &shape(),
+        Metrics::new(),
+        false,
+    )
+    .expect("a WAL geometry below the offset bound is accepted");
+}
+
+#[test]
 fn the_owner_refuses_a_live_extent_grant_at_the_45_bit_offset_bound() {
     let dir = tempdir::TempDir::new("live-grant-offset-cap").expect("temp dir");
     let cfg = live_config();

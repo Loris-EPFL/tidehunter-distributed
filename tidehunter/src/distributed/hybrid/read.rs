@@ -689,22 +689,7 @@ impl ValueReader {
         &self,
         position: VersionPosition,
     ) -> Result<(usize, PhysicalValueAddress), LocalDbError> {
-        let entry = self.locations.resolve(position.location_id()).ok_or_else(|| {
-            LocalDbError::new(format!(
-                "position names location {} outside the {} entry table",
-                position.location_id(),
-                self.locations.len()
-            ))
-        })?;
-        Ok((
-            entry.owner_slot as usize,
-            PhysicalValueAddress {
-                partition: entry.partition,
-                segment_generation: entry.generation,
-                offset: position.offset(),
-                len: position.len(),
-            },
-        ))
+        position.resolve(&self.locations)
     }
 
     /// Rekeys a cached value from the old indexed address to a relocated copy's
