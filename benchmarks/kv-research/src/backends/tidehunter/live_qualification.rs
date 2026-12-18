@@ -5,6 +5,9 @@ use serde::Deserialize;
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Write as _;
 use std::time::{Duration, Instant};
+use tidehunter::distributed::nvmeof::live_storage::{
+    FILES_PER_SUBSYSTEM, parse_archive_shard_epoch, wal_export_name,
+};
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -90,7 +93,10 @@ impl QualificationProgress {
     }
 }
 
-fn check(condition: bool, message: &'static str) -> BackendResult<()> {
+fn check(
+    condition: bool,
+    message: impl Into<Box<dyn std::error::Error + Send + Sync>>,
+) -> BackendResult<()> {
     if condition {
         Ok(())
     } else {
@@ -225,24 +231,37 @@ impl AdoptionWindow {
     /// A host or target line that creates or removes one of the child's own
     /// public controllers. Commissioning controllers use a different host NQN,
     /// service and host instance, so they are not counted.
-    fn is_churn(&self, line: &str) -> bool {
-        if !self.nqns.iter().any(|nqn| line.contains(nqn)) {
-            return false;
-        }
+    fn churn(&self, line: &str) -> Option<(String, ChurnKind)> {
+        let nqn = self.nqns.iter().find(|nqn| line.contains(nqn.as_str()))?;
         if line.contains("Created nvm controller") {
-            return self.host_nqns.iter().any(|host| line.contains(host));
+            return self
+                .host_nqns
+                .iter()
+                .any(|host| line.contains(host))
+                .then(|| (nqn.clone(), ChurnKind::Created));
         }
         if line.contains("new ctrl:") {
-            return self.services.iter().any(|service| line.contains(service));
+            return self
+                .services
+                .iter()
+                .any(|service| line.contains(service))
+                .then(|| (nqn.clone(), ChurnKind::Created));
         }
         if line.contains("Removing ctrl") || line.contains("Removing controller") {
             return self
                 .instances
                 .iter()
-                .any(|instance| line.contains(&format!("nvme {instance}:")));
+                .any(|instance| line.contains(&format!("nvme {instance}:")))
+                .then(|| (nqn.clone(), ChurnKind::Removed));
         }
-        false
+        None
     }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum ChurnKind {
+    Created,
+    Removed,
 }
 
 /// The kernel log, from `dmesg` or `journalctl -k`. The CI kernel job runs as
@@ -266,7 +285,93 @@ fn controller_churn(window: &AdoptionWindow) -> BackendResult<usize> {
     let log = kernel_log().ok_or(
         "kernel log unavailable for the abrupt-adoption proof; run the live qualification as root",
     )?;
-    Ok(log.lines().filter(|line| window.is_churn(line)).count())
+    Ok(log
+        .lines()
+        .filter(|line| window.churn(line).is_some())
+        .count())
+}
+
+/// Per-NQN controller churn in the adoption window: NQNs whose controller was
+/// removed, and NQNs whose controller was created, by the child's initiator.
+fn churn_by_nqn(window: &AdoptionWindow) -> BackendResult<(BTreeSet<String>, BTreeSet<String>)> {
+    let log = kernel_log().ok_or(
+        "kernel log unavailable for the abrupt-adoption proof; run the live qualification as root",
+    )?;
+    let mut removed = BTreeSet::new();
+    let mut created = BTreeSet::new();
+    for line in log.lines() {
+        if let Some((nqn, kind)) = window.churn(line) {
+            match kind {
+                ChurnKind::Created => {
+                    created.insert(nqn);
+                }
+                ChurnKind::Removed => {
+                    removed.insert(nqn);
+                }
+            }
+        }
+    }
+    Ok((removed, created))
+}
+
+/// Classification of the child's controllers and the reopen's controllers.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct AdoptionClassification {
+    adopted: BTreeSet<String>,
+    retired: BTreeSet<String>,
+    expected_new: BTreeSet<String>,
+    recreated: BTreeSet<String>,
+    leaked: BTreeSet<String>,
+    unexpected_created: BTreeSet<String>,
+}
+
+/// Classify every controller the crashed child left behind and every
+/// controller the reopen observed. A child controller is adopted when the
+/// reopen holds the same NQN with the same instance and sysfs inode, retired
+/// when the kernel log shows its removal in the window, and leaked otherwise.
+/// A reopen controller is adopted, recreated (same NQN, different identity),
+/// expected-new (a new-epoch archive shard or the new current-generation
+/// controller), or unexpected.
+fn classify_adoption(
+    child: &BTreeMap<String, (u64, u64)>,
+    reopened: &BTreeMap<String, (u64, u64)>,
+    removed: &BTreeSet<String>,
+    created: &BTreeSet<String>,
+    expected_new: &dyn Fn(&str) -> bool,
+) -> AdoptionClassification {
+    let mut classification = AdoptionClassification::default();
+    for (nqn, identity) in child {
+        if created.contains(nqn) {
+            classification.recreated.insert(nqn.clone());
+            continue;
+        }
+        match reopened.get(nqn) {
+            Some(reopened_identity) if reopened_identity == identity => {
+                classification.adopted.insert(nqn.clone());
+            }
+            Some(_) => {
+                classification.recreated.insert(nqn.clone());
+            }
+            None if removed.contains(nqn) => {
+                classification.retired.insert(nqn.clone());
+            }
+            None => {
+                classification.leaked.insert(nqn.clone());
+            }
+        }
+    }
+    for (nqn, identity) in reopened {
+        if child.get(nqn) == Some(identity) {
+            classification.adopted.insert(nqn.clone());
+        } else if child.contains_key(nqn) {
+            classification.recreated.insert(nqn.clone());
+        } else if expected_new(nqn) {
+            classification.expected_new.insert(nqn.clone());
+        } else {
+            classification.unexpected_created.insert(nqn.clone());
+        }
+    }
+    classification
 }
 
 // A single 64 KiB sentinel/filler or tombstone frame must fit this charge.
@@ -1785,11 +1890,14 @@ pub(super) fn run(input_path: &Path, output: &Path) -> BackendResult<()> {
     // below is secondary because both allocators can reuse their values.
     let window = AdoptionWindow::from_child(&child_evidence["end"])?;
     let churn_after_child = controller_churn(&window)?;
+    check(
+        churn_after_child == 0,
+        "controller churn occurred between the child exit and the abrupt reopen",
+    )?;
     progress.mark("abrupt_recovery_open", None);
     let crash_reopened =
         sui::Db::open_remote(&input.coordinator_path, shape.clone(), remote.clone())
             .map_err(native_error)?;
-    let churn_after_open = controller_churn(&window)?;
     let crash_recovery = stats(&crash_reopened)?;
     progress.mark("abrupt_recovery_open_complete", Some(&crash_reopened));
     let recovery_controllers = controller_identities(&crash_recovery)?;
@@ -1797,21 +1905,66 @@ pub(super) fn run(input_path: &Path, output: &Path) -> BackendResult<()> {
         !recovery_controllers.is_empty(),
         "abrupt reopen observed no controllers",
     )?;
+    let (removed, created) = churn_by_nqn(&window)?;
+    let database = crash_reopened
+        .remote_database_id()
+        .ok_or("reopen database id unavailable")?;
+    let partition = remote.storage.partitions[0];
+    let current_epoch = crash_recovery["fences"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|fence| fence["authority_epoch"].as_u64())
+        .max()
+        .ok_or("reopen authority epoch unavailable")?;
+    let current_generation =
+        wal_export_name(FILES_PER_SUBSYSTEM, database, partition, current_epoch, 0).nqn;
+    let expected_new = |nqn: &str| {
+        parse_archive_shard_epoch(nqn, database, partition) == Some(current_epoch)
+            || nqn == current_generation
+    };
+    let classification = classify_adoption(
+        &child_controllers,
+        &recovery_controllers,
+        &removed,
+        &created,
+        &expected_new,
+    );
     check(
-        churn_after_open == churn_after_child,
-        "abrupt reopen created or removed a child controller; the orphan was not adopted",
+        classification.recreated.is_empty(),
+        format!(
+            "abrupt reopen recreated a child controller: {:?}",
+            classification.recreated
+        ),
     )?;
-    let mut created_at_reopen = 0;
-    let mut adopted = 0;
-    for (nqn, identity) in &recovery_controllers {
-        match child_controllers.get(nqn) {
-            Some(child) if child == identity => adopted += 1,
-            _ => created_at_reopen += 1,
-        }
-    }
     check(
-        created_at_reopen == 0 && adopted > 0,
-        "abrupt reopen did not reuse the child's controller instance and sysfs inode",
+        classification.leaked.is_empty(),
+        format!(
+            "abrupt reopen leaked a child controller: {:?}",
+            classification.leaked
+        ),
+    )?;
+    check(
+        classification.unexpected_created.is_empty(),
+        format!(
+            "abrupt reopen created an unexpected controller: {:?}",
+            classification.unexpected_created
+        ),
+    )?;
+    check(
+        classification.adopted.len() + classification.retired.len() == child_controllers.len(),
+        format!(
+            "abrupt reopen did not account for every child controller: adopted={:?} retired={:?}",
+            classification.adopted, classification.retired
+        ),
+    )?;
+    check(
+        classification.adopted.len() + classification.expected_new.len()
+            == recovery_controllers.len(),
+        format!(
+            "abrupt reopen did not account for every controller: adopted={:?} expected_new={:?}",
+            classification.adopted, classification.expected_new
+        ),
     )?;
     verify_fences(&crash_recovery, partitions)?;
     check(

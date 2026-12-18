@@ -1,4 +1,5 @@
 use super::*;
+use tidehunter::distributed::nvmeof::live_storage::archive_shard_nqn;
 
 #[test]
 fn local_file_qualification_persists_and_recovers_real_frames() {
@@ -342,4 +343,98 @@ fn a_resumed_read_route_is_proved_from_its_own_new_route() {
         resumed_read_route(&sample, 0).is_err(),
         "dropped route evidence cannot prove the read path resumed"
     );
+}
+
+#[test]
+fn adoption_classification_accounts_for_archive_retirement_and_new_epoch() {
+    let database = [0xab; 16];
+    let partition = 0;
+    let child_archive = archive_shard_nqn(database, partition, 3, 0);
+    let child_current = wal_export_name(FILES_PER_SUBSYSTEM, database, partition, 3, 0).nqn;
+    let new_archive = archive_shard_nqn(database, partition, 4, 0);
+    let new_current = wal_export_name(FILES_PER_SUBSYSTEM, database, partition, 4, 0).nqn;
+    let child = BTreeMap::from([
+        (child_archive.clone(), (0, 100)),
+        (child_current.clone(), (1, 200)),
+    ]);
+    let reopened = BTreeMap::from([(new_archive.clone(), (0, 300))]);
+    let removed = BTreeSet::from([child_archive.clone(), child_current.clone()]);
+    let created = BTreeSet::new();
+    let expected_new = |nqn: &str| {
+        parse_archive_shard_epoch(nqn, database, partition) == Some(4) || nqn == new_current
+    };
+    let classification = classify_adoption(&child, &reopened, &removed, &created, &expected_new);
+    assert_eq!(classification.adopted, BTreeSet::new());
+    assert_eq!(
+        classification.retired,
+        BTreeSet::from([child_archive, child_current])
+    );
+    assert_eq!(classification.expected_new, BTreeSet::from([new_archive]));
+    assert!(classification.recreated.is_empty());
+    assert!(classification.leaked.is_empty());
+    assert!(classification.unexpected_created.is_empty());
+}
+
+#[test]
+fn adoption_classification_rejects_recreated_same_nqn() {
+    let database = [0xab; 16];
+    let partition = 0;
+    let current = wal_export_name(FILES_PER_SUBSYSTEM, database, partition, 4, 0).nqn;
+    let child = BTreeMap::from([(current.clone(), (1, 200))]);
+    let reopened = BTreeMap::from([(current.clone(), (1, 201))]);
+    let removed = BTreeSet::new();
+    let created = BTreeSet::new();
+    let expected_new = |nqn: &str| nqn == current;
+    let classification = classify_adoption(&child, &reopened, &removed, &created, &expected_new);
+    assert_eq!(classification.recreated, BTreeSet::from([current]));
+    assert!(classification.adopted.is_empty());
+    assert!(classification.expected_new.is_empty());
+}
+
+#[test]
+fn adoption_classification_rejects_leaked_previous_epoch_archive() {
+    let database = [0xab; 16];
+    let partition = 0;
+    let child_archive = archive_shard_nqn(database, partition, 3, 0);
+    let child = BTreeMap::from([(child_archive.clone(), (0, 100))]);
+    let reopened = BTreeMap::new();
+    let removed = BTreeSet::new();
+    let created = BTreeSet::new();
+    let expected_new = |_nqn: &str| false;
+    let classification = classify_adoption(&child, &reopened, &removed, &created, &expected_new);
+    assert_eq!(classification.leaked, BTreeSet::from([child_archive]));
+    assert!(classification.retired.is_empty());
+}
+
+#[test]
+fn adoption_classification_rejects_unexpected_created_controller() {
+    let database = [0xab; 16];
+    let partition = 0;
+    let unexpected = wal_export_name(FILES_PER_SUBSYSTEM, database, partition, 5, 0).nqn;
+    let child = BTreeMap::new();
+    let reopened = BTreeMap::from([(unexpected.clone(), (2, 400))]);
+    let removed = BTreeSet::new();
+    let created = BTreeSet::new();
+    let expected_new = |_nqn: &str| false;
+    let classification = classify_adoption(&child, &reopened, &removed, &created, &expected_new);
+    assert_eq!(
+        classification.unexpected_created,
+        BTreeSet::from([unexpected])
+    );
+}
+
+#[test]
+fn adoption_classification_adopts_same_nqn_orphan() {
+    let database = [0xab; 16];
+    let partition = 0;
+    let current = wal_export_name(FILES_PER_SUBSYSTEM, database, partition, 4, 0).nqn;
+    let child = BTreeMap::from([(current.clone(), (1, 200))]);
+    let reopened = BTreeMap::from([(current.clone(), (1, 200))]);
+    let removed = BTreeSet::new();
+    let created = BTreeSet::new();
+    let expected_new = |_nqn: &str| false;
+    let classification = classify_adoption(&child, &reopened, &removed, &created, &expected_new);
+    assert_eq!(classification.adopted, BTreeSet::from([current]));
+    assert!(classification.recreated.is_empty());
+    assert!(classification.expected_new.is_empty());
 }
