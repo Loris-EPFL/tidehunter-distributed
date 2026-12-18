@@ -1796,6 +1796,7 @@ fn run(shared: &Shared) {
                 | Request::AckArchiveRetirement { .. }
                 | Request::DeleteArchiveShard { .. }
                 | Request::OpenLiveArchive { .. }
+                | Request::Fence { .. }
         );
         let response = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             shared.context.handle_profiled_draining(
