@@ -8,7 +8,7 @@
 
 use super::admission::with_cas_attempt_limits;
 use super::*;
-use crate::distributed::types::{BatchVersion, PhysicalValueAddress};
+use crate::distributed::types::PhysicalValueAddress;
 use std::sync::Barrier;
 
 /// The one patience bound of this module: how long a test waits for progress
@@ -85,20 +85,12 @@ impl State {
     }
 }
 
-pub(super) fn position(partition: u32, offset: u64) -> VersionPosition {
-    VersionPosition {
-        batch: BatchVersion {
-            epoch: 1,
-            sequence: offset,
-        },
-        operation_index: 0,
-        payload_crc: 0,
-        address: PhysicalValueAddress {
-            partition,
-            segment_generation: 1,
-            offset,
-            len: 8,
-        },
+pub(super) fn position(partition: u32, offset: u64) -> PhysicalValueAddress {
+    PhysicalValueAddress {
+        partition,
+        segment_generation: 1,
+        offset,
+        len: 8,
     }
 }
 
@@ -352,7 +344,7 @@ pub(super) fn flight_for(
     state: &Arc<State>,
     node: usize,
     slot: usize,
-    positions: Vec<VersionPosition>,
+    positions: Vec<PhysicalValueAddress>,
 ) -> Arc<ReadFlight> {
     let credit = state
         .reserve(0, 0, usize::MAX, usize::MAX)
@@ -378,7 +370,7 @@ fn coalescing_is_exact_per_owner() {
     let state = State::for_test(2, 8);
     let shared = position(7, 4096);
     let other = position(7, 8192);
-    let slot = |node: usize, position: &VersionPosition| {
+    let slot = |node: usize, position: &PhysicalValueAddress| {
         state.flights[node]
             .claim_slot(node, position, &state.flight_ready)
             .expect("a free slot is claimable")

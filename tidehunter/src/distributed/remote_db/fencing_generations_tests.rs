@@ -245,6 +245,33 @@ fn reservation_folds_the_previous_reservation_and_never_reuses_a_generation() {
     );
     assert_eq!(exhausted.generations, before.generations);
     assert_eq!(exhausted.next_generation, u64::MAX);
+
+    let mut over_cap = manifest.clone();
+    over_cap.next_generation = u64::from(u32::MAX) + 1;
+    let before = over_cap.clone();
+    assert!(
+        reserve(&mut over_cap, [0xab; 16])
+            .unwrap_err()
+            .to_string()
+            .contains("exceeds the u32 position cap")
+    );
+    assert_eq!(over_cap.generations, before.generations);
+    assert_eq!(over_cap.next_generation, before.next_generation);
+
+    // The last representable generation is accepted; the next reservation is
+    // refused before mutating the manifest.
+    let mut at_cap = manifest.clone();
+    at_cap.next_generation = u64::from(u32::MAX);
+    assert_eq!(reserve(&mut at_cap, [0xab; 16]).unwrap(), u64::from(u32::MAX));
+    let before = at_cap.clone();
+    assert!(
+        reserve(&mut at_cap, [0xab; 16])
+            .unwrap_err()
+            .to_string()
+            .contains("exceeds the u32 position cap")
+    );
+    assert_eq!(at_cap.generations, before.generations);
+    assert_eq!(at_cap.next_generation, before.next_generation);
 }
 
 #[test]

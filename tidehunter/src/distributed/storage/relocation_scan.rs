@@ -9,13 +9,14 @@
 //! position through the ordinary position read. Recovery replay stays
 //! sealed-only.
 //!
-//! The position is built by the one constructor publication uses,
-//! [`VersionPosition::member`], from the batch address and the member
-//! descriptor. Its `payload_crc` here is the CRC-32 of the member payload the
-//! owner just read (after the member's `[len u32][checksum u32]` header): it
-//! only verifies that transfer. It is never stored. The copy ladder re-points
-//! positions taken from the index view and reuses their `payload_crc`, so a
-//! corrupt survivor can never launder a matching CRC into the index.
+//! The position is an owner-side full-address DTO ([`OwnerPosition`]): the
+//! owner has no location table, so it carries `(partition, generation)`
+//! directly and the coordinator translates it at the boundary. Its
+//! `payload_crc` here is the CRC-32 of the member payload the owner just read
+//! (after the member's `[len u32][checksum u32]` header): it only verifies
+//! that transfer. It is never stored. The copy ladder re-points positions
+//! taken from the index view and reuses their `payload_crc`, so a corrupt
+//! survivor can never launder a matching CRC into the index.
 //!
 //! The scan reads only bytes the owner already adopted (`end` at or below the
 //! adopted end), so it never races a leased write; a corrupt group below that
@@ -23,7 +24,7 @@
 use super::wal_replay::{FRAME_BOUNDARY, ReplayStart, StartProof};
 use super::*;
 use crate::distributed::codec::MEMBER_HEADER_LEN;
-use crate::distributed::hybrid::position::VersionPosition;
+use crate::distributed::types::OwnerPosition;
 use minibytes::Bytes;
 
 /// One put member of a scanned batch: its keyspace, index position and reduced
@@ -31,9 +32,9 @@ use minibytes::Bytes;
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct RelocationPut {
     pub keyspace: u8,
-    /// Crate-internal: `VersionPosition` is not a public type; the page is
-    /// only produced and consumed inside the crate and by serde.
-    pub(crate) position: VersionPosition,
+    /// Crate-internal: the owner-side full-address position; the coordinator
+    /// translates it to a `VersionPosition` at the boundary.
+    pub(crate) position: OwnerPosition,
     pub reduced_key: Bytes,
 }
 
@@ -160,13 +161,14 @@ impl PartitionLog {
                         .encoded()
                         .get(member_start + MEMBER_HEADER_LEN..member_end)
                         .ok_or(StorageError::Invalid(FRAME_BOUNDARY))?;
-                    let position = VersionPosition::member(
-                        batch.version(),
-                        receipt.address(),
-                        descriptor.operation_index,
-                        *descriptor,
-                        crc32fast::hash(payload),
-                    );
+                    let address = OwnerPosition::member_address(receipt.address(), *descriptor)
+                        .ok_or(StorageError::Invalid(FRAME_BOUNDARY))?;
+                    let position = OwnerPosition {
+                        batch: batch.version(),
+                        operation_index: descriptor.operation_index,
+                        payload_crc: crc32fast::hash(payload),
+                        address,
+                    };
                     puts.push(RelocationPut {
                         keyspace: keyspace.0,
                         position,

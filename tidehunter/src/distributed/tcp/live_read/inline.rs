@@ -109,7 +109,7 @@ impl LiveReadCache {
     /// Only an exclusive idle lane may borrow its cached grant. No control
     /// exchange, controller setup, eviction or pin release runs on this path.
     #[cfg(test)]
-    pub(crate) fn inline_ready(&self, position: &VersionPosition) -> bool {
+    pub(crate) fn inline_ready(&self, position: &PhysicalValueAddress) -> bool {
         self.requests.is_empty()
             && !self.owner_pins.has_unreleased()
             && !self.owner_pins.session_lost()
@@ -118,13 +118,13 @@ impl LiveReadCache {
     }
 
     #[cfg(test)]
-    pub(crate) fn inline_credit(&self, position: &VersionPosition) -> bool {
+    pub(crate) fn inline_credit(&self, position: &PhysicalValueAddress) -> bool {
         let Some(index) = self.find_grant(position) else {
             return false;
         };
         let grant = &self.grants[index];
-        let offset = position.address.offset % grant.scope.file_bytes();
-        let len = position.address.len as usize;
+        let offset = position.offset % grant.scope.file_bytes();
+        let len = position.len as usize;
         if offset
             .checked_add(len as u64)
             .is_none_or(|end| end > grant.scope.file_bytes())
@@ -181,7 +181,7 @@ impl LiveReadCache {
     pub(crate) fn read_inline_cached(
         &mut self,
         client: &Client,
-        position: &VersionPosition,
+        position: &PhysicalValueAddress,
         deadline: Instant,
         trace: Option<&ReadTraceChild>,
     ) -> Result<Vec<Bytes>, TcpError> {
@@ -206,7 +206,7 @@ impl LiveReadCache {
     fn read_inline_cached_inner(
         &mut self,
         client: &Client,
-        position: &VersionPosition,
+        position: &PhysicalValueAddress,
         deadline: Instant,
         trace: Option<&ReadTraceChild>,
     ) -> Result<Vec<Bytes>, InlineFailure> {
@@ -736,7 +736,7 @@ impl LiveReadCache {
     /// so two submitters cannot both observe the last credit and over-admit.
     pub(crate) fn begin_inline(
         &mut self,
-        position: &VersionPosition,
+        position: &PhysicalValueAddress,
         deadline: Instant,
         trace: Option<&ReadTraceChild>,
     ) -> Result<InlineHandle, InlineBeginError> {
@@ -748,8 +748,8 @@ impl LiveReadCache {
         }
         let index = self.find_grant(position).ok_or(InlineBeginError::Grant)?;
         let scope = &self.grants[index].scope;
-        let offset = position.address.offset % scope.file_bytes();
-        let len = position.address.len as usize;
+        let offset = position.offset % scope.file_bytes();
+        let len = position.len as usize;
         if offset
             .checked_add(len as u64)
             .is_none_or(|end| end > scope.file_bytes())
@@ -847,7 +847,7 @@ impl LiveReadCache {
     /// lane, so the caller falls back with no wait.
     pub(crate) fn begin_inline_batch(
         &mut self,
-        positions: &[VersionPosition],
+        positions: &[PhysicalValueAddress],
         deadline: Instant,
         trace: Option<&ReadTraceChild>,
     ) -> Result<InlineHandle, InlineBeginError> {

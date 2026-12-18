@@ -55,7 +55,7 @@ fn the_charge_model_sizes_are_pinned_to_literals() {
     assert_eq!(WAYS, 4);
     #[cfg(target_pointer_width = "64")]
     {
-        assert_eq!(size_of::<Entry>(), 72, "entry accounting layout");
+        assert_eq!(size_of::<Entry>(), 88, "entry accounting layout");
         assert_eq!(MIN_ENTRY_CHARGE, 368, "small-record charge floor");
     }
 }
@@ -69,14 +69,18 @@ fn the_charge_model_sizes_are_pinned_to_literals() {
 #[test]
 fn a_small_value_working_set_at_a_quarter_of_the_slots_hits_after_one_fill() {
     let key = |version: u64| CacheKey {
-        identity: MutationVersion {
-            batch: crate::distributed::types::BatchVersion {
-                epoch: 1,
-                sequence: version,
-            },
-            operation_index: 0,
+        address: CacheAddress {
+            packed: version,
+            len: 16,
         },
         keyspace: 0,
+    };
+    let version_of = |version: u64| MutationVersion {
+        batch: crate::distributed::types::BatchVersion {
+            epoch: 1,
+            sequence: version,
+        },
+        operation_index: 0,
     };
     let budget = 1024 * 1024;
     let slots = CacheTable::slot_count(budget);
@@ -86,7 +90,10 @@ fn a_small_value_working_set_at_a_quarter_of_the_slots_hits_after_one_fill() {
     let mut cache = CacheTable::new(budget);
     for version in 0..working_set {
         assert!(cache.get(&key(version)).is_none());
-        assert!(cache.insert_verified(key(version), &value), "{version}");
+        assert!(
+            cache.insert_verified(key(version), version_of(version), &value),
+            "{version}"
+        );
     }
     let hits = (0..working_set)
         .filter(|&version| cache.get(&key(version)).is_some())

@@ -62,7 +62,8 @@ use super::range::{Deferred, RangeGate, overflow_error};
 use super::receipts::{ReceiptIndex, ReceiptWindow};
 use super::sequencer::{Resolution, SlotPublication};
 use crate::distributed::nvmeof::live_metrics::{InlineFallback, LiveNvmeCounters};
-use crate::distributed::types::{BatchVersion, PhysicalValueAddress};
+use crate::distributed::hybrid::position::CacheAddress;
+use crate::distributed::types::{BatchVersion, OwnerPosition, PhysicalValueAddress};
 use arc_swap::ArcSwap;
 use parking_lot::Mutex;
 use smallvec::SmallVec;
@@ -3444,6 +3445,18 @@ fn warm_published(core: &WriteCore, entry: Published) -> Result<(), LocalDbError
         if let Some((keyspace, _, _)) = batch.drop_cells() {
             core.read_cache.evict_dropped(keyspace, batch.version());
         } else if !batch.is_relocated() {
+            // The batch address is the same for every member: resolve its
+            // stream once per batch, not once per put.
+            let location_id = core
+                .table
+                .locations()
+                .location_id(address.partition, address.segment_generation)
+                .ok_or_else(|| {
+                    LocalDbError::new(format!(
+                        "published batch names stream ({}, {}) not in the location table",
+                        address.partition, address.segment_generation
+                    ))
+                })?;
             for (operation, mutation) in batch.mutations().iter().enumerate() {
                 let Mutation::Put {
                     keyspace, value, ..
@@ -3459,9 +3472,19 @@ fn warm_published(core: &WriteCore, entry: Published) -> Result<(), LocalDbError
                     batch: batch.version(),
                     operation_index: descriptor.operation_index,
                 };
-                let prepared = core
-                    .read_cache
-                    .prepare_post_publish(identity, keyspace.0, value);
+                let member_address = OwnerPosition::member_address(address, descriptor)
+                    .ok_or_else(|| LocalDbError::new("published member address overflows"))?;
+                let cache_address = CacheAddress::new(
+                    location_id,
+                    member_address.offset,
+                    member_address.len,
+                )?;
+                let prepared = core.read_cache.prepare_post_publish(
+                    cache_address,
+                    identity,
+                    keyspace.0,
+                    value,
+                );
                 core.read_cache.insert_prepared(prepared);
             }
         }

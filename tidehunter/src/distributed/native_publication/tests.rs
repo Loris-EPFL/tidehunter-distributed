@@ -183,6 +183,7 @@ fn preflight_routing_binds_exact_receipt_and_refuses_a_substitute_before_touchin
         &HybridIndexConfig::default(),
         CutSources::new(EPOCH, DurabilityTier::Native),
         Metrics::new(),
+        &[0],
     )
     .unwrap();
     assert!(matches!(
@@ -277,6 +278,7 @@ fn publish_installs_every_member_and_no_cut_sees_half_of_the_batch() {
         &HybridIndexConfig::default(),
         CutSources::new(EPOCH, DurabilityTier::Native),
         Metrics::new(),
+        &[0],
     )
     .unwrap();
     routing.publish(&batch, receipt, &table).unwrap();
@@ -306,15 +308,15 @@ fn publish_installs_every_member_and_no_cut_sees_half_of_the_batch() {
             .unwrap()
             .expect("every member is indexed above the batch version");
         let reference = batch.record_reference(address, operation as usize).unwrap();
-        assert_eq!(found.batch, batch.version());
-        assert_eq!(found.operation_index, operation);
+        assert_eq!(found.batch(), batch.version());
+        assert_eq!(found.operation_index(), operation);
         assert_eq!(
-            found.address.offset,
+            found.offset(),
             address.offset
                 + CrcFrame::CRC_HEADER_LENGTH as u64
                 + u64::from(reference.descriptor.offset)
         );
-        assert_eq!(found.address.len, reference.descriptor.len);
+        assert_eq!(found.len(), reference.descriptor.len);
     }
 }
 

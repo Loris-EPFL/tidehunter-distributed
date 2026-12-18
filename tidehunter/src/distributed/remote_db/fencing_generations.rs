@@ -151,6 +151,12 @@ pub(super) fn reserve(
             hex(&database)
         ))
     })?;
+    if generation > u64::from(u32::MAX) {
+        return Err(LocalDbError::new(format!(
+            "fencing generation {generation} exceeds the u32 position cap for database {}",
+            hex(&database)
+        )));
+    }
     for entry in &mut manifest.generations {
         if entry.state == GenerationState::Reserved {
             entry.state = GenerationState::Aborted;

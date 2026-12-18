@@ -44,7 +44,11 @@
 //! gate.
 
 use super::config::HybridIndexConfig;
-use super::loader::{AllocationView, CutLatch, CutSources, HybridLoader, next_stored_target};
+use super::loader::{
+    AllocationView, BLOB_TAG_LEN, CutLatch, CutSources, HybridLoader, next_stored_target,
+    validate_blob_tag,
+};
+use super::location::LocationTable;
 use super::position::VersionPosition;
 use super::region::{
     HybridRegionStore, MAX_REGION_STREAMS, OlderStream, StreamFront, max_flushed_at,
@@ -177,6 +181,8 @@ pub(crate) struct TableInner {
     table: LargeTable<VersionPosition>,
     /// Cold: the snapshot pass is its only writer.
     region: Mutex<HybridRegionStore>,
+    /// Frozen location table: ID `i` names the owner stream of every V5 row.
+    locations: Arc<LocationTable>,
     /// The per-stream replay table the region loaded at open named.
     opened_fronts: Vec<StreamFront>,
     /// The cut of the region loaded at open ([`IndexCut::NONE`] without one).
@@ -293,6 +299,7 @@ impl HybridTable {
         cuts: CutSources,
         metrics: Arc<Metrics>,
         partitions: &[u32],
+        retained_streams: &[(u32, u64)],
         visibility: VisibilityMode,
     ) -> Result<Self, LocalDbError> {
         config.validate()?;
@@ -306,11 +313,16 @@ impl HybridTable {
         )
         .map_err(|error| LocalDbError::new(format!("open index WAL: {error}")))?;
         let region_load_started = std::time::Instant::now();
-        let (region_store, region) =
+        let (mut region_store, region) =
             HybridRegionStore::open(dir.join(CONTROL_REGION_FILE), &shape)?;
         if let Some(region) = &region {
             region.validate_bounds(MAX_REGION_STREAMS, max_region_cells(&shape))?;
         }
+        let locations = region_store.allocate_locations(
+            retained_streams,
+            cuts.epoch(),
+            partitions,
+        )?;
         let region_load_ns =
             u64::try_from(region_load_started.elapsed().as_nanos()).unwrap_or(u64::MAX);
         let empty;
@@ -344,7 +356,34 @@ impl HybridTable {
                 max_bytes,
                 config.index_blob_cache_min_bytes,
                 Box::new(move |position| reachable_indexes.is_reachable(position)),
-                Box::new(move |position| frame_indexes.read(position).map(|(_, payload)| payload)),
+                Box::new(move |position| {
+                    let (_, payload) = frame_indexes.read(position)?;
+                    let Some(payload) = payload else {
+                        return Ok(None);
+                    };
+                    let tag_start = crate::db::WalEntry::INDEX_PREFIX_SIZE;
+                    let tag_end = tag_start + BLOB_TAG_LEN;
+                    if payload.len() < tag_end {
+                        return Err(crate::wal::WalError::Io(std::io::Error::new(
+                            std::io::ErrorKind::InvalidData,
+                            "index blob is shorter than its V5 format tag",
+                        )));
+                    }
+                    validate_blob_tag(
+                        &payload[tag_start..tag_end],
+                        <VersionPosition as crate::wal::position::IndexPosition>::LENGTH,
+                    )
+                    .map_err(|error| {
+                        crate::wal::WalError::Io(std::io::Error::new(
+                            std::io::ErrorKind::InvalidData,
+                            error.to_string(),
+                        ))
+                    })?;
+                    // The cache strips the 2-byte WAL entry prefix from this
+                    // slice, so returning bytes from `BLOB_TAG_LEN` leaves the
+                    // last 2 tag bytes as that prefix and lands on the body.
+                    Ok(Some(payload.slice(BLOB_TAG_LEN..)))
+                }),
                 &metrics,
             ))
         });
@@ -394,6 +433,7 @@ impl HybridTable {
             loader,
             table,
             region: Mutex::new(region_store),
+            locations,
             opened_fronts,
             opened_cut,
             region_loaded: region.is_some(),
@@ -459,6 +499,7 @@ impl HybridTable {
         config: &HybridIndexConfig,
         cuts: CutSources,
         metrics: Arc<Metrics>,
+        partitions: &[u32],
     ) -> Result<Self, LocalDbError> {
         Self::open_with_partitions(
             dir,
@@ -466,6 +507,7 @@ impl HybridTable {
             config,
             cuts,
             metrics,
+            partitions,
             &[],
             VisibilityMode::Native,
         )
@@ -978,6 +1020,12 @@ impl TableInner {
         &self.region
     }
 
+    /// The frozen location table shared by the index, the read path and
+    /// relocation.
+    pub(crate) fn locations(&self) -> &Arc<LocationTable> {
+        &self.locations
+    }
+
     /// The replay table the last store (or the region loaded at open) named.
     pub(crate) fn stored_fronts(&self) -> Vec<StreamFront> {
         self.region.lock().stream_fronts().to_vec()
@@ -1300,13 +1348,24 @@ impl TableInner {
             RelocationApply::Repoint(updates) => (updates, false),
             RelocationApply::Drop => (&[][..], true),
         };
-        let below_target = |position: VersionPosition| {
-            let address = position.address;
-            targets.iter().any(|&(partition, generation, end)| {
-                address.partition == partition
-                    && address.segment_generation == generation
-                    && address.offset < end
+        // Resolve each target stream to its location ID once per chunk; the
+        // per-entry comparison is then ID + offset with no table lookup.
+        // A target stream with no location row cannot hold any indexed
+        // position, so it matches nothing and is skipped.
+        let resolved_targets: Vec<(u32, u64)> = targets
+            .iter()
+            .filter_map(|&(partition, generation, end)| {
+                self.locations
+                    .location_id(partition, generation)
+                    .map(|id| (id, end))
             })
+            .collect();
+        let below_target = |position: VersionPosition| {
+            let location_id = position.location_id();
+            let offset = position.offset();
+            resolved_targets
+                .iter()
+                .any(|&(target_id, end)| location_id == target_id && offset < end)
         };
         let context = self.contexts.ks_context(ks);
         let loader = self.loader.as_ref();

@@ -6,7 +6,7 @@ use tidehunter::distributed::HYBRID_POSITION_ENCODED_LEN;
 // disk bound follows native mechanisms, not a measured image. Each term is an
 // upper bound under the stated assumption; none is calibrated on a run.
 //
-// * Live index: every distinct key owns one flat row (reduced key, the 48-byte
+// * Live index: every distinct key owns one flat row (reduced key, the 28-byte
 //   encoded `VersionPosition`, one kind byte) in the latest blob of its cell,
 //   plus a generous fixed blob header per cell.
 // * Superseded index: native rewrites a whole cell blob at every flush. A

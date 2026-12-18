@@ -1011,16 +1011,23 @@ fn a_stale_relocation_update_does_not_replace_an_overwrite() {
         !old.same_physical(&current),
         "premise: the overwrite has a new position"
     );
-    assert_ne!(
-        old.address.segment_generation,
-        current.address.segment_generation
-    );
+    let old_location = *table
+        .locations()
+        .resolve(old.location_id())
+        .expect("the old position names a location");
+    let current_location = *table
+        .locations()
+        .resolve(current.location_id())
+        .expect("the current position names a location");
+    assert_ne!(old_location.generation, current_location.generation);
 
-    let stale_copy = old.moved_to(current.address);
+    let stale_copy = old
+        .moved_to(current.location_id(), current.offset(), current.len())
+        .expect("valid stale copy");
     let target = [(
-        old.address.partition,
-        old.address.segment_generation,
-        old.address.offset + 1,
+        old_location.partition,
+        old_location.generation,
+        old.offset() + 1,
     )];
     let updates = [(reduced, old, stale_copy)];
     table
@@ -1039,9 +1046,9 @@ fn a_stale_relocation_update_does_not_replace_an_overwrite() {
     let both_targets = [
         target[0],
         (
-            current.address.partition,
-            current.address.segment_generation,
-            current.address.offset + 1,
+            current_location.partition,
+            current_location.generation,
+            current.offset() + 1,
         ),
     ];
     table

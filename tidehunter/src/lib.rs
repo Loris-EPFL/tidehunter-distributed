@@ -88,5 +88,12 @@ pub mod test_utils {
     pub use crate::metrics::Metrics;
     pub use crate::wal::files::list_wal_files_with_sizes;
     pub use crate::wal::layout::WalLayout;
+    pub use crate::wal::position::{IndexCut, IndexEntryKind, IndexPosition};
     pub use crate::wal::{Wal, WalError, WalIterator};
+    #[cfg(feature = "experimental-distributed")]
+    pub use crate::distributed::hybrid::location::{LocationEntry, LocationTable, StreamLocation};
+    #[cfg(feature = "experimental-distributed")]
+    pub use crate::distributed::hybrid::position::{
+        CacheAddress, TaggedVersionPosition, VersionPosition,
+    };
 }

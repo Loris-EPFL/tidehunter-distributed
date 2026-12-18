@@ -128,9 +128,16 @@ fn a_promoted_l1_entry_is_repointed_before_its_file_is_retired() {
         .get(ks, &key(KEY), newest_cut())
         .expect("index read")
         .expect("the promoted cell holds every key");
-    let old_file = before.address.offset / FILE;
+    let old_file = before.offset() / FILE;
+    let before_generation = db
+        .remote_for_test()
+        .hybrid_table()
+        .locations()
+        .resolve(before.location_id())
+        .expect("the position names a location")
+        .generation;
     assert_eq!(
-        before.address.segment_generation, generation,
+        before_generation, generation,
         "premise: the entry is in the serving stream"
     );
     assert_eq!(old_file, 0, "premise: the first write is in WAL file 0");
@@ -159,11 +166,14 @@ fn a_promoted_l1_entry_is_repointed_before_its_file_is_retired() {
         .expect("index read")
         .expect("the key stays indexed");
     assert!(
-        after.address != before.address,
+        after.location_id() != before.location_id()
+            || after.offset() != before.offset()
+            || after.len() != before.len(),
         "the promoted L1 entry was not re-pointed: {before:?} -> {after:?}"
     );
     assert_eq!(
-        after.batch, before.batch,
+        after.batch(),
+        before.batch(),
         "a re-point keeps the logical version: {before:?} -> {after:?}"
     );
     assert!(

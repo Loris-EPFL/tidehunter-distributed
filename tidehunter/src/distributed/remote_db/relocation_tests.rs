@@ -335,11 +335,15 @@ fn address(db: &Db, keyspace: KeySpace, sequence: u64) -> BatchAddress {
         .get(keyspace, &key(sequence, 0), table.live_cut())
         .unwrap()
         .expect("the written batch is indexed");
-    assert_eq!(member.operation_index, 0, "member 0 was requested");
+    assert_eq!(member.operation_index(), 0, "member 0 was requested");
+    let location = table
+        .locations()
+        .resolve(member.location_id())
+        .expect("the member names a location");
     BatchAddress {
-        partition: member.address.partition,
-        segment_generation: member.address.segment_generation,
-        offset: member.address.offset
+        partition: location.partition,
+        segment_generation: location.generation,
+        offset: member.offset()
             - crate::crc::CrcFrame::CRC_HEADER_LENGTH as u64
             - crate::distributed::codec::HEADER_LEN as u64,
     }
@@ -353,7 +357,7 @@ fn member_address(db: &Db, keyspace: KeySpace, sequence: u64, member: u8) -> u64
         .get(keyspace, &key(sequence, member), table.current())
         .unwrap()
         .expect("the written member is indexed");
-    position.address.offset
+    position.offset()
 }
 
 fn observe(db: &Db) -> RelocationObservation {

@@ -179,7 +179,13 @@ fn a_reduced_multi_get_fetches_each_owner_once_for_unloaded_cells() {
     let cut = remote.published_cut().expect("published cut");
     let owners: BTreeSet<u32> = positions_of(table, ks, &keys, cut)
         .into_iter()
-        .map(|position| position.address.partition)
+        .map(|position| {
+            table
+                .locations()
+                .resolve(position.location_id())
+                .expect("the position names a location")
+                .partition
+        })
         .collect();
     assert!(
         owners.len() >= 2,
@@ -375,7 +381,13 @@ fn a_reduced_multi_get_across_a_page_boundary_keeps_every_slot() {
         .map(|page| {
             positions_of(table, ks, page, cut)
                 .into_iter()
-                .map(|position| position.address.partition)
+                .map(|position| {
+            table
+                .locations()
+                .resolve(position.location_id())
+                .expect("the position names a location")
+                .partition
+        })
                 .collect::<BTreeSet<_>>()
                 .len()
         })

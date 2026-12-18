@@ -44,6 +44,7 @@
 use super::*;
 use crate::distributed::codec::{CompleteBatch, Mutation};
 use crate::distributed::durability::DurabilityTier;
+use crate::distributed::hybrid::location::{LocationTable, StreamLocation};
 use crate::distributed::hybrid::position::VersionPosition;
 use crate::distributed::hybrid::read::ValueReader;
 use crate::distributed::nvmeof::live_connect::LiveConnectionRegistry;
@@ -55,7 +56,6 @@ use crate::distributed::tcp::live_read::tests::{OWNER_LOCAL_PIN, owner_holds_liv
 use crate::distributed::types::PhysicalValueAddress;
 use crate::distributed::write_timeline::WriteTimeline;
 use crate::key_shape::{KeyShape, KeySpace};
-use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -74,6 +74,7 @@ struct Case {
     /// The keyspace shape, so a test can decode a returned frame the same way
     /// the value path does.
     shape: Arc<KeyShape>,
+    locations: Arc<LocationTable>,
     positions: Vec<VersionPosition>,
     /// The member frame each position names, derived from the batch encoding.
     frames: Vec<Bytes>,
@@ -238,13 +239,22 @@ impl Case {
         diagnostics.limit.store(1024, Ordering::Relaxed);
         diagnostics.remaining.store(1024, Ordering::Relaxed);
         let shape = Arc::new(KeyShape::from_yaml(&fixture.config.shape_yaml).unwrap());
-        let partitions = Arc::new(HashMap::from([(partition, 0usize)]));
+        let locations = Arc::new(
+            LocationTable::from_stored(
+                &[StreamLocation {
+                    partition,
+                    generation: 1,
+                }],
+                &[partition],
+            )
+            .expect("test location table"),
+        );
         let cache = Arc::new(ReadCache::new(1024 * 1024));
         let reader = ValueReader::new(
             Arc::clone(&reads),
             cache,
             Arc::clone(&shape),
-            partitions,
+            Arc::clone(&locations),
             read_timeout,
         );
         Self {
@@ -252,6 +262,7 @@ impl Case {
             reads,
             reader,
             shape,
+            locations,
             positions,
             frames,
             key,
@@ -275,7 +286,13 @@ impl Case {
 
     /// Whether one lane's cached grant can serve `position` inline right now:
     /// the same predicate `begin_inline` uses before it submits.
-    fn lane_ready(&self, lane: usize, position: &VersionPosition) -> bool {
+    fn address(&self, position: VersionPosition) -> PhysicalValueAddress {
+        position
+            .resolve_address(&self.locations)
+            .expect("test position resolves")
+    }
+
+    fn lane_ready(&self, lane: usize, position: &PhysicalValueAddress) -> bool {
         let lanes = self.reads.lanes[0].read();
         let driver = lanes[lane].driver.lock();
         driver
@@ -358,19 +375,22 @@ fn position(batch: &CompleteBatch, batch_address: PhysicalValueAddress) -> Versi
         [descriptor.offset as usize + 8..(descriptor.offset + descriptor.len) as usize];
     VersionPosition::member(
         batch.version(),
+        0,
         batch_address,
         0,
         descriptor,
         crc32fast::hash(entry),
     )
+    .expect("valid test position")
 }
 
 /// The member frame `position` names, derived from the batch encoding rather
 /// than from the file the lane will read.
 fn member_frame(batch: &CompleteBatch, position: &VersionPosition) -> Bytes {
-    let descriptor = batch.record_descriptors()[position.operation_index as usize];
+    let descriptor = batch.record_descriptors()[0];
     assert_eq!(
-        descriptor.len, position.address.len,
+        descriptor.len,
+        position.len(),
         "the position names this member's frame"
     );
     Bytes::copy_from_slice(
@@ -407,7 +427,7 @@ fn decoded_value(case: &Case, position: &VersionPosition, frame: &Bytes) -> Byte
     );
     assert_eq!(
         crc32fast::hash(&payload),
-        position.payload_crc,
+        position.payload_crc(),
         "the member payload matches the publisher's CRC"
     );
     let (key, value) = crate::db::decode_record_frame(
@@ -453,7 +473,7 @@ fn inline_read_serves_a_cached_grant_and_skips_the_actor() {
     let case = Case::new(1);
     let parked = case.reads.bench_park_live_lane(0);
     case.reads
-        .bench_install_owner_local(&case.fixture.node, case.positions[0]);
+        .bench_install_owner_local(&case.fixture.node, case.address(case.positions[0]));
     let value = case
         .reader
         .read(KeySpace(0), &case.key, case.positions[0])
@@ -478,7 +498,7 @@ fn inline_fallback_serves_through_the_lane_worker() {
     let parked = case.reads.bench_park_live_lane(0);
     let inline = case
         .reads
-        .read_inline(0, &case.positions[0], 0)
+        .read_inline(0, &case.address(case.positions[0]), 0)
         .expect("a missing grant is a decline, not a failure");
     assert!(
         inline.is_none(),
@@ -513,7 +533,7 @@ fn get_many_uses_the_caller_inline_route_when_the_lane_is_free() {
     let case = Case::new(2);
     let parked = case.reads.bench_park_live_lane(0);
     case.reads
-        .bench_install_owner_local(&case.fixture.node, case.positions[0]);
+        .bench_install_owner_local(&case.fixture.node, case.address(case.positions[0]));
     let submissions_before = case
         .reads
         .state
@@ -529,7 +549,7 @@ fn get_many_uses_the_caller_inline_route_when_the_lane_is_free() {
         .1
         .live_inline
         .load(Ordering::Relaxed);
-    let groups = vec![vec![(0usize, case.positions[0]), (1, case.positions[1])]];
+    let groups = vec![vec![(0usize, case.address(case.positions[0])), (1, case.address(case.positions[1]))]];
     let mut batch = ReadBatch::new(
         &case.reads,
         vec![None; 2],
@@ -604,7 +624,7 @@ fn a_dropped_inline_batch_retires_its_flight_slot() {
     let case = Case::new(2);
     let parked = case.reads.bench_park_live_lane(0);
     case.reads
-        .bench_install_owner_local(&case.fixture.node, case.positions[0]);
+        .bench_install_owner_local(&case.fixture.node, case.address(case.positions[0]));
     let lane = {
         let lanes = case.reads.lanes[0].read();
         lanes[0].clone()
@@ -615,7 +635,7 @@ fn a_dropped_inline_batch_retires_its_flight_slot() {
         let id = cache.next_inline_id();
         cache.hold_inline_completions(&[id]);
     }
-    let groups = vec![vec![(0usize, case.positions[0]), (1, case.positions[1])]];
+    let groups = vec![vec![(0usize, case.address(case.positions[0])), (1, case.address(case.positions[1]))]];
     let mut batch = ReadBatch::new(
         &case.reads,
         vec![None; 2],
@@ -658,15 +678,15 @@ fn a_lost_inline_batch_controller_declines_to_the_lane_without_poison() {
     let parked = case.reads.bench_park_live_lane(0);
     assert!(
         case.reads
-            .bench_install_owner_local_leased(&case.fixture.node, case.positions[0]),
+            .bench_install_owner_local_leased(&case.fixture.node, case.address(case.positions[0])),
         "the fixture installs the owner's WAL with a pooled lease"
     );
     assert!(
         case.reads
-            .bench_arm_inline_short_read_loss(0, &case.positions[0]),
+            .bench_arm_inline_short_read_loss(0, &case.address(case.positions[0])),
         "the cached grant holds a controller lease to report lost"
     );
-    let groups = vec![vec![(0usize, case.positions[0])]];
+    let groups = vec![vec![(0usize, case.address(case.positions[0]))]];
     let mut batch = ReadBatch::new(
         &case.reads,
         vec![None; 1],
@@ -713,12 +733,12 @@ fn inline_batch_handback_converts_atomically_while_a_peer_inline_holds_the_lane(
     let parked = case.reads.bench_park_live_lane(0);
     assert!(
         case.reads
-            .bench_install_owner_local_leased(&case.fixture.node, case.positions[0]),
+            .bench_install_owner_local_leased(&case.fixture.node, case.address(case.positions[0])),
         "the fixture installs the owner's WAL with a pooled lease"
     );
     assert!(
         case.reads
-            .bench_arm_inline_short_read_loss(0, &case.positions[0]),
+            .bench_arm_inline_short_read_loss(0, &case.address(case.positions[0])),
         "the cached grant holds a controller lease to report lost"
     );
     let lane = {
@@ -730,7 +750,7 @@ fn inline_batch_handback_converts_atomically_while_a_peer_inline_holds_the_lane(
         "the peer admits one inline flight"
     );
     let peer = InlineLaneReservation(Arc::clone(&lane.scheduling));
-    let groups = vec![vec![(0usize, case.positions[0])]];
+    let groups = vec![vec![(0usize, case.address(case.positions[0]))]];
     let mut batch = ReadBatch::new(
         &case.reads,
         vec![None; 1],
@@ -776,15 +796,15 @@ fn a_handed_back_inline_batch_flight_coalesces_with_a_lane_caller() {
     let parked = case.reads.bench_park_live_lane(0);
     assert!(
         case.reads
-            .bench_install_owner_local_leased(&case.fixture.node, case.positions[0]),
+            .bench_install_owner_local_leased(&case.fixture.node, case.address(case.positions[0])),
         "the fixture installs the owner's WAL with a pooled lease"
     );
     assert!(
         case.reads
-            .bench_arm_inline_short_read_loss(0, &case.positions[0]),
+            .bench_arm_inline_short_read_loss(0, &case.address(case.positions[0])),
         "the cached grant holds a controller lease to report lost"
     );
-    let groups = vec![vec![(0usize, case.positions[0])]];
+    let groups = vec![vec![(0usize, case.address(case.positions[0]))]];
     let mut batch = ReadBatch::new(
         &case.reads,
         vec![None; 1],
@@ -809,7 +829,7 @@ fn a_handed_back_inline_batch_flight_coalesces_with_a_lane_caller() {
     while Instant::now() < deadline {
         batch.drive_inline_waves();
         if case.reads.state.flights[0]
-            .find(0, &case.positions[0], true)
+            .find(0, &case.address(case.positions[0]), true)
             .is_some()
         {
             handed_back = true;
@@ -823,7 +843,7 @@ fn a_handed_back_inline_batch_flight_coalesces_with_a_lane_caller() {
     );
     let coalesced = case
         .reads
-        .submit_positions(0, &[case.positions[0]], None)
+        .submit_positions(0, &[case.address(case.positions[0])], None)
         .expect("a lane caller joins the handed-back flight");
     assert!(
         Arc::ptr_eq(&coalesced.parts[0].0, &flight),
@@ -850,7 +870,7 @@ fn get_many_hands_off_to_the_lane_when_the_token_is_busy() {
     let case = Case::new(2);
     let parked = case.reads.bench_park_live_lane(0);
     case.reads
-        .bench_install_owner_local(&case.fixture.node, case.positions[0]);
+        .bench_install_owner_local(&case.fixture.node, case.address(case.positions[0]));
     let lane = {
         let lanes = case.reads.lanes[0].read();
         lanes[0].clone()
@@ -861,7 +881,7 @@ fn get_many_hands_off_to_the_lane_when_the_token_is_busy() {
         }
         std::thread::yield_now();
     };
-    let groups = vec![vec![(0usize, case.positions[0]), (1, case.positions[1])]];
+    let groups = vec![vec![(0usize, case.address(case.positions[0])), (1, case.address(case.positions[1]))]];
     let mut batch = ReadBatch::new(
         &case.reads,
         vec![None; 2],
@@ -892,7 +912,7 @@ fn get_many_hands_off_to_the_lane_when_the_token_is_busy() {
 #[test]
 fn admission_park_is_bounded_by_the_read_deadline() {
     let case = Case::with_timeout(2, SHORT_READ_TIMEOUT);
-    let charge = member_charge(&case.positions[0]).unwrap();
+    let charge = member_charge(&case.address(case.positions[0])).unwrap();
     // One request fits, the second does not: a request charges 512 of framing
     // plus the member charge, so with a limit of one and a half member charges
     // beyond the framing the second request (512 + charge) exceeds what is left
@@ -904,7 +924,7 @@ fn admission_park_is_bounded_by_the_read_deadline() {
     let parked = case.reads.bench_park_live_lane(0);
     let held = case
         .reads
-        .submit_positions(0, &[case.positions[0]], None)
+        .submit_positions(0, &[case.address(case.positions[0])], None)
         .unwrap();
     // The read runs on a scoped thread and the test waits with its own bound,
     // so a missing deadline in the value path fails here instead of hanging.
@@ -939,11 +959,11 @@ fn coalesced_submissions_share_one_flight() {
     let parked = case.reads.bench_park_live_lane(0);
     let first = case
         .reads
-        .submit_positions(0, &[case.positions[0]], None)
+        .submit_positions(0, &[case.address(case.positions[0])], None)
         .unwrap();
     let second = case
         .reads
-        .submit_positions(0, &[case.positions[0]], None)
+        .submit_positions(0, &[case.address(case.positions[0])], None)
         .unwrap();
     assert_eq!(case.coalesced(), 1, "the second caller joined the flight");
     drop(parked);
@@ -965,11 +985,11 @@ fn a_lane_completion_records_the_owner_request_once() {
     let parked = case.reads.bench_park_live_lane(0);
     let first = case
         .reads
-        .submit_positions(0, &[case.positions[0]], None)
+        .submit_positions(0, &[case.address(case.positions[0])], None)
         .unwrap();
     let second = case
         .reads
-        .submit_positions(0, &[case.positions[0]], None)
+        .submit_positions(0, &[case.address(case.positions[0])], None)
         .unwrap();
     assert_eq!(case.coalesced(), 1, "the second caller joined the flight");
     assert_eq!(
@@ -997,7 +1017,7 @@ fn a_lane_completion_records_the_owner_request_once() {
 #[test]
 fn byte_limited_dispatch_splits_waves_and_preserves_order() {
     let case = Case::new(3);
-    let charge = member_charge(&case.positions[0]).unwrap();
+    let charge = member_charge(&case.address(case.positions[0])).unwrap();
     // Exactly two members fit: 512 of framing plus two charges, and less than
     // one more.
     case.reads
@@ -1005,10 +1025,10 @@ fn byte_limited_dispatch_splits_waves_and_preserves_order() {
     let parked = case.reads.bench_park_live_lane(0);
     // Permuted slots: a result stored by completion index instead of by slot
     // would come back in the wrong order.
-    let rows: Vec<(usize, VersionPosition)> = vec![
-        (2, case.positions[0]),
-        (0, case.positions[1]),
-        (1, case.positions[2]),
+    let rows: Vec<(usize, PhysicalValueAddress)> = vec![
+        (2, case.address(case.positions[0])),
+        (0, case.address(case.positions[1])),
+        (1, case.address(case.positions[2])),
     ];
     let mut batch = ReadBatch::new(
         &case.reads,
@@ -1068,7 +1088,7 @@ fn retirement_pause_refuses_outstanding_reads_and_blocks_admission() {
     let case = Case::new(1);
     let held = case
         .reads
-        .submit_positions(0, &[case.positions[0]], None)
+        .submit_positions(0, &[case.address(case.positions[0])], None)
         .unwrap();
     let Err(refused) = case.reads.pause_live_for_retirement() else {
         panic!("an outstanding read must refuse the retirement pause");
@@ -1084,7 +1104,7 @@ fn retirement_pause_refuses_outstanding_reads_and_blocks_admission() {
         .reads
         .pause_live_for_retirement()
         .expect("an idle authority can retire its grants");
-    let blocked = case.reads.submit_positions(0, &[case.positions[0]], None);
+    let blocked = case.reads.submit_positions(0, &[case.address(case.positions[0])], None);
     let Err(blocked) = blocked else {
         panic!("a paused authority must refuse the submission");
     };
@@ -1110,7 +1130,7 @@ fn retirement_pause_refuses_outstanding_reads_and_blocks_admission() {
 fn an_idle_lane_releases_its_unserved_pins_after_the_bound() {
     let case = Case::new(1);
     case.reads
-        .bench_install_owner_local(&case.fixture.node, case.positions[0]);
+        .bench_install_owner_local(&case.fixture.node, case.address(case.positions[0]));
     let value = case
         .reader
         .read(KeySpace(0), &case.key, case.positions[0])
@@ -1153,7 +1173,7 @@ fn a_batch_read_i_o_deadline_must_stay_typed_and_retryable() {
     let (held, completion) = case.reads.bench_hold_completion();
     let mut request = case
         .reads
-        .submit_positions_before(0, &[case.positions[0]], None, Instant::now())
+        .submit_positions_before(0, &[case.address(case.positions[0])], None, Instant::now())
         .expect("admission does not consume the call deadline");
     held.recv_timeout(WAIT)
         .expect("the lane reaches its timed-out terminal completion");
@@ -1202,7 +1222,7 @@ fn a_published_completion_outlives_the_call_deadline() {
     let (held, completion) = case.reads.bench_hold_completion();
     let mut request = case
         .reads
-        .submit_positions_before(0, &[case.positions[0]], None, Instant::now() + WAIT)
+        .submit_positions_before(0, &[case.address(case.positions[0])], None, Instant::now() + WAIT)
         .expect("the fixture admits one member");
     held.recv_timeout(WAIT)
         .expect("the lane reaches its terminal completion");
@@ -1254,7 +1274,7 @@ fn an_inline_read_i_o_deadline_must_stay_typed_and_retryable() {
     // alive across both reads.
     let parked = case.reads.bench_park_live_lane(0);
     case.reads
-        .bench_install_owner_local(&case.fixture.node, case.positions[0]);
+        .bench_install_owner_local(&case.fixture.node, case.address(case.positions[0]));
     let error = case
         .reader
         .read(KeySpace(0), &case.key, case.positions[0])
@@ -1349,17 +1369,18 @@ fn a_submission_time_timeout_is_retried_within_the_call_deadline() {
 fn a_short_read_on_a_lost_controller_does_not_poison_the_authority() {
     let case = Case::new(1);
     let position = case.positions[0];
+    let address = case.address(position);
     // The lane route owns the quarantine and the retry budget; the inline
     // route's decline is covered by `tcp::live_read`.
     case.reads.set_inline_reads_for_test(false);
     let path =
-        crate::distributed::tcp::live_read::tests::owner_local_path(&case.fixture.node, position);
+        crate::distributed::tcp::live_read::tests::owner_local_path(&case.fixture.node, address);
     // The ordinary-file fixture has no kernel target: register the owner's
     // export as a local namespace, then make the grant the lane opens report
     // the deletion the kernel would report and complete its read short.
     let parked = case.reads.bench_park_live_lane(0);
     case.reads
-        .bench_register_permanent_local(0, position, &path);
+        .bench_register_permanent_local(0, address, &path);
     case.reads.bench_arm_short_read_after_open(0, true);
     drop(parked);
     let before = case
@@ -1401,12 +1422,13 @@ fn a_short_read_on_a_lost_controller_does_not_poison_the_authority() {
 fn an_unexplained_short_read_still_poisons_the_authority() {
     let case = Case::new(1);
     let position = case.positions[0];
+    let address = case.address(position);
     case.reads.set_inline_reads_for_test(false);
     let path =
-        crate::distributed::tcp::live_read::tests::owner_local_path(&case.fixture.node, position);
+        crate::distributed::tcp::live_read::tests::owner_local_path(&case.fixture.node, address);
     let parked = case.reads.bench_park_live_lane(0);
     case.reads
-        .bench_register_permanent_local(0, position, &path);
+        .bench_register_permanent_local(0, address, &path);
     case.reads.bench_arm_short_read_after_open(0, false);
     drop(parked);
     let before = case
@@ -1471,7 +1493,7 @@ fn wait_for_lane_refusal(case: &Case) {
 /// producer's inline attempt meets. Both callers must end with their member.
 fn coalesced_inline_loss_case<J: Send>(
     case: &Case,
-    position: VersionPosition,
+    position: PhysicalValueAddress,
     join: impl FnOnce() -> Result<J, LocalDbError> + Send,
 ) -> (Option<Bytes>, Result<J, LocalDbError>) {
     let parked = case.reads.bench_park_live_lane(0);
@@ -1533,7 +1555,7 @@ fn coalesced_inline_loss_case<J: Send>(
 fn a_coalesced_reader_does_not_join_an_inline_controller_decline() {
     let case = Case::new(1);
     let position = case.positions[0];
-    let (a, b) = coalesced_inline_loss_case(&case, position, || {
+    let (a, b) = coalesced_inline_loss_case(&case, case.address(position), || {
         case.reader.read(KeySpace(0), &case.key, position)
     });
     assert!(
@@ -1566,7 +1588,7 @@ fn a_coalesced_page_does_not_join_an_inline_controller_decline() {
     let case = Case::new(1);
     let position = case.positions[0];
     let rows = vec![(case.key.clone(), position), (case.key.clone(), position)];
-    let (a, page) = coalesced_inline_loss_case(&case, position, || {
+    let (a, page) = coalesced_inline_loss_case(&case, case.address(position), || {
         case.reader.read_many(KeySpace(0), &rows)
     });
     assert_eq!(
@@ -1677,7 +1699,9 @@ fn a_pooled_page_names_the_member_that_fails() {
         .collect();
     let corrupt = 5;
     let position = rows[corrupt].1;
-    rows[corrupt].1.payload_crc ^= 0xFFFF_FFFF;
+    rows[corrupt].1 = rows[corrupt]
+        .1
+        .with_payload_crc(position.payload_crc() ^ 0xFFFF_FFFF);
     let failures = case.reader.decode_failure_count();
     let error = case
         .reader
@@ -1686,7 +1710,8 @@ fn a_pooled_page_names_the_member_that_fails() {
     assert!(
         error.message().contains(&format!(
             "version {}:{}",
-            position.batch.epoch, position.batch.sequence
+            position.batch().epoch,
+            position.batch().sequence
         )),
         "the error names the corrupted slot's position: {error}"
     );
@@ -1712,8 +1737,8 @@ fn a_duplicate_heavy_page_coalesces_to_one_member_per_position() {
     let parked = case.reads.bench_park_live_lane(0);
     let members = 256;
     let distinct = case.positions.len();
-    let positions: Vec<VersionPosition> = (0..members)
-        .map(|index| case.positions[index % distinct])
+    let positions: Vec<PhysicalValueAddress> = (0..members)
+        .map(|index| case.address(case.positions[index % distinct]))
         .collect();
     let request = case
         .reads
@@ -1750,8 +1775,8 @@ fn a_short_duplicate_page_coalesces_by_scanning_its_distinct_prefix() {
     let parked = case.reads.bench_park_live_lane(0);
     let members = 26;
     let distinct = case.positions.len();
-    let positions: Vec<VersionPosition> = (0..members)
-        .map(|index| case.positions[index % distinct])
+    let positions: Vec<PhysicalValueAddress> = (0..members)
+        .map(|index| case.address(case.positions[index % distinct]))
         .collect();
     let request = case
         .reads
@@ -1803,7 +1828,7 @@ fn k_inline_reads_share_one_lane_without_the_worker() {
     let case = Case::new(4);
     let parked = case.reads.bench_park_live_lane(0);
     case.reads
-        .bench_install_owner_local(&case.fixture.node, case.positions[0]);
+        .bench_install_owner_local(&case.fixture.node, case.address(case.positions[0]));
     // Hold the next inline completions of every cached grant. A submission
     // whose `begin_inline` fails is retried by the value path and takes the
     // next id, so the window is wider than the burst it must cover.
@@ -1883,7 +1908,7 @@ fn k_inline_reads_share_one_lane_without_the_worker() {
 fn one_inline_flight_at_a_time_is_the_exclusive_limit() {
     let case = Case::with_inline_limit(4, WAIT, 1);
     case.reads
-        .bench_install_owner_local(&case.fixture.node, case.positions[0]);
+        .bench_install_owner_local(&case.fixture.node, case.address(case.positions[0]));
     let results = std::thread::scope(|scope| {
         let case = &case;
         let handles = (0..4)
@@ -1925,7 +1950,7 @@ fn poison_wakes_an_inline_waiter() {
     let case = Case::new(1);
     let parked = case.reads.bench_park_live_lane(0);
     case.reads
-        .bench_install_owner_local(&case.fixture.node, case.positions[0]);
+        .bench_install_owner_local(&case.fixture.node, case.address(case.positions[0]));
     // Hold the terminal completion of the flight the next inline read takes,
     // so it cannot complete on its own.
     let id = case.reads.bench_next_inline_id();
@@ -1958,7 +1983,7 @@ fn inline_reap_hands_off_to_a_pending_flight() {
     let case = Case::new(2);
     let parked = case.reads.bench_park_live_lane(0);
     case.reads
-        .bench_install_owner_local(&case.fixture.node, case.positions[0]);
+        .bench_install_owner_local(&case.fixture.node, case.address(case.positions[0]));
     // The second inline flight cannot retire until the test releases it.
     let first_id = case.reads.bench_next_inline_id();
     case.reads.bench_hold_inline_completions(&[first_id + 1]);
@@ -2016,7 +2041,7 @@ fn shutdown_keeps_the_cache_until_an_inline_call_retires_its_flight() {
     let case = Case::new(1);
     let parked = case.reads.bench_park_live_lane(0);
     case.reads
-        .bench_install_owner_local(&case.fixture.node, case.positions[0]);
+        .bench_install_owner_local(&case.fixture.node, case.address(case.positions[0]));
     let (leader_entered, leader_waiting) = mpsc::sync_channel(1);
     let (leader_resume, leader_release) = mpsc::sync_channel(1);
     *case.reads.state.inline_leader_pause.lock() = Some((leader_entered, leader_release));
@@ -2073,7 +2098,7 @@ fn a_follower_handoff_wake_is_not_missed() {
     let case = Case::new(2);
     let parked = case.reads.bench_park_live_lane(0);
     case.reads
-        .bench_install_owner_local(&case.fixture.node, case.positions[0]);
+        .bench_install_owner_local(&case.fixture.node, case.address(case.positions[0]));
     // A missed wake would sleep up to this slice. Make it larger than the
     // follower's deliberate short deadline, so the bug reports a timeout
     // instead of a delay the follower can still absorb.
@@ -2086,10 +2111,7 @@ fn a_follower_handoff_wake_is_not_missed() {
         Arc::clone(&case.reads),
         Arc::new(ReadCache::new(1024 * 1024)),
         Arc::clone(&case.shape),
-        Arc::new(HashMap::from([(
-            case.fixture.config.partition.partition,
-            0usize,
-        )])),
+        Arc::clone(&case.locations),
         SHORT_READ_TIMEOUT,
     );
     let first_id = case.reads.bench_next_inline_id();
@@ -2465,11 +2487,11 @@ fn a_declined_inline_probe_and_its_fallback_share_one_lane() {
     );
     let position = case.positions[0];
     assert!(
-        !case.lane_ready(0, &position),
+        !case.lane_ready(0, &case.address(position)),
         "lane 0 is cold before its first read"
     );
     assert!(
-        !case.lane_ready(1, &position),
+        !case.lane_ready(1, &case.address(position)),
         "lane 1 is cold before its first read"
     );
     let value = case
@@ -2487,11 +2509,11 @@ fn a_declined_inline_probe_and_its_fallback_share_one_lane() {
         "the cold probe declined for its grant"
     );
     assert!(
-        case.lane_ready(0, &position),
+        case.lane_ready(0, &case.address(position)),
         "the fallback warmed the lane the inline probe peeked"
     );
     assert!(
-        !case.lane_ready(1, &position),
+        !case.lane_ready(1, &case.address(position)),
         "no other lane was warmed, so both routes consumed one slot"
     );
 }
@@ -2660,7 +2682,7 @@ fn inline_selection_tries_another_lanes_free_ring_token() {
         lanes[0].clone()
     };
     case.reads
-        .bench_install_owner_local(&case.fixture.node, case.positions[0]);
+        .bench_install_owner_local(&case.fixture.node, case.address(case.positions[0]));
     let patience = Instant::now() + WAIT;
     let token = loop {
         if let Some(owner) = CacheOwner::try_acquire(&lane) {
@@ -2936,7 +2958,7 @@ fn a_ring_declined_read_retries_when_the_lane_retires() {
         "a peer inline admission is available"
     );
     let peer = InlineLaneReservation(Arc::clone(&lane.scheduling));
-    let refused = match case.reads.submit_positions(0, &[case.positions[0]], None) {
+    let refused = match case.reads.submit_positions(0, &[case.address(case.positions[0])], None) {
         Ok(_) => panic!("lane work is refused while an inline flight holds the lane"),
         Err(error) => error,
     };

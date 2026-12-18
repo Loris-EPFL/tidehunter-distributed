@@ -32,7 +32,7 @@ impl ReadService {
     pub(super) fn read_live_inline(
         &self,
         node: usize,
-        position: &VersionPosition,
+        position: &PhysicalValueAddress,
         extra_bytes: usize,
         deadline: Instant,
         trace: Option<&ReadTraceChild>,
@@ -446,7 +446,7 @@ impl ReadService {
     fn inline_transport_error(
         &self,
         node: usize,
-        position: &VersionPosition,
+        position: &PhysicalValueAddress,
         error: crate::distributed::tcp::TcpError,
     ) -> Result<Option<Vec<Bytes>>, LocalDbError> {
         let mapped = super::transport_error(error);
@@ -462,8 +462,8 @@ impl ReadService {
         {
             super::super::record_first_failure(
                 &self.state.first_failure,
-                Some(position.address.partition),
-                Some(position.batch),
+                Some(position.partition),
+                None,
                 "live_inline_read",
                 &mapped,
             );

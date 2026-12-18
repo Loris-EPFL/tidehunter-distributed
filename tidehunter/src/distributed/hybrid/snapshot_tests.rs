@@ -97,6 +97,7 @@ impl Fixture {
                 &config,
                 cuts.clone(),
                 Metrics::new(),
+                &[0, 1],
             )
             .expect("open table"),
         );
@@ -117,6 +118,7 @@ impl Fixture {
                 &self.config,
                 self.cuts.clone(),
                 Metrics::new(),
+                &[0, 1],
             )
             .expect("reopen table"),
         );
@@ -146,6 +148,7 @@ impl Fixture {
         let keyspace = self.shape.iter_ks().next().expect("one keyspace").id();
         let position = super::position::VersionPosition::member(
             version(sequence),
+            0,
             PhysicalValueAddress {
                 partition: 0,
                 segment_generation: 1,
@@ -165,7 +168,8 @@ impl Fixture {
                 checksum: crate::distributed::types::MemberChecksum(0),
             },
             crc32fast::hash(b"value"),
-        );
+        )
+        .expect("valid snapshot position");
         let key = [key_seed; 4];
         self.table
             .insert_published(
@@ -347,7 +351,7 @@ fn a_pass_that_fails_at_a_boundary_stores_nothing() {
             assert_eq!(stored_before, version(4));
             let indexed_before = fixture.indexed(3);
             assert_eq!(
-                indexed_before.map(|position| position.batch),
+                indexed_before.map(|position| position.batch()),
                 Some(version(3)),
                 "the baseline region must make the put resolvable"
             );
@@ -520,7 +524,7 @@ fn a_forced_store_re_covers_the_same_cut_and_flushes_every_dirty_cell() {
     assert!(first.stored && !first.forced);
     assert_eq!(first.cut, version(3));
     assert_eq!(
-        fixture.indexed(2).map(|position| position.address.offset),
+        fixture.indexed(2).map(|position| position.offset()),
         Some(128 + MEMBER_FRAME_SHIFT)
     );
 
@@ -540,7 +544,7 @@ fn a_forced_store_re_covers_the_same_cut_and_flushes_every_dirty_cell() {
     assert_eq!(
         fixture
             .indexed_key(9)
-            .map(|position| position.address.offset),
+            .map(|position| position.offset()),
         Some(300 + MEMBER_FRAME_SHIFT)
     );
     // The re-covered region persists it: a reopen loads the new cell base.
@@ -548,7 +552,7 @@ fn a_forced_store_re_covers_the_same_cut_and_flushes_every_dirty_cell() {
     assert_eq!(
         fixture
             .indexed_key(9)
-            .map(|position| position.address.offset),
+            .map(|position| position.offset()),
         Some(300 + MEMBER_FRAME_SHIFT),
         "the forced region must persist the re-pointed cell"
     );
@@ -586,7 +590,7 @@ fn a_completed_pass_survives_a_reopen() {
     assert!(pass.stored);
     let indexed = fixture.indexed(4);
     assert_eq!(
-        indexed.map(|position| position.batch),
+        indexed.map(|position| position.batch()),
         Some(version(4)),
         "the snapshot must keep the put resolvable"
     );
@@ -657,6 +661,7 @@ impl Fixture {
                 &self.config,
                 self.cuts.clone(),
                 Metrics::new(),
+                &[0, 1],
             )
             .expect("open crash state"),
         );
@@ -873,14 +878,14 @@ fn a_crash_after_the_region_rename_reopens_in_either_directory_state() {
     // would be true in both states.
     let new_batch = new_present
         .indexed_key(roll_key)
-        .map(|position| position.batch);
+        .map(|position| position.batch());
     assert_eq!(
         new_batch,
         Some(version(sequence)),
         "the new region must serve the put it covered"
     );
     assert_ne!(
-        indexed_old.as_ref().map(|position| position.batch),
+        indexed_old.as_ref().map(|position| position.batch()),
         new_batch,
         "premise: the two regions name different batches for the key"
     );
@@ -948,12 +953,12 @@ fn the_native_shard_threshold_controls_the_promoted_cell_and_no_key_is_lost() {
                     .indexed_key(seed as u8)
                     .unwrap_or_else(|| panic!("{threshold:?} {step}: key {seed} lost"));
                 assert_eq!(
-                    found.batch,
+                    found.batch(),
                     version(seed),
                     "{threshold:?} {step}: key {seed}"
                 );
                 assert_eq!(
-                    found.address.offset,
+                    found.offset(),
                     offset(seed) + MEMBER_FRAME_SHIFT,
                     "{threshold:?} {step}: key {seed}"
                 );

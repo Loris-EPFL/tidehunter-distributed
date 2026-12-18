@@ -34,17 +34,15 @@ fn keyspace(shape: &KeyShape) -> KeySpace {
 
 /// A position at `batch`/`operation_index` naming `address` with `crc`.
 fn position(epoch: u64, sequence: u64, address: u64, crc: u32) -> VersionPosition {
-    VersionPosition::from_member(
+    VersionPosition::from_parts(
         BatchVersion { epoch, sequence },
         0,
-        PhysicalValueAddress {
-            partition: 1,
-            segment_generation: epoch,
-            offset: address,
-            len: 64,
-        },
+        address,
+        64,
+        0,
         crc,
     )
+    .expect("valid test position")
 }
 
 /// One member frame `[length][crc][entry]` holding a put of `key`/`value`.
@@ -402,24 +400,32 @@ fn a_relocated_position_hits_the_same_cache_entry() {
     let shape = shape();
     let ks = keyspace(&shape);
     let original = position(1, 4, 4096, 17);
-    let relocated = original.moved_to(PhysicalValueAddress {
-        partition: 1,
-        segment_generation: 2,
-        offset: 8192,
-        len: 64,
-    });
+    let relocated = original
+        .moved_to(1, 8192, 64)
+        .expect("valid relocated position");
     assert!(
         !original.same_physical(&relocated),
         "the fixture must really move the bytes"
     );
     let cache = ReadCache::new(1024 * 1024);
     let value = Bytes::from_static(b"cached value");
-    let prepared = cache.prepare(original.identity(), ks.0, &value);
+    let prepared = cache.prepare(
+        CacheAddress::from(original),
+        original.identity(),
+        ks.0,
+        &value,
+    );
     assert!(cache.insert_prepared(prepared));
-    // The re-pointed position resolves to the same logical write, so the cache
-    // serves it without another owner fetch.
+    // The cache is keyed by the indexed address, so the copy misses until
+    // relocation rekeys the entry to the new address.
+    assert_eq!(cache.get(CacheAddress::from(relocated), ks.0), None);
+    cache.rekey(
+        CacheAddress::from(original),
+        CacheAddress::from(relocated),
+        ks.0,
+    );
     assert_eq!(relocated.identity(), original.identity());
-    assert_eq!(cache.get(relocated.identity(), ks.0), Some(value));
+    assert_eq!(cache.get(CacheAddress::from(relocated), ks.0), Some(value));
 }
 
 #[test]
