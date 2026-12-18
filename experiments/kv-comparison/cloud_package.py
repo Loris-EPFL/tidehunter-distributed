@@ -251,7 +251,8 @@ def _harness_only_revision_diff(repo, embedded_commit, package_commit):
             f"sui-tool embedded TideHunter engine {embedded_commit[:7]} is not "
             f"an ancestor of package revision {package_commit[:7]}") from exc
     changed = command(
-        ["git", "diff", "--name-only", embedded_commit, package_commit], cwd=repo)
+        ["git", "diff", "--no-renames", "--name-only",
+         embedded_commit, package_commit], cwd=repo)
     outside = [path for path in changed.splitlines()
                if path and not path.startswith(HARNESS_REVISION_PREFIXES)]
     if outside:
