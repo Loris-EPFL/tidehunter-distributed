@@ -491,6 +491,8 @@ def main():
     parser.add_argument("--phase-timeout", type=int, default=300)
     parser.add_argument("--expect-archive", action="store_true",
                         help="require an archive (sub-arch-) controller; use on the head binary")
+    parser.add_argument("--host", choices=blite_sweep.HOSTS, default="desktop",
+                        help="desktop requires the shared caps; gcp requires no limits")
     args = parser.parse_args()
     if os.geteuid() != 0:
         raise SystemExit("run through the privileged host-root nsenter wrapper")
@@ -502,16 +504,14 @@ def main():
     result = {
         "schema_version": 1,
         "scope": "B-lite archive-controller kill under load",
+        "host": args.host,
         "host_setup": blite_sweep.host_setup(),
         "kernel_before": before_kernel,
         "expect_archive": args.expect_archive,
         "complete": False,
     }
     try:
-        if not result["host_setup"].get("caps_ok"):
-            raise RuntimeError(
-                "desktop caps not applied: io.max/memory.high missing in "
-                "the process cgroup and its ancestors")
+        blite_sweep.check_host_limits(result["host_setup"], args.host)
         result.update(run_kill(args.owner.resolve(), args.paper.resolve(),
                                args.work.resolve(), args, before_dmesg))
         if "error" in result:
