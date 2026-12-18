@@ -303,6 +303,66 @@ fn small_frame_paging_assembles_the_archive_snapshot() {
 }
 
 #[test]
+fn crash_with_archive_controllers_attached_retires_them_before_reconnect() {
+    let fixture = Fixture::new_with_budget(
+        1,
+        128,
+        KeyShape::new_single(4, 1, KeyType::uniform(1)),
+        2,
+        |_| {},
+        |_| {},
+        crate::distributed::nvmeof::live_pool::ControllerResourceBudget {
+            max_mr: 4096,
+            max_qp: 32,
+        },
+    );
+    let db = fixture.open();
+    write_generation(&fixture, &db, 1);
+    db.shutdown().expect("shutdown");
+    drop(db);
+    let mut db = fixture.open();
+    let epoch = db.epoch();
+    assert_eq!(epoch, 2, "the second open is generation 2");
+    assert_eq!(
+        read_generation(&mut db, 1),
+        vec![1u8; 32],
+        "generation 1 reads through the archive controller"
+    );
+    let database = fixture.config.storage.database;
+    let partition = fixture.config.endpoints[0].partition;
+    let old_archive_nqn = archive_shard_nqn(database, partition, epoch, 0);
+    let pool = db.core.reads.live_pool_for_test().expect("live pool");
+    assert!(
+        pool.cached_lease(&old_archive_nqn).is_some(),
+        "the generation-2 archive controller is cached"
+    );
+    drop(pool);
+    // Crash the coordinator: fail-stop and drop the database. The owner
+    // removes the previous-epoch archive subsystem at the next open even if
+    // this controller is still attached.
+    super::tests::fail_stop_without_checkpoint(db);
+    let mut db = fixture.open();
+    let epoch = db.epoch();
+    assert_eq!(epoch, 3, "the reopen is generation 3");
+    assert_eq!(
+        read_generation(&mut db, 1),
+        vec![1u8; 32],
+        "generation 1 reads through the new archive controller"
+    );
+    let new_archive_nqn = archive_shard_nqn(database, partition, epoch, 0);
+    let pool = db.core.reads.live_pool_for_test().expect("live pool");
+    assert!(
+        pool.cached_lease(&old_archive_nqn).is_none(),
+        "the previous-epoch archive controller is gone"
+    );
+    assert!(
+        pool.cached_lease(&new_archive_nqn).is_some(),
+        "the new archive controller is connected within the budget"
+    );
+    db.shutdown().expect("shutdown");
+}
+
+#[test]
 fn archive_budget_exhaustion_refuses_before_any_connect() {
     let fixture = Fixture::new_with_budget(
         1,

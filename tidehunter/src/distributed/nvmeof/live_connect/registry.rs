@@ -476,6 +476,22 @@ impl LiveConnectionRegistry {
         Ok(taken)
     }
 
+    /// Retire every durable intent whose target NQN matches `predicate` and
+    /// its matching controllers, regardless of whether this process published
+    /// or adopted the intent. Used at open to disconnect previous-epoch
+    /// archive controllers that the owner has already removed.
+    pub(crate) fn retire_intents_where(&self, predicate: impl Fn(&str) -> bool) -> io::Result<()> {
+        let deadline = Instant::now() + CLEANUP_TIMEOUT;
+        for (path, intent) in self.intents()? {
+            if !predicate(&intent.target.nqn) {
+                continue;
+            }
+            remaining(deadline)?;
+            self.reconcile_retire_intent(&path, &intent, deadline, false, false)?;
+        }
+        Ok(())
+    }
+
     /// Clean-close cleanup: retire durable intents and controllers left by
     /// earlier processes that this process never adopted. Intents this process
     /// published or adopted stay owned by the normal disconnect path.

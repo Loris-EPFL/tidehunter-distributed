@@ -2163,6 +2163,24 @@ impl RemoteDatabase {
                     .resource_budget(transport)
                     .map_err(|error| LocalDbError::with_kind(error.kind(), error.to_string()))?;
             }
+            // The owner removes previous-epoch archive subsystems at open even
+            // if a coordinator controller is still attached. Retire only the
+            // previous-epoch archive NQNs and their host controllers now,
+            // before any new archive controller connects, so the old
+            // controllers stop counting against the budget and are never
+            // reused. The current generation's write controller intent stays
+            // adoptable.
+            let database = config.storage.database;
+            let partitions = config.storage.partitions.clone();
+            pool.retire_intents_where(|nqn| {
+                partitions.iter().any(|&partition| {
+                    crate::distributed::nvmeof::live_storage::parse_archive_shard_epoch(
+                        nqn, database, partition,
+                    )
+                    .is_some_and(|archive_epoch| archive_epoch < epoch)
+                })
+            })
+            .map_err(|error| LocalDbError::with_kind(error.kind(), error.to_string()))?;
         }
         let archive_plans = super::tcp::live_archive::plan_archive_open(
             &reports,
