@@ -352,12 +352,13 @@ fn owner_exports(fixture: &Fixture) -> Vec<(u64, u64, u64)> {
 /// no batch and its reads create no owner export; it only re-merges the tail
 /// above the stored cell frontier. The stored region names that frontier, which
 /// lies below the last batch, so the tail re-merges idempotently by version
-/// (paper 3.3-3.4). The sealed files keep the permanent exports of the write
-/// path, so neither the reopen nor the reads of the sealed generation create an
-/// owner export beyond the fence's own first-file preparation. `flush` certifies
-/// every batch at the owners before the close on the native tier; the
-/// synchronous tier has nothing unsynced, so it needs none and never tracks a
-/// durable cut.
+/// (paper 3.3-3.4). The reopen fence prepares and exports the new epoch's first
+/// current file, and the archive open re-exports the retained sealed files of
+/// the previous generation read-only (one archive namespace per archived file);
+/// reads of the sealed generation then reuse those permanent exports and create
+/// no new export. `flush` certifies every batch at the owners before the close
+/// on the native tier; the synchronous tier has nothing unsynced, so it needs
+/// none and never tracks a durable cut.
 fn clean_restart(fixture: Fixture, flush: bool, track_cut: bool, label: &str) {
     let db = fixture.open();
     let epoch = db.epoch();
@@ -375,6 +376,7 @@ fn clean_restart(fixture: Fixture, flush: bool, track_cut: bool, label: &str) {
     );
 
     let mut db = fixture.open();
+    let reopen_epoch = db.epoch();
     let recovery = db.recovery_stats();
     assert!(
         recovery.checkpoint_loaded,
@@ -406,7 +408,7 @@ fn clean_restart(fixture: Fixture, flush: bool, track_cut: bool, label: &str) {
     // observed publication so the counts below cannot race it; the shared cap
     // is a hang guard, not a deadline the pass depends on.
     for node in &fixture.nodes {
-        let log = node.log_for_test(db.epoch());
+        let log = node.log_for_test(reopen_epoch);
         let deadline = Instant::now() + crate::distributed::test_bounds::PROGRESS_CAP;
         while log.live_file_preparation_stats().live_files_published == 0 {
             assert!(
@@ -418,14 +420,38 @@ fn clean_restart(fixture: Fixture, flush: bool, track_cut: bool, label: &str) {
     }
     let reopened = owner_exports(&fixture);
     // The reopen fences each owner to a new epoch, and the fence prepares and
-    // exports that epoch's first file (native pre-allocation at open). No
+    // exports that epoch's first file (native pre-allocation at open). The
+    // archive open then re-exports the retained sealed files of the previous
+    // generation read-only: one archive namespace per archived file. No
     // resolve or replay request created an export.
-    for (after, (before, _, _)) in reopened.iter().zip(sealed.iter()) {
+    for (index, ((after, (before, _, _)), node)) in reopened
+        .iter()
+        .zip(sealed.iter())
+        .zip(&fixture.nodes)
+        .enumerate()
+    {
         let (exposed, resolve, replay) = *after;
+        let bindings = node.live_binding_snapshot_for_test();
+        let archived = bindings
+            .iter()
+            .filter(|((generation, _), _, writable)| *generation < reopen_epoch && !*writable)
+            .count() as u64;
+        let current = bindings
+            .iter()
+            .filter(|((generation, _), _, writable)| *generation == reopen_epoch && *writable)
+            .count() as u64;
+        assert_eq!(
+            current, 1,
+            "{label}: the reopen fence exposed only owner {index}'s first writable file: {bindings:?}"
+        );
+        assert!(
+            archived > 0,
+            "{label}: the previous generation's sealed files were archived read-only for owner {index}: {bindings:?}"
+        );
         assert_eq!(
             exposed,
-            before + 1,
-            "{label}: the reopen fence exported each owner's first file, and nothing else: {reopened:?} from {sealed:?}"
+            before + 1 + archived,
+            "{label}: the reopen fence exported each owner's first file plus {archived} read-only archive namespace(s), and nothing else: {reopened:?} from {sealed:?}"
         );
         assert_eq!((resolve, replay), (0, 0), "{label}: {reopened:?}");
     }

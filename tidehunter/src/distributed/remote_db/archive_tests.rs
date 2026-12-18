@@ -520,9 +520,16 @@ fn archive_budget_exhaustion_refuses_before_any_connect() {
             .contains("live controller resource bound exhausted"),
         "the refusal names the controller budget: {error}"
     );
+    let bindings = fixture.nodes[0].live_binding_snapshot_for_test();
     assert!(
-        fixture.nodes[0].live_binding_snapshot_for_test().is_empty(),
-        "no archive controller or namespace was created before the refusal"
+        bindings.len() <= 1,
+        "only the fence's current-generation first-file preparation may have published a binding before the refusal: {bindings:?}"
+    );
+    assert!(
+        bindings
+            .iter()
+            .all(|(_, binding, writable)| *writable && !binding.readonly),
+        "no archive controller or namespace was created before the refusal: {bindings:?}"
     );
 }
 
