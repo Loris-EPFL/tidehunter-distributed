@@ -1,7 +1,7 @@
 {
  "non_repetitive_events": [
   {
-   "elapsed_s": 1.36,
+   "elapsed_s": 1.35,
    "line": "PHASE_BACKFILL start epoch=1287 start_cp=336293758 end_cp=336655497 checkpoints=361740",
    "name": "PHASE_BACKFILL:start",
    "tokens": {
@@ -10,58 +10,177 @@
     "epoch": "1287",
     "start_cp": "336293758"
    },
-   "utc": "2026-12-17T10:16:00.977756+00:00"
+   "utc": "2026-12-17T21:18:42.052074+00:00"
   },
   {
-   "elapsed_s": 19.182,
+   "elapsed_s": 19.142,
    "line": "PHASE_READER ref_download_done files=1446 compressed_bytes=54537714554",
    "name": "PHASE_READER:ref_download_done",
    "tokens": {
     "compressed_bytes": "54537714554",
     "files": "1446"
    },
-   "utc": "2026-12-17T10:16:18.799471+00:00"
+   "utc": "2026-12-17T21:18:59.844160+00:00"
   },
   {
-   "elapsed_s": 30.809,
+   "elapsed_s": 30.845,
    "line": "PHASE_READER checksum_done parts=1446",
    "name": "PHASE_READER:checksum_done",
    "tokens": {
     "parts": "1446"
    },
-   "utc": "2026-12-17T10:16:30.425927+00:00"
+   "utc": "2026-12-17T21:19:11.546814+00:00"
   },
   {
-   "elapsed_s": 904.269,
+   "elapsed_s": 906.524,
    "line": "PHASE_READER accumulation_done parts=1446",
    "name": "PHASE_READER:accumulation_done",
    "tokens": {
     "parts": "1446"
    },
-   "utc": "2026-12-17T10:31:03.886539+00:00"
+   "utc": "2026-12-17T21:33:47.226151+00:00"
+  },
+  {
+   "elapsed_s": 1412.194,
+   "line": "PHASE_READER objects_inserted objects=772581545 compressed_bytes=120692913513 partitions=1446",
+   "name": "PHASE_READER:objects_inserted",
+   "tokens": {
+    "compressed_bytes": "120692913513",
+    "objects": "772581545",
+    "partitions": "1446"
+   },
+   "utc": "2026-12-17T21:42:12.895905+00:00"
+  },
+  {
+   "elapsed_s": 1412.194,
+   "line": "PHASE_READER object_ingest_done",
+   "name": "PHASE_READER:object_ingest_done",
+   "tokens": {},
+   "utc": "2026-12-17T21:42:12.895940+00:00"
+  },
+  {
+   "elapsed_s": 1629.655,
+   "line": "PHASE_BACKFILL done epoch=1287 checkpoints=361740 txs=10618597",
+   "name": "PHASE_BACKFILL:done",
+   "tokens": {
+    "checkpoints": "361740",
+    "epoch": "1287",
+    "txs": "10618597"
+   },
+   "utc": "2026-12-17T21:45:50.356471+00:00"
+  },
+  {
+   "elapsed_s": 1629.665,
+   "line": "PHASE_MAIN strict_verify_start",
+   "name": "PHASE_MAIN:strict_verify_start",
+   "tokens": {},
+   "utc": "2026-12-17T21:45:50.366640+00:00"
+  },
+  {
+   "elapsed_s": 1629.798,
+   "line": "PHASE_VERIFY start shards=32 threads=16",
+   "name": "PHASE_VERIFY:start",
+   "tokens": {
+    "shards": "32",
+    "threads": "16"
+   },
+   "utc": "2026-12-17T21:45:50.500233+00:00"
+  },
+  {
+   "elapsed_s": 2523.72,
+   "line": "PHASE_VERIFY done objects=772581545 elapsed_s=893.9",
+   "name": "PHASE_VERIFY:done",
+   "tokens": {
+    "elapsed_s": "893.9",
+    "objects": "772581545"
+   },
+   "utc": "2026-12-17T22:00:44.421912+00:00"
+  },
+  {
+   "elapsed_s": 2523.826,
+   "line": "DB live object state verification completed successfully!",
+   "name": "strict_verify_banner",
+   "tokens": {},
+   "utc": "2026-12-17T22:00:44.527554+00:00"
+  },
+  {
+   "elapsed_s": 2523.841,
+   "line": "PHASE_MAIN strict_verify_done",
+   "name": "PHASE_MAIN:strict_verify_done",
+   "tokens": {},
+   "utc": "2026-12-17T22:00:44.542833+00:00"
+  },
+  {
+   "elapsed_s": 2523.922,
+   "line": "PHASE_MAIN control_rebuild_start",
+   "name": "PHASE_MAIN:control_rebuild_start",
+   "tokens": {},
+   "utc": "2026-12-17T22:00:44.623556+00:00"
+  },
+  {
+   "elapsed_s": 2528.108,
+   "line": "PHASE_MAIN control_rebuild_done",
+   "name": "PHASE_MAIN:control_rebuild_done",
+   "tokens": {},
+   "utc": "2026-12-17T22:00:48.809751+00:00"
+  },
+  {
+   "elapsed_s": 2528.108,
+   "line": "Waiting for tidehunter background threads to finish",
+   "name": "shutdown_background_wait_start",
+   "tokens": {},
+   "utc": "2026-12-17T22:00:48.809790+00:00"
+  },
+  {
+   "elapsed_s": 2528.108,
+   "line": "PHASE_MAIN shutdown_wait_start",
+   "name": "PHASE_MAIN:shutdown_wait_start",
+   "tokens": {},
+   "utc": "2026-12-17T22:00:48.809801+00:00"
+  },
+  {
+   "elapsed_s": 2535.301,
+   "line": "PHASE_MAIN shutdown_wait_done",
+   "name": "PHASE_MAIN:shutdown_wait_done",
+   "tokens": {},
+   "utc": "2026-12-17T22:00:56.002565+00:00"
+  },
+  {
+   "elapsed_s": 2535.301,
+   "line": "Tidehunter background threads finished",
+   "name": "shutdown_background_wait_done",
+   "tokens": {},
+   "utc": "2026-12-17T22:00:56.002609+00:00"
+  },
+  {
+   "elapsed_s": 2535.811,
+   "line": "Successfully restored state from snapshot at end of epoch 1287",
+   "name": "restore_complete",
+   "tokens": {},
+   "utc": "2026-12-17T22:00:56.513138+00:00"
   }
  ],
- "object_partition_done_count": 1305,
+ "object_partition_done_count": 1446,
  "object_partition_done_first": {
-  "elapsed_s": 40.913,
-  "line": "OBJECT_PARTITION_DONE objects=546149 compressed_bytes=83691370 partitions=1",
+  "elapsed_s": 41.637,
+  "line": "OBJECT_PARTITION_DONE objects=553984 compressed_bytes=83741908 partitions=1",
   "name": "OBJECT_PARTITION_DONE",
   "tokens": {
-   "compressed_bytes": "83691370",
-   "objects": "546149",
+   "compressed_bytes": "83741908",
+   "objects": "553984",
    "partitions": "1"
   },
-  "utc": "2026-12-17T10:16:40.530231+00:00"
+  "utc": "2026-12-17T21:19:22.338435+00:00"
  },
  "object_partition_done_last": {
-  "elapsed_s": 1304.853,
-  "line": "OBJECT_PARTITION_DONE objects=697189021 compressed_bytes=108951141338 partitions=1305",
+  "elapsed_s": 1412.165,
+  "line": "OBJECT_PARTITION_DONE objects=772581545 compressed_bytes=120692913513 partitions=1446",
   "name": "OBJECT_PARTITION_DONE",
   "tokens": {
-   "compressed_bytes": "108951141338",
-   "objects": "697189021",
-   "partitions": "1305"
+   "compressed_bytes": "120692913513",
+   "objects": "772581545",
+   "partitions": "1446"
   },
-  "utc": "2026-12-17T10:37:44.470363+00:00"
+  "utc": "2026-12-17T21:42:12.866461+00:00"
  }
 }

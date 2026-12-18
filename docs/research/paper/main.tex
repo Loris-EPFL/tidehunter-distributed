@@ -38,19 +38,17 @@ safe under crashes and stale coordinators (Figures~\ref{fig:wpath},
 \ref{fig:recov}, and \ref{fig:reloc}; formal argument in
 Section~\ref{sec:correctness}). Second, a sharded coordinator
 index, optimistic on-disk lookups, tiered caching, and bounded read lanes
-amortize index resolution and admission across callers; native reads track
-the local device floor, while distributed reads add the coordination and
-network cost of a remote fetch (Figures~\ref{fig:read-cost} and
-\ref{fig:scaling}). Third, parallel ordering, per-owner frame
-packing, write grouping, parallel publication, and batched reads amortize
-coordination and network costs (Figures~\ref{fig:scaling}, \ref{fig:batched},
-and \ref{fig:after-write}; isolated mechanism studies marked TODO in
-Section~\ref{sec:performance}). We evaluate the design on Google Cloud with a
-distributed coordinator/owner cluster, a single-host native twin, and a native
-Sui mainnet snapshot restore. The evaluation separates device floors from
-remote paths, examines caller scaling, batched reads, and read-after-write
-behavior, and traces the restore phase and progress timeline
-(Figure~\ref{fig:sui-restore}; distributed restore rerun data pending).
+amortize index resolution and admission across callers. Third, parallel
+ordering, per-owner frame packing, write grouping, parallel publication, and
+batched reads amortize coordination and network costs (mechanisms illustrated
+in Figures~\ref{fig:wpath} and \ref{fig:rpath}; isolated mechanism studies
+marked TODO in Section~\ref{sec:performance}). We evaluate the design on
+Google Cloud with a distributed coordinator/owner cluster and a single-host
+native twin; this version reports a distributed-versus-native Sui mainnet
+snapshot restore across phase durations and ingestion/verification rates
+(Figure~\ref{fig:sui-restore}), while unified read/write and value-size
+measurements are pending the same-revision campaign (TODOs in
+Section~\ref{sec:evaluation}).
 \end{abstract}
 
 \section{Introduction}\label{sec:introduction}
@@ -116,23 +114,19 @@ and \ref{fig:rpath}). Three insights guide the design:
   per-owner frame packing, write grouping and parallel publication, bounded
   read lanes and coalescing, batched multi-key reads, and tier-aware namespace
   mapping and prefetch. Memory bounds keep both coordinator and owners within
-  a configured footprint (caller scaling and batched reads in
-  Figures~\ref{fig:scaling} and \ref{fig:batched}; isolated mechanism TODOs in
-  Section~\ref{sec:performance}).
+  a configured footprint (mechanisms drawn in Figures~\ref{fig:wpath} and
+  \ref{fig:rpath}; performance and mechanism TODOs in
+  Sections~\ref{sec:performance} and \ref{sec:evaluation}).
 \end{enumerate}
 
-Figure~\ref{fig:teaser} previews the two evaluation axes of the paper. The
-left and middle panels show how 4~KiB read and write throughput changes with
-the number of concurrent callers for a five-owner distributed cluster and for
-a single-host native twin. The right panel summarizes the phases of a native
-Sui mainnet snapshot restore. Both panels motivate the evaluation questions in
-Section~\ref{sec:evaluation}: where the remote path spends its time relative
-to local device floors, how concurrency scales on both sides, whether
-batching and read admission recover throughput (batching in
-Figure~\ref{fig:batched}; lane ablation TODO in
-Section~\ref{sec:read-batching}), how reads behave after heavy writes
-(Figure~\ref{fig:after-write}), and how a real restore progresses through its
-phases (Figure~\ref{fig:sui-restore}; distributed restore rerun data pending).
+Figure~\ref{fig:sui-restore} summarizes the current distributed-versus-native
+Sui mainnet snapshot restore evaluation: phase durations for input copy,
+accumulation, insertion, backfill, and strict verification, together with
+insertion and verification rates over restore elapsed time. The remaining
+evaluation questions in Section~\ref{sec:evaluation}---remote read cost
+against device floors, caller scaling across 1, 4, and 16~KiB values, batched
+reads, and read-after-write behavior---are pending the same-revision GCP
+campaign and are marked as TODOs in the corresponding sections.
 
 This paper makes the following contributions:
 \begin{itemize}
@@ -152,27 +146,13 @@ This paper makes the following contributions:
   (mechanisms are illustrated in Figures~\ref{fig:packing}, \ref{fig:wpath},
   and \ref{fig:rpath}; isolated mechanism benchmarks without data yet are
   marked TODO in Section~\ref{sec:performance}).
-\item We evaluate the design on Google Cloud using a unified distributed and
-  native campaign, separate GCP device-floor controls, and a native Sui
-  mainnet restore (Figures~\ref{fig:read-cost}, \ref{fig:scaling},
-  \ref{fig:batched}, \ref{fig:after-write}, and \ref{fig:sui-restore}).
-  All quantitative results are presented in plots; the text explains what
-  each experiment measures, how it is configured, and how to read its trends.
-  Same-revision multi-size and distributed-restore results are rerun data
+\item We evaluate the design on Google Cloud, currently reporting a
+  distributed-versus-native Sui mainnet restore comparison
+  (Figure~\ref{fig:sui-restore}). The unified read/write campaign at 1, 4, and
+  16~KiB values and the remaining mechanism figures are marked as TODOs with
+  their workload, arms, metric, and setup; same-revision rerun data are
   pending.
 \end{itemize}
-
-\begin{figure}[t]
-\centering
-\includegraphics[width=\linewidth]{figures/teaser.pdf}
-\caption{Preview of the evaluation. Left: 4~KiB read throughput across caller
-counts for the distributed (five storage owners) and native (one host) arms.
-Middle: 4~KiB write throughput across caller counts for the same arms. Right:
-phase timeline of a native Sui mainnet snapshot restore (input copy,
-accumulation, object insertion, backfill, and strict verification). All
-quantitative values are shown in the plots.}
-\label{fig:teaser}
-\end{figure}
 
 \section{Background and Design Principles}\label{sec:background}
 \subsection{The TideHunter Storage Engine}\label{sec:tidehunter}
@@ -310,9 +290,10 @@ writers (Figure~\ref{fig:wpath}; Sections~\ref{sec:fencing} and
 the metadata needed to recover a consistent prefix (Figure~\ref{fig:recov};
 Section~\ref{sec:recovery-proof}). The performance mechanisms in
 Section~\ref{sec:performance} then address the costs introduced by placing
-ordering and indexing on a different machine from value storage (caller scaling
-and batched-read evidence in Figures~\ref{fig:scaling} and
-\ref{fig:batched}; isolated mechanism TODOs in Section~\ref{sec:performance}).
+ordering and indexing on a different machine from value storage (mechanism
+drawings in Figures~\ref{fig:wpath} and \ref{fig:rpath}; caller-scaling and
+batched-read evaluation and isolated mechanism TODOs in
+Sections~\ref{sec:evaluation} and \ref{sec:performance}).
 
 \begin{figure}[t]
 \centering
@@ -581,10 +562,11 @@ T_{\text{get}} = T_{\text{resolve}} + T_{\text{lane}} + T_{\text{fetch}} + T_{\t
 \]
 covering cache and index lookup, queueing and coalescing, the NVMe-oF fetch,
 and CRC verification. A coordinator cache hit removes the last three terms
-entirely. This decomposition is analytic; Figure~\ref{fig:read-cost} measures
-the distributed single-caller cost against device floors, and
-Figure~\ref{fig:scaling} measures how it evolves with callers. The lookup
-structure and fetch path are drawn in Figure~\ref{fig:rpath}.
+entirely. This decomposition is analytic; the empirical separation of
+distributed single-caller cost from device floors and its caller scaling are
+pending the same-revision campaign (TODOs in Sections~\ref{sec:eval-read-cost}
+and \ref{sec:eval-scaling}). The lookup structure and fetch path are drawn in
+Figure~\ref{fig:rpath}.
 
 \begin{figure}[t]
 \centering
@@ -817,10 +799,9 @@ TideHunter does not pay: remote frame transfers, coordinator-side ordering
 and publication, read admission across many callers, and namespace setup and
 memory management. This section describes the mechanisms that keep those
 costs bounded. The mechanisms are described as design choices; their
-qualitative effects are evaluated in Section~\ref{sec:evaluation}, where
-caller scaling and batching have measured support (Figures~\ref{fig:scaling}
-and \ref{fig:batched}), while mechanism-level claims without an isolated
-figure carry explicit TODOs below.
+qualitative effects are evaluated in Section~\ref{sec:evaluation}; caller
+scaling, value-size, batching, and mechanism-level effects without data yet
+carry explicit TODOs in Sections~\ref{sec:evaluation} and below.
 
 \subsection{Small-Value Packing and Write Amplification}\label{sec:packing}
 Low write amplification is the defining property of TideHunter: a value is
@@ -945,8 +926,8 @@ and deferred finalization reduce queueing waits when a small number of callers
 would otherwise wait for a seal or finalization that adds no throughput.
 These choices trade a small amount of batching latency for fewer transfers
 and fewer publication passes. The write path is drawn in
-Figure~\ref{fig:wpath}; Figure~\ref{fig:scaling} shows aggregate write
-scaling, while isolated grouping and publication effects are pending.
+Figure~\ref{fig:wpath}; aggregate write scaling and isolated grouping and
+publication effects are pending the same-revision campaign.
 \todo{Benchmark write throughput and p50/p99 latency with publication
 combining on and off, and with parallel publication versus a single publisher
 (five-owner distributed vs native twin, 4 and 16 KiB writes, 16 callers,
@@ -981,20 +962,19 @@ When a lane is idle and the read has a valid grant, a scalar read executes
 inline on the caller thread to avoid scheduling overhead; otherwise it queues
 in the lane and is served by the lane worker. Lanes are bounded, so admission
 applies backpressure and keeps read memory within its configured allowance.
-The read path is drawn in Figure~\ref{fig:rpath}; Figure~\ref{fig:scaling}
-shows caller scaling, while lane-count and coalescing ablations are pending.
+The read path is drawn in Figure~\ref{fig:rpath}; caller scaling and
+lane-count, coalescing, and inline-execution ablations are pending.
 
 Batched reads amortize coordinator and fabric work across many keys in one
 call. A multi-key call resolves a batch of keys against one consistent cut,
 coalesces duplicates, and pipelines remote fetches instead of paying a full
 resolve-admit-wait cycle per key. The batch's frame carries many keys, so the
 per-key coordinator and queueing cost decreases while the per-call latency
-reflects the whole batch. This trade-off is the subject of
-Section~\ref{sec:eval-batched}; batched reads are measured in
-Figure~\ref{fig:batched} (16 callers, 4~KiB values, 1--64 keys per call), and
-the single-caller remote cost appears in Figure~\ref{fig:read-cost}. Lane-count,
-coalescing, and inline-execution effects are not isolated yet. Inline reads,
-lanes, and batched
+reflects the whole batch. This trade-off is evaluated in
+Section~\ref{sec:eval-batched}; the batched-read, caller-scaling, and
+single-caller remote-cost figures are pending the same-revision campaign.
+Lane-count, coalescing, and inline-execution effects are not isolated yet.
+Inline reads, lanes, and batched
 calls share the same safety rules: each fetch checks grants, pins the target
 extent, and verifies CRC-32 before returning data
 (Figure~\ref{fig:rpath}; Section~\ref{sec:retire-safety}).
@@ -1074,29 +1054,28 @@ Our evaluation answers the following questions:
   versus single-node?
 \item Do batched reads recover throughput?
 \item Are reads after heavy writes as fast as before?
-\item How long does a real Sui mainnet snapshot restore take, by phase?
+\item How do distributed and native Sui mainnet restores compare by phase and
+  rate?
 \end{enumerate}
-The evaluation currently measures 4~KiB behavior of the two deployment modes;
-multi-size and cross-store comparisons are outside its current scope. The
-running same-revision GCP rerun will replace the current 4~KiB plots with 1, 4,
-and 16~KiB distributed/native data and add a distributed Sui restore (rerun
-data pending).
-\todo{Add same-revision GCP rerun figures for 1, 4, and 16 KiB values
-(distributed five-owner and native twin; 4+16 KiB and 1 KiB arms; GCP
+This version reports the distributed-versus-native Sui mainnet restore
+comparison (Figure~\ref{fig:sui-restore}); the unified read/write campaign at
+1, 4, and 16~KiB values and the mechanism figures below are pending the
+same-revision GCP campaign.
+\todo{Populate the same-revision GCP campaign figures for 1, 4, and 16 KiB
+values (distributed five-owner and native twin; 4+16 KiB and 1 KiB arms; GCP
 z4m-highmem-16, same engine revision): read, write, and mixed caller sweeps
-with throughput, p50/p99 latency, and device bytes written per value byte;
-replace the current 4 KiB unified plots. (rerun data pending)}
+with throughput, p50/p99 latency, and device bytes written per value byte.
+(rerun data pending)}
 
 \subsection{Setup}\label{sec:eval-setup}
-All experiments run on Google Cloud \texttt{z4m-highmem-16} hosts in % config
-\texttt{us-central1} with kernel NVMe-oF over RDMA; Figure~\ref{fig:teaser}
-and Section~\ref{sec:eval-read-cost} also include separate GCP floor-control
-runs on the same machine class and region. Each host has 16 vCPUs and 128~GiB % config
+All experiments use Google Cloud \texttt{z4m-highmem-16} hosts in % config
+\texttt{us-central1} with kernel NVMe-oF over RDMA; separate floor-control
+runs use the same machine class and region. Each host has 16 vCPUs and 128~GiB % config
 of memory and a local NVMe SSD. % config
 The distributed arm runs one coordinator and five storage owners on separate
 hosts; the native arm is a single-host twin with the coordinator and storage
 in one process and one local SSD. Both arms use the same engine revision for
-their distributed-versus-native comparisons. The coordinator value cache is
+distributed-versus-native comparisons. The coordinator value cache is
 disabled in all comparative runs. % config
 The storage layer's page-cache cap is set to the device tier: 16~GiB per owner % config
 across five owners for the distributed arm and 80~GiB for the native twin, % config
@@ -1105,227 +1084,116 @@ RAM. % config
 Dirty-page limits are configured for the hosts, and the experimental host
 setup is recorded per campaign.
 
-The unified distributed and native campaign uses 4~KiB values and 32-byte % config
-keys; each case pre-fills about 87.2 million entries before the measurement % config
-phase, with 16 callers unless a caller sweep varies the count. % config
-Each workload runs for a fixed measurement window after the fill phase, and
-the reported latency is the per-call median or tail percentile over that
-window while throughput counts completed calls. % config
-Sweeps vary callers across the tested values; batched-read workloads vary the
-number of keys per call, and the 50/50 mixed workload issues equal proportions % config
-of reads and writes. % config
-Unified campaign points are single measurements per cell; floor controls use
-repeated runs and the plot shows mean and min--max whiskers across repetitions.
+The pending unified distributed and native campaign runs the pair side by side
+on one engine revision at 1, 4, and 16~KiB values with 32-byte keys; each
+case pre-fills a logical dataset before the measurement phase, with 16 callers % config
+unless a caller sweep varies the count. % config
+Each workload runs for a fixed measurement window after the fill phase, with
+per-call median and tail percentiles and completed-call throughput. % config
+Sweeps vary callers; batched-read workloads vary keys per call, and the 50/50 % config
+mixed workload issues equal proportions of reads and writes. % config
+Floor controls use repeated runs and show mean and min--max whiskers across
+repetitions.
 
-The Sui restore case study runs on a single native host and restores the
-mainnet epoch-1287 formal snapshot from a bucket into a local database. % config
-The snapshot contains about 772.6 million objects; the restore uses eight % config
+The Sui restore comparison runs the five-owner distributed arm and the native
+single-host twin on the mainnet epoch-1287 formal snapshot from a bucket into a
+local database. % config
+The snapshot contains about 772.6 million objects; both arms use eight % config
 parallel chunks, 32 parallel downloads, eight parallel ingest workers, and 16 % config
 strict-verification threads with an 8~GiB memory reserve. % config
-Progress samples record input bytes, inserted objects, checkpoint fetches,
-and verified objects; phase boundaries and rates in Section~\ref{sec:eval-sui}
-are derived from those samples and the restore's phase summary.
+Input copy time is recorded separately from restore phase timing and rates.
+Progress samples record input bytes, inserted objects, checkpoint fetches, and
+verified objects; phase durations and rates in Section~\ref{sec:eval-sui} are
+derived from those samples and the restore's phase events.
 
 \subsection{Remote Read Cost over Device Floors}\label{sec:eval-read-cost}
-Question 1 asks what a remote read costs relative to the local device floor.
-Figure~\ref{fig:read-cost} compares median and tail latency for:
-(i) a local SSD QD1 direct fio read of 4~KiB from a separate GCP floor-control
-run, shown with min--max whiskers across repetitions; (ii) an NVMe-oF QD1
-4~KiB fio read through the kernel target with interrupt queues; (iii) the same
-NVMe-oF QD1 fio read with polled queues; (iv) a native TideHunter read at one
-caller; and (v) a distributed TideHunter read at one caller across five
-owners. The local SSD control accesses device media directly. The NVMe-oF
-controls read a page-cache-resident target file through the kernel target and
-fabric, so they measure the fabric and target path rather than media access;
-these controls are reference floors and are not subtracted from application
-latency.
-
-\begin{figure}[t]
-\centering
-\includegraphics[width=\linewidth]{figures/eval-read-cost.pdf}
-\caption{Remote read cost over device floors at 4~KiB. Left: median (p50)
-latency. Right: tail (p99) latency. Bars show the local SSD QD1 fio control
-(fresh 64~MiB footprint, min--max across repetitions), the NVMe-oF QD1 fio
-control with interrupt and polled queues, the native TideHunter single-caller
-read, and the distributed TideHunter single-caller read across five owners.
-All values are GCP \texttt{z4m-highmem-16} measurements; the fio controls come
-from separate GCP floor-control runs on the same machine class and region.}
-\label{fig:read-cost}
-\end{figure}
-
-The plot shows why the comparison needs both floors. The native single-host
-read sits close to the local SSD floor, while the distributed single-caller
-read sits above both the local-SSD and NVMe-oF fio floors. The gap between the
-distributed read and the NVMe-oF floor is the cost of coordinator index
-resolution, read admission, completion handling, and the extra path between a
-value fetch and the caller. Figure~\ref{fig:scaling} shows how this cost
-evolves as concurrency grows: native reads retain low latency over a wide
-caller range, whereas distributed reads reach a throughput knee and their
-tail latency rises at high caller counts as coordination and queueing
-dominate. For the single-caller case, the local SSD floor provides the
-reference for single-host media access, and the NVMe-oF floor provides the
-reference for the remote transport and target path; the distributed read is
-above both, which is the expected cost of placing the index and ordering on a
-separate machine (Figure~\ref{fig:read-cost}). These 4~KiB floor comparisons
-will be re-measured in the same-revision GCP rerun (rerun data pending).
+Question 1 asks what one remote read costs relative to the local device floor.
+The figure for this version is pending the same-revision campaign (rerun data
+pending).
+\todo{Build the remote-read-cost figure at 4 KiB: local SSD QD1 direct fio
+floor, kernel NVMe-oF QD1 fio floors with interrupt and polled queues, native
+TideHunter single-caller read, and distributed five-owner TideHunter
+single-caller read; metrics p50 and p99 latency; GCP z4m-highmem-16 with
+separate floor controls on the same machine class and region.
+(rerun data pending)}
 
 \subsection{Scaling with Concurrent Callers}\label{sec:eval-scaling}
-Question 2 concerns scaling with concurrent callers. Figure~\ref{fig:scaling}
-plots throughput and latency for 4~KiB reads, writes, and a 50/50 mixed
-workload as the caller count varies. Top panels use logarithmic throughput
-axes; bottom panels use logarithmic latency axes and plot both median (solid)
-and tail p99 (dashed) latency. Blue circles denote the distributed five-owner
-arm and orange squares the native single-host arm. Reads cover the broadest
-caller sweep; distributed writes cover the caller counts shown by blue
-circles, while the native write data covers the caller counts shown by orange
-squares. The mixed workload is shown for the distributed arm only in this
-campaign.
-
-\begin{figure}[t]
-\centering
-\includegraphics[width=\linewidth]{figures/eval-scaling.pdf}
-\caption{Caller scaling for 4~KiB reads, writes, and a 50/50 mixed workload.
-Top row: throughput (calls/s, log scale) versus callers. Bottom row: median
-(p50, solid) and tail (p99, dashed) latency (µs, log scale) versus callers.
-Blue circles: distributed TideHunter with five storage owners. Orange squares:
-native TideHunter on one host. The mixed column shows the distributed 50/50
-workload. All arms come from the unified GCP campaign on
-\texttt{z4m-highmem-16} hosts with the coordinator cache disabled.}
-\label{fig:scaling}
-\end{figure}
-
-On reads, the native arm's throughput rises through the higher caller counts
-and then levels off at the top of the sweep, where median and tail latency
-increase. The distributed arm also scales initially, but its throughput peaks
-at lower caller counts and declines at the highest counts as median and tail
-latencies grow. This difference is the cost of remote value fetches,
-coordinator admission, and the per-owner I/O path relative to a single host's
-shared-memory path. On writes, native throughput is already higher at the
-lower caller counts where both arms have points; distributed write throughput
-increases with callers and then flattens as per-owner packing and publication
-work approach saturation, while write latency grows with caller count. The
-mixed workload tracks near the read-only and write-only distributed curves:
-at 64 callers its throughput follows the write-only curve while remaining
-below read-only throughput, and its median latency lies between the read-only
-and write-only medians at every sampled caller count. These trends motivate
-the batching and admission mechanisms in Section~\ref{sec:performance} and
-the batched-read experiment in Section~\ref{sec:eval-batched}. These 4~KiB
-scaling results will be re-measured in the same-revision GCP rerun, which also
-adds 1 and 16~KiB arms (rerun data pending).
+Question 2 concerns caller scaling across 1, 4, and 16~KiB values. The
+same-revision read and write scaling figures are pending the campaign (rerun
+data pending).
+\todo{Build 1, 4, and 16 KiB caller-scaling figures for read, write, and 50/50
+mixed workloads: distributed five-owner and native single-host twin; metrics
+throughput, p50/p99 latency, and device bytes written per value byte; GCP
+z4m-highmem-16, same engine revision, coordinator cache disabled.
+(rerun data pending)}
 
 \subsection{Batched Reads}\label{sec:eval-batched}
-Question 3 asks whether batched reads recover throughput. Figure~\ref{fig:batched}
-plots aggregate throughput in keys per second and per-call median and p99
-latency as a function of the number of keys per call for distributed and
-native TideHunter at 16 callers and 4~KiB values. The single-key point uses
-single-key calls; the other points group 4, 16, or 64 keys into one call. The
-left panel shows aggregate keys per second; the right panel shows per-call
-median (solid) and p99 (dashed) latency on a logarithmic axis.
-
-\begin{figure}[t]
-\centering
-\includegraphics[width=\linewidth]{figures/eval-batched-reads.pdf}
-\caption{Batched reads at 16 callers and 4~KiB values. Left: aggregate
-throughput (keys/s) versus keys per call. Right: per-call median (p50, solid)
-and p99 (dashed) latency (µs, log scale) versus keys per call. Blue circles:
-distributed TideHunter with five storage owners. Orange squares: native
-TideHunter on one host. The single-key point is a normal call; the remaining
-points group multiple keys per call.}
-\label{fig:batched}
-\end{figure}
-
-For the distributed arm, grouping multiple keys per call raises aggregate
-throughput substantially as the number of keys per call grows: the
-coordinator resolves one cut for the batch and pipelines remote fetches, so
-per-call coordination and network overhead is amortized across keys. The
-native arm's aggregate throughput stays nearly flat over the same batch sizes,
-while its per-call latency grows roughly in proportion to the number of keys
-per call and its device read operations and bytes per key remain nearly
-constant across batch sizes. Per-call latency for both arms grows with batch
-size, but for the distributed arm the growth is sublinear relative to the
-number of keys, which is the intended recovery of throughput through
-batching. This experiment isolates the benefit of batching from the
-caller-scaling effects in Figure~\ref{fig:scaling}. This 4~KiB batched-read
-result will be regenerated from the same-revision GCP rerun (rerun data
-pending).
+Question 3 asks whether batched reads recover throughput. The batched-read
+figure is pending the same-revision campaign (rerun data pending).
+\todo{Build the batched-read figure at 4 KiB (and additional available value
+sizes): keys per call 1, 4, 16, and 64; distributed five-owner and native
+single-host twin; metrics aggregate keys/s and per-call p50/p99 latency; 16
+callers, GCP z4m-highmem-16; rerun data pending.}
 
 \subsection{Reads after Heavy Writes}\label{sec:eval-after-write}
-Question 4 asks whether reads stay fast after a heavy write phase. In the
-unified campaign, a 16-caller read workload is measured both before a
-write-heavy phase and again after that phase on the same cell, for both the
-distributed and native arms. Figure~\ref{fig:after-write} compares throughput,
-median latency, and p99 latency before (solid bars) and after (hatched bars)
-the write phase. The bars are grouped by arm.
-
-\begin{figure}[t]
-\centering
-\includegraphics[width=\linewidth]{figures/eval-after-write.pdf}
-\caption{Read performance at 16 callers before and after a heavy write phase
-at 4~KiB. Left: throughput (calls/s). Middle: median (p50) latency (µs).
-Right: p99 latency (µs). Solid bars are the pre-write read measurement;
-hatched bars are the post-write read measurement. Blue: distributed
-TideHunter with five storage owners. Orange: native TideHunter on one host.}
-\label{fig:after-write}
-\end{figure}
-
-The pre-write and post-write bars are close for both arms in throughput and in
-both median and tail latency. This is the expected behavior of the write-once
-value layout: writes append new frames to owner WAL files and update the
-coordinator index without rewriting existing values in place, and relocation
-can reclaim dead space later without making reads traverse a chain of levels.
-A read still resolves one index position and performs one value fetch, so a
-heavy write phase does not add read amplification or trigger compaction of the
-read path (Figure~\ref{fig:after-write}; write-once design in
-Figures~\ref{fig:evolution} and \ref{fig:reloc}). The 16-caller read latency
-remains separated from native by the distributed path costs seen in
-Figure~\ref{fig:scaling}, but the write phase does not widen that difference.
-These 4~KiB results will be re-measured in the same-revision GCP rerun (rerun
-data pending).
+Question 4 asks whether reads stay fast after heavy writes. The
+read-after-write figure is pending the same-revision campaign (rerun data
+pending).
+\todo{Build the read-after-write figure at 4 KiB (and additional available
+value sizes): a 16-caller read workload measured before and after a heavy
+write phase on the same cell for the distributed five-owner and native
+single-host arms; metrics throughput, p50/p99 latency; GCP z4m-highmem-16;
+rerun data pending.}
 
 \subsection{Sui Mainnet Restore}\label{sec:eval-sui}
-Question 5 asks how a real Sui mainnet snapshot restore progresses by phase.
-The native single-host restore ingests the epoch-1287 formal snapshot into a
-local database using parallel downloads, parallel object ingestion, and
-strict verification. Figure~\ref{fig:sui-restore} shows two views of the same
-run. The top panel is a phase timeline: horizontal bars mark input copy,
-accumulation, object insertion, backfill, and strict verification over elapsed
-time. Several phases overlap: input copy completes before accumulation and
-insertion progress begins to dominate, accumulation and backfill run while
-objects are being inserted, and strict verification starts after the main
-insertion/backfill work is under way. Phase boundaries in the plot combine
-logged phase events, periodic progress samples, and the run's phase summary.
+Question 5 compares the distributed five-owner restore and the native
+single-host twin on the formal epoch-1287 mainnet snapshot.
+Figure~\ref{fig:sui-restore} has three panels. The left panel compares phase
+durations for input copy, accumulation, object insertion, backfill, and strict
+verification; input copy is measured separately before the restore phase, and
+accumulation, insertion, and backfill overlap within the restore phase, so
+those phase bars are not additive. The middle and right panels plot
+object-insertion rate and strict-verification rate in millions of objects per
+second against restore elapsed time after input copy, on a common horizontal
+extent. In this comparison the distributed arm finishes input copy earlier,
+while its insertion and backfill phases run longer; its object-insertion rate
+stays below the native twin for most of insertion, and strict verification
+starts later because insertion and backfill finish later. Both arms reach
+similar strict-verification rates. The plot marks lower-is-better on phase
+duration and higher-is-better on the two rate panels; the time axes are
+inputs and carry no marker.
 
 \begin{figure}[t]
 \centering
 \includegraphics[width=\linewidth]{figures/eval-sui-restore.pdf}
-\caption{Native Sui mainnet epoch-1287 restore. Top: phase timeline over
-elapsed time (minutes) for input copy, accumulation, object insertion,
-backfill, and strict verification. Bottom: object ingestion rate and strict
-verification rate (million objects/s) over elapsed time. The run uses one
-native host, eight parallel chunks, 32 parallel downloads, eight parallel
-ingest workers, and 16 strict-verification threads.}
+\caption{Distributed-versus-native Sui mainnet epoch-1287 restore. Left:
+phase durations (minutes) for input copy, accumulation, object insertion,
+backfill, and strict verification; input copy is measured separately before
+restore phases, and accumulation, insertion, and backfill overlap within the
+restore phase. Middle: object-insertion rate (million objects/s) versus
+restore elapsed time after input copy. Right: strict-verification rate
+(million objects/s) versus restore elapsed time. Blue circles: distributed
+five-owner arm. Orange squares: native single-host twin. Insets mark
+higher/lower-is-better; time axes are inputs. Boundary insertion intervals
+are omitted.}
 \label{fig:sui-restore}
 \end{figure}
 
-The bottom panel plots two rates in millions of objects per second over the
-same elapsed-time axis: object ingestion, computed from consecutive progress
-samples of inserted objects, and strict verification, computed from the
-verification progress and rate reported by the restore. Boundary samples that
-straddle the start or completion of object insertion are omitted from the rate
-curve. Object ingestion remains active during accumulation and backfill, while
-strict verification begins later and proceeds at a nearly constant rate until
-all snapshot objects have been checked. The timeline explains why total
-restore time is not the sum of the apparent phases: background accumulation
-and checkpoint backfill overlap with object insertion, while strict
-verification is a distinct tail phase that reads back the restored objects.
-This case study uses the native single-host path and one snapshot; it is a
-real-workload demonstration, not a claim about distributed restore. The
-distributed restore next to the native one is pending the running same-revision
-GCP rerun (rerun data pending).
-\todo{Add a same-revision distributed Sui mainnet restore next to the native
-restore (five-owner distributed vs native single-host, epoch-1287 formal
-snapshot, phase timeline and ingestion/verification rates, GCP; rerun data
-pending).}
+This comparison will be regenerated from the same-revision GCP campaign
+(rerun data pending).
+\todo{Regenerate the distributed-versus-native Sui restore figure from the
+same-revision W2/W2N next-six outputs (five-owner distributed vs native
+single-host, epoch-1287 formal snapshot; phase durations for input copy,
+accumulation, insertion, backfill, strict verify; insertion and verification
+rates over restore elapsed time; GCP; rerun data pending).}
+
+The current restore time series reports process RSS/HWM and host memory but
+not the new component gauges for index, overlay, and allocator memory, so a
+component memory figure is pending.
+\todo{Build a memory figure from the new index, overlay, and allocator gauges
+over restore elapsed time for the distributed five-owner and native
+single-host restores (epoch-1287 formal snapshot; coordinator/owner memory by
+component; GCP; rerun data pending).}
 
 \section{Related Work}\label{sec:related-work}
 \paragraph{LSM-tree stores and key-value separation.}
@@ -1432,21 +1300,23 @@ ordering and index point and the evaluation does not include replication or
 automatic failover; an owner failure stops the database and requires reopen,
 matching the single-node failure model but not providing high availability
 across owners. Coordinator CPU, read admission, and publication work bound
-restore and high-caller throughput, as the scaling, batching, and restore
-plots show (Figures~\ref{fig:scaling}, \ref{fig:batched}, and
-\ref{fig:sui-restore}; isolated publication and lane-count TODOs in
-Sections~\ref{sec:write-grouping} and \ref{sec:read-batching}). The
-design assumes bounded clock drift for its lease safety, and its one-sided
-remote reads and writes rely on a kernel NVMe-oF target and RDMA environment.
+restore and high-caller throughput; the current Sui restore comparison in
+Figure~\ref{fig:sui-restore} shows distributed phase durations and rates,
+while caller-scaling, batching, and isolated publication and lane-count
+measurements are pending the same-revision campaign (TODOs in
+Sections~\ref{sec:evaluation}, \ref{sec:write-grouping}, and
+\ref{sec:read-batching}). The design assumes bounded clock drift for its lease
+safety, and its one-sided remote reads and writes rely on a kernel NVMe-oF
+target and RDMA environment.
 
-The evaluation covers a unified 4~KiB distributed/native campaign, separate
-GCP device-floor controls, and a native Sui mainnet restore. It does not
-include a matched multi-size sweep or a cross-store comparison at the same
-engine revision; the running same-revision GCP rerun will add 1, 4, and 16~KiB
-distributed/native arms and a distributed Sui restore (rerun data pending;
-TODOs in Sections~\ref{sec:evaluation} and \ref{sec:eval-sui}). Replication
-or failover experiments are also not part of this evaluation. Large-value
-KV-cache chunks in the MiB range are also outside the measured value sizes, so
+The current evaluation reports a distributed-versus-native Sui mainnet
+restore comparison (Figure~\ref{fig:sui-restore}). The same-revision unified
+1, 4, and 16~KiB read/write campaign, device-floor comparison, and
+component-memory figure are pending (rerun data pending; TODOs in
+Sections~\ref{sec:evaluation} and \ref{sec:eval-sui}). It does not include a
+cross-store comparison at the same engine revision, and replication or
+failover experiments are also not part of this evaluation. Large-value
+KV-cache chunks in the MiB range are outside the measured value sizes, so
 their transfer bandwidth, allocation behavior, and reclamation cost are not
 established here. The evaluation measures throughput and latency rather than
 long-run flash wear or space-reclamation cost; TideHunter avoids value
@@ -1469,19 +1339,17 @@ access safe under crashes and stale coordinators (Figures~\ref{fig:wpath},
 Section~\ref{sec:correctness}). Parallel ordering and frame packing, write
 grouping and parallel publication, bounded read lanes and coalescing, batched
 reads, tier-aware namespace prefetch, and memory bounds amortize the costs of
-remote coordination (mechanisms in Figure~\ref{fig:packing}; measured effects
-in Figures~\ref{fig:read-cost}, \ref{fig:scaling}, \ref{fig:batched}, and
-\ref{fig:after-write}; isolated mechanism TODOs in
-Section~\ref{sec:performance}). On Google Cloud, the design separates local
-device floors from remote read costs (Figure~\ref{fig:read-cost}), scales up to
-a saturation point set by coordinator and network work
-(Figure~\ref{fig:scaling}), recovers throughput through batched reads
-(Figure~\ref{fig:batched}), keeps reads fast after heavy write phases
-(Figure~\ref{fig:after-write}), and restores a native Sui mainnet snapshot
-across overlapping phases (Figure~\ref{fig:sui-restore}; distributed restore
-rerun data pending). These results support the central claim of the work: a
-WAL-as-values storage engine can be distributed without giving up its
-write-once value layout or its single-roundtrip read path.
+remote coordination (mechanisms and bounds in Figure~\ref{fig:packing};
+isolated mechanism TODOs in Sections~\ref{sec:performance} and
+\ref{sec:evaluation}). On Google Cloud, the current comparison reports a
+distributed-versus-native Sui mainnet snapshot restore across phase durations
+and ingestion/verification rates (Figure~\ref{fig:sui-restore}; same-revision
+rerun data pending). The unified read/write evaluation across 1, 4, and 16~KiB
+values is pending the same-revision campaign and is tracked as TODOs in
+Section~\ref{sec:evaluation}. These results, together with the architecture
+and safety arguments, support the central claim of the work: a WAL-as-values
+storage engine can be distributed without giving up its write-once value
+layout or its single-roundtrip read path.
 
 \bibliographystyle{plain}
 \bibliography{references}

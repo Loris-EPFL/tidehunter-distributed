@@ -116,7 +116,9 @@ MIX_NAMES_DIST = ["mix50-c8", "mix50-c16", "sweep-mix50-c64"]
 
 
 def series_points(idx, names):
-    rows = [idx[n] for n in names]
+    rows = [idx[n] for n in names if n in idx]
+    if not rows:
+        return None
     rows.sort(key=lambda r: float(r["callers"]))
     x = np.array([float(r["callers"]) for r in rows])
     thr = np.array([float(r["calls_per_second"]) for r in rows])
@@ -159,161 +161,14 @@ def mark_better(ax, better: str, axis: str = "y", side: str = "left"):
 
 
 # ---------------------------------------------------------------------------
-# Sui restore helpers
-# ---------------------------------------------------------------------------
-
-
-def sui_phase_spans(ts, run_summary, phase_timing, phase_events):
-    state = run_summary["phase_state"]
-    total_s = phase_timing["spans"][0]["monotonic_end_ns"] / 1e9
-    restore_start = float(state["input_copy_seconds"])
-    ev = {
-        e["name"]: float(e["elapsed_s"])
-        for e in phase_events.get("non_repetitive_events", [])
-    }
-    accumulation_end = restore_start + ev["PHASE_READER:accumulation_done"]
-    backfill_start = restore_start + ev.get("PHASE_BACKFILL:start", 0.0)
-    max_objects = max(float(r.get("objects_inserted") or 0) for r in ts)
-    insertion_end = next(
-        float(r["elapsed_s"])
-        for r in ts
-        if float(r.get("objects_inserted") or 0) >= max_objects
-    )
-    max_fetches = max(float(r.get("checkpoint_fetches") or 0) for r in ts)
-    backfill_end = next(
-        float(r["elapsed_s"])
-        for r in ts
-        if float(r.get("checkpoint_fetches") or 0) >= max_fetches
-    )
-    verify_start = total_s - float(state["verify_elapsed_s"])
-    spans = [
-        ("Input copy", 0.0, restore_start),
-        ("Accumulation", restore_start, accumulation_end),
-        ("Object insertion", restore_start, insertion_end),
-        ("Backfill", backfill_start, backfill_end),
-        ("Strict verification", verify_start, total_s),
-    ]
-    return spans, total_s
-
-
-def sui_rates(ts):
-    ingest = []
-    prev = None
-    for r in ts:
-        if prev is not None:
-            dt = float(r["elapsed_s"]) - float(prev["elapsed_s"])
-            dobj = float(r.get("objects_inserted") or 0) - float(
-                prev.get("objects_inserted") or 0
-            )
-            if dt > 0 and dobj > 0:
-                mid = (float(prev["elapsed_s"]) + float(r["elapsed_s"])) / 2.0 / 60.0
-                ingest.append((mid, dobj / dt / 1e6))
-        prev = r
-    # The first and last nonzero intervals can straddle the start or completion
-    # of object insertion; omit them rather than plot boundary-rate artifacts.
-    if len(ingest) > 2:
-        ingest = ingest[1:-1]
-    verify = []
-    for r in ts:
-        v = float(r.get("verify_objects") or 0)
-        rate = r.get("verify_rate_objects_s")
-        if v > 0 and rate is not None:
-            verify.append((float(r["elapsed_s"]) / 60.0, float(rate) / 1e6))
-    return ingest, verify
-
-
-def draw_phase_timeline(ax, spans, total_s, compact=False):
-    colors = ["#bdbdbd", "#9ecae1", "#6baed6", "#fdae6b", "#e6550d"]
-    for i, (name, start_s, end_s) in enumerate(spans):
-        ax.barh(
-            i,
-            (end_s - start_s) / 60.0,
-            left=start_s / 60.0,
-            height=0.58,
-            color=colors[i % len(colors)],
-            edgecolor="none",
-        )
-    ax.set_yticks(range(len(spans)))
-    ax.set_yticklabels([s[0] for s in spans], fontsize=7.0 if compact else 7.8)
-    ax.invert_yaxis()
-    ax.set_xlim(0, total_s / 60.0 * 1.02)
-    ax.grid(axis="y", visible=False)
-    ax.set_xlabel("Elapsed time (min)", fontsize=7.5 if compact else 8.5)
-
-
-# ---------------------------------------------------------------------------
 # Figures
 # ---------------------------------------------------------------------------
 
 
-def plot_teaser(src, out: Path):
-    w1 = workload_index(src["w1_rows"])
-    w3 = workload_index(src["w3_rows"])
-    ts = src["w2n_time_series"]
-    spans, total_s = sui_phase_spans(
-        ts,
-        src["w2n_run_summary"],
-        src["w2n_phase_timing"],
-        src["w2n_phase_events"],
-    )
-
-    fig, axes = plt.subplots(
-        1,
-        3,
-        figsize=(7.0, 2.35),
-        gridspec_kw={"width_ratios": [1.0, 1.0, 1.15]},
-        constrained_layout=True,
-    )
-
-    for ax, title, names_d, names_n, ticks, side in [
-        (axes[0], "4 KiB reads", READ_NAMES, READ_NAMES, [1, 16, 256], "left"),
-        (axes[1], "4 KiB writes", WRITE_NAMES_DIST, WRITE_NAMES_NAT, [8, 16, 128], "right"),
-    ]:
-        for idx, names, color, marker, arm in [
-            (w1, names_d, COLORS["dist"], "o", "Distributed"),
-            (w3, names_n, COLORS["native"], "s", "Native"),
-        ]:
-            x, thr, _, _ = series_points(idx, names)
-            ax.plot(
-                x,
-                thr,
-                color=color,
-                marker=marker,
-                label=arm,
-                linewidth=1.25,
-                markersize=3.2,
-            )
-        set_log_callers(ax, ticks)
-        ax.set_yscale("log")
-        ax.set_title(title, pad=3)
-        ax.set_xlabel("Callers", fontsize=7.5)
-        ax.set_ylabel("Calls/s", fontsize=7.5)
-        ax.tick_params(labelsize=6.8)
-        mark_better(ax, "higher", "y", side=side)
-
-    h, l = axes[0].get_legend_handles_labels()
-    fig.legend(
-        h,
-        l,
-        loc="outside lower center",
-        ncol=2,
-        frameon=False,
-        fontsize=7.0,
-        handlelength=1.6,
-        columnspacing=1.2,
-    )
-
-    draw_phase_timeline(axes[2], spans, total_s, compact=True)
-    axes[2].set_title("Sui mainnet restore phases", pad=3)
-    axes[2].tick_params(labelsize=6.8)
-    axes[2].set_xlabel("Elapsed time (min)", fontsize=7.5)
-    fig.savefig(out, bbox_inches="tight", pad_inches=0.03)
-    plt.close(fig)
-
-
-def plot_read_cost(src, out: Path):
-    w1 = workload_index(src["w1_rows"])
-    w3 = workload_index(src["w3_rows"])
+def plot_read_cost(src, out: Path, cfg=None):
+    value_size = int((cfg or {}).get("value_size", 4096))
+    w1 = workload_index(src["w1_rows"], value_size)
+    w3 = workload_index(src["w3_rows"], value_size)
     r_d = w1["read-c1"]
     r_n = w3["read-c1"]
 
@@ -426,9 +281,17 @@ def plot_read_cost(src, out: Path):
     plt.close(fig)
 
 
-def plot_scaling(src, out: Path):
-    w1 = workload_index(src["w1_rows"])
-    w3 = workload_index(src["w3_rows"])
+def plot_scaling(src, out: Path, cfg=None):
+    value_size = int((cfg or {}).get("value_size", 4096))
+    w1 = workload_index(src["w1_rows"], value_size)
+    w3 = workload_index(src["w3_rows"], value_size)
+    if not w1 and not w3:
+        return False
+    size_label = (
+        f"{value_size // 1024} KiB"
+        if value_size % 1024 == 0
+        else f"{value_size} B"
+    )
 
     columns = [
         (
@@ -460,7 +323,10 @@ def plot_scaling(src, out: Path):
         ax_t = axes[0, j]
         ax_l = axes[1, j]
         for arm, idx, names in entries:
-            x, thr, p50, p99 = series_points(idx, names)
+            points = series_points(idx, names)
+            if points is None:
+                continue
+            x, thr, p50, p99 = points
             color, marker = style[arm]
             ax_t.plot(x, thr, color=color, marker=marker, label=arm, markersize=3.8)
             ax_l.plot(
@@ -480,7 +346,7 @@ def plot_scaling(src, out: Path):
                 markerfacecolor="none",
                 markersize=3.6,
             )
-        ax_t.set_title(title if j < 2 else "50/50 mix (distributed)", pad=4)
+        ax_t.set_title(f"{size_label} {title}", pad=4)
         ax_t.set_yscale("log")
         ax_l.set_yscale("log")
         for ax in (ax_t, ax_l):
@@ -508,9 +374,10 @@ def plot_scaling(src, out: Path):
     plt.close(fig)
 
 
-def plot_batched_reads(src, out: Path):
-    w1 = workload_index(src["w1_rows"])
-    w3 = workload_index(src["w3_rows"])
+def plot_batched_reads(src, out: Path, cfg=None):
+    value_size = int((cfg or {}).get("value_size", 4096))
+    w1 = workload_index(src["w1_rows"], value_size)
+    w3 = workload_index(src["w3_rows"], value_size)
     names = [
         (1, "read-c16"),
         (4, "read-batch-k4-c16"),
@@ -524,13 +391,17 @@ def plot_batched_reads(src, out: Path):
     ]:
         ks, keys_ps, p50s, p99s = [], [], [], []
         for k, name in names:
-            r = idx[name]
+            r = idx.get(name)
+            if r is None:
+                continue
             keys_ps.append(
                 float(r.get("keys_per_second") or float(r["calls_per_second"]) * k)
             )
             p50s.append(float(r["p50_micros"]))
             p99s.append(float(r["p99_micros"]))
             ks.append(k)
+        if not ks:
+            continue
         ks = np.array(ks, dtype=float)
         axes[0].plot(
             ks,
@@ -580,9 +451,10 @@ def plot_batched_reads(src, out: Path):
     plt.close(fig)
 
 
-def plot_after_write(src, out: Path):
-    w1 = workload_index(src["w1_rows"])
-    w3 = workload_index(src["w3_rows"])
+def plot_after_write(src, out: Path, cfg=None):
+    value_size = int((cfg or {}).get("value_size", 4096))
+    w1 = workload_index(src["w1_rows"], value_size)
+    w3 = workload_index(src["w3_rows"], value_size)
     arms = [
         ("Distributed", w1, COLORS["dist"]),
         ("Native", w3, COLORS["native"]),
@@ -641,59 +513,291 @@ def plot_after_write(src, out: Path):
     plt.close(fig)
 
 
-def plot_sui_restore(src, out: Path):
-    ts = src["time_series"]
-    spans, total_s = sui_phase_spans(
-        ts, src["run_summary"], src["phase_timing"], src["phase_events"]
-    )
-    ingest, verify = sui_rates(ts)
+def event_elapsed(events_summary, *names):
+    for event in events_summary.get("non_repetitive_events") or []:
+        if event.get("name") in names:
+            return float(event["elapsed_s"])
+    return None
 
-    fig, (ax1, ax2) = plt.subplots(
-        2,
+
+def restore_arm_metrics(time_series, run_summary, phase_events):
+    state = run_summary.get("phase_state") or {}
+    copy_s = float(state.get("input_copy_seconds") or 0.0)
+    accumulation_s = event_elapsed(phase_events, "PHASE_READER:accumulation_done")
+    insertion_s = event_elapsed(
+        phase_events, "PHASE_READER:object_ingest_done", "PHASE_READER:objects_inserted"
+    )
+    bf_start = event_elapsed(phase_events, "PHASE_BACKFILL:start") or 0.0
+    bf_done = event_elapsed(phase_events, "PHASE_BACKFILL:done")
+    verify_start = event_elapsed(
+        phase_events, "PHASE_VERIFY:start", "PHASE_MAIN:strict_verify_start"
+    )
+    verify_done = event_elapsed(
+        phase_events, "PHASE_VERIFY:done", "PHASE_MAIN:strict_verify_done"
+    )
+
+    if insertion_s is None:
+        max_objects = max(float(r.get("objects_inserted") or 0) for r in time_series)
+        insertion_s = next(
+            float(r["elapsed_s"]) - copy_s
+            for r in time_series
+            if float(r.get("objects_inserted") or 0) >= max_objects
+        )
+    if bf_done is None:
+        max_fetches = max(
+            float(r.get("checkpoint_fetches") or 0) for r in time_series
+        )
+        bf_done = (
+            next(
+                float(r["elapsed_s"])
+                for r in time_series
+                if float(r.get("checkpoint_fetches") or 0) >= max_fetches
+            )
+            - copy_s
+        )
+    if accumulation_s is None:
+        accumulation_s = 0.0
+    backfill_s = max(bf_done - bf_start, 0.0)
+    if verify_start is None or verify_done is None:
+        verify_s = float(state.get("verify_elapsed_s") or 0.0)
+    else:
+        verify_s = max(verify_done - verify_start, 0.0)
+
+    phases = {
+        "Input copy": copy_s / 60.0,
+        "Accumulation": accumulation_s / 60.0,
+        "Insertion": insertion_s / 60.0,
+        "Backfill": backfill_s / 60.0,
+        "Strict verify": verify_s / 60.0,
+    }
+
+    insert_pts = []
+    insertion_end_abs = copy_s + insertion_s
+    for prev, cur in zip(time_series, time_series[1:]):
+        t0 = float(prev.get("elapsed_s") or 0)
+        t1 = float(cur.get("elapsed_s") or 0)
+        dt = t1 - t0
+        if dt <= 0:
+            continue
+        dobj = float(cur.get("objects_inserted") or 0) - float(
+            prev.get("objects_inserted") or 0
+        )
+        if dobj <= 0:
+            continue
+        a = max(t0, copy_s)
+        b = min(t1, insertion_end_abs)
+        if b <= a:
+            continue
+        insert_pts.append((((a + b) / 2.0 - copy_s) / 60.0, dobj / (b - a) / 1e6))
+    if len(insert_pts) > 2:
+        insert_pts = insert_pts[1:-1]
+
+    verify_pts = []
+    for row in time_series:
+        if float(row.get("verify_objects") or 0) <= 0:
+            continue
+        rate = row.get("verify_rate_objects_s")
+        if rate is None:
+            continue
+        x = (float(row["elapsed_s"]) - copy_s) / 60.0
+        verify_pts.append((x, float(rate) / 1e6))
+    return phases, insert_pts, verify_pts
+
+
+def plot_sui_restore(src, out: Path, cfg=None):
+    arms = [
+        ("Distributed", "w2", COLORS["dist"], "o"),
+        ("Native", "w2n", COLORS["native"], "s"),
+    ]
+    arm_data = {}
+    for label, prefix, color, marker in arms:
+        time_series = src[f"{prefix}_time_series"]
+        run_summary = src[f"{prefix}_run_summary"]
+        phase_events = src[f"{prefix}_phase_events"]
+        arm_data[label] = restore_arm_metrics(time_series, run_summary, phase_events)
+
+    phases_order = ["Input copy", "Accumulation", "Insertion", "Backfill", "Strict verify"]
+    fig, (ax_phase, ax_ins, ax_ver) = plt.subplots(
         1,
-        figsize=(7.0, 4.4),
-        gridspec_kw={"height_ratios": [1.0, 1.15]},
-        sharex=True,
+        3,
+        figsize=(7.0, 2.9),
+        gridspec_kw={"width_ratios": [1.45, 1.0, 1.0]},
         constrained_layout=True,
     )
-    draw_phase_timeline(ax1, spans, total_s, compact=False)
-    ax1.set_title("Phase timeline", pad=4)
-    ax1.tick_params(labelbottom=False)
-    ax1.set_xlabel("")
 
-    ax2.plot(
-        [p[0] for p in ingest],
-        [p[1] for p in ingest],
-        color=COLORS["ingest"],
-        marker="o",
-        markersize=3.5,
-        label="Object ingestion",
+    y = np.arange(len(phases_order))
+    height = 0.34
+    for offset, label, color in [
+        (-height / 2, "Distributed", COLORS["dist"]),
+        (height / 2, "Native", COLORS["native"]),
+    ]:
+        phases = arm_data[label][0]
+        vals = [phases[name] for name in phases_order]
+        ax_phase.barh(y + offset, vals, height, color=color, label=label, alpha=0.92)
+    ax_phase.set_yticks(y)
+    ax_phase.set_yticklabels(phases_order, fontsize=7.4)
+    ax_phase.invert_yaxis()
+    ax_phase.set_xlabel("Phase duration (min)")
+    ax_phase.tick_params(labelsize=7.2)
+    ax_phase.set_xlim(0, ax_phase.get_xlim()[1] * 1.18)
+    mark_better(ax_phase, "lower", "x")
+
+    all_x = []
+    for label, prefix, color, marker in arms:
+        _, insert_pts, verify_pts = arm_data[label]
+        if insert_pts:
+            ax_ins.plot(
+                [p[0] for p in insert_pts],
+                [p[1] for p in insert_pts],
+                color=color,
+                marker=marker,
+                markersize=3.4,
+                label=label,
+            )
+            all_x.extend(p[0] for p in insert_pts)
+        if verify_pts:
+            ax_ver.plot(
+                [p[0] for p in verify_pts],
+                [p[1] for p in verify_pts],
+                color=color,
+                marker=marker,
+                markersize=3.4,
+                label=label,
+            )
+            all_x.extend(p[0] for p in verify_pts)
+
+    xmax = max(all_x + [1.0]) * 1.04
+    ax_ins.set_xlim(0, xmax)
+    ax_ver.set_xlim(0, xmax)
+    ax_ins.set_ylim(bottom=0)
+    ax_ver.set_ylim(bottom=0)
+    ax_ins.set_xlabel("Restore elapsed (min)")
+    ax_ver.set_xlabel("Restore elapsed (min)")
+    ax_ins.set_ylabel("Insertion rate\n(million objects/s)")
+    ax_ver.set_ylabel("Verification rate\n(million objects/s)")
+    for ax in (ax_ins, ax_ver):
+        ax.tick_params(labelsize=7.2)
+        ax.grid(axis="y", alpha=0.15)
+        mark_better(ax, "higher", "y")
+
+    handles = [
+        Line2D([0], [0], color=COLORS["dist"], marker="o", label="Distributed"),
+        Line2D([0], [0], color=COLORS["native"], marker="s", label="Native"),
+    ]
+    fig.legend(
+        handles=handles,
+        loc="outside lower center",
+        ncol=2,
+        frameon=False,
+        handlelength=1.6,
     )
-    ax2.plot(
-        [p[0] for p in verify],
-        [p[1] for p in verify],
-        color=COLORS["verify"],
-        marker="s",
-        markersize=3.5,
-        label="Strict verification",
-    )
-    ax2.set_ylabel("Rate (million objects/s)")
-    ax2.set_xlabel("Elapsed time (min)")
-    ax2.set_ylim(bottom=0)
-    ax2.set_xlim(0, total_s / 60.0 * 1.02)
-    mark_better(ax2, "higher", "y")
-    ax2.legend(loc="lower left", frameon=False)
     fig.savefig(out, bbox_inches="tight", pad_inches=0.03)
     plt.close(fig)
+    return True
+
+
+def find_memory_gauge(rows, word: str):
+    paths = {}
+    for idx, row in enumerate(rows):
+        leaves = {}
+
+        def walk(obj, prefix=""):
+            if isinstance(obj, dict):
+                for key, value in obj.items():
+                    path = f"{prefix}.{key}" if prefix else key
+                    if isinstance(value, (int, float)) and not isinstance(value, bool):
+                        low = key.lower()
+                        if (
+                            word in low
+                            and any(tag in low for tag in ("byte", "mem", "resident"))
+                            and not low.endswith("_ns")
+                        ):
+                            leaves[path] = float(value)
+                    elif isinstance(value, (dict, list)):
+                        walk(value, path)
+            elif isinstance(obj, list):
+                for item_idx, value in enumerate(obj[:2]):
+                    walk(value, f"{prefix}[{item_idx}]")
+
+        walk(row)
+        for path, value in leaves.items():
+            paths.setdefault(path, {})[idx] = value
+    if not paths:
+        return None
+    path, series = max(
+        paths.items(),
+        key=lambda item: (
+            len(item[1]),
+            max(item[1].values()) if item[1] else 0.0,
+        ),
+    )
+    if len(series) < 2:
+        return None
+    xs = []
+    ys = []
+    for idx, value in sorted(series.items()):
+        elapsed = rows[idx].get("elapsed_s")
+        if elapsed is None:
+            continue
+        xs.append(float(elapsed) / 60.0)
+        ys.append(float(value) / 1e9)
+    if len(xs) < 2:
+        return None
+    return xs, ys, path
+
+
+def plot_memory(src, out: Path, cfg=None):
+    arms = [
+        ("Distributed", src["w2_time_series"], COLORS["dist"]),
+        ("Native", src["w2n_time_series"], COLORS["native"]),
+    ]
+    gauges = [
+        ("Index", "index"),
+        ("Overlay", "overlay"),
+        ("Allocator", "allocator"),
+    ]
+    found = {}
+    for label, rows, color in arms:
+        for title, word in gauges:
+            series = find_memory_gauge(rows, word)
+            if series is not None:
+                found[(label, title)] = (series[0], series[1], color, series[2])
+    if not any(key[1] == title for key in found for title in ("Index", "Overlay", "Allocator")):
+        print("skipped memory: no index/overlay/allocator gauges in restore time series")
+        return False
+
+    fig, axes = plt.subplots(1, 3, figsize=(7.0, 2.5), constrained_layout=True)
+    for ax, (title, _) in zip(axes, gauges):
+        for label, _, color in arms:
+            item = found.get((label, title))
+            if item is None:
+                continue
+            x, y, _, path = item
+            ax.plot(
+                x,
+                y,
+                color=color,
+                marker="o" if label == "Distributed" else "s",
+                markersize=3.2,
+                label=f"{label} ({path})",
+            )
+        ax.set_title(title, pad=4)
+        ax.set_xlabel("Elapsed time (min)")
+        ax.set_ylabel("Memory (GiB)")
+        ax.tick_params(labelsize=7.2)
+        mark_better(ax, "lower", "y")
+    fig.savefig(out, bbox_inches="tight", pad_inches=0.03)
+    plt.close(fig)
+    return True
 
 
 PLOT_FUNCS = {
-    "teaser": plot_teaser,
     "read_cost": plot_read_cost,
     "scaling": plot_scaling,
     "batched_reads": plot_batched_reads,
     "after_write": plot_after_write,
     "sui_restore": plot_sui_restore,
+    "memory": plot_memory,
 }
 
 
@@ -709,9 +813,22 @@ def main(argv=None):
         plot_name = cfg["plot"]
         if plot_name not in PLOT_FUNCS:
             raise KeyError(f"unknown plot function: {plot_name}")
+        missing = [
+            rel for rel in cfg.get("sources", {}).values() if not (base / rel).exists()
+        ]
+        if missing:
+            if cfg.get("optional"):
+                print(f"skipped {name}: missing optional sources {', '.join(missing)}")
+                continue
+            raise FileNotFoundError(
+                f"{name}: missing sources {', '.join(missing)}"
+            )
         src = load_sources(cfg, base)
         out_path = out_dir / cfg["output"]
-        PLOT_FUNCS[plot_name](src, out_path)
+        ok = PLOT_FUNCS[plot_name](src, out_path, cfg)
+        if ok is False:
+            print(f"skipped {name}: prerequisites absent")
+            continue
         generated.append((name, out_path))
         print(f"wrote {name}: {out_path}")
     return 0
