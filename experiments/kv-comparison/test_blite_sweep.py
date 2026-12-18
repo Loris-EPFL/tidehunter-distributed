@@ -161,6 +161,24 @@ class ControllerSelectionTests(unittest.TestCase):
         self.assertEqual(kill.effective_callers(16, 4), 4)
         self.assertEqual(kill.effective_callers(2, 4), 2)
 
+    def test_controllers_ready_for_read_only_and_read_write_opens(self):
+        archive = {"controller": "nvme1", "archive": True}
+        current = {"controller": "nvme2", "archive": False}
+        # Read-only open: one controller per archive shard.
+        self.assertTrue(kill.controllers_ready([archive], 1, read_write=False))
+        self.assertFalse(kill.controllers_ready([current], 1, read_write=False))
+        self.assertTrue(kill.controllers_ready([archive, archive], 2,
+                                               read_write=False))
+        self.assertFalse(kill.controllers_ready([archive], 2,
+                                                read_write=False))
+        # Read-write open: archive shards plus the current controller.
+        self.assertTrue(kill.controllers_ready([archive, current], 1,
+                                               read_write=True))
+        self.assertFalse(kill.controllers_ready([archive], 1,
+                                                read_write=True))
+        self.assertFalse(kill.controllers_ready([current], 1,
+                                                read_write=True))
+
 
 class SweepComparisonTests(unittest.TestCase):
     def _arm(self, controllers, archive=0):

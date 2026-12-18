@@ -122,6 +122,20 @@ def effective_callers(callers, write_threads):
     return min(callers, write_threads)
 
 
+def controllers_ready(rows, expected_archive, read_write=False):
+    """True when the controllers for the expected archive shards exist.
+
+    A read-only open connects one controller per archive shard; a read-write
+    open also connects the current-generation controller.
+    """
+    archive = sum(1 for row in rows if row["archive"])
+    if archive < expected_archive:
+        return False
+    if read_write:
+        return any(not row["archive"] for row in rows)
+    return True
+
+
 def _count_patterns(text, patterns):
     return {pattern: text.count(pattern) for pattern in patterns}
 
@@ -328,8 +342,14 @@ def run_kill(owner_binary, paper_binary, work_root, args, before_dmesg):
 
         thread = threading.Thread(target=run_read, daemon=True)
         thread.start()
-        # Wait for the read client to open, connect controllers and enter the
-        # measured window before disconnecting one controller.
+        # Wait for the read client to open, connect the controllers for the
+        # expected archive shards and enter the measured window before
+        # disconnecting one controller. The read-only open connects one
+        # controller per archive shard; a read-write open also connects the
+        # current-generation controller.
+        expected_archive = blite_sweep._expected_archive_shards({
+            "entries": args.entries, "value_size": 4096,
+            "wal_file_bytes": args.wal_file_bytes})
         deadline = time.monotonic() + 120
         rows = []
         while time.monotonic() < deadline:
@@ -338,7 +358,8 @@ def run_kill(owner_binary, paper_binary, work_root, args, before_dmesg):
                 text = read_log.read_text(errors="ignore")
             except OSError:
                 text = ""
-            if len(rows) >= 2 and "Starting mixed read/write test" in text:
+            if (controllers_ready(rows, expected_archive)
+                    and "Starting mixed read/write test" in text):
                 break
             if not thread.is_alive():
                 break
