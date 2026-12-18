@@ -943,8 +943,8 @@ impl LiveControllerPool {
 
     /// The lease a subsystem currently caches, if it is `Ready`. A test reads
     /// it before and after a data break to prove the resume evicted the lost
-    /// controller instead of reopening on it.
-    #[cfg(test)]
+    /// controller instead of reopening on it; archive retirement reads it to
+    /// disconnect an empty shard's controller before deleting the shard.
     pub(crate) fn cached_lease(&self, nqn: &str) -> Option<Arc<LiveControllerLease>> {
         match self.state.lock().ok()?.entries.get(nqn) {
             Some(Entry::Ready { lease, .. }) => Some(lease.clone()),

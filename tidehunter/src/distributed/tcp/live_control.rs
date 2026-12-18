@@ -38,6 +38,7 @@ pub(crate) struct ClientArchiveBinding {
 #[derive(Clone, Debug)]
 pub(crate) struct ClientLiveArchive {
     epoch: u64,
+    map_revision: u64,
     shards: BTreeMap<u32, LiveArchiveShard>,
     entries: BTreeMap<(u64, u64), LiveArchiveEntry>,
     #[cfg(test)]
@@ -94,6 +95,9 @@ impl ClientLiveArchive {
     pub(crate) fn shard_count(&self) -> usize {
         self.shards.len()
     }
+    pub(crate) fn map_revision(&self) -> u64 {
+        self.map_revision
+    }
     #[cfg(test)]
     pub(crate) fn for_test(
         epoch: u64,
@@ -102,6 +106,7 @@ impl ClientLiveArchive {
     ) -> Self {
         Self {
             epoch,
+            map_revision: 1,
             shards,
             entries,
             pages: 1,
@@ -119,6 +124,86 @@ impl Client {
         self.live_exports
             .as_ref()
             .map(|(_, info, _)| info.transport)
+    }
+    pub(crate) fn retire_archive_files(
+        &mut self,
+        epoch: u64,
+        request_id: u64,
+        victims: Vec<super::live_wire::ArchiveRetirementVictim>,
+        proofs: Vec<crate::distributed::storage::RetireProof>,
+    ) -> Result<super::live_wire::RetireArchiveFilesAccepted, TcpError> {
+        let response = self.request(Request::RetireArchiveFiles {
+            epoch,
+            request_id,
+            victims,
+            proofs,
+        })?;
+        let Response::RetireArchiveFilesAccepted(accepted) = response else {
+            return self.wrong_variant(
+                "RetireArchiveFiles",
+                &response,
+                "RetireArchiveFilesAccepted",
+            );
+        };
+        Ok(accepted)
+    }
+    pub(crate) fn live_archive_retirement_status(
+        &mut self,
+        epoch: u64,
+        include_carryover: bool,
+        after_status_revision: Option<u64>,
+        after_retired: Option<(u64, u64)>,
+        limit: u16,
+    ) -> Result<super::live_wire::LiveArchiveRetirementStatusReply, TcpError> {
+        let response = self.request(Request::LiveArchiveRetirementStatus {
+            epoch,
+            include_carryover,
+            after_status_revision,
+            after_retired,
+            limit,
+        })?;
+        let Response::LiveArchiveRetirementStatus(status) = response else {
+            return self.wrong_variant(
+                "LiveArchiveRetirementStatus",
+                &response,
+                "LiveArchiveRetirementStatus",
+            );
+        };
+        Ok(status)
+    }
+    pub(crate) fn ack_archive_retirement(
+        &mut self,
+        epoch: u64,
+        request_id: u64,
+        identities: Vec<(u64, u64)>,
+        map_revision: u64,
+    ) -> Result<super::live_wire::ArchiveRetirementAcked, TcpError> {
+        let response = self.request(Request::AckArchiveRetirement {
+            epoch,
+            request_id,
+            identities,
+            map_revision,
+        })?;
+        let Response::ArchiveRetirementAcked(acked) = response else {
+            return self.wrong_variant("AckArchiveRetirement", &response, "ArchiveRetirementAcked");
+        };
+        Ok(acked)
+    }
+    pub(crate) fn delete_archive_shard(
+        &mut self,
+        epoch: u64,
+        shard: u32,
+        request_id: u64,
+    ) -> Result<super::live_wire::ArchiveShardDeleted, TcpError> {
+        let response = self.request(Request::DeleteArchiveShard {
+            epoch,
+            shard,
+            request_id,
+        })?;
+        let Response::ArchiveShardDeleted(deleted) = response else {
+            return self.wrong_variant("DeleteArchiveShard", &response, "ArchiveShardDeleted");
+        };
+        Ok(deleted)
     }
     #[cfg(test)]
     pub(crate) fn set_live_archive_for_test(&mut self, archive: ClientLiveArchive) {
@@ -309,6 +394,7 @@ impl Client {
         }
         self.live_archive = Some(ClientLiveArchive {
             epoch,
+            map_revision: ready.map_revision,
             shards,
             entries,
             #[cfg(test)]

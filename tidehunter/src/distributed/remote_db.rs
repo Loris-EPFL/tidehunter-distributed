@@ -75,6 +75,7 @@ pub use coordinator_io::{
     set_coordinator_allocation_accounting,
 };
 pub use durable_cut::{DurableCutStats, RecoveredCut};
+mod archive_retirement;
 mod fencing_generations;
 pub(crate) mod file_inventory;
 use fencing_generations::AuthorityGeneration;

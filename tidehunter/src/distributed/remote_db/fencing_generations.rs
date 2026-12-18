@@ -320,6 +320,11 @@ pub(super) fn maintain(
         if !owners_ready(core, generation)? {
             continue;
         }
+        // An archived generation retires through the archive retirement
+        // protocol before the trim intent is committed: the owner revokes the
+        // archive namespace, unlinks the file and clears the cleanup root.
+        // The helper is idempotent, so a crash-cut retry repeats it safely.
+        super::archive_retirement::retire_archived_generation(core, generation)?;
         #[cfg(test)]
         if crash == Some(TrimCrash::BeforeCommit) {
             return Err(injected(core, "before trim commit"));

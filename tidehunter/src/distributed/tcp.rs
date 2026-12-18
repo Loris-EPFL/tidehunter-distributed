@@ -74,7 +74,8 @@ pub use live_control::{LiveRecoveryEntry, LiveRecoveryPage};
 mod live_wire;
 
 pub use live_wire::{
-    AdoptProfile, FencePrepareReport, LeaseProfile, LiveAdopted, LiveExportInfo, LiveLeased,
+    AdoptProfile, ArchiveRetirementPhase, ArchiveRetirementState, ArchiveRetirementVictim,
+    FencePrepareReport, LeaseProfile, LiveAdopted, LiveArchiveShard, LiveExportInfo, LiveLeased,
     LiveRecordLocation, LiveRecordLocations,
 };
 #[cfg(test)]
