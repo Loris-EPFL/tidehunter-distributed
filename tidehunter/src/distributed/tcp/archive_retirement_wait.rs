@@ -42,19 +42,6 @@ pub(super) struct Waiter {
 }
 
 impl Waiter {
-    fn status(&self) -> Result<Response, TcpError> {
-        let inventory = self.context.inventory.lock();
-        let reply = inventory.live_archive_retirement_status(
-            self.epoch,
-            self.include_carryover,
-            self.after_status_revision,
-            self.after_retired,
-            self.limit,
-            self.frame_limit,
-        )?;
-        Ok(Response::LiveArchiveRetirementStatus(reply))
-    }
-
     fn outcome(&self, now: Instant) -> Option<Result<Response, TcpError>> {
         let inventory = self.context.inventory.lock();
         let reply = match inventory.live_archive_retirement_status(
@@ -88,9 +75,8 @@ impl Waiter {
         drop(progress);
     }
 
-    fn answer_now(self) {
-        let response = self.status();
-        self.answer(response);
+    fn answer_refused(self, error: TcpError) {
+        self.answer(Err(error));
     }
 }
 
@@ -112,15 +98,21 @@ impl HubSender {
         let _ = self.0.try_send(Command::Changed);
     }
 
-    /// Park `waiter`. A full or stopped hub answers it at once with the
-    /// current status.
+    /// Park `waiter`. A full hub queue refuses it with a typed `WouldBlock`;
+    /// a stopped hub refuses it with `owner_stopped`.
     pub(super) fn park(&self, waiter: Box<Waiter>) {
-        if let Err(
-            mpsc::TrySendError::Full(Command::Wait(waiter))
-            | mpsc::TrySendError::Disconnected(Command::Wait(waiter)),
-        ) = self.0.try_send(Command::Wait(waiter))
-        {
-            waiter.answer_now();
+        match self.0.try_send(Command::Wait(waiter)) {
+            Ok(()) => {}
+            Err(mpsc::TrySendError::Full(Command::Wait(waiter))) => {
+                waiter.answer_refused(TcpError::with_kind(
+                    io::ErrorKind::WouldBlock,
+                    "archive retirement status waiters are full",
+                ))
+            }
+            Err(mpsc::TrySendError::Disconnected(Command::Wait(waiter))) => waiter.answer_refused(
+                TcpError::owner_stopped("archive retirement status wait hub stopped"),
+            ),
+            Err(_) => {}
         }
     }
 }
@@ -177,7 +169,10 @@ fn run(receiver: &mpsc::Receiver<Command>) {
             Some(Command::Wait(waiter)) if waiters.len() < MAX_WAITERS => {
                 waiters.push(*waiter);
             }
-            Some(Command::Wait(waiter)) => waiter.answer_now(),
+            Some(Command::Wait(waiter)) => waiter.answer_refused(TcpError::with_kind(
+                io::ErrorKind::WouldBlock,
+                "archive retirement status waiters are full",
+            )),
             Some(Command::Changed) => {}
             Some(Command::Stop) | None => {
                 fail_all_stopped(

@@ -5343,3 +5343,136 @@ fn archive_retirement_status_wait_wakes_many_waiters() {
     }
     live_fencing::shutdown(&node, 2);
 }
+
+#[test]
+fn archive_retirement_status_wait_released_on_fence() {
+    let (_temp, _config, node, _entries, _ready) =
+        archive_retirement_fixture("archive-retire-wait-fence");
+    let (waiter_completed, waiter_completions) = mpsc::sync_channel(1);
+    assert!(
+        command(
+            &node,
+            1,
+            Request::WaitLiveArchiveRetirementStatus {
+                epoch: 2,
+                include_carryover: false,
+                after_status_revision: None,
+                after_retired: None,
+                limit: 256,
+                wait_after_revision: 0,
+                max_wait_ms: 5_000,
+            },
+            4096,
+            &waiter_completed,
+        )
+        .is_ok()
+    );
+    let (fence_completed, fence_completions) = mpsc::sync_channel(1);
+    assert!(
+        command(
+            &node,
+            2,
+            Request::Fence { epoch: 3 },
+            4096,
+            &fence_completed,
+        )
+        .is_ok()
+    );
+    let fence = receive(&fence_completions, 2);
+    assert!(
+        matches!(fence.response, Ok(Response::Status(_))),
+        "the fence must succeed"
+    );
+    let waiter = waiter_completions
+        .recv_timeout(Duration::from_secs(1))
+        .expect("fence must release the parked waiter before its deadline");
+    assert_eq!(waiter.id, 1);
+    let error = match waiter.response {
+        Err(error) => error,
+        Ok(_) => panic!("fence must close the archive epoch"),
+    };
+    assert!(
+        error
+            .to_string()
+            .contains("archive snapshot is not open for this epoch"),
+        "fence must return the epoch error: {error}"
+    );
+    live_fencing::shutdown(&node, 3);
+}
+
+#[test]
+fn archive_retirement_status_wait_refuses_past_bound() {
+    let (_temp, _config, node, _entries, _ready) =
+        archive_retirement_fixture("archive-retire-wait-bound");
+    let mut channels = Vec::new();
+    for id in 1..=16u64 {
+        let (completed, completions) = mpsc::sync_channel(1);
+        assert!(
+            command(
+                &node,
+                id,
+                Request::WaitLiveArchiveRetirementStatus {
+                    epoch: 2,
+                    include_carryover: false,
+                    after_status_revision: None,
+                    after_retired: None,
+                    limit: 256,
+                    wait_after_revision: 0,
+                    max_wait_ms: 5_000,
+                },
+                4096,
+                &completed,
+            )
+            .is_ok()
+        );
+        channels.push((id, completions));
+    }
+    // A control queued after the waiters confirms all 16 are parked before the
+    // seventeenth wait is submitted.
+    let Response::LiveArchiveRetirementStatus(_) = live_fencing::extent_exchange(
+        &node,
+        Request::LiveArchiveRetirementStatus {
+            epoch: 2,
+            include_carryover: false,
+            after_status_revision: None,
+            after_retired: None,
+            limit: 256,
+        },
+    ) else {
+        panic!("expected archive retirement status");
+    };
+    let (refused_completed, refused_completions) = mpsc::sync_channel(1);
+    assert!(
+        command(
+            &node,
+            17,
+            Request::WaitLiveArchiveRetirementStatus {
+                epoch: 2,
+                include_carryover: false,
+                after_status_revision: None,
+                after_retired: None,
+                limit: 256,
+                wait_after_revision: 0,
+                max_wait_ms: 5_000,
+            },
+            4096,
+            &refused_completed,
+        )
+        .is_ok()
+    );
+    let refused = receive(&refused_completions, 17);
+    let error = match refused.response {
+        Err(error) => error,
+        Ok(_) => panic!("a wait past the bound must be refused"),
+    };
+    assert_eq!(
+        error.kind(),
+        io::ErrorKind::WouldBlock,
+        "a wait past the bound must be a typed WouldBlock: {error}"
+    );
+    assert!(
+        error.to_string().contains("waiters are full"),
+        "the refusal must name the waiter bound: {error}"
+    );
+    live_fencing::shutdown(&node, 2);
+}
