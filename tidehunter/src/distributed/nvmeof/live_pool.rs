@@ -914,6 +914,15 @@ impl LiveControllerPool {
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     }
 
+    /// Retire every durable intent whose target NQN matches `predicate` and
+    /// its matching controllers, regardless of ownership. The coordinator
+    /// calls this at open before any new archive controller connects, so
+    /// previous-epoch archive controllers stop counting against the budget
+    /// and are never reused.
+    pub(crate) fn retire_intents_where(&self, predicate: impl Fn(&str) -> bool) -> io::Result<()> {
+        self.registry.retire_intents_where(predicate)
+    }
+
     /// Controllers a fresh recovery acquisition retired from intents that
     /// predate this registry process.
     pub(crate) fn retired_leftover_controllers(&self) -> u64 {

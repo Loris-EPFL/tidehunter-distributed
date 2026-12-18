@@ -2019,6 +2019,84 @@ fn clean_close_preserves_own_and_adopted_intents() {
     registry.remove_intent(&own_intent).unwrap();
 }
 
+#[test]
+fn retire_intents_where_retires_only_matching_archive_epochs() {
+    use crate::distributed::nvmeof::live_storage::{archive_shard_nqn, parse_archive_shard_epoch};
+    let temp = tempdir::TempDir::new("retire-archive-epochs").unwrap();
+    let (registry, root) = adoption_registry(temp.path());
+    let database = [9; 16];
+    let partition = 2;
+    let epoch = 5u64;
+    let stale_target = adoption_target(&archive_shard_nqn(database, partition, epoch - 1, 0), 1);
+    let current_target = adoption_target(&archive_shard_nqn(database, partition, epoch, 0), 1);
+    let write_target = adoption_target("nqn.2026-01.test:wal-current", 1);
+    let stale_controller = fixture_controller(
+        &root,
+        1,
+        &stale_target,
+        ADOPT_HOST,
+        ADOPT_HOST_ID,
+        "live",
+        stale_target.geometry,
+    );
+    let current_controller = fixture_controller(
+        &root,
+        2,
+        &current_target,
+        ADOPT_HOST,
+        ADOPT_HOST_ID,
+        "live",
+        current_target.geometry,
+    );
+    let write_controller = fixture_controller(
+        &root,
+        3,
+        &write_target,
+        ADOPT_HOST,
+        ADOPT_HOST_ID,
+        "live",
+        write_target.geometry,
+    );
+    let stale_intent = registry
+        .seed_intent(&adoption_intent(&stale_target))
+        .unwrap();
+    let current_intent = registry
+        .seed_intent(&adoption_intent(&current_target))
+        .unwrap();
+    let write_intent = registry
+        .seed_intent(&adoption_intent(&write_target))
+        .unwrap();
+    let remover = remove_controller_when_deleted(stale_controller.clone());
+    registry
+        .retire_intents_where(|nqn| {
+            parse_archive_shard_epoch(nqn, database, partition)
+                .is_some_and(|archive_epoch| archive_epoch < epoch)
+        })
+        .unwrap();
+    remover.join().unwrap();
+    assert!(
+        !stale_intent.exists() && !stale_controller.exists(),
+        "the previous-epoch archive intent and controller are retired"
+    );
+    assert!(
+        current_intent.exists() && current_controller.exists(),
+        "the current-epoch archive intent and controller stay"
+    );
+    assert!(
+        write_intent.exists() && write_controller.exists(),
+        "the current write intent and controller stay adoptable"
+    );
+    let current_remover = remove_controller_when_deleted(current_controller.clone());
+    let write_remover = remove_controller_when_deleted(write_controller.clone());
+    registry.retire_unowned_intents().unwrap();
+    current_remover.join().unwrap();
+    write_remover.join().unwrap();
+    assert!(
+        !current_intent.exists() && !write_intent.exists(),
+        "cleanup retires the remaining seeded intents"
+    );
+}
+
 fn assert_partial_shutdown_preserves_seeded_intent<G>(
     insert_blocker: impl FnOnce(
         &crate::distributed::nvmeof::live_pool::LiveControllerPool,
