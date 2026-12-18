@@ -274,6 +274,11 @@ pub(super) fn owner_history(
 #[cfg(test)]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum TrimCrash {
+    /// The archive retirement helper returned; the trim intent is not committed.
+    AfterArchiveRetire,
+    /// The archive retirement request was accepted; the coordinator has not
+    /// acknowledged it yet.
+    AfterArchiveRetireRequest,
     /// Every owner reported readiness; nothing was committed.
     BeforeCommit,
     /// The manifest excludes the generation and names it in `trim_pending`.
@@ -324,7 +329,16 @@ pub(super) fn maintain(
         // protocol before the trim intent is committed: the owner revokes the
         // archive namespace, unlinks the file and clears the cleanup root.
         // The helper is idempotent, so a crash-cut retry repeats it safely.
-        super::archive_retirement::retire_archived_generation(core, generation)?;
+        super::archive_retirement::retire_archived_generation(
+            core,
+            generation,
+            #[cfg(test)]
+            crash,
+        )?;
+        #[cfg(test)]
+        if crash == Some(TrimCrash::AfterArchiveRetire) {
+            return Err(injected(core, "after archive retire"));
+        }
         #[cfg(test)]
         if crash == Some(TrimCrash::BeforeCommit) {
             return Err(injected(core, "before trim commit"));
@@ -483,7 +497,7 @@ fn finish_trim(
 /// rename, and the graceful shutdown checkpoint is suppressed so the next open
 /// sees exactly the durable state at this boundary.
 #[cfg(test)]
-fn injected(core: &WriteCore, point: &str) -> LocalDbError {
+pub(super) fn injected(core: &WriteCore, point: &str) -> LocalDbError {
     core.test_hooks.lock().skip_shutdown_checkpoint = true;
     LocalDbError::new(format!("injected coordinator crash {point}"))
 }

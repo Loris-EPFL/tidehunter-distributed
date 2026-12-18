@@ -52,6 +52,7 @@ fn proofs_for(victims: &[ArchiveRetirementVictim], bytes: u64) -> Vec<RetireProo
 pub(super) fn retire_archived_generation(
     core: &WriteCore,
     generation: u64,
+    #[cfg(test)] crash: Option<super::fencing_generations::TrimCrash>,
 ) -> Result<(), LocalDbError> {
     let epoch = core.epoch;
     let bytes = core.config.storage.wal_file_bytes;
@@ -71,7 +72,15 @@ pub(super) fn retire_archived_generation(
         }
     }
     for (node, files) in owners {
-        retire_owner_generation(core, node, generation, &files, bytes)?;
+        retire_owner_generation(
+            core,
+            node,
+            generation,
+            &files,
+            bytes,
+            #[cfg(test)]
+            crash,
+        )?;
     }
     Ok(())
 }
@@ -82,6 +91,7 @@ fn retire_owner_generation(
     generation: u64,
     files: &[u64],
     bytes: u64,
+    #[cfg(test)] crash: Option<super::fencing_generations::TrimCrash>,
 ) -> Result<(), LocalDbError> {
     let epoch = core.epoch;
     let deadline = Instant::now() + core.config.timeout;
@@ -99,7 +109,7 @@ fn retire_owner_generation(
     // Drop victims the owner already reports Removed before sending a new
     // retirement request: a retry after a partial failure must not fail on an
     // already-removed victim.
-    let (states, _, _) = poll_status(&client, epoch, generation, 0, deadline)?;
+    let (states, _, _) = poll_status_now(&client, epoch, generation, deadline)?;
     archived_files.retain(|&file| {
         states.get(&(generation, file)) != Some(&ArchiveRetirementState::Removed)
     });
@@ -144,10 +154,11 @@ fn retire_owner_generation(
                             proofs_for(std::slice::from_ref(&victim), bytes),
                         ) {
                             Ok(accepted) => {
-                                accepted_victims.push(victim.clone());
                                 if accepted.durable_root
                                     && accepted.state == ArchiveRetirementPhase::PendingDetach
                                 {
+                                    accepted_victims.push(victim.clone());
+                                } else {
                                     remaining.push(victim);
                                 }
                             }
@@ -182,7 +193,7 @@ fn retire_owner_generation(
                 accepted_victims = pending.clone();
                 break;
             }
-            let (states, _, _) = poll_status(&client, epoch, generation, 0, deadline)?;
+            let (states, _, _) = poll_status_now(&client, epoch, generation, deadline)?;
             pending.retain(|victim| {
                 !matches!(
                     states.get(&(victim.generation, victim.file_index)),
@@ -208,6 +219,13 @@ fn retire_owner_generation(
         if !accepted_victims.is_empty() {
             chunks.push((request_id, accepted_victims));
         }
+    }
+    #[cfg(test)]
+    if crash == Some(super::fencing_generations::TrimCrash::AfterArchiveRetireRequest) {
+        return Err(super::fencing_generations::injected(
+            core,
+            "after archive retire request",
+        ));
     }
     let offsets = super::super::tcp::live_read::WalFileOffsets::from_file_indices(
         &archived_files, bytes,
@@ -325,6 +343,41 @@ fn retire_owner_generation(
     Ok(())
 }
 
+fn poll_status_now(
+    client: &Arc<Mutex<Client>>,
+    epoch: u64,
+    generation: u64,
+    deadline: Instant,
+) -> Result<RetirementStatus, LocalDbError> {
+    let mut states = BTreeMap::new();
+    let mut shards = None;
+    let mut after = None;
+    let mut revision = 0;
+    loop {
+        if Instant::now() >= deadline {
+            return Err(LocalDbError::new("archive retirement status timed out"));
+        }
+        let reply = client
+            .lock()
+            .live_archive_retirement_status(epoch, true, None, after, STATUS_LIMIT)
+            .map_err(transport_error)?;
+        revision = reply.status_revision;
+        if shards.is_none() {
+            shards = Some(reply.shards);
+        }
+        for entry in &reply.retired {
+            if entry.generation == generation {
+                states.insert((entry.generation, entry.file_index), entry.state);
+            }
+        }
+        match reply.next_retired {
+            Some(next) => after = Some(next),
+            None => break,
+        }
+    }
+    Ok((states, shards.unwrap_or_default(), revision))
+}
+
 fn poll_status(
     client: &Arc<Mutex<Client>>,
     epoch: u64,
@@ -340,18 +393,28 @@ fn poll_status(
         if Instant::now() >= deadline {
             return Err(LocalDbError::new("archive retirement status timed out"));
         }
-        let reply = client
-            .lock()
-            .wait_live_archive_retirement_status(
-                epoch,
-                true,
-                None,
-                after,
-                STATUS_LIMIT,
-                revision,
-                5_000,
-            )
-            .map_err(transport_error)?;
+        let reply = match client.lock().wait_live_archive_retirement_status(
+            epoch,
+            true,
+            None,
+            after,
+            STATUS_LIMIT,
+            revision,
+            5_000,
+        ) {
+            Ok(reply) => reply,
+            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                // The wait hub is full: fall back to the non-wait status
+                // request and back off briefly before retrying the wait.
+                let reply = client
+                    .lock()
+                    .live_archive_retirement_status(epoch, true, None, after, STATUS_LIMIT)
+                    .map_err(transport_error)?;
+                std::thread::sleep(std::time::Duration::from_millis(50));
+                reply
+            }
+            Err(error) => return Err(transport_error(error)),
+        };
         revision = reply.status_revision;
         if shards.is_none() {
             shards = Some(reply.shards);

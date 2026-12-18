@@ -151,6 +151,30 @@ impl Harness {
         assert_eq!(harness.cycle(), 2);
         harness
     }
+
+    /// Like [`Self::seeded_with`], but generation 2 holds data so the next
+    /// open trims a real archived file rather than an empty generation.
+    fn seeded_with_data(synchronous: bool, seed: Seed) -> Self {
+        let harness = Self::new(synchronous);
+        let db = harness.open().unwrap();
+        harness.put(&db, 1, 7);
+        harness.put(&db, 2, 9);
+        match seed {
+            Seed::RootByOne => {
+                db.shutdown().unwrap();
+                drop(db);
+            }
+            Seed::RootByTwo => fail_stop_without_checkpoint(db),
+        }
+        let mut db = harness.open().unwrap();
+        assert_eq!(db.epoch(), 2);
+        assert_eq!(value(&mut db, 1), Some(vec![7; 32]));
+        assert_eq!(value(&mut db, 2), Some(vec![9; 32]));
+        harness.put(&db, 3, 11);
+        db.shutdown().unwrap();
+        drop(db);
+        harness
+    }
 }
 
 /// Whether generation 1 left a durable snapshot behind for generation 2.
@@ -283,6 +307,10 @@ fn assert_injected(result: Result<RemoteDatabase, LocalDbError>, marker: &str) {
 /// The error the maintenance step injects at `point`.
 fn trim_marker(point: TrimCrash) -> &'static str {
     match point {
+        TrimCrash::AfterArchiveRetire => "injected coordinator crash after archive retire",
+        TrimCrash::AfterArchiveRetireRequest => {
+            "injected coordinator crash after archive retire request"
+        }
         TrimCrash::BeforeCommit => "injected coordinator crash before trim commit",
         TrimCrash::AfterCommit => "injected coordinator crash after trim commit",
         TrimCrash::AfterOwnerAcks(_) => {
@@ -470,6 +498,41 @@ fn coordinator_crash_cuts_inside_the_trim_transaction() {
             }
             assert_recovered(&harness);
         }
+    }
+}
+
+#[test]
+fn archived_file_retirement_crash_cut_and_owner_restart() {
+    for (synchronous, seed) in [false, true]
+        .into_iter()
+        .flat_map(|synchronous| [Seed::RootByOne, Seed::RootByTwo].map(|seed| (synchronous, seed)))
+    {
+        let mut harness = Harness::seeded_with_data(synchronous, seed);
+        // Open generation 3 with a crash after the archive retirement request
+        // was accepted and before the coordinator acknowledged it. The owner
+        // has the durable retirement root for generation 2's archived file.
+        assert_injected(
+            harness.open_with(OpenInterruption::Trim(TrimCrash::AfterArchiveRetireRequest)),
+            trim_marker(TrimCrash::AfterArchiveRetireRequest),
+        );
+        // The owner restarts between the retire request and the coordinator's
+        // ack: its restart cleanup clears the retired identity's durable root
+        // and unlinks the file.
+        harness.fixture.stop_owners();
+        harness.fixture.restart_owners().unwrap();
+        // The retry sees no archive state left for the retired file and
+        // completes the trim.
+        let mut db = harness.open().unwrap();
+        assert_eq!(db.epoch(), 4);
+        assert_eq!(value(&mut db, 1), Some(vec![7; 32]));
+        assert_eq!(value(&mut db, 2), Some(vec![9; 32]));
+        assert_eq!(value(&mut db, 3), None, "generation 2's data is trimmed");
+        db.shutdown().unwrap();
+        drop(db);
+        let manifest = harness.manifest();
+        assert_eq!(ids(&manifest), vec![1, 4]);
+        assert_eq!(manifest.trim_pending, None);
+        assert_eq!(harness.owner_generations(), vec![vec![1, 4]; 2]);
     }
 }
 
