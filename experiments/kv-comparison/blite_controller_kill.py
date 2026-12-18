@@ -74,6 +74,15 @@ def _select_archive_controller(rows):
     return None, None
 
 
+def required_checks(expect_archive):
+    """Completion gates; the archive marker is required only on the head."""
+    keys = ["controller_selected", "reconnected", "read_clean",
+            "no_budget_error", "no_enomem"]
+    if expect_archive:
+        keys.append("archive_marker_present")
+    return keys
+
+
 def _disconnect(controller_name):
     path = Path("/sys/class/nvme") / controller_name / "delete_controller"
     path.write_text("1\n")
@@ -275,6 +284,8 @@ def main():
     parser.add_argument("--wal-file-bytes", type=int, default=8 * 1024 * 1024)
     parser.add_argument("--reconnect-timeout", type=int, default=60)
     parser.add_argument("--phase-timeout", type=int, default=300)
+    parser.add_argument("--expect-archive", action="store_true",
+                        help="require an archive (sub-arch-) controller; use on the head binary")
     args = parser.parse_args()
     if os.geteuid() != 0:
         raise SystemExit("run through the privileged host-root nsenter wrapper")
@@ -293,12 +304,12 @@ def main():
     try:
         result.update(run_kill(args.owner.resolve(), args.paper.resolve(),
                                args.work.resolve(), args))
-        # The archive marker is required on the head binary; the base binary
-        # has no archive controllers and falls back to an old-generation
-        # controller, so the marker is recorded but not a completion gate.
-        result["complete"] = all(result["checks"][key] for key in (
-            "controller_selected", "reconnected", "read_clean",
-            "no_budget_error", "no_enomem"))
+        result["expect_archive"] = args.expect_archive
+        # The archive marker is required only when --expect-archive is passed
+        # (the head binary); the base binary has no archive controllers and
+        # falls back to an old-generation controller.
+        result["complete"] = all(result["checks"][key]
+                                 for key in required_checks(args.expect_archive))
     finally:
         after_kernel, after_dmesg, after_journal = base.kernel_summary()
         (output / "kill-dmesg-after.txt").write_text(after_dmesg)

@@ -120,6 +120,14 @@ class ControllerSelectionTests(unittest.TestCase):
         self.assertIsNone(selected)
         self.assertIsNone(kind)
 
+    def test_archive_marker_is_required_only_with_expect_archive(self):
+        base_checks = kill.required_checks(False)
+        head_checks = kill.required_checks(True)
+        self.assertNotIn("archive_marker_present", base_checks)
+        self.assertIn("archive_marker_present", head_checks)
+        self.assertEqual(set(head_checks) - set(base_checks),
+                         {"archive_marker_present"})
+
 
 class SweepComparisonTests(unittest.TestCase):
     def _arm(self, controllers):
