@@ -389,31 +389,32 @@ fn poll_status(
     let mut shards = None;
     let mut after = None;
     let mut revision = wait_after_revision;
+    let mut first = true;
     loop {
         if Instant::now() >= deadline {
             return Err(LocalDbError::new("archive retirement status timed out"));
         }
-        let reply = match client.lock().wait_live_archive_retirement_status(
-            epoch,
-            true,
-            None,
-            after,
-            STATUS_LIMIT,
-            revision,
-            5_000,
-        ) {
-            Ok(reply) => reply,
-            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
-                // The wait hub is full: fall back to the non-wait status
-                // request and back off briefly before retrying the wait.
-                let reply = client
-                    .lock()
-                    .live_archive_retirement_status(epoch, true, None, after, STATUS_LIMIT)
-                    .map_err(transport_error)?;
-                std::thread::sleep(std::time::Duration::from_millis(50));
-                reply
-            }
-            Err(error) => return Err(transport_error(error)),
+        let reply = if first {
+            first = false;
+            // A full wait hub returns a typed WouldBlock; fail this trim step
+            // so the next maintain pass retries instead of re-issuing at once.
+            client
+                .lock()
+                .wait_live_archive_retirement_status(
+                    epoch,
+                    true,
+                    None,
+                    after,
+                    STATUS_LIMIT,
+                    revision,
+                    5_000,
+                )
+                .map_err(transport_error)?
+        } else {
+            client
+                .lock()
+                .live_archive_retirement_status(epoch, true, None, after, STATUS_LIMIT)
+                .map_err(transport_error)?
         };
         revision = reply.status_revision;
         if shards.is_none() {
