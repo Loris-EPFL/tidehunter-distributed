@@ -406,6 +406,64 @@ class ReservationWindowTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaisesRegex(ValueError, 'quota fetch returned a warning'):
             await gcp_manual_preflight.quota_preflight(CONFIG, execute)
 
+    async def test_live_sibling_ceiling_counts_against_remaining_campaign_cap(self):
+        spec = dict(manual.REVIEWED_SPECS['nvmeof_f7_highmem32'], reservation_hours=3)
+        image = 'projects/mysten-research/global/images/base-image'
+        receipt = dict(source_revision='b' * 40, source_sha256='a' * 64,
+                       manifest_sha256='c' * 64, sha256='d' * 64)
+        campaign = dict(gcp_budget.load()['campaign'])
+        campaign.update(cap_usd=100.0, watch_stop_usd=100.0, spent_usd=0.0)
+        budget_value = {'campaign': campaign}
+        class StopCompute:
+            def __init__(self, config, child, path, execute):
+                pass
+            async def create_policy(self):
+                raise RuntimeError('stop before allocation')
+            async def cleanup(self):
+                pass
+        for sibling_cents, expected in ((6000, ValueError), (4000, RuntimeError)):
+            with self.subTest(sibling_cents=sibling_cents), tempfile.TemporaryDirectory() as tmp:
+                root, store = Path(tmp), CasStore()
+                (root / 'spec.json').write_text(json.dumps(spec))
+                sibling_state = state(1, sibling_cents)
+                sibling = gcp_lease.acquire(store, sibling_state, ceiling_cents=10000)
+                with mock.patch.object(manual, '_admit_package', return_value=(receipt, {'tree_sha256': 'f'*64, 'dirty': False})), \
+                     mock.patch.object(manual, '_qualify_observer', return_value={}), \
+                     mock.patch.object(manual, '_check_snapshot'), \
+                     mock.patch.object(gcp_manual_preflight, 'permission_preflight'), \
+                     mock.patch.object(gcp_manual_preflight, 'infrastructure_preflight', new_callable=mock.AsyncMock,
+                                       return_value=dict(id='42', status='READY', selfLink='https://example/' + image)), \
+                     mock.patch.object(gcp_manual_preflight, 'quota_preflight', new_callable=mock.AsyncMock, return_value=QUOTAS), \
+                     mock.patch.object(manual, '_stage', return_value=({}, 'e'*64)), \
+                     mock.patch('gcp_manual_compute.Compute', StopCompute):
+                    with self.assertRaisesRegex(expected, 'aggregate active run budget' if expected is ValueError else 'stop before allocation'):
+                        await manual.run(dict(CONFIG, machine_type='z4m-highmem-32'), package_dir=root,
+                            revision='b'*40, spec=spec, wheels=[], base_image=image, base_image_id='42',
+                            rdma_device='irdma0', output=root/'out', execute=mock.AsyncMock(),
+                            artifacts=store, surcharge_cents=889, watch_stop_usd=100.0,
+                            budget_value=budget_value)
+                self.assertEqual(gcp_lease.owned(store, sibling_state), sibling)
+                parent = json.loads((root / 'out' / 'state.json').read_text())
+                if expected is ValueError:
+                    self.assertTrue(gcp_campaign.is_admission_refusal(parent))
+                    self.assertNotIn('lease_token', parent)
+                    self.assertEqual(parent['children'], {})
+                else:
+                    self.assertTrue(parent.get('cleanup_verified'), parent.get('cleanup_errors'))
+                self.assertEqual(gcp_lease.owned(store, sibling_state), sibling)
+
+    async def test_missing_admitted_budget_fields_fail_closed(self):
+        spec = dict(manual.REVIEWED_SPECS['nvmeof_f7_highmem32'], reservation_hours=3)
+        with tempfile.TemporaryDirectory() as tmp, \
+             mock.patch.object(manual, 'admit_campaign_cap', return_value={}):
+            with self.assertRaisesRegex(ValueError, 'admitted budget limit'):
+                await manual.run(dict(CONFIG, machine_type='z4m-highmem-32'),
+                    package_dir=Path(tmp), revision='b'*40, spec=spec, wheels=[],
+                    base_image='projects/mysten-research/global/images/base-image',
+                    base_image_id='42', rdma_device='irdma0', output=Path(tmp)/'out',
+                    execute=mock.AsyncMock(), surcharge_cents=889)
+            self.assertFalse((Path(tmp) / 'out').exists())
+
     async def test_recovery_of_cleaned_run_does_not_read_sibling_as_owner(self):
         store = CasStore()
         first, second = state(1), state(2)

@@ -205,7 +205,6 @@ def _patches(stack, store, cloud, plan):
         stack.enter_context(patch_object(manual, '_headroom', return_value={})),
         stack.enter_context(patch_object(manual, '_evidence', side_effect=evidence)),
         stack.enter_context(patch_object(manual, '_collect_qualification', return_value=None)),
-        stack.enter_context(patch_object(manual, 'admit_campaign_cap', return_value={})),
         stack.enter_context(patch_object(manual, 'admit_image_trace')),
         stack.enter_context(patch_object(manual.gcp_api, 'require_paid_credentials',
                                          return_value={'schema_version': 1, 'step': 'campaign',
