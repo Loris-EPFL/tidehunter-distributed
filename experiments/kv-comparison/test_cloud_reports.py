@@ -2602,3 +2602,19 @@ class ScopedLiveSubsystemTests(unittest.TestCase):
             with self.subTest(value=value):
                 self.assertFalse(cloud.scoped_live_subsystem(value, self.scope))
                 self.assertFalse(cloud.scoped_live_subsystem_current(value, self.scope))
+
+    def test_live_route_matches_owner_requires_current_only_for_writer_routes(self):
+        owner = cloud.effective_live_owner(
+            {"host_id": [1] * 16, "address": "10.0.0.1", "service": 4420}, "aa" * 16, 0)
+        current = owner["subsystem_scope"] + "sub-00000000-0000-0000-0000-000000000001"
+        archive = owner["subsystem_scope"] + "sub-arch-0000000000000004-s0000"
+        base = {"transport": "tcp", "address": "10.0.0.1", "service": 4420,
+                "host_nqn": owner["host_nqn"], "host_id": owner["host_id"]}
+        reader_archive = dict(base, namespace_identity={"nqn": archive})
+        writer_current = dict(base, writer={"epoch": 1, "file_index": 0},
+                              namespace_identity={"nqn": current})
+        writer_archive = dict(base, writer={"epoch": 1, "file_index": 0},
+                              namespace_identity={"nqn": archive})
+        self.assertTrue(cloud.live_route_matches_owner(reader_archive, owner))
+        self.assertTrue(cloud.live_route_matches_owner(writer_current, owner))
+        self.assertFalse(cloud.live_route_matches_owner(writer_archive, owner))

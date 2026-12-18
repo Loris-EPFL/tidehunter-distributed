@@ -647,6 +647,20 @@ class OwnerHostQualificationTest(unittest.TestCase):
             with self.subTest(name), self.assertRaises(ValueError):
                 self.admit(proof, coordinator, owner, launch, receipt)
 
+    def test_archive_read_route_admitted_and_archive_writer_route_refused(self):
+        proof, coordinator, owner, launch, receipt = owner_host_evidence()
+        read_route = copy.deepcopy(proof['target_reuse']['routes_after_reprovision'][0])
+        read_route.pop('writer', None)
+        read_route['namespace_identity']['nqn'] = (
+            SECOND['subsystem_scope'] + 'sub-arch-0000000000000004-s0000')
+        proof['target_reuse']['routes_after_reprovision'].append(read_route)
+        self.assertEqual(self.admit(proof, coordinator, owner, launch, receipt)['proof'], proof)
+        proof, coordinator, owner, launch, receipt = owner_host_evidence()
+        proof['target_reuse']['routes_after_reprovision'][0]['namespace_identity']['nqn'] = (
+            SECOND['subsystem_scope'] + 'sub-arch-0000000000000004-s0000')
+        with self.assertRaises(ValueError):
+            self.admit(proof, coordinator, owner, launch, receipt)
+
     def test_launch_shape_selects_proof_schema(self):
         archive, coordinator, owner = evidence()
         _, _, _, launch, receipt = owner_host_evidence()

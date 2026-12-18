@@ -4529,9 +4529,12 @@ def effective_live_owner(configured, database, partition):
 def live_route_matches_owner(route, owner):
     ns = route.get("namespace_identity") if isinstance(route, dict) else None
     scope = owner.get("subsystem_scope")
+    nqn = ns.get("nqn") if isinstance(ns, dict) else None
     return (isinstance(scope, str) and isinstance(ns, dict) and live_identity_bytes(route.get("host_id"))
             and all(route.get(key) == owner.get(key) for key in ("host_nqn", "host_id", "address", "service"))
-            and scoped_live_subsystem(ns.get("nqn"), scope))
+            and scoped_live_subsystem(nqn, scope)
+            and (route.get("writer") is None
+                 or scoped_live_subsystem_current(nqn, scope)))
 
 
 def backend_live_database(backend_info):
