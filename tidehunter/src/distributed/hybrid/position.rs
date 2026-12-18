@@ -335,24 +335,6 @@ impl VersionPosition {
         )
     }
 
-    /// Re-points `expected` at a relocated copy address, keeping its logical
-    /// version, operation index and payload CRC.
-    pub fn repointed(
-        expected: &Self,
-        address: PhysicalValueAddress,
-        locations: &LocationTable,
-    ) -> Result<Self, LocalDbError> {
-        let location_id = locations
-            .location_id(address.partition, address.segment_generation)
-            .ok_or_else(|| {
-                LocalDbError::new(format!(
-                    "relocated copy names stream ({}, {}) not in the location table",
-                    address.partition, address.segment_generation
-                ))
-            })?;
-        expected.repointed_to(location_id, address.offset, address.len)
-    }
-
     /// Re-points `expected` at a relocated copy whose location ID the caller
     /// already resolved once for the stream, keeping its logical version,
     /// operation index and payload CRC.
