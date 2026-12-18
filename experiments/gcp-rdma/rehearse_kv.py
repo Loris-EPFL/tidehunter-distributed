@@ -1564,6 +1564,9 @@ class ContainerFleet:
             if os.environ.get("TH_REHEARSAL_WRITE_BPS"):
                 limits += ["--device-write-bps",
                            "/dev/nvme0n1:" + os.environ["TH_REHEARSAL_WRITE_BPS"]]
+            if os.environ.get("TH_REHEARSAL_CGROUP_PARENT"):
+                limits += ["--cgroup-parent",
+                           os.environ["TH_REHEARSAL_CGROUP_PARENT"]]
             argv = ["run", "-d", "--name", self.name(role),
                     "--privileged", "--network", "host", "--pid", "host",
                     "--cgroupns", "host", "--memory", memory,
@@ -2820,8 +2823,11 @@ def driver_argv(*, image, engine, binary, libs, tag, inner, extra_mounts=()):
     limits = []
     if os.environ.get("TH_REHEARSAL_CPUSET"):
         limits += ["--cpuset-cpus", os.environ["TH_REHEARSAL_CPUSET"]]
+    if os.environ.get("TH_REHEARSAL_CGROUP_PARENT"):
+        limits += ["--cgroup-parent", os.environ["TH_REHEARSAL_CGROUP_PARENT"]]
     forwarded = []
     for key in ("TH_REHEARSAL_CPUSET", "TH_REHEARSAL_WRITE_BPS",
+                "TH_REHEARSAL_CGROUP_PARENT",
                 "TH_REHEARSAL_COORDINATOR_CPUS", "TH_LOCAL_UNREVIEWED_CELLS"):
         if os.environ.get(key):
             forwarded += ["-e", f"{key}={os.environ[key]}"]

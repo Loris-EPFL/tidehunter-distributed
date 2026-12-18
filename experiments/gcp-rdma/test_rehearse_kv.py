@@ -1066,6 +1066,18 @@ class HostPlanTests(unittest.TestCase):
         self.assertIn("--inside-driver", argv)
         self.assertNotIn("sudo", argv)
 
+    def test_the_driver_forwards_the_cgroup_parent(self):
+        with mock.patch.dict(os.environ,
+                             {"TH_REHEARSAL_CGROUP_PARENT": "th-lab.slice"}):
+            argv = rehearse_kv.driver_argv(
+                image="rehearsal:test", engine=Path(rehearse_kv.ENGINE),
+                binary=Path(sys.executable), libs=Path(sys.executable).parent,
+                tag="t1", inner=["--inside-driver"])
+        self.assertIn("--cgroup-parent", argv)
+        self.assertEqual(argv[argv.index("--cgroup-parent") + 1],
+                         "th-lab.slice")
+        self.assertIn("TH_REHEARSAL_CGROUP_PARENT=th-lab.slice", argv)
+
     def test_the_teardown_filter_excludes_the_driver_container(self):
         with tempfile.TemporaryDirectory() as root:
             scope = rehearse_kv.scope_for("t1", Path(root))
