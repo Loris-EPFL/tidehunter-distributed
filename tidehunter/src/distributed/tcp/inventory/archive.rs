@@ -9,8 +9,8 @@ use crate::distributed::nvmeof::live_storage::{
 };
 use crate::distributed::nvmeof::target_accounting::ControllerBudgetExhausted;
 use crate::distributed::tcp::live_wire::{
-    ArchiveRetiredEntry, ArchiveRetirementPhase, ArchiveRetirementState, ArchiveShardState,
-    LiveArchiveEntry, LiveArchiveMapPage, LiveArchiveReady, LiveArchiveShard,
+    ArchiveRetiredEntry, ArchiveShardState, LiveArchiveEntry, LiveArchiveMapPage, LiveArchiveReady,
+    LiveArchiveShard,
 };
 use bincode::Options;
 use std::collections::BTreeMap;
@@ -19,10 +19,8 @@ use std::os::unix::fs::MetadataExt;
 /// One accepted archive retirement request whose durable root is installed.
 #[derive(Clone)]
 pub(super) struct PendingArchiveRetirement {
-    pub(super) request_id: u64,
     pub(super) victims: Vec<(u64, u64)>,
     pub(super) durable_root: bool,
-    pub(super) phase: ArchiveRetirementPhase,
 }
 
 #[derive(Clone)]

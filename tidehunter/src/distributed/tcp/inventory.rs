@@ -686,6 +686,24 @@ impl NodeInventory {
         // Restart always seals the old authority, even if it previously shut
         // down cleanly. It never resumes an old logical counter/writer epoch.
         persist(&config.root, &manifest)?;
+        // Finish any durable retirement cleanup left by a previous owner. The
+        // live target reconcile above already removed every owned namespace, so
+        // namespace removal is durable; unlink the pending files, remove their
+        // sealed markers, and clear cleanup_pending. This is idempotent and
+        // lets an owner without a coordinator complete cleanup.
+        for log in logs.values() {
+            let pending = log.pending_file_retirements();
+            if pending.is_empty() {
+                continue;
+            }
+            log.unlink_pending_retirements(&pending)
+                .map_err(TcpError::component)?;
+            if let Some(target) = live_target.as_mut() {
+                retirement::finish_tombstones(target, log, &pending, |_| {})?;
+            }
+            log.clear_retirement_cleanup(&pending)
+                .map_err(TcpError::component)?;
+        }
         let readers = Arc::new(RwLock::new(ReaderAuthority {
             partition: config.partition.partition,
             ..ReaderAuthority::default()

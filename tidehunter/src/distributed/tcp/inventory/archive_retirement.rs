@@ -56,7 +56,9 @@ impl NodeInventory {
                 .get(&key)
                 .is_some_and(|(entry, _)| entry.state == ArchiveRetirementState::Removed)
             {
-                return Err(TcpError::new("archive retirement victim is already removed"));
+                return Err(TcpError::new(
+                    "archive retirement victim is already removed",
+                ));
             }
             if proof.file_start != victim.file_index.saturating_mul(bytes) {
                 return Err(TcpError::new("archive retirement proof start differs"));
@@ -126,10 +128,8 @@ impl NodeInventory {
         archive.pending.insert(
             request_id,
             PendingArchiveRetirement {
-                request_id,
                 victims: pending_ids.clone(),
                 durable_root,
-                phase,
             },
         );
         Ok(RetireArchiveFilesAccepted {
@@ -152,14 +152,16 @@ impl NodeInventory {
         frame_limit: usize,
     ) -> Result<LiveArchiveRetirementStatusReply, TcpError> {
         if limit == 0 || limit > 256 {
-            return Err(TcpError::new("archive retirement status limit exceeds bound"));
+            return Err(TcpError::new(
+                "archive retirement status limit exceeds bound",
+            ));
         }
         let archive = self
             .live_archive
             .as_ref()
             .filter(|archive| archive.epoch == epoch)
             .ok_or_else(|| TcpError::new("archive snapshot is not open for this epoch"))?;
-        let mut retired: Vec<ArchiveRetiredEntry> = if include_carryover {
+        let (mut retired, full_len): (Vec<ArchiveRetiredEntry>, usize) = if include_carryover {
             let mut entries: Vec<ArchiveRetiredEntry> = archive
                 .retired
                 .iter()
@@ -196,18 +198,25 @@ impl NodeInventory {
                 }
             }
             entries.sort_by_key(|entry| (entry.generation, entry.file_index));
+            let full_len = entries.len();
             entries.truncate(usize::from(limit));
-            entries
+            (entries, full_len)
         } else {
-            archive
+            let mut entries: Vec<(u64, ArchiveRetiredEntry)> = archive
                 .retired
                 .iter()
                 .filter(|(_, (_, revision))| {
                     after_status_revision.is_none_or(|after| *revision > after)
                 })
-                .map(|(_, (entry, _))| entry.clone())
-                .take(usize::from(limit))
-                .collect()
+                .map(|(_, (entry, revision))| (*revision, entry.clone()))
+                .collect();
+            entries.sort_by_key(|(revision, _)| *revision);
+            let full_len = entries.len();
+            entries.truncate(usize::from(limit));
+            (
+                entries.into_iter().map(|(_, entry)| entry).collect(),
+                full_len,
+            )
         };
         let reply = |retired: Vec<ArchiveRetiredEntry>| {
             let next_retired = if include_carryover {
@@ -217,8 +226,13 @@ impl NodeInventory {
             } else {
                 None
             };
-            let next_status = if !include_carryover && retired.len() == usize::from(limit) {
-                Some(archive.status_revision)
+            let next_status = if !include_carryover && retired.len() < full_len {
+                retired.last().and_then(|entry| {
+                    archive
+                        .retired
+                        .get(&(entry.generation, entry.file_index))
+                        .map(|(_, revision)| *revision)
+                })
             } else {
                 None
             };
@@ -273,6 +287,13 @@ impl NodeInventory {
         }
         let bytes = inventory.config.partition.wal_file_bytes;
         let pending = archive.pending.get(&request_id).cloned();
+        if let Some(pending) = &pending
+            && !pending.durable_root
+        {
+            return Err(TcpError::new(
+                "archive retirement durable root is not installed",
+            ));
+        }
         let durable_victims: Vec<(u64, u64)> = identities
             .iter()
             .copied()
@@ -289,16 +310,17 @@ impl NodeInventory {
             None => durable_victims,
         };
         if victims.is_empty() {
+            // The durable root is already cleared: the owner completed cleanup
+            // before this retry. Report the requested identities as removed so
+            // the coordinator can distinguish completion from a Busy pin.
             return Ok(ArchiveRetirementAcked {
                 request_id,
-                identities: Vec::new(),
+                identities: identities.to_vec(),
             });
         }
         for identity in identities {
             if !victims.contains(identity) {
-                return Err(TcpError::new(
-                    "archive retirement identity is not pending",
-                ));
+                return Err(TcpError::new("archive retirement identity is not pending"));
             }
         }
         let pinned: Vec<(u64, u64)> = identities
@@ -389,9 +411,9 @@ impl NodeInventory {
             inventory
                 .released(|| log.unlink_pending_retirements(&pending_entries))
                 .map_err(TcpError::component)?;
-            let target = target_slot
-                .as_mut()
-                .ok_or_else(|| TcpError::new("archive retirement requires a configured live target"))?;
+            let target = target_slot.as_mut().ok_or_else(|| {
+                TcpError::new("archive retirement requires a configured live target")
+            })?;
             super::retirement::finish_tombstones(target, &log, &pending_entries, |_| {})?;
             inventory
                 .released(|| log.clear_retirement_cleanup(&pending_entries))
@@ -436,15 +458,13 @@ impl NodeInventory {
             .find(|meta| meta.shard == shard)
             .ok_or_else(|| TcpError::new("archive shard is not in the snapshot"))?;
         if meta.live_namespaces != 0 {
-            return Err(TcpError::new(
-                "archive shard still has live namespaces",
-            ));
+            return Err(TcpError::new("archive shard still has live namespaces"));
         }
         let nqn = meta.nqn.clone();
         let mut target_slot = live_target(inventory, slot)?;
-        let target = target_slot
-            .as_mut()
-            .ok_or_else(|| TcpError::new("archive shard deletion requires a configured live target"))?;
+        let target = target_slot.as_mut().ok_or_else(|| {
+            TcpError::new("archive shard deletion requires a configured live target")
+        })?;
         inventory
             .released(|| target.delete_archive_shard(&nqn))
             .map_err(TcpError::component)?;

@@ -3087,7 +3087,7 @@ fn protocol_rejects_the_previous_version() {
     let mut preface = std::io::Cursor::new(Vec::new());
     write_transport_mode(&mut preface, &Transport::TcpTrusted).unwrap();
     let mut preface = preface.into_inner();
-    assert_eq!(PROTOCOL, 40);
+    assert_eq!(PROTOCOL, 41);
     preface[4..6].copy_from_slice(&u16::try_from(PROTOCOL - 1).unwrap().to_be_bytes());
     assert!(read_transport_mode(&mut &preface[..], &Transport::TcpTrusted).is_err());
 }
@@ -3871,6 +3871,8 @@ fn archive_open_builds_multiple_shards_for_more_than_1024_files() {
     assert_eq!(seen, 1025, "every archived file is paged exactly once");
     live_fencing::shutdown(&node, 2);
 }
+
+#[test]
 fn archive_retirement_installs_root_revokes_namespace_and_deletes_empty_shard() {
     let temp = tempdir::TempDir::new("archive-retirement").unwrap();
     let (config, node) = live_fencing::open_live(temp.path(), DurabilityTier::Native);
@@ -3879,11 +3881,175 @@ fn archive_retirement_installs_root_revokes_namespace_and_deletes_empty_shard() 
     else {
         panic!("expected live lease");
     };
-    let Response::Status(_) =
-        live_fencing::extent_exchange(&node, Request::Fence { epoch: 2 })
+    let Response::Status(_) = live_fencing::extent_exchange(&node, Request::Fence { epoch: 2 })
     else {
         panic!("expected fence status");
     };
+    node.stop_file_preparers_for_test();
+    let geometry = LiveQueueGeometry::default();
+    let Response::LiveArchiveReady(ready) = live_fencing::extent_exchange(
+        &node,
+        Request::OpenLiveArchive {
+            epoch: 2,
+            geometry,
+            archive_shards: 1,
+            write_geometry: geometry,
+        },
+    ) else {
+        panic!("expected archive ready");
+    };
+    let Response::LiveArchiveMap(page) = live_fencing::extent_exchange(
+        &node,
+        Request::LiveArchiveMapPage {
+            epoch: 2,
+            map_revision: ready.map_revision,
+            after: None,
+            limit: 256,
+        },
+    ) else {
+        panic!("expected archive page");
+    };
+    let entries = page.entries;
+    let victims: Vec<_> = entries
+        .iter()
+        .map(
+            |entry| crate::distributed::tcp::live_wire::ArchiveRetirementVictim {
+                generation: entry.generation,
+                file_index: entry.file_index,
+            },
+        )
+        .collect();
+    let proofs: Vec<_> = entries
+        .iter()
+        .map(|entry| crate::distributed::storage::RetireProof {
+            file_start: entry.file_index * config.partition.wal_file_bytes,
+            inode: None,
+            seal_generation: None,
+        })
+        .collect();
+    let pending_ids: Vec<_> = entries
+        .iter()
+        .map(|entry| (entry.generation, entry.file_index))
+        .collect();
+    let Response::RetireArchiveFilesAccepted(accepted) = live_fencing::extent_exchange(
+        &node,
+        Request::RetireArchiveFiles {
+            epoch: 2,
+            request_id: 1,
+            victims,
+            proofs,
+        },
+    ) else {
+        panic!("expected archive retirement accepted");
+    };
+    assert_eq!(accepted.request_id, 1);
+    assert_eq!(
+        accepted.state,
+        crate::distributed::tcp::live_wire::ArchiveRetirementPhase::PendingDetach
+    );
+    assert!(accepted.durable_root, "the durable root must be installed");
+    assert_eq!(accepted.pending_ids, pending_ids);
+    let Response::LiveArchiveRetirementStatus(status) = live_fencing::extent_exchange(
+        &node,
+        Request::LiveArchiveRetirementStatus {
+            epoch: 2,
+            include_carryover: true,
+            after_status_revision: None,
+            after_retired: None,
+            limit: 256,
+        },
+    ) else {
+        panic!("expected archive retirement status");
+    };
+    assert_eq!(status.retired.len(), entries.len());
+    assert!(
+        status.retired.iter().all(|retired| retired.state
+            == crate::distributed::tcp::live_wire::ArchiveRetirementState::Retiring),
+        "every victim must be Retiring: {:?}",
+        status.retired
+    );
+    let Response::ArchiveRetirementAcked(acked) = live_fencing::extent_exchange(
+        &node,
+        Request::AckArchiveRetirement {
+            epoch: 2,
+            request_id: 1,
+            identities: pending_ids.clone(),
+            map_revision: ready.map_revision,
+        },
+    ) else {
+        panic!("expected archive retirement acked");
+    };
+    assert_eq!(acked.identities, pending_ids);
+    let Response::LiveArchiveRetirementStatus(status) = live_fencing::extent_exchange(
+        &node,
+        Request::LiveArchiveRetirementStatus {
+            epoch: 2,
+            include_carryover: true,
+            after_status_revision: None,
+            after_retired: None,
+            limit: 256,
+        },
+    ) else {
+        panic!("expected archive retirement status");
+    };
+    assert!(
+        status.retired.iter().all(|retired| retired.state
+            == crate::distributed::tcp::live_wire::ArchiveRetirementState::Removed),
+        "every victim must be Removed: {:?}",
+        status.retired
+    );
+    assert_eq!(
+        status.shards[0].live_namespaces, 0,
+        "the retired namespaces must leave the shard empty"
+    );
+    for entry in &entries {
+        let archive_ns = temp
+            .path()
+            .join("configfs/subsystems")
+            .join(&entry.archive_nqn)
+            .join(format!("namespaces/{}", entry.nsid));
+        assert!(
+            !archive_ns.exists(),
+            "the retired archive namespace must be removed"
+        );
+    }
+    let archive_nqn = entries[0].archive_nqn.clone();
+    let Response::ArchiveShardDeleted(deleted) = live_fencing::extent_exchange(
+        &node,
+        Request::DeleteArchiveShard {
+            epoch: 2,
+            shard: 0,
+            request_id: 2,
+        },
+    ) else {
+        panic!("expected archive shard deleted");
+    };
+    assert_eq!(deleted.shard, 0);
+    assert!(
+        !temp
+            .path()
+            .join("configfs/subsystems")
+            .join(&archive_nqn)
+            .exists(),
+        "the empty archive shard subsystem must be deleted"
+    );
+    live_fencing::shutdown(&node, 2);
+}
+
+#[test]
+fn archive_retirement_carryover_survives_coordinator_restart() {
+    let temp = tempdir::TempDir::new("archive-retirement-carryover").unwrap();
+    let (config, node) = live_fencing::open_live(temp.path(), DurabilityTier::Native);
+    let Response::LiveLeased(_) =
+        live_fencing::extent_exchange(&node, Request::LeaseLiveExtent { epoch: 1 })
+    else {
+        panic!("expected live lease");
+    };
+    let Response::Status(_) = live_fencing::extent_exchange(&node, Request::Fence { epoch: 2 })
+    else {
+        panic!("expected fence status");
+    };
+    node.stop_file_preparers_for_test();
     let geometry = LiveQueueGeometry::default();
     let Response::LiveArchiveReady(ready) = live_fencing::extent_exchange(
         &node,
@@ -3928,20 +4094,32 @@ fn archive_retirement_installs_root_revokes_namespace_and_deletes_empty_shard() 
     ) else {
         panic!("expected archive retirement accepted");
     };
-    assert_eq!(accepted.request_id, 1);
-    assert_eq!(
-        accepted.state,
-        crate::distributed::tcp::live_wire::ArchiveRetirementPhase::PendingDetach
-    );
     assert!(accepted.durable_root, "the durable root must be installed");
-    assert_eq!(
-        accepted.pending_ids,
-        vec![(entry.generation, entry.file_index)]
-    );
+    let Response::LiveLeased(_) =
+        live_fencing::extent_exchange(&node, Request::LeaseLiveExtent { epoch: 2 })
+    else {
+        panic!("expected epoch-2 lease");
+    };
+    node.stop_file_preparers_for_test();
+    let Response::Status(_) = live_fencing::extent_exchange(&node, Request::Fence { epoch: 3 })
+    else {
+        panic!("expected fence status");
+    };
+    let Response::LiveArchiveReady(ready) = live_fencing::extent_exchange(
+        &node,
+        Request::OpenLiveArchive {
+            epoch: 3,
+            geometry,
+            archive_shards: 1,
+            write_geometry: geometry,
+        },
+    ) else {
+        panic!("expected archive ready at epoch 3");
+    };
     let Response::LiveArchiveRetirementStatus(status) = live_fencing::extent_exchange(
         &node,
         Request::LiveArchiveRetirementStatus {
-            epoch: 2,
+            epoch: 3,
             include_carryover: true,
             after_status_revision: None,
             after_retired: None,
@@ -3950,15 +4128,20 @@ fn archive_retirement_installs_root_revokes_namespace_and_deletes_empty_shard() 
     ) else {
         panic!("expected archive retirement status");
     };
-    assert_eq!(status.retired.len(), 1);
-    assert_eq!(
-        status.retired[0].state,
-        crate::distributed::tcp::live_wire::ArchiveRetirementState::Retiring
+    assert!(
+        status.retired.iter().any(|retired| {
+            retired.generation == entry.generation
+                && retired.file_index == entry.file_index
+                && retired.state
+                    == crate::distributed::tcp::live_wire::ArchiveRetirementState::Retiring
+        }),
+        "the durable root must appear in carryover status: {:?}",
+        status.retired
     );
     let Response::ArchiveRetirementAcked(acked) = live_fencing::extent_exchange(
         &node,
         Request::AckArchiveRetirement {
-            epoch: 2,
+            epoch: 3,
             request_id: 1,
             identities: vec![(entry.generation, entry.file_index)],
             map_revision: ready.map_revision,
@@ -3968,12 +4151,13 @@ fn archive_retirement_installs_root_revokes_namespace_and_deletes_empty_shard() 
     };
     assert_eq!(
         acked.identities,
-        vec![(entry.generation, entry.file_index)]
+        vec![(entry.generation, entry.file_index)],
+        "the durable root must complete after coordinator restart"
     );
     let Response::LiveArchiveRetirementStatus(status) = live_fencing::extent_exchange(
         &node,
         Request::LiveArchiveRetirementStatus {
-            epoch: 2,
+            epoch: 3,
             include_carryover: true,
             after_status_revision: None,
             after_retired: None,
@@ -3982,41 +4166,144 @@ fn archive_retirement_installs_root_revokes_namespace_and_deletes_empty_shard() 
     ) else {
         panic!("expected archive retirement status");
     };
-    assert_eq!(
-        status.retired[0].state,
-        crate::distributed::tcp::live_wire::ArchiveRetirementState::Removed
-    );
-    assert_eq!(
-        status.shards[0].live_namespaces, 0,
-        "the retired namespace must leave the shard empty"
-    );
-    let archive_ns = temp
-        .path()
-        .join("configfs/subsystems")
-        .join(&entry.archive_nqn)
-        .join(format!("namespaces/{}", entry.nsid));
     assert!(
-        !archive_ns.exists(),
-        "the retired archive namespace must be removed"
+        status.retired.iter().any(|retired| {
+            retired.generation == entry.generation
+                && retired.file_index == entry.file_index
+                && retired.state
+                    == crate::distributed::tcp::live_wire::ArchiveRetirementState::Removed
+        }),
+        "the completed retirement must be a Removed tombstone: {:?}",
+        status.retired
     );
-    let Response::ArchiveShardDeleted(deleted) = live_fencing::extent_exchange(
+    live_fencing::shutdown(&node, 3);
+}
+
+#[test]
+fn archive_retirement_owner_restart_completes_cleanup() {
+    let temp = tempdir::TempDir::new("archive-retirement-owner-restart").unwrap();
+    let (config, node) = live_fencing::open_live(temp.path(), DurabilityTier::Native);
+    let Response::LiveLeased(_) =
+        live_fencing::extent_exchange(&node, Request::LeaseLiveExtent { epoch: 1 })
+    else {
+        panic!("expected live lease");
+    };
+    let Response::Status(_) = live_fencing::extent_exchange(&node, Request::Fence { epoch: 2 })
+    else {
+        panic!("expected fence status");
+    };
+    node.stop_file_preparers_for_test();
+    let geometry = LiveQueueGeometry::default();
+    let Response::LiveArchiveReady(ready) = live_fencing::extent_exchange(
         &node,
-        Request::DeleteArchiveShard {
+        Request::OpenLiveArchive {
             epoch: 2,
-            shard: 0,
-            request_id: 2,
+            geometry,
+            archive_shards: 1,
+            write_geometry: geometry,
         },
     ) else {
-        panic!("expected archive shard deleted");
+        panic!("expected archive ready");
     };
-    assert_eq!(deleted.shard, 0);
+    let Response::LiveArchiveMap(page) = live_fencing::extent_exchange(
+        &node,
+        Request::LiveArchiveMapPage {
+            epoch: 2,
+            map_revision: ready.map_revision,
+            after: None,
+            limit: 256,
+        },
+    ) else {
+        panic!("expected archive page");
+    };
+    let entry = page.entries[0].clone();
+    let victim = crate::distributed::tcp::live_wire::ArchiveRetirementVictim {
+        generation: entry.generation,
+        file_index: entry.file_index,
+    };
+    let proof = crate::distributed::storage::RetireProof {
+        file_start: entry.file_index * config.partition.wal_file_bytes,
+        inode: None,
+        seal_generation: None,
+    };
+    let Response::RetireArchiveFilesAccepted(accepted) = live_fencing::extent_exchange(
+        &node,
+        Request::RetireArchiveFiles {
+            epoch: 2,
+            request_id: 1,
+            victims: vec![victim],
+            proofs: vec![proof],
+        },
+    ) else {
+        panic!("expected archive retirement accepted");
+    };
+    assert!(accepted.durable_root, "the durable root must be installed");
+    let Response::LiveLeased(_) =
+        live_fencing::extent_exchange(&node, Request::LeaseLiveExtent { epoch: 2 })
+    else {
+        panic!("expected epoch-2 lease");
+    };
+    node.stop_file_preparers_for_test();
+    let retired_path = config
+        .root
+        .join(format!("epoch_{:016x}", entry.generation))
+        .join(format!("wal_{:016x}", entry.file_index));
+    node.inventory
+        .lock()
+        .save_live_target_marker()
+        .expect("the target marker must persist for reopen");
+    drop(node);
+    let reopened = live_fencing::reopen_live(temp.path(), config);
+    let Response::Status(_) = live_fencing::extent_exchange(&reopened, Request::Fence { epoch: 3 })
+    else {
+        panic!("expected fence status");
+    };
+    let Response::LiveArchiveReady(ready) = live_fencing::extent_exchange(
+        &reopened,
+        Request::OpenLiveArchive {
+            epoch: 3,
+            geometry,
+            archive_shards: 1,
+            write_geometry: geometry,
+        },
+    ) else {
+        panic!("expected archive ready after restart");
+    };
     assert!(
-        !temp
-            .path()
-            .join("configfs/subsystems")
-            .join(&entry.archive_nqn)
-            .exists(),
-        "the empty archive shard subsystem must be deleted"
+        ready.entry_count > 0,
+        "the epoch-2 file must remain archived after owner restart"
     );
-    live_fencing::shutdown(&node, 2);
+    let Response::LiveArchiveRetirementStatus(status) = live_fencing::extent_exchange(
+        &reopened,
+        Request::LiveArchiveRetirementStatus {
+            epoch: 3,
+            include_carryover: true,
+            after_status_revision: None,
+            after_retired: None,
+            limit: 256,
+        },
+    ) else {
+        panic!("expected archive retirement status");
+    };
+    assert!(
+        !status.retired.iter().any(|retired| {
+            retired.generation == entry.generation && retired.file_index == entry.file_index
+        }),
+        "owner restart must complete cleanup before the next coordinator polls: {:?}",
+        status.retired
+    );
+    assert!(
+        !retired_path.exists(),
+        "owner restart must unlink the retired archive file"
+    );
+    assert!(
+        reopened
+            .inventory
+            .lock()
+            .sealed_log_for_test(entry.generation)
+            .pending_file_retirements()
+            .is_empty(),
+        "owner restart must clear cleanup_pending"
+    );
+    live_fencing::shutdown(&reopened, 3);
 }
