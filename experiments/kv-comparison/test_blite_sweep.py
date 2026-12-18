@@ -214,6 +214,9 @@ class SweepComparisonTests(unittest.TestCase):
         self.assertEqual(comparison["rows"][0]["base_controllers"], 2)
         self.assertEqual(comparison["rows"][0]["head_controllers"], 2)
         self.assertIn("correctness-only", comparison["timing_scope"])
+        gcp = sweep.compare_arms(base, head, "gcp")
+        self.assertIn("full speed", gcp["timing_scope"])
+        self.assertNotIn("desktop", gcp["rows"][0]["timing_scope"])
 
     def test_sweep_gate_requires_base_growth_and_flat_head(self):
         base = self._arm([2, 3, 4])
@@ -336,6 +339,13 @@ class HostSetupTests(unittest.TestCase):
                 "io.max": "259:0 rbps=max wbps=20000000 riops=max wiops=max"}},
         }
         self.assertFalse(sweep._full_speed(io_capped))
+        two_devices = {
+            "cgroup": "/x", "values": {"io.max": (
+                "259:0 rbps=max wbps=max riops=max wiops=max\n"
+                "7:0 rbps=max wbps=max riops=300 wiops=max")},
+            "ancestors": {},
+        }
+        self.assertFalse(sweep._full_speed(two_devices))
         memory_capped = {
             "cgroup": "/x", "values": {"io.max": "", "memory.max": "8589934592"},
             "ancestors": {},

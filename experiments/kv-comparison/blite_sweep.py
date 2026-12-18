@@ -71,6 +71,11 @@ EXPECTED_DESKTOP_LIMITS = {
     "io_caps": "r/w 20 MB/s, 300 IOPS on nvme0n1 and loop0",
 }
 HOSTS = ("desktop", "gcp")
+TIMING_SCOPE = {
+    "desktop": "correctness-only under shared-desktop caps; not a performance comparison",
+    "gcp": "GCP check host at full speed (no cgroup limits); small sweep sizes, "
+           "not a campaign measurement",
+}
 
 
 def dump(path, value):
@@ -327,7 +332,7 @@ class ControllerSampler:
         }
 
 
-def _phase_row(step, phase, sampler_summary, kind):
+def _phase_row(step, phase, sampler_summary, kind, host):
     latency = phase.get("latency_micros") or {}
     raw = phase.get("raw_phase") or {}
     return {
@@ -341,7 +346,7 @@ def _phase_row(step, phase, sampler_summary, kind):
         "raw_phase": raw,
         "reopen_seconds": phase.get("reopen_seconds"),
         "controllers": sampler_summary,
-        "timing_scope": "correctness-only under shared-desktop caps",
+        "timing_scope": TIMING_SCOPE[host],
     }
 
 
@@ -432,7 +437,7 @@ def run_arm(arm, owner_binary, paper_binary, work_root, args):
             deadline=paper_campaign._phase_deadline(
                 controller, paper_campaign._fill_estimate(paper)))
         result["steps"].append(_phase_row(
-            "fill", fill, fill_summary, "fill"))
+            "fill", fill, fill_summary, "fill", args.host))
         for index in range(args.small_generations):
             argv = _small_generation_argv(
                 paper_binary, paper, config_document, coordinator,
@@ -442,7 +447,7 @@ def run_arm(arm, owner_binary, paper_binary, work_root, args):
                 case_dir / f"small-{index:02d}" / "client.log", api,
                 deadline=time.monotonic() + 300)
             result["steps"].append(_phase_row(
-                f"gen-{index:02d}", phase, summary, "generation"))
+                f"gen-{index:02d}", phase, summary, "generation", args.host))
         for callers in result["callers"]:
             for kind in ("read", "write"):
                 workload = paper_campaign._parallel_workload(kind, callers)
@@ -457,7 +462,7 @@ def run_arm(arm, owner_binary, paper_binary, work_root, args):
                     deadline=time.monotonic() + 300,
                     read_fraction=1.0 if kind == "read" else 0.0)
                 result["steps"].append(_phase_row(
-                    f"{kind}-c{callers}", phase, summary, kind))
+                    f"{kind}-c{callers}", phase, summary, kind, args.host))
     except BaseException as exc:
         result["error"] = repr(exc)
     finally:
@@ -543,8 +548,8 @@ def sweep_checks(base_result, head_result, expect_archive):
     return checks
 
 
-def compare_arms(base_result, head_result):
-    """Controller-count growth and correctness-only timing rows."""
+def compare_arms(base_result, head_result, host="desktop"):
+    """Controller-count growth and timing rows labelled with the host scope."""
     def by_step(result):
         return {step["step"]: step for step in result.get("steps", [])}
 
@@ -570,13 +575,11 @@ def compare_arms(base_result, head_result):
             "head_p99_micros": h["p99_micros"],
             "base_p999_micros": b["p999_micros"],
             "head_p999_micros": h["p999_micros"],
-            "timing_scope": "correctness-only under shared-desktop caps; "
-                            "not a performance comparison",
+            "timing_scope": TIMING_SCOPE[host],
         })
     return {
         "rows": rows,
-        "timing_scope": "correctness-only under shared-desktop caps; "
-                        "not a performance comparison",
+        "timing_scope": TIMING_SCOPE[host],
         "base_controller_growth": _controller_growth(base_result),
         "head_controller_growth": _controller_growth(head_result),
     }
@@ -639,7 +642,7 @@ def main():
         base_result = result["arms"].get("base")
         head_result = result["arms"].get("head")
         if base_result is not None and head_result is not None:
-            result["comparison"] = compare_arms(base_result, head_result)
+            result["comparison"] = compare_arms(base_result, head_result, args.host)
         checks = sweep_checks(base_result, head_result, args.expect_archive)
         checks["arms_ok"] = all("error" not in arm
                                 for arm in result["arms"].values())
