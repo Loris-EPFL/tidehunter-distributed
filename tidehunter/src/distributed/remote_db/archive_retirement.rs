@@ -117,7 +117,8 @@ fn retire_owner_generation(
         return Ok(());
     }
     let mut chunks = Vec::new();
-    for chunk in archived_files.chunks(RETIRE_CHUNK) {
+    let chunk_files = archived_files.clone();
+    for chunk in chunk_files.chunks(RETIRE_CHUNK) {
         let request_id = next_request_id();
         let victims: Vec<ArchiveRetirementVictim> = chunk
             .iter()
@@ -150,14 +151,14 @@ fn retire_owner_generation(
                         match client.lock().retire_archive_files(
                             epoch,
                             request_id,
-                            vec![victim.clone()],
+                            vec![victim],
                             proofs_for(std::slice::from_ref(&victim), bytes),
                         ) {
                             Ok(accepted) => {
                                 if accepted.durable_root
                                     && accepted.state == ArchiveRetirementPhase::PendingDetach
                                 {
-                                    accepted_victims.push(victim.clone());
+                                    accepted_victims.push(victim);
                                 } else {
                                     remaining.push(victim);
                                 }
@@ -352,7 +353,6 @@ fn poll_status_now(
     let mut states = BTreeMap::new();
     let mut shards = None;
     let mut after = None;
-    let mut revision = 0;
     loop {
         if Instant::now() >= deadline {
             return Err(LocalDbError::new("archive retirement status timed out"));
@@ -361,7 +361,6 @@ fn poll_status_now(
             .lock()
             .live_archive_retirement_status(epoch, true, None, after, STATUS_LIMIT)
             .map_err(transport_error)?;
-        revision = reply.status_revision;
         if shards.is_none() {
             shards = Some(reply.shards);
         }
@@ -372,10 +371,11 @@ fn poll_status_now(
         }
         match reply.next_retired {
             Some(next) => after = Some(next),
-            None => break,
+            None => {
+                return Ok((states, shards.unwrap_or_default(), reply.status_revision));
+            }
         }
     }
-    Ok((states, shards.unwrap_or_default(), revision))
 }
 
 fn poll_status(

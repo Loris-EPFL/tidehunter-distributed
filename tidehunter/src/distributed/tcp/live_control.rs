@@ -171,6 +171,10 @@ impl Client {
         };
         Ok(status)
     }
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "the wait request carries the status cursor and the revision wait bound"
+    )]
     pub(crate) fn wait_live_archive_retirement_status(
         &mut self,
         epoch: u64,

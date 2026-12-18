@@ -369,7 +369,7 @@ fn retire_sealed_stream(
         if dead.is_empty() {
             return Ok(());
         }
-        let offsets = super::super::tcp::live_read::WalFileOffsets::from_offsets(dead);
+        let offsets = super::super::tcp::live_read::WalFileOffsets::from_offsets(dead.clone());
         if !core.reads.evict_retirement_grants(node, generation, &offsets) {
             core.retirement_busy_replies.fetch_add(1, Ordering::Relaxed);
             return Ok(());

@@ -3573,7 +3573,7 @@ impl ReadService {
                 return false;
             };
             let remaining = deadline.saturating_duration_since(Instant::now());
-            if !wait_fd_readable(fd, remaining) {
+            if !Self::wait_fd_readable(fd, remaining) {
                 return false;
             }
         }
