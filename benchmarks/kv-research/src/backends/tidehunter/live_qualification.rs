@@ -256,6 +256,11 @@ impl AdoptionWindow {
         }
         None
     }
+
+    #[cfg(test)]
+    fn is_churn(&self, line: &str) -> bool {
+        self.churn(line).is_some()
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -314,6 +319,35 @@ fn churn_by_nqn(window: &AdoptionWindow) -> BackendResult<(BTreeSet<String>, BTr
     Ok((removed, created))
 }
 
+/// All controllers currently attached to the host initiator, keyed by
+/// subsystem NQN with the host controller instance.
+fn attached_controllers() -> BackendResult<BTreeMap<String, u64>> {
+    let mut attached = BTreeMap::new();
+    let entries = fs::read_dir("/sys/class/nvme")
+        .map_err(|error| format!("read /sys/class/nvme: {error}"))?;
+    for entry in entries {
+        let entry = entry.map_err(|error| format!("read /sys/class/nvme entry: {error}"))?;
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else {
+            continue;
+        };
+        let Some(instance) = name
+            .strip_prefix("nvme")
+            .and_then(|number| number.parse::<u64>().ok())
+        else {
+            continue;
+        };
+        let nqn_path = entry.path().join("subsysnqn");
+        let nqn = match fs::read_to_string(&nqn_path) {
+            Ok(nqn) => nqn.trim().to_owned(),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(format!("read {}: {error}", nqn_path.display()).into()),
+        };
+        attached.insert(nqn, instance);
+    }
+    Ok(attached)
+}
+
 /// Classification of the child's controllers and the reopen's controllers.
 #[derive(Debug, Default, PartialEq, Eq)]
 struct AdoptionClassification {
@@ -335,6 +369,7 @@ struct AdoptionClassification {
 fn classify_adoption(
     child: &BTreeMap<String, (u64, u64)>,
     reopened: &BTreeMap<String, (u64, u64)>,
+    attached: &BTreeMap<String, u64>,
     removed: &BTreeSet<String>,
     created: &BTreeSet<String>,
     expected_new: &dyn Fn(&str) -> bool,
@@ -352,12 +387,20 @@ fn classify_adoption(
             Some(_) => {
                 classification.recreated.insert(nqn.clone());
             }
-            None if removed.contains(nqn) => {
-                classification.retired.insert(nqn.clone());
-            }
-            None => {
-                classification.leaked.insert(nqn.clone());
-            }
+            None => match attached.get(nqn) {
+                Some(&instance) if instance == identity.0 => {
+                    classification.leaked.insert(nqn.clone());
+                }
+                Some(_) => {
+                    classification.recreated.insert(nqn.clone());
+                }
+                None if removed.contains(nqn) => {
+                    classification.retired.insert(nqn.clone());
+                }
+                None => {
+                    classification.leaked.insert(nqn.clone());
+                }
+            },
         }
     }
     for (nqn, identity) in reopened {
@@ -365,6 +408,22 @@ fn classify_adoption(
             classification.adopted.insert(nqn.clone());
         } else if child.contains_key(nqn) {
             classification.recreated.insert(nqn.clone());
+        } else if expected_new(nqn) {
+            classification.expected_new.insert(nqn.clone());
+        } else {
+            classification.unexpected_created.insert(nqn.clone());
+        }
+    }
+    for (nqn, instance) in attached {
+        if reopened.contains_key(nqn) {
+            continue;
+        }
+        if let Some((child_instance, _)) = child.get(nqn) {
+            if child_instance == instance {
+                classification.leaked.insert(nqn.clone());
+            } else {
+                classification.recreated.insert(nqn.clone());
+            }
         } else if expected_new(nqn) {
             classification.expected_new.insert(nqn.clone());
         } else {
@@ -1906,6 +1965,7 @@ pub(super) fn run(input_path: &Path, output: &Path) -> BackendResult<()> {
         "abrupt reopen observed no controllers",
     )?;
     let (removed, created) = churn_by_nqn(&window)?;
+    let attached = attached_controllers()?;
     let database = crash_reopened
         .remote_database_id()
         .ok_or("reopen database id unavailable")?;
@@ -1926,6 +1986,7 @@ pub(super) fn run(input_path: &Path, output: &Path) -> BackendResult<()> {
     let classification = classify_adoption(
         &child_controllers,
         &recovery_controllers,
+        &attached,
         &removed,
         &created,
         &expected_new,
@@ -2026,11 +2087,16 @@ pub(super) fn run(input_path: &Path, output: &Path) -> BackendResult<()> {
         "abrupt_adoption": {
             "child_controllers": child_controllers,
             "recovery_controllers": recovery_controllers,
-            "adopted": adopted,
-            "created_at_reopen": created_at_reopen,
+            "adopted": classification.adopted,
+            "retired": classification.retired,
+            "expected_new": classification.expected_new,
+            "recreated": classification.recreated,
+            "leaked": classification.leaked,
+            "unexpected_created": classification.unexpected_created,
             "kernel_churn": {
                 "after_child": churn_after_child,
-                "after_open": churn_after_open,
+                "removed": removed,
+                "created": created,
             },
         },
         "after_crash_reads": after_crash_reads, "target_reuse": target_reuse,
