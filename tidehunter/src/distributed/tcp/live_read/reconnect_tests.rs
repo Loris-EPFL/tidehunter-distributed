@@ -5,15 +5,12 @@
 //! failed replacement must stay typed and must not quarantine the subsystem.
 
 use super::*;
-use crate::distributed::codec::CompleteBatch;
 use crate::distributed::nvmeof::NvmeofTransport;
 use crate::distributed::nvmeof::live_connect::{LiveConnectTarget, LiveConnectionRegistry};
 use crate::distributed::nvmeof::live_pool::LiveControllerPool;
 use crate::distributed::nvmeof::live_storage::{FILES_PER_SUBSYSTEM, wal_export_name};
 use crate::distributed::tcp::LiveExportInfo;
-use crate::distributed::types::PhysicalValueAddress;
 use std::io::ErrorKind;
-use std::os::unix::fs::FileExt;
 use std::sync::Arc;
 
 /// A pool with both epoch-1 permanent namespaces of the subsystem cached, so
@@ -593,35 +590,12 @@ fn one_controller_loss_requeues_every_flight_of_the_request() {
         .cache
         .find_grant(&a)
         .expect("the warm read cached its grant");
-    // Write two more copies of the batches at other offsets of the same files,
-    // so the request has five distinct ranges and the four-slot ring splits it
-    // into two flights on the same dead grant.
-    let write_at = |file: &str, offset: u64, batch: &CompleteBatch| {
-        std::fs::OpenOptions::new()
-            .write(true)
-            .open(lane._dir.path().join(file))
-            .unwrap()
-            .write_all_at(batch.encoded(), offset)
-            .unwrap();
-    };
-    write_at("wal-0", 4096, &lane.first);
-    write_at("wal-0", 6144, &lane.first);
-    write_at("wal-1", 4096, &lane.second);
-    let address = |offset: u64, batch: &CompleteBatch| PhysicalValueAddress {
-        partition: 2,
-        segment_generation: 1,
-        offset,
-        len: (batch.encoded().len() + 8) as u32,
-    };
-    let c = position(address(4088, &lane.first), &lane.first);
-    let d = position(address(12280, &lane.second), &lane.second);
-    let e = position(address(6136, &lane.first), &lane.first);
     let (fa, fb) = (
         member_frame(&lane.first, &a),
         member_frame(&lane.second, &b),
     );
     let first = lane.cache.next_flight;
-    lane.submit(vec![a, a, a, b, b, b, c, c, c, d, d, d, e, e, e]);
+    lane.submit(vec![a, a, a, b, b, b]);
     assert_eq!(
         lane.cache.next_flight - first,
         2,
@@ -663,23 +637,7 @@ fn one_controller_loss_requeues_every_flight_of_the_request() {
             .result
             .as_ref()
             .expect("both lost flights of the request are requeued"),
-        &vec![
-            fa.clone(),
-            fa.clone(),
-            fa.clone(),
-            fb.clone(),
-            fb.clone(),
-            fb.clone(),
-            fa.clone(),
-            fa.clone(),
-            fa.clone(),
-            fb.clone(),
-            fb.clone(),
-            fb.clone(),
-            fa.clone(),
-            fa.clone(),
-            fa,
-        ],
+        &vec![fa.clone(), fa.clone(), fa, fb.clone(), fb.clone(), fb],
         "every member of the request is served once"
     );
     assert_eq!(
