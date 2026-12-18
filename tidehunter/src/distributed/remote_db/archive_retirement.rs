@@ -135,12 +135,13 @@ fn retire_owner_generation(
                     "archive retirement durable root timed out",
                 ));
             }
-            let accepted = match client.lock().retire_archive_files(
+            let result = client.lock().retire_archive_files(
                 epoch,
                 request_id,
                 pending.clone(),
                 proofs_for(&pending, bytes),
-            ) {
+            );
+            let accepted = match result {
                 Ok(accepted) => accepted,
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
                     // Some identities have no archive state left (already
@@ -250,12 +251,13 @@ fn retire_owner_generation(
                     "archive retirement acknowledgement timed out",
                 ));
             }
-            let acked = match client.lock().ack_archive_retirement(
+            let result = client.lock().ack_archive_retirement(
                 epoch,
                 *request_id,
                 pending.clone(),
                 map_revision,
-            ) {
+            );
+            let acked = match result {
                 Ok(acked) => acked,
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
                     // Some identities have no archive state left. Ack them one

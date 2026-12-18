@@ -1880,6 +1880,14 @@ pub struct Client {
     /// synthetic token. Never set in production.
     #[cfg(test)]
     synthetic_permanent_pin: bool,
+    /// Test-only injected control replies, consumed in order before the real
+    /// exchange. Used to exercise coordinator protocol fallbacks without an
+    /// owner.
+    #[cfg(test)]
+    test_replies: std::collections::VecDeque<Result<Response, TcpError>>,
+    /// Test-only requests answered by `test_replies`, in order.
+    #[cfg(test)]
+    test_requests: Vec<Request>,
     /// Counts the control sessions of this client. A replaced session starts a
     /// new value, so a live read grant opened under the old session is never
     /// reused: the owner released that session's pins when it closed.
@@ -2043,6 +2051,77 @@ impl Client {
     }
 
     /// The control session generation this client currently holds.
+    #[cfg(test)]
+    pub(crate) fn push_test_reply(&mut self, reply: TestReply) {
+        let reply = match reply {
+            TestReply::ArchiveRetirementStatus {
+                retired,
+                status_revision,
+            } => Ok(Response::LiveArchiveRetirementStatus(
+                live_wire::LiveArchiveRetirementStatusReply {
+                    status_revision,
+                    retired,
+                    shards: Vec::new(),
+                    next_status: None,
+                    next_retired: None,
+                    archive_map_revision: 1,
+                },
+            )),
+            TestReply::RetireArchiveFilesAccepted {
+                request_id,
+                pending_ids,
+                state,
+                durable_root,
+            } => Ok(Response::RetireArchiveFilesAccepted(
+                live_wire::RetireArchiveFilesAccepted {
+                    request_id,
+                    pending_ids,
+                    state,
+                    durable_root,
+                },
+            )),
+            TestReply::ArchiveRetirementAcked {
+                request_id,
+                identities,
+            } => Ok(Response::ArchiveRetirementAcked(
+                live_wire::ArchiveRetirementAcked {
+                    request_id,
+                    identities,
+                },
+            )),
+            TestReply::NotFound(message) => Err(TcpError::with_kind(
+                std::io::ErrorKind::NotFound,
+                message,
+            )),
+        };
+        self.test_replies.push_back(reply);
+    }
+    #[cfg(test)]
+    pub(crate) fn take_test_request_summary(&mut self) -> Vec<TestRequestSummary> {
+        std::mem::take(&mut self.test_requests)
+            .into_iter()
+            .map(|request| match request {
+                Request::RetireArchiveFiles { victims, .. } => {
+                    TestRequestSummary::RetireArchiveFiles {
+                        victims: victims
+                            .into_iter()
+                            .map(|victim| (victim.generation, victim.file_index))
+                            .collect(),
+                    }
+                }
+                Request::AckArchiveRetirement { identities, .. } => {
+                    TestRequestSummary::AckArchiveRetirement { identities }
+                }
+                Request::WaitLiveArchiveRetirementStatus { .. } => {
+                    TestRequestSummary::WaitLiveArchiveRetirementStatus
+                }
+                Request::LiveArchiveRetirementStatus { .. } => {
+                    TestRequestSummary::LiveArchiveRetirementStatus
+                }
+                _ => TestRequestSummary::Other,
+            })
+            .collect()
+    }
     pub(crate) fn read_session(&self) -> u64 {
         self.read_session
     }
@@ -2092,6 +2171,11 @@ impl Client {
         request: Request,
         profile: Option<&mut TcpReadProfile>,
     ) -> Result<Response, TcpError> {
+        #[cfg(test)]
+        if let Some(reply) = self.test_replies.pop_front() {
+            self.test_requests.push(request);
+            return reply;
+        }
         if self.diagnostics.is_none() || request.is_measurement_control() {
             return self.exchange_lifecycle(&request, profile);
         }
@@ -2736,4 +2820,99 @@ pub(crate) fn wall_clock_ms() -> u64 {
         .map_or(0, |since| {
             u64::try_from(since.as_millis()).unwrap_or(u64::MAX)
         })
+}
+
+/// Test-only summary of a control request answered by an injected reply.
+#[cfg(test)]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) enum TestRequestSummary {
+    RetireArchiveFiles { victims: Vec<(u64, u64)> },
+    AckArchiveRetirement { identities: Vec<(u64, u64)> },
+    WaitLiveArchiveRetirementStatus,
+    LiveArchiveRetirementStatus,
+    Other,
+}
+
+/// Test-only injected control reply, converted to the private `Response` inside
+/// `Client::push_test_reply`.
+#[cfg(test)]
+pub(crate) enum TestReply {
+    ArchiveRetirementStatus {
+        retired: Vec<live_wire::ArchiveRetiredEntry>,
+        status_revision: u64,
+    },
+    RetireArchiveFilesAccepted {
+        request_id: u64,
+        pending_ids: Vec<(u64, u64)>,
+        state: live_wire::ArchiveRetirementPhase,
+        durable_root: bool,
+    },
+    ArchiveRetirementAcked {
+        request_id: u64,
+        identities: Vec<(u64, u64)>,
+    },
+    NotFound(String),
+}
+
+/// Test-only constructors for injected control replies, so tests outside the
+/// `tcp` module can exercise coordinator protocol fallbacks without naming the
+/// private `Response` enum.
+#[cfg(test)]
+pub(crate) mod test_replies {
+    use super::*;
+    use crate::distributed::tcp::live_wire::{
+        ArchiveRetirementPhase, ArchiveRetirementState, ArchiveRetiredEntry,
+    };
+
+    pub(crate) fn archive_retirement_status(
+        retired: Vec<ArchiveRetiredEntry>,
+        status_revision: u64,
+    ) -> TestReply {
+        TestReply::ArchiveRetirementStatus {
+            retired,
+            status_revision,
+        }
+    }
+
+    pub(crate) fn retire_archive_files_accepted(
+        request_id: u64,
+        pending_ids: Vec<(u64, u64)>,
+        state: ArchiveRetirementPhase,
+        durable_root: bool,
+    ) -> TestReply {
+        TestReply::RetireArchiveFilesAccepted {
+            request_id,
+            pending_ids,
+            state,
+            durable_root,
+        }
+    }
+
+    pub(crate) fn archive_retirement_acked(
+        request_id: u64,
+        identities: Vec<(u64, u64)>,
+    ) -> TestReply {
+        TestReply::ArchiveRetirementAcked {
+            request_id,
+            identities,
+        }
+    }
+
+    pub(crate) fn not_found(message: &str) -> TestReply {
+        TestReply::NotFound(message.to_string())
+    }
+
+    pub(crate) fn retired_entry(
+        generation: u64,
+        file_index: u64,
+        nsid: u32,
+        state: ArchiveRetirementState,
+    ) -> ArchiveRetiredEntry {
+        ArchiveRetiredEntry {
+            generation,
+            file_index,
+            nsid,
+            state,
+        }
+    }
 }
