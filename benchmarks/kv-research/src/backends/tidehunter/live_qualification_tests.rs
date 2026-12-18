@@ -1,6 +1,13 @@
 use super::*;
 use tidehunter::distributed::nvmeof::live_storage::archive_shard_nqn;
 
+fn scope_prefix(database: [u8; 16], partition: u32) -> String {
+    format!(
+        "nqn.2026-01.local.tidehunter:{}",
+        tidehunter::distributed::tcp::host::identity::subsystem_scope(&database, partition)
+    )
+}
+
 #[test]
 fn local_file_qualification_persists_and_recovers_real_frames() {
     let guard = tempfile::TempDir::with_prefix("live-file-qualification-").expect("test tree");
@@ -370,6 +377,7 @@ fn adoption_classification_accounts_for_archive_retirement_and_new_epoch() {
         &attached,
         &removed,
         &created,
+        &scope_prefix(database, partition),
         &expected_new,
     );
     assert_eq!(classification.adopted, BTreeSet::new());
@@ -400,6 +408,7 @@ fn adoption_classification_rejects_recreated_same_nqn() {
         &attached,
         &removed,
         &created,
+        &scope_prefix(database, partition),
         &expected_new,
     );
     assert_eq!(classification.recreated, BTreeSet::from([current]));
@@ -424,6 +433,7 @@ fn adoption_classification_rejects_leaked_previous_epoch_archive() {
         &attached,
         &removed,
         &created,
+        &scope_prefix(database, partition),
         &expected_new,
     );
     assert_eq!(classification.leaked, BTreeSet::from([child_archive]));
@@ -447,6 +457,7 @@ fn adoption_classification_rejects_attached_child_controller_marked_removed() {
         &attached,
         &removed,
         &created,
+        &scope_prefix(database, partition),
         &expected_new,
     );
     assert_eq!(
@@ -474,12 +485,38 @@ fn adoption_classification_rejects_unexpected_created_controller() {
         &attached,
         &removed,
         &created,
+        &scope_prefix(database, partition),
         &expected_new,
     );
     assert_eq!(
         classification.unexpected_created,
         BTreeSet::from([unexpected])
     );
+}
+
+#[test]
+fn adoption_classification_ignores_unrelated_attached_controller() {
+    let database = [0xab; 16];
+    let partition = 0;
+    let unrelated =
+        "nqn.2014-08.org.nvmexpress:uuid:12345678-1234-1234-1234-123456789abc".to_string();
+    let child = BTreeMap::new();
+    let reopened = BTreeMap::new();
+    let attached = BTreeMap::from([(unrelated, 7)]);
+    let removed = BTreeSet::new();
+    let created = BTreeSet::new();
+    let expected_new = |_nqn: &str| false;
+    let classification = classify_adoption(
+        &child,
+        &reopened,
+        &attached,
+        &removed,
+        &created,
+        &scope_prefix(database, partition),
+        &expected_new,
+    );
+    assert!(classification.unexpected_created.is_empty());
+    assert!(classification.leaked.is_empty());
 }
 
 #[test]
@@ -499,6 +536,7 @@ fn adoption_classification_adopts_same_nqn_orphan() {
         &attached,
         &removed,
         &created,
+        &scope_prefix(database, partition),
         &expected_new,
     );
     assert_eq!(classification.adopted, BTreeSet::from([current]));

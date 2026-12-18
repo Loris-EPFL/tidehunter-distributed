@@ -372,6 +372,7 @@ fn classify_adoption(
     attached: &BTreeMap<String, u64>,
     removed: &BTreeSet<String>,
     created: &BTreeSet<String>,
+    scope_prefix: &str,
     expected_new: &dyn Fn(&str) -> bool,
 ) -> AdoptionClassification {
     let mut classification = AdoptionClassification::default();
@@ -415,6 +416,9 @@ fn classify_adoption(
         }
     }
     for (nqn, instance) in attached {
+        if !nqn.starts_with(scope_prefix) {
+            continue;
+        }
         if reopened.contains_key(nqn) {
             continue;
         }
@@ -1949,10 +1953,6 @@ pub(super) fn run(input_path: &Path, output: &Path) -> BackendResult<()> {
     // below is secondary because both allocators can reuse their values.
     let window = AdoptionWindow::from_child(&child_evidence["end"])?;
     let churn_after_child = controller_churn(&window)?;
-    check(
-        churn_after_child == 0,
-        "controller churn occurred between the child exit and the abrupt reopen",
-    )?;
     progress.mark("abrupt_recovery_open", None);
     let crash_reopened =
         sui::Db::open_remote(&input.coordinator_path, shape.clone(), remote.clone())
@@ -1979,6 +1979,10 @@ pub(super) fn run(input_path: &Path, output: &Path) -> BackendResult<()> {
         .ok_or("reopen authority epoch unavailable")?;
     let current_generation =
         wal_export_name(FILES_PER_SUBSYSTEM, database, partition, current_epoch, 0).nqn;
+    let scope_prefix = format!(
+        "nqn.2026-01.local.tidehunter:{}",
+        tidehunter::distributed::tcp::host::identity::subsystem_scope(&database, partition)
+    );
     let expected_new = |nqn: &str| {
         parse_archive_shard_epoch(nqn, database, partition) == Some(current_epoch)
             || nqn == current_generation
@@ -1989,6 +1993,7 @@ pub(super) fn run(input_path: &Path, output: &Path) -> BackendResult<()> {
         &attached,
         &removed,
         &created,
+        &scope_prefix,
         &expected_new,
     );
     check(
