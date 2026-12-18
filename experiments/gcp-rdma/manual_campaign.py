@@ -3147,7 +3147,13 @@ async def run(config, *, package_dir, revision, spec, wheels, base_image,
                                       value=budget_value)
     # Live sibling fleets reserve their whole ceilings in the atomic lease
     # registry. Admit this fleet only when spent + every live ceiling + this
-    # ceiling stays within the same cap/watch-stop limit.
+    # ceiling stays within the same cap/watch-stop limit. Never invent a limit
+    # when the admission did not return its admitted budget fields.
+    if (not isinstance(cap_gate, dict)
+            or type(cap_gate.get('limit_cents')) is not int
+            or type(cap_gate.get('spent_cents')) is not int
+            or cap_gate['limit_cents'] < cap_gate['spent_cents']):
+        raise ValueError('campaign admission did not return an admitted budget limit')
     active_run_limit_cents = cap_gate['limit_cents'] - cap_gate['spent_cents']
     configured_limit = config.get('active_run_limit_cents')
     if configured_limit is not None:

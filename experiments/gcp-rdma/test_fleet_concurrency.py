@@ -452,6 +452,18 @@ class ReservationWindowTests(unittest.IsolatedAsyncioTestCase):
                     self.assertTrue(parent.get('cleanup_verified'), parent.get('cleanup_errors'))
                 self.assertEqual(gcp_lease.owned(store, sibling_state), sibling)
 
+    async def test_missing_admitted_budget_fields_fail_closed(self):
+        spec = dict(manual.REVIEWED_SPECS['nvmeof_f7_highmem32'], reservation_hours=3)
+        with tempfile.TemporaryDirectory() as tmp, \
+             mock.patch.object(manual, 'admit_campaign_cap', return_value={}):
+            with self.assertRaisesRegex(ValueError, 'admitted budget limit'):
+                await manual.run(dict(CONFIG, machine_type='z4m-highmem-32'),
+                    package_dir=Path(tmp), revision='b'*40, spec=spec, wheels=[],
+                    base_image='projects/mysten-research/global/images/base-image',
+                    base_image_id='42', rdma_device='irdma0', output=Path(tmp)/'out',
+                    execute=mock.AsyncMock(), surcharge_cents=889)
+            self.assertFalse((Path(tmp) / 'out').exists())
+
     async def test_recovery_of_cleaned_run_does_not_read_sibling_as_owner(self):
         store = CasStore()
         first, second = state(1), state(2)
