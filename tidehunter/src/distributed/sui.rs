@@ -815,6 +815,21 @@ impl Db {
             RemoteDatabase::open_with_local_live_fixture(path, shape, config, buffered)
         })
     }
+    /// [`Self::open_remote_with_local_live_fixture`] with caller-owned metrics.
+    #[cfg(feature = "test-utils")]
+    pub fn open_remote_with_local_live_fixture_metrics(
+        path: &Path,
+        shape: KeyShape,
+        config: RemoteDatabaseConfig,
+        buffered: bool,
+        metrics: Arc<Metrics>,
+    ) -> Result<Arc<Self>> {
+        Self::open_remote_inner(path, shape, config, |path, shape, config| {
+            RemoteDatabase::open_with_local_live_fixture_metrics(
+                path, shape, config, buffered, metrics,
+            )
+        })
+    }
     /// `open_remote` over the unbuffered ordinary-file live I/O fixture;
     /// never a hardware qualification route.
     #[cfg(any(test, feature = "test-utils"))]
@@ -1032,9 +1047,28 @@ impl Db {
         }
         Ok(())
     }
+    /// Publish the cold index-memory snapshot and the process allocator state
+    /// into the caller's timing-metric visitor. The snapshot walk is O(cells)
+    /// and runs only when a metrics scraper samples an enabled-metrics
+    /// database; disabled metrics skip both the walk and the emission.
+    fn visit_memory_metrics(&self, set: &mut impl FnMut(&'static str, u64)) {
+        let stats = match &self.backend {
+            Backend::Native(db) => db.report_memory_stats_if_enabled(),
+            Backend::Remote(remote) => remote.db.report_memory_stats_if_enabled(),
+        };
+        let Some(stats) = stats else {
+            return;
+        };
+        stats.visit(set);
+        if let Some(allocator) = crate::metrics::AllocatorStats::get() {
+            allocator.visit(set);
+        }
+    }
+
     /// Local counter snapshots only. Scalar/commit totals include their nested
     /// engine stages; they are not additive CPU or wall-clock fractions.
     pub fn visit_timing_metrics(&self, mut set: impl FnMut(&'static str, u64)) {
+        self.visit_memory_metrics(&mut set);
         visit_stages!(set, self, write_gate_wait);
         let profile = &self.native_write_profile;
         set(
@@ -1246,6 +1280,7 @@ impl Db {
         }
     }
     pub fn try_visit_timing_metrics(&self, mut set: impl FnMut(&'static str, u64)) -> Option<()> {
+        self.visit_memory_metrics(&mut set);
         visit_stages!(set, self, write_gate_wait);
         let profile = &self.native_write_profile;
         set(

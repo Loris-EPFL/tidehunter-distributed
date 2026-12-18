@@ -1165,9 +1165,15 @@ async fn open_with_shape_and_index(
     let (db, isolated_registry) = if local {
         #[cfg(all(feature = "test-utils", target_os = "linux"))]
         {
+            let (metrics, private) = isolated_engine_metrics(metrics_enabled);
             (
-                crate::leased_fixture::open_coordinator(&coordinator_path, shape, remote_config)?,
-                None,
+                crate::leased_fixture::open_coordinator_with_metrics(
+                    &coordinator_path,
+                    shape,
+                    remote_config,
+                    metrics,
+                )?,
+                Some(private),
             )
         }
         #[cfg(not(all(feature = "test-utils", target_os = "linux")))]

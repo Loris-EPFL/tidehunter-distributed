@@ -54,6 +54,15 @@ macro_rules! report {
 }
 
 pub fn main() {
+    #[cfg(all(feature = "local-fixture", target_os = "linux"))]
+    match kv_research::backends::tidehunter::maybe_run_leased_fixture_owner() {
+        Ok(true) => return,
+        Ok(false) => {}
+        Err(error) => {
+            eprintln!("paper-benchmark owner child: {error}");
+            std::process::exit(1);
+        }
+    }
     let start_time = SystemTime::now();
     let mut report = Report::default();
 

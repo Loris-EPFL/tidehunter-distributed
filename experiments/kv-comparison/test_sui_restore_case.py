@@ -71,16 +71,62 @@ class SuiRestoreParsingTest(unittest.TestCase):
             'tidehunter_adapter{namespace="live/store/perpetual",stat="iterator_total_ns"} 7\n'
             'tidehunter_adapter{namespace="live/store/perpetual",stat="cache_hits"} 4\n'
             'tidehunter_adapter{namespace="live/store/perpetual",stat="local_sample_available"} 1\n'
+            'tidehunter_adapter{namespace="live/checkpoints",stat="allocator_arena_bytes"} 5000\n'
+            'tidehunter_adapter{namespace="live/store/perpetual",stat="allocator_arena_bytes"} 5000\n'
+            'tidehunter_adapter{namespace="live/store/perpetual",stat="allocator_free_bytes"} 2000\n'
             "some_other_metric 9\n"
         )
         parsed = sui._parse_adapter_metrics(text)
         self.assertEqual(parsed["totals"]["iterator_total_ns"], 130)
+        self.assertEqual(parsed["totals"]["allocator_arena_bytes"], 5000)
+        self.assertEqual(parsed["totals"]["allocator_free_bytes"], 2000)
         self.assertEqual(parsed["totals"]["iterator_fetch_ns"], 45)
         self.assertEqual(parsed["totals"]["cache_hits"], 4)
         self.assertEqual(parsed["namespaces"]["live/checkpoints"]["iterator_total_ns"], 123)
         self.assertEqual(parsed["namespaces"]["live/store/perpetual"]["iterator_total_ns"], 7)
         self.assertIsNone(sui._parse_adapter_metrics("no adapter metrics\n"))
         self.assertIsNone(sui._scrape_adapter_metrics(0, timeout=0.1))
+    def test_memory_gauges_parse_without_adapter_metrics(self):
+        text = (
+            'index_flat_bytes{db="perpetual",ks="objects"} 100\n'
+            'index_blob_bytes{db="perpetual",ks="objects"} 200\n'
+            'data_map_entries{db="perpetual",ks="objects"} 4\n'
+            'data_map_key_bytes{db="perpetual",ks="objects"} 160\n'
+            'data_map_bytes{db="perpetual",ks="objects"} 416\n'
+            'entry_state_bytes{ks="objects",state="loaded"} 120\n'
+            'entry_state_bytes{ks="transactions",state="loaded"} 30\n'
+            'entry_state_bytes{ks="objects",state="dirty_unloaded"} 40\n'
+            'entry_state{ks="objects",state="loaded"} 2\n'
+            'entry_state{ks="transactions",state="loaded"} 1\n'
+            'process_allocator_bytes{kind="arena"} 5000\n'
+            'process_allocator_bytes{kind="in_use"} 3000\n'
+            "some_other_metric 9\n"
+        )
+        parsed = sui._parse_engine_memory(text)
+        self.assertEqual(parsed["gauges"]["index_flat_bytes"], 100)
+        self.assertEqual(parsed["gauges"]["index_blob_bytes"], 200)
+        self.assertEqual(parsed["gauges"]["data_map_bytes"], 416)
+        self.assertEqual(parsed["gauges"]["entry_state_bytes_loaded"], 150)
+        self.assertEqual(parsed["gauges"]["entry_state_bytes_dirty_unloaded"], 40)
+        self.assertEqual(parsed["gauges"]["entry_state_loaded"], 3)
+        self.assertEqual(parsed["process_allocator"]["allocator_arena_bytes"], 5000)
+        self.assertEqual(parsed["process_allocator"]["allocator_in_use_bytes"], 3000)
+        adapter = {
+            "totals": {"data_map_bytes": 416, "index_flat_bytes": 100,
+                       "entry_state_bytes_loaded": 150,
+                       "allocator_arena_bytes": 5000},
+            "namespaces": {
+                "live/store/perpetual": {"allocator_arena_bytes": 5000},
+                "live/checkpoints": {"allocator_arena_bytes": 5000},
+            },
+            "engine_memory": parsed,
+        }
+        summary = sui._memory_summary(adapter)
+        self.assertEqual(summary["index"]["data_map_bytes"], 416)
+        self.assertEqual(summary["index"]["index_flat_bytes"], 100)
+        self.assertEqual(summary["index"]["entry_state_bytes_loaded"], 150)
+        self.assertEqual(summary["process_allocator"]["allocator_arena_bytes"], 5000)
+        self.assertEqual(summary["engine_memory"]["entry_state_bytes_loaded"], 150)
 
     def test_phase_verify_progress_and_throughput_guard(self):
         verify = {}

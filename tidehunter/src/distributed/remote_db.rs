@@ -1616,6 +1616,11 @@ impl RemoteDatabase {
     pub(crate) fn index_value_bytes(&self) -> u64 {
         self.core.table.index_value_bytes()
     }
+    /// Cold snapshot of the coordinator index's logical memory gauges,
+    /// skipped when metrics are disabled.
+    pub(crate) fn report_memory_stats_if_enabled(&self) -> Option<crate::large_table::MemoryStats> {
+        self.core.table.report_memory_stats_if_enabled()
+    }
 
     /// One native snapshot pass (the cadence thread's call).
     pub(crate) fn snapshot_index(&self) -> Result<StoredSnapshot, LocalDbError> {
@@ -1673,6 +1678,29 @@ impl RemoteDatabase {
             shape,
             config,
             Metrics::new(),
+            None,
+            #[cfg(test)]
+            None,
+            #[cfg(test)]
+            None,
+            Some(buffered),
+        )
+    }
+    /// [`Self::open_with_local_live_fixture`] with caller-owned metrics, so a
+    /// local benchmark can scrape the engine gauges from its own registry.
+    #[cfg(feature = "test-utils")]
+    pub(crate) fn open_with_local_live_fixture_metrics(
+        path: &Path,
+        shape: &KeyShape,
+        config: RemoteDatabaseConfig,
+        buffered: bool,
+        metrics: Arc<Metrics>,
+    ) -> Result<Self, LocalDbError> {
+        Self::open_inner_with(
+            path,
+            shape,
+            config,
+            metrics,
             None,
             #[cfg(test)]
             None,

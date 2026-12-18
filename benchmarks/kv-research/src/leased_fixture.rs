@@ -366,6 +366,17 @@ pub(crate) fn open_coordinator(
         .map_err(|error| format!("{error:?}").into())
 }
 
+/// [`open_coordinator`] with caller-owned engine metrics.
+pub(crate) fn open_coordinator_with_metrics(
+    path: &Path,
+    shape: KeyShape,
+    config: RemoteDatabaseConfig,
+    metrics: Arc<Metrics>,
+) -> BackendResult<Arc<sui::Db>> {
+    sui::Db::open_remote_with_local_live_fixture_metrics(path, shape, config, true, metrics)
+        .map_err(|error| format!("{error:?}").into())
+}
+
 /// In-process owner hosts, one per partition, over trusted loopback TCP.
 pub(crate) struct LeasedOwner {
     stop: Arc<AtomicBool>,

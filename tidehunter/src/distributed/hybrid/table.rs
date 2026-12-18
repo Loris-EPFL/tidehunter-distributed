@@ -946,6 +946,12 @@ impl TableInner {
         &self.table
     }
 
+    /// Cold snapshot of the coordinator index's logical memory gauges,
+    /// skipped when metrics are disabled.
+    pub(crate) fn report_memory_stats_if_enabled(&self) -> Option<crate::large_table::MemoryStats> {
+        self.table.report_memory_stats_if_enabled()
+    }
+
     pub(crate) fn config(&self) -> &HybridIndexConfig {
         &self.config
     }

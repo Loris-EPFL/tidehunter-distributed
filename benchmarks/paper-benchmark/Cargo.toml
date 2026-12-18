@@ -9,6 +9,9 @@ publish = false
 
 [features]
 default = []
+# Linux-only local leased fixture: lets a paper run spawn its owner children
+# through the same executable (no external NVMe-oF topology needed).
+local-fixture = ["kv-research/test-utils"]
 # RocksDB and BlobDB baseline backends. Off by default: the paper driver's
 # primary backend is Tidehunter, and librocksdb-sys needs a long C++ build.
 rocksdb-backends = ["dep:fdlimit", "dep:rocksdb"]

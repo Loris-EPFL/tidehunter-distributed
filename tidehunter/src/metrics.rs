@@ -152,6 +152,8 @@ impl MetricIntGaugeVec {
 }
 
 pub struct Metrics {
+    /// Whether the underlying Prometheus gauges and counters exist.
+    enabled: bool,
     pub replayed_wal_records: MetricIntCounter,
     pub index_size: MetricHistogram,
     pub max_index_size: AtomicUsize,
@@ -320,6 +322,32 @@ pub struct Metrics {
 
     pub dirty_keys: MetricIntGaugeVec,
 
+    /// Per-keyspace index memory accounting, refreshed by
+    /// [`LargeTable::report_memory_stats`]. These are cold snapshots: a
+    /// periodic reader walks the cell rows under their locks and sets them;
+    /// no insert or lookup path updates them.
+    pub index_flat_bytes: MetricIntGaugeVec,
+    pub index_blob_bytes: MetricIntGaugeVec,
+    pub index_flat_entries: MetricIntGaugeVec,
+    pub data_map_entries: MetricIntGaugeVec,
+    pub data_map_key_bytes: MetricIntGaugeVec,
+    pub data_map_bytes: MetricIntGaugeVec,
+    pub index_resident_bytes: MetricIntGaugeVec,
+    pub bloom_bytes: MetricIntGaugeVec,
+    pub index_loaded_cells: MetricIntGaugeVec,
+    pub index_dirty_cells: MetricIntGaugeVec,
+    pub index_loaded_clean_cells: MetricIntGaugeVec,
+    pub index_dirty_loaded_cells: MetricIntGaugeVec,
+    pub index_dirty_unloaded_cells: MetricIntGaugeVec,
+    pub index_empty_cells: MetricIntGaugeVec,
+    pub index_unloaded_cells: MetricIntGaugeVec,
+    pub index_loaded_bytes: MetricIntGaugeVec,
+    pub index_dirty_bytes: MetricIntGaugeVec,
+    pub entry_state_bytes: MetricIntGaugeVec,
+    /// Process-wide glibc allocator state from `mallinfo2`, separate from the
+    /// logical index gauges. `kind` is `arena`, `in_use`, `free` or `mmap`.
+    pub process_allocator_bytes: MetricIntGaugeVec,
+
     pub memory_estimate: MetricIntGaugeVec,
     pub value_cache_size: MetricIntGaugeVec,
     pub pending_table_len: MetricIntGaugeVec,
@@ -440,6 +468,7 @@ impl Metrics {
         let lookup_iterations_buckets = linear_buckets(1., 1.0, 10).unwrap();
 
         let this = Metrics {
+            enabled,
             replayed_wal_records: counter!("replayed_wal_records", registry, enabled),
             max_index_size: AtomicUsize::new(0),
             index_size: histogram!("index_size", index_size_buckets, registry, enabled),
@@ -647,6 +676,46 @@ impl Metrics {
 
             dirty_keys: gauge_vec!("dirty_keys", &["ks"], registry, enabled),
 
+            index_flat_bytes: gauge_vec!("index_flat_bytes", &["ks"], registry, enabled),
+            index_blob_bytes: gauge_vec!("index_blob_bytes", &["ks"], registry, enabled),
+            index_flat_entries: gauge_vec!("index_flat_entries", &["ks"], registry, enabled),
+            data_map_entries: gauge_vec!("data_map_entries", &["ks"], registry, enabled),
+            data_map_key_bytes: gauge_vec!("data_map_key_bytes", &["ks"], registry, enabled),
+            data_map_bytes: gauge_vec!("data_map_bytes", &["ks"], registry, enabled),
+            index_resident_bytes: gauge_vec!("index_resident_bytes", &["ks"], registry, enabled),
+            bloom_bytes: gauge_vec!("bloom_bytes", &["ks"], registry, enabled),
+            index_loaded_cells: gauge_vec!("index_loaded_cells", &["ks"], registry, enabled),
+            index_dirty_cells: gauge_vec!("index_dirty_cells", &["ks"], registry, enabled),
+            index_loaded_clean_cells: gauge_vec!(
+                "index_loaded_clean_cells",
+                &["ks"],
+                registry,
+                enabled
+            ),
+            index_dirty_loaded_cells: gauge_vec!(
+                "index_dirty_loaded_cells",
+                &["ks"],
+                registry,
+                enabled
+            ),
+            index_dirty_unloaded_cells: gauge_vec!(
+                "index_dirty_unloaded_cells",
+                &["ks"],
+                registry,
+                enabled
+            ),
+            index_empty_cells: gauge_vec!("index_empty_cells", &["ks"], registry, enabled),
+            index_unloaded_cells: gauge_vec!("index_unloaded_cells", &["ks"], registry, enabled),
+            index_loaded_bytes: gauge_vec!("index_loaded_bytes", &["ks"], registry, enabled),
+            index_dirty_bytes: gauge_vec!("index_dirty_bytes", &["ks"], registry, enabled),
+            entry_state_bytes: gauge_vec!("entry_state_bytes", &["ks", "state"], registry, enabled),
+            process_allocator_bytes: gauge_vec!(
+                "process_allocator_bytes",
+                &["kind"],
+                registry,
+                enabled
+            ),
+
             memory_estimate: gauge_vec!("memory_estimate", &["ks", "kind"], registry, enabled),
             value_cache_size: gauge_vec!("value_cache_size", &["ks"], registry, enabled),
             pending_table_len: gauge_vec!("pending_table_len", &["ks"], registry, enabled),
@@ -665,6 +734,82 @@ impl Metrics {
             promote_flat_arc_miss: counter!("promote_flat_arc_miss", registry, enabled),
         };
         Arc::new(this)
+    }
+}
+
+/// Process-wide glibc allocator statistics from `mallinfo2`.
+///
+/// These are process-level gauges, never per-database sums. They are sampled
+/// only by the cold memory-stats reporter and by the metrics visitors, so the
+/// allocator lock is not taken on a data path.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(crate) struct AllocatorStats {
+    pub(crate) arena: u64,
+    pub(crate) in_use: u64,
+    pub(crate) free: u64,
+    pub(crate) mmap: u64,
+}
+
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+static MALLINFO_LOCK: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
+
+impl AllocatorStats {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    pub(crate) fn get() -> Option<Self> {
+        // Serialize reporters so two cold snapshot threads do not call
+        // `mallinfo2` concurrently.
+        let _guard = MALLINFO_LOCK.lock();
+        // SAFETY: `mallinfo2` takes no pointers and returns a by-value snapshot
+        // of the glibc allocator's bookkeeping. glibc documents it as
+        // MT-Unsafe init const:mallopt: the first call initializes internal
+        // accounting and it reads global state that `mallopt` may modify
+        // without atomics. TideHunter never calls `mallopt`; a process that
+        // links this crate must not call `mallopt` concurrently with a
+        // reporter.
+        let info = unsafe { libc::mallinfo2() };
+        Some(Self {
+            arena: u64::try_from(info.arena).unwrap_or(u64::MAX),
+            in_use: u64::try_from(info.uordblks).unwrap_or(u64::MAX),
+            free: u64::try_from(info.fordblks).unwrap_or(u64::MAX),
+            mmap: u64::try_from(info.hblkhd).unwrap_or(u64::MAX),
+        })
+    }
+
+    #[cfg(not(all(target_os = "linux", target_env = "gnu")))]
+    pub(crate) fn get() -> Option<Self> {
+        None
+    }
+
+    #[cfg(feature = "experimental-distributed")]
+    pub(crate) fn visit(&self, set: &mut impl FnMut(&'static str, u64)) {
+        set("allocator_arena_bytes", self.arena);
+        set("allocator_in_use_bytes", self.in_use);
+        set("allocator_free_bytes", self.free);
+        set("allocator_mmap_bytes", self.mmap);
+    }
+}
+
+impl Metrics {
+    /// True when the underlying Prometheus metric handles exist.
+    pub(crate) fn memory_stats_enabled(&self) -> bool {
+        self.enabled
+    }
+
+    /// Refresh the process-wide glibc allocator gauges. The caller is a cold
+    /// periodic reporter; no hot path calls this.
+    pub(crate) fn report_process_allocator(&self) {
+        let Some(stats) = AllocatorStats::get() else {
+            return;
+        };
+        let set = |kind: &str, value: u64| {
+            self.process_allocator_bytes
+                .with_label_values(&[kind])
+                .set(i64::try_from(value).unwrap_or(i64::MAX));
+        };
+        set("arena", stats.arena);
+        set("in_use", stats.in_use);
+        set("free", stats.free);
+        set("mmap", stats.mmap);
     }
 }
 
