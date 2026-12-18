@@ -1160,10 +1160,19 @@ fn pack_mode_flushes_overlap_wait_on_page_completion() {
     );
     // Make the first page write's CQE available without harvesting it. The
     // progress pass below must then harvest the CQE and submit the blocked
-    // rewrite itself, with no intervening worker turn or flush call.
-    client
-        .wait_leased_flights(false)
-        .expect("the first page write completes");
+    // rewrite itself, with no intervening worker turn or flush call. A single
+    // wait may return at its clamp before the CQE posts, so wait until the
+    // completion is actually ready.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while !client.leased_completion_ready() {
+        client
+            .wait_leased_flights(false)
+            .expect("the first page write completes");
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the first page write did not complete"
+        );
+    }
     assert_eq!(
         client.live_leased.packed_waits.len(),
         1,
