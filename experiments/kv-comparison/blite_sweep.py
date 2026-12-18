@@ -14,7 +14,9 @@ binary (4fd49a77) with a given head binary and records, at each step:
 
 The desktop is for correctness and controller-count checks only: the shared
 desktop caps make the timing numbers non-comparable with GCP. The sweep uses
-small sizes and marks every timing row as correctness-only.
+small sizes and marks every timing row as correctness-only. On a GCP check
+host, pass `--host gcp`: the sweep then requires that no cgroup limits its
+I/O or memory, and runs at full speed.
 
 The base shows the controller count growing with the fencing generations (one
 controller per generation); the head must keep it bounded by the archive
@@ -63,11 +65,12 @@ DEFAULT_WORK = "/var/lib/th-reh/ext4/blite-sweep"
 DEFAULT_OUTPUT = "/home/hybr1d/th/work/blite-sweep"
 EXPECTED_DESKTOP_LIMITS = {
     "scope": "shared desktop correctness-only; timing is not comparable with GCP",
-    "run_slot": "CPUWeight=1 MemoryHigh=16G rbps=100MB/s wbps=100MB/s riops=2000 wiops=2000",
-    "containers": "cgroup-parent=th-lab.slice (8G shared, 100MB/s, 2000 IOPS, CPUWeight=1); "
-                  "lab-cap per container 2G, 100MB/s, 2000 IOPS",
-    "io_caps": "r/w 100 MB/s, 2000 IOPS on nvme0n1 and loop0",
+    "run_slot": "CPUWeight=1 MemoryHigh=16G rbps=20MB/s wbps=20MB/s riops=300 wiops=300",
+    "containers": "cgroup-parent=th-lab.slice (8G shared, 20MB/s, 300 IOPS, CPUWeight=1); "
+                  "lab-cap per container 2G, 20MB/s, 300 IOPS",
+    "io_caps": "r/w 20 MB/s, 300 IOPS on nvme0n1 and loop0",
 }
+HOSTS = ("desktop", "gcp")
 
 
 def dump(path, value):
@@ -164,8 +167,43 @@ def _caps_ok(limits):
     return memory is not None
 
 
+def _io_limited(limits):
+    """True when the process cgroup or an ancestor has any finite io.max limit."""
+    entries = [limits.get("values", {})] + list(limits.get("ancestors", {}).values())
+    for entry in entries:
+        for line in (entry.get("io.max") or "").splitlines():
+            for token in line.split()[1:]:
+                if token.partition("=")[2] not in ("", "max"):
+                    return True
+    return False
+
+
+def _full_speed(limits):
+    """True when no cgroup limits the process's I/O or memory (GCP hosts)."""
+    if not limits:
+        return False
+    if _io_limited(limits):
+        return False
+    if _finite_memory(limits.get("values", {})) is not None:
+        return False
+    return all(_finite_memory(ancestor) is None
+               for ancestor in limits.get("ancestors", {}).values())
+
+
+def check_host_limits(setup, host):
+    """Fail unless the cgroup limits match the host: desktop caps, or none on GCP."""
+    if host == "desktop" and not setup.get("caps_ok"):
+        raise RuntimeError(
+            "desktop caps not applied: io.max/memory.high missing in "
+            "the process cgroup and its ancestors")
+    if host == "gcp" and not setup.get("full_speed"):
+        raise RuntimeError(
+            "GCP host is limited: io.max or a finite memory limit is set in "
+            "the process cgroup or its ancestors")
+
+
 def host_setup():
-    """Host setup recorded with every desktop result."""
+    """Host setup recorded with every result."""
     uname = platform.uname()
     dirty = {}
     for key in ("vm.dirty_ratio", "vm.dirty_background_ratio",
@@ -207,6 +245,7 @@ def host_setup():
         },
         "actual_cgroup": actual_cgroup,
         "caps_ok": _caps_ok(actual_cgroup),
+        "full_speed": _full_speed(actual_cgroup),
         "expected_desktop_limits": EXPECTED_DESKTOP_LIMITS,
     }
 
@@ -561,6 +600,8 @@ def main():
     parser.add_argument("--only", choices=("base", "head"), default=None)
     parser.add_argument("--expect-archive", action="store_true",
                         help="require sub-arch- controllers on the head arm")
+    parser.add_argument("--host", choices=HOSTS, default="desktop",
+                        help="desktop requires the shared caps; gcp requires no limits")
     args = parser.parse_args()
     if os.geteuid() != 0:
         raise SystemExit("run through the privileged host-root nsenter wrapper")
@@ -577,7 +618,8 @@ def main():
     (output / "journal-before.txt").write_text(before_journal)
     result = {
         "schema_version": 1,
-        "scope": "B-lite desktop sweep: correctness and controller-count check",
+        "scope": f"B-lite {args.host} sweep: correctness and controller-count check",
+        "host": args.host,
         "host_setup": host_setup(),
         "kernel_before": before_kernel,
         "expect_archive": args.expect_archive,
@@ -585,10 +627,7 @@ def main():
         "arms": {},
     }
     try:
-        if not result["host_setup"].get("caps_ok"):
-            raise RuntimeError(
-                "desktop caps not applied: io.max/memory.high missing in "
-                "the process cgroup and its ancestors")
+        check_host_limits(result["host_setup"], args.host)
         if args.only != "head":
             result["arms"]["base"] = run_arm(
                 "base", args.base_owner.resolve(), args.base_paper.resolve(),

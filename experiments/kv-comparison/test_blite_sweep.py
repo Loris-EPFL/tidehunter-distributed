@@ -276,10 +276,11 @@ class HostSetupTests(unittest.TestCase):
         setup = sweep.host_setup()
         self.assertIn("expected_desktop_limits", setup)
         self.assertIn("io_caps", setup["expected_desktop_limits"])
-        self.assertIn("100 MB/s", setup["expected_desktop_limits"]["io_caps"])
-        self.assertIn("2000 IOPS", setup["expected_desktop_limits"]["io_caps"])
+        self.assertIn("20 MB/s", setup["expected_desktop_limits"]["io_caps"])
+        self.assertIn("300 IOPS", setup["expected_desktop_limits"]["io_caps"])
         self.assertIn("actual_cgroup", setup)
         self.assertIn("caps_ok", setup)
+        self.assertIn("full_speed", setup)
         self.assertIn("vm_dirty", setup)
         self.assertIn("loop_direct_io", setup)
         self.assertIn("filesystem_stack", setup)
@@ -318,6 +319,32 @@ class HostSetupTests(unittest.TestCase):
             "ancestors": {},
         }
         self.assertFalse(sweep._caps_ok(no_iops))
+
+    def test_full_speed_rejects_any_finite_io_or_memory_limit(self):
+        free = {
+            "cgroup": "/system.slice/docker-x.scope",
+            "values": {"io.max": "", "memory.high": "max", "memory.max": "max"},
+            "ancestors": {"system.slice": {
+                "io.max": "259:0 rbps=max wbps=max riops=max wiops=max",
+                "memory.high": "max"}},
+        }
+        self.assertTrue(sweep._full_speed(free))
+        sweep.check_host_limits({"full_speed": True}, "gcp")
+        io_capped = {
+            "cgroup": "/x", "values": {"io.max": "", "memory.high": "max"},
+            "ancestors": {"th.slice/th-lab.slice": {
+                "io.max": "259:0 rbps=max wbps=20000000 riops=max wiops=max"}},
+        }
+        self.assertFalse(sweep._full_speed(io_capped))
+        memory_capped = {
+            "cgroup": "/x", "values": {"io.max": "", "memory.max": "8589934592"},
+            "ancestors": {},
+        }
+        self.assertFalse(sweep._full_speed(memory_capped))
+        with self.assertRaisesRegex(RuntimeError, "GCP host is limited"):
+            sweep.check_host_limits({"full_speed": False}, "gcp")
+        with self.assertRaisesRegex(RuntimeError, "desktop caps not applied"):
+            sweep.check_host_limits({"caps_ok": False, "full_speed": True}, "desktop")
 
     def test_caps_ok_accepts_finite_memory_max_with_memory_high_max(self):
         io = "7:0 rbps=100000000 wbps=100000000 riops=2000 wiops=2000"
