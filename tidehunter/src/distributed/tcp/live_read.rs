@@ -639,12 +639,12 @@ pub(crate) fn inline_wait_ready(
     Ok(())
 }
 
-/// Victim files of an archive grant that could not be detached while the
-/// grant had I/O in flight. Detached when the grant becomes idle.
+/// Victim `(generation, file)` identities of an archive grant that could not
+/// be detached while the grant had I/O in flight. Detached when the grant
+/// becomes idle.
 #[derive(Clone, Debug, Default)]
 struct PendingRetirement {
-    generation: u64,
-    files: Vec<u64>,
+    victims: Vec<(u64, u64)>,
 }
 
 struct Grant {
@@ -1802,11 +1802,11 @@ impl LiveReadCache {
             let pending = grant
                 .retirement
                 .get_or_insert_with(PendingRetirement::default);
-            pending.generation = generation;
             for &offset in files.as_slice() {
                 let file = offset / grant.scope.file_bytes;
-                if !pending.files.contains(&file) {
-                    pending.files.push(file);
+                let victim = (generation, file);
+                if !pending.victims.contains(&victim) {
+                    pending.victims.push(victim);
                 }
             }
         }
@@ -1828,15 +1828,15 @@ impl LiveReadCache {
             return;
         };
         let mut victims = Vec::new();
-        for &file in &pending.files {
-            if let Some(&slot) = map.get(&(pending.generation, file)) {
+        for &(generation, file) in &pending.victims {
+            if let Some(&slot) = map.get(&(generation, file)) {
                 let slot_index = slot as usize;
                 if grant.scope.slots.get(slot_index).is_some_and(Option::is_some) {
-                    victims.push((file, slot_index));
+                    victims.push((generation, file, slot_index));
                 }
             }
         }
-        for (file, slot_index) in victims {
+        for (generation, file, slot_index) in victims {
             if let Some(slot) = grant.scope.slots[slot_index].take() {
                 if let Some(ring) = &mut self.ring {
                     ring.detach(slot);
@@ -1847,7 +1847,7 @@ impl LiveReadCache {
                 self.owner_pins.detach((
                     grant.authority,
                     grant.scope.partition,
-                    pending.generation,
+                    generation,
                     file,
                 ));
             }
@@ -3995,6 +3995,7 @@ impl LiveReadCache {
             grant.broken = true;
             grant.inline_ops = 0;
         }
+        self.inline_grants.clear();
         let failed: Vec<u64> = self.flights.keys().copied().collect();
         for flight in failed {
             let Some(entry) = self.flights.remove(&flight) else {
@@ -4002,7 +4003,7 @@ impl LiveReadCache {
             };
             if let Some(index) = self.grants.iter().position(|grant| grant.id == entry.grant) {
                 self.grants[index].active = self.grants[index].active.saturating_sub(1);
-                if self.grants[index].active == 0 && self.grants[index].retirement.is_some() {
+                if self.grant_idle(index) && self.grants[index].retirement.is_some() {
                     self.detach_pending_retirement(index);
                 }
             }
@@ -4010,7 +4011,6 @@ impl LiveReadCache {
                 state.fail(TcpError::new(message.clone()));
             }
         }
-        self.inline_grants.clear();
     }
 
     /// A namespace setup error for one grant: stop using that grant for new
