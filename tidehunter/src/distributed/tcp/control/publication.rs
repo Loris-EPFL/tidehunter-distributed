@@ -76,22 +76,28 @@ impl ControlContext {
         }
         let mut locations = Vec::with_capacity(metadata.len());
         for (segment, offset, len) in metadata {
-            let binding = match inventory.live_segment_writable(epoch, &segment) {
-                Ok(writable) => match NodeInventory::publish_permanent_segment(
-                    &mut inventory,
-                    target,
-                    &segment,
-                    !writable,
-                ) {
-                    Ok((binding, created)) => {
-                        if created {
-                            inventory.record_inline_export(kind);
+            let binding = if let Some(binding) =
+                inventory.live_archive_binding(segment.generation, segment.file_index)
+            {
+                Ok(binding)
+            } else {
+                match inventory.live_segment_writable(epoch, &segment) {
+                    Ok(writable) => match NodeInventory::publish_permanent_segment(
+                        &mut inventory,
+                        target,
+                        &segment,
+                        !writable,
+                    ) {
+                        Ok((binding, created)) => {
+                            if created {
+                                inventory.record_inline_export(kind);
+                            }
+                            Ok(binding)
                         }
-                        Ok(binding)
-                    }
+                        Err(error) => Err(error),
+                    },
                     Err(error) => Err(error),
-                },
-                Err(error) => Err(error),
+                }
             };
             match binding {
                 Ok(binding) => locations.push((segment, binding, offset, len)),

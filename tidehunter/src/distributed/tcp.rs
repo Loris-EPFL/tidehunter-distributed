@@ -60,18 +60,21 @@ pub(crate) use live_client::leased_tests;
 pub(crate) use live_client::{LeasedMembers, LeasedSubmit, LiveGroupBudget};
 pub use live_client::{LeasedSync, LiveClientConfig, LiveInitiatorIdentity};
 pub(crate) use reactor::HostClient;
+pub(crate) mod live_archive;
 mod live_control;
 pub(super) mod live_read;
 mod live_recovery;
 pub(crate) use live_recovery::RecoveryControl;
 mod relocation_scan;
 pub use diagnostics::{ConnectionProfile, PollingProfile, SocketProfile, WorkProfile};
+#[cfg(test)]
+pub(crate) use live_control::ClientLiveArchive;
 pub use live_control::{LiveRecoveryEntry, LiveRecoveryPage};
 mod live_wire;
 
 pub use live_wire::{
-    AdoptProfile, LeaseProfile, LiveAdopted, LiveExportInfo, LiveLeased, LiveRecordLocation,
-    LiveRecordLocations,
+    AdoptProfile, FencePrepareReport, LeaseProfile, LiveAdopted, LiveExportInfo, LiveLeased,
+    LiveRecordLocation, LiveRecordLocations,
 };
 #[cfg(test)]
 mod connection_tests;
@@ -1550,7 +1553,18 @@ impl StorageNode {
         *slot = Some(target);
         Ok(())
     }
-    /// Test access to the installed live target, taken through the gate.
+    /// Test access to the installed live bindings, taken through the gate.
+    #[cfg(test)]
+    pub(crate) fn live_binding_snapshot_for_test(
+        &self,
+    ) -> Vec<(
+        (u64, u64),
+        super::nvmeof::live_storage::LiveTargetBinding,
+        bool,
+    )> {
+        self.inventory.lock().live_binding_snapshot()
+    }
+
     #[cfg(test)]
     pub(crate) fn with_live_target<R>(
         &self,
@@ -1841,6 +1855,10 @@ pub struct Client {
     route: connect_shared::ReconnectRoute,
     live_config: Option<LiveClientConfig>,
     live_exports: Option<(u64, LiveExportInfo, u64)>,
+    live_archive: Option<live_control::ClientLiveArchive>,
+    /// The coordinator's archive open plan for this epoch, set from the fence
+    /// prepare reports before the read lanes start.
+    archive_plan: Option<live_archive::ArchiveOpenPlan>,
     /// Test-only: unit fixtures that fake the owner's permanent export have no
     /// live target to grant a real pin, so the permanent read path uses a
     /// synthetic token. Never set in production.

@@ -123,6 +123,7 @@ fn replay_live_wal_page_reads_frames_through_namespace_fixture() {
     client.set_live_pool(Arc::new(
         crate::distributed::nvmeof::live_pool::LiveControllerPool::new(registry, 8, 4).unwrap(),
     ));
+    open_archive(&mut client, 2);
     let page = client.replay_live_wal_page(2, 1, 0, 1, through).unwrap();
     assert_eq!(page.batches.len(), 3);
     for ((actual, receipt), (expected, expected_receipt)) in
@@ -237,6 +238,23 @@ impl PageSource {
     }
 }
 
+/// Open the archive snapshot for `authority` on a replay client. The owner
+/// builds the archive from owner-local state; the recovery page read resolves
+/// archived bindings through this snapshot.
+fn open_archive(client: &mut Client, authority: u64) {
+    let config = client.live_config.clone().expect("live config");
+    let plan = crate::distributed::tcp::live_archive::ArchiveOpenPlan {
+        geometry: crate::distributed::tcp::live_archive::archive_geometry(
+            config.queue_geometry,
+            config.archive_read_io_cap,
+        ),
+        archive_shards: 1,
+        write_geometry: config.queue_geometry,
+    };
+    client.set_archive_plan(plan);
+    client.open_live_archive(authority).expect("archive open");
+}
+
 /// The suspected wait, proved deterministically. A Fence owns the owner's
 /// single exclusive control slot through the existing `before_fence` pause. A
 /// replay page that the session already passed to the control owner then
@@ -254,6 +272,7 @@ fn replay_page_waits_behind_a_running_exclusive_control() {
     let mut fencer = source.client();
     let mut blocked = source.client();
     let mut released = source.client();
+    open_archive(&mut blocked, 2);
     let (entered_tx, entered_rx) = sync_channel(1);
     let (resume_tx, resume_rx) = sync_channel(1);
     *source.fixture.node.control_context.before_fence.lock() = Some(Box::new(move || {
@@ -297,6 +316,7 @@ fn replay_page_waits_behind_a_running_exclusive_control() {
         .expect("the fence thread panicked")
         .expect("the fence completes after release");
     released.reactor.control_cap = Some(WAIT_CAP);
+    open_archive(&mut released, 3);
     let page = released
         .replay_live_wal_page(3, 1, 0, 1, through)
         .expect("the released page completes");
@@ -325,6 +345,8 @@ fn replay_page_barrier_names_the_flush_barrier_timeout() {
     // that waits at the held barrier.
     let mut blocked = source.client();
     let mut released = source.client();
+    open_archive(&mut blocked, 2);
+    open_archive(&mut released, 2);
     let log = source.fixture.node.log_for_test(2);
     let (_, persist_resume) = log.pause_next_persist();
     // An append after the pause is armed keeps the serving log beyond its
@@ -399,6 +421,7 @@ fn replay_page_completes_while_a_stream_request_is_active() {
     // Status handshake is an exclusive control and waits for stream work.
     let mut prover = source.client();
     let mut page_reader = source.client();
+    open_archive(&mut page_reader, 2);
     let (stream_entered, stream_resume) = source.fixture.node.control.pause_next_stream_request();
     let through2 = source.through2;
     let proof = std::thread::spawn(move || prover.checkpoint_position(2, 2, through2));
@@ -639,6 +662,7 @@ fn a_shutdown_barrier_does_not_hold_the_queue_lock() {
 fn replay_page_stops_after_two_lost_controllers() {
     let source = PageSource::new(PARTITION_RETRY);
     let mut client = source.client();
+    open_archive(&mut client, 2);
     // Reach the real connect path, as on the kernel: the local-file cache hook
     // would install an entry and consume no connect attempt.
     client.live_write_local_fixture = false;
@@ -678,7 +702,7 @@ fn replay_page_reconnects_after_one_lost_controller() {
     use crate::distributed::nvmeof::NvmeofTransport;
     use crate::distributed::nvmeof::live_connect::LiveConnectTarget;
     use crate::distributed::nvmeof::live_namespace::LiveNamespaceAccess;
-    use crate::distributed::nvmeof::live_storage::{FILES_PER_SUBSYSTEM, wal_export_name};
+    use crate::distributed::nvmeof::live_storage::{archive_export_name, archive_shard_nqn};
     let source = PageSource::new(PARTITION_RECONNECT);
     let config = &source.fixture.config.partition;
     let wal = source
@@ -691,25 +715,31 @@ fn replay_page_reconnects_after_one_lost_controller() {
         "the epoch-1 WAL file exists: {}",
         wal.display()
     );
-    let name = wal_export_name(
-        FILES_PER_SUBSYSTEM,
+    let archive_name = archive_export_name(
         config.inventory.database,
         PARTITION_RECONNECT,
+        2,
+        0,
+        0,
         1,
         0,
     );
     let target = LiveConnectTarget {
-        nqn: name.nqn,
-        uuid: name.uuid,
-        nsid: name.nsid,
+        nqn: archive_shard_nqn(config.inventory.database, PARTITION_RECONNECT, 2, 0),
+        uuid: archive_name.uuid,
+        nsid: archive_name.nsid,
         bytes: config.wal_file_bytes,
         block_size: 4096,
         address: "127.0.0.1".into(),
         service: 4420,
         transport: NvmeofTransport::Tcp,
-        geometry: source.live_config.queue_geometry,
+        geometry: crate::distributed::tcp::live_archive::archive_geometry(
+            source.live_config.queue_geometry,
+            source.live_config.archive_read_io_cap,
+        ),
     };
     let mut client = source.client();
+    open_archive(&mut client, 2);
     client.live_write_local_fixture = false;
     source
         .pool
@@ -754,7 +784,7 @@ fn replay_retry_retires_the_failed_lease_that_reads_live_again() {
     use crate::distributed::nvmeof::NvmeofTransport;
     use crate::distributed::nvmeof::live_connect::LiveConnectTarget;
     use crate::distributed::nvmeof::live_namespace::LiveNamespaceAccess;
-    use crate::distributed::nvmeof::live_storage::{FILES_PER_SUBSYSTEM, wal_export_name};
+    use crate::distributed::nvmeof::live_storage::{archive_export_name, archive_shard_nqn};
     let source = PageSource::new(PARTITION_EVICT);
     let config = &source.fixture.config.partition;
     let wal = source
@@ -767,25 +797,25 @@ fn replay_retry_retires_the_failed_lease_that_reads_live_again() {
         "the epoch-1 WAL file exists: {}",
         wal.display()
     );
-    let name = wal_export_name(
-        FILES_PER_SUBSYSTEM,
-        config.inventory.database,
-        PARTITION_EVICT,
-        1,
-        0,
-    );
+    let archive_name =
+        archive_export_name(config.inventory.database, PARTITION_EVICT, 2, 0, 0, 1, 0);
+    let archive_nqn = archive_shard_nqn(config.inventory.database, PARTITION_EVICT, 2, 0);
     let page_target = LiveConnectTarget {
-        nqn: name.nqn.clone(),
-        uuid: name.uuid,
-        nsid: name.nsid,
+        nqn: archive_nqn.clone(),
+        uuid: archive_name.uuid,
+        nsid: archive_name.nsid,
         bytes: config.wal_file_bytes,
         block_size: 4096,
         address: "127.0.0.1".into(),
         service: 4420,
         transport: NvmeofTransport::Tcp,
-        geometry: source.live_config.queue_geometry,
+        geometry: crate::distributed::tcp::live_archive::archive_geometry(
+            source.live_config.queue_geometry,
+            source.live_config.archive_read_io_cap,
+        ),
     };
     let mut client = source.client();
+    open_archive(&mut client, 2);
     client.live_write_local_fixture = false;
     // The retry's fresh connection uses the real fixture file.
     source
@@ -808,7 +838,7 @@ fn replay_retry_retires_the_failed_lease_that_reads_live_again() {
         .unwrap();
     let seed = source
         .pool
-        .cached_lease(&name.nqn)
+        .cached_lease(&archive_nqn)
         .expect("the seed lease is cached");
     seed.force_controller_lost(true);
     // The read failed; before the retry, the liveness probe reads live again.
@@ -823,7 +853,7 @@ fn replay_retry_retires_the_failed_lease_that_reads_live_again() {
     assert_eq!(page.batches.len(), 3, "the page keeps every batch");
     let fresh = source
         .pool
-        .cached_lease(&name.nqn)
+        .cached_lease(&archive_nqn)
         .expect("the retry caches its fresh lease");
     assert!(
         !Arc::ptr_eq(&fresh, &seed),
@@ -840,6 +870,7 @@ fn replay_retry_retires_the_failed_lease_that_reads_live_again() {
 fn replay_page_controlled_uses_one_shared_deadline_and_cancellation() {
     let source = PageSource::new(PARTITION_CONTROL);
     let mut client = source.client();
+    open_archive(&mut client, 2);
     let control = crate::distributed::tcp::RecoveryControl::new(Duration::from_millis(100));
     let first = control.deadline();
     std::thread::sleep(Duration::from_millis(5));

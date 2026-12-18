@@ -294,6 +294,28 @@ impl NodeInventory {
         Ok(ready)
     }
 
+    /// The read-only binding of an archived file, installed in `live_bindings`
+    /// by `open_live_archive`. Returns `None` for a file outside the immutable
+    /// archive snapshot so the caller publishes a current-generation export.
+    pub(in crate::distributed::tcp) fn live_archive_binding(
+        &self,
+        generation: u64,
+        file_index: u64,
+    ) -> Option<crate::distributed::nvmeof::live_storage::LiveTargetBinding> {
+        let archive = self.live_archive.as_ref()?;
+        let key = (generation, file_index);
+        if archive
+            .entries
+            .binary_search_by_key(&key, |entry| (entry.generation, entry.file_index))
+            .is_err()
+        {
+            return None;
+        }
+        self.live_bindings
+            .get(&key)
+            .map(|(_, binding, _)| binding.clone())
+    }
+
     /// Bounded page of the immutable archive snapshot. Tombstones are applied
     /// by later retirement status overlays; this PR2 page is the open snapshot.
     pub(in crate::distributed::tcp) fn live_archive_page(

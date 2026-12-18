@@ -1154,6 +1154,16 @@ impl LiveControllerPool {
         self.acquire_inner(target, host_nqn, host_id, access, adoption, deadline, None)
     }
 
+    /// The initiator device budget for `transport`, or `None` when the
+    /// transport has no MR/QP limit (TCP). The archive open uses the same
+    /// budget and accounting as the live controller pool.
+    pub(crate) fn resource_budget(
+        &self,
+        transport: NvmeofTransport,
+    ) -> io::Result<Option<ControllerResourceBudget>> {
+        self.resolve_resource_budget(transport)
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn resolve_resource_budget(
         &self,

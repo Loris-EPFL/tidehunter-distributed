@@ -248,8 +248,8 @@ dynamic shard or queue headroom.
 
 ```text
 archive geometry = { io_a, poll_a, queue_size qs_a }
-poll_a in {0,1}; 1 <= io_a <= min(16, configured_archive_read_io_cap);
-16 <= qs_a <= 128; configured polled rows keep their poll queue
+io_a = min(io_read, configured_archive_read_io_cap) (cap can only lower);
+poll_a = poll_read; qs_a = qs_read;
 ```
 
 The device MR/QP budget is the only hard, fail-fast gate. CPU count is a soft
@@ -302,25 +302,26 @@ sum_owners (C_current_owner + 1) * C_qp_init(io_w,poll_w)
 
 ### Archive `io_a` selection and reconnect reserve
 
-Choose the **smallest** `io_a` in
-`1..=min(16, configured_archive_read_io_cap)` that passes the measured
-c128-c256 per-owner read sweep. As a starting justification, c256 across five
-owners is about 51 in-flight reads per owner; one queue has `qs_a` entries
-(e.g. 128), which covers about 51 at `io_a = 1`. The sweep measures whether
-`io_a = 1` meets the target and increments by one until it does, capped at 16.
-Do not fill the MR budget by choosing a larger `io_a`. If the smallest
-sweep-passing geometry does not fit the inequalities above with the
-extra-current and reconnect reserves, the open fails fast with typed
-`ControllerBudgetExhausted` before archive configfs creation. If the sweep
-needs more queues than the soft CPU preference, raise `io_a` within MR/QP
-rather than failing on CPU.
+The archive controller uses the same I/O and poll queue counts and queue size
+as the base per-generation read controller: `io_a = io_read`,
+`poll_a = poll_read`, `qs_a = qs_read`. The base read geometry's `io_queues`
+is already capped at 16 by `LiveQueueGeometry::validate`. A configured
+`archive_read_io_cap` can only lower `io_a`:
+`io_a = min(io_read, configured_archive_read_io_cap)` (a cap below 1 is
+clamped to 1). CPU queue count remains a soft preference.
 
-`ShardMeta.geometry` stores the selected uniform archive geometry; archive
-read, connect, polled and route-evidence paths use that geometry. Current
-generation paths use today's write geometry. The reconnect reserve ensures a
-lost archive controller can be reconnected before the dead controller's kernel
-MR/QP resources are reclaimed, without a typed budget error or kernel memory
-allocation failure.
+The RDMA budget gate reduces `io_a` only when the base geometry does not fit
+the inequalities above with the extra-current and reconnect reserves. It
+tries `io_a = io_read, io_read - 1, ..., 1` and selects the first geometry
+that fits; if even `io_a = 1` does not fit, the open fails fast with typed
+`ControllerBudgetExhausted` before archive configfs creation. The chosen
+geometry is recorded in the open report
+(`LiveArchiveReady.archive_shards[].geometry`) and in `ShardMeta.geometry`;
+archive read, connect, polled and route-evidence paths use that geometry.
+Current generation paths use today's write geometry. The reconnect reserve
+ensures a lost archive controller can be reconnected before the dead
+controller's kernel MR/QP resources are reclaimed, without a typed budget
+error or kernel memory allocation failure.
 
 ### Worked example: 5 owners, 16 CPUs, irdma 16383/2044
 
@@ -328,39 +329,36 @@ Assumptions: five owners, 16 CPUs; each owner has one current controller at
 write geometry `io_w=4, qs_w=128, poll_w=0` (polled variant `poll_w=1`); one
 extra current shard per owner is reserved at write geometry; 1,024 archived
 live files per owner give `A_owner=1`, `A_total=5`; the reconnect reserve is
-one largest-geometry controller; archive `io_a=1` is the smallest
-sweep-passing geometry (~51 in-flight reads/owner covered by queue depth 128;
-raise minimally if the sweep requires, cap 16); polled archive keeps its poll
+one largest-geometry controller; the archive geometry matches the base read
+geometry (`io_a=4`, `poll_a=poll_w`, `qs_a=128`) when the budget allows, and
+the budget gate reduces `io_a` only when needed; polled archive keeps its poll
 queue; irdma limits are `max_mr=16383`, `max_qp=2044`, with `R_mr=0`,
 `R_qp=1` leaving 2043 usable QPs.
 
 * **Poll 0:** current five controllers: per `(4+0+1)*128=640` MR, 5 QP; total
   3200 MR, 25 QP, 25 connected queues (20 I/O + 5 admin). Extra current
-  reserve at write geometry: 3200 MR, 25 QP. Archive `io_a=1`: per
-  `(1+0+1)*128=256` MR, 2 QP; five controllers total 1280 MR, 10 QP, 10
-  connected queues (5 I/O + 5 admin). Reconnect reserve (largest write
-  `4/0/128`): 640 MR, 5 QP. **Totals: 8320 MR <= 16383 (8063 spare), 65 QP
-  <= 2043 (1978 spare)**; 10 connected controllers; **35 connected queues**
-  (25 I/O + 10 admin, 0 poll) versus 16 CPUs. CPUs are a soft preference, so
-  35 queues is allowed.
+  reserve at write geometry: 3200 MR, 25 QP. Archive `io_a=4`: per
+  `(4+0+1)*128=640` MR, 5 QP; five controllers total 3200 MR, 25 QP, 25
+  connected queues (20 I/O + 5 admin). Reconnect reserve (largest write
+  `4/0/128`): 640 MR, 5 QP. **Totals: 10240 MR <= 16383 (6143 spare), 80 QP
+  <= 2043 (1963 spare)**; 10 connected controllers; **50 connected queues**
+  (40 I/O + 10 admin, 0 poll) versus 16 CPUs. CPUs are a soft preference, so
+  50 queues is allowed.
 * **Poll 1:** current five: per `(4+1+1)*128=768` MR, 6 QP; total 3840 MR, 30
   QP, 30 connected queues (20 I/O + 5 poll + 5 admin). Extra current reserve:
-  3840 MR, 30 QP. Archive `io_a=1, poll=1`: per `(1+1+1)*128=384` MR, 3 QP;
-  five controllers total 1920 MR, 15 QP, 15 connected queues (5 I/O + 5 poll
+  3840 MR, 30 QP. Archive `io_a=4, poll=1`: per `(4+1+1)*128=768` MR, 6 QP;
+  five controllers total 3840 MR, 30 QP, 30 connected queues (20 I/O + 5 poll
   + 5 admin). Reconnect reserve (largest write `4/1/128`): 768 MR, 6 QP.
-  **Totals: 10368 MR <= 16383 (6015 spare), 81 QP <= 2043 (1962 spare)**;
-  10 connected controllers; **45 connected queues** (25 I/O + 10 poll + 10
+  **Totals: 12288 MR <= 16383 (4095 spare), 96 QP <= 2043 (1947 spare)**;
+  10 connected controllers; **60 connected queues** (40 I/O + 10 poll + 10
   admin). Ten poll queues are kept, and poll placement is verified in
   qualification; total queues above 16 CPUs is allowed.
-* With `qs=32`, the per-controller maximum of 16 I/O queues fits far below
-  both MR/QP limits in both poll modes. If the sweep needs `io_a=k>1` at
-  `qs=128`, recompute with the smallest `k`; the inequalities with current,
-  extra-current and reconnect reserves allow up to `k=11` poll0 and `k=9`
-  poll1 (for `k>4` the archive controller is the largest geometry, so the
-  reconnect reserve grows with it; `k=12` poll0 needs 16384 MR > 16383). If
-  the sweep demands more than fits, open fails fast typed instead of filling
-  MR. A kill-one-archive-controller-under-load test verifies reconnect for
-  both poll0 and poll1 with no typed budget error and no kernel `ENOMEM`.
+* Under a tight budget, the gate reduces `io_a` only as needed. For poll 0,
+  `io_a=3` uses 9600 MR and 75 QP; `io_a=2` uses 8960 MR and 70 QP;
+  `io_a=1` uses 8320 MR and 65 QP. If even `io_a=1` does not fit, the open
+  fails fast typed instead of filling MR. A kill-one-archive-controller-under-load
+  test verifies reconnect for both poll0 and poll1 with no typed budget error
+  and no kernel `ENOMEM`.
 
 ## 5. Archive retirement, status, and detach
 

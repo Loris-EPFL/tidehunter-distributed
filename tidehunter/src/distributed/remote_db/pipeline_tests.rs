@@ -60,6 +60,7 @@ pub(super) fn live_config(tier: DurabilityTier) -> LiveClientConfig {
         polled_writes: false,
         inline_reads: true,
         queue_geometry: Default::default(),
+        archive_read_io_cap: None,
     }
 }
 
@@ -205,6 +206,8 @@ pub(super) struct Fixture {
     pub(super) startups: Vec<(NodeConfig, TlsFiles, TcpListener)>,
     pub(super) host_configs: Vec<OwnerHostConfig>,
     pub(super) temp: tempdir::TempDir,
+    pub(super) limits: TcpLimits,
+    pub(super) pool_budget: Option<crate::distributed::nvmeof::live_pool::ControllerResourceBudget>,
 }
 
 impl Fixture {
@@ -295,6 +298,52 @@ impl Fixture {
         configure: impl FnOnce(&mut RemoteDatabaseConfig),
         configure_node: impl Fn(&mut NodeConfig),
     ) -> Self {
+        Self::new_with_root_and_limits(
+            temp,
+            owner_count,
+            max_batches,
+            shape,
+            group_max_batches,
+            configure,
+            configure_node,
+            owner_limits(),
+        )
+    }
+
+    /// A fixture whose owner servers negotiate `limits` (for example a small
+    /// `max_frame_bytes` to force archive map paging).
+    pub(super) fn new_with_limits(
+        owner_count: usize,
+        max_batches: usize,
+        shape: KeyShape,
+        group_max_batches: u32,
+        configure: impl FnOnce(&mut RemoteDatabaseConfig),
+        configure_node: impl Fn(&mut NodeConfig),
+        limits: TcpLimits,
+    ) -> Self {
+        Self::new_with_root_and_limits(
+            tempdir::TempDir::new("remote-pipeline-mtls").unwrap(),
+            owner_count,
+            max_batches,
+            shape,
+            group_max_batches,
+            configure,
+            configure_node,
+            limits,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn new_with_root_and_limits(
+        temp: tempdir::TempDir,
+        owner_count: usize,
+        max_batches: usize,
+        shape: KeyShape,
+        group_max_batches: u32,
+        configure: impl FnOnce(&mut RemoteDatabaseConfig),
+        configure_node: impl Fn(&mut NodeConfig),
+        limits: TcpLimits,
+    ) -> Self {
         assert!((1..=16).contains(&owner_count));
         let tier = DurabilityTier::Native;
         let certs = shared_tls::certificates(&temp.path().join("tls"), owner_count).unwrap();
@@ -352,7 +401,7 @@ impl Fixture {
             let serving = Arc::clone(&host);
             let stop = Arc::clone(&shutdown);
             servers.push(thread::spawn(move || {
-                serving.serve(listener, tls, owner_limits(), stop)
+                serving.serve(listener, tls, limits, stop)
             }));
             hosts.push(host);
             host_configs.push(host_config);
@@ -385,7 +434,33 @@ impl Fixture {
             startups,
             host_configs,
             temp,
+            limits,
+            pool_budget: None,
         }
+    }
+
+    /// A fixture whose coordinator pool uses an injected initiator device
+    /// budget, so a test can exercise the archive budget gate before connect.
+    pub(super) fn new_with_budget(
+        owner_count: usize,
+        max_batches: usize,
+        shape: KeyShape,
+        group_max_batches: u32,
+        configure: impl FnOnce(&mut RemoteDatabaseConfig),
+        configure_node: impl Fn(&mut NodeConfig),
+        budget: crate::distributed::nvmeof::live_pool::ControllerResourceBudget,
+    ) -> Self {
+        let mut fixture = Self::new_with_root(
+            tempdir::TempDir::new("remote-pipeline-mtls").unwrap(),
+            owner_count,
+            max_batches,
+            shape,
+            group_max_batches,
+            configure,
+            configure_node,
+        );
+        fixture.pool_budget = Some(budget);
+        fixture
     }
 
     pub(super) fn authority(&self) -> PathBuf {
@@ -411,6 +486,7 @@ impl Fixture {
     pub(super) fn restart_owners(&mut self) -> Result<(), TcpError> {
         self.shutdown.store(false, Ordering::Release);
         let database = self.config.storage.database;
+        let limits = self.limits;
         for (host_config, (_, tls, listener)) in self.host_configs.iter().zip(&self.startups) {
             let host = open_live_fixture_host(host_config.clone())?;
             let node = host.database(&database).ok_or_else(|| {
@@ -427,7 +503,7 @@ impl Fixture {
             let listener = listener.try_clone()?;
             let stop = self.shutdown.clone();
             self.servers.push(thread::spawn(move || {
-                serving.serve(listener, tls, owner_limits(), stop)
+                serving.serve(listener, tls, limits, stop)
             }));
             self.hosts.push(host);
             self.nodes.push(node);
@@ -445,11 +521,16 @@ impl Fixture {
         &self,
         config: RemoteDatabaseConfig,
     ) -> Result<RemoteDatabase, LocalDbError> {
-        RemoteDatabase::open_local_live_fixture(
-            &self.temp.path().join("authority"),
-            &self.shape,
-            config,
-        )
+        let path = self.temp.path().join("authority");
+        match self.pool_budget {
+            Some(budget) => RemoteDatabase::open_local_live_fixture_with_budget(
+                &path,
+                &self.shape,
+                config,
+                budget,
+            ),
+            None => RemoteDatabase::open_local_live_fixture(&path, &self.shape, config),
+        }
     }
 
     pub(super) fn operation(&self, partition: u32, seed: u64) -> [u8; 16] {

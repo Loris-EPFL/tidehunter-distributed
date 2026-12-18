@@ -8,8 +8,11 @@ use super::*;
 use crate::distributed::nvmeof::NvmeofTransport;
 use crate::distributed::nvmeof::live_connect::{LiveConnectTarget, LiveConnectionRegistry};
 use crate::distributed::nvmeof::live_pool::LiveControllerPool;
-use crate::distributed::nvmeof::live_storage::{FILES_PER_SUBSYSTEM, wal_export_name};
-use crate::distributed::tcp::LiveExportInfo;
+use crate::distributed::nvmeof::live_storage::{
+    FILES_PER_SUBSYSTEM, archive_export_name, archive_shard_nqn, wal_export_name,
+};
+use crate::distributed::tcp::live_wire::{ArchiveShardState, LiveArchiveEntry, LiveArchiveShard};
+use crate::distributed::tcp::{ClientLiveArchive, LiveExportInfo};
 use std::io::ErrorKind;
 use std::sync::Arc;
 
@@ -394,6 +397,173 @@ fn a_lost_controller_read_reconnects_and_returns_the_same_member() {
         "the retry evicted the dead controller before it reopened"
     );
     // The shutdown contract requires every externally held lease released.
+    drop(cached);
+    drop(reopened);
+    lane.cache.close(&mut lane.client).unwrap();
+    lane.client.live_pool = None;
+    pool.shutdown(Instant::now() + Duration::from_secs(1))
+        .unwrap();
+}
+
+/// A read whose archive shard controller was verifiably deleted reconnects the
+/// same archive NQN through the pool and returns the same member bytes.
+#[test]
+fn a_lost_archive_controller_read_reconnects_the_same_archive_nqn() {
+    let mut lane = subsystem_lane();
+    lane.cache.grants.clear();
+    let config = lane
+        .client
+        .live_config
+        .as_ref()
+        .expect("the lane client is configured");
+    let database = lane.client.expected.inventory.database;
+    let partition = lane.client.expected.partition;
+    let archive_epoch = 1;
+    let shard = 0;
+    let archived_generation = 0;
+    let archived_file = 0;
+    let archive_nqn = archive_shard_nqn(database, partition, archive_epoch, shard);
+    let name = archive_export_name(
+        database,
+        partition,
+        archive_epoch,
+        shard,
+        0,
+        archived_generation,
+        archived_file,
+    );
+    let target = LiveConnectTarget {
+        nqn: archive_nqn.clone(),
+        uuid: name.uuid,
+        nsid: name.nsid,
+        bytes: 8192,
+        block_size: 4096,
+        address: "127.0.0.1".into(),
+        service: 4420,
+        transport: NvmeofTransport::Tcp,
+        geometry: config.queue_geometry,
+    };
+    let registry = LiveConnectionRegistry::open(
+        &lane._dir.path().join("registry"),
+        crate::distributed::nvmeof::live_connect::RegistryMode::Retire,
+    )
+    .unwrap();
+    let pool = Arc::new(LiveControllerPool::new(registry, 8, 4).unwrap());
+    let path = lane._dir.path().join("wal-0");
+    pool.cache_local_shared_namespace(&target, &config.host_nqn, config.host_id, &path)
+        .unwrap();
+    pool.register_local_target(
+        &target,
+        crate::distributed::nvmeof::live_namespace::LiveNamespaceAccess::ReadShared,
+        path,
+    )
+    .unwrap();
+    lane.client.live_pool = Some(pool.clone());
+    let shard_info = LiveArchiveShard {
+        shard,
+        nqn: archive_nqn.clone(),
+        address: target.address.clone(),
+        service: target.service,
+        transport: target.transport,
+        geometry: target.geometry,
+        allocated_namespaces: 1,
+        live_namespaces: 1,
+        state: ArchiveShardState::Active,
+    };
+    let entry = LiveArchiveEntry {
+        generation: archived_generation,
+        file_index: archived_file,
+        shard,
+        archive_nqn: archive_nqn.clone(),
+        nsid: name.nsid,
+        uuid: name.uuid,
+        bytes: 8192,
+        readonly: true,
+    };
+    lane.client
+        .set_live_archive_for_test(ClientLiveArchive::for_test(
+            archive_epoch,
+            [(shard, shard_info)].into_iter().collect(),
+            [((archived_generation, archived_file), entry)]
+                .into_iter()
+                .collect(),
+        ));
+    let mut a = lane.a;
+    a.batch.epoch = archived_generation;
+    a.address.segment_generation = archived_generation;
+    let frame = member_frame(&lane.first, &a);
+    lane.submit(vec![a]);
+    assert_eq!(
+        lane.collect(1)[0]
+            .result
+            .as_ref()
+            .expect("the first read serves from the archive controller"),
+        &vec![frame.clone()],
+        "the archive controller serves the member"
+    );
+    let index = lane
+        .cache
+        .find_grant(&a)
+        .expect("the first read cached its archive grant");
+    let cached = pool
+        .cached_lease(&archive_nqn)
+        .expect("the read cached the archive controller");
+    let resumes_before = lane.metrics.snapshot().counts.read_controller_resumes;
+    let attempts_before = pool.connect_attempts();
+    cached.force_controller_lost(true);
+    lane.cache.grants[index].controller_lost = Some(true);
+    let flight = lane.cache.next_flight;
+    lane.cache
+        .ring
+        .as_mut()
+        .unwrap()
+        .override_read_eio_exhausted(flight);
+    lane.submit(vec![a]);
+    let done = lane.collect(1);
+    assert_eq!(
+        done[0]
+            .result
+            .as_ref()
+            .expect("the lost archive controller is resumed"),
+        &vec![frame],
+        "the retry returns the identical member bytes"
+    );
+    assert!(
+        lane.cache.failed_subsystems.is_empty(),
+        "a lost archive controller must not quarantine the subsystem"
+    );
+    let reopened = pool
+        .cached_lease(&archive_nqn)
+        .expect("the retry reconnected the same archive NQN");
+    assert!(
+        !Arc::ptr_eq(&cached, &reopened),
+        "the retry evicted the dead archive controller before it reopened"
+    );
+    assert_eq!(
+        reopened.binding().nqn,
+        archive_nqn,
+        "the reconnect keeps the archive shard NQN"
+    );
+    assert_eq!(
+        lane.metrics.snapshot().counts.read_controller_resumes,
+        resumes_before + 1,
+        "one controller resume is counted"
+    );
+    assert_eq!(
+        pool.connect_attempts(),
+        attempts_before + 1,
+        "the reconnect attempts exactly one connect"
+    );
+    assert_eq!(
+        pool.connect_losses_remaining(),
+        0,
+        "no lost-connect budget is consumed"
+    );
+    assert_eq!(
+        pool.lost_connect_injections(),
+        0,
+        "no lost-connect injection is consumed"
+    );
     drop(cached);
     drop(reopened);
     lane.cache.close(&mut lane.client).unwrap();

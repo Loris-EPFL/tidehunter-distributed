@@ -2853,6 +2853,22 @@ pub(crate) struct ReadService {
     test_inline_reads: std::sync::atomic::AtomicU8,
 }
 impl ReadService {
+    #[cfg(test)]
+    pub(crate) fn live_pool_for_test(
+        &self,
+    ) -> Option<Arc<super::super::nvmeof::live_pool::LiveControllerPool>> {
+        self.state.live_pool.lock().clone()
+    }
+    #[cfg(test)]
+    pub(crate) fn live_archive_for_test(
+        &self,
+        epoch: u64,
+    ) -> Option<crate::distributed::tcp::ClientLiveArchive> {
+        let lanes = self.lanes.first()?.read();
+        let lane = lanes.first()?;
+        let client = lane.client.lock();
+        client.live_archive(epoch).cloned()
+    }
     #[cfg(not(test))]
     fn max_bytes(&self) -> usize {
         self.max_bytes
@@ -3423,7 +3439,18 @@ impl ReadService {
                     );
                     return Err(transport_error(error));
                 }
-                live_lane::prefetch_live_exports(&lane, epoch, service.state.as_ref());
+                if let Err(error) =
+                    live_lane::prefetch_live_exports(&lane, epoch, service.state.as_ref())
+                {
+                    super::record_first_failure(
+                        &service.state.first_failure,
+                        None,
+                        None,
+                        "live_archive_open",
+                        &error,
+                    );
+                    return Err(transport_error(error));
+                }
                 lanes.push(lane);
             }
             // At most owners * (owner_flight_slots + 1) fixed reactor slots.
