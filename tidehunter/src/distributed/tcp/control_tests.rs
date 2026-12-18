@@ -3315,6 +3315,56 @@ fn open_live_archive_is_single_barrier_and_disables_old_subsystems() {
     live_fencing::shutdown(&node, 2);
 }
 
+#[test]
+fn consecutive_archive_opens_replace_previous_archive() {
+    let temp = tempdir::TempDir::new("archive-consecutive-opens").unwrap();
+    let (_, node) = live_fencing::open_live(temp.path(), DurabilityTier::Native);
+    let Response::LiveLeased(_) =
+        live_fencing::extent_exchange(&node, Request::LeaseLiveExtent { epoch: 1 })
+    else {
+        panic!("expected live lease");
+    };
+    let geometry = crate::distributed::nvmeof::LiveQueueGeometry::default();
+    let mut previous_archive: Option<String> = None;
+    for epoch in 2..=4u64 {
+        assert!(matches!(
+            live_fencing::extent_exchange(&node, Request::Fence { epoch }),
+            Response::Status(_)
+        ));
+        node.stop_file_preparers_for_test();
+        let Response::LiveArchiveReady(ready) = live_fencing::extent_exchange(
+            &node,
+            Request::OpenLiveArchive {
+                epoch,
+                geometry,
+                archive_shards: 1,
+                write_geometry: geometry,
+            },
+        ) else {
+            panic!("expected archive ready at epoch {epoch}");
+        };
+        assert_eq!(ready.epoch, epoch);
+        assert!(!ready.archive_shards.is_empty());
+        let archive_nqn = ready.archive_shards[0].nqn.clone();
+        assert!(archive_nqn.contains("sub-arch-"));
+        if let Some(old) = &previous_archive {
+            assert!(
+                !temp.path().join("configfs/subsystems").join(old).exists(),
+                "epoch {epoch}: previous archive subsystem must be removed"
+            );
+        }
+        assert!(
+            temp.path()
+                .join("configfs/subsystems")
+                .join(&archive_nqn)
+                .exists(),
+            "epoch {epoch}: new archive subsystem must exist"
+        );
+        previous_archive = Some(archive_nqn);
+    }
+    live_fencing::shutdown(&node, 4);
+}
+
 fn archive_exchange_error(node: &StorageNode, request: Request) -> TcpError {
     let (completed, completions) = mpsc::sync_channel(1);
     assert!(command(node, 1, request, 4096, &completed).is_ok());
