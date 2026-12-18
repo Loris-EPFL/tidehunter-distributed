@@ -9,10 +9,19 @@ use crate::distributed::nvmeof::live_storage::{
 };
 use crate::distributed::nvmeof::target_accounting::ControllerBudgetExhausted;
 use crate::distributed::tcp::live_wire::{
-    ArchiveShardState, LiveArchiveEntry, LiveArchiveMapPage, LiveArchiveReady, LiveArchiveShard,
+    ArchiveRetiredEntry, ArchiveShardState, LiveArchiveEntry, LiveArchiveMapPage, LiveArchiveReady,
+    LiveArchiveShard,
 };
 use bincode::Options;
+use std::collections::BTreeMap;
 use std::os::unix::fs::MetadataExt;
+
+/// One accepted archive retirement request whose durable root is installed.
+#[derive(Clone)]
+pub(super) struct PendingArchiveRetirement {
+    pub(super) victims: Vec<(u64, u64)>,
+    pub(super) durable_victims: Vec<(u64, u64)>,
+}
 
 #[derive(Clone)]
 pub(super) struct LiveArchiveState {
@@ -20,6 +29,9 @@ pub(super) struct LiveArchiveState {
     pub(super) map_revision: u64,
     pub(super) shards: Vec<LiveArchiveShard>,
     pub(super) entries: Vec<LiveArchiveEntry>,
+    pub(super) status_revision: u64,
+    pub(super) retired: BTreeMap<(u64, u64), (ArchiveRetiredEntry, u64)>,
+    pub(super) pending: BTreeMap<u64, PendingArchiveRetirement>,
 }
 
 impl LiveArchiveState {
@@ -273,6 +285,9 @@ impl NodeInventory {
             map_revision: 1,
             shards,
             entries,
+            status_revision: 0,
+            retired: BTreeMap::new(),
+            pending: BTreeMap::new(),
         };
         let ready = state.ready();
         inventory.live_archive = Some(state);

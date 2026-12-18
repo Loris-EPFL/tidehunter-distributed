@@ -10,6 +10,7 @@ use super::super::durability::DurabilityConfig;
 use super::super::durability::DurabilityTier;
 use super::super::durability::frontier::{Frontier, Syncer, flush_all};
 use super::super::storage::LogDurableProgress;
+use super::archive_retirement_wait;
 use super::durable_progress::{self, HubSender, PollIdentity, Wake};
 use super::reactor::reply::request_kind_name;
 use super::*;
@@ -253,6 +254,9 @@ struct Shared {
     preparers: Mutex<Vec<PreparerSlot>>,
     // Parked durable-progress polls. Log syncers notify it after each sync.
     progress: HubSender,
+    // Parked archive-retirement status waits. Retirement handlers notify it
+    // after each status revision change.
+    archive_retirement_wait: archive_retirement_wait::HubSender,
     // Test-only cap of a poll's wait (ms), default `DURABLE_PROGRESS_MAX_WAIT`.
     // A long cap lets a test tell a wake from a deadline reply without a clock.
     #[cfg(test)]
@@ -607,10 +611,12 @@ pub(super) struct ControlOwner {
     // Declared last: drops after `Drop::drop` joined the workers, then answers every
     // parked poll and joins the hub thread.
     _progress: durable_progress::Hub,
+    _archive_retirement_wait: archive_retirement_wait::Hub,
 }
 impl ControlOwner {
     pub(super) fn start(context: Arc<ControlContext>) -> Result<Self, TcpError> {
         let progress = durable_progress::Hub::start()?;
+        let archive_retirement_wait = archive_retirement_wait::Hub::start()?;
         let (flush, receiver) = mpsc::sync_channel(FLUSH_QUEUE);
         let shared = Arc::new(Shared {
             queue: Mutex::new(Queue {
@@ -630,6 +636,7 @@ impl ControlOwner {
             context,
             flush,
             progress: progress.sender(),
+            archive_retirement_wait: archive_retirement_wait.sender(),
             #[cfg(test)]
             progress_cap_ms: std::sync::atomic::AtomicU64::new(
                 super::DURABLE_PROGRESS_MAX_WAIT.as_millis() as u64,
@@ -725,6 +732,7 @@ impl ControlOwner {
             flush_thread: Some(flush_thread),
             lease_thread: Some(lease_thread),
             _progress: progress,
+            _archive_retirement_wait: archive_retirement_wait,
         })
     }
 
@@ -1031,6 +1039,7 @@ pub(super) fn is_stream_request(request: &Request) -> bool {
         request,
         Request::CheckpointPosition { .. }
             | Request::DurableProgress { .. }
+            | Request::WaitLiveArchiveRetirementStatus { .. }
             | Request::LeaseLiveExtent { .. }
             | Request::PreleaseLiveExtent { .. }
             | Request::AdoptLiveExtent { .. }
@@ -1559,6 +1568,82 @@ fn run(shared: &Shared) {
                 }
                 continue;
             }
+            Request::WaitLiveArchiveRetirementStatus {
+                epoch,
+                include_carryover,
+                after_status_revision,
+                after_retired,
+                limit,
+                wait_after_revision,
+                max_wait_ms,
+            } => {
+                let reply = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    let inventory = shared.context.inventory.lock();
+                    inventory.live_archive_retirement_status(
+                        epoch,
+                        include_carryover,
+                        after_status_revision,
+                        after_retired,
+                        limit,
+                        limits.max_frame_bytes,
+                    )
+                }))
+                .unwrap_or_else(|_| {
+                    shared.context.poison_readers();
+                    Err(TcpError::new(
+                        "archive retirement status wait panicked; outcome unknown; reopen authority",
+                    ))
+                });
+                match reply {
+                    Ok(reply) if reply.status_revision > wait_after_revision => complete(
+                        shared,
+                        id,
+                        charge,
+                        completed,
+                        Ok(Response::LiveArchiveRetirementStatus(reply)),
+                        profile,
+                        measured,
+                        began,
+                        diag,
+                    ),
+                    Ok(_) => {
+                        let deadline =
+                            Instant::now() + archive_retirement_wait::capped_wait(max_wait_ms);
+                        release(shared, charge);
+                        shared.archive_retirement_wait.park(Box::new(
+                            archive_retirement_wait::Waiter {
+                                id,
+                                completed,
+                                profile,
+                                measured,
+                                began,
+                                context: shared.context.clone(),
+                                epoch,
+                                include_carryover,
+                                after_status_revision,
+                                after_retired,
+                                limit,
+                                wait_after_revision,
+                                frame_limit: limits.max_frame_bytes,
+                                deadline,
+                                progress,
+                            },
+                        ));
+                    }
+                    Err(error) => complete(
+                        shared,
+                        id,
+                        charge,
+                        completed,
+                        Err(error),
+                        profile,
+                        measured,
+                        began,
+                        diag,
+                    ),
+                }
+                continue;
+            }
             request => request,
         };
 
@@ -1585,6 +1670,7 @@ fn run(shared: &Shared) {
             | Request::OpenLiveExports { .. }
             | Request::OpenLiveArchive { .. }
             | Request::LiveArchiveMapPage { .. }
+            | Request::LiveArchiveRetirementStatus { .. }
             | Request::ReleaseLiveEpochPin { .. }
             | Request::Status { .. } => true,
             request => is_maintenance_request(request),
@@ -1704,6 +1790,14 @@ fn run(shared: &Shared) {
             Request::Fence { epoch } => Some(*epoch),
             _ => None,
         };
+        let retirement_status_changed = matches!(
+            &request,
+            Request::RetireArchiveFiles { .. }
+                | Request::AckArchiveRetirement { .. }
+                | Request::DeleteArchiveShard { .. }
+                | Request::OpenLiveArchive { .. }
+                | Request::Fence { .. }
+        );
         let response = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             shared.context.handle_profiled_draining(
                 session,
@@ -1723,6 +1817,9 @@ fn run(shared: &Shared) {
             // The epoch is live and its first lease will come soon: prepare its
             // first file while the coordinator replays and loads its index.
             shared.prepare_fenced_epoch(epoch);
+        }
+        if retirement_status_changed {
+            shared.archive_retirement_wait.changed();
         }
         if measured {
             profile.control_execution_ns =
@@ -2390,6 +2487,78 @@ impl ControlContext {
                 )?;
                 Ok(Response::LiveArchiveMap(page))
             }
+            Request::RetireArchiveFiles {
+                epoch,
+                request_id,
+                victims,
+                proofs,
+            } => {
+                let _gate = self.live_control_gate.lock();
+                let _lifecycle = self.lifecycle.lock();
+                let mut inventory = self.inventory.lock();
+                let accepted = NodeInventory::retire_archive_files(
+                    &mut inventory,
+                    epoch,
+                    request_id,
+                    &victims,
+                    &proofs,
+                )?;
+                Ok(Response::RetireArchiveFilesAccepted(accepted))
+            }
+            Request::LiveArchiveRetirementStatus {
+                epoch,
+                include_carryover,
+                after_status_revision,
+                after_retired,
+                limit,
+            } => {
+                let inventory = self.inventory.lock();
+                let reply = inventory.live_archive_retirement_status(
+                    epoch,
+                    include_carryover,
+                    after_status_revision,
+                    after_retired,
+                    limit,
+                    limits.max_frame_bytes,
+                )?;
+                Ok(Response::LiveArchiveRetirementStatus(reply))
+            }
+            Request::AckArchiveRetirement {
+                epoch,
+                request_id,
+                identities,
+                map_revision,
+            } => {
+                let _gate = self.live_control_gate.lock();
+                let mut lifecycle = self.lifecycle.lock();
+                let mut inventory = self.inventory.lock();
+                let acked = NodeInventory::ack_archive_retirement(
+                    &mut inventory,
+                    &mut lifecycle,
+                    epoch,
+                    request_id,
+                    &identities,
+                    map_revision,
+                )?;
+                Ok(Response::ArchiveRetirementAcked(acked))
+            }
+            Request::DeleteArchiveShard {
+                epoch,
+                shard,
+                request_id,
+            } => {
+                let _gate = self.live_control_gate.lock();
+                let mut lifecycle = self.lifecycle.lock();
+                let mut inventory = self.inventory.lock();
+                let deleted = NodeInventory::delete_archive_shard(
+                    &mut inventory,
+                    &mut lifecycle,
+                    epoch,
+                    shard,
+                    request_id,
+                )?;
+                Ok(Response::ArchiveShardDeleted(deleted))
+            }
             Request::OpenLiveExports { authority_epoch } => {
                 // Relaxed: a test-only counter of served exchanges. It is
                 // evidence, not a synchronization point.
@@ -2823,6 +2992,10 @@ impl ControlContext {
             // The long-poll needs the control owner's progress hub.
             Request::DurableProgress { .. } => Err(TcpError::new(
                 "durable progress poll bypassed the log control owner",
+            )),
+            // The revision wait needs the control owner's archive retirement hub.
+            Request::WaitLiveArchiveRetirementStatus { .. } => Err(TcpError::new(
+                "archive retirement status wait bypassed the control owner",
             )),
             Request::Seal { epoch } => {
                 let _gate = self.live_control_gate.lock();

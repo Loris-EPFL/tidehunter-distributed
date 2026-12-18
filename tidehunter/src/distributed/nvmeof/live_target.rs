@@ -1272,7 +1272,47 @@ impl LiveTargetManager {
         result
     }
 
-    /// Revoke every export whose subsystem is not in `keep_nqns`. Used after a
+    /// Delete an empty archive shard subsystem and its links. The coordinator
+    /// disconnects the shard controller before calling this.
+    pub fn delete_archive_shard(&mut self, nqn: &str) -> io::Result<()> {
+        if self.poisoned {
+            return Err(invalid("target manager is quarantined"));
+        }
+        if self.exports.iter().any(|export| export.binding.nqn == nqn) {
+            return Err(invalid("archive shard still has exports"));
+        }
+        let sub = PathBuf::from("subsystems").join(nqn);
+        let result = (|| {
+            for port in [self.config.port_id, self.config.commissioning_port_id] {
+                self.remove_link_if_present(
+                    &PathBuf::from("ports")
+                        .join(port.to_string())
+                        .join("subsystems")
+                        .join(nqn),
+                )?;
+            }
+            let allowed = sub.join("allowed_hosts");
+            if let Ok(entries) = fs::read_dir(self.full(&allowed)?) {
+                let names: Vec<_> = entries
+                    .filter_map(Result::ok)
+                    .map(|entry| entry.file_name())
+                    .collect();
+                for name in names {
+                    self.remove_link(&allowed.join(name))?;
+                }
+            }
+            if fs::symlink_metadata(self.full(&sub)?).is_ok() {
+                self.remove_dir(&sub)?;
+            }
+            Ok(())
+        })();
+        if result.is_err() {
+            self.poisoned = true;
+            self.stats.errors = self.stats.errors.saturating_add(1);
+        }
+        result
+    }
+
     /// Revoke every export whose subsystem is not in `keep_nqns`. Used after a
     /// new read-only archive is verified to disable all old incarnation
     /// subsystems in one catalog pass.
@@ -1311,14 +1351,36 @@ impl LiveTargetManager {
         {
             return Err(invalid("unknown target binding"));
         }
-        let result = self.revoke_all_inner(bindings);
+        let result = self.revoke_all_inner(bindings, true);
         if result.is_err() {
             self.poisoned = true;
             self.stats.errors = self.stats.errors.saturating_add(1);
         }
         result
     }
-    fn revoke_all_inner(&mut self, bindings: &[&LiveTargetBinding]) -> io::Result<()> {
+    /// Revoke one export and its namespace, keeping the subsystem even when it
+    /// becomes empty. Archive retirement uses this so the coordinator can
+    /// disconnect the shard controller before `DeleteArchiveShard` removes the
+    /// subsystem.
+    pub fn revoke_namespace_only(&mut self, binding: &LiveTargetBinding) -> io::Result<()> {
+        if self.poisoned {
+            return Err(invalid("target manager is quarantined"));
+        }
+        if !self.exports.iter().any(|e| e.binding == *binding) {
+            return Err(invalid("unknown target binding"));
+        }
+        let result = self.revoke_all_inner(&[binding], false);
+        if result.is_err() {
+            self.poisoned = true;
+            self.stats.errors = self.stats.errors.saturating_add(1);
+        }
+        result
+    }
+    fn revoke_all_inner(
+        &mut self,
+        bindings: &[&LiveTargetBinding],
+        remove_empty_subsystem: bool,
+    ) -> io::Result<()> {
         let mut sealed = false;
         for binding in bindings {
             let export = self
@@ -1367,6 +1429,9 @@ impl LiveTargetManager {
             self.exports
                 .retain(|export| export.binding.uuid != binding.uuid);
             self.pins.remove(&binding.uuid);
+        }
+        if !remove_empty_subsystem {
+            return Ok(());
         }
         let mut empty = Vec::new();
         for binding in bindings {

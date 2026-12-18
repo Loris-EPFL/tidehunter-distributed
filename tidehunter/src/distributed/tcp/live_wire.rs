@@ -89,6 +89,70 @@ pub struct LiveArchiveMapPage {
     pub next: Option<(u64, u64)>,
 }
 
+/// One archived file retirement victim.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct ArchiveRetirementVictim {
+    pub generation: u64,
+    pub file_index: u64,
+}
+
+/// State of one retired archive namespace in the status overlay.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub enum ArchiveRetirementState {
+    Retiring,
+    Removed,
+}
+
+/// Phase of an accepted archive retirement request.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub enum ArchiveRetirementPhase {
+    PendingDetach,
+    RetirePending,
+}
+
+/// One retired archive namespace entry.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct ArchiveRetiredEntry {
+    pub generation: u64,
+    pub file_index: u64,
+    pub nsid: u32,
+    pub state: ArchiveRetirementState,
+}
+
+/// Owner reply to `RetireArchiveFiles`: accepted/pending, not completion.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct RetireArchiveFilesAccepted {
+    pub request_id: u64,
+    pub pending_ids: Vec<(u64, u64)>,
+    pub state: ArchiveRetirementPhase,
+    pub durable_root: bool,
+}
+
+/// Incremental or carryover archive retirement status.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct LiveArchiveRetirementStatusReply {
+    pub status_revision: u64,
+    pub retired: Vec<ArchiveRetiredEntry>,
+    pub shards: Vec<LiveArchiveShard>,
+    pub next_status: Option<u64>,
+    pub next_retired: Option<(u64, u64)>,
+    pub archive_map_revision: u64,
+}
+
+/// Owner acknowledgement of an archive retirement acknowledgement.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct ArchiveRetirementAcked {
+    pub request_id: u64,
+    pub identities: Vec<(u64, u64)>,
+}
+
+/// Owner reply to `DeleteArchiveShard`.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct ArchiveShardDeleted {
+    pub shard: u32,
+    pub request_id: u64,
+}
+
 /// Writable binding for one fragment remainder; never a durability proof.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct LiveLeased {

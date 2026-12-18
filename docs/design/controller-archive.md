@@ -371,6 +371,23 @@ retirement remains today's mechanism.
 Archive retirement preserves durable-root-before-revoke ordering and bounded
 detach:
 
+```text
+RetireArchiveFiles { epoch, request_id, victims, proofs }
+-> RetireArchiveFilesAccepted { request_id, pending_ids,
+                                state: PendingDetach | RetirePending,
+                                durable_root }
+LiveArchiveRetirementStatus { epoch, include_carryover,
+                              after_status_revision, after_retired, limit }
+-> { status_revision,
+     retired: Vec<{ generation, file_index, nsid,
+                    state: Retiring | Removed }>,
+     shards, next_status, next_retired, archive_map_revision }
+AckArchiveRetirement { epoch, request_id, identities, map_revision }
+-> ArchiveRetirementAcked { request_id, identities }
+DeleteArchiveShard { epoch, shard, request_id }
+-> ArchiveShardDeleted { shard, request_id }
+```
+
 1. **Proofs and durable root first:** the coordinator sends
    `RetireArchiveFiles { epoch, request_id, victims, proofs }` with the
    existing watermarks, adopted-cut and witness proofs. The owner validates
@@ -415,6 +432,21 @@ detach:
    and the next coordinator polls `CleanupDone`. Crash tests cover coordinator
    and owner restart at every cut and concurrent admitted victim read versus
    retirement.
+5. **Post-restart stale requests:** after an owner restart, a stale
+   `AckArchiveRetirement` or `RetireArchiveFiles` for an identity that the
+   owner already cleaned up returns a typed `NotFound` error. `NotFound` means
+   the owner has no archive state left for that identity; the coordinator
+   treats it as already retired and continues its trim. It is not a fatal
+   error and does not require a retry.
+6. **Revision-based wait:** the coordinator must not spin-poll retirement
+   status. It sends `WaitLiveArchiveRetirementStatus { epoch,
+   include_carryover, after_status_revision, after_retired, limit,
+   wait_after_revision, max_wait_ms }` with the last status revision it saw.
+   The owner replies immediately when `status_revision > wait_after_revision`;
+   otherwise it parks the request without holding a control FIFO slot and
+   replies when the revision moves past `wait_after_revision` or at the
+   deadline (`max_wait_ms`, capped at 5 s) with the current status. The
+   coordinator re-issues the wait with the new revision.
 
 Owner lifecycle serialization holds the lifecycle gate; the inventory mutex is
 released across configfs I/O. The open archive snapshot is immutable, while

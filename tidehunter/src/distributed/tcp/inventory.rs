@@ -13,6 +13,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 
 mod archive;
+mod archive_retirement;
 mod capacity;
 mod file_maintenance;
 pub(super) mod lease;
@@ -25,6 +26,17 @@ pub use file_maintenance::FileMaintenanceStats;
 
 pub(super) const MANIFEST: &str = "tcp-node-inventory-v1";
 pub(super) const LIVE_TARGET_CONFIG: &str = "tcp-node-live-target-v1";
+/// Durable identities of archive retirements whose cleanup the owner must
+/// finish after a restart. The WAL root's `cleanup_pending` remains the
+/// durable retirement root; this ledger only marks which pending entries are
+/// archive retirements so owner restart cleanup does not touch current-
+/// generation retirement tombstones.
+pub(super) const ARCHIVE_RETIREMENT_PENDING: &str = "tcp-node-archive-retirement-v1";
+
+#[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
+pub(super) struct ArchiveRetirementLedger {
+    pub(super) victims: Vec<(u64, u64)>,
+}
 /// Registry of the removed sealed-export route; see `reject_legacy_owner_state`.
 const LEGACY_EXPORT_LEASES: &str = "nvmeof-export-leases-v1";
 
@@ -685,6 +697,46 @@ impl NodeInventory {
         // Restart always seals the old authority, even if it previously shut
         // down cleanly. It never resumes an old logical counter/writer epoch.
         persist(&config.root, &manifest)?;
+        // Finish any durable archive retirement cleanup left by a previous
+        // owner. The live target reconcile above already removed every owned
+        // namespace, so namespace removal is durable; unlink the pending files,
+        // remove their sealed markers, and clear cleanup_pending. The ledger
+        // limits this to archive retirements so current-generation retirement
+        // tombstones remain for the trim path.
+        let ledger_path = config.root.join(ARCHIVE_RETIREMENT_PENDING);
+        let ledger = match fs::symlink_metadata(&ledger_path) {
+            Ok(_) => Some(
+                read_metadata::<ArchiveRetirementLedger>(&ledger_path)
+                    .map_err(TcpError::component)?,
+            ),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+            Err(error) => return Err(TcpError::component(error)),
+        };
+        if let Some(ledger) = ledger {
+            for log in logs.values() {
+                let generation = log.config().inventory.epoch;
+                let pending: Vec<_> = log
+                    .pending_file_retirements()
+                    .into_iter()
+                    .filter(|entry| {
+                        let file_index = entry.start / config.partition.wal_file_bytes;
+                        ledger.victims.contains(&(generation, file_index))
+                    })
+                    .collect();
+                if pending.is_empty() {
+                    continue;
+                }
+                log.unlink_pending_retirements(&pending)
+                    .map_err(TcpError::component)?;
+                if let Some(target) = live_target.as_mut() {
+                    retirement::finish_tombstones(target, log, &pending, |_| {})?;
+                }
+                log.clear_retirement_cleanup(&pending)
+                    .map_err(TcpError::component)?;
+            }
+            fs::remove_file(&ledger_path).map_err(TcpError::component)?;
+            File::open(&config.root)?.sync_all()?;
+        }
         let readers = Arc::new(RwLock::new(ReaderAuthority {
             partition: config.partition.partition,
             ..ReaderAuthority::default()
