@@ -387,7 +387,9 @@ def run_kill(owner_binary, paper_binary, work_root, args, before_dmesg):
         try:
             controller.stop_tide()
         finally:
-            if "error" not in result:
+            failed = ("error" in result or "read_error" in result
+                      or not all(result.get("checks", {}).values()))
+            if not failed:
                 shutil.rmtree(work, ignore_errors=True)
     return result
 

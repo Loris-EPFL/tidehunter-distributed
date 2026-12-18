@@ -107,12 +107,28 @@ def _cgroup_limits():
     if not path:
         return None
     root = Path("/sys/fs/cgroup") / path.lstrip("/")
+    names = ("memory.high", "memory.max", "cpu.weight", "io.max")
     values = {}
-    for name in ("memory.high", "memory.max", "cpu.weight", "io.max"):
+    for name in names:
         value = _read_text(root / name)
         if value is not None:
             values[name] = value
-    return {"cgroup": path, "values": values}
+    ancestors = {}
+    current = root
+    base = Path("/sys/fs/cgroup")
+    while current != base and current.parent != current:
+        current = current.parent
+        relative = str(current.relative_to(base))
+        if relative in ("", "."):
+            break
+        ancestor = {}
+        for name in names:
+            value = _read_text(current / name)
+            if value is not None:
+                ancestor[name] = value
+        if ancestor:
+            ancestors[relative] = ancestor
+    return {"cgroup": path, "values": values, "ancestors": ancestors}
 
 
 def host_setup():
