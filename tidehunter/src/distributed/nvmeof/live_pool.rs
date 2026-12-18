@@ -914,6 +914,15 @@ impl LiveControllerPool {
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     }
 
+    /// Retire every durable intent whose target NQN matches `predicate` and
+    /// its matching controllers, regardless of ownership. The coordinator
+    /// calls this at open before any new archive controller connects, so
+    /// previous-epoch archive controllers stop counting against the budget
+    /// and are never reused.
+    pub(crate) fn retire_intents_where(&self, predicate: impl Fn(&str) -> bool) -> io::Result<()> {
+        self.registry.retire_intents_where(predicate)
+    }
+
     /// Controllers a fresh recovery acquisition retired from intents that
     /// predate this registry process.
     pub(crate) fn retired_leftover_controllers(&self) -> u64 {
@@ -943,8 +952,8 @@ impl LiveControllerPool {
 
     /// The lease a subsystem currently caches, if it is `Ready`. A test reads
     /// it before and after a data break to prove the resume evicted the lost
-    /// controller instead of reopening on it.
-    #[cfg(test)]
+    /// controller instead of reopening on it; archive retirement reads it to
+    /// disconnect an empty shard's controller before deleting the shard.
     pub(crate) fn cached_lease(&self, nqn: &str) -> Option<Arc<LiveControllerLease>> {
         match self.state.lock().ok()?.entries.get(nqn) {
             Some(Entry::Ready { lease, .. }) => Some(lease.clone()),
@@ -1152,6 +1161,16 @@ impl LiveControllerPool {
         LivePoolTimings,
     )> {
         self.acquire_inner(target, host_nqn, host_id, access, adoption, deadline, None)
+    }
+
+    /// The initiator device budget for `transport`, or `None` when the
+    /// transport has no MR/QP limit (TCP). The archive open uses the same
+    /// budget and accounting as the live controller pool.
+    pub(crate) fn resource_budget(
+        &self,
+        transport: NvmeofTransport,
+    ) -> io::Result<Option<ControllerResourceBudget>> {
+        self.resolve_resource_budget(transport)
     }
 
     #[allow(clippy::too_many_arguments)]

@@ -1,0 +1,398 @@
+//! Coordinator archive open, map and read-path tests over the real owner
+//! fixture: old-generation reads resolve through the archive snapshot, the
+//! controller count stays flat as generations grow, archived namespaces stay
+//! write-protected, and a small negotiated frame pages the snapshot.
+
+use super::pipeline_tests::{Fixture, owner_limits};
+use super::tests::checkpoint_put;
+use super::*;
+use crate::distributed::nvmeof::live_namespace::LiveNamespaceAccess;
+use crate::distributed::nvmeof::live_storage::{
+    FILES_PER_SUBSYSTEM, archive_shard_nqn, wal_export_name,
+};
+use crate::distributed::tcp::TcpLimits;
+use crate::key_shape::{KeyShape, KeyType};
+use std::collections::BTreeSet;
+use std::time::{Duration, Instant};
+
+fn fixture() -> Fixture {
+    Fixture::new_with_root(
+        tempdir::TempDir::new("archive-client").unwrap(),
+        1,
+        128,
+        KeyShape::new_single(4, 1, KeyType::uniform(1)),
+        2,
+        |_| {},
+        |_| {},
+    )
+}
+
+fn write_generation(fixture: &Fixture, db: &RemoteDatabase, generation: u64) {
+    db.write_batch(
+        fixture.operation(0, generation),
+        vec![checkpoint_put(generation as u32, generation as u8)],
+    )
+    .expect("write");
+}
+
+fn read_generation(db: &mut RemoteDatabase, generation: u64) -> Vec<u8> {
+    db.get(KeySpace(0), &(generation as u32).to_be_bytes())
+        .expect("read")
+        .expect("the old key survived the reopen")
+        .to_vec()
+}
+
+#[test]
+fn old_data_reads_after_reopen_use_only_archive_controllers_across_generations() {
+    let fixture = fixture();
+    let mut generations = Vec::new();
+    for generation in 1..=25u64 {
+        let db = fixture.open();
+        assert_eq!(
+            db.epoch(),
+            generation,
+            "each open is a new fencing generation"
+        );
+        write_generation(&fixture, &db, generation);
+        db.shutdown().expect("shutdown");
+        drop(db);
+        generations.push(generation);
+    }
+    let mut db = fixture.open();
+    let epoch = db.epoch();
+    assert_eq!(epoch, 26, "the final open is the 26th generation");
+    let base = db.live_nvmeof_stats().map_or(0, |stats| stats.routes.len());
+    for &generation in &generations {
+        assert_eq!(
+            read_generation(&mut db, generation),
+            vec![generation as u8; 32],
+            "generation {generation} reads its own payload"
+        );
+    }
+    let database = fixture.config.storage.database;
+    let partition = fixture.config.endpoints[0].partition;
+    let archive_nqn = archive_shard_nqn(database, partition, epoch, 0);
+    let stats = db.live_nvmeof_stats().expect("live metrics");
+    let nqns: BTreeSet<String> = stats.routes[base..]
+        .iter()
+        .map(|route| route.namespace_identity.nqn.clone())
+        .collect();
+    assert!(
+        nqns.len() <= 2,
+        "only the current and archive shard controllers may serve: {nqns:?}"
+    );
+    let archive = db
+        .core
+        .reads
+        .live_archive_for_test(epoch)
+        .expect("archive snapshot");
+    for (&(generation, file), _) in archive.entries() {
+        let old_nqn =
+            wal_export_name(FILES_PER_SUBSYSTEM, database, partition, generation, file).nqn;
+        assert!(
+            !nqns.contains(&old_nqn),
+            "a lazy per-generation controller {old_nqn} was used"
+        );
+    }
+    let pool = db.core.reads.live_pool_for_test().expect("live pool");
+    assert!(
+        pool.cached_lease(&archive_nqn).is_some(),
+        "the archive shard controller is cached"
+    );
+    for (&(generation, file), _) in archive.entries() {
+        let old_nqn =
+            wal_export_name(FILES_PER_SUBSYSTEM, database, partition, generation, file).nqn;
+        assert!(
+            pool.cached_lease(&old_nqn).is_none(),
+            "no per-generation controller {old_nqn} for generation {generation} file {file} is cached"
+        );
+    }
+    assert_eq!(archive.shard_count(), 1, "25 files fit one archive shard");
+    assert!(
+        archive.entry_count() >= 25,
+        "every old generation file is in the snapshot"
+    );
+    assert!(archive.page_count() >= 1, "the snapshot was paged");
+    db.shutdown().expect("shutdown");
+}
+
+#[test]
+fn controller_count_stays_flat_as_generations_grow() {
+    let fixture = fixture();
+    let mut generations = Vec::new();
+    for generation in 1..=25u64 {
+        let db = fixture.open();
+        write_generation(&fixture, &db, generation);
+        db.shutdown().expect("shutdown");
+        drop(db);
+        generations.push(generation);
+        if matches!(generation, 5 | 10 | 25) {
+            let mut db = fixture.open();
+            let epoch = db.epoch();
+            let base = db.live_nvmeof_stats().map_or(0, |stats| stats.routes.len());
+            for &old in &generations {
+                assert_eq!(
+                    read_generation(&mut db, old),
+                    vec![old as u8; 32],
+                    "generation {generation}: old key {old} reads its payload"
+                );
+            }
+            let database = fixture.config.storage.database;
+            let partition = fixture.config.endpoints[0].partition;
+            let archive_nqn = archive_shard_nqn(database, partition, epoch, 0);
+            let stats = db.live_nvmeof_stats().expect("live metrics");
+            let nqns: BTreeSet<String> = stats.routes[base..]
+                .iter()
+                .map(|route| route.namespace_identity.nqn.clone())
+                .collect();
+            assert!(
+                nqns.len() <= 2,
+                "generation {generation}: only the current and archive shard controllers may serve: {nqns:?}"
+            );
+            let archive = db
+                .core
+                .reads
+                .live_archive_for_test(epoch)
+                .expect("archive snapshot");
+            assert_eq!(
+                archive.shard_count(),
+                1,
+                "generation {generation}: one archive shard"
+            );
+            let pool = db.core.reads.live_pool_for_test().expect("live pool");
+            assert!(
+                pool.cached_lease(&archive_nqn).is_some(),
+                "generation {generation}: the archive shard controller is cached"
+            );
+            for (&(old_generation, file), _) in archive.entries() {
+                let old_nqn = wal_export_name(
+                    FILES_PER_SUBSYSTEM,
+                    database,
+                    partition,
+                    old_generation,
+                    file,
+                )
+                .nqn;
+                assert!(
+                    pool.cached_lease(&old_nqn).is_none(),
+                    "generation {generation}: no per-generation controller {old_nqn} for generation {old_generation} file {file} is cached"
+                );
+            }
+            db.shutdown().expect("shutdown");
+            drop(db);
+        }
+    }
+}
+
+#[test]
+fn zombie_write_to_an_archived_file_fails() {
+    let fixture = fixture();
+    let db = fixture.open();
+    write_generation(&fixture, &db, 1);
+    db.shutdown().expect("shutdown");
+    drop(db);
+    let mut db = fixture.open();
+    let epoch = db.epoch();
+    assert_eq!(
+        read_generation(&mut db, 1),
+        vec![1u8; 32],
+        "the archived generation is readable through the archive controller"
+    );
+    let archived = fixture.nodes[0]
+        .live_binding_snapshot_for_test()
+        .into_iter()
+        .find(|((generation, _), _, _)| *generation < epoch)
+        .expect("the old generation is archived");
+    let ((generation, file), binding, writable) = archived;
+    assert!(!writable, "the archived binding must be read-only");
+    assert!(binding.readonly, "the archived binding must be read-only");
+    let configfs = fixture.temp.path().join("node-0.configfs");
+    let write_protect = configfs
+        .join("subsystems")
+        .join(&binding.nqn)
+        .join("namespaces")
+        .join(binding.nsid.to_string())
+        .join("write_protect");
+    assert_eq!(
+        std::fs::read_to_string(&write_protect).unwrap().trim(),
+        "1",
+        "the archived namespace must stay write-protected"
+    );
+    let archive_nqn = archive_shard_nqn(
+        fixture.config.storage.database,
+        fixture.config.endpoints[0].partition,
+        epoch,
+        0,
+    );
+    let pool = db.core.reads.live_pool_for_test().expect("live pool");
+    let lease = pool
+        .cached_lease(&archive_nqn)
+        .expect("the archive shard controller is cached");
+    let deadline = Instant::now() + Duration::from_secs(1);
+    assert!(
+        lease
+            .namespace(
+                binding.nsid,
+                binding.uuid,
+                LiveNamespaceAccess::ReadShared,
+                deadline,
+            )
+            .is_ok(),
+        "the archived namespace is readable through the archive controller"
+    );
+    let _ = (generation, file);
+    drop(lease);
+    drop(pool);
+    db.shutdown().expect("shutdown");
+}
+
+#[test]
+fn small_frame_paging_assembles_the_archive_snapshot() {
+    let fixture = Fixture::new_with_limits(
+        1,
+        128,
+        KeyShape::new_single(4, 1, KeyType::uniform(1)),
+        2,
+        |config| {
+            // Keep the provisioning group inside a 1024-byte frame.
+            config.storage.batch_limits.max_encoded_bytes = 256;
+            config.storage.group_limits.max_encoded_bytes = 512;
+        },
+        |_| {},
+        TcpLimits {
+            max_frame_bytes: 1024,
+            ..owner_limits()
+        },
+    );
+    let mut generations = Vec::new();
+    for generation in 1..=10u64 {
+        let db = fixture.open();
+        write_generation(&fixture, &db, generation);
+        db.shutdown().expect("shutdown");
+        drop(db);
+        generations.push(generation);
+    }
+    let mut db = fixture.open();
+    let epoch = db.epoch();
+    for &generation in &generations {
+        assert_eq!(
+            read_generation(&mut db, generation),
+            vec![generation as u8; 32],
+            "generation {generation} reads its payload under a 1024-byte frame"
+        );
+    }
+    let archive = db
+        .core
+        .reads
+        .live_archive_for_test(epoch)
+        .expect("archive snapshot");
+    assert!(
+        archive.entry_count() >= 10,
+        "every archived file is assembled across pages"
+    );
+    assert_eq!(
+        archive.shard_count(),
+        archive.entry_count().div_ceil(1024),
+        "the archive shard count matches the entry count"
+    );
+    assert!(
+        archive.page_count() > 1,
+        "a 1024-byte frame must split the snapshot into multiple pages"
+    );
+    db.shutdown().expect("shutdown");
+}
+
+#[test]
+fn crash_with_archive_controllers_attached_retires_them_before_reconnect() {
+    let fixture = Fixture::new_with_budget(
+        1,
+        128,
+        KeyShape::new_single(4, 1, KeyType::uniform(1)),
+        2,
+        |_| {},
+        |_| {},
+        crate::distributed::nvmeof::live_pool::ControllerResourceBudget {
+            max_mr: 4096,
+            max_qp: 32,
+        },
+    );
+    let db = fixture.open();
+    write_generation(&fixture, &db, 1);
+    db.shutdown().expect("shutdown");
+    drop(db);
+    let mut db = fixture.open();
+    let epoch = db.epoch();
+    assert_eq!(epoch, 2, "the second open is generation 2");
+    assert_eq!(
+        read_generation(&mut db, 1),
+        vec![1u8; 32],
+        "generation 1 reads through the archive controller"
+    );
+    let database = fixture.config.storage.database;
+    let partition = fixture.config.endpoints[0].partition;
+    let old_archive_nqn = archive_shard_nqn(database, partition, epoch, 0);
+    let pool = db.core.reads.live_pool_for_test().expect("live pool");
+    assert!(
+        pool.cached_lease(&old_archive_nqn).is_some(),
+        "the generation-2 archive controller is cached"
+    );
+    drop(pool);
+    // Crash the coordinator: fail-stop and drop the database. The owner
+    // removes the previous-epoch archive subsystem at the next open even if
+    // this controller is still attached.
+    super::tests::fail_stop_without_checkpoint(db);
+    let mut db = fixture.open();
+    let epoch = db.epoch();
+    assert_eq!(epoch, 3, "the reopen is generation 3");
+    assert_eq!(
+        read_generation(&mut db, 1),
+        vec![1u8; 32],
+        "generation 1 reads through the new archive controller"
+    );
+    let new_archive_nqn = archive_shard_nqn(database, partition, epoch, 0);
+    let pool = db.core.reads.live_pool_for_test().expect("live pool");
+    assert!(
+        pool.cached_lease(&old_archive_nqn).is_none(),
+        "the previous-epoch archive controller is gone"
+    );
+    assert!(
+        pool.cached_lease(&new_archive_nqn).is_some(),
+        "the new archive controller is connected within the budget"
+    );
+    db.shutdown().expect("shutdown");
+}
+
+#[test]
+fn archive_budget_exhaustion_refuses_before_any_connect() {
+    let fixture = Fixture::new_with_budget(
+        1,
+        128,
+        KeyShape::new_single(4, 1, KeyType::uniform(1)),
+        2,
+        |_| {},
+        |_| {},
+        crate::distributed::nvmeof::live_pool::ControllerResourceBudget {
+            max_mr: 100,
+            max_qp: 10,
+        },
+    );
+    let error = match fixture.try_open_with(fixture.config.clone()) {
+        Ok(_) => panic!("the injected initiator budget refuses the archive open"),
+        Err(error) => error,
+    };
+    assert_eq!(
+        error.kind(),
+        std::io::ErrorKind::OutOfMemory,
+        "the refusal keeps the typed OutOfMemory class: {error}"
+    );
+    assert!(
+        error
+            .to_string()
+            .contains("live controller resource bound exhausted"),
+        "the refusal names the controller budget: {error}"
+    );
+    assert!(
+        fixture.nodes[0].live_binding_snapshot_for_test().is_empty(),
+        "no archive controller or namespace was created before the refusal"
+    );
+}

@@ -287,34 +287,45 @@ pub(super) fn start(lane: &Lane) -> Result<(), crate::distributed::tcp::TcpError
 /// the lane is published. Construction runs this synchronously, so the lane's
 /// first inline probe cannot race a startup cache turn and finds a ready
 /// cache in the lending slot.
-pub(super) fn prefetch_live_exports(lane: &Lane, epoch: u64, state: &State) {
+pub(super) fn prefetch_live_exports(
+    lane: &Lane,
+    epoch: u64,
+    state: &State,
+) -> Result<(), crate::distributed::tcp::TcpError> {
     let mut owner = CacheOwner::acquire(lane);
     let mut client = lock_metrics::mutex_lock(LockClass::ReadClient, &lane.client);
-    if client.live_nvme_configured() {
-        // Relaxed: independent diagnostic counters.
-        match client.open_live_exports(epoch) {
-            Ok(_) => {
-                if let Some(cache) = owner.cache() {
-                    let timeout = cache.lane_connect_timeout_ms();
-                    cache.prefetch_current_grants(
-                        &mut client,
-                        epoch,
-                        Instant::now() + Duration::from_millis(timeout),
-                    );
-                }
-                state
-                    .diagnostics
-                    .live_exports_prefetched
-                    .fetch_add(1, Ordering::Relaxed);
-            }
-            Err(_) => {
-                state
-                    .diagnostics
-                    .live_exports_prefetch_failures
-                    .fetch_add(1, Ordering::Relaxed);
-            }
-        }
+    if !client.live_nvme_configured() {
+        return Ok(());
     }
+    // Current exports stay best-effort: a failure is counted and the lane
+    // still serves current-generation reads.
+    let exports = client.open_live_exports(epoch);
+    if exports.is_err() {
+        state
+            .diagnostics
+            .live_exports_prefetch_failures
+            .fetch_add(1, Ordering::Relaxed);
+    }
+    // The archive open is the single barrier: no old-generation read may be
+    // served before it succeeds, so its failure fails the open.
+    if client.has_archive_plan() {
+        client.open_live_archive(epoch)?;
+    }
+    if let Some(cache) = owner.cache() {
+        let timeout = cache.lane_connect_timeout_ms();
+        let deadline = Instant::now() + Duration::from_millis(timeout);
+        if exports.is_ok() {
+            cache.prefetch_current_grants(&mut client, epoch, deadline);
+        }
+        cache.prefetch_archive_grants(&mut client, epoch, deadline)?;
+    }
+    if exports.is_ok() {
+        state
+            .diagnostics
+            .live_exports_prefetched
+            .fetch_add(1, Ordering::Relaxed);
+    }
+    Ok(())
 }
 
 pub(super) fn run(
@@ -506,7 +517,7 @@ pub(super) fn run(
                 for request in inbox.evictions.drain(..) {
                     let released = cache
                         .evict_retirement_files(&mut client, request.generation, &request.files)
-                        .is_ok();
+                        .unwrap_or(false);
                     let _ = request.reply.try_send(released);
                 }
             }

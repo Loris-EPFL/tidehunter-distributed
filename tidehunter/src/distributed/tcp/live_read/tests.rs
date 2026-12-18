@@ -2,7 +2,7 @@ use super::*;
 use crate::distributed::codec::CompleteBatch;
 use crate::distributed::nvmeof::live_namespace::LiveNamespace;
 use crate::distributed::test_bounds::PROGRESS_CAP;
-use crate::distributed::types::PhysicalValueAddress;
+use crate::distributed::types::{BatchVersion, PhysicalValueAddress};
 use std::io::{Seek, SeekFrom, Write};
 use std::os::unix::fs::FileExt;
 
@@ -66,6 +66,7 @@ pub(crate) fn configure_local_client(client: &mut Client) {
         leased_durability: crate::distributed::durability::DurabilityTier::Native,
         inline_reads: true,
         queue_geometry: Default::default(),
+        archive_read_io_cap: None,
     });
 }
 
@@ -337,6 +338,7 @@ pub(crate) fn install_existing_local(
             files_per_subsystem: 1,
             file_bytes: segment.bytes,
             slots: vec![Some(slot)],
+            archive_slots: None,
         },
         authority,
         session,
@@ -345,6 +347,7 @@ pub(crate) fn install_existing_local(
         ring_epoch: 0,
         last_used: 0,
         broken: false,
+        retirement: None,
         lost: false,
         #[cfg(test)]
         controller_lost: None,
@@ -765,6 +768,7 @@ fn lane(slots: usize) -> Lane {
         leased_durability: crate::distributed::durability::DurabilityTier::Native,
         inline_reads: true,
         queue_geometry: Default::default(),
+        archive_read_io_cap: None,
     });
     let mut cache = LiveReadCache::with_max_requests(4);
     let mut shared_ring = LiveIo::new_shared(4096, slots, 16 * (4096 + 4095), false).unwrap();
@@ -790,6 +794,7 @@ fn lane(slots: usize) -> Lane {
                 files_per_subsystem: 1,
                 file_bytes: 8192,
                 slots: vec![Some(namespace_slot)],
+                archive_slots: None,
             },
             authority: 1,
             session: 1,
@@ -798,6 +803,7 @@ fn lane(slots: usize) -> Lane {
             ring_epoch: 0,
             last_used: 0,
             broken: false,
+            retirement: None,
             lost: false,
             #[cfg(test)]
             controller_lost: None,
@@ -932,6 +938,7 @@ fn subsystem_lane() -> Lane {
             files_per_subsystem: 1024,
             file_bytes: 8192,
             slots,
+            archive_slots: None,
         },
         authority: 1,
         session: 1,
@@ -940,6 +947,7 @@ fn subsystem_lane() -> Lane {
         ring_epoch: 0,
         last_used: 0,
         broken: false,
+        retirement: None,
         lost: false,
         #[cfg(test)]
         controller_lost: None,
@@ -988,6 +996,7 @@ fn one_subsystem_grant_reuses_all_sixteen_namespaces_without_eviction() {
             files_per_subsystem: 1024,
             file_bytes: 8192,
             slots,
+            archive_slots: None,
         },
         authority: 1,
         session: 1,
@@ -996,6 +1005,7 @@ fn one_subsystem_grant_reuses_all_sixteen_namespaces_without_eviction() {
         ring_epoch: 0,
         last_used: 0,
         broken: false,
+        retirement: None,
         lost: false,
         #[cfg(test)]
         controller_lost: None,
@@ -1054,6 +1064,7 @@ fn twelve_live_subsystems_under_load_stay_within_capacity() {
                 files_per_subsystem: 1,
                 file_bytes: 8192,
                 slots: vec![Some(slot)],
+                archive_slots: None,
             },
             authority: 1,
             session: 1,
@@ -1062,6 +1073,7 @@ fn twelve_live_subsystems_under_load_stay_within_capacity() {
             ring_epoch: 0,
             last_used: 0,
             broken: false,
+            retirement: None,
             lost: false,
             #[cfg(test)]
             controller_lost: None,
@@ -1153,6 +1165,7 @@ fn an_old_grant_never_detaches_a_slot_of_a_recreated_ring() {
             files_per_subsystem: 1,
             file_bytes: 8192,
             slots: vec![Some(slot)],
+            archive_slots: None,
         },
         authority: 1,
         session: 1,
@@ -1161,6 +1174,7 @@ fn an_old_grant_never_detaches_a_slot_of_a_recreated_ring() {
         ring_epoch: epoch,
         last_used: 0,
         broken: false,
+        retirement: None,
         lost: false,
         #[cfg(test)]
         controller_lost: None,
@@ -1177,6 +1191,7 @@ fn an_old_grant_never_detaches_a_slot_of_a_recreated_ring() {
             files_per_subsystem: 1,
             file_bytes: 8192,
             slots: vec![Some(slot)],
+            archive_slots: None,
         },
         authority: 1,
         session: 1,
@@ -1185,6 +1200,7 @@ fn an_old_grant_never_detaches_a_slot_of_a_recreated_ring() {
         ring_epoch: epoch.wrapping_sub(1),
         last_used: 0,
         broken: false,
+        retirement: None,
         lost: false,
         #[cfg(test)]
         controller_lost: None,
@@ -1400,6 +1416,7 @@ fn shared_grant_route_names_the_opened_member() {
             files_per_subsystem: 1024,
             file_bytes: 8192,
             slots: vec![None; 1024],
+            archive_slots: None,
         },
         7,
         LiveNamespaceAccess::ReadShared,
@@ -1447,6 +1464,7 @@ fn subsystem_grant_reads_two_files_in_one_flight_and_checks_generation() {
         files_per_subsystem: 1024,
         file_bytes: 8192,
         slots: vec![None; 1024],
+        archive_slots: None,
     };
     let second = Grant {
         id: lane.cache.grants[0].id + 100,
@@ -1458,6 +1476,7 @@ fn subsystem_grant_reads_two_files_in_one_flight_and_checks_generation() {
         ring_epoch: 0,
         last_used: 0,
         broken: false,
+        retirement: None,
         lost: false,
         #[cfg(test)]
         controller_lost: None,
@@ -2109,6 +2128,7 @@ fn pooled_file_grants() -> (
         files_per_subsystem: FILES_PER_SUBSYSTEM,
         file_bytes: 8192,
         slots: vec![None; FILES_PER_SUBSYSTEM as usize],
+        archive_slots: None,
     };
     let Ok(mut grant) = lane.cache.connect_scope(
         &lane.client,
@@ -2166,7 +2186,7 @@ fn idle_sibling_grant_of_the_victim_subsystem_does_not_defer_retirement() {
         "both idle grants still pin the shared subsystem lease"
     );
     lane.cache
-        .evict_retirement_files(&mut lane.client, 1, &[0])
+        .evict_retirement_files(&mut lane.client, 1, &super::WalFileOffsets::from_offsets(vec![0]))
         .unwrap();
     let ids: Vec<u64> = lane.cache.grants.iter().map(|grant| grant.id).collect();
     assert!(
@@ -2196,7 +2216,7 @@ fn in_flight_victim_read_still_defers_retirement() {
         "the victim read is in flight"
     );
     lane.cache
-        .evict_retirement_files(&mut lane.client, 1, &[0])
+        .evict_retirement_files(&mut lane.client, 1, &super::WalFileOffsets::from_offsets(vec![0]))
         .unwrap();
     let ids: Vec<u64> = lane.cache.grants.iter().map(|grant| grant.id).collect();
     assert_eq!(
@@ -2217,13 +2237,84 @@ fn in_flight_victim_read_still_defers_retirement() {
         "the in-flight victim read completes before retirement"
     );
     lane.cache
-        .evict_retirement_files(&mut lane.client, 1, &[0])
+        .evict_retirement_files(&mut lane.client, 1, &super::WalFileOffsets::from_offsets(vec![0]))
         .unwrap();
     assert_eq!(
         pool.evict_files(partition, 1, 8192, &[0], deadline)
             .unwrap(),
         RetirementResult::Completed,
         "retirement completes once the victim read is drained"
+    );
+}
+
+#[test]
+fn archive_retirement_detaches_in_flight_slot_when_read_completes() {
+    let mut lane = lane(4);
+    lane.cache
+        .set_owner_pins(Arc::new(OwnerPins::new(1, None).unwrap()));
+    let slot = lane.cache.grants[0].scope.slots[0].take().unwrap();
+    lane.cache.grants[0].scope = GrantScope {
+        generation: ARCHIVE_GENERATION,
+        partition: 2,
+        subsystem: 0,
+        files_per_subsystem: 1024,
+        file_bytes: 8192,
+        slots: vec![None; 1024],
+        archive_slots: Some([((2, 0), 0)].into_iter().collect()),
+    };
+    lane.cache.grants[0].scope.slots[0] = Some(slot);
+    lane.cache.archive_lookup.insert((2, 0), 0);
+    lane.cache.rebuild_grant_lookup();
+    let archive_position = VersionPosition {
+        batch: BatchVersion {
+            epoch: 2,
+            sequence: 1,
+        },
+        operation_index: 0,
+        payload_crc: 0,
+        address: PhysicalValueAddress {
+            partition: 2,
+            segment_generation: 2,
+            offset: 0,
+            len: 64,
+        },
+    };
+    let _token = lane.submit(vec![archive_position]);
+    assert_eq!(
+        lane.cache.grants[0].outstanding(),
+        1,
+        "the archive read is in flight"
+    );
+    let released = lane
+        .cache
+        .evict_retirement_files(
+            &mut lane.client,
+            2,
+            &super::WalFileOffsets::from_offsets(vec![0]),
+        )
+        .unwrap();
+    assert!(
+        !released,
+        "the in-flight archive grant defers the retirement"
+    );
+    assert!(
+        lane.cache.grants[0].scope.slots[0].is_some(),
+        "the slot stays attached while the read is in flight"
+    );
+    let done = lane.collect(1);
+    assert!(done[0].result.is_ok(), "the archive read completes");
+    assert!(
+        lane.cache.grants[0].scope.slots[0].is_none(),
+        "the victim slot is detached when the grant becomes idle"
+    );
+    let fd = lane
+        .cache
+        .owner_pins
+        .retirement_wake_fd()
+        .expect("the lane's owner pin set has a retirement waiter eventfd");
+    assert!(
+        readable(fd),
+        "the retirement eventfd wakes when the grant becomes idle"
     );
 }
 
@@ -2393,7 +2484,11 @@ fn abandoned_inline_batch_keeps_every_grant_and_pin_until_the_cqe() {
     );
     assert!(!handed, "the only flight has no successor");
     lane.cache
-        .evict_retirement_files(&mut lane.client, 1, &[0, 8192])
+        .evict_retirement_files(
+            &mut lane.client,
+            1,
+            &super::WalFileOffsets::from_offsets(vec![0, 8192]),
+        )
         .expect("the retirement eviction defers");
     assert_eq!(
         lane.cache.grants.len(),
@@ -3519,4 +3614,84 @@ fn a_grant_without_a_poll_capable_device_uses_the_interrupt_ring() {
     let counters = crate::distributed::nvmeof::live_metrics::LiveNvmeCounters::default();
     counters.record_lane_poll_unsupported_grant();
     assert_eq!(counters.counts().lane_poll_unsupported_grants, 1);
+}
+
+#[test]
+fn archive_grant_is_keyed_by_shard_and_serves_every_generation() {
+    let mut cache = LiveReadCache::with_max_requests(4);
+    cache.wal_file_bytes = 8192;
+    cache.archive_lookup.insert((2, 0), 0);
+    cache.archive_lookup.insert((3, 0), 0);
+    let scope = GrantScope {
+        generation: ARCHIVE_GENERATION,
+        partition: 1,
+        subsystem: 0,
+        files_per_subsystem: 1024,
+        file_bytes: 8192,
+        slots: vec![None; 1024],
+        archive_slots: Some([((2, 0), 0), ((3, 0), 1)].into_iter().collect()),
+    };
+    let grant = Grant {
+        id: 1,
+        scope,
+        authority: 4,
+        session: 1,
+        active: 0,
+        inline_ops: 0,
+        ring_epoch: 0,
+        last_used: 0,
+        broken: false,
+        retirement: None,
+        lost: false,
+        #[cfg(test)]
+        controller_lost: None,
+        lease: None,
+    };
+    cache.push_grant(grant);
+    cache.grants[0].scope.slots[0] = Some(NamespaceSlot(0));
+    cache.grants[0].scope.slots[1] = Some(NamespaceSlot(1));
+    let position = |generation: u64, file: u64| VersionPosition {
+        batch: BatchVersion {
+            epoch: generation,
+            sequence: 1,
+        },
+        operation_index: 0,
+        payload_crc: 0,
+        address: PhysicalValueAddress {
+            partition: 1,
+            segment_generation: generation,
+            offset: file * 8192,
+            len: 64,
+        },
+    };
+    assert_eq!(cache.find_grant(&position(2, 0)), Some(0));
+    assert_eq!(cache.find_grant(&position(3, 0)), Some(0));
+    assert_eq!(
+        cache.grants.len(),
+        1,
+        "one archive shard grant serves every generation in the shard"
+    );
+}
+
+#[test]
+fn archive_grant_scope_maps_file_indices_to_archive_nsid_slots() {
+    let scope = GrantScope {
+        generation: ARCHIVE_GENERATION,
+        partition: 1,
+        subsystem: 4,
+        files_per_subsystem: 1024,
+        file_bytes: 8192,
+        slots: vec![None; 1024],
+        archive_slots: Some([((2, 7), 7), ((3, 900), 1023)].into_iter().collect()),
+    };
+    assert_eq!(scope.slot_index(2, 7), Some(7));
+    assert_eq!(scope.slot_index(3, 900), Some(1023));
+    assert_eq!(scope.slot_index(2, 900), None);
+    assert!(!scope.has_slot(2, 7));
+    assert_eq!(scope.slot_identity(7), Some((2, 7)));
+    assert_eq!(scope.slot_identity(1023), Some((3, 900)));
+    assert!(
+        !scope.covers_retirement(2, &[7]),
+        "archive retirement revokes namespaces, never the shard controller"
+    );
 }

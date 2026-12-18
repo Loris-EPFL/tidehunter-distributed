@@ -183,6 +183,40 @@ fn full_pin_set_requests_one_release_episode_and_evicts_after_detach() {
 }
 
 #[test]
+fn retirement_waker_wakes_on_pin_detach_and_drains() {
+    let mut lane = lane(4);
+    let pins = Arc::new(OwnerPins::new(1, None).unwrap());
+    pins.push_fixture_pin([0; 16]);
+    let (_, lease) = ready(pins.resolve(
+        &mut lane.client,
+        1,
+        2,
+        1,
+        0,
+        lane.a.address,
+        Some(0),
+        deadline(),
+    ));
+    let fd = pins
+        .retirement_wake_fd()
+        .expect("the owner pin set has a retirement waiter eventfd");
+    assert!(
+        !readable(fd),
+        "an attached pin does not signal the retirement eventfd"
+    );
+    drop(lease);
+    assert!(
+        readable(fd),
+        "the retirement eventfd wakes when the pin reference drops to zero"
+    );
+    pins.drain_retirement_wake();
+    assert!(
+        !readable(fd),
+        "the retirement waiter drains its own eventfd"
+    );
+}
+
+#[test]
 fn release_one_idle_slot_detaches_only_that_files_slot() {
     let mut lane = lane(4);
     let first = (1, 2, 1, 0);
@@ -294,6 +328,49 @@ fn lane_open_grant_sets_waiting_pins_through_ensure_pin() {
         .set_authority_handle(Arc::new(std::sync::atomic::AtomicU64::new(2)));
     lane.cache.grants[0].authority = 2;
     lane.cache.grants[0].scope.slots[0] = None;
+    let config = lane.client.live_config.clone().expect("live config");
+    let database = lane.client.expected.inventory.database;
+    let partition = lane.client.expected.partition;
+    let archive_nqn =
+        crate::distributed::nvmeof::live_storage::archive_shard_nqn(database, partition, 2, 0);
+    let archive_name = crate::distributed::nvmeof::live_storage::archive_export_name(
+        database, partition, 2, 0, 0, 1, 0,
+    );
+    lane.client
+        .set_live_archive_for_test(crate::distributed::tcp::ClientLiveArchive::for_test(
+            2,
+            [(
+                0,
+                crate::distributed::tcp::live_wire::LiveArchiveShard {
+                    shard: 0,
+                    nqn: archive_nqn.clone(),
+                    address: "127.0.0.1".into(),
+                    service: 4420,
+                    transport: crate::distributed::nvmeof::NvmeofTransport::Tcp,
+                    geometry: config.queue_geometry,
+                    allocated_namespaces: 1,
+                    live_namespaces: 1,
+                    state: crate::distributed::tcp::live_wire::ArchiveShardState::Active,
+                },
+            )]
+            .into_iter()
+            .collect(),
+            [(
+                (1, 0),
+                crate::distributed::tcp::live_wire::LiveArchiveEntry {
+                    generation: 1,
+                    file_index: 0,
+                    shard: 0,
+                    archive_nqn,
+                    nsid: archive_name.nsid,
+                    uuid: archive_name.uuid,
+                    bytes: 8192,
+                    readonly: true,
+                },
+            )]
+            .into_iter()
+            .collect(),
+        ));
     pins.push_fixture_pin([0; 16]);
     let _blocker = ready(pins.resolve(
         &mut lane.client,

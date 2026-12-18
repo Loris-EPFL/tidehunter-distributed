@@ -41,6 +41,7 @@ fn live_config(tier: DurabilityTier) -> LiveClientConfig {
         leased_durability: tier,
         inline_reads: true,
         queue_geometry: Default::default(),
+        archive_read_io_cap: None,
     }
 }
 fn key(sequence: usize) -> Vec<u8> {

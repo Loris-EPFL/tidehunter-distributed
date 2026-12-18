@@ -180,6 +180,7 @@ impl Fixture {
                     leased_durability: tier,
                     inline_reads: true,
                     queue_geometry: Default::default(),
+                    archive_read_io_cap: None,
                 },
                 crate::distributed::remote_db::RemoteDatabaseConfig::MAX_OWNER_APPEND_OCCUPANCY,
             )

@@ -151,6 +151,7 @@ impl Harness {
         assert_eq!(harness.cycle(), 2);
         harness
     }
+
 }
 
 /// Whether generation 1 left a durable snapshot behind for generation 2.
@@ -283,6 +284,10 @@ fn assert_injected(result: Result<RemoteDatabase, LocalDbError>, marker: &str) {
 /// The error the maintenance step injects at `point`.
 fn trim_marker(point: TrimCrash) -> &'static str {
     match point {
+        TrimCrash::AfterArchiveRetire => "injected coordinator crash after archive retire",
+        TrimCrash::AfterArchiveRetireRequest => {
+            "injected coordinator crash after archive retire request"
+        }
         TrimCrash::BeforeCommit => "injected coordinator crash before trim commit",
         TrimCrash::AfterCommit => "injected coordinator crash after trim commit",
         TrimCrash::AfterOwnerAcks(_) => {
@@ -446,27 +451,22 @@ fn coordinator_crash_cuts_inside_the_trim_transaction() {
             );
             let manifest = harness.manifest();
             let owners = harness.owner_generations();
-            match point {
-                TrimCrash::BeforeCommit => {
-                    assert_eq!(ids(&manifest), vec![1, 2, 3]);
-                    assert_eq!(manifest.trim_pending, None);
-                    assert_eq!(owners, vec![vec![1, 2, 3]; 2]);
-                }
-                TrimCrash::AfterCommit => {
-                    // The exclusion and the pending trim are durable together;
-                    // generation 2 is never planned for default replay again.
-                    assert_eq!(ids(&manifest), vec![1, 3]);
-                    assert_eq!(manifest.trim_pending, Some(2));
-                    assert_eq!(owners, vec![vec![1, 2, 3]; 2]);
-                }
-                TrimCrash::AfterOwnerAcks(1) => {
-                    assert_eq!(manifest.trim_pending, Some(2));
-                    assert_eq!(owners, vec![vec![1, 3], vec![1, 2, 3]]);
-                }
-                TrimCrash::AfterOwnerAcks(_) | TrimCrash::BeforeClear => {
-                    assert_eq!(manifest.trim_pending, Some(2));
-                    assert_eq!(owners, vec![vec![1, 3]; 2]);
-                }
+            if point == TrimCrash::BeforeCommit {
+                assert_eq!(ids(&manifest), vec![1, 2, 3]);
+                assert_eq!(manifest.trim_pending, None);
+                assert_eq!(owners, vec![vec![1, 2, 3]; 2]);
+            } else if point == TrimCrash::AfterCommit {
+                // The exclusion and the pending trim are durable together;
+                // generation 2 is never planned for default replay again.
+                assert_eq!(ids(&manifest), vec![1, 3]);
+                assert_eq!(manifest.trim_pending, Some(2));
+                assert_eq!(owners, vec![vec![1, 2, 3]; 2]);
+            } else if point == TrimCrash::AfterOwnerAcks(1) {
+                assert_eq!(manifest.trim_pending, Some(2));
+                assert_eq!(owners, vec![vec![1, 3], vec![1, 2, 3]]);
+            } else {
+                assert_eq!(manifest.trim_pending, Some(2));
+                assert_eq!(owners, vec![vec![1, 3]; 2]);
             }
             assert_recovered(&harness);
         }
