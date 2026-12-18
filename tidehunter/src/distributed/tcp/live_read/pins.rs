@@ -244,7 +244,7 @@ impl OwnerPins {
         }
     }
 
-    fn wake_retirement_waiter(&self) {
+    pub(crate) fn wake_retirement_waiter(&self) {
         if let Some(waker) = &self.retirement_waker {
             let _ = waker.wake();
         }

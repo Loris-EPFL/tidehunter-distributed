@@ -347,6 +347,7 @@ pub(crate) fn install_existing_local(
         ring_epoch: 0,
         last_used: 0,
         broken: false,
+        retirement: None,
         lost: false,
         #[cfg(test)]
         controller_lost: None,
@@ -802,6 +803,7 @@ fn lane(slots: usize) -> Lane {
             ring_epoch: 0,
             last_used: 0,
             broken: false,
+            retirement: None,
             lost: false,
             #[cfg(test)]
             controller_lost: None,
@@ -945,6 +947,7 @@ fn subsystem_lane() -> Lane {
         ring_epoch: 0,
         last_used: 0,
         broken: false,
+        retirement: None,
         lost: false,
         #[cfg(test)]
         controller_lost: None,
@@ -1002,6 +1005,7 @@ fn one_subsystem_grant_reuses_all_sixteen_namespaces_without_eviction() {
         ring_epoch: 0,
         last_used: 0,
         broken: false,
+        retirement: None,
         lost: false,
         #[cfg(test)]
         controller_lost: None,
@@ -1069,6 +1073,7 @@ fn twelve_live_subsystems_under_load_stay_within_capacity() {
             ring_epoch: 0,
             last_used: 0,
             broken: false,
+            retirement: None,
             lost: false,
             #[cfg(test)]
             controller_lost: None,
@@ -1169,6 +1174,7 @@ fn an_old_grant_never_detaches_a_slot_of_a_recreated_ring() {
         ring_epoch: epoch,
         last_used: 0,
         broken: false,
+        retirement: None,
         lost: false,
         #[cfg(test)]
         controller_lost: None,
@@ -1194,6 +1200,7 @@ fn an_old_grant_never_detaches_a_slot_of_a_recreated_ring() {
         ring_epoch: epoch.wrapping_sub(1),
         last_used: 0,
         broken: false,
+        retirement: None,
         lost: false,
         #[cfg(test)]
         controller_lost: None,
@@ -1469,6 +1476,7 @@ fn subsystem_grant_reads_two_files_in_one_flight_and_checks_generation() {
         ring_epoch: 0,
         last_used: 0,
         broken: false,
+        retirement: None,
         lost: false,
         #[cfg(test)]
         controller_lost: None,
@@ -2236,6 +2244,77 @@ fn in_flight_victim_read_still_defers_retirement() {
             .unwrap(),
         RetirementResult::Completed,
         "retirement completes once the victim read is drained"
+    );
+}
+
+#[test]
+fn archive_retirement_detaches_in_flight_slot_when_read_completes() {
+    let mut lane = lane(4);
+    lane.cache
+        .set_owner_pins(Arc::new(OwnerPins::new(1, None).unwrap()));
+    let slot = lane.cache.grants[0].scope.slots[0].take().unwrap();
+    lane.cache.grants[0].scope = GrantScope {
+        generation: ARCHIVE_GENERATION,
+        partition: 2,
+        subsystem: 0,
+        files_per_subsystem: 1024,
+        file_bytes: 8192,
+        slots: vec![None; 1024],
+        archive_slots: Some([((2, 0), 0)].into_iter().collect()),
+    };
+    lane.cache.grants[0].scope.slots[0] = Some(slot);
+    lane.cache.archive_lookup.insert((2, 0), 0);
+    lane.cache.rebuild_grant_lookup();
+    let archive_position = VersionPosition {
+        batch: BatchVersion {
+            epoch: 2,
+            sequence: 1,
+        },
+        operation_index: 0,
+        payload_crc: 0,
+        address: PhysicalValueAddress {
+            partition: 2,
+            segment_generation: 2,
+            offset: 0,
+            len: 64,
+        },
+    };
+    let _token = lane.submit(vec![archive_position]);
+    assert_eq!(
+        lane.cache.grants[0].outstanding(),
+        1,
+        "the archive read is in flight"
+    );
+    let released = lane
+        .cache
+        .evict_retirement_files(
+            &mut lane.client,
+            2,
+            &super::WalFileOffsets::from_offsets(vec![0]),
+        )
+        .unwrap();
+    assert!(
+        !released,
+        "the in-flight archive grant defers the retirement"
+    );
+    assert!(
+        lane.cache.grants[0].scope.slots[0].is_some(),
+        "the slot stays attached while the read is in flight"
+    );
+    let done = lane.collect(1);
+    assert!(done[0].result.is_ok(), "the archive read completes");
+    assert!(
+        lane.cache.grants[0].scope.slots[0].is_none(),
+        "the victim slot is detached when the grant becomes idle"
+    );
+    let fd = lane
+        .cache
+        .owner_pins
+        .retirement_wake_fd()
+        .expect("the lane's owner pin set has a retirement waiter eventfd");
+    assert!(
+        readable(fd),
+        "the retirement eventfd wakes when the grant becomes idle"
     );
 }
 
@@ -3562,6 +3641,7 @@ fn archive_grant_is_keyed_by_shard_and_serves_every_generation() {
         ring_epoch: 0,
         last_used: 0,
         broken: false,
+        retirement: None,
         lost: false,
         #[cfg(test)]
         controller_lost: None,

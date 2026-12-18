@@ -183,6 +183,40 @@ fn full_pin_set_requests_one_release_episode_and_evicts_after_detach() {
 }
 
 #[test]
+fn retirement_waker_wakes_on_pin_detach_and_drains() {
+    let mut lane = lane(4);
+    let pins = Arc::new(OwnerPins::new(1, None).unwrap());
+    pins.push_fixture_pin([0; 16]);
+    let (_, lease) = ready(pins.resolve(
+        &mut lane.client,
+        1,
+        2,
+        1,
+        0,
+        lane.a.address,
+        Some(0),
+        deadline(),
+    ));
+    let fd = pins
+        .retirement_wake_fd()
+        .expect("the owner pin set has a retirement waiter eventfd");
+    assert!(
+        !readable(fd),
+        "an attached pin does not signal the retirement eventfd"
+    );
+    drop(lease);
+    assert!(
+        readable(fd),
+        "the retirement eventfd wakes when the pin reference drops to zero"
+    );
+    pins.drain_retirement_wake();
+    assert!(
+        !readable(fd),
+        "the retirement waiter drains its own eventfd"
+    );
+}
+
+#[test]
 fn release_one_idle_slot_detaches_only_that_files_slot() {
     let mut lane = lane(4);
     let first = (1, 2, 1, 0);
