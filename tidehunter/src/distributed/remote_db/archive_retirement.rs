@@ -23,6 +23,7 @@ const STATUS_LIMIT: u16 = 256;
 type RetirementStatus = (
     BTreeMap<(u64, u64), ArchiveRetirementState>,
     Vec<LiveArchiveShard>,
+    u64,
 );
 
 static NEXT_REQUEST_ID: AtomicU64 = AtomicU64::new(1);
@@ -95,8 +96,18 @@ fn retire_owner_generation(
             .map(|archive| archive.map_revision())
             .ok_or_else(|| LocalDbError::new("archive snapshot is not open"))?
     };
+    // Drop victims the owner already reports Removed before sending a new
+    // retirement request: a retry after a partial failure must not fail on an
+    // already-removed victim.
+    let (states, _, _) = poll_status(&client, epoch, generation, 0, deadline)?;
+    archived_files.retain(|&file| {
+        states.get(&(generation, file)) != Some(&ArchiveRetirementState::Removed)
+    });
+    if archived_files.is_empty() {
+        return Ok(());
+    }
     let mut chunks = Vec::new();
-    for chunk in files.chunks(RETIRE_CHUNK) {
+    for chunk in archived_files.chunks(RETIRE_CHUNK) {
         let request_id = next_request_id();
         let victims: Vec<ArchiveRetirementVictim> = chunk
             .iter()
@@ -106,25 +117,72 @@ fn retire_owner_generation(
             })
             .collect();
         let mut pending = victims.clone();
+        let mut accepted_victims = Vec::new();
         loop {
             if Instant::now() >= deadline {
                 return Err(LocalDbError::new(
                     "archive retirement durable root timed out",
                 ));
             }
-            let accepted = client
-                .lock()
-                .retire_archive_files(
-                    epoch,
-                    request_id,
-                    pending.clone(),
-                    proofs_for(&pending, bytes),
-                )
-                .map_err(transport_error)?;
+            let accepted = match client.lock().retire_archive_files(
+                epoch,
+                request_id,
+                pending.clone(),
+                proofs_for(&pending, bytes),
+            ) {
+                Ok(accepted) => accepted,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                    // Some identities have no archive state left (already
+                    // cleaned up after an owner restart). Retire the rest one
+                    // by one so the archived ones still get a durable root.
+                    let mut remaining = Vec::new();
+                    for victim in pending {
+                        match client.lock().retire_archive_files(
+                            epoch,
+                            request_id,
+                            vec![victim.clone()],
+                            proofs_for(std::slice::from_ref(&victim), bytes),
+                        ) {
+                            Ok(accepted) => {
+                                accepted_victims.push(victim.clone());
+                                if accepted.durable_root
+                                    && accepted.state == ArchiveRetirementPhase::PendingDetach
+                                {
+                                    remaining.push(victim);
+                                }
+                            }
+                            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                                archived_files.retain(|&file| file != victim.file_index);
+                            }
+                            Err(error) => return Err(transport_error(error)),
+                        }
+                    }
+                    pending = remaining;
+                    if pending.is_empty() {
+                        break;
+                    }
+                    let busy_files: Vec<u64> =
+                        pending.iter().map(|victim| victim.file_index).collect();
+                    let offsets = super::super::tcp::live_read::WalFileOffsets::from_file_indices(
+                        &busy_files, bytes,
+                    );
+                    if !core
+                        .reads
+                        .evict_retirement_grants(node, generation, &offsets)
+                    {
+                        return Err(LocalDbError::new(
+                            "archive retirement could not detach read lanes",
+                        ));
+                    }
+                    continue;
+                }
+                Err(error) => return Err(transport_error(error)),
+            };
             if accepted.durable_root && accepted.state == ArchiveRetirementPhase::PendingDetach {
+                accepted_victims = pending.clone();
                 break;
             }
-            let (states, _) = poll_status(&client, epoch, generation, deadline)?;
+            let (states, _, _) = poll_status(&client, epoch, generation, 0, deadline)?;
             pending.retain(|victim| {
                 !matches!(
                     states.get(&(victim.generation, victim.file_index)),
@@ -135,18 +193,29 @@ fn retire_owner_generation(
                 break;
             }
             let busy_files: Vec<u64> = pending.iter().map(|victim| victim.file_index).collect();
+            let offsets = super::super::tcp::live_read::WalFileOffsets::from_file_indices(
+                &busy_files, bytes,
+            );
             if !core
                 .reads
-                .evict_retirement_grants(node, generation, &busy_files)
+                .evict_retirement_grants(node, generation, &offsets)
             {
                 return Err(LocalDbError::new(
                     "archive retirement could not detach read lanes",
                 ));
             }
         }
-        chunks.push((request_id, victims));
+        if !accepted_victims.is_empty() {
+            chunks.push((request_id, accepted_victims));
+        }
     }
-    if !core.reads.evict_retirement_grants(node, generation, files) {
+    let offsets = super::super::tcp::live_read::WalFileOffsets::from_file_indices(
+        &archived_files, bytes,
+    );
+    if !core
+        .reads
+        .evict_retirement_grants(node, generation, &offsets)
+    {
         return Err(LocalDbError::new(
             "archive retirement could not detach read lanes",
         ));
@@ -170,9 +239,9 @@ fn retire_owner_generation(
             ) {
                 Ok(acked) => acked,
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                    // Some identities were never archived. Ack them one by one
-                    // so the archived ones retire and the never-archived ones
-                    // take the non-archive trim path.
+                    // Some identities have no archive state left. Ack them one
+                    // by one so the archived ones retire and the rest take the
+                    // non-archive trim path.
                     let mut remaining = Vec::new();
                     for identity in pending {
                         match client.lock().ack_archive_retirement(
@@ -197,9 +266,12 @@ fn retire_owner_generation(
                         break;
                     }
                     let busy_files: Vec<u64> = pending.iter().map(|(_, file)| *file).collect();
+                    let offsets = super::super::tcp::live_read::WalFileOffsets::from_file_indices(
+                        &busy_files, bytes,
+                    );
                     if !core
                         .reads
-                        .evict_retirement_grants(node, generation, &busy_files)
+                        .evict_retirement_grants(node, generation, &offsets)
                     {
                         return Err(LocalDbError::new(
                             "archive retirement could not detach read lanes",
@@ -215,9 +287,12 @@ fn retire_owner_generation(
                 break;
             }
             let busy_files: Vec<u64> = pending.iter().map(|(_, file)| *file).collect();
+            let offsets = super::super::tcp::live_read::WalFileOffsets::from_file_indices(
+                &busy_files, bytes,
+            );
             if !core
                 .reads
-                .evict_retirement_grants(node, generation, &busy_files)
+                .evict_retirement_grants(node, generation, &offsets)
             {
                 return Err(LocalDbError::new(
                     "archive retirement could not detach read lanes",
@@ -225,7 +300,8 @@ fn retire_owner_generation(
             }
         }
     }
-    let (states, shards) = wait_removed(&client, epoch, generation, &archived_files, deadline)?;
+    let (states, shards, _) =
+        wait_removed(&client, epoch, generation, &archived_files, deadline)?;
     for shard in &shards {
         if shard.live_namespaces != 0 {
             continue;
@@ -253,19 +329,30 @@ fn poll_status(
     client: &Arc<Mutex<Client>>,
     epoch: u64,
     generation: u64,
+    wait_after_revision: u64,
     deadline: Instant,
 ) -> Result<RetirementStatus, LocalDbError> {
     let mut states = BTreeMap::new();
     let mut shards = None;
     let mut after = None;
+    let mut revision = wait_after_revision;
     loop {
         if Instant::now() >= deadline {
             return Err(LocalDbError::new("archive retirement status timed out"));
         }
         let reply = client
             .lock()
-            .live_archive_retirement_status(epoch, true, None, after, STATUS_LIMIT)
+            .wait_live_archive_retirement_status(
+                epoch,
+                true,
+                None,
+                after,
+                STATUS_LIMIT,
+                revision,
+                5_000,
+            )
             .map_err(transport_error)?;
+        revision = reply.status_revision;
         if shards.is_none() {
             shards = Some(reply.shards);
         }
@@ -279,7 +366,7 @@ fn poll_status(
             None => break,
         }
     }
-    Ok((states, shards.unwrap_or_default()))
+    Ok((states, shards.unwrap_or_default(), revision))
 }
 
 fn wait_removed(
@@ -289,13 +376,16 @@ fn wait_removed(
     files: &[u64],
     deadline: Instant,
 ) -> Result<RetirementStatus, LocalDbError> {
+    let mut wait_after_revision = 0;
     loop {
-        let (states, shards) = poll_status(client, epoch, generation, deadline)?;
+        let (states, shards, revision) =
+            poll_status(client, epoch, generation, wait_after_revision, deadline)?;
+        wait_after_revision = revision;
         let all_removed = files
             .iter()
             .all(|&file| states.get(&(generation, file)) == Some(&ArchiveRetirementState::Removed));
         if all_removed {
-            return Ok((states, shards));
+            return Ok((states, shards, revision));
         }
         if Instant::now() >= deadline {
             return Err(LocalDbError::new("archive retirement removal timed out"));

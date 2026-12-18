@@ -2178,7 +2178,7 @@ fn idle_sibling_grant_of_the_victim_subsystem_does_not_defer_retirement() {
         "both idle grants still pin the shared subsystem lease"
     );
     lane.cache
-        .evict_retirement_files(&mut lane.client, 1, &[0])
+        .evict_retirement_files(&mut lane.client, 1, &super::WalFileOffsets::from_offsets(vec![0]))
         .unwrap();
     let ids: Vec<u64> = lane.cache.grants.iter().map(|grant| grant.id).collect();
     assert!(
@@ -2208,7 +2208,7 @@ fn in_flight_victim_read_still_defers_retirement() {
         "the victim read is in flight"
     );
     lane.cache
-        .evict_retirement_files(&mut lane.client, 1, &[0])
+        .evict_retirement_files(&mut lane.client, 1, &super::WalFileOffsets::from_offsets(vec![0]))
         .unwrap();
     let ids: Vec<u64> = lane.cache.grants.iter().map(|grant| grant.id).collect();
     assert_eq!(
@@ -2229,7 +2229,7 @@ fn in_flight_victim_read_still_defers_retirement() {
         "the in-flight victim read completes before retirement"
     );
     lane.cache
-        .evict_retirement_files(&mut lane.client, 1, &[0])
+        .evict_retirement_files(&mut lane.client, 1, &super::WalFileOffsets::from_offsets(vec![0]))
         .unwrap();
     assert_eq!(
         pool.evict_files(partition, 1, 8192, &[0], deadline)
@@ -2405,7 +2405,11 @@ fn abandoned_inline_batch_keeps_every_grant_and_pin_until_the_cqe() {
     );
     assert!(!handed, "the only flight has no successor");
     lane.cache
-        .evict_retirement_files(&mut lane.client, 1, &[0, 8192])
+        .evict_retirement_files(
+            &mut lane.client,
+            1,
+            &super::WalFileOffsets::from_offsets(vec![0, 8192]),
+        )
         .expect("the retirement eviction defers");
     assert_eq!(
         lane.cache.grants.len(),
