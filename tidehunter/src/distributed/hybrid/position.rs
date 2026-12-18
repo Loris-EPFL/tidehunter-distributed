@@ -132,42 +132,42 @@ impl VersionPosition {
     }
 
     /// The owner stream location ID.
-    pub(crate) fn location_id(&self) -> u32 {
+    pub fn location_id(&self) -> u32 {
         (self.packed >> 45) as u32
     }
 
     /// The member frame's byte offset in its owner stream.
-    pub(crate) fn offset(&self) -> u64 {
+    pub fn offset(&self) -> u64 {
         self.packed & MAX_OFFSET
     }
 
     /// The member frame length.
-    pub(crate) fn len(&self) -> u32 {
+    pub fn len(&self) -> u32 {
         self.len
     }
 
     /// The logical batch epoch (fencing generation).
-    pub(crate) fn epoch(&self) -> u32 {
+    pub fn epoch(&self) -> u32 {
         self.epoch
     }
 
     /// The logical batch sequence.
-    pub(crate) fn sequence(&self) -> u64 {
+    pub fn sequence(&self) -> u64 {
         self.sequence
     }
 
     /// The member's logical index inside its batch.
-    pub(crate) fn operation_index(&self) -> u32 {
+    pub fn operation_index(&self) -> u32 {
         self.operation_index
     }
 
     /// CRC-32 of the member payload.
-    pub(crate) fn payload_crc(&self) -> u32 {
+    pub fn payload_crc(&self) -> u32 {
         self.payload_crc
     }
 
     /// The logical batch version.
-    pub(crate) const fn batch(&self) -> BatchVersion {
+    pub const fn batch(&self) -> BatchVersion {
         BatchVersion {
             epoch: self.epoch as u64,
             sequence: self.sequence,
@@ -581,10 +581,11 @@ impl IndexPosition for VersionPosition {
         assert!(kind < 4, "entry kind {kind} does not fit in two bits");
         buf.put_u64(self.packed);
         if self.len == u32::MAX {
-            // The invalid sentinel is written verbatim (len = u32::MAX), as
-            // native writes its tombstone row; the decoder detects it before
-            // slicing regardless of the kind bits.
-            buf.put_u32(u32::MAX);
+            // Flat tombstone sentinel: normalise the length to 0 and keep the
+            // kind bits, as native does (`from_disk` normalises len to 0).
+            // The on-disk blob sentinel stays verbatim `u32::MAX` in
+            // `write_blob`; the flat row must not collide with it.
+            buf.put_u32(u32::from(kind) << KIND_SHIFT);
         } else {
             assert!(
                 self.len <= MAX_LEN,
@@ -620,11 +621,8 @@ impl IndexPosition for VersionPosition {
             operation_index <= MAX_OPERATION_INDEX,
             "operation_index {operation_index} has nonzero spare bits in the 20-bit field",
         );
-        let (len, kind) = if encoded == u32::MAX {
-            (u32::MAX, 0)
-        } else {
-            (encoded & LEN_MASK, (encoded >> KIND_SHIFT) as u8)
-        };
+        let len = encoded & LEN_MASK;
+        let kind = (encoded >> KIND_SHIFT) as u8;
         (
             Self {
                 packed,
@@ -684,13 +682,49 @@ impl IndexPosition for VersionPosition {
     /// `len = u32::MAX`), exactly as native writes its own sentinel; its row is
     /// still a kind-0 flat row, and the decoder routes it through the slow path.
     fn write_blob<B: BufMut>(&self, buf: &mut B) {
-        self.write_flat(0, buf);
+        if self.len == u32::MAX {
+            // On-disk tombstone sentinel: verbatim `u32::MAX` (kind 0), as
+            // native writes its tombstone row.
+            buf.put_u64(self.packed);
+            buf.put_u32(u32::MAX);
+            buf.put_u32(self.epoch);
+            buf.put_uint_le(self.sequence, 5);
+            buf.put_uint_le(u64::from(self.operation_index), 3);
+            buf.put_u32(self.payload_crc);
+        } else {
+            self.write_flat(0, buf);
+        }
     }
 
     fn read_blob<B: Buf>(buf: &mut B) -> Self {
-        let (position, kind) = Self::read_flat(buf);
-        debug_assert_eq!(kind, 0, "an on-disk row carries no entry kind");
-        position
+        let packed = buf.get_u64();
+        let encoded = buf.get_u32();
+        let epoch = buf.get_u32();
+        let sequence = buf.get_uint_le(5);
+        let operation_index = buf.get_uint_le(3) as u32;
+        let payload_crc = buf.get_u32();
+        assert!(
+            operation_index <= MAX_OPERATION_INDEX,
+            "operation_index {operation_index} has nonzero spare bits in the 20-bit field",
+        );
+        let len = if encoded == u32::MAX {
+            u32::MAX
+        } else {
+            debug_assert_eq!(
+                encoded >> KIND_SHIFT,
+                0,
+                "an on-disk row carries no entry kind"
+            );
+            encoded & LEN_MASK
+        };
+        Self {
+            packed,
+            len,
+            epoch,
+            sequence,
+            operation_index,
+            payload_crc,
+        }
     }
 }
 

@@ -2385,3 +2385,27 @@ fn the_owner_refuses_a_wal_file_size_above_the_45_bit_bound() {
         "{error}"
     );
 }
+
+#[test]
+fn the_owner_refuses_a_live_extent_grant_at_the_45_bit_offset_bound() {
+    let dir = tempdir::TempDir::new("live-grant-offset-cap").expect("temp dir");
+    let cfg = live_config();
+    let log = PartitionLog::create_live_with_prewrite(
+        dir.path(),
+        cfg.clone(),
+        &shape(),
+        Metrics::new(),
+        false,
+    )
+    .expect("live log");
+    // Place the allocator so the next fragment ends exactly at the bound.
+    let start = MAX_STREAM_END - cfg.fragment_bytes;
+    log.set_live_position_for_test(start, start / cfg.wal_file_bytes);
+    let error = log
+        .lease_live_extent(authority(&cfg))
+        .expect_err("a live grant at the offset bound must be refused");
+    assert!(
+        matches!(error, StorageError::Capacity),
+        "expected Capacity, got {error}"
+    );
+}

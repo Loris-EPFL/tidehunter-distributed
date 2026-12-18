@@ -178,6 +178,34 @@ fn flat_round_trip_is_28_bytes_for_every_kind() {
 }
 
 #[test]
+fn flat_tombstone_preserves_kind_and_is_not_a_live_key() {
+    use crate::index::index_table::IndexTable;
+    use minibytes::Bytes;
+
+    let mut buf = BytesMut::with_capacity(28);
+    VersionPosition::INVALID.write_flat(IndexEntryKind::Removed.to_u8(), &mut buf);
+    let mut row = &buf[..];
+    let (decoded, kind) = VersionPosition::read_flat(&mut row);
+    assert!(row.is_empty(), "flat row consumed exactly");
+    assert!(!decoded.is_valid(), "the sentinel stays invalid");
+    assert_eq!(
+        kind,
+        IndexEntryKind::Removed.to_u8(),
+        "the kind bits survive the flat sentinel encoding"
+    );
+    assert_eq!(decoded.len(), 0, "the flat sentinel normalises len to 0");
+
+    let mut table = IndexTable::<VersionPosition>::default();
+    let key = Bytes::copy_from_slice(&[7; 4]);
+    table.remove(key, VersionPosition::INVALID);
+    assert_eq!(
+        table.keys().collect::<Vec<_>>(),
+        Vec::<Bytes>::new(),
+        "a flat tombstone is not a live key"
+    );
+}
+
+#[test]
 fn blob_round_trip_is_28_bytes_and_tombstone_sentinel_is_verbatim() {
     let original = position(9, 123, 456);
     let mut buf = BytesMut::with_capacity(28);
