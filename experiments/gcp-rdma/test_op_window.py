@@ -117,5 +117,101 @@ class OpWindowTests(unittest.TestCase):
                 proc.wait(timeout=5)
 
 
+    def test_launch_refuses_active_unit_and_shared_output(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            out = root / "out"
+            go = self._go(root, out)
+            bindir = root / "bin"
+            bindir.mkdir()
+            systemctl = bindir / "systemctl"
+            systemctl.write_text(
+                "#!/bin/bash\n"
+                "case \"$2\" in\n"
+                "  is-active) exit 0 ;;\n"
+                "esac\n"
+                "exit 1\n")
+            systemctl.chmod(0o755)
+            env = dict(os.environ, PATH=str(bindir) + ":" + os.environ["PATH"])
+            result = subprocess.run(
+                ["bash", str(SCRIPT), "launch", "test", str(go), str(out)],
+                env=env, text=True, capture_output=True)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("already active", result.stderr)
+
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            out = root / "out"
+            target = self._go(root, out)
+            active = root / "active-go.json"
+            active.write_text(json.dumps({"repo": str(root / "repo"),
+                                          "arguments": {"output": str(out)},
+                                          "budget_document": str(root / "b-budget.json")}))
+            proc = subprocess.Popen(
+                [sys.executable, "-c", "import time; time.sleep(60)",
+                 "--go", str(active)])
+            bindir = root / "bin"
+            bindir.mkdir()
+            systemctl = bindir / "systemctl"
+            systemctl.write_text(
+                "#!/bin/bash\n"
+                "case \"$2\" in\n"
+                "  show) echo %d ;;\n"
+                "  is-active) exit 1 ;;\n"
+                "  list-units) echo 'fair-live.service loaded active running x' ;;\n"
+                "esac\n" % proc.pid)
+            systemctl.chmod(0o755)
+            env = dict(os.environ, PATH=str(bindir) + ":" + os.environ["PATH"])
+            try:
+                result = subprocess.run(
+                    ["bash", str(SCRIPT), "launch", "test", str(target), str(out)],
+                    env=env, text=True, capture_output=True)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("already belongs to active", result.stdout + result.stderr)
+            finally:
+                proc.terminate()
+                proc.wait(timeout=5)
+
+    def test_extend_resolves_named_unit_with_two_active_units(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            out = root / "out"
+            go = self._go(root, out)
+            proc = subprocess.Popen(
+                [sys.executable, "-c", "import time; time.sleep(60)",
+                 "--go", str(go)])
+            bindir = root / "bin"
+            bindir.mkdir()
+            capture = root / "extend-args.txt"
+            systemctl = bindir / "systemctl"
+            systemctl.write_text(
+                "#!/bin/bash\n"
+                "case \"$2\" in\n"
+                "  is-active) [ \"$4\" = \"fair-target\" ] && exit 0 || exit 3 ;;\n"
+                "  show) echo %d ;;\n"
+                "esac\n"
+                "exit 1\n" % proc.pid)
+            systemctl.chmod(0o755)
+            python3 = bindir / "python3"
+            python3.write_text(
+                "#!/bin/bash\n"
+                "printf '%%s\\n' \"$@\" > %s\n" % str(capture))
+            python3.chmod(0o755)
+            env = dict(os.environ, PATH=str(bindir) + ":" + os.environ["PATH"])
+            try:
+                result = subprocess.run(
+                    ["bash", str(SCRIPT), "extend", "5", "target"],
+                    env=env, text=True, capture_output=True)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                args = capture.read_text().splitlines()
+                self.assertIn("--go", args)
+                self.assertIn(str(go), args)
+                self.assertIn("--minutes", args)
+                self.assertIn("5", args)
+            finally:
+                proc.terminate()
+                proc.wait(timeout=5)
+
+
 if __name__ == "__main__":
     unittest.main()

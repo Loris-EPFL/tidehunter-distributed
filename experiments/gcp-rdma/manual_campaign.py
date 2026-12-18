@@ -3139,10 +3139,23 @@ async def run(config, *, package_dir, revision, spec, wheels, base_image,
     # reservation exists; the wrapper refuses earlier with the same function.
     # The native twin is bought beside the five-owner fleet it mirrors.
     if spec.get('native_twin') is not None:
-        admit_planned_cap(spec, config['machine_type'], watch_stop_usd=watch_stop_usd,
-                          value=budget_value)
+        cap_gate = admit_planned_cap(spec, config['machine_type'],
+                                     watch_stop_usd=watch_stop_usd,
+                                     value=budget_value)
     else:
-        admit_campaign_cap(ceiling, watch_stop_usd=watch_stop_usd, value=budget_value)
+        cap_gate = admit_campaign_cap(ceiling, watch_stop_usd=watch_stop_usd,
+                                      value=budget_value)
+    # Live sibling fleets reserve their whole ceilings in the atomic lease
+    # registry. Admit this fleet only when spent + every live ceiling + this
+    # ceiling stays within the same cap/watch-stop limit.
+    active_run_limit_cents = cap_gate['limit_cents'] - cap_gate['spent_cents']
+    configured_limit = config.get('active_run_limit_cents')
+    if configured_limit is not None:
+        if type(configured_limit) is not int or configured_limit <= 0:
+            raise ValueError('active_run_limit_cents must be a positive integer')
+        active_run_limit_cents = min(active_run_limit_cents, configured_limit)
+    if active_run_limit_cents < ceiling:
+        raise ValueError('campaign cap: remaining budget is below the fleet ceiling')
     weekly_limit = json.loads(Path(__file__).with_name('budget.json').read_text()).get('weekly_limit_cents')
     if type(weekly_limit) is not int or weekly_limit <= 0:
         raise ValueError('budget.json requires a positive integer weekly_limit_cents')
@@ -3225,7 +3238,7 @@ async def run(config, *, package_dir, revision, spec, wheels, base_image,
             quotas = await gcp_manual_preflight.quota_preflight(config, execute)
             await _blocking(_start_lease, store, parent, path,
                             max_runs=config.get('max_concurrent_runs', 3),
-                            ceiling_cents=config.get('active_run_limit_cents', CEILING_CENTS), quotas=quotas)
+                            ceiling_cents=active_run_limit_cents, quotas=quotas)
         except BaseException:
             # Every operation above is read-only or lifecycle-state storage.
             # Child creation, package upload, create_policy and create_vm occur

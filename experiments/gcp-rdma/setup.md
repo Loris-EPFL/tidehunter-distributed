@@ -436,9 +436,14 @@ execute=...)` with the persisted parent identity. It does not require a GitHub
 terminal workflow. Each run keeps its own lease throughout preparation,
 physical qualification and benchmarking; failure does not start a replacement.
 The CAS admission sums all active reservations (including the legacy run)
-against `config.active_run_limit_cents` (default 14500 cents). The existing
-weekly ledger is a separate guard; cleaning a run releases active exposure,
-not its weekly reservation.
+against the campaign cap/watch-stop remaining after measured spend (derived
+from the admitted budget document; `config.active_run_limit_cents`, when set,
+can only tighten it). Two reviewed windows can therefore run side by side on
+separate fleets: each lease reserves its whole fleet ceiling, and a second
+launch is refused before any compute resource unless spent + both live
+ceilings remain within the cap/watch stop. The existing weekly ledger is a
+separate guard; cleaning a run releases active exposure, not its weekly
+reservation.
 
 The reviewed spec can set `reservation_hours` to an integer from 2 to 6
 (default 6). It scales the conservative compute quote and per-run ceiling,

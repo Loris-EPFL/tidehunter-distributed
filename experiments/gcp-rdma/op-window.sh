@@ -1,12 +1,50 @@
 #!/bin/bash
-# Operator helper for fair GCP windows: preflight check, launch and stop.
+# Operator helper for fair GCP windows: preflight check, launch, stop and extend.
+# Two independent fair windows may run side by side when their GOs, unit names,
+# outputs and budget documents differ; the lease registry reserves both ceilings.
 # Usage: op-window.sh check  <go.json>
 #        op-window.sh launch <unit-name> <go.json> <out-dir>
 #        op-window.sh stop   <unit-name>
 #        op-window.sh spend  <go.json> <measured_usd>
-#        op-window.sh extend <minutes>
+#        op-window.sh extend <minutes> [unit-name]
 set -euo pipefail
 cmd=${1:?}
+
+LEASE_URI=gs://mysten-research-bench-artifacts/lifecycle/active-runs.json
+LEGACY_LEASE_URI=gs://mysten-research-bench-artifacts/lifecycle/active-run.json
+LEASE_SA=bench-guest@mysten-research.iam.gserviceaccount.com
+
+normalize_unit() {
+  case "$1" in
+    fair-*) printf '%s\n' "$1" ;;
+    *) printf '%s\n' "fair-$1" ;;
+  esac
+}
+
+check_active_go_conflicts() {
+  local go=$1 rc=0 unit active_go active_out active_budget out budget
+  out=$(realpath -m "$(jq -r '.arguments.output // empty' "$go")")
+  budget=$(jq -r '.budget_document // empty' "$go")
+  [ -n "$budget" ] && budget=$(realpath -m "$budget")
+  while IFS= read -r unit; do
+    [ -n "$unit" ] || continue
+    if ! active_go=$(go_for_unit "$unit" 2>/dev/null); then
+      echo "FAIL cannot resolve GO for active unit $unit"; rc=1; continue
+    fi
+    if [ "$(realpath -m "$active_go")" = "$go" ]; then
+      echo "FAIL GO already active in $unit"; rc=1
+    fi
+    active_out=$(jq -r '.arguments.output // empty' "$active_go" 2>/dev/null || true)
+    if [ -n "$out" ] && [ -n "$active_out" ] && [ "$(realpath -m "$active_out")" = "$out" ]; then
+      echo "FAIL output $out already belongs to active $unit"; rc=1
+    fi
+    active_budget=$(jq -r '.budget_document // empty' "$active_go" 2>/dev/null || true)
+    if [ -n "$budget" ] && [ -n "$active_budget" ] && [ "$(realpath -m "$active_budget")" = "$budget" ]; then
+      echo "FAIL budget document $budget already belongs to active $unit"; rc=1
+    fi
+  done < <(systemctl --user list-units 'fair-*' --state=active --no-legend 2>/dev/null | awk '{print $1}')
+  return $rc
+}
 
 check_go() {
   local go
@@ -15,10 +53,14 @@ check_go() {
   repo=$(jq -r '.repo' "$go")
   rev=$(jq -r '.arguments.revision' "$go")
   pkg=$(jq -r '.arguments.package_dir' "$go")
+  out=$(jq -r '.arguments.output // empty' "$go")
+  budget=$(jq -r '.budget_document // empty' "$go")
   echo "GO   $go"
   echo "repo $repo"
   echo "rev  $rev"
   echo "pkg  $pkg"
+  echo "out  $out"
+  echo "budget $budget"
   # 1 checkout identity
   if [ -n "$(git -C "$repo" status --porcelain)" ]; then echo "FAIL checkout dirty"; rc=1; fi
   head=$(git -C "$repo" rev-parse HEAD)
@@ -35,13 +77,38 @@ check_go() {
   want=$(jq -r '.binary_sha256' "$pkg/package-receipt.json")
   have=$(sha256sum "$pkg/package/runtime/bin/kv-research" | cut -d' ' -f1)
   if [ "$want" != "$have" ]; then echo "FAIL binary sha256 $have != receipt $want"; rc=1; else echo "ok binary sha256 ${have:0:12}"; fi
-  # 3 offline admission and package identity
-  ( cd "$repo" && PYTHONDONTWRITEBYTECODE=1 PYTHONPATH=experiments/gcp-rdma:experiments/kv-comparison python3 - "$go" <<'PY'
+  # 3 lease registry and live sibling reservations
+  local lease="" legacy="" active_count=0 active_cents=0 max_runs=3
+  if ! lease=$(gcloud storage cat --impersonate-service-account=$LEASE_SA "$LEASE_URI" 2>/dev/null); then
+    echo "FAIL cannot read lease registry"; rc=1
+  elif ! printf '%s' "$lease" | jq -e '.version == 2 and (.runs|type=="object")' >/dev/null 2>&1; then
+    echo "FAIL invalid lease registry"; rc=1
+  else
+    if legacy=$(gcloud storage cat --impersonate-service-account=$LEASE_SA "$LEGACY_LEASE_URI" 2>/dev/null) && [ -n "$legacy" ]; then
+      echo "FAIL legacy active-run.json present; resolve legacy lease before side-by-side check"; rc=1
+    fi
+    active_count=$(printf '%s' "$lease" | jq -r '.runs|length')
+    if printf '%s' "$lease" | jq -e '.runs | to_entries | all(.value | (.reservation.cents | type=="number") and (.reservation.cents > 0) and (.reservation.cents == (.reservation.cents|floor)))' >/dev/null 2>&1; then
+      active_cents=$(printf '%s' "$lease" | jq -r '[.runs[].reservation.cents] | add // 0')
+    else
+      echo "FAIL active lease lacks a valid reservation ceiling"; rc=1
+    fi
+    max_runs=$(jq -r '.arguments.config.max_concurrent_runs // 3' "$go")
+    if ! [[ "$max_runs" =~ ^[0-9]+$ ]] || [ "$max_runs" -le 0 ]; then
+      echo "FAIL invalid max_concurrent_runs $max_runs"; rc=1
+    elif [ "$active_count" -ge "$max_runs" ]; then
+      echo "FAIL active lease capacity full ($active_count/$max_runs)"; rc=1
+    fi
+    echo "note active_leases $active_count active_reserved_cents $active_cents max_concurrent_runs $max_runs"
+  fi
+  # 4 offline admission and package identity (includes live sibling ceilings)
+  ( cd "$repo" && PYTHONDONTWRITEBYTECODE=1 PYTHONPATH=experiments/gcp-rdma:experiments/kv-comparison python3 - "$go" "$active_cents" <<'PY'
 import json, sys
 from pathlib import Path
 sys.path.insert(0,'experiments/gcp-rdma'); sys.path.insert(0,'experiments/kv-comparison')
 import manual_campaign, fair_campaign
 go = json.load(open(sys.argv[1])); a = go['arguments']; pkg = Path(a['package_dir'])
+active_cents = int(sys.argv[2])
 assert json.loads((pkg/'spec.json').read_text()) == a['spec'], 'package spec differs from GO spec'
 raw = json.loads(Path(go['budget_document']).read_text())
 campaign = fair_campaign.admit_window_budget(a['spec'], a['skip_case_ids'], raw, go['watch_stop_usd'])
@@ -51,28 +118,67 @@ q = go['qualified_package']
 for k in ('sha256','manifest_sha256','binary_sha256','source_sha256'):
     assert q[k] == receipt[k], f'qualified_package {k} differs from receipt'
 serial = 1
-try:
-    manual_campaign.admit_campaign_cap(
-        manual_campaign.reservation_quote(a['spec'], a['spec']['machine_type'])[2],
-        watch_stop_usd=go['watch_stop_usd'], value={"campaign": campaign})
-except Exception as e:
-    print('admission: campaign cap refused:', e); sys.exit(3)
+ceiling = manual_campaign.reservation_quote(a['spec'], a['spec']['machine_type'])[2]
+decision = manual_campaign.admit_campaign_cap(
+    ceiling, watch_stop_usd=go['watch_stop_usd'], value={"campaign": campaign})
+spent = manual_campaign.gcp_budget._cents(campaign['spent_usd'])
+limit = decision['limit_cents']
+combined = spent + active_cents + ceiling
+if combined > limit:
+    print(f"admission: campaign cap: ${spent / 100:.2f} spent + ${active_cents / 100:.2f} active reserved + ${ceiling / 100:.2f} fleet ceiling = ${combined / 100:.2f} exceeds ${limit / 100:.2f}")
+    sys.exit(3)
 machine = a['spec']['machine_type']
-ceiling = manual_campaign.reservation_quote(a['spec'], machine)[2]
 manual_campaign._admit_package(a['package_dir'], a['revision'], a['spec'])
-print('ok admission: cases %d, runnable %d, skipped %d, ceiling_cents %d, spent %.2f'
+print('ok admission: cases %d, runnable %d, skipped %d, ceiling_cents %d, spent %.2f, active_reserved_cents %d, combined_cents %d, limit_cents %d'
       % (a['spec']['max_cases'], a['spec']['max_cases'] - len(a['skip_case_ids']),
-         len(a['skip_case_ids']), ceiling, campaign['spent_usd']))
+         len(a['skip_case_ids']), ceiling, campaign['spent_usd'], active_cents, combined, limit))
 print('admitted_ceiling_usd %.2f' % (ceiling/100))
 PY
   ) || rc=1
-  # 4 quiescence
-  if gcloud compute instances list --project=mysten-research --format='value(name)' | grep -q '^bench-'; then echo "FAIL bench-* instance present"; rc=1; fi
-  if gcloud compute disks list --project=mysten-research --format='value(name)' | grep -q '^bench-'; then echo "FAIL bench-* disk present"; rc=1; fi
-  if gcloud compute resource-policies list --project=mysten-research --format='value(name)' | grep -q '^bench-'; then echo "FAIL bench-* policy present"; rc=1; fi
-  lease=$(gcloud storage cat --impersonate-service-account=bench-guest@mysten-research.iam.gserviceaccount.com gs://mysten-research-bench-artifacts/lifecycle/active-runs.json 2>/dev/null)
-  if [ "$(printf '%s' "$lease" | jq -r '.runs|length')" != "0" ]; then echo "FAIL lease registry not empty: $lease"; rc=1; fi
-  if systemctl --user list-units 'fair-*' --state=active --no-legend | grep -q .; then echo "FAIL a fair-* unit is active"; rc=1; fi
+  # 5 unit/GO/output/budget collision with other live windows
+  check_active_go_conflicts "$go" || rc=1
+  # 6 quiescence: allow only resources owned by active leases; reject orphans
+  local instances disks policies allowed_ids=() rid state_key state_json id
+  if [ "$rc" -eq 0 ] || [ "$active_count" -gt 0 ]; then
+    if printf '%s' "${lease:-}" | jq -e '.version == 2 and (.runs|type=="object")' >/dev/null 2>&1; then
+      while IFS= read -r rid; do
+        [ -n "$rid" ] || continue
+        state_key=$(printf '%s' "$lease" | jq -r --arg rid "$rid" '.runs[$rid].state_key // empty')
+        if [ -z "$state_key" ]; then echo "FAIL active lease $rid lacks state_key"; rc=1; continue; fi
+        if ! state_json=$(gcloud storage cat --impersonate-service-account=$LEASE_SA "gs://mysten-research-bench-artifacts/$state_key" 2>/dev/null); then
+          echo "FAIL cannot read active lease state $state_key"; rc=1; continue
+        fi
+        while IFS= read -r id; do [ -n "$id" ] && allowed_ids+=("$id"); done < <(printf '%s' "$state_json" | jq -r --arg rid "$rid" '(([.children[]? | select(type=="object") | .run_id] + [$rid])[]) | select(type=="string" and test("^bench-[0-9a-f]{16}$"))' | sort -u)
+      done < <(printf '%s' "$lease" | jq -r '.runs|keys[]')
+    fi
+  fi
+  if ! instances=$(gcloud compute instances list --project=mysten-research --format='value(name)' 2>/dev/null); then
+    echo "FAIL cannot list instances"; rc=1; instances=""
+  fi
+  if ! disks=$(gcloud compute disks list --project=mysten-research --format='value(name)' 2>/dev/null); then
+    echo "FAIL cannot list disks"; rc=1; disks=""
+  fi
+  if ! policies=$(gcloud compute resource-policies list --project=mysten-research --format='value(name)' 2>/dev/null); then
+    echo "FAIL cannot list resource policies"; rc=1; policies=""
+  fi
+  local allowed_re="" unowned=""
+  if [ "${#allowed_ids[@]}" -gt 0 ]; then
+    allowed_re="^($(IFS='|'; printf '%s' "${allowed_ids[*]}"))-"
+  fi
+  for pair in "instance:$instances" "disk:$disks" "policy:$policies"; do
+    kind=${pair%%:*}; list=${pair#*:}
+    if [ -n "$allowed_re" ]; then
+      unowned=$(printf '%s\n' "$list" | grep '^bench-' | grep -Ev "$allowed_re" || true)
+    else
+      unowned=$(printf '%s\n' "$list" | grep '^bench-' || true)
+    fi
+    if [ -n "$unowned" ]; then
+      echo "FAIL unowned bench-* $kind present: $(printf '%s' "$unowned" | tr '\n' ' ')"
+      rc=1
+    elif [ -n "$allowed_re" ] && printf '%s\n' "$list" | grep -q '^bench-'; then
+      echo "ok active bench-* $kind belong to active leases"
+    fi
+  done
   [ "$(jq -r '.execution_status' "$go")" = "AUTHORIZED" ] && echo "note GO is AUTHORIZED (intended just before launch)" || echo "note GO execution_status $(jq -r '.execution_status' "$go")"
   if [ $rc -eq 0 ]; then echo "CHECK PASS"; else echo "CHECK FAIL"; fi
   return $rc
@@ -80,6 +186,12 @@ PY
 
 launch_window() {
   local unit=$1 go=$2 out=$3
+  go=$(realpath "$go")
+  if systemctl --user is-active --quiet "fair-$unit"; then
+    echo "FAIL unit fair-$unit is already active" >&2
+    return 1
+  fi
+  check_active_go_conflicts "$go" || return 1
   repo=$(jq -r '.repo' "$go")
   stem=$(basename "$go" -go.json)
   mkdir -p "$out"
@@ -121,10 +233,7 @@ active_go() {
 
 stop_window() {
   local requested=$1 unit go out state limit start elapsed
-  case "$requested" in
-    fair-*) unit=$requested ;;
-    *) unit="fair-$requested" ;;
-  esac
+  unit=$(normalize_unit "$requested")
   if ! systemctl --user is-active --quiet "$unit"; then
     echo "FAIL unit $unit is not active" >&2
     return 1
@@ -167,18 +276,30 @@ stop_window() {
 }
 
 extend_window() {
-  local minutes=$1 go repo
+  local minutes=${1:-} unit=${2:-} go repo
   case "$minutes" in
     ''|*[!0-9]*)
-      echo "usage: $0 extend <positive minutes>" >&2
+      echo "usage: $0 extend <positive minutes> [unit-name]" >&2
       return 2
       ;;
   esac
   if [ "$minutes" -le 0 ]; then
-    echo "usage: $0 extend <positive minutes>" >&2
+    echo "usage: $0 extend <positive minutes> [unit-name]" >&2
     return 2
   fi
-  go=$(active_go)
+  if [ -n "$unit" ]; then
+    unit=$(normalize_unit "$unit")
+    if ! systemctl --user is-active --quiet "$unit"; then
+      echo "FAIL unit $unit is not active" >&2
+      return 1
+    fi
+    go=$(go_for_unit "$unit") || {
+      echo "FAIL cannot resolve --go from active unit $unit" >&2
+      return 1
+    }
+  else
+    go=$(active_go)
+  fi
   repo=$(jq -r '.repo' "$go")
   ( cd "$repo" && PYTHONDONTWRITEBYTECODE=1 \
       PYTHONPATH=experiments/gcp-rdma:experiments/kv-comparison \
@@ -187,8 +308,16 @@ extend_window() {
 }
 
 set_spend() {
-  local go spent
+  local go spent unit active_go
   go=$(realpath "$1"); spent=$2
+  while IFS= read -r unit; do
+    [ -n "$unit" ] || continue
+    active_go=$(go_for_unit "$unit" 2>/dev/null) || continue
+    if [ "$(realpath -m "$active_go")" = "$go" ]; then
+      echo "FAIL GO $go is active in $unit; refusing to change spend while running" >&2
+      return 1
+    fi
+  done < <(systemctl --user list-units 'fair-*' --state=active --no-legend 2>/dev/null | awk '{print $1}')
   python3 - "$go" "$spent" <<'PY'
 import json, sys
 from pathlib import Path
@@ -209,6 +338,6 @@ case "$cmd" in
   spend) set_spend "$2" "$3" ;;
   launch) launch_window "$2" "$3" "$4" ;;
   stop) stop_window "$2" ;;
-  extend) extend_window "$2" ;;
-  *) echo "usage: $0 check <go.json> | spend <go.json> <measured_usd> | launch <unit> <go.json> <out-dir> | stop <unit> | extend <minutes>" >&2; exit 2 ;;
+  extend) extend_window "${2:-}" "${3:-}" ;;
+  *) echo "usage: $0 check <go.json> | spend <go.json> <measured_usd> | launch <unit> <go.json> <out-dir> | stop <unit> | extend <minutes> [unit]" >&2; exit 2 ;;
 esac
