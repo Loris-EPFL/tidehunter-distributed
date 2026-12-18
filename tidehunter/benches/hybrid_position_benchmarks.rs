@@ -384,6 +384,14 @@ fn bench_relocation(c: &mut Criterion) {
     let locations = LocationTable::from_stored(&stored, &partitions).expect("location table");
     let v4: Vec<V4Position> = (0..LOOKUP_KEYS).map(v4_position).collect();
     let v5: Vec<VersionPosition> = (0..LOOKUP_KEYS).map(v5_position).collect();
+    // The reverse stream lookup is once per stream, not once per member.
+    let relocated_location_ids: Vec<u32> = (0..LOOKUP_KEYS)
+        .map(|i| {
+            locations
+                .location_id((i % 1024) as u32, 1)
+                .expect("relocated stream is in the location table")
+        })
+        .collect();
     let value = Bytes::from(vec![0u8; 64]);
     let seed_cache = || {
         let cache = ReadCache::new(1 << 20);
@@ -430,13 +438,12 @@ fn bench_relocation(c: &mut Criterion) {
         b.iter(|| {
             let mut acc = 0usize;
             for (i, old) in v5.iter().enumerate() {
-                let address = PhysicalValueAddress {
-                    partition: (i % 1024) as u32,
-                    segment_generation: 1,
-                    offset: (i as u64) * 64 + 4096,
-                    len: 64,
-                };
-                let new = VersionPosition::repointed(old, address, &locations)
+                let new = old
+                    .repointed_to(
+                        relocated_location_ids[i],
+                        (i as u64) * 64 + 4096,
+                        64,
+                    )
                     .expect("valid relocated position");
                 let same = <VersionPosition as IndexPosition>::tagged_same_physical(
                     old.tag(IndexEntryKind::Clean),
@@ -449,20 +456,20 @@ fn bench_relocation(c: &mut Criterion) {
     });
     // V5 relocation is the CAS plus the new cache rekey (extra work the V4
     // cache did not need). Compare this total against `v4_48b`; if it is
-    // slower, the rekey is the regression.
+    // slower, the rekey is the regression. `iter_batched_ref` keeps the cache
+    // setup and drop outside the timed routine.
     group.bench_function(BenchmarkId::new("v5_28b", LOOKUP_KEYS), |b| {
-        b.iter_batched(
+        b.iter_batched_ref(
             seed_cache,
             |cache| {
                 let mut acc = 0usize;
                 for (i, old) in v5.iter().enumerate() {
-                    let address = PhysicalValueAddress {
-                        partition: (i % 1024) as u32,
-                        segment_generation: 1,
-                        offset: (i as u64) * 64 + 4096,
-                        len: 64,
-                    };
-                    let new = VersionPosition::repointed(old, address, &locations)
+                    let new = old
+                        .repointed_to(
+                            relocated_location_ids[i],
+                            (i as u64) * 64 + 4096,
+                            64,
+                        )
                         .expect("valid relocated position");
                     let same = <VersionPosition as IndexPosition>::tagged_same_physical(
                         old.tag(IndexEntryKind::Clean),

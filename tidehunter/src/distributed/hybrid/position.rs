@@ -350,13 +350,25 @@ impl VersionPosition {
                     address.partition, address.segment_generation
                 ))
             })?;
+        expected.repointed_to(location_id, address.offset, address.len)
+    }
+
+    /// Re-points `expected` at a relocated copy whose location ID the caller
+    /// already resolved once for the stream, keeping its logical version,
+    /// operation index and payload CRC.
+    pub fn repointed_to(
+        &self,
+        location_id: u32,
+        offset: u64,
+        len: u32,
+    ) -> Result<Self, LocalDbError> {
         Self::from_parts(
-            expected.batch(),
+            self.batch(),
             location_id,
-            address.offset,
-            address.len,
-            expected.operation_index,
-            expected.payload_crc,
+            offset,
+            len,
+            self.operation_index(),
+            self.payload_crc(),
         )
     }
 
