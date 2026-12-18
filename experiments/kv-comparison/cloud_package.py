@@ -146,6 +146,7 @@ ENGINE_COMPILED_PATHS = (
     "tidehunter-sync-core",
     "third-party/minibytes",
 )
+HARNESS_REVISION_PREFIXES = ("experiments/",)
 
 
 def embedded_tidehunter_revision(path):
@@ -240,12 +241,32 @@ def check_sui_tool_engine_metadata(manifest):
     return engine
 
 
+def _harness_only_revision_diff(repo, embedded_commit, package_commit):
+    """Prove the package revision only advances the harness beyond the engine."""
+    try:
+        command(["git", "merge-base", "--is-ancestor",
+                 embedded_commit, package_commit], cwd=repo)
+    except (OSError, subprocess.CalledProcessError) as exc:
+        raise ValueError(
+            f"sui-tool embedded TideHunter engine {embedded_commit[:7]} is not "
+            f"an ancestor of package revision {package_commit[:7]}") from exc
+    changed = command(
+        ["git", "diff", "--name-only", embedded_commit, package_commit], cwd=repo)
+    outside = [path for path in changed.splitlines()
+               if path and not path.startswith(HARNESS_REVISION_PREFIXES)]
+    if outside:
+        raise ValueError(
+            f"sui-tool embedded TideHunter engine {embedded_commit[:7]} and "
+            f"package revision {package_commit[:7]} differ outside the harness: "
+            + ", ".join(outside[:8]))
+
+
 def admit_sui_tool_engine(path, revision, repo):
     """Admit the Sui tool when its embedded engine code matches the package revision.
 
     The tool may have been built from an earlier engine commit (for example a
     harness-only commit after the Sui build); compare the compiled engine paths
-    at both revisions instead of requiring equal commit ids.
+    at both revisions and prove every differing path is a harness file.
     """
     if not isinstance(revision, str) or not re.fullmatch(r"[0-9a-f]{40}", revision):
         raise ValueError("package revision must be a full lowercase commit")
@@ -258,6 +279,7 @@ def admit_sui_tool_engine(path, revision, repo):
         raise ValueError(
             f"sui-tool embedded TideHunter engine {embedded_commit[:7]} differs from "
             f"package revision {package_commit[:7]} on: {changed}")
+    _harness_only_revision_diff(repo, embedded_commit, package_commit)
     return {"embedded_revision": embedded,
             "embedded_commit": embedded_commit,
             "package_revision": package_commit,

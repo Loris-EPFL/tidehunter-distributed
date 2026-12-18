@@ -193,6 +193,14 @@ class CheckoutAdmissionTest(unittest.TestCase):
                       "sui_tool_engine": admitted}
             self.assertEqual(prepare.cloud_package.check_sui_tool_engine_metadata(single),
                              admitted)
+            (repo / "docs").mkdir()
+            (repo / "docs" / "notes.md").write_text("outside harness\n")
+            git("add", ".")
+            git("commit", "-qm", "non-harness change")
+            docs_rev = git("rev-parse", "HEAD")
+            with self.assertRaisesRegex(
+                    ValueError, "differ outside the harness: docs/notes.md"):
+                prepare.cloud_package.admit_sui_tool_engine(tool, docs_rev, repo)
             (repo / "tidehunter" / "lib.rs").write_text("engine code changed\n")
             git("add", ".")
             git("commit", "-qm", "engine code change")
