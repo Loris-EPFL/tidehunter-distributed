@@ -89,6 +89,27 @@ class CheckoutAdmissionTest(unittest.TestCase):
                                     spec, build_container='builder')
                 self.assertEqual(build.call_args.kwargs, {'focused': True, 'admission_options': True})
 
+    def test_container_build_applies_desktop_resource_limits(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            with patch.object(prepare.cloud_package, 'command',
+                              return_value='sha256:' + 'a' * 64), \
+                 patch.object(prepare.cloud_package, 'dump'), \
+                 patch.object(prepare.ci_prepare, 'bounded') as bounded, \
+                 patch.object(prepare, 'remove_build_container'):
+                prepare.container_build(root / 'engine', root / 'output', 'builder',
+                                        600, 9000, False)
+            argv = bounded.call_args.args[0]
+            for flag, value in (
+                    ('--memory', '16g'),
+                    ('--memory-swap', '16g'),
+                    ('--cpuset-cpus', '0-4,6-12,16-20,22-28'),
+                    ('--cpu-shares', '2'),
+                    ('--device-read-bps', '/dev/nvme0n1:100mb'),
+                    ('--device-write-bps', '/dev/nvme0n1:100mb')):
+                self.assertIn(flag, argv)
+                self.assertEqual(argv[argv.index(flag) + 1], value)
+
     def test_admission_flag_reaches_container_packager(self):
         import os
         with tempfile.TemporaryDirectory() as directory:
@@ -193,6 +214,14 @@ class CheckoutAdmissionTest(unittest.TestCase):
                       "sui_tool_engine": admitted}
             self.assertEqual(prepare.cloud_package.check_sui_tool_engine_metadata(single),
                              admitted)
+            (repo / "docs").mkdir()
+            (repo / "docs" / "notes.md").write_text("outside harness\n")
+            git("add", ".")
+            git("commit", "-qm", "non-harness change")
+            docs_rev = git("rev-parse", "HEAD")
+            with self.assertRaisesRegex(
+                    ValueError, "differ outside the harness: docs/notes.md"):
+                prepare.cloud_package.admit_sui_tool_engine(tool, docs_rev, repo)
             (repo / "tidehunter" / "lib.rs").write_text("engine code changed\n")
             git("add", ".")
             git("commit", "-qm", "engine code change")
@@ -205,6 +234,67 @@ class CheckoutAdmissionTest(unittest.TestCase):
             tool.write_bytes(marker + marker.replace(engine_rev[:7].encode(), b"0" * 7))
             with self.assertRaisesRegex(ValueError, "multiple TideHunter"):
                 prepare.cloud_package.admit_sui_tool_engine(tool, harness_rev, repo)
+
+    def _sui_engine_repo(self, root):
+        repo = root / "repo"
+        repo.mkdir()
+        def git(*args):
+            return subprocess.check_output(
+                ["git", "-C", str(repo), *args], text=True).strip()
+        git("init", "-q")
+        git("config", "user.email", "test@example.com")
+        git("config", "user.name", "test")
+        for path in prepare.cloud_package.ENGINE_COMPILED_PATHS:
+            target = repo / path
+            if target.suffix:
+                target.write_text(f"{path}\n")
+            else:
+                target.mkdir(parents=True)
+                (target / "lib.rs").write_text(f"{path}\n")
+        return repo, git
+
+    def _tool_for(self, root, revision, name="sui-tool"):
+        marker = (b"/home/builder/.cargo/git/checkouts/tidehunter-distributed-"
+                  b"b20caacb8256cb66/" + revision[:7].encode() +
+                  b"/tidehunter/src/lib.rs\n")
+        tool = root / name
+        tool.write_bytes(b"elf" + marker)
+        return tool
+
+    def test_sui_tool_engine_rejects_rename_from_outside_harness(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            repo, git = self._sui_engine_repo(root)
+            (repo / "docs").mkdir()
+            (repo / "docs" / "rename.md").write_text("move me into harness\n")
+            git("add", ".")
+            git("commit", "-qm", "engine")
+            engine_rev = git("rev-parse", "HEAD")
+            tool = self._tool_for(root, engine_rev)
+            (repo / "experiments").mkdir()
+            git("mv", "docs/rename.md", "experiments/rename.md")
+            git("commit", "-qm", "rename engine-adjacent path into harness")
+            package_rev = git("rev-parse", "HEAD")
+            with self.assertRaisesRegex(
+                    ValueError, "differ outside the harness: docs/rename.md"):
+                prepare.cloud_package.admit_sui_tool_engine(tool, package_rev, repo)
+
+    def test_sui_tool_engine_rejects_non_ancestor_package_revision(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            repo, git = self._sui_engine_repo(root)
+            git("add", ".")
+            git("commit", "-qm", "engine")
+            engine_rev = git("rev-parse", "HEAD")
+            (repo / "experiments").mkdir()
+            (repo / "experiments" / "later.py").write_text("harness later\n")
+            git("add", ".")
+            git("commit", "-qm", "harness later")
+            later_rev = git("rev-parse", "HEAD")
+            tool = self._tool_for(root, later_rev)
+            with self.assertRaisesRegex(
+                    ValueError, "is not an ancestor of package revision"):
+                prepare.cloud_package.admit_sui_tool_engine(tool, engine_rev, repo)
 
     def test_sui_tool_abi_checks_elf_identity(self):
         identity = {'needed': ['libc.so.6'],

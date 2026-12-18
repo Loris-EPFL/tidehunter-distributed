@@ -118,6 +118,19 @@ def remove_build_container(name, owner):
         raise RuntimeError(f'build container cleanup failed: {removed.stderr}')
 
 
+# Desktop build containers must stay inside the benchmark slot limits. The
+# systemd scope around the docker client does not cover the daemon's container
+# cgroup, so pass the resource bounds to docker itself.
+BUILD_CONTAINER_LIMITS = (
+    "--memory", "16g",
+    "--memory-swap", "16g",
+    "--cpuset-cpus", "0-4,6-12,16-20,22-28",
+    "--cpu-shares", "2",
+    "--device-read-bps", "/dev/nvme0n1:100mb",
+    "--device-write-bps", "/dev/nvme0n1:100mb",
+)
+
+
 def container_build(engine, output, image_name, timeout, deadline, with_valkey, *, focused=False, focused_valkey=False, admission_options=False, paper_client=False):
     image = cloud_package.command(['docker', 'image', 'inspect', '--format', '{{.Id}}', image_name])
     if not re.fullmatch(r'sha256:[0-9a-f]{64}', image):
@@ -130,6 +143,7 @@ def container_build(engine, output, image_name, timeout, deadline, with_valkey, 
     expiry = int(time.time() + deadline - time.monotonic() - 1200)
     cloud_package.dump(output / 'build-container-owner.json', {'name': name, 'owner': owner, 'deadline_epoch': expiry})
     argv = ['docker', 'run', '--rm', '--name', name, '--label', 'io.tidehunter.gcp-build.owner=' + owner,
+            *BUILD_CONTAINER_LIMITS,
             '--user', f'{os.getuid()}:{os.getgid()}',
             '--mount', f'type=bind,src={engine},dst={engine},readonly',
             '--mount', f'type=bind,src={output},dst={output}',
