@@ -131,6 +131,15 @@ def _cgroup_limits():
     return {"cgroup": path, "values": values, "ancestors": ancestors}
 
 
+def _finite_memory(entry):
+    """The first finite memory limit in an entry, preferring memory.high."""
+    for key in ("memory.high", "memory.max"):
+        value = entry.get(key)
+        if value and value != "max":
+            return value
+    return None
+
+
 def _caps_ok(limits):
     """True when the process cgroup or an ancestor has the desktop I/O and memory caps."""
     if not limits:
@@ -143,16 +152,16 @@ def _caps_ok(limits):
             if ancestor.get("io.max"):
                 io_max = ancestor["io.max"]
                 break
-    if "rbps=" not in io_max or "wbps=" not in io_max:
-        return False
-    memory = values.get("memory.high") or values.get("memory.max")
-    if memory in (None, "max"):
+    for token in ("rbps=", "wbps=", "riops=", "wiops="):
+        if token not in io_max:
+            return False
+    memory = _finite_memory(values)
+    if memory is None:
         for ancestor in ancestors.values():
-            candidate = ancestor.get("memory.high") or ancestor.get("memory.max")
-            if candidate and candidate != "max":
-                memory = candidate
+            memory = _finite_memory(ancestor)
+            if memory is not None:
                 break
-    return memory not in (None, "max")
+    return memory is not None
 
 
 def host_setup():

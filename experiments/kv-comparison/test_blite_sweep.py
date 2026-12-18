@@ -286,6 +286,30 @@ class HostSetupTests(unittest.TestCase):
             "ancestors": {},
         }
         self.assertFalse(sweep._caps_ok(no_bandwidth))
+        no_iops = {
+            "cgroup": "/x",
+            "values": {"io.max": "7:0 rbps=100000000 wbps=100000000",
+                       "memory.high": "8589934592"},
+            "ancestors": {},
+        }
+        self.assertFalse(sweep._caps_ok(no_iops))
+
+    def test_caps_ok_accepts_finite_memory_max_with_memory_high_max(self):
+        io = "7:0 rbps=100000000 wbps=100000000 riops=2000 wiops=2000"
+        process_max = {
+            "cgroup": "/x",
+            "values": {"io.max": io, "memory.high": "max",
+                       "memory.max": "8589934592"},
+            "ancestors": {},
+        }
+        self.assertTrue(sweep._caps_ok(process_max))
+        ancestor_max = {
+            "cgroup": "/x",
+            "values": {"io.max": io, "memory.high": "max", "memory.max": "max"},
+            "ancestors": {"th.slice/th-lab.slice": {
+                "memory.high": "max", "memory.max": "8589934592"}},
+        }
+        self.assertTrue(sweep._caps_ok(ancestor_max))
 
     def test_loop_device_is_resolved_from_mounts_and_reads_loop_dio(self):
         mounts = "/dev/loop7 /var/lib/th-reh/ext4 ext4 rw,relatime 0 0\n"
