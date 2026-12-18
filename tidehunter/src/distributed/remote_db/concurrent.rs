@@ -1147,9 +1147,9 @@ impl ConcurrentRemoteDatabase {
         let members = member_positions(&batch, address)
             .map_err(LocalDbError::component)?
             .into_iter()
-            .map(|position| RelocatedMember {
-                address: position.address,
-                payload_crc: position.payload_crc,
+            .map(|(address, payload_crc)| RelocatedMember {
+                address,
+                payload_crc,
             })
             .collect();
         Ok((members, version))

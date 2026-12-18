@@ -1,4 +1,4 @@
-//! Control-region V4 and the byte-cadence arithmetic of the hybrid index.
+//! Control-region V5 and the byte-cadence arithmetic of the hybrid index.
 //!
 //! Native Tidehunter stores a [`ControlRegion`] (sentinel, version, bincode)
 //! whose cut is a local WAL offset. The hybrid control region stores the same
@@ -18,15 +18,17 @@
 //!   durable.
 //!
 //! The file uses the native layout — 8-byte sentinel `u64::MAX`, 4-byte
-//! little-endian version, then the bincode payload — with version 4 from
+//! little-endian version, then the bincode payload — with version 5 from
 //! [`IndexCut::CONTROL_REGION_VERSION`]. The native V3 reader refuses it and
-//! this reader refuses V1/V2/V3 (plan invariant I9): a hybrid directory is
+//! this reader refuses V1/V2/V3/V4 (plan invariant I9): a hybrid directory is
 //! never silently reinterpreted as a native one, whose 12-byte positions would
-//! be read as 48-byte positions.
+//! be read as 48-byte positions, and a V5 binary refuses a V4 region instead
+//! of reinterpreting its 48-byte rows as 28-byte rows.
 
 use crate::cell::CellId;
 use crate::container::LargeTableContainer;
 use crate::control::ControlRegion;
+use super::location::{LocationTable, LocationTableBuilder, MAX_LOCATIONS, StreamLocation};
 use crate::distributed::storage::LocalDbError;
 use crate::distributed::types::BatchVersion;
 use crate::key_shape::{KeyShape, KeyType};
@@ -37,6 +39,7 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 /// Size of the native sentinel + version header.
 const HEADER_LEN: usize = 12;
@@ -136,6 +139,9 @@ pub(crate) struct HybridControlRegion {
     pub(crate) region: ControlRegion<BatchVersion>,
     pub(crate) streams: Vec<StreamFront>,
     pub(crate) cell_bytes: BTreeMap<(u8, CellId), u64>,
+    /// Append-only location table: ID `i` names `locations[i]`. Never truncated
+    /// or reused, so an old index row can never resolve to another stream.
+    pub(crate) locations: Vec<StreamLocation>,
 }
 
 impl HybridControlRegion {
@@ -145,11 +151,13 @@ impl HybridControlRegion {
         key_shape: &KeyShape,
         streams: Vec<StreamFront>,
         cell_bytes: BTreeMap<(u8, CellId), u64>,
+        locations: Vec<StreamLocation>,
     ) -> Self {
         Self {
             region: ControlRegion::new(snapshot, cut, key_shape),
             streams,
             cell_bytes,
+            locations,
         }
     }
 
@@ -202,6 +210,12 @@ impl HybridControlRegion {
                 self.cell_bytes.len()
             )));
         }
+        if self.locations.len() > MAX_LOCATIONS {
+            return Err(LocalDbError::new(format!(
+                "control region names {} locations; the 19-bit bound is {MAX_LOCATIONS}",
+                self.locations.len()
+            )));
+        }
         Ok(())
     }
 }
@@ -218,11 +232,14 @@ pub(crate) fn max_region_cells(shape: &KeyShape) -> usize {
         })
 }
 
-/// The V4 control-region file of one hybrid database.
+/// The V5 control-region file of one hybrid database.
 pub(crate) struct HybridRegionStore {
     path: PathBuf,
     last_position: BatchVersion,
     streams: Vec<StreamFront>,
+    /// The stored location table; a store must extend it by an append-only
+    /// prefix and never remove, change or reorder an entry.
+    locations: Vec<StreamLocation>,
     /// Test hook run after the rename and before the directory sync, the same
     /// crash boundary the native store exposes.
     #[cfg(test)]
@@ -245,6 +262,7 @@ impl HybridRegionStore {
             path,
             last_position: <BatchVersion as IndexCut>::NONE,
             streams: Vec::new(),
+            locations: Vec::new(),
             #[cfg(test)]
             after_rename_hook: None,
         }
@@ -267,6 +285,7 @@ impl HybridRegionStore {
                 region.prepare_for_open(key_shape);
                 store.last_position = region.last_position();
                 store.streams = region.streams.clone();
+                store.locations = region.locations.clone();
                 Some(region)
             }
             None => None,
@@ -364,6 +383,12 @@ impl HybridRegionStore {
                 region.streams.len()
             )));
         }
+        if region.locations.len() > MAX_LOCATIONS {
+            return Err(LocalDbError::new(format!(
+                "control region would name {} locations; the 19-bit bound is {MAX_LOCATIONS}",
+                region.locations.len()
+            )));
+        }
         let new_position = region.last_position();
         if new_position < self.last_position {
             return Err(LocalDbError::new(format!(
@@ -371,7 +396,21 @@ impl HybridRegionStore {
                 self.last_position
             )));
         }
+        // The location table is append-only and never reused: a new region may
+        // extend the stored table but may not remove, change or reorder an
+        // entry, or an old index row would resolve to another stream.
+        if region.locations.len() < self.locations.len()
+            || region.locations[..self.locations.len()] != self.locations[..]
+        {
+            return Err(LocalDbError::new(format!(
+                "control region location table is not an append-only prefix of the stored \
+                 table (new {} entries, stored {})",
+                region.locations.len(),
+                self.locations.len()
+            )));
+        }
         let streams = region.streams.clone();
+        let locations = region.locations.clone();
         let mut serialized = Vec::with_capacity(HEADER_LEN + 64 * 1024);
         serialized.extend_from_slice(&SENTINEL.to_le_bytes());
         serialized
@@ -383,7 +422,7 @@ impl HybridRegionStore {
             ))
         })?;
 
-        let temp = self.path.with_extension("v4.tmp");
+        let temp = self.path.with_extension("v5.tmp");
         let write = || -> std::io::Result<()> {
             let mut file = fs::File::create(&temp)?;
             file.write_all(&serialized)?;
@@ -425,7 +464,36 @@ impl HybridRegionStore {
             })?;
         self.last_position = new_position;
         self.streams = streams;
+        self.locations = locations;
         Ok(())
+    }
+
+    /// Appends the retained manifest streams and the serving generation to the
+    /// stored location table and freezes the result for the open lifetime.
+    ///
+    /// The stored table is updated in memory so the next region store persists
+    /// the new rows. A crash before that store leaves the previous region
+    /// authoritative; its table names only the streams its own blobs reference.
+    pub(crate) fn allocate_locations(
+        &mut self,
+        retained: &[(u32, u64)],
+        serving_epoch: u64,
+        partitions: &[u32],
+    ) -> Result<Arc<LocationTable>, LocalDbError> {
+        let mut builder = LocationTableBuilder::new(self.locations.clone())?;
+        for &(partition, generation) in retained {
+            builder.allocate(partition, generation)?;
+        }
+        for &partition in partitions {
+            builder.allocate(partition, serving_epoch)?;
+        }
+        let table = builder.freeze(partitions)?;
+        self.locations = table.stored();
+        Ok(table)
+    }
+
+    pub(crate) fn locations(&self) -> &[StreamLocation] {
+        &self.locations
     }
 
     pub(crate) fn last_position(&self) -> BatchVersion {

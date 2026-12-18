@@ -274,12 +274,26 @@ fn sui_grouped_scan_keeps_order_while_one_storage_lane_is_stalled() {
     let cut = db.remote_for_test().published_cut().unwrap();
     let first_page = index_entries(db.remote_for_test(), ks, cut);
     assert!(first_page.len() >= 4);
-    let stalled_partition = first_page[0].1.address.partition;
+    let stalled_partition = db
+        .remote_for_test()
+        .hybrid_table()
+        .locations()
+        .resolve(first_page[0].1.location_id())
+        .expect("the position names a location")
+        .partition;
     let stalled_node = db.remote_for_test().write_core().partition_indexes[&stalled_partition];
     assert!(
         first_page[..4]
             .iter()
-            .any(|(_, position)| position.address.partition != stalled_partition)
+            .any(|(_, position)| {
+                db.remote_for_test()
+                    .hybrid_table()
+                    .locations()
+                    .resolve(position.location_id())
+                    .expect("the position names a location")
+                    .partition
+                    != stalled_partition
+            })
     );
     let lane = db.remote_for_test().reads.lane_client(stalled_node, 0);
     let held = lane.lock();
@@ -302,7 +316,15 @@ fn sui_grouped_scan_keeps_order_while_one_storage_lane_is_stalled() {
     assert!(db.remote_for_test().live_read_submission_count() > scan_rpcs_before);
     let independent = first_page[..4]
         .iter()
-        .find(|(_, position)| position.address.partition != stalled_partition)
+        .find(|(_, position)| {
+            db.remote_for_test()
+                .hybrid_table()
+                .locations()
+                .resolve(position.location_id())
+                .expect("the position names a location")
+                .partition
+                != stalled_partition
+        })
         .unwrap()
         .0
         .clone();

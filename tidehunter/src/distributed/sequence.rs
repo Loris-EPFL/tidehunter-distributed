@@ -35,10 +35,18 @@ impl LogicalClock {
     ///
     /// Relaxed ordering supplies uniqueness only. Storage persistence, index
     /// publication and prefix tracking require their own synchronization.
-    /// `None` requires a new fenced epoch; the sequence never wraps.
+    /// `None` requires a new fenced epoch; the sequence never wraps and is
+    /// capped at 40 bits so it fits the V5 position row.
     pub fn allocate(&self) -> Option<BatchVersion> {
+        const MAX_SEQUENCE: u64 = (1u64 << 40) - 1;
         self.next
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |v| v.checked_add(1))
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |v| {
+                if v > MAX_SEQUENCE {
+                    None
+                } else {
+                    v.checked_add(1)
+                }
+            })
             .ok()
             .map(|sequence| BatchVersion {
                 epoch: self.epoch,

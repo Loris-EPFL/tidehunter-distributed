@@ -221,9 +221,9 @@ fn an_allocated_but_unpublished_batch_stays_in_the_recorded_replay_window() {
             .unwrap()
             .expect("the published batch names a position");
         assert!(
-            paused_start <= position.address.offset,
+            paused_start <= position.offset(),
             "key {key}: replay start {paused_start} is above its frame at {}",
-            position.address.offset
+            position.offset()
         );
     }
 

@@ -31,7 +31,7 @@ fn waited(result: Result<PinAcquire, crate::distributed::tcp::TcpError>) {
     }
 }
 
-fn pending_state(position: VersionPosition) -> InFlightRequest {
+fn pending_state(position: PhysicalValueAddress) -> InFlightRequest {
     InFlightRequest {
         positions: vec![position],
         deadline: Instant::now() + Duration::from_secs(10),
@@ -946,9 +946,9 @@ fn startup_prefetch_k64_attaches_64_slots_across_two_lanes_with_64_resolves() {
     }
     for file in 0..EXPORTED {
         let mut position = seed_lane.a;
-        position.address.partition = partition;
-        position.address.segment_generation = 2;
-        position.address.offset = file * 8192;
+        position.partition = partition;
+        position.segment_generation = 2;
+        position.offset = file * 8192;
         for (cache, client) in caches.iter_mut().zip(clients.iter_mut()) {
             let mut state = pending_state(position);
             let opened = cache

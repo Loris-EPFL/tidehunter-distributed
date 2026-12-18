@@ -43,14 +43,92 @@ use crate::key_shape::KeyShape;
 use crate::key_shape::{KeySpace, KeySpaceDesc};
 use crate::large_table::Loader;
 use crate::lookup::RandomRead;
-use crate::wal::position::{IndexCut, WalPosition};
+use crate::wal::position::{IndexCut, IndexPosition, WalPosition};
 use crate::wal::tracker::SharedLastProcessed;
 use crate::wal::{PreparedWalWrite, Wal, WalError, WalRandomRead, WalWriter};
 use parking_lot::Mutex;
 use std::collections::BTreeMap;
+use std::io;
 use std::num::NonZeroUsize;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+
+/// Fixed prefix tag on every hybrid index blob: magic, blob format version,
+/// position row length and reserved bytes. The tag sits after the WAL entry
+/// prefix and before the index-format body. A missing or wrong tag is refused
+/// fail-closed; a V5 binary never reinterprets a V4 (48-byte) blob.
+pub(crate) const BLOB_TAG_LEN: usize = 12;
+const BLOB_TAG_MAGIC: [u8; 4] = *b"THIX";
+const BLOB_FORMAT_VERSION: u32 = 5;
+
+fn blob_tag(position_len: usize) -> [u8; BLOB_TAG_LEN] {
+    let mut tag = [0u8; BLOB_TAG_LEN];
+    tag[0..4].copy_from_slice(&BLOB_TAG_MAGIC);
+    tag[4..8].copy_from_slice(&BLOB_FORMAT_VERSION.to_le_bytes());
+    let encoded_len = u16::try_from(position_len).unwrap_or(u16::MAX);
+    tag[8..10].copy_from_slice(&encoded_len.to_le_bytes());
+    tag
+}
+
+pub(crate) fn validate_blob_tag(tag: &[u8], position_len: usize) -> Result<(), LocalDbError> {
+    if tag.len() != BLOB_TAG_LEN {
+        return Err(LocalDbError::with_kind(
+            io::ErrorKind::InvalidData,
+            format!(
+                "index blob tag is {} bytes; expected {BLOB_TAG_LEN}",
+                tag.len()
+            ),
+        ));
+    }
+    if tag[0..4] != BLOB_TAG_MAGIC {
+        return Err(LocalDbError::with_kind(
+            io::ErrorKind::InvalidData,
+            "index blob has no V5 format tag (missing magic); refusing an untagged or V4 blob",
+        ));
+    }
+    let format = u32::from_le_bytes([tag[4], tag[5], tag[6], tag[7]]);
+    if format != BLOB_FORMAT_VERSION {
+        return Err(LocalDbError::with_kind(
+            io::ErrorKind::InvalidData,
+            format!(
+                "index blob format tag is {format}; this build requires {BLOB_FORMAT_VERSION}"
+            ),
+        ));
+    }
+    let encoded_len = usize::from(u16::from_le_bytes([tag[8], tag[9]]));
+    if encoded_len != position_len {
+        return Err(LocalDbError::with_kind(
+            io::ErrorKind::InvalidData,
+            format!(
+                "index blob position length is {encoded_len}; this build requires {position_len}"
+            ),
+        ));
+    }
+    if tag[10] != 0 || tag[11] != 0 {
+        return Err(LocalDbError::with_kind(
+            io::ErrorKind::InvalidData,
+            "index blob tag reserved bytes are nonzero",
+        ));
+    }
+    Ok(())
+}
+
+fn strip_blob_tag(blob: minibytes::Bytes) -> Result<minibytes::Bytes, LocalDbError> {
+    if blob.len() < BLOB_TAG_LEN {
+        return Err(LocalDbError::with_kind(
+            io::ErrorKind::InvalidData,
+            format!(
+                "index blob is {} bytes, shorter than the {BLOB_TAG_LEN}-byte V5 tag",
+                blob.len()
+            ),
+        ));
+    }
+    validate_blob_tag(
+        &blob[..BLOB_TAG_LEN],
+        <VersionPosition as IndexPosition>::LENGTH,
+    )?;
+    Ok(blob.slice(BLOB_TAG_LEN..))
+}
 
 /// A cut cell with lock-free reads.
 ///
@@ -365,6 +443,7 @@ pub(crate) struct CutSources {
     latches: Arc<CutLatches>,
     bytes: Arc<ValueBytes>,
     tier: DurabilityTier,
+    epoch: u64,
 }
 
 impl CutSources {
@@ -380,7 +459,13 @@ impl CutSources {
             latches: CutLatches::new(),
             bytes: Arc::new(ValueBytes::new(0)),
             tier,
+            epoch,
         }
+    }
+
+    /// The serving fencing generation this open runs under.
+    pub(crate) fn epoch(&self) -> u64 {
+        self.epoch
     }
 
     /// Version B durable cut (cold paths: the durable-cut actor and open).
@@ -614,6 +699,46 @@ impl HybridLoader {
     pub(crate) fn index_writer(&self) -> &Arc<WalWriter> {
         &self.index_writer
     }
+
+    /// Opens the index blob at `position` after validating and skipping the
+    /// fixed V5 format tag. A missing or wrong tag fails closed.
+    fn tagged_reader(
+        &self,
+        position: WalPosition,
+        whole_frame: bool,
+    ) -> Result<WalRandomRead, LocalDbError> {
+        let prefix = WalEntry::INDEX_PREFIX_SIZE;
+        let head = if whole_frame {
+            self.index_wal.whole_frame_reader_at(position, prefix)
+        } else {
+            self.index_wal.random_reader_at(position, prefix)
+        }
+        .map_err(|error| index_wal_error("random reader", error))?;
+        if head.len() < BLOB_TAG_LEN {
+            return Err(LocalDbError::with_kind(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "index blob at index WAL offset {} is {} bytes, shorter than the \
+                     {BLOB_TAG_LEN}-byte V5 tag",
+                    position.offset(),
+                    head.len()
+                ),
+            ));
+        }
+        let tag = head.read(0..BLOB_TAG_LEN);
+        validate_blob_tag(
+            &tag,
+            <VersionPosition as IndexPosition>::LENGTH,
+        )?;
+        if whole_frame {
+            self.index_wal
+                .whole_frame_reader_at(position, prefix + BLOB_TAG_LEN)
+        } else {
+            self.index_wal
+                .random_reader_at(position, prefix + BLOB_TAG_LEN)
+        }
+        .map_err(|error| index_wal_error("random reader", error))
+    }
 }
 
 impl Loader for HybridLoader {
@@ -686,7 +811,8 @@ impl Loader for HybridLoader {
                 let context = self.contexts.ks_context(id);
                 context.inc_read(WalEntryKind::Index, read_type);
                 context.inc_read_bytes(WalEntryKind::Index, read_type, frame_len);
-                Ok(ks.index_format().deserialize_index(ks, blob))
+                let body = strip_blob_tag(blob)?;
+                Ok(ks.index_format().deserialize_index(ks, body))
             }
             _ => Err(LocalDbError::new(format!(
                 "index WAL offset {} does not hold an index entry of keyspace {}",
@@ -698,10 +824,7 @@ impl Loader for HybridLoader {
 
     fn index_reader(&self, position: WalPosition) -> Result<WalRandomRead, LocalDbError> {
         let Some(cache) = &self.index_blob_cache else {
-            return self
-                .index_wal
-                .random_reader_at(position, WalEntry::INDEX_PREFIX_SIZE)
-                .map_err(|error| index_wal_error("random reader", error));
+            return self.tagged_reader(position, false);
         };
         // Called under the row lock by every disk-walking read path, so the
         // probe is non-blocking: a resident blob is served as `Cached`, and a
@@ -711,10 +834,7 @@ impl Loader for HybridLoader {
         if let Some(blob) = cache.peek(position) {
             return Ok(WalRandomRead::Cached(blob));
         }
-        let reader = self
-            .index_wal
-            .random_reader_at(position, WalEntry::INDEX_PREFIX_SIZE)
-            .map_err(|error| index_wal_error("random reader", error))?;
+        let reader = self.tagged_reader(position, false)?;
         Ok(match reader {
             WalRandomRead::File(file) if cache.admit(file.len()) => {
                 WalRandomRead::CachedFill(cache.lazy_reader(position, file))
@@ -732,9 +852,7 @@ impl Loader for HybridLoader {
         {
             return Ok(WalRandomRead::Cached(blob));
         }
-        self.index_wal
-            .whole_frame_reader_at(position, WalEntry::INDEX_PREFIX_SIZE)
-            .map_err(|error| index_wal_error("scan reader", error))
+        self.tagged_reader(position, true)
     }
 
     fn flush_supported(&self) -> bool {
@@ -758,12 +876,17 @@ impl Loader for HybridLoader {
             .ks_config
             .index_format()
             .serialize_index(data, &context.ks_config);
+        let tag = blob_tag(<VersionPosition as IndexPosition>::LENGTH);
+        let mut tagged = Vec::with_capacity(BLOB_TAG_LEN + index.len());
+        tagged.extend_from_slice(&tag);
+        tagged.extend_from_slice(&index);
+        let tagged = minibytes::Bytes::from(tagged);
         context
             .metrics
             .flushed_bytes
             .with_label_values(&[name])
-            .inc_by(index.len() as u64);
-        let write = PreparedWalWrite::new(&WalEntry::Index(ks, index));
+            .inc_by(tagged.len() as u64);
+        let write = PreparedWalWrite::new(&WalEntry::Index(ks, tagged));
         context.inc_wal_written(WalEntryKind::Index, write.len() as u64);
         let guard = self
             .index_writer

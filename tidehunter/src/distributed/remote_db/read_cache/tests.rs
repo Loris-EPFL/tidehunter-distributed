@@ -19,17 +19,24 @@ fn protected_policy(keyspace: u8) -> ReadCachePolicy {
 fn record(version: u64, value: &[u8]) -> (CacheKey, Bytes) {
     (
         CacheKey {
-            identity: MutationVersion {
-                batch: BatchVersion {
-                    epoch: 1,
-                    sequence: version,
-                },
-                operation_index: 0,
+            address: CacheAddress {
+                packed: version,
+                len: u32::try_from(value.len()).expect("test value length"),
             },
             keyspace: 0,
         },
         Bytes::copy_from_slice(value),
     )
+}
+
+fn version_of(key: &CacheKey) -> MutationVersion {
+    MutationVersion {
+        batch: BatchVersion {
+            epoch: 1,
+            sequence: key.address.packed,
+        },
+        operation_index: key.address.len,
+    }
 }
 
 fn record_for_keyspace(version: u64, value: &[u8], keyspace: u8) -> (CacheKey, Bytes) {
@@ -45,7 +52,7 @@ fn insertion_bypasses_after_bounded_clock_work() {
     for version in 0..4096 {
         let (reference, mutation) = record(version, &[9; 1024]);
         assert!(cache.get(&reference).is_none()); // Demand fill, not one-pass writes.
-        assert!(cache.insert_verified(reference, &mutation));
+        assert!(cache.insert_verified(reference, version_of(&reference), &mutation));
         cache.get(&reference).unwrap();
         if cache.stats().entries >= 128 {
             break;
@@ -56,7 +63,7 @@ fn insertion_bypasses_after_bounded_clock_work() {
     let payload = budget - before.metadata_bytes - ENTRY_BYTES - 8 - 2 * BYTE_OWNER_BYTES;
     let (reference, mutation) = record(10000, &vec![7; payload]);
     assert!(cache.get(&reference).is_none());
-    assert!(!cache.insert_verified(reference, &mutation));
+    assert!(!cache.insert_verified(reference, version_of(&reference), &mutation));
     let after = cache.stats();
     assert_eq!(
         after.bypass_eviction_limit,
@@ -82,7 +89,7 @@ fn disabled_and_too_small_budgets_allocate_nothing() {
     for budget in [0, 1, SINGLE_SET_BUDGET - 1] {
         let mut cache = CacheTable::new(budget);
         assert!(cache.slots.is_empty());
-        assert!(!cache.insert_verified(reference, &mutation));
+        assert!(!cache.insert_verified(reference, version_of(&reference), &mutation));
         assert!(cache.get(&reference).is_none());
         assert_eq!(cache.stats().retained_bytes, 0);
         assert_eq!(cache.stats().misses, 1);
@@ -97,9 +104,9 @@ fn exact_reference_separates_current_and_checkpoint_versions() {
     let mut cache = CacheTable::new(64 * 1024);
     let (old_ref, old) = record(1, b"old");
     let (new_ref, new) = record(2, b"new");
-    assert!(cache.insert_verified(old_ref, &old));
+    assert!(cache.insert_verified(old_ref, version_of(&old_ref), &old));
     assert!(cache.get(&new_ref).is_none());
-    assert!(cache.insert_verified(new_ref, &new));
+    assert!(cache.insert_verified(new_ref, version_of(&new_ref), &new));
     assert_eq!(cache.get(&new_ref), Some(new));
     assert_eq!(cache.get(&old_ref), Some(old));
     // An identity is (batch version, operation index). A different version,
@@ -107,9 +114,9 @@ fn exact_reference_separates_current_and_checkpoint_versions() {
     // entry; there is no physical address or digest to vary any more.
     let (other_operation, _) = record(1, b"other");
     let other_operation = CacheKey {
-        identity: MutationVersion {
-            operation_index: 1,
-            ..other_operation.identity
+        address: CacheAddress {
+            packed: 1,
+            len: 1,
         },
         ..other_operation
     };
@@ -128,11 +135,11 @@ fn exact_reference_separates_current_and_checkpoint_versions() {
 fn lookup_checks_full_identity_after_fingerprint_collision() {
     let mut cache = CacheTable::new(64 * 1024);
     let (reference, mutation) = record(1, b"value");
-    assert!(cache.insert_verified(reference, &mutation));
+    assert!(cache.insert_verified(reference, version_of(&reference), &mutation));
     let changed_generation = CacheKey {
-        identity: MutationVersion {
-            operation_index: 1,
-            ..reference.identity
+        address: CacheAddress {
+            packed: 1,
+            len: 2,
         },
         ..reference
     };
@@ -158,10 +165,10 @@ fn lookup_checks_full_identity_after_fingerprint_collision() {
 fn duplicate_fill_does_not_reallocate_or_change_accounting() {
     let mut cache = CacheTable::new(16 * 1024);
     let (reference, mutation) = record(1, b"value");
-    assert!(cache.insert_verified(reference, &mutation));
+    assert!(cache.insert_verified(reference, version_of(&reference), &mutation));
     let before = cache.stats();
     let stored = cache.get(&reference).unwrap();
-    assert!(cache.insert_verified(reference, &mutation));
+    assert!(cache.insert_verified(reference, version_of(&reference), &mutation));
     let after = cache.stats();
     assert_eq!(before.retained_bytes, after.retained_bytes);
     assert_eq!(after.inserts, 1);
@@ -175,7 +182,7 @@ fn every_fill_is_detached_from_large_allocations() {
     let (reference, _) = record(1, &[42; 16]);
     let large = owner.slice(8..24);
     let mut cache = CacheTable::new(16 * 1024);
-    assert!(cache.insert_verified(reference, &large));
+    assert!(cache.insert_verified(reference, version_of(&reference), &large));
     let value = cache.get(&reference).unwrap();
     assert_ne!(value.as_ptr(), large.as_ptr());
     assert_eq!(value.downcast_ref::<Box<[u8]>>().unwrap().len(), 16);
@@ -193,7 +200,7 @@ fn policy_oversized_demand_preserves_resident_entries() {
         .map(|version| record_for_keyspace(version, &[7; 512], 1))
         .collect();
     for (reference, mutation) in &resident {
-        assert!(cache.insert_verified(*reference, mutation));
+        assert!(cache.insert_verified(*reference, version_of(reference), mutation));
     }
     let regular_limit = {
         let table = cache.shards[0].table.lock();
@@ -202,13 +209,13 @@ fn policy_oversized_demand_preserves_resident_entries() {
     let (reference, mutation) = record_for_keyspace(100, &vec![5; regular_limit + 1], 1);
     let evictions = cache.stats().evictions;
     for _ in 0..2 {
-        let prepared = cache.prepare(reference.identity, reference.keyspace, &mutation);
+        let prepared = cache.prepare(reference.address, version_of(&reference), reference.keyspace, &mutation);
         assert!(!cache.insert_prepared(prepared));
     }
     assert_eq!(cache.stats().evictions, evictions);
     for (reference, mutation) in resident {
         assert_eq!(
-            cache.get(reference.identity, reference.keyspace),
+            cache.get(reference.address, reference.keyspace),
             Some(mutation)
         );
     }
@@ -218,9 +225,9 @@ fn policy_oversized_demand_preserves_resident_entries() {
 fn oversized_fills_leave_existing_data_untouched() {
     let mut cache = CacheTable::new(16 * 1024);
     let (reference, mutation) = record(1, b"value");
-    assert!(cache.insert_verified(reference, &mutation));
+    assert!(cache.insert_verified(reference, version_of(&reference), &mutation));
     let (large_ref, large) = record(2, &[7; 16 * 1024]);
-    assert!(!cache.insert_verified(large_ref, &large));
+    assert!(!cache.insert_verified(large_ref, version_of(&large_ref), &large));
     assert_eq!(cache.get(&reference), Some(mutation));
     assert_eq!(cache.stats().entries, 1);
     assert_eq!(cache.stats().rejected_oversize, 1);
@@ -235,7 +242,7 @@ fn sustained_pressure_bounds_payload_plus_all_reserved_metadata() {
         let (reference, mutation) = record(i, &bytes);
         assert!(cache.get(&reference).is_none());
         let before = cache.stats();
-        if cache.insert_verified(reference, &mutation) {
+        if cache.insert_verified(reference, version_of(&reference), &mutation) {
             assert_eq!(cache.get(&reference), Some(mutation));
             if held.len() < 4 {
                 held.push(cache.get(&reference).unwrap());
@@ -273,7 +280,7 @@ fn sustained_pressure_bounds_payload_plus_all_reserved_metadata() {
 fn empty_value_is_retained_and_absence_is_never_filled() {
     let mut cache = CacheTable::new(16 * 1024);
     let (put_ref, put) = record(1, b"");
-    assert!(cache.insert_verified(put_ref, &put));
+    assert!(cache.insert_verified(put_ref, version_of(&put_ref), &put));
     assert_eq!(cache.get(&put_ref), Some(put));
     // A deleted member never reaches the cache: the read path returns
     // not-found without an entry, so absence cannot shadow a later write.
@@ -297,10 +304,10 @@ fn local_clock_protects_reused_entries_before_single_use_collisions() {
     }
     assert_eq!(records.len(), WAYS + 1);
     for (reference, mutation) in &records[..WAYS] {
-        assert!(cache.insert_verified(*reference, mutation));
+        assert!(cache.insert_verified(*reference, version_of(reference), mutation));
     }
     assert!(cache.get(&records[0].0).is_some());
-    assert!(cache.insert_verified(records[WAYS].0, &records[WAYS].1));
+    assert!(cache.insert_verified(records[WAYS].0, version_of(&records[WAYS].0), &records[WAYS].1));
     assert!(cache.get(&records[0].0).is_some());
     assert!(cache.get(&records[1].0).is_none());
     assert_eq!(cache.stats().entries, WAYS);
@@ -313,7 +320,7 @@ fn write_churn_reuses_probation_without_displacing_read_hot_values() {
     assert_eq!(cache.slots.len(), WAYS); // One deterministic collision set.
     let records: Vec<_> = (0..100).map(|version| record(version, &[7; 64])).collect();
     for (reference, mutation) in &records[..WAYS] {
-        assert!(cache.insert_verified(*reference, mutation));
+        assert!(cache.insert_verified(*reference, version_of(reference), mutation));
     }
     let allocations: Vec<_> = cache
         .slots
@@ -327,7 +334,7 @@ fn write_churn_reuses_probation_without_displacing_read_hot_values() {
         }
     }
     for (reference, mutation) in &records[WAYS..] {
-        assert!(cache.insert_verified(*reference, mutation));
+        assert!(cache.insert_verified(*reference, version_of(reference), mutation));
         assert!(cache.stats().retained_bytes <= cache.stats().budget_bytes);
     }
     for (reference, mutation) in &records[..WAYS - 1] {
@@ -351,16 +358,16 @@ fn repeated_miss_earns_admission_but_one_touch_cannot_replace_a_hot_set() {
     let mut cache = CacheTable::new(SINGLE_SET_BUDGET);
     for version in 0..WAYS as u64 {
         let (reference, mutation) = record(version, b"value");
-        assert!(cache.insert_verified(reference, &mutation));
+        assert!(cache.insert_verified(reference, version_of(&reference), &mutation));
         assert!(cache.get(&reference).is_some());
     }
     let (reference, mutation) = record(100, b"new-value");
     let before = cache.stats();
-    assert!(!cache.insert_verified(reference, &mutation));
+    assert!(!cache.insert_verified(reference, version_of(&reference), &mutation));
     assert_eq!(cache.stats().bypass_admission, before.bypass_admission + 1);
     assert_eq!(cache.stats().evictions, before.evictions);
     assert!(cache.get(&reference).is_none());
-    assert!(cache.insert_verified(reference, &mutation));
+    assert!(cache.insert_verified(reference, version_of(&reference), &mutation));
     assert_eq!(cache.get(&reference), Some(mutation));
 }
 
@@ -370,7 +377,7 @@ fn admission_preflight_skips_detachment_without_double_counting_cold_writes() {
     let cache = ReadCache::new(budget);
     for version in 0..WAYS as u64 {
         let (reference, mutation) = record(version, b"value");
-        let prepared = cache.prepare(reference.identity, reference.keyspace, &mutation);
+        let prepared = cache.prepare(reference.address, version_of(&reference), reference.keyspace, &mutation);
         assert!(cache.insert_prepared(prepared));
     }
     // Passing both preparation and insertion did not promote any cold write.
@@ -385,20 +392,20 @@ fn admission_preflight_skips_detachment_without_double_counting_cold_writes() {
     );
     for version in 0..WAYS as u64 {
         let (reference, _) = record(version, b"value");
-        assert!(cache.get(reference.identity, reference.keyspace).is_some());
+        assert!(cache.get(reference.address, reference.keyspace).is_some());
     }
     let (reference, mutation) = record(100, b"new-value");
-    let rejected = cache.prepare(reference.identity, reference.keyspace, &mutation);
+    let rejected = cache.prepare(reference.address, version_of(&reference), reference.keyspace, &mutation);
     assert!(matches!(rejected.preparation, InsertPreparation::Admission));
     assert!(!cache.insert_prepared(rejected));
-    let accepted = cache.prepare(reference.identity, reference.keyspace, &mutation);
+    let accepted = cache.prepare(reference.address, version_of(&reference), reference.keyspace, &mutation);
     assert!(matches!(
         accepted.preparation,
         InsertPreparation::Prepared(_)
     ));
     assert!(cache.insert_prepared(accepted));
     assert_eq!(
-        cache.get(reference.identity, reference.keyspace),
+        cache.get(reference.address, reference.keyspace),
         Some(mutation)
     );
     assert_eq!(cache.stats().bypass_admission, 1);
@@ -410,14 +417,14 @@ fn per_keyspace_counters_follow_lookup_and_evicted_entry_ownership() {
     let (target, target_mutation) = record_for_keyspace(0, b"target", 0);
     let target_set = cache.set_start_for_key(&target);
     assert!(cache.get(&target).is_none());
-    assert!(cache.insert_verified(target, &target_mutation));
+    assert!(cache.insert_verified(target, version_of(&target), &target_mutation));
 
     let mut inserted = Vec::new();
     for version in 1..10_000 {
         let pair = record_for_keyspace(version, b"value", 1);
         if cache.set_start_for_key(&pair.0) == target_set {
             assert!(cache.get(&pair.0).is_none());
-            assert!(cache.insert_verified(pair.0, &pair.1));
+            assert!(cache.insert_verified(pair.0, version_of(&pair.0), &pair.1));
             inserted.push(pair);
             if inserted.len() == WAYS - 1 {
                 break;
@@ -441,7 +448,7 @@ fn per_keyspace_counters_follow_lookup_and_evicted_entry_ownership() {
     // The second miss admits the candidate; the cold target then evicts.
     assert!(cache.get(&overflow_ref).is_none());
     assert!(cache.get(&overflow_ref).is_none());
-    assert!(cache.insert_verified(overflow_ref, &overflow_mutation));
+    assert!(cache.insert_verified(overflow_ref, version_of(&overflow_ref), &overflow_mutation));
 
     let stats = cache.per_keyspace_stats();
     assert_eq!(
@@ -491,7 +498,7 @@ fn cached_fill_does_not_retain_a_custom_large_byte_owner() {
     let (reference, _) = record(1, &[42; 16]);
     let payload = owner.slice(8..24);
     let mut cache = CacheTable::new(16 * 1024);
-    assert!(cache.insert_verified(reference, &payload));
+    assert!(cache.insert_verified(reference, version_of(&reference), &payload));
     drop(payload);
     drop(owner);
     assert!(dropped.load(Ordering::SeqCst));
@@ -501,7 +508,7 @@ fn cached_fill_does_not_retain_a_custom_large_byte_owner() {
 fn hits_clone_only_the_value_and_a_different_identity_misses() {
     let mut cache = CacheTable::new(16 * 1024);
     let (reference, mutation) = record(1, b"value");
-    assert!(cache.insert_verified(reference, &mutation));
+    assert!(cache.insert_verified(reference, version_of(&reference), &mutation));
     let stored_value_ptr = cache.slots.iter().flatten().next().unwrap().value.as_ptr();
     let hit = cache.get(&reference).unwrap();
     assert_eq!(hit.as_ptr(), stored_value_ptr);
@@ -523,7 +530,7 @@ fn hits_clone_only_the_value_and_a_different_identity_misses() {
 fn regular_demand_can_fill_before_protected_writes() {
     let mut cache = CacheTable::new_with_policy(8 * 1024, protected_policy(0));
     let (reference, mutation) = record_for_keyspace(1, b"contents", 1);
-    assert!(cache.insert_verified(reference, &mutation));
+    assert!(cache.insert_verified(reference, version_of(&reference), &mutation));
     assert_eq!(cache.get(&reference), Some(mutation));
     assert!(cache.stats().retained_bytes <= cache.stats().budget_bytes);
 }
@@ -533,7 +540,7 @@ fn protected_summary_entries_survive_streaming_warm_and_demand_churn() {
     let (hot_reference, hot_mutation) = record_for_keyspace(0, b"summary", 0);
     let mut cache = CacheTable::new_with_policy(8 * 1024, protected_policy(0));
     let hot_set = cache.set_start_for_key(&hot_reference);
-    assert!(cache.insert_verified(hot_reference, &hot_mutation));
+    assert!(cache.insert_verified(hot_reference, version_of(&hot_reference), &hot_mutation));
     for _ in 0..3 {
         assert!(cache.get(&hot_reference).is_some());
     }
@@ -542,7 +549,7 @@ fn protected_summary_entries_survive_streaming_warm_and_demand_churn() {
     for version in 1..10_000 {
         let pair = record_for_keyspace(version, &[7; 512], 1);
         if cache.set_start_for_key(&pair.0) == hot_set {
-            assert!(cache.insert_verified(pair.0, &pair.1));
+            assert!(cache.insert_verified(pair.0, version_of(&pair.0), &pair.1));
             stream.push(pair);
             if stream.len() == WAYS - 1 {
                 break;
@@ -554,7 +561,7 @@ fn protected_summary_entries_survive_streaming_warm_and_demand_churn() {
     for version in 10_000..20_000 {
         let (reference, mutation) = record_for_keyspace(version, &[9; 512], 1);
         if cache.set_start_for_key(&reference) == hot_set {
-            cache.insert_verified(reference, &mutation);
+            cache.insert_verified(reference, version_of(&reference), &mutation);
         }
         assert_eq!(cache.get(&hot_reference), Some(hot_mutation.clone()));
         assert!(cache.stats().retained_bytes <= cache.stats().budget_bytes);
@@ -589,17 +596,17 @@ fn sui_shape_skip_set_exempts_only_low_reuse_aliases() {
             "checkpoint_by_digest" | "checkpoint_sequence_by_contents_digest" | "watermarks"
         );
         let prepared =
-            cache.prepare_post_publish(reference.identity, reference.keyspace, &mutation);
+            cache.prepare_post_publish(reference.address, version_of(&reference), reference.keyspace, &mutation);
         if skip_warm {
             assert!(!cache.insert_prepared(prepared));
-            assert_eq!(cache.get(reference.identity, reference.keyspace), None);
-            let demand_fill = cache.prepare(reference.identity, reference.keyspace, &mutation);
+            assert_eq!(cache.get(reference.address, reference.keyspace), None);
+            let demand_fill = cache.prepare(reference.address, version_of(&reference), reference.keyspace, &mutation);
             assert!(cache.insert_prepared(demand_fill));
         } else {
             assert!(cache.insert_prepared(prepared));
         }
         assert_eq!(
-            cache.get(reference.identity, reference.keyspace),
+            cache.get(reference.address, reference.keyspace),
             Some(mutation)
         );
     }
@@ -615,20 +622,29 @@ fn sui_shape_skip_set_exempts_only_low_reuse_aliases() {
         ReadCachePolicy::for_sui_shape(&non_checkpoint_shape),
     );
     let (reference, mutation) = record_for_keyspace(20, b"contents", 0);
-    let warmed =
-        non_checkpoint.prepare_post_publish(reference.identity, reference.keyspace, &mutation);
+    let warmed = non_checkpoint.prepare_post_publish(
+        reference.address,
+        version_of(&reference),
+        reference.keyspace,
+        &mutation,
+    );
     assert!(non_checkpoint.insert_prepared(warmed));
     assert_eq!(
-        non_checkpoint.get(reference.identity, reference.keyspace),
+        non_checkpoint.get(reference.address, reference.keyspace),
         Some(mutation)
     );
 
     let generic = ReadCache::new(budget);
     let (reference, mutation) = record_for_keyspace(21, b"digest-alias", 2);
-    let warmed = generic.prepare_post_publish(reference.identity, reference.keyspace, &mutation);
+    let warmed = generic.prepare_post_publish(
+        reference.address,
+        version_of(&reference),
+        reference.keyspace,
+        &mutation,
+    );
     assert!(generic.insert_prepared(warmed));
     assert_eq!(
-        generic.get(reference.identity, reference.keyspace),
+        generic.get(reference.address, reference.keyspace),
         Some(mutation)
     );
 }
@@ -649,7 +665,7 @@ fn regular_demand_reclaims_only_protected_capacity_above_the_floor() {
     }
     assert_eq!(protected_records.len(), 3);
     for (reference, mutation) in &protected_records {
-        assert!(cache.insert_verified(*reference, mutation));
+        assert!(cache.insert_verified(*reference, version_of(reference), mutation));
         for _ in 0..3 {
             assert!(cache.get(reference).is_some());
         }
@@ -661,7 +677,7 @@ fn regular_demand_reclaims_only_protected_capacity_above_the_floor() {
     for version in 10_000..20_000 {
         let (reference, mutation) = record_for_keyspace(version, &[8; 2048], 1);
         assert!(cache.get(&reference).is_none());
-        cache.insert_verified(reference, &mutation);
+        cache.insert_verified(reference, version_of(&reference), &mutation);
         if cache.protected_retained_bytes < protected_before {
             reclaimed_borrowed_bytes = true;
             break;
@@ -708,7 +724,7 @@ fn disabled_cache_takes_no_lock_and_records_no_counter() {
                     .get(reference.identity, reference.keyspace)
                     .is_none()
             );
-            let prepared = worker_cache.prepare(reference.identity, reference.keyspace, &mutation);
+            let prepared = worker_cache.prepare(reference.address, version_of(&reference), reference.keyspace, &mutation);
             assert!(matches!(prepared.preparation, InsertPreparation::Disabled));
             assert!(!worker_cache.insert_prepared(prepared));
             let warmed = worker_cache.prepare_post_publish(
@@ -760,7 +776,7 @@ fn shards_are_independent_and_statistics_sum_across_them() {
     let mut by_shard: Vec<Vec<_>> = vec![Vec::new(); 4];
     for version in 0..200 {
         let pair = record(version, b"value");
-        by_shard[cache.route(pair.0.identity)].push(pair);
+        by_shard[cache.route(pair.0.address)].push(pair);
     }
     assert!(by_shard.iter().all(|records| records.len() >= 20));
 
@@ -771,10 +787,10 @@ fn shards_are_independent_and_statistics_sum_across_them() {
     let expected = others.clone();
     finishes_within_deadline(move || {
         for (key, value) in &others {
-            assert!(worker_cache.get(key.identity, key.keyspace).is_none());
-            assert!(worker_cache.insert_verified(*key, value));
+            assert!(worker_cache.get(key.address, key.keyspace).is_none());
+            assert!(worker_cache.insert_verified(*key, version_of(key), value));
             assert_eq!(
-                worker_cache.get(key.identity, key.keyspace).as_ref(),
+                worker_cache.get(key.address, key.keyspace).as_ref(),
                 Some(value)
             );
         }
@@ -782,8 +798,8 @@ fn shards_are_independent_and_statistics_sum_across_them() {
     drop(held);
 
     for (key, value) in by_shard[0].iter().take(10) {
-        assert!(cache.get(key.identity, key.keyspace).is_none());
-        assert!(cache.insert_verified(*key, value));
+        assert!(cache.get(key.address, key.keyspace).is_none());
+        assert!(cache.insert_verified(*key, version_of(key), value));
     }
     let load = cache.shard_stats();
     assert_eq!(load.shards.len(), 4);
@@ -804,7 +820,7 @@ fn shards_are_independent_and_statistics_sum_across_them() {
     assert!(stats.retained_bytes <= stats.budget_bytes);
     for (reference, mutation) in expected {
         assert_eq!(
-            cache.get(reference.identity, reference.keyspace),
+            cache.get(reference.address, reference.keyspace),
             Some(mutation)
         );
     }
@@ -815,7 +831,7 @@ fn clear_resets_entries_and_counters_but_keeps_the_policy() {
     let cache = ReadCache::new_with_shards(1024 * 1024, protected_policy(0), 2);
     for version in 0..20 {
         let (reference, mutation) = record(version, b"value");
-        assert!(cache.insert_verified(reference, &mutation));
+        assert!(cache.insert_verified(reference, version_of(&reference), &mutation));
     }
     assert!(cache.stats().entries > 0);
     cache.clear();
@@ -823,7 +839,7 @@ fn clear_resets_entries_and_counters_but_keeps_the_policy() {
     assert_eq!((stats.entries, stats.inserts, stats.hits), (0, 0, 0));
     assert_eq!(stats.retained_bytes, stats.metadata_bytes);
     let (key, _) = record(1, b"value");
-    assert!(cache.get(key.identity, key.keyspace).is_none());
+    assert!(cache.get(key.address, key.keyspace).is_none());
     let table = cache.shards[0].table.lock();
     assert_eq!(table.policy.protected_keyspace, Some(0));
     assert!(table.protected_reserve_bytes > 0);
@@ -866,7 +882,7 @@ fn block_backed_fills_never_pin_their_block_and_budget_bounds_retained_memory() 
         let block = Bytes::from_owner(Block(vec![9; BLOCK]));
         let (reference, _) = record(version, &[9; 1024]);
         let payload = block.slice(8..8 + 1024);
-        cache.insert_verified(reference, &payload);
+        cache.insert_verified(reference, version_of(&reference), &payload);
         drop(payload);
         drop(block);
         // No cached entry keeps the block alive.
@@ -879,4 +895,63 @@ fn block_backed_fills_never_pin_their_block_and_budget_bounds_retained_memory() 
     // Retained payload is exactly the charged exact-size copies, far below
     // `entries * BLOCK`.
     assert!(stats.retained_bytes - stats.metadata_bytes < stats.entries * 2 * 1024);
+}
+
+#[test]
+fn rekey_moves_the_entry_and_preserves_counters() {
+    let cache = ReadCache::new(1024 * 1024);
+    let (old_key, value) = record(1, b"value");
+    let version = version_of(&old_key);
+    let prepared = cache.prepare(old_key.address, version, old_key.keyspace, &value);
+    assert!(cache.insert_prepared(prepared));
+    let before = cache.stats();
+    let new_address = CacheAddress { packed: 2, len: 5 };
+    cache.rekey(old_key.address, new_address, old_key.keyspace);
+    assert_eq!(cache.get(old_key.address, old_key.keyspace), None);
+    assert_eq!(cache.get(new_address, old_key.keyspace), Some(value));
+    let after = cache.stats();
+    assert_eq!(after.entries, before.entries);
+    assert_eq!(after.retained_bytes, before.retained_bytes);
+}
+
+#[test]
+fn evict_dropped_evicts_older_versions_and_keeps_newer() {
+    let cache = ReadCache::new(1024 * 1024);
+    let (old_key, old_value) = record(1, b"old");
+    let (new_key, new_value) = record(2, b"new");
+    let old_version = MutationVersion {
+        batch: BatchVersion {
+            epoch: 1,
+            sequence: 1,
+        },
+        operation_index: 0,
+    };
+    let new_version = MutationVersion {
+        batch: BatchVersion {
+            epoch: 1,
+            sequence: 2,
+        },
+        operation_index: 0,
+    };
+    assert!(cache.insert_prepared(cache.prepare(
+        old_key.address,
+        old_version,
+        old_key.keyspace,
+        &old_value
+    )));
+    assert!(cache.insert_prepared(cache.prepare(
+        new_key.address,
+        new_version,
+        new_key.keyspace,
+        &new_value
+    )));
+    cache.evict_dropped(
+        crate::key_shape::KeySpace(0),
+        BatchVersion {
+            epoch: 1,
+            sequence: 2,
+        },
+    );
+    assert_eq!(cache.get(old_key.address, old_key.keyspace), None);
+    assert_eq!(cache.get(new_key.address, new_key.keyspace), Some(new_value));
 }

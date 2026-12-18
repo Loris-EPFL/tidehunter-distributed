@@ -2358,3 +2358,30 @@ fn single_host_create_runs_no_live_materialization() {
         "a static stream never materializes WAL extents"
     );
 }
+
+#[test]
+fn the_owner_refuses_a_frame_at_the_45_bit_offset_bound() {
+    assert!(check_stream_end(0, 1).is_ok());
+    assert!(check_stream_end(MAX_STREAM_END - 2, 1).is_ok());
+    assert!(check_stream_end(MAX_STREAM_END - 1, 1).is_err());
+    assert!(check_stream_end(u64::MAX, 1).is_err());
+}
+
+#[test]
+fn the_owner_refuses_a_wal_file_size_above_the_45_bit_bound() {
+    let dir = tempdir::TempDir::new("owner-offset-cap").expect("temp dir");
+    let mut cfg = live_config();
+    cfg.wal_file_bytes = MAX_STREAM_END;
+    let error = PartitionLog::create_live_with_prewrite(
+        dir.path(),
+        cfg,
+        &shape(),
+        Metrics::new(),
+        false,
+    )
+    .expect_err("a WAL file at the offset bound must be refused");
+    assert!(
+        error.to_string().contains("invalid live WAL geometry"),
+        "{error}"
+    );
+}

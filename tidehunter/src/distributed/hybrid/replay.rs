@@ -33,6 +33,7 @@
 //!   replayed. Version order makes the tail sort before the newer epoch, so the
 //!   merge keeps draining rejected batches instead of stopping at the first one.
 
+use super::location::LocationTable;
 use super::position::VersionPosition;
 use super::region::StreamFront;
 use super::table::HybridTable;
@@ -445,6 +446,11 @@ pub(crate) enum ReplaySourceError {
         partition: u32,
         generation: u64,
     },
+    /// A replay stream has no location ID in the frozen V5 table. Fail closed.
+    MissingLocation {
+        partition: u32,
+        generation: u64,
+    },
     /// A peer-provided frame described a position the encoding rejects. The
     /// typed cause is kept so a bad address is distinguishable from bad bytes.
     Position(LocalDbError),
@@ -468,6 +474,13 @@ impl std::fmt::Display for ReplaySourceError {
                 f,
                 "live generation {generation} on partition {partition} has no stored replay front"
             ),
+            Self::MissingLocation {
+                partition,
+                generation,
+            } => write!(
+                f,
+                "stream ({partition}, {generation}) has no location ID in the V5 table"
+            ),
             Self::Position(error) => write!(f, "invalid replay position: {error}"),
             Self::InvalidPage(reason) => write!(f, "invalid owner replay page: {reason}"),
         }
@@ -479,7 +492,10 @@ impl std::error::Error for ReplaySourceError {
         match self {
             Self::Transport(error) => Some(error),
             Self::Position(error) => Some(error),
-            Self::UnknownPartition(_) | Self::MissingFront { .. } | Self::InvalidPage(_) => None,
+            Self::UnknownPartition(_)
+            | Self::MissingFront { .. }
+            | Self::MissingLocation { .. }
+            | Self::InvalidPage(_) => None,
         }
     }
 }
@@ -541,6 +557,8 @@ pub(crate) struct ReplayReport {
 struct Stream {
     partition: u32,
     generation: u64,
+    /// Frozen V5 location ID of this stream, resolved once at setup.
+    location_id: u32,
     /// Next page cursor; `None` once the owner reported no further page.
     cursor: Option<usize>,
     /// Batches of the pages read so far, not yet merged.
@@ -557,6 +575,7 @@ struct BatchCursor {
     batch: CompleteBatch,
     version: BatchVersion,
     address: PhysicalValueAddress,
+    location_id: u32,
     descriptors: Vec<RecordDescriptor>,
     /// `Some` for the singleton `DropCells` member, which has no descriptor.
     range: Option<(KeySpace, CellId, CellId)>,
@@ -566,7 +585,11 @@ struct BatchCursor {
 }
 
 impl BatchCursor {
-    fn new(batch: CompleteBatch, address: PhysicalValueAddress) -> Result<Self, ReplaySourceError> {
+    fn new(
+        batch: CompleteBatch,
+        address: PhysicalValueAddress,
+        location_id: u32,
+    ) -> Result<Self, ReplaySourceError> {
         let descriptors = batch.record_descriptors().to_vec();
         let range = batch
             .drop_cells()
@@ -598,6 +621,7 @@ impl BatchCursor {
             version: batch.version(),
             batch,
             address,
+            location_id,
             descriptors,
             range,
             started: false,
@@ -608,8 +632,9 @@ impl BatchCursor {
     /// The position that sorts at member 0 of this batch: before every later
     /// member and after the previous batch, so it is the anchor the driver's
     /// truncation cutoff compares to.
-    fn batch_start(&self) -> VersionPosition {
-        VersionPosition::batch_start(self.version, self.address)
+    fn batch_start(&self) -> Result<VersionPosition, ReplaySourceError> {
+        VersionPosition::batch_start(self.version, self.location_id, self.address)
+            .map_err(ReplaySourceError::Position)
     }
 
     fn next_frame(&mut self) -> Result<Option<ReplayFrame<VersionPosition>>, ReplaySourceError> {
@@ -627,14 +652,14 @@ impl BatchCursor {
             // none is needed: the position it carries is the batch anchor, a
             // cutoff value that is never buffered or stored.
             return Ok(Some(ReplayFrame::Entry {
-                position: self.batch_start(),
+                position: self.batch_start()?,
                 entry: WalEntry::DropCells(*keyspace, first.clone(), last.clone()),
             }));
         }
         if !self.started {
             self.started = true;
             return Ok(Some(ReplayFrame::BatchStart {
-                position: self.batch_start(),
+                position: self.batch_start()?,
                 count: u32::try_from(self.batch.mutations().len()).map_err(|_| {
                     ReplaySourceError::InvalidPage("batch member count exceeds the frame count")
                 })?,
@@ -680,6 +705,7 @@ impl BatchCursor {
         };
         let position = VersionPosition::member_checked(
             self.version,
+            self.location_id,
             self.address,
             operation_index,
             *descriptor,
@@ -743,6 +769,7 @@ impl<P: OwnerPages, K: FnMut(BatchVersion) -> bool> HybridReplaySource<P, K> {
         region_cut: BatchVersion,
         page_limit: usize,
         fragment_bytes: u64,
+        locations: &LocationTable,
     ) -> Result<Self, ReplaySourceError> {
         if page_limit == 0 {
             return Err(ReplaySourceError::InvalidPage("empty page limit"));
@@ -750,9 +777,16 @@ impl<P: OwnerPages, K: FnMut(BatchVersion) -> bool> HybridReplaySource<P, K> {
         let (starts, skipped_dead) = stream_starts(fronts, live_streams, fragment_bytes)?;
         let mut streams = Vec::with_capacity(starts.len());
         for start in starts {
+            let location_id = locations
+                .location_id(start.partition, start.generation)
+                .ok_or(ReplaySourceError::MissingLocation {
+                    partition: start.partition,
+                    generation: start.generation,
+                })?;
             streams.push(Stream {
                 partition: start.partition,
                 generation: start.generation,
+                location_id,
                 cursor: usize::try_from(start.from).map(Some).map_err(|_| {
                     ReplaySourceError::InvalidPage("start exceeds the address space")
                 })?,
@@ -902,7 +936,11 @@ impl<P: OwnerPages, K: FnMut(BatchVersion) -> bool> HybridReplaySource<P, K> {
                 self.outcome.below_cut_skipped += 1;
                 continue;
             }
-            return Ok(Some(BatchCursor::new(batch, address)?));
+            return Ok(Some(BatchCursor::new(
+                batch,
+                address,
+                self.streams[index].location_id,
+            )?));
         }
     }
 }
@@ -1021,6 +1059,7 @@ pub(crate) fn replay_pages<P: OwnerPages>(
         table.opened_cut(),
         page_limit,
         fragment_bytes,
+        table.locations(),
     )
     .map_err(LocalDbError::component)?;
     let replay_started = std::time::Instant::now();

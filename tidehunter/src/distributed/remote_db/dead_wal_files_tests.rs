@@ -769,7 +769,7 @@ fn a_serving_retirement_is_busy_while_a_resolve_holds_an_unpublished_pin() {
         .unwrap()
         .unwrap();
     assert_eq!(
-        stale.address.offset / FILE_BYTES,
+        stale.offset() / FILE_BYTES,
         0,
         "premise: the pinned cut names WAL file 0"
     );
@@ -863,7 +863,7 @@ fn a_closed_counter_makes_the_value_path_retry_to_the_relocated_value() {
         .unwrap()
         .unwrap();
     assert_eq!(
-        stale.address.offset / FILE_BYTES,
+        stale.offset() / FILE_BYTES,
         0,
         "premise: key 0's first write is in WAL file 0"
     );
@@ -1034,7 +1034,7 @@ fn a_held_checkpoint_does_not_keep_a_retired_file() {
         .unwrap()
         .unwrap();
     assert_eq!(
-        pinned.address.offset / FILE_BYTES,
+        pinned.offset() / FILE_BYTES,
         0,
         "premise: the pinned cut names a position in WAL file 0"
     );
@@ -1115,7 +1115,7 @@ fn a_held_read_cut_naming_later_files_does_not_block_retirement() {
             db.hybrid_table()
                 .get(KeySpace(0), &key(sequence), cut)
                 .unwrap()
-                .is_some_and(|position| position.address.offset >= FILE_BYTES)
+                .is_some_and(|position| position.offset() >= FILE_BYTES)
         });
         if all_above {
             break (cut, pin);
@@ -1161,7 +1161,7 @@ fn a_held_read_cut_naming_later_files_does_not_block_retirement() {
             .get(KeySpace(0), &key(sequence), cut)
             .unwrap()
             .expect("the pinned cut names a position");
-        let file = position.address.offset / FILE_BYTES;
+        let file = position.offset() / FILE_BYTES;
         let pinned = pipeline_tests::read_at_cut(&db, KeySpace(0), &key(sequence), cut).unwrap();
         if !fixture.wal_files(generation).contains(&file) {
             assert!(

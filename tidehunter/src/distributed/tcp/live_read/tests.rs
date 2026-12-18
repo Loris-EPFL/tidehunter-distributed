@@ -74,9 +74,9 @@ pub(crate) fn configure_local_client(client: &mut Client) {
 /// read plan exists for a bare position, so the lease names the frame itself.
 fn owner_member_lease(
     node: &super::super::StorageNode,
-    position: VersionPosition,
+    position: PhysicalValueAddress,
 ) -> crate::distributed::nvmeof::live_storage::LiveRecordLease {
-    let member = position.address;
+    let member = position;
     let inventory = node.inventory.lock();
     inventory
         .active(member.segment_generation)
@@ -88,14 +88,14 @@ fn owner_member_lease(
 /// The owner WAL file path that holds `position`'s member bytes.
 pub(crate) fn owner_local_path(
     node: &super::super::StorageNode,
-    position: VersionPosition,
+    position: PhysicalValueAddress,
 ) -> std::path::PathBuf {
     owner_member_lease(node, position).segment.path.clone()
 }
 
 /// The permanent per-owner export target that serves `position`, as the lane
 /// derives it from the client's export list.
-fn permanent_local_target(client: &Client, position: &VersionPosition) -> LiveConnectTarget {
+fn permanent_local_target(client: &Client, position: &PhysicalValueAddress) -> LiveConnectTarget {
     let config = client
         .live_config
         .as_ref()
@@ -109,7 +109,7 @@ fn permanent_local_target(client: &Client, position: &VersionPosition) -> LiveCo
         client.expected.inventory.database,
         client.expected.partition,
         *epoch,
-        position.address.offset / client.expected.wal_file_bytes,
+        position.offset / client.expected.wal_file_bytes,
     );
     LiveConnectTarget {
         nqn: name.nqn,
@@ -130,7 +130,7 @@ fn permanent_local_target(client: &Client, position: &VersionPosition) -> LiveCo
 /// the pages it reads.
 pub(crate) fn register_permanent_local(
     client: &Client,
-    position: &VersionPosition,
+    position: &PhysicalValueAddress,
     path: &std::path::Path,
 ) {
     let pool = client
@@ -157,7 +157,7 @@ pub(crate) fn install_owner_local_leased(
     cache: &mut LiveReadCache,
     client: &Client,
     node: &super::super::StorageNode,
-    position: VersionPosition,
+    position: PhysicalValueAddress,
     token: [u8; 16],
 ) -> bool {
     let path = install_owner_local_token(cache, node, position, token);
@@ -193,7 +193,7 @@ pub(crate) fn install_owner_local_leased(
 /// in flight) until the inline attempt consumes the armed completion.
 pub(crate) fn arm_inline_short_read_loss(
     cache: &mut LiveReadCache,
-    position: &VersionPosition,
+    position: &PhysicalValueAddress,
 ) -> bool {
     let Some(index) = cache.find_grant(position) else {
         return false;
@@ -225,7 +225,7 @@ pub(crate) fn owner_holds_live_pin(node: &super::super::StorageNode, token: [u8;
 pub(crate) fn install_owner_local(
     cache: &mut LiveReadCache,
     node: &super::super::StorageNode,
-    position: VersionPosition,
+    position: PhysicalValueAddress,
 ) -> std::path::PathBuf {
     install_owner_local_token(cache, node, position, OWNER_LOCAL_PIN)
 }
@@ -235,12 +235,12 @@ pub(crate) fn install_owner_local(
 pub(crate) fn install_owner_local_token(
     cache: &mut LiveReadCache,
     node: &super::super::StorageNode,
-    position: VersionPosition,
+    position: PhysicalValueAddress,
     token: [u8; 16],
 ) -> std::path::PathBuf {
     use crate::distributed::nvmeof::live_storage::LiveTargetBinding;
     // The position names the member frame itself: no descriptor to derive it from.
-    let member = position.address;
+    let member = position;
     let generation = member.segment_generation;
     let lease = owner_member_lease(node, position);
     let segment = lease.segment.clone();
@@ -455,7 +455,7 @@ fn cached_scalar_corruption_returns_credit_and_the_hybrid_decode_refuses() {
         .write(true)
         .open(lane._dir.path().join("wal-0"))
         .unwrap();
-    let offset = lane.a.address.offset % 8192 + u64::from(lane.a.address.len) - 1;
+    let offset = lane.a.offset % 8192 + u64::from(lane.a.len) - 1;
     file.seek(SeekFrom::Start(offset)).unwrap();
     file.write_all(&[0xff]).unwrap();
     // The primitive returns the bytes and releases the credit; the payload
@@ -469,7 +469,7 @@ fn cached_scalar_corruption_returns_credit_and_the_hybrid_decode_refuses() {
             None,
         )
         .expect("the primitive returns the corrupted member bytes");
-    assert_ne!(crc32fast::hash(&frame[0][8..]), lane.a.payload_crc);
+    assert_ne!(crc32fast::hash(&frame[0][8..]), lane.a_crc);
     assert_eq!(local_snapshot(&lane.cache), before);
 }
 
@@ -561,7 +561,7 @@ fn local_file_reads_decode_order_duplicates_and_corruption() {
     let positions = [b, a, b];
     let ranges: Vec<_> = positions
         .iter()
-        .map(|p| (p.address.offset % 8192, p.address.len as usize))
+        .map(|p| (p.offset % 8192, p.len as usize))
         .collect();
     let deadline = Instant::now() + Duration::from_secs(10);
     assert_eq!(
@@ -684,8 +684,10 @@ struct Lane {
     metrics: Arc<crate::distributed::nvmeof::live_metrics::LiveNvmeMetrics>,
     first: CompleteBatch,
     second: CompleteBatch,
-    a: VersionPosition,
-    b: VersionPosition,
+    a: PhysicalValueAddress,
+    b: PhysicalValueAddress,
+    a_crc: u32,
+    b_crc: u32,
     // Keeps the node behind the client alive.
     _running: super::super::tests::multiplexed::Running,
     // Last: the controller pool's fixture controllers unlink their files from
@@ -699,30 +701,31 @@ struct Lane {
 /// publisher CRCs and the slice the reader recomputes — not the identity
 /// `MemberChecksum` stored at bytes 4..8 of the member frame, which binds
 /// identity, version, bounds and the entry and is not a plain CRC.
-fn position(batch_address: PhysicalValueAddress, batch: &CompleteBatch) -> VersionPosition {
+fn position(batch_address: PhysicalValueAddress, batch: &CompleteBatch) -> PhysicalValueAddress {
+    let descriptor = batch.record_descriptors()[0];
+    crate::distributed::types::OwnerPosition::member_address(batch_address, descriptor)
+        .expect("valid member address")
+}
+
+fn payload_crc(batch: &CompleteBatch) -> u32 {
     let descriptor = batch.record_descriptors()[0];
     let entry = &batch.encoded()
         [descriptor.offset as usize + 8..(descriptor.offset + descriptor.len) as usize];
-    VersionPosition::member(
-        batch.version(),
-        batch_address,
-        0,
-        descriptor,
-        crc32fast::hash(entry),
-    )
+    crc32fast::hash(entry)
 }
 
 /// The member frame `position` names, derived from the batch encoding
 /// rather than from the file the lane will read.
 ///
 /// Deriving it here is what makes the oracle independent: a wrong `+8` in
-/// `VersionPosition::member` would otherwise move the read and the
+/// `PhysicalValueAddress::member` would otherwise move the read and the
 /// expectation together and still pass. The descriptor is the same one the
 /// position was built from, so the length must agree as well.
-fn member_frame(batch: &CompleteBatch, position: &VersionPosition) -> Bytes {
-    let descriptor = batch.record_descriptors()[position.operation_index as usize];
+fn member_frame(batch: &CompleteBatch, position: &PhysicalValueAddress) -> Bytes {
+    let descriptor = batch.record_descriptors()[0];
     assert_eq!(
-        descriptor.len, position.address.len,
+        descriptor.len,
+        position.len,
         "the position names this member's frame"
     );
     Bytes::copy_from_slice(
@@ -749,6 +752,8 @@ fn lane(slots: usize) -> Lane {
     };
     let a = position(address(0, &first), &first);
     let b = position(address(8192, &second), &second);
+    let a_crc = payload_crc(&first);
+    let b_crc = payload_crc(&second);
     let mut client = running.client();
     let metrics = LiveNvmeMetrics::new();
     client.live_counters = Some(metrics.register().unwrap());
@@ -821,6 +826,8 @@ fn lane(slots: usize) -> Lane {
         second,
         a,
         b,
+        a_crc,
+        b_crc,
         _running: running,
     }
 }
@@ -849,7 +856,7 @@ fn subsystem_timeout_cancel_and_decode_errors_do_not_quarantine() {
         .write(true)
         .open(lane._dir.path().join("wal-0"))
         .unwrap()
-        .write_all_at(&vec![0; a.address.len as usize], a.address.offset % 8192)
+        .write_all_at(&vec![0; a.len as usize], a.offset % 8192)
         .unwrap();
     let corrupt = lane
         .cache
@@ -860,7 +867,7 @@ fn subsystem_timeout_cancel_and_decode_errors_do_not_quarantine() {
             None,
         )
         .expect("the transfer completes");
-    assert_ne!(crc32fast::hash(&corrupt[0][8..]), a.payload_crc);
+    assert_ne!(crc32fast::hash(&corrupt[0][8..]), lane.a_crc);
     assert!(lane.cache.failed_subsystems.is_empty());
     assert!(!lane.cache.grants[0].broken);
 }
@@ -1013,7 +1020,7 @@ fn one_subsystem_grant_reuses_all_sixteen_namespaces_without_eviction() {
     });
     for file in 0..16u64 {
         let mut position = lane.a;
-        position.address.offset += file * 8192;
+        position.offset += file * 8192;
         let token = lane.submit(vec![position]);
         let done = lane.collect(1);
         assert_eq!(done[0].token, token);
@@ -1088,7 +1095,7 @@ fn twelve_live_subsystems_under_load_stay_within_capacity() {
     let mut tokens = Vec::new();
     for file in 0..12u64 {
         let mut position = lane.a;
-        position.address.offset += file * 8192;
+        position.offset += file * 8192;
         tokens.push(lane.submit(vec![position]));
     }
     let done = lane.collect(tokens.len());
@@ -1441,12 +1448,12 @@ fn subsystem_grant_reads_two_files_in_one_flight_and_checks_generation() {
     assert!(lane.cache.inline_ready(&lane.a));
     assert!(lane.cache.inline_ready(&lane.b));
     let mut unattached = lane.a;
-    unattached.address.offset += 2 * 8192;
+    unattached.offset += 2 * 8192;
     assert!(!lane.cache.inline_ready(&unattached));
     // A member whose address names another generation is not covered by a
     // grant of this generation, however its logical batch compares.
     let mut other_generation = lane.a;
-    other_generation.address.segment_generation = 2;
+    other_generation.segment_generation = 2;
     assert_eq!(
         member_range(&lane.cache.grants[0].scope, &other_generation)
             .unwrap_err()
@@ -1551,7 +1558,7 @@ fn failed_subsystem_is_not_reopened_and_new_epoch_drops_old_failures() {
         connect_retries: 0,
         connect_since: None,
     };
-    state.positions[0].address.segment_generation = 2;
+    state.positions[0].segment_generation = 2;
     let _ = lane
         .cache
         .open_permanent(&mut lane.client, 2, &mut state, 0, Duration::from_secs(1));
@@ -1648,7 +1655,7 @@ fn healthy_subsystem_retirement_does_not_block_later_use() {
 }
 
 impl Lane {
-    fn submit(&mut self, positions: Vec<VersionPosition>) -> LiveReadToken {
+    fn submit(&mut self, positions: Vec<PhysicalValueAddress>) -> LiveReadToken {
         let request = LiveReadRequest {
             positions,
             deadline: Instant::now() + Duration::from_secs(10),
@@ -1775,7 +1782,7 @@ fn lane_rejects_invalid_cached_member_geometry_before_io() {
     let mut outside = lane.a;
     // A member that would run past the end of its WAL file is not read: the
     // lane rejects the geometry before submitting any I/O.
-    outside.address.offset = 8192 - u64::from(outside.address.len) + 1;
+    outside.offset = 8192 - u64::from(outside.len) + 1;
     let invalid = lane.submit(vec![outside]);
     assert!(
         lane.cache
@@ -1808,7 +1815,7 @@ fn lane_keeps_serving_after_a_corrupt_member_and_the_reader_rejects_it() {
     let (a, b) = (lane.a, lane.b);
     // The lane transfers bytes; integrity is the reader's CRC over the
     // fetched frame. Corrupt one byte of `a`'s entry in the owner file.
-    let offset = a.address.offset % 8192 + u64::from(a.address.len) - 1;
+    let offset = a.offset % 8192 + u64::from(a.len) - 1;
     std::fs::OpenOptions::new()
         .write(true)
         .open(lane._dir.path().join("wal-0"))
@@ -1820,7 +1827,7 @@ fn lane_keeps_serving_after_a_corrupt_member_and_the_reader_rejects_it() {
     let done = lane.collect(2);
     let corrupt = done.iter().find(|d| d.token == bad).unwrap();
     let frame = corrupt.result.as_ref().expect("the transfer completes");
-    assert_ne!(crc32fast::hash(&frame[0][8..]), a.payload_crc);
+    assert_ne!(crc32fast::hash(&frame[0][8..]), lane.a_crc);
     assert!(
         done.iter()
             .find(|d| d.token == good)
@@ -2456,7 +2463,7 @@ fn grant_retirement_waits_for_the_inline_refcount() {
 #[test]
 fn abandoned_inline_batch_keeps_every_grant_and_pin_until_the_cqe() {
     let mut lane = lane(4);
-    let key = (1, lane.a.address.partition, 1, 0);
+    let key = (1, lane.a.partition, 1, 0);
     lane.cache.owner_pins.install_test_pin(
         key,
         [0x77; 16],

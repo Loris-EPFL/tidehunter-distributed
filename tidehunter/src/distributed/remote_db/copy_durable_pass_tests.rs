@@ -1413,7 +1413,7 @@ fn an_owner_restart_after_the_last_data_file_retired_still_opens_and_serves_ever
         .get(db.ks("s"), &key(STOP_MARKER), newest_cut())
         .expect("lookup")
         .expect("indexed");
-    let stream_end = marker.address.offset + u64::from(marker.address.len);
+    let stream_end = marker.offset() + u64::from(marker.len());
     db.remote_for_test()
         .write_core()
         .flush_durable()
@@ -1458,7 +1458,7 @@ fn an_owner_restart_after_the_last_data_file_retired_still_opens_and_serves_ever
                     .and_then(|index| u64::from_str_radix(index, 16).ok())
                     // The marker's own file holds a frame the generation needs.
                     .is_some_and(|index| {
-                        index * FILE < marker.address.offset - marker.address.offset % FILE
+                        index * FILE < marker.offset() - marker.offset() % FILE
                     })
             })
             .collect()

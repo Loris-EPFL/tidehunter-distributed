@@ -83,6 +83,7 @@
 //! <https://arxiv.org/abs/2305.01516v3> (F2, §7)
 //! <https://github.com/microsoft/garnet/blob/v1.0.82/libs/storage/Tsavorite/cs/src/core/Index/Tsavorite/Implementation/ReadCache.cs>
 
+use crate::distributed::hybrid::position::CacheAddress;
 use crate::distributed::shard_lock::{ShardLockStats, ShardMutex, StableHasher};
 use crate::distributed::types::MutationVersion;
 use minibytes::Bytes;
@@ -176,20 +177,25 @@ struct AccessHistory {
     observations: u8,
 }
 
-/// Immutable logical identity of a cached member, with its keyspace.
+/// Immutable indexed physical address of a cached member, with its keyspace.
 ///
-/// The physical address is deliberately absent: relocation rewrites only the
-/// address, so a re-pointed value must still hit its cached bytes. The keyspace
-/// is part of the key because per-keyspace admission, protection and statistics
-/// are decided on it and the cache does not retain the user key.
+/// The key is the packed `(location_id, offset)` plus the member length: it is
+/// smaller than a full position and needs no location-table lookup to answer a
+/// hit. Relocation rekeys the entry to the copy's address. The logical version
+/// is stored in the entry metadata (not the key) so `DropCells` eviction can
+/// still compare it. The keyspace is part of the key because per-keyspace
+/// admission, protection and statistics are decided on it and the cache does
+/// not retain the user key.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 struct CacheKey {
-    identity: MutationVersion,
+    address: CacheAddress,
     keyspace: u8,
 }
 
 struct Entry {
     key: CacheKey,
+    /// Logical version of the cached write, used only by `DropCells` eviction.
+    version: MutationVersion,
     value: Bytes,
     benefit: u8,
     protected: bool,
@@ -207,6 +213,7 @@ impl Entry {
 
 pub(super) struct PreparedEntry {
     key: CacheKey,
+    version: MutationVersion,
     value: Bytes,
     payload_bytes: usize,
     fingerprint: u64,
@@ -549,10 +556,9 @@ impl CacheTable {
     // into the tag. This is not an identity check: full equality remains
     // mandatory, even when folded tags collide.
     fn fingerprint(&self, key: &CacheKey) -> u64 {
-        self.hash.hash_one(key.identity)
-            ^ key.identity.batch.epoch.rotate_left(3)
-            ^ key.identity.batch.sequence.rotate_left(7)
-            ^ u64::from(key.identity.operation_index).rotate_left(11)
+        self.hash.hash_one(key.address)
+            ^ key.address.packed.rotate_left(3)
+            ^ u64::from(key.address.len).rotate_left(7)
             ^ u64::from(key.keyspace).rotate_left(17)
     }
 
@@ -660,6 +666,7 @@ impl CacheTable {
     fn prepare_with(
         budget_bytes: usize,
         key: CacheKey,
+        version: MutationVersion,
         value: &Bytes,
         admit: impl FnOnce(usize) -> Option<u64>,
     ) -> InsertPreparation {
@@ -684,6 +691,7 @@ impl CacheTable {
         };
         InsertPreparation::Prepared(PreparedEntry {
             key,
+            version,
             value: detach(value),
             payload_bytes,
             fingerprint,
@@ -691,10 +699,11 @@ impl CacheTable {
     }
 
     #[cfg(test)]
-    fn insert_verified(&mut self, key: CacheKey, value: &Bytes) -> bool {
-        let prepared = Self::prepare_with(self.budget_bytes, key, value, |payload_bytes| {
-            self.preflight(&key, payload_bytes)
-        });
+    fn insert_verified(&mut self, key: CacheKey, version: MutationVersion, value: &Bytes) -> bool {
+        let prepared =
+            Self::prepare_with(self.budget_bytes, key, version, value, |payload_bytes| {
+                self.preflight(&key, payload_bytes)
+            });
         self.insert_prepared(prepared)
     }
 
@@ -717,6 +726,7 @@ impl CacheTable {
     fn insert_entry(&mut self, prepared: PreparedEntry) -> bool {
         let PreparedEntry {
             key,
+            version,
             value,
             payload_bytes,
             fingerprint,
@@ -798,6 +808,7 @@ impl CacheTable {
         let allocation = self.remove_entry(slot);
         let entry = Entry {
             key,
+            version,
             value,
             benefit: u8::from(seen >= 2),
             protected,
@@ -887,6 +898,97 @@ impl CacheTable {
         bump(&self.counters.evictions);
         bump(&self.counters.keyspace(entry.key.keyspace).evictions);
         Some(entry)
+    }
+
+    /// Removes the entry for `key` without counting an eviction (a rekey move).
+    fn take_entry(&mut self, key: &CacheKey) -> Option<Box<Entry>> {
+        if self.slots.is_empty() {
+            return None;
+        }
+        let fingerprint = self.fingerprint(key);
+        let start = self.set_start(fingerprint);
+        let slot = (start..start + WAYS).find(|&i| {
+            self.tags[i] == fingerprint
+                && self.slots[i]
+                    .as_ref()
+                    .is_some_and(|entry| entry.key == *key)
+        })?;
+        let entry = self.slots[slot].take()?;
+        self.tags[slot] = 0;
+        let charge = entry.charge();
+        self.counters
+            .resident_bytes
+            .fetch_sub(charge, Ordering::Relaxed);
+        if entry.protected {
+            self.protected_retained_bytes -= charge;
+        } else {
+            self.regular_retained_bytes -= charge;
+        }
+        self.counters.entries.fetch_sub(1, Ordering::Relaxed);
+        Some(entry)
+    }
+
+    /// Inserts an existing entry under its (already updated) key. Used by
+    /// `rekey`; a full destination shard drops the entry rather than evicting
+    /// a live one.
+    fn insert_rekeyed(&mut self, mut entry: Box<Entry>) -> bool {
+        if self.slots.is_empty() {
+            return false;
+        }
+        let fingerprint = self.fingerprint(&entry.key);
+        let start = self.set_start(fingerprint);
+        if self.slots[start..start + WAYS]
+            .iter()
+            .flatten()
+            .any(|existing| existing.key == entry.key)
+        {
+            return true;
+        }
+        let protected = entry.protected;
+        let slot = if let Some(slot) = (start..start + WAYS).find(|&i| self.slots[i].is_none()) {
+            slot
+        } else {
+            let replaceable = (start..start + WAYS).filter_map(|i| {
+                let existing = self.slots[i].as_ref()?;
+                self.can_evict_entry(existing, protected)
+                    .then_some((i, u8::from(existing.protected), existing.benefit))
+            });
+            let Some((slot, _, _)) = replaceable.min_by_key(|&(_, protected, benefit)| {
+                (protected, benefit)
+            }) else {
+                return false;
+            };
+            slot
+        };
+        if !self.can_fit_replacing(entry.payload_bytes(), protected, slot) {
+            return false;
+        }
+        let charge = entry.charge();
+        if let Some(existing) = self.slots[slot].as_ref() {
+            let replaced = existing.charge();
+            if existing.protected {
+                self.protected_retained_bytes -= replaced;
+            } else {
+                self.regular_retained_bytes -= replaced;
+            }
+            self.counters
+                .resident_bytes
+                .fetch_sub(replaced, Ordering::Relaxed);
+            self.counters.entries.fetch_sub(1, Ordering::Relaxed);
+        }
+        entry.benefit = entry.benefit.max(1);
+        self.slots[slot] = Some(entry);
+        self.tags[slot] = fingerprint;
+        self.counters
+            .resident_bytes
+            .fetch_add(charge, Ordering::Relaxed);
+        if protected {
+            self.protected_retained_bytes += charge;
+        } else {
+            self.regular_retained_bytes += charge;
+        }
+        self.counters.entries.fetch_add(1, Ordering::Relaxed);
+        true
     }
 
     #[cfg(test)]
@@ -980,49 +1082,53 @@ impl ReadCache {
         self.enabled
     }
 
-    /// Stable routing: logical version and member index. Independent of the
-    /// per-table placement hash, which keeps its own random seed.
-    fn route(&self, identity: MutationVersion) -> usize {
+    /// Stable routing: indexed physical address. Independent of the per-table
+    /// placement hash, which keeps its own random seed.
+    fn route(&self, address: CacheAddress) -> usize {
         let hash = StableHasher::new()
-            .bytes(&identity.batch.epoch.to_le_bytes())
-            .bytes(&identity.batch.sequence.to_le_bytes())
-            .bytes(&identity.operation_index.to_le_bytes())
+            .bytes(&address.packed.to_le_bytes())
+            .bytes(&address.len.to_le_bytes())
             .finish();
         (hash as usize) & self.mask
     }
 
-    /// Value bytes for `identity`, or `None` when it is not resident.
+    /// Value bytes for `address`, or `None` when it is not resident.
     ///
-    /// A disabled cache returns before it hashes the identity, picks a shard
+    /// A disabled cache returns before it hashes the address, picks a shard
     /// or touches a counter: it serves nothing, so it records nothing.
-    pub(crate) fn get(&self, identity: MutationVersion, keyspace: u8) -> Option<Bytes> {
+    pub(crate) fn get(&self, address: CacheAddress, keyspace: u8) -> Option<Bytes> {
         if !self.enabled {
             return None;
         }
-        let key = CacheKey { identity, keyspace };
-        self.shards[self.route(identity)].table.lock().get(&key)
+        let key = CacheKey { address, keyspace };
+        self.shards[self.route(address)].table.lock().get(&key)
     }
 
     /// Prepare a fill with the value bytes the read path just verified.
     ///
     /// The cache retains only the value; a tombstone or a missing member is
-    /// never inserted, so `None` never needs an entry of its own.
+    /// never inserted, so `None` never needs an entry of its own. `version` is
+    /// stored in the entry metadata for `DropCells` eviction.
     pub(crate) fn prepare(
         &self,
-        identity: MutationVersion,
+        address: CacheAddress,
+        version: MutationVersion,
         keyspace: u8,
         value: &Bytes,
     ) -> ShardedPreparation {
         if !self.enabled {
             return ShardedPreparation::disabled();
         }
-        let key = CacheKey { identity, keyspace };
-        let shard = self.route(identity);
+        let key = CacheKey { address, keyspace };
+        let shard = self.route(address);
         let table = &self.shards[shard].table;
-        let preparation =
-            CacheTable::prepare_with(self.shard_budget_bytes, key, value, |payload| {
-                table.lock().preflight(&key, payload)
-            });
+        let preparation = CacheTable::prepare_with(
+            self.shard_budget_bytes,
+            key,
+            version,
+            value,
+            |payload| table.lock().preflight(&key, payload),
+        );
         ShardedPreparation { shard, preparation }
     }
 
@@ -1031,26 +1137,59 @@ impl ReadCache {
     /// caller hands the bytes it just published and verified.
     pub(super) fn prepare_post_publish(
         &self,
-        identity: MutationVersion,
+        address: CacheAddress,
+        version: MutationVersion,
         keyspace: u8,
         value: &Bytes,
     ) -> ShardedPreparation {
         if !self.enabled {
             return ShardedPreparation::disabled();
         }
-        let key = CacheKey { identity, keyspace };
-        let shard = self.route(identity);
+        let key = CacheKey { address, keyspace };
+        let shard = self.route(address);
         let table = &self.shards[shard].table;
-        let preparation =
-            CacheTable::prepare_with(self.shard_budget_bytes, key, value, |payload| {
+        let preparation = CacheTable::prepare_with(
+            self.shard_budget_bytes,
+            key,
+            version,
+            value,
+            |payload| {
                 let mut table = table.lock();
                 if table.policy.skips_post_publish_warming(keyspace) {
                     None
                 } else {
                     table.preflight(&key, payload)
                 }
-            });
+            },
+        );
         ShardedPreparation { shard, preparation }
+    }
+
+    /// Moves a resident entry from `old` to `new` after a relocation re-point,
+    /// so a later read of the same key still hits. Locks one shard at a time
+    /// and never holds two; a full destination shard drops the entry (a miss
+    /// later, never a wrong value).
+    pub(crate) fn rekey(&self, old: CacheAddress, new: CacheAddress, keyspace: u8) {
+        if !self.enabled || old == new {
+            return;
+        }
+        let old_key = CacheKey {
+            address: old,
+            keyspace,
+        };
+        let entry = {
+            let mut table = self.shards[self.route(old)].table.lock();
+            table.take_entry(&old_key)
+        };
+        let Some(mut entry) = entry else {
+            return;
+        };
+        entry.key = CacheKey {
+            address: new,
+            keyspace,
+        };
+        let mut table = self.shards[self.route(new)].table.lock();
+        table.insert_rekeyed(entry);
     }
 
     /// Only a prepared entry reaches a table. Every rejection is counted with
@@ -1071,8 +1210,8 @@ impl ReadCache {
     }
 
     #[cfg(test)]
-    fn insert_verified(&self, key: CacheKey, value: &Bytes) -> bool {
-        self.insert_prepared(self.prepare(key.identity, key.keyspace, value))
+    fn insert_verified(&self, key: CacheKey, version: MutationVersion, value: &Bytes) -> bool {
+        self.insert_prepared(self.prepare(key.address, version, key.keyspace, value))
     }
 
     /// Sum of every shard's counters. Lock-free; a concurrent update may be
@@ -1142,7 +1281,7 @@ impl ReadCache {
             let mut table = shard.table.lock();
             for slot in 0..table.slots.len() {
                 let evict = table.slots[slot].as_ref().is_some_and(|entry| {
-                    entry.key.keyspace == keyspace.0 && entry.key.identity.batch < version
+                    entry.key.keyspace == keyspace.0 && entry.version.batch < version
                 });
                 if evict {
                     table.evict(slot);

@@ -9,7 +9,7 @@
 //! work owns a request credit. A flight coalesces callers that want the same
 //! immutable position; no index pin, cut or reference descriptor crosses it.
 use super::*;
-use crate::distributed::hybrid::position::VersionPosition;
+use crate::distributed::types::PhysicalValueAddress;
 use crate::distributed::nvmeof::live_metrics::LiveNvmeCounters;
 use crate::distributed::tcp::live_read::{
     ControlTurn, InlineFlight, InlineHandle, InlineProgressError, LiveReadCache,
@@ -24,7 +24,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 /// One member of a batch: its result slot, its immutable position and its plan.
 struct PlannedMember {
     slot: usize,
-    position: VersionPosition,
+    position: PhysicalValueAddress,
     plan: MemberPlan,
 }
 mod admission;
@@ -231,7 +231,7 @@ impl FlightRegistry {
     }
 
     /// Nonzero fingerprint of `(node, position)`; zero is the table's "no key".
-    fn fingerprint(&self, node: usize, position: &VersionPosition) -> u64 {
+    fn fingerprint(&self, node: usize, position: &PhysicalValueAddress) -> u64 {
         let hash = self.hasher.hash_one((node, position));
         if hash == 0 { 1 } else { hash }
     }
@@ -239,7 +239,7 @@ impl FlightRegistry {
     fn claim_slot(
         &self,
         node: usize,
-        position: &VersionPosition,
+        position: &PhysicalValueAddress,
         ready: &[FlightSignal],
     ) -> Option<usize> {
         // Keep the exported lock counters meaningful: one acquisition is one
@@ -281,7 +281,7 @@ impl FlightRegistry {
     fn find(
         &self,
         node: usize,
-        position: &VersionPosition,
+        position: &PhysicalValueAddress,
         lane_only: bool,
     ) -> Option<(Arc<ReadFlight>, usize)> {
         let fingerprint = self.fingerprint(node, position);
@@ -368,21 +368,21 @@ const BACKPRESSURE: &str = "remote read admission is full";
 const LANE_INLINE: &str = "remote read lane is serving an inline flight";
 const BYTE_BUDGET: &str = "request exceeds pending read byte budget";
 const MIN_MEMBER_BYTES: usize = 3 * 256
-    + 3 * std::mem::size_of::<VersionPosition>()
+    + 3 * std::mem::size_of::<PhysicalValueAddress>()
     + 64
-    + 3 * (std::mem::size_of::<(VersionPosition, usize)>() + 1);
+    + 3 * (std::mem::size_of::<(PhysicalValueAddress, usize)>() + 1);
 
-fn member_charge(position: &VersionPosition) -> Result<usize, LocalDbError> {
-    let wire = (position.address.len as usize)
+fn member_charge(position: &PhysicalValueAddress) -> Result<usize, LocalDbError> {
+    let wire = (position.len as usize)
         .checked_add(256)
         .filter(|n| *n <= super::super::tcp::HARD_FRAME_LIMIT - 32)
         .ok_or_else(|| LocalDbError::new("member exceeds read frame bound"))?;
     // Three buckets per member cover HashMap's power-of-two growth and
     // control bytes even immediately after a resize.
     Ok(wire * 3
-        + 3 * std::mem::size_of::<VersionPosition>()
+        + 3 * std::mem::size_of::<PhysicalValueAddress>()
         + 64
-        + 3 * (std::mem::size_of::<(VersionPosition, usize)>() + 1)
+        + 3 * (std::mem::size_of::<(PhysicalValueAddress, usize)>() + 1)
         // Cover geometric growth and the minimum allocation of both vectors.
         + 4 * (std::mem::size_of::<Weak<BatchSignal>>() + std::mem::size_of::<usize>())
         // Every admitted batch has at least one member; this covers its Arc.
@@ -444,7 +444,7 @@ pub(crate) struct ReadBatch {
     /// Reused wave scratch: the positions and plans of the wave being
     /// admitted. A page of several waves then allocates them once, not once
     /// per wave.
-    wave_positions: Vec<VersionPosition>,
+    wave_positions: Vec<PhysicalValueAddress>,
     wave_plans: SmallVec<[MemberPlan; 32]>,
     /// One absolute deadline for every wave and admission retry of this call.
     deadline: Instant,
@@ -462,7 +462,7 @@ impl ReadBatch {
     pub(crate) fn new(
         service: &ReadService,
         values: Vec<Option<Bytes>>,
-        groups: Vec<Vec<(usize, VersionPosition)>>,
+        groups: Vec<Vec<(usize, PhysicalValueAddress)>>,
         deadline: Instant,
     ) -> Result<Self, LocalDbError> {
         // Plan every member once: dispatch and every admission retry reuse
@@ -1001,7 +1001,7 @@ impl Drop for InlineBatchWave {
 fn try_submit_inline_batch(
     service: &ReadService,
     node: usize,
-    positions: &[VersionPosition],
+    positions: &[PhysicalValueAddress],
     plans: &[MemberPlan],
     trace: Option<ReadTraceChild>,
     deadline: Instant,
@@ -1890,7 +1890,7 @@ struct LaneAdmission {
 }
 struct Request {
     lane: usize,
-    positions: Vec<VersionPosition>,
+    positions: Vec<PhysicalValueAddress>,
     /// Absolute deadline of the caller's read. The lane clamps every flight to
     /// `min(io_timeout, deadline - now)`, so no flight outlives it.
     deadline: Instant,
@@ -2000,7 +2000,7 @@ impl Request {
                 .flight
                 .positions
                 .first()
-                .map(|position| position.address.partition);
+                .map(|position| position.partition);
             super::record_first_failure(
                 &self._credit.state.first_failure,
                 partition,
@@ -2043,7 +2043,7 @@ struct ReadFlight {
     node: usize,
     /// One position for a point read, several for a coalesced wave. Inline, so
     /// the common one-member flight allocates nothing for its positions.
-    positions: SmallVec<[VersionPosition; 1]>,
+    positions: SmallVec<[PhysicalValueAddress; 1]>,
     slot: usize,
     /// Set for a flight the caller runs on its own borrowed lane until an
     /// inline-batch handback transfers the flight to lane work. Lane work
@@ -3090,7 +3090,7 @@ impl ReadService {
     }
 
     /// Charge of one member; callers keep the result.
-    fn plan_member(&self, position: &VersionPosition) -> Result<MemberPlan, LocalDbError> {
+    fn plan_member(&self, position: &PhysicalValueAddress) -> Result<MemberPlan, LocalDbError> {
         Ok(MemberPlan {
             charge: member_charge(position)?,
         })
@@ -3901,7 +3901,7 @@ impl ReadService {
     pub(crate) fn read_inline(
         &self,
         node: usize,
-        position: &VersionPosition,
+        position: &PhysicalValueAddress,
         extra_bytes: usize,
     ) -> Result<Option<Vec<Bytes>>, LocalDbError> {
         let deadline = Instant::now() + self.timeout();
@@ -3913,7 +3913,7 @@ impl ReadService {
     pub(crate) fn read_inline_before(
         &self,
         node: usize,
-        position: &VersionPosition,
+        position: &PhysicalValueAddress,
         extra_bytes: usize,
         deadline: Instant,
     ) -> Result<Option<Vec<Bytes>>, LocalDbError> {
@@ -3923,7 +3923,7 @@ impl ReadService {
     fn read_inline_traced(
         &self,
         node: usize,
-        position: &VersionPosition,
+        position: &PhysicalValueAddress,
         extra_bytes: usize,
         deadline: Instant,
         trace: Option<&ReadTraceChild>,
@@ -3941,7 +3941,7 @@ impl ReadService {
     pub(crate) fn submit_positions(
         &self,
         node: usize,
-        positions: &[VersionPosition],
+        positions: &[PhysicalValueAddress],
         trace: Option<ReadTraceChild>,
     ) -> Result<ReadRequest, LocalDbError> {
         let deadline = Instant::now() + self.timeout();
@@ -3952,7 +3952,7 @@ impl ReadService {
     pub(crate) fn submit_positions_before(
         &self,
         node: usize,
-        positions: &[VersionPosition],
+        positions: &[PhysicalValueAddress],
         trace: Option<ReadTraceChild>,
         deadline: Instant,
     ) -> Result<ReadRequest, LocalDbError> {
@@ -3961,7 +3961,7 @@ impl ReadService {
     fn submit_until(
         &self,
         node: usize,
-        positions: &[VersionPosition],
+        positions: &[PhysicalValueAddress],
         extra_bytes: usize,
         context: ReadContext,
         deadline: Instant,
@@ -3976,7 +3976,7 @@ impl ReadService {
     fn submit_until_planned(
         &self,
         node: usize,
-        positions: &[VersionPosition],
+        positions: &[PhysicalValueAddress],
         extra_bytes: usize,
         context: ReadContext,
         planned: Option<PlannedMembers<'_>>,
@@ -4031,7 +4031,7 @@ impl ReadService {
         // admission; it is not retained past the wave, because the pending byte
         // budget reserves only fixed metadata at open and the per-member charge
         // already counts three hash buckets per member.
-        let mut dedupe: Option<HashMap<VersionPosition, usize, PositionHashBuilder>> =
+        let mut dedupe: Option<HashMap<PhysicalValueAddress, usize, PositionHashBuilder>> =
             (positions.len() > FlightRegistry::SMALL_REQUEST_MEMBERS)
                 .then(|| HashMap::with_capacity_and_hasher(positions.len(), registry.hasher));
         for position in positions {
