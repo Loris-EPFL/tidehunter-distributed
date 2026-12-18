@@ -3657,12 +3657,23 @@ fn archive_open_refuses_a_marked_truncated_sealed_file() {
 fn archive_open_crash_cuts_recover_and_retry_returns_same_snapshot() {
     let steps = {
         let temp = tempdir::TempDir::new("archive-crash-count").unwrap();
-        let (_, node) = live_fencing::open_live(temp.path(), DurabilityTier::Native);
+        let (config, node) = live_fencing::open_live(temp.path(), DurabilityTier::Native);
         let Response::LiveLeased(_) =
             live_fencing::extent_exchange(&node, Request::LeaseLiveExtent { epoch: 1 })
         else {
             panic!("expected live lease");
         };
+        let epoch_dir = config.root.join("epoch_0000000000000001");
+        let file_bytes = config.partition.wal_file_bytes as usize;
+        fs::write(
+            epoch_dir.join("wal_0000000000000001"),
+            vec![0u8; file_bytes],
+        )
+        .unwrap();
+        node.with_lifecycle(|inventory, slot| {
+            NodeInventory::seal_epoch(inventory, slot, 1, |_| Ok(()))
+        })
+        .unwrap();
         let Response::Status(_) = live_fencing::extent_exchange(&node, Request::Fence { epoch: 2 })
         else {
             panic!("expected fence status");
@@ -3718,6 +3729,17 @@ fn archive_open_crash_cuts_recover_and_retry_returns_same_snapshot() {
         else {
             panic!("expected live lease");
         };
+        let epoch_dir = config.root.join("epoch_0000000000000001");
+        let file_bytes = config.partition.wal_file_bytes as usize;
+        fs::write(
+            epoch_dir.join("wal_0000000000000001"),
+            vec![0u8; file_bytes],
+        )
+        .unwrap();
+        node.with_lifecycle(|inventory, slot| {
+            NodeInventory::seal_epoch(inventory, slot, 1, |_| Ok(()))
+        })
+        .unwrap();
         let Response::Status(_) = live_fencing::extent_exchange(&node, Request::Fence { epoch: 2 })
         else {
             panic!("expected fence status");
