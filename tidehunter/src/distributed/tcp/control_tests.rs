@@ -3315,6 +3315,150 @@ fn open_live_archive_is_single_barrier_and_disables_old_subsystems() {
     live_fencing::shutdown(&node, 2);
 }
 
+#[test]
+fn consecutive_archive_opens_replace_previous_archive() {
+    let temp = tempdir::TempDir::new("archive-consecutive-opens").unwrap();
+    let (_, node) = live_fencing::open_live(temp.path(), DurabilityTier::Native);
+    let Response::LiveLeased(_) =
+        live_fencing::extent_exchange(&node, Request::LeaseLiveExtent { epoch: 1 })
+    else {
+        panic!("expected live lease");
+    };
+    let geometry = crate::distributed::nvmeof::LiveQueueGeometry::default();
+    let mut previous_archive: Option<String> = None;
+    for epoch in 2..=4u64 {
+        assert!(matches!(
+            live_fencing::extent_exchange(&node, Request::Fence { epoch }),
+            Response::Status(_)
+        ));
+        node.stop_file_preparers_for_test();
+        let Response::LiveArchiveReady(ready) = live_fencing::extent_exchange(
+            &node,
+            Request::OpenLiveArchive {
+                epoch,
+                geometry,
+                archive_shards: 1,
+                write_geometry: geometry,
+            },
+        ) else {
+            panic!("expected archive ready at epoch {epoch}");
+        };
+        assert_eq!(ready.epoch, epoch);
+        assert!(!ready.archive_shards.is_empty());
+        let archive_nqn = ready.archive_shards[0].nqn.clone();
+        assert!(archive_nqn.contains("sub-arch-"));
+        if let Some(old) = &previous_archive {
+            assert!(
+                !temp.path().join("configfs/subsystems").join(old).exists(),
+                "epoch {epoch}: previous archive subsystem must be removed"
+            );
+        }
+        assert!(
+            temp.path()
+                .join("configfs/subsystems")
+                .join(&archive_nqn)
+                .exists(),
+            "epoch {epoch}: new archive subsystem must exist"
+        );
+        previous_archive = Some(archive_nqn);
+    }
+    live_fencing::shutdown(&node, 4);
+}
+
+#[test]
+fn same_epoch_archive_open_retries_after_partial_sweep_failure() {
+    let geometry = crate::distributed::nvmeof::LiveQueueGeometry::default();
+    let setup = |temp: &tempdir::TempDir| {
+        let (_, node) = live_fencing::open_live(temp.path(), DurabilityTier::Native);
+        let Response::LiveLeased(_) =
+            live_fencing::extent_exchange(&node, Request::LeaseLiveExtent { epoch: 1 })
+        else {
+            panic!("expected live lease");
+        };
+        assert!(matches!(
+            live_fencing::extent_exchange(&node, Request::Fence { epoch: 2 }),
+            Response::Status(_)
+        ));
+        node.stop_file_preparers_for_test();
+        node
+    };
+    // Count the configfs steps of a successful open on a twin node.
+    let twin_temp = tempdir::TempDir::new("archive-retry-twin").unwrap();
+    let twin = setup(&twin_temp);
+    let count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let count_hook = {
+        let count = count.clone();
+        Box::new(move |_| {
+            count.fetch_add(1, Ordering::Relaxed);
+            Ok(())
+        })
+    };
+    twin.with_live_target(|target| target.set_configfs_hook(count_hook));
+    let Response::LiveArchiveReady(twin_ready) = live_fencing::extent_exchange(
+        &twin,
+        Request::OpenLiveArchive {
+            epoch: 2,
+            geometry,
+            archive_shards: 1,
+            write_geometry: geometry,
+        },
+    ) else {
+        panic!("expected archive ready on twin");
+    };
+    let total_steps = count.load(Ordering::Relaxed);
+    assert!(total_steps > 0);
+    live_fencing::shutdown(&twin, 2);
+
+    // Fail the last configfs step of the sweep, then retry the same epoch.
+    let temp = tempdir::TempDir::new("archive-retry").unwrap();
+    let node = setup(&temp);
+    let fail_step = total_steps - 1;
+    let fail_hook = {
+        let mut seen = 0usize;
+        Box::new(move |_| {
+            let current = seen;
+            seen += 1;
+            if current == fail_step {
+                Err(std::io::Error::other("injected sweep failure"))
+            } else {
+                Ok(())
+            }
+        })
+    };
+    node.with_live_target(|target| target.set_configfs_hook(fail_hook));
+    assert!(
+        archive_exchange_error(
+            &node,
+            Request::OpenLiveArchive {
+                epoch: 2,
+                geometry,
+                archive_shards: 1,
+                write_geometry: geometry,
+            },
+        )
+        .to_string()
+        .contains("injected sweep failure"),
+        "the injected failure must reach the sweep"
+    );
+    node.with_live_target(|target| target.set_configfs_hook(Box::new(|_| Ok(()))));
+    let Response::LiveArchiveReady(ready) = live_fencing::extent_exchange(
+        &node,
+        Request::OpenLiveArchive {
+            epoch: 2,
+            geometry,
+            archive_shards: 1,
+            write_geometry: geometry,
+        },
+    ) else {
+        panic!("expected archive ready on retry");
+    };
+    assert_eq!(ready.epoch, 2);
+    assert_eq!(ready.map_revision, twin_ready.map_revision);
+    assert_eq!(ready.archive_shards, twin_ready.archive_shards);
+    assert_eq!(ready.entry_count, twin_ready.entry_count);
+    live_fencing::shutdown(&node, 2);
+}
+
 fn archive_exchange_error(node: &StorageNode, request: Request) -> TcpError {
     let (completed, completions) = mpsc::sync_channel(1);
     assert!(command(node, 1, request, 4096, &completed).is_ok());

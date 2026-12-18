@@ -33,6 +33,7 @@ use std::time::{Duration, Instant};
 
 #[path = "live_target/reconcile.rs"]
 mod reconcile;
+use reconcile::configfs_entries;
 pub(crate) use reconcile::verify_live_epoch_sizes;
 #[path = "live_target/retirement.rs"]
 mod retirement;
@@ -157,7 +158,7 @@ pub struct LiveTargetManager {
     sealed_device: u64,
     sealed_inode: u64,
     exports: Vec<Export>,
-    pins: HashMap<[u8; 16], File>,
+    pins: HashMap<(String, u32), File>,
     poisoned: bool,
     fixture: bool,
     stats: LiveTargetStats,
@@ -915,7 +916,7 @@ impl LiveTargetManager {
             file,
             readonly,
         });
-        self.pins.insert(id, pin);
+        self.pins.insert((nqn.to_owned(), nsid), pin);
         self.stats.namespaces_exposed = self.stats.namespaces_exposed.saturating_add(1);
         Ok(binding)
     }
@@ -1008,7 +1009,7 @@ impl LiveTargetManager {
                 permanent: true,
             });
             files.push(file.clone());
-            pins.push((name.uuid, pin));
+            pins.push(((name.nqn.clone(), name.nsid), pin));
         }
         let fixture_attribute = {
             #[cfg(test)]
@@ -1045,14 +1046,110 @@ impl LiveTargetManager {
                 readonly: true,
             });
         }
-        for (id, pin) in pins {
-            self.pins.insert(id, pin);
+        for (key, pin) in pins {
+            self.pins.insert(key, pin);
         }
         self.stats.namespaces_exposed = self
             .stats
             .namespaces_exposed
             .saturating_add(bindings.len() as u64);
         Ok(bindings)
+    }
+
+    /// Verify an existing archive shard matches the intended items and return
+    /// its bindings. Returns `Ok(None)` when the subsystem does not exist.
+    /// A same-epoch retry after a partial sweep reuses the staged shard.
+    pub fn reuse_archive_shard(
+        &mut self,
+        nqn: &str,
+        items: &[(super::live_storage::WalExportName, LiveFileIdentity)],
+    ) -> io::Result<Option<Vec<LiveTargetBinding>>> {
+        if self.poisoned {
+            return Err(invalid("target manager is quarantined"));
+        }
+        let sub = PathBuf::from("subsystems").join(nqn);
+        if fs::symlink_metadata(self.full(&sub)?).is_err() {
+            return Ok(None);
+        }
+        if items.is_empty() || items.len() > super::live_storage::FILES_PER_SUBSYSTEM as usize {
+            return Err(invalid("archive shard namespace count is invalid"));
+        }
+        let ns_root = sub.join("namespaces");
+        let entries = configfs_entries(&self.full(&ns_root)?)?;
+        if entries.len() != items.len() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "archive shard namespace count differs",
+            ));
+        }
+        let fixture_attribute = {
+            #[cfg(test)]
+            {
+                self.fixture && self.commissioning_double.is_none()
+            }
+            #[cfg(not(test))]
+            {
+                self.fixture
+            }
+        };
+        let mut bindings = Vec::with_capacity(items.len());
+        for (name, file) in items {
+            if name.nqn != nqn {
+                return Err(invalid("archive namespace NQN differs from shard"));
+            }
+            let ns = ns_root.join(name.nsid.to_string());
+            let ns_full = self.full(&ns)?;
+            if fs::symlink_metadata(&ns_full).is_err() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "archive shard namespace is missing",
+                ));
+            }
+            if attribute(&ns_full.join("device_uuid"))? != uuid(name.uuid)
+                || attribute(&ns_full.join("device_path"))?
+                    != file
+                        .path
+                        .to_str()
+                        .ok_or_else(|| invalid("WAL path is not UTF-8"))?
+                || optional_attribute(&ns_full.join("enable"))?.as_deref() != Some("1")
+            {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "archive shard namespace identity differs",
+                ));
+            }
+            if fixture_attribute && attribute(&ns_full.join("write_protect"))? != "1" {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "archive shard namespace is not read-only",
+                ));
+            }
+            let export = self
+                .exports
+                .iter()
+                .find(|export| export.binding.nqn == nqn && export.binding.nsid == name.nsid)
+                .ok_or_else(|| {
+                    io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "archive shard export is missing",
+                    )
+                })?;
+            if !export.readonly
+                || export.binding.uuid != name.uuid
+                || export.file != *file
+                || !self
+                    .pins
+                    .keys()
+                    .any(|(pin_nqn, pin_nsid)| pin_nqn == nqn && *pin_nsid == name.nsid)
+            {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "archive shard export differs",
+                ));
+            }
+            bindings.push(export.binding.clone());
+        }
+        Ok(Some(bindings))
     }
 
     /// Commission every binding of one subsystem through one controller. The
@@ -1315,24 +1412,96 @@ impl LiveTargetManager {
 
     /// Revoke every export whose subsystem is not in `keep_nqns`. Used after a
     /// new read-only archive is verified to disable all old incarnation
-    /// subsystems in one catalog pass.
+    /// subsystems in one catalog pass. Scans the owned configfs scope so a
+    /// partial or orphaned subsystem is removed even when its export entry is
+    /// absent.
     pub fn revoke_except_subsystems(&mut self, keep_nqns: &[String]) -> io::Result<()> {
         if self.poisoned {
             return Err(invalid("target manager is quarantined"));
         }
-        if self
-            .exports
-            .iter()
-            .any(|export| !keep_nqns.iter().any(|nqn| nqn == &export.binding.nqn))
-        {
-            let bindings: Vec<LiveTargetBinding> = self
-                .exports
-                .iter()
-                .filter(|export| !keep_nqns.iter().any(|nqn| nqn == &export.binding.nqn))
-                .map(|export| export.binding.clone())
-                .collect();
-            let refs: Vec<&LiveTargetBinding> = bindings.iter().collect();
-            self.revoke_all(&refs)?;
+        let prefix = format!("{}sub-", self.scope);
+        let subsystems = self.configfs.join("subsystems");
+        let mut owned = Vec::new();
+        for entry in configfs_entries(&subsystems)? {
+            let name = entry.file_name();
+            if name.as_bytes().starts_with(prefix.as_bytes())
+                && !keep_nqns
+                    .iter()
+                    .any(|nqn| nqn.as_bytes() == name.as_bytes())
+            {
+                owned.push(name.to_string_lossy().into_owned());
+            }
+        }
+        for nqn in &owned {
+            self.teardown_owned_subsystem(nqn)?;
+        }
+        self.exports
+            .retain(|export| keep_nqns.iter().any(|nqn| nqn == &export.binding.nqn));
+        self.pins
+            .retain(|(nqn, _), _| keep_nqns.iter().any(|keep| keep == nqn));
+        Ok(())
+    }
+
+    /// Disable and remove one owned subsystem in the configfs order: unlink
+    /// its port links, disable and remove every namespace, remove its
+    /// allowed-host links, then remove the subsystem directory.
+    fn teardown_owned_subsystem(&mut self, nqn: &str) -> io::Result<()> {
+        let sub = PathBuf::from("subsystems").join(nqn);
+        for port in [self.config.port_id, self.config.commissioning_port_id] {
+            self.remove_link_if_present(
+                &PathBuf::from("ports")
+                    .join(port.to_string())
+                    .join("subsystems")
+                    .join(nqn),
+            )?;
+        }
+        let mut sealed = false;
+        let ns_root = sub.join("namespaces");
+        for entry in configfs_entries(&self.full(&ns_root)?)? {
+            let ns_name = entry.file_name();
+            let ns = ns_root.join(&ns_name);
+            let enable = optional_attribute(&self.full(&ns)?.join("enable"))?;
+            if enable.as_deref() == Some("1") {
+                let nsid = ns_name.to_str().and_then(|name| name.parse::<u32>().ok());
+                if let Some(nsid) = nsid
+                    && let Some(export) = self
+                        .exports
+                        .iter()
+                        .find(|export| export.binding.nqn == nqn && export.binding.nsid == nsid)
+                {
+                    let ns_full = self.full(&ns)?;
+                    if attribute(&ns_full.join("device_uuid"))? != uuid(export.binding.uuid)
+                        || attribute(&ns_full.join("device_path"))?
+                            != export
+                                .file
+                                .path
+                                .to_str()
+                                .ok_or_else(|| invalid("invalid WAL path"))?
+                    {
+                        return Err(invalid("namespace identity changed"));
+                    }
+                    self.write_sealed(&export.file)?;
+                    sealed = true;
+                } else {
+                    let path = optional_attribute(&self.full(&ns)?.join("device_path"))?
+                        .ok_or_else(|| invalid("enabled namespace has no device path"))?;
+                    if path.is_empty() || self.sealed_file(Path::new(&path))?.is_none() {
+                        return Err(invalid("enabled namespace has no sealed marker"));
+                    }
+                }
+                self.put(&ns.join("enable"), "0")?;
+            }
+            self.remove_dir(&ns)?;
+        }
+        if sealed {
+            self.sealed_directory.sync_all()?;
+        }
+        let allowed = sub.join("allowed_hosts");
+        for entry in configfs_entries(&self.full(&allowed)?)? {
+            self.remove_link(&allowed.join(entry.file_name()))?;
+        }
+        if fs::symlink_metadata(self.full(&sub)?).is_ok() {
+            self.remove_dir(&sub)?;
         }
         Ok(())
     }
@@ -1381,6 +1550,29 @@ impl LiveTargetManager {
         bindings: &[&LiveTargetBinding],
         remove_empty_subsystem: bool,
     ) -> io::Result<()> {
+        let mut empty = Vec::new();
+        if remove_empty_subsystem {
+            for binding in bindings {
+                if !empty.contains(&binding.nqn)
+                    && !self.exports.iter().any(|export| {
+                        export.binding.nqn == binding.nqn
+                            && !bindings.iter().any(|b| **b == export.binding)
+                    })
+                {
+                    empty.push(binding.nqn.clone());
+                }
+            }
+            for nqn in &empty {
+                for port in [self.config.port_id, self.config.commissioning_port_id] {
+                    self.remove_link_if_present(
+                        &PathBuf::from("ports")
+                            .join(port.to_string())
+                            .join("subsystems")
+                            .join(nqn),
+                    )?;
+                }
+            }
+        }
         let mut sealed = false;
         for binding in bindings {
             let export = self
@@ -1425,35 +1617,8 @@ impl LiveTargetManager {
         if sealed {
             self.sealed_directory.sync_all()?;
         }
-        for binding in bindings {
-            self.exports
-                .retain(|export| export.binding.uuid != binding.uuid);
-            self.pins.remove(&binding.uuid);
-        }
-        if !remove_empty_subsystem {
-            return Ok(());
-        }
-        let mut empty = Vec::new();
-        for binding in bindings {
-            if !empty.contains(&binding.nqn)
-                && !self
-                    .exports
-                    .iter()
-                    .any(|export| export.binding.nqn == binding.nqn)
-            {
-                empty.push(binding.nqn.clone());
-            }
-        }
-        for nqn in empty {
-            let sub = PathBuf::from("subsystems").join(&nqn);
-            for port in [self.config.port_id, self.config.commissioning_port_id] {
-                self.remove_link_if_present(
-                    &PathBuf::from("ports")
-                        .join(port.to_string())
-                        .join("subsystems")
-                        .join(&nqn),
-                )?;
-            }
+        for nqn in &empty {
+            let sub = PathBuf::from("subsystems").join(nqn);
             let allowed = sub.join("allowed_hosts");
             if let Ok(entries) = fs::read_dir(self.full(&allowed)?) {
                 let names: Vec<_> = entries
@@ -1470,6 +1635,10 @@ impl LiveTargetManager {
             if fs::symlink_metadata(self.full(&sub)?).is_ok() {
                 self.remove_dir(&sub)?;
             }
+        }
+        for binding in bindings {
+            self.exports.retain(|export| export.binding != **binding);
+            self.pins.remove(&(binding.nqn.clone(), binding.nsid));
         }
         Ok(())
     }

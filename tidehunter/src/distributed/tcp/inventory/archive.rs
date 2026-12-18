@@ -229,9 +229,15 @@ impl NodeInventory {
                 });
             }
             let (address, service, transport) = target.endpoint();
-            let bindings = inventory
-                .released(|| target.export_archive_shard(&nqn, &items))
-                .map_err(TcpError::component)?;
+            let bindings = match inventory
+                .released(|| target.reuse_archive_shard(&nqn, &items))
+                .map_err(TcpError::component)?
+            {
+                Some(bindings) => bindings,
+                None => inventory
+                    .released(|| target.export_archive_shard(&nqn, &items))
+                    .map_err(TcpError::component)?,
+            };
             if bindings.len() != chunk.len() {
                 return Err(TcpError::new("archive export binding count differs"));
             }
