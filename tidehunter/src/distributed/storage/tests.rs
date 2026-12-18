@@ -2258,6 +2258,7 @@ fn missing_live_registration_cannot_downgrade_frontier_recovery() {
 }
 
 mod conflict_index;
+mod current_file_cap;
 mod file_retirement;
 mod live_extent;
 mod live_native;

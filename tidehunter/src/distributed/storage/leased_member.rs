@@ -58,6 +58,7 @@ impl StorageError {
         match self {
             Self::Io(error) => error.kind(),
             Self::Invalid(_) => io::ErrorKind::InvalidData,
+            Self::CurrentFileCapExhausted(_) => io::ErrorKind::OutOfMemory,
             _ => io::ErrorKind::Other,
         }
     }

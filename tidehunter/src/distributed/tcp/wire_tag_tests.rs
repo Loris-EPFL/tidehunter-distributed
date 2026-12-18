@@ -274,7 +274,7 @@ fn owner_failed_error_class_round_trips_and_unknown_codes_stay_other() {
     );
 
     let future = TcpError::from(WireError {
-        code: 10,
+        code: 11,
         message: "future".into(),
     });
     assert_eq!(
@@ -285,6 +285,55 @@ fn owner_failed_error_class_round_trips_and_unknown_codes_stay_other() {
     assert!(
         !future.is_owner_failed(),
         "an unknown code does not set the owner-failed flag"
+    );
+    assert!(
+        !future.is_current_file_cap_exhausted(),
+        "an unknown code does not set the current-file-cap flag"
+    );
+}
+
+/// The current-file-cap class survives the wire as code 10, distinct from the
+/// RDMA budget's `OutOfMemory` code 9, and restores the typed flag on decode.
+#[test]
+fn current_file_cap_error_class_round_trips_distinct_from_budget() {
+    let cap = TcpError::current_file_cap(crate::distributed::nvmeof::CurrentFileCapExhausted {
+        database: [7; 16],
+        partition: 3,
+        current_files: 2048,
+        cap: 2048,
+    });
+    let wire = WireError::from(&cap);
+    assert_eq!(wire.code, 10, "current-file-cap maps to code 10: {wire:?}");
+    let decoded = TcpError::from(wire);
+    assert!(
+        decoded.is_current_file_cap_exhausted(),
+        "code 10 restores the current-file-cap flag"
+    );
+    assert_eq!(
+        decoded.kind(),
+        std::io::ErrorKind::OutOfMemory,
+        "code 10 keeps the OutOfMemory kind"
+    );
+    assert!(!decoded.is_owner_failed(), "code 10 is not owner-failed");
+    assert!(
+        decoded
+            .to_string()
+            .starts_with("current file cap exhausted:"),
+        "the message survives the wire: {decoded}"
+    );
+
+    let budget = TcpError::from(WireError {
+        code: 9,
+        message: "controller budget exhausted".into(),
+    });
+    assert_eq!(
+        budget.kind(),
+        std::io::ErrorKind::OutOfMemory,
+        "code 9 keeps the budget OutOfMemory class"
+    );
+    assert!(
+        !budget.is_current_file_cap_exhausted(),
+        "code 9 is never confused with the current-file cap"
     );
 }
 

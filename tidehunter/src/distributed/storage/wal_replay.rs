@@ -17,7 +17,9 @@ fn frame_missing_or_invalid(error: &StorageError) -> bool {
             error.kind(),
             io::ErrorKind::NotFound | io::ErrorKind::UnexpectedEof
         ),
-        StorageError::Wal(_) | StorageError::Unknown(_) => false,
+        StorageError::Wal(_)
+        | StorageError::Unknown(_)
+        | StorageError::CurrentFileCapExhausted(_) => false,
         _ => true,
     }
 }

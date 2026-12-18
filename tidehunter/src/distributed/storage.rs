@@ -1222,6 +1222,9 @@ impl PartitionLog {
             (writer.position(), writer.external_file_preparer())
         };
         let fragment = position - position % config.fragment_bytes;
+        if fragment / config.wal_file_bytes >= super::nvmeof::MAX_CURRENT_FILES_PER_OWNER {
+            return;
+        }
         if preparer.ensure_fragment(fragment).is_err() {
             self.state
                 .lock()
@@ -1235,7 +1238,9 @@ impl PartitionLog {
     /// grant that follows a completed preparation never pays the cold fill.
     pub fn prepare_next_live_file(&self) -> Result<Option<u64>, StorageError> {
         let prepared = self.prepare_next_live_file_inner();
-        if prepared.is_ok() {
+        // A cap refusal means there is no next file, but the writer may still
+        // be in the last file: keep its remaining fragment lookahead.
+        if prepared.is_ok() || matches!(prepared, Err(StorageError::CurrentFileCapExhausted(_))) {
             self.prepare_live_fragments();
         }
         prepared
@@ -1282,6 +1287,9 @@ impl PartitionLog {
             };
             (target, previous, writer.external_file_preparer())
         };
+        if target >= super::nvmeof::MAX_CURRENT_FILES_PER_OWNER {
+            return Err(Self::current_file_cap_exhausted(config, target));
+        }
         let prepare_ensure_span = super::owner_events::OwnerEventSpan::new(
             super::owner_events::OwnerEventKind::PrepareEnsureStart,
             super::owner_events::OwnerEventKind::PrepareEnsureEnd,
@@ -1533,6 +1541,18 @@ impl PartitionLog {
         Ok((extent, profile))
     }
 
+    /// Typed refusal for a current-generation file at or beyond the per-owner
+    /// cap. `file_index` is the refused file, so the owner already holds
+    /// `file_index` current files (indices `0..file_index`).
+    fn current_file_cap_exhausted(config: &PartitionConfig, file_index: u64) -> StorageError {
+        StorageError::CurrentFileCapExhausted(super::nvmeof::CurrentFileCapExhausted {
+            database: config.inventory.database,
+            partition: config.partition,
+            current_files: file_index,
+            cap: super::nvmeof::MAX_CURRENT_FILES_PER_OWNER,
+        })
+    }
+
     /// Validate without changing the allocator; both grant paths use this check.
     fn validate_live_extent_grant(
         &self,
@@ -1595,6 +1615,9 @@ impl PartitionLog {
         }
         let end = start.checked_add(len).ok_or(StorageError::Capacity)?;
         let file = crate::wal::position::WalFileId::from_u64(start / config.wal_file_bytes);
+        if file.as_u64() >= super::nvmeof::MAX_CURRENT_FILES_PER_OWNER {
+            return Err(Self::current_file_cap_exhausted(config, file.as_u64()));
+        }
         let fragment = start - start % config.fragment_bytes;
         let preparer = state
             .writer
@@ -4472,6 +4495,55 @@ impl PartitionLog {
             .div_ceil(self.config().wal_file_bytes))
     }
 
+    /// File index the next live grant would start in: the open extent's end
+    /// when one is open, otherwise the writer position.
+    pub fn next_live_grant_file_index(&self) -> Result<u64, StorageError> {
+        let state = self.state.lock();
+        if !state.live {
+            return Err(StorageError::Invalid("not a live WAL stream"));
+        }
+        let start = if let Some(open) = state.open_live_extent.as_ref() {
+            open.extent.end
+        } else {
+            state
+                .writer
+                .as_ref()
+                .ok_or(StorageError::Sealed)?
+                .position()
+        };
+        Ok(start / self.config().wal_file_bytes)
+    }
+
+    /// Test hook: create files `1..=through` through the mapper.
+    #[cfg(test)]
+    pub(crate) fn prepare_files_for_test(&self, through: u64) {
+        let preparer = {
+            let state = self.state.lock();
+            state
+                .writer
+                .as_ref()
+                .expect("live writer")
+                .external_file_preparer()
+        };
+        for file in 1..=through {
+            preparer
+                .ensure(crate::wal::position::WalFileId::from_u64(file))
+                .unwrap_or_else(|error| panic!("prepare file {file}: {error}"));
+        }
+    }
+
+    /// Test hook: place the allocator at `position` and set the durable
+    /// namespace high-water to `namespace_synced`.
+    #[cfg(test)]
+    pub(crate) fn set_live_position_for_test(&self, position: u64, namespace_synced: u64) {
+        let mut state = self.state.lock();
+        if let Some(writer) = state.writer.as_ref() {
+            writer.set_position_for_test(position);
+        }
+        state.namespace_synced_file =
+            Some(crate::wal::position::WalFileId::from_u64(namespace_synced));
+    }
+
     /// Path of one live WAL file.
     pub fn live_file_path(&self, file_index: u64) -> PathBuf {
         self.config().layout().wal_file_name(
@@ -5595,6 +5667,9 @@ pub enum StorageError {
     /// suffix scan, so its frontier and outcome are not readable yet. The
     /// request changed nothing; the caller retries after the close completes.
     LiveCloseInProgress,
+    /// A current-generation file would exceed the per-owner cap. Returned
+    /// before any WAL file is preallocated, witnessed, or exported.
+    CurrentFileCapExhausted(super::nvmeof::CurrentFileCapExhausted),
     /// Effects may exist. Resolve the original identity after recovery.
     Unknown(WalError),
 }
@@ -5629,6 +5704,9 @@ impl std::fmt::Display for StorageError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         if matches!(self, Self::IncompleteLiveFrame) {
             return f.write_str("incomplete live frame: outcome unknown; recovery required");
+        }
+        if let Self::CurrentFileCapExhausted(error) = self {
+            return error.fmt(f);
         }
         write!(f, "{self:?}")
     }

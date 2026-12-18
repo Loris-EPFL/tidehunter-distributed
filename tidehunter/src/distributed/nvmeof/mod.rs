@@ -17,6 +17,36 @@ pub(crate) mod target_accounting;
 #[path = "kernel_write_protect_tests.rs"]
 mod kernel_write_protect_tests;
 use serde::{Deserialize, Serialize};
+use std::fmt;
+
+/// Hard cap on current-generation WAL files per owner within one incarnation:
+/// two current shards of [`live_storage::FILES_PER_SUBSYSTEM`] files each.
+pub const MAX_CURRENT_FILES_PER_OWNER: u64 = 2 * live_storage::FILES_PER_SUBSYSTEM;
+
+/// Typed refusal when a current-generation file would exceed the per-owner cap.
+/// Returned before any WAL file is preallocated, witnessed, or exported.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct CurrentFileCapExhausted {
+    pub database: [u8; 16],
+    pub partition: u32,
+    pub current_files: u64,
+    pub cap: u64,
+}
+
+impl fmt::Display for CurrentFileCapExhausted {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "current file cap exhausted: owner db-{}-p{:08x} has {} current files, cap {}",
+            crate::distributed::tcp::host_identity::database_hex(&self.database),
+            self.partition,
+            self.current_files,
+            self.cap,
+        )
+    }
+}
+
+impl std::error::Error for CurrentFileCapExhausted {}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]

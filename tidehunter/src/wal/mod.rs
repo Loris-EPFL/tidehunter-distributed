@@ -298,6 +298,12 @@ impl WalWriter {
         self.allocator.position()
     }
 
+    /// Test hook: move the allocator position without creating files.
+    #[cfg(all(test, feature = "experimental-distributed"))]
+    pub(crate) fn set_position_for_test(&self, position: u64) {
+        self.allocator.set_position_for_test(position);
+    }
+
     /// Returns the last processed position from the WalTracker
     pub fn last_processed(&self) -> LastProcessed {
         self.wal_tracker.last_processed()

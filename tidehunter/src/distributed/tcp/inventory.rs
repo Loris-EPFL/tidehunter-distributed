@@ -1197,6 +1197,23 @@ impl NodeInventory {
         readonly: bool,
     ) -> Result<(super::super::nvmeof::live_storage::LiveTargetBinding, bool), TcpError> {
         use super::super::nvmeof::live_storage::wal_export_name;
+        let current_generation = inventory
+            .manifest
+            .epochs
+            .last()
+            .is_some_and(|entry| entry.epoch == segment.epoch);
+        if current_generation
+            && segment.file_index >= super::super::nvmeof::MAX_CURRENT_FILES_PER_OWNER
+        {
+            return Err(TcpError::current_file_cap(
+                super::super::nvmeof::CurrentFileCapExhausted {
+                    database: segment.database,
+                    partition: segment.partition,
+                    current_files: segment.file_index,
+                    cap: super::super::nvmeof::MAX_CURRENT_FILES_PER_OWNER,
+                },
+            ));
+        }
         let key = (segment.epoch, segment.file_index);
         if let Some((existing, binding, writable)) = inventory.live_bindings.get(&key) {
             if existing != segment || (!readonly && !writable) {
