@@ -1776,12 +1776,9 @@ impl LiveReadCache {
         // Release the owner pins of retired files that no lane still holds
         // by an attached namespace slot.
         let bytes = client.expected.wal_file_bytes;
-        let pins_released = self.owner_pins.release_retired_files(
-            client,
-            generation,
-            bytes,
-            files.as_slice(),
-        )?;
+        let pins_released =
+            self.owner_pins
+                .release_retired_files(client, generation, bytes, files.as_slice())?;
         self.release_pending(client)?;
         Ok(all_detached && pins_released)
     }
@@ -1831,7 +1828,12 @@ impl LiveReadCache {
         for &(generation, file) in &pending.victims {
             if let Some(&slot) = map.get(&(generation, file)) {
                 let slot_index = slot as usize;
-                if grant.scope.slots.get(slot_index).is_some_and(Option::is_some) {
+                if grant
+                    .scope
+                    .slots
+                    .get(slot_index)
+                    .is_some_and(Option::is_some)
+                {
                     victims.push((generation, file, slot_index));
                 }
             }
@@ -1844,12 +1846,8 @@ impl LiveReadCache {
                 if let Some(ring) = &mut self.inline_ring {
                     ring.detach(slot);
                 }
-                self.owner_pins.detach((
-                    grant.authority,
-                    grant.scope.partition,
-                    generation,
-                    file,
-                ));
+                self.owner_pins
+                    .detach((grant.authority, grant.scope.partition, generation, file));
             }
         }
         self.owner_pins.wake_retirement_waiter();

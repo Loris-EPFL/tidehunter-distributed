@@ -196,7 +196,11 @@ fn a_namespace_attach_deadline_keeps_the_grant() {
         "the grant still serves its first member"
     );
     lane.cache
-        .evict_retirement_files(&mut lane.client, 1, &super::WalFileOffsets::from_offsets(vec![0]))
+        .evict_retirement_files(
+            &mut lane.client,
+            1,
+            &super::WalFileOffsets::from_offsets(vec![0]),
+        )
         .unwrap();
     lane.cache.grants = grants;
     lane.client.live_pool = None;

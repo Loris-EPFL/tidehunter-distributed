@@ -151,7 +151,6 @@ impl Harness {
         assert_eq!(harness.cycle(), 2);
         harness
     }
-
 }
 
 /// Whether generation 1 left a durable snapshot behind for generation 2.

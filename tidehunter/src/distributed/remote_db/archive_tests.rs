@@ -403,7 +403,9 @@ fn archive_retirement_not_found_fallback_acks_accepted_victims_and_waits_removed
         archive_retirement_acked, archive_retirement_status, not_found,
         retire_archive_files_accepted, retired_entry,
     };
-    use crate::distributed::tcp::{ArchiveRetirementPhase, ArchiveRetirementState, TestRequestSummary};
+    use crate::distributed::tcp::{
+        ArchiveRetirementPhase, ArchiveRetirementState, TestRequestSummary,
+    };
     let fixture = fixture();
     let first = fixture.open();
     write_generation(&fixture, &first, 1);

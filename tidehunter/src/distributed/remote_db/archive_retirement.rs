@@ -110,9 +110,8 @@ fn retire_owner_generation(
     // retirement request: a retry after a partial failure must not fail on an
     // already-removed victim.
     let (states, _, _) = poll_status_now(&client, epoch, generation, deadline)?;
-    archived_files.retain(|&file| {
-        states.get(&(generation, file)) != Some(&ArchiveRetirementState::Removed)
-    });
+    archived_files
+        .retain(|&file| states.get(&(generation, file)) != Some(&ArchiveRetirementState::Removed));
     if archived_files.is_empty() {
         return Ok(());
     }
@@ -177,7 +176,8 @@ fn retire_owner_generation(
                     let busy_files: Vec<u64> =
                         pending.iter().map(|victim| victim.file_index).collect();
                     let offsets = super::super::tcp::live_read::WalFileOffsets::from_file_indices(
-                        &busy_files, bytes,
+                        &busy_files,
+                        bytes,
                     );
                     if !core
                         .reads
@@ -206,9 +206,8 @@ fn retire_owner_generation(
                 break;
             }
             let busy_files: Vec<u64> = pending.iter().map(|victim| victim.file_index).collect();
-            let offsets = super::super::tcp::live_read::WalFileOffsets::from_file_indices(
-                &busy_files, bytes,
-            );
+            let offsets =
+                super::super::tcp::live_read::WalFileOffsets::from_file_indices(&busy_files, bytes);
             if !core
                 .reads
                 .evict_retirement_grants(node, generation, &offsets)
@@ -229,9 +228,8 @@ fn retire_owner_generation(
             "after archive retire request",
         ));
     }
-    let offsets = super::super::tcp::live_read::WalFileOffsets::from_file_indices(
-        &archived_files, bytes,
-    );
+    let offsets =
+        super::super::tcp::live_read::WalFileOffsets::from_file_indices(&archived_files, bytes);
     if !core
         .reads
         .evict_retirement_grants(node, generation, &offsets)
@@ -288,7 +286,8 @@ fn retire_owner_generation(
                     }
                     let busy_files: Vec<u64> = pending.iter().map(|(_, file)| *file).collect();
                     let offsets = super::super::tcp::live_read::WalFileOffsets::from_file_indices(
-                        &busy_files, bytes,
+                        &busy_files,
+                        bytes,
                     );
                     if !core
                         .reads
@@ -308,9 +307,8 @@ fn retire_owner_generation(
                 break;
             }
             let busy_files: Vec<u64> = pending.iter().map(|(_, file)| *file).collect();
-            let offsets = super::super::tcp::live_read::WalFileOffsets::from_file_indices(
-                &busy_files, bytes,
-            );
+            let offsets =
+                super::super::tcp::live_read::WalFileOffsets::from_file_indices(&busy_files, bytes);
             if !core
                 .reads
                 .evict_retirement_grants(node, generation, &offsets)
@@ -321,8 +319,7 @@ fn retire_owner_generation(
             }
         }
     }
-    let (states, shards, _) =
-        wait_removed(&client, epoch, generation, &archived_files, deadline)?;
+    let (states, shards, _) = wait_removed(&client, epoch, generation, &archived_files, deadline)?;
     for shard in &shards {
         if shard.live_namespaces != 0 {
             continue;

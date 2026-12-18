@@ -303,7 +303,10 @@ fn retire_serving_stream(
     for chunk in proofs.chunks(MAX_PROOFS_PER_REQUEST) {
         let files: Vec<u64> = chunk.iter().map(|proof| proof.file_start).collect();
         let offsets = super::super::tcp::live_read::WalFileOffsets::from_offsets(files);
-        if !core.reads.evict_retirement_grants(node, core.epoch, &offsets) {
+        if !core
+            .reads
+            .evict_retirement_grants(node, core.epoch, &offsets)
+        {
             core.retirement_busy_replies.fetch_add(1, Ordering::Relaxed);
             break;
         }
@@ -370,7 +373,10 @@ fn retire_sealed_stream(
             return Ok(());
         }
         let offsets = super::super::tcp::live_read::WalFileOffsets::from_offsets(dead.clone());
-        if !core.reads.evict_retirement_grants(node, generation, &offsets) {
+        if !core
+            .reads
+            .evict_retirement_grants(node, generation, &offsets)
+        {
             core.retirement_busy_replies.fetch_add(1, Ordering::Relaxed);
             return Ok(());
         }

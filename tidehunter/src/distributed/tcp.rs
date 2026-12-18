@@ -2088,10 +2088,9 @@ impl Client {
                     identities,
                 },
             )),
-            TestReply::NotFound(message) => Err(TcpError::with_kind(
-                std::io::ErrorKind::NotFound,
-                message,
-            )),
+            TestReply::NotFound(message) => {
+                Err(TcpError::with_kind(std::io::ErrorKind::NotFound, message))
+            }
         };
         self.test_replies.push_back(reply);
     }
@@ -2861,7 +2860,7 @@ pub(crate) enum TestReply {
 pub(crate) mod test_replies {
     use super::*;
     use crate::distributed::tcp::live_wire::{
-        ArchiveRetirementPhase, ArchiveRetirementState, ArchiveRetiredEntry,
+        ArchiveRetiredEntry, ArchiveRetirementPhase, ArchiveRetirementState,
     };
 
     pub(crate) fn archive_retirement_status(
