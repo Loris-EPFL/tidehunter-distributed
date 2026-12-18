@@ -800,6 +800,9 @@ impl ConcurrentRemoteDatabase {
         }
         let mut updates: Vec<(Bytes, VersionPosition, VersionPosition)> =
             Vec::with_capacity(chunk.len());
+        // The reverse stream lookup is once per distinct (partition, generation)
+        // in the chunk, not once per member.
+        let mut last_stream: Option<(u32, u64, u32)> = None;
         for ((key, expected_position), member) in expected.drain(..).zip(members) {
             // The owner's CRC verifies the transfer. It is never stored: a
             // write that differs from the indexed bytes is rejected, keeps its
@@ -818,7 +821,25 @@ impl ConcurrentRemoteDatabase {
                 blocked.insert((entry.partition, entry.generation));
                 continue;
             }
-            let new = VersionPosition::repointed(&expected_position, member.address, locations)?;
+            let stream = (member.address.partition, member.address.segment_generation);
+            let location_id = match last_stream {
+                Some((partition, generation, id)) if (partition, generation) == stream => id,
+                _ => {
+                    let id = locations.location_id(stream.0, stream.1).ok_or_else(|| {
+                        LocalDbError::new(format!(
+                            "relocated copy names stream ({}, {}) not in the location table",
+                            stream.0, stream.1
+                        ))
+                    })?;
+                    last_stream = Some((stream.0, stream.1, id));
+                    id
+                }
+            };
+            let new = expected_position.repointed_to(
+                location_id,
+                member.address.offset,
+                member.address.len,
+            )?;
             updates.push((key, expected_position, new));
         }
         let copied = u64::try_from(updates.len()).unwrap_or(u64::MAX);
