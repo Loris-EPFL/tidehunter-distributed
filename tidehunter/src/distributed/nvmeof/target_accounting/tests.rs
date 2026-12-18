@@ -65,7 +65,10 @@ fn archive_budget_accepts_the_worked_example_and_refuses_overflow() {
         .validate_archive(1, write, 1, archive, 1, write)
         .expect_err("a tight budget must refuse the archive");
     assert_eq!(error.geometry, archive);
-    assert_eq!(error.max_qp, 9, "the QP reserve is subtracted from the limit");
+    assert_eq!(
+        error.max_qp, 9,
+        "the QP reserve is subtracted from the limit"
+    );
     assert!(
         error.to_string().contains("controller budget exhausted"),
         "{error}"

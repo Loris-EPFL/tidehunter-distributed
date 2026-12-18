@@ -1,13 +1,15 @@
 use super::*;
-use crate::distributed::tcp::tests::{config, metrics};
 use crate::distributed::tcp::live_wire::ArchiveShardState;
+use crate::distributed::tcp::tests::{config, metrics};
 
 fn archive_state(entries: usize) -> LiveArchiveState {
     let shards = entries.div_ceil(1024);
     let shard_meta: Vec<LiveArchiveShard> = (0..shards)
         .map(|shard| LiveArchiveShard {
             shard: shard as u32,
-            nqn: format!("nqn.2026-01.local.tidehunter:test:sub-arch-0000000000000002-s{shard:04x}"),
+            nqn: format!(
+                "nqn.2026-01.local.tidehunter:test:sub-arch-0000000000000002-s{shard:04x}"
+            ),
             address: "127.0.0.1".into(),
             service: 4420,
             transport: crate::distributed::nvmeof::NvmeofTransport::Tcp,
@@ -88,7 +90,9 @@ fn archive_page_refuses_a_frame_too_small_for_one_entry() {
         .live_archive_page(2, 1, None, 256, 64)
         .expect_err("a frame too small for one entry must be refused");
     assert!(
-        error.to_string().contains("archive map frame cannot carry one entry"),
+        error
+            .to_string()
+            .contains("archive map frame cannot carry one entry"),
         "{error}"
     );
 }
@@ -99,15 +103,11 @@ fn archive_page_rejects_a_stale_revision_and_an_unknown_epoch() {
     let mut inventory = NodeInventory::open(config(&temp.path().join("node")), metrics()).unwrap();
     inventory.live_archive = Some(archive_state(1));
     assert!(
-        inventory
-            .live_archive_page(2, 2, None, 1, 1024)
-            .is_err(),
+        inventory.live_archive_page(2, 2, None, 1, 1024).is_err(),
         "a stale map revision must be refused"
     );
     assert!(
-        inventory
-            .live_archive_page(3, 1, None, 1, 1024)
-            .is_err(),
+        inventory.live_archive_page(3, 1, None, 1, 1024).is_err(),
         "an unknown epoch must be refused"
     );
 }

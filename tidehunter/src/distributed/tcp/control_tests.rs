@@ -2634,10 +2634,9 @@ pub(super) mod live_fencing {
             commissioning_port_id: 43,
             commissioning_service: 4421,
         });
-        crate::distributed::tcp::inventory::with_live_target_fixture(
-            root.join("configfs"),
-            || StorageNode::open(config, metrics()),
-        )
+        crate::distributed::tcp::inventory::with_live_target_fixture(root.join("configfs"), || {
+            StorageNode::open(config, metrics())
+        })
         .unwrap()
     }
 
@@ -3379,7 +3378,10 @@ fn fence_prepare_report_carries_archive_and_budget_fields() {
         report.archive_owner_files, retained,
         "the report counts every retained sealed file"
     );
-    assert_eq!(report.current_controllers, 1, "a fresh epoch reserves one shard");
+    assert_eq!(
+        report.current_controllers, 1,
+        "a fresh epoch reserves one shard"
+    );
     assert_eq!(report.max_mr, 16383, "recorded irdma0 MR limit");
     assert_eq!(report.max_qp, 2044, "recorded irdma0 QP limit");
     assert_eq!(report.old_attached_controllers, 1, "one old subsystem");
@@ -3483,8 +3485,7 @@ fn archive_open_refuses_budget_exhaustion_before_configfs() {
     else {
         panic!("expected live lease");
     };
-    let Response::Status(_) =
-        live_fencing::extent_exchange(&node, Request::Fence { epoch: 2 })
+    let Response::Status(_) = live_fencing::extent_exchange(&node, Request::Fence { epoch: 2 })
     else {
         panic!("expected fence status");
     };
@@ -3497,8 +3498,7 @@ fn archive_open_refuses_budget_exhaustion_before_configfs() {
             reserve_qp: 1,
         },
     );
-    let before = node
-        .with_live_target(|target| target.stats().unwrap().owned_namespace_count);
+    let before = node.with_live_target(|target| target.stats().unwrap().owned_namespace_count);
     let geometry = LiveQueueGeometry::default();
     let error = archive_exchange_error(
         &node,
@@ -3518,8 +3518,7 @@ fn archive_open_refuses_budget_exhaustion_before_configfs() {
         error.to_string().contains("controller budget exhausted"),
         "{error}"
     );
-    let after = node
-        .with_live_target(|target| target.stats().unwrap().owned_namespace_count);
+    let after = node.with_live_target(|target| target.stats().unwrap().owned_namespace_count);
     assert_eq!(
         after, before,
         "budget refusal must not create archive configfs objects"
@@ -3545,8 +3544,7 @@ fn zombie_controller_cannot_write_after_fence_and_archive() {
     };
     let old_nqn = leased.binding.nqn.clone();
     let segment = leased.extent.segment.clone();
-    let Response::Status(_) =
-        live_fencing::extent_exchange(&node, Request::Fence { epoch: 2 })
+    let Response::Status(_) = live_fencing::extent_exchange(&node, Request::Fence { epoch: 2 })
     else {
         panic!("expected fence status");
     };
@@ -3605,8 +3603,11 @@ fn zombie_controller_cannot_write_after_fence_and_archive() {
         panic!("expected archive ready");
     };
     assert!(
-        ready.archive_shards.iter().all(|shard| shard.state
-            == crate::distributed::tcp::live_wire::ArchiveShardState::Active),
+        ready
+            .archive_shards
+            .iter()
+            .all(|shard| shard.state
+                == crate::distributed::tcp::live_wire::ArchiveShardState::Active),
         "the open archive shard is active"
     );
     live_fencing::shutdown(&node, 2);
@@ -3621,8 +3622,7 @@ fn archive_open_refuses_a_marked_truncated_sealed_file() {
     else {
         panic!("expected live lease");
     };
-    let Response::Status(_) =
-        live_fencing::extent_exchange(&node, Request::Fence { epoch: 2 })
+    let Response::Status(_) = live_fencing::extent_exchange(&node, Request::Fence { epoch: 2 })
     else {
         panic!("expected fence status");
     };
@@ -3661,8 +3661,7 @@ fn archive_open_crash_cuts_recover_and_retry_returns_same_snapshot() {
         else {
             panic!("expected live lease");
         };
-        let Response::Status(_) =
-            live_fencing::extent_exchange(&node, Request::Fence { epoch: 2 })
+        let Response::Status(_) = live_fencing::extent_exchange(&node, Request::Fence { epoch: 2 })
         else {
             panic!("expected fence status");
         };
@@ -3717,8 +3716,7 @@ fn archive_open_crash_cuts_recover_and_retry_returns_same_snapshot() {
         else {
             panic!("expected live lease");
         };
-        let Response::Status(_) =
-            live_fencing::extent_exchange(&node, Request::Fence { epoch: 2 })
+        let Response::Status(_) = live_fencing::extent_exchange(&node, Request::Fence { epoch: 2 })
         else {
             panic!("expected fence status");
         };
@@ -3750,8 +3748,7 @@ fn archive_open_crash_cuts_recover_and_retry_returns_same_snapshot() {
             },
         );
         assert!(
-            error.to_string().contains("injected crash")
-                || error.to_string().contains("Invalid"),
+            error.to_string().contains("injected crash") || error.to_string().contains("Invalid"),
             "step {step} did not reach the injected crash: {error}"
         );
         node.inventory
@@ -3825,8 +3822,7 @@ fn archive_open_builds_multiple_shards_for_more_than_1024_files() {
         NodeInventory::seal_epoch(inventory, slot, 1, |_| Ok(()))
     })
     .unwrap();
-    let Response::Status(_) =
-        live_fencing::extent_exchange(&node, Request::Fence { epoch: 2 })
+    let Response::Status(_) = live_fencing::extent_exchange(&node, Request::Fence { epoch: 2 })
     else {
         panic!("expected fence status");
     };

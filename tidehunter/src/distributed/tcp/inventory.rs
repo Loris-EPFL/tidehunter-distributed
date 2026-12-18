@@ -816,8 +816,7 @@ impl NodeInventory {
             identity: target.identity().map_err(TcpError::component)?,
         };
         let bytes = encode_metadata(&saved).map_err(TcpError::component)?;
-        install_metadata(&self.config.root, LIVE_TARGET_CONFIG, &bytes)
-            .map_err(TcpError::component)
+        install_metadata(&self.config.root, LIVE_TARGET_CONFIG, &bytes).map_err(TcpError::component)
     }
 
     /// Test-only: inject the owner archive budget.

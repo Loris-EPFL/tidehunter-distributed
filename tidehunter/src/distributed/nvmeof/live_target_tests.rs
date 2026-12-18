@@ -1496,10 +1496,7 @@ fn archive_shard_refuses_empty_or_foreign_nqn_items() {
 
 fn archive_items(
     f: &Fixture,
-) -> Vec<(
-    super::super::live_storage::WalExportName,
-    LiveFileIdentity,
-)> {
+) -> Vec<(super::super::live_storage::WalExportName, LiveFileIdentity)> {
     let second = f.extra_wal("wal-archive-1");
     let names = [
         super::super::live_storage::archive_export_name([1; 16], 0, 2, 0, 0, 1, 0),
@@ -1523,7 +1520,9 @@ fn archive_shard_commissions_readonly_and_reads_back() {
         .unwrap();
     assert_eq!(bindings.len(), 2);
     assert!(
-        bindings.iter().all(|binding| binding.readonly && binding.permanent),
+        bindings
+            .iter()
+            .all(|binding| binding.readonly && binding.permanent),
         "archive bindings must be read-only and permanent"
     );
     let recorded = steps.lock().unwrap().clone();
