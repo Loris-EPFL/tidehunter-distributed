@@ -20,9 +20,9 @@ explained in prose, and claims without data carry visible red `\todo{}` notes.
   `\begin{document}`.
 - Build from this directory:
   `latexmk -pdf -interaction=nonstopmode -halt-on-error main.tex`.
-- Current clean build: `main.pdf`, 19 pages, US letter (`612 x 792` pt), 0
+- Current clean build: `main.pdf`, 20 pages, US letter (`612 x 792` pt), 0
   LaTeX errors, 0 undefined references/citations, 0 overfull boxes, 8 figures,
-  0 tables, 24 cited references. Two underfull `\vbox` warnings remain from
+  0 tables, 25 cited references. Two underfull `\vbox` warnings remain from
   float page breaks; `qpdf` is not installed on this host.
 - `plots/check_text_numbers.py` latest output: `violations: 0`, `ignored
   matches: figure/table=0, config=1, bibliography=0, comment=0`, `exempted

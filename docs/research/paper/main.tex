@@ -1279,6 +1279,26 @@ NVMe-oF infrastructure. Unlike the gateway and vendor approaches, TideHunter
 couples block export with coordinator-side ordering, leases, and index
 metadata.
 
+\paragraph{Bandwidth-first distributed file systems.}
+3FS~\cite{deepseek2026_3fs} is a distributed file system designed for AI
+infrastructure. It combines user-space FUSE clients with a shared-memory data
+interface, stateless metadata services backed by FoundationDB, and chunk
+servers that store fixed-size chunks on local SSDs. Files are split into chunks
+with placement fixed at creation through a balanced chain table and a per-file
+shuffle seed, so clients compute chunk locations locally without a metadata
+lookup on the data path. Chunks use chain replication with read-any-replica
+semantics and erasure coding for durable storage; the data path uses custom
+RDMA remote procedure calls and Direct I/O; clients batch small operations at
+the cost of latency, and receiver-side flow control bounds concurrent
+transfers. A KV-cache client and a
+BlobKV layer reuse the chunk interface for cached KV blocks and packed
+key-value records. TideHunter differs in its problem target and consistency
+unit: it serves versioned key-value state from write-once WAL files, keeps a
+sharded coordinator index rather than POSIX metadata services, and uses
+single-copy owner storage with leases and fencing to order appends, while 3FS
+targets bandwidth-oriented file and KV-cache workloads with replicated or
+erasure-coded chunks.
+
 \paragraph{KV-cache storage.}
 LMCache~\cite{liu2025lmcache} extracts KV caches from inference engines and
 provides a modular cache layer with filesystem, object-store, and native
