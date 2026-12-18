@@ -331,6 +331,7 @@ def run_arm(arm, owner_binary, paper_binary, work_root, args):
         "owner_binary_sha256": base._sha256(owner_binary),
         "paper_binary_sha256": base._sha256(paper_binary),
         "entries": args.entries,
+        "wal_file_bytes": args.wal_file_bytes,
         "small_generations": args.small_generations,
         "small_seconds": args.small_seconds,
         "measurement_seconds": args.measurement_seconds,
@@ -405,6 +406,43 @@ def _controller_growth(result):
     }
 
 
+def _expected_archive_shards(result):
+    """Expected archive shards for the dataset: ceil(WAL files / 1024)."""
+    entries = result.get("entries")
+    wal_file_bytes = result.get("wal_file_bytes")
+    if not entries or not wal_file_bytes:
+        return 1
+    payload = entries * (32 + 4096)
+    files = (payload + wal_file_bytes - 1) // wal_file_bytes
+    return max(1, (files + 1023) // 1024)
+
+
+def _head_flat(head_result):
+    """The head is bounded by one current controller plus its archive shards.
+
+    The bound is independent of the observed archive count: the dataset's
+    expected shard count is ceil(WAL files / 1024), and the archive count must
+    not grow after the first archive controller appears.
+    """
+    generations = [step for step in head_result.get("steps", [])
+                   if step["kind"] == "generation"]
+    if not generations:
+        return False
+    archive_counts = [step["controllers"]["peak_archive_controllers"]
+                      for step in generations]
+    controller_counts = [step["controllers"]["peak_controllers"]
+                         for step in generations]
+    expected_archive = _expected_archive_shards(head_result)
+    if max(archive_counts) > expected_archive:
+        return False
+    if max(controller_counts) > 1 + expected_archive:
+        return False
+    archive_steps = [count for count in archive_counts if count >= 1]
+    if archive_steps and archive_steps[-1] > archive_steps[0]:
+        return False
+    return True
+
+
 def sweep_checks(base_result, head_result, expect_archive):
     """Pass/fail gates for the controller-count and archive-marker checks."""
     checks = {}
@@ -414,10 +452,7 @@ def sweep_checks(base_result, head_result, expect_archive):
             growth and growth["last_generation_controllers"]
             > growth["first_generation_controllers"])
     if head_result is not None:
-        growth = _controller_growth(head_result)
-        checks["head_flat"] = bool(
-            growth and growth["last_generation_controllers"]
-            <= growth["first_generation_controllers"])
+        checks["head_flat"] = _head_flat(head_result)
         if expect_archive:
             generations = [step for step in head_result.get("steps", [])
                            if step["kind"] == "generation"]

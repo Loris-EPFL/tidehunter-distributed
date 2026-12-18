@@ -157,6 +157,10 @@ class ControllerSelectionTests(unittest.TestCase):
                if after[pattern] > before[pattern]}
         self.assertEqual(new, {"ENOMEM": 1})
 
+    def test_exists_callers_stay_within_the_filled_keyspace(self):
+        self.assertEqual(kill.effective_callers(16, 4), 4)
+        self.assertEqual(kill.effective_callers(2, 4), 2)
+
 
 class SweepComparisonTests(unittest.TestCase):
     def _arm(self, controllers, archive=0):
@@ -211,6 +215,35 @@ class SweepComparisonTests(unittest.TestCase):
         flat_base = self._arm([2, 2, 2])
         checks = sweep.sweep_checks(flat_base, None, expect_archive=False)
         self.assertFalse(checks["base_grows"])
+
+    def test_head_flat_uses_the_archive_bound(self):
+        # The archive controller appears after the first generation: 1 -> 2
+        # is still bounded by 1 current + 1 archive shard.
+        head = self._arm([1, 2, 2], archive=1)
+        checks = sweep.sweep_checks(None, head, expect_archive=True)
+        self.assertTrue(checks["head_flat"])
+        self.assertTrue(checks["head_archive_present"])
+        # Growing beyond 1 current + archive shards fails.
+        growing = self._arm([2, 3, 4], archive=1)
+        checks = sweep.sweep_checks(None, growing, expect_archive=True)
+        self.assertFalse(checks["head_flat"])
+
+    def test_head_flat_fails_when_archive_count_grows(self):
+        # One archive controller per generation: peak 22 <= 1 + 21 would pass
+        # a bound based on the observed archive count, but the expected shard
+        # count for this dataset is 1.
+        head = {"entries": 32768, "wal_file_bytes": 8 * 1024 * 1024,
+                "steps": [
+                    {"step": f"gen-{index:02d}", "kind": "generation",
+                     "controllers": {"peak_controllers": 1 + index,
+                                     "peak_archive_controllers": index},
+                     "ops_per_second": 100.0, "p50_micros": 1.0,
+                     "p99_micros": 2.0, "p999_micros": 3.0}
+                    for index in range(1, 22)
+                ]}
+        checks = sweep.sweep_checks(None, head, expect_archive=True)
+        self.assertFalse(checks["head_flat"])
+        self.assertTrue(checks["head_archive_present"])
 
 
 class HostSetupTests(unittest.TestCase):

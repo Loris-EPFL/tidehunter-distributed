@@ -117,6 +117,11 @@ def required_checks(expect_archive):
     return keys
 
 
+def effective_callers(callers, write_threads):
+    """Keep exists-mode callers within the filled keyspace."""
+    return min(callers, write_threads)
+
+
 def _count_patterns(text, patterns):
     return {pattern: text.count(pattern) for pattern in patterns}
 
@@ -211,10 +216,12 @@ def _disconnect_and_wait(selected, timeout):
             controller = Path(devpath).name
             if action == "remove" and controller == name:
                 disappeared = True
-            elif action == "add" and disappeared and controller != name:
+            elif action == "add" and disappeared:
+                # The kernel may reuse the controller name and cntlid after
+                # the old controller is removed; the add event with the same
+                # subsystem NQN is the reconnect.
                 row = _controller_row(controller)
-                if (row is not None and row["subsysnqn"] == subsys
-                        and (cntlid is None or row.get("cntlid") != cntlid)):
+                if row is not None and row["subsysnqn"] == subsys:
                     reconnected = row
                     break
     finally:
@@ -282,9 +289,12 @@ def run_kill(owner_binary, paper_binary, work_root, args, before_dmesg):
         # Start the read workload in a background thread so the controller can
         # be disconnected while reads are in flight. `exists` mode asserts
         # that every key in the filled keyspace exists, so a missing key fails
-        # the phase (not only a wrong value).
-        workload = paper_campaign._parallel_workload("read", args.callers)
-        workload["name"] = f"read-c{args.callers}"
+        # the phase (not only a wrong value). Keep callers <= write_threads so
+        # the asserted range stays inside the filled keyspace.
+        callers = effective_callers(args.callers, paper["write_threads"])
+        result["callers"] = callers
+        workload = paper_campaign._parallel_workload("read", callers)
+        workload["name"] = f"read-c{callers}"
         workload["read_mode"] = "exists"
         mixed = paper_campaign._mixed_arguments(paper, workload)
         argv = paper_campaign._client_argv(
@@ -387,8 +397,10 @@ def run_kill(owner_binary, paper_binary, work_root, args, before_dmesg):
         try:
             controller.stop_tide()
         finally:
+            required = required_checks(args.expect_archive)
             failed = ("error" in result or "read_error" in result
-                      or not all(result.get("checks", {}).values()))
+                      or not all(result.get("checks", {}).get(key, False)
+                                 for key in required))
             if not failed:
                 shutil.rmtree(work, ignore_errors=True)
     return result
@@ -404,7 +416,7 @@ def main():
     parser.add_argument("--small-generations", type=int, default=20)
     parser.add_argument("--small-seconds", type=int, default=1)
     parser.add_argument("--measurement-seconds", type=int, default=5)
-    parser.add_argument("--callers", type=int, default=16)
+    parser.add_argument("--callers", type=int, default=4)
     parser.add_argument("--read-lanes", type=int, default=8)
     parser.add_argument("--wal-file-bytes", type=int, default=8 * 1024 * 1024)
     parser.add_argument("--reconnect-timeout", type=int, default=60)
