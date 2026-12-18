@@ -286,25 +286,39 @@ fn kernel_log() -> Option<String> {
     None
 }
 
-fn controller_churn(window: &AdoptionWindow) -> BackendResult<usize> {
+/// Number of kernel-log lines at the child exit. Churn checks count only lines
+/// after this cursor, so the child's own controller creations and the
+/// commissioning controllers that ran during its lifetime are not churn.
+fn kernel_log_cursor() -> BackendResult<usize> {
+    let log = kernel_log().ok_or(
+        "kernel log unavailable for the abrupt-adoption proof; run the live qualification as root",
+    )?;
+    Ok(log.lines().count())
+}
+
+fn controller_churn_since(window: &AdoptionWindow, cursor: usize) -> BackendResult<usize> {
     let log = kernel_log().ok_or(
         "kernel log unavailable for the abrupt-adoption proof; run the live qualification as root",
     )?;
     Ok(log
         .lines()
+        .skip(cursor)
         .filter(|line| window.churn(line).is_some())
         .count())
 }
 
-/// Per-NQN controller churn in the adoption window: NQNs whose controller was
-/// removed, and NQNs whose controller was created, by the child's initiator.
-fn churn_by_nqn(window: &AdoptionWindow) -> BackendResult<(BTreeSet<String>, BTreeSet<String>)> {
+/// Per-NQN controller churn after the child exit cursor: NQNs whose controller
+/// was removed, and NQNs whose controller was created, by the child's initiator.
+fn churn_by_nqn_since(
+    window: &AdoptionWindow,
+    cursor: usize,
+) -> BackendResult<(BTreeSet<String>, BTreeSet<String>)> {
     let log = kernel_log().ok_or(
         "kernel log unavailable for the abrupt-adoption proof; run the live qualification as root",
     )?;
     let mut removed = BTreeSet::new();
     let mut created = BTreeSet::new();
-    for line in log.lines() {
+    for line in log.lines().skip(cursor) {
         if let Some((nqn, kind)) = window.churn(line) {
             match kind {
                 ChurnKind::Created => {
@@ -1218,7 +1232,7 @@ fn qualify_abrupt_child(
     input_bytes: &[u8],
     output: &Path,
     progress: &mut QualificationProgress,
-) -> BackendResult<serde_json::Value> {
+) -> BackendResult<(serde_json::Value, usize)> {
     let frozen_input = output.join("abrupt-child-input.json");
     let child_ready = output.join("abrupt-child-ready.json");
     fs::write(&frozen_input, input_bytes)?;
@@ -1240,6 +1254,7 @@ fn qualify_abrupt_child(
         std::thread::sleep(Duration::from_millis(10));
     };
     check(status.success(), "abrupt qualification child failed")?;
+    let cursor = kernel_log_cursor()?;
     let child_evidence: serde_json::Value = serde_json::from_slice(&fs::read(&child_ready)?)?;
     progress.mark_value("abrupt_child_complete", child_evidence.get("end").cloned());
     check(
@@ -1261,7 +1276,7 @@ fn qualify_abrupt_child(
         "abrupt child evidence did not prove live payload write",
     )?;
     verify_routes(&child_evidence["end"], &input.expected_route)?;
-    Ok(child_evidence)
+    Ok((child_evidence, cursor))
 }
 
 /// The controller of the database's active write queue, as the engine's own
@@ -1941,7 +1956,8 @@ pub(super) fn run(input_path: &Path, output: &Path) -> BackendResult<()> {
         .wait_for_background_threads_to_finish()
         .map_err(native_error)?;
     progress.mark("abrupt_child_start", None);
-    let child_evidence = qualify_abrupt_child(&input, &input_bytes, output, &mut progress)?;
+    let (child_evidence, cursor) =
+        qualify_abrupt_child(&input, &input_bytes, output, &mut progress)?;
     let child_controllers = controller_identities(&child_evidence["end"])?;
     check(
         !child_controllers.is_empty(),
@@ -1952,7 +1968,11 @@ pub(super) fn run(input_path: &Path, output: &Path) -> BackendResult<()> {
     // is the primary, non-recyclable evidence; the instance/inode comparison
     // below is secondary because both allocators can reuse their values.
     let window = AdoptionWindow::from_child(&child_evidence["end"])?;
-    let churn_after_child = controller_churn(&window)?;
+    let churn_after_child = controller_churn_since(&window, cursor)?;
+    check(
+        churn_after_child == 0,
+        "controller churn occurred between the child exit and the abrupt reopen",
+    )?;
     progress.mark("abrupt_recovery_open", None);
     let crash_reopened =
         sui::Db::open_remote(&input.coordinator_path, shape.clone(), remote.clone())
@@ -1964,7 +1984,7 @@ pub(super) fn run(input_path: &Path, output: &Path) -> BackendResult<()> {
         !recovery_controllers.is_empty(),
         "abrupt reopen observed no controllers",
     )?;
-    let (removed, created) = churn_by_nqn(&window)?;
+    let (removed, created) = churn_by_nqn_since(&window, cursor)?;
     let attached = attached_controllers()?;
     let database = crash_reopened
         .remote_database_id()
