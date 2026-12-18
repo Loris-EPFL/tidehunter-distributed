@@ -122,12 +122,16 @@ def effective_callers(callers, write_threads):
     return min(callers, write_threads)
 
 
-def controllers_ready(rows, expected_archive, read_write=False):
-    """True when the controllers for the expected archive shards exist.
+def controllers_ready(rows, expected_archive, *, expect_archive,
+                      read_write=False):
+    """True when the controllers needed for the load exist.
 
-    A read-only open connects one controller per archive shard; a read-write
-    open also connects the current-generation controller.
+    With --expect-archive (head), wait for one controller per expected archive
+    shard, plus the current controller for a read-write load. Without it
+    (base), wait for at least two controllers for the old-generation fallback.
     """
+    if not expect_archive:
+        return len(rows) >= 2
     archive = sum(1 for row in rows if row["archive"])
     if archive < expected_archive:
         return False
@@ -352,18 +356,23 @@ def run_kill(owner_binary, paper_binary, work_root, args, before_dmesg):
             "wal_file_bytes": args.wal_file_bytes})
         deadline = time.monotonic() + 120
         rows = []
+        ready_timeout = False
         while time.monotonic() < deadline:
             rows = _controller_rows()
             try:
                 text = read_log.read_text(errors="ignore")
             except OSError:
                 text = ""
-            if (controllers_ready(rows, expected_archive)
+            if (controllers_ready(rows, expected_archive,
+                                  expect_archive=args.expect_archive)
                     and "Starting mixed read/write test" in text):
                 break
             if not thread.is_alive():
                 break
             time.sleep(0.25)
+        else:
+            ready_timeout = True
+        result["ready_timeout"] = ready_timeout
         selected, kind = _select_archive_controller(rows)
         result["controllers_before"] = rows
         result["selected_controller"] = selected
