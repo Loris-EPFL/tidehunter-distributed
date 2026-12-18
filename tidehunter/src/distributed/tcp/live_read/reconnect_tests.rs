@@ -581,10 +581,13 @@ fn one_controller_loss_requeues_every_flight_of_the_request() {
         .expect("the lane client is configured")
         .max_inflight_requests = 8;
     let (a, b) = (lane.a, lane.b);
-    lane.submit(vec![a, b]);
+    // Warm only file 0: the grant caches the subsystem with file 0 attached,
+    // so the next request attaches file 1 lazily and splits into two flights
+    // on the same grant.
+    lane.submit(vec![a]);
     assert!(
         lane.collect(1)[0].result.is_ok(),
-        "the warm read caches one subsystem grant for both files"
+        "the warm read caches the subsystem grant"
     );
     let index = lane
         .cache
@@ -613,6 +616,17 @@ fn one_controller_loss_requeues_every_flight_of_the_request() {
     let c = position(address(4088, &lane.first), &lane.first);
     let d = position(address(12280, &lane.second), &lane.second);
     let e = position(address(6136, &lane.first), &lane.first);
+    let (fa, fb) = (
+        member_frame(&lane.first, &a),
+        member_frame(&lane.second, &b),
+    );
+    let first = lane.cache.next_flight;
+    lane.submit(vec![a, a, a, b, b, b, c, c, c, d, d, d, e, e, e]);
+    assert_eq!(
+        lane.cache.next_flight - first,
+        2,
+        "the request splits into two flights on the same grant"
+    );
     lane.cache.grants[index].controller_lost = Some(true);
     let nqn = lane.cache.grants[index]
         .lease
@@ -626,12 +640,6 @@ fn one_controller_loss_requeues_every_flight_of_the_request() {
         .expect("the read cached its controller");
     cached.force_controller_lost(true);
     let attempts = pool.connect_attempts();
-    let (fa, fb) = (
-        member_frame(&lane.first, &a),
-        member_frame(&lane.second, &b),
-    );
-    let first = lane.cache.next_flight;
-    lane.submit(vec![a, a, a, b, b, b, c, c, c, d, d, d, e, e, e]);
     // Key the injected EIO to the dead grant's namespaces, not to flight ids:
     // every flight of the lost controller fails, and the retry on a fresh
     // controller does not.
@@ -675,9 +683,9 @@ fn one_controller_loss_requeues_every_flight_of_the_request() {
         "every member of the request is served once"
     );
     assert_eq!(
-        lane.cache.next_flight - first,
-        3,
-        "two lost flights and one retry flight"
+        lane.cache.ring.as_ref().unwrap().stats().read_eio_exhausted,
+        2,
+        "both lost flights failed with EIO"
     );
     assert!(
         lane.cache.failed_subsystems.is_empty(),
