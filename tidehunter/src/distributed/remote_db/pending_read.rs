@@ -3565,17 +3565,17 @@ impl ReadService {
             if Instant::now() >= deadline {
                 return false;
             }
-            let Some(fd) = self
-                .owner_pins
-                .get(node)
-                .and_then(|pins| pins.wake_fd())
-            else {
+            let Some(pins) = self.owner_pins.get(node) else {
+                return false;
+            };
+            let Some(fd) = pins.retirement_wake_fd() else {
                 return false;
             };
             let remaining = deadline.saturating_duration_since(Instant::now());
             if !Self::wait_fd_readable(fd, remaining) {
                 return false;
             }
+            pins.drain_retirement_wake();
         }
     }
 
@@ -3588,10 +3588,19 @@ impl ReadService {
             revents: 0,
         };
         let millis = timeout.as_millis().min(i32::MAX as u128) as i32;
-        // SAFETY: `pollfd` is a valid stack value and `fd` is a live eventfd
-        // owned by the owner pin set for the duration of this call.
-        let result = unsafe { libc::poll(&mut pollfd, 1, millis) };
-        result > 0 && (pollfd.revents & libc::POLLIN) != 0
+        loop {
+            // SAFETY: `pollfd` is a valid stack value and `fd` is a live
+            // eventfd owned by the owner pin set for the duration of this call.
+            let result = unsafe { libc::poll(&mut pollfd, 1, millis) };
+            if result < 0 {
+                let error = std::io::Error::last_os_error();
+                if error.kind() == std::io::ErrorKind::Interrupted {
+                    continue;
+                }
+                return false;
+            }
+            return result > 0 && (pollfd.revents & libc::POLLIN) != 0;
+        }
     }
 
     /// Pause new admissions and retire every lane's cached live file grants.

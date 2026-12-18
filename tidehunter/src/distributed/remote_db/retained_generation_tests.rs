@@ -555,6 +555,51 @@ pub(super) fn retire_generation_one() -> (Fixture, u64, u64) {
     (fixture, first, second)
 }
 
+#[test]
+fn archived_file_retirement_crash_cut_and_owner_restart() {
+    let (mut fixture, first, second) = retire_generation_one();
+    let root = fixture.temp.path().join("authority");
+    // Open generation 3 with a crash after the archive retirement request was
+    // accepted and before the coordinator acknowledged it. Generation 1 is
+    // unused after relocation, so the trim retires its archived files.
+    let result = RemoteDatabase::open_inner_local_fixture(
+        &root,
+        &fixture.shape,
+        fixture.config.clone(),
+        Some(OpenInterruption::Trim(
+            super::fencing_generations::TrimCrash::AfterArchiveRetireRequest,
+        )),
+    );
+    let error = match result {
+        Ok(_) => panic!("expected the injected archive retirement crash"),
+        Err(error) => error,
+    };
+    assert!(
+        error
+            .message()
+            .contains("injected coordinator crash after archive retire request"),
+        "expected the injected archive retirement crash, got {error}"
+    );
+    // The owner restarts between the retire request and the coordinator's ack:
+    // its restart cleanup clears the retired identity's durable root and
+    // unlinks the file.
+    fixture.stop_owners();
+    fixture.restart_owners().unwrap();
+    // The retry sees no archive state left for the retired file and completes
+    // the trim.
+    let db = Db::open_remote_local_fixture(&root, fixture.shape.clone(), fixture.config.clone())
+        .expect("reopen after owner restart");
+    assert_eq!(epoch(&db), 4, "the reopen is generation 4");
+    read_back(&db, "after owner restart", 0..WRITES + EXTRA);
+    let retained = retained_generations(&db);
+    assert_eq!(
+        retained,
+        vec![second, 4],
+        "generation {first} is trimmed and generation {second} stays retained"
+    );
+    db.wait_for_background_threads_to_finish().unwrap();
+}
+
 fn retained_generations(db: &Db) -> Vec<u64> {
     db.remote_for_test()
         .write_core()

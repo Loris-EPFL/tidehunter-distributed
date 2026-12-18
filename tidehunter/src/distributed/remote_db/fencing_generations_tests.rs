@@ -451,30 +451,22 @@ fn coordinator_crash_cuts_inside_the_trim_transaction() {
             );
             let manifest = harness.manifest();
             let owners = harness.owner_generations();
-            match point {
-                TrimCrash::BeforeCommit => {
-                    assert_eq!(ids(&manifest), vec![1, 2, 3]);
-                    assert_eq!(manifest.trim_pending, None);
-                    assert_eq!(owners, vec![vec![1, 2, 3]; 2]);
-                }
-                TrimCrash::AfterCommit => {
-                    // The exclusion and the pending trim are durable together;
-                    // generation 2 is never planned for default replay again.
-                    assert_eq!(ids(&manifest), vec![1, 3]);
-                    assert_eq!(manifest.trim_pending, Some(2));
-                    assert_eq!(owners, vec![vec![1, 2, 3]; 2]);
-                }
-                TrimCrash::AfterOwnerAcks(1) => {
-                    assert_eq!(manifest.trim_pending, Some(2));
-                    assert_eq!(owners, vec![vec![1, 3], vec![1, 2, 3]]);
-                }
-                TrimCrash::AfterOwnerAcks(_) | TrimCrash::BeforeClear => {
-                    assert_eq!(manifest.trim_pending, Some(2));
-                    assert_eq!(owners, vec![vec![1, 3]; 2]);
-                }
-                TrimCrash::AfterArchiveRetire | TrimCrash::AfterArchiveRetireRequest => {
-                    unreachable!("the archive crash points are covered by their own test")
-                }
+            if point == TrimCrash::BeforeCommit {
+                assert_eq!(ids(&manifest), vec![1, 2, 3]);
+                assert_eq!(manifest.trim_pending, None);
+                assert_eq!(owners, vec![vec![1, 2, 3]; 2]);
+            } else if point == TrimCrash::AfterCommit {
+                // The exclusion and the pending trim are durable together;
+                // generation 2 is never planned for default replay again.
+                assert_eq!(ids(&manifest), vec![1, 3]);
+                assert_eq!(manifest.trim_pending, Some(2));
+                assert_eq!(owners, vec![vec![1, 2, 3]; 2]);
+            } else if point == TrimCrash::AfterOwnerAcks(1) {
+                assert_eq!(manifest.trim_pending, Some(2));
+                assert_eq!(owners, vec![vec![1, 3], vec![1, 2, 3]]);
+            } else {
+                assert_eq!(manifest.trim_pending, Some(2));
+                assert_eq!(owners, vec![vec![1, 3]; 2]);
             }
             assert_recovered(&harness);
         }
