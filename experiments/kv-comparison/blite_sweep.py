@@ -331,6 +331,7 @@ def run_arm(arm, owner_binary, paper_binary, work_root, args):
         finally:
             if "error" not in result:
                 shutil.rmtree(work, ignore_errors=True)
+    result["controller_growth"] = _controller_growth(result)
     return result
 
 
