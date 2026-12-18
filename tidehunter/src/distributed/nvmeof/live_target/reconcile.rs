@@ -257,7 +257,7 @@ impl LiveTargetManager {
 
 /// Directory entries of one configfs (or fixture) directory; an absent
 /// directory has no entries.
-fn configfs_entries(root: &Path) -> io::Result<Vec<fs::DirEntry>> {
+pub(super) fn configfs_entries(root: &Path) -> io::Result<Vec<fs::DirEntry>> {
     match fs::read_dir(root) {
         Ok(entries) => entries.collect(),
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(Vec::new()),
