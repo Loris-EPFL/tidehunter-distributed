@@ -412,8 +412,7 @@ impl ValueReader {
     /// `BYTE_BUDGET`) is load, not failure: the caller parks on admission
     /// progress and retries the same position.
     fn fetch(&self, position: VersionPosition, extra_bytes: usize) -> Result<Bytes, LocalDbError> {
-        let node = self.node(position)?;
-        let address = self.resolve_address(position)?;
+        let (node, address) = self.resolve(position)?;
         let deadline = Instant::now() + self.read_timeout;
         // Held after a lane refusal until lane work is admitted or the read
         // takes another route: new inline admissions on this owner are refused
@@ -493,8 +492,8 @@ impl ValueReader {
             }
             self.misses.fetch_add(1, Ordering::Relaxed);
             remote[slot] = Some(*position);
-            let address = self.resolve_address(*position)?;
-            groups[self.node(*position)?].push((slot, address));
+            let (node, address) = self.resolve(*position)?;
+            groups[node].push((slot, address));
         }
         let mut batch = ReadBatch::new(
             &self.lanes,
@@ -573,8 +572,8 @@ impl ValueReader {
             Self::check_position(*position)?;
             // No hit or miss is counted here: the identity cache is not part of
             // this read, and the scalar reduced read counts neither.
-            let address = self.resolve_address(*position)?;
-            groups[self.node(*position)?].push((slot, address));
+            let (node, address) = self.resolve(*position)?;
+            groups[node].push((slot, address));
         }
         let mut batch = ReadBatch::new(
             &self.lanes,
@@ -684,21 +683,28 @@ impl ValueReader {
         outcomes
     }
 
-    fn node(&self, position: VersionPosition) -> Result<usize, LocalDbError> {
-        self.locations
-            .owner_slot(position.location_id())
-            .ok_or_else(|| {
-                LocalDbError::new(format!(
-                    "position names location {} outside the {} entry table",
-                    position.location_id(),
-                    self.locations.len()
-                ))
-            })
-    }
-
-    /// Resolves a position to its full owner address with one array load.
-    fn resolve_address(&self, position: VersionPosition) -> Result<PhysicalValueAddress, LocalDbError> {
-        position.resolve_address(&self.locations)
+    /// Resolves a position to its owner lane and full owner address with one
+    /// array load of the frozen location table.
+    fn resolve(
+        &self,
+        position: VersionPosition,
+    ) -> Result<(usize, PhysicalValueAddress), LocalDbError> {
+        let entry = self.locations.resolve(position.location_id()).ok_or_else(|| {
+            LocalDbError::new(format!(
+                "position names location {} outside the {} entry table",
+                position.location_id(),
+                self.locations.len()
+            ))
+        })?;
+        Ok((
+            entry.owner_slot as usize,
+            PhysicalValueAddress {
+                partition: entry.partition,
+                segment_generation: entry.generation,
+                offset: position.offset(),
+                len: position.len(),
+            },
+        ))
     }
 
     /// Rekeys a cached value from the old indexed address to a relocated copy's

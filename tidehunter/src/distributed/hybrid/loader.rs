@@ -730,14 +730,7 @@ impl HybridLoader {
             &tag,
             <VersionPosition as IndexPosition>::LENGTH,
         )?;
-        if whole_frame {
-            self.index_wal
-                .whole_frame_reader_at(position, prefix + BLOB_TAG_LEN)
-        } else {
-            self.index_wal
-                .random_reader_at(position, prefix + BLOB_TAG_LEN)
-        }
-        .map_err(|error| index_wal_error("random reader", error))
+        Ok(head.skip(BLOB_TAG_LEN))
     }
 }
 

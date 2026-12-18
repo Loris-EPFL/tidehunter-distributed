@@ -970,11 +970,11 @@ impl PartitionLog {
         if !config.fragment_bytes.is_multiple_of(4096)
             || !config.wal_file_bytes.is_multiple_of(4096)
             || config.wal_file_bytes > i64::MAX as u64
-            || config.wal_file_bytes > MAX_STREAM_END
+            || config.wal_file_bytes >= MAX_STREAM_END
             || config
                 .wal_file_bytes
                 .checked_mul(super::nvmeof::MAX_CURRENT_FILES_PER_OWNER)
-                .is_none_or(|end| end > MAX_STREAM_END)
+                .is_none_or(|end| end >= MAX_STREAM_END)
             || max_frame >= (1 << 30)
             || max_frame as u64 > config.fragment_bytes
         {
@@ -1630,7 +1630,8 @@ impl PartitionLog {
         if len >= 1 << 30 || !start.is_multiple_of(4096) || !len.is_multiple_of(4096) {
             return Err(StorageError::Invalid("invalid live extent geometry"));
         }
-        let end = start.checked_add(len).ok_or(StorageError::Capacity)?;
+        check_stream_end(start, len)?;
+        let end = start + len;
         let file = crate::wal::position::WalFileId::from_u64(start / config.wal_file_bytes);
         if file.as_u64() >= super::nvmeof::MAX_CURRENT_FILES_PER_OWNER {
             return Err(Self::current_file_cap_exhausted(config, file.as_u64()));

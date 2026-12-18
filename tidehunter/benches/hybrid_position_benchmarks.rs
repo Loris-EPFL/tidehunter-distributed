@@ -1,6 +1,7 @@
 // Micro-benchmarks comparing the V4 (48-byte) and V5 (28-byte) hybrid index
-// positions on the four paths the parity design gates: lookup, insert, flush
-// serialize and read resolve.
+// positions on every path the parity design gates: lookup, insert, flush
+// serialize, read resolve, relocation copy/rekey, replay flat build/decode and
+// read-cache hit/miss.
 //
 // Run with:
 //   cargo bench --features test-utils,experimental-distributed \
@@ -9,8 +10,9 @@
 use bytes::{Buf, BufMut, BytesMut};
 use criterion::{BenchmarkId, Criterion, Throughput, black_box, criterion_group, criterion_main};
 use std::cmp::Ordering;
+use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
-use tidehunter::distributed::types::{BatchVersion, PhysicalValueAddress};
+use tidehunter::distributed::types::{BatchVersion, MutationVersion, PhysicalValueAddress};
 use tidehunter::key_shape::{KeyShape, KeySpaceDesc, KeyType};
 use tidehunter::minibytes::Bytes;
 use tidehunter::test_utils::{
@@ -216,7 +218,7 @@ fn v4_position(i: usize) -> V4Position {
         operation_index: 0,
         payload_crc: i as u32,
         address: PhysicalValueAddress {
-            partition: 0,
+            partition: (i % 1024) as u32,
             segment_generation: 1,
             offset: (i as u64) * 64,
             len: 64,
@@ -331,6 +333,14 @@ fn bench_read_resolve(c: &mut Criterion) {
         .collect();
     let partitions: Vec<u32> = (0..1024).collect();
     let locations = LocationTable::from_stored(&stored, &partitions).expect("location table");
+    // V4 resolved the owner lane through a partition HashMap; V5 resolves the
+    // location ID with one array load. Compare the same work: one lookup plus
+    // the offset read.
+    let partition_slots: HashMap<u32, usize> = partitions
+        .iter()
+        .enumerate()
+        .map(|(slot, partition)| (*partition, slot))
+        .collect();
     let v4: Vec<V4Position> = (0..LOOKUP_KEYS).map(v4_position).collect();
     let v5: Vec<VersionPosition> = (0..LOOKUP_KEYS).map(v5_position).collect();
     group.throughput(Throughput::Elements(LOOKUP_KEYS as u64));
@@ -338,7 +348,11 @@ fn bench_read_resolve(c: &mut Criterion) {
         b.iter(|| {
             let mut acc = 0u64;
             for position in &v4 {
-                acc += position.address.offset;
+                let slot = partition_slots
+                    .get(&position.address.partition)
+                    .copied()
+                    .unwrap_or(0);
+                acc += position.address.offset + slot as u64;
             }
             black_box(acc)
         });
@@ -347,10 +361,239 @@ fn bench_read_resolve(c: &mut Criterion) {
         b.iter(|| {
             let mut acc = 0u64;
             for position in &v5 {
-                acc += position
-                    .resolve_address(&locations)
-                    .expect("resolves")
-                    .offset;
+                let entry = locations
+                    .resolve(position.location_id())
+                    .expect("resolves");
+                acc += position.offset() + entry.owner_slot as u64;
+            }
+            black_box(acc)
+        });
+    });
+    group.finish();
+}
+
+fn bench_relocation(c: &mut Criterion) {
+    let mut group = c.benchmark_group("hybrid_relocation");
+    let v4: Vec<V4Position> = (0..LOOKUP_KEYS).map(v4_position).collect();
+    let v5: Vec<VersionPosition> = (0..LOOKUP_KEYS).map(v5_position).collect();
+    let value = Bytes::from(vec![0u8; 64]);
+    let mut v4_cache: HashMap<MutationVersion, Bytes> = HashMap::new();
+    let mut v5_cache: HashMap<CacheAddress, Bytes> = HashMap::new();
+    for position in &v4 {
+        v4_cache.insert(
+            MutationVersion {
+                batch: position.batch,
+                operation_index: position.operation_index,
+            },
+            value.clone(),
+        );
+    }
+    for position in &v5 {
+        v5_cache.insert(CacheAddress::from(*position), value.clone());
+    }
+    group.throughput(Throughput::Elements(LOOKUP_KEYS as u64));
+    group.bench_function(BenchmarkId::new("v4_48b", LOOKUP_KEYS), |b| {
+        b.iter_batched(
+            || v4_cache.clone(),
+            |mut cache| {
+                let mut acc = 0usize;
+                for (i, old) in v4.iter().enumerate() {
+                    let new = V4Position {
+                        address: PhysicalValueAddress {
+                            partition: (i % 1024) as u32,
+                            segment_generation: 2,
+                            offset: (i as u64) * 64 + 4096,
+                            len: 64,
+                        },
+                        ..*old
+                    };
+                    let same = V4Position::tagged_same_physical(
+                        old.tag(IndexEntryKind::Clean),
+                        new.tag(IndexEntryKind::Clean),
+                    );
+                    let hit = cache
+                        .get(&MutationVersion {
+                            batch: old.batch,
+                            operation_index: old.operation_index,
+                        })
+                        .is_some();
+                    acc += usize::from(same) + usize::from(hit);
+                }
+                black_box(acc)
+            },
+            criterion::BatchSize::SmallInput,
+        );
+    });
+    group.bench_function(BenchmarkId::new("v5_28b", LOOKUP_KEYS), |b| {
+        b.iter_batched(
+            || v5_cache.clone(),
+            |mut cache| {
+                let mut acc = 0usize;
+                for (i, old) in v5.iter().enumerate() {
+                    let new = VersionPosition::from_parts(
+                        old.batch(),
+                        (i % 1024) as u32,
+                        (i as u64) * 64 + 4096,
+                        64,
+                        old.operation_index(),
+                        old.payload_crc(),
+                    )
+                    .expect("valid relocated position");
+                    let same = <VersionPosition as IndexPosition>::tagged_same_physical(
+                        old.tag(IndexEntryKind::Clean),
+                        new.tag(IndexEntryKind::Clean),
+                    );
+                    let old_address = CacheAddress::from(*old);
+                    let new_address = CacheAddress::from(new);
+                    let hit = cache.get(&old_address).is_some();
+                    if let Some(value) = cache.remove(&old_address) {
+                        cache.insert(new_address, value);
+                    }
+                    acc += usize::from(same) + usize::from(hit);
+                }
+                black_box(acc)
+            },
+            criterion::BatchSize::SmallInput,
+        );
+    });
+    group.finish();
+}
+
+fn bench_replay_flat(c: &mut Criterion) {
+    let mut group = c.benchmark_group("hybrid_replay_flat");
+    let v4: Vec<V4Position> = (0..N).map(v4_position).collect();
+    let v5: Vec<VersionPosition> = (0..N).map(v5_position).collect();
+    group.throughput(Throughput::Elements(N as u64));
+    group.bench_function(BenchmarkId::new("build_v4_48b", N), |b| {
+        b.iter(|| {
+            let mut buf = BytesMut::with_capacity(N * 48);
+            for position in &v4 {
+                position.write_flat(0, &mut buf);
+            }
+            black_box(buf)
+        });
+    });
+    group.bench_function(BenchmarkId::new("build_v5_28b", N), |b| {
+        b.iter(|| {
+            let mut buf = BytesMut::with_capacity(N * 28);
+            for position in &v5 {
+                position.write_flat(0, &mut buf);
+            }
+            black_box(buf)
+        });
+    });
+    let mut v4_rows = BytesMut::with_capacity(N * 48);
+    for position in &v4 {
+        position.write_flat(0, &mut v4_rows);
+    }
+    let v4_rows = v4_rows.freeze();
+    let mut v5_rows = BytesMut::with_capacity(N * 28);
+    for position in &v5 {
+        position.write_flat(0, &mut v5_rows);
+    }
+    let v5_rows = v5_rows.freeze();
+    group.bench_function(BenchmarkId::new("decode_v4_48b", N), |b| {
+        b.iter(|| {
+            let mut row = &v4_rows[..];
+            let mut acc = 0u64;
+            for _ in 0..N {
+                let (position, _) = V4Position::read_flat(&mut row);
+                acc += position.address.offset;
+            }
+            black_box(acc)
+        });
+    });
+    group.bench_function(BenchmarkId::new("decode_v5_28b", N), |b| {
+        b.iter(|| {
+            let mut row = &v5_rows[..];
+            let mut acc = 0u64;
+            for _ in 0..N {
+                let (position, _) = VersionPosition::read_flat(&mut row);
+                acc += position.offset();
+            }
+            black_box(acc)
+        });
+    });
+    group.finish();
+}
+
+fn bench_read_cache(c: &mut Criterion) {
+    let mut group = c.benchmark_group("hybrid_read_cache");
+    let v4: Vec<V4Position> = (0..LOOKUP_KEYS).map(v4_position).collect();
+    let v5: Vec<VersionPosition> = (0..LOOKUP_KEYS).map(v5_position).collect();
+    let value = Bytes::from(vec![0u8; 64]);
+    let mut v4_cache: HashMap<MutationVersion, Bytes> = HashMap::new();
+    let mut v5_cache: HashMap<CacheAddress, Bytes> = HashMap::new();
+    for position in &v4 {
+        v4_cache.insert(
+            MutationVersion {
+                batch: position.batch,
+                operation_index: position.operation_index,
+            },
+            value.clone(),
+        );
+    }
+    for position in &v5 {
+        v5_cache.insert(CacheAddress::from(*position), value.clone());
+    }
+    let v4_miss = MutationVersion {
+        batch: BatchVersion {
+            epoch: 99,
+            sequence: 99,
+        },
+        operation_index: 0,
+    };
+    let v5_miss = CacheAddress::from(
+        VersionPosition::from_parts(
+            BatchVersion {
+                epoch: 99,
+                sequence: 99,
+            },
+            0,
+            0,
+            64,
+            0,
+            0,
+        )
+        .expect("valid miss position"),
+    );
+    group.throughput(Throughput::Elements(LOOKUP_KEYS as u64));
+    group.bench_function(BenchmarkId::new("hit_v4_48b", LOOKUP_KEYS), |b| {
+        b.iter(|| {
+            let mut acc = 0usize;
+            for position in &v4 {
+                let key = MutationVersion {
+                    batch: position.batch,
+                    operation_index: position.operation_index,
+                };
+                acc += usize::from(v4_cache.get(&key).is_some());
+            }
+            black_box(acc)
+        });
+    });
+    group.bench_function(BenchmarkId::new("hit_v5_28b", LOOKUP_KEYS), |b| {
+        b.iter(|| {
+            let mut acc = 0usize;
+            for position in &v5 {
+                acc += usize::from(v5_cache.get(&CacheAddress::from(*position)).is_some());
+            }
+            black_box(acc)
+        });
+    });
+    group.bench_function(BenchmarkId::new("miss_v4_48b", LOOKUP_KEYS), |b| {
+        b.iter(|| {
+            let mut acc = 0usize;
+            for _ in 0..LOOKUP_KEYS {
+                acc += usize::from(v4_cache.get(&v4_miss).is_some());
+            }
+            black_box(acc)
+        });
+    });
+    group.bench_function(BenchmarkId::new("miss_v5_28b", LOOKUP_KEYS), |b| {
+        b.iter(|| {
+            let mut acc = 0usize;
+            for _ in 0..LOOKUP_KEYS {
+                acc += usize::from(v5_cache.get(&v5_miss).is_some());
             }
             black_box(acc)
         });
@@ -364,6 +607,9 @@ fn bench_hybrid_positions(c: &mut Criterion) {
     bench_insert(c, &ks);
     bench_flush_serialize(c, &ks);
     bench_read_resolve(c);
+    bench_relocation(c);
+    bench_replay_flat(c);
+    bench_read_cache(c);
 }
 
 criterion_group!(benches, bench_hybrid_positions);
