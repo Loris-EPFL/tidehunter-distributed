@@ -303,6 +303,10 @@ struct Operation {
     /// Present for a read or a data write: what a resubmission after `EIO`
     /// needs. A flush has no retry.
     retry: Option<Retry>,
+    /// Test only: the target namespace's unique id, so a test can fail reads
+    /// of one dead controller without keying on the flight id.
+    #[cfg(test)]
+    namespace_test_id: u64,
 }
 
 /// Page size of a page-by-page retry after an `EIO`, for a read or a write.
@@ -481,6 +485,11 @@ pub struct LiveIo {
     held_ids: Vec<u64>,
     #[cfg(test)]
     completion_results: Vec<(u64, i32)>,
+    /// Namespace test ids whose reads fail every completion with EIO.
+    /// Test only: a controller loss is keyed to the dead namespace, not to a
+    /// flight id, so a retry on a fresh controller is not affected.
+    #[cfg(test)]
+    failed_read_namespaces: Vec<u64>,
     #[cfg(test)]
     held_completions: Vec<LiveCompletion>,
     /// Expire the next accepted request at submission time, after its SQEs are
@@ -642,6 +651,8 @@ impl LiveIo {
             held_ids: Vec::new(),
             #[cfg(test)]
             completion_results: Vec::new(),
+            #[cfg(test)]
+            failed_read_namespaces: Vec::new(),
             #[cfg(test)]
             held_completions: Vec::new(),
             #[cfg(test)]
@@ -1639,6 +1650,16 @@ impl LiveIo {
                     return Err(error);
                 }
             };
+            #[cfg(test)]
+            let namespace_test_id = if file_index == 0 {
+                self.namespace.as_ref().map(|ns| ns.test_id)
+            } else {
+                self.attached
+                    .get(file_index - 1)
+                    .and_then(Option::as_ref)
+                    .map(|ns| ns.test_id)
+            }
+            .unwrap_or(0);
             let buffer = if flush {
                 Ok(Buffer {
                     data: Vec::new(),
@@ -1713,6 +1734,8 @@ impl LiveIo {
                         data_sync: matches!(data, Some((_, LiveWriteSync::Data))),
                         paged: None,
                     }),
+                    #[cfg(test)]
+                    namespace_test_id,
                 },
             ));
         }
@@ -2030,6 +2053,8 @@ impl LiveIo {
                 queued: _,
                 submitted,
                 retry,
+                #[cfg(test)]
+                namespace_test_id,
             } = op;
             let Some(req) = self.requests.get_mut(&request) else {
                 eprintln!("live io: operation names missing request {request}");
@@ -2039,7 +2064,9 @@ impl LiveIo {
                 trace.event_io("live_io_cqe_observed", queue, user_data);
             }
             #[cfg(test)]
-            let result = if let Some((_, failed)) = self
+            let result = if !write && self.failed_read_namespaces.contains(&namespace_test_id) {
+                -libc::EIO
+            } else if let Some((_, failed)) = self
                 .failed_write_requests
                 .iter()
                 .find(|entry| entry.0 == request)
@@ -2183,6 +2210,8 @@ impl LiveIo {
                             queued: Instant::now(),
                             submitted: None,
                             retry: Some(retry),
+                            #[cfg(test)]
+                            namespace_test_id,
                         },
                     );
                     continue;

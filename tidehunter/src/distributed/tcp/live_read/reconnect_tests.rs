@@ -748,32 +748,59 @@ fn one_controller_loss_requeues_every_flight_of_the_request() {
         .expect("the lane client is configured")
         .max_inflight_requests = 8;
     let (a, b) = (lane.a, lane.b);
-    lane.submit(vec![a, b]);
+    // Warm only file 0: the grant caches the subsystem with file 0 attached,
+    // so the next request attaches file 1 lazily and splits into two flights
+    // on the same grant.
+    lane.submit(vec![a]);
     assert!(
         lane.collect(1)[0].result.is_ok(),
-        "the warm read caches one subsystem grant for both files"
+        "the warm read caches the subsystem grant"
     );
     let index = lane
         .cache
         .find_grant(&a)
         .expect("the warm read cached its grant");
-    lane.cache.grants[index].controller_lost = Some(true);
-    let first = lane.cache.next_flight;
-    lane.cache
-        .ring
-        .as_mut()
-        .unwrap()
-        .override_read_eio_exhausted(first);
-    lane.cache
-        .ring
-        .as_mut()
-        .unwrap()
-        .override_read_eio_exhausted(first + 1);
     let (fa, fb) = (
         member_frame(&lane.first, &a),
         member_frame(&lane.second, &b),
     );
+    let first = lane.cache.next_flight;
     lane.submit(vec![a, a, a, b, b, b]);
+    assert_eq!(
+        lane.cache.next_flight - first,
+        2,
+        "the request splits into two flights on the same grant"
+    );
+    lane.cache.grants[index].controller_lost = Some(true);
+    let nqn = lane.cache.grants[index]
+        .lease
+        .as_ref()
+        .expect("the pooled grant holds its lease")
+        .binding()
+        .nqn
+        .clone();
+    let cached = pool
+        .cached_lease(&nqn)
+        .expect("the read cached its controller");
+    cached.force_controller_lost(true);
+    let attempts = pool.connect_attempts();
+    // Key the injected EIO to the dead grant's namespaces, not to flight ids:
+    // every flight of the lost controller fails, and the retry on a fresh
+    // controller does not.
+    let slots: Vec<_> = lane.cache.grants[index]
+        .scope
+        .slots
+        .iter()
+        .flatten()
+        .copied()
+        .collect();
+    for slot in slots {
+        lane.cache
+            .ring
+            .as_mut()
+            .unwrap()
+            .override_read_eio_for_slot(slot);
+    }
     let done = lane.collect(1);
     assert_eq!(
         done[0]
@@ -783,10 +810,21 @@ fn one_controller_loss_requeues_every_flight_of_the_request() {
         &vec![fa.clone(), fa.clone(), fa, fb.clone(), fb.clone(), fb],
         "every member of the request is served once"
     );
+    assert_eq!(
+        lane.cache.ring.as_ref().unwrap().stats().read_eio_exhausted,
+        2,
+        "both lost flights failed with EIO"
+    );
     assert!(
         lane.cache.failed_subsystems.is_empty(),
         "one loss never quarantines the subsystem"
     );
+    assert_eq!(
+        pool.connect_attempts() - attempts,
+        1,
+        "one reconnect serves the whole request"
+    );
+    drop(cached);
     lane.cache.close(&mut lane.client).unwrap();
     lane.client.live_pool = None;
     pool.shutdown(Instant::now() + Duration::from_secs(1))
