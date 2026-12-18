@@ -61,8 +61,8 @@ use super::floor::PublishedFloor;
 use super::range::{Deferred, RangeGate, overflow_error};
 use super::receipts::{ReceiptIndex, ReceiptWindow};
 use super::sequencer::{Resolution, SlotPublication};
-use crate::distributed::nvmeof::live_metrics::{InlineFallback, LiveNvmeCounters};
 use crate::distributed::hybrid::position::CacheAddress;
+use crate::distributed::nvmeof::live_metrics::{InlineFallback, LiveNvmeCounters};
 use crate::distributed::types::{BatchVersion, OwnerPosition, PhysicalValueAddress};
 use arc_swap::ArcSwap;
 use parking_lot::Mutex;
@@ -3474,11 +3474,8 @@ fn warm_published(core: &WriteCore, entry: Published) -> Result<(), LocalDbError
                 };
                 let member_address = OwnerPosition::member_address(address, descriptor)
                     .ok_or_else(|| LocalDbError::new("published member address overflows"))?;
-                let cache_address = CacheAddress::new(
-                    location_id,
-                    member_address.offset,
-                    member_address.len,
-                )?;
+                let cache_address =
+                    CacheAddress::new(location_id, member_address.offset, member_address.len)?;
                 let prepared = core.read_cache.prepare_post_publish(
                     cache_address,
                     identity,

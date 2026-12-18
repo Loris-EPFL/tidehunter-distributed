@@ -951,12 +951,15 @@ impl CacheTable {
         } else {
             let replaceable = (start..start + WAYS).filter_map(|i| {
                 let existing = self.slots[i].as_ref()?;
-                self.can_evict_entry(existing, protected)
-                    .then_some((i, u8::from(existing.protected), existing.benefit))
+                self.can_evict_entry(existing, protected).then_some((
+                    i,
+                    u8::from(existing.protected),
+                    existing.benefit,
+                ))
             });
-            let Some((slot, _, _)) = replaceable.min_by_key(|&(_, protected, benefit)| {
-                (protected, benefit)
-            }) else {
+            let Some((slot, _, _)) =
+                replaceable.min_by_key(|&(_, protected, benefit)| (protected, benefit))
+            else {
                 return false;
             };
             slot
@@ -1124,13 +1127,10 @@ impl ReadCache {
         let key = CacheKey { address, keyspace };
         let shard = self.route(address);
         let table = &self.shards[shard].table;
-        let preparation = CacheTable::prepare_with(
-            self.shard_budget_bytes,
-            key,
-            version,
-            value,
-            |payload| table.lock().preflight(&key, payload),
-        );
+        let preparation =
+            CacheTable::prepare_with(self.shard_budget_bytes, key, version, value, |payload| {
+                table.lock().preflight(&key, payload)
+            });
         ShardedPreparation { shard, preparation }
     }
 
@@ -1150,20 +1150,15 @@ impl ReadCache {
         let key = CacheKey { address, keyspace };
         let shard = self.route(address);
         let table = &self.shards[shard].table;
-        let preparation = CacheTable::prepare_with(
-            self.shard_budget_bytes,
-            key,
-            version,
-            value,
-            |payload| {
+        let preparation =
+            CacheTable::prepare_with(self.shard_budget_bytes, key, version, value, |payload| {
                 let mut table = table.lock();
                 if table.policy.skips_post_publish_warming(keyspace) {
                     None
                 } else {
                     table.preflight(&key, payload)
                 }
-            },
-        );
+            });
         ShardedPreparation { shard, preparation }
     }
 

@@ -9,11 +9,11 @@
 //! work owns a request credit. A flight coalesces callers that want the same
 //! immutable position; no index pin, cut or reference descriptor crosses it.
 use super::*;
-use crate::distributed::types::PhysicalValueAddress;
 use crate::distributed::nvmeof::live_metrics::LiveNvmeCounters;
 use crate::distributed::tcp::live_read::{
     ControlTurn, InlineFlight, InlineHandle, InlineProgressError, LiveReadCache,
 };
+use crate::distributed::types::PhysicalValueAddress;
 use crate::lock_metrics::{self, LockClass};
 use arc_swap::ArcSwapWeak;
 use smallvec::SmallVec;

@@ -292,6 +292,9 @@ impl HybridTable {
     /// above every earlier-generation batch (A17). The first snapshot therefore
     /// advances once to cover the replayed suffix, or is a no-op when nothing
     /// was replayed.
+    // The open parameters are independent configuration and recovery bindings;
+    // bundling them into a one-use struct would not make the call clearer.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn open_with_partitions(
         dir: &Path,
         shape: Arc<KeyShape>,
@@ -318,11 +321,8 @@ impl HybridTable {
         if let Some(region) = &region {
             region.validate_bounds(MAX_REGION_STREAMS, max_region_cells(&shape))?;
         }
-        let locations = region_store.allocate_locations(
-            retained_streams,
-            cuts.epoch(),
-            partitions,
-        )?;
+        let locations =
+            region_store.allocate_locations(retained_streams, cuts.epoch(), partitions)?;
         let region_load_ns =
             u64::try_from(region_load_started.elapsed().as_nanos()).unwrap_or(u64::MAX);
         let empty;

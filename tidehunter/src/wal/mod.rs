@@ -1700,9 +1700,7 @@ impl WalRandomRead {
             WalRandomRead::Mapped(bytes) => WalRandomRead::Mapped(bytes.slice(offset..)),
             WalRandomRead::Cached(bytes) => WalRandomRead::Cached(bytes.slice(offset..)),
             WalRandomRead::File(range) => WalRandomRead::File(range.skip(offset)),
-            WalRandomRead::CachedFill(fill) => {
-                WalRandomRead::Mapped(fill.read(offset..fill.len()))
-            }
+            WalRandomRead::CachedFill(fill) => WalRandomRead::Mapped(fill.read(offset..fill.len())),
         }
     }
 }

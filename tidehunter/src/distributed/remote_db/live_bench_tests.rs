@@ -4,9 +4,9 @@ use super::*;
 use crate::distributed::codec::BatchLimits;
 use crate::distributed::durability::DurabilityTier;
 use crate::distributed::group::GroupLimits;
-use crate::distributed::hybrid::position::VersionPosition;
 use crate::distributed::nvmeof::live_metrics::{LiveNvmeCounts, LiveNvmeMetrics};
 use crate::distributed::tcp::{LeasedSync, LiveClientConfig, OwnerHost, StorageNode, Transport};
+use crate::distributed::types::PhysicalValueAddress;
 use crate::key_shape::KeyType;
 use serde_json::{Value, json};
 use std::fs;
@@ -626,7 +626,7 @@ fn value_delta(after: &Value, before: &Value) -> Value {
 fn configure_reads(
     db: &ConcurrentRemoteDatabase,
     fixture: &Fixture,
-    reference: VersionPosition,
+    reference: PhysicalValueAddress,
     inline_reads: bool,
 ) {
     // Release every cached live grant and owner pin, as the removed rebuild's
@@ -670,7 +670,9 @@ fn leased_settled_dataset_matches_inline_and_worker_lanes_in_both_tiers() {
             .table
             .get(KeySpace(0), &key(0), newest_cut())
             .unwrap()
-            .expect("the written key is indexed");
+            .expect("the written key is indexed")
+            .resolve_address(db.write_core().table.locations())
+            .expect("the written position resolves");
         for inline_reads in [true, false] {
             configure_reads(&db, &fixture, reference, inline_reads);
             db.set_read_profile_limit(32);
@@ -741,7 +743,9 @@ fn run_reads(base: &Path, output: &Path, arms: &[String], repetitions: &[usize])
         .table
         .get(KeySpace(0), &key(0), newest_cut())
         .unwrap()
-        .expect("the written key is indexed");
+        .expect("the written key is indexed")
+        .resolve_address(db.write_core().table.locations())
+        .expect("the written position resolves");
     configure_reads(&db, &fixture, reference, true);
     let keys: Vec<_> = (0..4096).map(key).collect();
     let batch_keys: Vec<_> = (4096..4128).map(key).collect();

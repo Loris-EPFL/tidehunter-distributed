@@ -16,8 +16,8 @@ use tidehunter::distributed::types::{BatchVersion, MutationVersion, PhysicalValu
 use tidehunter::key_shape::{KeyShape, KeySpaceDesc, KeyType};
 use tidehunter::minibytes::Bytes;
 use tidehunter::test_utils::{
-    IndexCut, IndexEntryKind, IndexFormat, IndexPosition, IndexTable, LocationTable, ReadCache,
-    StreamLocation, VersionPosition,
+    CacheAddress, IndexCut, IndexEntryKind, IndexFormat, IndexPosition, IndexTable, LocationTable,
+    ReadCache, StreamLocation, VersionPosition,
 };
 
 const N: usize = 100_000;
@@ -92,7 +92,11 @@ impl Hash for V4Position {
 
 impl TaggedV4Position {
     const fn key(self) -> (BatchVersion, u32, IndexEntryKind) {
-        (self.position.batch, self.position.operation_index, self.kind)
+        (
+            self.position.batch,
+            self.position.operation_index,
+            self.kind,
+        )
     }
 }
 impl PartialEq for TaggedV4Position {
@@ -253,7 +257,9 @@ fn build_table<P: IndexPosition>(ks: &KeySpaceDesc, make: impl Fn(usize) -> P) -
 
 fn bench_lookup(c: &mut Criterion, ks: &KeySpaceDesc) {
     let mut group = c.benchmark_group("hybrid_lookup");
-    let keys: Vec<Bytes> = (0..LOOKUP_KEYS).map(|i| make_key(i * (N / LOOKUP_KEYS))).collect();
+    let keys: Vec<Bytes> = (0..LOOKUP_KEYS)
+        .map(|i| make_key(i * (N / LOOKUP_KEYS)))
+        .collect();
     let v4 = build_table(ks, v4_position);
     let v5 = build_table(ks, v5_position);
     group.throughput(Throughput::Elements(LOOKUP_KEYS as u64));
@@ -278,7 +284,7 @@ fn bench_lookup(c: &mut Criterion, ks: &KeySpaceDesc) {
     group.finish();
 }
 
-fn bench_insert(c: &mut Criterion, ks: &KeySpaceDesc) {
+fn bench_insert(c: &mut Criterion, _ks: &KeySpaceDesc) {
     let mut group = c.benchmark_group("hybrid_insert");
     let keys: Vec<Bytes> = (0..N).map(make_key).collect();
     group.throughput(Throughput::Elements(N as u64));
@@ -361,9 +367,7 @@ fn bench_read_resolve(c: &mut Criterion) {
         b.iter(|| {
             let mut acc = 0u64;
             for position in &v5 {
-                let entry = locations
-                    .resolve(position.location_id())
-                    .expect("resolves");
+                let entry = locations.resolve(position.location_id()).expect("resolves");
                 acc += position.offset() + entry.owner_slot as u64;
             }
             black_box(acc)
@@ -439,11 +443,7 @@ fn bench_relocation(c: &mut Criterion) {
             let mut acc = 0usize;
             for (i, old) in v5.iter().enumerate() {
                 let new = old
-                    .repointed_to(
-                        relocated_location_ids[i],
-                        (i as u64) * 64 + 4096,
-                        64,
-                    )
+                    .repointed_to(relocated_location_ids[i], (i as u64) * 64 + 4096, 64)
                     .expect("valid relocated position");
                 let same = <VersionPosition as IndexPosition>::tagged_same_physical(
                     old.tag(IndexEntryKind::Clean),
@@ -465,11 +465,7 @@ fn bench_relocation(c: &mut Criterion) {
                 let mut acc = 0usize;
                 for (i, old) in v5.iter().enumerate() {
                     let new = old
-                        .repointed_to(
-                            relocated_location_ids[i],
-                            (i as u64) * 64 + 4096,
-                            64,
-                        )
+                        .repointed_to(relocated_location_ids[i], (i as u64) * 64 + 4096, 64)
                         .expect("valid relocated position");
                     let same = <VersionPosition as IndexPosition>::tagged_same_physical(
                         old.tag(IndexEntryKind::Clean),
@@ -611,7 +607,7 @@ fn bench_read_cache(c: &mut Criterion) {
                     },
                     0,
                 );
-                acc += usize::from(v4_cache.get(&key).is_some());
+                acc += usize::from(v4_cache.contains_key(&key));
             }
             black_box(acc)
         });
@@ -620,11 +616,7 @@ fn bench_read_cache(c: &mut Criterion) {
         b.iter(|| {
             let mut acc = 0usize;
             for position in &v5 {
-                acc += usize::from(
-                    v5_cache
-                        .get(CacheAddress::from(*position), 0)
-                        .is_some(),
-                );
+                acc += usize::from(v5_cache.get(CacheAddress::from(*position), 0).is_some());
             }
             black_box(acc)
         });
@@ -633,7 +625,7 @@ fn bench_read_cache(c: &mut Criterion) {
         b.iter(|| {
             let mut acc = 0usize;
             for _ in 0..LOOKUP_KEYS {
-                acc += usize::from(v4_cache.get(&v4_miss).is_some());
+                acc += usize::from(v4_cache.contains_key(&v4_miss));
             }
             black_box(acc)
         });

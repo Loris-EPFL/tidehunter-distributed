@@ -382,12 +382,12 @@ fn a_reduced_multi_get_across_a_page_boundary_keeps_every_slot() {
             positions_of(table, ks, page, cut)
                 .into_iter()
                 .map(|position| {
-            table
-                .locations()
-                .resolve(position.location_id())
-                .expect("the position names a location")
-                .partition
-        })
+                    table
+                        .locations()
+                        .resolve(position.location_id())
+                        .expect("the position names a location")
+                        .partition
+                })
                 .collect::<BTreeSet<_>>()
                 .len()
         })

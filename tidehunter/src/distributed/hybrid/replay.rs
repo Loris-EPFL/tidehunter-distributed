@@ -761,6 +761,9 @@ impl<P: OwnerPages, K: FnMut(BatchVersion) -> bool> HybridReplaySource<P, K> {
     /// `region_cut` is the cut of the loaded control region, below which no
     /// batch reaches the index; `page_limit` bounds retained batches;
     /// `fragment_bytes` is the fallback floor of a start off the frame grid.
+    // The replay inputs are independent bindings; bundling them into a one-use
+    // struct would not make the constructor clearer.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn new(
         pages: P,
         keep: K,

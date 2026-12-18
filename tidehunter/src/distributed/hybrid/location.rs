@@ -45,6 +45,7 @@ pub struct LocationEntry {
 
 /// Immutable location table shared by the index, the read path and relocation.
 #[doc(hidden)]
+#[derive(Debug)]
 pub struct LocationTable {
     entries: Vec<LocationEntry>,
     reverse: HashMap<(u32, u64), u32>,
@@ -63,10 +64,6 @@ impl LocationTable {
 
     pub fn len(&self) -> usize {
         self.entries.len()
-    }
-
-    pub(crate) fn is_empty(&self) -> bool {
-        self.entries.is_empty()
     }
 
     /// One array load: the stream a location ID names.
@@ -100,6 +97,7 @@ impl LocationTable {
 
 /// Append-only builder used at open to add the retained manifest streams and
 /// the serving generation to the stored table.
+#[derive(Debug)]
 pub(crate) struct LocationTableBuilder {
     stored: Vec<StreamLocation>,
     reverse: HashMap<(u32, u64), u32>,
@@ -115,8 +113,8 @@ impl LocationTableBuilder {
         }
         let mut reverse = HashMap::with_capacity(stored.len());
         for (index, location) in stored.iter().enumerate() {
-            let id = u32::try_from(index)
-                .map_err(|_| LocalDbError::new("location id exceeds u32"))?;
+            let id =
+                u32::try_from(index).map_err(|_| LocalDbError::new("location id exceeds u32"))?;
             if reverse
                 .insert((location.partition, location.generation), id)
                 .is_some()

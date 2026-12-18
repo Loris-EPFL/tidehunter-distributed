@@ -103,6 +103,7 @@ impl Differential {
             &config(cached),
             cuts.clone(),
             metrics.clone(),
+            &[0],
         )
         .expect("open table");
         Self {
@@ -122,6 +123,7 @@ impl Differential {
             &config,
             self.cuts.clone(),
             self.metrics.clone(),
+            &[0],
         )
         .expect("reopen table");
     }
@@ -300,7 +302,7 @@ fn cached_and_uncached_hybrids_read_the_same_across_flush_promotion_relocation_a
                 (
                     key.clone(),
                     found,
-                    position(found.batch.sequence, found.address.offset + 1_000_000),
+                    position(found.batch().sequence, found.offset() + 1_000_000),
                 )
             })
             .collect();
@@ -330,7 +332,7 @@ fn cached_and_uncached_hybrids_read_the_same_across_flush_promotion_relocation_a
         // The re-pointed position is built through the same fixture helper as
         // the original, so the shift applies to the member frame address.
         assert_eq!(
-            found.address.offset,
+            found.offset(),
             member_offset(member_offset(offset(READ_CELL, 0)) + 1_000_000),
             "the read must follow the repointed address"
         );

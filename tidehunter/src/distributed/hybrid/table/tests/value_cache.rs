@@ -79,6 +79,7 @@ impl Cached {
             &HybridIndexConfig::default(),
             cuts.clone(),
             metrics.clone(),
+            &[0],
         )
         .expect("a keyspace with a value cache opens");
         Self {
@@ -153,7 +154,9 @@ impl Cached {
             Some(ResolvedValue::Position(found)) => {
                 panic!(
                     "key {key} at {cut:?} was not resident; the index named {}:{} member {}",
-                    found.batch.epoch, found.batch.sequence, found.operation_index,
+                    found.batch().epoch,
+                    found.batch().sequence,
+                    found.operation_index(),
                 )
             }
             None => None,
@@ -176,7 +179,9 @@ impl Cached {
             Some(ResolvedValue::Resident { value, .. }) => Some(value),
             Some(ResolvedValue::Position(found)) => panic!(
                 "key {key} was not resident; the index named {}:{} member {}",
-                found.batch.epoch, found.batch.sequence, found.operation_index,
+                found.batch().epoch,
+                found.batch().sequence,
+                found.operation_index(),
             ),
             None => None,
         }
@@ -233,7 +238,7 @@ fn a_cut_below_an_overwrite_never_serves_the_newer_resident_value() {
     fixture.table.advance_applied(version(5));
     assert_eq!(
         fixture.lookup(1, version(3)).map(|found| match found {
-            ResolvedValue::Position(position) => position.batch,
+            ResolvedValue::Position(position) => position.batch(),
             ResolvedValue::Resident { .. } => panic!("a cut below the overwrite is not resident"),
         }),
         Some(version(2)),
@@ -437,7 +442,7 @@ fn an_unloaded_cell_is_read_from_its_owner_not_its_lru() {
     // The cut-checked lookup names the member position the owner read needs.
     match fixture.lookup(1, version(3)) {
         Some(ResolvedValue::Position(found)) => assert_eq!(
-            found.batch,
+            found.batch(),
             version(2),
             "the cut resolves the member the put wrote",
         ),
@@ -524,7 +529,7 @@ fn a_concurrent_overwrite_never_lets_a_later_read_return_the_old_value() {
                     .try_into()
                     .expect("the fixture publishes eight-byte values"),
             ),
-            Some(ResolvedValue::Position(position)) => position.batch.sequence,
+            Some(ResolvedValue::Position(position)) => position.batch().sequence,
             None => panic!("the key is present at every cut this test samples"),
         }
     }
@@ -610,7 +615,8 @@ fn an_unrelated_batch_insert_does_not_hide_a_newer_resident_value() {
         Some(ResolvedValue::Resident { value, .. }) => Some(value),
         Some(ResolvedValue::Position(found)) => panic!(
             "key {key} was not resident; the index named {}:{}",
-            found.batch.epoch, found.batch.sequence
+            found.batch().epoch,
+            found.batch().sequence
         ),
         None => None,
     };
@@ -683,7 +689,8 @@ fn an_unrelated_batch_insert_does_not_hide_a_newer_resident_value() {
         }
         Some(ResolvedValue::Position(found)) => panic!(
             "key 9 was not resident; the index named {}:{}",
-            found.batch.epoch, found.batch.sequence
+            found.batch().epoch,
+            found.batch().sequence
         ),
         None => panic!("the read answered from a cut below the paused batch"),
     }
