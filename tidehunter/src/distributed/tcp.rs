@@ -455,6 +455,9 @@ pub struct TcpError {
     /// absence. The read path retries it without poisoning; a generic
     /// `ConnectionReset` from a control exchange keeps its fatal verdict.
     connect_rejected: bool,
+    /// The owner refused a current-generation file because the per-owner cap
+    /// would be exceeded. The request changed nothing.
+    current_file_cap: bool,
 }
 impl TcpError {
     fn new(message: impl Into<String>) -> Self {
@@ -468,6 +471,7 @@ impl TcpError {
             wait_unavailable: false,
             owner_failed: false,
             connect_rejected: false,
+            current_file_cap: false,
         }
     }
     /// A definitive NVMe fabrics connect rejection with proven controller
@@ -487,6 +491,7 @@ impl TcpError {
             wait_unavailable: self.wait_unavailable,
             owner_failed: self.owner_failed,
             connect_rejected: self.connect_rejected,
+            current_file_cap: self.current_file_cap,
         }
     }
     fn component(error: impl fmt::Display) -> Self {
@@ -496,6 +501,33 @@ impl TcpError {
     /// absence, not every transport `ConnectionReset`.
     pub(crate) fn is_connect_rejected(&self) -> bool {
         self.connect_rejected
+    }
+    /// The owner refused a current-generation file because the per-owner cap
+    /// would be exceeded. The request changed nothing.
+    pub(crate) fn current_file_cap(
+        error: crate::distributed::nvmeof::CurrentFileCapExhausted,
+    ) -> Self {
+        Self {
+            current_file_cap: true,
+            ..Self::with_kind(io::ErrorKind::OutOfMemory, error.to_string())
+        }
+    }
+    /// True when the owner refused a current-generation file at the per-owner
+    /// cap. The request changed nothing.
+    pub(crate) fn is_current_file_cap_exhausted(&self) -> bool {
+        self.current_file_cap
+    }
+    /// Wire class code. Owner-failed and current-file-cap have distinct codes
+    /// so the client restores the typed marker without confusing it with the
+    /// RDMA budget's `OutOfMemory` class.
+    fn wire_code(&self) -> u8 {
+        if self.owner_failed {
+            8
+        } else if self.current_file_cap {
+            10
+        } else {
+            WireError::code_of(self.kind)
+        }
     }
     /// Typed class: local I/O kind, or the remote error code of the owner.
     pub fn kind(&self) -> io::ErrorKind {
@@ -636,8 +668,8 @@ impl fmt::Display for WireError {
 
 /// `Response::Error` body: an explicit `u8` class and the message. Codes:
 /// 0 Other, 1 InvalidInput, 2 InvalidData, 3 PermissionDenied, 4 NotFound,
-/// 5 AlreadyExists, 6 WouldBlock, 7 TimedOut, 8 OwnerFailed, 9 OutOfMemory.
-/// Unknown codes decode as Other.
+/// 5 AlreadyExists, 6 WouldBlock, 7 TimedOut, 8 OwnerFailed, 9 OutOfMemory,
+/// 10 CurrentFileCapExhausted. Unknown codes decode as Other.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub(crate) struct WireError {
     pub code: u8,
@@ -681,7 +713,7 @@ impl WireError {
             5 => io::ErrorKind::AlreadyExists,
             6 => io::ErrorKind::WouldBlock,
             7 => io::ErrorKind::TimedOut,
-            9 => io::ErrorKind::OutOfMemory,
+            9 | 10 => io::ErrorKind::OutOfMemory,
             // Code 8 (OwnerFailed) carries no distinct `ErrorKind`; the flag
             // on `TcpError` preserves it across the wire.
             _ => io::ErrorKind::Other,
@@ -691,11 +723,7 @@ impl WireError {
 impl From<&TcpError> for WireError {
     fn from(error: &TcpError) -> Self {
         Self {
-            code: if error.owner_failed {
-                8
-            } else {
-                Self::code_of(error.kind)
-            },
+            code: error.wire_code(),
             message: error.message.clone(),
         }
     }
@@ -703,11 +731,7 @@ impl From<&TcpError> for WireError {
 impl From<TcpError> for WireError {
     fn from(error: TcpError) -> Self {
         Self {
-            code: if error.owner_failed {
-                8
-            } else {
-                Self::code_of(error.kind)
-            },
+            code: error.wire_code(),
             message: error.message,
         }
     }
@@ -717,6 +741,7 @@ impl From<WireError> for TcpError {
         Self {
             wait_unavailable: error.message.starts_with(progress_wait::WAIT_UNAVAILABLE),
             owner_failed: error.code == 8,
+            current_file_cap: error.code == 10,
             ..Self::with_kind(error.kind(), error.message)
         }
     }

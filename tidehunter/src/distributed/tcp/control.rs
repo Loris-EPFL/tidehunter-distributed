@@ -2027,11 +2027,14 @@ impl ControlContext {
             );
             drop(inventory);
             drop(lifecycle);
-            if result.is_err() {
-                log.poison_writer();
-                self.poison_readers();
-            } else if matches!(result, Ok((_, true))) {
-                log.live_file_published();
+            match result {
+                Ok((_, true)) => log.live_file_published(),
+                Ok((_, false)) => {}
+                Err(error) if error.is_current_file_cap_exhausted() => {}
+                Err(_) => {
+                    log.poison_writer();
+                    self.poison_readers();
+                }
             }
             return;
         }
@@ -2070,7 +2073,12 @@ impl ControlContext {
                     if matches!(error, StorageError::Unknown(_) | StorageError::Poisoned) {
                         self.poison_readers();
                     }
-                    TcpError::component(error)
+                    match error {
+                        StorageError::CurrentFileCapExhausted(cap) => {
+                            TcpError::current_file_cap(cap)
+                        }
+                        error => TcpError::component(error),
+                    }
                 })?
             }
         };
@@ -2228,6 +2236,24 @@ impl ControlContext {
                     return Err(TcpError::new("next live extent requires close"));
                 }
                 let log = self.inventory.lock().active(epoch)?;
+                // A rollover that would start past the cap is refused before
+                // the adoption is applied, so the request is all or nothing.
+                if lease_next {
+                    let next_file = log
+                        .next_live_grant_file_index()
+                        .map_err(TcpError::component)?;
+                    if next_file >= super::super::nvmeof::MAX_CURRENT_FILES_PER_OWNER {
+                        let config = log.config();
+                        return Err(TcpError::current_file_cap(
+                            super::super::nvmeof::CurrentFileCapExhausted {
+                                database: config.inventory.database,
+                                partition: config.partition,
+                                current_files: next_file,
+                                cap: super::super::nvmeof::MAX_CURRENT_FILES_PER_OWNER,
+                            },
+                        ));
+                    }
+                }
                 let (adoption, profile) = log
                     .adopt_live_extent_witnessed(
                         RequestAuthority { epoch },
@@ -2409,6 +2435,9 @@ impl ControlContext {
                     ) {
                         drop(inventory);
                         drop(lifecycle);
+                        if error.is_current_file_cap_exhausted() {
+                            return Err(error);
+                        }
                         log.poison_writer();
                         self.poison_readers();
                         return Err(TcpError::new(format!(
