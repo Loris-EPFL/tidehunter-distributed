@@ -353,6 +353,31 @@ fn a_resumed_read_route_is_proved_from_its_own_new_route() {
 }
 
 #[test]
+fn churn_after_child_excludes_async_own_creation() {
+    let window = AdoptionWindow {
+        nqns: ["nqn.2026-01.test:sub".to_string()].into(),
+        host_nqns: ["nqn.2026-01.test:p0-host".to_string()].into(),
+        services: ["addr 127.0.0.1:4420".to_string()].into(),
+        instances: ["nvme1".to_string()].into(),
+    };
+    let child = BTreeMap::from([("nqn.2026-01.test:sub".to_string(), (1, 200))]);
+    let log = "\
+[ 100.0] nvme nvme1: new ctrl: NQN \"nqn.2026-01.test:sub\", addr 127.0.0.1:4420, hostnqn: nqn.2026-01.test:p0-host
+[ 101.0] nvmet: Created nvm controller 1 for subsystem nqn.2026-01.test:sub for NQN nqn.2026-01.test:p0-host.
+[ 102.0] nvme nvme1: Removing ctrl: NQN \"nqn.2026-01.test:sub\"";
+    let (churn, removed, created) = split_churn_since(&window, 1, &child, log);
+    assert_eq!(churn, 1, "only the removal is churn");
+    assert_eq!(
+        removed,
+        BTreeSet::from(["nqn.2026-01.test:sub".to_string()])
+    );
+    assert!(
+        created.is_empty(),
+        "the child's own asynchronous creation is not churn"
+    );
+}
+
+#[test]
 fn adoption_classification_accounts_for_archive_retirement_and_new_epoch() {
     let database = [0xab; 16];
     let partition = 0;

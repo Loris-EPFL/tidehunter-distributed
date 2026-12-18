@@ -296,40 +296,60 @@ fn kernel_log_cursor() -> BackendResult<usize> {
     Ok(log.lines().count())
 }
 
-fn controller_churn_since(window: &AdoptionWindow, cursor: usize) -> BackendResult<usize> {
-    let log = kernel_log().ok_or(
-        "kernel log unavailable for the abrupt-adoption proof; run the live qualification as root",
-    )?;
-    Ok(log
-        .lines()
-        .skip(cursor)
-        .filter(|line| window.churn(line).is_some())
-        .count())
-}
-
-/// Per-NQN controller churn after the child exit cursor: NQNs whose controller
-/// was removed, and NQNs whose controller was created, by the child's initiator.
-fn churn_by_nqn_since(
+/// Filter lines after `cursor` into churn removals (all NQNs) and creations
+/// (only NQNs not owned by the child). The child's own controller creation can
+/// settle asynchronously after the child exit cursor; it is not churn.
+fn split_churn_since(
     window: &AdoptionWindow,
     cursor: usize,
-) -> BackendResult<(BTreeSet<String>, BTreeSet<String>)> {
-    let log = kernel_log().ok_or(
-        "kernel log unavailable for the abrupt-adoption proof; run the live qualification as root",
-    )?;
+    child_controllers: &BTreeMap<String, (u64, u64)>,
+    log: &str,
+) -> (usize, BTreeSet<String>, BTreeSet<String>) {
+    let mut churn = 0usize;
     let mut removed = BTreeSet::new();
     let mut created = BTreeSet::new();
     for line in log.lines().skip(cursor) {
         if let Some((nqn, kind)) = window.churn(line) {
             match kind {
                 ChurnKind::Created => {
-                    created.insert(nqn);
+                    if !child_controllers.contains_key(&nqn) {
+                        created.insert(nqn);
+                        churn += 1;
+                    }
                 }
                 ChurnKind::Removed => {
                     removed.insert(nqn);
+                    churn += 1;
                 }
             }
         }
     }
+    (churn, removed, created)
+}
+
+fn controller_churn_since(
+    window: &AdoptionWindow,
+    cursor: usize,
+    child_controllers: &BTreeMap<String, (u64, u64)>,
+) -> BackendResult<usize> {
+    let log = kernel_log().ok_or(
+        "kernel log unavailable for the abrupt-adoption proof; run the live qualification as root",
+    )?;
+    Ok(split_churn_since(window, cursor, child_controllers, &log).0)
+}
+
+/// Per-NQN controller churn after the child exit cursor: NQNs whose controller
+/// was removed, and NQNs whose controller was created, by the child's initiator.
+/// Asynchronous creations of the child's own controllers are not churn.
+fn churn_by_nqn_since(
+    window: &AdoptionWindow,
+    cursor: usize,
+    child_controllers: &BTreeMap<String, (u64, u64)>,
+) -> BackendResult<(BTreeSet<String>, BTreeSet<String>)> {
+    let log = kernel_log().ok_or(
+        "kernel log unavailable for the abrupt-adoption proof; run the live qualification as root",
+    )?;
+    let (_, removed, created) = split_churn_since(window, cursor, child_controllers, &log);
     Ok((removed, created))
 }
 
@@ -1968,7 +1988,7 @@ pub(super) fn run(input_path: &Path, output: &Path) -> BackendResult<()> {
     // is the primary, non-recyclable evidence; the instance/inode comparison
     // below is secondary because both allocators can reuse their values.
     let window = AdoptionWindow::from_child(&child_evidence["end"])?;
-    let churn_after_child = controller_churn_since(&window, cursor)?;
+    let churn_after_child = controller_churn_since(&window, cursor, &child_controllers)?;
     check(
         churn_after_child == 0,
         "controller churn occurred between the child exit and the abrupt reopen",
@@ -1984,7 +2004,7 @@ pub(super) fn run(input_path: &Path, output: &Path) -> BackendResult<()> {
         !recovery_controllers.is_empty(),
         "abrupt reopen observed no controllers",
     )?;
-    let (removed, created) = churn_by_nqn_since(&window, cursor)?;
+    let (removed, created) = churn_by_nqn_since(&window, cursor, &child_controllers)?;
     let attached = attached_controllers()?;
     let database = crash_reopened
         .remote_database_id()

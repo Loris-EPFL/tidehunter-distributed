@@ -2163,22 +2163,48 @@ impl RemoteDatabase {
                     .resource_budget(transport)
                     .map_err(|error| LocalDbError::with_kind(error.kind(), error.to_string()))?;
             }
-            // The owner removes previous-epoch archive subsystems at open even
-            // if a coordinator controller is still attached. Retire only the
-            // previous-epoch archive NQNs and their host controllers now,
-            // before any new archive controller connects, so the old
-            // controllers stop counting against the budget and are never
-            // reused. The current generation's write controller intent stays
-            // adoptable.
+            // The owner removes previous-epoch archive subsystems and the
+            // previous generation's current subsystem at open even if a
+            // coordinator controller is still attached. Retire every host
+            // controller intent of this database and partition whose NQN is
+            // not in the new open's expected set (this epoch's current
+            // generation plus its archive shards), before any new controller
+            // connects, so the old controllers stop counting against the
+            // budget and are never reused. A same-NQN orphan stays adoptable.
             let database = config.storage.database;
-            let partitions = config.storage.partitions.clone();
-            pool.retire_intents_where(|nqn| {
-                partitions.iter().any(|&partition| {
-                    crate::distributed::nvmeof::live_storage::parse_archive_shard_epoch(
-                        nqn, database, partition,
+            let mut expected = std::collections::BTreeSet::new();
+            let mut scope_prefixes = std::collections::BTreeSet::new();
+            for (endpoint, report) in config.endpoints.iter().zip(&reports) {
+                let partition = endpoint.partition;
+                scope_prefixes.insert(format!(
+                    "nqn.2026-01.local.tidehunter:{}",
+                    crate::distributed::tcp::host::identity::subsystem_scope(&database, partition,)
+                ));
+                expected.insert(
+                    crate::distributed::nvmeof::live_storage::wal_export_name(
+                        crate::distributed::nvmeof::live_storage::FILES_PER_SUBSYSTEM,
+                        database,
+                        partition,
+                        epoch,
+                        0,
                     )
-                    .is_some_and(|archive_epoch| archive_epoch < epoch)
-                })
+                    .nqn,
+                );
+                let archive_shards = report
+                    .archive_owner_files
+                    .div_ceil(crate::distributed::nvmeof::live_storage::FILES_PER_SUBSYSTEM);
+                for shard in 0..archive_shards {
+                    expected.insert(crate::distributed::nvmeof::live_storage::archive_shard_nqn(
+                        database,
+                        partition,
+                        epoch,
+                        u32::try_from(shard).unwrap_or(u32::MAX),
+                    ));
+                }
+            }
+            pool.retire_intents_where(|nqn| {
+                scope_prefixes.iter().any(|prefix| nqn.starts_with(prefix))
+                    && !expected.contains(nqn)
             })
             .map_err(|error| LocalDbError::with_kind(error.kind(), error.to_string()))?;
         }
