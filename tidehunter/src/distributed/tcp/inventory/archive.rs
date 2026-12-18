@@ -20,7 +20,7 @@ use std::os::unix::fs::MetadataExt;
 #[derive(Clone)]
 pub(super) struct PendingArchiveRetirement {
     pub(super) victims: Vec<(u64, u64)>,
-    pub(super) durable_root: bool,
+    pub(super) durable_victims: Vec<(u64, u64)>,
 }
 
 #[derive(Clone)]

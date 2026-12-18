@@ -142,7 +142,7 @@ fn archive_retirement_status_pages_and_bounds_by_frame() {
         .expect("the second retired entry fits");
     assert_eq!(next.retired.len(), 1);
     assert_eq!(next.retired[0].file_index, 1);
-    assert_eq!(next.next_retired, Some((1, 1)));
+    assert_eq!(next.next_retired, None);
     let incremental = inventory
         .live_archive_retirement_status(2, false, Some(1), None, 256, 1024)
         .expect("incremental status fits");

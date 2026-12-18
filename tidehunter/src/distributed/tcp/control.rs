@@ -1585,6 +1585,7 @@ fn run(shared: &Shared) {
             | Request::OpenLiveExports { .. }
             | Request::OpenLiveArchive { .. }
             | Request::LiveArchiveMapPage { .. }
+            | Request::LiveArchiveRetirementStatus { .. }
             | Request::ReleaseLiveEpochPin { .. }
             | Request::Status { .. } => true,
             request => is_maintenance_request(request),

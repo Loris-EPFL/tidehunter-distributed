@@ -834,6 +834,8 @@ impl PartitionLog {
                 *self.read_admission.write() = false;
                 return Err(error);
             }
+            #[cfg(test)]
+            self.crash_at(CrashCut::RetireAfterRoot)?;
             let pending = root.cleanup_pending.clone();
             self.state.lock().wal_root = Some(Arc::new(root));
             pending
@@ -851,6 +853,8 @@ impl PartitionLog {
         if self.fail_wal_retire.swap(false, Ordering::AcqRel) {
             return Err(StorageError::Invalid("injected crash before WAL unlink"));
         }
+        #[cfg(test)]
+        self.crash_at(CrashCut::BeforeUnlink)?;
         let mut present = Vec::with_capacity(pending.len());
         for entry in pending {
             if self.check_unlink_target(entry)? {
@@ -863,6 +867,8 @@ impl PartitionLog {
         if present.is_empty() && !pending.is_empty() {
             File::open(&self.path)?.sync_all()?;
         }
+        #[cfg(test)]
+        self.crash_at(CrashCut::AfterDirectorySync)?;
         Ok(())
     }
 
