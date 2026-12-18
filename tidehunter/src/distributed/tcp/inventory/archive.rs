@@ -12,6 +12,7 @@ use crate::distributed::tcp::live_wire::{
     ArchiveShardState, LiveArchiveEntry, LiveArchiveMapPage, LiveArchiveReady, LiveArchiveShard,
 };
 use bincode::Options;
+use std::os::unix::fs::MetadataExt;
 
 #[derive(Clone)]
 pub(super) struct LiveArchiveState {
@@ -67,7 +68,25 @@ impl NodeInventory {
                     }
                     let file_index = offset / file_bytes;
                     match log.live_segment(file_index) {
-                        Ok(segment) => segments.push(segment),
+                        Ok(segment) => {
+                            let metadata =
+                                fs::metadata(&segment.path).map_err(TcpError::component)?;
+                            if metadata.blocks().saturating_mul(512) < segment.bytes {
+                                if let Some(target) = target
+                                    && target
+                                        .sealed_file(&segment.path)
+                                        .map_err(TcpError::component)?
+                                        .is_some()
+                                {
+                                    return Err(TcpError::new(
+                                        "marked sealed WAL file has invalid geometry",
+                                    ));
+                                }
+                                // An unallocated successor file has no live data.
+                                continue;
+                            }
+                            segments.push(segment);
+                        }
                         Err(StorageError::Io(error)) if error.kind() == io::ErrorKind::NotFound => {
                         }
                         // An unallocated successor file is empty or holds only
