@@ -58,45 +58,45 @@ fn protocol_41_request_tags_are_frozen() {
     assert_eq!(
         variants::<Request>(),
         [
-            "RetirementFiles",       // 0
-            "Status",                // 1
-            "Fence",                 // 2
-            "Seal",                  // 3
-            "Stats",                 // 4
-            "StatsDetailed",         // 5
-            "ConnectionProfile",     // 6
-            "OwnerTimelineArm",      // 7
-            "OwnerTimelineFetch",    // 8
-            "CheckpointPosition",    // 9
-            "RetireWalFiles",        // 10
-            "DurableProgress",       // 11
-            "PartitionStats",        // 12
-            "ReleaseLiveEpochPin",   // 13
-            "ResolveLiveRecords",    // 14
-            "LiveTargetStats",       // 15
-            "ShutdownLiveTarget",    // 16
-            "LeaseLiveExtent",       // 17
-            "AdoptLiveExtent",       // 18
-            "OpenLiveExports",       // 19
-            "PreleaseLiveExtent",    // 20
-            "ReplayLiveWal",         // 21
-            "ReadEvidence",          // 22
-            "ProcessResources",      // 23
-            "InventoryPage",         // 24
-            "CheckTrimGeneration",   // 25
-            "TrimGeneration",        // 26
-            "FileInventoryPage",     // 27
-            "RelocationPage",        // 28
-            "ProvisionDatabase",     // 29
-            "DropDatabase",          // 30
-            "RenewCoordinatorLease", // 31
-            "SessionProbe",          // 32
-            "OpenLiveArchive",       // 33
-            "LiveArchiveMapPage",    // 34
-            "RetireArchiveFiles",    // 35
+            "RetirementFiles",             // 0
+            "Status",                      // 1
+            "Fence",                       // 2
+            "Seal",                        // 3
+            "Stats",                       // 4
+            "StatsDetailed",               // 5
+            "ConnectionProfile",           // 6
+            "OwnerTimelineArm",            // 7
+            "OwnerTimelineFetch",          // 8
+            "CheckpointPosition",          // 9
+            "RetireWalFiles",              // 10
+            "DurableProgress",             // 11
+            "PartitionStats",              // 12
+            "ReleaseLiveEpochPin",         // 13
+            "ResolveLiveRecords",          // 14
+            "LiveTargetStats",             // 15
+            "ShutdownLiveTarget",          // 16
+            "LeaseLiveExtent",             // 17
+            "AdoptLiveExtent",             // 18
+            "OpenLiveExports",             // 19
+            "PreleaseLiveExtent",          // 20
+            "ReplayLiveWal",               // 21
+            "ReadEvidence",                // 22
+            "ProcessResources",            // 23
+            "InventoryPage",               // 24
+            "CheckTrimGeneration",         // 25
+            "TrimGeneration",              // 26
+            "FileInventoryPage",           // 27
+            "RelocationPage",              // 28
+            "ProvisionDatabase",           // 29
+            "DropDatabase",                // 30
+            "RenewCoordinatorLease",       // 31
+            "SessionProbe",                // 32
+            "OpenLiveArchive",             // 33
+            "LiveArchiveMapPage",          // 34
+            "RetireArchiveFiles",          // 35
             "LiveArchiveRetirementStatus", // 36
-            "AckArchiveRetirement",  // 37
-            "DeleteArchiveShard",    // 38
+            "AckArchiveRetirement",        // 37
+            "DeleteArchiveShard",          // 38
         ]
     );
 }
@@ -106,42 +106,42 @@ fn protocol_41_response_tags_are_frozen() {
     assert_eq!(
         variants::<Response>(),
         [
-            "CheckpointPosition",  // 0
-            "RetirementFiles",     // 1
-            "Retired",             // 2
-            "Status",              // 3
-            "Sealed",              // 4
-            "Stats",               // 5
-            "Error",               // 6
-            "StatsDetailed",       // 7
-            "ConnectionProfile",   // 8
-            "OwnerTimelineArmed",  // 9
-            "OwnerTimelinePage",   // 10
-            "DurableProgress",     // 11
-            "PartitionStats",      // 12
-            "NvmeofEpochReleased", // 13
-            "LiveRecords",         // 14
-            "LiveRecovery",        // 15
-            "LiveTargetStats",     // 16
-            "LiveLeased",          // 17
-            "LiveAdopted",         // 18
-            "LiveExports",         // 19
-            "ReadEvidence",        // 20
-            "ProcessResources",    // 21
-            "InventoryPage",       // 22
-            "CheckTrimGeneration", // 23
-            "TrimGeneration",      // 24
-            "FileInventoryPage",   // 25
-            "RelocationPage",      // 26
-            "ProvisionDatabase",   // 27
-            "DropDatabase",        // 28
-            "CoordinatorLease",    // 29
-            "LiveArchiveReady",    // 30
-            "LiveArchiveMap",      // 31
-            "RetireArchiveFilesAccepted", // 32
+            "CheckpointPosition",          // 0
+            "RetirementFiles",             // 1
+            "Retired",                     // 2
+            "Status",                      // 3
+            "Sealed",                      // 4
+            "Stats",                       // 5
+            "Error",                       // 6
+            "StatsDetailed",               // 7
+            "ConnectionProfile",           // 8
+            "OwnerTimelineArmed",          // 9
+            "OwnerTimelinePage",           // 10
+            "DurableProgress",             // 11
+            "PartitionStats",              // 12
+            "NvmeofEpochReleased",         // 13
+            "LiveRecords",                 // 14
+            "LiveRecovery",                // 15
+            "LiveTargetStats",             // 16
+            "LiveLeased",                  // 17
+            "LiveAdopted",                 // 18
+            "LiveExports",                 // 19
+            "ReadEvidence",                // 20
+            "ProcessResources",            // 21
+            "InventoryPage",               // 22
+            "CheckTrimGeneration",         // 23
+            "TrimGeneration",              // 24
+            "FileInventoryPage",           // 25
+            "RelocationPage",              // 26
+            "ProvisionDatabase",           // 27
+            "DropDatabase",                // 28
+            "CoordinatorLease",            // 29
+            "LiveArchiveReady",            // 30
+            "LiveArchiveMap",              // 31
+            "RetireArchiveFilesAccepted",  // 32
             "LiveArchiveRetirementStatus", // 33
-            "ArchiveRetirementAcked", // 34
-            "ArchiveShardDeleted", // 35
+            "ArchiveRetirementAcked",      // 34
+            "ArchiveShardDeleted",         // 35
         ]
     );
 }

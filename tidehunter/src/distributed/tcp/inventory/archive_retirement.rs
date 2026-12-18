@@ -92,7 +92,7 @@ impl NodeInventory {
         let archive = inventory
             .live_archive
             .as_mut()
-            .expect("archive snapshot checked above");
+            .ok_or_else(|| TcpError::new("archive snapshot is not open for this epoch"))?;
         let pending_ids: Vec<(u64, u64)> = victims
             .iter()
             .map(|victim| (victim.generation, victim.file_index))
@@ -358,7 +358,7 @@ impl NodeInventory {
             let archive = inventory
                 .live_archive
                 .as_mut()
-                .expect("archive snapshot checked above");
+                .ok_or_else(|| TcpError::new("archive snapshot is not open for this epoch"))?;
             archive.status_revision = archive.status_revision.saturating_add(1);
             let revision = archive.status_revision;
             let nsid = archive
@@ -422,7 +422,7 @@ impl NodeInventory {
         let archive = inventory
             .live_archive
             .as_mut()
-            .expect("archive snapshot checked above");
+            .ok_or_else(|| TcpError::new("archive snapshot is not open for this epoch"))?;
         let remaining: Vec<(u64, u64)> = victims
             .iter()
             .filter(|identity| !removed.contains(identity))
@@ -471,7 +471,7 @@ impl NodeInventory {
         let archive = inventory
             .live_archive
             .as_mut()
-            .expect("archive snapshot checked above");
+            .ok_or_else(|| TcpError::new("archive snapshot is not open for this epoch"))?;
         if let Some(meta) = archive.shards.iter_mut().find(|meta| meta.shard == shard) {
             meta.state = ArchiveShardState::Deleted;
         }
