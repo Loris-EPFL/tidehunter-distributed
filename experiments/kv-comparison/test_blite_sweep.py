@@ -254,10 +254,38 @@ class HostSetupTests(unittest.TestCase):
         self.assertIn("100 MB/s", setup["expected_desktop_limits"]["io_caps"])
         self.assertIn("2000 IOPS", setup["expected_desktop_limits"]["io_caps"])
         self.assertIn("actual_cgroup", setup)
+        self.assertIn("caps_ok", setup)
         self.assertIn("vm_dirty", setup)
         self.assertIn("loop_direct_io", setup)
         self.assertIn("filesystem_stack", setup)
         self.assertIn("lab_image", setup)
+
+    def test_caps_ok_uses_effective_ancestor_limits(self):
+        capped = {
+            "cgroup": "/th.slice/th-lab.slice/docker-x.scope",
+            "values": {"io.max": "", "memory.high": "max", "cpu.weight": "100"},
+            "ancestors": {
+                "th.slice/th-lab.slice": {
+                    "io.max": "7:0 rbps=100000000 wbps=100000000 riops=2000 wiops=2000",
+                    "memory.high": "8589934592",
+                    "cpu.weight": "1",
+                },
+            },
+        }
+        self.assertTrue(sweep._caps_ok(capped))
+        uncapped = {
+            "cgroup": "/th.slice/th-lab.slice/docker-x.scope",
+            "values": {"io.max": "", "memory.high": "max"},
+            "ancestors": {"th.slice/th-lab.slice": {"io.max": "", "memory.high": "max"}},
+        }
+        self.assertFalse(sweep._caps_ok(uncapped))
+        no_bandwidth = {
+            "cgroup": "/x",
+            "values": {"io.max": "7:0 riops=2000 wiops=2000",
+                       "memory.high": "8589934592"},
+            "ancestors": {},
+        }
+        self.assertFalse(sweep._caps_ok(no_bandwidth))
 
     def test_loop_device_is_resolved_from_mounts_and_reads_loop_dio(self):
         mounts = "/dev/loop7 /var/lib/th-reh/ext4 ext4 rw,relatime 0 0\n"

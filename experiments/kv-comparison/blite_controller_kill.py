@@ -171,9 +171,11 @@ def _disconnect_and_wait(selected, timeout):
     """Disconnect the selected controller and wait for its replacement.
 
     Starts `udevadm monitor` before writing `delete_controller`, waits for the
-    selected controller's remove event, then for the first add event whose
-    controller has the same subsystem NQN (the kernel may reuse the name and
-    cntlid). Bounded by `timeout`; no fixed sleeps.
+    selected controller's remove event, then for a controller with the same
+    subsystem NQN to become readable (the kernel may reuse the name and
+    cntlid). A fabrics controller's `subsysnqn` may not be readable at the
+    `add` uevent, so pending controllers are re-read and the sysfs list is
+    re-scanned until the deadline. Bounded by `timeout`; no fixed sleeps.
     """
     name = selected["controller"]
     subsys = selected["subsysnqn"]
@@ -183,6 +185,7 @@ def _disconnect_and_wait(selected, timeout):
         stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
     disappeared = False
     reconnected = None
+    pending = set()
     try:
         # Wait for the monitor header so the remove event is not missed.
         header_deadline = time.monotonic() + 5
@@ -201,28 +204,37 @@ def _disconnect_and_wait(selected, timeout):
         path.write_text("1\n")
         deadline = time.monotonic() + timeout
         while time.monotonic() < deadline:
-            ready, _, _ = select.select(
-                [proc.stdout], [], [], max(0.0, deadline - time.monotonic()))
+            if disappeared:
+                for controller in list(pending):
+                    row = _controller_row(controller)
+                    if row is not None and row["subsysnqn"] == subsys:
+                        reconnected = row
+                        break
+                if reconnected is None:
+                    for row in _controller_rows():
+                        if row["subsysnqn"] == subsys:
+                            reconnected = row
+                            break
+                if reconnected is not None:
+                    break
+            remaining = max(0.0, deadline - time.monotonic())
+            ready, _, _ = select.select([proc.stdout], [], [],
+                                        min(remaining, 0.5))
             if not ready:
-                break
+                continue
             line = proc.stdout.readline()
             if not line:
                 break
-            match = re.search(r"KERNEL\[[^\]]+\]\s+(remove|add)\s+(\S+)", line)
+            match = re.search(
+                r"KERNEL\[[^\]]+\]\s+(remove|add|change)\s+(\S+)", line)
             if not match:
                 continue
             action, devpath = match.group(1), match.group(2)
             controller = Path(devpath).name
             if action == "remove" and controller == name:
                 disappeared = True
-            elif action == "add" and disappeared:
-                # The kernel may reuse the controller name and cntlid after
-                # the old controller is removed; the add event with the same
-                # subsystem NQN is the reconnect.
-                row = _controller_row(controller)
-                if row is not None and row["subsysnqn"] == subsys:
-                    reconnected = row
-                    break
+            elif action in ("add", "change") and disappeared:
+                pending.add(controller)
     finally:
         proc.terminate()
         try:
@@ -230,7 +242,7 @@ def _disconnect_and_wait(selected, timeout):
         except subprocess.TimeoutExpired:
             proc.kill()
             proc.wait(timeout=5)
-    return disappeared, reconnected
+    return disappeared, reconnected, _controller_rows()
 
 
 def run_kill(owner_binary, paper_binary, work_root, args, before_dmesg):
@@ -251,7 +263,7 @@ def run_kill(owner_binary, paper_binary, work_root, args, before_dmesg):
         "small_generations": args.small_generations,
         "callers": args.callers,
         "measurement_seconds": args.measurement_seconds,
-        "read_mode": "exists",
+        "read_mode": "get+exists",
         "disconnect": None,
         "reconnect": None,
         "checks": {},
@@ -286,15 +298,16 @@ def run_kill(owner_binary, paper_binary, work_root, args, before_dmesg):
                 db_label="tidehunter-distributed",
                 owner_count=job.get("owner_count", 0))
         # Start the read workload in a background thread so the controller can
-        # be disconnected while reads are in flight. `exists` mode asserts
-        # that every key in the filled keyspace exists, so a missing key fails
-        # the phase (not only a wrong value). Keep callers <= write_threads so
-        # the asserted range stays inside the filled keyspace.
+        # be disconnected while reads are in flight. The load uses `get` mode
+        # so every hit value-checks the stored bytes; a second `exists` phase
+        # after the kill detects missing keys (exists is an index lookup, so
+        # it does not prove the archive bytes were read). Keep callers <=
+        # write_threads so the exists asserted range stays in the filled
+        # keyspace.
         callers = effective_callers(args.callers, paper["write_threads"])
         result["callers"] = callers
         workload = paper_campaign._parallel_workload("read", callers)
         workload["name"] = f"read-c{callers}"
-        workload["read_mode"] = "exists"
         mixed = paper_campaign._mixed_arguments(paper, workload)
         argv = paper_campaign._client_argv(
             paper_binary, paper, workload, db_path=coordinator,
@@ -343,8 +356,9 @@ def run_kill(owner_binary, paper_binary, work_root, args, before_dmesg):
                 "subsysnqn": subsysnqn,
                 "time": time.monotonic(),
             }
-            disappeared, reconnected = _disconnect_and_wait(
+            disappeared, reconnected, controllers_after = _disconnect_and_wait(
                 selected, args.reconnect_timeout)
+            result["controllers_after"] = controllers_after
             result["reconnect"] = {
                 "disappeared": disappeared,
                 "controller": reconnected,
@@ -367,7 +381,31 @@ def run_kill(owner_binary, paper_binary, work_root, args, before_dmesg):
                 "p99_micros": (phase.get("latency_micros") or {}).get("p99"),
                 "p999_micros": (phase.get("latency_micros") or {}).get("p99.9"),
                 "clean_exit": phase.get("clean_exit"),
+                "owner_hit_ratio": phase.get("owner_hit_ratio"),
+                "device_read_bytes": phase.get("device_read_bytes"),
             }
+        # Post-kill exists phase: a missing key fails the phase.
+        exists_workload = paper_campaign._parallel_workload("read", callers)
+        exists_workload["name"] = f"exists-c{callers}"
+        exists_workload["read_mode"] = "exists"
+        exists_mixed = paper_campaign._mixed_arguments(paper, exists_workload)
+        exists_argv = paper_campaign._client_argv(
+            paper_binary, paper, exists_workload, db_path=coordinator,
+            config_document=config_document, mixed=exists_mixed)
+        try:
+            exists_phase = paper_campaign.run_phase(
+                controller, job, paper, exists_argv,
+                case_dir / "exists" / "client.log", api,
+                deadline=time.monotonic() + max(30, args.phase_timeout - 30),
+                db_label="tidehunter-distributed",
+                owner_count=job.get("owner_count", 0),
+                read_fraction=1.0)
+            result["exists_phase"] = {
+                "ops_per_second": exists_phase.get("ops_per_second"),
+                "clean_exit": exists_phase.get("clean_exit"),
+            }
+        except BaseException as exc:
+            result["exists_error"] = repr(exc)
         logs = list(case_dir.rglob("*.log"))
         result["budget_errors"] = _scan_logs(logs, BUDGET_PATTERNS)
         result["enomem_errors"] = _scan_logs(logs, ENOMEM_PATTERNS)
@@ -385,7 +423,8 @@ def run_kill(owner_binary, paper_binary, work_root, args, before_dmesg):
             "archive_marker_present": bool(selected and selected["archive"]),
             "disappeared": bool(disappeared),
             "reconnected": bool(reconnected is not None),
-            "read_clean": "read_error" not in result,
+            "read_clean": ("read_error" not in result
+                           and "exists_error" not in result),
             "no_budget_error": not result["budget_errors"],
             "no_enomem": not result["enomem_errors"] and not new_counts,
         }
@@ -397,6 +436,7 @@ def run_kill(owner_binary, paper_binary, work_root, args, before_dmesg):
         finally:
             required = required_checks(args.expect_archive)
             failed = ("error" in result or "read_error" in result
+                      or "exists_error" in result
                       or not all(result.get("checks", {}).get(key, False)
                                  for key in required))
             if not failed:
@@ -438,6 +478,10 @@ def main():
         "complete": False,
     }
     try:
+        if not result["host_setup"].get("caps_ok"):
+            raise RuntimeError(
+                "desktop caps not applied: io.max/memory.high missing in "
+                "the process cgroup and its ancestors")
         result.update(run_kill(args.owner.resolve(), args.paper.resolve(),
                                args.work.resolve(), args, before_dmesg))
         if "error" in result:

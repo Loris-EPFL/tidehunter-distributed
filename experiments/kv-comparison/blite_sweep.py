@@ -131,6 +131,30 @@ def _cgroup_limits():
     return {"cgroup": path, "values": values, "ancestors": ancestors}
 
 
+def _caps_ok(limits):
+    """True when the process cgroup or an ancestor has the desktop I/O and memory caps."""
+    if not limits:
+        return False
+    values = limits.get("values", {})
+    ancestors = limits.get("ancestors", {})
+    io_max = values.get("io.max", "")
+    if not io_max:
+        for ancestor in ancestors.values():
+            if ancestor.get("io.max"):
+                io_max = ancestor["io.max"]
+                break
+    if "rbps=" not in io_max or "wbps=" not in io_max:
+        return False
+    memory = values.get("memory.high") or values.get("memory.max")
+    if memory in (None, "max"):
+        for ancestor in ancestors.values():
+            candidate = ancestor.get("memory.high") or ancestor.get("memory.max")
+            if candidate and candidate != "max":
+                memory = candidate
+                break
+    return memory not in (None, "max")
+
+
 def host_setup():
     """Host setup recorded with every desktop result."""
     uname = platform.uname()
@@ -158,6 +182,7 @@ def host_setup():
                            "fstype": fields[2], "options": fields[3]})
     image = Path("/var/lib/th-reh/img/lab-ext4.img")
     image_bytes = image.stat().st_size if image.exists() else None
+    actual_cgroup = _cgroup_limits()
     return {
         "os": f"{uname.system} {uname.release} {uname.version}",
         "kernel": uname.release,
@@ -171,7 +196,8 @@ def host_setup():
             "bytes": image_bytes,
             "gib": (image_bytes // (1024 ** 3)) if image_bytes else None,
         },
-        "actual_cgroup": _cgroup_limits(),
+        "actual_cgroup": actual_cgroup,
+        "caps_ok": _caps_ok(actual_cgroup),
         "expected_desktop_limits": EXPECTED_DESKTOP_LIMITS,
     }
 
@@ -550,6 +576,10 @@ def main():
         "arms": {},
     }
     try:
+        if not result["host_setup"].get("caps_ok"):
+            raise RuntimeError(
+                "desktop caps not applied: io.max/memory.high missing in "
+                "the process cgroup and its ancestors")
         if args.only != "head":
             result["arms"]["base"] = run_arm(
                 "base", args.base_owner.resolve(), args.base_paper.resolve(),
