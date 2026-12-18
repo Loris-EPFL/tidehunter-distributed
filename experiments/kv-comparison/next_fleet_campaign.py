@@ -150,7 +150,7 @@ W2_JOB = {
     "num_parallel_downloads": 32,
     "num_parallel_chunks": 8,
     "num_verify_threads": 16,
-    "num_parallel_ingest": 10,
+    "num_parallel_ingest": 14,
     "sample_interval_seconds": 60,
     "memory_reserve_gib": 8,
     "expected_objects": 772600000,
