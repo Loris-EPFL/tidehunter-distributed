@@ -5,12 +5,15 @@
 //! failed replacement must stay typed and must not quarantine the subsystem.
 
 use super::*;
+use crate::distributed::codec::CompleteBatch;
 use crate::distributed::nvmeof::NvmeofTransport;
 use crate::distributed::nvmeof::live_connect::{LiveConnectTarget, LiveConnectionRegistry};
 use crate::distributed::nvmeof::live_pool::LiveControllerPool;
 use crate::distributed::nvmeof::live_storage::{FILES_PER_SUBSYSTEM, wal_export_name};
 use crate::distributed::tcp::LiveExportInfo;
+use crate::distributed::types::PhysicalValueAddress;
 use std::io::ErrorKind;
+use std::os::unix::fs::FileExt;
 use std::sync::Arc;
 
 /// A pool with both epoch-1 permanent namespaces of the subsystem cached, so
@@ -587,36 +590,105 @@ fn one_controller_loss_requeues_every_flight_of_the_request() {
         .cache
         .find_grant(&a)
         .expect("the warm read cached its grant");
+    // Write two more copies of the batches at other offsets of the same files,
+    // so the request has five distinct ranges and the four-slot ring splits it
+    // into two flights on the same dead grant.
+    let write_at = |file: &str, offset: u64, batch: &CompleteBatch| {
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(lane._dir.path().join(file))
+            .unwrap()
+            .write_all_at(batch.encoded(), offset)
+            .unwrap();
+    };
+    write_at("wal-0", 4096, &lane.first);
+    write_at("wal-0", 6144, &lane.first);
+    write_at("wal-1", 4096, &lane.second);
+    let address = |offset: u64, batch: &CompleteBatch| PhysicalValueAddress {
+        partition: 2,
+        segment_generation: 1,
+        offset,
+        len: (batch.encoded().len() + 8) as u32,
+    };
+    let c = position(address(4088, &lane.first), &lane.first);
+    let d = position(address(12280, &lane.second), &lane.second);
+    let e = position(address(6136, &lane.first), &lane.first);
     lane.cache.grants[index].controller_lost = Some(true);
-    let first = lane.cache.next_flight;
-    lane.cache
-        .ring
-        .as_mut()
-        .unwrap()
-        .override_read_eio_exhausted(first);
-    lane.cache
-        .ring
-        .as_mut()
-        .unwrap()
-        .override_read_eio_exhausted(first + 1);
+    let nqn = lane.cache.grants[index]
+        .lease
+        .as_ref()
+        .expect("the pooled grant holds its lease")
+        .binding()
+        .nqn
+        .clone();
+    let cached = pool
+        .cached_lease(&nqn)
+        .expect("the read cached its controller");
+    cached.force_controller_lost(true);
+    let attempts = pool.connect_attempts();
     let (fa, fb) = (
         member_frame(&lane.first, &a),
         member_frame(&lane.second, &b),
     );
-    lane.submit(vec![a, a, a, b, b, b]);
+    let first = lane.cache.next_flight;
+    lane.submit(vec![a, a, a, b, b, b, c, c, c, d, d, d, e, e, e]);
+    // Key the injected EIO to the dead grant's namespaces, not to flight ids:
+    // every flight of the lost controller fails, and the retry on a fresh
+    // controller does not.
+    let slots: Vec<_> = lane.cache.grants[index]
+        .scope
+        .slots
+        .iter()
+        .flatten()
+        .copied()
+        .collect();
+    for slot in slots {
+        lane.cache
+            .ring
+            .as_mut()
+            .unwrap()
+            .override_read_eio_for_slot(slot);
+    }
     let done = lane.collect(1);
     assert_eq!(
         done[0]
             .result
             .as_ref()
             .expect("both lost flights of the request are requeued"),
-        &vec![fa.clone(), fa.clone(), fa, fb.clone(), fb.clone(), fb],
+        &vec![
+            fa.clone(),
+            fa.clone(),
+            fa.clone(),
+            fb.clone(),
+            fb.clone(),
+            fb.clone(),
+            fa.clone(),
+            fa.clone(),
+            fa.clone(),
+            fb.clone(),
+            fb.clone(),
+            fb.clone(),
+            fa.clone(),
+            fa.clone(),
+            fa,
+        ],
         "every member of the request is served once"
+    );
+    assert_eq!(
+        lane.cache.next_flight - first,
+        3,
+        "two lost flights and one retry flight"
     );
     assert!(
         lane.cache.failed_subsystems.is_empty(),
         "one loss never quarantines the subsystem"
     );
+    assert_eq!(
+        pool.connect_attempts() - attempts,
+        1,
+        "one reconnect serves the whole request"
+    );
+    drop(cached);
     lane.cache.close(&mut lane.client).unwrap();
     lane.client.live_pool = None;
     pool.shutdown(Instant::now() + Duration::from_secs(1))
