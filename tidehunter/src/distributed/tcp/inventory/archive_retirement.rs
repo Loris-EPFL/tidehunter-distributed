@@ -394,11 +394,22 @@ impl NodeInventory {
                 || pending
                     .as_ref()
                     .is_some_and(|pending| pending.durable_victims.contains(identity));
-            if !durable {
+            if durable {
+                continue;
+            }
+            let archived = archive
+                .entries
+                .iter()
+                .any(|entry| (entry.generation, entry.file_index) == *identity);
+            if archived {
                 return Err(TcpError::new(
                     "archive retirement durable root is not installed",
                 ));
             }
+            return Err(TcpError::with_kind(
+                io::ErrorKind::NotFound,
+                "archive retirement identity was never archived",
+            ));
         }
         let pinned: Vec<(u64, u64)> = to_process
             .iter()
