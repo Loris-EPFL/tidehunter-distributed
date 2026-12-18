@@ -5,9 +5,11 @@ No hardware, target processes or kernel objects are started.
 import json
 from pathlib import Path
 import unittest
+from unittest.mock import patch
 
 import blite_controller_kill as kill
 import blite_sweep as sweep
+import desktop_counter_ab as base
 
 FIXTURE = Path(__file__).resolve().parent / "fixtures" / "target-queue-accounting.json"
 
@@ -68,6 +70,14 @@ class TargetQueueAccountingFixtureTests(unittest.TestCase):
         self.assertGreater(used_mr, limits["max_mr"] - reserves["mr"])
 
 
+class HarnessDefaultsTests(unittest.TestCase):
+    def test_default_entries_satisfy_wal_plan(self):
+        job = base.make_job("after_writes", sweep.DEFAULT_ENTRIES, 4096,
+                            8 * 1024 * 1024)
+        self.assertGreater(job["desktop_ab"]["expected_wal_files"], 8)
+        self.assertEqual(job["desktop_ab"]["entries"], sweep.DEFAULT_ENTRIES)
+
+
 class ControllerSamplerTests(unittest.TestCase):
     def test_summary_counts_archive_and_current_peaks(self):
         sampler = sweep.ControllerSampler()
@@ -113,6 +123,15 @@ class ControllerSelectionTests(unittest.TestCase):
         self.assertEqual(selected["controller"], "nvme1")
         self.assertEqual(kind, "old-generation")
 
+    def test_old_generation_selection_uses_numeric_controller_order(self):
+        rows = [
+            {"controller": "nvme10", "subsysnqn": "x-sub-abc", "archive": False},
+            {"controller": "nvme2", "subsysnqn": "x-sub-def", "archive": False},
+        ]
+        selected, kind = kill._select_archive_controller(rows)
+        self.assertEqual(selected["controller"], "nvme2")
+        self.assertEqual(kind, "old-generation")
+
     def test_single_controller_is_not_selected(self):
         rows = [{"controller": "nvme1", "subsysnqn": "x-sub-abc",
                  "archive": False}]
@@ -125,16 +144,26 @@ class ControllerSelectionTests(unittest.TestCase):
         head_checks = kill.required_checks(True)
         self.assertNotIn("archive_marker_present", base_checks)
         self.assertIn("archive_marker_present", head_checks)
+        self.assertIn("disappeared", base_checks)
         self.assertEqual(set(head_checks) - set(base_checks),
                          {"archive_marker_present"})
 
+    def test_enomem_counts_are_baseline_relative(self):
+        before = kill._count_patterns("boot ok\n", kill.ENOMEM_PATTERNS)
+        after = kill._count_patterns("boot ok\nENOMEM in nvme\n",
+                                     kill.ENOMEM_PATTERNS)
+        new = {pattern: after[pattern] - before[pattern]
+               for pattern in kill.ENOMEM_PATTERNS
+               if after[pattern] > before[pattern]}
+        self.assertEqual(new, {"ENOMEM": 1})
+
 
 class SweepComparisonTests(unittest.TestCase):
-    def _arm(self, controllers):
+    def _arm(self, controllers, archive=0):
         return {"steps": [
             {"step": f"gen-{index:02d}", "kind": "generation",
              "controllers": {"peak_controllers": count,
-                             "peak_archive_controllers": 0},
+                             "peak_archive_controllers": archive},
              "ops_per_second": 100.0, "p50_micros": 1.0,
              "p99_micros": 2.0, "p999_micros": 3.0}
             for index, count in enumerate(controllers)
@@ -155,19 +184,66 @@ class SweepComparisonTests(unittest.TestCase):
         self.assertEqual(len(comparison["rows"]), 3)
         self.assertEqual(comparison["rows"][0]["base_controllers"], 2)
         self.assertEqual(comparison["rows"][0]["head_controllers"], 2)
+        self.assertIn("correctness-only", comparison["timing_scope"])
+
+    def test_sweep_gate_requires_base_growth_and_flat_head(self):
+        base = self._arm([2, 3, 4])
+        head = self._arm([2, 2, 2], archive=1)
+        checks = sweep.sweep_checks(base, head, expect_archive=True)
+        self.assertEqual(checks, {"base_grows": True, "head_flat": True,
+                                  "head_archive_present": True})
+
+    def test_sweep_gate_fails_when_head_grows_or_lacks_archive(self):
+        base = self._arm([2, 3, 4])
+        growing_head = self._arm([2, 3, 4], archive=1)
+        checks = sweep.sweep_checks(base, growing_head, expect_archive=True)
+        self.assertFalse(checks["head_flat"])
+        self.assertTrue(checks["head_archive_present"])
+        flat_no_archive = self._arm([2, 2, 2], archive=0)
+        checks = sweep.sweep_checks(base, flat_no_archive, expect_archive=True)
+        self.assertTrue(checks["head_flat"])
+        self.assertFalse(checks["head_archive_present"])
+
+    def test_sweep_gate_base_only_requires_growth(self):
+        base = self._arm([2, 3, 4])
+        checks = sweep.sweep_checks(base, None, expect_archive=False)
+        self.assertEqual(checks, {"base_grows": True})
+        flat_base = self._arm([2, 2, 2])
+        checks = sweep.sweep_checks(flat_base, None, expect_archive=False)
+        self.assertFalse(checks["base_grows"])
 
 
 class HostSetupTests(unittest.TestCase):
-    def test_host_setup_records_desktop_limits_and_io_caps(self):
+    def test_host_setup_records_limits_and_io_caps(self):
         setup = sweep.host_setup()
-        self.assertIn("desktop_limits", setup)
-        self.assertIn("io_caps", setup["desktop_limits"])
-        self.assertIn("100 MB/s", setup["desktop_limits"]["io_caps"])
-        self.assertIn("2000 IOPS", setup["desktop_limits"]["io_caps"])
+        self.assertIn("expected_desktop_limits", setup)
+        self.assertIn("io_caps", setup["expected_desktop_limits"])
+        self.assertIn("100 MB/s", setup["expected_desktop_limits"]["io_caps"])
+        self.assertIn("2000 IOPS", setup["expected_desktop_limits"]["io_caps"])
+        self.assertIn("actual_cgroup", setup)
         self.assertIn("vm_dirty", setup)
         self.assertIn("loop_direct_io", setup)
         self.assertIn("filesystem_stack", setup)
         self.assertIn("lab_image", setup)
+
+    def test_loop_device_is_resolved_from_mounts_and_reads_loop_dio(self):
+        mounts = "/dev/loop7 /var/lib/th-reh/ext4 ext4 rw,relatime 0 0\n"
+        values = {
+            "/proc/mounts": mounts,
+            "/sys/block/loop7/loop/dio": "0",
+            "/sys/block/loop7/loop/backing_file": "/var/lib/th-reh/img/lab-ext4.img",
+            "/sys/block/loop7/queue/discard_max_bytes": "4294966784",
+        }
+
+        def fake_read(path, default=None):
+            return values.get(str(path), default)
+
+        with patch.object(sweep, "_read_text", side_effect=fake_read):
+            setup = sweep.host_setup()
+        self.assertEqual(setup["loop_device"], "loop7")
+        self.assertEqual(setup["loop_direct_io"]["loop7"]["direct_io"], "0")
+        self.assertEqual(setup["loop_direct_io"]["loop7"]["backing_file"],
+                         "/var/lib/th-reh/img/lab-ext4.img")
 
 
 if __name__ == "__main__":

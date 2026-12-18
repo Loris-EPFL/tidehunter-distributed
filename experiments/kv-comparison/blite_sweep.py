@@ -10,7 +10,7 @@ binary (4fd49a77) with a given head binary and records, at each step:
     sampled while the client runs (peak and end-of-step), with the archive
     (`sub-arch-`) and current-generation breakdown;
   * the host setup (OS, kernel, vm.dirty_*, loop direct I/O, filesystem stack,
-    lab image size, and the shared-desktop I/O caps).
+    lab image size, actual cgroup limits, and the shared-desktop I/O caps).
 
 The desktop is for correctness and controller-count checks only: the shared
 desktop caps make the timing numbers non-comparable with GCP. The sweep uses
@@ -18,7 +18,9 @@ small sizes and marks every timing row as correctness-only.
 
 The base shows the controller count growing with the fencing generations (one
 controller per generation); the head must keep it bounded by the archive
-shards (1 current + ceil(archived/1024)).
+shards (1 current + ceil(archived/1024)). The sweep gates on that: base last
+generation > first generation, head last <= first, and (with
+`--expect-archive`) at least one `sub-arch-` controller on the head.
 
 Invocation (from the desktop, inside the single heavy-job slot):
 
@@ -29,6 +31,7 @@ Invocation (from the desktop, inside the single heavy-job slot):
     python3 -B /home/hybr1d/Desktop/PDM/TideHunter/scratch/W4/blite-sweep/experiments/kv-comparison/blite_sweep.py \
     --base-owner .../base/bin/kv-research --base-paper .../base/bin/paper-benchmark \
     --head-owner .../head/bin/kv-research --head-paper .../head/bin/paper-benchmark \
+    --expect-archive \
     --work /var/lib/th-reh/ext4/blite-sweep \
     --output /home/hybr1d/th/work/blite-sweep
 """
@@ -55,9 +58,10 @@ import paper_campaign  # noqa: E402
 NQN_PREFIX = "nqn.2026-01.local.tidehunter:db-"
 ARCHIVE_MARKER = "sub-arch-"
 DEFAULT_CALLERS = "1,2,4,8,16,32,64,128,256"
+DEFAULT_ENTRIES = 32768
 DEFAULT_WORK = "/var/lib/th-reh/ext4/blite-sweep"
 DEFAULT_OUTPUT = "/home/hybr1d/th/work/blite-sweep"
-DESKTOP_LIMITS = {
+EXPECTED_DESKTOP_LIMITS = {
     "scope": "shared desktop correctness-only; timing is not comparable with GCP",
     "run_slot": "CPUWeight=1 MemoryHigh=16G rbps=100MB/s wbps=100MB/s riops=2000 wiops=2000",
     "containers": "cgroup-parent=th-lab.slice (8G shared, 100MB/s, 2000 IOPS, CPUWeight=1); "
@@ -81,6 +85,36 @@ def _read_text(path, default=None):
         return default
 
 
+def _loop_device_for(target):
+    """The loop device name backing `target`, from /proc/mounts."""
+    for line in (_read_text("/proc/mounts", "") or "").splitlines():
+        fields = line.split()
+        if len(fields) >= 3 and fields[1] == target:
+            source = fields[0]
+            if source.startswith("/dev/"):
+                return Path(source).name
+    return None
+
+
+def _cgroup_limits():
+    """Actual limits of the harness process's cgroup, when readable."""
+    path = None
+    for line in (_read_text("/proc/self/cgroup", "") or "").splitlines():
+        parts = line.split(":", 2)
+        if len(parts) == 3 and parts[0] == "0":
+            path = parts[2]
+            break
+    if not path:
+        return None
+    root = Path("/sys/fs/cgroup") / path.lstrip("/")
+    values = {}
+    for name in ("memory.high", "memory.max", "cpu.weight", "io.max"):
+        value = _read_text(root / name)
+        if value is not None:
+            values[name] = value
+    return {"cgroup": path, "values": values}
+
+
 def host_setup():
     """Host setup recorded with every desktop result."""
     uname = platform.uname()
@@ -91,11 +125,14 @@ def host_setup():
         value = _read_text(f"/proc/sys/{key.replace('.', '/')}")
         if value is not None:
             dirty[key] = value
+    loop_name = _loop_device_for("/var/lib/th-reh/ext4")
     loop = {}
-    for name in ("loop0",):
-        loop[name] = {
-            "direct_io": _read_text(f"/sys/block/{name}/queue/direct_io"),
-            "discard_max_bytes": _read_text(f"/sys/block/{name}/queue/discard_max_bytes"),
+    if loop_name:
+        loop[loop_name] = {
+            "direct_io": _read_text(f"/sys/block/{loop_name}/loop/dio"),
+            "backing_file": _read_text(f"/sys/block/{loop_name}/loop/backing_file"),
+            "discard_max_bytes": _read_text(
+                f"/sys/block/{loop_name}/queue/discard_max_bytes"),
         }
     mounts = []
     for line in (_read_text("/proc/mounts", "") or "").splitlines():
@@ -110,6 +147,7 @@ def host_setup():
         "kernel": uname.release,
         "machine": uname.machine,
         "vm_dirty": dirty,
+        "loop_device": loop_name,
         "loop_direct_io": loop,
         "filesystem_stack": mounts,
         "lab_image": {
@@ -117,7 +155,8 @@ def host_setup():
             "bytes": image_bytes,
             "gib": (image_bytes // (1024 ** 3)) if image_bytes else None,
         },
-        "desktop_limits": DESKTOP_LIMITS,
+        "actual_cgroup": _cgroup_limits(),
+        "expected_desktop_limits": EXPECTED_DESKTOP_LIMITS,
     }
 
 
@@ -129,10 +168,15 @@ def _controller_rows(prefix=NQN_PREFIX):
             transport = (path / "transport").read_text().strip()
             if transport == "pcie" or not subsys.startswith(prefix):
                 continue
+            try:
+                cntlid = int((path / "cntlid").read_text().strip())
+            except (OSError, ValueError):
+                cntlid = None
             rows.append({
                 "controller": path.name,
                 "subsysnqn": subsys,
                 "transport": transport,
+                "cntlid": cntlid,
                 "queue_count": int((path / "queue_count").read_text().strip()),
                 "sqsize": int((path / "sqsize").read_text().strip()),
                 "archive": ARCHIVE_MARKER in subsys,
@@ -227,7 +271,7 @@ def _run_phase(controller, job, paper, argv, log_path, api, deadline,
 
 
 def _small_generation_argv(paper_binary, paper, config_document, coordinator,
-                           small_seconds, small_writes):
+                           small_seconds):
     return [
         str(paper_binary), "--backend", paper["client_backend"],
         "--write-threads", str(paper["write_threads"]),
@@ -273,7 +317,6 @@ def run_arm(arm, owner_binary, paper_binary, work_root, args):
         "entries": args.entries,
         "small_generations": args.small_generations,
         "small_seconds": args.small_seconds,
-        "small_writes": args.small_writes,
         "measurement_seconds": args.measurement_seconds,
         "callers": [int(value) for value in args.callers.split(",")],
         "steps": [],
@@ -300,7 +343,7 @@ def run_arm(arm, owner_binary, paper_binary, work_root, args):
         for index in range(args.small_generations):
             argv = _small_generation_argv(
                 paper_binary, paper, config_document, coordinator,
-                args.small_seconds, args.small_writes)
+                args.small_seconds)
             phase, summary = _run_phase(
                 controller, job, paper, argv,
                 case_dir / f"small-{index:02d}" / "client.log", api,
@@ -324,7 +367,6 @@ def run_arm(arm, owner_binary, paper_binary, work_root, args):
                     f"{kind}-c{callers}", phase, summary, kind))
     except BaseException as exc:
         result["error"] = repr(exc)
-        raise
     finally:
         try:
             controller.stop_tide()
@@ -335,8 +377,43 @@ def run_arm(arm, owner_binary, paper_binary, work_root, args):
     return result
 
 
+def _controller_growth(result):
+    generations = [step for step in result.get("steps", [])
+                   if step["kind"] == "generation"]
+    if not generations:
+        return None
+    return {
+        "first_generation_controllers": generations[0]["controllers"]["peak_controllers"],
+        "last_generation_controllers": generations[-1]["controllers"]["peak_controllers"],
+        "generations": len(generations),
+    }
+
+
+def sweep_checks(base_result, head_result, expect_archive):
+    """Pass/fail gates for the controller-count and archive-marker checks."""
+    checks = {}
+    if base_result is not None:
+        growth = _controller_growth(base_result)
+        checks["base_grows"] = bool(
+            growth and growth["last_generation_controllers"]
+            > growth["first_generation_controllers"])
+    if head_result is not None:
+        growth = _controller_growth(head_result)
+        checks["head_flat"] = bool(
+            growth and growth["last_generation_controllers"]
+            <= growth["first_generation_controllers"])
+        if expect_archive:
+            generations = [step for step in head_result.get("steps", [])
+                           if step["kind"] == "generation"]
+            checks["head_archive_present"] = bool(
+                generations and any(
+                    step["controllers"]["peak_archive_controllers"] >= 1
+                    for step in generations))
+    return checks
+
+
 def compare_arms(base_result, head_result):
-    """Controller-count growth and timing deltas between base and head."""
+    """Controller-count growth and correctness-only timing rows."""
     def by_step(result):
         return {step["step"]: step for step in result.get("steps", [])}
 
@@ -362,49 +439,43 @@ def compare_arms(base_result, head_result):
             "head_p99_micros": h["p99_micros"],
             "base_p999_micros": b["p999_micros"],
             "head_p999_micros": h["p999_micros"],
+            "timing_scope": "correctness-only under shared-desktop caps; "
+                            "not a performance comparison",
         })
     return {
         "rows": rows,
+        "timing_scope": "correctness-only under shared-desktop caps; "
+                        "not a performance comparison",
         "base_controller_growth": _controller_growth(base_result),
         "head_controller_growth": _controller_growth(head_result),
     }
 
 
-def _controller_growth(result):
-    generations = [step for step in result.get("steps", [])
-                   if step["kind"] == "generation"]
-    if not generations:
-        return None
-    return {
-        "first_generation_controllers": generations[0]["controllers"]["peak_controllers"],
-        "last_generation_controllers": generations[-1]["controllers"]["peak_controllers"],
-        "generations": len(generations),
-    }
-
-
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("--base-owner", type=Path, required=True)
-    parser.add_argument("--base-paper", type=Path, required=True)
+    parser.add_argument("--base-owner", type=Path)
+    parser.add_argument("--base-paper", type=Path)
     parser.add_argument("--head-owner", type=Path)
     parser.add_argument("--head-paper", type=Path)
     parser.add_argument("--work", type=Path, default=Path(DEFAULT_WORK))
     parser.add_argument("--output", type=Path, default=Path(DEFAULT_OUTPUT))
-    parser.add_argument("--entries", type=int, default=4096)
+    parser.add_argument("--entries", type=int, default=DEFAULT_ENTRIES)
     parser.add_argument("--small-generations", type=int, default=20)
     parser.add_argument("--small-seconds", type=int, default=1)
-    parser.add_argument("--small-writes", type=int, default=200)
     parser.add_argument("--measurement-seconds", type=int, default=1)
     parser.add_argument("--callers", default=DEFAULT_CALLERS)
     parser.add_argument("--read-lanes", type=int, default=8)
     parser.add_argument("--wal-file-bytes", type=int, default=8 * 1024 * 1024)
     parser.add_argument("--only", choices=("base", "head"), default=None)
+    parser.add_argument("--expect-archive", action="store_true",
+                        help="require sub-arch- controllers on the head arm")
     args = parser.parse_args()
     if os.geteuid() != 0:
         raise SystemExit("run through the privileged host-root nsenter wrapper")
-    if args.head_owner is None or args.head_paper is None:
-        if args.only == "head":
-            raise SystemExit("--head-owner and --head-paper are required for --only head")
+    if args.only != "head" and (args.base_owner is None or args.base_paper is None):
+        raise SystemExit("--base-owner and --base-paper are required unless --only head")
+    if args.only != "base" and (args.head_owner is None or args.head_paper is None):
+        raise SystemExit("--head-owner and --head-paper are required unless --only base")
     output = args.output.resolve()
     output.mkdir(parents=True, exist_ok=True)
     work = args.work.resolve()
@@ -417,6 +488,7 @@ def main():
         "scope": "B-lite desktop sweep: correctness and controller-count check",
         "host_setup": host_setup(),
         "kernel_before": before_kernel,
+        "expect_archive": args.expect_archive,
         "complete": False,
         "arms": {},
     }
@@ -425,14 +497,19 @@ def main():
             result["arms"]["base"] = run_arm(
                 "base", args.base_owner.resolve(), args.base_paper.resolve(),
                 work, args)
-        if args.head_owner is not None and args.head_paper is not None and args.only != "base":
+        if args.only != "base":
             result["arms"]["head"] = run_arm(
                 "head", args.head_owner.resolve(), args.head_paper.resolve(),
                 work, args)
-        if "base" in result["arms"] and "head" in result["arms"]:
-            result["comparison"] = compare_arms(
-                result["arms"]["base"], result["arms"]["head"])
-        result["complete"] = True
+        base_result = result["arms"].get("base")
+        head_result = result["arms"].get("head")
+        if base_result is not None and head_result is not None:
+            result["comparison"] = compare_arms(base_result, head_result)
+        checks = sweep_checks(base_result, head_result, args.expect_archive)
+        checks["arms_ok"] = all("error" not in arm
+                                for arm in result["arms"].values())
+        result["checks"] = checks
+        result["complete"] = all(checks.values())
     except BaseException as exc:
         import traceback
         result["error"] = repr(exc)
@@ -451,6 +528,7 @@ def main():
         "complete": result["complete"],
         "kernel_no_new_bad": result["kernel_no_new_bad"],
         "error": result.get("error"),
+        "checks": result.get("checks"),
         "arms": {name: {
             "steps": len(arm.get("steps", [])),
             "error": arm.get("error"),

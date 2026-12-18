@@ -7,18 +7,19 @@ the archive (or, on the base, the per-generation read controllers) exists,
 then runs a read workload while it disconnects one archive controller through
 sysfs (`delete_controller`). It checks that:
 
-  * the client reconnects the archive controller (a controller with the same
-    subsystem NQN reappears) and the read phase completes cleanly;
+  * the selected controller disappears and a new controller with the same
+    subsystem NQN and a different name/cntlid appears (udevadm monitor, bounded);
+  * the read phase completes cleanly in `exists` mode, so a missing key fails
+    the phase (not only a wrong value);
   * the client log and kernel log contain no typed budget error
-    (`ControllerBudgetExhausted` / `budget exhausted`) and no `ENOMEM` /
-    `Cannot allocate memory`;
-  * reads return correct data (the paper client verifies every value; a
-    wrong value fails the phase);
+    (`ControllerBudgetExhausted` / `budget exhausted`) and no new `ENOMEM` /
+    `Cannot allocate memory` lines relative to the pre-run baseline;
   * the kernel log has no new `Bad page|BUG:|Oops|general protection`.
 
 On the base binary there are no `sub-arch-` controllers; the harness selects
 an old-generation controller (any controller whose subsystem is not the
-current generation) and records that the archive marker was absent.
+current generation) and records that the archive marker was absent. Pass
+`--expect-archive` on the head binary so a missing archive controller fails.
 
 Invocation (from the desktop, inside the single heavy-job slot):
 
@@ -28,6 +29,7 @@ Invocation (from the desktop, inside the single heavy-job slot):
     --target 1 --mount --root --wd -- \
     python3 -B .../experiments/kv-comparison/blite_controller_kill.py \
     --owner .../bin/kv-research --paper .../bin/paper-benchmark \
+    --expect-archive \
     --work /var/lib/th-reh/ext4/blite-kill \
     --output /home/hybr1d/th/work/blite-sweep
 """
@@ -35,6 +37,8 @@ import argparse
 import json
 import os
 from pathlib import Path
+import re
+import select
 import shutil
 import subprocess
 import sys
@@ -58,6 +62,33 @@ BUDGET_PATTERNS = ("ControllerBudgetExhausted", "budget exhausted",
 ENOMEM_PATTERNS = ("ENOMEM", "Cannot allocate memory", "Out of memory")
 
 
+def _controller_row(name):
+    path = Path("/sys/class/nvme") / name
+    try:
+        subsys = (path / "subsysnqn").read_text().strip()
+        transport = (path / "transport").read_text().strip()
+        if transport == "pcie" or not subsys.startswith(NQN_PREFIX):
+            return None
+        return {
+            "controller": name,
+            "subsysnqn": subsys,
+            "transport": transport,
+            "cntlid": _read_int(path / "cntlid"),
+            "queue_count": int((path / "queue_count").read_text().strip()),
+            "sqsize": int((path / "sqsize").read_text().strip()),
+            "archive": ARCHIVE_MARKER in subsys,
+        }
+    except (OSError, ValueError):
+        return None
+
+
+def _read_int(path):
+    try:
+        return int(Path(path).read_text().strip())
+    except (OSError, ValueError):
+        return None
+
+
 def _controller_rows():
     return blite_sweep._controller_rows(NQN_PREFIX)
 
@@ -69,35 +100,25 @@ def _select_archive_controller(rows):
         return archive[0], "archive"
     if len(rows) >= 2:
         # The base has one controller per generation; the newest subsystem is
-        # the current generation. Pick the oldest controller (lowest name).
-        return sorted(rows, key=lambda row: row["controller"])[0], "old-generation"
+        # the current generation. Pick the oldest controller by numeric suffix.
+        def numeric(row):
+            match = re.search(r"(\d+)$", row["controller"])
+            return int(match.group(1)) if match else 0
+        return sorted(rows, key=numeric)[0], "old-generation"
     return None, None
 
 
 def required_checks(expect_archive):
     """Completion gates; the archive marker is required only on the head."""
-    keys = ["controller_selected", "reconnected", "read_clean",
-            "no_budget_error", "no_enomem"]
+    keys = ["controller_selected", "disappeared", "reconnected",
+            "read_clean", "no_budget_error", "no_enomem"]
     if expect_archive:
         keys.append("archive_marker_present")
     return keys
 
 
-def _disconnect(controller_name):
-    path = Path("/sys/class/nvme") / controller_name / "delete_controller"
-    path.write_text("1\n")
-    return str(path)
-
-
-def _wait_reconnect(subsysnqn, timeout=60):
-    """Wait for a controller with the same subsystem NQN to reappear."""
-    deadline = time.monotonic() + timeout
-    while time.monotonic() < deadline:
-        for row in _controller_rows():
-            if row["subsysnqn"] == subsysnqn:
-                return row
-        time.sleep(0.25)
-    return None
+def _count_patterns(text, patterns):
+    return {pattern: text.count(pattern) for pattern in patterns}
 
 
 def _scan_logs(paths, patterns):
@@ -121,7 +142,92 @@ def _kernel_text():
         return ""
 
 
-def run_kill(owner_binary, paper_binary, work_root, args):
+def _stop_paperclient_scopes():
+    """Stop any paperclient scope owned by this harness process."""
+    prefix = f"paperclient-{os.getpid()}-"
+    try:
+        result = subprocess.run(
+            ["systemctl", "list-units", "--all", "--no-legend", "--plain",
+             "paperclient-*"],
+            capture_output=True, text=True, timeout=10)
+    except Exception:
+        return []
+    stopped = []
+    for line in result.stdout.splitlines():
+        fields = line.split()
+        if fields and fields[0].startswith(prefix):
+            subprocess.run(["systemctl", "stop", fields[0]],
+                           capture_output=True, text=True, timeout=10)
+            stopped.append(fields[0])
+    return stopped
+
+
+def _disconnect_and_wait(selected, timeout):
+    """Disconnect the selected controller and wait for its replacement.
+
+    Starts `udevadm monitor` before writing `delete_controller`, waits for the
+    selected controller's remove event, then for an add event of a different
+    controller with the same subsystem NQN and a different cntlid. Bounded by
+    `timeout`; no fixed sleeps.
+    """
+    name = selected["controller"]
+    subsys = selected["subsysnqn"]
+    cntlid = selected.get("cntlid")
+    proc = subprocess.Popen(
+        ["stdbuf", "-oL", "udevadm", "monitor", "--subsystem-match=nvme",
+         "--kernel", "--property"],
+        stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
+    disappeared = False
+    reconnected = None
+    try:
+        # Wait for the monitor header so the remove event is not missed.
+        header_deadline = time.monotonic() + 5
+        while time.monotonic() < header_deadline:
+            ready, _, _ = select.select(
+                [proc.stdout], [], [],
+                max(0.0, header_deadline - time.monotonic()))
+            if not ready:
+                break
+            line = proc.stdout.readline()
+            if not line:
+                break
+            if "monitor will print" in line:
+                break
+        path = Path("/sys/class/nvme") / name / "delete_controller"
+        path.write_text("1\n")
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            ready, _, _ = select.select(
+                [proc.stdout], [], [], max(0.0, deadline - time.monotonic()))
+            if not ready:
+                break
+            line = proc.stdout.readline()
+            if not line:
+                break
+            match = re.search(r"KERNEL\[[^\]]+\]\s+(remove|add)\s+(\S+)", line)
+            if not match:
+                continue
+            action, devpath = match.group(1), match.group(2)
+            controller = Path(devpath).name
+            if action == "remove" and controller == name:
+                disappeared = True
+            elif action == "add" and disappeared and controller != name:
+                row = _controller_row(controller)
+                if (row is not None and row["subsysnqn"] == subsys
+                        and (cntlid is None or row.get("cntlid") != cntlid)):
+                    reconnected = row
+                    break
+    finally:
+        proc.terminate()
+        try:
+            proc.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait(timeout=5)
+    return disappeared, reconnected
+
+
+def run_kill(owner_binary, paper_binary, work_root, args, before_dmesg):
     work = Path(work_root)
     if work.exists():
         shutil.rmtree(work)
@@ -139,6 +245,7 @@ def run_kill(owner_binary, paper_binary, work_root, args):
         "small_generations": args.small_generations,
         "callers": args.callers,
         "measurement_seconds": args.measurement_seconds,
+        "read_mode": "exists",
         "disconnect": None,
         "reconnect": None,
         "checks": {},
@@ -165,7 +272,7 @@ def run_kill(owner_binary, paper_binary, work_root, args):
         for index in range(args.small_generations):
             argv = blite_sweep._small_generation_argv(
                 paper_binary, paper, config_document, coordinator,
-                args.small_seconds, args.small_writes)
+                args.small_seconds)
             paper_campaign.run_phase(
                 controller, job, paper, argv,
                 case_dir / f"small-{index:02d}" / "client.log", api,
@@ -173,9 +280,12 @@ def run_kill(owner_binary, paper_binary, work_root, args):
                 db_label="tidehunter-distributed",
                 owner_count=job.get("owner_count", 0))
         # Start the read workload in a background thread so the controller can
-        # be disconnected while reads are in flight.
+        # be disconnected while reads are in flight. `exists` mode asserts
+        # that every key in the filled keyspace exists, so a missing key fails
+        # the phase (not only a wrong value).
         workload = paper_campaign._parallel_workload("read", args.callers)
         workload["name"] = f"read-c{args.callers}"
+        workload["read_mode"] = "exists"
         mixed = paper_campaign._mixed_arguments(paper, workload)
         argv = paper_campaign._client_argv(
             paper_binary, paper, workload, db_path=coordinator,
@@ -187,7 +297,7 @@ def run_kill(owner_binary, paper_binary, work_root, args):
             try:
                 read_result["phase"] = paper_campaign.run_phase(
                     controller, job, paper, argv, read_log, api,
-                    deadline=time.monotonic() + 300,
+                    deadline=time.monotonic() + max(30, args.phase_timeout - 30),
                     db_label="tidehunter-distributed",
                     owner_count=job.get("owner_count", 0),
                     read_fraction=1.0)
@@ -215,22 +325,30 @@ def run_kill(owner_binary, paper_binary, work_root, args):
         result["controllers_before"] = rows
         result["selected_controller"] = selected
         result["selected_kind"] = kind
+        disappeared = False
+        reconnected = None
         if selected is not None:
             subsysnqn = selected["subsysnqn"]
             result["disconnect"] = {
                 "controller": selected["controller"],
                 "subsysnqn": subsysnqn,
-                "path": _disconnect(selected["controller"]),
+                "cntlid": selected.get("cntlid"),
                 "time": time.monotonic(),
             }
-            reconnected = _wait_reconnect(subsysnqn, timeout=args.reconnect_timeout)
+            disappeared, reconnected = _disconnect_and_wait(
+                selected, args.reconnect_timeout)
             result["reconnect"] = {
+                "disappeared": disappeared,
                 "controller": reconnected,
                 "reconnected": reconnected is not None,
             }
         thread.join(timeout=args.phase_timeout)
         if thread.is_alive():
-            result["read_error"] = "read phase did not finish within timeout"
+            stopped = _stop_paperclient_scopes()
+            thread.join(timeout=30)
+            result["read_error"] = (
+                "read phase did not finish within timeout; stopped scopes: "
+                + ",".join(stopped))
         elif "error" in read_result:
             result["read_error"] = read_result["error"]
         else:
@@ -245,20 +363,26 @@ def run_kill(owner_binary, paper_binary, work_root, args):
         logs = list(case_dir.rglob("*.log"))
         result["budget_errors"] = _scan_logs(logs, BUDGET_PATTERNS)
         result["enomem_errors"] = _scan_logs(logs, ENOMEM_PATTERNS)
-        kernel = _kernel_text()
-        result["kernel_enomem"] = [line for line in kernel.splitlines()
-                                   if any(p in line for p in ENOMEM_PATTERNS)]
+        after_dmesg = _kernel_text()
+        before_counts = _count_patterns(before_dmesg, ENOMEM_PATTERNS)
+        after_counts = _count_patterns(after_dmesg, ENOMEM_PATTERNS)
+        new_counts = {pattern: after_counts[pattern] - before_counts[pattern]
+                      for pattern in ENOMEM_PATTERNS
+                      if after_counts[pattern] > before_counts[pattern]}
+        result["kernel_enomem_before"] = before_counts
+        result["kernel_enomem_after"] = after_counts
+        result["kernel_enomem_new"] = new_counts
         result["checks"] = {
             "controller_selected": selected is not None,
             "archive_marker_present": bool(selected and selected["archive"]),
-            "reconnected": bool(result["reconnect"] and result["reconnect"]["reconnected"]),
+            "disappeared": bool(disappeared),
+            "reconnected": bool(reconnected is not None),
             "read_clean": "read_error" not in result,
             "no_budget_error": not result["budget_errors"],
-            "no_enomem": not result["enomem_errors"] and not result["kernel_enomem"],
+            "no_enomem": not result["enomem_errors"] and not new_counts,
         }
     except BaseException as exc:
         result["error"] = repr(exc)
-        raise
     finally:
         try:
             controller.stop_tide()
@@ -274,10 +398,9 @@ def main():
     parser.add_argument("--paper", type=Path, required=True)
     parser.add_argument("--work", type=Path, default=Path("/var/lib/th-reh/ext4/blite-kill"))
     parser.add_argument("--output", type=Path, default=Path(blite_sweep.DEFAULT_OUTPUT))
-    parser.add_argument("--entries", type=int, default=4096)
+    parser.add_argument("--entries", type=int, default=blite_sweep.DEFAULT_ENTRIES)
     parser.add_argument("--small-generations", type=int, default=20)
     parser.add_argument("--small-seconds", type=int, default=1)
-    parser.add_argument("--small-writes", type=int, default=200)
     parser.add_argument("--measurement-seconds", type=int, default=5)
     parser.add_argument("--callers", type=int, default=16)
     parser.add_argument("--read-lanes", type=int, default=8)
@@ -299,17 +422,21 @@ def main():
         "scope": "B-lite archive-controller kill under load",
         "host_setup": blite_sweep.host_setup(),
         "kernel_before": before_kernel,
+        "expect_archive": args.expect_archive,
         "complete": False,
     }
     try:
         result.update(run_kill(args.owner.resolve(), args.paper.resolve(),
-                               args.work.resolve(), args))
-        result["expect_archive"] = args.expect_archive
-        # The archive marker is required only when --expect-archive is passed
-        # (the head binary); the base binary has no archive controllers and
-        # falls back to an old-generation controller.
-        result["complete"] = all(result["checks"][key]
-                                 for key in required_checks(args.expect_archive))
+                               args.work.resolve(), args, before_dmesg))
+        if "error" in result:
+            result["complete"] = False
+        else:
+            result["complete"] = all(result["checks"][key]
+                                     for key in required_checks(args.expect_archive))
+    except BaseException as exc:
+        import traceback
+        result["error"] = repr(exc)
+        result["traceback"] = traceback.format_exc()
     finally:
         after_kernel, after_dmesg, after_journal = base.kernel_summary()
         (output / "kill-dmesg-after.txt").write_text(after_dmesg)
@@ -323,6 +450,7 @@ def main():
     print(json.dumps({
         "complete": result["complete"],
         "kernel_no_new_bad": result["kernel_no_new_bad"],
+        "error": result.get("error"),
         "checks": result.get("checks"),
         "selected_kind": result.get("selected_kind"),
         "reconnect": result.get("reconnect"),
