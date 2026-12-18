@@ -161,6 +161,31 @@ class ControllerSelectionTests(unittest.TestCase):
         self.assertEqual(kill.effective_callers(16, 4), 4)
         self.assertEqual(kill.effective_callers(2, 4), 2)
 
+    def test_controllers_ready_for_head_and_base(self):
+        archive = {"controller": "nvme1", "archive": True}
+        current = {"controller": "nvme2", "archive": False}
+        # Head read-only: one controller per archive shard.
+        self.assertTrue(kill.controllers_ready(
+            [archive], 1, expect_archive=True))
+        self.assertFalse(kill.controllers_ready(
+            [current], 1, expect_archive=True))
+        self.assertTrue(kill.controllers_ready(
+            [archive, archive], 2, expect_archive=True))
+        self.assertFalse(kill.controllers_ready(
+            [archive], 2, expect_archive=True))
+        # Head read-write: archive shards plus the current controller.
+        self.assertTrue(kill.controllers_ready(
+            [archive, current], 1, expect_archive=True, read_write=True))
+        self.assertFalse(kill.controllers_ready(
+            [archive], 1, expect_archive=True, read_write=True))
+        self.assertFalse(kill.controllers_ready(
+            [current], 1, expect_archive=True, read_write=True))
+        # Base: two non-archive controllers for the old-generation fallback.
+        self.assertTrue(kill.controllers_ready(
+            [current, current], 1, expect_archive=False))
+        self.assertFalse(kill.controllers_ready(
+            [current], 1, expect_archive=False))
+
 
 class SweepComparisonTests(unittest.TestCase):
     def _arm(self, controllers, archive=0):
