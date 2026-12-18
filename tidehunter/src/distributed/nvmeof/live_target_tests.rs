@@ -1385,3 +1385,316 @@ fn public_port_is_linked_only_after_the_namespace_is_enabled() {
     );
     manager.shutdown().unwrap();
 }
+
+#[test]
+fn archive_shard_exports_readonly_namespaces_under_one_public_link() {
+    let f = Fixture::new();
+    let second = f.extra_wal("wal-archive-1");
+    let mut manager = f.open().unwrap();
+    let database = [1; 16];
+    let names = [
+        super::super::live_storage::archive_export_name(database, 0, 2, 0, 0, 1, 0),
+        super::super::live_storage::archive_export_name(database, 0, 2, 0, 1, 1, 1),
+    ];
+    let items = vec![
+        (names[0].clone(), f.file.clone()),
+        (names[1].clone(), second),
+    ];
+    let bindings = manager.export_archive_shard(&names[0].nqn, &items).unwrap();
+    assert_eq!(bindings.len(), 2);
+    assert!(
+        bindings
+            .iter()
+            .all(|binding| binding.readonly && binding.permanent)
+    );
+    let subsystem = f.configfs.join("subsystems").join(&names[0].nqn);
+    assert!(subsystem.join("namespaces/1/enable").is_file());
+    assert!(subsystem.join("namespaces/2/enable").is_file());
+    assert!(
+        !f.configfs
+            .join("ports/42/subsystems")
+            .join(&names[0].nqn)
+            .exists(),
+        "staged archive shard must stay private until publish"
+    );
+    manager.publish_archive_shard(&names[0].nqn).unwrap();
+    assert!(
+        f.configfs
+            .join("ports/42/subsystems")
+            .join(&names[0].nqn)
+            .exists()
+    );
+    assert!(
+        subsystem
+            .join("allowed_hosts")
+            .join(&f.config.host_nqn)
+            .exists()
+    );
+    manager.revoke_except_subsystems(&[]).unwrap();
+    assert!(!f.configfs.join("subsystems").join(&names[0].nqn).exists());
+    assert_eq!(manager.stats().unwrap().owned_namespace_count, 0);
+}
+
+#[test]
+fn revoking_old_exports_keeps_shared_file_archive_namespace_and_pin() {
+    let f = Fixture::new();
+    let mut manager = f.open().unwrap();
+    let old_name = f.name(0);
+    let old = manager
+        .export_permanent(&old_name, f.file.clone(), true)
+        .unwrap();
+    let archive_name = super::super::live_storage::archive_export_name([1; 16], 0, 2, 0, 0, 1, 0);
+    let archive_bindings = manager
+        .export_archive_shard(&archive_name.nqn, &[(archive_name.clone(), f.file.clone())])
+        .unwrap();
+    let archive_binding = &archive_bindings[0];
+    assert_ne!(old.uuid, archive_binding.uuid);
+    assert_ne!(old.nqn, archive_binding.nqn);
+    assert!(manager.pins.contains_key(&old.uuid));
+    assert!(manager.pins.contains_key(&archive_binding.uuid));
+    manager
+        .revoke_except_subsystems(std::slice::from_ref(&archive_binding.nqn))
+        .unwrap();
+    assert!(!manager.pins.contains_key(&old.uuid));
+    assert!(manager.pins.contains_key(&archive_binding.uuid));
+    assert!(
+        manager
+            .exports
+            .iter()
+            .any(|export| export.binding == *archive_binding)
+    );
+    assert!(manager.exports.iter().all(|export| export.binding != old));
+    let ns = f
+        .configfs
+        .join("subsystems")
+        .join(&archive_binding.nqn)
+        .join(format!("namespaces/{}", archive_binding.nsid));
+    assert_eq!(attribute(&ns.join("enable")).unwrap(), "1");
+    assert!(!f.configfs.join("subsystems").join(&old.nqn).exists());
+}
+#[test]
+fn archive_shard_refuses_empty_or_foreign_nqn_items() {
+    let f = Fixture::new();
+    let mut manager = f.open().unwrap();
+    assert!(
+        manager
+            .export_archive_shard(
+                "nqn.2026-01.local.tidehunter:fake:sub-arch-0000000000000002-s0000",
+                &[]
+            )
+            .is_err()
+    );
+    let name = super::super::live_storage::archive_export_name([1; 16], 0, 2, 0, 0, 1, 0);
+    let mut foreign = name.clone();
+    foreign.nqn = "nqn.2026-01.local.tidehunter:other:sub-arch-0000000000000002-s0000".into();
+    assert!(
+        manager
+            .export_archive_shard(&name.nqn, &[(foreign, f.file.clone())])
+            .is_err()
+    );
+}
+
+fn archive_items(
+    f: &Fixture,
+) -> Vec<(super::super::live_storage::WalExportName, LiveFileIdentity)> {
+    let second = f.extra_wal("wal-archive-1");
+    let names = [
+        super::super::live_storage::archive_export_name([1; 16], 0, 2, 0, 0, 1, 0),
+        super::super::live_storage::archive_export_name([1; 16], 0, 2, 0, 1, 1, 1),
+    ];
+    vec![
+        (names[0].clone(), f.file.clone()),
+        (names[1].clone(), second),
+    ]
+}
+
+#[test]
+fn archive_shard_commissions_readonly_and_reads_back() {
+    let f = Fixture::new();
+    let mut manager = f.open().unwrap();
+    let items = archive_items(&f);
+    let steps = Arc::new(Mutex::new(Vec::new()));
+    manager.set_commissioning_double(Box::new(FakeCommissioning::new(steps.clone())));
+    let bindings = manager
+        .export_archive_shard(&items[0].0.nqn, &items)
+        .unwrap();
+    assert_eq!(bindings.len(), 2);
+    assert!(
+        bindings
+            .iter()
+            .all(|binding| binding.readonly && binding.permanent),
+        "archive bindings must be read-only and permanent"
+    );
+    let recorded = steps.lock().unwrap().clone();
+    assert_eq!(
+        recorded.first(),
+        Some(&AdminStep::Connect {
+            nqn: items[0].0.nqn.clone(),
+            host: format!("{}commission", f.scope()),
+        }),
+        "the archive shard must commission through one private controller"
+    );
+    assert_eq!(
+        recorded.last(),
+        Some(&AdminStep::Disconnect),
+        "the commissioning controller must disconnect"
+    );
+    for (name, _) in &items {
+        assert!(
+            recorded.contains(&AdminStep::IdentifyDescriptors { nsid: name.nsid }),
+            "namespace {} must prove its UUID",
+            name.nsid
+        );
+        assert!(
+            recorded.contains(&AdminStep::SetFeatures {
+                nsid: name.nsid,
+                fid: 0x84,
+                value: 1,
+            }),
+            "namespace {} must be write-protected",
+            name.nsid
+        );
+        assert!(
+            recorded.contains(&AdminStep::IdentifyNamespace { nsid: name.nsid }),
+            "namespace {} must be read back read-only",
+            name.nsid
+        );
+    }
+    for (_, file) in &items {
+        assert_eq!(
+            manager.sealed_file(&file.path).unwrap().as_ref(),
+            Some(file),
+            "every archived file must have a durable sealed marker"
+        );
+    }
+    let error = manager
+        .export_permanent(&f.name(0), f.file.clone(), false)
+        .unwrap_err();
+    assert!(
+        error.to_string().contains("WAL file already exported")
+            || error
+                .to_string()
+                .contains("fenced WAL cannot be exported writable again"),
+        "a write attempt on an archived file must fail: {error}"
+    );
+    manager.shutdown().unwrap();
+}
+
+#[test]
+fn archive_shard_refuses_a_marker_for_another_inode() {
+    let f = Fixture::new();
+    let mut manager = f.open().unwrap();
+    let binding = manager
+        .export_permanent(&f.name(0), f.file.clone(), false)
+        .unwrap();
+    manager.write_protect(&[binding]).unwrap();
+    fs::rename(&f.file.path, f._tmp.path().join("old-wal")).unwrap();
+    fs::write(&f.file.path, vec![8u8; 4096]).unwrap();
+    let meta = fs::metadata(&f.file.path).unwrap();
+    let replacement = LiveFileIdentity {
+        path: f.file.path.clone(),
+        device: meta.dev(),
+        inode: meta.ino(),
+        bytes: meta.len(),
+        block_size: 4096,
+    };
+    let name = super::super::live_storage::archive_export_name([1; 16], 0, 2, 0, 0, 1, 0);
+    let nqn = name.nqn.clone();
+    let error = manager
+        .export_archive_shard(&nqn, &[(name, replacement)])
+        .unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("sealed WAL marker identity differs"),
+        "a marker naming another inode must be refused: {error}"
+    );
+}
+
+#[test]
+fn crash_at_every_configfs_step_of_archive_export_recovers() {
+    let steps = {
+        let f = Fixture::new();
+        let mut manager = f.open().unwrap();
+        let items = archive_items(&f);
+        let count = Arc::new(AtomicUsize::new(0));
+        manager.set_configfs_hook(counting_hook(count.clone()));
+        manager
+            .export_archive_shard(&items[0].0.nqn, &items)
+            .unwrap();
+        count.load(AtomicOrdering::Relaxed)
+    };
+    assert!(steps > 0, "archive export mutated no configfs object");
+    for step in 0..steps {
+        let f = Fixture::new();
+        let mut manager = f.open().unwrap();
+        let identity = manager.identity().unwrap();
+        let items = archive_items(&f);
+        manager.set_configfs_hook(fail_at(step));
+        assert!(
+            manager
+                .export_archive_shard(&items[0].0.nqn, &items)
+                .is_err(),
+            "step {step} did not reach the injected crash"
+        );
+        drop(manager);
+        let mut reopened = reopen_after_drop(&f, Some(identity)).unwrap();
+        assert!(
+            owned_subsystems(&f).is_empty(),
+            "partial archive subsystem remained after export step {step}"
+        );
+        assert!(
+            !f.configfs
+                .join("ports/42/subsystems")
+                .join(&items[0].0.nqn)
+                .exists(),
+            "partial archive was public after export step {step}"
+        );
+        reopened.shutdown().unwrap();
+    }
+}
+
+#[test]
+fn crash_at_every_configfs_step_of_archive_publish_recovers() {
+    let steps = {
+        let f = Fixture::new();
+        let mut manager = f.open().unwrap();
+        let items = archive_items(&f);
+        manager
+            .export_archive_shard(&items[0].0.nqn, &items)
+            .unwrap();
+        let count = Arc::new(AtomicUsize::new(0));
+        manager.set_configfs_hook(counting_hook(count.clone()));
+        manager.publish_archive_shard(&items[0].0.nqn).unwrap();
+        count.load(AtomicOrdering::Relaxed)
+    };
+    assert!(steps > 0, "archive publish mutated no configfs object");
+    for step in 0..steps {
+        let f = Fixture::new();
+        let mut manager = f.open().unwrap();
+        let identity = manager.identity().unwrap();
+        let items = archive_items(&f);
+        manager
+            .export_archive_shard(&items[0].0.nqn, &items)
+            .unwrap();
+        manager.set_configfs_hook(fail_at(step));
+        assert!(
+            manager.publish_archive_shard(&items[0].0.nqn).is_err(),
+            "step {step} did not reach the injected crash"
+        );
+        drop(manager);
+        let mut reopened = reopen_after_drop(&f, Some(identity)).unwrap();
+        assert!(
+            owned_subsystems(&f).is_empty(),
+            "partial archive subsystem remained after publish step {step}"
+        );
+        assert!(
+            !f.configfs
+                .join("ports/42/subsystems")
+                .join(&items[0].0.nqn)
+                .exists(),
+            "partial archive was public after publish step {step}"
+        );
+        reopened.shutdown().unwrap();
+    }
+}

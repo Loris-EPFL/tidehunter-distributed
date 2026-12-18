@@ -11,6 +11,7 @@ pub(crate) mod live_prometheus;
 /// payloads carry them (see `tcp::live_wire`).
 pub mod live_storage;
 pub mod live_target;
+pub(crate) mod target_accounting;
 
 #[cfg(test)]
 #[path = "kernel_write_protect_tests.rs"]

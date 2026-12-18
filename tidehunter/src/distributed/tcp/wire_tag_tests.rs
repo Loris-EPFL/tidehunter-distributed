@@ -1,6 +1,6 @@
 //! Frozen owner-protocol wire tags. Bincode encodes an enum variant as its
 //! declaration index, so the ordered variant list below *is* the tag table of
-//! protocol 39. Changing it requires a protocol bump.
+//! protocol 40. Changing it requires a protocol bump.
 
 use super::{HARD_FRAME_LIMIT, PROTOCOL, Request, Response, TcpError, WireError, wire_codec};
 use bincode::Options;
@@ -53,8 +53,8 @@ fn variants<T: for<'de> Deserialize<'de>>() -> &'static [&'static str] {
 }
 
 #[test]
-fn protocol_39_request_tags_are_frozen() {
-    assert_eq!(PROTOCOL, 39);
+fn protocol_40_request_tags_are_frozen() {
+    assert_eq!(PROTOCOL, 40);
     assert_eq!(
         variants::<Request>(),
         [
@@ -91,12 +91,14 @@ fn protocol_39_request_tags_are_frozen() {
             "DropDatabase",          // 30
             "RenewCoordinatorLease", // 31
             "SessionProbe",          // 32
+            "OpenLiveArchive",       // 33
+            "LiveArchiveMapPage",    // 34
         ]
     );
 }
 
 #[test]
-fn protocol_39_response_tags_are_frozen() {
+fn protocol_40_response_tags_are_frozen() {
     assert_eq!(
         variants::<Response>(),
         [
@@ -130,6 +132,8 @@ fn protocol_39_response_tags_are_frozen() {
             "ProvisionDatabase",   // 27
             "DropDatabase",        // 28
             "CoordinatorLease",    // 29
+            "LiveArchiveReady",    // 30
+            "LiveArchiveMap",      // 31
         ]
     );
 }
@@ -255,8 +259,22 @@ fn owner_failed_error_class_round_trips_and_unknown_codes_stay_other() {
         "code 0 is not owner-failed"
     );
 
-    let future = TcpError::from(WireError {
+    let budget = TcpError::from(WireError {
         code: 9,
+        message: "controller budget exhausted".into(),
+    });
+    assert_eq!(
+        budget.kind(),
+        std::io::ErrorKind::OutOfMemory,
+        "code 9 decodes to the typed budget class"
+    );
+    assert!(
+        !budget.is_owner_failed(),
+        "code 9 does not set the owner-failed flag"
+    );
+
+    let future = TcpError::from(WireError {
+        code: 10,
         message: "future".into(),
     });
     assert_eq!(

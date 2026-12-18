@@ -152,7 +152,7 @@ pub use inventory::{FileMaintenanceStats, NodeInventory};
 /// version is bumped with the payload change, as 29 shipped the transport
 /// field, so a mixed fleet refuses at the preface instead of decoding a reply
 /// with one extra field.
-const PROTOCOL: u32 = 39;
+const PROTOCOL: u32 = 40;
 pub(crate) const HARD_FRAME_LIMIT: usize = 64 * 1024 * 1024;
 /// Leave one protocol request slot available for ordered checkpoint control.
 pub(super) const APPEND_COMMAND_WINDOW: usize = reactor::SESSION_REQUESTS - 1;
@@ -393,6 +393,8 @@ pub struct NodeStatus {
     /// frame with a valid frame after it (a hole below the recovered tail), or once
     /// this incarnation saw a persistence failure or a reader poison.
     pub recovery_clean: bool,
+    /// Fence prepare report, present only on a Fence reply.
+    pub fence_prepare: Option<Box<live_wire::FencePrepareReport>>,
 }
 pub struct RecoveryPage {
     pub batches: Vec<(CompleteBatch, DurableBatch)>,
@@ -634,8 +636,8 @@ impl fmt::Display for WireError {
 
 /// `Response::Error` body: an explicit `u8` class and the message. Codes:
 /// 0 Other, 1 InvalidInput, 2 InvalidData, 3 PermissionDenied, 4 NotFound,
-/// 5 AlreadyExists, 6 WouldBlock, 7 TimedOut, 8 OwnerFailed. Unknown codes
-/// decode as Other.
+/// 5 AlreadyExists, 6 WouldBlock, 7 TimedOut, 8 OwnerFailed, 9 OutOfMemory.
+/// Unknown codes decode as Other.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub(crate) struct WireError {
     pub code: u8,
@@ -666,6 +668,7 @@ impl WireError {
             io::ErrorKind::AlreadyExists => 5,
             io::ErrorKind::WouldBlock => 6,
             io::ErrorKind::TimedOut => 7,
+            io::ErrorKind::OutOfMemory => 9,
             _ => 0,
         }
     }
@@ -678,6 +681,7 @@ impl WireError {
             5 => io::ErrorKind::AlreadyExists,
             6 => io::ErrorKind::WouldBlock,
             7 => io::ErrorKind::TimedOut,
+            9 => io::ErrorKind::OutOfMemory,
             // Code 8 (OwnerFailed) carries no distinct `ErrorKind`; the flag
             // on `TcpError` preserves it across the wire.
             _ => io::ErrorKind::Other,
@@ -943,6 +947,23 @@ enum Request {
         protocol: u32,
         database: Option<[u8; 16]>,
     },
+    /// Tag 33. Build/return the single ArchiveReady barrier for older sealed
+    /// files of `epoch`. `archive_shards` is the coordinator's
+    /// `ceil(F_archive_owner / 1024)`; `write_geometry` is the current
+    /// generation's write geometry used for the owner budget inequality.
+    OpenLiveArchive {
+        epoch: u64,
+        geometry: super::nvmeof::LiveQueueGeometry,
+        archive_shards: u32,
+        write_geometry: super::nvmeof::LiveQueueGeometry,
+    },
+    /// Tag 34. Bounded page of the immutable archive snapshot.
+    LiveArchiveMapPage {
+        epoch: u64,
+        map_revision: u64,
+        after: Option<(u64, u64)>,
+        limit: u16,
+    },
 }
 impl Request {
     /// Startup/recovery negotiation, durable epoch/retirement maintenance and
@@ -982,6 +1003,8 @@ impl Request {
             }
             Self::ShutdownLiveTarget { .. }
             | Self::OpenLiveExports { .. }
+            | Self::OpenLiveArchive { .. }
+            | Self::LiveArchiveMapPage { .. }
             | Self::ReplayLiveWal { .. }
             | Self::ResolveLiveRecords { .. }
             | Self::PreleaseLiveExtent { .. }
@@ -1190,6 +1213,10 @@ enum Response {
     DropDatabase { database: [u8; 16], generation: u64 },
     /// Tag 29. The clamped lease duration this owner granted.
     CoordinatorLease { granted_ms: u32 },
+    /// Tag 30. Single ArchiveReady barrier after old subsystems are disabled.
+    LiveArchiveReady(live_wire::LiveArchiveReady),
+    /// Tag 31. Bounded page of the archive snapshot.
+    LiveArchiveMap(live_wire::LiveArchiveMapPage),
 }
 
 /// Named error of a benchmark evidence request this owner build cannot serve.

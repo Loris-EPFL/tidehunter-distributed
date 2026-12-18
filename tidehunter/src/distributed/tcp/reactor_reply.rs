@@ -139,6 +139,8 @@ request_kind_codes! {
     Request::DropDatabase { .. } => (52, "drop_database"),
     Request::RenewCoordinatorLease { .. } => (53, "renew_coordinator_lease"),
     Request::SessionProbe { .. } => (54, "session_probe"),
+    Request::OpenLiveArchive { .. } => (55, "open_live_archive"),
+    Request::LiveArchiveMapPage { .. } => (56, "live_archive_map_page"),
 }
 
 pub(super) fn queue_response(

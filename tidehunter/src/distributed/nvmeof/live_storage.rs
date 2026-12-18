@@ -50,6 +50,64 @@ pub struct WalExportName {
     pub uuid: [u8; 16],
 }
 
+/// Deterministic archive subsystem identity. The archive read-only snapshot
+/// is built once at open and never gains namespaces during an incarnation.
+pub fn archive_shard_nqn(
+    database: [u8; 16],
+    partition: u32,
+    archive_epoch: u64,
+    shard: u32,
+) -> String {
+    format!(
+        "nqn.2026-01.local.tidehunter:{}sub-arch-{archive_epoch:016x}-s{shard:04x}",
+        crate::distributed::tcp::host_identity::subsystem_scope(&database, partition)
+    )
+}
+
+/// Deterministic archive namespace identity for a retained `(generation,
+/// file_index)` at `slot` in its archive shard. UUID is stable per file
+/// identity; NSID is the slot (`1..=1024`).
+pub fn archive_export_name(
+    database: [u8; 16],
+    partition: u32,
+    archive_epoch: u64,
+    shard: u32,
+    slot: u64,
+    generation: u64,
+    file_index: u64,
+) -> WalExportName {
+    let digest = |domain: &[u8], epoch: u64, index: u64| {
+        let mut hash = blake2b_simd::Params::new().hash_length(16).to_state();
+        hash.update(domain);
+        hash.update(&database);
+        hash.update(&partition.to_be_bytes());
+        hash.update(&epoch.to_be_bytes());
+        hash.update(&index.to_be_bytes());
+        let mut id = [0; 16];
+        id.copy_from_slice(hash.finalize().as_bytes());
+        id
+    };
+    let subsystem_id = {
+        let mut hash = blake2b_simd::Params::new().hash_length(16).to_state();
+        hash.update(b"tidehunter-live-archive-sub-v1");
+        hash.update(&database);
+        hash.update(&partition.to_be_bytes());
+        hash.update(&archive_epoch.to_be_bytes());
+        hash.update(&shard.to_be_bytes());
+        let mut id = [0; 16];
+        id.copy_from_slice(hash.finalize().as_bytes());
+        id
+    };
+    debug_assert!(slot < FILES_PER_SUBSYSTEM);
+    WalExportName {
+        subsystem: u64::from(shard),
+        subsystem_id,
+        nqn: archive_shard_nqn(database, partition, archive_epoch, shard),
+        nsid: u32::try_from(slot + 1).unwrap_or(u32::MAX),
+        uuid: digest(b"tidehunter-live-archive-v1", generation, file_index),
+    }
+}
+
 pub fn wal_export_name(
     files_per_subsystem: u64,
     database: [u8; 16],
@@ -334,5 +392,7 @@ pub fn extend_live_receipt_digest(previous: [u8; 32], receipt: AppendedBatch) ->
     hash.finalize().into()
 }
 
+#[cfg(test)]
+mod archive_name_tests;
 #[cfg(test)]
 mod export_name_tests;

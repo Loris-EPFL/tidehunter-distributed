@@ -547,6 +547,11 @@ impl LiveTargetManager {
         Ok(manager)
     }
     /// Caller must durably bind this identity to the node before export.
+    #[cfg(test)]
+    pub(crate) fn config(&self) -> &LiveTargetConfig {
+        &self.config
+    }
+
     pub fn identity(&self) -> io::Result<LiveTargetIdentity> {
         let meta = self.directory.metadata()?;
         Ok(LiveTargetIdentity {
@@ -915,6 +920,141 @@ impl LiveTargetManager {
         Ok(binding)
     }
 
+    /// Export one non-empty read-only archive shard. Every namespace is
+    /// created and enabled under the private commissioning link, the whole
+    /// group is write-protected and read back through one commissioning
+    /// controller, and only then is the shard linked to the public port once.
+    pub fn export_archive_shard(
+        &mut self,
+        nqn: &str,
+        items: &[(super::live_storage::WalExportName, LiveFileIdentity)],
+    ) -> io::Result<Vec<LiveTargetBinding>> {
+        if self.poisoned {
+            return Err(invalid("target manager is quarantined"));
+        }
+        if items.is_empty() || items.len() > super::live_storage::FILES_PER_SUBSYSTEM as usize {
+            return Err(invalid("archive shard namespace count is invalid"));
+        }
+        let result = self.export_archive_shard_inner(nqn, items);
+        if result.is_err() {
+            self.poisoned = true;
+            self.stats.errors = self.stats.errors.saturating_add(1);
+        }
+        result
+    }
+    fn export_archive_shard_inner(
+        &mut self,
+        nqn: &str,
+        items: &[(super::live_storage::WalExportName, LiveFileIdentity)],
+    ) -> io::Result<Vec<LiveTargetBinding>> {
+        let sub = PathBuf::from("subsystems").join(nqn);
+        if fs::symlink_metadata(self.full(&sub)?).is_ok() {
+            return Err(invalid("archive subsystem already exists"));
+        }
+        self.create_dir(&sub)?;
+        self.put(&sub.join("attr_allow_any_host"), "0")?;
+        let private_host = PathBuf::from("hosts").join(self.commissioning_host());
+        let private_host_link = sub.join("allowed_hosts").join(self.commissioning_host());
+        let private_link = PathBuf::from("ports")
+            .join(self.config.commissioning_port_id.to_string())
+            .join("subsystems")
+            .join(nqn);
+        self.link_if_absent(&private_host_link, &private_host)?;
+        self.link_if_absent(&private_link, &sub)?;
+        let mut bindings = Vec::with_capacity(items.len());
+        let mut files = Vec::with_capacity(items.len());
+        let mut pins = Vec::with_capacity(items.len());
+        for (name, file) in items {
+            if name.nqn != nqn {
+                return Err(invalid("archive namespace NQN differs from shard"));
+            }
+            // A sealed marker is an identity record: an existing marker must
+            // name this exact file, and a replaced path is refused before any
+            // namespace is created.
+            if let Some(marker) = self.sealed_file(&file.path)?
+                && marker != *file
+            {
+                return Err(invalid("sealed WAL marker identity differs"));
+            }
+            let pin = self.file(file)?;
+            let ns = sub.join(format!("namespaces/{}", name.nsid));
+            self.create_dir(&ns)?;
+            let path = file
+                .path
+                .to_str()
+                .ok_or_else(|| invalid("WAL path is not UTF-8"))?;
+            self.put(&ns.join("device_path"), path)?;
+            self.put(&ns.join("device_uuid"), &uuid(name.uuid))?;
+            self.put(&ns.join("buffered_io"), "1")?;
+            drop(self.file(file)?);
+            let pinned = pin.metadata()?;
+            if pinned.dev() != file.device
+                || pinned.ino() != file.inode
+                || pinned.len() != file.bytes
+            {
+                return Err(invalid("pinned WAL changed"));
+            }
+            self.put(&ns.join("enable"), "1")?;
+            bindings.push(LiveTargetBinding {
+                nqn: nqn.to_owned(),
+                uuid: name.uuid,
+                nsid: name.nsid,
+                bytes: file.bytes,
+                block_size: file.block_size,
+                address: self.config.address.clone(),
+                service: self.config.service,
+                transport: self.config.transport,
+                readonly: true,
+                permanent: true,
+            });
+            files.push(file.clone());
+            pins.push((name.uuid, pin));
+        }
+        let fixture_attribute = {
+            #[cfg(test)]
+            {
+                self.fixture && self.commissioning_double.is_none()
+            }
+            #[cfg(not(test))]
+            {
+                self.fixture
+            }
+        };
+        if fixture_attribute {
+            for binding in &bindings {
+                let ns = sub.join(format!("namespaces/{}", binding.nsid));
+                self.put(&ns.join("write_protect"), "1")?;
+                if attribute(&self.full(&ns.join("write_protect"))?)? != "1" {
+                    return Err(invalid("archive namespace write-protect readback differs"));
+                }
+            }
+        } else {
+            let refs: Vec<&LiveTargetBinding> = bindings.iter().collect();
+            self.commission(&refs)?;
+            self.stats.readonly_commission_successes =
+                self.stats.readonly_commission_successes.saturating_add(1);
+        }
+        for file in &files {
+            self.write_sealed(file)?;
+        }
+        self.sealed_directory.sync_all()?;
+        for (binding, file) in bindings.iter().zip(files) {
+            self.exports.push(Export {
+                binding: binding.clone(),
+                file,
+                readonly: true,
+            });
+        }
+        for (id, pin) in pins {
+            self.pins.insert(id, pin);
+        }
+        self.stats.namespaces_exposed = self
+            .stats
+            .namespaces_exposed
+            .saturating_add(bindings.len() as u64);
+        Ok(bindings)
+    }
+
     /// Commission every binding of one subsystem through one controller. The
     /// namespaces are write-protected through the admin queue, and the single
     /// disconnect locks every namespace disk and drains its in-flight I/O
@@ -1098,6 +1238,65 @@ impl LiveTargetManager {
     pub fn revoke(&mut self, binding: &LiveTargetBinding) -> io::Result<()> {
         self.revoke_all(&[binding])
     }
+    /// Publish one fully staged archive shard: remove its private commissioning
+    /// links and add the public host and port links once.
+    pub fn publish_archive_shard(&mut self, nqn: &str) -> io::Result<()> {
+        if self.poisoned {
+            return Err(invalid("target manager is quarantined"));
+        }
+        let sub = PathBuf::from("subsystems").join(nqn);
+        if fs::symlink_metadata(self.full(&sub)?).is_err() {
+            return Err(invalid("archive subsystem is not staged"));
+        }
+        let private_host_link = sub.join("allowed_hosts").join(self.commissioning_host());
+        let private_link = PathBuf::from("ports")
+            .join(self.config.commissioning_port_id.to_string())
+            .join("subsystems")
+            .join(nqn);
+        self.remove_link_if_present(&private_link)?;
+        self.remove_link_if_present(&private_host_link)?;
+        let host = PathBuf::from("hosts").join(&self.config.host_nqn);
+        let host_link = sub.join("allowed_hosts").join(&self.config.host_nqn);
+        let public_link = PathBuf::from("ports")
+            .join(self.config.port_id.to_string())
+            .join("subsystems")
+            .join(nqn);
+        let result = (|| {
+            self.link_if_absent(&host_link, &host)?;
+            self.link_if_absent(&public_link, &sub)
+        })();
+        if result.is_err() {
+            self.poisoned = true;
+            self.stats.errors = self.stats.errors.saturating_add(1);
+        }
+        result
+    }
+
+    /// Revoke every export whose subsystem is not in `keep_nqns`. Used after a
+    /// Revoke every export whose subsystem is not in `keep_nqns`. Used after a
+    /// new read-only archive is verified to disable all old incarnation
+    /// subsystems in one catalog pass.
+    pub fn revoke_except_subsystems(&mut self, keep_nqns: &[String]) -> io::Result<()> {
+        if self.poisoned {
+            return Err(invalid("target manager is quarantined"));
+        }
+        if self
+            .exports
+            .iter()
+            .any(|export| !keep_nqns.iter().any(|nqn| nqn == &export.binding.nqn))
+        {
+            let bindings: Vec<LiveTargetBinding> = self
+                .exports
+                .iter()
+                .filter(|export| !keep_nqns.iter().any(|nqn| nqn == &export.binding.nqn))
+                .map(|export| export.binding.clone())
+                .collect();
+            let refs: Vec<&LiveTargetBinding> = bindings.iter().collect();
+            self.revoke_all(&refs)?;
+        }
+        Ok(())
+    }
+
     /// Revoke several bindings with one catalog pass.
     pub fn revoke_all(&mut self, bindings: &[&LiveTargetBinding]) -> io::Result<()> {
         if bindings.is_empty() {

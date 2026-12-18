@@ -1583,6 +1583,8 @@ fn run(shared: &Shared) {
             Request::CheckpointPosition { .. }
             | Request::ResolveLiveRecords { .. }
             | Request::OpenLiveExports { .. }
+            | Request::OpenLiveArchive { .. }
+            | Request::LiveArchiveMapPage { .. }
             | Request::ReleaseLiveEpochPin { .. }
             | Request::Status { .. } => true,
             request => is_maintenance_request(request),
@@ -2327,6 +2329,41 @@ impl ControlContext {
             ));
         }
         match request {
+            Request::OpenLiveArchive {
+                epoch,
+                geometry,
+                archive_shards,
+                write_geometry,
+            } => {
+                let _gate = self.live_control_gate.lock();
+                let mut lifecycle = self.lifecycle.lock();
+                let mut inventory = self.inventory.lock();
+                let ready = NodeInventory::open_live_archive(
+                    &mut inventory,
+                    &mut lifecycle,
+                    epoch,
+                    geometry,
+                    archive_shards,
+                    write_geometry,
+                )?;
+                Ok(Response::LiveArchiveReady(ready))
+            }
+            Request::LiveArchiveMapPage {
+                epoch,
+                map_revision,
+                after,
+                limit,
+            } => {
+                let inventory = self.inventory.lock();
+                let page = inventory.live_archive_page(
+                    epoch,
+                    map_revision,
+                    after,
+                    limit,
+                    limits.max_frame_bytes,
+                )?;
+                Ok(Response::LiveArchiveMap(page))
+            }
             Request::OpenLiveExports { authority_epoch } => {
                 // Relaxed: a test-only counter of served exchanges. It is
                 // evidence, not a synchronization point.
@@ -2710,12 +2747,17 @@ impl ControlContext {
                     return Err(TcpError::new("database closed for drop"));
                 }
                 let mut status = if self.recoverable_live_failure.load(Ordering::Acquire) {
-                    let status = NodeInventory::fence_recoverable_live(
+                    let mut status = NodeInventory::fence_recoverable_live(
                         &mut self.inventory.lock(),
                         &mut lifecycle,
                         epoch,
                         _drain_log,
                     )?;
+                    status.fence_prepare = Some(Box::new(
+                        self.inventory
+                            .lock()
+                            .fence_prepare_report(&mut lifecycle, epoch)?,
+                    ));
                     drop(lifecycle);
                     let _gate = self.poison_gate.lock();
                     if !self.recoverable_live_failure.swap(false, Ordering::AcqRel) {
@@ -2726,13 +2768,19 @@ impl ControlContext {
                     self.poison_pending.store(false, Ordering::Release);
                     status
                 } else {
-                    NodeInventory::fence(
+                    let mut status = NodeInventory::fence(
                         &mut self.inventory.lock(),
                         &mut lifecycle,
                         epoch,
                         false,
                         _drain_log,
-                    )?
+                    )?;
+                    status.fence_prepare = Some(Box::new(
+                        self.inventory
+                            .lock()
+                            .fence_prepare_report(&mut lifecycle, epoch)?,
+                    ));
+                    status
                 };
                 // The epoch is active and installed: from here its coordinator
                 // may renew. A new epoch starts with no holder and not lapsed.
