@@ -4011,6 +4011,13 @@ impl LiveReadCache {
                 state.fail(TcpError::new(message.clone()));
             }
         }
+        // A grant with only inline operations has no flight in `failed`; it
+        // became idle when `inline_ops` and `inline_grants` were cleared.
+        for index in 0..self.grants.len() {
+            if self.grant_idle(index) && self.grants[index].retirement.is_some() {
+                self.detach_pending_retirement(index);
+            }
+        }
     }
 
     /// A namespace setup error for one grant: stop using that grant for new

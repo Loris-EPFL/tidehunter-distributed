@@ -417,13 +417,21 @@ fn archive_retirement_not_found_fallback_acks_accepted_victims_and_waits_removed
         .reads
         .live_archive_for_test(epoch)
         .expect("archive snapshot");
-    let files: Vec<u64> = archive
+    let mut files: Vec<u64> = archive
         .entries()
         .filter(|(key, _)| key.0 == 1)
         .map(|(key, _)| key.1)
         .collect();
-    assert!(!files.is_empty(), "generation 1 has archived files");
-    let victims: Vec<(u64, u64)> = files.iter().map(|&file| (1, file)).collect();
+    files.sort_unstable();
+    assert!(
+        files.len() >= 2,
+        "generation 1 has at least two archived files: {files:?}"
+    );
+    let accepted: Vec<(u64, u64)> = files[..files.len() - 1]
+        .iter()
+        .map(|&file| (1, file))
+        .collect();
+    let missing = (1, files[files.len() - 1]);
     {
         let mut client = db.core.clients[0].client.lock();
         // Pre-filter status: nothing removed yet.
@@ -432,8 +440,9 @@ fn archive_retirement_not_found_fallback_acks_accepted_victims_and_waits_removed
         client.push_test_reply(not_found(
             "archive retirement identity has no archive state left",
         ));
-        // Per-identity retry: every archived victim is accepted.
-        for &(generation, file) in &victims {
+        // Per-identity retry: the archived victims are accepted, the last one
+        // has no archive state left.
+        for &(generation, file) in &accepted {
             client.push_test_reply(retire_archive_files_accepted(
                 0,
                 vec![(generation, file)],
@@ -441,11 +450,14 @@ fn archive_retirement_not_found_fallback_acks_accepted_victims_and_waits_removed
                 true,
             ));
         }
-        // Ack: every accepted victim is acknowledged.
-        client.push_test_reply(archive_retirement_acked(0, victims.clone()));
-        // Wait removed: every victim is Removed.
+        client.push_test_reply(not_found(
+            "archive retirement identity has no archive state left",
+        ));
+        // Ack: only the accepted victims are acknowledged.
+        client.push_test_reply(archive_retirement_acked(0, accepted.clone()));
+        // Wait removed: only the accepted victims are Removed.
         client.push_test_reply(archive_retirement_status(
-            victims
+            accepted
                 .iter()
                 .map(|&(generation, file)| {
                     retired_entry(generation, file, 1, ArchiveRetirementState::Removed)
@@ -455,7 +467,7 @@ fn archive_retirement_not_found_fallback_acks_accepted_victims_and_waits_removed
         ));
     }
     super::archive_retirement::retire_archived_generation(&db.core, 1, None)
-        .expect("the NotFound fallback retires the accepted victim");
+        .expect("the NotFound fallback retires the accepted victims");
     let requests = db.core.clients[0].client.lock().take_test_request_summary();
     let acked: Vec<(u64, u64)> = requests
         .iter()
@@ -465,17 +477,21 @@ fn archive_retirement_not_found_fallback_acks_accepted_victims_and_waits_removed
         })
         .flatten()
         .collect();
-    for victim in &victims {
+    for victim in &accepted {
         assert!(
             acked.contains(victim),
             "the accepted victim {victim:?} is acknowledged: {acked:?}"
         );
     }
     assert!(
+        !acked.contains(&missing),
+        "the NotFound victim {missing:?} is not acknowledged: {acked:?}"
+    );
+    assert!(
         requests
             .iter()
             .any(|request| matches!(request, TestRequestSummary::WaitLiveArchiveRetirementStatus)),
-        "wait_removed waits for the accepted victim"
+        "wait_removed waits for the accepted victims"
     );
     db.shutdown().expect("shutdown");
 }

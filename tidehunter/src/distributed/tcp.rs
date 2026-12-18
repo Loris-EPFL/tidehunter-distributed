@@ -2050,7 +2050,6 @@ impl Client {
         )
     }
 
-    /// The control session generation this client currently holds.
     #[cfg(test)]
     pub(crate) fn push_test_reply(&mut self, reply: TestReply) {
         let reply = match reply {
@@ -2122,6 +2121,7 @@ impl Client {
             })
             .collect()
     }
+    /// The control session generation this client currently holds.
     pub(crate) fn read_session(&self) -> u64 {
         self.read_session
     }
