@@ -16,6 +16,56 @@ use crate::distributed::tcp::live_wire::{
 };
 use std::collections::BTreeMap;
 
+fn write_archive_retirement_ledger<H: InventoryAccess>(
+    inventory: &mut H,
+    victims: &[(u64, u64)],
+) -> Result<(), TcpError> {
+    let root = inventory.config.root.clone();
+    let path = root.join(ARCHIVE_RETIREMENT_PENDING);
+    let mut ledger = match fs::symlink_metadata(&path) {
+        Ok(_) => read_metadata::<ArchiveRetirementLedger>(&path).map_err(TcpError::component)?,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => ArchiveRetirementLedger::default(),
+        Err(error) => return Err(TcpError::component(error)),
+    };
+    for victim in victims {
+        if !ledger.victims.contains(victim) {
+            ledger.victims.push(*victim);
+        }
+    }
+    let bytes = encode_metadata(&ledger).map_err(TcpError::component)?;
+    inventory
+        .released(|| install_metadata(&root, ARCHIVE_RETIREMENT_PENDING, &bytes))
+        .map_err(TcpError::component)
+}
+
+fn remove_archive_retirement_ledger_victims<H: InventoryAccess>(
+    inventory: &mut H,
+    removed: &[(u64, u64)],
+) -> Result<(), TcpError> {
+    let root = inventory.config.root.clone();
+    let path = root.join(ARCHIVE_RETIREMENT_PENDING);
+    let mut ledger = match fs::symlink_metadata(&path) {
+        Ok(_) => read_metadata::<ArchiveRetirementLedger>(&path).map_err(TcpError::component)?,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(TcpError::component(error)),
+    };
+    ledger.victims.retain(|victim| !removed.contains(victim));
+    if ledger.victims.is_empty() {
+        inventory
+            .released(|| fs::remove_file(&path))
+            .map_err(TcpError::component)?;
+        inventory
+            .released(|| File::open(&root)?.sync_all())
+            .map_err(TcpError::component)?;
+    } else {
+        let bytes = encode_metadata(&ledger).map_err(TcpError::component)?;
+        inventory
+            .released(|| install_metadata(&root, ARCHIVE_RETIREMENT_PENDING, &bytes))
+            .map_err(TcpError::component)?;
+    }
+    Ok(())
+}
+
 impl NodeInventory {
     /// Accept an archive retirement request: validate eligibility and proofs,
     /// install the durable retirement root before any namespace revoke, and
@@ -69,6 +119,11 @@ impl NodeInventory {
                 .or_default()
                 .push(*proof);
         }
+        let pending_ids: Vec<(u64, u64)> = victims
+            .iter()
+            .map(|victim| (victim.generation, victim.file_index))
+            .collect();
+        write_archive_retirement_ledger(inventory, &pending_ids)?;
         // Install the durable root for every generation before any namespace
         // revoke. A Busy reservation leaves the request pending with no root.
         let mut durable_root = true;
@@ -93,10 +148,6 @@ impl NodeInventory {
             .live_archive
             .as_mut()
             .ok_or_else(|| TcpError::new("archive snapshot is not open for this epoch"))?;
-        let pending_ids: Vec<(u64, u64)> = victims
-            .iter()
-            .map(|victim| (victim.generation, victim.file_index))
-            .collect();
         let phase = if durable_root {
             ArchiveRetirementPhase::PendingDetach
         } else {
@@ -419,6 +470,7 @@ impl NodeInventory {
                 .released(|| log.clear_retirement_cleanup(&pending_entries))
                 .map_err(TcpError::component)?;
         }
+        remove_archive_retirement_ledger_victims(inventory, &removed)?;
         let archive = inventory
             .live_archive
             .as_mut()
