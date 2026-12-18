@@ -68,6 +68,17 @@ impl LiveIo {
         }
     }
 
+    /// Fail every completion of every read whose target namespace is the one
+    /// currently attached at `slot` with `EIO`: the first CQE and the first
+    /// one-page command of its re-read both fail, so the operation exhausts
+    /// its retry and fails. The namespace is captured by its unique test id,
+    /// so a later attach that reuses the slot is not affected.
+    pub(crate) fn override_read_eio_for_slot(&mut self, slot: NamespaceSlot) {
+        if let Some(Some(namespace)) = self.attached.get(slot.0 as usize) {
+            self.failed_read_namespaces.push(namespace.test_id);
+        }
+    }
+
     /// Fail write request `id` with `EIO` on its first CQE and again on the
     /// first one-page command of its rewrite, so the operation fails.
     pub(crate) fn override_write_eio_exhausted(&mut self, id: u64) {
