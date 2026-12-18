@@ -9,7 +9,7 @@ WT=/home/hybr1d/th/work/sui-restore/sui-bump-afb
 ART=/home/hybr1d/th/work/sui-restore/artifacts
 LOGS=/home/hybr1d/th/logs
 SHORT=${rev:0:8}
-if [ ! -d "$WT/.git" ]; then echo "missing prepared branch worktree $WT" >&2; exit 1; fi
+if [ ! -e "$WT/.git" ]; then echo "missing prepared branch worktree $WT" >&2; exit 1; fi
 pinned=$(sed -n 's/^tidehunter = { git = "[^"]*", rev = "\([0-9a-f]\{40\}\)".*/\1/p' "$WT/crates/typed-store/Cargo.toml")
 if [ "$pinned" != "$rev" ]; then echo "Sui branch pins $pinned, expected $rev" >&2; exit 1; fi
 if [ -n "$(git -C "$WT" status --porcelain)" ]; then echo "$WT is dirty" >&2; exit 1; fi
