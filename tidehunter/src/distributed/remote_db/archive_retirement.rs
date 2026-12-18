@@ -191,7 +191,7 @@ fn retire_owner_generation(
                 Err(error) => return Err(transport_error(error)),
             };
             if accepted.durable_root && accepted.state == ArchiveRetirementPhase::PendingDetach {
-                accepted_victims = pending.clone();
+                accepted_victims.extend(pending.iter().copied());
                 break;
             }
             let (states, _, _) = poll_status_now(&client, epoch, generation, deadline)?;
