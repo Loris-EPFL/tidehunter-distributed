@@ -11,7 +11,7 @@ use super::*;
 use crate::crc::CrcFrame;
 use crate::db::WalEntry;
 use crate::distributed::remote_db::read_cache::ReadCache;
-use crate::distributed::types::{BatchVersion, PhysicalValueAddress};
+use crate::distributed::types::BatchVersion;
 use crate::key_shape::{KeyIndexing, KeyShapeBuilder, KeySpaceConfig, KeyType};
 use crate::wal::position::IndexPosition;
 use std::io;
@@ -34,15 +34,8 @@ fn keyspace(shape: &KeyShape) -> KeySpace {
 
 /// A position at `batch`/`operation_index` naming `address` with `crc`.
 fn position(epoch: u64, sequence: u64, address: u64, crc: u32) -> VersionPosition {
-    VersionPosition::from_parts(
-        BatchVersion { epoch, sequence },
-        0,
-        address,
-        64,
-        0,
-        crc,
-    )
-    .expect("valid test position")
+    VersionPosition::from_parts(BatchVersion { epoch, sequence }, 0, address, 64, 0, crc)
+        .expect("valid test position")
 }
 
 /// One member frame `[length][crc][entry]` holding a put of `key`/`value`.

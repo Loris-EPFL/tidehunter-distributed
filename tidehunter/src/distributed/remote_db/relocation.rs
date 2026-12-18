@@ -1023,10 +1023,7 @@ impl ConcurrentRemoteDatabase {
         reduced_key: &[u8],
         position: crate::distributed::types::OwnerPosition,
     ) -> Result<(Bytes, Bytes), LocalDbError> {
-        let position = VersionPosition::from_owner(
-            position,
-            self.write_core().table.locations(),
-        )?;
+        let position = VersionPosition::from_owner(position, self.write_core().table.locations())?;
         self.value_reader()
             .read_indexed(descriptor, reduced_key, position)?
             .ok_or_else(|| LocalDbError::new("relocation member is not a put"))

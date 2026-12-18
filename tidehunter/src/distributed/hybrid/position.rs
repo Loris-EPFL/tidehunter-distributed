@@ -142,6 +142,7 @@ impl VersionPosition {
     }
 
     /// The member frame length.
+    #[cfg(test)]
     pub(crate) fn len(&self) -> u32 {
         self.len
     }
@@ -175,6 +176,7 @@ impl VersionPosition {
     }
 
     /// The cache key for this position.
+    #[cfg(test)]
     pub(crate) fn cache_address(&self) -> CacheAddress {
         CacheAddress {
             packed: self.packed,
@@ -271,12 +273,13 @@ impl VersionPosition {
         descriptor: RecordDescriptor,
         payload_crc: u32,
     ) -> Result<Self, LocalDbError> {
-        let address = OwnerPosition::member_address(batch_address, descriptor).ok_or_else(|| {
-            LocalDbError::new(format!(
-                "batch address {} plus member offset {} overflows u64",
-                batch_address.offset, descriptor.offset
-            ))
-        })?;
+        let address =
+            OwnerPosition::member_address(batch_address, descriptor).ok_or_else(|| {
+                LocalDbError::new(format!(
+                    "batch address {} plus member offset {} overflows u64",
+                    batch_address.offset, descriptor.offset
+                ))
+            })?;
         Self::from_parts(
             batch,
             location_id,
@@ -382,7 +385,9 @@ impl VersionPosition {
     /// CRC suffice: location IDs and member offsets are never reused, so a
     /// newer write always has a different address.
     pub(crate) fn same_physical(&self, other: &Self) -> bool {
-        self.packed == other.packed && self.len == other.len && self.payload_crc == other.payload_crc
+        self.packed == other.packed
+            && self.len == other.len
+            && self.payload_crc == other.payload_crc
     }
 
     /// Test-only: replaces the payload CRC to simulate a corrupted member.

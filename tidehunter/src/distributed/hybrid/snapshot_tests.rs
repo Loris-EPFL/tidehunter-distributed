@@ -542,17 +542,13 @@ fn a_forced_store_re_covers_the_same_cut_and_flushes_every_dirty_cell() {
         "the forced pass must flush every dirty cell"
     );
     assert_eq!(
-        fixture
-            .indexed_key(9)
-            .map(|position| position.offset()),
+        fixture.indexed_key(9).map(|position| position.offset()),
         Some(300 + MEMBER_FRAME_SHIFT)
     );
     // The re-covered region persists it: a reopen loads the new cell base.
     fixture.reopen();
     assert_eq!(
-        fixture
-            .indexed_key(9)
-            .map(|position| position.offset()),
+        fixture.indexed_key(9).map(|position| position.offset()),
         Some(300 + MEMBER_FRAME_SHIFT),
         "the forced region must persist the re-pointed cell"
     );

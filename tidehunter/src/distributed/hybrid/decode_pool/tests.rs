@@ -8,7 +8,7 @@
 use super::*;
 use crate::crc::CrcFrame;
 use crate::db::WalEntry;
-use crate::distributed::types::{BatchVersion, PhysicalValueAddress};
+use crate::distributed::types::BatchVersion;
 use crate::key_shape::{KeyShape, KeyShapeBuilder, KeySpace, KeyType};
 use std::time::Duration;
 

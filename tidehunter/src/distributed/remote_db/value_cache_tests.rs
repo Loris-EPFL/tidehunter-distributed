@@ -451,11 +451,13 @@ fn a_batch_of_unloaded_cells_fetches_each_owner_once() {
     let owners: BTreeSet<u32> = keys
         .iter()
         .map(|key| match table.get_value(ks, key, cut) {
-            Ok(Some(ResolvedValue::Position(position))) => table
-                .locations()
-                .resolve(position.location_id())
-                .expect("the position names a location")
-                .partition,
+            Ok(Some(ResolvedValue::Position(position))) => {
+                table
+                    .locations()
+                    .resolve(position.location_id())
+                    .expect("the position names a location")
+                    .partition
+            }
             other => panic!("premise: key {key:?} has an owner position, got {other:?}"),
         })
         .collect();
@@ -511,12 +513,14 @@ fn a_mixed_batch_fetches_each_owner_once_for_the_misses_only() {
     let owners: BTreeSet<u32> = misses
         .iter()
         .map(|key| match remote.hybrid_table().get_value(ks, key, cut) {
-            Ok(Some(ResolvedValue::Position(position))) => remote
-                .hybrid_table()
-                .locations()
-                .resolve(position.location_id())
-                .expect("the position names a location")
-                .partition,
+            Ok(Some(ResolvedValue::Position(position))) => {
+                remote
+                    .hybrid_table()
+                    .locations()
+                    .resolve(position.location_id())
+                    .expect("the position names a location")
+                    .partition
+            }
             other => panic!("premise: key {key:?} has an owner position, got {other:?}"),
         })
         .collect();

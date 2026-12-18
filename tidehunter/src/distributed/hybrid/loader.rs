@@ -90,9 +90,7 @@ pub(crate) fn validate_blob_tag(tag: &[u8], position_len: usize) -> Result<(), L
     if format != BLOB_FORMAT_VERSION {
         return Err(LocalDbError::with_kind(
             io::ErrorKind::InvalidData,
-            format!(
-                "index blob format tag is {format}; this build requires {BLOB_FORMAT_VERSION}"
-            ),
+            format!("index blob format tag is {format}; this build requires {BLOB_FORMAT_VERSION}"),
         ));
     }
     let encoded_len = usize::from(u16::from_le_bytes([tag[8], tag[9]]));
@@ -726,10 +724,7 @@ impl HybridLoader {
             ));
         }
         let tag = head.read(0..BLOB_TAG_LEN);
-        validate_blob_tag(
-            &tag,
-            <VersionPosition as IndexPosition>::LENGTH,
-        )?;
+        validate_blob_tag(&tag, <VersionPosition as IndexPosition>::LENGTH)?;
         Ok(head.skip(BLOB_TAG_LEN))
     }
 }

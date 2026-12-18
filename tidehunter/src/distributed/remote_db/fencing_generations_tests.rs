@@ -262,7 +262,10 @@ fn reservation_folds_the_previous_reservation_and_never_reuses_a_generation() {
     // refused before mutating the manifest.
     let mut at_cap = manifest.clone();
     at_cap.next_generation = u64::from(u32::MAX);
-    assert_eq!(reserve(&mut at_cap, [0xab; 16]).unwrap(), u64::from(u32::MAX));
+    assert_eq!(
+        reserve(&mut at_cap, [0xab; 16]).unwrap(),
+        u64::from(u32::MAX)
+    );
     let before = at_cap.clone();
     assert!(
         reserve(&mut at_cap, [0xab; 16])

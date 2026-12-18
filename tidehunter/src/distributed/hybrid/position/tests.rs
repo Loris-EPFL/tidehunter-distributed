@@ -71,17 +71,11 @@ fn member_points_at_the_member_frame() {
 fn owner_dto_member_address_matches_the_published_position() {
     let batch_address = address(1, 2, 100, 64);
     let descriptor = descriptor(12, 30);
-    let owner = OwnerPosition::member_address(batch_address, descriptor)
-        .expect("member address fits");
-    let published = VersionPosition::member(
-        batch(1, 4),
-        3,
-        batch_address,
-        7,
-        descriptor,
-        0xdead_beef,
-    )
-    .expect("valid position");
+    let owner =
+        OwnerPosition::member_address(batch_address, descriptor).expect("member address fits");
+    let published =
+        VersionPosition::member(batch(1, 4), 3, batch_address, 7, descriptor, 0xdead_beef)
+            .expect("valid position");
     assert_eq!(owner.offset, published.offset());
     assert_eq!(owner.len, published.len());
     assert_eq!(owner.partition, 1);
@@ -209,8 +203,8 @@ fn flat_tombstone_preserves_kind_and_is_not_a_live_key() {
     let mut table = IndexTable::<VersionPosition>::default();
     let put = Bytes::copy_from_slice(&[1; 4]);
     let removed = Bytes::copy_from_slice(&[2; 4]);
-    table.insert(put.clone(), position(3, 100));
-    table.remove(removed.clone(), position(4, 200));
+    table.insert(put.clone(), position(3, 100, 0));
+    table.remove(removed.clone(), position(4, 200, 0));
     let mut blob = BytesMut::new();
     table.serialize_index_entries(ks, &mut blob);
     let loaded = IndexTable::deserialize_index_entries(ks, Bytes::from(blob.freeze()));
@@ -284,21 +278,20 @@ fn every_field_cap_is_refused_fail_closed() {
     ];
     for (field, result) in cases {
         let error = result.expect_err("cap overflow must fail closed");
-        assert!(
-            error.to_string().contains("cap"),
-            "{field}: {error}"
-        );
+        assert!(error.to_string().contains("cap"), "{field}: {error}");
     }
     // The exact maxima are accepted.
-    assert!(VersionPosition::from_parts(
-        batch(u64::from(u32::MAX), (1u64 << 40) - 1),
-        (1u32 << 19) - 1,
-        (1u64 << 45) - 1,
-        (1u32 << 30) - 1,
-        (1u32 << 20) - 1,
-        0,
-    )
-    .is_ok());
+    assert!(
+        VersionPosition::from_parts(
+            batch(u64::from(u32::MAX), (1u64 << 40) - 1),
+            (1u32 << 19) - 1,
+            (1u64 << 45) - 1,
+            (1u32 << 30) - 1,
+            (1u32 << 20) - 1,
+            0,
+        )
+        .is_ok()
+    );
 }
 
 #[test]
@@ -307,8 +300,9 @@ fn decode_rejects_nonzero_spare_operation_bits() {
     let mut buf = BytesMut::with_capacity(28);
     let valid = position(1, 1, 0);
     valid.write_flat(0, &mut buf);
-    // The operation index is the 3-byte field at bytes 17..20; set a spare bit.
-    buf[19] |= 0x10;
+    // The operation index is the 3-byte little-endian field at bytes 21..24;
+    // its high four bits are spare. Set one of them.
+    buf[23] |= 0x10;
     let mut row = &buf[..];
     let _ = VersionPosition::read_flat(&mut row);
 }
@@ -332,7 +326,7 @@ fn tagged_same_physical_sees_a_repoint_that_tagged_equality_hides() {
 }
 
 #[test]
-fn tagged_same_physical_distinguishes_crc_kind_and_identity() {
+fn tagged_same_physical_distinguishes_crc_kind_and_address() {
     let first = position(3, 9, 5);
     let a = first.tag(IndexEntryKind::Clean);
     let recrc = VersionPosition::from_parts(
@@ -352,9 +346,12 @@ fn tagged_same_physical_distinguishes_crc_kind_and_identity() {
         a,
         first.tag(IndexEntryKind::Modified)
     ));
+    // Physical identity is address plus CRC, not the logical version: a
+    // different address is a different copy even at the same version.
+    let moved = first.moved_to(4, 121, 30).expect("valid moved position");
     assert!(!<VersionPosition as IndexPosition>::tagged_same_physical(
         a,
-        position(3, 10, 5).tag(IndexEntryKind::Clean)
+        moved.tag(IndexEntryKind::Clean)
     ));
 }
 
@@ -379,8 +376,8 @@ fn batch_start_is_a_member_zero_cutoff() {
     assert_eq!(start.offset(), 100);
     assert_eq!(start.len(), 64);
 
-    let member_zero = VersionPosition::from_parts(version, 3, 120, 30, 0, 5)
-        .expect("valid member zero");
+    let member_zero =
+        VersionPosition::from_parts(version, 3, 120, 30, 0, 5).expect("valid member zero");
     assert_eq!(start, member_zero, "logically equal to member 0");
     assert!(
         !start.same_physical(&member_zero),
@@ -398,14 +395,20 @@ fn tombstone_sorts_after_every_member_of_its_batch() {
     assert_eq!(tombstone.operation_index(), (1u32 << 20) - 1);
     assert!(tombstone.is_valid());
     assert!(position(5, 7, (1u32 << 20) - 2) < tombstone);
-    assert!(!tombstone.below(cut), "the placeholder is not below its cut");
+    assert!(
+        !tombstone.below(cut),
+        "the placeholder is not below its cut"
+    );
 }
 
 #[test]
 fn cache_address_is_the_packed_address_and_length() {
     let position = position(1, 2, 3);
     let cache = CacheAddress::from(position);
-    assert_eq!(cache.packed, position.location_id() as u64 * (1u64 << 45) + position.offset());
+    assert_eq!(
+        cache.packed,
+        position.location_id() as u64 * (1u64 << 45) + position.offset()
+    );
     assert_eq!(cache.len, position.len());
     assert_eq!(position.cache_address(), cache);
     assert!(CacheAddress::new(1u32 << 19, 0, 1).is_err());
@@ -423,15 +426,14 @@ fn resolve_address_uses_the_location_table() {
         &[7],
     )
     .expect("location table");
-    let position = VersionPosition::from_parts(batch(11, 1), 0, 4096, 64, 0, 0)
-        .expect("valid position");
+    let position =
+        VersionPosition::from_parts(batch(11, 1), 0, 4096, 64, 0, 0).expect("valid position");
     let resolved = position.resolve_address(&table).expect("resolves");
     assert_eq!(resolved.partition, 7);
     assert_eq!(resolved.segment_generation, 11);
     assert_eq!(resolved.offset, 4096);
     assert_eq!(resolved.len, 64);
-    let missing = VersionPosition::from_parts(batch(11, 1), 1, 0, 1, 0, 0)
-        .expect("valid position");
+    let missing = VersionPosition::from_parts(batch(11, 1), 1, 0, 1, 0, 0).expect("valid position");
     assert!(missing.resolve_address(&table).is_err());
 }
 
@@ -445,15 +447,9 @@ fn replay_member_checked_refuses_over_cap_frames() {
         (batch(1, 1), 1u32 << 20),
     ];
     for (batch, operation) in cases {
-        let error = VersionPosition::member_checked(
-            batch,
-            0,
-            batch_address,
-            operation,
-            descriptor,
-            0,
-        )
-        .expect_err("over-cap replay frame must fail closed");
+        let error =
+            VersionPosition::member_checked(batch, 0, batch_address, operation, descriptor, 0)
+                .expect_err("over-cap replay frame must fail closed");
         assert!(error.to_string().contains("cap"), "{error}");
     }
 }

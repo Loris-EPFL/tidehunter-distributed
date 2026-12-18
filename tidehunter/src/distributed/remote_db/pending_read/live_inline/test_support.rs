@@ -116,7 +116,7 @@ impl ReadService {
     pub(in crate::distributed::remote_db) fn bench_install_owner_local(
         &self,
         node: &crate::distributed::tcp::StorageNode,
-        position: VersionPosition,
+        position: PhysicalValueAddress,
     ) {
         let lanes = self.lanes[0].read();
         self.with_lending_cache(&lanes[0], |cache| {
@@ -158,7 +158,7 @@ impl ReadService {
     pub(in crate::distributed::remote_db) fn bench_register_permanent_local(
         &self,
         node: usize,
-        position: VersionPosition,
+        position: PhysicalValueAddress,
         path: &std::path::Path,
     ) {
         let lanes = self.lanes[0].read();
@@ -181,7 +181,7 @@ impl ReadService {
     pub(in crate::distributed::remote_db) fn bench_install_owner_local_leased(
         &self,
         node: &crate::distributed::tcp::StorageNode,
-        position: VersionPosition,
+        position: PhysicalValueAddress,
     ) -> bool {
         self.bench_install_owner_local_leased_on(
             node,
@@ -198,7 +198,7 @@ impl ReadService {
         &self,
         node: &crate::distributed::tcp::StorageNode,
         lane: usize,
-        position: VersionPosition,
+        position: PhysicalValueAddress,
         token: [u8; 16],
     ) -> bool {
         let lanes = self.lanes[0].read();
@@ -219,7 +219,7 @@ impl ReadService {
     pub(in crate::distributed::remote_db) fn bench_arm_inline_short_read_loss(
         &self,
         node: usize,
-        position: &VersionPosition,
+        position: &PhysicalValueAddress,
     ) -> bool {
         let lanes = self.lanes[0].read();
         let lane = &lanes[node];

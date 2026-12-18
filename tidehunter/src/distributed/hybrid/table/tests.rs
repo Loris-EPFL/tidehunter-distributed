@@ -620,8 +620,16 @@ fn a_forced_pass_whose_cut_moved_is_an_ordinary_store() {
 #[test]
 fn the_fixture_member_address_is_the_member_frame() {
     let member = position(3, 128);
-    assert_eq!(member.offset(), 144, "128 + 8 (CRC header) + 8 (descriptor)");
-    assert_eq!(member.len(), 24, "the descriptor length, not the batch's 64");
+    assert_eq!(
+        member.offset(),
+        144,
+        "128 + 8 (CRC header) + 8 (descriptor)"
+    );
+    assert_eq!(
+        member.len(),
+        24,
+        "the descriptor length, not the batch's 64"
+    );
     assert_eq!(member.location_id(), 0, "partition 0 is location 0");
 }
 
@@ -875,16 +883,12 @@ fn an_out_of_order_cell_reopens_with_a_cut_that_replays_the_lower_version() {
     }
     fixture.table.advance_applied(version(301));
     assert_eq!(
-        fixture
-            .get(2, version(301))
-            .map(|found| found.offset()),
+        fixture.get(2, version(301)).map(|found| found.offset()),
         Some(member_offset(2000)),
         "v200 survives the crash"
     );
     assert_eq!(
-        fixture
-            .get(1, version(301))
-            .map(|found| found.offset()),
+        fixture.get(1, version(301)).map(|found| found.offset()),
         Some(member_offset(1000))
     );
 }
@@ -1328,9 +1332,7 @@ fn a_dropped_key_resolves_absent_at_every_cut() {
     fixture.publish(RecordKind::Put, 1, 10, 1000);
     fixture.table.advance_applied(version(11));
     assert_eq!(
-        fixture
-            .get(1, version(11))
-            .map(|found| found.offset()),
+        fixture.get(1, version(11)).map(|found| found.offset()),
         Some(member_offset(1000)),
         "the drop tombstone does not hide a later write",
     );
@@ -1634,23 +1636,49 @@ fn an_untagged_or_v4_blob_is_refused_by_load_and_both_readers() {
     let body = desc.index_format().serialize_index(&data, desc);
     let at = write_raw_index_blob(&table, ks, body);
 
-    let load_error = table.loader().load(desc, at).expect_err("untagged load must fail");
-    assert_eq!(load_error.kind(), std::io::ErrorKind::InvalidData, "{load_error}");
-    assert!(load_error.to_string().contains("no V5 format tag"), "{load_error}");
+    let load_error = table
+        .loader()
+        .load(desc, at)
+        .expect_err("untagged load must fail");
+    assert_eq!(
+        load_error.kind(),
+        std::io::ErrorKind::InvalidData,
+        "{load_error}"
+    );
+    assert!(
+        load_error.to_string().contains("no V5 format tag"),
+        "{load_error}"
+    );
 
     let reader_error = table
         .loader()
         .index_reader(at)
-        .expect_err("untagged random reader must fail");
-    assert_eq!(reader_error.kind(), std::io::ErrorKind::InvalidData, "{reader_error}");
-    assert!(reader_error.to_string().contains("no V5 format tag"), "{reader_error}");
+        .err()
+        .expect("untagged random reader must fail");
+    assert_eq!(
+        reader_error.kind(),
+        std::io::ErrorKind::InvalidData,
+        "{reader_error}"
+    );
+    assert!(
+        reader_error.to_string().contains("no V5 format tag"),
+        "{reader_error}"
+    );
 
     let scan_error = table
         .loader()
         .index_scan_reader(at)
-        .expect_err("untagged scan reader must fail");
-    assert_eq!(scan_error.kind(), std::io::ErrorKind::InvalidData, "{scan_error}");
-    assert!(scan_error.to_string().contains("no V5 format tag"), "{scan_error}");
+        .err()
+        .expect("untagged scan reader must fail");
+    assert_eq!(
+        scan_error.kind(),
+        std::io::ErrorKind::InvalidData,
+        "{scan_error}"
+    );
+    assert!(
+        scan_error.to_string().contains("no V5 format tag"),
+        "{scan_error}"
+    );
 }
 
 #[test]
@@ -1810,7 +1838,7 @@ fn v5_lookup_matches_the_logical_reference() {
     let key1_old = fixture.get(1, version(3)).expect("key 1 at cut 3");
     assert_eq!(key1_old.batch(), version(2));
     assert_eq!(key1_old.offset(), member_offset(100));
-    let key2_old = fixture.get(2, version(3)).expect("key 2 at cut 3");
+    let key2_old = fixture.get(2, version(4)).expect("key 2 at cut 4");
     assert_eq!(key2_old.batch(), version(3));
     assert_eq!(key2_old.offset(), member_offset(200));
 }

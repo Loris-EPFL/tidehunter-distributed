@@ -307,10 +307,9 @@ pub(crate) fn member_positions(
             .map_err(NativePublicationError::Codec)?
             .descriptor;
         let crc = member_payload_crc(batch, &descriptor)?;
-        let member_address = crate::distributed::types::OwnerPosition::member_address(
-            address, descriptor,
-        )
-        .ok_or(NativePublicationError::InvalidRouting)?;
+        let member_address =
+            crate::distributed::types::OwnerPosition::member_address(address, descriptor)
+                .ok_or(NativePublicationError::InvalidRouting)?;
         positions.push((member_address, crc));
     }
     Ok(positions)

@@ -282,19 +282,15 @@ fn sui_grouped_scan_keeps_order_while_one_storage_lane_is_stalled() {
         .expect("the position names a location")
         .partition;
     let stalled_node = db.remote_for_test().write_core().partition_indexes[&stalled_partition];
-    assert!(
-        first_page[..4]
-            .iter()
-            .any(|(_, position)| {
-                db.remote_for_test()
-                    .hybrid_table()
-                    .locations()
-                    .resolve(position.location_id())
-                    .expect("the position names a location")
-                    .partition
-                    != stalled_partition
-            })
-    );
+    assert!(first_page[..4].iter().any(|(_, position)| {
+        db.remote_for_test()
+            .hybrid_table()
+            .locations()
+            .resolve(position.location_id())
+            .expect("the position names a location")
+            .partition
+            != stalled_partition
+    }));
     let lane = db.remote_for_test().reads.lane_client(stalled_node, 0);
     let held = lane.lock();
     let (started, start_rx) = std::sync::mpsc::sync_channel(1);

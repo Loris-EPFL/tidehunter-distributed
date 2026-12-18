@@ -10,13 +10,14 @@ use std::sync::atomic::AtomicBool;
 
 /// The indexed physical position of `key`: `(generation, offset)`.
 fn position(db: &Db, ks: KeySpace, key: &[u8]) -> (u64, u64) {
-    let address = db
-        .remote_for_test()
-        .hybrid_table()
+    let table = db.remote_for_test().hybrid_table();
+    let indexed = table
         .get(ks, key, newest_cut())
         .expect("lookup")
-        .expect("indexed")
-        .address;
+        .expect("indexed");
+    let address = indexed
+        .resolve_address(table.locations())
+        .expect("the indexed position resolves");
     (address.segment_generation, address.offset)
 }
 

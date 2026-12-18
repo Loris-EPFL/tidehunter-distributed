@@ -687,7 +687,6 @@ struct Lane {
     a: PhysicalValueAddress,
     b: PhysicalValueAddress,
     a_crc: u32,
-    b_crc: u32,
     // Keeps the node behind the client alive.
     _running: super::super::tests::multiplexed::Running,
     // Last: the controller pool's fixture controllers unlink their files from
@@ -724,8 +723,7 @@ fn payload_crc(batch: &CompleteBatch) -> u32 {
 fn member_frame(batch: &CompleteBatch, position: &PhysicalValueAddress) -> Bytes {
     let descriptor = batch.record_descriptors()[0];
     assert_eq!(
-        descriptor.len,
-        position.len,
+        descriptor.len, position.len,
         "the position names this member's frame"
     );
     Bytes::copy_from_slice(
@@ -753,7 +751,6 @@ fn lane(slots: usize) -> Lane {
     let a = position(address(0, &first), &first);
     let b = position(address(8192, &second), &second);
     let a_crc = payload_crc(&first);
-    let b_crc = payload_crc(&second);
     let mut client = running.client();
     let metrics = LiveNvmeMetrics::new();
     client.live_counters = Some(metrics.register().unwrap());
@@ -827,7 +824,6 @@ fn lane(slots: usize) -> Lane {
         a,
         b,
         a_crc,
-        b_crc,
         _running: running,
     }
 }

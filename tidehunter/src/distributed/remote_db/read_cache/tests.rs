@@ -114,10 +114,7 @@ fn exact_reference_separates_current_and_checkpoint_versions() {
     // entry; there is no physical address or digest to vary any more.
     let (other_operation, _) = record(1, b"other");
     let other_operation = CacheKey {
-        address: CacheAddress {
-            packed: 1,
-            len: 1,
-        },
+        address: CacheAddress { packed: 1, len: 1 },
         ..other_operation
     };
     assert!(cache.get(&other_operation).is_none());
@@ -137,10 +134,7 @@ fn lookup_checks_full_identity_after_fingerprint_collision() {
     let (reference, mutation) = record(1, b"value");
     assert!(cache.insert_verified(reference, version_of(&reference), &mutation));
     let changed_generation = CacheKey {
-        address: CacheAddress {
-            packed: 1,
-            len: 2,
-        },
+        address: CacheAddress { packed: 1, len: 2 },
         ..reference
     };
     let original = cache.slots.iter().position(Option::is_some).unwrap();
@@ -209,7 +203,12 @@ fn policy_oversized_demand_preserves_resident_entries() {
     let (reference, mutation) = record_for_keyspace(100, &vec![5; regular_limit + 1], 1);
     let evictions = cache.stats().evictions;
     for _ in 0..2 {
-        let prepared = cache.prepare(reference.address, version_of(&reference), reference.keyspace, &mutation);
+        let prepared = cache.prepare(
+            reference.address,
+            version_of(&reference),
+            reference.keyspace,
+            &mutation,
+        );
         assert!(!cache.insert_prepared(prepared));
     }
     assert_eq!(cache.stats().evictions, evictions);
@@ -307,7 +306,11 @@ fn local_clock_protects_reused_entries_before_single_use_collisions() {
         assert!(cache.insert_verified(*reference, version_of(reference), mutation));
     }
     assert!(cache.get(&records[0].0).is_some());
-    assert!(cache.insert_verified(records[WAYS].0, version_of(&records[WAYS].0), &records[WAYS].1));
+    assert!(cache.insert_verified(
+        records[WAYS].0,
+        version_of(&records[WAYS].0),
+        &records[WAYS].1
+    ));
     assert!(cache.get(&records[0].0).is_some());
     assert!(cache.get(&records[1].0).is_none());
     assert_eq!(cache.stats().entries, WAYS);
@@ -377,7 +380,12 @@ fn admission_preflight_skips_detachment_without_double_counting_cold_writes() {
     let cache = ReadCache::new(budget);
     for version in 0..WAYS as u64 {
         let (reference, mutation) = record(version, b"value");
-        let prepared = cache.prepare(reference.address, version_of(&reference), reference.keyspace, &mutation);
+        let prepared = cache.prepare(
+            reference.address,
+            version_of(&reference),
+            reference.keyspace,
+            &mutation,
+        );
         assert!(cache.insert_prepared(prepared));
     }
     // Passing both preparation and insertion did not promote any cold write.
@@ -395,10 +403,20 @@ fn admission_preflight_skips_detachment_without_double_counting_cold_writes() {
         assert!(cache.get(reference.address, reference.keyspace).is_some());
     }
     let (reference, mutation) = record(100, b"new-value");
-    let rejected = cache.prepare(reference.address, version_of(&reference), reference.keyspace, &mutation);
+    let rejected = cache.prepare(
+        reference.address,
+        version_of(&reference),
+        reference.keyspace,
+        &mutation,
+    );
     assert!(matches!(rejected.preparation, InsertPreparation::Admission));
     assert!(!cache.insert_prepared(rejected));
-    let accepted = cache.prepare(reference.address, version_of(&reference), reference.keyspace, &mutation);
+    let accepted = cache.prepare(
+        reference.address,
+        version_of(&reference),
+        reference.keyspace,
+        &mutation,
+    );
     assert!(matches!(
         accepted.preparation,
         InsertPreparation::Prepared(_)
@@ -595,12 +613,21 @@ fn sui_shape_skip_set_exempts_only_low_reuse_aliases() {
             keyspace.name(),
             "checkpoint_by_digest" | "checkpoint_sequence_by_contents_digest" | "watermarks"
         );
-        let prepared =
-            cache.prepare_post_publish(reference.address, version_of(&reference), reference.keyspace, &mutation);
+        let prepared = cache.prepare_post_publish(
+            reference.address,
+            version_of(&reference),
+            reference.keyspace,
+            &mutation,
+        );
         if skip_warm {
             assert!(!cache.insert_prepared(prepared));
             assert_eq!(cache.get(reference.address, reference.keyspace), None);
-            let demand_fill = cache.prepare(reference.address, version_of(&reference), reference.keyspace, &mutation);
+            let demand_fill = cache.prepare(
+                reference.address,
+                version_of(&reference),
+                reference.keyspace,
+                &mutation,
+            );
             assert!(cache.insert_prepared(demand_fill));
         } else {
             assert!(cache.insert_prepared(prepared));
@@ -721,14 +748,20 @@ fn disabled_cache_takes_no_lock_and_records_no_counter() {
             let (reference, mutation) = record(version, b"value");
             assert!(
                 worker_cache
-                    .get(reference.identity, reference.keyspace)
+                    .get(reference.address, reference.keyspace)
                     .is_none()
             );
-            let prepared = worker_cache.prepare(reference.address, version_of(&reference), reference.keyspace, &mutation);
+            let prepared = worker_cache.prepare(
+                reference.address,
+                version_of(&reference),
+                reference.keyspace,
+                &mutation,
+            );
             assert!(matches!(prepared.preparation, InsertPreparation::Disabled));
             assert!(!worker_cache.insert_prepared(prepared));
             let warmed = worker_cache.prepare_post_publish(
-                reference.identity,
+                reference.address,
+                version_of(&reference),
                 reference.keyspace,
                 &mutation,
             );
@@ -953,5 +986,8 @@ fn evict_dropped_evicts_older_versions_and_keeps_newer() {
         },
     );
     assert_eq!(cache.get(old_key.address, old_key.keyspace), None);
-    assert_eq!(cache.get(new_key.address, new_key.keyspace), Some(new_value));
+    assert_eq!(
+        cache.get(new_key.address, new_key.keyspace),
+        Some(new_value)
+    );
 }

@@ -8,6 +8,7 @@
 //! the owner drain. This file proves the half that decides *which* batches reach
 //! the index, in what order, and which streams are replayed at all.
 
+use super::location::{LocationTable, StreamLocation};
 use super::position::VersionPosition;
 use super::region::StreamFront;
 use super::replay::{
@@ -172,6 +173,32 @@ fn live_of(fronts: &[StreamFront]) -> Vec<(u32, u64)> {
         .collect()
 }
 
+/// The frozen location table covering every stream the test can name.
+fn locations_for(fronts: &[StreamFront], live_streams: &[(u32, u64)]) -> LocationTable {
+    let mut streams: Vec<StreamLocation> = fronts
+        .iter()
+        .map(|front| StreamLocation {
+            partition: front.partition,
+            generation: front.generation,
+        })
+        .collect();
+    for &(partition, generation) in live_streams {
+        if !streams
+            .iter()
+            .any(|stream| stream.partition == partition && stream.generation == generation)
+        {
+            streams.push(StreamLocation {
+                partition,
+                generation,
+            });
+        }
+    }
+    let mut partitions: Vec<u32> = streams.iter().map(|stream| stream.partition).collect();
+    partitions.sort_unstable();
+    partitions.dedup();
+    LocationTable::from_stored(&streams, &partitions).expect("location table")
+}
+
 /// A source with every front live, a page limit of 8 and no region cut.
 fn source<P: OwnerPages, K: FnMut(BatchVersion) -> bool>(
     pages: P,
@@ -189,7 +216,8 @@ fn source_at<P: OwnerPages, K: FnMut(BatchVersion) -> bool>(
     region_cut: BatchVersion,
 ) -> Result<HybridReplaySource<P, K>, ReplaySourceError> {
     let live = live_of(fronts);
-    HybridReplaySource::new(pages, keep, fronts, &live, region_cut, 8, 64)
+    let locations = locations_for(fronts, &live);
+    HybridReplaySource::new(pages, keep, fronts, &live, region_cut, 8, 64, &locations)
 }
 
 /// Acknowledges everything below `exclusive` in epoch 1, like a plan whose open
@@ -386,8 +414,18 @@ fn a_front_for_a_dead_generation_is_skipped() {
     let e2 = batch_of(2, 1, &[([1, 2, 0, 0], b"kept")]);
     let pages = ScriptedPages::new().page(0, 2, 0, vec![(e2, 0)], None);
     let fronts = [front(0, 1, 0), front(0, 2, 0)];
-    let source = HybridReplaySource::new(pages, |_| true, &fronts, &[(0, 2)], NO_CUT, 8, 64)
-        .expect("source");
+    let locations = locations_for(&fronts, &[(0, 2)]);
+    let source = HybridReplaySource::new(
+        pages,
+        |_| true,
+        &fronts,
+        &[(0, 2)],
+        NO_CUT,
+        8,
+        64,
+        &locations,
+    )
+    .expect("source");
     let (frames, outcome) = drain(source);
     assert_eq!(sequences(&frames), vec![1]);
     assert_eq!(outcome.skipped_dead, 1);
@@ -399,14 +437,17 @@ fn a_live_generation_without_a_front_is_refused() {
     // Replaying without the front of a generation the manifest still retains
     // would silently drop that stream's suffix.
     let pages = ScriptedPages::new();
+    let fronts = [front(0, 1, 0)];
+    let locations = locations_for(&fronts, &[(0, 1), (0, 2)]);
     let error = HybridReplaySource::new(
         pages,
         |_| true,
-        &[front(0, 1, 0)],
+        &fronts,
         &[(0, 1), (0, 2)],
         NO_CUT,
         8,
         64,
+        &locations,
     )
     .err()
     .expect("a live generation without a front must fail");
@@ -584,14 +625,17 @@ fn invalid_pages_are_rejected() {
     let a1 = batch(1, &[([1, 0, 0, 0], b"a1")]);
     let a2 = batch(2, &[([2, 0, 0, 0], b"a2")]);
     let overfull = ScriptedPages::new().page(0, 1, 0, vec![(a1, 0), (a2, 128)], None);
+    let fronts = [front(0, 1, 0)];
+    let locations = locations_for(&fronts, &[(0, 1)]);
     let error = HybridReplaySource::new(
         overfull,
         |_| true,
-        &[front(0, 1, 0)],
+        &fronts,
         &[(0, 1)],
         NO_CUT,
         1,
         64,
+        &locations,
     )
     .err()
     .expect("overfull page must fail");
@@ -671,8 +715,7 @@ fn batch_anchor_drops_the_whole_batch_at_the_cutoff() {
     };
     let earlier = VersionPosition::member(version(1), 0, address, 0, descriptor, 7)
         .expect("valid earlier position");
-    let anchor = VersionPosition::batch_start(version(2), 0, address)
-        .expect("valid batch start");
+    let anchor = VersionPosition::batch_start(version(2), 0, address).expect("valid batch start");
     let member0 = VersionPosition::member(version(2), 0, address, 0, descriptor, 7)
         .expect("valid member zero");
     let member1 = VersionPosition::member(version(2), 0, address, 1, descriptor, 7)

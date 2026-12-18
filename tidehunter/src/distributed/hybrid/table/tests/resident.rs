@@ -66,6 +66,7 @@ fn key_for(cell: usize, cells: usize, slot: u32) -> [u8; 32] {
 fn position_for(sequence: u64, slot: u32) -> VersionPosition {
     VersionPosition::member(
         version(sequence),
+        0,
         PhysicalValueAddress {
             partition: 0,
             segment_generation: 1,
@@ -86,6 +87,7 @@ fn position_for(sequence: u64, slot: u32) -> VersionPosition {
         },
         crc32fast::hash(b"value"),
     )
+    .expect("valid test position")
 }
 
 /// Publish `cells * keys_per_cell` keys in ascending cell bursts, with the
@@ -126,6 +128,7 @@ fn resident_index_keys_and_bytes_stay_bounded_above_the_unload_threshold() {
         &config,
         cuts.clone(),
         Arc::clone(&metrics),
+        &[0],
     )
     .expect("open table");
     let keyspace = shape.iter_ks().next().expect("one keyspace").id();

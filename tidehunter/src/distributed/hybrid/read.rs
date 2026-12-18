@@ -694,12 +694,7 @@ impl ValueReader {
 
     /// Rekeys a cached value from the old indexed address to a relocated copy's
     /// address, so a later read of the same key still hits.
-    pub(crate) fn rekey_cache(
-        &self,
-        old: VersionPosition,
-        new: VersionPosition,
-        ks: KeySpace,
-    ) {
+    pub(crate) fn rekey_cache(&self, old: VersionPosition, new: VersionPosition, ks: KeySpace) {
         self.cache
             .rekey(CacheAddress::from(old), CacheAddress::from(new), ks.0);
     }

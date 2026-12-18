@@ -13,6 +13,7 @@ use crate::Decision;
 use crate::distributed::codec::BatchLimits;
 use crate::distributed::group::GroupLimits;
 use crate::distributed::sui::Db;
+use crate::distributed::types::PhysicalValueAddress;
 use crate::key_shape::{KeyShapeBuilder, KeySpaceConfig, KeyType};
 use std::sync::atomic::AtomicBool;
 
@@ -244,16 +245,21 @@ fn pass(db: &Db) -> RelocationReport {
         .expect("relocation pass")
 }
 
+fn indexed_address(db: &Db, ks: KeySpace, key: &[u8]) -> PhysicalValueAddress {
+    let table = db.remote_for_test().hybrid_table();
+    let position = table
+        .get(ks, key, newest_cut())
+        .expect("lookup")
+        .expect("indexed");
+    position
+        .resolve_address(table.locations())
+        .expect("the indexed position resolves")
+}
+
 fn offsets(db: &Db, ks: KeySpace) -> Vec<(u64, u64)> {
     (0..SURVIVORS)
         .map(|sequence| {
-            let address = db
-                .remote_for_test()
-                .hybrid_table()
-                .get(ks, &key(sequence), newest_cut())
-                .expect("lookup")
-                .expect("indexed")
-                .address;
+            let address = indexed_address(db, ks, &key(sequence));
             (address.segment_generation, address.offset)
         })
         .collect()
@@ -365,13 +371,7 @@ fn a_pass_whose_copies_cannot_be_synced_applies_nothing_and_the_next_pass_comple
     // A copied key: key 0 is the first write of the serving stream, so it lies
     // in WAL file 0, which every qualifying target reclaims.
     let copied_offset = |db: &Db| -> (u64, u64) {
-        let address = db
-            .remote_for_test()
-            .hybrid_table()
-            .get(ks, &key(0), newest_cut())
-            .expect("lookup")
-            .expect("indexed")
-            .address;
+        let address = indexed_address(db, ks, &key(0));
         (address.segment_generation, address.offset)
     };
     let before = copied_offset(&db);
@@ -480,13 +480,7 @@ fn a_failed_progress_poll_defers_the_pass_without_re_pointing() {
     // A copied key: key 0 is the first write of the serving stream, so it lies
     // in WAL file 0, which every qualifying target reclaims.
     let copied_offset = |db: &Db| -> (u64, u64) {
-        let address = db
-            .remote_for_test()
-            .hybrid_table()
-            .get(ks, &key(0), newest_cut())
-            .expect("lookup")
-            .expect("indexed")
-            .address;
+        let address = indexed_address(db, ks, &key(0));
         (address.segment_generation, address.offset)
     };
     let before = copied_offset(&db);
@@ -1269,13 +1263,7 @@ fn a_busy_sealed_retirement_reply_is_counted_but_completion_is_not() {
     let db = open(&fixture);
     let ks = db.ks("a");
     write_old_generation(&db, ks);
-    let address = db
-        .remote_for_test()
-        .hybrid_table()
-        .get(ks, &key(0), newest_cut())
-        .expect("lookup")
-        .expect("indexed")
-        .address;
+    let address = indexed_address(&db, ks, &key(0));
     let old_epoch = db.remote_for_test().write_core().epoch;
     db.remote_for_test().write_core().flush_durable().unwrap();
     db.wait_for_background_threads_to_finish().unwrap();
@@ -1392,13 +1380,7 @@ fn an_owner_restart_after_the_last_data_file_retired_still_opens_and_serves_ever
         }
         batch.commit().expect("write");
         old_keys += KEYS_PER_COMMIT;
-        let address = db
-            .remote_for_test()
-            .hybrid_table()
-            .get(ks, &key(old_keys - 1), newest_cut())
-            .expect("lookup")
-            .expect("indexed")
-            .address;
+        let address = indexed_address(&db, ks, &key(old_keys - 1));
         // Fragment 5 is the second fragment of file 2: the stream ends there.
         if address.offset / FRAGMENT >= 5 {
             break;
@@ -1457,9 +1439,7 @@ fn an_owner_restart_after_the_last_data_file_retired_still_opens_and_serves_ever
                 name.strip_prefix("wal_")
                     .and_then(|index| u64::from_str_radix(index, 16).ok())
                     // The marker's own file holds a frame the generation needs.
-                    .is_some_and(|index| {
-                        index * FILE < marker.offset() - marker.offset() % FILE
-                    })
+                    .is_some_and(|index| index * FILE < marker.offset() - marker.offset() % FILE)
             })
             .collect()
     };

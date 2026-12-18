@@ -67,7 +67,7 @@ fn v5_then_v4_in_one_cell_survives_a_snapshot_a_drop_and_a_reopen() {
         let found = reopened
             .get(ks, &[key; 4], version(7))
             .expect("lookup")
-            .map(|position| position.address.offset);
+            .map(|position| position.offset());
         assert_eq!(
             found,
             Some(super::member_offset(offset)),

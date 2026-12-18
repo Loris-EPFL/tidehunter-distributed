@@ -1,11 +1,11 @@
 //! Control-region V4 and byte-cadence contract (plan S4 acceptance).
 
+use super::super::location::StreamLocation;
 use super::{
     HybridControlRegion, HybridRegionStore, MAX_CONTROL_REGION_BYTES, MAX_REGION_STREAMS,
     OlderStream, StreamFront, max_flushed_at, max_region_cells, older_replay_from, snapshot_due,
     stale_threshold,
 };
-use super::super::location::StreamLocation;
 use crate::cell::CellId;
 use crate::container::LargeTableContainer;
 use crate::control::ControlRegion;
@@ -606,8 +606,10 @@ fn location_allocation_fails_closed_at_the_19_bit_bound() {
             generation: u64::try_from(id / 1024).expect("generation"),
         })
         .collect();
+    let partitions: Vec<u32> = (0..1024).collect();
     let error = store
-        .allocate_locations(&[], 1, &[0])
-        .expect_err("a full location table must refuse a new stream");
+        .allocate_locations(&[], 1000, &partitions)
+        .err()
+        .expect("a full location table must refuse a new stream");
     assert!(error.to_string().contains("exhausted"), "{error}");
 }

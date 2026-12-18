@@ -1366,7 +1366,8 @@ fn a_torn_same_fragment_tail_cannot_resurrect_after_generation_trim() {
                 .get(ks, &key(n), newest_cut())
                 .unwrap()
                 .unwrap()
-                .address
+                .resolve_address(table.locations())
+                .expect("the indexed position resolves")
         })
         .collect();
     let max_frame = fixture.config.storage.group_limits.max_encoded_bytes as u64 + 4096;

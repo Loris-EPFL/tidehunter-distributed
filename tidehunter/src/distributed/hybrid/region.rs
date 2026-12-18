@@ -25,10 +25,10 @@
 //! be read as 48-byte positions, and a V5 binary refuses a V4 region instead
 //! of reinterpreting its 48-byte rows as 28-byte rows.
 
+use super::location::{LocationTable, LocationTableBuilder, MAX_LOCATIONS, StreamLocation};
 use crate::cell::CellId;
 use crate::container::LargeTableContainer;
 use crate::control::ControlRegion;
-use super::location::{LocationTable, LocationTableBuilder, MAX_LOCATIONS, StreamLocation};
 use crate::distributed::storage::LocalDbError;
 use crate::distributed::types::BatchVersion;
 use crate::key_shape::{KeyShape, KeyType};
@@ -492,6 +492,7 @@ impl HybridRegionStore {
         Ok(table)
     }
 
+    #[cfg(test)]
     pub(crate) fn locations(&self) -> &[StreamLocation] {
         &self.locations
     }

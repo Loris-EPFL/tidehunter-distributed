@@ -61,16 +61,7 @@ fn shared_pin_is_refcounted_across_lanes() {
     let pins = Arc::new(OwnerPins::new(4, None).unwrap());
     pins.push_fixture_pin([0; 16]);
     let key = (1, 2, 1, 0);
-    let (_, lease) = ready(pins.resolve(
-        &mut lane.client,
-        1,
-        2,
-        1,
-        0,
-        lane.a.address,
-        None,
-        deadline(),
-    ));
+    let (_, lease) = ready(pins.resolve(&mut lane.client, 1, 2, 1, 0, lane.a, None, deadline()));
     assert_eq!(pins.refs(key), 1, "resolve takes one reference atomically");
     assert!(pins.attach(key), "a second lane references the same file");
     assert_eq!(pins.refs(key), 2);
@@ -94,16 +85,8 @@ fn full_pin_set_requests_one_release_episode_and_evicts_after_detach() {
     pins.push_fixture_pin([0; 16]);
     let first = (1, 2, 1, 0);
     let second = (1, 2, 1, 1);
-    let (_, first_lease) = ready(pins.resolve(
-        &mut lane.client,
-        1,
-        2,
-        1,
-        0,
-        lane.a.address,
-        Some(0),
-        deadline(),
-    ));
+    let (_, first_lease) =
+        ready(pins.resolve(&mut lane.client, 1, 2, 1, 0, lane.a, Some(0), deadline()));
     let requester = Arc::new(AtomicBool::new(false));
     let other = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let flag = Arc::clone(&requester);
@@ -115,16 +98,7 @@ fn full_pin_set_requests_one_release_episode_and_evicts_after_detach() {
             flag.fetch_add(1, Ordering::Release);
         }),
     );
-    waited(pins.resolve(
-        &mut lane.client,
-        1,
-        2,
-        1,
-        1,
-        lane.b.address,
-        Some(0),
-        deadline(),
-    ));
+    waited(pins.resolve(&mut lane.client, 1, 2, 1, 1, lane.b, Some(0), deadline()));
     assert!(
         !requester.load(Ordering::Acquire),
         "the requester's own lane is not woken through its inbox waker"
@@ -142,16 +116,7 @@ fn full_pin_set_requests_one_release_episode_and_evicts_after_detach() {
         "a Wait without a release does not signal the release eventfd"
     );
     // A second Wait while all entries are still referenced must not rebroadcast.
-    waited(pins.resolve(
-        &mut lane.client,
-        1,
-        2,
-        1,
-        1,
-        lane.b.address,
-        Some(0),
-        deadline(),
-    ));
+    waited(pins.resolve(&mut lane.client, 1, 2, 1, 1, lane.b, Some(0), deadline()));
     assert_eq!(
         other.load(Ordering::Acquire),
         1,
@@ -162,16 +127,8 @@ fn full_pin_set_requests_one_release_episode_and_evicts_after_detach() {
         "the episode flag stays set until a release consumes it"
     );
     drop(first_lease);
-    let (_, second_lease) = ready(pins.resolve(
-        &mut lane.client,
-        1,
-        2,
-        1,
-        1,
-        lane.b.address,
-        Some(0),
-        deadline(),
-    ));
+    let (_, second_lease) =
+        ready(pins.resolve(&mut lane.client, 1, 2, 1, 1, lane.b, Some(0), deadline()));
     assert!(pins.contains(second));
     assert!(
         !pins.contains(first),
@@ -271,7 +228,7 @@ fn lane_ensure_pin_waits_then_releases_one_slot_and_resolves_again() {
     let key0 = (1, 2, 1, 0);
     let (_, mut lease) = match lane
         .cache
-        .ensure_pin(&mut lane.client, 1, 2, lane.a.address, 1, 0, deadline())
+        .ensure_pin(&mut lane.client, 1, 2, lane.a, 1, 0, deadline())
         .expect("first file pins")
     {
         PinReady::Ready { location, lease } => (location, lease),
@@ -281,7 +238,7 @@ fn lane_ensure_pin_waits_then_releases_one_slot_and_resolves_again() {
     assert_eq!(pins.refs(key0), 1);
     let wait = lane
         .cache
-        .ensure_pin(&mut lane.client, 1, 2, lane.b.address, 1, 1, deadline())
+        .ensure_pin(&mut lane.client, 1, 2, lane.b, 1, 1, deadline())
         .expect("full pin set yields a wait");
     assert!(matches!(wait, PinReady::Wait));
     assert!(
@@ -304,7 +261,7 @@ fn lane_ensure_pin_waits_then_releases_one_slot_and_resolves_again() {
     pins.push_fixture_pin([0; 16]);
     let (_, mut lease1) = match lane
         .cache
-        .ensure_pin(&mut lane.client, 1, 2, lane.b.address, 1, 1, deadline())
+        .ensure_pin(&mut lane.client, 1, 2, lane.b, 1, 1, deadline())
         .expect("second file resolves after the slot release")
     {
         PinReady::Ready { location, lease } => (location, lease),
@@ -372,17 +329,8 @@ fn lane_open_grant_sets_waiting_pins_through_ensure_pin() {
             .collect(),
         ));
     pins.push_fixture_pin([0; 16]);
-    let _blocker = ready(pins.resolve(
-        &mut lane.client,
-        2,
-        2,
-        1,
-        99,
-        lane.a.address,
-        Some(0),
-        deadline(),
-    ))
-    .1;
+    let _blocker =
+        ready(pins.resolve(&mut lane.client, 2, 2, 1, 99, lane.a, Some(0), deadline())).1;
     let a = lane.a;
     let mut state = pending_state(a);
     let opened = lane
@@ -421,7 +369,7 @@ fn owner_pin_set_holds_over_64_files_across_seven_generations_without_eviction()
                 2,
                 generation,
                 file,
-                lane.a.address,
+                lane.a,
                 None,
                 deadline(),
             ));
@@ -449,26 +397,9 @@ fn requester_wakes_on_owner_pin_release_eventfd_not_a_timer() {
     let mut lane = lane(4);
     let pins = Arc::new(OwnerPins::new(1, None).unwrap());
     pins.push_fixture_pin([0; 16]);
-    let (_, first_lease) = ready(pins.resolve(
-        &mut lane.client,
-        1,
-        2,
-        1,
-        0,
-        lane.a.address,
-        Some(0),
-        deadline(),
-    ));
-    waited(pins.resolve(
-        &mut lane.client,
-        1,
-        2,
-        1,
-        1,
-        lane.b.address,
-        Some(0),
-        deadline(),
-    ));
+    let (_, first_lease) =
+        ready(pins.resolve(&mut lane.client, 1, 2, 1, 0, lane.a, Some(0), deadline()));
+    waited(pins.resolve(&mut lane.client, 1, 2, 1, 1, lane.b, Some(0), deadline()));
     let fd = pins
         .wake_fd()
         .expect("the owner pin set has a release waker");
@@ -507,7 +438,7 @@ fn dedicated_pin_client_replaces_a_broken_session_before_control_rpc() {
             2,
             1,
             0,
-            caller.a.address,
+            caller.a,
             None,
             Instant::now(),
         )
@@ -544,16 +475,7 @@ fn a_failed_eviction_hands_the_fresh_token_back() {
     pins.install_test_pin(victim, victim_token, fixture_location(), 1);
     pins.push_fixture_pin([0x72; 16]);
     let fresh_key = (1, 2, 1, 1);
-    let result = pins.resolve(
-        &mut lane.client,
-        1,
-        2,
-        1,
-        1,
-        lane.b.address,
-        Some(0),
-        deadline(),
-    );
+    let result = pins.resolve(&mut lane.client, 1, 2, 1, 1, lane.b, Some(0), deadline());
     assert!(
         result.is_err(),
         "a refused victim release fails the resolve: {result:?}"
@@ -585,43 +507,16 @@ fn referenced_ready_lease_cannot_be_evicted_before_its_attach() {
     pins.push_fixture_pin([0; 16]);
     pins.push_fixture_pin([0; 16]);
     let first = (1, 2, 1, 0);
-    let (_, lease) = ready(pins.resolve(
-        &mut lane.client,
-        1,
-        2,
-        1,
-        0,
-        lane.a.address,
-        None,
-        deadline(),
-    ));
+    let (_, lease) = ready(pins.resolve(&mut lane.client, 1, 2, 1, 0, lane.a, None, deadline()));
     assert_eq!(lease.key(), first);
     assert_eq!(pins.refs(first), 1);
-    waited(pins.resolve(
-        &mut lane.client,
-        1,
-        2,
-        1,
-        1,
-        lane.b.address,
-        None,
-        deadline(),
-    ));
+    waited(pins.resolve(&mut lane.client, 1, 2, 1, 1, lane.b, None, deadline()));
     assert!(
         pins.contains(first),
         "resolve's atomic reference prevents eviction before attach"
     );
     drop(lease);
-    let (_, second) = ready(pins.resolve(
-        &mut lane.client,
-        1,
-        2,
-        1,
-        1,
-        lane.b.address,
-        None,
-        deadline(),
-    ));
+    let (_, second) = ready(pins.resolve(&mut lane.client, 1, 2, 1, 1, lane.b, None, deadline()));
     assert!(pins.contains((1, 2, 1, 1)));
     assert!(
         !pins.contains(first),
@@ -746,7 +641,7 @@ fn dedicated_pin_session_loss_with_attached_slot_fails_stop() {
             2,
             1,
             1,
-            caller.b.address,
+            caller.b,
             Some(0),
             deadline(),
         )
@@ -767,7 +662,7 @@ fn dedicated_pin_session_loss_with_attached_slot_fails_stop() {
             2,
             1,
             0,
-            caller.a.address,
+            caller.a,
             Some(0),
             deadline(),
         )
@@ -791,7 +686,7 @@ fn non_freeing_slot_detach_keeps_the_release_episode_for_the_last_reference() {
     let key0 = (1, 2, 1, 0);
     let (_, mut first_slot) = match lane
         .cache
-        .ensure_pin(&mut lane.client, 1, 2, lane.a.address, 1, 0, deadline())
+        .ensure_pin(&mut lane.client, 1, 2, lane.a, 1, 0, deadline())
         .expect("first file pins")
     {
         PinReady::Ready { location, lease } => (location, lease),
@@ -799,20 +694,12 @@ fn non_freeing_slot_detach_keeps_the_release_episode_for_the_last_reference() {
     };
     first_slot.disarm();
     // A second lane shares the same owner pin reference.
-    let (_, second_slot) = ready(pins.resolve(
-        &mut lane.client,
-        1,
-        2,
-        1,
-        0,
-        lane.a.address,
-        Some(1),
-        deadline(),
-    ));
+    let (_, second_slot) =
+        ready(pins.resolve(&mut lane.client, 1, 2, 1, 0, lane.a, Some(1), deadline()));
     assert_eq!(pins.refs(key0), 2);
     let wait = lane
         .cache
-        .ensure_pin(&mut lane.client, 1, 2, lane.b.address, 1, 1, deadline())
+        .ensure_pin(&mut lane.client, 1, 2, lane.b, 1, 1, deadline())
         .expect("full pin set yields a wait");
     assert!(matches!(wait, PinReady::Wait));
     assert_eq!(
@@ -1004,7 +891,7 @@ fn session_loss_poll_and_drain_retire_requests_and_close_cleanly() {
             2,
             1,
             1,
-            caller.b.address,
+            caller.b,
             Some(0),
             deadline(),
         )

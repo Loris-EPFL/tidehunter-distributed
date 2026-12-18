@@ -30,7 +30,6 @@
 #[cfg(test)]
 use super::LiveRecordLocation;
 use super::{Client, TcpError};
-use crate::distributed::types::PhysicalValueAddress;
 use crate::distributed::nvmeof::live_connect::{ControllerAdoption, LiveConnectTarget};
 use crate::distributed::nvmeof::live_io::{
     LiveCompletion, LiveIo, LiveIoError, LiveIoResult, LiveIoStats, LiveSubmitOutcome,
@@ -47,6 +46,7 @@ use crate::distributed::nvmeof::live_storage::{FILES_PER_SUBSYSTEM, wal_export_n
 use crate::distributed::remote_db::ReadTraceChild;
 use crate::distributed::remote_db::pending_read::PositionHashBuilder;
 use crate::distributed::tcp::live_wire::{LiveArchiveEntry, LiveArchiveShard};
+use crate::distributed::types::PhysicalValueAddress;
 use connect::{ConnectError, connect_budget, failed, failed_io, member_range, pool_deadline};
 use minibytes::Bytes;
 use smallvec::SmallVec;
@@ -2371,8 +2371,7 @@ impl LiveReadCache {
         // generation resolves its pinned subsystem. Selection is by the
         // address and the current authority, never the batch epoch nor a lane
         // epoch fixed when the read service was built.
-        if client.live_config.is_some()
-            && state.positions[position].segment_generation == authority
+        if client.live_config.is_some() && state.positions[position].segment_generation == authority
         {
             return self.open_permanent(client, authority, state, position, connect_timeout);
         }

@@ -549,7 +549,10 @@ fn get_many_uses_the_caller_inline_route_when_the_lane_is_free() {
         .1
         .live_inline
         .load(Ordering::Relaxed);
-    let groups = vec![vec![(0usize, case.address(case.positions[0])), (1, case.address(case.positions[1]))]];
+    let groups = vec![vec![
+        (0usize, case.address(case.positions[0])),
+        (1, case.address(case.positions[1])),
+    ]];
     let mut batch = ReadBatch::new(
         &case.reads,
         vec![None; 2],
@@ -635,7 +638,10 @@ fn a_dropped_inline_batch_retires_its_flight_slot() {
         let id = cache.next_inline_id();
         cache.hold_inline_completions(&[id]);
     }
-    let groups = vec![vec![(0usize, case.address(case.positions[0])), (1, case.address(case.positions[1]))]];
+    let groups = vec![vec![
+        (0usize, case.address(case.positions[0])),
+        (1, case.address(case.positions[1])),
+    ]];
     let mut batch = ReadBatch::new(
         &case.reads,
         vec![None; 2],
@@ -881,7 +887,10 @@ fn get_many_hands_off_to_the_lane_when_the_token_is_busy() {
         }
         std::thread::yield_now();
     };
-    let groups = vec![vec![(0usize, case.address(case.positions[0])), (1, case.address(case.positions[1]))]];
+    let groups = vec![vec![
+        (0usize, case.address(case.positions[0])),
+        (1, case.address(case.positions[1])),
+    ]];
     let mut batch = ReadBatch::new(
         &case.reads,
         vec![None; 2],
@@ -1104,7 +1113,9 @@ fn retirement_pause_refuses_outstanding_reads_and_blocks_admission() {
         .reads
         .pause_live_for_retirement()
         .expect("an idle authority can retire its grants");
-    let blocked = case.reads.submit_positions(0, &[case.address(case.positions[0])], None);
+    let blocked = case
+        .reads
+        .submit_positions(0, &[case.address(case.positions[0])], None);
     let Err(blocked) = blocked else {
         panic!("a paused authority must refuse the submission");
     };
@@ -1222,7 +1233,12 @@ fn a_published_completion_outlives_the_call_deadline() {
     let (held, completion) = case.reads.bench_hold_completion();
     let mut request = case
         .reads
-        .submit_positions_before(0, &[case.address(case.positions[0])], None, Instant::now() + WAIT)
+        .submit_positions_before(
+            0,
+            &[case.address(case.positions[0])],
+            None,
+            Instant::now() + WAIT,
+        )
         .expect("the fixture admits one member");
     held.recv_timeout(WAIT)
         .expect("the lane reaches its terminal completion");
@@ -1379,8 +1395,7 @@ fn a_short_read_on_a_lost_controller_does_not_poison_the_authority() {
     // export as a local namespace, then make the grant the lane opens report
     // the deletion the kernel would report and complete its read short.
     let parked = case.reads.bench_park_live_lane(0);
-    case.reads
-        .bench_register_permanent_local(0, address, &path);
+    case.reads.bench_register_permanent_local(0, address, &path);
     case.reads.bench_arm_short_read_after_open(0, true);
     drop(parked);
     let before = case
@@ -1427,8 +1442,7 @@ fn an_unexplained_short_read_still_poisons_the_authority() {
     let path =
         crate::distributed::tcp::live_read::tests::owner_local_path(&case.fixture.node, address);
     let parked = case.reads.bench_park_live_lane(0);
-    case.reads
-        .bench_register_permanent_local(0, address, &path);
+    case.reads.bench_register_permanent_local(0, address, &path);
     case.reads.bench_arm_short_read_after_open(0, false);
     drop(parked);
     let before = case
@@ -1493,17 +1507,18 @@ fn wait_for_lane_refusal(case: &Case) {
 /// producer's inline attempt meets. Both callers must end with their member.
 fn coalesced_inline_loss_case<J: Send>(
     case: &Case,
-    position: PhysicalValueAddress,
+    position: VersionPosition,
     join: impl FnOnce() -> Result<J, LocalDbError> + Send,
 ) -> (Option<Bytes>, Result<J, LocalDbError>) {
+    let address = case.address(position);
     let parked = case.reads.bench_park_live_lane(0);
     assert!(
         case.reads
-            .bench_install_owner_local_leased(&case.fixture.node, position),
+            .bench_install_owner_local_leased(&case.fixture.node, address),
         "the fixture installs the owner's WAL with a pooled controller lease"
     );
     assert!(
-        case.reads.bench_arm_inline_short_read_loss(0, &position),
+        case.reads.bench_arm_inline_short_read_loss(0, &address),
         "the cached grant holds a controller lease to report lost"
     );
     let (inline_entered, wait_entered) = mpsc::sync_channel(1);
@@ -1555,7 +1570,7 @@ fn coalesced_inline_loss_case<J: Send>(
 fn a_coalesced_reader_does_not_join_an_inline_controller_decline() {
     let case = Case::new(1);
     let position = case.positions[0];
-    let (a, b) = coalesced_inline_loss_case(&case, case.address(position), || {
+    let (a, b) = coalesced_inline_loss_case(&case, position, || {
         case.reader.read(KeySpace(0), &case.key, position)
     });
     assert!(
@@ -1588,7 +1603,7 @@ fn a_coalesced_page_does_not_join_an_inline_controller_decline() {
     let case = Case::new(1);
     let position = case.positions[0];
     let rows = vec![(case.key.clone(), position), (case.key.clone(), position)];
-    let (a, page) = coalesced_inline_loss_case(&case, case.address(position), || {
+    let (a, page) = coalesced_inline_loss_case(&case, position, || {
         case.reader.read_many(KeySpace(0), &rows)
     });
     assert_eq!(
@@ -2206,26 +2221,28 @@ fn a_held_control_turn_does_not_stall_the_owners_other_lane() {
     );
     let held_position = case.positions[0];
     let other_position = case.positions[1];
+    let held_address = case.address(held_position);
+    let other_address = case.address(other_position);
     // Park both lanes so each cache is in its driver for the fixture grants.
     let held_lane = case.reads.bench_park_live_lane(0);
     let idle_lane = case.reads.bench_park_live_lane(1);
     assert!(
         case.reads
-            .bench_install_owner_local_leased(&case.fixture.node, held_position),
+            .bench_install_owner_local_leased(&case.fixture.node, held_address),
         "the fixture installs the owner's WAL on the first lane"
     );
     assert!(
         case.reads.bench_install_owner_local_leased_on(
             &case.fixture.node,
             1,
-            other_position,
+            other_address,
             OTHER_LANE_PIN,
         ),
         "the fixture installs the owner's WAL on the second lane"
     );
     assert!(
         case.reads
-            .bench_arm_inline_short_read_loss(0, &held_position),
+            .bench_arm_inline_short_read_loss(0, &held_address),
         "the first lane's cached grant holds a controller lease to report lost"
     );
     // The leader's eviction publishes a control turn; the hold keeps lane 0's
@@ -2697,9 +2714,12 @@ fn inline_selection_tries_another_lanes_free_ring_token() {
     case.reads.next[0].store(0, Ordering::Relaxed);
     let ring_before = case.ring_fallbacks();
     let grant_before = case.grant_fallbacks();
-    let result = case
-        .reads
-        .read_inline_before(0, &case.positions[0], 0, Instant::now() + WAIT);
+    let result = case.reads.read_inline_before(
+        0,
+        &case.address(case.positions[0]),
+        0,
+        Instant::now() + WAIT,
+    );
     drop(token);
     assert!(
         result
@@ -2894,7 +2914,7 @@ fn an_inline_caller_declines_a_busy_ring_token_without_waiting() {
     let result = loop {
         let result = case.reads.read_inline_before(
             0,
-            &case.positions[0],
+            &case.address(case.positions[0]),
             0,
             Instant::now() + SHORT_READ_TIMEOUT,
         );
@@ -2958,7 +2978,10 @@ fn a_ring_declined_read_retries_when_the_lane_retires() {
         "a peer inline admission is available"
     );
     let peer = InlineLaneReservation(Arc::clone(&lane.scheduling));
-    let refused = match case.reads.submit_positions(0, &[case.address(case.positions[0])], None) {
+    let refused = match case
+        .reads
+        .submit_positions(0, &[case.address(case.positions[0])], None)
+    {
         Ok(_) => panic!("lane work is refused while an inline flight holds the lane"),
         Err(error) => error,
     };
@@ -3166,7 +3189,12 @@ fn high_inline_occupancy_routes_to_lane_work_and_resumes_inline_when_clear() {
     let ring_before = case.ring_fallbacks();
     let result = case
         .reads
-        .read_inline_before(0, &case.positions[0], 0, Instant::now() + WAIT)
+        .read_inline_before(
+            0,
+            &case.address(case.positions[0]),
+            0,
+            Instant::now() + WAIT,
+        )
         .expect("a high-occupancy inline attempt is a decline, not an error");
     assert!(
         result.is_none(),
@@ -3192,7 +3220,12 @@ fn high_inline_occupancy_routes_to_lane_work_and_resumes_inline_when_clear() {
     let grant_before = case.grant_fallbacks();
     let result = case
         .reads
-        .read_inline_before(0, &case.positions[0], 0, Instant::now() + WAIT)
+        .read_inline_before(
+            0,
+            &case.address(case.positions[0]),
+            0,
+            Instant::now() + WAIT,
+        )
         .expect("the inline route resumes after occupancy clears");
     assert!(
         result.is_none(),
@@ -3229,7 +3262,12 @@ fn low_inline_occupancy_keeps_the_inline_route_with_lane_work_active() {
     let grant_before = case.grant_fallbacks();
     let result = case
         .reads
-        .read_inline_before(0, &case.positions[0], 0, Instant::now() + WAIT)
+        .read_inline_before(
+            0,
+            &case.address(case.positions[0]),
+            0,
+            Instant::now() + WAIT,
+        )
         .expect("a lane-work sibling is not an inline error");
     assert!(
         result.is_none(),
@@ -3270,7 +3308,12 @@ fn lane_bias_persists_while_lane_work_is_active_and_clears_when_idle() {
     }
     let result = case
         .reads
-        .read_inline_before(0, &case.positions[0], 0, Instant::now() + WAIT)
+        .read_inline_before(
+            0,
+            &case.address(case.positions[0]),
+            0,
+            Instant::now() + WAIT,
+        )
         .expect("a high-occupancy inline attempt is a decline, not an error");
     assert!(
         result.is_none(),
@@ -3292,7 +3335,12 @@ fn lane_bias_persists_while_lane_work_is_active_and_clears_when_idle() {
     let ring_before = case.ring_fallbacks();
     let result = case
         .reads
-        .read_inline_before(0, &case.positions[0], 0, Instant::now() + WAIT)
+        .read_inline_before(
+            0,
+            &case.address(case.positions[0]),
+            0,
+            Instant::now() + WAIT,
+        )
         .expect("a biased inline attempt is a decline, not an error");
     assert!(
         result.is_none(),
@@ -3312,7 +3360,12 @@ fn lane_bias_persists_while_lane_work_is_active_and_clears_when_idle() {
     let grant_before = case.grant_fallbacks();
     let result = case
         .reads
-        .read_inline_before(0, &case.positions[0], 0, Instant::now() + WAIT)
+        .read_inline_before(
+            0,
+            &case.address(case.positions[0]),
+            0,
+            Instant::now() + WAIT,
+        )
         .expect("the cleared bias returns to the inline route");
     assert!(
         result.is_none(),
@@ -3354,7 +3407,7 @@ fn inline_batch_honors_high_occupancy_route() {
     let result = try_submit_inline_batch(
         &case.reads,
         0,
-        &case.positions[0..1],
+        &[case.address(case.positions[0])],
         &plans,
         None,
         Instant::now() + WAIT,
