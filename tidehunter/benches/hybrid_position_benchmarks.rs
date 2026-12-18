@@ -425,8 +425,31 @@ fn bench_relocation(c: &mut Criterion) {
             black_box(acc)
         });
     });
+    // V5 CAS alone, to separate the rekey cost from the CAS cost.
+    group.bench_function(BenchmarkId::new("v5_cas_only_28b", LOOKUP_KEYS), |b| {
+        b.iter(|| {
+            let mut acc = 0usize;
+            for (i, old) in v5.iter().enumerate() {
+                let address = PhysicalValueAddress {
+                    partition: (i % 1024) as u32,
+                    segment_generation: 1,
+                    offset: (i as u64) * 64 + 4096,
+                    len: 64,
+                };
+                let new = VersionPosition::repointed(old, address, &locations)
+                    .expect("valid relocated position");
+                let same = <VersionPosition as IndexPosition>::tagged_same_physical(
+                    old.tag(IndexEntryKind::Clean),
+                    new.tag(IndexEntryKind::Clean),
+                );
+                acc += usize::from(same);
+            }
+            black_box(acc)
+        });
+    });
     // V5 relocation is the CAS plus the new cache rekey (extra work the V4
-    // cache did not need).
+    // cache did not need). Compare this total against `v4_48b`; if it is
+    // slower, the rekey is the regression.
     group.bench_function(BenchmarkId::new("v5_28b", LOOKUP_KEYS), |b| {
         b.iter_batched(
             seed_cache,
