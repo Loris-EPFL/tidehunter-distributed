@@ -1,0 +1,44 @@
+{
+  "schema_version": 1,
+  "device": "irdma0",
+  "limits": {
+    "max_mr": 16383,
+    "max_qp": 2044
+  },
+  "reserves": {
+    "mr": 0,
+    "qp": 1
+  },
+  "rows": [
+    {
+      "geometry": {"io_queues": 4, "poll_queues": 0, "queue_size": 128},
+      "mr": 640,
+      "qp": 5
+    },
+    {
+      "geometry": {"io_queues": 4, "poll_queues": 1, "queue_size": 128},
+      "mr": 768,
+      "qp": 6
+    },
+    {
+      "geometry": {"io_queues": 3, "poll_queues": 0, "queue_size": 32},
+      "mr": 128,
+      "qp": 4
+    },
+    {
+      "geometry": {"io_queues": 2, "poll_queues": 1, "queue_size": 32},
+      "mr": 128,
+      "qp": 4
+    },
+    {
+      "geometry": {"io_queues": 1, "poll_queues": 0, "queue_size": 128},
+      "mr": 256,
+      "qp": 2
+    },
+    {
+      "geometry": {"io_queues": 1, "poll_queues": 1, "queue_size": 128},
+      "mr": 384,
+      "qp": 3
+    }
+  ]
+}
