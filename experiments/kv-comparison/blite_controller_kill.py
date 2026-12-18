@@ -171,13 +171,12 @@ def _disconnect_and_wait(selected, timeout):
     """Disconnect the selected controller and wait for its replacement.
 
     Starts `udevadm monitor` before writing `delete_controller`, waits for the
-    selected controller's remove event, then for an add event of a different
-    controller with the same subsystem NQN and a different cntlid. Bounded by
-    `timeout`; no fixed sleeps.
+    selected controller's remove event, then for the first add event whose
+    controller has the same subsystem NQN (the kernel may reuse the name and
+    cntlid). Bounded by `timeout`; no fixed sleeps.
     """
     name = selected["controller"]
     subsys = selected["subsysnqn"]
-    cntlid = selected.get("cntlid")
     proc = subprocess.Popen(
         ["stdbuf", "-oL", "udevadm", "monitor", "--subsystem-match=nvme",
          "--kernel", "--property"],
@@ -342,7 +341,6 @@ def run_kill(owner_binary, paper_binary, work_root, args, before_dmesg):
             result["disconnect"] = {
                 "controller": selected["controller"],
                 "subsysnqn": subsysnqn,
-                "cntlid": selected.get("cntlid"),
                 "time": time.monotonic(),
             }
             disappeared, reconnected = _disconnect_and_wait(

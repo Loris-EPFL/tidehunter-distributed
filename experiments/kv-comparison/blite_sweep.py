@@ -331,6 +331,7 @@ def run_arm(arm, owner_binary, paper_binary, work_root, args):
         "owner_binary_sha256": base._sha256(owner_binary),
         "paper_binary_sha256": base._sha256(paper_binary),
         "entries": args.entries,
+        "value_size": 4096,
         "wal_file_bytes": args.wal_file_bytes,
         "small_generations": args.small_generations,
         "small_seconds": args.small_seconds,
@@ -341,6 +342,7 @@ def run_arm(arm, owner_binary, paper_binary, work_root, args):
     try:
         job = base.make_job("after_writes", args.entries, 4096,
                             args.wal_file_bytes)
+        result["value_size"] = job["paper"]["value_size"]
         job["paper"]["measurement_seconds"] = args.measurement_seconds
         job["read_lanes"] = args.read_lanes
         config_document, options = paper_campaign._prepared_document(
@@ -412,7 +414,8 @@ def _expected_archive_shards(result):
     wal_file_bytes = result.get("wal_file_bytes")
     if not entries or not wal_file_bytes:
         return 1
-    payload = entries * (32 + 4096)
+    value_size = result.get("value_size", 4096)
+    payload = entries * (paper_campaign.PAPER_KEY_BYTES + value_size)
     files = (payload + wal_file_bytes - 1) // wal_file_bytes
     return max(1, (files + 1023) // 1024)
 
@@ -435,6 +438,9 @@ def _head_flat(head_result):
     expected_archive = _expected_archive_shards(head_result)
     if max(archive_counts) > expected_archive:
         return False
+    # One current controller plus the expected archive shards. A head that
+    # keeps an old attached controller during reconnect may need this bound
+    # adjusted after a head sweep.
     if max(controller_counts) > 1 + expected_archive:
         return False
     archive_steps = [count for count in archive_counts if count >= 1]
