@@ -698,6 +698,14 @@ type GrantKey = (u64, u32, u64);
 /// generation; `archive_slots` maps each `(generation, file)` to its slot.
 const ARCHIVE_GENERATION: u64 = 0;
 
+/// One archive snapshot entry: the shard grant that serves it and the slot
+/// index of its namespace inside that grant.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct ArchiveSlot {
+    shard: u32,
+    slot_index: u64,
+}
+
 /// Byte offsets of retired WAL files, one per file start. The eviction API
 /// takes offsets, not file indices, so callers cannot mix the two units.
 #[derive(Clone, Debug, Default)]
@@ -819,9 +827,6 @@ impl GrantScope {
         self.slot_index(position.segment_generation, file)
             .and_then(|index| self.slots.get(index).copied().flatten())
     }
-    fn ready(&self, position: &PhysicalValueAddress) -> bool {
-        self.covers(position) && self.slot(position).is_some()
-    }
 }
 
 impl Grant {
@@ -835,6 +840,23 @@ enum Slot {
     Pending,
     InFlight,
     Done,
+}
+
+/// A member's resolved grant and namespace slot.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct ResolvedMember {
+    grant_id: u64,
+    grant_index: usize,
+    slot_index: usize,
+}
+
+/// One member's submission state and its cached grant resolution.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct MemberState {
+    slot: Slot,
+    /// Reused while the grant id and attached slot still match; re-resolved
+    /// after a grant reopen, retirement, fence or slot detach.
+    resolved: Option<ResolvedMember>,
 }
 
 /// One owner pin whose release exchange has not completed. `session` names the
@@ -883,7 +905,8 @@ struct InFlightRequest {
     /// outstanding.
     io_deadline: Option<Instant>,
     trace: Option<ReadTraceChild>,
-    slots: Vec<Slot>,
+    /// Per-member submission state and cached grant resolution.
+    members: Vec<MemberState>,
     output: Vec<Option<Bytes>>,
     /// Members not yet submitted.
     pending: usize,
@@ -1143,10 +1166,10 @@ pub(crate) struct LiveReadCache {
     /// Kept in step by every cache mutation; a miss falls back to a bounded
     /// scan so test fixtures that push grants directly stay valid.
     grant_lookup: HashMap<GrantKey, usize>,
-    /// Archive snapshot index: `(generation, file_index) -> shard`. Populated
-    /// from the immutable open snapshot so an old-generation address resolves
-    /// its archive shard grant without a scan.
-    archive_lookup: HashMap<(u64, u64), u32>,
+    /// Archive snapshot index: `(generation, file_index) -> (shard, slot)`.
+    /// Populated from the immutable open snapshot so an old-generation address
+    /// resolves its archive shard grant and namespace slot in one lookup.
+    archive_lookup: HashMap<(u64, u64), ArchiveSlot>,
     /// WAL file size of this lane's owner, for address-to-grant-key lookup.
     wal_file_bytes: u64,
     // At most one entry per failed subsystem of an authority epoch.
@@ -1527,7 +1550,13 @@ impl LiveReadCache {
             controller_losses: 0,
             io_deadline: None,
             trace: request.trace,
-            slots: vec![Slot::Pending; members],
+            members: vec![
+                MemberState {
+                    slot: Slot::Pending,
+                    resolved: None,
+                };
+                members
+            ],
             output: (0..members).map(|_| None).collect(),
             pending: members,
             first_pending: 0,
@@ -2114,30 +2143,106 @@ impl LiveReadCache {
     /// Lookup is direct through `grant_lookup`. The linear fallback is only
     /// for unit fixtures that push grants into `grants` themselves; every
     /// production mutation keeps the map in step.
-    fn find_grant(&self, position: &PhysicalValueAddress) -> Option<usize> {
+    fn find_grant(&self, position: &PhysicalValueAddress) -> Option<(usize, usize)> {
         let authority = self.authority();
         let session = self.client_session;
         if self.wal_file_bytes != 0 {
             let file = position.offset / self.wal_file_bytes;
             let generation = position.segment_generation;
-            let key = match self.archive_lookup.get(&(generation, file)) {
-                Some(&shard) => (ARCHIVE_GENERATION, position.partition, u64::from(shard)),
+            let archive = self.archive_lookup.get(&(generation, file)).copied();
+            let key = match archive {
+                Some(archive) => (
+                    ARCHIVE_GENERATION,
+                    position.partition,
+                    u64::from(archive.shard),
+                ),
                 None => (generation, position.partition, file / FILES_PER_SUBSYSTEM),
             };
             if let Some(&index) = self.grant_lookup.get(&key)
                 && let Some(grant) = self.grants.get(index)
                 && grant.scope.key() == key
                 && self.grant_usable(grant, authority, session)
-                && grant.scope.ready(position)
             {
-                return Some(index);
+                let slot_index = match archive {
+                    Some(archive) => usize::try_from(archive.slot_index).ok(),
+                    None if grant.scope.covers(position) => {
+                        usize::try_from(file % grant.scope.files_per_subsystem).ok()
+                    }
+                    None => None,
+                };
+                if let Some(slot_index) = slot_index
+                    && grant
+                        .scope
+                        .slots
+                        .get(slot_index)
+                        .is_some_and(Option::is_some)
+                {
+                    return Some((index, slot_index));
+                }
             }
         }
         // A cache built without an authority handle or a client session (unit
         // tests) accepts every grant; production sets both at lane build.
-        self.grants.iter().position(|grant| {
-            self.grant_usable(grant, authority, session) && grant.scope.ready(position)
+        self.grants.iter().enumerate().find_map(|(index, grant)| {
+            if !self.grant_usable(grant, authority, session) || !grant.scope.covers(position) {
+                return None;
+            }
+            let file = position.offset / grant.scope.file_bytes;
+            let slot_index = grant.scope.slot_index(position.segment_generation, file)?;
+            grant
+                .scope
+                .slots
+                .get(slot_index)
+                .is_some_and(Option::is_some)
+                .then_some((index, slot_index))
         })
+    }
+
+    /// The cached `(grant index, slot index)` of a member while its grant is
+    /// still the same usable grant and its namespace slot is still attached.
+    fn cached_resolution(
+        &self,
+        state: &InFlightRequest,
+        position: usize,
+    ) -> Option<(usize, usize)> {
+        let resolved = state.members[position].resolved?;
+        let grant = self.grants.get(resolved.grant_index)?;
+        if grant.id != resolved.grant_id
+            || !self.grant_usable(grant, self.authority(), self.client_session)
+            || grant
+                .scope
+                .slots
+                .get(resolved.slot_index)
+                .is_none_or(Option::is_none)
+        {
+            return None;
+        }
+        Some((resolved.grant_index, resolved.slot_index))
+    }
+
+    /// Resolve one pending member to its `(grant index, slot index)`, reusing
+    /// the cached resolution while its grant and slot are unchanged. A grant
+    /// reopen, retirement, fence or slot detach invalidates the cache and
+    /// re-resolves the member.
+    fn resolve_member(
+        &self,
+        state: &mut InFlightRequest,
+        position: usize,
+    ) -> Option<(usize, usize)> {
+        if let Some(resolved) = self.cached_resolution(state, position) {
+            return Some(resolved);
+        }
+        let Some((grant_index, slot_index)) = self.find_grant(&state.positions[position]) else {
+            state.members[position].resolved = None;
+            return None;
+        };
+        let grant = &self.grants[grant_index];
+        state.members[position].resolved = Some(ResolvedMember {
+            grant_id: grant.id,
+            grant_index,
+            slot_index,
+        });
+        Some((grant_index, slot_index))
     }
 
     /// The cached grant for one `(generation, partition, subsystem)` under the
@@ -2325,16 +2430,16 @@ impl LiveReadCache {
     /// not blocked, and a new grant is allowed when it has none.
     fn next_group(
         &self,
-        state: &InFlightRequest,
+        state: &mut InFlightRequest,
         blocked: &[u64],
         no_new_grant: bool,
     ) -> Option<(usize, Option<usize>)> {
-        for position in state.first_pending..state.slots.len() {
-            if state.slots[position] != Slot::Pending {
+        for position in state.first_pending..state.members.len() {
+            if state.members[position].slot != Slot::Pending {
                 continue;
             }
-            match self.find_grant(&state.positions[position]) {
-                Some(index) if !blocked.contains(&self.grants[index].id) => {
+            match self.resolve_member(state, position) {
+                Some((index, _)) if !blocked.contains(&self.grants[index].id) => {
                     return Some((position, Some(index)));
                 }
                 None if !no_new_grant => return Some((position, None)),
@@ -3193,7 +3298,13 @@ impl LiveReadCache {
         };
         self.archive_lookup.clear();
         for (&(generation, file), entry) in archive.entries() {
-            self.archive_lookup.insert((generation, file), entry.shard);
+            self.archive_lookup.insert(
+                (generation, file),
+                ArchiveSlot {
+                    shard: entry.shard,
+                    slot_index: u64::from(entry.nsid.saturating_sub(1)),
+                },
+            );
         }
         #[cfg(any(test, feature = "test-utils"))]
         if client.is_local_live_fixture() {
@@ -3599,17 +3710,22 @@ impl LiveReadCache {
             let _validation =
                 LiveReadTiming::start(&client.live_counters, LiveTimingStage::Validation);
             let scope = &self.grants[index].scope;
-            for position in state.first_pending..state.slots.len() {
-                if state.slots[position] != Slot::Pending {
+            for position in state.first_pending..state.members.len() {
+                if state.members[position].slot != Slot::Pending {
+                    continue;
+                }
+                let Some((grant_index, slot_index)) = self.resolve_member(state, position) else {
+                    continue;
+                };
+                if grant_index != index {
                     continue;
                 }
                 let member = &state.positions[position];
-                // `ready` requires the member's namespace slot to be attached.
-                if !scope.ready(member) {
-                    continue;
-                }
                 let slot = scope
-                    .slot(member)
+                    .slots
+                    .get(slot_index)
+                    .copied()
+                    .flatten()
                     .ok_or_else(|| TcpError::new("live member namespace is not attached"))?;
                 let (offset, len) = member_range(scope, member)?;
                 if selected.len() == 32 {
@@ -3683,11 +3799,11 @@ impl LiveReadCache {
         self.grants[index].active += 1;
         self.fold_stats(client.live_counters.as_deref());
         for &position in &selected {
-            state.slots[position] = Slot::InFlight;
+            state.members[position].slot = Slot::InFlight;
         }
         state.pending -= selected.len();
-        while state.first_pending < state.slots.len()
-            && state.slots[state.first_pending] != Slot::Pending
+        while state.first_pending < state.members.len()
+            && state.members[state.first_pending].slot != Slot::Pending
         {
             state.first_pending += 1;
         }
@@ -3923,7 +4039,7 @@ impl LiveReadCache {
             trace.event("live_member_requeued_lost_controller");
         }
         for &position in &flight.positions {
-            state.slots[position] = Slot::Pending;
+            state.members[position].slot = Slot::Pending;
         }
         state.pending += flight.positions.len();
         if let Some(first) = flight.positions.iter().min() {
@@ -3961,7 +4077,7 @@ impl LiveReadCache {
         }
         for (&position, bytes) in slots.iter().zip(records) {
             state.output[position] = Some(bytes);
-            state.slots[position] = Slot::Done;
+            state.members[position].slot = Slot::Done;
         }
         if let Some(trace) = &state.trace {
             trace.event("live_members_delivered");

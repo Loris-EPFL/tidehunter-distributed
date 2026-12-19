@@ -3,6 +3,7 @@ use crate::distributed::codec::CompleteBatch;
 use crate::distributed::nvmeof::live_namespace::LiveNamespace;
 use crate::distributed::test_bounds::PROGRESS_CAP;
 use crate::distributed::types::PhysicalValueAddress;
+use std::collections::BTreeMap;
 use std::io::{Seek, SeekFrom, Write};
 use std::os::unix::fs::FileExt;
 
@@ -195,7 +196,7 @@ pub(crate) fn arm_inline_short_read_loss(
     cache: &mut LiveReadCache,
     position: &PhysicalValueAddress,
 ) -> bool {
-    let Some(index) = cache.find_grant(position) else {
+    let Some((index, _)) = cache.find_grant(position) else {
         return false;
     };
     let grant = &mut cache.grants[index];
@@ -1540,7 +1541,10 @@ fn failed_subsystem_is_not_reopened_and_new_epoch_drops_old_failures() {
         controller_losses: 0,
         io_deadline: None,
         trace: None,
-        slots: vec![Slot::Pending],
+        members: vec![MemberState {
+            slot: Slot::Pending,
+            resolved: None,
+        }],
         output: vec![None],
         pending: 1,
         first_pending: 0,
@@ -2278,7 +2282,13 @@ fn archive_retirement_detaches_in_flight_slot_when_read_completes() {
         archive_slots: Some([((2, 0), 0)].into_iter().collect()),
     };
     lane.cache.grants[0].scope.slots[0] = Some(slot);
-    lane.cache.archive_lookup.insert((2, 0), 0);
+    lane.cache.archive_lookup.insert(
+        (2, 0),
+        ArchiveSlot {
+            shard: 0,
+            slot_index: 0,
+        },
+    );
     lane.cache.rebuild_grant_lookup();
     let archive_position = PhysicalValueAddress {
         partition: 2,
@@ -3627,8 +3637,20 @@ fn a_grant_without_a_poll_capable_device_uses_the_interrupt_ring() {
 fn archive_grant_is_keyed_by_shard_and_serves_every_generation() {
     let mut cache = LiveReadCache::with_max_requests(4);
     cache.wal_file_bytes = 8192;
-    cache.archive_lookup.insert((2, 0), 0);
-    cache.archive_lookup.insert((3, 0), 0);
+    cache.archive_lookup.insert(
+        (2, 0),
+        ArchiveSlot {
+            shard: 0,
+            slot_index: 0,
+        },
+    );
+    cache.archive_lookup.insert(
+        (3, 0),
+        ArchiveSlot {
+            shard: 0,
+            slot_index: 1,
+        },
+    );
     let scope = GrantScope {
         generation: ARCHIVE_GENERATION,
         partition: 1,
@@ -3663,8 +3685,8 @@ fn archive_grant_is_keyed_by_shard_and_serves_every_generation() {
         offset: file * 8192,
         len: 64,
     };
-    assert_eq!(cache.find_grant(&position(2, 0)), Some(0));
-    assert_eq!(cache.find_grant(&position(3, 0)), Some(0));
+    assert_eq!(cache.find_grant(&position(2, 0)), Some((0, 0)));
+    assert_eq!(cache.find_grant(&position(3, 0)), Some((0, 1)));
     assert_eq!(
         cache.grants.len(),
         1,
@@ -3692,5 +3714,364 @@ fn archive_grant_scope_maps_file_indices_to_archive_nsid_slots() {
     assert!(
         !scope.covers_retirement(2, &[7]),
         "archive retirement revokes namespaces, never the shard controller"
+    );
+}
+
+#[derive(Clone, Copy)]
+struct ArchiveEntry {
+    generation: u64,
+    file: u64,
+    shard: u32,
+    slot_index: u64,
+}
+
+struct ShardBuild {
+    archive_slots: BTreeMap<(u64, u64), u64>,
+    slots: Vec<Option<NamespaceSlot>>,
+}
+
+struct ArchiveLane {
+    cache: LiveReadCache,
+    client: Client,
+    _metrics: Arc<crate::distributed::nvmeof::live_metrics::LiveNvmeMetrics>,
+    _running: super::super::tests::multiplexed::Running,
+    _dir: tempdir::TempDir,
+    batches: Vec<CompleteBatch>,
+    positions: Vec<PhysicalValueAddress>,
+    paths: Vec<std::path::PathBuf>,
+}
+
+impl ArchiveLane {
+    fn submit(&mut self, positions: Vec<PhysicalValueAddress>) -> LiveReadToken {
+        let request = LiveReadRequest {
+            positions,
+            deadline: Instant::now() + Duration::from_secs(10),
+            trace: None,
+        };
+        match self.cache.submit(&mut self.client, 1, request) {
+            Ok(token) => token,
+            Err(_) => panic!("lane rejected the request"),
+        }
+    }
+
+    fn collect(&mut self, count: usize) -> Vec<LiveReadDone> {
+        let mut done = Vec::new();
+        for _ in 0..1000 {
+            self.cache.poll(&mut self.client, 1, &mut done).unwrap();
+            if done.len() >= count {
+                return done;
+            }
+            self.cache.wait(Duration::from_secs(1)).unwrap();
+        }
+        panic!("requests did not finish")
+    }
+}
+
+fn archive_grant(
+    id: u64,
+    shard: u32,
+    archive_slots: BTreeMap<(u64, u64), u64>,
+    slots: Vec<Option<NamespaceSlot>>,
+) -> Grant {
+    Grant {
+        id,
+        scope: GrantScope {
+            generation: ARCHIVE_GENERATION,
+            partition: 2,
+            subsystem: u64::from(shard),
+            files_per_subsystem: FILES_PER_SUBSYSTEM,
+            file_bytes: 8192,
+            slots,
+            archive_slots: Some(archive_slots),
+        },
+        authority: 1,
+        session: 1,
+        active: 0,
+        inline_ops: 0,
+        ring_epoch: 0,
+        last_used: 0,
+        broken: false,
+        retirement: None,
+        lost: false,
+        #[cfg(test)]
+        controller_lost: None,
+        lease: None,
+    }
+}
+
+/// Build a lane over archive grants. Each entry gets its own local WAL file
+/// and ring namespace slot; entries of one shard share one archive grant.
+fn archive_lane(entries: &[ArchiveEntry], ring_slots: usize) -> ArchiveLane {
+    use crate::distributed::nvmeof::live_metrics::LiveNvmeMetrics;
+    use crate::distributed::storage::WalMemberReadPolicy;
+    let running = super::super::tests::multiplexed::Running::new(
+        super::super::Transport::Tcp,
+        WalMemberReadPolicy::Async,
+    );
+    let dir = tempdir::TempDir::new("live-archive-lane").unwrap();
+    let mut client = running.client();
+    let metrics = LiveNvmeMetrics::new();
+    client.live_counters = Some(metrics.register().unwrap());
+    client.live_config = Some(super::super::live_client::LiveClientConfig {
+        lease_ahead: true,
+        polled_writes: false,
+        host_nqn: "nqn.2026-01.test:host".into(),
+        host_id: [1; 16],
+        owner_identities: Default::default(),
+        leased_write_window: Some(4),
+        leased_sync: Default::default(),
+        leased_flush_min_frame_bytes: 0,
+        max_inflight_requests: ring_slots,
+        max_inflight_bytes: 16 * (4096 + 4095),
+        connect_timeout_ms: 1000,
+        io_timeout_ms: 10_000,
+        leased_durability: crate::distributed::durability::DurabilityTier::Native,
+        inline_reads: true,
+        queue_geometry: Default::default(),
+        archive_read_io_cap: None,
+    });
+    let mut cache = LiveReadCache::with_max_requests(4);
+    let mut ring = LiveIo::new_shared(4096, ring_slots, 16 * (4096 + 4095), false).unwrap();
+    let mut batches = Vec::with_capacity(entries.len());
+    let mut positions = Vec::with_capacity(entries.len());
+    let mut paths = Vec::with_capacity(entries.len());
+    let mut shards: BTreeMap<u32, ShardBuild> = BTreeMap::new();
+    for (index, entry) in entries.iter().enumerate() {
+        let batch = super::super::tests::batch(&running.config, 1, index as u64);
+        let path = dir
+            .path()
+            .join(format!("wal-{}-{}", entry.generation, entry.file));
+        let mut data = std::fs::File::create(&path).unwrap();
+        data.set_len(8192).unwrap();
+        data.seek(SeekFrom::Start(8)).unwrap();
+        data.write_all(batch.encoded()).unwrap();
+        drop(data);
+        let namespace = Arc::new(
+            LiveNamespace::open_local_file(&path, 8192, 4096, LiveNamespaceAccess::ReadOnly)
+                .unwrap(),
+        );
+        let ring_slot = ring.attach(namespace).unwrap();
+        let batch_address = PhysicalValueAddress {
+            partition: 2,
+            segment_generation: entry.generation,
+            offset: entry.file * 8192,
+            len: (batch.encoded().len() + 8) as u32,
+        };
+        let member = position(batch_address, &batch);
+        let shard = shards.entry(entry.shard).or_insert_with(|| ShardBuild {
+            archive_slots: BTreeMap::new(),
+            slots: vec![None; FILES_PER_SUBSYSTEM as usize],
+        });
+        shard
+            .archive_slots
+            .insert((entry.generation, entry.file), entry.slot_index);
+        shard.slots[entry.slot_index as usize] = Some(ring_slot);
+        cache.archive_lookup.insert(
+            (entry.generation, entry.file),
+            ArchiveSlot {
+                shard: entry.shard,
+                slot_index: entry.slot_index,
+            },
+        );
+        batches.push(batch);
+        positions.push(member);
+        paths.push(path);
+    }
+    let mut next_id = 1;
+    for (shard, build) in shards {
+        let grant = archive_grant(next_id, shard, build.archive_slots, build.slots);
+        next_id += 1;
+        cache.push_grant(grant);
+    }
+    cache.next_grant = next_id;
+    cache.ring = Some(ring);
+    cache.ring_polled = Some(false);
+    cache.wal_file_bytes = 8192;
+    ArchiveLane {
+        cache,
+        client,
+        _metrics: metrics,
+        _running: running,
+        _dir: dir,
+        batches,
+        positions,
+        paths,
+    }
+}
+
+#[test]
+fn archive_batch_across_files_and_grants_submits_each_member_once_to_its_slot() {
+    let entries = [
+        ArchiveEntry {
+            generation: 2,
+            file: 0,
+            shard: 0,
+            slot_index: 0,
+        },
+        ArchiveEntry {
+            generation: 3,
+            file: 0,
+            shard: 0,
+            slot_index: 1,
+        },
+        ArchiveEntry {
+            generation: 2,
+            file: 1,
+            shard: 1,
+            slot_index: 0,
+        },
+        ArchiveEntry {
+            generation: 3,
+            file: 1,
+            shard: 1,
+            slot_index: 1,
+        },
+    ];
+    let mut lane = archive_lane(&entries, 8);
+    let positions = lane.positions.clone();
+    let token = lane.submit(positions.clone());
+    let state = &lane.cache.requests[&token];
+    assert_eq!(
+        state.pending, 0,
+        "every member is submitted in one admission"
+    );
+    for (index, member) in state.members.iter().enumerate() {
+        let resolved = member.resolved.expect("the member resolved to a grant");
+        assert_eq!(
+            resolved.slot_index, entries[index].slot_index as usize,
+            "member {index} resolved to its archive slot"
+        );
+        assert_eq!(
+            lane.cache.grants[resolved.grant_index].scope.subsystem,
+            u64::from(entries[index].shard),
+            "member {index} resolved to its shard grant"
+        );
+        assert_eq!(
+            resolved.grant_id, lane.cache.grants[resolved.grant_index].id,
+            "member {index} cached the grant id"
+        );
+    }
+    let mut submitted: Vec<usize> = lane
+        .cache
+        .flights
+        .values()
+        .flat_map(|flight| flight.positions.iter().copied())
+        .collect();
+    submitted.sort_unstable();
+    assert_eq!(
+        submitted,
+        (0..positions.len()).collect::<Vec<_>>(),
+        "every member is submitted exactly once"
+    );
+    let done = lane.collect(1);
+    assert_eq!(done.len(), 1);
+    let values = done[0]
+        .result
+        .as_ref()
+        .expect("the archive batch completes");
+    assert_eq!(values.len(), positions.len());
+    for (index, value) in values.iter().enumerate() {
+        let expected = member_frame(&lane.batches[index], &positions[index]);
+        assert_eq!(
+            value, &expected,
+            "member {index} reads its own archive file"
+        );
+    }
+}
+
+#[test]
+fn archive_grant_reopened_mid_batch_re_resolves_pending_members() {
+    let entries = [
+        ArchiveEntry {
+            generation: 2,
+            file: 0,
+            shard: 0,
+            slot_index: 0,
+        },
+        ArchiveEntry {
+            generation: 2,
+            file: 1,
+            shard: 1,
+            slot_index: 0,
+        },
+    ];
+    let mut lane = archive_lane(&entries, 1);
+    let positions = lane.positions.clone();
+    // The first request holds the only ring slot on shard 1's grant.
+    let first = lane.submit(vec![positions[1]]);
+    // The second request resolves shard 0's idle grant but cannot submit
+    // because the ring has no free slot.
+    let pending = lane.submit(vec![positions[0]]);
+    let state = &lane.cache.requests[&pending];
+    assert_eq!(state.pending, 1, "the second member is parked for credit");
+    let resolved = state.members[0]
+        .resolved
+        .expect("the parked member resolved to the idle grant");
+    assert_eq!(resolved.grant_id, lane.cache.grants[0].id);
+    assert_eq!(resolved.grant_index, 0);
+    assert_eq!(resolved.slot_index, 0);
+    // Retire the idle grant and reopen it with a new id and a fresh slot.
+    lane.cache.retire(&mut lane.client, 0).unwrap();
+    let entry = entries[0];
+    let namespace = Arc::new(
+        LiveNamespace::open_local_file(&lane.paths[0], 8192, 4096, LiveNamespaceAccess::ReadOnly)
+            .unwrap(),
+    );
+    let ring_slot = lane.cache.ring.as_mut().unwrap().attach(namespace).unwrap();
+    let mut archive_slots = BTreeMap::new();
+    archive_slots.insert((entry.generation, entry.file), entry.slot_index);
+    let mut slots = vec![None; FILES_PER_SUBSYSTEM as usize];
+    slots[entry.slot_index as usize] = Some(ring_slot);
+    let new_id = lane.cache.next_grant;
+    lane.cache.next_grant += 1;
+    let reopened = archive_grant(new_id, entry.shard, archive_slots, slots);
+    lane.cache.push_grant(reopened);
+    // The first request completes; the parked member must re-resolve to the
+    // reopened grant instead of using the retired grant's cached slot.
+    let mut done = Vec::new();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while done.is_empty() {
+        lane.cache.poll(&mut lane.client, 1, &mut done).unwrap();
+        if !done.is_empty() {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the first request did not complete within the test bound"
+        );
+        lane.cache.wait(Duration::from_millis(10)).unwrap();
+    }
+    assert_eq!(done.len(), 1, "the first request completes");
+    assert_eq!(done[0].token, first);
+    let state = &lane.cache.requests[&pending];
+    let resolved = state.members[0]
+        .resolved
+        .expect("the parked member re-resolved");
+    assert_eq!(
+        resolved.grant_id, new_id,
+        "the parked member re-resolved to the reopened grant"
+    );
+    assert_eq!(
+        resolved.grant_index, 1,
+        "the reopened grant has a new index"
+    );
+    assert_eq!(resolved.slot_index, 0);
+    assert_eq!(state.pending, 0, "the parked member submitted");
+    assert_eq!(
+        lane.cache.grants[1].active, 1,
+        "the reopened grant owns the parked member's flight"
+    );
+    assert_eq!(
+        lane.cache.grants[0].active, 0,
+        "the first grant's flight completed"
+    );
+    let done = lane.collect(1);
+    assert_eq!(done[0].token, pending);
+    assert_eq!(
+        done[0]
+            .result
+            .as_ref()
+            .expect("the reopened grant serves the member"),
+        &vec![member_frame(&lane.batches[0], &positions[0])]
     );
 }

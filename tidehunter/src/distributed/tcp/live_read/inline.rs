@@ -119,7 +119,7 @@ impl LiveReadCache {
 
     #[cfg(test)]
     pub(crate) fn inline_credit(&self, position: &PhysicalValueAddress) -> bool {
-        let Some(index) = self.find_grant(position) else {
+        let Some((index, _)) = self.find_grant(position) else {
             return false;
         };
         let grant = &self.grants[index];
@@ -211,7 +211,7 @@ impl LiveReadCache {
         trace: Option<&ReadTraceChild>,
     ) -> Result<Vec<Bytes>, InlineFailure> {
         self.sync_client_session(client);
-        let index = self
+        let (index, _) = self
             .find_grant(position)
             .ok_or_else(|| TcpError::new("inline live grant disappeared"))?;
         let config = client
@@ -746,7 +746,7 @@ impl LiveReadCache {
         {
             return Err(InlineBeginError::Busy);
         }
-        let index = self.find_grant(position).ok_or(InlineBeginError::Grant)?;
+        let (index, _) = self.find_grant(position).ok_or(InlineBeginError::Grant)?;
         let scope = &self.grants[index].scope;
         let offset = position.offset % scope.file_bytes();
         let len = position.len as usize;
@@ -862,7 +862,7 @@ impl LiveReadCache {
         let mut grants = SmallVec::<[u64; 4]>::new();
         let mut first_grant_index = None;
         for position in positions {
-            let index = self.find_grant(position).ok_or(InlineBeginError::Grant)?;
+            let (index, _) = self.find_grant(position).ok_or(InlineBeginError::Grant)?;
             let scope = &self.grants[index].scope;
             let slot = scope.slot(position).ok_or(InlineBeginError::Grant)?;
             let (offset, len) =

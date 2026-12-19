@@ -352,7 +352,8 @@ fn a_lost_controller_read_reconnects_and_returns_the_same_member() {
     let index = lane
         .cache
         .find_grant(&a)
-        .expect("the first read cached its grant");
+        .expect("the first read cached its grant")
+        .0;
     let nqn = lane.cache.grants[index]
         .lease
         .as_ref()
@@ -503,7 +504,8 @@ fn a_lost_archive_controller_read_reconnects_the_same_archive_nqn() {
     let index = lane
         .cache
         .find_grant(&a)
-        .expect("the first read cached its archive grant");
+        .expect("the first read cached its archive grant")
+        .0;
     let cached = pool
         .cached_lease(&archive_nqn)
         .expect("the read cached the archive controller");
@@ -589,7 +591,8 @@ fn a_live_controller_read_eio_stays_fatal() {
     let index = lane
         .cache
         .find_grant(&a)
-        .expect("the first read cached its grant");
+        .expect("the first read cached its grant")
+        .0;
     lane.cache.grants[index].controller_lost = Some(false);
     let flight = lane.cache.next_flight;
     lane.cache
@@ -638,7 +641,8 @@ fn a_lost_controller_inline_read_declines_without_quarantining() {
     let index = lane
         .cache
         .find_grant(&a)
-        .expect("the first read cached its grant");
+        .expect("the first read cached its grant")
+        .0;
     let nqn = lane.cache.grants[index]
         .lease
         .as_ref()
@@ -758,7 +762,8 @@ fn one_controller_loss_requeues_every_flight_of_the_request() {
     let index = lane
         .cache
         .find_grant(&a)
-        .expect("the warm read cached its grant");
+        .expect("the warm read cached its grant")
+        .0;
     let (fa, fb) = (
         member_frame(&lane.first, &a),
         member_frame(&lane.second, &b),
@@ -846,7 +851,8 @@ fn a_dead_stale_grant_is_dropped_before_the_connect() {
     let index = lane
         .cache
         .find_grant(&a)
-        .expect("the first read cached its grant");
+        .expect("the first read cached its grant")
+        .0;
     assert!(
         lane.cache.grants[index].scope.slot(&lane.b).is_none(),
         "the cached grant has no slot for the second file"
@@ -934,7 +940,8 @@ fn a_short_read_on_a_lost_controller_reconnects_and_returns_the_same_member() {
     let index = lane
         .cache
         .find_grant(&a)
-        .expect("the first read cached its grant");
+        .expect("the first read cached its grant")
+        .0;
     let nqn = lane.cache.grants[index]
         .lease
         .as_ref()
@@ -1012,7 +1019,8 @@ fn a_short_read_on_a_live_controller_stays_fatal() {
     let index = lane
         .cache
         .find_grant(&a)
-        .expect("the first read cached its grant");
+        .expect("the first read cached its grant")
+        .0;
     lane.cache.grants[index].controller_lost = Some(false);
     lane.cache
         .ring
@@ -1069,7 +1077,8 @@ fn a_second_loss_in_one_request_is_not_retried() {
     let index = lane
         .cache
         .find_grant(&a)
-        .expect("the first read cached its grant");
+        .expect("the first read cached its grant")
+        .0;
     let cached = pool
         .cached_lease(
             &lane.cache.grants[index]
@@ -1144,7 +1153,8 @@ fn a_short_read_inline_declines_without_quarantining() {
     let index = lane
         .cache
         .find_grant(&a)
-        .expect("the first read cached its grant");
+        .expect("the first read cached its grant")
+        .0;
     let nqn = lane.cache.grants[index]
         .lease
         .as_ref()
