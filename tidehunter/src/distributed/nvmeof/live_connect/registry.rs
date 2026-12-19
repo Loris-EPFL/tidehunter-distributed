@@ -958,6 +958,10 @@ impl LiveConnectionRegistry {
             teardown_locks: Vec::new(),
             #[cfg(test)]
             disconnect_hook: None,
+            #[cfg(test)]
+            keep_alive_hook: Some(Arc::new(|_, _| {})),
+            #[cfg(test)]
+            after_keep_alive_hook: None,
         }
     }
 

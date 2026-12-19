@@ -399,6 +399,10 @@ fn batch_udev_settle_disconnect_skips_the_per_controller_wait() {
         teardown_locks: Vec::new(),
         #[cfg(test)]
         disconnect_hook: None,
+        #[cfg(test)]
+        keep_alive_hook: Some(Arc::new(|_, _| {})),
+        #[cfg(test)]
+        after_keep_alive_hook: None,
     };
     let error = controller
         .disconnect(Instant::now() + EXPECTED_TIMEOUT)
@@ -459,6 +463,72 @@ fn retirement_does_not_touch_missing_or_replaced_original() {
     .unwrap();
     assert_eq!(state, DeletionState::Gone);
     assert!(path.exists());
+}
+
+#[test]
+fn retirement_raises_keep_alive_before_delete_store() {
+    let temp = tempdir::TempDir::new("controller-kato-order").unwrap();
+    let path = temp.path().join("controller");
+    let original = File::create(&path).unwrap();
+    let metadata = original.metadata().unwrap();
+    let mut state = DeletionState::NotStarted;
+    let events = std::cell::RefCell::new(Vec::new());
+    retire_controller_with_before_delete(
+        &mut state,
+        &path,
+        PinnedIdentity {
+            device: metadata.dev(),
+            inode: metadata.ino(),
+        },
+        Instant::now() + PROGRESS_CAP,
+        || Ok(()),
+        || {
+            events.borrow_mut().push("kato");
+            Ok(())
+        },
+        || {
+            events.borrow_mut().push("delete");
+            std::fs::remove_file(&path)
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        events.into_inner(),
+        ["kato", "delete"],
+        "Set Features KATO must run before the delete_controller store"
+    );
+    assert_eq!(state, DeletionState::Gone, "the controller must retire");
+}
+
+#[test]
+fn retirement_deletes_when_keep_alive_raise_fails() {
+    let temp = tempdir::TempDir::new("controller-kato-failed").unwrap();
+    let path = temp.path().join("controller");
+    let original = File::create(&path).unwrap();
+    let metadata = original.metadata().unwrap();
+    let mut state = DeletionState::NotStarted;
+    let deleted = std::cell::Cell::new(false);
+    retire_controller_with_before_delete(
+        &mut state,
+        &path,
+        PinnedIdentity {
+            device: metadata.dev(),
+            inode: metadata.ino(),
+        },
+        Instant::now() + PROGRESS_CAP,
+        || Ok(()),
+        || Err(io::Error::other("Set Features KATO unsupported")),
+        || {
+            deleted.set(true);
+            std::fs::remove_file(&path)
+        },
+    )
+    .unwrap();
+    assert!(
+        deleted.get(),
+        "a failed Set Features KATO must not prevent the delete_controller store"
+    );
+    assert_eq!(state, DeletionState::Gone, "the controller must retire");
 }
 
 #[test]
@@ -1383,7 +1453,7 @@ impl Drop for LoopbackTarget {
 
 /// Text of the kernel ring buffer, oldest message first.
 #[cfg(target_os = "linux")]
-fn kernel_log() -> io::Result<String> {
+pub(in crate::distributed::nvmeof) fn kernel_log() -> io::Result<String> {
     // SYSLOG_ACTION_SIZE_BUFFER and SYSLOG_ACTION_READ_ALL from
     // include/uapi/linux/syslog.h; libc does not export the action names.
     const SIZE_BUFFER: libc::c_int = 10;
@@ -1414,7 +1484,7 @@ fn kernel_log() -> io::Result<String> {
 
 /// Writes one line to the kernel log, so the proof can ignore earlier lines.
 #[cfg(target_os = "linux")]
-fn write_kernel_log(line: &str) -> io::Result<()> {
+pub(in crate::distributed::nvmeof) fn write_kernel_log(line: &str) -> io::Result<()> {
     let mut message = String::with_capacity(line.len() + 1);
     message.push_str(line);
     message.push('\n');
@@ -3245,6 +3315,130 @@ fn keep_alive_fits_the_configured_resume_budget() {
         options.contains("keep_alive_tmo=2"),
         "the derived keep-alive reaches the connect options: {options}"
     );
+}
+
+/// The delete keep-alive covers namespace removal with margin and stays in
+/// the NVMe KATO range. nvmet can expire as early as 0.5 x kato, so the
+/// formula uses 2 x 1.5 x namespaces x 60 ms.
+#[test]
+fn delete_keep_alive_covers_namespace_removal_and_caps() {
+    assert_eq!(
+        super::delete_keep_alive_tmo(0),
+        60,
+        "an empty controller still gets the 60 s minimum"
+    );
+    assert_eq!(
+        super::delete_keep_alive_tmo(221),
+        60,
+        "W2's 221 namespaces need 40 s, clamped to the 60 s minimum"
+    );
+    assert_eq!(
+        super::delete_keep_alive_tmo(400),
+        72,
+        "400 namespaces need 72 s at 180 ms per namespace"
+    );
+    assert_eq!(
+        super::delete_keep_alive_tmo(600),
+        108,
+        "600 namespaces need 108 s at 180 ms per namespace"
+    );
+    assert_eq!(
+        super::delete_keep_alive_tmo(601),
+        109,
+        "601 namespaces need 109 s after rounding up"
+    );
+    assert_eq!(
+        super::delete_keep_alive_tmo(1_024),
+        185,
+        "the 1024-namespace cap needs 185 s at 180 ms per namespace"
+    );
+    assert_eq!(
+        super::delete_keep_alive_tmo(2_550),
+        255,
+        "the delete keep-alive is capped at 255 s"
+    );
+    assert_eq!(
+        super::delete_keep_alive_tmo(u32::MAX),
+        255,
+        "a huge namespace count saturates at the 255 s cap"
+    );
+}
+
+/// Empty controllers skip the raise; a failed namespace count uses the
+/// maximum KATO.
+#[test]
+fn delete_keep_alive_skips_empty_and_uses_max_on_count_error() {
+    assert_eq!(
+        super::delete_keep_alive_for(Some(0), false),
+        None,
+        "an empty controller must not raise the target keep-alive"
+    );
+    assert_eq!(
+        super::delete_keep_alive_for(None, false),
+        Some(255),
+        "a failed namespace count must use the maximum KATO"
+    );
+    assert_eq!(
+        super::delete_keep_alive_for(Some(400), false),
+        Some(72),
+        "400 namespaces use the computed 72 s KATO"
+    );
+}
+
+/// A live controller eviction raises KATO and extends the delete deadline;
+/// a lost controller does neither.
+#[test]
+fn live_eviction_raises_and_extends_but_lost_does_neither() {
+    let now = Instant::now();
+    let deadline = now + Duration::from_secs(30);
+    assert_eq!(
+        super::delete_keep_alive_for(Some(400), false),
+        Some(72),
+        "a live eviction raises the computed KATO"
+    );
+    assert!(
+        super::delete_deadline_for(deadline, now, Some(400), false) > deadline,
+        "a live eviction extends the delete deadline"
+    );
+    assert_eq!(
+        super::delete_keep_alive_for(Some(400), true),
+        None,
+        "a lost controller skips the raise"
+    );
+    assert_eq!(
+        super::delete_deadline_for(deadline, now, Some(400), true),
+        deadline,
+        "a lost controller keeps the caller deadline"
+    );
+    assert_eq!(
+        super::delete_deadline_for(deadline, now, Some(0), false),
+        deadline,
+        "an empty controller keeps the caller deadline"
+    );
+    assert_eq!(
+        super::delete_deadline_for(deadline, now, None, false),
+        now + Duration::from_secs(255),
+        "a failed namespace count uses the maximum deadline"
+    );
+}
+
+/// The admin passthrough command must match `struct nvme_passthru_cmd` from
+/// the kernel UAPI, because the ioctl reads it as that C layout.
+#[test]
+fn nvme_admin_command_matches_kernel_passthru_layout() {
+    use std::mem::{offset_of, size_of};
+    assert_eq!(
+        size_of::<super::NvmeAdminCommand>(),
+        72,
+        "nvme_passthru_cmd is 72 bytes on Linux"
+    );
+    assert_eq!(offset_of!(super::NvmeAdminCommand, opcode), 0);
+    assert_eq!(offset_of!(super::NvmeAdminCommand, nsid), 4);
+    assert_eq!(offset_of!(super::NvmeAdminCommand, addr), 24);
+    assert_eq!(offset_of!(super::NvmeAdminCommand, cdw10), 40);
+    assert_eq!(offset_of!(super::NvmeAdminCommand, cdw11), 44);
+    assert_eq!(offset_of!(super::NvmeAdminCommand, timeout_ms), 64);
+    assert_eq!(offset_of!(super::NvmeAdminCommand, result), 68);
 }
 
 /// A forked child shares the registry lock's open file description until it

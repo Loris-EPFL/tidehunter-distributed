@@ -1,8 +1,8 @@
 //! Bounded controller sharing. Connection setup and shutdown are blocking and
 //! must run outside the reactor. A cached lease needs no pool lock to open I/O.
 use super::live_connect::{
-    ControllerAdoption, LiveConnectTarget, LiveConnectionRegistry, LiveController,
-    LiveNamespaceResolver,
+    ControllerAdoption, DELETE_MAX_DEADLINE_SECS, LiveConnectTarget, LiveConnectionRegistry,
+    LiveController, LiveNamespaceResolver,
 };
 use super::live_metrics::LiveControllerEvidence;
 use super::live_namespace::{LiveNamespace, LiveNamespaceAccess, LiveNamespaceBinding};
@@ -1662,8 +1662,11 @@ impl LiveControllerPool {
     /// [`Self::shutdown`] with `per_controller` for each tracked controller.
     /// Idle controllers are disconnected in a bounded parallel batch: one
     /// udev settle covers the batch and each controller gets its own deadline
-    /// when its worker starts its delete. A failed delete keeps its entry and
-    /// durable intent for retry or startup reconciliation.
+    /// when its worker starts its delete. The per-controller bound scales with
+    /// the namespace count (about 102 s at 1024 namespaces), and the overall
+    /// settle deadline is at least the maximum delete deadline (255 s). A
+    /// failed delete keeps its entry and durable intent for retry or startup
+    /// reconciliation.
     pub fn shutdown_each(&self, per_controller: Duration) -> io::Result<()> {
         let count = self
             .state
@@ -1672,11 +1675,10 @@ impl LiveControllerPool {
             .entries
             .len();
         let count = u32::try_from(count.max(1)).unwrap_or(u32::MAX);
-        self.shutdown_with(
-            Instant::now() + per_controller.saturating_mul(count),
-            Some(per_controller),
-            false,
-        )
+        let overall = per_controller
+            .saturating_mul(count)
+            .max(Duration::from_secs(DELETE_MAX_DEADLINE_SECS));
+        self.shutdown_with(Instant::now() + overall, Some(per_controller), false)
     }
 
     /// Tear down every healthy idle controller while leaving busy, pending,

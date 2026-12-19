@@ -211,6 +211,14 @@ pub(super) fn wait_for_original_removal(
     }
 }
 
+/// The pinned device and inode of a controller sysfs directory.
+#[derive(Clone, Copy)]
+pub(super) struct PinnedIdentity {
+    pub(super) device: u64,
+    pub(super) inode: u64,
+}
+
+#[cfg(test)]
 pub(super) fn retire_controller(
     state: &mut DeletionState,
     controller_path: &Path,
@@ -220,13 +228,36 @@ pub(super) fn retire_controller(
     verify: impl FnOnce() -> io::Result<()>,
     delete: impl FnOnce() -> io::Result<()>,
 ) -> io::Result<()> {
+    retire_controller_with_before_delete(
+        state,
+        controller_path,
+        PinnedIdentity { device, inode },
+        deadline,
+        verify,
+        || Ok(()),
+        delete,
+    )
+}
+
+/// Retires a controller after running `before_delete` once, immediately before
+/// the delete store. `before_delete` is best-effort: its error is logged and
+/// cannot prevent the delete from running.
+pub(super) fn retire_controller_with_before_delete(
+    state: &mut DeletionState,
+    controller_path: &Path,
+    identity: PinnedIdentity,
+    deadline: Instant,
+    verify: impl FnOnce() -> io::Result<()>,
+    before_delete: impl FnOnce() -> io::Result<()>,
+    delete: impl FnOnce() -> io::Result<()>,
+) -> io::Result<()> {
     if *state == DeletionState::Gone {
         return Ok(());
     }
     if *state == DeletionState::NotStarted {
         remaining(deadline)?;
         // The pinned old inode cannot become a replacement.
-        if original_removed(controller_path, device, inode)? {
+        if original_removed(controller_path, identity.device, identity.inode)? {
             *state = DeletionState::Gone;
             return Ok(());
         }
@@ -234,12 +265,19 @@ pub(super) fn retire_controller(
             Ok(()) => {
                 // Never issue a second store, even when the first returns an error.
                 *state = DeletionState::Uncertain;
+                if let Err(error) = before_delete() {
+                    eprintln!("pre-delete step failed; proceeding with delete: {error}");
+                }
                 match delete() {
                     Ok(()) => *state = DeletionState::Initiated,
                     Err(error) if vanished(&error) => {}
                     Err(error)
                         if error.kind() == io::ErrorKind::PermissionDenied
-                            && retired_already(controller_path, device, inode)? =>
+                            && retired_already(
+                                controller_path,
+                                identity.device,
+                                identity.inode,
+                            )? =>
                     {
                         // The kernel already accepted this controller's
                         // teardown, so the attribute store is refused. Confirm
@@ -253,12 +291,12 @@ pub(super) fn retire_controller(
             }
             Err(error)
                 if error.kind() == io::ErrorKind::InvalidData
-                    && retired_already(controller_path, device, inode)? =>
+                    && retired_already(controller_path, identity.device, identity.inode)? =>
             {
                 // An identity check that fails while the controller is not live
                 // cannot prove another identity; its teardown is already in
                 // progress, so observe the removal below.
-                if original_removed(controller_path, device, inode)? {
+                if original_removed(controller_path, identity.device, identity.inode)? {
                     *state = DeletionState::Gone;
                     return Ok(());
                 }
@@ -266,7 +304,7 @@ pub(super) fn retire_controller(
             Err(error) => return Err(error),
         }
     }
-    wait_for_original_removal(controller_path, device, inode, deadline)?;
+    wait_for_original_removal(controller_path, identity.device, identity.inode, deadline)?;
     *state = DeletionState::Gone;
     Ok(())
 }

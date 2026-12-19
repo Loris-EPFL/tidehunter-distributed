@@ -8,6 +8,10 @@
 use super::live_connect::{
     ControllerAdoption, LiveConnectTarget, LiveConnectionRegistry, RegistryMode,
 };
+#[cfg(target_os = "linux")]
+use super::live_connect::{
+    LiveController, delete_keep_alive_tmo, get_keep_alive_timer, set_keep_alive_timer_for_test,
+};
 use super::live_namespace::LiveNamespaceAccess;
 use super::live_storage::{FILES_PER_SUBSYSTEM, wal_export_name};
 use super::live_target::{LiveFileIdentity, LiveTargetManager};
@@ -17,7 +21,12 @@ use std::fs::{self, File, OpenOptions};
 use std::io;
 use std::os::unix::fs::{DirBuilderExt, FileExt, MetadataExt};
 use std::path::{Path, PathBuf};
+#[cfg(target_os = "linux")]
+use std::sync::Arc;
 use std::time::{Duration, Instant};
+
+#[cfg(target_os = "linux")]
+use super::live_connect::tests::{kernel_log, write_kernel_log};
 
 const NVMET: &str = "/sys/kernel/config/nvmet";
 
@@ -158,4 +167,210 @@ fn write_protect_blocks_a_remote_write_and_keeps_the_export() {
         );
     }
     fs::remove_dir_all(&root).expect("remove the kernel write-protect root");
+}
+
+/// Exports `namespaces` permanent namespaces on one controller and connects
+/// the engine to it. The caller owns the returned root and target manager.
+#[cfg(target_os = "linux")]
+fn many_namespace_fixture(
+    tag: &str,
+    database: [u8; 16],
+    namespaces: u64,
+    port_id: u16,
+    commissioning_port_id: u16,
+) -> (
+    PathBuf,
+    LiveTargetManager,
+    LiveConnectionRegistry,
+    LiveController,
+) {
+    let root = PathBuf::from(format!(
+        "/run/tidehunter-kernel-delete-{tag}-{}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&root);
+    fs::DirBuilder::new()
+        .mode(0o700)
+        .create(&root)
+        .expect("create kernel delete root");
+    let state = root.join("state");
+    let registry = root.join("registry");
+    let wal_dir = root.join("wal");
+    fs::DirBuilder::new()
+        .mode(0o700)
+        .create(&state)
+        .expect("create target state directory");
+    fs::DirBuilder::new()
+        .mode(0o700)
+        .create(&wal_dir)
+        .expect("create WAL directory");
+    let partition = 0;
+    let service = 5_000
+        + u16::try_from(
+            (std::process::id() + u32::try_from(tag.len()).expect("tag length")) % 1_000,
+        )
+        .expect("port range");
+    let config = LiveTargetConfig {
+        address: "127.0.0.1".into(),
+        service,
+        transport: NvmeofTransport::Tcp,
+        host_nqn: effective_host_nqn(&database, partition),
+        port_id,
+        state_dir: state,
+        commissioning_port_id,
+        commissioning_service: service + 1,
+    };
+    let mut manager = LiveTargetManager::open(config.clone()).expect("open the kernel target");
+    let mut first_binding = None;
+    for index in 0..namespaces {
+        let wal = wal_dir.join(format!("wal_{index}"));
+        fs::write(&wal, [0u8; 4096]).expect("create WAL file");
+        let metadata = fs::metadata(&wal).expect("stat WAL file");
+        let file = LiveFileIdentity {
+            path: wal,
+            device: metadata.dev(),
+            inode: metadata.ino(),
+            bytes: metadata.len(),
+            block_size: 4096,
+        };
+        let name = wal_export_name(FILES_PER_SUBSYSTEM, database, partition, 1, index);
+        let binding = manager
+            .export_permanent(&name, file, false)
+            .expect("export a permanent namespace");
+        if first_binding.is_none() {
+            first_binding = Some(binding);
+        }
+    }
+    let binding = first_binding.expect("at least one exported namespace");
+    let target = LiveConnectTarget {
+        nqn: binding.nqn.clone(),
+        uuid: binding.uuid,
+        nsid: binding.nsid,
+        bytes: binding.bytes,
+        block_size: binding.block_size,
+        address: binding.address.clone(),
+        service: binding.service,
+        transport: binding.transport,
+        geometry: Default::default(),
+    };
+    let connections = LiveConnectionRegistry::open(&registry, RegistryMode::Adopt)
+        .expect("open controller registry");
+    let connect_deadline = Instant::now() + Duration::from_secs(180);
+    let (controller, namespace) = connections
+        .connect(
+            &target,
+            &config.host_nqn,
+            rand::random::<[u8; 16]>(),
+            LiveNamespaceAccess::ReadWrite,
+            ControllerAdoption::Fresh {
+                owner_incarnation: None,
+            },
+            connect_deadline,
+        )
+        .expect("connect a remote controller");
+    drop(namespace);
+    (root, manager, connections, controller)
+}
+
+/// A controller with 400 exported namespaces must retire through the engine
+/// path without a Property Set error or target keep-alive expiry and inside
+/// its close deadline. The delete keep-alive is raised before
+/// `delete_controller` so nvmet does not expire the controller while the host
+/// removes the namespaces.
+#[test]
+#[cfg(target_os = "linux")]
+#[ignore = "needs root and nvmet-tcp"]
+fn delete_controller_with_many_namespaces_does_not_time_out() {
+    const NAMESPACES: u64 = 400;
+    let (root, mut manager, connections, mut controller) =
+        many_namespace_fixture("many", [12; 16], NAMESPACES, 42, 43);
+    controller.clear_keep_alive_hook_for_test();
+    let controller_name = controller.name_for_test().to_owned();
+    let expected_ms =
+        delete_keep_alive_tmo(u32::try_from(NAMESPACES).expect("namespace count fits in u32"))
+            * 1_000;
+    controller.set_after_keep_alive_hook_for_test(Arc::new(move || {
+        let actual = get_keep_alive_timer(&controller_name)
+            .expect("read back the controller keep-alive timer");
+        assert_ne!(
+            actual, 5_000,
+            "the readback must differ from the connect-time 5 s keep-alive"
+        );
+        assert_eq!(
+            actual, expected_ms,
+            "nvmet must accept the raised keep-alive before delete_controller"
+        );
+    }));
+    let marker = format!("delete-many-namespaces-proof-start {}", std::process::id());
+    write_kernel_log(&marker).expect("write the kernel log marker");
+    let close_deadline = Instant::now() + Duration::from_secs(60);
+    let started = Instant::now();
+    controller
+        .disconnect(close_deadline)
+        .expect("disconnect the controller with many namespaces");
+    let elapsed = started.elapsed();
+    assert!(
+        elapsed < Duration::from_secs(60),
+        "controller close took {elapsed:?}, deadline 60 s"
+    );
+    let log = kernel_log().expect("read the kernel log");
+    let Some(start) = log.rfind(&marker) else {
+        panic!("the kernel ring dropped the proof marker; the run cannot be checked");
+    };
+    let failures: Vec<&str> = log[start..]
+        .lines()
+        .filter(|line| {
+            line.contains("Property Set error")
+                || (line.contains("keep-alive timer") && line.contains("expired"))
+        })
+        .collect();
+    assert!(
+        failures.is_empty(),
+        "controller delete logged a Property Set error or keep-alive expiry: {failures:?}"
+    );
+    drop(connections);
+    manager.shutdown().expect("shut the target down");
+    fs::remove_dir_all(&root).expect("remove the kernel delete root");
+}
+
+/// Negative control for the proof above: with the engine's keep-alive raise
+/// disabled and the target KATO lowered to 1 s, the same 400-namespace delete
+/// must log a Property Set error. This proves the dmesg filter is not vacuous.
+#[test]
+#[cfg(target_os = "linux")]
+#[ignore = "needs root and nvmet-tcp"]
+fn delete_controller_with_low_keep_alive_reports_property_set_error() {
+    const NAMESPACES: u64 = 400;
+    let (root, mut manager, connections, mut controller) =
+        many_namespace_fixture("low-kato", [13; 16], NAMESPACES, 44, 45);
+    let controller_name = controller.name_for_test().to_owned();
+    // Keep the test no-op keep-alive hook so the engine does not raise KATO.
+    let deadline = Instant::now() + Duration::from_secs(30);
+    set_keep_alive_timer_for_test(&controller_name, 1, deadline)
+        .expect("lower the target keep-alive to 1 s");
+    assert_eq!(
+        get_keep_alive_timer(&controller_name).expect("read back the lowered keep-alive"),
+        1_000,
+        "nvmet must accept the 1 s keep-alive before the negative-control delete"
+    );
+    let marker = format!("delete-low-keep-alive-proof-start {}", std::process::id());
+    write_kernel_log(&marker).expect("write the kernel log marker");
+    let close_deadline = Instant::now() + Duration::from_secs(60);
+    let _ = controller.disconnect(close_deadline);
+    let log = kernel_log().expect("read the kernel log");
+    let Some(start) = log.rfind(&marker) else {
+        panic!("the kernel ring dropped the negative-control marker; the run cannot be checked");
+    };
+    let errors: Vec<&str> = log[start..]
+        .lines()
+        .filter(|line| line.contains("Property Set error"))
+        .collect();
+    assert!(
+        !errors.is_empty(),
+        "the negative control must observe a Property Set error; log after marker: {:?}",
+        &log[start..]
+    );
+    drop(connections);
+    let _ = manager.shutdown();
+    let _ = fs::remove_dir_all(&root);
 }
