@@ -55,6 +55,7 @@ impl LocationTable {
     /// Builds a frozen table from the persisted rows and the configured owner
     /// partitions. Fails closed on an over-bound table, a duplicate stream, or
     /// a row naming a partition this database does not configure.
+    #[cfg(any(test, feature = "test-utils"))]
     pub fn from_stored(
         stored: &[StreamLocation],
         partitions: &[u32],
@@ -72,6 +73,7 @@ impl LocationTable {
     }
 
     /// One array load: the owner lane index a location ID names.
+    #[cfg(any(test, feature = "test-utils"))]
     pub fn owner_slot(&self, id: u32) -> Option<usize> {
         self.entries
             .get(id as usize)
