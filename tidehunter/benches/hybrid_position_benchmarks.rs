@@ -433,10 +433,7 @@ fn bench_relocation(c: &mut Criterion) {
             for (i, expected) in v4.iter().enumerate() {
                 let current = black_box(v4_current[i]);
                 let expected = black_box(*expected);
-                if V4Position::tagged_same_physical(
-                    current,
-                    expected.tag(IndexEntryKind::Clean),
-                ) {
+                if V4Position::tagged_same_physical(current, expected.tag(IndexEntryKind::Clean)) {
                     let new = V4Position {
                         address: PhysicalValueAddress {
                             partition: (i % 1024) as u32,
