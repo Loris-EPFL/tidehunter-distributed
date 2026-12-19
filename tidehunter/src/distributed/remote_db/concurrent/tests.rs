@@ -839,7 +839,8 @@ fn large_put(key: u32) -> Mutation {
 
 #[test]
 fn hybrid_snapshot_thread_does_not_walk_the_memory_gauges() {
-    let fixture = Fixture::new();
+    let mut fixture = Fixture::new();
+    fixture.config.index.memory_gauge_interval_secs = 30;
     let db = Arc::new(fixture.open());
     let metrics = db.core.table.metrics();
     let before = get_histogram_sum_count(&metrics.rebuild_control_region_time_mcs)
