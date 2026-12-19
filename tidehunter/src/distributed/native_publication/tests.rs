@@ -272,13 +272,18 @@ fn publish_installs_every_member_and_no_cut_sees_half_of_the_batch() {
     let address = receipt.appended().address();
     let routing = NativePublicationRouting::prepare(&plain, &batch).unwrap();
     let index = tempdir::TempDir::new("native-publish-multicell-index").unwrap();
-    let table = HybridTable::open(
+    // The location table is frozen at open; the partition log publishes on its
+    // configured stream generation, so name that retained stream here.
+    let retained = [(0, config().inventory.segment_generation)];
+    let table = HybridTable::open_with_partitions(
         index.path(),
         std::sync::Arc::new(plain.clone()),
         &HybridIndexConfig::default(),
         CutSources::new(EPOCH, DurabilityTier::Native),
         Metrics::new(),
         &[0],
+        &retained,
+        crate::distributed::remote_db::VisibilityMode::Native,
     )
     .unwrap();
     routing.publish(&batch, receipt, &table).unwrap();
