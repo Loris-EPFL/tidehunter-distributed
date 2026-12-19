@@ -337,7 +337,7 @@ fn memory_stats_scrape_walks_once_per_interval_and_emits_cached_values() {
 
 #[cfg(all(target_os = "linux", target_env = "gnu"))]
 #[test]
-fn memory_stats_disabled_still_emits_allocator_gauges() {
+fn memory_stats_disabled_emits_no_allocator_gauges_and_skips_mallinfo2() {
     let temp = tempdir::TempDir::new("sui-memory-disabled").expect("create the test directory");
     let shape = KeyShape::new_single(4, 1, KeyType::uniform(1));
     let mut config = Config::small();
@@ -347,6 +347,7 @@ fn memory_stats_disabled_still_emits_allocator_gauges() {
     let db = Db::open_native(temp.path(), shape, Arc::new(config), metrics)
         .expect("open the native database");
     let native = db.native().expect("native backend");
+    crate::metrics::reset_allocator_stats_call_count();
     let snapshot = snapshot(&db);
     assert_eq!(
         native.large_table.memory_stats_walk_count(),
@@ -364,8 +365,95 @@ fn memory_stats_disabled_still_emits_allocator_gauges() {
         "allocator_mmap_bytes",
     ] {
         assert!(
-            snapshot.contains_key(name),
-            "the allocator gauge {name} is emitted when the walk is disabled: {snapshot:?}"
+            !snapshot.contains_key(name),
+            "a zero interval emits no allocator gauge {name}: {snapshot:?}"
+        );
+    }
+    assert_eq!(
+        crate::metrics::allocator_stats_call_count(),
+        0,
+        "a zero interval must not call mallinfo2"
+    );
+}
+
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+#[test]
+fn memory_stats_opt_in_refreshes_allocator_gauges_once_per_interval() {
+    let temp = tempdir::TempDir::new("sui-memory-opt-in").expect("create the test directory");
+    let shape = KeyShape::new_single(4, 1, KeyType::uniform(1));
+    let mut config = Config::small();
+    config.memory_gauge_interval_secs = 30;
+    let registry = prometheus::Registry::new();
+    let metrics = Metrics::new_in_enabled(&registry, true);
+    let db = Db::open_native(temp.path(), shape, Arc::new(config), metrics)
+        .expect("open the native database");
+    let native = db.native().expect("native backend");
+    crate::metrics::reset_allocator_stats_call_count();
+    let first = snapshot(&db);
+    assert_eq!(
+        native.large_table.memory_stats_walk_count(),
+        1,
+        "the first scrape walks once"
+    );
+    assert_eq!(
+        crate::metrics::allocator_stats_call_count(),
+        1,
+        "the first walk samples mallinfo2 once"
+    );
+    for name in [
+        "allocator_arena_bytes",
+        "allocator_in_use_bytes",
+        "allocator_free_bytes",
+        "allocator_mmap_bytes",
+    ] {
+        assert!(
+            first.contains_key(name),
+            "the opt-in walk emits allocator gauge {name}: {first:?}"
+        );
+    }
+    let second = snapshot(&db);
+    assert_eq!(
+        native.large_table.memory_stats_walk_count(),
+        1,
+        "a scrape inside the interval does not walk again"
+    );
+    assert_eq!(
+        crate::metrics::allocator_stats_call_count(),
+        1,
+        "a scrape inside the interval reuses the cached allocator sample"
+    );
+    for name in [
+        "allocator_arena_bytes",
+        "allocator_in_use_bytes",
+        "allocator_free_bytes",
+        "allocator_mmap_bytes",
+    ] {
+        assert_eq!(
+            second[name], first[name],
+            "the cached allocator gauge {name} stays stable: {first:?} vs {second:?}"
+        );
+    }
+    native.large_table.mark_memory_stats_due_for_test();
+    let third = snapshot(&db);
+    assert_eq!(
+        native.large_table.memory_stats_walk_count(),
+        2,
+        "the due scrape walks a second time"
+    );
+    assert_eq!(
+        crate::metrics::allocator_stats_call_count(),
+        2,
+        "the due walk samples mallinfo2 again"
+    );
+    for name in [
+        "allocator_arena_bytes",
+        "allocator_in_use_bytes",
+        "allocator_free_bytes",
+        "allocator_mmap_bytes",
+    ] {
+        assert!(
+            third.contains_key(name),
+            "the refreshed walk emits allocator gauge {name}: {third:?}"
         );
     }
 }

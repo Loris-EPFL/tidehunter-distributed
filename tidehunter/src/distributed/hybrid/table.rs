@@ -990,7 +990,7 @@ impl TableInner {
 
     /// Cold snapshot of the coordinator index's logical memory gauges,
     /// refreshed only when its interval elapsed and the reporter is enabled.
-    pub(crate) fn report_memory_stats_if_due(&self) -> Option<crate::large_table::MemoryStats> {
+    pub(crate) fn report_memory_stats_if_due(&self) -> Option<crate::large_table::MemorySnapshot> {
         self.table.report_memory_stats_if_due()
     }
 

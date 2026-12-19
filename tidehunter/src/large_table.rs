@@ -109,8 +109,18 @@ pub struct LargeTable<P: IndexPosition = WalPosition> {
 #[derive(Default)]
 struct MemoryStatsState {
     last_walk: Option<Instant>,
-    stats: Option<MemoryStats>,
+    snapshot: Option<MemorySnapshot>,
     walks: u64,
+}
+
+/// One cold memory-gauge snapshot: the logical index-memory totals and the
+/// process allocator state sampled in the same walk. The allocator state is
+/// `None` when `mallinfo2` is unavailable.
+#[cfg(any(test, feature = "experimental-distributed"))]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(crate) struct MemorySnapshot {
+    pub(crate) stats: MemoryStats,
+    pub(crate) allocator: Option<crate::metrics::AllocatorStats>,
 }
 
 #[cfg(any(test, feature = "experimental-distributed"))]
@@ -2166,9 +2176,9 @@ impl<P: IndexPosition> LargeTable<P> {
     /// This is the single reporter contract: the Sui adapter calls it from
     /// its periodic scrape. Between walks it returns the last snapshot so the
     /// published gauge names and values stay stable. Disabled metrics or a
-    /// zero interval return `None` without walking.
+    /// zero interval return `None` without walking or calling `mallinfo2`.
     #[cfg(any(test, feature = "experimental-distributed"))]
-    pub(crate) fn report_memory_stats_if_due(&self) -> Option<MemoryStats> {
+    pub(crate) fn report_memory_stats_if_due(&self) -> Option<MemorySnapshot> {
         if !self.memory_stats_enabled() {
             return None;
         }
@@ -2177,7 +2187,7 @@ impl<P: IndexPosition> LargeTable<P> {
         if let Some(last_walk) = state.last_walk
             && last_walk.elapsed() < interval
         {
-            return state.stats;
+            return state.snapshot;
         }
         Some(self.run_memory_stats_walk(&mut state))
     }
@@ -2190,28 +2200,36 @@ impl<P: IndexPosition> LargeTable<P> {
     /// counters into a reusable sample buffer and is released before any
     /// aggregation, so the hold is minimal. The caller is a cold periodic
     /// reporter (the Sui adapter sampler) or a test.
-    #[cfg(any(test, feature = "experimental-distributed"))]
+    #[cfg(test)]
     pub(crate) fn report_memory_stats(&self) -> MemoryStats {
+        self.report_memory_stats_with_allocator().0
+    }
+
+    #[cfg(any(test, feature = "experimental-distributed"))]
+    fn report_memory_stats_with_allocator(
+        &self,
+    ) -> (MemoryStats, Option<crate::metrics::AllocatorStats>) {
         let started = Instant::now();
-        let stats = self.collect_memory_stats();
+        let (stats, allocator) = self.collect_memory_stats();
         self.metrics
             .memory_stats_walk_mcs
             .observe(started.elapsed().as_micros() as f64);
-        stats
+        (stats, allocator)
     }
 
     #[cfg(any(test, feature = "experimental-distributed"))]
-    fn run_memory_stats_walk(&self, state: &mut MemoryStatsState) -> MemoryStats {
+    fn run_memory_stats_walk(&self, state: &mut MemoryStatsState) -> MemorySnapshot {
         let started = Instant::now();
-        let stats = self.report_memory_stats();
+        let (stats, allocator) = self.report_memory_stats_with_allocator();
+        let snapshot = MemorySnapshot { stats, allocator };
         state.last_walk = Some(started);
-        state.stats = Some(stats);
+        state.snapshot = Some(snapshot);
         state.walks = state.walks.saturating_add(1);
-        stats
+        snapshot
     }
 
     #[cfg(any(test, feature = "experimental-distributed"))]
-    fn collect_memory_stats(&self) -> MemoryStats {
+    fn collect_memory_stats(&self) -> (MemoryStats, Option<crate::metrics::AllocatorStats>) {
         let data_map_entry_bytes =
             u64::try_from(
                 std::mem::size_of::<Bytes>()
@@ -2317,8 +2335,11 @@ impl<P: IndexPosition> LargeTable<P> {
             }
             total.add(&stats);
         }
-        self.metrics.report_process_allocator();
-        total
+        let allocator = crate::metrics::AllocatorStats::get();
+        if let Some(stats) = allocator {
+            self.metrics.report_process_allocator(&stats);
+        }
+        (total, allocator)
     }
 
     #[cfg(test)]

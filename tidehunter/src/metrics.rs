@@ -770,10 +770,39 @@ pub(crate) struct AllocatorStats {
 ))]
 static MALLINFO_LOCK: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
 
+// Per-thread `mallinfo2` call count for tests. A thread-local counter keeps
+// parallel tests from observing each other's allocator samples.
+#[cfg(all(target_os = "linux", target_env = "gnu", test))]
+thread_local! {
+    static MALLINFO_CALLS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(all(
+    target_os = "linux",
+    target_env = "gnu",
+    test,
+    feature = "experimental-distributed"
+))]
+pub(crate) fn allocator_stats_call_count() -> u64 {
+    MALLINFO_CALLS.with(std::cell::Cell::get)
+}
+
+#[cfg(all(
+    target_os = "linux",
+    target_env = "gnu",
+    test,
+    feature = "experimental-distributed"
+))]
+pub(crate) fn reset_allocator_stats_call_count() {
+    MALLINFO_CALLS.with(|calls| calls.set(0));
+}
+
 #[cfg(any(test, feature = "experimental-distributed"))]
 impl AllocatorStats {
     #[cfg(all(target_os = "linux", target_env = "gnu"))]
     pub(crate) fn get() -> Option<Self> {
+        #[cfg(test)]
+        MALLINFO_CALLS.with(|calls| calls.set(calls.get() + 1));
         // Serialize reporters so two cold snapshot threads do not call
         // `mallinfo2` concurrently.
         let _guard = MALLINFO_LOCK.lock();
@@ -814,12 +843,9 @@ impl Metrics {
         self.enabled
     }
 
-    /// Refresh the process-wide glibc allocator gauges. The caller is a cold
-    /// periodic reporter; no hot path calls this.
-    pub(crate) fn report_process_allocator(&self) {
-        let Some(stats) = AllocatorStats::get() else {
-            return;
-        };
+    /// Publish the process-wide glibc allocator gauges from a sample the cold
+    /// periodic reporter already took; no hot path calls this.
+    pub(crate) fn report_process_allocator(&self, stats: &AllocatorStats) {
         let set = |kind: &str, value: u64| {
             self.process_allocator_bytes
                 .with_label_values(&[kind])

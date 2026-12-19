@@ -524,13 +524,13 @@ fn memory_stats_enabled_reports_and_gates_the_walk() {
     let mut config = Config::small();
     config.memory_gauge_interval_secs = 30;
     let (table, _) = table_with_writes_config_metrics(&shape, &[(1, 10)], config, Metrics::new());
-    let stats = table
+    let snapshot = table
         .report_memory_stats_if_due()
         .expect("enabled metrics must run the memory walk");
     assert_eq!(
-        stats.data_entries, 1,
+        snapshot.stats.data_entries, 1,
         "the enabled walk reports the dirty key: {}",
-        stats.data_entries
+        snapshot.stats.data_entries
     );
 }
 
@@ -599,9 +599,9 @@ fn memory_stats_walk_runs_once_per_interval_and_returns_cached_values() {
         "the expired interval walks a second time"
     );
     assert_eq!(
-        fresh.data_entries, 3,
+        fresh.stats.data_entries, 3,
         "the fresh walk sees the inserted key: {}",
-        fresh.data_entries
+        fresh.stats.data_entries
     );
     assert_ne!(fresh, first, "the fresh snapshot reflects the mutation");
     assert_eq!(

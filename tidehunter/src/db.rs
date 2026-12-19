@@ -532,7 +532,7 @@ impl Db {
     /// Cold snapshot of the logical index-memory gauges for this native Db,
     /// refreshed only when its interval elapsed and the reporter is enabled.
     #[cfg(feature = "experimental-distributed")]
-    pub(crate) fn report_memory_stats_if_due(&self) -> Option<crate::large_table::MemoryStats> {
+    pub(crate) fn report_memory_stats_if_due(&self) -> Option<crate::large_table::MemorySnapshot> {
         self.large_table.report_memory_stats_if_due()
     }
 
