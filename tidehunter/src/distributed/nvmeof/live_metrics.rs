@@ -1509,6 +1509,16 @@ impl LiveNvmeMetrics {
             fence_evidence_dropped: registry.fence_evidence_dropped,
         }
     }
+
+    /// Sum of blocking controller connect time across all producers.
+    pub fn controller_connect_ns(&self) -> u64 {
+        let registry = self.registry.lock();
+        registry
+            .producers
+            .iter()
+            .map(|producer| producer.snapshot().controller_connect_ns)
+            .fold(0u64, u64::saturating_add)
+    }
 }
 
 #[cfg(test)]

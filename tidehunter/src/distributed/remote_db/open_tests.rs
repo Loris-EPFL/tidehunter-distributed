@@ -345,6 +345,25 @@ fn recovery_stats_report_the_control_region_load() {
     assert!(db.recovery_stats().checkpoint_load_ns > 0);
 }
 
+/// Recovery diagnostics: the table open timer covers the control region load.
+#[test]
+fn recovery_stats_report_the_table_open_timer() {
+    let fixture = Fixture::new();
+    let db = fixture.open();
+    let stats = db.recovery_stats();
+    assert!(
+        stats.table_open_ns > 0,
+        "table open timer must be set, got {}",
+        stats.table_open_ns
+    );
+    assert!(
+        stats.table_open_ns >= stats.checkpoint_load_ns,
+        "table open {} ns must include the control region load {} ns",
+        stats.table_open_ns,
+        stats.checkpoint_load_ns
+    );
+}
+
 /// Per owner: the namespaces its permanent exports exposed, then the inline
 /// exports it created while a resolve or a replay request waited.
 fn owner_exports(fixture: &Fixture) -> Vec<(u64, u64, u64)> {

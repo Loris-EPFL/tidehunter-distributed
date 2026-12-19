@@ -181,3 +181,18 @@ fn the_write_stage_budget_is_shared_and_disarms_at_its_limit() {
         "arming with zero disarms the budget"
     );
 }
+
+/// The controller connect timer sums blocking connects across producers.
+#[test]
+fn controller_connect_ns_sums_producer_timings() {
+    let metrics = LiveNvmeMetrics::new();
+    let first = metrics.register().unwrap();
+    let second = metrics.register().unwrap();
+    first.record_timing(LiveTimingStage::ControllerConnect, 1_500, 1);
+    second.record_timing(LiveTimingStage::ControllerConnect, 2_500, 1);
+    assert_eq!(
+        metrics.controller_connect_ns(),
+        4_000,
+        "both producers' controller connect time is summed"
+    );
+}
