@@ -60,7 +60,7 @@ pub(crate) fn resolve_namespace_fixture_for_test(
 }
 
 #[cfg(test)]
-mod tests;
+pub(super) mod tests;
 
 pub use registry::LiveConnectionRegistry;
 pub(crate) use registry::RegistryMode;
@@ -158,6 +158,76 @@ pub(crate) const KEEP_ALIVE_TMO_SECS: u32 = 5;
 /// configuration simply fail-stops on a break, as before W1.
 pub(crate) fn keep_alive_tmo(io_timeout_ms: u64) -> u32 {
     u32::try_from((io_timeout_ms / 500).clamp(1, u64::from(KEEP_ALIVE_TMO_SECS))).unwrap_or(5)
+}
+
+/// Minimum keep-alive timeout requested before a controller delete.
+const DELETE_KEEP_ALIVE_MIN_SECS: u32 = 60;
+/// Maximum keep-alive timeout requested before a controller delete.
+const DELETE_KEEP_ALIVE_MAX_SECS: u32 = 255;
+/// Maximum delete deadline when the namespace count is unknown.
+pub(super) const DELETE_MAX_DEADLINE_SECS: u64 = 255;
+/// Per-namespace removal cost measured in W2: 13 s for 221 namespaces is
+/// about 59 ms each; 60 ms is the rounded-up cost.
+const DELETE_NAMESPACE_COST_MS: u64 = 60;
+/// Extra time beyond the expected namespace removal for the delete deadline.
+const DELETE_DEADLINE_MARGIN_MS: u64 = 10_000;
+
+/// The keep-alive timeout to request before deleting a controller with
+/// `namespaces` exported namespaces. nvmet can expire the controller as early
+/// as 0.5 x kato after the host stops keep-alives, so kato must be at least
+/// 2 x the expected removal time; 1.5x headroom gives `3 x teardown`. The
+/// value is clamped to 60..=255 s.
+///
+/// Crash case: if the coordinator dies after this Set Features and the host
+/// kernel also dies, the stale target controller can linger for up to
+/// `2 x kato` (120 s at 221 namespaces, 370 s at 1024) and holds its QPs/MRs
+/// and namespaces until expiry or cleanup. Empty and lost controllers skip
+/// the raise.
+pub(super) fn delete_keep_alive_tmo(namespaces: u32) -> u32 {
+    let teardown_ms = u64::from(namespaces).saturating_mul(DELETE_NAMESPACE_COST_MS);
+    let needed_ms = teardown_ms.saturating_mul(3);
+    let secs = needed_ms.div_ceil(1_000);
+    u32::try_from(secs)
+        .unwrap_or(u32::MAX)
+        .clamp(DELETE_KEEP_ALIVE_MIN_SECS, DELETE_KEEP_ALIVE_MAX_SECS)
+}
+
+/// The keep-alive to request for a delete, or `None` when the raise is
+/// skipped. Lost and empty controllers skip the raise; a failed namespace
+/// count uses the maximum KATO.
+fn delete_keep_alive_for(namespaces: Option<u32>, lost: bool) -> Option<u32> {
+    if lost {
+        return None;
+    }
+    match namespaces {
+        Some(0) => None,
+        Some(count) => Some(delete_keep_alive_tmo(count)),
+        None => Some(DELETE_KEEP_ALIVE_MAX_SECS),
+    }
+}
+
+/// The delete deadline for a live controller with exported namespaces. Lost
+/// and empty controllers keep the caller's deadline; a failed namespace count
+/// uses the maximum deadline.
+fn delete_deadline_for(
+    deadline: Instant,
+    now: Instant,
+    namespaces: Option<u32>,
+    lost: bool,
+) -> Instant {
+    if lost {
+        return deadline;
+    }
+    let Some(namespaces) = namespaces else {
+        return deadline.max(now + Duration::from_secs(DELETE_MAX_DEADLINE_SECS));
+    };
+    if namespaces == 0 {
+        return deadline;
+    }
+    let teardown_ms = u64::from(namespaces).saturating_mul(DELETE_NAMESPACE_COST_MS);
+    let expected_ms = teardown_ms.saturating_mul(3).div_ceil(2);
+    let needed = Duration::from_millis(expected_ms.saturating_add(DELETE_DEADLINE_MARGIN_MS));
+    deadline.max(now + needed)
 }
 
 fn connect_options(
@@ -561,6 +631,15 @@ pub struct LiveController {
     /// production `shutdown_each` path without kernel controllers.
     #[cfg(test)]
     disconnect_hook: Option<Arc<dyn Fn(Instant) -> io::Result<()> + Send + Sync>>,
+    /// Test-only stand-in for the pre-delete keep-alive raise. It receives the
+    /// KATO seconds, so fixture controllers do not touch `/dev` and tests can
+    /// observe the call order.
+    #[cfg(test)]
+    keep_alive_hook: Option<Arc<dyn Fn(Instant, u32) + Send + Sync>>,
+    /// Test-only hook run after the engine raises the keep-alive and before
+    /// the delete store, so a kernel test can read the target value back.
+    #[cfg(test)]
+    after_keep_alive_hook: Option<Arc<dyn Fn() + Send + Sync>>,
 }
 
 pub(crate) struct LiveNamespaceResolver {
@@ -914,6 +993,10 @@ impl LiveController {
             teardown_locks: Vec::new(),
             #[cfg(test)]
             disconnect_hook: None,
+            #[cfg(test)]
+            keep_alive_hook: Some(Arc::new(|_, _| {})),
+            #[cfg(test)]
+            after_keep_alive_hook: None,
         };
         if let Err(error) = controller.verify() {
             // An identity mismatch cannot authorize deletion of this object.
@@ -1349,11 +1432,31 @@ impl LiveController {
         )?;
         self.verify()
     }
+    /// Opens the controller's admin character device without waiting for a
+    /// device node. A controller delete must not block on a missing node; a
+    /// failed open is logged and the delete proceeds.
+    fn open_admin_device_now(&self) -> io::Result<(File, PathBuf)> {
+        let controller_path = Path::new("/dev").join(&self.resolver.name);
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&controller_path)
+            .map_err(|error| {
+                with_context("open controller admin device", &controller_path, error)
+            })?;
+        let metadata = file.metadata()?;
+        let device = sys::device_number(metadata.rdev());
+        if !metadata.file_type().is_char_device() || device != attr(&self.pinned().join("dev"))? {
+            return Err(invalid("controller device number mismatch"));
+        }
+        self.verify()?;
+        Ok((file, controller_path))
+    }
     /// Opens the controller's admin character device and verifies that it is
     /// still the pinned controller of this connection.
     fn open_admin_device(&self, deadline: Instant) -> io::Result<(File, PathBuf)> {
         let controller_path = Path::new("/dev").join(&self.resolver.name);
-        let file = wait_for_device(
+        let _ = wait_for_device(
             "open controller admin device",
             &controller_path,
             &self.resolver.name,
@@ -1367,15 +1470,11 @@ impl LiveController {
                     .open(&controller_path)
             },
         )?;
-        let metadata = file.metadata()?;
-        let device = sys::device_number(metadata.rdev());
-        if !metadata.file_type().is_char_device() || device != attr(&self.pinned().join("dev"))? {
-            return Err(invalid("controller device number mismatch"));
-        }
-        self.verify()?;
-        Ok((file, controller_path))
+        self.open_admin_device_now()
     }
-    /// The caller must first close and drain all namespace users.
+    /// The caller must first close and drain all namespace users. A live
+    /// controller with exported namespaces raises KATO and extends the delete
+    /// deadline; a lost or empty controller keeps the caller's deadline.
     pub fn disconnect(&mut self, deadline: Instant) -> io::Result<()> {
         remaining(deadline)?;
         self.disconnect_inner(deadline)
@@ -1404,17 +1503,79 @@ impl LiveController {
         self.retire_with_udev_settle(deadline, true)?;
         self.registry.remove_intent(&self.intent_path)
     }
-    fn delete_owned(&mut self, deadline: Instant) -> io::Result<()> {
+    /// Counts the visible namespace disks of this controller for sizing the
+    /// delete keep-alive and deadline. A vanished controller has none left.
+    fn namespace_count_for_delete(&self) -> io::Result<u32> {
+        let controller = self.resolver.controller_root.join(&self.resolver.name);
+        if original_removed(&controller, self.resolver.device, self.resolver.inode)? {
+            return Ok(0);
+        }
+        let ctrl = match std::fs::canonicalize(self.pinned()) {
+            Ok(path) => path,
+            Err(error) if vanished(&error) => return Ok(0),
+            Err(error) => {
+                return Err(with_context("resolve owned controller", &controller, error));
+            }
+        };
+        let mut nsids = std::collections::BTreeSet::new();
+        for disk in owned_visible_disks(&self.resolver.block_root, &ctrl, &self.resolver.name)? {
+            if let Some(nsid) = scan_attribute(&disk.sysfs.join("nsid"))?
+                && let Ok(nsid) = nsid.parse::<u32>()
+            {
+                nsids.insert(nsid);
+            }
+        }
+        Ok(u32::try_from(nsids.len()).unwrap_or(u32::MAX))
+    }
+    /// Raises the target keep-alive before a delete so nvmet does not expire
+    /// the controller while the host removes its namespaces. A lost controller
+    /// and an empty controller skip the raise; a failed namespace count uses
+    /// the maximum KATO. A failed command is logged by the caller and the
+    /// delete proceeds as before.
+    fn raise_keep_alive_for_delete(
+        &self,
+        deadline: Instant,
+        namespaces: Option<u32>,
+    ) -> io::Result<()> {
+        let Some(keep_alive) = delete_keep_alive_for(namespaces, self.resolver.lost()) else {
+            return Ok(());
+        };
+        #[cfg(test)]
+        if let Some(hook) = &self.keep_alive_hook {
+            hook(deadline, keep_alive);
+            return Ok(());
+        }
+        let (file, controller_path) = self.open_admin_device_now()?;
+        set_keep_alive_timer(&file, &controller_path, keep_alive, deadline)
+    }
+    fn delete_owned(&mut self, deadline: Instant, namespaces: Option<u32>) -> io::Result<()> {
         let controller_path = self.resolver.controller_root.join(&self.resolver.name);
         let delete_path = self.pinned().join("delete_controller");
         let mut state = self.deletion;
-        let result = retire_controller(
+        let result = retire_controller_with_before_delete(
             &mut state,
             &controller_path,
-            self.resolver.device,
-            self.resolver.inode,
+            PinnedIdentity {
+                device: self.resolver.device,
+                inode: self.resolver.inode,
+            },
             deadline,
             || self.verify(),
+            || {
+                if let Err(error) = self.raise_keep_alive_for_delete(deadline, namespaces) {
+                    let keep_alive = delete_keep_alive_for(namespaces, self.resolver.lost())
+                        .unwrap_or(DELETE_KEEP_ALIVE_MAX_SECS);
+                    eprintln!(
+                        "live controller {}: Set Features KATO {keep_alive}s before delete failed; proceeding: {error}",
+                        self.resolver.name
+                    );
+                }
+                #[cfg(test)]
+                if let Some(hook) = &self.after_keep_alive_hook {
+                    hook();
+                }
+                Ok(())
+            },
             || {
                 std::fs::write(&delete_path, b"1").map_err(|error| {
                     // Preserve ENODEV until retirement classifies the teardown race.
@@ -1468,6 +1629,22 @@ impl LiveController {
     }
     fn retire_with_udev_settle(&mut self, deadline: Instant, udev_settled: bool) -> io::Result<()> {
         let resolver = self.resolver.clone();
+        let lost = self.resolver.lost();
+        let namespaces = if self.deletion == DeletionState::Gone || lost {
+            Some(0)
+        } else {
+            match self.namespace_count_for_delete() {
+                Ok(count) => Some(count),
+                Err(error) => {
+                    eprintln!(
+                        "live controller {}: namespace count for delete deadline failed: {error}",
+                        self.resolver.name
+                    );
+                    None
+                }
+            }
+        };
+        let deadline = delete_deadline_for(deadline, Instant::now(), namespaces, lost);
         let mut locks = std::mem::take(&mut self.teardown_locks);
         let result = retire_locked(
             &mut locks,
@@ -1482,13 +1659,13 @@ impl LiveController {
                 }
                 resolver.lock_owned_disks(deadline)
             },
-            || self.delete_owned(deadline),
+            || self.delete_owned(deadline, namespaces),
         );
         self.teardown_locks = locks;
         result
     }
     fn disconnect_inner(&mut self, deadline: Instant) -> io::Result<()> {
-        self.retire(deadline)?;
+        self.retire_with_udev_settle(deadline, false)?;
         self.registry.remove_intent(&self.intent_path)
     }
 }
@@ -1528,6 +1705,10 @@ impl LiveController {
             teardown_locks: Vec::new(),
             #[cfg(test)]
             disconnect_hook: None,
+            #[cfg(test)]
+            keep_alive_hook: Some(Arc::new(|_, _| {})),
+            #[cfg(test)]
+            after_keep_alive_hook: None,
         })
     }
 
@@ -1537,6 +1718,21 @@ impl LiveController {
         hook: Arc<dyn Fn(Instant) -> io::Result<()> + Send + Sync>,
     ) {
         self.disconnect_hook = Some(hook);
+    }
+
+    #[cfg(all(test, target_os = "linux"))]
+    pub(super) fn set_after_keep_alive_hook_for_test(&mut self, hook: Arc<dyn Fn() + Send + Sync>) {
+        self.after_keep_alive_hook = Some(hook);
+    }
+
+    #[cfg(all(test, target_os = "linux"))]
+    pub(super) fn clear_keep_alive_hook_for_test(&mut self) {
+        self.keep_alive_hook = None;
+    }
+
+    #[cfg(all(test, target_os = "linux"))]
+    pub(super) fn name_for_test(&self) -> &str {
+        &self.resolver.name
     }
 
     /// A test controller whose delete would still wait for the batch udev
@@ -1572,6 +1768,107 @@ impl LiveController {
         Ok(controller)
     }
 }
+/// NVMe admin passthrough ioctl request number (`NVME_IOCTL_ADMIN_CMD`).
+const NVME_IOCTL_ADMIN_CMD: libc::c_ulong = 0xc048_4e41;
+/// NVMe admin Set Features opcode.
+const NVME_ADMIN_SET_FEATURES: u8 = 0x09;
+/// NVMe admin Get Features opcode.
+#[cfg(all(test, target_os = "linux"))]
+const NVME_ADMIN_GET_FEATURES: u8 = 0x0a;
+/// NVMe Keep Alive Timer feature identifier.
+const NVME_FEAT_KEEP_ALIVE_TIMER: u32 = 0x0f;
+
+/// Set the controller's Keep Alive Timer feature (FID 0x0F) to
+/// `keep_alive_secs` seconds. nvmet restarts its traffic keep-alive timer with
+/// the new value, so a controller delete can outlast namespace removal.
+fn set_keep_alive_timer(
+    file: &File,
+    controller_path: &Path,
+    keep_alive_secs: u32,
+    deadline: Instant,
+) -> io::Result<()> {
+    let ms = remaining(deadline)?
+        .min(Duration::from_secs(5))
+        .as_millis()
+        .clamp(1, u32::MAX as u128) as u32;
+    let mut cmd = NvmeAdminCommand {
+        opcode: NVME_ADMIN_SET_FEATURES,
+        nsid: 0,
+        cdw10: NVME_FEAT_KEEP_ALIVE_TIMER,
+        cdw11: keep_alive_secs.saturating_mul(1_000),
+        timeout_ms: ms,
+        ..Default::default()
+    };
+    // SAFETY: `cmd` is a `#[repr(C)]` `nvme_passthru_cmd` with the exact
+    // layout the kernel expects; `file` is the open controller admin char
+    // device; the ioctl is synchronous and reads/writes only `cmd`.
+    let status = unsafe { libc::ioctl(file.as_raw_fd(), NVME_IOCTL_ADMIN_CMD, &mut cmd) };
+    if status < 0 {
+        return Err(with_context(
+            "controller keep-alive Set Features admin command",
+            controller_path,
+            io::Error::last_os_error(),
+        ));
+    }
+    if status != 0 {
+        return Err(invalid("controller keep-alive Set Features failed"));
+    }
+    Ok(())
+}
+
+/// Sets the controller's Keep Alive Timer feature (FID 0x0F) to
+/// `keep_alive_secs` seconds. The negative-control kernel test uses this to
+/// lower the target timer before a delete with the raise disabled.
+#[cfg(all(test, target_os = "linux"))]
+pub(super) fn set_keep_alive_timer_for_test(
+    controller_name: &str,
+    keep_alive_secs: u32,
+    deadline: Instant,
+) -> io::Result<()> {
+    let controller_path = Path::new("/dev").join(controller_name);
+    let file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(&controller_path)
+        .map_err(|error| with_context("open controller admin device", &controller_path, error))?;
+    set_keep_alive_timer(&file, &controller_path, keep_alive_secs, deadline)
+}
+
+/// Reads the controller's Keep Alive Timer feature (FID 0x0F) in milliseconds.
+/// nvmet returns `ctrl->kato * 1000`, so a successful Set Features is visible
+/// here before the delete store.
+#[cfg(all(test, target_os = "linux"))]
+pub(super) fn get_keep_alive_timer(controller_name: &str) -> io::Result<u32> {
+    let controller_path = Path::new("/dev").join(controller_name);
+    let file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(&controller_path)
+        .map_err(|error| with_context("open controller admin device", &controller_path, error))?;
+    let mut cmd = NvmeAdminCommand {
+        opcode: NVME_ADMIN_GET_FEATURES,
+        nsid: 0,
+        cdw10: NVME_FEAT_KEEP_ALIVE_TIMER,
+        timeout_ms: 5_000,
+        ..Default::default()
+    };
+    // SAFETY: `cmd` is a `#[repr(C)]` `nvme_passthru_cmd` with the exact
+    // layout the kernel expects; `file` is the open controller admin char
+    // device; the ioctl is synchronous and reads/writes only `cmd`.
+    let status = unsafe { libc::ioctl(file.as_raw_fd(), NVME_IOCTL_ADMIN_CMD, &mut cmd) };
+    if status < 0 {
+        return Err(with_context(
+            "controller keep-alive Get Features admin command",
+            &controller_path,
+            io::Error::last_os_error(),
+        ));
+    }
+    if status != 0 {
+        return Err(invalid("controller keep-alive Get Features failed"));
+    }
+    Ok(cmd.result)
+}
+
 /// Identify Namespace (`cns` 0) or its Identification Descriptor List (`cns`
 /// 0x03) on a controller's admin queue. The nsid is scoped to the subsystem
 /// the verified controller is attached to, so no block device or subsystem
@@ -1596,7 +1893,7 @@ fn identify_namespace(
     };
     // SAFETY: the command matches nvme_passthru_cmd, its data_len matches the
     // live 4096-byte identify buffer, and the ioctl is synchronous.
-    let status = unsafe { libc::ioctl(file.as_raw_fd(), 0xc0484e41, &mut cmd) };
+    let status = unsafe { libc::ioctl(file.as_raw_fd(), NVME_IOCTL_ADMIN_CMD, &mut cmd) };
     if status < 0 {
         return Err(with_context(
             "namespace identify admin command",
@@ -1675,7 +1972,7 @@ impl WriteProtectAdmin for KernelWriteProtectAdmin<'_> {
             ..Default::default()
         };
         // SAFETY: the command matches nvme_passthru_cmd and remains valid for the synchronous ioctl.
-        let status = unsafe { libc::ioctl(self.file.as_raw_fd(), 0xc0484e41, &mut cmd) };
+        let status = unsafe { libc::ioctl(self.file.as_raw_fd(), NVME_IOCTL_ADMIN_CMD, &mut cmd) };
         if status < 0 {
             return Err(with_context(
                 "namespace write-protection admin command",
