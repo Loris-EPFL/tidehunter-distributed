@@ -1048,13 +1048,14 @@ impl Db {
         Ok(())
     }
     /// Publish the cold index-memory snapshot and the process allocator state
-    /// into the caller's timing-metric visitor. The snapshot walk is O(cells)
-    /// and runs only when a metrics scraper samples an enabled-metrics
-    /// database; disabled metrics skip both the walk and the emission.
+    /// into the caller's timing-metric visitor. The Sui metrics sampler is the
+    /// single periodic reporter: the O(cells) walk runs at most once per
+    /// `memory_gauge_interval_secs` (0 disables it), and scrapes between walks
+    /// emit the cached snapshot so gauge names and values stay stable.
     fn visit_memory_metrics(&self, set: &mut impl FnMut(&'static str, u64)) {
         let stats = match &self.backend {
-            Backend::Native(db) => db.report_memory_stats_if_enabled(),
-            Backend::Remote(remote) => remote.db.report_memory_stats_if_enabled(),
+            Backend::Native(db) => db.report_memory_stats_if_due(),
+            Backend::Remote(remote) => remote.db.report_memory_stats_if_due(),
         };
         let Some(stats) = stats else {
             return;

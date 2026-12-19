@@ -262,3 +262,75 @@ fn remote_engine_op_counts_match_native_db() {
         .wait_for_background_threads_to_finish()
         .expect("join the native fixture background threads");
 }
+
+#[test]
+fn memory_stats_scrape_walks_once_per_interval_and_emits_cached_values() {
+    let temp = tempdir::TempDir::new("sui-memory-interval").expect("create the test directory");
+    let shape = KeyShape::new_single(4, 1, KeyType::uniform(1));
+    let mut config = Config::small();
+    config.memory_gauge_interval_secs = 30;
+    let registry = prometheus::Registry::new();
+    let metrics = Metrics::new_in_enabled(&registry, true);
+    let db = Db::open_native(temp.path(), shape, Arc::new(config), metrics)
+        .expect("open the native database");
+    let ks = db.ks("root");
+    db.insert(ks, 1u32.to_be_bytes().to_vec(), vec![1u8])
+        .expect("insert the first key");
+    let native = db.native().expect("native backend");
+    assert_eq!(
+        native.large_table.memory_stats_walk_count(),
+        0,
+        "no memory walk runs before the first scrape"
+    );
+
+    let first = snapshot(&db);
+    assert_eq!(
+        native.large_table.memory_stats_walk_count(),
+        1,
+        "the first scrape walks once"
+    );
+    assert!(
+        first.contains_key("index_resident_bytes"),
+        "the scrape emits the index memory gauges: {first:?}"
+    );
+    assert_eq!(
+        first["data_map_entries"], 1,
+        "the first walk sees the inserted key: {first:?}"
+    );
+
+    let second = snapshot(&db);
+    assert_eq!(
+        native.large_table.memory_stats_walk_count(),
+        1,
+        "a scrape inside the interval does not walk again"
+    );
+    assert_eq!(
+        second["data_map_entries"], first["data_map_entries"],
+        "the scrape emits the cached snapshot: {first:?} vs {second:?}"
+    );
+
+    db.insert(ks, 2u32.to_be_bytes().to_vec(), vec![2u8])
+        .expect("insert the second key");
+    let third = snapshot(&db);
+    assert_eq!(
+        native.large_table.memory_stats_walk_count(),
+        1,
+        "a mutation inside the interval does not trigger a walk"
+    );
+    assert_eq!(
+        third["data_map_entries"], first["data_map_entries"],
+        "the cached snapshot is emitted until the interval elapses: {third:?}"
+    );
+
+    native.large_table.mark_memory_stats_due_for_test();
+    let fourth = snapshot(&db);
+    assert_eq!(
+        native.large_table.memory_stats_walk_count(),
+        2,
+        "the due scrape walks a second time"
+    );
+    assert_eq!(
+        fourth["data_map_entries"], 2,
+        "the fresh walk sees both keys: {fourth:?}"
+    );
+}

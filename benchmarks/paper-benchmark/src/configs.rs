@@ -619,6 +619,11 @@ pub struct StressArgs {
     snapshot_written_bytes: Option<u64>,
     #[arg(
         long,
+        help = "Seconds between cold memory-gauge walks; 0 disables the walk while keeping the other metrics. The native engine and the distributed coordinator read this same db_parameters field."
+    )]
+    memory_gauge_interval_secs: Option<u64>,
+    #[arg(
+        long,
         help = "Measure recovery time only: open the DB at --reuse, print phase breakdown, optionally sample reads, then exit. Tidehunter only."
     )]
     measure_open: Option<bool>,
@@ -688,6 +693,9 @@ pub fn override_default_args(args: StressArgs, mut config: StressTestConfigs) ->
     }
     if let Some(metrics_enabled) = args.metrics_enabled {
         config.db_parameters.metrics_enabled = metrics_enabled;
+    }
+    if let Some(memory_gauge_interval_secs) = args.memory_gauge_interval_secs {
+        config.db_parameters.memory_gauge_interval_secs = memory_gauge_interval_secs;
     }
     if let Some(path) = args.path {
         config.stress_client_parameters.path = Some(path);

@@ -34,11 +34,20 @@ fn table_with_writes_metrics(
     writes: &[(u64, u64)],
     metrics: Arc<Metrics>,
 ) -> (LargeTable, Arc<Metrics>) {
+    table_with_writes_config_metrics(shape, writes, Config::small(), metrics)
+}
+
+fn table_with_writes_config_metrics(
+    shape: &KeyShape,
+    writes: &[(u64, u64)],
+    config: Config,
+    metrics: Arc<Metrics>,
+) -> (LargeTable, Arc<Metrics>) {
     let loader = loader();
     let table = LargeTable::<WalPosition>::from_unloaded(
         shape,
         &LargeTableContainer::new_from_key_shape(shape, SnapshotEntryData::empty()),
-        Arc::new(Config::small()),
+        Arc::new(config),
         IndexFlusher::new_unstarted_for_test(),
         metrics.clone(),
         SharedLastProcessed::default(),
@@ -494,7 +503,7 @@ fn memory_stats_reads_value_cache_bytes_with_metrics_disabled() {
         "the disabled gauge itself stays zero"
     );
     assert!(
-        table.report_memory_stats_if_enabled().is_none(),
+        table.report_memory_stats_if_due().is_none(),
         "disabled metrics must skip the periodic memory walk"
     );
 
@@ -514,11 +523,122 @@ fn memory_stats_enabled_reports_and_gates_the_walk() {
     let shape = shape(None);
     let (table, _) = table_with_writes(&shape, &[(1, 10)]);
     let stats = table
-        .report_memory_stats_if_enabled()
+        .report_memory_stats_if_due()
         .expect("enabled metrics must run the memory walk");
     assert_eq!(
         stats.data_entries, 1,
         "the enabled walk reports the dirty key: {}",
         stats.data_entries
+    );
+}
+
+#[test]
+fn memory_stats_walk_runs_once_per_interval_and_returns_cached_values() {
+    let shape = shape(None);
+    let mut config = Config::small();
+    config.memory_gauge_interval_secs = 30;
+    let (table, metrics) =
+        table_with_writes_config_metrics(&shape, &[(1, 10), (2, 20)], config, Metrics::new());
+    let first = table
+        .report_memory_stats_if_due()
+        .expect("the first due call walks");
+    assert_eq!(
+        table.memory_stats_walk_count(),
+        1,
+        "the first due call walks once"
+    );
+    for _ in 0..5 {
+        let cached = table
+            .report_memory_stats_if_due()
+            .expect("a call inside the interval returns the cached snapshot");
+        assert_eq!(
+            cached, first,
+            "a call inside the interval returns the cached snapshot"
+        );
+    }
+    assert_eq!(
+        table.memory_stats_walk_count(),
+        1,
+        "calls inside the interval do not walk again"
+    );
+
+    let context = table.ks_context(KeySpace::first());
+    let k = key(3);
+    table
+        .insert(
+            context,
+            k.clone(),
+            k,
+            WalPosition::test_value(30),
+            &Bytes::from_static(b"v"),
+            &loader(),
+        )
+        .expect("the test loader cannot fail");
+    assert_eq!(
+        table
+            .report_memory_stats_if_due()
+            .expect("a call inside the interval returns the cached snapshot"),
+        first,
+        "a mutation inside the interval does not refresh the cached snapshot"
+    );
+    assert_eq!(
+        table.memory_stats_walk_count(),
+        1,
+        "a mutation inside the interval does not walk"
+    );
+
+    table.mark_memory_stats_due_for_test();
+    let fresh = table
+        .report_memory_stats_if_due()
+        .expect("an expired interval walks again");
+    assert_eq!(
+        table.memory_stats_walk_count(),
+        2,
+        "the expired interval walks a second time"
+    );
+    assert_eq!(
+        fresh.data_entries, 3,
+        "the fresh walk sees the inserted key: {}",
+        fresh.data_entries
+    );
+    assert_ne!(fresh, first, "the fresh snapshot reflects the mutation");
+    assert_eq!(
+        metrics.data_map_entries.with_label_values(&["root"]).get(),
+        3,
+        "the gauge carries the fresh walk"
+    );
+}
+
+#[test]
+fn zero_memory_gauge_interval_disables_the_walk_without_disabling_metrics() {
+    let shape = shape(None);
+    let mut config = Config::small();
+    config.memory_gauge_interval_secs = 0;
+    let (table, metrics) =
+        table_with_writes_config_metrics(&shape, &[(1, 10)], config, Metrics::new());
+    assert!(
+        metrics.memory_stats_enabled(),
+        "the general metrics handles stay enabled"
+    );
+    assert!(
+        !table.memory_stats_enabled(),
+        "a zero interval disables the memory reporter"
+    );
+    assert!(
+        table.report_memory_stats_if_due().is_none(),
+        "a disabled memory reporter returns no snapshot"
+    );
+    assert_eq!(
+        table.memory_stats_walk_count(),
+        0,
+        "a disabled memory reporter never walks"
+    );
+    assert_eq!(
+        metrics
+            .index_resident_bytes
+            .with_label_values(&["root"])
+            .get(),
+        0,
+        "a disabled memory reporter leaves the gauge untouched"
     );
 }

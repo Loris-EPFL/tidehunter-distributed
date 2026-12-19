@@ -26,6 +26,7 @@ fn defaults_are_suis_production_values() {
     assert!(!config.direct_io);
     assert!(!config.sync_flush);
     assert!(config.metrics_enabled);
+    assert_eq!(config.memory_gauge_interval_secs, 30);
     assert!(!config.batch_compression_requested());
 }
 
@@ -37,6 +38,7 @@ fn to_native_config_carries_every_index_field() {
         num_flusher_threads: 2,
         index_auto_shard_threshold: Some(1024),
         snapshot_unload_threshold: 42,
+        memory_gauge_interval_secs: 7,
         ..HybridIndexConfig::default()
     };
 
@@ -46,6 +48,7 @@ fn to_native_config_carries_every_index_field() {
     assert_eq!(native.num_flusher_threads, 2);
     assert_eq!(native.index_auto_shard_threshold, Some(1024));
     assert_eq!(native.snapshot_unload_threshold, 42);
+    assert_eq!(native.memory_gauge_interval_secs, 7);
     assert_eq!(
         native.commit_pool_size, 0,
         "value-batch pool is not the index"
@@ -61,9 +64,11 @@ fn from_native_preserves_index_fields_and_reports_compression() {
     native.compressed_batch_cache_bytes = Some(1024);
     native.num_flusher_threads = 3;
 
+    native.memory_gauge_interval_secs = 11;
     let hybrid = HybridIndexConfig::from_native(&native);
     assert_eq!(hybrid.frag_size, native.frag_size);
     assert_eq!(hybrid.max_dirty_keys, native.max_dirty_keys);
+    assert_eq!(hybrid.memory_gauge_interval_secs, 11);
     assert_eq!(hybrid.num_flusher_threads, 3);
     assert_eq!(hybrid.wal_file_size, native.wal_file_size);
     assert!(hybrid.batch_compression_requested());
@@ -101,6 +106,10 @@ fn an_empty_section_uses_the_defaults() {
     let defaults = HybridIndexConfig::default();
     assert_eq!(decoded.frag_size, defaults.frag_size);
     assert_eq!(decoded.max_dirty_keys, defaults.max_dirty_keys);
+    assert_eq!(
+        decoded.memory_gauge_interval_secs, 30,
+        "a missing memory gauge interval uses the 30 s default"
+    );
 }
 
 #[test]

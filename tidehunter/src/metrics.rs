@@ -153,6 +153,7 @@ impl MetricIntGaugeVec {
 
 pub struct Metrics {
     /// Whether the underlying Prometheus gauges and counters exist.
+    #[cfg(any(test, feature = "experimental-distributed"))]
     enabled: bool,
     pub replayed_wal_records: MetricIntCounter,
     pub index_size: MetricHistogram,
@@ -271,6 +272,9 @@ pub struct Metrics {
     pub skip_stale_update: MetricIntCounterVec,
 
     pub snapshot_lock_time_mcs: MetricHistogram,
+    /// Duration of one cold memory-gauge walk in microseconds, published by
+    /// [`LargeTable::report_memory_stats`].
+    pub memory_stats_walk_mcs: MetricHistogram,
     pub snapshot_force_unload: MetricIntCounterVec,
     pub snapshot_forced_relocation: MetricIntCounterVec,
     pub snapshot_written_bytes: MetricIntCounter,
@@ -466,8 +470,10 @@ impl Metrics {
         let db_op_buckets = exponential_buckets(5., 1.4, 25).unwrap();
         let lock_buckets = exponential_buckets(1., 1.5, 12).unwrap();
         let lookup_iterations_buckets = linear_buckets(1., 1.0, 10).unwrap();
+        let memory_stats_walk_buckets = exponential_buckets(100., 2., 22).unwrap();
 
         let this = Metrics {
+            #[cfg(any(test, feature = "experimental-distributed"))]
             enabled,
             replayed_wal_records: counter!("replayed_wal_records", registry, enabled),
             max_index_size: AtomicUsize::new(0),
@@ -615,6 +621,12 @@ impl Metrics {
                 registry,
                 enabled
             ),
+            memory_stats_walk_mcs: histogram!(
+                "memory_stats_walk_mcs",
+                memory_stats_walk_buckets,
+                registry,
+                enabled
+            ),
             snapshot_force_unload: counter_vec!(
                 "snapshot_force_unload",
                 &["ks"],
@@ -742,6 +754,7 @@ impl Metrics {
 /// These are process-level gauges, never per-database sums. They are sampled
 /// only by the cold memory-stats reporter and by the metrics visitors, so the
 /// allocator lock is not taken on a data path.
+#[cfg(any(test, feature = "experimental-distributed"))]
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub(crate) struct AllocatorStats {
     pub(crate) arena: u64,
@@ -750,9 +763,14 @@ pub(crate) struct AllocatorStats {
     pub(crate) mmap: u64,
 }
 
-#[cfg(all(target_os = "linux", target_env = "gnu"))]
+#[cfg(all(
+    target_os = "linux",
+    target_env = "gnu",
+    any(test, feature = "experimental-distributed")
+))]
 static MALLINFO_LOCK: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
 
+#[cfg(any(test, feature = "experimental-distributed"))]
 impl AllocatorStats {
     #[cfg(all(target_os = "linux", target_env = "gnu"))]
     pub(crate) fn get() -> Option<Self> {
@@ -789,6 +807,7 @@ impl AllocatorStats {
     }
 }
 
+#[cfg(any(test, feature = "experimental-distributed"))]
 impl Metrics {
     /// True when the underlying Prometheus metric handles exist.
     pub(crate) fn memory_stats_enabled(&self) -> bool {
