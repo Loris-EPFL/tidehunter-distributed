@@ -1462,6 +1462,14 @@ impl NodeInventory {
         })
     }
 
+    /// Whether `epoch` is already sealed or abandoned in the manifest.
+    pub(super) fn epoch_is_sealed(&self, epoch: u64) -> bool {
+        self.manifest.epochs.iter().any(|entry| {
+            entry.epoch == epoch
+                && matches!(entry.state, EpochState::Sealed | EpochState::Abandoned)
+        })
+    }
+
     /// Seal `epoch`. Same gate contract as `fence`: revocation, drain, the
     /// log seal and the manifest install all run with the inventory released.
     #[allow(

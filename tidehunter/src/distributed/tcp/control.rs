@@ -142,6 +142,8 @@ pub(super) struct ControlContext {
     pub(super) failed_archive_revoke: Mutex<Vec<String>>,
     /// Background staging of the next epoch's archive shard after Seal.
     pub(super) archive_stager: Mutex<Vec<JoinHandle<Result<(), TcpError>>>>,
+    /// Last background staging error, surfaced at the next archive open.
+    pub(super) failed_archive_stage: Mutex<Option<String>>,
     /// The coordinator lease of the current authority epoch. A leaf lock: the
     /// reactor renews it and the lapse watchdog takes it, never with I/O.
     pub(super) coordinator_lease: Arc<coordinator_lease::CoordinatorLeaseCell>,
@@ -184,6 +186,9 @@ pub(super) struct ControlContext {
     /// Test hook: runs at the top of a `ReplayLiveWal` handler.
     #[cfg(test)]
     pub(super) before_replay_live_wal: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    /// Test hook: runs in the background stager before its first shard.
+    #[cfg(test)]
+    pub(super) before_stage_shard: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     /// Test hook: parks a `ResolveLiveRecords` after its file leases exist
     /// (counters incremented) and before the token is published.
     #[cfg(test)]
@@ -1888,7 +1893,42 @@ impl ControlContext {
     /// Queue the deferred teardown of superseded archive shards. Does not
     /// join earlier workers, so ArchiveReady is never delayed by a previous
     /// teardown. A spawn failure keeps the NQNs for the next retirement retry.
+    fn reap_finished_revokers(&self) {
+        let mut handles = self.archive_revoker.lock();
+        let mut index = 0;
+        while index < handles.len() {
+            if handles[index].is_finished() {
+                let handle = handles.remove(index);
+                match handle.join() {
+                    Ok(Ok(())) => {}
+                    Ok(Err((pending, _))) => {
+                        self.failed_archive_revoke.lock().extend(pending);
+                    }
+                    Err(_) => self.poison_readers(),
+                }
+            } else {
+                index += 1;
+            }
+        }
+    }
+
+    fn reap_finished_stagers(&self) {
+        let mut handles = self.archive_stager.lock();
+        let mut index = 0;
+        while index < handles.len() {
+            if handles[index].is_finished() {
+                let handle = handles.remove(index);
+                if let Ok(Err(error)) = handle.join() {
+                    *self.failed_archive_stage.lock() = Some(error.to_string());
+                }
+            } else {
+                index += 1;
+            }
+        }
+    }
+
     fn spawn_archive_revoke(&self, pending: Vec<String>) {
+        self.reap_finished_revokers();
         let inventory = self.inventory.clone();
         let lifecycle = self.lifecycle.clone();
         let worker_pending = pending.clone();
@@ -1914,24 +1954,37 @@ impl ControlContext {
     /// the Seal reply keeps its latency. The next OpenLiveArchive takes the
     /// lifecycle gate and waits for the stager if it is still running.
     fn spawn_archive_stage(&self, epoch: u64) {
+        self.reap_finished_stagers();
         let inventory = self.inventory.clone();
         let lifecycle = self.lifecycle.clone();
+        #[cfg(test)]
+        let before_stage = self.before_stage_shard.lock().take();
         if let Ok(handle) = thread::Builder::new()
             .name("archive-stager".into())
             .spawn(move || {
-                let shards = {
+                #[cfg(test)]
+                if let Some(before_stage) = before_stage {
+                    before_stage();
+                }
+                let segments = {
                     let mut lifecycle = lifecycle.lock();
                     let mut inventory = inventory.lock();
-                    NodeInventory::archive_shard_count(&mut inventory, &mut lifecycle, epoch)?
+                    NodeInventory::staging_segments(&mut inventory, &mut lifecycle, epoch)?
                 };
-                for shard in 0..shards {
+                let files_per_shard =
+                    usize::try_from(crate::distributed::nvmeof::live_storage::FILES_PER_SUBSYSTEM)
+                        .unwrap_or(usize::MAX);
+                for (shard, chunk) in segments.chunks(files_per_shard).enumerate() {
+                    let shard = u32::try_from(shard)
+                        .map_err(|_| TcpError::new("archive shard index exceeds u32"))?;
                     let mut lifecycle = lifecycle.lock();
                     let mut inventory = inventory.lock();
-                    NodeInventory::stage_next_archive_shard(
+                    NodeInventory::stage_next_archive_chunk(
                         &mut inventory,
                         &mut lifecycle,
                         epoch,
                         shard,
+                        chunk,
                     )?;
                 }
                 Ok(())
@@ -1956,6 +2009,7 @@ impl ControlContext {
     pub(super) fn join_archive_revoker(&self) -> Result<(), TcpError> {
         let handles = std::mem::take(&mut *self.archive_revoker.lock());
         let mut first_error = None;
+        let mut panicked = false;
         for handle in handles {
             match handle.join() {
                 Ok(Ok(())) => {}
@@ -1965,11 +2019,12 @@ impl ControlContext {
                         first_error = Some(error);
                     }
                 }
-                Err(_) => {
-                    self.poison_readers();
-                    return Err(TcpError::new("archive revoker panicked; restart required"));
-                }
+                Err(_) => panicked = true,
             }
+        }
+        if panicked {
+            self.poison_readers();
+            return Err(TcpError::new("archive revoker panicked; restart required"));
         }
         let failed = std::mem::take(&mut *self.failed_archive_revoke.lock());
         if !failed.is_empty() {
@@ -1982,6 +2037,8 @@ impl ControlContext {
                 self.failed_archive_revoke.lock().extend(failed);
                 return Err(TcpError::component(error));
             }
+            // The retry succeeded: the teardown invariant holds now.
+            return Ok(());
         }
         match first_error {
             Some(error) => Err(error),
@@ -2595,16 +2652,31 @@ impl ControlContext {
                     }
                 }
                 let _gate = self.live_control_gate.lock();
+                self.join_archive_stager();
                 let mut lifecycle = self.lifecycle.lock();
                 let mut inventory = self.inventory.lock();
-                let ready = NodeInventory::open_live_archive(
+                let ready = match NodeInventory::open_live_archive(
                     &mut inventory,
                     &mut lifecycle,
                     epoch,
                     geometry,
                     archive_shards,
                     write_geometry,
-                )?;
+                ) {
+                    Ok(ready) => {
+                        *self.failed_archive_stage.lock() = None;
+                        ready
+                    }
+                    Err(error) => {
+                        let staging = self.failed_archive_stage.lock().take();
+                        return Err(match staging {
+                            Some(staging) => TcpError::new(format!(
+                                "{error}; prior archive staging failed: {staging}"
+                            )),
+                            None => error,
+                        });
+                    }
+                };
                 let pending = std::mem::take(&mut inventory.pending_archive_revoke);
                 if !pending.is_empty() {
                     self.spawn_archive_revoke(pending);
@@ -3164,17 +3236,19 @@ impl ControlContext {
             Request::Seal { epoch } => {
                 let _gate = self.live_control_gate.lock();
                 let mut lifecycle = self.lifecycle.lock();
-                NodeInventory::seal_epoch(
-                    &mut self.inventory.lock(),
-                    &mut lifecycle,
-                    epoch,
-                    _drain_log,
-                )?;
+                let mut inventory = self.inventory.lock();
+                let already_sealed = inventory.epoch_is_sealed(epoch);
+                NodeInventory::seal_epoch(&mut inventory, &mut lifecycle, epoch, _drain_log)?;
+                drop(inventory);
+                drop(lifecycle);
                 // A sealed epoch grants no lease; the watchdog parks.
                 self.coordinator_lease.deactivate(epoch);
                 // Stage the next epoch's archive shard after the reply so the
-                // Seal latency is unchanged.
-                self.spawn_archive_stage(epoch + 1);
+                // Seal latency is unchanged. An idempotent Seal retry must not
+                // spawn a duplicate stager.
+                if !already_sealed {
+                    self.spawn_archive_stage(epoch + 1);
+                }
                 Ok(Response::Sealed)
             }
             Request::StatsDetailed => {

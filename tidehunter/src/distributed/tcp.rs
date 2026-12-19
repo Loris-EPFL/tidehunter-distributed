@@ -1371,6 +1371,7 @@ impl StorageNode {
             archive_revoker: Mutex::new(Vec::new()),
             failed_archive_revoke: Mutex::new(Vec::new()),
             archive_stager: Mutex::new(Vec::new()),
+            failed_archive_stage: Mutex::new(None),
             coordinator_lease: Arc::new(coordinator_lease::CoordinatorLeaseCell::new()),
             flush_barrier_expired: AtomicU64::new(0),
             control_slow_requests: AtomicU64::new(0),
@@ -1391,6 +1392,8 @@ impl StorageNode {
             after_open_live_archive: Mutex::new(None),
             #[cfg(test)]
             before_replay_live_wal: Mutex::new(None),
+            #[cfg(test)]
+            before_stage_shard: Mutex::new(None),
             #[cfg(test)]
             before_publish_live_leases: Mutex::new(None),
             #[cfg(test)]
@@ -1765,6 +1768,11 @@ impl StorageNode {
     #[cfg(test)]
     pub(crate) fn set_before_replay_live_wal_hook(&self, hook: Box<dyn FnOnce() + Send>) {
         *self.control_context.before_replay_live_wal.lock() = Some(hook);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_before_stage_shard_hook(&self, hook: Box<dyn FnOnce() + Send>) {
+        *self.control_context.before_stage_shard.lock() = Some(hook);
     }
 
     #[cfg(test)]

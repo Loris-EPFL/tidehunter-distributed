@@ -1543,16 +1543,33 @@ pub(crate) enum OpenInterruption {
 type ReadHook<'a> = Box<dyn FnOnce(&mut RemoteDatabaseConfig, &mut Vec<Client>) + 'a>;
 
 // Test-only hook that runs on the open thread just before the hybrid table
-// opens, so a test can observe the table open overlapping the archive opens.
+// opens, so a test can observe the table open overlapping the archive opens
+// or inject a table-open error.
+#[cfg(test)]
+type TableOpenHook = Box<dyn FnOnce() -> Result<(), LocalDbError>>;
+
 #[cfg(test)]
 thread_local! {
-    static BEFORE_TABLE_OPEN: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+    static BEFORE_TABLE_OPEN: std::cell::RefCell<Option<TableOpenHook>> =
         const { std::cell::RefCell::new(None) };
 }
 
 #[cfg(test)]
-pub(crate) fn set_before_table_open_hook(hook: Option<Box<dyn FnOnce()>>) {
+pub(crate) fn set_before_table_open_hook(hook: Option<TableOpenHook>) {
     BEFORE_TABLE_OPEN.with(|slot| *slot.borrow_mut() = hook);
+}
+
+// Test-only hook that runs in the coordinator archive-open thread, so a test
+// can inject an archive-open panic and check the error path.
+#[cfg(test)]
+static ARCHIVE_OPEN_HOOK: std::sync::Mutex<Option<Box<dyn FnOnce() + Send>>> =
+    std::sync::Mutex::new(None);
+
+#[cfg(test)]
+pub(crate) fn set_archive_open_hook(hook: Option<Box<dyn FnOnce() + Send>>) {
+    *ARCHIVE_OPEN_HOOK
+        .lock()
+        .unwrap_or_else(|error| error.into_inner()) = hook;
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -2319,38 +2336,62 @@ impl RemoteDatabase {
                 .collect();
         let table = std::thread::scope(|scope| {
             let archive_handle = scope.spawn(|| {
-                endpoint_map(&mut archive_targets, |_, (client, plan)| {
-                    if !client.live_nvme_configured() {
-                        return Ok(());
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    #[cfg(test)]
+                    if let Some(hook) = ARCHIVE_OPEN_HOOK
+                        .lock()
+                        .unwrap_or_else(|error| error.into_inner())
+                        .take()
+                    {
+                        hook();
                     }
-                    client.set_archive_plan(*plan);
-                    client
-                        .open_live_archive(epoch)
-                        .map_err(pending_read::transport_error)
-                })
+                    endpoint_map(&mut archive_targets, |_, (client, plan)| {
+                        if !client.live_nvme_configured() {
+                            return Ok(());
+                        }
+                        client.set_archive_plan(*plan);
+                        client
+                            .open_live_archive(epoch)
+                            .map_err(pending_read::transport_error)
+                    })
+                }))
+                .unwrap_or_else(|_| Err(LocalDbError::new("archive open worker panicked")))
             });
-            #[cfg(test)]
-            BEFORE_TABLE_OPEN.with(|slot| {
-                if let Some(hook) = slot.borrow_mut().take() {
-                    hook();
+            let table_result = (|| -> Result<HybridTable, LocalDbError> {
+                #[cfg(test)]
+                {
+                    let table_hook =
+                        BEFORE_TABLE_OPEN.with(|slot| match slot.borrow_mut().take() {
+                            Some(hook) => hook(),
+                            None => Ok(()),
+                        });
+                    table_hook?;
                 }
-            });
-            let table = HybridTable::open_with_partitions(
-                &path,
-                Arc::new(shape.clone()),
-                &config.index,
-                cuts,
-                metrics,
-                &partitions,
-                &retained_streams,
-                config.visibility,
-            )?;
-            table.validate_partitions(&partitions)?;
-            // Join the archive opens before replay starts.
-            let _ = archive_handle
+                let table = HybridTable::open_with_partitions(
+                    &path,
+                    Arc::new(shape.clone()),
+                    &config.index,
+                    cuts,
+                    metrics,
+                    &partitions,
+                    &retained_streams,
+                    config.visibility,
+                )?;
+                table.validate_partitions(&partitions)?;
+                Ok(table)
+            })();
+            // Join the archive opens on every path before replay starts. A
+            // panic is mapped to a typed error instead of being resumed.
+            let archive_result = archive_handle
                 .join()
-                .unwrap_or_else(|_| Err(LocalDbError::new("archive open worker panicked")))?;
-            Ok::<_, LocalDbError>(Arc::new(table))
+                .unwrap_or_else(|_| Err(LocalDbError::new("archive open worker panicked")));
+            match (table_result, archive_result) {
+                (Ok(table), Ok(_)) => Ok(Arc::new(table)),
+                (Err(table_error), Err(archive_error)) => Err(LocalDbError::new(format!(
+                    "table open failed: {table_error}; archive open failed: {archive_error}"
+                ))),
+                (Err(error), _) | (_, Err(error)) => Err(error),
+            }
         })?;
         recovery_stats.checkpoint_loaded = table.region_loaded();
         recovery_stats.checkpoint_load_ns = table.region_load_ns();

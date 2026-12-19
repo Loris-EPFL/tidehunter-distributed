@@ -327,45 +327,53 @@ impl NodeInventory {
         Ok(ready)
     }
 
-    /// Number of archive shards the next epoch's retained sealed files need.
-    pub(in crate::distributed::tcp) fn archive_shard_count<H: InventoryAccess>(
+    /// Retained sealed segments for staging `epoch`, or empty when the live
+    /// archive is already at or beyond `epoch`.
+    pub(in crate::distributed::tcp) fn staging_segments<H: InventoryAccess>(
         inventory: &mut H,
         slot: &mut LifecycleSlot,
         epoch: u64,
-    ) -> Result<u32, TcpError> {
+    ) -> Result<Vec<LiveWalSegment>, TcpError> {
+        if inventory
+            .live_archive
+            .as_ref()
+            .is_some_and(|archive| archive.epoch >= epoch)
+        {
+            return Ok(Vec::new());
+        }
         let mut target_slot = live_target(inventory, slot)?;
         let Some(target) = target_slot.as_mut() else {
-            return Ok(0);
+            return Ok(Vec::new());
         };
-        let segments = inventory.retained_archive_segments(epoch, Some(target))?;
-        let files_per_shard = usize::try_from(FILES_PER_SUBSYSTEM).unwrap_or(usize::MAX);
-        u32::try_from(segments.len().div_ceil(files_per_shard))
-            .map_err(|_| TcpError::new("archive shard count exceeds u32"))
+        inventory.retained_archive_segments(epoch, Some(target))
     }
 
-    /// Stage one archive shard of the next epoch ahead of reopen: export and
-    /// commission every retained sealed file into the shard for `epoch`, then
-    /// unpublish it so no controller can attach until `open_live_archive`
+    /// Stage one archive shard chunk of the next epoch ahead of reopen: export
+    /// and commission every retained sealed file into the shard for `epoch`,
+    /// then unpublish it so no controller can attach until `open_live_archive`
     /// publishes it. A failure leaves the seal durable and the target healthy;
     /// the next open falls back to the full build.
-    pub(in crate::distributed::tcp) fn stage_next_archive_shard<H: InventoryAccess>(
+    pub(in crate::distributed::tcp) fn stage_next_archive_chunk<H: InventoryAccess>(
         inventory: &mut H,
         slot: &mut LifecycleSlot,
         epoch: u64,
         shard: u32,
+        chunk: &[LiveWalSegment],
     ) -> Result<(), TcpError> {
         let mut target_slot = live_target(inventory, slot)?;
         let Some(target) = target_slot.as_mut() else {
             return Ok(());
         };
-        let segments = inventory.retained_archive_segments(epoch, Some(target))?;
-        let files_per_shard = usize::try_from(FILES_PER_SUBSYSTEM).unwrap_or(usize::MAX);
-        let Some(chunk) = segments.chunks(files_per_shard).nth(shard as usize) else {
-            return Ok(());
-        };
         let database = inventory.config.partition.inventory.database;
         let partition = inventory.config.partition.partition;
         let nqn = archive_shard_nqn(database, partition, epoch, shard);
+        // Never touch a shard that is already part of the live archive: a late
+        // stager must not unpublish or tear down the current archive shard.
+        if inventory.live_archive.as_ref().is_some_and(|archive| {
+            archive.epoch >= epoch || archive.shards.iter().any(|shard| shard.nqn == nqn)
+        }) {
+            return Ok(());
+        }
         let mut items = Vec::with_capacity(chunk.len());
         for (slot, segment) in chunk.iter().enumerate() {
             let slot = slot as u64;
@@ -387,8 +395,13 @@ impl NodeInventory {
                 let exported =
                     inventory.released(|| target.export_archive_shard_staged(&nqn, &items));
                 if let Err(error) = exported {
-                    let _ = inventory
-                        .released(|| target.revoke_archive_subsystems(std::slice::from_ref(&nqn)));
+                    if let Err(cleanup) = inventory
+                        .released(|| target.revoke_archive_subsystems(std::slice::from_ref(&nqn)))
+                    {
+                        return Err(TcpError::new(format!(
+                            "archive staging export failed: {error}; cleanup failed: {cleanup}"
+                        )));
+                    }
                     return Err(TcpError::component(error));
                 }
             }
@@ -399,8 +412,13 @@ impl NodeInventory {
                 let exported =
                     inventory.released(|| target.export_archive_shard_staged(&nqn, &items));
                 if let Err(error) = exported {
-                    let _ = inventory
-                        .released(|| target.revoke_archive_subsystems(std::slice::from_ref(&nqn)));
+                    if let Err(cleanup) = inventory
+                        .released(|| target.revoke_archive_subsystems(std::slice::from_ref(&nqn)))
+                    {
+                        return Err(TcpError::new(format!(
+                            "archive staging export failed: {error}; cleanup failed: {cleanup}"
+                        )));
+                    }
                     return Err(TcpError::component(error));
                 }
             }
@@ -449,17 +467,21 @@ impl NodeInventory {
     }
 
     /// Stage every archive shard of the next epoch. The background stager
-    /// calls `stage_next_archive_shard` per shard so the lifecycle gate is
-    /// released between shards; this wrapper is for direct callers and tests.
+    /// computes the segments once and calls `stage_next_archive_chunk` per
+    /// shard so the lifecycle gate is released between shards; this wrapper is
+    /// for direct callers and tests.
     #[cfg(test)]
     pub(in crate::distributed::tcp) fn stage_next_archive<H: InventoryAccess>(
         inventory: &mut H,
         slot: &mut LifecycleSlot,
         epoch: u64,
     ) -> Result<(), TcpError> {
-        let shards = Self::archive_shard_count(inventory, slot, epoch)?;
-        for shard in 0..shards {
-            Self::stage_next_archive_shard(inventory, slot, epoch, shard)?;
+        let segments = Self::staging_segments(inventory, slot, epoch)?;
+        let files_per_shard = usize::try_from(FILES_PER_SUBSYSTEM).unwrap_or(usize::MAX);
+        for (shard, chunk) in segments.chunks(files_per_shard).enumerate() {
+            let shard = u32::try_from(shard)
+                .map_err(|_| TcpError::new("archive shard index exceeds u32"))?;
+            Self::stage_next_archive_chunk(inventory, slot, epoch, shard, chunk)?;
         }
         Ok(())
     }

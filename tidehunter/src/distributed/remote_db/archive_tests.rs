@@ -694,6 +694,7 @@ fn table_open_overlaps_owner_archive_open() {
         let handle = scope.spawn(|| {
             set_before_table_open_hook(Some(Box::new(move || {
                 table_started_tx.send(()).unwrap();
+                Ok(())
             })));
             let db = fixture.open();
             db.shutdown().expect("shutdown");
@@ -704,6 +705,37 @@ fn table_open_overlaps_owner_archive_open() {
         release_tx.send(()).unwrap();
         handle.join().unwrap();
     });
+}
+
+/// A table-open error must join the archive thread and return a typed error
+/// even when the archive thread panicked.
+#[test]
+fn table_open_error_joins_archive_panic_and_returns_typed_error() {
+    let fixture = Fixture::new();
+    {
+        let db = fixture.open();
+        write_generation(&fixture, &db, 1);
+        db.shutdown().expect("shutdown");
+    }
+    set_before_table_open_hook(Some(Box::new(|| {
+        Err(LocalDbError::new("injected table open failure"))
+    })));
+    set_archive_open_hook(Some(Box::new(|| {
+        panic!("injected archive open panic");
+    })));
+    let error = match fixture.try_open_with(fixture.config.clone()) {
+        Ok(_) => panic!("open must fail"),
+        Err(error) => error,
+    };
+    let message = error.to_string();
+    assert!(
+        message.contains("injected table open failure"),
+        "table error must be reported: {message}"
+    );
+    assert!(
+        message.contains("archive open worker panicked"),
+        "archive panic must be mapped to a typed error: {message}"
+    );
 }
 
 /// A bounded barrier in the first configfs step of each owner's archive open.
