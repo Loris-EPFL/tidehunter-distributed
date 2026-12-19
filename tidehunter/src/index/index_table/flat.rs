@@ -144,6 +144,16 @@ pub(super) fn flat_lower_bound<P: IndexPosition>(
     target: &[u8],
 ) -> usize {
     let count = flat_count::<P>(flat, key_size);
+    if let Some(key_size) = key_size {
+        // Fixed-size rows: compare only the key bytes. The caller decodes the
+        // position once at the hit, so the binary search does not decode a
+        // position at every probe.
+        let stride = key_size + P::LENGTH;
+        return crate::index::versioned_overlay::lower_bound_by(count, |mid| {
+            let start = mid * stride;
+            &flat[start..start + key_size] < target
+        });
+    }
     crate::index::versioned_overlay::lower_bound_by(count, |mid| {
         flat_entry_at::<P>(flat, key_size, mid).0 < target
     })
@@ -157,6 +167,13 @@ pub(super) fn flat_upper_bound<P: IndexPosition>(
     target: &[u8],
 ) -> usize {
     let count = flat_count::<P>(flat, key_size);
+    if let Some(key_size) = key_size {
+        let stride = key_size + P::LENGTH;
+        return crate::index::versioned_overlay::lower_bound_by(count, |mid| {
+            let start = mid * stride;
+            &flat[start..start + key_size] <= target
+        });
+    }
     crate::index::versioned_overlay::lower_bound_by(count, |mid| {
         flat_entry_at::<P>(flat, key_size, mid).0 <= target
     })
