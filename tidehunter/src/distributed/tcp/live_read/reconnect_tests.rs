@@ -489,8 +489,7 @@ fn a_lost_archive_controller_read_reconnects_the_same_archive_nqn() {
                 .collect(),
         ));
     let mut a = lane.a;
-    a.batch.epoch = archived_generation;
-    a.address.segment_generation = archived_generation;
+    a.segment_generation = archived_generation;
     let frame = member_frame(&lane.first, &a);
     lane.submit(vec![a]);
     assert_eq!(

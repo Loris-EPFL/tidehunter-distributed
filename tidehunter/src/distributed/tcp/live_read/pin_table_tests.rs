@@ -150,7 +150,7 @@ fn retirement_waker_wakes_on_pin_detach_and_drains() {
         2,
         1,
         0,
-        lane.a.address,
+        lane.a,
         Some(0),
         deadline(),
     ));

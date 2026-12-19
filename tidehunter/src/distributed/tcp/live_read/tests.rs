@@ -2280,19 +2280,11 @@ fn archive_retirement_detaches_in_flight_slot_when_read_completes() {
     lane.cache.grants[0].scope.slots[0] = Some(slot);
     lane.cache.archive_lookup.insert((2, 0), 0);
     lane.cache.rebuild_grant_lookup();
-    let archive_position = VersionPosition {
-        batch: BatchVersion {
-            epoch: 2,
-            sequence: 1,
-        },
-        operation_index: 0,
-        payload_crc: 0,
-        address: PhysicalValueAddress {
-            partition: 2,
-            segment_generation: 2,
-            offset: 0,
-            len: 64,
-        },
+    let archive_position = PhysicalValueAddress {
+        partition: 2,
+        segment_generation: 2,
+        offset: 0,
+        len: 64,
     };
     let _token = lane.submit(vec![archive_position]);
     assert_eq!(
@@ -3665,19 +3657,11 @@ fn archive_grant_is_keyed_by_shard_and_serves_every_generation() {
     cache.push_grant(grant);
     cache.grants[0].scope.slots[0] = Some(NamespaceSlot(0));
     cache.grants[0].scope.slots[1] = Some(NamespaceSlot(1));
-    let position = |generation: u64, file: u64| VersionPosition {
-        batch: BatchVersion {
-            epoch: generation,
-            sequence: 1,
-        },
-        operation_index: 0,
-        payload_crc: 0,
-        address: PhysicalValueAddress {
-            partition: 1,
-            segment_generation: generation,
-            offset: file * 8192,
-            len: 64,
-        },
+    let position = |generation: u64, file: u64| PhysicalValueAddress {
+        partition: 1,
+        segment_generation: generation,
+        offset: file * 8192,
+        len: 64,
     };
     assert_eq!(cache.find_grant(&position(2, 0)), Some(0));
     assert_eq!(cache.find_grant(&position(3, 0)), Some(0));
