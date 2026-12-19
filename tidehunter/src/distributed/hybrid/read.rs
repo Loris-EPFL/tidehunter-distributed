@@ -526,9 +526,7 @@ impl ValueReader {
             })?;
             let value = entry.map(|(_, value)| value);
             if let Some(value) = &value {
-                let prepared = self
-                    .cache
-                    .prepare(rows[slot].1.identity(), ks.0, value);
+                let prepared = self.cache.prepare(rows[slot].1.identity(), ks.0, value);
                 self.cache.insert_prepared(prepared);
             }
             batch.values[slot] = value;
