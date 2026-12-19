@@ -3767,6 +3767,36 @@ impl ArchiveLane {
     }
 }
 
+fn pending_member_state(
+    position: PhysicalValueAddress,
+    resolved: Option<ResolvedMember>,
+) -> InFlightRequest {
+    InFlightRequest {
+        positions: vec![position],
+        deadline: Instant::now() + Duration::from_secs(10),
+        retries: 0,
+        controller_losses: 0,
+        io_deadline: None,
+        trace: None,
+        members: vec![MemberState {
+            slot: Slot::Pending,
+            resolved,
+        }],
+        output: vec![None],
+        pending: 1,
+        first_pending: 0,
+        flights: 0,
+        error: None,
+        submitted_at: None,
+        last_cqe: None,
+        waiting_pool: false,
+        waiting_pins: false,
+        open_controller_loss: false,
+        connect_retries: 0,
+        connect_since: None,
+    }
+}
+
 fn archive_grant(
     id: u64,
     shard: u32,
@@ -4074,4 +4104,93 @@ fn archive_grant_reopened_mid_batch_re_resolves_pending_members() {
             .expect("the reopened grant serves the member"),
         &vec![member_frame(&lane.batches[0], &positions[0])]
     );
+}
+
+#[test]
+fn archive_slot_detach_invalidates_cached_member_and_re_resolves() {
+    let entries = [ArchiveEntry {
+        generation: 2,
+        file: 0,
+        shard: 0,
+        slot_index: 0,
+    }];
+    let mut lane = archive_lane(&entries, 1);
+    let grant_id = lane.cache.grants[0].id;
+    let mut state = pending_member_state(
+        lane.positions[0],
+        Some(ResolvedMember {
+            grant_id,
+            grant_index: 0,
+            slot_index: 0,
+        }),
+    );
+    assert_eq!(
+        lane.cache.cached_resolution(&state, 0),
+        Some((0, 0)),
+        "the cached resolution is valid while the slot is attached"
+    );
+    let slot = lane.cache.grants[0].scope.slots[0].take().unwrap();
+    lane.cache.ring.as_mut().unwrap().detach(slot);
+    assert!(
+        lane.cache.cached_resolution(&state, 0).is_none(),
+        "a detached slot invalidates the cached resolution"
+    );
+    assert!(
+        lane.cache.resolve_member(&mut state, 0).is_none(),
+        "the member cannot resolve while its slot is detached"
+    );
+    assert!(
+        state.members[0].resolved.is_none(),
+        "the stale cached resolution is cleared"
+    );
+    let namespace = Arc::new(
+        LiveNamespace::open_local_file(&lane.paths[0], 8192, 4096, LiveNamespaceAccess::ReadOnly)
+            .unwrap(),
+    );
+    let ring_slot = lane.cache.ring.as_mut().unwrap().attach(namespace).unwrap();
+    lane.cache.grants[0].scope.slots[0] = Some(ring_slot);
+    assert_eq!(
+        lane.cache.resolve_member(&mut state, 0),
+        Some((0, 0)),
+        "the member re-resolves to the same grant once its slot is attached"
+    );
+    let resolved = state.members[0].resolved.expect("the member re-resolved");
+    assert_eq!(resolved.grant_id, grant_id);
+    assert_eq!(resolved.grant_index, 0);
+    assert_eq!(resolved.slot_index, 0);
+}
+
+#[test]
+fn archive_broken_or_session_changed_grant_invalidates_cached_member() {
+    let entries = [ArchiveEntry {
+        generation: 2,
+        file: 0,
+        shard: 0,
+        slot_index: 0,
+    }];
+    let mut lane = archive_lane(&entries, 1);
+    let grant_id = lane.cache.grants[0].id;
+    let state = pending_member_state(
+        lane.positions[0],
+        Some(ResolvedMember {
+            grant_id,
+            grant_index: 0,
+            slot_index: 0,
+        }),
+    );
+    assert_eq!(lane.cache.cached_resolution(&state, 0), Some((0, 0)));
+    lane.cache.grants[0].broken = true;
+    assert!(
+        lane.cache.cached_resolution(&state, 0).is_none(),
+        "a broken grant invalidates the cached resolution"
+    );
+    lane.cache.grants[0].broken = false;
+    assert_eq!(lane.cache.cached_resolution(&state, 0), Some((0, 0)));
+    lane.cache.client_session = lane.cache.grants[0].session + 1;
+    assert!(
+        lane.cache.cached_resolution(&state, 0).is_none(),
+        "a changed client session invalidates the cached resolution"
+    );
+    lane.cache.client_session = lane.cache.grants[0].session;
+    assert_eq!(lane.cache.cached_resolution(&state, 0), Some((0, 0)));
 }

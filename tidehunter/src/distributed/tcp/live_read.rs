@@ -2164,7 +2164,13 @@ impl LiveReadCache {
                 && self.grant_usable(grant, authority, session)
             {
                 let slot_index = match archive {
-                    Some(archive) => usize::try_from(archive.slot_index).ok(),
+                    Some(archive) => {
+                        debug_assert!(
+                            grant.scope.covers(position),
+                            "archive lookup and grant archive_slots disagree for ({generation}, {file})"
+                        );
+                        usize::try_from(archive.slot_index).ok()
+                    }
                     None if grant.scope.covers(position) => {
                         usize::try_from(file % grant.scope.files_per_subsystem).ok()
                     }
