@@ -137,6 +137,10 @@ pub(crate) struct OwnerPins {
     count: AtomicUsize,
     clock: AtomicU64,
     release_waker: Option<LiveReadWaker>,
+    /// Dedicated wake source for the coordinator's retirement waiter. It is
+    /// signalled when a pin reference drops to zero and drained only by the
+    /// retirement waiter, never shared with a lane's wake.
+    retirement_waker: Option<LiveReadWaker>,
     /// One full-set release broadcast per episode until an actual detach or
     /// successful release re-arms it.
     release_requested: AtomicBool,
@@ -152,19 +156,25 @@ impl OwnerPins {
     /// session owns every shared token). `None` is the test/single-lane
     /// fallback that resolves through the calling lane's client.
     pub(crate) fn new(capacity: usize, client: Option<Client>) -> Result<Self, TcpError> {
-        Ok(Self::build(capacity, client, Some(LiveReadWaker::new()?)))
+        Ok(Self::build(
+            capacity,
+            client,
+            Some(LiveReadWaker::new()?),
+            Some(LiveReadWaker::new()?),
+        ))
     }
 
     /// Default cache construction before a lane installs its owner set: no
     /// release waiter is needed until the real owner pin set is installed.
     pub(crate) fn new_without_waker(capacity: usize) -> Self {
-        Self::build(capacity, None, None)
+        Self::build(capacity, None, None, None)
     }
 
     fn build(
         capacity: usize,
         client: Option<Client>,
         release_waker: Option<LiveReadWaker>,
+        retirement_waker: Option<LiveReadWaker>,
     ) -> Self {
         let active_session = client.as_ref().map_or(0, Client::read_session);
         let shards = (0..PIN_SHARDS)
@@ -187,6 +197,7 @@ impl OwnerPins {
             count: AtomicUsize::new(0),
             clock: AtomicU64::new(1),
             release_waker,
+            retirement_waker,
             release_requested: AtomicBool::new(false),
             callbacks: Mutex::new(Vec::new()),
             #[cfg(test)]
@@ -212,8 +223,29 @@ impl OwnerPins {
         self.release_waker.as_ref().map(|waker| waker.0.as_raw_fd())
     }
 
+    /// The dedicated retirement waiter's eventfd, if this pin set has one.
+    pub(crate) fn retirement_wake_fd(&self) -> Option<std::os::unix::io::RawFd> {
+        use std::os::fd::AsRawFd;
+        self.retirement_waker
+            .as_ref()
+            .map(|waker| waker.0.as_raw_fd())
+    }
+
+    /// Drain the retirement waiter's eventfd after it observed readability.
+    pub(crate) fn drain_retirement_wake(&self) {
+        if let Some(waker) = &self.retirement_waker {
+            let _ = waker.drain();
+        }
+    }
+
     fn wake_release_waiter(&self) {
         if let Some(waker) = &self.release_waker {
+            let _ = waker.wake();
+        }
+    }
+
+    pub(crate) fn wake_retirement_waiter(&self) {
+        if let Some(waker) = &self.retirement_waker {
             let _ = waker.wake();
         }
     }
@@ -641,6 +673,7 @@ impl OwnerPins {
         if became_free {
             self.release_requested.store(false, Ordering::Release);
             self.wake_release_waiter();
+            self.wake_retirement_waiter();
         }
         became_free
     }
@@ -895,8 +928,9 @@ impl OwnerPins {
         generation: u64,
         file_bytes: u64,
         files: &[u64],
-    ) -> Result<(), TcpError> {
+    ) -> Result<bool, TcpError> {
         let mut removed = Vec::new();
+        let mut remaining = false;
         for shard in self.shards.iter() {
             let Ok(mut entries) = shard.lock() else {
                 continue;
@@ -906,8 +940,16 @@ impl OwnerPins {
                 .filter_map(|(key, entry)| {
                     let file = key.3;
                     let offset = file.saturating_mul(file_bytes);
-                    (key.2 == generation && entry.refs == 0 && files.contains(&offset))
-                        .then_some(*key)
+                    if key.2 == generation && files.contains(&offset) {
+                        if entry.refs == 0 {
+                            Some(*key)
+                        } else {
+                            remaining = true;
+                            None
+                        }
+                    } else {
+                        None
+                    }
                 })
                 .collect();
             for key in keys {
@@ -932,7 +974,7 @@ impl OwnerPins {
             self.enqueue_unreleased(pin);
         }
         let _ = self.flush_unreleased_until(lane_client, Instant::now() + PIN_RELEASE_DEADLINE);
-        Ok(())
+        Ok(!remaining)
     }
 
     /// Release every unreferenced cached entry (an idle lane's grant close).

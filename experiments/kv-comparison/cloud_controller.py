@@ -81,6 +81,21 @@ class SafetyError(RuntimeError):
     """An ownership/identity/path invariant failed: do not continue workloads."""
 
 
+def admit_logical_owner_routes(routes, expected_by_nqn):
+    """Admit an owner's routes: current or archive subsystem, writer current-only."""
+    for route in routes:
+        owner = expected_by_nqn.get(route.get("host_nqn")) if isinstance(route, dict) else None
+        ns = route.get("namespace_identity") if owner else None
+        if (not isinstance(ns, dict) or not cloud_campaign.live_identity_bytes(route.get("host_id"))
+                or route["host_id"] != owner["host_id"]
+                or not cloud_campaign.scoped_live_subsystem(ns.get("nqn"), owner["subsystem_scope"])):
+            raise SafetyError("full-inventory logical owner write/read admission failed: wrong route identity")
+        if (route.get("writer") is not None
+                and not cloud_campaign.scoped_live_subsystem_current(
+                    ns.get("nqn"), owner["subsystem_scope"])):
+            raise SafetyError("full-inventory logical owner write/read admission failed: writer route is not the current subsystem")
+
+
 class InfrastructureError(RuntimeError):
     """Infrastructure or an uncertain side effect makes continuation unsafe."""
 
@@ -5850,13 +5865,7 @@ class Controller:
         live = (evidence.get("end") or {}).get("live_nvmeof") or {}
         routes = live.get("routes", [])
         if binary_seal is None:
-            for route in routes:
-                owner = expected_by_nqn.get(route.get("host_nqn")) if isinstance(route, dict) else None
-                ns = route.get("namespace_identity") if owner else None
-                if (not isinstance(ns, dict) or not cloud_campaign.live_identity_bytes(route.get("host_id"))
-                        or route["host_id"] != owner["host_id"]
-                        or not cloud_campaign.scoped_live_subsystem(ns.get("nqn"), owner["subsystem_scope"])):
-                    raise SafetyError("full-inventory logical owner write/read admission failed: wrong route identity")
+            admit_logical_owner_routes(routes, expected_by_nqn)
         read_nqns = {route.get("host_nqn") for route in routes if route.get("writer") is None}
         write_nqns = {route.get("host_nqn") for route in routes if route.get("writer") is not None}
         with (cell / "result/samples.csv").open() as stream:

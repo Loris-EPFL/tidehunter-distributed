@@ -494,6 +494,7 @@ pub fn prepare_external_case_file(input: &Path, output: &Path) -> BackendResult<
         leased_durability: input.durability_tier,
         inline_reads: live.inline_reads,
         queue_geometry: live.queue_geometry,
+        archive_read_io_cap: None,
     };
     tcp_cluster::prepare_external_case(
         &prepared,

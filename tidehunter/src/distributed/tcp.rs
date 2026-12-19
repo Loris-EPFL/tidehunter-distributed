@@ -61,18 +61,22 @@ pub(crate) use live_client::leased_tests;
 pub(crate) use live_client::{LeasedMembers, LeasedSubmit, LiveGroupBudget};
 pub use live_client::{LeasedSync, LiveClientConfig, LiveInitiatorIdentity};
 pub(crate) use reactor::HostClient;
+pub(crate) mod live_archive;
 mod live_control;
 pub(super) mod live_read;
 mod live_recovery;
 pub(crate) use live_recovery::RecoveryControl;
 mod relocation_scan;
 pub use diagnostics::{ConnectionProfile, PollingProfile, SocketProfile, WorkProfile};
+#[cfg(test)]
+pub(crate) use live_control::ClientLiveArchive;
 pub use live_control::{LiveRecoveryEntry, LiveRecoveryPage};
 mod live_wire;
 
 pub use live_wire::{
-    AdoptProfile, LeaseProfile, LiveAdopted, LiveExportInfo, LiveLeased, LiveRecordLocation,
-    LiveRecordLocations,
+    AdoptProfile, ArchiveRetirementPhase, ArchiveRetirementState, ArchiveRetirementVictim,
+    FencePrepareReport, LeaseProfile, LiveAdopted, LiveArchiveShard, LiveExportInfo, LiveLeased,
+    LiveRecordLocation, LiveRecordLocations,
 };
 #[cfg(test)]
 mod connection_tests;
@@ -1565,7 +1569,18 @@ impl StorageNode {
         *slot = Some(target);
         Ok(())
     }
-    /// Test access to the installed live target, taken through the gate.
+    /// Test access to the installed live bindings, taken through the gate.
+    #[cfg(test)]
+    pub(crate) fn live_binding_snapshot_for_test(
+        &self,
+    ) -> Vec<(
+        (u64, u64),
+        super::nvmeof::live_storage::LiveTargetBinding,
+        bool,
+    )> {
+        self.inventory.lock().live_binding_snapshot()
+    }
+
     #[cfg(test)]
     pub(crate) fn with_live_target<R>(
         &self,
@@ -1856,11 +1871,23 @@ pub struct Client {
     route: connect_shared::ReconnectRoute,
     live_config: Option<LiveClientConfig>,
     live_exports: Option<(u64, LiveExportInfo, u64)>,
+    live_archive: Option<live_control::ClientLiveArchive>,
+    /// The coordinator's archive open plan for this epoch, set from the fence
+    /// prepare reports before the read lanes start.
+    archive_plan: Option<live_archive::ArchiveOpenPlan>,
     /// Test-only: unit fixtures that fake the owner's permanent export have no
     /// live target to grant a real pin, so the permanent read path uses a
     /// synthetic token. Never set in production.
     #[cfg(test)]
     synthetic_permanent_pin: bool,
+    /// Test-only injected control replies, consumed in order before the real
+    /// exchange. Used to exercise coordinator protocol fallbacks without an
+    /// owner.
+    #[cfg(test)]
+    test_replies: std::collections::VecDeque<Result<Response, TcpError>>,
+    /// Test-only requests answered by `test_replies`, in order.
+    #[cfg(test)]
+    test_requests: Vec<Request>,
     /// Counts the control sessions of this client. A replaced session starts a
     /// new value, so a live read grant opened under the old session is never
     /// reused: the owner released that session's pins when it closed.
@@ -2023,6 +2050,76 @@ impl Client {
         )
     }
 
+    #[cfg(test)]
+    pub(crate) fn push_test_reply(&mut self, reply: TestReply) {
+        let reply = match reply {
+            TestReply::ArchiveRetirementStatus {
+                retired,
+                status_revision,
+            } => Ok(Response::LiveArchiveRetirementStatus(
+                live_wire::LiveArchiveRetirementStatusReply {
+                    status_revision,
+                    retired,
+                    shards: Vec::new(),
+                    next_status: None,
+                    next_retired: None,
+                    archive_map_revision: 1,
+                },
+            )),
+            TestReply::RetireArchiveFilesAccepted {
+                request_id,
+                pending_ids,
+                state,
+                durable_root,
+            } => Ok(Response::RetireArchiveFilesAccepted(
+                live_wire::RetireArchiveFilesAccepted {
+                    request_id,
+                    pending_ids,
+                    state,
+                    durable_root,
+                },
+            )),
+            TestReply::ArchiveRetirementAcked {
+                request_id,
+                identities,
+            } => Ok(Response::ArchiveRetirementAcked(
+                live_wire::ArchiveRetirementAcked {
+                    request_id,
+                    identities,
+                },
+            )),
+            TestReply::NotFound(message) => {
+                Err(TcpError::with_kind(std::io::ErrorKind::NotFound, message))
+            }
+        };
+        self.test_replies.push_back(reply);
+    }
+    #[cfg(test)]
+    pub(crate) fn take_test_request_summary(&mut self) -> Vec<TestRequestSummary> {
+        std::mem::take(&mut self.test_requests)
+            .into_iter()
+            .map(|request| match request {
+                Request::RetireArchiveFiles { victims, .. } => {
+                    TestRequestSummary::RetireArchiveFiles {
+                        victims: victims
+                            .into_iter()
+                            .map(|victim| (victim.generation, victim.file_index))
+                            .collect(),
+                    }
+                }
+                Request::AckArchiveRetirement { identities, .. } => {
+                    TestRequestSummary::AckArchiveRetirement { identities }
+                }
+                Request::WaitLiveArchiveRetirementStatus { .. } => {
+                    TestRequestSummary::WaitLiveArchiveRetirementStatus
+                }
+                Request::LiveArchiveRetirementStatus { .. } => {
+                    TestRequestSummary::LiveArchiveRetirementStatus
+                }
+                _ => TestRequestSummary::Other,
+            })
+            .collect()
+    }
     /// The control session generation this client currently holds.
     pub(crate) fn read_session(&self) -> u64 {
         self.read_session
@@ -2073,6 +2170,11 @@ impl Client {
         request: Request,
         profile: Option<&mut TcpReadProfile>,
     ) -> Result<Response, TcpError> {
+        #[cfg(test)]
+        if let Some(reply) = self.test_replies.pop_front() {
+            self.test_requests.push(request);
+            return reply;
+        }
         if self.diagnostics.is_none() || request.is_measurement_control() {
             return self.exchange_lifecycle(&request, profile);
         }
@@ -2718,3 +2820,38 @@ pub(crate) fn wall_clock_ms() -> u64 {
             u64::try_from(since.as_millis()).unwrap_or(u64::MAX)
         })
 }
+
+/// Test-only summary of a control request answered by an injected reply.
+#[cfg(test)]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) enum TestRequestSummary {
+    RetireArchiveFiles { victims: Vec<(u64, u64)> },
+    AckArchiveRetirement { identities: Vec<(u64, u64)> },
+    WaitLiveArchiveRetirementStatus,
+    LiveArchiveRetirementStatus,
+    Other,
+}
+
+/// Test-only injected control reply, converted to the private `Response` inside
+/// `Client::push_test_reply`.
+#[cfg(test)]
+pub(crate) enum TestReply {
+    ArchiveRetirementStatus {
+        retired: Vec<live_wire::ArchiveRetiredEntry>,
+        status_revision: u64,
+    },
+    RetireArchiveFilesAccepted {
+        request_id: u64,
+        pending_ids: Vec<(u64, u64)>,
+        state: live_wire::ArchiveRetirementPhase,
+        durable_root: bool,
+    },
+    ArchiveRetirementAcked {
+        request_id: u64,
+        identities: Vec<(u64, u64)>,
+    },
+    NotFound(String),
+}
+
+#[cfg(test)]
+pub(crate) mod test_replies;

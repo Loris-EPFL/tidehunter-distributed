@@ -289,6 +289,7 @@ impl Fixture {
                 leased_durability: tier,
                 inline_reads: true,
                 queue_geometry: Default::default(),
+                archive_read_io_cap: None,
             },
             durable_cut: Default::default(),
             recovery: Default::default(),
@@ -1134,11 +1135,25 @@ fn a_held_read_cut_naming_later_files_does_not_block_retirement() {
     // own value. At least one cut file must survive, or the test is vacuous.
     churn(&db, written, 4 * KEYS);
     written += 4 * KEYS;
-    retire(&db).unwrap();
-    assert!(
-        !fixture.wal_files(generation).contains(&0),
-        "file 0 holds no position the pinned cut can resolve: it must retire"
-    );
+    // The owner seals files and the durable-cut record advances in the
+    // background, and a pass cannot retire a file above either bound: wait on
+    // the observable retirement (file 0 leaving the sealed set), churning to
+    // drive the background progress, rather than assuming the first pass
+    // already covers file 0.
+    let deadline = Instant::now() + PROGRESS_CAP;
+    loop {
+        retire(&db).unwrap();
+        if !fixture.wal_files(generation).contains(&0) {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "file 0 holds no position the pinned cut can resolve: it must retire: {:?}",
+            fixture.wal_files(generation)
+        );
+        churn(&db, written, ROUND_WRITES);
+        written += ROUND_WRITES;
+    }
     let mut surviving = 0;
     for sequence in 0..KEYS {
         let position = db

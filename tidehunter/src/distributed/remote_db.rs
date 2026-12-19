@@ -75,6 +75,7 @@ pub use coordinator_io::{
     set_coordinator_allocation_accounting,
 };
 pub use durable_cut::{DurableCutStats, RecoveredCut};
+mod archive_retirement;
 mod fencing_generations;
 pub(crate) mod file_inventory;
 use fencing_generations::AuthorityGeneration;
@@ -113,6 +114,52 @@ pub struct RemoteEndpoint {
     pub partition: u32,
     pub address: String,
     pub server_name: String,
+}
+
+/// The controller NQNs this open expects to keep: each endpoint's new-epoch
+/// current-generation NQN plus its new-epoch archive shard NQNs. Also returns
+/// the database/partition NQN scope prefixes used to keep other databases out
+/// of retirement.
+pub(crate) fn expected_controller_nqns(
+    database: [u8; 16],
+    endpoints: &[RemoteEndpoint],
+    reports: &[super::tcp::FencePrepareReport],
+    epoch: u64,
+) -> (
+    std::collections::BTreeSet<String>,
+    std::collections::BTreeSet<String>,
+) {
+    let mut expected = std::collections::BTreeSet::new();
+    let mut scope_prefixes = std::collections::BTreeSet::new();
+    for (endpoint, report) in endpoints.iter().zip(reports) {
+        let partition = endpoint.partition;
+        scope_prefixes.insert(format!(
+            "nqn.2026-01.local.tidehunter:{}",
+            crate::distributed::tcp::host::identity::subsystem_scope(&database, partition)
+        ));
+        expected.insert(
+            crate::distributed::nvmeof::live_storage::wal_export_name(
+                crate::distributed::nvmeof::live_storage::FILES_PER_SUBSYSTEM,
+                database,
+                partition,
+                epoch,
+                0,
+            )
+            .nqn,
+        );
+        let archive_shards = report
+            .archive_owner_files
+            .div_ceil(crate::distributed::nvmeof::live_storage::FILES_PER_SUBSYSTEM);
+        for shard in 0..archive_shards {
+            expected.insert(crate::distributed::nvmeof::live_storage::archive_shard_nqn(
+                database,
+                partition,
+                epoch,
+                u32::try_from(shard).unwrap_or(u32::MAX),
+            ));
+        }
+    }
+    (expected, scope_prefixes)
 }
 
 /// Recovery contract of a crashed owner stream: what a reopen keeps of a
@@ -1683,6 +1730,8 @@ impl RemoteDatabase {
             None,
             #[cfg(test)]
             None,
+            #[cfg(test)]
+            None,
             Some(buffered),
         )
     }
@@ -1701,6 +1750,8 @@ impl RemoteDatabase {
             shape,
             config,
             metrics,
+            None,
+            #[cfg(test)]
             None,
             #[cfg(test)]
             None,
@@ -1750,6 +1801,8 @@ impl RemoteDatabase {
             None,
             #[cfg(test)]
             None,
+            #[cfg(test)]
+            None,
             #[cfg(any(test, feature = "test-utils"))]
             None,
         )
@@ -1764,6 +1817,28 @@ impl RemoteDatabase {
         config: RemoteDatabaseConfig,
     ) -> Result<Self, LocalDbError> {
         Self::open_inner_local_fixture(path, shape, config, None)
+    }
+
+    /// `open_local_live_fixture` with an injected initiator device budget, so
+    /// a test can exercise the archive budget gate before any connect.
+    #[cfg(test)]
+    pub(crate) fn open_local_live_fixture_with_budget(
+        path: &Path,
+        shape: &KeyShape,
+        config: RemoteDatabaseConfig,
+        budget: super::nvmeof::live_pool::ControllerResourceBudget,
+    ) -> Result<Self, LocalDbError> {
+        Self::open_inner_with(
+            path,
+            shape,
+            config,
+            Metrics::new(),
+            None,
+            None,
+            None,
+            Some(budget),
+            Some(false),
+        )
     }
 
     /// `open_inner` over the ordinary-file live I/O fixture (see
@@ -1781,6 +1856,8 @@ impl RemoteDatabase {
             config,
             Metrics::new(),
             interruption,
+            None,
+            #[cfg(test)]
             None,
             #[cfg(test)]
             None,
@@ -1802,6 +1879,8 @@ impl RemoteDatabase {
         // Test-only: the renewer's send decision per owner, so a test can stop
         // one owner's renewals without a stopped owner or a clock.
         #[cfg(test)] lease_hook: Option<coordinator_lease::SendHook>,
+        // Test-only: inject the initiator device budget the archive open uses.
+        #[cfg(test)] pool_budget: Option<super::nvmeof::live_pool::ControllerResourceBudget>,
         // `Some(buffered)` selects the ordinary-file live I/O fixture on every
         // client before any live I/O; `None` uses the real live route.
         #[cfg(any(test, feature = "test-utils"))] local_fixture: Option<bool>,
@@ -1875,9 +1954,24 @@ impl RemoteDatabase {
             let controllers = clients
                 .checked_mul(config.read_grants_per_lane + 1)
                 .ok_or_else(|| LocalDbError::new("live controller capacity overflow"))?;
+            let resource_budget = {
+                #[cfg(test)]
+                {
+                    pool_budget
+                }
+                #[cfg(not(test))]
+                {
+                    None
+                }
+            };
             Some(Arc::new(
-                super::nvmeof::live_pool::LiveControllerPool::new(registry, controllers, clients)
-                    .map_err(|error| {
+                super::nvmeof::live_pool::LiveControllerPool::with_resource_budget(
+                    registry,
+                    controllers,
+                    clients,
+                    resource_budget,
+                )
+                .map_err(|error| {
                     LocalDbError::with_kind(error.kind(), format!("controller pool: {error}"))
                 })?,
             ))
@@ -2060,16 +2154,19 @@ impl RemoteDatabase {
                         incarnation: status.incarnation,
                         recovery_clean: status.recovery_clean,
                     },
+                    status.fence_prepare,
                 ),
             ))
         })?;
         let mut histories = Vec::with_capacity(fenced.len());
         let mut owner_tails = Vec::new();
         let mut owners = Vec::with_capacity(fenced.len());
-        for (history, tails, owner) in fenced {
+        let mut fence_reports = Vec::with_capacity(fenced.len());
+        for (history, tails, (tier, fence, report)) in fenced {
             histories.push(history);
             owner_tails.extend(tails);
-            owners.push(owner);
+            owners.push((tier, fence));
+            fence_reports.push(report);
         }
         let (tiers, owner_fences): (Vec<_>, Vec<_>) = owners.into_iter().unzip();
         #[cfg(any(test, feature = "test-utils"))]
@@ -2077,6 +2174,92 @@ impl RemoteDatabase {
             return Err(LocalDbError::new(
                 "injected coordinator interruption during partial fencing",
             ));
+        }
+        // The fence prepare reports size the archive shards and gate the
+        // coordinator's initiator MR/QP budget before any archive configfs
+        // object is created. CPU queue count is a soft preference.
+        let reports: Vec<super::tcp::FencePrepareReport> = fence_reports
+            .into_iter()
+            .map(|report| {
+                report
+                    .map(|report| *report)
+                    .ok_or_else(|| LocalDbError::new("fence reply missing archive prepare report"))
+            })
+            .collect::<Result<_, _>>()?;
+        // The archive controllers count against the same initiator device
+        // budget as the live controller pool. Resolve the transport from the
+        // current exports and ask the pool for its device budget: RDMA uses
+        // the device limits, TCP has no MR/QP limit.
+        let mut archive_budget = None;
+        if let Some(pool) = live_pool.as_ref() {
+            let mut transport = None;
+            for client in clients.iter_mut() {
+                if !client.live_nvme_configured() {
+                    continue;
+                }
+                client
+                    .open_live_exports(epoch)
+                    .map_err(pending_read::transport_error)?;
+                if transport.is_none() {
+                    transport = client.live_transport();
+                }
+            }
+            if let Some(transport) = transport {
+                archive_budget = pool
+                    .resource_budget(transport)
+                    .map_err(|error| LocalDbError::with_kind(error.kind(), error.to_string()))?;
+            }
+            // The owner removes previous-epoch archive subsystems and the
+            // previous generation's current subsystem at open even if a
+            // coordinator controller is still attached. Retire every host
+            // controller intent of this database and partition whose NQN is
+            // not in the new open's expected set (this epoch's current
+            // generation plus its archive shards), before any new controller
+            // connects, so the old controllers stop counting against the
+            // budget and are never reused. A same-NQN orphan stays adoptable.
+            let (expected, scope_prefixes) = expected_controller_nqns(
+                config.storage.database,
+                &config.endpoints,
+                &reports,
+                epoch,
+            );
+            pool.retire_intents_where(|nqn| {
+                scope_prefixes.iter().any(|prefix| nqn.starts_with(prefix))
+                    && !expected.contains(nqn)
+            })
+            .map_err(|error| LocalDbError::with_kind(error.kind(), error.to_string()))?;
+        }
+        let archive_plans = super::tcp::live_archive::plan_archive_open(
+            &reports,
+            &config.live_nvme,
+            archive_budget,
+        )
+        .map_err(|error| {
+            LocalDbError::with_kind(std::io::ErrorKind::OutOfMemory, error.to_string())
+        })?;
+        for (plan, report) in archive_plans.iter().zip(&reports) {
+            let needed = usize::try_from(plan.archive_shards)
+                .unwrap_or(usize::MAX)
+                .saturating_add(usize::try_from(report.current_controllers).unwrap_or(usize::MAX));
+            if needed > config.read_grants_per_lane {
+                return Err(LocalDbError::new(format!(
+                    "archive shards plus current controllers ({needed}) exceed read_grants_per_lane ({})",
+                    config.read_grants_per_lane
+                )));
+            }
+        }
+        // Open the archive snapshot before recovery replay: replay reads sealed
+        // generations through the archive controllers, never per-generation
+        // ones. The owner builds the archive from owner-local state at
+        // `OpenLiveArchive`, independent of coordinator replay.
+        for (client, plan) in clients.iter_mut().zip(&archive_plans) {
+            if !client.live_nvme_configured() {
+                continue;
+            }
+            client.set_archive_plan(*plan);
+            client
+                .open_live_archive(epoch)
+                .map_err(pending_read::transport_error)?;
         }
         // Recovery is permitted only AFTER every registered node was fenced.
         // Unavailable RF1 nodes stop recovery; max observed sequence is not a
@@ -2285,12 +2468,17 @@ impl RemoteDatabase {
                 .collect(),
         ));
         let connection_started = Instant::now();
-        let prepared_reads = read_setup.finish()?;
+        let mut prepared_reads = read_setup.finish()?;
         recovery_stats.read_lane_wait_ns = elapsed(connection_started);
         recovery_stats.read_lane_setup_ns = prepared_reads.elapsed_ns;
         recovery_stats.created_connections += prepared_reads.clients.len() as u64;
-        #[cfg(test)]
-        let mut prepared_reads = prepared_reads;
+        let lanes_per_owner = config.effective_read_lanes() + 1;
+        for (index, client) in prepared_reads.clients.iter_mut().enumerate() {
+            let owner = index / lanes_per_owner;
+            if let Some(plan) = archive_plans.get(owner) {
+                client.set_archive_plan(*plan);
+            }
+        }
         #[cfg(test)]
         let read_config = read_hook.map(|hook| {
             let mut read_config = config.clone();
@@ -3853,3 +4041,6 @@ mod reduced_key_batch_tests;
 mod sealed_read_pin_tests;
 #[cfg(test)]
 mod shutdown_drain_tests;
+
+#[cfg(test)]
+mod archive_tests;

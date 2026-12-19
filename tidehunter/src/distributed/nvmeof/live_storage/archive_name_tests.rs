@@ -1,4 +1,7 @@
-use super::{FILES_PER_SUBSYSTEM, archive_export_name, archive_shard_nqn, wal_export_name};
+use super::{
+    FILES_PER_SUBSYSTEM, archive_export_name, archive_shard_nqn, parse_archive_shard_epoch,
+    wal_export_name,
+};
 
 #[test]
 fn archive_shard_nqn_keeps_scope_prefix_and_separates_epoch_and_shard() {
@@ -14,6 +17,53 @@ fn archive_shard_nqn_keeps_scope_prefix_and_separates_epoch_and_shard() {
     assert_ne!(
         base,
         wal_export_name(FILES_PER_SUBSYSTEM, database, 2, 7, 0).nqn
+    );
+}
+
+#[test]
+fn parse_archive_shard_epoch_accepts_only_canonical_archive_names() {
+    let database = [7; 16];
+    let partition = 3;
+    let epoch = 0x2a;
+    let nqn = archive_shard_nqn(database, partition, epoch, 5);
+    assert_eq!(
+        parse_archive_shard_epoch(&nqn, database, partition),
+        Some(epoch),
+        "the canonical archive shard name round-trips"
+    );
+    assert_eq!(
+        parse_archive_shard_epoch(&nqn, [8; 16], partition),
+        None,
+        "another database's archive shard is not matched"
+    );
+    assert_eq!(
+        parse_archive_shard_epoch(&nqn, database, partition + 1),
+        None,
+        "another partition's archive shard is not matched"
+    );
+    let uppercase = nqn.replace("sub-arch-000000000000002a", "sub-arch-000000000000002A");
+    assert_eq!(
+        parse_archive_shard_epoch(&uppercase, database, partition),
+        None,
+        "an uppercase hex form is not canonical"
+    );
+    let plus = nqn.replace("sub-arch-000000000000002a", "sub-arch-+00000000000002a");
+    assert_eq!(
+        parse_archive_shard_epoch(&plus, database, partition),
+        None,
+        "a leading plus is not canonical"
+    );
+    let trailing = format!("{nqn}-extra");
+    assert_eq!(
+        parse_archive_shard_epoch(&trailing, database, partition),
+        None,
+        "trailing junk is rejected"
+    );
+    let wal = wal_export_name(FILES_PER_SUBSYSTEM, database, partition, 1, 0).nqn;
+    assert_eq!(
+        parse_archive_shard_epoch(&wal, database, partition),
+        None,
+        "a per-generation WAL NQN is not an archive shard"
     );
 }
 

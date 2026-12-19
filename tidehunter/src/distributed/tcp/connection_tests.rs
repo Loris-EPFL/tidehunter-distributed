@@ -40,6 +40,38 @@ fn a_read_control_after_a_forced_failure_runs_on_the_new_session() {
         .expect("the replaced session serves the export control");
 }
 
+/// The archive snapshot opens once and survives a read-session replacement.
+#[test]
+fn a_read_archive_snapshot_survives_session_replacement() {
+    let fixture = Fixture::single_partition(DurabilityTier::Native, 16384);
+    let mut client = fixture.writer();
+    let geometry = crate::distributed::nvmeof::LiveQueueGeometry {
+        io_queues: 1,
+        queue_size: 128,
+        poll_queues: 0,
+    };
+    client.set_archive_plan(crate::distributed::tcp::live_archive::ArchiveOpenPlan {
+        geometry,
+        archive_shards: 0,
+        write_geometry: geometry,
+    });
+    client
+        .open_live_archive(1)
+        .expect("the owner returns the single archive ready barrier");
+    assert!(client.live_archive(1).is_some());
+    client
+        .open_live_exports(1)
+        .expect("current exports still open");
+    client.fail_connection_for_test();
+    client
+        .replace_read_session(Instant::now() + Duration::from_secs(10))
+        .expect("one connect satisfies the replacement");
+    assert!(
+        client.live_archive(1).is_some(),
+        "the immutable archive snapshot must remain across the replaced control session"
+    );
+}
+
 /// A replacement that starts at or past the read deadline is a typed timeout;
 /// the aborted session stays unusable and nothing is installed.
 #[test]

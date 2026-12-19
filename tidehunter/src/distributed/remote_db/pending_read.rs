@@ -1930,7 +1930,7 @@ enum LiveLaneCommand {
 /// One bounded retirement request shared by the lanes of an owner.
 struct RetirementEviction {
     generation: u64,
-    files: Vec<u64>,
+    files: super::super::tcp::live_read::WalFileOffsets,
     reply: mpsc::SyncSender<bool>,
 }
 
@@ -2836,6 +2836,9 @@ pub(crate) struct ReadService {
     lanes: Box<[RwLock<Vec<Lane>>]>,
     /// One submission handle per owner.
     reactors: Box<[ReactorHandle]>,
+    /// One owner pin set per owner, shared by that owner's lanes. The
+    /// retirement eviction waits on its release notification.
+    owner_pins: Vec<Arc<super::super::tcp::live_read::OwnerPins>>,
     thread: Mutex<Vec<JoinHandle<()>>>,
     next: Vec<AtomicUsize>,
     max_requests: usize,
@@ -2853,6 +2856,22 @@ pub(crate) struct ReadService {
     test_inline_reads: std::sync::atomic::AtomicU8,
 }
 impl ReadService {
+    #[cfg(test)]
+    pub(crate) fn live_pool_for_test(
+        &self,
+    ) -> Option<Arc<super::super::nvmeof::live_pool::LiveControllerPool>> {
+        self.state.live_pool.lock().clone()
+    }
+    #[cfg(test)]
+    pub(crate) fn live_archive_for_test(
+        &self,
+        epoch: u64,
+    ) -> Option<crate::distributed::tcp::ClientLiveArchive> {
+        let lanes = self.lanes.first()?.read();
+        let lane = lanes.first()?;
+        let client = lane.client.lock();
+        client.live_archive(epoch).cloned()
+    }
     #[cfg(not(test))]
     fn max_bytes(&self) -> usize {
         self.max_bytes
@@ -3312,6 +3331,7 @@ impl ReadService {
             state,
             lanes: Vec::new().into_boxed_slice(),
             reactors: Vec::new().into_boxed_slice(),
+            owner_pins: Vec::with_capacity(owners),
             thread: Mutex::new(Vec::new()),
             next: (0..owners).map(|_| AtomicUsize::new(0)).collect(),
             max_requests: config.max_pending_reads,
@@ -3345,6 +3365,7 @@ impl ReadService {
                 )
                 .map_err(transport_error)?,
             );
+            service.owner_pins.push(Arc::clone(&owner_pins));
             for _ in 0..read_lanes {
                 let client = clients.next().expect("sized client list");
                 recovery_stats.add_connection(client.connect_profile());
@@ -3423,7 +3444,18 @@ impl ReadService {
                     );
                     return Err(transport_error(error));
                 }
-                live_lane::prefetch_live_exports(&lane, epoch, service.state.as_ref());
+                if let Err(error) =
+                    live_lane::prefetch_live_exports(&lane, epoch, service.state.as_ref())
+                {
+                    super::record_first_failure(
+                        &service.state.first_failure,
+                        None,
+                        None,
+                        "live_archive_open",
+                        &error,
+                    );
+                    return Err(transport_error(error));
+                }
                 lanes.push(lane);
             }
             // At most owners * (owner_flight_slots + 1) fixed reactor slots.
@@ -3492,37 +3524,83 @@ impl ReadService {
 
     /// Ask one owner's bounded lane actors to release idle victim grants.
     /// Full, closed, failed or timed-out lanes defer this retirement pass.
+    /// When a victim is still pinned, wait on the owner pin set's release
+    /// notification and retry; no spin loop or sleep.
     pub(super) fn evict_retirement_grants(
         &self,
         node: usize,
         generation: u64,
-        files: &[u64],
+        files: &super::super::tcp::live_read::WalFileOffsets,
     ) -> bool {
         let lanes = self.lanes.get(node).map_or(0, |lanes| lanes.read().len());
         let sender = self.reactors.get(node).and_then(ReactorHandle::sender);
         let Some(sender) = sender.filter(|_| lanes != 0) else {
             return false;
         };
-        let (reply, responses) = mpsc::sync_channel(lanes);
-        let request = Arc::new(RetirementEviction {
-            generation,
-            files: files.to_vec(),
-            reply,
-        });
-        if sender
-            .try_send(ReadCommand::EvictRetirement(request))
-            .is_err()
-        {
-            return false;
-        }
         let deadline = Instant::now() + self.timeout();
-        for _ in 0..lanes {
-            let remaining = deadline.saturating_duration_since(Instant::now());
-            if remaining.is_zero() || !matches!(responses.recv_timeout(remaining), Ok(true)) {
+        loop {
+            let (reply, responses) = mpsc::sync_channel(lanes);
+            let request = Arc::new(RetirementEviction {
+                generation,
+                files: files.clone(),
+                reply,
+            });
+            if sender
+                .try_send(ReadCommand::EvictRetirement(request))
+                .is_err()
+            {
                 return false;
             }
+            let mut all_released = true;
+            for _ in 0..lanes {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() || !matches!(responses.recv_timeout(remaining), Ok(true)) {
+                    all_released = false;
+                    break;
+                }
+            }
+            if all_released {
+                return true;
+            }
+            if Instant::now() >= deadline {
+                return false;
+            }
+            let Some(pins) = self.owner_pins.get(node) else {
+                return false;
+            };
+            let Some(fd) = pins.retirement_wake_fd() else {
+                return false;
+            };
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if !Self::wait_fd_readable(fd, remaining) {
+                return false;
+            }
+            pins.drain_retirement_wake();
         }
-        true
+    }
+
+    /// Wait until `fd` is readable or `timeout` elapses. The owner pin set
+    /// wakes this eventfd when a pin reference drops to zero.
+    fn wait_fd_readable(fd: std::os::unix::io::RawFd, timeout: Duration) -> bool {
+        let mut pollfd = libc::pollfd {
+            fd,
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        let millis = timeout.as_millis().min(i32::MAX as u128) as i32;
+        loop {
+            // SAFETY: `pollfd` is a valid stack value and `fd` is a live
+            // eventfd owned by the owner pin set for the duration of this call.
+            let result = unsafe { libc::poll(&mut pollfd, 1, millis) };
+            if result < 0 {
+                let error = std::io::Error::last_os_error();
+                if error.kind() == std::io::ErrorKind::Interrupted {
+                    continue;
+                }
+                return false;
+            }
+            return result > 0 && (pollfd.revents & libc::POLLIN) != 0;
+        }
     }
 
     /// Pause new admissions and retire every lane's cached live file grants.

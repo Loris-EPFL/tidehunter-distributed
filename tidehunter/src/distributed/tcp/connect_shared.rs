@@ -160,9 +160,15 @@ fn connect_session(
         route,
         live_config: None,
         live_exports: None,
+        live_archive: None,
+        archive_plan: None,
         read_session: 1,
         #[cfg(test)]
         synthetic_permanent_pin: false,
+        #[cfg(test)]
+        test_replies: std::collections::VecDeque::new(),
+        #[cfg(test)]
+        test_requests: Vec::new(),
         live_pool: None,
         live_writer: None,
         live_writer_closing: false,

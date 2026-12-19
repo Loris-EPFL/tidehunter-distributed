@@ -4657,3 +4657,23 @@ class FairPackControllerMatrixTests(unittest.TestCase):
         jobs = controller.controller_matrix(spec)
         self.assertEqual(len(jobs), spec["job_count"])
         self.assertEqual(fair_campaign._canonical(jobs), spec["matrix_sha256"])
+
+
+class LogicalOwnerRouteAdmissionTests(unittest.TestCase):
+    def test_archive_reader_route_admitted_and_archive_writer_route_refused(self):
+        cloud = controller.cloud_campaign
+        owner = cloud.effective_live_owner(
+            {"host_id": [1] * 16, "address": "10.0.0.1", "service": 4420}, "aa" * 16, 0)
+        current = owner["subsystem_scope"] + "sub-00000000-0000-0000-0000-000000000001"
+        archive = owner["subsystem_scope"] + "sub-arch-0000000000000004-s0000"
+        base = {"transport": "tcp", "address": "10.0.0.1", "service": 4420,
+                "host_nqn": owner["host_nqn"], "host_id": owner["host_id"]}
+        reader_archive = dict(base, namespace_identity={"nqn": archive})
+        writer_current = dict(base, writer={"epoch": 1, "file_index": 0},
+                              namespace_identity={"nqn": current})
+        writer_archive = dict(base, writer={"epoch": 1, "file_index": 0},
+                              namespace_identity={"nqn": archive})
+        expected = {owner["host_nqn"]: owner}
+        controller.admit_logical_owner_routes([reader_archive, writer_current], expected)
+        with self.assertRaisesRegex(controller.SafetyError, "writer route is not the current subsystem"):
+            controller.admit_logical_owner_routes([writer_archive], expected)

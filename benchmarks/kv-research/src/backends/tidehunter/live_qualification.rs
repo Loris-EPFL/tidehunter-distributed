@@ -5,6 +5,9 @@ use serde::Deserialize;
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Write as _;
 use std::time::{Duration, Instant};
+use tidehunter::distributed::nvmeof::live_storage::{
+    FILES_PER_SUBSYSTEM, parse_archive_shard_epoch, wal_export_name,
+};
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -90,7 +93,10 @@ impl QualificationProgress {
     }
 }
 
-fn check(condition: bool, message: &'static str) -> BackendResult<()> {
+fn check(
+    condition: bool,
+    message: impl Into<Box<dyn std::error::Error + Send + Sync>>,
+) -> BackendResult<()> {
     if condition {
         Ok(())
     } else {
@@ -225,24 +231,42 @@ impl AdoptionWindow {
     /// A host or target line that creates or removes one of the child's own
     /// public controllers. Commissioning controllers use a different host NQN,
     /// service and host instance, so they are not counted.
-    fn is_churn(&self, line: &str) -> bool {
-        if !self.nqns.iter().any(|nqn| line.contains(nqn)) {
-            return false;
-        }
+    fn churn(&self, line: &str) -> Option<(String, ChurnKind)> {
+        let nqn = self.nqns.iter().find(|nqn| line.contains(nqn.as_str()))?;
         if line.contains("Created nvm controller") {
-            return self.host_nqns.iter().any(|host| line.contains(host));
+            return self
+                .host_nqns
+                .iter()
+                .any(|host| line.contains(host))
+                .then(|| (nqn.clone(), ChurnKind::Created));
         }
         if line.contains("new ctrl:") {
-            return self.services.iter().any(|service| line.contains(service));
+            return self
+                .services
+                .iter()
+                .any(|service| line.contains(service))
+                .then(|| (nqn.clone(), ChurnKind::Created));
         }
         if line.contains("Removing ctrl") || line.contains("Removing controller") {
             return self
                 .instances
                 .iter()
-                .any(|instance| line.contains(&format!("nvme {instance}:")));
+                .any(|instance| line.contains(&format!("nvme {instance}:")))
+                .then(|| (nqn.clone(), ChurnKind::Removed));
         }
-        false
+        None
     }
+
+    #[cfg(test)]
+    fn is_churn(&self, line: &str) -> bool {
+        self.churn(line).is_some()
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum ChurnKind {
+    Created,
+    Removed,
 }
 
 /// The kernel log, from `dmesg` or `journalctl -k`. The CI kernel job runs as
@@ -251,7 +275,10 @@ impl AdoptionWindow {
 fn kernel_log() -> Option<String> {
     for (program, args) in [
         ("dmesg", Vec::new()),
-        ("journalctl", vec!["-k", "--no-pager", "-o", "cat"]),
+        (
+            "journalctl",
+            vec!["-k", "--no-pager", "-o", "short-monotonic"],
+        ),
     ] {
         if let Ok(output) = std::process::Command::new(program).args(args).output()
             && output.status.success()
@@ -262,11 +289,220 @@ fn kernel_log() -> Option<String> {
     None
 }
 
-fn controller_churn(window: &AdoptionWindow) -> BackendResult<usize> {
+/// Parse the kernel monotonic `[seconds.micros]` prefix shared by `dmesg` and
+/// `journalctl -k -o short-monotonic` into microseconds.
+fn kernel_line_timestamp(line: &str) -> Option<u64> {
+    let rest = line.strip_prefix('[')?;
+    let (seconds, _) = rest.split_once(']')?;
+    let seconds = seconds.trim();
+    let (whole, frac) = match seconds.split_once('.') {
+        Some((whole, frac)) => (whole, frac),
+        None => (seconds, ""),
+    };
+    let whole: u64 = whole.parse().ok()?;
+    let mut micros = 0u64;
+    let mut scale = 100_000u64;
+    for byte in frac.bytes().take(6) {
+        if !byte.is_ascii_digit() {
+            return None;
+        }
+        micros += u64::from(byte - b'0') * scale;
+        scale /= 10;
+    }
+    Some(whole * 1_000_000 + micros)
+}
+
+/// Kernel monotonic timestamp at the child exit. Churn checks count only lines
+/// after this cursor, so the child's own controller creations and the
+/// commissioning controllers that ran during its lifetime are not churn. A
+/// timestamp cursor survives journald lag and ring rotation, unlike a line
+/// count.
+fn kernel_log_cursor() -> BackendResult<u64> {
     let log = kernel_log().ok_or(
         "kernel log unavailable for the abrupt-adoption proof; run the live qualification as root",
     )?;
-    Ok(log.lines().filter(|line| window.is_churn(line)).count())
+    log.lines()
+        .filter_map(kernel_line_timestamp)
+        .max()
+        .ok_or_else(|| "kernel log has no monotonic timestamp".into())
+}
+
+/// Filter lines after `cursor` into churn removals (all NQNs) and creations
+/// (only NQNs not owned by the child). The child's own controller creation can
+/// settle asynchronously after the child exit cursor; it is not churn.
+fn split_churn_since(
+    window: &AdoptionWindow,
+    cursor: u64,
+    child_controllers: &BTreeMap<String, (u64, u64)>,
+    log: &str,
+) -> (usize, BTreeSet<String>, BTreeSet<String>) {
+    let mut churn = 0usize;
+    let mut removed = BTreeSet::new();
+    let mut created = BTreeSet::new();
+    for line in log.lines() {
+        if kernel_line_timestamp(line).is_none_or(|timestamp| timestamp <= cursor) {
+            continue;
+        }
+        if let Some((nqn, kind)) = window.churn(line) {
+            match kind {
+                ChurnKind::Created => {
+                    if !child_controllers.contains_key(&nqn) {
+                        created.insert(nqn);
+                        churn += 1;
+                    }
+                }
+                ChurnKind::Removed => {
+                    removed.insert(nqn);
+                    churn += 1;
+                }
+            }
+        }
+    }
+    (churn, removed, created)
+}
+
+fn controller_churn_since(
+    window: &AdoptionWindow,
+    cursor: u64,
+    child_controllers: &BTreeMap<String, (u64, u64)>,
+) -> BackendResult<usize> {
+    let log = kernel_log().ok_or(
+        "kernel log unavailable for the abrupt-adoption proof; run the live qualification as root",
+    )?;
+    Ok(split_churn_since(window, cursor, child_controllers, &log).0)
+}
+
+/// Per-NQN controller churn after the child exit cursor: NQNs whose controller
+/// was removed, and NQNs whose controller was created, by the child's initiator.
+/// Asynchronous creations of the child's own controllers are not churn.
+fn churn_by_nqn_since(
+    window: &AdoptionWindow,
+    cursor: u64,
+    child_controllers: &BTreeMap<String, (u64, u64)>,
+) -> BackendResult<(BTreeSet<String>, BTreeSet<String>)> {
+    let log = kernel_log().ok_or(
+        "kernel log unavailable for the abrupt-adoption proof; run the live qualification as root",
+    )?;
+    let (_, removed, created) = split_churn_since(window, cursor, child_controllers, &log);
+    Ok((removed, created))
+}
+
+/// All controllers currently attached to the host initiator, keyed by
+/// subsystem NQN with the host controller instance.
+fn attached_controllers() -> BackendResult<BTreeMap<String, u64>> {
+    let mut attached = BTreeMap::new();
+    let entries = fs::read_dir("/sys/class/nvme")
+        .map_err(|error| format!("read /sys/class/nvme: {error}"))?;
+    for entry in entries {
+        let entry = entry.map_err(|error| format!("read /sys/class/nvme entry: {error}"))?;
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else {
+            continue;
+        };
+        let Some(instance) = name
+            .strip_prefix("nvme")
+            .and_then(|number| number.parse::<u64>().ok())
+        else {
+            continue;
+        };
+        let nqn_path = entry.path().join("subsysnqn");
+        let nqn = match fs::read_to_string(&nqn_path) {
+            Ok(nqn) => nqn.trim().to_owned(),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(format!("read {}: {error}", nqn_path.display()).into()),
+        };
+        attached.insert(nqn, instance);
+    }
+    Ok(attached)
+}
+
+/// Classification of the child's controllers and the reopen's controllers.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct AdoptionClassification {
+    adopted: BTreeSet<String>,
+    retired: BTreeSet<String>,
+    expected_new: BTreeSet<String>,
+    recreated: BTreeSet<String>,
+    leaked: BTreeSet<String>,
+    unexpected_created: BTreeSet<String>,
+}
+
+/// Classify every controller the crashed child left behind and every
+/// controller the reopen observed. A child controller is adopted when the
+/// reopen holds the same NQN with the same instance and sysfs inode, retired
+/// when the kernel log shows its removal in the window, and leaked otherwise.
+/// A reopen controller is adopted, recreated (same NQN, different identity),
+/// expected-new (a new-epoch archive shard or the new current-generation
+/// controller), or unexpected.
+fn classify_adoption(
+    child: &BTreeMap<String, (u64, u64)>,
+    reopened: &BTreeMap<String, (u64, u64)>,
+    attached: &BTreeMap<String, u64>,
+    removed: &BTreeSet<String>,
+    created: &BTreeSet<String>,
+    scope_prefix: &str,
+    expected_new: &dyn Fn(&str) -> bool,
+) -> AdoptionClassification {
+    let mut classification = AdoptionClassification::default();
+    for (nqn, identity) in child {
+        if created.contains(nqn) {
+            classification.recreated.insert(nqn.clone());
+            continue;
+        }
+        match reopened.get(nqn) {
+            Some(reopened_identity) if reopened_identity == identity => {
+                classification.adopted.insert(nqn.clone());
+            }
+            Some(_) => {
+                classification.recreated.insert(nqn.clone());
+            }
+            None => match attached.get(nqn) {
+                Some(&instance) if instance == identity.0 => {
+                    classification.leaked.insert(nqn.clone());
+                }
+                Some(_) => {
+                    classification.recreated.insert(nqn.clone());
+                }
+                None if removed.contains(nqn) => {
+                    classification.retired.insert(nqn.clone());
+                }
+                None => {
+                    classification.leaked.insert(nqn.clone());
+                }
+            },
+        }
+    }
+    for (nqn, identity) in reopened {
+        if child.get(nqn) == Some(identity) {
+            classification.adopted.insert(nqn.clone());
+        } else if child.contains_key(nqn) {
+            classification.recreated.insert(nqn.clone());
+        } else if expected_new(nqn) {
+            classification.expected_new.insert(nqn.clone());
+        } else {
+            classification.unexpected_created.insert(nqn.clone());
+        }
+    }
+    for (nqn, instance) in attached {
+        if !nqn.starts_with(scope_prefix) {
+            continue;
+        }
+        if reopened.contains_key(nqn) {
+            continue;
+        }
+        if let Some((child_instance, _)) = child.get(nqn) {
+            if child_instance == instance {
+                classification.leaked.insert(nqn.clone());
+            } else {
+                classification.recreated.insert(nqn.clone());
+            }
+        } else if expected_new(nqn) {
+            classification.expected_new.insert(nqn.clone());
+        } else {
+            classification.unexpected_created.insert(nqn.clone());
+        }
+    }
+    classification
 }
 
 // A single 64 KiB sentinel/filler or tombstone frame must fit this charge.
@@ -1050,7 +1286,7 @@ fn qualify_abrupt_child(
     input_bytes: &[u8],
     output: &Path,
     progress: &mut QualificationProgress,
-) -> BackendResult<serde_json::Value> {
+) -> BackendResult<(serde_json::Value, u64)> {
     let frozen_input = output.join("abrupt-child-input.json");
     let child_ready = output.join("abrupt-child-ready.json");
     fs::write(&frozen_input, input_bytes)?;
@@ -1072,6 +1308,7 @@ fn qualify_abrupt_child(
         std::thread::sleep(Duration::from_millis(10));
     };
     check(status.success(), "abrupt qualification child failed")?;
+    let cursor = kernel_log_cursor()?;
     let child_evidence: serde_json::Value = serde_json::from_slice(&fs::read(&child_ready)?)?;
     progress.mark_value("abrupt_child_complete", child_evidence.get("end").cloned());
     check(
@@ -1093,7 +1330,7 @@ fn qualify_abrupt_child(
         "abrupt child evidence did not prove live payload write",
     )?;
     verify_routes(&child_evidence["end"], &input.expected_route)?;
-    Ok(child_evidence)
+    Ok((child_evidence, cursor))
 }
 
 /// The controller of the database's active write queue, as the engine's own
@@ -1773,7 +2010,8 @@ pub(super) fn run(input_path: &Path, output: &Path) -> BackendResult<()> {
         .wait_for_background_threads_to_finish()
         .map_err(native_error)?;
     progress.mark("abrupt_child_start", None);
-    let child_evidence = qualify_abrupt_child(&input, &input_bytes, output, &mut progress)?;
+    let (child_evidence, cursor) =
+        qualify_abrupt_child(&input, &input_bytes, output, &mut progress)?;
     let child_controllers = controller_identities(&child_evidence["end"])?;
     check(
         !child_controllers.is_empty(),
@@ -1784,12 +2022,15 @@ pub(super) fn run(input_path: &Path, output: &Path) -> BackendResult<()> {
     // is the primary, non-recyclable evidence; the instance/inode comparison
     // below is secondary because both allocators can reuse their values.
     let window = AdoptionWindow::from_child(&child_evidence["end"])?;
-    let churn_after_child = controller_churn(&window)?;
+    let churn_after_child = controller_churn_since(&window, cursor, &child_controllers)?;
+    check(
+        churn_after_child == 0,
+        "controller churn occurred between the child exit and the abrupt reopen",
+    )?;
     progress.mark("abrupt_recovery_open", None);
     let crash_reopened =
         sui::Db::open_remote(&input.coordinator_path, shape.clone(), remote.clone())
             .map_err(native_error)?;
-    let churn_after_open = controller_churn(&window)?;
     let crash_recovery = stats(&crash_reopened)?;
     progress.mark("abrupt_recovery_open_complete", Some(&crash_reopened));
     let recovery_controllers = controller_identities(&crash_recovery)?;
@@ -1797,21 +2038,73 @@ pub(super) fn run(input_path: &Path, output: &Path) -> BackendResult<()> {
         !recovery_controllers.is_empty(),
         "abrupt reopen observed no controllers",
     )?;
+    let (removed, created) = churn_by_nqn_since(&window, cursor, &child_controllers)?;
+    let attached = attached_controllers()?;
+    let database = crash_reopened
+        .remote_database_id()
+        .ok_or("reopen database id unavailable")?;
+    let partition = remote.storage.partitions[0];
+    let current_epoch = crash_recovery["fences"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|fence| fence["authority_epoch"].as_u64())
+        .max()
+        .ok_or("reopen authority epoch unavailable")?;
+    let current_generation =
+        wal_export_name(FILES_PER_SUBSYSTEM, database, partition, current_epoch, 0).nqn;
+    let scope_prefix = format!(
+        "nqn.2026-01.local.tidehunter:{}",
+        tidehunter::distributed::tcp::host::identity::subsystem_scope(&database, partition)
+    );
+    let expected_new = |nqn: &str| {
+        parse_archive_shard_epoch(nqn, database, partition) == Some(current_epoch)
+            || nqn == current_generation
+    };
+    let classification = classify_adoption(
+        &child_controllers,
+        &recovery_controllers,
+        &attached,
+        &removed,
+        &created,
+        &scope_prefix,
+        &expected_new,
+    );
     check(
-        churn_after_open == churn_after_child,
-        "abrupt reopen created or removed a child controller; the orphan was not adopted",
+        classification.recreated.is_empty(),
+        format!(
+            "abrupt reopen recreated a child controller: {:?}",
+            classification.recreated
+        ),
     )?;
-    let mut created_at_reopen = 0;
-    let mut adopted = 0;
-    for (nqn, identity) in &recovery_controllers {
-        match child_controllers.get(nqn) {
-            Some(child) if child == identity => adopted += 1,
-            _ => created_at_reopen += 1,
-        }
-    }
     check(
-        created_at_reopen == 0 && adopted > 0,
-        "abrupt reopen did not reuse the child's controller instance and sysfs inode",
+        classification.leaked.is_empty(),
+        format!(
+            "abrupt reopen leaked a child controller: {:?}",
+            classification.leaked
+        ),
+    )?;
+    check(
+        classification.unexpected_created.is_empty(),
+        format!(
+            "abrupt reopen created an unexpected controller: {:?}",
+            classification.unexpected_created
+        ),
+    )?;
+    check(
+        classification.adopted.len() + classification.retired.len() == child_controllers.len(),
+        format!(
+            "abrupt reopen did not account for every child controller: adopted={:?} retired={:?}",
+            classification.adopted, classification.retired
+        ),
+    )?;
+    check(
+        classification.adopted.len() + classification.expected_new.len()
+            == recovery_controllers.len(),
+        format!(
+            "abrupt reopen did not account for every controller: adopted={:?} expected_new={:?}",
+            classification.adopted, classification.expected_new
+        ),
     )?;
     verify_fences(&crash_recovery, partitions)?;
     check(
@@ -1873,11 +2166,16 @@ pub(super) fn run(input_path: &Path, output: &Path) -> BackendResult<()> {
         "abrupt_adoption": {
             "child_controllers": child_controllers,
             "recovery_controllers": recovery_controllers,
-            "adopted": adopted,
-            "created_at_reopen": created_at_reopen,
+            "adopted": classification.adopted,
+            "retired": classification.retired,
+            "expected_new": classification.expected_new,
+            "recreated": classification.recreated,
+            "leaked": classification.leaked,
+            "unexpected_created": classification.unexpected_created,
             "kernel_churn": {
                 "after_child": churn_after_child,
-                "after_open": churn_after_open,
+                "removed": removed,
+                "created": created,
             },
         },
         "after_crash_reads": after_crash_reads, "target_reuse": target_reuse,

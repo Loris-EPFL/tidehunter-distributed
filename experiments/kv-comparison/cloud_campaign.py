@@ -4490,6 +4490,8 @@ def admit_live_write_contract(job, backend_info):
 
 LIVE_HOST_SCOPE = re.compile(r"(nqn\.2026-01\.local\.tidehunter:db-([0-9a-f]{32})-p([0-9a-f]{8})-)host")
 UUID_TEXT = r"[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}"
+# Archive shard subsystems are per-epoch and read-only: sub-arch-<epoch:016x>-s<shard:04x>.
+ARCHIVE_SUBSYSTEM_TEXT = r"sub-arch-[0-9a-f]{16}-s[0-9a-f]{4}"
 
 
 def live_identity_bytes(value):
@@ -4502,6 +4504,13 @@ def live_database_id(value):
 
 
 def scoped_live_subsystem(nqn, scope):
+    """Current-generation (``sub-<uuid>``) or archive-shard subsystem of ``scope``."""
+    return isinstance(nqn, str) and bool(re.fullmatch(
+        re.escape(scope) + r"(?:sub-" + UUID_TEXT + r"|" + ARCHIVE_SUBSYSTEM_TEXT + r")", nqn))
+
+
+def scoped_live_subsystem_current(nqn, scope):
+    """Only the writer's current-generation subsystem of ``scope``."""
     return isinstance(nqn, str) and bool(re.fullmatch(re.escape(scope) + r"sub-" + UUID_TEXT, nqn))
 
 
@@ -4520,9 +4529,12 @@ def effective_live_owner(configured, database, partition):
 def live_route_matches_owner(route, owner):
     ns = route.get("namespace_identity") if isinstance(route, dict) else None
     scope = owner.get("subsystem_scope")
+    nqn = ns.get("nqn") if isinstance(ns, dict) else None
     return (isinstance(scope, str) and isinstance(ns, dict) and live_identity_bytes(route.get("host_id"))
             and all(route.get(key) == owner.get(key) for key in ("host_nqn", "host_id", "address", "service"))
-            and scoped_live_subsystem(ns.get("nqn"), scope))
+            and scoped_live_subsystem(nqn, scope)
+            and (route.get("writer") is None
+                 or scoped_live_subsystem_current(nqn, scope)))
 
 
 def backend_live_database(backend_info):
