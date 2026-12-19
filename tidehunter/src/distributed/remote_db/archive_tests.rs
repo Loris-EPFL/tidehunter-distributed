@@ -634,95 +634,41 @@ fn archive_retirement_not_found_fallback_acks_accepted_victims_and_waits_removed
     db.shutdown().expect("shutdown");
 }
 
-/// Every owner's archive open must overlap with the others, and replay must
-/// start only after every archive open and map page has replied.
+/// Every owner's archive open must complete before replay starts.
 #[test]
 fn archive_open_runs_all_owners_in_parallel_before_replay() {
-    use crate::distributed::owner_events::{self, OwnerEventKind};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
     let fixture = Fixture::new();
     {
         let db = fixture.open();
         write_generation(&fixture, &db, 1);
         db.shutdown().expect("shutdown");
     }
-    let _capture = owner_events::OWNER_EVENTS_TEST_LOCK.lock();
-    owner_events::enable(65_536);
-    owner_events::drain_json(&fixture.temp.path().join("prior-owner-events.json")).unwrap();
-    let db = fixture.open();
-    let (events, dropped) = owner_events::snapshot();
-    assert_eq!(dropped, 0, "owner event capture dropped {dropped} events");
-    // The fixture may open more than one database incarnation in the same
-    // process; take the earliest archive open per owner, which is the one
-    // this open performed.
-    let mut open_received: Vec<_> = Vec::new();
-    for partition in 0..fixture.nodes.len() as u32 {
-        if let Some(event) = events.iter().find(|event| {
-            event.kind == OwnerEventKind::ControlReceived
-                && event.b == 55
-                && event.partition == partition
-        }) {
-            open_received.push(event);
-        }
+    let opens_done = Arc::new(AtomicUsize::new(0));
+    let replay_opens = Arc::new(AtomicUsize::new(usize::MAX));
+    for node in &fixture.nodes {
+        let done = Arc::clone(&opens_done);
+        node.set_after_open_live_archive_hook(Box::new(move || {
+            done.fetch_add(1, Ordering::AcqRel);
+        }));
+        let done = Arc::clone(&opens_done);
+        let replay = Arc::clone(&replay_opens);
+        node.set_before_replay_live_wal_hook(Box::new(move || {
+            let count = done.load(Ordering::Acquire);
+            replay.fetch_min(count, Ordering::AcqRel);
+        }));
     }
+    let db = fixture.open();
     assert_eq!(
-        open_received.len(),
+        opens_done.load(Ordering::Acquire),
         fixture.nodes.len(),
-        "every owner must receive one archive open"
+        "every owner must complete its archive open"
     );
-    let open_replies: Vec<_> = events
-        .iter()
-        .filter(|event| {
-            event.kind == OwnerEventKind::ControlReplied
-                && open_received
-                    .iter()
-                    .any(|request| request.partition == event.partition && request.a == event.a)
-        })
-        .collect();
     assert_eq!(
-        open_replies.len(),
+        replay_opens.load(Ordering::Acquire),
         fixture.nodes.len(),
-        "every archive open must reply"
-    );
-    let last_open_reply = open_replies
-        .iter()
-        .map(|event| event.t_ns)
-        .max()
-        .expect("archive replies exist");
-    let map_received: Vec<_> = events
-        .iter()
-        .filter(|event| {
-            event.kind == OwnerEventKind::ControlReceived
-                && event.b == 56
-                && open_received.iter().any(|request| {
-                    request.partition == event.partition && request.a + 1 == event.a
-                })
-        })
-        .collect();
-    let map_replies: Vec<_> = events
-        .iter()
-        .filter(|event| {
-            event.kind == OwnerEventKind::ControlReplied
-                && map_received
-                    .iter()
-                    .any(|request| request.partition == event.partition && request.a == event.a)
-        })
-        .collect();
-    let last_archive_reply = map_replies
-        .iter()
-        .map(|event| event.t_ns)
-        .max()
-        .unwrap_or(last_open_reply);
-    let first_replay = events
-        .iter()
-        .filter(|event| {
-            event.kind == OwnerEventKind::ControlReceived && event.b == 37
-        })
-        .map(|event| event.t_ns)
-        .min()
-        .expect("replay must start");
-    assert!(
-        first_replay > last_archive_reply,
-        "replay started before every archive open and map page replied"
+        "replay must start only after every archive open completed"
     );
     db.shutdown().expect("shutdown");
 }

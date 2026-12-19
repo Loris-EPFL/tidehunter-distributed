@@ -3349,7 +3349,7 @@ fn consecutive_archive_opens_replace_previous_archive() {
                     .exists(),
                 "epoch {epoch}: previous archive subsystem must be unpublished before ArchiveReady"
             );
-            node.join_archive_revoker_for_test();
+            node.join_archive_revoker_for_test().unwrap();
             assert!(
                 !temp.path().join("configfs/subsystems").join(old).exists(),
                 "epoch {epoch}: previous archive subsystem must be removed after deferred teardown"
@@ -3376,6 +3376,7 @@ fn ack_archive_retirement_waits_for_deferred_archive_teardown() {
     let handle = std::thread::spawn(move || {
         entered_tx.send(()).unwrap();
         release_rx.recv().unwrap();
+        Ok(())
     });
     node.set_archive_revoker_for_test(handle);
     let (done_tx, done_rx) = std::sync::mpsc::sync_channel(1);
@@ -3425,6 +3426,376 @@ fn ack_archive_retirement_waits_for_deferred_archive_teardown() {
     );
     request.join().unwrap();
     live_fencing::shutdown(&node, 1);
+}
+
+fn staged_archive_nqns(node: &StorageNode) -> Vec<String> {
+    node.with_live_target(|target| target.owned_archive_subsystem_nqns().unwrap())
+}
+
+#[test]
+fn seal_stages_next_archive_shard_unpublished_and_open_reuses_it() {
+    use std::os::unix::fs::MetadataExt;
+    let temp = tempdir::TempDir::new("archive-stage-reuse").unwrap();
+    let (_, node) = live_fencing::open_live(temp.path(), DurabilityTier::Native);
+    let Response::LiveLeased(_) =
+        live_fencing::extent_exchange(&node, Request::LeaseLiveExtent { epoch: 1 })
+    else {
+        panic!("expected lease");
+    };
+    assert!(matches!(
+        live_fencing::extent_exchange(&node, Request::Seal { epoch: 1 }),
+        Response::Sealed
+    ));
+    node.join_archive_stager_for_test();
+    let staged = staged_archive_nqns(&node);
+    assert_eq!(staged.len(), 1, "seal must stage one archive shard");
+    let staged_nqn = staged[0].clone();
+    assert!(staged_nqn.contains("sub-arch-0000000000000002"));
+    assert!(
+        !temp
+            .path()
+            .join("configfs/ports/42/subsystems")
+            .join(&staged_nqn)
+            .exists(),
+        "staged shard must be unpublished"
+    );
+    let ns_dir = temp
+        .path()
+        .join("configfs/subsystems")
+        .join(&staged_nqn)
+        .join("namespaces/1");
+    let inode_before = fs::symlink_metadata(&ns_dir).unwrap().ino();
+    assert!(matches!(
+        live_fencing::extent_exchange(&node, Request::Fence { epoch: 2 }),
+        Response::Status(_)
+    ));
+    let geometry = crate::distributed::nvmeof::LiveQueueGeometry::default();
+    let Response::LiveArchiveReady(ready) = live_fencing::extent_exchange(
+        &node,
+        Request::OpenLiveArchive {
+            epoch: 2,
+            geometry,
+            archive_shards: 1,
+            write_geometry: geometry,
+        },
+    ) else {
+        panic!("expected archive ready");
+    };
+    assert_eq!(ready.archive_shards[0].nqn, staged_nqn);
+    assert!(
+        temp.path()
+            .join("configfs/ports/42/subsystems")
+            .join(&staged_nqn)
+            .exists(),
+        "published shard must be public"
+    );
+    let inode_after = fs::symlink_metadata(&ns_dir).unwrap().ino();
+    assert_eq!(
+        inode_before, inode_after,
+        "open must reuse the staged shard instead of rebuilding it"
+    );
+    live_fencing::shutdown(&node, 2);
+}
+
+#[test]
+fn staged_archive_epoch_mismatch_falls_back_to_full_build() {
+    let temp = tempdir::TempDir::new("archive-stage-epoch").unwrap();
+    let (_, node) = live_fencing::open_live(temp.path(), DurabilityTier::Native);
+    let Response::LiveLeased(_) =
+        live_fencing::extent_exchange(&node, Request::LeaseLiveExtent { epoch: 1 })
+    else {
+        panic!("expected lease");
+    };
+    assert!(matches!(
+        live_fencing::extent_exchange(&node, Request::Seal { epoch: 1 }),
+        Response::Sealed
+    ));
+    node.join_archive_stager_for_test();
+    let staged = staged_archive_nqns(&node);
+    assert_eq!(staged.len(), 1);
+    let staged_nqn = staged[0].clone();
+    assert!(matches!(
+        live_fencing::extent_exchange(&node, Request::Fence { epoch: 3 }),
+        Response::Status(_)
+    ));
+    let geometry = crate::distributed::nvmeof::LiveQueueGeometry::default();
+    let Response::LiveArchiveReady(ready) = live_fencing::extent_exchange(
+        &node,
+        Request::OpenLiveArchive {
+            epoch: 3,
+            geometry,
+            archive_shards: 1,
+            write_geometry: geometry,
+        },
+    ) else {
+        panic!("expected archive ready");
+    };
+    let archive_nqn = ready.archive_shards[0].nqn.clone();
+    assert!(archive_nqn.contains("sub-arch-0000000000000003"));
+    assert_ne!(archive_nqn, staged_nqn);
+    assert!(
+        temp.path()
+            .join("configfs/ports/42/subsystems")
+            .join(&archive_nqn)
+            .exists()
+    );
+    assert!(
+        !temp
+            .path()
+            .join("configfs/ports/42/subsystems")
+            .join(&staged_nqn)
+            .exists(),
+        "stale staged shard must be unpublished"
+    );
+    node.join_archive_revoker_for_test().unwrap();
+    assert!(
+        !temp
+            .path()
+            .join("configfs/subsystems")
+            .join(&staged_nqn)
+            .exists(),
+        "stale staged shard must be torn down"
+    );
+    live_fencing::shutdown(&node, 3);
+}
+
+#[test]
+fn staged_archive_set_mismatch_falls_back_to_full_build() {
+    let temp = tempdir::TempDir::new("archive-stage-set").unwrap();
+    let (_, node) = live_fencing::open_live(temp.path(), DurabilityTier::Native);
+    let Response::LiveLeased(_) =
+        live_fencing::extent_exchange(&node, Request::LeaseLiveExtent { epoch: 1 })
+    else {
+        panic!("expected lease");
+    };
+    assert!(matches!(
+        live_fencing::extent_exchange(&node, Request::Seal { epoch: 1 }),
+        Response::Sealed
+    ));
+    node.join_archive_stager_for_test();
+    let staged = staged_archive_nqns(&node);
+    assert_eq!(staged.len(), 1);
+    let staged_nqn = staged[0].clone();
+    let ns_root = temp
+        .path()
+        .join("configfs/subsystems")
+        .join(&staged_nqn)
+        .join("namespaces");
+    let mut entries: Vec<_> = fs::read_dir(&ns_root)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .collect();
+    entries.sort();
+    fs::remove_dir_all(entries.pop().unwrap()).unwrap();
+    assert!(matches!(
+        live_fencing::extent_exchange(&node, Request::Fence { epoch: 2 }),
+        Response::Status(_)
+    ));
+    let geometry = crate::distributed::nvmeof::LiveQueueGeometry::default();
+    let Response::LiveArchiveReady(ready) = live_fencing::extent_exchange(
+        &node,
+        Request::OpenLiveArchive {
+            epoch: 2,
+            geometry,
+            archive_shards: 1,
+            write_geometry: geometry,
+        },
+    ) else {
+        panic!("expected archive ready");
+    };
+    assert_eq!(ready.archive_shards[0].nqn, staged_nqn);
+    let ns_count = fs::read_dir(&ns_root).unwrap().count();
+    assert_eq!(
+        ns_count, ready.entry_count as usize,
+        "rebuilt shard must match the actual archive set"
+    );
+    live_fencing::shutdown(&node, 2);
+}
+
+#[test]
+fn staging_failure_does_not_quarantine_the_owner() {
+    let temp = tempdir::TempDir::new("archive-stage-failure").unwrap();
+    let (_, node) = live_fencing::open_live(temp.path(), DurabilityTier::Native);
+    let Response::LiveLeased(_) =
+        live_fencing::extent_exchange(&node, Request::LeaseLiveExtent { epoch: 1 })
+    else {
+        panic!("expected lease");
+    };
+    assert!(matches!(
+        live_fencing::extent_exchange(&node, Request::Seal { epoch: 1 }),
+        Response::Sealed
+    ));
+    node.join_archive_stager_for_test();
+    let staged = staged_archive_nqns(&node);
+    node.with_live_target(|target| target.revoke_archive_subsystems(&staged).unwrap());
+    node.with_live_target(|target| {
+        target.set_configfs_hook(Box::new(|_| {
+            Err(io::Error::other("injected staging failure"))
+        }));
+    });
+    assert!(
+        node.with_lifecycle(|inventory, slot| NodeInventory::stage_next_archive(
+            inventory, slot, 2
+        ))
+        .is_err(),
+        "the injected staging failure must reach the staging path"
+    );
+    node.with_live_target(|target| target.set_configfs_hook(Box::new(|_| Ok(()))));
+    assert!(matches!(
+        live_fencing::extent_exchange(&node, Request::Fence { epoch: 2 }),
+        Response::Status(_)
+    ));
+    let geometry = crate::distributed::nvmeof::LiveQueueGeometry::default();
+    let Response::LiveArchiveReady(ready) = live_fencing::extent_exchange(
+        &node,
+        Request::OpenLiveArchive {
+            epoch: 2,
+            geometry,
+            archive_shards: 1,
+            write_geometry: geometry,
+        },
+    ) else {
+        panic!("expected archive ready after a staging failure");
+    };
+    assert_eq!(ready.epoch, 2);
+    live_fencing::shutdown(&node, 2);
+}
+
+#[test]
+fn failed_deferred_teardown_refuses_retirement_and_retries() {
+    let temp = tempdir::TempDir::new("archive-retire-fail").unwrap();
+    let (_, node) = live_fencing::open_live(temp.path(), DurabilityTier::Native);
+    let old_nqn = "nqn.2026-01.local.tidehunter:db-33333333333333333333333333333333-p00000002-sub-arch-0000000000000002-s0000".to_string();
+    let handle = std::thread::spawn(move || {
+        Err((vec![old_nqn], TcpError::new("injected teardown failure")))
+    });
+    node.set_archive_revoker_for_test(handle);
+    let (completed, completions) = mpsc::sync_channel(1);
+    assert!(
+        command(
+            &node,
+            1,
+            Request::AckArchiveRetirement {
+                epoch: 1,
+                request_id: 1,
+                identities: Vec::new(),
+                map_revision: 1,
+            },
+            4096,
+            &completed,
+        )
+        .is_ok()
+    );
+    let completion = receive(&completions, 1);
+    let error = match completion.response {
+        Ok(_) => panic!("retirement must refuse while the deferred teardown fails"),
+        Err(error) => error,
+    };
+    assert!(
+        error.to_string().contains("injected teardown failure"),
+        "retirement must report the teardown cause: {error}"
+    );
+    // The failed NQN is retried on the next attempt; it does not exist, so the
+    // retry succeeds and the request reaches the normal archive-not-open path.
+    let (completed, completions) = mpsc::sync_channel(1);
+    assert!(
+        command(
+            &node,
+            2,
+            Request::AckArchiveRetirement {
+                epoch: 1,
+                request_id: 1,
+                identities: Vec::new(),
+                map_revision: 1,
+            },
+            4096,
+            &completed,
+        )
+        .is_ok()
+    );
+    let completion = receive(&completions, 2);
+    let error = match completion.response {
+        Ok(_) => panic!("no archive is open for epoch 1"),
+        Err(error) => error,
+    };
+    assert!(
+        error.to_string().contains("archive snapshot is not open"),
+        "the retry must reach the normal archive-not-open path: {error}"
+    );
+    live_fencing::shutdown(&node, 1);
+}
+
+#[test]
+fn back_to_back_archive_open_does_not_wait_for_earlier_teardown() {
+    let temp = tempdir::TempDir::new("archive-open-back-to-back").unwrap();
+    let (_, node) = live_fencing::open_live(temp.path(), DurabilityTier::Native);
+    let Response::LiveLeased(_) =
+        live_fencing::extent_exchange(&node, Request::LeaseLiveExtent { epoch: 1 })
+    else {
+        panic!("expected lease");
+    };
+    assert!(matches!(
+        live_fencing::extent_exchange(&node, Request::Seal { epoch: 1 }),
+        Response::Sealed
+    ));
+    node.join_archive_stager_for_test();
+    assert!(matches!(
+        live_fencing::extent_exchange(&node, Request::Fence { epoch: 2 }),
+        Response::Status(_)
+    ));
+    let geometry = crate::distributed::nvmeof::LiveQueueGeometry::default();
+    let Response::LiveArchiveReady(_) = live_fencing::extent_exchange(
+        &node,
+        Request::OpenLiveArchive {
+            epoch: 2,
+            geometry,
+            archive_shards: 1,
+            write_geometry: geometry,
+        },
+    ) else {
+        panic!("expected archive ready at epoch 2");
+    };
+    assert!(matches!(
+        live_fencing::extent_exchange(&node, Request::Seal { epoch: 2 }),
+        Response::Sealed
+    ));
+    node.join_archive_stager_for_test();
+    assert!(matches!(
+        live_fencing::extent_exchange(&node, Request::Fence { epoch: 3 }),
+        Response::Status(_)
+    ));
+    // Block an earlier revoker on a channel, then open epoch 3. The open must
+    // return ArchiveReady without joining the blocked worker.
+    let (entered_tx, entered_rx) = mpsc::sync_channel(1);
+    let (release_tx, release_rx) = mpsc::sync_channel(1);
+    let handle = std::thread::spawn(move || {
+        entered_tx.send(()).unwrap();
+        release_rx.recv().unwrap();
+        Ok(())
+    });
+    node.set_archive_revoker_for_test(handle);
+    let Response::LiveArchiveReady(ready) = live_fencing::extent_exchange(
+        &node,
+        Request::OpenLiveArchive {
+            epoch: 3,
+            geometry,
+            archive_shards: 1,
+            write_geometry: geometry,
+        },
+    ) else {
+        panic!("expected archive ready at epoch 3");
+    };
+    assert_eq!(ready.epoch, 3);
+    entered_rx
+        .recv_timeout(std::time::Duration::from_secs(10))
+        .expect("the earlier revoker started");
+    assert!(
+        !node.archive_revoker_taken_for_test(),
+        "the earlier revoker must still be queued while ArchiveReady returned"
+    );
+    release_tx.send(()).unwrap();
+    node.join_archive_revoker_for_test().unwrap();
+    live_fencing::shutdown(&node, 3);
 }
 
 #[test]

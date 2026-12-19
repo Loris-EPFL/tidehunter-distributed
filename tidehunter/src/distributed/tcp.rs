@@ -1368,7 +1368,9 @@ impl StorageNode {
             max_device_reads_per_status,
             transport: Arc::default(),
             live_control_gate: Mutex::new(()),
-            archive_revoker: Mutex::new(None),
+            archive_revoker: Mutex::new(Vec::new()),
+            failed_archive_revoke: Mutex::new(Vec::new()),
+            archive_stager: Mutex::new(Vec::new()),
             coordinator_lease: Arc::new(coordinator_lease::CoordinatorLeaseCell::new()),
             flush_barrier_expired: AtomicU64::new(0),
             control_slow_requests: AtomicU64::new(0),
@@ -1385,6 +1387,10 @@ impl StorageNode {
             before_open_live_exports: Mutex::new(None),
             #[cfg(test)]
             before_open_live_archive: Mutex::new(None),
+            #[cfg(test)]
+            after_open_live_archive: Mutex::new(None),
+            #[cfg(test)]
+            before_replay_live_wal: Mutex::new(None),
             #[cfg(test)]
             before_publish_live_leases: Mutex::new(None),
             #[cfg(test)]
@@ -1727,18 +1733,26 @@ impl StorageNode {
     /// exist (counters incremented) and before its token is published.
     /// Returns `(entered, resume)`.
     #[cfg(test)]
-    pub(crate) fn join_archive_revoker_for_test(&self) {
-        self.control_context.join_archive_revoker();
+    pub(crate) fn join_archive_revoker_for_test(&self) -> Result<(), TcpError> {
+        self.control_context.join_archive_revoker()
     }
 
     #[cfg(test)]
-    pub(crate) fn set_archive_revoker_for_test(&self, handle: std::thread::JoinHandle<()>) {
-        *self.control_context.archive_revoker.lock() = Some(handle);
+    pub(crate) fn join_archive_stager_for_test(&self) {
+        self.control_context.join_archive_stager();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_archive_revoker_for_test(
+        &self,
+        handle: control::ArchiveRevokerHandle,
+    ) {
+        self.control_context.archive_revoker.lock().push(handle);
     }
 
     #[cfg(test)]
     pub(crate) fn archive_revoker_taken_for_test(&self) -> bool {
-        self.control_context.archive_revoker.lock().is_none()
+        self.control_context.archive_revoker.lock().is_empty()
     }
 
     #[cfg(test)]
@@ -1747,6 +1761,16 @@ impl StorageNode {
         hook: Box<dyn FnOnce() + Send>,
     ) {
         *self.control_context.before_open_live_archive.lock() = Some(hook);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_after_open_live_archive_hook(&self, hook: Box<dyn FnOnce() + Send>) {
+        *self.control_context.after_open_live_archive.lock() = Some(hook);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_before_replay_live_wal_hook(&self, hook: Box<dyn FnOnce() + Send>) {
+        *self.control_context.before_replay_live_wal.lock() = Some(hook);
     }
 
     #[cfg(test)]

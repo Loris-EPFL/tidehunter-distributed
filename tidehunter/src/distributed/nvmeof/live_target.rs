@@ -943,6 +943,22 @@ impl LiveTargetManager {
         }
         result
     }
+    /// Export one archive shard for staging ahead of reopen. Unlike
+    /// `export_archive_shard`, an error does not quarantine the target:
+    /// staging is best-effort and the next open falls back to the full build.
+    pub fn export_archive_shard_staged(
+        &mut self,
+        nqn: &str,
+        items: &[(super::live_storage::WalExportName, LiveFileIdentity)],
+    ) -> io::Result<Vec<LiveTargetBinding>> {
+        if self.poisoned {
+            return Err(invalid("target manager is quarantined"));
+        }
+        if items.is_empty() || items.len() > super::live_storage::FILES_PER_SUBSYSTEM as usize {
+            return Err(invalid("archive shard namespace count is invalid"));
+        }
+        self.export_archive_shard_inner(nqn, items)
+    }
     fn export_archive_shard_inner(
         &mut self,
         nqn: &str,
@@ -1021,7 +1037,6 @@ impl LiveTargetManager {
                 self.fixture
             }
         };
-        let commission_started = Instant::now();
         if fixture_attribute {
             for binding in &bindings {
                 let ns = sub.join(format!("namespaces/{}", binding.nsid));
@@ -1036,25 +1051,10 @@ impl LiveTargetManager {
             self.stats.readonly_commission_successes =
                 self.stats.readonly_commission_successes.saturating_add(1);
         }
-        let commission_ns = commission_started
-            .elapsed()
-            .as_nanos()
-            .min(u128::from(u64::MAX)) as u64;
-        let sync_started = Instant::now();
         for file in &files {
             self.write_sealed(file)?;
         }
         self.sealed_directory.sync_all()?;
-        let sync_ns = sync_started
-            .elapsed()
-            .as_nanos()
-            .min(u128::from(u64::MAX)) as u64;
-        eprintln!(
-            "archive shard export: nqn={nqn} namespaces={} commission_ms={} sync_ms={}",
-            bindings.len(),
-            commission_ns / 1_000_000,
-            sync_ns / 1_000_000,
-        );
         for (binding, file) in bindings.iter().zip(files) {
             self.exports.push(Export {
                 binding: binding.clone(),
@@ -1478,6 +1478,10 @@ impl LiveTargetManager {
     pub fn unpublish_subsystems(&mut self, nqns: &[String]) -> io::Result<()> {
         if self.poisoned {
             return Err(invalid("target manager is quarantined"));
+        }
+        let prefix = format!("{}sub-arch-", self.scope);
+        if nqns.iter().any(|nqn| !nqn.starts_with(&prefix)) {
+            return Err(invalid("unpublish requires archive shard NQNs"));
         }
         for nqn in nqns {
             for port in [self.config.port_id, self.config.commissioning_port_id] {

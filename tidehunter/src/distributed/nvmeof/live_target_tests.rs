@@ -1952,6 +1952,70 @@ fn crash_at_every_configfs_step_of_deferred_archive_teardown_recovers() {
 }
 
 #[test]
+fn crash_at_every_configfs_step_of_archive_staging_recovers() {
+    let setup = |f: &Fixture| {
+        let manager = f.open().unwrap();
+        let second = f.extra_wal("wal-archive-1");
+        let items = archive_items_for_epoch(f, 2, &second);
+        (manager, items)
+    };
+    let steps = {
+        let f = Fixture::new();
+        let (mut manager, items) = setup(&f);
+        let count = Arc::new(AtomicUsize::new(0));
+        manager.set_configfs_hook(counting_hook(count.clone()));
+        manager
+            .export_archive_shard_staged(&items[0].0.nqn, &items)
+            .unwrap();
+        manager
+            .unpublish_subsystems(std::slice::from_ref(&items[0].0.nqn))
+            .unwrap();
+        count.load(AtomicOrdering::Relaxed)
+    };
+    assert!(steps > 0, "staging mutated no configfs object");
+    for step in 0..steps {
+        let f = Fixture::new();
+        let (mut manager, items) = setup(&f);
+        manager.set_configfs_hook(fail_at(step));
+        let result = manager
+            .export_archive_shard_staged(&items[0].0.nqn, &items)
+            .and_then(|_| {
+                manager.unpublish_subsystems(std::slice::from_ref(&items[0].0.nqn))
+            });
+        assert!(result.is_err(), "step {step} did not reach the injected crash");
+        assert!(
+            !manager.poisoned,
+            "step {step}: a staging failure must not quarantine the target"
+        );
+        drop(manager);
+        let mut reopened = reopen_after_drop(&f, None).unwrap();
+        assert!(
+            owned_subsystems(&f).is_empty(),
+            "step {step}: partial staged shard remained after recovery"
+        );
+        reopened.set_configfs_hook(Box::new(|_| Ok(())));
+        reopened
+            .export_archive_shard_staged(&items[0].0.nqn, &items)
+            .unwrap();
+        reopened
+            .unpublish_subsystems(std::slice::from_ref(&items[0].0.nqn))
+            .unwrap();
+        assert!(
+            f.configfs.join("subsystems").join(&items[0].0.nqn).exists(),
+            "step {step}: staged shard must exist after recovery"
+        );
+        assert!(
+            !f.configfs
+                .join("ports/42/subsystems")
+                .join(&items[0].0.nqn)
+                .exists(),
+            "step {step}: staged shard must be unpublished"
+        );
+        reopened.shutdown().unwrap();
+    }
+}
+
+#[test]
 fn archive_shard_commissions_readonly_and_reads_back() {
     let f = Fixture::new();
     let mut manager = f.open().unwrap();
