@@ -144,16 +144,7 @@ fn retirement_waker_wakes_on_pin_detach_and_drains() {
     let mut lane = lane(4);
     let pins = Arc::new(OwnerPins::new(1, None).unwrap());
     pins.push_fixture_pin([0; 16]);
-    let (_, lease) = ready(pins.resolve(
-        &mut lane.client,
-        1,
-        2,
-        1,
-        0,
-        lane.a,
-        Some(0),
-        deadline(),
-    ));
+    let (_, lease) = ready(pins.resolve(&mut lane.client, 1, 2, 1, 0, lane.a, Some(0), deadline()));
     let fd = pins
         .retirement_wake_fd()
         .expect("the owner pin set has a retirement waiter eventfd");

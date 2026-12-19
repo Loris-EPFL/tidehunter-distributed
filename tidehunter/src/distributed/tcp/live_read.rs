@@ -2121,16 +2121,8 @@ impl LiveReadCache {
             let file = position.offset / self.wal_file_bytes;
             let generation = position.segment_generation;
             let key = match self.archive_lookup.get(&(generation, file)) {
-                Some(&shard) => (
-                    ARCHIVE_GENERATION,
-                    position.partition,
-                    u64::from(shard),
-                ),
-                None => (
-                    generation,
-                    position.partition,
-                    file / FILES_PER_SUBSYSTEM,
-                ),
+                Some(&shard) => (ARCHIVE_GENERATION, position.partition, u64::from(shard)),
+                None => (generation, position.partition, file / FILES_PER_SUBSYSTEM),
             };
             if let Some(&index) = self.grant_lookup.get(&key)
                 && let Some(grant) = self.grants.get(index)
