@@ -148,11 +148,13 @@ impl VersionPosition {
     }
 
     /// The logical batch epoch (fencing generation).
+    #[cfg(any(test, feature = "test-utils"))]
     pub fn epoch(&self) -> u32 {
         self.epoch
     }
 
     /// The logical batch sequence.
+    #[cfg(any(test, feature = "test-utils"))]
     pub fn sequence(&self) -> u64 {
         self.sequence
     }
@@ -209,6 +211,7 @@ impl VersionPosition {
     }
 
     /// Resolves the location ID to the full owner address. One array load.
+    #[cfg(any(test, feature = "test-utils"))]
     pub fn resolve_address(
         &self,
         locations: &LocationTable,
