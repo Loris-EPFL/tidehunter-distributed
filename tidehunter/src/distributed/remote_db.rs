@@ -2256,16 +2256,24 @@ impl RemoteDatabase {
         // Open the archive snapshot before recovery replay: replay reads sealed
         // generations through the archive controllers, never per-generation
         // ones. The owner builds the archive from owner-local state at
-        // `OpenLiveArchive`, independent of coordinator replay.
-        for (client, plan) in clients.iter_mut().zip(&archive_plans) {
+        // `OpenLiveArchive`, independent of coordinator replay. Every owner
+        // opens concurrently, bounded by the endpoint parallelism, and the
+        // join completes before replay starts.
+        let mut archive_targets: Vec<(&mut Client, super::tcp::live_archive::ArchiveOpenPlan)> =
+            clients
+                .iter_mut()
+                .zip(&archive_plans)
+                .map(|(client, plan)| (client, *plan))
+                .collect();
+        endpoint_map(&mut archive_targets, |_, (client, plan)| {
             if !client.live_nvme_configured() {
-                continue;
+                return Ok(());
             }
             client.set_archive_plan(*plan);
             client
                 .open_live_archive(epoch)
-                .map_err(pending_read::transport_error)?;
-        }
+                .map_err(pending_read::transport_error)
+        })?;
         // Recovery is permitted only AFTER every registered node was fenced.
         // Unavailable RF1 nodes stop recovery; max observed sequence is not a
         // substitute for complete inventory or evidence of absent records.

@@ -11,6 +11,7 @@ use super::super::durability::DurabilityTier;
 use super::super::durability::frontier::{Frontier, Syncer, flush_all};
 use super::super::storage::LogDurableProgress;
 use super::archive_retirement_wait;
+use super::inventory::InventoryAccess;
 use super::durable_progress::{self, HubSender, PollIdentity, Wake};
 use super::reactor::reply::request_kind_name;
 use super::*;
@@ -128,6 +129,9 @@ pub(super) struct ControlContext {
     /// against exclusive controls; it does not take this gate. Terminal
     /// publication only `try_lock`s it and defers while it is held.
     pub(super) live_control_gate: Mutex<()>,
+    /// Deferred teardown of superseded archive shards. The worker takes the
+    /// lifecycle gate then the inventory, matching the control lock order.
+    pub(super) archive_revoker: Mutex<Option<JoinHandle<()>>>,
     /// The coordinator lease of the current authority epoch. A leaf lock: the
     /// reactor renews it and the lapse watchdog takes it, never with I/O.
     pub(super) coordinator_lease: Arc<coordinator_lease::CoordinatorLeaseCell>,
@@ -161,6 +165,9 @@ pub(super) struct ControlContext {
     /// Test hook: parks an admitted `OpenLiveExports` inside its handler.
     #[cfg(test)]
     pub(super) before_open_live_exports: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    /// Test hook: parks an admitted `OpenLiveArchive` inside its handler.
+    #[cfg(test)]
+    pub(super) before_open_live_archive: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     /// Test hook: parks a `ResolveLiveRecords` after its file leases exist
     /// (counters incremented) and before the token is published.
     #[cfg(test)]
@@ -967,6 +974,7 @@ impl Drop for ControlOwner {
                 self.shared.context.poison_readers();
             }
         }
+        self.shared.context.join_archive_revoker();
         {
             let slots = std::mem::take(&mut *self.shared.preparers.lock());
             for slot in slots {
@@ -1860,6 +1868,43 @@ pub(super) fn deliver(
 }
 
 impl ControlContext {
+    /// Spawn the deferred teardown of superseded archive shards. Joins any
+    /// previous worker first so at most one teardown runs at a time.
+    fn spawn_archive_revoke(&self, pending: Vec<String>) {
+        let mut slot = self.archive_revoker.lock();
+        if let Some(previous) = slot.take() {
+            let _ = previous.join();
+        }
+        let inventory = self.inventory.clone();
+        let lifecycle = self.lifecycle.clone();
+        match thread::Builder::new()
+            .name("archive-revoker".into())
+            .spawn(move || {
+                let mut lifecycle = lifecycle.lock();
+                let mut inventory = inventory.lock();
+                let Some(target) = lifecycle.as_mut() else {
+                    return;
+                };
+                if let Err(error) =
+                    inventory.released(|| target.revoke_archive_subsystems(&pending))
+                {
+                    eprintln!("archive revoke failed: {error}");
+                }
+            }) {
+            Ok(handle) => *slot = Some(handle),
+            Err(error) => eprintln!("archive revoker spawn failed: {error}"),
+        }
+    }
+
+    /// Wait for any deferred archive teardown before a retirement step that
+    /// can free a sealed file still exported by an old archive shard.
+    pub(super) fn join_archive_revoker(&self) {
+        let handle = self.archive_revoker.lock().take();
+        if let Some(handle) = handle {
+            let _ = handle.join();
+        }
+    }
+
     /// Test-only: install or clear the live-extent control pause.
     #[cfg(test)]
     pub(super) fn set_adopt_pause_for_test(&self, pause: Option<AdoptPause>) {
@@ -2458,17 +2503,31 @@ impl ControlContext {
                 archive_shards,
                 write_geometry,
             } => {
-                let _gate = self.live_control_gate.lock();
-                let mut lifecycle = self.lifecycle.lock();
-                let mut inventory = self.inventory.lock();
-                let ready = NodeInventory::open_live_archive(
-                    &mut inventory,
-                    &mut lifecycle,
-                    epoch,
-                    geometry,
-                    archive_shards,
-                    write_geometry,
-                )?;
+                #[cfg(test)]
+                {
+                    let before_archive = self.before_open_live_archive.lock().take();
+                    if let Some(before_archive) = before_archive {
+                        before_archive();
+                    }
+                }
+                let (ready, pending) = {
+                    let _gate = self.live_control_gate.lock();
+                    let mut lifecycle = self.lifecycle.lock();
+                    let mut inventory = self.inventory.lock();
+                    let ready = NodeInventory::open_live_archive(
+                        &mut inventory,
+                        &mut lifecycle,
+                        epoch,
+                        geometry,
+                        archive_shards,
+                        write_geometry,
+                    )?;
+                    let pending = std::mem::take(&mut inventory.pending_archive_revoke);
+                    (ready, pending)
+                };
+                if !pending.is_empty() {
+                    self.spawn_archive_revoke(pending);
+                }
                 Ok(Response::LiveArchiveReady(ready))
             }
             Request::LiveArchiveMapPage {
@@ -2493,6 +2552,7 @@ impl ControlContext {
                 victims,
                 proofs,
             } => {
+                self.join_archive_revoker();
                 let _gate = self.live_control_gate.lock();
                 let _lifecycle = self.lifecycle.lock();
                 let mut inventory = self.inventory.lock();
@@ -2529,6 +2589,7 @@ impl ControlContext {
                 identities,
                 map_revision,
             } => {
+                self.join_archive_revoker();
                 let _gate = self.live_control_gate.lock();
                 let mut lifecycle = self.lifecycle.lock();
                 let mut inventory = self.inventory.lock();

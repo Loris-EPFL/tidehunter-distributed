@@ -3342,8 +3342,17 @@ fn consecutive_archive_opens_replace_previous_archive() {
         assert!(archive_nqn.contains("sub-arch-"));
         if let Some(old) = &previous_archive {
             assert!(
+                !temp
+                    .path()
+                    .join("configfs/ports/42/subsystems")
+                    .join(old)
+                    .exists(),
+                "epoch {epoch}: previous archive subsystem must be unpublished before ArchiveReady"
+            );
+            node.join_archive_revoker_for_test();
+            assert!(
                 !temp.path().join("configfs/subsystems").join(old).exists(),
-                "epoch {epoch}: previous archive subsystem must be removed"
+                "epoch {epoch}: previous archive subsystem must be removed after deferred teardown"
             );
         }
         assert!(
@@ -3356,6 +3365,66 @@ fn consecutive_archive_opens_replace_previous_archive() {
         previous_archive = Some(archive_nqn);
     }
     live_fencing::shutdown(&node, 4);
+}
+
+#[test]
+fn ack_archive_retirement_waits_for_deferred_archive_teardown() {
+    let temp = tempdir::TempDir::new("archive-retire-wait").unwrap();
+    let (_, node) = live_fencing::open_live(temp.path(), DurabilityTier::Native);
+    let (entered_tx, entered_rx) = std::sync::mpsc::sync_channel(1);
+    let (release_tx, release_rx) = std::sync::mpsc::sync_channel(1);
+    let handle = std::thread::spawn(move || {
+        entered_tx.send(()).unwrap();
+        release_rx.recv().unwrap();
+    });
+    node.set_archive_revoker_for_test(handle);
+    let (done_tx, done_rx) = std::sync::mpsc::sync_channel(1);
+    let request_node = node.clone();
+    let request = std::thread::spawn(move || {
+        let (completed, completions) = mpsc::sync_channel(1);
+        assert!(
+            command(
+                &request_node,
+                1,
+                Request::AckArchiveRetirement {
+                    epoch: 1,
+                    request_id: 1,
+                    identities: Vec::new(),
+                    map_revision: 1,
+                },
+                4096,
+                &completed,
+            )
+            .is_ok()
+        );
+        let completion = receive(&completions, 1);
+        done_tx.send(completion.response).unwrap();
+    });
+    entered_rx
+        .recv_timeout(std::time::Duration::from_secs(10))
+        .expect("archive revoker started");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while !node.archive_revoker_taken_for_test() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "AckArchiveRetirement did not take the archive revoker handle"
+        );
+        std::thread::yield_now();
+    }
+    assert!(
+        done_rx.try_recv().is_err(),
+        "AckArchiveRetirement completed before the deferred teardown finished"
+    );
+    release_tx.send(()).unwrap();
+    let response = done_rx
+        .recv_timeout(std::time::Duration::from_secs(10))
+        .expect("AckArchiveRetirement completed after the deferred teardown");
+    assert!(
+        response.is_err(),
+        "AckArchiveRetirement without an open archive must return an error"
+    );
+    request.join().unwrap();
+    live_fencing::shutdown(&node, 1);
 }
 
 #[test]

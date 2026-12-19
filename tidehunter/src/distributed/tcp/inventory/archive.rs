@@ -158,6 +158,7 @@ impl NodeInventory {
         {
             return Ok(existing.ready());
         }
+        let open_started = Instant::now();
         let mut target_slot = live_target(inventory, slot)?;
         let target = target_slot
             .as_mut()
@@ -195,6 +196,8 @@ impl NodeInventory {
                 TcpError::with_kind(io::ErrorKind::OutOfMemory, error.to_string())
             })?;
         inventory.write_geometry = Some(write_geometry);
+        let scan_ns = open_started.elapsed().as_nanos().min(u128::from(u64::MAX)) as u64;
+        let export_started = Instant::now();
         let database = inventory.config.partition.inventory.database;
         let partition = inventory.config.partition.partition;
         let mut shards = Vec::new();
@@ -256,24 +259,48 @@ impl NodeInventory {
                 state: ArchiveShardState::Active,
             });
         }
+        let export_ns = export_started.elapsed().as_nanos().min(u128::from(u64::MAX)) as u64;
+        let publish_started = Instant::now();
         // All shards are staged privately and verified before any is public.
         for shard in &shards {
             inventory
                 .released(|| target.publish_archive_shard(&shard.nqn))
                 .map_err(TcpError::component)?;
         }
+        let publish_ns = publish_started.elapsed().as_nanos().min(u128::from(u64::MAX)) as u64;
+        let revoke_started = Instant::now();
         // The archive is built and verified before any old subsystem is
         // disabled. Keep the active epoch's current subsystem and the new
-        // archive; everything else is an old incarnation and is disabled now.
+        // archive. Old archive shards are read-only and superseded by the new
+        // archive: keep them through the synchronous sweep, unpublish them so
+        // no new controller can attach, and defer their namespace teardown
+        // until after the new archive serves. The old writable subsystem is
+        // revoked synchronously, so fencing holds before ArchiveReady.
         let mut keep_nqns: Vec<String> = shards.iter().map(|shard| shard.nqn.clone()).collect();
         for ((binding_epoch, _), (_, binding, _)) in &inventory.live_bindings {
             if *binding_epoch == epoch && !keep_nqns.iter().any(|nqn| nqn == &binding.nqn) {
                 keep_nqns.push(binding.nqn.clone());
             }
         }
+        let old_archive_nqns: Vec<String> = inventory
+            .released(|| target.owned_archive_subsystem_nqns())
+            .map_err(TcpError::component)?
+            .into_iter()
+            .filter(|nqn| !keep_nqns.iter().any(|keep| keep == nqn))
+            .collect();
+        let mut sweep_keep = keep_nqns.clone();
+        sweep_keep.extend(old_archive_nqns.iter().cloned());
         inventory
-            .released(|| target.revoke_except_subsystems(&keep_nqns))
+            .released(|| target.revoke_except_subsystems(&sweep_keep))
             .map_err(TcpError::component)?;
+        if !old_archive_nqns.is_empty() {
+            inventory
+                .released(|| target.unpublish_subsystems(&old_archive_nqns))
+                .map_err(TcpError::component)?;
+            inventory.pending_archive_revoke = old_archive_nqns;
+        }
+        let revoke_ns = revoke_started.elapsed().as_nanos().min(u128::from(u64::MAX)) as u64;
+        let bind_started = Instant::now();
         inventory
             .live_bindings
             .retain(|(binding_epoch, _), _| *binding_epoch >= epoch);
@@ -286,6 +313,7 @@ impl NodeInventory {
                 .live_bindings
                 .insert(key, (segment, binding, false));
         }
+        let shard_count = shards.len();
         let state = LiveArchiveState {
             epoch,
             map_revision: 1,
@@ -295,6 +323,19 @@ impl NodeInventory {
             retired: BTreeMap::new(),
             pending: BTreeMap::new(),
         };
+        let bind_ns = bind_started.elapsed().as_nanos().min(u128::from(u64::MAX)) as u64;
+        let total_ns = open_started.elapsed().as_nanos().min(u128::from(u64::MAX)) as u64;
+        eprintln!(
+            "archive open: epoch={epoch} files={} shards={} scan_ms={} export_ms={} publish_ms={} revoke_ms={} bind_ms={} total_ms={}",
+            segments.len(),
+            shard_count,
+            scan_ns / 1_000_000,
+            export_ns / 1_000_000,
+            publish_ns / 1_000_000,
+            revoke_ns / 1_000_000,
+            bind_ns / 1_000_000,
+            total_ns / 1_000_000,
+        );
         let ready = state.ready();
         inventory.live_archive = Some(state);
         Ok(ready)
