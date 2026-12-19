@@ -2,7 +2,7 @@ use super::*;
 use crate::distributed::codec::CompleteBatch;
 use crate::distributed::nvmeof::live_namespace::LiveNamespace;
 use crate::distributed::test_bounds::PROGRESS_CAP;
-use crate::distributed::types::{BatchVersion, PhysicalValueAddress};
+use crate::distributed::types::PhysicalValueAddress;
 use std::io::{Seek, SeekFrom, Write};
 use std::os::unix::fs::FileExt;
 
