@@ -49,6 +49,15 @@ fn open_fixture() -> (tempdir::TempDir, Arc<DistributedTidehunter>, Registry) {
 }
 
 #[test]
+fn default_config_spawns_no_memory_reporter() {
+    let (_directory, storage, _registry) = open_fixture();
+    assert!(
+        storage._memory_reporter.is_none(),
+        "the default config must not spawn a memory-gauge reporter thread"
+    );
+}
+
+#[test]
 fn memory_gauge_reporter_publishes_index_gauges_after_one_interval() {
     let directory = tempdir::TempDir::new("paper-distributed-memory").expect("temp directory");
     let registry = Registry::new();

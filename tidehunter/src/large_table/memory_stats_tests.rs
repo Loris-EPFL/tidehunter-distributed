@@ -521,7 +521,9 @@ fn memory_stats_reads_value_cache_bytes_with_metrics_disabled() {
 #[test]
 fn memory_stats_enabled_reports_and_gates_the_walk() {
     let shape = shape(None);
-    let (table, _) = table_with_writes(&shape, &[(1, 10)]);
+    let mut config = Config::small();
+    config.memory_gauge_interval_secs = 30;
+    let (table, _) = table_with_writes_config_metrics(&shape, &[(1, 10)], config, Metrics::new());
     let stats = table
         .report_memory_stats_if_due()
         .expect("enabled metrics must run the memory walk");

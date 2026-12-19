@@ -619,7 +619,7 @@ pub struct StressArgs {
     snapshot_written_bytes: Option<u64>,
     #[arg(
         long,
-        help = "Seconds between cold memory-gauge walks; 0 disables the walk while keeping the other metrics. The native engine and the distributed coordinator read this same db_parameters field."
+        help = "Seconds between cold memory-gauge walks; default 0 (off), a positive value enables the walk while keeping the other metrics. The native engine and the distributed coordinator read this same db_parameters field."
     )]
     memory_gauge_interval_secs: Option<u64>,
     #[arg(

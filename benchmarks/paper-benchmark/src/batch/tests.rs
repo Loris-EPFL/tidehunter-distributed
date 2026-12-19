@@ -30,8 +30,16 @@ fn memory_gauge_interval_flag_reaches_db_parameters() {
     let args = StressArgs::try_parse_from(["paper-benchmark"]).expect("parse defaults");
     let config = override_default_args(args, StressTestConfigs::default());
     assert_eq!(
+        config.db_parameters.memory_gauge_interval_secs, 0,
+        "an omitted flag keeps the 0 s default (walk off)"
+    );
+    let args =
+        StressArgs::try_parse_from(["paper-benchmark", "--memory-gauge-interval-secs", "30"])
+            .expect("parse the memory gauge interval flag");
+    let config = override_default_args(args, StressTestConfigs::default());
+    assert_eq!(
         config.db_parameters.memory_gauge_interval_secs, 30,
-        "an omitted flag keeps the 30 s default"
+        "an explicit interval enables the memory-gauge walk"
     );
     let args = StressArgs::try_parse_from(["paper-benchmark", "--memory-gauge-interval-secs", "0"])
         .expect("parse the memory gauge interval flag");

@@ -33,6 +33,15 @@ fn open_fixture() -> (tempdir::TempDir, Arc<TidehunterStorage>) {
 }
 
 #[test]
+fn default_config_spawns_no_memory_reporter() {
+    let (_directory, storage) = open_fixture();
+    assert!(
+        storage._memory_reporter.is_none(),
+        "the default config must not spawn a memory-gauge reporter thread"
+    );
+}
+
+#[test]
 fn batch_write_and_multi_key_read_round_trip() {
     let (_directory, storage) = open_fixture();
     let items: Vec<(Bytes, Bytes)> = (1..=3u8)

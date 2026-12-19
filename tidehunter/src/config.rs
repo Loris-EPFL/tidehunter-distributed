@@ -79,7 +79,8 @@ pub struct Config {
     #[serde(default = "default_metrics_enabled")]
     pub metrics_enabled: bool,
     /// Seconds between cold memory-gauge walks. 0 disables the walk (and its
-    /// memory-gauge emission) without disabling the other metrics; default 30 s.
+    /// memory-gauge emission) without disabling the other metrics; default 0
+    /// (off). Set a positive interval to opt in to the walk.
     #[serde(default = "default_memory_gauge_interval_secs")]
     pub memory_gauge_interval_secs: u64,
     /// Number of threads in the batch commit pool(0 = disabled).
@@ -174,7 +175,7 @@ fn default_metrics_enabled() -> bool {
 }
 
 fn default_memory_gauge_interval_secs() -> u64 {
-    30
+    0
 }
 
 fn default_num_pending_promotion_threads() -> usize {

@@ -26,7 +26,7 @@ fn defaults_are_suis_production_values() {
     assert!(!config.direct_io);
     assert!(!config.sync_flush);
     assert!(config.metrics_enabled);
-    assert_eq!(config.memory_gauge_interval_secs, 30);
+    assert_eq!(config.memory_gauge_interval_secs, 0);
     assert!(!config.batch_compression_requested());
 }
 
@@ -107,8 +107,8 @@ fn an_empty_section_uses_the_defaults() {
     assert_eq!(decoded.frag_size, defaults.frag_size);
     assert_eq!(decoded.max_dirty_keys, defaults.max_dirty_keys);
     assert_eq!(
-        decoded.memory_gauge_interval_secs, 30,
-        "a missing memory gauge interval uses the 30 s default"
+        decoded.memory_gauge_interval_secs, 0,
+        "a missing memory gauge interval uses the 0 s default"
     );
 }
 
