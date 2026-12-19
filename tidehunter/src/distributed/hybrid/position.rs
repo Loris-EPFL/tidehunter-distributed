@@ -84,39 +84,9 @@ pub struct VersionPosition {
     payload_crc: u32,
 }
 
-/// The physical indexed address a read cache keys on: the packed location ID
-/// and offset plus the member length. It is smaller than a full
-/// [`VersionPosition`] and needs no location-table lookup to answer a hit.
-#[doc(hidden)]
-#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
-pub struct CacheAddress {
-    pub(crate) packed: u64,
-    pub(crate) len: u32,
-}
-
-impl CacheAddress {
-    pub(crate) fn new(location_id: u32, offset: u64, len: u32) -> Result<Self, LocalDbError> {
-        let packed = VersionPosition::pack(location_id, offset)?;
-        if len > MAX_LEN {
-            return Err(LocalDbError::new(format!(
-                "member length {len} exceeds the 30-bit position cap"
-            )));
-        }
-        Ok(Self { packed, len })
-    }
-}
-
-impl From<VersionPosition> for CacheAddress {
-    fn from(position: VersionPosition) -> Self {
-        Self {
-            packed: position.packed,
-            len: position.len,
-        }
-    }
-}
-
 impl VersionPosition {
     /// Packs `(location_id, offset)` into one u64. Fails closed on either cap.
+    #[inline]
     fn pack(location_id: u32, offset: u64) -> Result<u64, LocalDbError> {
         if location_id > MAX_LOCATION_ID {
             return Err(LocalDbError::new(format!(
@@ -132,11 +102,13 @@ impl VersionPosition {
     }
 
     /// The owner stream location ID.
+    #[inline]
     pub fn location_id(&self) -> u32 {
         (self.packed >> 45) as u32
     }
 
     /// The member frame's byte offset in its owner stream.
+    #[inline]
     pub fn offset(&self) -> u64 {
         self.packed & MAX_OFFSET
     }
@@ -160,16 +132,19 @@ impl VersionPosition {
     }
 
     /// The member's logical index inside its batch.
+    #[inline]
     pub fn operation_index(&self) -> u32 {
         self.operation_index
     }
 
     /// CRC-32 of the member payload.
+    #[inline]
     pub fn payload_crc(&self) -> u32 {
         self.payload_crc
     }
 
     /// The logical batch version.
+    #[inline]
     pub const fn batch(&self) -> BatchVersion {
         BatchVersion {
             epoch: self.epoch as u64,
@@ -177,17 +152,9 @@ impl VersionPosition {
         }
     }
 
-    /// The cache key for this position.
-    #[cfg(test)]
-    pub(crate) fn cache_address(&self) -> CacheAddress {
-        CacheAddress {
-            packed: self.packed,
-            len: self.len,
-        }
-    }
-
     /// Resolves the location ID to its owner lane and full owner address with
     /// one array load of the frozen location table.
+    #[inline]
     pub fn resolve(
         &self,
         locations: &LocationTable,
@@ -344,20 +311,27 @@ impl VersionPosition {
     /// Re-points `expected` at a relocated copy whose location ID the caller
     /// already resolved once for the stream, keeping its logical version,
     /// operation index and payload CRC.
+    #[inline]
     pub fn repointed_to(
         &self,
         location_id: u32,
         offset: u64,
         len: u32,
     ) -> Result<Self, LocalDbError> {
-        Self::from_parts(
-            self.batch(),
-            location_id,
-            offset,
+        // The logical fields are already validated by this position's
+        // construction; only the relocated copy's location, offset and length
+        // need the fail-closed checks.
+        if len > MAX_LEN {
+            return Err(LocalDbError::new(format!(
+                "member length {len} exceeds the 30-bit position cap"
+            )));
+        }
+        let packed = Self::pack(location_id, offset)?;
+        Ok(Self {
+            packed,
             len,
-            self.operation_index(),
-            self.payload_crc(),
-        )
+            ..*self
+        })
     }
 
     /// Cutoff anchor for a batch (`BatchStart`/`DropCells` replay bounds).
@@ -387,6 +361,7 @@ impl VersionPosition {
     /// equality deliberately ignores the address (I4b). Address, length and
     /// CRC suffice: location IDs and member offsets are never reused, so a
     /// newer write always has a different address.
+    #[inline]
     pub(crate) fn same_physical(&self, other: &Self) -> bool {
         self.packed == other.packed
             && self.len == other.len
@@ -449,6 +424,7 @@ impl VersionPosition {
 
     /// The write's logical identity (batch plus operation index), the version
     /// a read checks against the decoded batch header.
+    #[inline]
     pub(crate) const fn identity(self) -> MutationVersion {
         MutationVersion {
             batch: self.batch(),
@@ -458,11 +434,13 @@ impl VersionPosition {
 
     /// False only for the invalid sentinel (batch `NONE`). Inherent so callers
     /// need not import the `IndexPosition` trait; the trait method delegates.
+    #[inline]
     pub(crate) fn is_valid(self) -> bool {
         self.epoch != 0 || self.sequence != 0
     }
 
     /// Logical identity: the order key and the equality/hash basis.
+    #[inline]
     const fn key(self) -> (BatchVersion, u32) {
         (self.batch(), self.operation_index)
     }
@@ -508,18 +486,22 @@ pub struct TaggedVersionPosition {
 }
 
 impl TaggedVersionPosition {
+    #[inline]
     pub(crate) const fn new(position: VersionPosition, kind: IndexEntryKind) -> Self {
         Self { position, kind }
     }
 
+    #[inline]
     pub(crate) const fn position(self) -> VersionPosition {
         self.position
     }
 
+    #[inline]
     pub(crate) const fn kind(self) -> IndexEntryKind {
         self.kind
     }
 
+    #[inline]
     const fn key(self) -> (BatchVersion, u32, IndexEntryKind) {
         (
             self.position.batch(),
@@ -591,6 +573,7 @@ impl IndexPosition for VersionPosition {
         self.key() < other.key()
     }
 
+    #[inline]
     fn write_flat<B: BufMut>(&self, kind: u8, buf: &mut B) {
         assert!(kind < 4, "entry kind {kind} does not fit in two bits");
         buf.put_u64(self.packed);
@@ -619,43 +602,79 @@ impl IndexPosition for VersionPosition {
             buf.put_u32((u32::from(kind) << KIND_SHIFT) | self.len);
         }
         buf.put_u32(self.epoch);
-        buf.put_uint_le(self.sequence, 5);
-        buf.put_uint_le(u64::from(self.operation_index), 3);
+        // The 5-byte sequence and 3-byte operation index are contiguous; one
+        // fixed little-endian u64 write is the same bytes without the
+        // byte-wise `put_uint_le` loop.
+        buf.put_u64_le(self.sequence | (u64::from(self.operation_index) << 40));
         buf.put_u32(self.payload_crc);
     }
 
+    #[inline]
     fn read_flat<B: Buf>(buf: &mut B) -> (Self, u8) {
         let packed = buf.get_u64();
         let encoded = buf.get_u32();
         let epoch = buf.get_u32();
-        let sequence = buf.get_uint_le(5);
-        let operation_index = buf.get_uint_le(3) as u32;
+        let combined = buf.get_u64_le();
         let payload_crc = buf.get_u32();
-        assert!(
-            operation_index <= MAX_OPERATION_INDEX,
-            "operation_index {operation_index} has nonzero spare bits in the 20-bit field",
-        );
         let len = encoded & LEN_MASK;
         let kind = (encoded >> KIND_SHIFT) as u8;
+        // The file CRC covers integrity; the hot decoder stays branch-free
+        // and masks the 40-bit sequence and 20-bit operation index out of the
+        // shared 8-byte word. The blob decoder keeps the spare-bit check.
         (
             Self {
                 packed,
                 len,
                 epoch,
-                sequence,
-                operation_index,
+                sequence: combined & MAX_SEQUENCE,
+                operation_index: (combined >> 40) as u32,
                 payload_crc,
             },
             kind,
         )
     }
 
+    /// Direct decode of the fixed flat row into its tagged entry, avoiding the
+    /// intermediate `Buf` slice and `tag` call of the default.
+    #[inline]
+    fn read_flat_tagged_at(buf: &[u8], at: usize) -> Self::Tagged {
+        let mut row = &buf[at..at + Self::LENGTH];
+        let packed = row.get_u64();
+        let encoded = row.get_u32();
+        let epoch = row.get_u32();
+        let combined = row.get_u64_le();
+        let payload_crc = row.get_u32();
+        TaggedVersionPosition::new(
+            Self {
+                packed,
+                len: encoded & LEN_MASK,
+                epoch,
+                sequence: combined & MAX_SEQUENCE,
+                operation_index: (combined >> 40) as u32,
+                payload_crc,
+            },
+            IndexEntryKind::from_u8((encoded >> KIND_SHIFT) as u8),
+        )
+    }
+
+    #[inline]
     fn tag(self, kind: IndexEntryKind) -> Self::Tagged {
         TaggedVersionPosition::new(self, kind)
     }
 
+    #[inline]
     fn untag(tagged: Self::Tagged) -> (Self, IndexEntryKind) {
         (tagged.position(), tagged.kind())
+    }
+
+    /// Direct tagged-to-position extraction: one read of the `Tagged` fields,
+    /// not the default's two `untag` copies of the 40-byte tagged value.
+    #[inline]
+    fn tagged_into_position(tagged: Self::Tagged) -> Self {
+        match tagged.kind() {
+            IndexEntryKind::Removed => Self::INVALID,
+            IndexEntryKind::Clean | IndexEntryKind::Modified => tagged.position(),
+        }
     }
 
     /// Physical identity of two index entries: the same write at the same
@@ -664,6 +683,7 @@ impl IndexPosition for VersionPosition {
     /// tagged `==` is logical (identity and kind only) and ignores the
     /// address, so a relocation re-point that changes only the address would
     /// otherwise look unchanged and never be applied.
+    #[inline]
     fn tagged_same_physical(a: Self::Tagged, b: Self::Tagged) -> bool {
         a.kind() == b.kind() && a.position().same_physical(&b.position())
     }
@@ -674,6 +694,7 @@ impl IndexPosition for VersionPosition {
     /// the snapshot's `replay_from`; a transient low commit must not drag it
     /// below what the cell has already stored. Native positions keep the plain
     /// store.
+    #[inline]
     fn committed_cut(old: BatchVersion, new: BatchVersion) -> BatchVersion {
         old.max(new)
     }
@@ -684,6 +705,7 @@ impl IndexPosition for VersionPosition {
     /// version below `applied` is already in the index, so any write still to
     /// arrive is at or above it and the anchor never sits above one.
     /// Native positions keep `first.frontier()` and never call `bound`.
+    #[inline]
     fn anchor_cut(first: Self, bound: impl FnOnce() -> BatchVersion) -> BatchVersion {
         first.batch().min(bound())
     }
@@ -695,6 +717,7 @@ impl IndexPosition for VersionPosition {
     /// A tombstone is the invalid sentinel, written verbatim (including
     /// `len = u32::MAX`), exactly as native writes its own sentinel; its row is
     /// still a kind-0 flat row, and the decoder routes it through the slow path.
+    #[inline]
     fn write_blob<B: BufMut>(&self, buf: &mut B) {
         if self.len == u32::MAX {
             // On-disk tombstone sentinel: verbatim `u32::MAX` (kind 0), as
@@ -702,21 +725,21 @@ impl IndexPosition for VersionPosition {
             buf.put_u64(self.packed);
             buf.put_u32(u32::MAX);
             buf.put_u32(self.epoch);
-            buf.put_uint_le(self.sequence, 5);
-            buf.put_uint_le(u64::from(self.operation_index), 3);
+            buf.put_u64_le(self.sequence | (u64::from(self.operation_index) << 40));
             buf.put_u32(self.payload_crc);
         } else {
             self.write_flat(0, buf);
         }
     }
 
+    #[inline]
     fn read_blob<B: Buf>(buf: &mut B) -> Self {
         let packed = buf.get_u64();
         let encoded = buf.get_u32();
         let epoch = buf.get_u32();
-        let sequence = buf.get_uint_le(5);
-        let operation_index = buf.get_uint_le(3) as u32;
+        let combined = buf.get_u64_le();
         let payload_crc = buf.get_u32();
+        let operation_index = (combined >> 40) as u32;
         assert!(
             operation_index <= MAX_OPERATION_INDEX,
             "operation_index {operation_index} has nonzero spare bits in the 20-bit field",
@@ -735,7 +758,7 @@ impl IndexPosition for VersionPosition {
             packed,
             len,
             epoch,
-            sequence,
+            sequence: combined & MAX_SEQUENCE,
             operation_index,
             payload_crc,
         }

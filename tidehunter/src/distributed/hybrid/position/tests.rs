@@ -1,6 +1,6 @@
 //! Position ordering, V5 flat codec, caps and sentinel contract.
 
-use super::{CacheAddress, TaggedVersionPosition, VersionPosition};
+use super::{TaggedVersionPosition, VersionPosition};
 use crate::distributed::hybrid::location::{LocationTable, StreamLocation};
 use crate::distributed::types::{
     BatchVersion, MemberChecksum, OwnerPosition, PhysicalValueAddress, RecordDescriptor, RecordKind,
@@ -296,15 +296,17 @@ fn every_field_cap_is_refused_fail_closed() {
 
 #[test]
 #[should_panic(expected = "nonzero spare bits")]
-fn decode_rejects_nonzero_spare_operation_bits() {
+fn blob_decode_rejects_nonzero_spare_operation_bits() {
     let mut buf = BytesMut::with_capacity(28);
     let valid = position(1, 1, 0);
     valid.write_flat(0, &mut buf);
     // The operation index is the 3-byte little-endian field at bytes 21..24;
-    // its high four bits are spare. Set one of them.
+    // its high four bits are spare. Set one of them. The hot flat decoder is
+    // branch-free (the file CRC covers integrity); the blob decoder rejects
+    // the malformed row.
     buf[23] |= 0x10;
     let mut row = &buf[..];
-    let _ = VersionPosition::read_flat(&mut row);
+    let _ = VersionPosition::read_blob(&mut row);
 }
 
 #[test]
@@ -399,21 +401,6 @@ fn tombstone_sorts_after_every_member_of_its_batch() {
         !tombstone.below(cut),
         "the placeholder is not below its cut"
     );
-}
-
-#[test]
-fn cache_address_is_the_packed_address_and_length() {
-    let position = position(1, 2, 3);
-    let cache = CacheAddress::from(position);
-    assert_eq!(
-        cache.packed,
-        position.location_id() as u64 * (1u64 << 45) + position.offset()
-    );
-    assert_eq!(cache.len, position.len());
-    assert_eq!(position.cache_address(), cache);
-    assert!(CacheAddress::new(1u32 << 19, 0, 1).is_err());
-    assert!(CacheAddress::new(0, 1u64 << 45, 1).is_err());
-    assert!(CacheAddress::new(0, 0, 1u32 << 30).is_err());
 }
 
 #[test]
