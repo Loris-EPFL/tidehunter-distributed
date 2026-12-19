@@ -536,6 +536,13 @@ impl Db {
         self.large_table.report_memory_stats_if_due()
     }
 
+    /// Refresh the cold memory-gauge snapshot when its configured interval
+    /// elapsed. A cold reporter thread calls this; there is no data-path work.
+    #[cfg(feature = "experimental-distributed")]
+    pub fn refresh_memory_stats_if_due(&self) -> bool {
+        self.large_table.report_memory_stats_if_due().is_some()
+    }
+
     pub fn start_periodic_snapshot(self: &Arc<Self>) {
         // todo account number of bytes read during wal replay
         let position = self.wal_writer.position();

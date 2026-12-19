@@ -120,7 +120,8 @@ struct MemoryCellSample {
     flat_entries: usize,
     data_entries: usize,
     data_key_bytes: usize,
-    blob_bytes: u64,
+    blob_frame_start: usize,
+    blob_frame_count: usize,
     bloom_bits: Option<usize>,
     value_cache_bytes: usize,
     state: LargeTableEntryState,
@@ -482,43 +483,51 @@ fn saturating_i64(value: u64) -> i64 {
 }
 
 #[cfg(any(test, feature = "experimental-distributed"))]
-fn memory_cell_sample<P: IndexPosition>(entry: &LargeTableEntry<P>) -> MemoryCellSample {
-    let blob_bytes = entry
-        .levels
-        .iter()
-        .map(|position| {
-            u64::from(
-                position
-                    .frame_len_u32()
-                    .saturating_sub(crate::crc::CrcFrame::CRC_HEADER_LENGTH as u32),
-            )
-        })
-        .fold(0u64, u64::saturating_add);
-    MemoryCellSample {
+fn memory_cell_sample<P: IndexPosition>(
+    entry: &LargeTableEntry<P>,
+    frames: &mut Vec<u32>,
+    frames_capacity: usize,
+) -> Option<MemoryCellSample> {
+    let blob_frame_start = frames.len();
+    for position in entry.levels.iter() {
+        if frames.len() == frames_capacity {
+            return None;
+        }
+        frames.push(position.frame_len_u32());
+    }
+    let blob_frame_count = frames.len() - blob_frame_start;
+    Some(MemoryCellSample {
         flat_bytes: entry.data.flat_key_bytes(),
         flat_entries: entry.data.flat_entry_count(),
         data_entries: entry.data.data_map_entries(),
         data_key_bytes: entry.data.data_map_key_bytes(),
-        blob_bytes,
+        blob_frame_start,
+        blob_frame_count,
         bloom_bits: entry.bloom_filter.as_ref().map(|filter| filter.num_bits()),
         value_cache_bytes: entry.value_cache_bytes,
         state: entry.state,
-    }
+    })
 }
 
-/// Copy the raw per-cell counters out of one row under its lock. Returns
-/// `false` when the reusable buffer is full, without allocating under the lock.
+/// Copy the raw per-cell counters and raw level frame lengths out of one row
+/// under its lock. Returns `false` when a reusable buffer is full, without
+/// allocating under the lock.
 #[cfg(any(test, feature = "experimental-distributed"))]
 fn copy_memory_samples<P: IndexPosition>(
     entries: &Entries<P>,
     out: &mut Vec<MemoryCellSample>,
-    capacity: usize,
+    frames: &mut Vec<u32>,
+    samples_capacity: usize,
+    frames_capacity: usize,
 ) -> bool {
     let mut copy = |entry: &LargeTableEntry<P>| {
-        if out.len() == capacity {
+        if out.len() == samples_capacity {
             return false;
         }
-        out.push(memory_cell_sample(entry));
+        let Some(sample) = memory_cell_sample(entry, frames, frames_capacity) else {
+            return false;
+        };
+        out.push(sample);
         true
     };
     match entries {
@@ -528,11 +537,24 @@ fn copy_memory_samples<P: IndexPosition>(
 }
 
 #[cfg(any(test, feature = "experimental-distributed"))]
+fn sample_blob_bytes(frames: &[u32], sample: &MemoryCellSample) -> u64 {
+    let start = sample.blob_frame_start;
+    let end = start + sample.blob_frame_count;
+    frames[start..end]
+        .iter()
+        .map(|&frame_len| {
+            u64::from(frame_len.saturating_sub(crate::crc::CrcFrame::CRC_HEADER_LENGTH as u32))
+        })
+        .fold(0u64, u64::saturating_add)
+}
+
+#[cfg(any(test, feature = "experimental-distributed"))]
 fn accumulate_memory_sample(
     stats: &mut MemoryStats,
     state_bytes: &mut [u64; 5],
     state_counts: &mut [u64; 5],
     sample: MemoryCellSample,
+    blob_bytes: u64,
     data_map_entry_bytes: u64,
 ) {
     let flat_bytes = u64::try_from(sample.flat_bytes).unwrap_or(u64::MAX);
@@ -551,7 +573,7 @@ fn accumulate_memory_sample(
     let value_cache_bytes = u64::try_from(sample.value_cache_bytes).unwrap_or(u64::MAX);
     stats.flat_bytes = stats.flat_bytes.saturating_add(flat_bytes);
     stats.flat_entries = stats.flat_entries.saturating_add(flat_entries);
-    stats.blob_bytes = stats.blob_bytes.saturating_add(sample.blob_bytes);
+    stats.blob_bytes = stats.blob_bytes.saturating_add(blob_bytes);
     stats.data_entries = stats.data_entries.saturating_add(data_entries);
     stats.data_key_bytes = stats.data_key_bytes.saturating_add(data_key_bytes);
     stats.data_map_bytes = stats.data_map_bytes.saturating_add(data_map_bytes);
@@ -2200,6 +2222,7 @@ impl<P: IndexPosition> LargeTable<P> {
             .unwrap_or(u64::MAX);
         let mut total = MemoryStats::default();
         let mut samples: Vec<MemoryCellSample> = Vec::new();
+        let mut frames: Vec<u32> = Vec::new();
         for ks_table in &self.table {
             let mut stats = MemoryStats::default();
             let mut state_bytes = [0u64; 5];
@@ -2208,21 +2231,35 @@ impl<P: IndexPosition> LargeTable<P> {
                 loop {
                     let lock = mutex.lock();
                     samples.clear();
-                    let capacity = samples.capacity();
-                    let copied = copy_memory_samples(&lock.entries, &mut samples, capacity);
+                    frames.clear();
+                    let samples_capacity = samples.capacity();
+                    let frames_capacity = frames.capacity();
+                    let copied = copy_memory_samples(
+                        &lock.entries,
+                        &mut samples,
+                        &mut frames,
+                        samples_capacity,
+                        frames_capacity,
+                    );
                     drop(lock);
                     if copied {
                         break;
                     }
-                    let target = capacity.saturating_mul(2).max(16);
-                    samples.reserve(target.saturating_sub(samples.len()));
+                    let next_samples = samples_capacity.saturating_mul(2).max(16);
+                    let next_frames = frames_capacity.saturating_mul(2).max(16);
+                    samples.clear();
+                    frames.clear();
+                    samples.reserve(next_samples);
+                    frames.reserve(next_frames);
                 }
                 for sample in &samples {
+                    let blob_bytes = sample_blob_bytes(&frames, sample);
                     accumulate_memory_sample(
                         &mut stats,
                         &mut state_bytes,
                         &mut state_counts,
                         *sample,
+                        blob_bytes,
                         data_map_entry_bytes,
                     );
                 }

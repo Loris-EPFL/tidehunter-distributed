@@ -1047,6 +1047,15 @@ impl Db {
         }
         Ok(())
     }
+    /// Refresh the cold memory-gauge snapshot when its configured interval
+    /// elapsed. A cold reporter thread calls this; there is no data-path work.
+    pub fn refresh_memory_stats_if_due(&self) -> bool {
+        match &self.backend {
+            Backend::Native(db) => db.refresh_memory_stats_if_due(),
+            Backend::Remote(remote) => remote.db.report_memory_stats_if_due().is_some(),
+        }
+    }
+
     /// Publish the cold index-memory snapshot and the process allocator state
     /// into the caller's timing-metric visitor. The Sui metrics sampler is the
     /// single periodic reporter: the O(cells) walk runs at most once per

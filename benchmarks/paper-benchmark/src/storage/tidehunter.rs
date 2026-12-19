@@ -1,3 +1,4 @@
+use super::memory_reporter::MemoryGaugeReporter;
 use crate::storage::Storage;
 use minibytes::Bytes;
 use prometheus::Registry;
@@ -9,6 +10,8 @@ use tidehunter::key_shape::{KeyShape, KeySpace};
 use tidehunter::metrics::Metrics;
 
 pub struct TidehunterStorage {
+    /// Stops before `db` drops on normal shutdown; holds only a `Weak<Db>`.
+    _memory_reporter: Option<MemoryGaugeReporter>,
     pub db: Arc<Db>,
     ks: KeySpace,
 }
@@ -86,11 +89,22 @@ impl TidehunterStorage {
         path: &Path,
         key_shape: KeyShape,
     ) -> Arc<Self> {
+        let memory_gauge_interval_secs = config.memory_gauge_interval_secs;
         let config = Arc::new(config);
         let metrics = Metrics::from_config_registry(registry, &config);
         let db = Db::open(path, key_shape, config, metrics).expect("failed to open database");
         let ks = db.single_ks();
-        let this = Self { db, ks };
+        let weak_db = Arc::downgrade(&db);
+        let memory_reporter = MemoryGaugeReporter::start(memory_gauge_interval_secs, move || {
+            if let Some(db) = weak_db.upgrade() {
+                let _ = db.refresh_memory_stats_if_due();
+            }
+        });
+        let this = Self {
+            _memory_reporter: memory_reporter,
+            db,
+            ks,
+        };
         Arc::new(this)
     }
 }

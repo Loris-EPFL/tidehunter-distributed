@@ -1,4 +1,5 @@
 pub mod distributed;
+mod memory_reporter;
 #[cfg(feature = "rocksdb-backends")]
 pub mod rocks;
 pub mod tidehunter;
