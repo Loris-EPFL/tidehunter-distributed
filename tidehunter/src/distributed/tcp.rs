@@ -1743,10 +1743,7 @@ impl StorageNode {
     }
 
     #[cfg(test)]
-    pub(crate) fn set_archive_revoker_for_test(
-        &self,
-        handle: control::ArchiveRevokerHandle,
-    ) {
+    pub(crate) fn set_archive_revoker_for_test(&self, handle: control::ArchiveRevokerHandle) {
         self.control_context.archive_revoker.lock().push(handle);
     }
 
@@ -1756,10 +1753,7 @@ impl StorageNode {
     }
 
     #[cfg(test)]
-    pub(crate) fn set_before_open_live_archive_hook(
-        &self,
-        hook: Box<dyn FnOnce() + Send>,
-    ) {
+    pub(crate) fn set_before_open_live_archive_hook(&self, hook: Box<dyn FnOnce() + Send>) {
         *self.control_context.before_open_live_archive.lock() = Some(hook);
     }
 

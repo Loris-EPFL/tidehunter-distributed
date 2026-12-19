@@ -387,9 +387,8 @@ impl NodeInventory {
                 let exported =
                     inventory.released(|| target.export_archive_shard_staged(&nqn, &items));
                 if let Err(error) = exported {
-                    let _ = inventory.released(|| {
-                        target.revoke_archive_subsystems(std::slice::from_ref(&nqn))
-                    });
+                    let _ = inventory
+                        .released(|| target.revoke_archive_subsystems(std::slice::from_ref(&nqn)));
                     return Err(TcpError::component(error));
                 }
             }
@@ -400,9 +399,8 @@ impl NodeInventory {
                 let exported =
                     inventory.released(|| target.export_archive_shard_staged(&nqn, &items));
                 if let Err(error) = exported {
-                    let _ = inventory.released(|| {
-                        target.revoke_archive_subsystems(std::slice::from_ref(&nqn))
-                    });
+                    let _ = inventory
+                        .released(|| target.revoke_archive_subsystems(std::slice::from_ref(&nqn)));
                     return Err(TcpError::component(error));
                 }
             }
@@ -428,7 +426,13 @@ impl NodeInventory {
         let keep: Vec<String> = inventory
             .live_archive
             .as_ref()
-            .map(|archive| archive.shards.iter().map(|shard| shard.nqn.clone()).collect())
+            .map(|archive| {
+                archive
+                    .shards
+                    .iter()
+                    .map(|shard| shard.nqn.clone())
+                    .collect()
+            })
             .unwrap_or_default();
         let staged: Vec<String> = inventory
             .released(|| target.owned_archive_subsystem_nqns())

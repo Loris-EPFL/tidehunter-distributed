@@ -1865,7 +1865,9 @@ fn crash_at_every_configfs_step_of_deferred_archive_teardown_recovers() {
         let (mut manager, old_nqn, _) = setup(&f);
         let count = Arc::new(AtomicUsize::new(0));
         manager.set_configfs_hook(counting_hook(count.clone()));
-        manager.unpublish_subsystems(std::slice::from_ref(&old_nqn)).unwrap();
+        manager
+            .unpublish_subsystems(std::slice::from_ref(&old_nqn))
+            .unwrap();
         count.load(AtomicOrdering::Relaxed)
     };
     assert!(unpublish_steps > 0, "unpublish mutated no configfs object");
@@ -1880,7 +1882,9 @@ fn crash_at_every_configfs_step_of_deferred_archive_teardown_recovers() {
             "unpublish step {step} did not reach the injected crash"
         );
         manager.set_configfs_hook(Box::new(|_| Ok(())));
-        manager.unpublish_subsystems(std::slice::from_ref(&old_nqn)).unwrap();
+        manager
+            .unpublish_subsystems(std::slice::from_ref(&old_nqn))
+            .unwrap();
         assert!(
             !f.configfs
                 .join("ports/42/subsystems")
@@ -1906,17 +1910,26 @@ fn crash_at_every_configfs_step_of_deferred_archive_teardown_recovers() {
     let revoke_steps = {
         let f = Fixture::new();
         let (mut manager, old_nqn, _) = setup(&f);
-        manager.unpublish_subsystems(std::slice::from_ref(&old_nqn)).unwrap();
+        manager
+            .unpublish_subsystems(std::slice::from_ref(&old_nqn))
+            .unwrap();
         let count = Arc::new(AtomicUsize::new(0));
         manager.set_configfs_hook(counting_hook(count.clone()));
-        manager.revoke_archive_subsystems(std::slice::from_ref(&old_nqn)).unwrap();
+        manager
+            .revoke_archive_subsystems(std::slice::from_ref(&old_nqn))
+            .unwrap();
         count.load(AtomicOrdering::Relaxed)
     };
-    assert!(revoke_steps > 0, "deferred teardown mutated no configfs object");
+    assert!(
+        revoke_steps > 0,
+        "deferred teardown mutated no configfs object"
+    );
     for step in 0..revoke_steps {
         let f = Fixture::new();
         let (mut manager, old_nqn, next_nqn) = setup(&f);
-        manager.unpublish_subsystems(std::slice::from_ref(&old_nqn)).unwrap();
+        manager
+            .unpublish_subsystems(std::slice::from_ref(&old_nqn))
+            .unwrap();
         manager.set_configfs_hook(fail_at(step));
         assert!(
             manager
@@ -1925,7 +1938,9 @@ fn crash_at_every_configfs_step_of_deferred_archive_teardown_recovers() {
             "teardown step {step} did not reach the injected crash"
         );
         manager.set_configfs_hook(Box::new(|_| Ok(())));
-        manager.revoke_archive_subsystems(std::slice::from_ref(&old_nqn)).unwrap();
+        manager
+            .revoke_archive_subsystems(std::slice::from_ref(&old_nqn))
+            .unwrap();
         assert!(
             !f.configfs.join("subsystems").join(&old_nqn).exists(),
             "teardown step {step}: old archive subsystem remained"
@@ -1979,10 +1994,11 @@ fn crash_at_every_configfs_step_of_archive_staging_recovers() {
         manager.set_configfs_hook(fail_at(step));
         let result = manager
             .export_archive_shard_staged(&items[0].0.nqn, &items)
-            .and_then(|_| {
-                manager.unpublish_subsystems(std::slice::from_ref(&items[0].0.nqn))
-            });
-        assert!(result.is_err(), "step {step} did not reach the injected crash");
+            .and_then(|_| manager.unpublish_subsystems(std::slice::from_ref(&items[0].0.nqn)));
+        assert!(
+            result.is_err(),
+            "step {step} did not reach the injected crash"
+        );
         assert!(
             !manager.poisoned,
             "step {step}: a staging failure must not quarantine the target"

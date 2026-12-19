@@ -739,7 +739,10 @@ impl ArchiveOpenBarrier {
     }
 
     fn timed_out(&self) -> bool {
-        self.state.lock().unwrap_or_else(|e| e.into_inner()).timed_out
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .timed_out
     }
 
     fn first_release_arrivals(&self) -> usize {
@@ -803,10 +806,7 @@ fn archive_open_owners_overlap_at_the_first_configfs_step() {
         }
         db.shutdown().expect("shutdown");
     }
-    let expected = fixture
-        .nodes
-        .len()
-        .min(crate::parallelism::available());
+    let expected = fixture.nodes.len().min(crate::parallelism::available());
     if expected < 2 {
         return;
     }
