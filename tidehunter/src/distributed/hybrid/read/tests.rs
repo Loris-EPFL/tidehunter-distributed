@@ -2,8 +2,8 @@
 //! member integrity.
 //!
 //! These are the S8 acceptance tests that need no engine: the retry policy, the
-//! cache rekey (a relocated position keeps its cache entry), the CRC check over
-//! the fetched member and the native key binding behind it. The crash-cut test
+//! identity-keyed cache (a relocated position keeps its cache entry), the CRC
+//! check over the fetched member and the native key binding behind it. The crash-cut test
 //! for a held latch and the end-to-end count of re-resolves belong to the
 //! snapshot and golden suites (S12), which own a real engine and a crash hook.
 
@@ -402,23 +402,12 @@ fn a_relocated_position_hits_the_same_cache_entry() {
     );
     let cache = ReadCache::new(1024 * 1024);
     let value = Bytes::from_static(b"cached value");
-    let prepared = cache.prepare(
-        CacheAddress::from(original),
-        original.identity(),
-        ks.0,
-        &value,
-    );
+    let prepared = cache.prepare(original.identity(), ks.0, &value);
     assert!(cache.insert_prepared(prepared));
-    // The cache is keyed by the indexed address, so the copy misses until
-    // relocation rekeys the entry to the new address.
-    assert_eq!(cache.get(CacheAddress::from(relocated), ks.0), None);
-    cache.rekey(
-        CacheAddress::from(original),
-        CacheAddress::from(relocated),
-        ks.0,
-    );
+    // The re-pointed position resolves to the same logical write, so the cache
+    // serves it without another owner fetch or a cache rekey.
     assert_eq!(relocated.identity(), original.identity());
-    assert_eq!(cache.get(CacheAddress::from(relocated), ks.0), Some(value));
+    assert_eq!(cache.get(relocated.identity(), ks.0), Some(value));
 }
 
 #[test]

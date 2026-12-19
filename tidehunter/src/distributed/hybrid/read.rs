@@ -17,7 +17,7 @@
 
 use super::decode_pool::{DecodeOutcome, DecodePool, DecodeTask, worth_pooling};
 use super::location::LocationTable;
-use super::position::{CacheAddress, VersionPosition};
+use super::position::VersionPosition;
 use crate::db::decode_record_frame;
 use crate::distributed::hybrid::table::ResolvedValue;
 use crate::distributed::remote_db::pending_read::{
@@ -356,8 +356,8 @@ impl ValueReader {
         position: VersionPosition,
     ) -> Result<Option<Bytes>, LocalDbError> {
         Self::check_position(position)?;
-        let cache_address = CacheAddress::from(position);
-        if let Some(value) = self.cache.get(cache_address, ks.0) {
+        let identity = position.identity();
+        if let Some(value) = self.cache.get(identity, ks.0) {
             self.hits.fetch_add(1, Ordering::Relaxed);
             return Ok(Some(value));
         }
@@ -365,9 +365,7 @@ impl ValueReader {
         let frame = self.fetch(position, indexed_key.len())?;
         let value = self.decode(ks, indexed_key, position, &frame)?;
         if let Some(value) = &value {
-            let prepared = self
-                .cache
-                .prepare(cache_address, position.identity(), ks.0, value);
+            let prepared = self.cache.prepare(identity, ks.0, value);
             self.cache.insert_prepared(prepared);
         }
         Ok(value)
@@ -484,8 +482,7 @@ impl ValueReader {
             vec![Vec::new(); self.lanes.owner_count()];
         for (slot, (_, position)) in rows.iter().enumerate() {
             Self::check_position(*position)?;
-            let cache_address = CacheAddress::from(*position);
-            if let Some(value) = self.cache.get(cache_address, ks.0) {
+            if let Some(value) = self.cache.get(position.identity(), ks.0) {
                 self.hits.fetch_add(1, Ordering::Relaxed);
                 values[slot] = Some(value);
                 continue;
@@ -524,18 +521,14 @@ impl ValueReader {
             return Err(LocalDbError::new("decode page returned the wrong count"));
         }
         for (slot, outcome) in slots.into_iter().zip(outcomes) {
-            let position = rows[slot].1;
             let entry = outcome.inspect_err(|_| {
                 self.decode_failures.fetch_add(1, Ordering::Relaxed);
             })?;
             let value = entry.map(|(_, value)| value);
             if let Some(value) = &value {
-                let prepared = self.cache.prepare(
-                    CacheAddress::from(position),
-                    position.identity(),
-                    ks.0,
-                    value,
-                );
+                let prepared = self
+                    .cache
+                    .prepare(rows[slot].1.identity(), ks.0, value);
                 self.cache.insert_prepared(prepared);
             }
             batch.values[slot] = value;
@@ -690,13 +683,6 @@ impl ValueReader {
         position: VersionPosition,
     ) -> Result<(usize, PhysicalValueAddress), LocalDbError> {
         position.resolve(&self.locations)
-    }
-
-    /// Rekeys a cached value from the old indexed address to a relocated copy's
-    /// address, so a later read of the same key still hits.
-    pub(crate) fn rekey_cache(&self, old: VersionPosition, new: VersionPosition, ks: KeySpace) {
-        self.cache
-            .rekey(CacheAddress::from(old), CacheAddress::from(new), ks.0);
     }
 
     /// Run a read batch to completion, retrying while admission is full.

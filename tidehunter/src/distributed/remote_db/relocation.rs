@@ -857,12 +857,6 @@ impl ConcurrentRemoteDatabase {
             RelocationApply::Repoint(&updates),
             &live,
         )?;
-        // Rekey the read cache for every re-pointed entry so a later read of
-        // the same key still hits. Outside the cell row lock; each rekey
-        // touches one shard at a time.
-        for (_, expected, new) in &updates {
-            self.value_reader().rekey_cache(*expected, *new, keyspace);
-        }
         Ok(copied)
     }
 

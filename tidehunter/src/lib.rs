@@ -86,9 +86,7 @@ pub mod test_utils {
     #[cfg(feature = "experimental-distributed")]
     pub use crate::distributed::hybrid::location::{LocationEntry, LocationTable, StreamLocation};
     #[cfg(feature = "experimental-distributed")]
-    pub use crate::distributed::hybrid::position::{
-        CacheAddress, TaggedVersionPosition, VersionPosition,
-    };
+    pub use crate::distributed::hybrid::position::{TaggedVersionPosition, VersionPosition};
     #[cfg(feature = "experimental-distributed")]
     pub use crate::distributed::remote_db::read_cache::{ReadCache, ShardedPreparation};
     pub use crate::index::index_format::IndexFormat;
