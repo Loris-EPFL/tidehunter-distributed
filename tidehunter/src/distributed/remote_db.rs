@@ -1542,6 +1542,19 @@ pub(crate) enum OpenInterruption {
 #[cfg(test)]
 type ReadHook<'a> = Box<dyn FnOnce(&mut RemoteDatabaseConfig, &mut Vec<Client>) + 'a>;
 
+// Test-only hook that runs on the open thread just before the hybrid table
+// opens, so a test can observe the table open overlapping the archive opens.
+#[cfg(test)]
+thread_local! {
+    static BEFORE_TABLE_OPEN: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+pub(crate) fn set_before_table_open_hook(hook: Option<Box<dyn FnOnce()>>) {
+    BEFORE_TABLE_OPEN.with(|slot| *slot.borrow_mut() = hook);
+}
+
 #[derive(Clone, Copy, Debug, Default)]
 pub struct PipelineStats {
     pub prepare_calls: u64,
@@ -2253,27 +2266,6 @@ impl RemoteDatabase {
                 )));
             }
         }
-        // Open the archive snapshot before recovery replay: replay reads sealed
-        // generations through the archive controllers, never per-generation
-        // ones. The owner builds the archive from owner-local state at
-        // `OpenLiveArchive`, independent of coordinator replay. Every owner
-        // opens concurrently, bounded by the endpoint parallelism, and the
-        // join completes before replay starts.
-        let mut archive_targets: Vec<(&mut Client, super::tcp::live_archive::ArchiveOpenPlan)> =
-            clients
-                .iter_mut()
-                .zip(&archive_plans)
-                .map(|(client, plan)| (client, *plan))
-                .collect();
-        endpoint_map(&mut archive_targets, |_, (client, plan)| {
-            if !client.live_nvme_configured() {
-                return Ok(());
-            }
-            client.set_archive_plan(*plan);
-            client
-                .open_live_archive(epoch)
-                .map_err(pending_read::transport_error)
-        })?;
         // Recovery is permitted only AFTER every registered node was fenced.
         // Unavailable RF1 nodes stop recovery; max observed sequence is not a
         // substitute for complete inventory or evidence of absent records.
@@ -2315,17 +2307,51 @@ impl RemoteDatabase {
                 retained_streams.push((*partition, generation));
             }
         }
-        let table = Arc::new(HybridTable::open_with_partitions(
-            &path,
-            Arc::new(shape.clone()),
-            &config.index,
-            cuts,
-            metrics,
-            &partitions,
-            &retained_streams,
-            config.visibility,
-        )?);
-        table.validate_partitions(&partitions)?;
+        // Open the archive snapshot and the hybrid table concurrently. Replay
+        // reads sealed generations through the archive controllers, so both
+        // must complete before replay starts. The archive open is independent
+        // of the table open; the join below completes before replay.
+        let mut archive_targets: Vec<(&mut Client, super::tcp::live_archive::ArchiveOpenPlan)> =
+            clients
+                .iter_mut()
+                .zip(&archive_plans)
+                .map(|(client, plan)| (client, *plan))
+                .collect();
+        let table = std::thread::scope(|scope| {
+            let archive_handle = scope.spawn(|| {
+                endpoint_map(&mut archive_targets, |_, (client, plan)| {
+                    if !client.live_nvme_configured() {
+                        return Ok(());
+                    }
+                    client.set_archive_plan(*plan);
+                    client
+                        .open_live_archive(epoch)
+                        .map_err(pending_read::transport_error)
+                })
+            });
+            #[cfg(test)]
+            BEFORE_TABLE_OPEN.with(|slot| {
+                if let Some(hook) = slot.borrow_mut().take() {
+                    hook();
+                }
+            });
+            let table = HybridTable::open_with_partitions(
+                &path,
+                Arc::new(shape.clone()),
+                &config.index,
+                cuts,
+                metrics,
+                &partitions,
+                &retained_streams,
+                config.visibility,
+            )?;
+            table.validate_partitions(&partitions)?;
+            // Join the archive opens before replay starts.
+            let _ = archive_handle
+                .join()
+                .unwrap_or_else(|_| Err(LocalDbError::new("archive open worker panicked")))?;
+            Ok::<_, LocalDbError>(Arc::new(table))
+        })?;
         recovery_stats.checkpoint_loaded = table.region_loaded();
         recovery_stats.checkpoint_load_ns = table.region_load_ns();
         // No checkpoint covers any batch for Version B: the durable-cut record is

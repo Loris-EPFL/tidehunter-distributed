@@ -673,6 +673,39 @@ fn archive_open_runs_all_owners_in_parallel_before_replay() {
     db.shutdown().expect("shutdown");
 }
 
+/// The hybrid table open must start while an owner archive open is still
+/// blocked, and the open must join both before replay.
+#[test]
+fn table_open_overlaps_owner_archive_open() {
+    use std::sync::mpsc;
+    use std::time::Duration;
+    let fixture = Fixture::new();
+    {
+        let db = fixture.open();
+        write_generation(&fixture, &db, 1);
+        db.shutdown().expect("shutdown");
+    }
+    let (table_started_tx, table_started_rx) = mpsc::sync_channel(1);
+    let (release_tx, release_rx) = mpsc::sync_channel(1);
+    fixture.nodes[0].set_before_open_live_archive_hook(Box::new(move || {
+        release_rx.recv().unwrap();
+    }));
+    std::thread::scope(|scope| {
+        let handle = scope.spawn(|| {
+            set_before_table_open_hook(Some(Box::new(move || {
+                table_started_tx.send(()).unwrap();
+            })));
+            let db = fixture.open();
+            db.shutdown().expect("shutdown");
+        });
+        table_started_rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("the table open must start while the archive open is blocked");
+        release_tx.send(()).unwrap();
+        handle.join().unwrap();
+    });
+}
+
 /// A bounded barrier in the first configfs step of each owner's archive open.
 /// With parallel opens every owner reaches it before the first release; a
 /// sequential open times out and records the failure.
