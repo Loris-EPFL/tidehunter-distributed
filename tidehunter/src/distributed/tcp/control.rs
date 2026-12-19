@@ -144,6 +144,8 @@ pub(super) struct ControlContext {
     pub(super) archive_stager: Mutex<Vec<JoinHandle<Result<(), TcpError>>>>,
     /// Last background staging error, surfaced at the next archive open.
     pub(super) failed_archive_stage: Mutex<Option<String>>,
+    /// Epoch of the single in-flight background stager, if any.
+    pub(super) archive_stager_epoch: Arc<Mutex<Option<u64>>>,
     /// The coordinator lease of the current authority epoch. A leaf lock: the
     /// reactor renews it and the lapse watchdog takes it, never with I/O.
     pub(super) coordinator_lease: Arc<coordinator_lease::CoordinatorLeaseCell>,
@@ -1918,17 +1920,30 @@ impl ControlContext {
         while index < handles.len() {
             if handles[index].is_finished() {
                 let handle = handles.remove(index);
-                if let Ok(Err(error)) = handle.join() {
-                    *self.failed_archive_stage.lock() = Some(error.to_string());
+                match handle.join() {
+                    Ok(Ok(())) => {}
+                    Ok(Err(error)) => *self.failed_archive_stage.lock() = Some(error.to_string()),
+                    Err(_) => {
+                        self.poison_readers();
+                        *self.failed_archive_stage.lock() =
+                            Some("archive stager panicked".to_string());
+                    }
                 }
             } else {
                 index += 1;
             }
         }
+        *self.archive_stager_epoch.lock() = None;
     }
 
     fn spawn_archive_revoke(&self, pending: Vec<String>) {
         self.reap_finished_revokers();
+        // At most one revoker in flight; a later batch waits for the next
+        // retirement retry instead of spawning another worker.
+        if !self.archive_revoker.lock().is_empty() {
+            self.failed_archive_revoke.lock().extend(pending);
+            return;
+        }
         let inventory = self.inventory.clone();
         let lifecycle = self.lifecycle.clone();
         let worker_pending = pending.clone();
@@ -1955,8 +1970,18 @@ impl ControlContext {
     /// lifecycle gate and waits for the stager if it is still running.
     fn spawn_archive_stage(&self, epoch: u64) {
         self.reap_finished_stagers();
+        {
+            let mut in_flight = self.archive_stager_epoch.lock();
+            if in_flight.is_some() {
+                // At most one stager in flight; the next open falls back to
+                // the full build if this epoch was not staged.
+                return;
+            }
+            *in_flight = Some(epoch);
+        }
         let inventory = self.inventory.clone();
         let lifecycle = self.lifecycle.clone();
+        let stager_epoch = self.archive_stager_epoch.clone();
         #[cfg(test)]
         let before_stage = self.before_stage_shard.lock().take();
         if let Ok(handle) = thread::Builder::new()
@@ -1966,31 +1991,44 @@ impl ControlContext {
                 if let Some(before_stage) = before_stage {
                     before_stage();
                 }
-                let segments = {
-                    let mut lifecycle = lifecycle.lock();
-                    let mut inventory = inventory.lock();
-                    NodeInventory::staging_segments(&mut inventory, &mut lifecycle, epoch)?
-                };
-                let files_per_shard =
-                    usize::try_from(crate::distributed::nvmeof::live_storage::FILES_PER_SUBSYSTEM)
-                        .unwrap_or(usize::MAX);
-                for (shard, chunk) in segments.chunks(files_per_shard).enumerate() {
-                    let shard = u32::try_from(shard)
-                        .map_err(|_| TcpError::new("archive shard index exceeds u32"))?;
-                    let mut lifecycle = lifecycle.lock();
-                    let mut inventory = inventory.lock();
-                    NodeInventory::stage_next_archive_chunk(
-                        &mut inventory,
-                        &mut lifecycle,
-                        epoch,
-                        shard,
-                        chunk,
-                    )?;
+                let result = (|| -> Result<(), TcpError> {
+                    let segments = {
+                        let mut lifecycle = lifecycle.lock();
+                        let mut inventory = inventory.lock();
+                        NodeInventory::staging_segments(&mut inventory, &mut lifecycle, epoch)?
+                    };
+                    let files_per_shard = usize::try_from(
+                        crate::distributed::nvmeof::live_storage::FILES_PER_SUBSYSTEM,
+                    )
+                    .unwrap_or(usize::MAX);
+                    for (shard, chunk) in segments.chunks(files_per_shard).enumerate() {
+                        let shard = u32::try_from(shard)
+                            .map_err(|_| TcpError::new("archive shard index exceeds u32"))?;
+                        let mut lifecycle = lifecycle.lock();
+                        let mut inventory = inventory.lock();
+                        NodeInventory::stage_next_archive_chunk(
+                            &mut inventory,
+                            &mut lifecycle,
+                            epoch,
+                            shard,
+                            chunk,
+                        )?;
+                    }
+                    Ok(())
+                })();
+                let mut in_flight = stager_epoch.lock();
+                if *in_flight == Some(epoch) {
+                    *in_flight = None;
                 }
-                Ok(())
+                result
             })
         {
             self.archive_stager.lock().push(handle);
+        } else {
+            let mut in_flight = self.archive_stager_epoch.lock();
+            if *in_flight == Some(epoch) {
+                *in_flight = None;
+            }
         }
     }
 
@@ -1998,8 +2036,16 @@ impl ControlContext {
     pub(super) fn join_archive_stager(&self) {
         let handles = std::mem::take(&mut *self.archive_stager.lock());
         for handle in handles {
-            let _ = handle.join();
+            match handle.join() {
+                Ok(Ok(())) => {}
+                Ok(Err(error)) => *self.failed_archive_stage.lock() = Some(error.to_string()),
+                Err(_) => {
+                    self.poison_readers();
+                    *self.failed_archive_stage.lock() = Some("archive stager panicked".to_string());
+                }
+            }
         }
+        *self.archive_stager_epoch.lock() = None;
     }
 
     /// Wait for every deferred archive teardown and retry any failed one.

@@ -382,6 +382,9 @@ fn clean_restart(fixture: Fixture, flush: bool, track_cut: bool, label: &str) {
     }
     db.shutdown().expect("clean shutdown");
     drop(db);
+    for node in &fixture.nodes {
+        node.join_archive_stager_for_test();
+    }
 
     let sealed = owner_exports(&fixture);
     assert!(

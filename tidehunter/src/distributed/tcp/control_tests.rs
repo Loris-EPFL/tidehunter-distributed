@@ -3866,10 +3866,14 @@ fn open_archive_waits_for_stager_and_keeps_current_shard_published() {
         open_done_tx.send(()).unwrap();
         response
     });
-    // Without the stager join the open completes while the stager is blocked;
-    // with the join it waits for the stager. Either way, release the stager
-    // and require the current archive shard to stay published afterwards.
-    let _ = open_done_rx.recv_timeout(std::time::Duration::from_secs(5));
+    // The open must wait for the stager before returning.
+    assert!(
+        matches!(
+            open_done_rx.recv_timeout(std::time::Duration::from_secs(5)),
+            Err(mpsc::RecvTimeoutError::Timeout)
+        ),
+        "OpenLiveArchive must wait for the stager before returning"
+    );
     release_tx.send(()).unwrap();
     let response = open.join().unwrap();
     let Response::LiveArchiveReady(ready) = response else {

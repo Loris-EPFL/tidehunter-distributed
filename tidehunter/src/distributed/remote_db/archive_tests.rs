@@ -720,9 +720,12 @@ fn table_open_error_joins_archive_panic_and_returns_typed_error() {
     set_before_table_open_hook(Some(Box::new(|| {
         Err(LocalDbError::new("injected table open failure"))
     })));
-    set_archive_open_hook(Some(Box::new(|| {
-        panic!("injected archive open panic");
-    })));
+    set_archive_open_hook(
+        fixture.config.storage.database,
+        Some(Box::new(|| {
+            panic!("injected archive open panic");
+        })),
+    );
     let error = match fixture.try_open_with(fixture.config.clone()) {
         Ok(_) => panic!("open must fail"),
         Err(error) => error,

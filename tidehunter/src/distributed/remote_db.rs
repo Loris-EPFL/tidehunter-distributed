@@ -1562,14 +1562,17 @@ pub(crate) fn set_before_table_open_hook(hook: Option<TableOpenHook>) {
 // Test-only hook that runs in the coordinator archive-open thread, so a test
 // can inject an archive-open panic and check the error path.
 #[cfg(test)]
-static ARCHIVE_OPEN_HOOK: std::sync::Mutex<Option<Box<dyn FnOnce() + Send>>> =
+type ArchiveOpenHook = Box<dyn FnOnce() + Send>;
+
+#[cfg(test)]
+static ARCHIVE_OPEN_HOOK: std::sync::Mutex<Option<([u8; 16], ArchiveOpenHook)>> =
     std::sync::Mutex::new(None);
 
 #[cfg(test)]
-pub(crate) fn set_archive_open_hook(hook: Option<Box<dyn FnOnce() + Send>>) {
+pub(crate) fn set_archive_open_hook(database: [u8; 16], hook: Option<ArchiveOpenHook>) {
     *ARCHIVE_OPEN_HOOK
         .lock()
-        .unwrap_or_else(|error| error.into_inner()) = hook;
+        .unwrap_or_else(|error| error.into_inner()) = hook.map(|hook| (database, hook));
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -2338,12 +2341,17 @@ impl RemoteDatabase {
             let archive_handle = scope.spawn(|| {
                 std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                     #[cfg(test)]
-                    if let Some(hook) = ARCHIVE_OPEN_HOOK
-                        .lock()
-                        .unwrap_or_else(|error| error.into_inner())
-                        .take()
                     {
-                        hook();
+                        let mut slot = ARCHIVE_OPEN_HOOK
+                            .lock()
+                            .unwrap_or_else(|error| error.into_inner());
+                        if slot
+                            .as_ref()
+                            .is_some_and(|(database, _)| *database == config.storage.database)
+                            && let Some((_, hook)) = slot.take()
+                        {
+                            hook();
+                        }
                     }
                     endpoint_map(&mut archive_targets, |_, (client, plan)| {
                         if !client.live_nvme_configured() {
