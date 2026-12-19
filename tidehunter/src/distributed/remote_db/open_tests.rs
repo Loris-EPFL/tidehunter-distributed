@@ -382,6 +382,9 @@ fn clean_restart(fixture: Fixture, flush: bool, track_cut: bool, label: &str) {
     }
     db.shutdown().expect("clean shutdown");
     drop(db);
+    for node in &fixture.nodes {
+        node.join_archive_stager_for_test();
+    }
 
     let sealed = owner_exports(&fixture);
     assert!(
@@ -435,8 +438,9 @@ fn clean_restart(fixture: Fixture, flush: bool, track_cut: bool, label: &str) {
     let reopened = owner_exports(&fixture);
     // The reopen fences each owner to a new epoch, and the fence prepares and
     // exports that epoch's first file (native pre-allocation at open). The
-    // archive open then re-exports the retained sealed files of the previous
-    // generation read-only: one archive namespace per archived file. No
+    // retained sealed files of the previous generation were already exported
+    // read-only into the staged archive shard at seal time, so they are
+    // counted in `before`; the reopen adds only the first current file. No
     // resolve or replay request created an export.
     for (index, ((after, (before, _, _)), node)) in reopened
         .iter()
@@ -464,8 +468,8 @@ fn clean_restart(fixture: Fixture, flush: bool, track_cut: bool, label: &str) {
         );
         assert_eq!(
             exposed,
-            before + 1 + archived,
-            "{label}: the reopen fence exported each owner's first file plus {archived} read-only archive namespace(s), and nothing else: {reopened:?} from {sealed:?}"
+            before + 1,
+            "{label}: the reopen fence exported only owner {index}'s first file; the {archived} read-only archive namespace(s) were staged at seal time and already counted in before: {reopened:?} from {sealed:?}"
         );
         assert_eq!((resolve, replay), (0, 0), "{label}: {reopened:?}");
     }

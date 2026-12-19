@@ -943,6 +943,22 @@ impl LiveTargetManager {
         }
         result
     }
+    /// Export one archive shard for staging ahead of reopen. Unlike
+    /// `export_archive_shard`, an error does not quarantine the target:
+    /// staging is best-effort and the next open falls back to the full build.
+    pub fn export_archive_shard_staged(
+        &mut self,
+        nqn: &str,
+        items: &[(super::live_storage::WalExportName, LiveFileIdentity)],
+    ) -> io::Result<Vec<LiveTargetBinding>> {
+        if self.poisoned {
+            return Err(invalid("target manager is quarantined"));
+        }
+        if items.is_empty() || items.len() > super::live_storage::FILES_PER_SUBSYSTEM as usize {
+            return Err(invalid("archive shard namespace count is invalid"));
+        }
+        self.export_archive_shard_inner(nqn, items)
+    }
     fn export_archive_shard_inner(
         &mut self,
         nqn: &str,
@@ -1439,6 +1455,68 @@ impl LiveTargetManager {
             .retain(|export| keep_nqns.iter().any(|nqn| nqn == &export.binding.nqn));
         self.pins
             .retain(|(nqn, _), _| keep_nqns.iter().any(|keep| keep == nqn));
+        Ok(())
+    }
+
+    /// Owned archive shard subsystem NQNs currently present in configfs.
+    pub fn owned_archive_subsystem_nqns(&self) -> io::Result<Vec<String>> {
+        let prefix = format!("{}sub-arch-", self.scope);
+        let subsystems = self.configfs.join("subsystems");
+        let mut owned = Vec::new();
+        for entry in configfs_entries(&subsystems)? {
+            let name = entry.file_name();
+            if name.as_bytes().starts_with(prefix.as_bytes()) {
+                owned.push(name.to_string_lossy().into_owned());
+            }
+        }
+        Ok(owned)
+    }
+
+    /// Remove the public and commissioning port links of the named owned
+    /// subsystems so no new controller can attach. The namespaces stay
+    /// enabled until `revoke_archive_subsystems` tears them down.
+    pub fn unpublish_subsystems(&mut self, nqns: &[String]) -> io::Result<()> {
+        if self.poisoned {
+            return Err(invalid("target manager is quarantined"));
+        }
+        let prefix = format!("{}sub-arch-", self.scope);
+        if nqns.iter().any(|nqn| !nqn.starts_with(&prefix)) {
+            return Err(invalid("unpublish requires archive shard NQNs"));
+        }
+        for nqn in nqns {
+            for port in [self.config.port_id, self.config.commissioning_port_id] {
+                self.remove_link_if_present(
+                    &PathBuf::from("ports")
+                        .join(port.to_string())
+                        .join("subsystems")
+                        .join(nqn),
+                )?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Tear down the named owned archive subsystems and drop their exports
+    /// and pins. Idempotent: a missing subsystem is skipped. Only archive
+    /// shard NQNs of this scope are accepted.
+    pub fn revoke_archive_subsystems(&mut self, nqns: &[String]) -> io::Result<()> {
+        if self.poisoned {
+            return Err(invalid("target manager is quarantined"));
+        }
+        let prefix = format!("{}sub-arch-", self.scope);
+        if nqns.iter().any(|nqn| !nqn.starts_with(&prefix)) {
+            return Err(invalid("deferred teardown requires archive shard NQNs"));
+        }
+        for nqn in nqns {
+            let sub = PathBuf::from("subsystems").join(nqn);
+            if fs::symlink_metadata(self.full(&sub)?).is_ok() {
+                self.teardown_owned_subsystem(nqn)?;
+            }
+        }
+        self.exports
+            .retain(|export| !nqns.iter().any(|nqn| nqn == &export.binding.nqn));
+        self.pins
+            .retain(|(nqn, _), _| !nqns.iter().any(|keep| keep == nqn));
         Ok(())
     }
 

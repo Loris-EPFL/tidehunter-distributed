@@ -633,3 +633,243 @@ fn archive_retirement_not_found_fallback_acks_accepted_victims_and_waits_removed
     );
     db.shutdown().expect("shutdown");
 }
+
+/// Every owner's archive open must complete before replay starts.
+#[test]
+fn archive_open_runs_all_owners_in_parallel_before_replay() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let fixture = Fixture::new();
+    {
+        let db = fixture.open();
+        write_generation(&fixture, &db, 1);
+        db.shutdown().expect("shutdown");
+    }
+    let opens_done = Arc::new(AtomicUsize::new(0));
+    let replay_opens = Arc::new(AtomicUsize::new(usize::MAX));
+    for node in &fixture.nodes {
+        let done = Arc::clone(&opens_done);
+        node.set_after_open_live_archive_hook(Box::new(move || {
+            done.fetch_add(1, Ordering::AcqRel);
+        }));
+        let done = Arc::clone(&opens_done);
+        let replay = Arc::clone(&replay_opens);
+        node.set_before_replay_live_wal_hook(Box::new(move || {
+            let count = done.load(Ordering::Acquire);
+            replay.fetch_min(count, Ordering::AcqRel);
+        }));
+    }
+    let db = fixture.open();
+    assert_eq!(
+        opens_done.load(Ordering::Acquire),
+        fixture.nodes.len(),
+        "every owner must complete its archive open"
+    );
+    assert_eq!(
+        replay_opens.load(Ordering::Acquire),
+        fixture.nodes.len(),
+        "replay must start only after every archive open completed"
+    );
+    db.shutdown().expect("shutdown");
+}
+
+/// The hybrid table open must start while an owner archive open is still
+/// blocked, and the open must join both before replay.
+#[test]
+fn table_open_overlaps_owner_archive_open() {
+    use std::sync::mpsc;
+    use std::time::Duration;
+    let fixture = Fixture::new();
+    {
+        let db = fixture.open();
+        write_generation(&fixture, &db, 1);
+        db.shutdown().expect("shutdown");
+    }
+    let (table_started_tx, table_started_rx) = mpsc::sync_channel(1);
+    let (release_tx, release_rx) = mpsc::sync_channel(1);
+    fixture.nodes[0].set_before_open_live_archive_hook(Box::new(move || {
+        release_rx.recv().unwrap();
+    }));
+    std::thread::scope(|scope| {
+        let handle = scope.spawn(|| {
+            set_before_table_open_hook(Some(Box::new(move || {
+                table_started_tx.send(()).unwrap();
+                Ok(())
+            })));
+            let db = fixture.open();
+            db.shutdown().expect("shutdown");
+        });
+        table_started_rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("the table open must start while the archive open is blocked");
+        release_tx.send(()).unwrap();
+        handle.join().unwrap();
+    });
+}
+
+/// A table-open error must join the archive thread and return a typed error
+/// even when the archive thread panicked.
+#[test]
+fn table_open_error_joins_archive_panic_and_returns_typed_error() {
+    let fixture = Fixture::new();
+    {
+        let db = fixture.open();
+        write_generation(&fixture, &db, 1);
+        db.shutdown().expect("shutdown");
+    }
+    set_before_table_open_hook(Some(Box::new(|| {
+        Err(LocalDbError::new("injected table open failure"))
+    })));
+    set_archive_open_hook(
+        fixture.config.storage.database,
+        Some(Box::new(|| {
+            panic!("injected archive open panic");
+        })),
+    );
+    let error = match fixture.try_open_with(fixture.config.clone()) {
+        Ok(_) => panic!("open must fail"),
+        Err(error) => error,
+    };
+    let message = error.to_string();
+    assert!(
+        message.contains("injected table open failure"),
+        "table error must be reported: {message}"
+    );
+    assert!(
+        message.contains("archive open worker panicked"),
+        "archive panic must be mapped to a typed error: {message}"
+    );
+}
+
+/// A bounded barrier in the first configfs step of each owner's archive open.
+/// With parallel opens every owner reaches it before the first release; a
+/// sequential open times out and records the failure.
+struct ArchiveOpenBarrier {
+    state: std::sync::Mutex<BarrierState>,
+    ready: std::sync::Condvar,
+    expected: usize,
+    deadline: std::time::Duration,
+}
+
+struct BarrierState {
+    arrived: usize,
+    released: bool,
+    timed_out: bool,
+    first_release_arrivals: usize,
+}
+
+impl ArchiveOpenBarrier {
+    fn new(expected: usize) -> Self {
+        Self {
+            state: std::sync::Mutex::new(BarrierState {
+                arrived: 0,
+                released: false,
+                timed_out: false,
+                first_release_arrivals: 0,
+            }),
+            ready: std::sync::Condvar::new(),
+            expected,
+            deadline: std::time::Duration::from_secs(2),
+        }
+    }
+
+    fn timed_out(&self) -> bool {
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .timed_out
+    }
+
+    fn first_release_arrivals(&self) -> usize {
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .first_release_arrivals
+    }
+
+    fn wait(&self) -> std::io::Result<()> {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if state.released {
+            return Ok(());
+        }
+        state.arrived += 1;
+        if state.arrived >= self.expected {
+            state.released = true;
+            state.first_release_arrivals = state.arrived;
+            self.ready.notify_all();
+            return Ok(());
+        }
+        let deadline = std::time::Instant::now() + self.deadline;
+        while !state.released {
+            let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+            if remaining.is_zero() {
+                state.timed_out = true;
+                return Err(std::io::Error::other(format!(
+                    "only {} of {} owners reached the archive open barrier",
+                    state.arrived, self.expected
+                )));
+            }
+            let (guard, timeout) = self
+                .ready
+                .wait_timeout(state, remaining)
+                .unwrap_or_else(|e| e.into_inner());
+            state = guard;
+            if timeout.timed_out() && !state.released {
+                state.timed_out = true;
+                return Err(std::io::Error::other(format!(
+                    "only {} of {} owners reached the archive open barrier",
+                    state.arrived, self.expected
+                )));
+            }
+        }
+        Ok(())
+    }
+}
+
+#[test]
+fn archive_open_owners_overlap_at_the_first_configfs_step() {
+    use std::sync::Arc;
+    let fixture = Fixture::new();
+    {
+        let db = fixture.open();
+        for partition in 0..fixture.nodes.len() as u32 {
+            db.write_batch(
+                fixture.operation(partition, 1),
+                vec![checkpoint_put(partition, 1)],
+            )
+            .expect("write");
+        }
+        db.shutdown().expect("shutdown");
+    }
+    let expected = fixture.nodes.len().min(crate::parallelism::available());
+    if expected < 2 {
+        return;
+    }
+    let barrier = Arc::new(ArchiveOpenBarrier::new(expected));
+    for node in &fixture.nodes {
+        let barrier = Arc::clone(&barrier);
+        node.set_before_open_live_archive_hook(Box::new(move || {
+            let _ = barrier.wait();
+        }));
+    }
+    let db = fixture.open();
+    assert!(
+        !barrier.timed_out(),
+        "an owner timed out waiting for the other owners to open in parallel"
+    );
+    assert_eq!(
+        barrier.first_release_arrivals(),
+        expected,
+        "every owner in the wave must arrive before the first release"
+    );
+    for node in &fixture.nodes {
+        let stats = node
+            .with_live_target(|target| target.stats())
+            .expect("target stats");
+        assert!(
+            stats.namespaces_exposed > 0,
+            "each owner must expose its archive namespaces"
+        );
+    }
+    db.shutdown().expect("shutdown");
+}

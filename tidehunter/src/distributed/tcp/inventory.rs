@@ -355,6 +355,9 @@ pub struct NodeInventory {
         ),
     >,
     live_archive: Option<archive::LiveArchiveState>,
+    /// Old archive shard NQNs unpublished at the last archive open whose
+    /// namespace teardown is deferred until after the new archive serves.
+    pub(super) pending_archive_revoke: Vec<String>,
     /// Injectable owner archive MR/QP budget; defaults to the recorded target
     /// accounting.
     archive_budget: crate::distributed::nvmeof::target_accounting::ArchiveBudget,
@@ -777,6 +780,7 @@ impl NodeInventory {
             inline_exports: LiveInlineExportStats::default(),
             live_bindings: BTreeMap::new(),
             live_archive: None,
+            pending_archive_revoke: Vec::new(),
             archive_budget: crate::distributed::nvmeof::target_accounting::ArchiveBudget::default(),
             write_geometry: None,
             #[cfg(test)]
@@ -1110,6 +1114,7 @@ impl NodeInventory {
         // The high-water and Preparing are installed together, before the
         // generation directory is touched.
         inventory.live_archive = None;
+        inventory.pending_archive_revoke.clear();
         inventory.manifest.highest_fenced_generation = epoch;
         inventory.manifest.epochs.push(Epoch {
             epoch,
@@ -1454,6 +1459,14 @@ impl NodeInventory {
         let mut inventory = self;
         Self::seal_epoch(&mut inventory, &mut LifecycleSlot::default(), epoch, |_| {
             Ok(())
+        })
+    }
+
+    /// Whether `epoch` is already sealed or abandoned in the manifest.
+    pub(super) fn epoch_is_sealed(&self, epoch: u64) -> bool {
+        self.manifest.epochs.iter().any(|entry| {
+            entry.epoch == epoch
+                && matches!(entry.state, EpochState::Sealed | EpochState::Abandoned)
         })
     }
 

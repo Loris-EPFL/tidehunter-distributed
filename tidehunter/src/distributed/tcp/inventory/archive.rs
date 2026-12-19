@@ -229,14 +229,23 @@ impl NodeInventory {
                 });
             }
             let (address, service, transport) = target.endpoint();
-            let bindings = match inventory
-                .released(|| target.reuse_archive_shard(&nqn, &items))
-                .map_err(TcpError::component)?
-            {
-                Some(bindings) => bindings,
-                None => inventory
+            let reused = inventory.released(|| target.reuse_archive_shard(&nqn, &items));
+            let bindings = match reused {
+                Ok(Some(bindings)) => bindings,
+                Ok(None) => inventory
                     .released(|| target.export_archive_shard(&nqn, &items))
                     .map_err(TcpError::component)?,
+                Err(error) if error.kind() == io::ErrorKind::InvalidData => {
+                    // A staged shard whose set differs from the actual archive
+                    // set is torn down and rebuilt from the actual set.
+                    inventory
+                        .released(|| target.revoke_archive_subsystems(std::slice::from_ref(&nqn)))
+                        .map_err(TcpError::component)?;
+                    inventory
+                        .released(|| target.export_archive_shard(&nqn, &items))
+                        .map_err(TcpError::component)?
+                }
+                Err(error) => return Err(TcpError::component(error)),
             };
             if bindings.len() != chunk.len() {
                 return Err(TcpError::new("archive export binding count differs"));
@@ -264,16 +273,34 @@ impl NodeInventory {
         }
         // The archive is built and verified before any old subsystem is
         // disabled. Keep the active epoch's current subsystem and the new
-        // archive; everything else is an old incarnation and is disabled now.
+        // archive. Old archive shards are read-only and superseded by the new
+        // archive: keep them through the synchronous sweep, unpublish them so
+        // no new controller can attach, and defer their namespace teardown
+        // until after the new archive serves. The old writable subsystem is
+        // revoked synchronously, so fencing holds before ArchiveReady.
         let mut keep_nqns: Vec<String> = shards.iter().map(|shard| shard.nqn.clone()).collect();
         for ((binding_epoch, _), (_, binding, _)) in &inventory.live_bindings {
             if *binding_epoch == epoch && !keep_nqns.iter().any(|nqn| nqn == &binding.nqn) {
                 keep_nqns.push(binding.nqn.clone());
             }
         }
+        let old_archive_nqns: Vec<String> = inventory
+            .released(|| target.owned_archive_subsystem_nqns())
+            .map_err(TcpError::component)?
+            .into_iter()
+            .filter(|nqn| !keep_nqns.iter().any(|keep| keep == nqn))
+            .collect();
+        let mut sweep_keep = keep_nqns.clone();
+        sweep_keep.extend(old_archive_nqns.iter().cloned());
         inventory
-            .released(|| target.revoke_except_subsystems(&keep_nqns))
+            .released(|| target.revoke_except_subsystems(&sweep_keep))
             .map_err(TcpError::component)?;
+        if !old_archive_nqns.is_empty() {
+            inventory
+                .released(|| target.unpublish_subsystems(&old_archive_nqns))
+                .map_err(TcpError::component)?;
+            inventory.pending_archive_revoke = old_archive_nqns;
+        }
         inventory
             .live_bindings
             .retain(|(binding_epoch, _), _| *binding_epoch >= epoch);
@@ -298,6 +325,165 @@ impl NodeInventory {
         let ready = state.ready();
         inventory.live_archive = Some(state);
         Ok(ready)
+    }
+
+    /// Retained sealed segments for staging `epoch`, or empty when the live
+    /// archive is already at or beyond `epoch`.
+    pub(in crate::distributed::tcp) fn staging_segments<H: InventoryAccess>(
+        inventory: &mut H,
+        slot: &mut LifecycleSlot,
+        epoch: u64,
+    ) -> Result<Vec<LiveWalSegment>, TcpError> {
+        if inventory
+            .live_archive
+            .as_ref()
+            .is_some_and(|archive| archive.epoch >= epoch)
+        {
+            return Ok(Vec::new());
+        }
+        let mut target_slot = live_target(inventory, slot)?;
+        let Some(target) = target_slot.as_mut() else {
+            return Ok(Vec::new());
+        };
+        inventory.retained_archive_segments(epoch, Some(target))
+    }
+
+    /// Stage one archive shard chunk of the next epoch ahead of reopen: export
+    /// and commission every retained sealed file into the shard for `epoch`,
+    /// then unpublish it so no controller can attach until `open_live_archive`
+    /// publishes it. A failure leaves the seal durable and the target healthy;
+    /// the next open falls back to the full build.
+    pub(in crate::distributed::tcp) fn stage_next_archive_chunk<H: InventoryAccess>(
+        inventory: &mut H,
+        slot: &mut LifecycleSlot,
+        epoch: u64,
+        shard: u32,
+        chunk: &[LiveWalSegment],
+    ) -> Result<(), TcpError> {
+        let mut target_slot = live_target(inventory, slot)?;
+        let Some(target) = target_slot.as_mut() else {
+            return Ok(());
+        };
+        let database = inventory.config.partition.inventory.database;
+        let partition = inventory.config.partition.partition;
+        let nqn = archive_shard_nqn(database, partition, epoch, shard);
+        // Never touch a shard that is already part of the live archive: a late
+        // stager must not unpublish or tear down the current archive shard.
+        if inventory.live_archive.as_ref().is_some_and(|archive| {
+            archive.epoch >= epoch || archive.shards.iter().any(|shard| shard.nqn == nqn)
+        }) {
+            return Ok(());
+        }
+        let mut items = Vec::with_capacity(chunk.len());
+        for (slot, segment) in chunk.iter().enumerate() {
+            let slot = slot as u64;
+            let name = archive_export_name(
+                database,
+                partition,
+                epoch,
+                shard,
+                slot,
+                segment.generation,
+                segment.file_index,
+            );
+            items.push((name, live_file(segment)));
+        }
+        let reused = inventory.released(|| target.reuse_archive_shard(&nqn, &items));
+        match reused {
+            Ok(Some(_)) => {}
+            Ok(None) => {
+                let exported =
+                    inventory.released(|| target.export_archive_shard_staged(&nqn, &items));
+                if let Err(error) = exported {
+                    if let Err(cleanup) = inventory
+                        .released(|| target.revoke_archive_subsystems(std::slice::from_ref(&nqn)))
+                    {
+                        return Err(TcpError::new(format!(
+                            "archive staging export failed: {error}; cleanup failed: {cleanup}"
+                        )));
+                    }
+                    return Err(TcpError::component(error));
+                }
+            }
+            Err(error) if error.kind() == io::ErrorKind::InvalidData => {
+                inventory
+                    .released(|| target.revoke_archive_subsystems(std::slice::from_ref(&nqn)))
+                    .map_err(TcpError::component)?;
+                let exported =
+                    inventory.released(|| target.export_archive_shard_staged(&nqn, &items));
+                if let Err(error) = exported {
+                    if let Err(cleanup) = inventory
+                        .released(|| target.revoke_archive_subsystems(std::slice::from_ref(&nqn)))
+                    {
+                        return Err(TcpError::new(format!(
+                            "archive staging export failed: {error}; cleanup failed: {cleanup}"
+                        )));
+                    }
+                    return Err(TcpError::component(error));
+                }
+            }
+            Err(error) => return Err(TcpError::component(error)),
+        }
+        inventory
+            .released(|| target.unpublish_subsystems(std::slice::from_ref(&nqn)))
+            .map_err(TcpError::component)?;
+        Ok(())
+    }
+
+    /// Tear down every staged archive shard that is not part of the current
+    /// archive snapshot. A retirement that frees a sealed file must not leave
+    /// a staged shard exporting it; the next open falls back to the full build.
+    pub(in crate::distributed::tcp) fn invalidate_staged_archive<H: InventoryAccess>(
+        inventory: &mut H,
+        slot: &mut LifecycleSlot,
+    ) -> Result<(), TcpError> {
+        let mut target_slot = live_target(inventory, slot)?;
+        let Some(target) = target_slot.as_mut() else {
+            return Ok(());
+        };
+        let keep: Vec<String> = inventory
+            .live_archive
+            .as_ref()
+            .map(|archive| {
+                archive
+                    .shards
+                    .iter()
+                    .map(|shard| shard.nqn.clone())
+                    .collect()
+            })
+            .unwrap_or_default();
+        let staged: Vec<String> = inventory
+            .released(|| target.owned_archive_subsystem_nqns())
+            .map_err(TcpError::component)?
+            .into_iter()
+            .filter(|nqn| !keep.iter().any(|keep| keep == nqn))
+            .collect();
+        if !staged.is_empty() {
+            inventory
+                .released(|| target.revoke_archive_subsystems(&staged))
+                .map_err(TcpError::component)?;
+        }
+        Ok(())
+    }
+
+    /// Stage every archive shard of the next epoch. The background stager
+    /// computes the segments once and calls `stage_next_archive_chunk` per
+    /// shard so the lifecycle gate is released between shards; this wrapper is
+    /// for direct callers and tests.
+    #[cfg(test)]
+    pub(in crate::distributed::tcp) fn stage_next_archive<H: InventoryAccess>(
+        inventory: &mut H,
+        slot: &mut LifecycleSlot,
+        epoch: u64,
+    ) -> Result<(), TcpError> {
+        let segments = Self::staging_segments(inventory, slot, epoch)?;
+        let files_per_shard = usize::try_from(FILES_PER_SUBSYSTEM).unwrap_or(usize::MAX);
+        for (shard, chunk) in segments.chunks(files_per_shard).enumerate() {
+            let shard = u32::try_from(shard)
+                .map_err(|_| TcpError::new("archive shard index exceeds u32"))?;
+            Self::stage_next_archive_chunk(inventory, slot, epoch, shard, chunk)?;
+        }
+        Ok(())
     }
 
     /// The read-only binding of an archived file, installed in `live_bindings`
