@@ -334,3 +334,38 @@ fn memory_stats_scrape_walks_once_per_interval_and_emits_cached_values() {
         "the fresh walk sees both keys: {fourth:?}"
     );
 }
+
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+#[test]
+fn memory_stats_disabled_still_emits_allocator_gauges() {
+    let temp = tempdir::TempDir::new("sui-memory-disabled").expect("create the test directory");
+    let shape = KeyShape::new_single(4, 1, KeyType::uniform(1));
+    let mut config = Config::small();
+    config.memory_gauge_interval_secs = 0;
+    let registry = prometheus::Registry::new();
+    let metrics = Metrics::new_in_enabled(&registry, true);
+    let db = Db::open_native(temp.path(), shape, Arc::new(config), metrics)
+        .expect("open the native database");
+    let native = db.native().expect("native backend");
+    let snapshot = snapshot(&db);
+    assert_eq!(
+        native.large_table.memory_stats_walk_count(),
+        0,
+        "a zero interval disables the cell walk"
+    );
+    assert!(
+        !snapshot.contains_key("index_resident_bytes"),
+        "a zero interval emits no index memory gauges: {snapshot:?}"
+    );
+    for name in [
+        "allocator_arena_bytes",
+        "allocator_in_use_bytes",
+        "allocator_free_bytes",
+        "allocator_mmap_bytes",
+    ] {
+        assert!(
+            snapshot.contains_key(name),
+            "the allocator gauge {name} is emitted when the walk is disabled: {snapshot:?}"
+        );
+    }
+}

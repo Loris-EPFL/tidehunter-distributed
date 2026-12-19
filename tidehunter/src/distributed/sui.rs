@@ -1060,16 +1060,17 @@ impl Db {
     /// into the caller's timing-metric visitor. The Sui metrics sampler is the
     /// single periodic reporter: the O(cells) walk runs at most once per
     /// `memory_gauge_interval_secs` (0 disables it), and scrapes between walks
-    /// emit the cached snapshot so gauge names and values stay stable.
+    /// emit the cached snapshot so gauge names and values stay stable. The
+    /// allocator gauges are cheap and are emitted on every scrape, even when
+    /// the cell walk is disabled or not due.
     fn visit_memory_metrics(&self, set: &mut impl FnMut(&'static str, u64)) {
         let stats = match &self.backend {
             Backend::Native(db) => db.report_memory_stats_if_due(),
             Backend::Remote(remote) => remote.db.report_memory_stats_if_due(),
         };
-        let Some(stats) = stats else {
-            return;
-        };
-        stats.visit(set);
+        if let Some(stats) = stats {
+            stats.visit(set);
+        }
         if let Some(allocator) = crate::metrics::AllocatorStats::get() {
             allocator.visit(set);
         }
