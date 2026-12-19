@@ -73,7 +73,6 @@ pub struct HybridIndexConfig {
     pub metrics_enabled: bool,
     /// Seconds between cold memory-gauge walks. 0 disables the walk (and its
     /// memory-gauge emission) without disabling the other metrics; default 30 s.
-    #[serde(default = "default_memory_gauge_interval_secs")]
     pub memory_gauge_interval_secs: u64,
     /// Coordinator database-lock acquisition on the authority directory: how
     /// long the open waits for a previous generation of this process to close
@@ -123,10 +122,6 @@ impl Default for HybridIndexConfig {
             index_blob_cache_min_bytes: 64 * 1024 * 1024,
         }
     }
-}
-
-fn default_memory_gauge_interval_secs() -> u64 {
-    30
 }
 
 impl HybridIndexConfig {

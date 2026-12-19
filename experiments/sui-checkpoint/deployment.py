@@ -235,7 +235,7 @@ def prepare(directory, schema, db_root, *, shape_yamls, hosts, port, transport, 
             shard_cache=0, guest_root=None, write_profile_limit=0, resident_reads=None,
             owners=None, owner_transports=None, owner_tier=None, owner_wal='harness',
             live_nvme=None, live_transport=None, live_geometry=None, live_addresses=None,
-            visibility='native', recovery='native'):
+            visibility='native', recovery='native', memory_gauge_interval_secs=None):
     if owner_tier not in (None, 'native', 'synchronous'):
         raise ValueError('owner tier must be native or synchronous')
     if visibility not in VISIBILITY_MODES:
@@ -246,6 +246,10 @@ def prepare(directory, schema, db_root, *, shape_yamls, hosts, port, transport, 
         raise ValueError('owner WAL layout must be harness or engine_default')
     if type(write_profile_limit) is not int or not 0 <= write_profile_limit <= 65536:
         raise ValueError('write profile limit must be an integer 0..65536')
+    if memory_gauge_interval_secs is not None and (
+            type(memory_gauge_interval_secs) is not int
+            or not 0 <= memory_gauge_interval_secs <= (1 << 64) - 1):
+        raise ValueError('memory gauge interval must be a nonnegative u64')
     owners = len(hosts) if owners is None else owners
     if type(owners) is not int or not 1 <= owners <= 16:
         raise ValueError('owner count must be an integer 1..16')
@@ -384,6 +388,8 @@ def prepare(directory, schema, db_root, *, shape_yamls, hosts, port, transport, 
                 connect_timeout_ms=30000, io_timeout_ms=30000,
                 leased_durability=tier, inline_reads=True,
                 queue_geometry=live['queue_geometry']))
+        if memory_gauge_interval_secs is not None:
+            database['index'] = dict(memory_gauge_interval_secs=memory_gauge_interval_secs)
         # Only an opt-in arm writes the key: a native run stays byte-identical
         # to a document prepared before these keys existed, so a frozen binary
         # from an older source revision still parses it.

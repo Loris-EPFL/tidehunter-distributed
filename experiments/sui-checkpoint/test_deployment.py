@@ -249,6 +249,45 @@ class GeneratedDocumentsAreCurrent(unittest.TestCase):
 
 
 
+class MemoryGaugeIntervalIsExplicit(unittest.TestCase):
+    """W2 sets the memory-gauge walk off in every prepared database."""
+
+    def prepare(self, root, **kwargs):
+        return deployment.prepare(
+            root / 'deployment', {'db': {}, 'db2': {}}, root / 'remote',
+            shape_yamls={name: 'key_spaces: []\n' for name in ('db', 'db2')},
+            hosts=['127.0.0.1'], owners=1, port=24000,
+            transport='tcp-trusted', coordinator_cache=0, **kwargs)
+
+    def test_zero_interval_reaches_every_database_in_the_emitted_config(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            config, _ = self.prepare(root, memory_gauge_interval_secs=0)
+            on_disk = json.loads((root / 'deployment' / 'config.json').read_text())
+            for document in (config, on_disk):
+                for namespace, database in document['databases'].items():
+                    self.assertEqual(
+                        database['index'], {'memory_gauge_interval_secs': 0},
+                        f'{namespace} must disable the memory-gauge walk')
+
+    def test_default_writes_no_index_override(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            config, _ = self.prepare(Path(tmp))
+            for namespace, database in config['databases'].items():
+                self.assertNotIn(
+                    'index', database,
+                    f'{namespace} must keep the engine default without an override')
+
+    def test_invalid_interval_is_refused(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for value in (-1, True, 1.5):
+                with self.subTest(value=value), \
+                        self.assertRaisesRegex(ValueError, 'memory gauge interval'):
+                    self.prepare(root / f'bad-{value}',
+                                 memory_gauge_interval_secs=value)
+
+
 class ContractModesAreRecorded(unittest.TestCase):
     """The coordinator contract keys are opt-in and always reported."""
 

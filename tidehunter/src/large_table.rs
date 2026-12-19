@@ -372,6 +372,11 @@ pub(crate) struct MemoryStats {
     pub(crate) blob_bytes: u64,
     pub(crate) data_entries: u64,
     pub(crate) data_key_bytes: u64,
+    /// Logical bytes of the dirty/in-flight overlay: its unique key bytes plus
+    /// one inline key header and one inline position vector per key. Excludes
+    /// the BTreeMap node storage, the key backing allocations, and any spilled
+    /// position vectors; those are counted by the process allocator gauge and
+    /// are not maintained on the insert path.
     pub(crate) data_map_bytes: u64,
     pub(crate) resident_bytes: u64,
     pub(crate) bloom_bytes: u64,
@@ -534,6 +539,9 @@ fn accumulate_memory_sample(
     let flat_entries = u64::try_from(sample.flat_entries).unwrap_or(u64::MAX);
     let data_entries = u64::try_from(sample.data_entries).unwrap_or(u64::MAX);
     let data_key_bytes = u64::try_from(sample.data_key_bytes).unwrap_or(u64::MAX);
+    // Unique overlay key bytes plus one inline key header and one inline
+    // position vector per key; BTreeMap nodes and spilled vectors are excluded
+    // (the process allocator gauge covers them).
     let data_map_bytes =
         data_key_bytes.saturating_add(data_entries.saturating_mul(data_map_entry_bytes));
     let resident_bytes = flat_bytes.saturating_add(data_map_bytes);

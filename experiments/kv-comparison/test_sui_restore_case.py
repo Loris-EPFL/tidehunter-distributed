@@ -236,6 +236,55 @@ class SuiRestoreSchemaAndInputTest(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "sui_tool_sha256"):
                 sui._job_validate(missing_digest)
 
+    def test_prepare_deploy_forwards_memory_gauge_interval(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            workspace = root / "workspace"
+            workspace.mkdir()
+            config = {"fleet": {"nodes": [{"address": "127.0.0.1"}]}, "platform": None}
+            seen = []
+
+            class FakeDeployment:
+                @staticmethod
+                def canonical_transport(value):
+                    return value
+
+                @staticmethod
+                def prepare(directory, schema, restore_root, **kwargs):
+                    seen.append(kwargs)
+                    directory.mkdir(parents=True, exist_ok=True)
+                    (directory / "config.json").write_text('{"databases": {}}\n')
+                    return {"databases": {}}, []
+
+            for interval, expected in ((0, 0), (None, None)):
+                job = {"owners_per_database": 1}
+                if interval is not None:
+                    job["memory_gauge_interval_secs"] = interval
+                with mock.patch.object(sui, "_deployment_module",
+                                       return_value=FakeDeployment):
+                    deploy_root, document, nodes = sui._prepare_deploy(
+                        config, job, workspace, root / "restore",
+                        {"db": {}}, {"db": "key_spaces: []\n"})
+                self.assertEqual(deploy_root, workspace / "deploy")
+                self.assertEqual(document, {"databases": {}})
+                self.assertEqual(nodes, [])
+                self.assertEqual(
+                    seen[-1]["memory_gauge_interval_secs"], expected,
+                    "the job memory gauge interval reaches deployment.prepare")
+
+    def test_job_validation_refuses_invalid_memory_gauge_interval(self):
+        base = {
+            "case_kind": "sui_restore", "selection": sui.SELECTION,
+            "backend": "tidehunter_nvme_rdma", "case_id": "x",
+            "input_uri": "file:///x", "databases": ["a", "b", "c", "d"],
+            "epoch": 1287, "network": "mainnet", "num_verify_threads": 16,
+            "num_parallel_ingest": 8, "sui_tool_sha256": "a" * 64,
+        }
+        for value in (-1, True, "0"):
+            with self.subTest(value=value), \
+                    self.assertRaisesRegex(ValueError, "memory_gauge_interval_secs"):
+                sui._job_validate({**base, "memory_gauge_interval_secs": value})
+
     def test_throughput_guard_stops_process_cleanly(self):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
