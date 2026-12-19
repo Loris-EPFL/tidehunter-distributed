@@ -1047,20 +1047,31 @@ impl Db {
         }
         Ok(())
     }
+    /// Refresh the cold memory-gauge snapshot when its configured interval
+    /// elapsed. A cold reporter thread calls this; there is no data-path work.
+    pub fn refresh_memory_stats_if_due(&self) -> bool {
+        match &self.backend {
+            Backend::Native(db) => db.refresh_memory_stats_if_due(),
+            Backend::Remote(remote) => remote.db.report_memory_stats_if_due().is_some(),
+        }
+    }
+
     /// Publish the cold index-memory snapshot and the process allocator state
-    /// into the caller's timing-metric visitor. The snapshot walk is O(cells)
-    /// and runs only when a metrics scraper samples an enabled-metrics
-    /// database; disabled metrics skip both the walk and the emission.
+    /// into the caller's timing-metric visitor. The Sui metrics sampler is the
+    /// single periodic reporter: the O(cells) walk and the `mallinfo2` sample
+    /// run at most once per `memory_gauge_interval_secs` (0 disables both),
+    /// and scrapes between walks emit the cached snapshot so gauge names and
+    /// values stay stable.
     fn visit_memory_metrics(&self, set: &mut impl FnMut(&'static str, u64)) {
-        let stats = match &self.backend {
-            Backend::Native(db) => db.report_memory_stats_if_enabled(),
-            Backend::Remote(remote) => remote.db.report_memory_stats_if_enabled(),
+        let snapshot = match &self.backend {
+            Backend::Native(db) => db.report_memory_stats_if_due(),
+            Backend::Remote(remote) => remote.db.report_memory_stats_if_due(),
         };
-        let Some(stats) = stats else {
+        let Some(snapshot) = snapshot else {
             return;
         };
-        stats.visit(set);
-        if let Some(allocator) = crate::metrics::AllocatorStats::get() {
+        snapshot.stats.visit(set);
+        if let Some(allocator) = snapshot.allocator {
             allocator.visit(set);
         }
     }

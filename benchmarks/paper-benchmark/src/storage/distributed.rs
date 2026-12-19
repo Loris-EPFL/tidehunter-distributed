@@ -17,6 +17,7 @@
 //! `DbIterator` over the coordinator index, so bounds and reversal have the
 //! same semantics.
 
+use super::memory_reporter::MemoryGaugeReporter;
 use crate::batch::FrameLimits;
 use crate::occupancy::OccupancySnapshot;
 use crate::storage::Storage;
@@ -96,6 +97,8 @@ fn prepared_coordinator_path(options: &serde_json::Value) -> Result<&str, String
 }
 
 pub struct DistributedTidehunter {
+    /// Stops before the database and owner handles drop; holds only a `Weak<SuiDb>`.
+    _memory_reporter: Option<MemoryGaugeReporter>,
     db: Option<Arc<SuiDb>>,
     ks: KeySpace,
     /// Live-visibility mode and recovery contract the prepared case opened
@@ -164,7 +167,10 @@ impl DistributedTidehunter {
             .next()
             .map(|descriptor| descriptor.id())
             .ok_or_else(|| "distributed database has no keyspace".to_owned())?;
+        let memory_reporter =
+            start_memory_gauge_reporter(&db, native_index.memory_gauge_interval_secs);
         Ok(Arc::new(Self {
+            _memory_reporter: memory_reporter,
             db: Some(db),
             ks,
             modes,
@@ -200,13 +206,23 @@ impl DistributedTidehunter {
 
     #[cfg(test)]
     fn from_native_parts(db: Arc<SuiDb>) -> Self {
+        Self::from_native_parts_with_interval(
+            db,
+            tidehunter::config::Config::default().memory_gauge_interval_secs,
+        )
+    }
+
+    #[cfg(test)]
+    fn from_native_parts_with_interval(db: Arc<SuiDb>, interval_secs: u64) -> Self {
         let ks = db
             .shape()
             .iter_ks()
             .next()
             .map(|descriptor| descriptor.id())
             .expect("test shape has one keyspace");
+        let memory_reporter = start_memory_gauge_reporter(&db, interval_secs);
         Self {
+            _memory_reporter: memory_reporter,
             db: Some(db),
             ks,
             modes: ("native", "native"),
@@ -245,12 +261,24 @@ impl DistributedTidehunter {
     /// Drop then finds its database already taken and records no second
     /// lifecycle evidence.
     pub fn close(&mut self) -> Result<(), String> {
+        if let Some(mut reporter) = self._memory_reporter.take() {
+            reporter.stop();
+        }
         self.db.take();
         match self._owner.take() {
             Some(mut owner) => owner.close().map_err(|error| error.to_string()),
             None => Ok(()),
         }
     }
+}
+
+fn start_memory_gauge_reporter(db: &Arc<SuiDb>, interval_secs: u64) -> Option<MemoryGaugeReporter> {
+    let weak_db = Arc::downgrade(db);
+    MemoryGaugeReporter::start(interval_secs, move || {
+        if let Some(db) = weak_db.upgrade() {
+            let _ = db.refresh_memory_stats_if_due();
+        }
+    })
 }
 
 impl Storage for Arc<DistributedTidehunter> {

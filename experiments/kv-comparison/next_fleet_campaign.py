@@ -152,12 +152,14 @@ W2_JOB = {
     "num_verify_threads": 16,
     "num_parallel_ingest": 14,
     "sample_interval_seconds": 60,
+    "memory_gauge_interval_secs": 0,
     "memory_reserve_gib": 8,
     "expected_objects": 772600000,
     "sui_tool_sha256": W2_SUI_TOOL_SHA256,
 }
 W2N_JOB = copy.deepcopy(W2_JOB)
-for _field in ("owner_count", "owners_per_database", "owner_hosts", "owner_topology"):
+for _field in ("owner_count", "owners_per_database", "owner_hosts", "owner_topology",
+               "memory_gauge_interval_secs"):
     W2N_JOB.pop(_field, None)
 W2N_JOB.update({
     "selection": W2N,

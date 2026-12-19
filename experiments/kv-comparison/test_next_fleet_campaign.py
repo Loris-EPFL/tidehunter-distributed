@@ -145,6 +145,9 @@ class NextFleetCampaignTest(unittest.TestCase):
         self.assertEqual(w2["databases"], [
             "live/store/perpetual", "live/checkpoints",
             "live/store/epoch_1287", "live/store/epoch_1288"])
+        self.assertEqual(
+            w2.get("memory_gauge_interval_secs"), 0,
+            "the W2 sharded config disables the periodic memory-gauge walk")
         w2n = campaign.fleet_cells(campaign.W2N)[0]
         self.assertEqual(w2n["case_kind"], "sui_restore")
         self.assertEqual(w2n["selection"], campaign.W2N)
@@ -157,6 +160,9 @@ class NextFleetCampaignTest(unittest.TestCase):
         self.assertEqual(w2n["sui_tool_sha256"], campaign.W2N_SUI_TOOL_SHA256)
         self.assertNotEqual(campaign.W2_SUI_TOOL_SHA256, campaign.W2N_SUI_TOOL_SHA256)
         self.assertEqual(w2n["databases"], w2["databases"])
+        self.assertNotIn(
+            "memory_gauge_interval_secs", w2n,
+            "the W2N native run keeps the engine default memory-gauge interval")
         prices = {}
         for selection in (campaign.W2, campaign.W1A, campaign.W1B,
                           campaign.W3A, campaign.W3B, campaign.W2N):

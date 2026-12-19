@@ -530,10 +530,17 @@ impl Db {
     }
 
     /// Cold snapshot of the logical index-memory gauges for this native Db,
-    /// skipped when metrics are disabled.
+    /// refreshed only when its interval elapsed and the reporter is enabled.
     #[cfg(feature = "experimental-distributed")]
-    pub(crate) fn report_memory_stats_if_enabled(&self) -> Option<crate::large_table::MemoryStats> {
-        self.large_table.report_memory_stats_if_enabled()
+    pub(crate) fn report_memory_stats_if_due(&self) -> Option<crate::large_table::MemorySnapshot> {
+        self.large_table.report_memory_stats_if_due()
+    }
+
+    /// Refresh the cold memory-gauge snapshot when its configured interval
+    /// elapsed. A cold reporter thread calls this; there is no data-path work.
+    #[cfg(feature = "experimental-distributed")]
+    pub fn refresh_memory_stats_if_due(&self) -> bool {
+        self.large_table.report_memory_stats_if_due().is_some()
     }
 
     pub fn start_periodic_snapshot(self: &Arc<Self>) {
@@ -570,9 +577,6 @@ impl Db {
                     return None;
                 }
                 thread::sleep(Duration::from_secs(1));
-                if let Some(db) = weak.upgrade() {
-                    let _ = db.large_table.report_memory_stats_if_enabled();
-                }
             }
 
             let db = weak.upgrade()?;

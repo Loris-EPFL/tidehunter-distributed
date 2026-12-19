@@ -474,7 +474,8 @@ def _prepare_deploy(config, job, workspace, restore_root, schema, shape_yamls):
         transport=transport, coordinator_cache=0, shard_cache=0,
         guest_root=deploy_root, owners=len(hosts), owner_tier="native",
         owner_wal="harness", live_transport=live_transport,
-        live_addresses=live_hosts, visibility="native", recovery="native")
+        live_addresses=live_hosts, visibility="native", recovery="native",
+        memory_gauge_interval_secs=job.get("memory_gauge_interval_secs"))
     return deploy_root, config_doc, nodes
 
 
@@ -1744,6 +1745,10 @@ def _job_validate(job):
     for field in ("case_id", "input_uri", "databases", "epoch", "network"):
         if field not in job:
             raise ValueError("Sui restore job lacks " + field)
+    if "memory_gauge_interval_secs" in job:
+        value = job["memory_gauge_interval_secs"]
+        if type(value) is not int or value < 0:
+            raise ValueError("Sui restore memory_gauge_interval_secs must be a nonnegative integer")
     if _native_restore(job) and job.get("backend") not in (None, "native"):
         raise ValueError("native Sui restore requires the native backend")
     for field in ("num_verify_threads", "num_parallel_ingest"):
