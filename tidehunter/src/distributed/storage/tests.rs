@@ -2358,3 +2358,80 @@ fn single_host_create_runs_no_live_materialization() {
         "a static stream never materializes WAL extents"
     );
 }
+
+#[test]
+fn the_owner_refuses_a_frame_at_the_45_bit_offset_bound() {
+    assert!(check_stream_end(0, 1).is_ok());
+    assert!(check_stream_end(MAX_STREAM_END - 2, 1).is_ok());
+    assert!(check_stream_end(MAX_STREAM_END - 1, 1).is_err());
+    assert!(check_stream_end(u64::MAX, 1).is_err());
+}
+
+#[test]
+fn the_owner_refuses_a_wal_file_size_above_the_45_bit_bound() {
+    let dir = tempdir::TempDir::new("owner-offset-cap").expect("temp dir");
+    let mut cfg = live_config();
+    cfg.wal_file_bytes = MAX_STREAM_END;
+    let error =
+        PartitionLog::create_live_with_prewrite(dir.path(), cfg, &shape(), Metrics::new(), false)
+            .err()
+            .expect("a WAL file at the offset bound must be refused");
+    assert!(
+        error.to_string().contains("invalid live WAL geometry"),
+        "{error}"
+    );
+}
+
+#[test]
+fn the_owner_refuses_a_wal_file_geometry_that_reaches_the_45_bit_bound() {
+    let dir = tempdir::TempDir::new("owner-offset-geometry").expect("temp dir");
+    let mut cfg = live_config();
+    // 2048 files of 16 GiB end exactly at 2^45, which the 45-bit offset
+    // space forbids.
+    cfg.wal_file_bytes = 16 * (1 << 30);
+    let error =
+        PartitionLog::create_live_with_prewrite(dir.path(), cfg, &shape(), Metrics::new(), false)
+            .err()
+            .expect("a WAL geometry ending at the offset bound must be refused");
+    assert!(
+        error.to_string().contains("invalid live WAL geometry"),
+        "{error}"
+    );
+
+    // 8 GiB per file ends at 2^44, below the bound, and is accepted.
+    let dir = tempdir::TempDir::new("owner-offset-geometry-ok").expect("temp dir");
+    let mut cfg = live_config();
+    cfg.wal_file_bytes = 8 * (1 << 30);
+    PartitionLog::create_live_with_prewrite(
+        &dir.path().join("stream"),
+        cfg,
+        &shape(),
+        Metrics::new(),
+        false,
+    )
+    .expect("a WAL geometry below the offset bound is accepted");
+}
+
+#[test]
+fn the_owner_refuses_a_live_extent_grant_at_the_45_bit_offset_bound() {
+    let dir = tempdir::TempDir::new("live-grant-offset-cap").expect("temp dir");
+    let cfg = live_config();
+    let log = PartitionLog::create_live_with_prewrite(
+        &dir.path().join("stream"),
+        cfg.clone(),
+        &shape(),
+        Metrics::new(),
+        false,
+    )
+    .expect("live log");
+    // Place the allocator so the next fragment ends exactly at the bound.
+    let start = MAX_STREAM_END - cfg.fragment_bytes;
+    log.set_live_position_for_test(start, start / cfg.wal_file_bytes);
+    let error = log
+        .lease_live_extent(authority(&cfg))
+        .expect_err("a live grant at the offset bound must be refused");
+    assert!(
+        matches!(error, StorageError::Capacity),
+        "expected Capacity, got {error}"
+    );
+}

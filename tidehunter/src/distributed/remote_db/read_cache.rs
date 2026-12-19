@@ -224,7 +224,8 @@ pub(super) enum InsertPreparation {
 
 /// A preparation bound to the shard that admitted it. Insertion must reach the
 /// same shard, because the entry's placement fingerprint is shard-local.
-pub(crate) struct ShardedPreparation {
+#[doc(hidden)]
+pub struct ShardedPreparation {
     shard: usize,
     preparation: InsertPreparation,
 }
@@ -909,7 +910,8 @@ struct CacheShard {
 }
 
 /// The sharded cache. See the module documentation for the concurrency model.
-pub(crate) struct ReadCache {
+#[doc(hidden)]
+pub struct ReadCache {
     shards: Box<[CacheShard]>,
     mask: usize,
     shard_budget_bytes: usize,
@@ -933,7 +935,7 @@ impl ReadCache {
         shards * CacheTable::metadata_bytes(budget_bytes / shards)
     }
 
-    pub(crate) fn new(budget_bytes: usize) -> Self {
+    pub fn new(budget_bytes: usize) -> Self {
         Self::new_with_policy(budget_bytes, ReadCachePolicy::default())
     }
 
@@ -980,8 +982,8 @@ impl ReadCache {
         self.enabled
     }
 
-    /// Stable routing: logical version and member index. Independent of the
-    /// per-table placement hash, which keeps its own random seed.
+    /// Stable routing: logical identity. Independent of the per-table
+    /// placement hash, which keeps its own random seed.
     fn route(&self, identity: MutationVersion) -> usize {
         let hash = StableHasher::new()
             .bytes(&identity.batch.epoch.to_le_bytes())
@@ -995,7 +997,7 @@ impl ReadCache {
     ///
     /// A disabled cache returns before it hashes the identity, picks a shard
     /// or touches a counter: it serves nothing, so it records nothing.
-    pub(crate) fn get(&self, identity: MutationVersion, keyspace: u8) -> Option<Bytes> {
+    pub fn get(&self, identity: MutationVersion, keyspace: u8) -> Option<Bytes> {
         if !self.enabled {
             return None;
         }
@@ -1007,7 +1009,7 @@ impl ReadCache {
     ///
     /// The cache retains only the value; a tombstone or a missing member is
     /// never inserted, so `None` never needs an entry of its own.
-    pub(crate) fn prepare(
+    pub fn prepare(
         &self,
         identity: MutationVersion,
         keyspace: u8,
@@ -1056,7 +1058,7 @@ impl ReadCache {
     /// Only a prepared entry reaches a table. Every rejection is counted with
     /// atomics alone, so an enabled cache never locks to reject. A disabled
     /// cache returns first and records nothing.
-    pub(crate) fn insert_prepared(&self, prepared: ShardedPreparation) -> bool {
+    pub fn insert_prepared(&self, prepared: ShardedPreparation) -> bool {
         if !self.enabled {
             return false;
         }

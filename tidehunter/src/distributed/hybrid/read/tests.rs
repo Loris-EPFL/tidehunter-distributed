@@ -2,8 +2,8 @@
 //! member integrity.
 //!
 //! These are the S8 acceptance tests that need no engine: the retry policy, the
-//! cache rekey (a relocated position keeps its cache entry), the CRC check over
-//! the fetched member and the native key binding behind it. The crash-cut test
+//! identity-keyed cache (a relocated position keeps its cache entry), the CRC
+//! check over the fetched member and the native key binding behind it. The crash-cut test
 //! for a held latch and the end-to-end count of re-resolves belong to the
 //! snapshot and golden suites (S12), which own a real engine and a crash hook.
 
@@ -11,7 +11,7 @@ use super::*;
 use crate::crc::CrcFrame;
 use crate::db::WalEntry;
 use crate::distributed::remote_db::read_cache::ReadCache;
-use crate::distributed::types::{BatchVersion, PhysicalValueAddress};
+use crate::distributed::types::BatchVersion;
 use crate::key_shape::{KeyIndexing, KeyShapeBuilder, KeySpaceConfig, KeyType};
 use crate::wal::position::IndexPosition;
 use std::io;
@@ -34,17 +34,8 @@ fn keyspace(shape: &KeyShape) -> KeySpace {
 
 /// A position at `batch`/`operation_index` naming `address` with `crc`.
 fn position(epoch: u64, sequence: u64, address: u64, crc: u32) -> VersionPosition {
-    VersionPosition::from_member(
-        BatchVersion { epoch, sequence },
-        0,
-        PhysicalValueAddress {
-            partition: 1,
-            segment_generation: epoch,
-            offset: address,
-            len: 64,
-        },
-        crc,
-    )
+    VersionPosition::from_parts(BatchVersion { epoch, sequence }, 0, address, 64, 0, crc)
+        .expect("valid test position")
 }
 
 /// One member frame `[length][crc][entry]` holding a put of `key`/`value`.
@@ -402,12 +393,9 @@ fn a_relocated_position_hits_the_same_cache_entry() {
     let shape = shape();
     let ks = keyspace(&shape);
     let original = position(1, 4, 4096, 17);
-    let relocated = original.moved_to(PhysicalValueAddress {
-        partition: 1,
-        segment_generation: 2,
-        offset: 8192,
-        len: 64,
-    });
+    let relocated = original
+        .moved_to(1, 8192, 64)
+        .expect("valid relocated position");
     assert!(
         !original.same_physical(&relocated),
         "the fixture must really move the bytes"
@@ -417,7 +405,7 @@ fn a_relocated_position_hits_the_same_cache_entry() {
     let prepared = cache.prepare(original.identity(), ks.0, &value);
     assert!(cache.insert_prepared(prepared));
     // The re-pointed position resolves to the same logical write, so the cache
-    // serves it without another owner fetch.
+    // serves it without another owner fetch or a cache rekey.
     assert_eq!(relocated.identity(), original.identity());
     assert_eq!(cache.get(relocated.identity(), ks.0), Some(value));
 }

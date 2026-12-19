@@ -240,14 +240,14 @@ pub(super) fn usable_after_snapshot(
 }
 
 /// Whether `position` lies below the exclusive byte target of its own stream.
-/// A single global target would misclassify a two-generation cell: offsets of
-/// different owner WALs have no shared order.
-fn below_target(position: &VersionPosition, targets: &[(u32, u64, u64)]) -> bool {
-    targets.iter().any(|&(partition, generation, end)| {
-        partition == position.address.partition
-            && generation == position.address.segment_generation
-            && position.address.offset < end
-    })
+/// `targets` are `(location_id, exclusive byte end)` resolved once per chunk;
+/// offsets of different owner WALs have no shared order.
+fn below_target(position: &VersionPosition, targets: &[(u32, u64)]) -> bool {
+    let location_id = position.location_id();
+    let offset = position.offset();
+    targets
+        .iter()
+        .any(|&(target_id, end)| location_id == target_id && offset < end)
 }
 
 impl ConcurrentRemoteDatabase {
@@ -661,6 +661,17 @@ impl ConcurrentRemoteDatabase {
         blocked: &mut BTreeSet<(u32, u64)>,
     ) -> Result<u64, LocalDbError> {
         let (view, latch) = self.write_core().table.relocation_view(keyspace, cell, q)?;
+        let locations = self.write_core().table.locations();
+        // A target stream with no location row cannot hold any indexed
+        // position, so it matches nothing and is skipped.
+        let resolved_targets: Vec<(u32, u64)> = targets
+            .iter()
+            .filter_map(|&(partition, generation, end)| {
+                locations
+                    .location_id(partition, generation)
+                    .map(|id| (id, end))
+            })
+            .collect();
         let mut chunk: Vec<RelocatedValue> = Vec::new();
         let mut expected: Vec<(Bytes, VersionPosition)> = Vec::new();
         let mut bytes = 0usize;
@@ -671,7 +682,7 @@ impl ConcurrentRemoteDatabase {
             }
             // Below its own stream's target only: offsets of other streams are
             // never comparable.
-            if !below_target(&position, targets) {
+            if !below_target(&position, &resolved_targets) {
                 continue;
             }
             // A survivor whose bytes do not verify against the indexed CRC is
@@ -685,10 +696,13 @@ impl ConcurrentRemoteDatabase {
                 Ok(None) => None,
                 Err(_) => {
                     *rejected += 1;
-                    blocked.insert((
-                        position.address.partition,
-                        position.address.segment_generation,
-                    ));
+                    let entry = locations.resolve(position.location_id()).ok_or_else(|| {
+                        LocalDbError::new(format!(
+                            "relocation position names location {} outside the table",
+                            position.location_id()
+                        ))
+                    })?;
+                    blocked.insert((entry.partition, entry.generation));
                     continue;
                 }
             };
@@ -699,7 +713,7 @@ impl ConcurrentRemoteDatabase {
                 continue;
             };
             bytes = bytes.saturating_add(value.len());
-            chunk.push((key, value, position.batch));
+            chunk.push((key, value, position.batch()));
             expected.push((reduced_key, position));
             if bytes >= limit {
                 copied += self.flush_relocated(
@@ -759,6 +773,7 @@ impl ConcurrentRemoteDatabase {
             members,
             last_version,
         } = self.write_relocated_batch(keyspace, cell, chunk.as_slice())?;
+        let locations = self.write_core().table.locations();
         // The invariant: an index entry never names a position that is not
         // durable-proven. A re-point keeps its entry's old version, so no cut
         // check on the index covers the copy; on the native tier the copy is
@@ -785,26 +800,46 @@ impl ConcurrentRemoteDatabase {
         }
         let mut updates: Vec<(Bytes, VersionPosition, VersionPosition)> =
             Vec::with_capacity(chunk.len());
+        // The reverse stream lookup is once per distinct (partition, generation)
+        // in the chunk, not once per member.
+        let mut last_stream: Option<(u32, u64, u32)> = None;
         for ((key, expected_position), member) in expected.drain(..).zip(members) {
             // The owner's CRC verifies the transfer. It is never stored: a
             // write that differs from the indexed bytes is rejected, keeps its
             // old position and withdraws its stream's target, so a later read
             // can never succeed on corrupted bytes.
-            if member.payload_crc != expected_position.payload_crc {
+            if member.payload_crc != expected_position.payload_crc() {
                 *rejected += 1;
-                blocked.insert((
-                    expected_position.address.partition,
-                    expected_position.address.segment_generation,
-                ));
+                let entry = locations
+                    .resolve(expected_position.location_id())
+                    .ok_or_else(|| {
+                        LocalDbError::new(format!(
+                            "relocation position names location {} outside the table",
+                            expected_position.location_id()
+                        ))
+                    })?;
+                blocked.insert((entry.partition, entry.generation));
                 continue;
             }
-            let new = VersionPosition {
-                batch: expected_position.batch,
-                operation_index: expected_position.operation_index,
-                // The indexed CRC is the authority for the copy as well.
-                payload_crc: expected_position.payload_crc,
-                address: member.address,
+            let stream = (member.address.partition, member.address.segment_generation);
+            let location_id = match last_stream {
+                Some((partition, generation, id)) if (partition, generation) == stream => id,
+                _ => {
+                    let id = locations.location_id(stream.0, stream.1).ok_or_else(|| {
+                        LocalDbError::new(format!(
+                            "relocated copy names stream ({}, {}) not in the location table",
+                            stream.0, stream.1
+                        ))
+                    })?;
+                    last_stream = Some((stream.0, stream.1, id));
+                    id
+                }
             };
+            let new = expected_position.repointed_to(
+                location_id,
+                member.address.offset,
+                member.address.len,
+            )?;
             updates.push((key, expected_position, new));
         }
         let copied = u64::try_from(updates.len()).unwrap_or(u64::MAX);
@@ -980,8 +1015,9 @@ impl ConcurrentRemoteDatabase {
         &self,
         descriptor: &crate::key_shape::KeySpaceDesc,
         reduced_key: &[u8],
-        position: VersionPosition,
+        position: crate::distributed::types::OwnerPosition,
     ) -> Result<(Bytes, Bytes), LocalDbError> {
+        let position = VersionPosition::from_owner(position, self.write_core().table.locations())?;
         self.value_reader()
             .read_indexed(descriptor, reduced_key, position)?
             .ok_or_else(|| LocalDbError::new("relocation member is not a put"))

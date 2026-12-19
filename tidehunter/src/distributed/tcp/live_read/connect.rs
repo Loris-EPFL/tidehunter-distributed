@@ -5,7 +5,7 @@
 //! items stay private to that module through `pub(super)`.
 
 use super::TcpError;
-use super::{GrantScope, VersionPosition};
+use super::{GrantScope, PhysicalValueAddress};
 use crate::crc::CrcFrame;
 use crate::distributed::nvmeof::live_connect::is_transient_fabrics_rejection;
 use std::io;
@@ -58,15 +58,15 @@ pub(super) fn connect_budget(call: Instant, since: Instant, connect_timeout: Dur
 /// The member's in-file offset and length, checked against its grant.
 pub(super) fn member_range(
     grant: &GrantScope,
-    position: &VersionPosition,
+    position: &PhysicalValueAddress,
 ) -> Result<(u64, usize), TcpError> {
     // The position names the member frame itself: `offset` already includes the
     // batch's 8-byte CRC header and the member's descriptor offset, and `len`
     // covers the member header plus its native entry. A member never straddles
     // a WAL file, so the file index computed from it equals the batch's.
     let bytes = grant.file_bytes();
-    let offset = position.address.offset % bytes;
-    let len = position.address.len as usize;
+    let offset = position.offset % bytes;
+    let len = position.len as usize;
     if len < CrcFrame::CRC_HEADER_LENGTH
         || !grant.covers(position)
         || offset.checked_add(len as u64).is_none_or(|end| end > bytes)

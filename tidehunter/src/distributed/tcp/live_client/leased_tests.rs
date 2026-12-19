@@ -477,15 +477,11 @@ fn leased_both_tiers_acknowledge_cqe_and_match_owner_receipts() {
                 .record_reference(receipt.appended().address(), 0)
                 .unwrap();
             let descriptor = batch.record_descriptors()[0];
-            let entry = &batch.encoded()
-                [descriptor.offset as usize + 8..(descriptor.offset + descriptor.len) as usize];
-            let position = crate::distributed::hybrid::position::VersionPosition::member(
-                batch.version(),
+            let position = crate::distributed::types::OwnerPosition::member_address(
                 receipt.appended().address(),
-                0,
                 descriptor,
-                crc32fast::hash(entry),
-            );
+            )
+            .expect("member address fits");
             // No adoption exchange is needed to acknowledge the frame.
             let counts = fixture.metrics.snapshot().counts;
             assert_eq!(

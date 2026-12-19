@@ -451,7 +451,13 @@ fn a_batch_of_unloaded_cells_fetches_each_owner_once() {
     let owners: BTreeSet<u32> = keys
         .iter()
         .map(|key| match table.get_value(ks, key, cut) {
-            Ok(Some(ResolvedValue::Position(position))) => position.address.partition,
+            Ok(Some(ResolvedValue::Position(position))) => {
+                table
+                    .locations()
+                    .resolve(position.location_id())
+                    .expect("the position names a location")
+                    .partition
+            }
             other => panic!("premise: key {key:?} has an owner position, got {other:?}"),
         })
         .collect();
@@ -507,7 +513,14 @@ fn a_mixed_batch_fetches_each_owner_once_for_the_misses_only() {
     let owners: BTreeSet<u32> = misses
         .iter()
         .map(|key| match remote.hybrid_table().get_value(ks, key, cut) {
-            Ok(Some(ResolvedValue::Position(position))) => position.address.partition,
+            Ok(Some(ResolvedValue::Position(position))) => {
+                remote
+                    .hybrid_table()
+                    .locations()
+                    .resolve(position.location_id())
+                    .expect("the position names a location")
+                    .partition
+            }
             other => panic!("premise: key {key:?} has an owner position, got {other:?}"),
         })
         .collect();
@@ -716,10 +729,14 @@ fn a_filtered_keyspace_batch_stays_index_first() {
         previous = Some(entry.key);
     };
     let cell = table.shape().ks(ks).cell_id(&raw);
+    let location = *table
+        .locations()
+        .resolve(position.location_id())
+        .expect("the position names a location");
     let target = [(
-        position.address.partition,
-        position.address.segment_generation,
-        position.address.offset + 1,
+        location.partition,
+        location.generation,
+        position.offset() + 1,
     )];
     table
         .relocation_apply(ks, &cell, RelocationApply::Drop, &target)

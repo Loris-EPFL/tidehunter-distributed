@@ -55,6 +55,7 @@ fn open(name: &str, num_threads: usize) -> (TempDir, HybridTable, CutSources, Ar
         &config(num_threads),
         cuts.clone(),
         metrics.clone(),
+        &[0],
     )
     .expect("open table");
     (dir, table, cuts, metrics)

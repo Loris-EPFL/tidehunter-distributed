@@ -1710,16 +1710,9 @@ pub(super) mod live_fencing {
         let receipt = adopt_leased_frame(&node, &config, &leased, 0, 0);
         let batch = batch(&config, 1, 0);
         let descriptor = batch.record_descriptors()[0];
-        let entry = &batch.encoded()
-            [descriptor.offset as usize + 8..(descriptor.offset + descriptor.len) as usize];
-        let member = crate::distributed::hybrid::position::VersionPosition::member(
-            batch.version(),
-            receipt.address,
-            0,
-            descriptor,
-            crc32fast::hash(entry),
-        )
-        .address;
+        let member =
+            crate::distributed::types::OwnerPosition::member_address(receipt.address, descriptor)
+                .expect("member address fits");
         let Response::LiveRecords(locations) = node
             .handle(
                 Request::ResolveLiveRecords {

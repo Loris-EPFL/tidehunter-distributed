@@ -8,7 +8,7 @@
 use super::*;
 use crate::crc::CrcFrame;
 use crate::db::WalEntry;
-use crate::distributed::types::{BatchVersion, PhysicalValueAddress};
+use crate::distributed::types::BatchVersion;
 use crate::key_shape::{KeyShape, KeyShapeBuilder, KeySpace, KeyType};
 use std::time::Duration;
 
@@ -51,20 +51,18 @@ fn task(shape: &KeyShape, index: usize) -> DecodeTask {
     let frame = member_frame(shape, key.as_bytes(), value.as_bytes());
     DecodeTask {
         indexed_key: Bytes::from_owner(key.into_bytes()),
-        position: VersionPosition::from_member(
+        position: VersionPosition::from_parts(
             BatchVersion {
                 epoch: 1,
                 sequence: index as u64,
             },
             0,
-            PhysicalValueAddress {
-                partition: 1,
-                segment_generation: 1,
-                offset: 4096 * index as u64,
-                len: u32::try_from(frame.len()).expect("the member frame fits an address length"),
-            },
+            4096 * index as u64,
+            u32::try_from(frame.len()).expect("the member frame fits an address length"),
+            0,
             frame_crc(&frame),
-        ),
+        )
+        .expect("valid test position"),
         frame,
     }
 }
@@ -136,7 +134,8 @@ fn a_decode_failure_is_attributed_to_its_slot() {
             assert!(
                 error.message().contains(&format!(
                     "version {}:{}",
-                    position.batch.epoch, position.batch.sequence
+                    position.batch().epoch,
+                    position.batch().sequence
                 )),
                 "the error names the corrupted task's position: {error}"
             );

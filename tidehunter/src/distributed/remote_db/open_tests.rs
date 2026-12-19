@@ -68,8 +68,15 @@ fn open_write_reopen_read(fixture: Fixture) {
             .get(KeySpace(0), &key.to_be_bytes(), newest_cut())
             .expect("lookup")
             .expect("indexed");
+        let generation = db
+            .core
+            .table
+            .locations()
+            .resolve(position.location_id())
+            .expect("the position names a location")
+            .generation;
         assert_eq!(
-            position.address.segment_generation, writing,
+            generation, writing,
             "an address carries the fencing generation that wrote it"
         );
     }
@@ -103,7 +110,14 @@ fn open_write_reopen_read(fixture: Fixture) {
         .get(KeySpace(0), &KEYS.to_be_bytes(), newest_cut())
         .expect("lookup")
         .expect("indexed");
-    assert_eq!(position.address.segment_generation, db.epoch());
+    let generation = db
+        .core
+        .table
+        .locations()
+        .resolve(position.location_id())
+        .expect("the position names a location")
+        .generation;
+    assert_eq!(generation, db.epoch());
     assert_reads_back(&mut db);
 }
 

@@ -43,6 +43,17 @@ impl FileRange {
         Self { reader, range }
     }
 
+    /// Returns a range over the same reader starting `offset` bytes into this
+    /// range.
+    pub fn skip(self, offset: usize) -> Self {
+        let start = self.range.start + offset as u64;
+        assert!(start <= self.range.end, "skip past the end of the range");
+        Self {
+            reader: self.reader,
+            range: start..self.range.end,
+        }
+    }
+
     #[inline]
     fn checked_range(&self, range: Range<usize>) -> Range<u64> {
         let start = self.range.start.checked_add(range.start as u64).unwrap();

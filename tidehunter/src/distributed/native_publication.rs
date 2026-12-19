@@ -14,6 +14,7 @@
 //! transaction drops every staged entry; it cannot abort that durable batch.
 
 use super::codec::{CodecError, CompleteBatch, Mutation, ValidatedMutations};
+use super::hybrid::location::LocationTable;
 use super::hybrid::position::VersionPosition;
 use super::hybrid::table::{HybridTable, PublishedMutation};
 use super::storage::{AppendedBatch, DurableBatch, LocalDbError};
@@ -209,7 +210,13 @@ impl NativePublicationRouting {
                 .insert_published(&[], u64::from(receipt.address().len))
                 .map_err(NativePublicationError::Install);
         }
-        let members = published_members(&self.routes, batch, self.version, receipt.address())?;
+        let members = published_members(
+            &self.routes,
+            batch,
+            self.version,
+            receipt.address(),
+            table.locations(),
+        )?;
         table
             .insert_published(&members, u64::from(receipt.address().len))
             .map_err(NativePublicationError::Install)
@@ -239,7 +246,16 @@ fn published_members<'a, E>(
     batch: &'a CompleteBatch,
     version: BatchVersion,
     address: PhysicalValueAddress,
+    locations: &LocationTable,
 ) -> Result<SmallVec<[PublishedMutation<'a>; 16]>, NativePublicationError<E>> {
+    let location_id = locations
+        .location_id(address.partition, address.segment_generation)
+        .ok_or_else(|| {
+            NativePublicationError::Position(LocalDbError::new(format!(
+                "published batch names stream ({}, {}) not in the location table",
+                address.partition, address.segment_generation
+            )))
+        })?;
     let mut members = SmallVec::with_capacity(batch.mutations().len());
     for (index, mutation) in batch.mutations().iter().enumerate() {
         let route = routes
@@ -258,11 +274,13 @@ fn published_members<'a, E>(
             kind: descriptor.kind,
             position: VersionPosition::member(
                 version,
+                location_id,
                 address,
                 descriptor.operation_index,
                 descriptor,
                 route.payload_crc,
-            ),
+            )
+            .map_err(NativePublicationError::Position)?,
             value: match mutation {
                 Mutation::Put { value, .. } => Some(value),
                 Mutation::Delete { .. } | Mutation::DropCells { .. } => None,
@@ -281,8 +299,7 @@ fn published_members<'a, E>(
 pub(crate) fn member_positions(
     batch: &CompleteBatch,
     address: PhysicalValueAddress,
-) -> Result<Vec<VersionPosition>, NativePublicationError> {
-    let version = batch.version();
+) -> Result<Vec<(PhysicalValueAddress, u32)>, NativePublicationError> {
     let mut positions = Vec::with_capacity(batch.mutations().len());
     for index in 0..batch.mutations().len() {
         let descriptor = batch
@@ -290,13 +307,10 @@ pub(crate) fn member_positions(
             .map_err(NativePublicationError::Codec)?
             .descriptor;
         let crc = member_payload_crc(batch, &descriptor)?;
-        positions.push(VersionPosition::member(
-            version,
-            address,
-            descriptor.operation_index,
-            descriptor,
-            crc,
-        ));
+        let member_address =
+            crate::distributed::types::OwnerPosition::member_address(address, descriptor)
+                .ok_or(NativePublicationError::InvalidRouting)?;
+        positions.push((member_address, crc));
     }
     Ok(positions)
 }
@@ -368,6 +382,7 @@ pub enum NativePublicationError<E = Infallible> {
     Codec(CodecError),
     ReceiptMismatch,
     InvalidRouting,
+    Position(LocalDbError),
     Install(E),
 }
 
@@ -377,6 +392,7 @@ impl<E: fmt::Display> fmt::Display for NativePublicationError<E> {
             Self::Codec(error) => write!(f, "native publication batch validation: {error}"),
             Self::ReceiptMismatch => f.write_str("durable receipt does not match complete batch"),
             Self::InvalidRouting => f.write_str("mutation cannot use the native cell routing"),
+            Self::Position(error) => write!(f, "invalid index position: {error}"),
             Self::Install(error) => write!(f, "native index installation failed: {error}"),
         }
     }

@@ -8,6 +8,7 @@
 //! the owner drain. This file proves the half that decides *which* batches reach
 //! the index, in what order, and which streams are replayed at all.
 
+use super::location::{LocationTable, StreamLocation};
 use super::position::VersionPosition;
 use super::region::StreamFront;
 use super::replay::{
@@ -172,6 +173,32 @@ fn live_of(fronts: &[StreamFront]) -> Vec<(u32, u64)> {
         .collect()
 }
 
+/// The frozen location table covering every stream the test can name.
+fn locations_for(fronts: &[StreamFront], live_streams: &[(u32, u64)]) -> LocationTable {
+    let mut streams: Vec<StreamLocation> = fronts
+        .iter()
+        .map(|front| StreamLocation {
+            partition: front.partition,
+            generation: front.generation,
+        })
+        .collect();
+    for &(partition, generation) in live_streams {
+        if !streams
+            .iter()
+            .any(|stream| stream.partition == partition && stream.generation == generation)
+        {
+            streams.push(StreamLocation {
+                partition,
+                generation,
+            });
+        }
+    }
+    let mut partitions: Vec<u32> = streams.iter().map(|stream| stream.partition).collect();
+    partitions.sort_unstable();
+    partitions.dedup();
+    LocationTable::from_stored(&streams, &partitions).expect("location table")
+}
+
 /// A source with every front live, a page limit of 8 and no region cut.
 fn source<P: OwnerPages, K: FnMut(BatchVersion) -> bool>(
     pages: P,
@@ -189,7 +216,8 @@ fn source_at<P: OwnerPages, K: FnMut(BatchVersion) -> bool>(
     region_cut: BatchVersion,
 ) -> Result<HybridReplaySource<P, K>, ReplaySourceError> {
     let live = live_of(fronts);
-    HybridReplaySource::new(pages, keep, fronts, &live, region_cut, 8, 64)
+    let locations = locations_for(fronts, &live);
+    HybridReplaySource::new(pages, keep, fronts, &live, region_cut, 8, 64, &locations)
 }
 
 /// Acknowledges everything below `exclusive` in epoch 1, like a plan whose open
@@ -208,7 +236,7 @@ fn drain(
         match source.next().expect("scripted source cannot fail") {
             Some(ReplayFrame::BatchStart { position, count }) => {
                 assert!(count > 0, "an empty batch group");
-                versions.push(position.batch);
+                versions.push(position.batch());
             }
             Some(ReplayFrame::Entry { position, entry }) => {
                 assert!(
@@ -218,7 +246,7 @@ fn drain(
                     ),
                     "unexpected replayed entry"
                 );
-                versions.push(position.batch);
+                versions.push(position.batch());
             }
             None => break,
         }
@@ -386,8 +414,18 @@ fn a_front_for_a_dead_generation_is_skipped() {
     let e2 = batch_of(2, 1, &[([1, 2, 0, 0], b"kept")]);
     let pages = ScriptedPages::new().page(0, 2, 0, vec![(e2, 0)], None);
     let fronts = [front(0, 1, 0), front(0, 2, 0)];
-    let source = HybridReplaySource::new(pages, |_| true, &fronts, &[(0, 2)], NO_CUT, 8, 64)
-        .expect("source");
+    let locations = locations_for(&fronts, &[(0, 2)]);
+    let source = HybridReplaySource::new(
+        pages,
+        |_| true,
+        &fronts,
+        &[(0, 2)],
+        NO_CUT,
+        8,
+        64,
+        &locations,
+    )
+    .expect("source");
     let (frames, outcome) = drain(source);
     assert_eq!(sequences(&frames), vec![1]);
     assert_eq!(outcome.skipped_dead, 1);
@@ -399,14 +437,17 @@ fn a_live_generation_without_a_front_is_refused() {
     // Replaying without the front of a generation the manifest still retains
     // would silently drop that stream's suffix.
     let pages = ScriptedPages::new();
+    let fronts = [front(0, 1, 0)];
+    let locations = locations_for(&fronts, &[(0, 1), (0, 2)]);
     let error = HybridReplaySource::new(
         pages,
         |_| true,
-        &[front(0, 1, 0)],
+        &fronts,
         &[(0, 1), (0, 2)],
         NO_CUT,
         8,
         64,
+        &locations,
     )
     .err()
     .expect("a live generation without a front must fail");
@@ -584,14 +625,17 @@ fn invalid_pages_are_rejected() {
     let a1 = batch(1, &[([1, 0, 0, 0], b"a1")]);
     let a2 = batch(2, &[([2, 0, 0, 0], b"a2")]);
     let overfull = ScriptedPages::new().page(0, 1, 0, vec![(a1, 0), (a2, 128)], None);
+    let fronts = [front(0, 1, 0)];
+    let locations = locations_for(&fronts, &[(0, 1)]);
     let error = HybridReplaySource::new(
         overfull,
         |_| true,
-        &[front(0, 1, 0)],
+        &fronts,
         &[(0, 1)],
         NO_CUT,
         1,
         64,
+        &locations,
     )
     .err()
     .expect("overfull page must fail");
@@ -669,10 +713,13 @@ fn batch_anchor_drops_the_whole_batch_at_the_cutoff() {
         value_len: 2,
         checksum: MemberChecksum(0),
     };
-    let earlier = VersionPosition::member(version(1), address, 0, descriptor, 7);
-    let anchor = VersionPosition::batch_start(version(2), address);
-    let member0 = VersionPosition::member(version(2), address, 0, descriptor, 7);
-    let member1 = VersionPosition::member(version(2), address, 1, descriptor, 7);
+    let earlier = VersionPosition::member(version(1), 0, address, 0, descriptor, 7)
+        .expect("valid earlier position");
+    let anchor = VersionPosition::batch_start(version(2), 0, address).expect("valid batch start");
+    let member0 = VersionPosition::member(version(2), 0, address, 0, descriptor, 7)
+        .expect("valid member zero");
+    let member1 = VersionPosition::member(version(2), 0, address, 1, descriptor, 7)
+        .expect("valid member one");
     assert!(earlier < anchor, "the previous batch must survive");
     assert!(anchor <= member0, "the anchor must not sort after member 0");
     assert!(member0 < member1);
@@ -691,13 +738,15 @@ fn finish_rejects_a_partial_batch() {
     let source = source(pages, |_| true, &[front(0, 1, 0)]).expect("source");
     let cutoff = VersionPosition::batch_start(
         version(1),
+        0,
         PhysicalValueAddress {
             partition: 0,
             segment_generation: 1,
             offset: 0,
             len: 8,
         },
-    );
+    )
+    .expect("valid cutoff");
     let error = source
         .finish(Some(cutoff))
         .expect_err("a cutoff means half a batch reached the index");
@@ -745,8 +794,8 @@ fn a_range_clear_is_one_lone_entry_and_never_a_buffered_position() {
         ),
         "the entry must be the range clear"
     );
-    assert_eq!(position.batch, version(2));
-    assert_eq!(position.operation_index, 0, "it carries the batch anchor");
+    assert_eq!(position.batch(), version(2));
+    assert_eq!(position.operation_index(), 0, "it carries the batch anchor");
     assert!(
         source.next().expect("end of stream").is_none(),
         "no member frames follow a range clear"
@@ -830,7 +879,7 @@ fn last_writers(
             entry: WalEntry::Record(_, key, _, _),
         } = frame
         {
-            writers.insert(key.to_vec(), position.batch);
+            writers.insert(key.to_vec(), position.batch());
         }
     }
     (writers, source.finish(None).expect("clean end"))
@@ -981,6 +1030,7 @@ fn published_put(
     let keyspace = shape.iter_ks().next().expect("one keyspace").id();
     let position = VersionPosition::member(
         version(sequence),
+        partition,
         PhysicalValueAddress {
             partition,
             segment_generation: 1,
@@ -1000,7 +1050,8 @@ fn published_put(
             checksum: MemberChecksum(0),
         },
         crc32fast::hash(b"value"),
-    );
+    )
+    .expect("valid published position");
     table
         .insert_published(
             &[super::table::PublishedMutation {
@@ -1031,6 +1082,7 @@ fn disk_after_a_store_at_cut_3(
         &super::config::HybridIndexConfig::default(),
         cuts.clone(),
         crate::metrics::Metrics::new(),
+        &[0, 1],
     )
     .expect("open table");
     for &(sequence, key, partition, offset) in puts {
@@ -1053,6 +1105,7 @@ fn reopen(dir: &tempdir::TempDir, cuts: &super::loader::CutSources) -> HybridTab
         &super::config::HybridIndexConfig::default(),
         cuts.clone(),
         crate::metrics::Metrics::new(),
+        &[0, 1],
     )
     .expect("reopen table")
 }
@@ -1086,12 +1139,12 @@ fn a_stream_floor_below_the_cut_cannot_hide_a_newer_blob_entry() {
     // blob's newer one.
     let position = indexed(&table, KEY).expect("K is indexed");
     assert_eq!(
-        (position.batch, position.address.partition),
+        (position.batch(), position.location_id()),
         (version(2), 1),
         "the blob's newer entry must win over the re-read older batch"
     );
     let tail = indexed(&table, other).expect("the tail batch is applied");
-    assert_eq!(tail.batch, version(4));
+    assert_eq!(tail.batch(), version(4));
     assert_eq!(report.below_cut_skipped, 1, "v1 is read and not applied");
     assert_eq!(report.tail_batches, 1, "only v4 is the tail");
 }
@@ -1122,10 +1175,10 @@ fn an_entry_re_read_at_or_above_the_cut_is_followed_by_its_newer_entry() {
     assert_eq!(report.tail_batches, 1);
 
     let newest = indexed(&table, KEY).expect("K is indexed");
-    assert_eq!((newest.batch, newest.address.partition), (version(4), 1));
+    assert_eq!((newest.batch(), newest.location_id()), (version(4), 1));
     let from_blob = indexed(&table, z).expect("Z is in the blob");
     assert_eq!(
-        (from_blob.batch, from_blob.address.partition),
+        (from_blob.batch(), from_blob.location_id()),
         (version(1), 0)
     );
 }
@@ -1163,7 +1216,7 @@ fn the_batch_at_the_cut_is_not_in_the_blobs_and_recovery_applies_it() {
     );
     let position = indexed(&table, at_cut).expect("the batch at the cut is applied");
     assert_eq!(
-        position.batch,
+        position.batch(),
         version(3),
         "the at-cut batch is applied at its own version"
     );
@@ -1206,6 +1259,7 @@ fn a_range_clear_below_the_cut_is_skipped_and_resurrects_no_key() {
             &super::config::HybridIndexConfig::default(),
             cuts.clone(),
             crate::metrics::Metrics::new(),
+            &[0, 1],
         )
         .expect("open table");
         published_put(&table, &shape, 1, KEY, 0, 0);
@@ -1266,6 +1320,7 @@ fn replay_spills_within_the_dirty_budget_and_reaches_the_same_index() {
         &super::config::HybridIndexConfig::default(),
         cuts,
         crate::metrics::Metrics::new(),
+        &[0, 1],
     )
     .expect("open table");
 
@@ -1325,7 +1380,7 @@ fn replay_spills_within_the_dirty_budget_and_reaches_the_same_index() {
         let position = indexed(&table, key)
             .unwrap_or_else(|| panic!("key {key:?} written at version {sequence} is not indexed"));
         assert_eq!(
-            position.batch,
+            position.batch(),
             version(sequence),
             "key {key:?} must keep its newest version"
         );

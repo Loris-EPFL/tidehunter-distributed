@@ -80,8 +80,15 @@ fn a_sealed_generation_read_after_a_reopen_holds_an_owner_pin() {
         .get(KeySpace(0), &0u32.to_be_bytes(), cut)
         .unwrap()
         .expect("the index keeps the earlier generation's position");
+    let position_generation = reopened
+        .core
+        .table
+        .locations()
+        .resolve(position.location_id())
+        .expect("the position names a location")
+        .generation;
     assert_eq!(
-        position.address.segment_generation, sealed,
+        position_generation, sealed,
         "premise: the indexed position names the earlier, now-sealed generation"
     );
 

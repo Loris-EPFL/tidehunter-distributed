@@ -45,18 +45,27 @@ fn ordinary_reads_never_fail_on_load_and_explicit_deadlines_expire() {
         )
         .unwrap()
         .expect("the acknowledged put has an index position");
+    let partition = db
+        .hybrid_table()
+        .locations()
+        .resolve(position.location_id())
+        .expect("the position names a location")
+        .partition;
     let node = db
         .config
         .endpoints
         .iter()
-        .position(|endpoint| endpoint.partition == position.address.partition)
+        .position(|endpoint| endpoint.partition == partition)
         .expect("an endpoint owns the position");
     // The caller keeps the credit: it is released when this request is
     // consumed, whatever its lane does meanwhile. Hold the terminal completion
     // first, so the flight cannot retire and change the generation under the
     // waiter: the caller's credit is then the only admission change it can see.
     let (completed, completion) = db.reads.bench_hold_completion();
-    let held = db.reads.submit_positions(node, &[position], None).unwrap();
+    let address = position
+        .resolve_address(db.hybrid_table().locations())
+        .expect("the position resolves");
+    let held = db.reads.submit_positions(node, &[address], None).unwrap();
     completed
         .recv_timeout(WAIT)
         .expect("the held read reaches its terminal completion");
@@ -248,7 +257,7 @@ fn blocked_appends_allow_committed_reads_and_overlap_distinct_nodes() {
             .unwrap()
             .unwrap();
         // Both members of one batch carry the same batch version.
-        assert_eq!(a.batch, b.batch);
+        assert_eq!(a.batch(), b.batch());
         assert!(
             table
                 .get(KeySpace(0), &(1 + node * 2u32).to_be_bytes(), old_cut)

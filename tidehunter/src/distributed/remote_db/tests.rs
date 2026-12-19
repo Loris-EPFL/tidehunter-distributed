@@ -802,10 +802,12 @@ fn a_damaged_referenced_value_is_never_served_as_absence() {
         .get(KeySpace(0), &1u32.to_be_bytes(), cut)
         .unwrap()
         .expect("the written key is indexed");
+    // The member frame ends with the value, so its last byte is a value byte.
+    let address = position
+        .resolve_address(db.core.table.locations())
+        .expect("the position resolves");
     db.shutdown().unwrap();
     drop(db);
-    // The member frame ends with the value, so its last byte is a value byte.
-    let address = position.address;
     let file = fs::OpenOptions::new()
         .write(true)
         .open(

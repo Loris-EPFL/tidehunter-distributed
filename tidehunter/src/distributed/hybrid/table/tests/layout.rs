@@ -57,6 +57,7 @@ fn table(
         &HybridIndexConfig::default(),
         CutSources::new(1, DurabilityTier::Native),
         Metrics::new(),
+        &[0],
     )
     .expect("open table");
     (dir, table)
@@ -142,10 +143,12 @@ fn round_trip(
             );
         } else {
             let found = found.unwrap_or_else(|| panic!("{name}: lazy lookup misses {key:?}"));
-            assert_eq!(found.batch, written.batch, "{name}: {key:?}");
-            assert_eq!(found.operation_index, written.operation_index);
-            assert_eq!(found.payload_crc, written.payload_crc);
-            assert_eq!(found.address, written.address);
+            assert_eq!(found.batch(), written.batch(), "{name}: {key:?}");
+            assert_eq!(found.operation_index(), written.operation_index());
+            assert_eq!(found.payload_crc(), written.payload_crc());
+            assert_eq!(found.location_id(), written.location_id());
+            assert_eq!(found.offset(), written.offset());
+            assert_eq!(found.len(), written.len());
         }
     }
     assert!(

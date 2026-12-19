@@ -57,14 +57,23 @@ fn begin_failure_fences_cached_and_completed_values_before_notifications() {
         .get(KeySpace(0), &key, cut)
         .unwrap()
         .expect("the written key is indexed");
+    let partition = core
+        .table
+        .locations()
+        .resolve(position.location_id())
+        .expect("the position names a location")
+        .partition;
     let node = core
         .config
         .endpoints
         .iter()
-        .position(|endpoint| endpoint.partition == position.address.partition)
+        .position(|endpoint| endpoint.partition == partition)
         .expect("the position names a served partition");
     database.clear_read_cache();
-    let completed = core.reads.submit_member(node, position).unwrap();
+    let address = position
+        .resolve_address(core.table.locations())
+        .expect("the position resolves");
+    let completed = core.reads.submit_member(node, address).unwrap();
     let deadline = std::time::Instant::now() + WAIT;
     while completed.try_result().unwrap().is_none() {
         assert!(

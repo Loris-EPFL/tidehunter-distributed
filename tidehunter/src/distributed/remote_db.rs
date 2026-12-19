@@ -1697,7 +1697,12 @@ impl RemoteDatabase {
         let table = &self.core.table;
         Ok(table
             .get(keyspace, full_key, table.current())?
-            .map(|position| position.address.partition))
+            .and_then(|position| {
+                table
+                    .locations()
+                    .resolve(position.location_id())
+                    .map(|entry| entry.partition)
+            }))
     }
 
     pub fn open(
@@ -2296,6 +2301,12 @@ impl RemoteDatabase {
                 DurabilityTier::Synchronous
             },
         );
+        let mut retained_streams = Vec::new();
+        for (node, partition) in partitions.iter().enumerate() {
+            for &generation in &histories[node] {
+                retained_streams.push((*partition, generation));
+            }
+        }
         let table = Arc::new(HybridTable::open_with_partitions(
             &path,
             Arc::new(shape.clone()),
@@ -2303,6 +2314,7 @@ impl RemoteDatabase {
             cuts,
             metrics,
             &partitions,
+            &retained_streams,
             config.visibility,
         )?);
         table.validate_partitions(&partitions)?;
@@ -2530,7 +2542,7 @@ impl RemoteDatabase {
             Arc::clone(&reads),
             Arc::clone(&read_cache),
             Arc::new(shape.clone()),
-            Arc::new(partition_indexes.clone()),
+            table.locations().clone(),
             config.timeout,
         ));
         // The durable-cut actor starts only after offline trim maintenance below:

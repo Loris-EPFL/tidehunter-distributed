@@ -30,7 +30,6 @@
 #[cfg(test)]
 use super::LiveRecordLocation;
 use super::{Client, TcpError};
-use crate::distributed::hybrid::position::VersionPosition;
 use crate::distributed::nvmeof::live_connect::{ControllerAdoption, LiveConnectTarget};
 use crate::distributed::nvmeof::live_io::{
     LiveCompletion, LiveIo, LiveIoError, LiveIoResult, LiveIoStats, LiveSubmitOutcome,
@@ -47,6 +46,7 @@ use crate::distributed::nvmeof::live_storage::{FILES_PER_SUBSYSTEM, wal_export_n
 use crate::distributed::remote_db::ReadTraceChild;
 use crate::distributed::remote_db::pending_read::PositionHashBuilder;
 use crate::distributed::tcp::live_wire::{LiveArchiveEntry, LiveArchiveShard};
+use crate::distributed::types::PhysicalValueAddress;
 use connect::{ConnectError, connect_budget, failed, failed_io, member_range, pool_deadline};
 use minibytes::Bytes;
 use smallvec::SmallVec;
@@ -221,7 +221,7 @@ pub(crate) struct LiveReadToken(u64);
 
 /// Members of one logical read, in caller order.
 pub(crate) struct LiveReadRequest {
-    pub(crate) positions: Vec<VersionPosition>,
+    pub(crate) positions: Vec<PhysicalValueAddress>,
     /// Absolute call deadline: no flight may start with a deadline past this
     /// and no retry may start after it. Time a member waits for grant credit
     /// is bounded by it, not by a per-I/O timer.
@@ -770,15 +770,15 @@ impl GrantScope {
     fn file_bytes(&self) -> u64 {
         self.file_bytes
     }
-    fn covers(&self, position: &VersionPosition) -> bool {
-        if position.address.partition != self.partition {
+    fn covers(&self, position: &PhysicalValueAddress) -> bool {
+        if position.partition != self.partition {
             return false;
         }
-        let file = position.address.offset / self.file_bytes;
+        let file = position.offset / self.file_bytes;
         match &self.archive_slots {
-            Some(map) => map.contains_key(&(position.address.segment_generation, file)),
+            Some(map) => map.contains_key(&(position.segment_generation, file)),
             None => {
-                position.address.segment_generation == self.generation
+                position.segment_generation == self.generation
                     && file / self.files_per_subsystem == self.subsystem
             }
         }
@@ -814,12 +814,12 @@ impl GrantScope {
     /// is ensuring. A file whose slot is detached therefore has no read in
     /// flight or admitted through this grant, and a later read pins it again
     /// before attaching.
-    fn slot(&self, position: &VersionPosition) -> Option<NamespaceSlot> {
-        let file = position.address.offset / self.file_bytes;
-        self.slot_index(position.address.segment_generation, file)
+    fn slot(&self, position: &PhysicalValueAddress) -> Option<NamespaceSlot> {
+        let file = position.offset / self.file_bytes;
+        self.slot_index(position.segment_generation, file)
             .and_then(|index| self.slots.get(index).copied().flatten())
     }
-    fn ready(&self, position: &VersionPosition) -> bool {
+    fn ready(&self, position: &PhysicalValueAddress) -> bool {
         self.covers(position) && self.slot(position).is_some()
     }
 }
@@ -869,7 +869,7 @@ struct Flight {
 }
 
 struct InFlightRequest {
-    positions: Vec<VersionPosition>,
+    positions: Vec<PhysicalValueAddress>,
     /// Absolute deadline of the caller's read. Every flight starts with
     /// `min(io_timeout, deadline - now)`, so no observed I/O outlives it.
     deadline: Instant,
@@ -2114,23 +2114,15 @@ impl LiveReadCache {
     /// Lookup is direct through `grant_lookup`. The linear fallback is only
     /// for unit fixtures that push grants into `grants` themselves; every
     /// production mutation keeps the map in step.
-    fn find_grant(&self, position: &VersionPosition) -> Option<usize> {
+    fn find_grant(&self, position: &PhysicalValueAddress) -> Option<usize> {
         let authority = self.authority();
         let session = self.client_session;
         if self.wal_file_bytes != 0 {
-            let file = position.address.offset / self.wal_file_bytes;
-            let generation = position.address.segment_generation;
+            let file = position.offset / self.wal_file_bytes;
+            let generation = position.segment_generation;
             let key = match self.archive_lookup.get(&(generation, file)) {
-                Some(&shard) => (
-                    ARCHIVE_GENERATION,
-                    position.address.partition,
-                    u64::from(shard),
-                ),
-                None => (
-                    generation,
-                    position.address.partition,
-                    file / FILES_PER_SUBSYSTEM,
-                ),
+                Some(&shard) => (ARCHIVE_GENERATION, position.partition, u64::from(shard)),
+                None => (generation, position.partition, file / FILES_PER_SUBSYSTEM),
             };
             if let Some(&index) = self.grant_lookup.get(&key)
                 && let Some(grant) = self.grants.get(index)
@@ -2371,12 +2363,11 @@ impl LiveReadCache {
         // generation resolves its pinned subsystem. Selection is by the
         // address and the current authority, never the batch epoch nor a lane
         // epoch fixed when the read service was built.
-        if client.live_config.is_some()
-            && state.positions[position].address.segment_generation == authority
+        if client.live_config.is_some() && state.positions[position].segment_generation == authority
         {
             return self.open_permanent(client, authority, state, position, connect_timeout);
         }
-        let address = state.positions[position].address;
+        let address = state.positions[position];
         let files = FILES_PER_SUBSYSTEM;
         let file_bytes = client.expected.wal_file_bytes;
         let file = address.offset / file_bytes;
@@ -2784,7 +2775,7 @@ impl LiveReadCache {
                 crate::distributed::nvmeof::live_namespace::controller_lost_error(),
             ));
         }
-        let address = state.positions[position].address;
+        let address = state.positions[position];
         let file_bytes = client.expected.wal_file_bytes;
         let file = address.offset / file_bytes;
         let files = FILES_PER_SUBSYSTEM;
@@ -4108,7 +4099,7 @@ impl Client {
         &mut self,
         cache: &mut LiveReadCache,
         epoch: u64,
-        positions: &[VersionPosition],
+        positions: &[PhysicalValueAddress],
         deadline: Instant,
         trace: Option<&ReadTraceChild>,
     ) -> Result<Vec<Bytes>, TcpError> {

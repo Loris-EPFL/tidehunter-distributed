@@ -16,8 +16,9 @@
 //! [`WalEntry`]: crate::db::WalEntry
 
 use super::decode_pool::{DecodeOutcome, DecodePool, DecodeTask, worth_pooling};
+use super::location::LocationTable;
+use super::position::VersionPosition;
 use crate::db::decode_record_frame;
-use crate::distributed::hybrid::position::VersionPosition;
 use crate::distributed::hybrid::table::ResolvedValue;
 use crate::distributed::remote_db::pending_read::{
     LaneWorkPriority, ReadBatch, ReadRequest, ReadService, admission_error, deadline_error,
@@ -25,10 +26,9 @@ use crate::distributed::remote_db::pending_read::{
 };
 use crate::distributed::remote_db::read_cache::ReadCache;
 use crate::distributed::storage::LocalDbError;
-use crate::distributed::types::BatchVersion;
+use crate::distributed::types::{BatchVersion, PhysicalValueAddress};
 use crate::key_shape::{KeyShape, KeySpace, KeySpaceDesc};
 use minibytes::Bytes;
-use std::collections::HashMap;
 use std::io;
 use std::sync::Arc;
 use std::sync::LazyLock;
@@ -140,8 +140,9 @@ pub(crate) struct ValueReader {
     lanes: Arc<ReadService>,
     cache: Arc<ReadCache>,
     shape: Arc<KeyShape>,
-    /// Registered partition to owner lane index, fixed for the life of the open.
-    partitions: Arc<HashMap<u32, usize>>,
+    /// Frozen V5 location table: one array load resolves a position's owner
+    /// lane and full owner address.
+    locations: Arc<LocationTable>,
     /// Bound on parking for admission in one read, the same value the base
     /// scalar path used for its deadline. An owner stall ends the wait with a
     /// typed timeout instead of parking the calling thread forever; the live
@@ -174,14 +175,14 @@ impl ValueReader {
         lanes: Arc<ReadService>,
         cache: Arc<ReadCache>,
         shape: Arc<KeyShape>,
-        partitions: Arc<HashMap<u32, usize>>,
+        locations: Arc<LocationTable>,
         read_timeout: Duration,
     ) -> Self {
         Self {
             lanes,
             cache,
             shape,
-            partitions,
+            locations,
             read_timeout,
             decode_pool: LazyLock::new(DecodePool::new),
             hits: AtomicU64::new(0),
@@ -308,7 +309,7 @@ impl ValueReader {
         let first = read(position);
         retry_once(
             first,
-            position.batch,
+            position.batch(),
             // Poison carries its own cause and must not be masked by a retry.
             || self.lanes.ensure_healthy(),
             || match resolve()? {
@@ -319,7 +320,7 @@ impl ValueReader {
                 // does for a reclaimed position.
                 Some(ResolvedValue::Position(resolved)) if resolved.same_physical(&position) => {
                     Err(LocalDbError::evicted_during_read(
-                        position.batch,
+                        position.batch(),
                         "re-resolve returned the same physical member",
                         "the member is unreachable",
                     ))
@@ -409,7 +410,7 @@ impl ValueReader {
     /// `BYTE_BUDGET`) is load, not failure: the caller parks on admission
     /// progress and retries the same position.
     fn fetch(&self, position: VersionPosition, extra_bytes: usize) -> Result<Bytes, LocalDbError> {
-        let node = self.node(position)?;
+        let (node, address) = self.resolve(position)?;
         let deadline = Instant::now() + self.read_timeout;
         // Held after a lane refusal until lane work is admitted or the read
         // takes another route: new inline admissions on this owner are refused
@@ -420,13 +421,13 @@ impl ValueReader {
             if lane_priority.is_none()
                 && let Some(mut frames) =
                     self.lanes
-                        .read_inline_before(node, &position, extra_bytes, deadline)?
+                        .read_inline_before(node, &address, extra_bytes, deadline)?
             {
                 return frames
                     .pop()
                     .ok_or_else(|| LocalDbError::new("inline member read returned no value"));
             }
-            match self.lanes.submit_member_before(node, position, deadline) {
+            match self.lanes.submit_member_before(node, address, deadline) {
                 Ok(request) => {
                     drop(lane_priority.take());
                     return request.finish_member();
@@ -477,19 +478,19 @@ impl ValueReader {
         self.injected_read_many_fault()?;
         let mut values: Vec<Option<Bytes>> = vec![None; rows.len()];
         let mut remote: Vec<Option<VersionPosition>> = vec![None; rows.len()];
-        let mut groups: Vec<Vec<(usize, VersionPosition)>> =
+        let mut groups: Vec<Vec<(usize, PhysicalValueAddress)>> =
             vec![Vec::new(); self.lanes.owner_count()];
         for (slot, (_, position)) in rows.iter().enumerate() {
             Self::check_position(*position)?;
-            let identity = position.identity();
-            if let Some(value) = self.cache.get(identity, ks.0) {
+            if let Some(value) = self.cache.get(position.identity(), ks.0) {
                 self.hits.fetch_add(1, Ordering::Relaxed);
                 values[slot] = Some(value);
                 continue;
             }
             self.misses.fetch_add(1, Ordering::Relaxed);
             remote[slot] = Some(*position);
-            groups[self.node(*position)?].push((slot, *position));
+            let (node, address) = self.resolve(*position)?;
+            groups[node].push((slot, address));
         }
         let mut batch = ReadBatch::new(
             &self.lanes,
@@ -520,13 +521,12 @@ impl ValueReader {
             return Err(LocalDbError::new("decode page returned the wrong count"));
         }
         for (slot, outcome) in slots.into_iter().zip(outcomes) {
-            let position = rows[slot].1;
             let entry = outcome.inspect_err(|_| {
                 self.decode_failures.fetch_add(1, Ordering::Relaxed);
             })?;
             let value = entry.map(|(_, value)| value);
             if let Some(value) = &value {
-                let prepared = self.cache.prepare(position.identity(), ks.0, value);
+                let prepared = self.cache.prepare(rows[slot].1.identity(), ks.0, value);
                 self.cache.insert_prepared(prepared);
             }
             batch.values[slot] = value;
@@ -557,13 +557,14 @@ impl ValueReader {
         Self::check_page_len(rows.len())?;
         #[cfg(test)]
         self.injected_read_many_fault()?;
-        let mut groups: Vec<Vec<(usize, VersionPosition)>> =
+        let mut groups: Vec<Vec<(usize, PhysicalValueAddress)>> =
             vec![Vec::new(); self.lanes.owner_count()];
         for (slot, (_, position)) in rows.iter().enumerate() {
             Self::check_position(*position)?;
             // No hit or miss is counted here: the identity cache is not part of
             // this read, and the scalar reduced read counts neither.
-            groups[self.node(*position)?].push((slot, *position));
+            let (node, address) = self.resolve(*position)?;
+            groups[node].push((slot, address));
         }
         let mut batch = ReadBatch::new(
             &self.lanes,
@@ -673,11 +674,13 @@ impl ValueReader {
         outcomes
     }
 
-    fn node(&self, position: VersionPosition) -> Result<usize, LocalDbError> {
-        self.partitions
-            .get(&position.address.partition)
-            .copied()
-            .ok_or_else(|| LocalDbError::new("position names an unregistered partition"))
+    /// Resolves a position to its owner lane and full owner address with one
+    /// array load of the frozen location table.
+    fn resolve(
+        &self,
+        position: VersionPosition,
+    ) -> Result<(usize, PhysicalValueAddress), LocalDbError> {
+        position.resolve(&self.locations)
     }
 
     /// Run a read batch to completion, retrying while admission is full.
@@ -819,7 +822,7 @@ pub(super) fn decode_entry_at(
             "member frame length disagrees with its header",
         ));
     }
-    if crc32fast::hash(&payload) != position.payload_crc {
+    if crc32fast::hash(&payload) != position.payload_crc() {
         return Err(member_error(position, "member payload CRC mismatch"));
     }
     // A decode failure is a content failure, whatever the native decoder's own
@@ -858,7 +861,9 @@ fn member_error(position: VersionPosition, what: &str) -> LocalDbError {
         io::ErrorKind::InvalidData,
         format!(
             "{what}: version {}:{} member {} (member frame check)",
-            position.batch.epoch, position.batch.sequence, position.operation_index,
+            position.batch().epoch,
+            position.batch().sequence,
+            position.operation_index(),
         ),
     )
 }
@@ -869,7 +874,7 @@ impl ReadService {
     pub(crate) fn submit_member(
         &self,
         node: usize,
-        position: VersionPosition,
+        position: PhysicalValueAddress,
     ) -> Result<ReadRequest, LocalDbError> {
         self.submit_positions(node, std::slice::from_ref(&position), None)
     }
@@ -877,7 +882,7 @@ impl ReadService {
     pub(crate) fn submit_member_before(
         &self,
         node: usize,
-        position: VersionPosition,
+        position: PhysicalValueAddress,
         deadline: Instant,
     ) -> Result<ReadRequest, LocalDbError> {
         self.submit_positions_before(node, std::slice::from_ref(&position), None, deadline)

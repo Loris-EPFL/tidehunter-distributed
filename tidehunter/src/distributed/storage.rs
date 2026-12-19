@@ -42,6 +42,18 @@ const SEAL: &str = "partition-seal-v5";
 const MAX_METADATA_BYTES: u64 = 1024 * 1024;
 const LIVE_REGISTRATION: &str = "partition-live-nvmeof-v1";
 const LIVE_FRONTIER: &str = "partition-live-frontier-v1";
+/// Exclusive end of the 45-bit stream offset space: a frame must end below
+/// this bound so its start offset fits the V5 packed address.
+const MAX_STREAM_END: u64 = 1u64 << 45;
+
+/// Refuses a frame whose exclusive end reaches the 45-bit offset bound.
+fn check_stream_end(start: u64, len: u64) -> Result<(), StorageError> {
+    let end = start.checked_add(len).ok_or(StorageError::Capacity)?;
+    if end >= MAX_STREAM_END {
+        return Err(StorageError::Capacity);
+    }
+    Ok(())
+}
 pub(crate) mod file_inventory;
 pub(crate) mod history;
 pub use history::WAL_REPLAY_WINDOW_BATCHES;
@@ -958,6 +970,11 @@ impl PartitionLog {
         if !config.fragment_bytes.is_multiple_of(4096)
             || !config.wal_file_bytes.is_multiple_of(4096)
             || config.wal_file_bytes > i64::MAX as u64
+            || config.wal_file_bytes >= MAX_STREAM_END
+            || config
+                .wal_file_bytes
+                .checked_mul(super::nvmeof::MAX_CURRENT_FILES_PER_OWNER)
+                .is_none_or(|end| end >= MAX_STREAM_END)
             || max_frame >= (1 << 30)
             || max_frame as u64 > config.fragment_bytes
         {
@@ -1613,7 +1630,8 @@ impl PartitionLog {
         if len >= 1 << 30 || !start.is_multiple_of(4096) || !len.is_multiple_of(4096) {
             return Err(StorageError::Invalid("invalid live extent geometry"));
         }
-        let end = start.checked_add(len).ok_or(StorageError::Capacity)?;
+        check_stream_end(start, len)?;
+        let end = start + len;
         let file = crate::wal::position::WalFileId::from_u64(start / config.wal_file_bytes);
         if file.as_u64() >= super::nvmeof::MAX_CURRENT_FILES_PER_OWNER {
             return Err(Self::current_file_cap_exhausted(config, file.as_u64()));
@@ -2728,6 +2746,7 @@ impl PartitionLog {
         if !demand.fits(state, self.references.root().end) {
             return Ok(LiveFrameStep::Pressure(demand));
         }
+        check_stream_end(start, len)?;
         let mut credit = state.references.reserve_group(count, descriptors)?;
         state.poison = Some(WriterPoison::Fatal);
         self.publish_live_group(
@@ -3272,6 +3291,15 @@ impl PartitionLog {
             .map(|batch| batch.record_descriptors().into())
             .collect();
         let prepared = PreparedWalWrite::new(group);
+        // Refuse a frame that would reach the 45-bit stream offset bound before
+        // any state change or provisional poison.
+        let next = state
+            .writer
+            .as_ref()
+            .ok_or(StorageError::Sealed)?
+            .position();
+        let aligned = self.config().layout().align(prepared.len() as u64);
+        check_stream_end(next, aligned)?;
         // Native allocation can advance before a write panics. parking_lot does
         // not poison on unwind: retain this explicit poison until all storage
         // and metadata effects finish. Otherwise a caller catching a panic could

@@ -489,7 +489,9 @@ fn write_model_cold_live_read_returns_acknowledged_unadopted_value() {
             // Checked after the release below: the value is acknowledged but
             // its frame is not adopted (the close that would adopt it is
             // paused before its scan), and the read takes the cold path.
-            let address = reference.address;
+            let address = reference
+                .resolve_address(db.hybrid_table().locations())
+                .expect("the reference position resolves");
             let unadopted = address.offset + u64::from(address.len) > log.appended_frontier();
             let before = (db.read_cache_stats(), db.live_read_submission_count());
             let value = db.get(KeySpace(0), &key_bytes(32));
