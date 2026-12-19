@@ -92,11 +92,49 @@ pub struct LargeTable<P: IndexPosition = WalPosition> {
     table: Vec<KsTable<P>>,
     pub(crate) flusher: IndexFlusher<P>,
     metrics: Arc<Metrics>,
+    #[cfg(any(test, feature = "experimental-distributed"))]
+    config: Arc<Config>,
     pub(crate) fp: LargeTableFailPoints,
     /// Tracks the (ks, state) label pairs reported in the previous call to
     /// [`report_entries_state`]. Used to zero out stale combinations that no
     /// longer have any entries, without resetting the entire gauge vec.
     reported_entry_state_keys: parking_lot::Mutex<HashSet<(String, &'static str)>>,
+    /// Last walk time, cached total and walk count of the cold memory-gauge
+    /// reporter. Only the gated reporter takes this lock; no data path does.
+    #[cfg(any(test, feature = "experimental-distributed"))]
+    memory_stats_state: parking_lot::Mutex<MemoryStatsState>,
+}
+
+#[cfg(any(test, feature = "experimental-distributed"))]
+#[derive(Default)]
+struct MemoryStatsState {
+    last_walk: Option<Instant>,
+    snapshot: Option<MemorySnapshot>,
+    walks: u64,
+}
+
+/// One cold memory-gauge snapshot: the logical index-memory totals and the
+/// process allocator state sampled in the same walk. The allocator state is
+/// `None` when `mallinfo2` is unavailable.
+#[cfg(any(test, feature = "experimental-distributed"))]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(crate) struct MemorySnapshot {
+    pub(crate) stats: MemoryStats,
+    pub(crate) allocator: Option<crate::metrics::AllocatorStats>,
+}
+
+#[cfg(any(test, feature = "experimental-distributed"))]
+#[derive(Clone, Copy)]
+struct MemoryCellSample {
+    flat_bytes: usize,
+    flat_entries: usize,
+    data_entries: usize,
+    data_key_bytes: usize,
+    blob_frame_start: usize,
+    blob_frame_count: usize,
+    bloom_bits: Option<usize>,
+    value_cache_bytes: usize,
+    state: LargeTableEntryState,
 }
 
 pub struct LargeTableEntry<P: IndexPosition = WalPosition> {
@@ -337,6 +375,7 @@ impl<P: IndexPosition> CellAsOfView<P> {
 /// These are cold snapshot numbers: the periodic reporter walks the cell
 /// rows under their locks and sets the gauges. No data-path operation
 /// updates them.
+#[cfg(any(test, feature = "experimental-distributed"))]
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub(crate) struct MemoryStats {
     pub(crate) flat_bytes: u64,
@@ -344,6 +383,11 @@ pub(crate) struct MemoryStats {
     pub(crate) blob_bytes: u64,
     pub(crate) data_entries: u64,
     pub(crate) data_key_bytes: u64,
+    /// Logical bytes of the dirty/in-flight overlay: its unique key bytes plus
+    /// one inline key header and one inline position vector per key. Excludes
+    /// the BTreeMap node storage, the key backing allocations, and any spilled
+    /// position vectors; those are counted by the process allocator gauge and
+    /// are not maintained on the insert path.
     pub(crate) data_map_bytes: u64,
     pub(crate) resident_bytes: u64,
     pub(crate) bloom_bytes: u64,
@@ -364,6 +408,7 @@ pub(crate) struct MemoryStats {
     pub(crate) state_bytes: [u64; 5],
 }
 
+#[cfg(any(test, feature = "experimental-distributed"))]
 impl MemoryStats {
     fn add(&mut self, other: &Self) {
         self.flat_bytes = self.flat_bytes.saturating_add(other.flat_bytes);
@@ -442,8 +487,143 @@ impl MemoryStats {
     }
 }
 
+#[cfg(any(test, feature = "experimental-distributed"))]
 fn saturating_i64(value: u64) -> i64 {
     i64::try_from(value).unwrap_or(i64::MAX)
+}
+
+#[cfg(any(test, feature = "experimental-distributed"))]
+fn memory_cell_sample<P: IndexPosition>(
+    entry: &LargeTableEntry<P>,
+    frames: &mut Vec<u32>,
+    frames_capacity: usize,
+) -> Option<MemoryCellSample> {
+    let blob_frame_start = frames.len();
+    for position in entry.levels.iter() {
+        if frames.len() == frames_capacity {
+            return None;
+        }
+        frames.push(position.frame_len_u32());
+    }
+    let blob_frame_count = frames.len() - blob_frame_start;
+    Some(MemoryCellSample {
+        flat_bytes: entry.data.flat_key_bytes(),
+        flat_entries: entry.data.flat_entry_count(),
+        data_entries: entry.data.data_map_entries(),
+        data_key_bytes: entry.data.data_map_key_bytes(),
+        blob_frame_start,
+        blob_frame_count,
+        bloom_bits: entry.bloom_filter.as_ref().map(|filter| filter.num_bits()),
+        value_cache_bytes: entry.value_cache_bytes,
+        state: entry.state,
+    })
+}
+
+/// Copy the raw per-cell counters and raw level frame lengths out of one row
+/// under its lock. Returns `false` when a reusable buffer is full, without
+/// allocating under the lock.
+#[cfg(any(test, feature = "experimental-distributed"))]
+fn copy_memory_samples<P: IndexPosition>(
+    entries: &Entries<P>,
+    out: &mut Vec<MemoryCellSample>,
+    frames: &mut Vec<u32>,
+    samples_capacity: usize,
+    frames_capacity: usize,
+) -> bool {
+    let mut copy = |entry: &LargeTableEntry<P>| {
+        if out.len() == samples_capacity {
+            return false;
+        }
+        let Some(sample) = memory_cell_sample(entry, frames, frames_capacity) else {
+            return false;
+        };
+        out.push(sample);
+        true
+    };
+    match entries {
+        Entries::Array(_, arr) => arr.iter().all(&mut copy),
+        Entries::Tree(tree) => tree.values().all(&mut copy),
+    }
+}
+
+#[cfg(any(test, feature = "experimental-distributed"))]
+fn sample_blob_bytes(frames: &[u32], sample: &MemoryCellSample) -> u64 {
+    let start = sample.blob_frame_start;
+    let end = start + sample.blob_frame_count;
+    frames[start..end]
+        .iter()
+        .map(|&frame_len| {
+            u64::from(frame_len.saturating_sub(crate::crc::CrcFrame::CRC_HEADER_LENGTH as u32))
+        })
+        .fold(0u64, u64::saturating_add)
+}
+
+#[cfg(any(test, feature = "experimental-distributed"))]
+fn accumulate_memory_sample(
+    stats: &mut MemoryStats,
+    state_bytes: &mut [u64; 5],
+    state_counts: &mut [u64; 5],
+    sample: MemoryCellSample,
+    blob_bytes: u64,
+    data_map_entry_bytes: u64,
+) {
+    let flat_bytes = u64::try_from(sample.flat_bytes).unwrap_or(u64::MAX);
+    let flat_entries = u64::try_from(sample.flat_entries).unwrap_or(u64::MAX);
+    let data_entries = u64::try_from(sample.data_entries).unwrap_or(u64::MAX);
+    let data_key_bytes = u64::try_from(sample.data_key_bytes).unwrap_or(u64::MAX);
+    // Unique overlay key bytes plus one inline key header and one inline
+    // position vector per key; BTreeMap nodes and spilled vectors are excluded
+    // (the process allocator gauge covers them).
+    let data_map_bytes =
+        data_key_bytes.saturating_add(data_entries.saturating_mul(data_map_entry_bytes));
+    let resident_bytes = flat_bytes.saturating_add(data_map_bytes);
+    let bloom_bytes = sample.bloom_bits.map_or(0, |bits| {
+        u64::try_from(bits.div_ceil(64).saturating_mul(8)).unwrap_or(u64::MAX)
+    });
+    let value_cache_bytes = u64::try_from(sample.value_cache_bytes).unwrap_or(u64::MAX);
+    stats.flat_bytes = stats.flat_bytes.saturating_add(flat_bytes);
+    stats.flat_entries = stats.flat_entries.saturating_add(flat_entries);
+    stats.blob_bytes = stats.blob_bytes.saturating_add(blob_bytes);
+    stats.data_entries = stats.data_entries.saturating_add(data_entries);
+    stats.data_key_bytes = stats.data_key_bytes.saturating_add(data_key_bytes);
+    stats.data_map_bytes = stats.data_map_bytes.saturating_add(data_map_bytes);
+    stats.resident_bytes = stats.resident_bytes.saturating_add(resident_bytes);
+    stats.bloom_bytes = stats.bloom_bytes.saturating_add(bloom_bytes);
+    stats.value_cache_bytes = stats.value_cache_bytes.saturating_add(value_cache_bytes);
+    let state_index = match sample.state {
+        LargeTableEntryState::Empty => 0,
+        LargeTableEntryState::Unloaded => 1,
+        LargeTableEntryState::Loaded => 2,
+        LargeTableEntryState::DirtyUnloaded => 3,
+        LargeTableEntryState::DirtyLoaded => 4,
+    };
+    state_bytes[state_index] = state_bytes[state_index].saturating_add(resident_bytes);
+    state_counts[state_index] = state_counts[state_index].saturating_add(1);
+    match sample.state {
+        LargeTableEntryState::Empty => {
+            stats.empty_cells = stats.empty_cells.saturating_add(1);
+        }
+        LargeTableEntryState::Unloaded => {
+            stats.unloaded_cells = stats.unloaded_cells.saturating_add(1);
+        }
+        LargeTableEntryState::Loaded => {
+            stats.loaded_cells = stats.loaded_cells.saturating_add(1);
+            stats.loaded_clean_cells = stats.loaded_clean_cells.saturating_add(1);
+            stats.loaded_bytes = stats.loaded_bytes.saturating_add(resident_bytes);
+        }
+        LargeTableEntryState::DirtyUnloaded => {
+            stats.dirty_cells = stats.dirty_cells.saturating_add(1);
+            stats.dirty_unloaded_cells = stats.dirty_unloaded_cells.saturating_add(1);
+            stats.dirty_bytes = stats.dirty_bytes.saturating_add(resident_bytes);
+        }
+        LargeTableEntryState::DirtyLoaded => {
+            stats.loaded_cells = stats.loaded_cells.saturating_add(1);
+            stats.dirty_cells = stats.dirty_cells.saturating_add(1);
+            stats.dirty_loaded_cells = stats.dirty_loaded_cells.saturating_add(1);
+            stats.loaded_bytes = stats.loaded_bytes.saturating_add(resident_bytes);
+            stats.dirty_bytes = stats.dirty_bytes.saturating_add(resident_bytes);
+        }
+    }
 }
 
 impl<P: IndexPosition> LargeTable<P> {
@@ -589,8 +769,12 @@ impl<P: IndexPosition> LargeTable<P> {
             table,
             flusher,
             metrics,
+            #[cfg(any(test, feature = "experimental-distributed"))]
+            config,
             fp: Default::default(),
             reported_entry_state_keys: parking_lot::Mutex::new(HashSet::new()),
+            #[cfg(any(test, feature = "experimental-distributed"))]
+            memory_stats_state: parking_lot::Mutex::new(MemoryStatsState::default()),
         }
     }
 
@@ -1980,108 +2164,122 @@ impl<P: IndexPosition> LargeTable<P> {
         ks_table.cell_index.write().clear();
     }
 
-    /// True when the database's metrics handles exist and the cold memory
-    /// snapshot can publish gauges.
+    /// True when the database's metrics handles exist and the memory-gauge
+    /// reporter is enabled (`memory_gauge_interval_secs > 0`).
+    #[cfg(any(test, feature = "experimental-distributed"))]
     pub(crate) fn memory_stats_enabled(&self) -> bool {
-        self.metrics.memory_stats_enabled()
+        self.metrics.memory_stats_enabled() && self.config.memory_gauge_interval_secs > 0
     }
 
-    /// Run the cold memory snapshot only when the database's metrics handles
-    /// are enabled, so a disabled-metrics open does not walk every cell.
-    pub(crate) fn report_memory_stats_if_enabled(&self) -> Option<MemoryStats> {
-        self.memory_stats_enabled()
-            .then(|| self.report_memory_stats())
+    /// Refresh the cold memory snapshot when the configured interval elapsed.
+    ///
+    /// This is the single reporter contract: the Sui adapter calls it from
+    /// its periodic scrape. Between walks it returns the last snapshot so the
+    /// published gauge names and values stay stable. Disabled metrics or a
+    /// zero interval return `None` without walking or calling `mallinfo2`.
+    #[cfg(any(test, feature = "experimental-distributed"))]
+    pub(crate) fn report_memory_stats_if_due(&self) -> Option<MemorySnapshot> {
+        if !self.memory_stats_enabled() {
+            return None;
+        }
+        let interval = Duration::from_secs(self.config.memory_gauge_interval_secs);
+        let mut state = self.memory_stats_state.lock();
+        if let Some(last_walk) = state.last_walk
+            && last_walk.elapsed() < interval
+        {
+            return state.snapshot;
+        }
+        Some(self.run_memory_stats_walk(&mut state))
     }
 
     /// Walk every cell once and publish the logical index-memory gauges.
     ///
     /// The per-cell fields read here are O(1): the flat buffer length and
     /// entry count, the overlay key count and key bytes, the level positions
-    /// and the Bloom filter bit length. The walk takes each row lock for the
-    /// cell pass and holds no lock across a caller operation; the caller is a
-    /// cold periodic reporter (native snapshot thread, hybrid snapshot thread,
-    /// or the Sui adapter sampler).
+    /// and the Bloom filter bit length. Each row lock copies those raw
+    /// counters into a reusable sample buffer and is released before any
+    /// aggregation, so the hold is minimal. The caller is a cold periodic
+    /// reporter (the Sui adapter sampler) or a test.
+    #[cfg(test)]
     pub(crate) fn report_memory_stats(&self) -> MemoryStats {
+        self.report_memory_stats_with_allocator().0
+    }
+
+    #[cfg(any(test, feature = "experimental-distributed"))]
+    fn report_memory_stats_with_allocator(
+        &self,
+    ) -> (MemoryStats, Option<crate::metrics::AllocatorStats>) {
+        let started = Instant::now();
+        let (stats, allocator) = self.collect_memory_stats();
+        self.metrics
+            .memory_stats_walk_mcs
+            .observe(started.elapsed().as_micros() as f64);
+        (stats, allocator)
+    }
+
+    #[cfg(any(test, feature = "experimental-distributed"))]
+    fn run_memory_stats_walk(&self, state: &mut MemoryStatsState) -> MemorySnapshot {
+        let started = Instant::now();
+        let (stats, allocator) = self.report_memory_stats_with_allocator();
+        let snapshot = MemorySnapshot { stats, allocator };
+        state.last_walk = Some(started);
+        state.snapshot = Some(snapshot);
+        state.walks = state.walks.saturating_add(1);
+        snapshot
+    }
+
+    #[cfg(any(test, feature = "experimental-distributed"))]
+    fn collect_memory_stats(&self) -> (MemoryStats, Option<crate::metrics::AllocatorStats>) {
+        let data_map_entry_bytes =
+            u64::try_from(
+                std::mem::size_of::<Bytes>()
+                    + std::mem::size_of::<
+                        crate::index::versioned_overlay::Versions<IndexWalPosition<P>>,
+                    >(),
+            )
+            .unwrap_or(u64::MAX);
         let mut total = MemoryStats::default();
+        let mut samples: Vec<MemoryCellSample> = Vec::new();
+        let mut frames: Vec<u32> = Vec::new();
         for ks_table in &self.table {
             let mut stats = MemoryStats::default();
             let mut state_bytes = [0u64; 5];
             let mut state_counts = [0u64; 5];
             for mutex in ks_table.rows.mutexes() {
-                let lock = mutex.lock();
-                for entry in lock.entries.iter() {
-                    let flat_bytes = u64::try_from(entry.data.flat_key_bytes()).unwrap_or(u64::MAX);
-                    let flat_entries =
-                        u64::try_from(entry.data.flat_entry_count()).unwrap_or(u64::MAX);
-                    let data_entries =
-                        u64::try_from(entry.data.data_map_entries()).unwrap_or(u64::MAX);
-                    let data_key_bytes =
-                        u64::try_from(entry.data.data_map_key_bytes()).unwrap_or(u64::MAX);
-                    let data_map_bytes =
-                        u64::try_from(entry.data.data_map_bytes()).unwrap_or(u64::MAX);
-                    let resident_bytes = flat_bytes.saturating_add(data_map_bytes);
-                    let blob_bytes = entry
-                        .levels
-                        .iter()
-                        .map(|position| {
-                            u64::from(
-                                position
-                                    .frame_len_u32()
-                                    .saturating_sub(crate::crc::CrcFrame::CRC_HEADER_LENGTH as u32),
-                            )
-                        })
-                        .fold(0u64, u64::saturating_add);
-                    let bloom_bytes = entry.bloom_filter.as_ref().map_or(0, |filter| {
-                        let bits = filter.num_bits();
-                        u64::try_from(bits.div_ceil(64).saturating_mul(8)).unwrap_or(u64::MAX)
-                    });
-                    stats.flat_bytes = stats.flat_bytes.saturating_add(flat_bytes);
-                    stats.flat_entries = stats.flat_entries.saturating_add(flat_entries);
-                    stats.blob_bytes = stats.blob_bytes.saturating_add(blob_bytes);
-                    stats.data_entries = stats.data_entries.saturating_add(data_entries);
-                    stats.data_key_bytes = stats.data_key_bytes.saturating_add(data_key_bytes);
-                    stats.data_map_bytes = stats.data_map_bytes.saturating_add(data_map_bytes);
-                    stats.resident_bytes = stats.resident_bytes.saturating_add(resident_bytes);
-                    stats.bloom_bytes = stats.bloom_bytes.saturating_add(bloom_bytes);
-                    stats.value_cache_bytes = stats
-                        .value_cache_bytes
-                        .saturating_add(u64::try_from(entry.value_cache_bytes).unwrap_or(u64::MAX));
-                    let state_index = match entry.state {
-                        LargeTableEntryState::Empty => 0,
-                        LargeTableEntryState::Unloaded => 1,
-                        LargeTableEntryState::Loaded => 2,
-                        LargeTableEntryState::DirtyUnloaded => 3,
-                        LargeTableEntryState::DirtyLoaded => 4,
-                    };
-                    state_bytes[state_index] =
-                        state_bytes[state_index].saturating_add(resident_bytes);
-                    state_counts[state_index] = state_counts[state_index].saturating_add(1);
-                    match entry.state {
-                        LargeTableEntryState::Empty => {
-                            stats.empty_cells = stats.empty_cells.saturating_add(1);
-                        }
-                        LargeTableEntryState::Unloaded => {
-                            stats.unloaded_cells = stats.unloaded_cells.saturating_add(1);
-                        }
-                        LargeTableEntryState::Loaded => {
-                            stats.loaded_cells = stats.loaded_cells.saturating_add(1);
-                            stats.loaded_clean_cells = stats.loaded_clean_cells.saturating_add(1);
-                            stats.loaded_bytes = stats.loaded_bytes.saturating_add(resident_bytes);
-                        }
-                        LargeTableEntryState::DirtyUnloaded => {
-                            stats.dirty_cells = stats.dirty_cells.saturating_add(1);
-                            stats.dirty_unloaded_cells =
-                                stats.dirty_unloaded_cells.saturating_add(1);
-                            stats.dirty_bytes = stats.dirty_bytes.saturating_add(resident_bytes);
-                        }
-                        LargeTableEntryState::DirtyLoaded => {
-                            stats.loaded_cells = stats.loaded_cells.saturating_add(1);
-                            stats.dirty_cells = stats.dirty_cells.saturating_add(1);
-                            stats.dirty_loaded_cells = stats.dirty_loaded_cells.saturating_add(1);
-                            stats.loaded_bytes = stats.loaded_bytes.saturating_add(resident_bytes);
-                            stats.dirty_bytes = stats.dirty_bytes.saturating_add(resident_bytes);
-                        }
+                loop {
+                    let lock = mutex.lock();
+                    samples.clear();
+                    frames.clear();
+                    let samples_capacity = samples.capacity();
+                    let frames_capacity = frames.capacity();
+                    let copied = copy_memory_samples(
+                        &lock.entries,
+                        &mut samples,
+                        &mut frames,
+                        samples_capacity,
+                        frames_capacity,
+                    );
+                    drop(lock);
+                    if copied {
+                        break;
                     }
+                    let next_samples = samples_capacity.saturating_mul(2).max(16);
+                    let next_frames = frames_capacity.saturating_mul(2).max(16);
+                    samples.clear();
+                    frames.clear();
+                    samples.reserve(next_samples);
+                    frames.reserve(next_frames);
+                }
+                for sample in &samples {
+                    let blob_bytes = sample_blob_bytes(&frames, sample);
+                    accumulate_memory_sample(
+                        &mut stats,
+                        &mut state_bytes,
+                        &mut state_counts,
+                        *sample,
+                        blob_bytes,
+                        data_map_entry_bytes,
+                    );
                 }
             }
             stats.state_bytes = state_bytes;
@@ -2137,8 +2335,21 @@ impl<P: IndexPosition> LargeTable<P> {
             }
             total.add(&stats);
         }
-        self.metrics.report_process_allocator();
-        total
+        let allocator = crate::metrics::AllocatorStats::get();
+        if let Some(stats) = allocator {
+            self.metrics.report_process_allocator(&stats);
+        }
+        (total, allocator)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn memory_stats_walk_count(&self) -> u64 {
+        self.memory_stats_state.lock().walks
+    }
+
+    #[cfg(test)]
+    pub(crate) fn mark_memory_stats_due_for_test(&self) {
+        self.memory_stats_state.lock().last_walk = None;
     }
 
     pub fn report_entries_state(&self) {

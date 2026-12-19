@@ -1692,32 +1692,21 @@ impl<P: IndexPosition> IndexTable<P> {
 
     /// Number of entries in the flat buffer. O(1): fixed rows divide the
     /// buffer length, and the varlen form carries its count in the first word.
+    #[cfg(any(test, feature = "experimental-distributed"))]
     pub(crate) fn flat_entry_count(&self) -> usize {
         flat_count::<P>(&self.flat, self.key_size)
     }
 
     /// Number of unique keys in the dirty/in-flight overlay. O(1).
+    #[cfg(any(test, feature = "experimental-distributed"))]
     pub(crate) fn data_map_entries(&self) -> usize {
         self.data.len()
     }
 
     /// Bytes of unique keys stored in the dirty/in-flight overlay. O(1).
+    #[cfg(any(test, feature = "experimental-distributed"))]
     pub(crate) fn data_map_key_bytes(&self) -> usize {
         self.key_bytes
-    }
-
-    /// Logical bytes of the dirty/in-flight overlay: its unique key bytes plus
-    /// one inline key header and one inline position vector per key. Excludes
-    /// the BTreeMap node storage, the key backing allocations, and any spilled
-    /// position vectors; those are counted by the process allocator gauge and
-    /// are not maintained on the insert path.
-    pub(crate) fn data_map_bytes(&self) -> usize {
-        self.key_bytes
-            + self.data.len()
-                * (std::mem::size_of::<Bytes>()
-                    + std::mem::size_of::<
-                        crate::index::versioned_overlay::Versions<IndexWalPosition<P>>,
-                    >())
     }
 
     /// Promote BTreeMap entries below `last_processed` into the flat array,

@@ -78,6 +78,11 @@ pub struct Config {
     /// Enable Tidehunter runtime metrics collection
     #[serde(default = "default_metrics_enabled")]
     pub metrics_enabled: bool,
+    /// Seconds between cold memory-gauge walks. 0 disables the walk (and its
+    /// memory-gauge emission) without disabling the other metrics; default 0
+    /// (off). Set a positive interval to opt in to the walk.
+    #[serde(default = "default_memory_gauge_interval_secs")]
+    pub memory_gauge_interval_secs: u64,
     /// Number of threads in the batch commit pool(0 = disabled).
     /// If this feature is used batch commit uses thread pool for operations that can be parallelized.
     /// Using this feature does not change batch atomicity and isolation guarantees.
@@ -169,6 +174,10 @@ fn default_metrics_enabled() -> bool {
     true
 }
 
+fn default_memory_gauge_interval_secs() -> u64 {
+    0
+}
+
 fn default_num_pending_promotion_threads() -> usize {
     4
 }
@@ -206,6 +215,7 @@ impl Default for Config {
             relocation_stripe_bytes: default_relocation_stripe_bytes(),
             index_min_occupancy_pct: default_index_min_occupancy_pct(),
             metrics_enabled: true,
+            memory_gauge_interval_secs: default_memory_gauge_interval_secs(),
             commit_pool_size: 0,
             num_pending_promotion_threads: default_num_pending_promotion_threads(),
             open_lock_retry_timeout: default_open_lock_retry_timeout(),
@@ -235,6 +245,7 @@ impl Config {
             wal_file_size: 4 * 1024 * 1024,
             relocation_strategy: RelocationStrategy::default(),
             metrics_enabled: true,
+            memory_gauge_interval_secs: default_memory_gauge_interval_secs(),
             relocation_max_reclaim_pct: 100,
             relocation_batch_max_bytes: None,
             relocation_stripe_bytes: default_relocation_stripe_bytes(),
@@ -454,3 +465,7 @@ mod tests {
         config.with_index_auto_shard_threshold(0);
     }
 }
+
+#[cfg(test)]
+#[path = "config_tests.rs"]
+mod memory_gauge_config_tests;

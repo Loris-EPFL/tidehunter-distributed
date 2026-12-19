@@ -960,9 +960,9 @@ impl ConcurrentRemoteDatabase {
     }
 
     /// Cold snapshot of the coordinator index's logical memory gauges,
-    /// skipped when metrics are disabled.
-    pub(crate) fn report_memory_stats_if_enabled(&self) -> Option<crate::large_table::MemoryStats> {
-        self.hybrid_table().report_memory_stats_if_enabled()
+    /// refreshed only when its interval elapsed and the reporter is enabled.
+    pub(crate) fn report_memory_stats_if_due(&self) -> Option<crate::large_table::MemorySnapshot> {
+        self.hybrid_table().report_memory_stats_if_due()
     }
 
     /// The value path: a position names an owner member frame; the reader
