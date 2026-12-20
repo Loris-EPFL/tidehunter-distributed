@@ -77,7 +77,7 @@ impl Default for LiveQueueGeometry {
 impl LiveQueueGeometry {
     pub fn validate(self) -> Result<(), &'static str> {
         if !(1..=16).contains(&self.io_queues)
-            || !(16..=128).contains(&self.queue_size)
+            || !(2..=128).contains(&self.queue_size)
             || self.poll_queues > 4
         {
             return Err("invalid live queue geometry");

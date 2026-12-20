@@ -1277,6 +1277,7 @@ impl LiveReadCache {
     /// binding: a shared controller may now serve a different namespace.
     /// Resolve while the caller exclusively owns the cache, before an inline
     /// borrower can retire a grant and allow its descriptor number to be reused.
+    #[cfg(test)]
     pub(crate) fn namespace_device(&self) -> Option<std::io::Result<std::path::PathBuf>> {
         let namespace = self.ring.as_ref()?.first_namespace()?;
         let path = format!("/proc/self/fd/{}", namespace.file.as_raw_fd());

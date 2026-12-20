@@ -21,6 +21,8 @@ fn config(write_geometry: LiveQueueGeometry) -> LiveClientConfig {
         polled_writes: false,
         inline_reads: true,
         queue_geometry: write_geometry,
+        archive_io_queues: None,
+        archive_queue_size: None,
         archive_read_io_cap: None,
     }
 }
@@ -56,7 +58,7 @@ fn worked_example_fits_the_irdma_budget_with_the_reconnect_reserve() {
         poll_queues: 0,
     };
     let reports: Vec<_> = (0..5).map(|_| report(1024, 1, 0)).collect();
-    let plans = plan_archive_open(&reports, &config(write), irdma())
+    let plans = plan_archive_open(&reports, &config(write), 1, irdma())
         .expect("the worked example fits irdma 16383/2044");
     assert_eq!(plans.len(), 5);
     for plan in &plans {
@@ -74,7 +76,7 @@ fn worked_example_fits_the_irdma_budget_with_the_reconnect_reserve() {
     // example. A tight budget reduces io_a only as far as needed: 3/0/128
     // uses 9600 MR and 75 QP, 2/0/128 uses 8960 MR and 70 QP, and 1/0/128
     // uses 8320 MR and 65 QP.
-    let reduced = plan_archive_open(&reports, &config(write), Some(budget(9600, 75)))
+    let reduced = plan_archive_open(&reports, &config(write), 1, Some(budget(9600, 75)))
         .expect("a tight budget reduces io_a to three queues");
     assert_eq!(
         reduced[0].geometry,
@@ -85,7 +87,7 @@ fn worked_example_fits_the_irdma_budget_with_the_reconnect_reserve() {
         },
         "the budget gate reduces io_a only when needed"
     );
-    let reduced = plan_archive_open(&reports, &config(write), Some(budget(8960, 70)))
+    let reduced = plan_archive_open(&reports, &config(write), 1, Some(budget(8960, 70)))
         .expect("a tighter budget reduces io_a to two queues");
     assert_eq!(
         reduced[0].geometry,
@@ -96,7 +98,7 @@ fn worked_example_fits_the_irdma_budget_with_the_reconnect_reserve() {
         },
         "the budget gate reduces io_a to two queues"
     );
-    let exact = plan_archive_open(&reports, &config(write), Some(budget(8320, 65)))
+    let exact = plan_archive_open(&reports, &config(write), 1, Some(budget(8320, 65)))
         .expect("the exact worked-example total fits at one I/O queue");
     assert_eq!(exact.len(), 5);
     assert_eq!(
@@ -108,11 +110,11 @@ fn worked_example_fits_the_irdma_budget_with_the_reconnect_reserve() {
         },
         "the tightest fitting geometry is one I/O queue"
     );
-    let error = plan_archive_open(&reports, &config(write), Some(budget(8319, 65)))
+    let error = plan_archive_open(&reports, &config(write), 1, Some(budget(8319, 65)))
         .expect_err("one MR below the total must be refused");
     assert_eq!(error.used.0, 8320, "the reconnect reserve is included");
     assert_eq!(error.budget.max_mr, 8319);
-    let error = plan_archive_open(&reports, &config(write), Some(budget(8320, 64)))
+    let error = plan_archive_open(&reports, &config(write), 1, Some(budget(8320, 64)))
         .expect_err("one QP below the total must be refused");
     assert_eq!(error.used.1, 65, "the reconnect reserve is included");
 }
@@ -125,7 +127,7 @@ fn cpu_queue_count_is_a_soft_preference() {
         poll_queues: 0,
     };
     let reports: Vec<_> = (0..5).map(|_| report(1024, 1, 0)).collect();
-    let plans = plan_archive_open(&reports, &config(write), irdma())
+    let plans = plan_archive_open(&reports, &config(write), 1, irdma())
         .expect("50 connected queues over 16 CPUs is allowed when MR/QP fits");
     let queues: u32 = plans
         .iter()
@@ -145,7 +147,7 @@ fn polled_write_rows_keep_their_poll_queue() {
         queue_size: 128,
         poll_queues: 1,
     };
-    let plans = plan_archive_open(&[report(1024, 1, 0)], &config(write), irdma())
+    let plans = plan_archive_open(&[report(1024, 1, 0)], &config(write), 1, irdma())
         .expect("polled archive geometry fits");
     assert_eq!(
         plans[0].geometry, write,
@@ -156,10 +158,10 @@ fn polled_write_rows_keep_their_poll_queue() {
 #[test]
 fn more_than_1024_archived_files_gives_two_shards() {
     let write = LiveQueueGeometry::default();
-    let plans = plan_archive_open(&[report(1025, 1, 0)], &config(write), irdma())
+    let plans = plan_archive_open(&[report(1025, 1, 0)], &config(write), 1, irdma())
         .expect("two archive shards fit");
     assert_eq!(plans[0].archive_shards, 2, "1025 files need two shards");
-    let plans = plan_archive_open(&[report(0, 1, 0)], &config(write), irdma())
+    let plans = plan_archive_open(&[report(0, 1, 0)], &config(write), 1, irdma())
         .expect("no archived files needs no archive shard");
     assert_eq!(
         plans[0].archive_shards, 0,
@@ -170,8 +172,13 @@ fn more_than_1024_archived_files_gives_two_shards() {
 #[test]
 fn budget_exhaustion_is_typed_and_names_the_geometry() {
     let write = LiveQueueGeometry::default();
-    let error = plan_archive_open(&[report(1024, 1, 0)], &config(write), Some(budget(100, 10)))
-        .expect_err("a tiny budget must refuse the archive open");
+    let error = plan_archive_open(
+        &[report(1024, 1, 0)],
+        &config(write),
+        1,
+        Some(budget(100, 10)),
+    )
+    .expect_err("a tiny budget must refuse the archive open");
     assert_eq!(
         error.geometry,
         LiveQueueGeometry {
@@ -200,12 +207,14 @@ fn old_attached_controllers_are_charged_at_the_largest_geometry() {
     let without_old = plan_archive_open(
         &[report(1024, 1, 0)],
         &config(write),
+        1,
         Some(budget(100_000, 100_000)),
     )
     .expect("fits");
     let with_old = plan_archive_open(
         &[report(1024, 1, 1)],
         &config(write),
+        1,
         Some(budget(100_000, 100_000)),
     )
     .expect("fits");
@@ -215,6 +224,7 @@ fn old_attached_controllers_are_charged_at_the_largest_geometry() {
     let without_old = plan_archive_open(
         &[report(1024, 1, 0)],
         &config(write),
+        1,
         Some(budget(2560, 20)),
     )
     .expect("the base geometry fits without the old controller");
@@ -226,6 +236,7 @@ fn old_attached_controllers_are_charged_at_the_largest_geometry() {
     let error = plan_archive_open(
         &[report(1024, 1, 1)],
         &config(write),
+        1,
         Some(budget(2560, 20)),
     )
     .expect_err("the old attached controller must be charged");
@@ -251,7 +262,7 @@ fn configured_archive_read_io_cap_lowers_the_geometry() {
     };
     let mut capped = config(write);
     capped.archive_read_io_cap = Some(2);
-    let plans = plan_archive_open(&[report(1024, 1, 0)], &capped, irdma())
+    let plans = plan_archive_open(&[report(1024, 1, 0)], &capped, 1, irdma())
         .expect("the capped geometry fits");
     assert_eq!(
         plans[0].geometry,
@@ -264,7 +275,7 @@ fn configured_archive_read_io_cap_lowers_the_geometry() {
     );
     let mut above_base = config(write);
     above_base.archive_read_io_cap = Some(16);
-    let plans = plan_archive_open(&[report(1024, 1, 0)], &above_base, irdma())
+    let plans = plan_archive_open(&[report(1024, 1, 0)], &above_base, 1, irdma())
         .expect("a cap above the base geometry does not raise it");
     assert_eq!(
         plans[0].geometry, write,
@@ -279,7 +290,7 @@ fn tcp_has_no_mr_qp_budget() {
         queue_size: 128,
         poll_queues: 0,
     };
-    let plans = plan_archive_open(&[report(1024, 1, 0)], &config(write), None)
+    let plans = plan_archive_open(&[report(1024, 1, 0)], &config(write), 1, None)
         .expect("TCP has no MR/QP limit");
     assert_eq!(
         plans[0].geometry, write,
@@ -290,8 +301,13 @@ fn tcp_has_no_mr_qp_budget() {
 #[test]
 fn rdma_like_limit_refuses_before_any_connect() {
     let write = LiveQueueGeometry::default();
-    let error = plan_archive_open(&[report(1024, 1, 0)], &config(write), Some(budget(100, 10)))
-        .expect_err("an RDMA-like limit refuses the archive open");
+    let error = plan_archive_open(
+        &[report(1024, 1, 0)],
+        &config(write),
+        1,
+        Some(budget(100, 10)),
+    )
+    .expect_err("an RDMA-like limit refuses the archive open");
     assert_eq!(
         error.geometry,
         LiveQueueGeometry {
@@ -303,4 +319,243 @@ fn rdma_like_limit_refuses_before_any_connect() {
     );
     assert_eq!(error.budget.max_mr, 100);
     assert_eq!(error.budget.max_qp, 10);
+}
+
+#[test]
+fn archive_geometry_covers_read_lanes_and_respects_the_queue_limit() {
+    let write = LiveQueueGeometry {
+        io_queues: 4,
+        queue_size: 128,
+        poll_queues: 0,
+    };
+    let plans = plan_archive_open(&[report(1024, 1, 0)], &config(write), 8, irdma())
+        .expect("eight archive queues fit the irdma budget");
+    assert_eq!(
+        plans[0].geometry,
+        LiveQueueGeometry {
+            io_queues: 8,
+            queue_size: 128,
+            poll_queues: 0,
+        },
+        "eight read lanes raise the archive geometry above the base four queues"
+    );
+    let plans = plan_archive_open(&[report(1024, 1, 0)], &config(write), 2, irdma())
+        .expect("two lanes keep the base geometry");
+    assert_eq!(
+        plans[0].geometry, write,
+        "two read lanes below the base four queues keep four queues"
+    );
+    let plans = plan_archive_open(&[report(1024, 1, 0)], &config(write), 20, irdma())
+        .expect("twenty lanes clamp the derived archive geometry to sixteen queues");
+    assert_eq!(
+        plans[0].geometry,
+        LiveQueueGeometry {
+            io_queues: 16,
+            queue_size: 128,
+            poll_queues: 0,
+        },
+        "the derived archive geometry is clamped to sixteen queues"
+    );
+    let plans = plan_archive_open(&[report(1024, 1, 0)], &config(write), 8, None)
+        .expect("TCP has no MR/QP limit");
+    assert_eq!(
+        plans[0].geometry.io_queues, 8,
+        "TCP applies the same lane rule without a budget gate"
+    );
+}
+
+#[test]
+fn budget_gate_reduces_the_lane_sized_archive_geometry() {
+    let write = LiveQueueGeometry {
+        io_queues: 4,
+        queue_size: 128,
+        poll_queues: 0,
+    };
+    // One owner, one current controller, one archive shard, no old controller.
+    // At eight archive queues: 1152 reconnect + 1280 current + 1152 archive =
+    // 3584 MR, 9 + 10 + 9 = 28 QP. At four queues: 640 + 1280 + 640 = 2560 MR,
+    // 5 + 10 + 5 = 20 QP. At one queue: 640 + 1280 + 256 = 2176 MR, 17 QP.
+    let reduced = plan_archive_open(
+        &[report(1024, 1, 0)],
+        &config(write),
+        8,
+        Some(budget(2560, 20)),
+    )
+    .expect("a tight budget reduces the lane-sized geometry to four queues");
+    assert_eq!(
+        reduced[0].geometry, write,
+        "the budget gate reduces the lane-sized archive geometry to four queues"
+    );
+    let reduced = plan_archive_open(
+        &[report(1024, 1, 0)],
+        &config(write),
+        8,
+        Some(budget(2176, 17)),
+    )
+    .expect("the tightest budget reduces the lane-sized geometry to one queue");
+    assert_eq!(
+        reduced[0].geometry,
+        LiveQueueGeometry {
+            io_queues: 1,
+            queue_size: 128,
+            poll_queues: 0,
+        },
+        "the budget gate reduces the lane-sized archive geometry to one queue"
+    );
+}
+
+#[test]
+fn configured_cap_still_caps_the_lane_sized_archive_geometry() {
+    let write = LiveQueueGeometry {
+        io_queues: 4,
+        queue_size: 128,
+        poll_queues: 0,
+    };
+    let mut capped = config(write);
+    capped.archive_read_io_cap = Some(2);
+    let plans = plan_archive_open(&[report(1024, 1, 0)], &capped, 8, irdma())
+        .expect("the capped geometry fits");
+    assert_eq!(
+        plans[0].geometry,
+        LiveQueueGeometry {
+            io_queues: 2,
+            queue_size: 128,
+            poll_queues: 0,
+        },
+        "an explicit cap lowers the lane-sized archive geometry"
+    );
+    let mut above_base = config(write);
+    above_base.archive_read_io_cap = Some(16);
+    let plans = plan_archive_open(&[report(1024, 1, 0)], &above_base, 8, irdma())
+        .expect("a cap above the lane-sized geometry does not raise it");
+    assert_eq!(
+        plans[0].geometry.io_queues, 8,
+        "an explicit cap above the lane-sized geometry keeps eight queues"
+    );
+}
+
+#[test]
+fn archive_queue_size_override_sets_the_archive_queue_size() {
+    let write = LiveQueueGeometry {
+        io_queues: 4,
+        queue_size: 128,
+        poll_queues: 0,
+    };
+    let mut sized = config(write);
+    sized.archive_queue_size = Some(32);
+    let plans = plan_archive_open(&[report(1024, 1, 0)], &sized, 8, irdma())
+        .expect("the archive queue size override fits");
+    assert_eq!(
+        plans[0].geometry,
+        LiveQueueGeometry {
+            io_queues: 8,
+            queue_size: 32,
+            poll_queues: 0,
+        },
+        "archive_queue_size overrides the base queue size"
+    );
+}
+
+#[test]
+fn w1a_budget_usage_is_3328_mr_and_104_qp() {
+    let write = LiveQueueGeometry {
+        io_queues: 4,
+        queue_size: 32,
+        poll_queues: 0,
+    };
+    let reports: Vec<_> = (0..5).map(|_| report(1024, 1, 0)).collect();
+    let exact = plan_archive_open(&reports, &config(write), 8, Some(budget(3328, 104)))
+        .expect("the exact W1-a total fits at eight archive queues");
+    assert_eq!(
+        exact[0].geometry.io_queues, 8,
+        "the exact total keeps eight archive queues"
+    );
+    let reduced = plan_archive_open(&reports, &config(write), 8, Some(budget(3327, 104)))
+        .expect("one MR below the total reduces the archive queues");
+    assert_eq!(
+        reduced[0].geometry.io_queues, 7,
+        "one MR below the total reduces eight archive queues to seven"
+    );
+}
+
+#[test]
+fn lane_queue_is_balanced_round_robin() {
+    let current: Vec<usize> = (0..8).map(|lane| lane_queue(lane, 4)).collect();
+    let mut counts = [0usize; 4];
+    for queue in current {
+        counts[queue] += 1;
+    }
+    assert_eq!(
+        counts,
+        [2, 2, 2, 2],
+        "eight lanes over four current queues give two lanes per queue"
+    );
+    let archive: Vec<usize> = (0..8).map(|lane| lane_queue(lane, 8)).collect();
+    assert_eq!(
+        archive,
+        (0..8).collect::<Vec<_>>(),
+        "eight lanes over eight archive queues map one lane to each queue"
+    );
+    let reduced: Vec<usize> = (0..8).map(|lane| lane_queue(lane, 3)).collect();
+    let mut counts = [0usize; 3];
+    for queue in reduced {
+        counts[queue] += 1;
+    }
+    assert_eq!(
+        counts,
+        [3, 3, 2],
+        "a reduced archive queue count keeps lanes per queue within one"
+    );
+}
+
+#[test]
+fn lane_pin_cpus_uses_whichever_controller_lease_exists() {
+    let current: Vec<Vec<usize>> = (0..4).map(|queue| vec![queue]).collect();
+    assert_eq!(
+        lane_pin_cpus(8, None, Some(&current)),
+        (0..8).map(|lane| Some(lane % 4)).collect::<Vec<_>>(),
+        "no archive shards maps lanes to the current queues alone"
+    );
+    let archive: Vec<Vec<usize>> = (0..8).map(|queue| vec![queue]).collect();
+    assert_eq!(
+        lane_pin_cpus(8, Some(&archive), Some(&current)),
+        (0..8).map(Some).collect::<Vec<_>>(),
+        "eight archive queues map one lane to each archive queue"
+    );
+    assert_eq!(
+        lane_pin_cpus(8, Some(&archive), None),
+        (0..8).map(Some).collect::<Vec<_>>(),
+        "an archive-only lease maps lanes to the archive queues"
+    );
+    assert_eq!(
+        lane_pin_cpus(8, None, None),
+        vec![None; 8],
+        "no cached lease leaves every lane unpinned"
+    );
+}
+
+#[test]
+fn lane_cpu_prefers_the_balanced_current_queue() {
+    let archive: Vec<Vec<usize>> = (0..8).map(|queue| vec![queue]).collect();
+    let current: Vec<Vec<usize>> = (0..4).map(|queue| vec![queue, queue + 4]).collect();
+    for lane in 0..8 {
+        let cpu = lane_cpu(lane, &archive, &current).expect("lane has a CPU");
+        assert_eq!(
+            cpu, lane,
+            "lane {lane} picks the CPU of archive queue {lane}"
+        );
+        assert_eq!(
+            current.iter().position(|cpus| cpus.contains(&cpu)),
+            Some(lane % 4),
+            "lane {lane} CPU maps to current queue {}",
+            lane % 4
+        );
+    }
+    let disjoint_archive = vec![vec![0], vec![1]];
+    let disjoint_current = vec![vec![2], vec![3]];
+    assert_eq!(
+        lane_cpu(0, &disjoint_archive, &disjoint_current),
+        Some(0),
+        "a lane with no shared CPU falls back to the first archive queue CPU"
+    );
 }

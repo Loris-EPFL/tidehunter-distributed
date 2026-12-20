@@ -134,6 +134,12 @@ struct ExternalLiveNvmeof {
     inline_reads: bool,
     #[serde(default)]
     queue_geometry: tidehunter::distributed::tcp::LiveQueueGeometry,
+    #[serde(default)]
+    archive_io_queues: Option<u32>,
+    #[serde(default)]
+    archive_queue_size: Option<u32>,
+    #[serde(default)]
+    archive_read_io_cap: Option<u32>,
     #[serde(default = "default_resident_first")]
     lease_ahead: bool,
     #[serde(default)]
@@ -173,7 +179,7 @@ struct ExternalPreparationInput {
     read_grants_per_lane: Option<usize>,
     #[serde(default)]
     read_pins_per_lane: Option<usize>,
-    #[serde(default)]
+    #[serde(default = "default_pin_read_lanes")]
     pin_read_lanes: bool,
     owner_wal_member_read: tidehunter::distributed::storage::WalMemberReadPolicy,
     /// Tier written into every owner launch file; absent means the native tier.
@@ -201,6 +207,9 @@ struct ExternalPreparationInput {
 
 fn default_resident_first() -> bool {
     true
+}
+fn default_pin_read_lanes() -> bool {
+    false
 }
 
 /// Engine live read constants: `remote_db.rs` `validate_lane_memory` charges
@@ -381,6 +390,18 @@ pub fn prepare_external_case_file(input: &Path, output: &Path) -> BackendResult<
     if live.queue_geometry.poll_queues > 0 && !live.inline_reads {
         return Err("polled live reads require inline reads".into());
     }
+    if live
+        .archive_io_queues
+        .is_some_and(|queues| !(1..=16).contains(&queues))
+        || live
+            .archive_queue_size
+            .is_some_and(|size| !(2..=128).contains(&size))
+        || live
+            .archive_read_io_cap
+            .is_some_and(|cap| !(1..=16).contains(&cap))
+    {
+        return Err("invalid archive queue geometry".into());
+    }
     if live.addresses.len() != input.addresses.len()
         || live
             .addresses
@@ -494,7 +515,9 @@ pub fn prepare_external_case_file(input: &Path, output: &Path) -> BackendResult<
         leased_durability: input.durability_tier,
         inline_reads: live.inline_reads,
         queue_geometry: live.queue_geometry,
-        archive_read_io_cap: None,
+        archive_io_queues: live.archive_io_queues,
+        archive_queue_size: live.archive_queue_size,
+        archive_read_io_cap: live.archive_read_io_cap,
     };
     tcp_cluster::prepare_external_case(
         &prepared,

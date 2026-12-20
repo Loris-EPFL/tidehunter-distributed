@@ -99,8 +99,19 @@ pub struct LiveClientConfig {
     pub inline_reads: bool,
     #[serde(default)]
     pub queue_geometry: LiveQueueGeometry,
+    /// Optional explicit archive I/O queue count. Absent uses
+    /// `max(queue_geometry.io_queues, read_lanes)`. The value must be in
+    /// `1..=16`; the open rejects an invalid value.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub archive_io_queues: Option<u32>,
+    /// Optional explicit archive queue size. Absent uses
+    /// `queue_geometry.queue_size`. The value must be in `2..=128`; the open
+    /// rejects an invalid value.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub archive_queue_size: Option<u32>,
     /// Optional cap on the archive read I/O queue count. The archive geometry
-    /// otherwise matches the base read geometry; this cap can only lower it.
+    /// otherwise uses `archive_io_queues`; this cap can only lower it. The
+    /// value must be in `1..=16`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub archive_read_io_cap: Option<u32>,
 }
@@ -230,6 +241,8 @@ impl LiveClientConfig {
             polled_writes: self.polled_writes,
             inline_reads: self.inline_reads,
             queue_geometry: self.queue_geometry,
+            archive_io_queues: self.archive_io_queues,
+            archive_queue_size: self.archive_queue_size,
             archive_read_io_cap: self.archive_read_io_cap,
         }))
     }
@@ -261,6 +274,24 @@ impl LiveClientConfig {
         if self.queue_geometry.poll_queues > 0 && !self.inline_reads {
             return Err("polled live reads require inline reads");
         }
+        if self
+            .archive_io_queues
+            .is_some_and(|queues| !(1..=16).contains(&queues))
+        {
+            return Err("invalid archive I/O queue count");
+        }
+        if self
+            .archive_queue_size
+            .is_some_and(|size| !(2..=128).contains(&size))
+        {
+            return Err("invalid archive queue size");
+        }
+        if self
+            .archive_read_io_cap
+            .is_some_and(|cap| !(1..=16).contains(&cap))
+        {
+            return Err("invalid archive read I/O cap");
+        }
         if self.host_id == [0; 16]
             || !self.host_nqn.starts_with("nqn.")
             || self.host_nqn.len() > 223
@@ -280,6 +311,26 @@ impl LiveClientConfig {
         }
         Ok(())
     }
+}
+
+/// Per-owner queue CPU lists for lane pinning. Either controller may be
+/// absent when its lease is not cached at open.
+#[derive(Clone)]
+pub(crate) struct LanePinQueues {
+    pub archive: Option<Vec<Vec<usize>>>,
+    pub current: Option<Vec<Vec<usize>>>,
+}
+
+#[cfg(test)]
+thread_local! {
+    static LANE_PIN_QUEUES_OVERRIDE: std::cell::RefCell<Option<LanePinQueues>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Test only: replace the lane pin queue CPU lists for the current thread.
+#[cfg(test)]
+pub(crate) fn set_lane_pin_queues_override(queues: Option<LanePinQueues>) {
+    LANE_PIN_QUEUES_OVERRIDE.with(|slot| *slot.borrow_mut() = queues);
 }
 
 pub(crate) struct LiveWriteQueue {
@@ -1468,6 +1519,58 @@ impl super::Client {
         pool: std::sync::Arc<crate::distributed::nvmeof::live_pool::LiveControllerPool>,
     ) {
         self.live_pool = Some(pool);
+    }
+
+    fn lane_controller_nqns(&self) -> Option<(String, String)> {
+        let epoch = self.live_exports.as_ref()?.0;
+        let database = self.expected.inventory.database;
+        let partition = self.expected.partition;
+        let archive_nqn = crate::distributed::nvmeof::live_storage::archive_shard_nqn(
+            database, partition, epoch, 0,
+        );
+        let current_nqn = crate::distributed::nvmeof::live_storage::wal_export_name(
+            crate::distributed::nvmeof::live_storage::FILES_PER_SUBSYSTEM,
+            database,
+            partition,
+            epoch,
+            0,
+        )
+        .nqn;
+        Some((archive_nqn, current_nqn))
+    }
+
+    /// Read the archive and current queue CPU lists once for this owner. Each
+    /// list is `None` when its controller lease is not cached or its queue CPU
+    /// list is not readable. Returns `None` only when neither list is readable.
+    pub(crate) fn lane_pin_queues(&self) -> Option<LanePinQueues> {
+        #[cfg(test)]
+        if let Some(queues) = LANE_PIN_QUEUES_OVERRIDE.with(|slot| slot.borrow().clone()) {
+            return Some(queues);
+        }
+        let pool = self.live_pool.as_ref()?;
+        let (archive_nqn, current_nqn) = self.lane_controller_nqns()?;
+        let current_queues = pool.cached_lease(&current_nqn).and_then(|lease| {
+            crate::distributed::nvmeof::live_connect::queue_cpus(&lease.binding().namespace_path)
+                .ok()
+        });
+        let archive_shards = self.archive_plan.map_or(0, |plan| plan.archive_shards);
+        let archive_queues = if archive_shards == 0 {
+            None
+        } else {
+            pool.cached_lease(&archive_nqn).and_then(|lease| {
+                crate::distributed::nvmeof::live_connect::queue_cpus(
+                    &lease.binding().namespace_path,
+                )
+                .ok()
+            })
+        };
+        if archive_queues.is_none() && current_queues.is_none() {
+            return None;
+        }
+        Some(LanePinQueues {
+            archive: archive_queues,
+            current: current_queues,
+        })
     }
 
     pub(crate) fn set_live_metrics(

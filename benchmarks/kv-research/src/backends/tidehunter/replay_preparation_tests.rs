@@ -161,6 +161,12 @@ fn generated_owner_connection_budget_covers_auto_and_explicit_lanes_with_overlap
         let launch: serde_yaml::Value =
             serde_yaml::from_slice(&fs::read(output.join("node-0/launch.yaml")).unwrap()).unwrap();
         assert_eq!(launch["limits"]["max_connections"].as_u64(), Some(expected));
+        let remote: serde_json::Value =
+            serde_json::from_slice(&fs::read(output.join("remote.json")).unwrap()).unwrap();
+        assert!(
+            remote["live_nvme"].get("archive_io_queues").is_none(),
+            "the derived archive queue count is not serialized"
+        );
         assert_eq!(
             expected,
             2 * (lanes.unwrap_or(RemoteDatabaseConfig::MAX_AUTO_READ_LANES as u64)

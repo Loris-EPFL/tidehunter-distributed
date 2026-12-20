@@ -41,6 +41,8 @@ fn live_config(tier: DurabilityTier) -> LiveClientConfig {
         leased_durability: tier,
         inline_reads: true,
         queue_geometry: Default::default(),
+        archive_io_queues: None,
+        archive_queue_size: None,
         archive_read_io_cap: None,
     }
 }
@@ -217,47 +219,48 @@ impl Drop for Fixture {
 }
 
 #[test]
-fn pin_read_lanes_defaults_off_and_validates_queue_count() {
+fn pin_read_lanes_defaults_off_and_archive_geometry_validates() {
     let base = tempdir::TempDir::new("pin-read-lanes").unwrap();
     let mut fixture = Fixture::new(base.path(), "config", DurabilityTier::Synchronous);
     let mut serialized = serde_json::to_value(&fixture.config).unwrap();
     serialized.as_object_mut().unwrap().remove("pin_read_lanes");
     let legacy: RemoteDatabaseConfig = serde_json::from_value(serialized).unwrap();
-    assert!(!legacy.pin_read_lanes);
+    assert!(!legacy.pin_read_lanes, "pin_read_lanes defaults off");
     fixture.config.live_nvme = live_config(DurabilityTier::Synchronous);
     // The grant-cache charge needs room for the lanes this test resolves.
-    fixture.config.read_memory_allowance_bytes = 1024 * MIB;
+    fixture.config.read_memory_allowance_bytes = 4096 * MIB;
     fixture.config.pin_read_lanes = true;
     fixture.config.read_lanes = Some(4);
     fixture.config.validate().unwrap();
     fixture.config.read_lanes = Some(5);
-    assert!(
-        fixture
-            .config
-            .validate()
-            .unwrap_err()
-            .to_string()
-            .contains("pin_read_lanes")
-    );
-    fixture.config.read_lanes = None;
     fixture.config.validate().unwrap();
-    fixture.config.validate_read_lane_pinning(1).unwrap();
-    assert!(
-        fixture
-            .config
-            .validate_read_lane_pinning(16)
-            .unwrap_err()
-            .to_string()
-            .contains("pin_read_lanes")
-    );
-    fixture.config.pin_read_lanes = false;
+    fixture.config.read_lanes = Some(8);
+    fixture.config.validate().unwrap();
+    fixture.config.read_lanes = Some(17);
+    fixture.config.validate().unwrap();
+    fixture.config.live_nvme.archive_io_queues = Some(17);
+    assert!(fixture.config.validate().is_err());
+    fixture.config.live_nvme.archive_io_queues = None;
+    fixture.config.read_lanes = None;
+    fixture.config.live_nvme.archive_queue_size = Some(1);
+    assert!(fixture.config.validate().is_err());
+    fixture.config.live_nvme.archive_queue_size = Some(2);
+    fixture.config.validate().unwrap();
+    fixture.config.live_nvme.archive_queue_size = None;
     fixture.config.validate().unwrap();
     fixture.config.pin_read_lanes = true;
-    fixture.config.live_nvme.queue_geometry.io_queues = 1;
-    fixture.config.read_lanes = Some(1);
     fixture.config.validate().unwrap();
-    fixture.config.read_lanes = Some(2);
-    assert!(fixture.config.validate().is_err());
+    let serialized = serde_json::to_value(&fixture.config).unwrap();
+    assert_eq!(
+        serialized["pin_read_lanes"],
+        serde_json::json!(true),
+        "an explicit true pin_read_lanes is serialized"
+    );
+    let restored: RemoteDatabaseConfig = serde_json::from_value(serialized).unwrap();
+    assert!(
+        restored.pin_read_lanes,
+        "an explicit true pin_read_lanes round-trips"
+    );
 }
 
 #[test]

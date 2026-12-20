@@ -229,6 +229,8 @@ impl Fixture {
                 leased_durability: DurabilityTier::Native,
                 inline_reads: true,
                 queue_geometry: Default::default(),
+                archive_io_queues: None,
+                archive_queue_size: None,
                 archive_read_io_cap: None,
             },
             durable_cut: Default::default(),

@@ -83,7 +83,7 @@ fn live_queue_geometry_defaults_to_four_128_entry_queues() {
 fn live_queue_geometry_validates_all_bounds() {
     assert!(LiveQueueGeometry::default().validate().is_ok());
     for io_queues in [1, 16] {
-        for queue_size in [16, 128] {
+        for queue_size in [2, 128] {
             for poll_queues in [0, 4] {
                 assert!(
                     LiveQueueGeometry {
@@ -107,7 +107,7 @@ fn live_queue_geometry_validates_all_bounds() {
             ..Default::default()
         },
         LiveQueueGeometry {
-            queue_size: 15,
+            queue_size: 1,
             ..Default::default()
         },
         LiveQueueGeometry {

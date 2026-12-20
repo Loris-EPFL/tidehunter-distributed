@@ -248,9 +248,15 @@ dynamic shard or queue headroom.
 
 ```text
 archive geometry = { io_a, poll_a, queue_size qs_a }
-io_a = min(io_read, configured_archive_read_io_cap) (cap can only lower);
-poll_a = poll_read; qs_a = qs_read;
+io_a = archive_io_queues if set, else min(max(io_read, read_lanes), 16);
+io_a = min(io_a, configured_archive_read_io_cap) if set;
+poll_a = poll_read; qs_a = archive_queue_size if set, else qs_read;
 ```
+
+The open validates `archive_io_queues` in 1..=16, `archive_queue_size` in
+2..=128 and `archive_read_io_cap` in 1..=16. An invalid value fails the open
+with a typed configuration error. The only reduction after validation is the
+RDMA budget gate below.
 
 The device MR/QP budget is the only hard, fail-fast gate. CPU count is a soft
 preference for queue counts: blk-mq permits more queues than CPUs, so total
@@ -302,17 +308,20 @@ sum_owners (C_current_owner + 1) * C_qp_init(io_w,poll_w)
 
 ### Archive `io_a` selection and reconnect reserve
 
-The archive controller uses the same I/O and poll queue counts and queue size
-as the base per-generation read controller: `io_a = io_read`,
-`poll_a = poll_read`, `qs_a = qs_read`. The base read geometry's `io_queues`
-is already capped at 16 by `LiveQueueGeometry::validate`. A configured
-`archive_read_io_cap` can only lower `io_a`:
-`io_a = min(io_read, configured_archive_read_io_cap)` (a cap below 1 is
-clamped to 1). CPU queue count remains a soft preference.
+The archive controller serves every sealed generation through one controller,
+so its I/O queue count covers the read ring cap: `io_a = min(max(io_read,
+read_lanes), 16)` unless `archive_io_queues` sets it explicitly. Lanes above
+16 share archive queues round-robin. `poll_a = poll_read` and `qs_a =
+archive_queue_size` when set, else `qs_read`. The open validates
+`archive_io_queues` in 1..=16, `archive_queue_size` in 2..=128 and
+`archive_read_io_cap` in 1..=16; an invalid explicit value fails the open with
+a typed configuration error. A configured `archive_read_io_cap` can only lower
+`io_a`: `io_a = min(io_a, configured_archive_read_io_cap)`. CPU queue count
+remains a soft preference.
 
 The RDMA budget gate reduces `io_a` only when the base geometry does not fit
 the inequalities above with the extra-current and reconnect reserves. It
-tries `io_a = io_read, io_read - 1, ..., 1` and selects the first geometry
+tries `io_a = base_io_a, base_io_a - 1, ..., 1` and selects the first geometry
 that fits; if even `io_a = 1` does not fit, the open fails fast with typed
 `ControllerBudgetExhausted` before archive configfs creation. The chosen
 geometry is recorded in the open report

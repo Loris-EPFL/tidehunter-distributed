@@ -1099,6 +1099,7 @@ impl LiveIo {
 
     /// Any live namespace of this ring, preferring the own namespace. Used to
     /// place a read lane on the device of its first attached namespace.
+    #[cfg(test)]
     pub(crate) fn first_namespace(&self) -> Option<&Arc<LiveNamespace>> {
         self.namespace
             .as_ref()
