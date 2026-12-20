@@ -23,23 +23,20 @@ pub(crate) struct ArchiveOpenPlan {
     pub write_geometry: LiveQueueGeometry,
 }
 
-/// The archive read geometry for `read_geometry`, `read_lanes`, and the
-/// optional archive overrides. The archive controller serves every sealed
-/// generation through one controller, so its I/O queue count covers the read
-/// ring cap: one queue per read lane, at least the base read geometry, unless
-/// `archive_io_queues` sets it explicitly. The derived count is clamped to the
-/// target's 16-queue limit; lanes above 16 share archive queues round-robin.
-/// `archive_read_io_cap` can only lower the count. The open validates explicit
-/// values against the target limits.
+/// The archive read geometry for `read_geometry` and the optional archive
+/// overrides. The archive controller serves every sealed generation through
+/// one controller, so its I/O queue count defaults to the base read geometry
+/// unless `archive_io_queues` sets it explicitly. Lanes above the archive
+/// queue count share archive queues round-robin. `archive_read_io_cap` can
+/// only lower the count. The open validates explicit values against the
+/// target limits.
 pub(crate) fn archive_geometry(
     read_geometry: LiveQueueGeometry,
-    read_lanes: usize,
     archive_io_queues: Option<u32>,
     archive_queue_size: Option<u32>,
     configured_cap: Option<u32>,
 ) -> LiveQueueGeometry {
-    let lanes = u32::try_from(read_lanes).unwrap_or(u32::MAX);
-    let base_io = archive_io_queues.unwrap_or_else(|| read_geometry.io_queues.max(lanes).min(16));
+    let base_io = archive_io_queues.unwrap_or(read_geometry.io_queues);
     let io_queues = configured_cap.map_or(base_io, |cap| cap.min(base_io));
     LiveQueueGeometry {
         io_queues,
@@ -141,13 +138,11 @@ pub(crate) fn log_lane_map(
 pub(crate) fn plan_archive_open(
     reports: &[FencePrepareReport],
     config: &LiveClientConfig,
-    read_lanes: usize,
     budget: Option<ControllerResourceBudget>,
 ) -> Result<Vec<ArchiveOpenPlan>, ControllerBudgetExhausted> {
     let write_geometry = config.queue_geometry;
     let base_geometry = archive_geometry(
         write_geometry,
-        read_lanes,
         config.archive_io_queues,
         config.archive_queue_size,
         config.archive_read_io_cap,

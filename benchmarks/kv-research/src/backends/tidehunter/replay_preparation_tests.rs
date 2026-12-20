@@ -165,7 +165,7 @@ fn generated_owner_connection_budget_covers_auto_and_explicit_lanes_with_overlap
             serde_json::from_slice(&fs::read(output.join("remote.json")).unwrap()).unwrap();
         assert!(
             remote["live_nvme"].get("archive_io_queues").is_none(),
-            "the derived archive queue count is not serialized"
+            "the unset archive queue count is not serialized"
         );
         assert_eq!(
             expected,
