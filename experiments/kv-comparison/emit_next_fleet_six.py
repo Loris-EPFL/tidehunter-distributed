@@ -28,7 +28,7 @@ PAIRS = (
     ("w1w3-4k16k", ("next-w1a", "next-w3a")),
     ("w1w3-1k", ("next-w1b", "next-w3b")),
 )
-CAP_USD = 1420.0
+CAP_USD = 1450.0
 WHEELS = [
     {"path": "/home/hybr1d/th/seal/seal-9a577802/preparation-assets/PyYAML-6.0.2-cp310-cp310-manylinux_2_17_x86_64.manylinux2014_x86_64.whl",
      "sha256": "ec031d5d2feb36d1d1a24380e4db6d43695f3748343d99434e6f5f9156aaa2ed"},
@@ -159,7 +159,7 @@ def emit(repo, package, launch, output_root, spent_usd, *, run_preflight=True):
                           "spent_plus_ceiling_usd": round(spent_usd + ceiling / 100, 6)})
     total_estimate = sum(row["budget"]["estimated_cents"] for row in windows.values())
     if spent_usd + total_estimate / 100 > CAP_USD + 1e-9:
-        raise ValueError("sequentially estimated spend exceeds the USD 1420 stop")
+        raise ValueError("sequentially estimated spend exceeds the USD 1450 stop")
 
     template_config = {
         "bucket": "mysten-research-bench-artifacts",
@@ -195,7 +195,7 @@ def emit(repo, package, launch, output_root, spent_usd, *, run_preflight=True):
                     selection=selection)["campaign"]
                 if (float(budget_base["cap_usd"]) != CAP_USD
                         or float(budget_base["watch_stop_usd"]) != CAP_USD):
-                    raise ValueError(f"{selection} budget is not gated at USD 1420")
+                    raise ValueError(f"{selection} budget is not gated at USD 1450")
                 budget = {**budget_base, "spent_usd": spent_usd}
                 budget_path = launch / (stem + "-budget.json")
                 budget_path.write_text(
@@ -205,7 +205,7 @@ def emit(repo, package, launch, output_root, spent_usd, *, run_preflight=True):
                     budget["watch_stop_usd"])
                 if (float(admitted["cap_usd"]) != CAP_USD
                         or float(admitted["watch_stop_usd"]) != CAP_USD):
-                    raise ValueError(f"{selection} admitted budget is not gated at USD 1420")
+                    raise ValueError(f"{selection} admitted budget is not gated at USD 1450")
                 manual_campaign.admit_campaign_cap(
                     window["budget"]["ceiling_cents"],
                     watch_stop_usd=budget["watch_stop_usd"],
