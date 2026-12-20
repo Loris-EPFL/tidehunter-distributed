@@ -40,7 +40,9 @@ use parking_lot::{Mutex, RwLock};
 use serde::{Deserialize, Serialize};
 use smallvec::SmallVec;
 use std::collections::{BTreeMap, HashMap, VecDeque};
-use std::path::{Path, PathBuf};
+use std::path::Path;
+#[cfg(test)]
+use std::path::PathBuf;
 use std::sync::{Arc, mpsc};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -596,8 +598,9 @@ pub struct RemoteDatabaseConfig {
     #[serde(default = "default_max_inline_reads_per_lane")]
     pub max_inline_reads_per_lane: usize,
     /// Pin live read workers to hardware-queue CPUs once a namespace is known.
-    /// Best effort: affinity failures are counted and do not fail reads.
-    #[serde(default)]
+    /// Default off; an explicit `true` enables pinning. Best effort: affinity
+    /// failures are counted and do not fail reads.
+    #[serde(default = "default_pin_read_lanes")]
     pub pin_read_lanes: bool,
     /// Hold a zero CPU DMA latency request for the rest of the process, so the
     /// host stays out of the idle states that add wake latency. Absent means
@@ -721,6 +724,9 @@ fn is_true(value: &bool) -> bool {
 }
 fn is_false(value: &bool) -> bool {
     !*value
+}
+fn default_pin_read_lanes() -> bool {
+    false
 }
 fn default_read_cache_bytes() -> usize {
     8 * 1024 * 1024
@@ -913,11 +919,28 @@ impl RemoteDatabaseConfig {
         )
     }
 
-    fn validate_read_lane_pinning(&self, read_lanes: usize) -> Result<(), LocalDbError> {
-        if self.pin_read_lanes && read_lanes > self.live_nvme.queue_geometry.io_queues as usize {
-            return Err(LocalDbError::new(
-                "pin_read_lanes requires read_lanes <= live I/O queues",
-            ));
+    fn validate_archive_geometry(&self, read_lanes: usize) -> Result<(), LocalDbError> {
+        let base = self.live_nvme.queue_geometry;
+        let lanes = u32::try_from(read_lanes).unwrap_or(u32::MAX);
+        let requested = self
+            .live_nvme
+            .archive_io_queues
+            .unwrap_or_else(|| base.io_queues.max(lanes).min(16));
+        let io_queues = self
+            .live_nvme
+            .archive_read_io_cap
+            .map_or(requested, |cap| cap.min(requested));
+        if !(1..=16).contains(&io_queues) {
+            return Err(LocalDbError::new(format!(
+                "archive I/O queues {io_queues} outside 1..=16 (read_lanes={read_lanes}, base io_queues={})",
+                base.io_queues
+            )));
+        }
+        let queue_size = self.live_nvme.archive_queue_size.unwrap_or(base.queue_size);
+        if !(2..=128).contains(&queue_size) {
+            return Err(LocalDbError::new(format!(
+                "archive queue size {queue_size} outside 2..=128"
+            )));
         }
         Ok(())
     }
@@ -1079,9 +1102,7 @@ impl RemoteDatabaseConfig {
                     self.leased_min_batches_per_frame
                 )));
             }
-            if let Some(read_lanes) = self.read_lanes {
-                self.validate_read_lane_pinning(read_lanes)?;
-            }
+            self.validate_archive_geometry(self.effective_read_lanes())?;
             if !live.owner_identities.is_empty()
                 && (live.owner_identities.len() != self.storage.partitions.len()
                     || self
@@ -1932,7 +1953,6 @@ impl RemoteDatabase {
             return Err(LocalDbError::new(error));
         }
         config.validate()?;
-        config.validate_read_lane_pinning(config.effective_read_lanes())?;
         // The request belongs to the process: a close and reopen of this
         // database keeps it. An enabled request that cannot start fails the open.
         if config.cpu_dma_latency {
@@ -2272,14 +2292,25 @@ impl RemoteDatabase {
             })
             .map_err(|error| LocalDbError::with_kind(error.kind(), error.to_string()))?;
         }
+        let read_lanes = config.effective_read_lanes();
         let archive_plans = super::tcp::live_archive::plan_archive_open(
             &reports,
             &config.live_nvme,
+            read_lanes,
             archive_budget,
         )
         .map_err(|error| {
             LocalDbError::with_kind(std::io::ErrorKind::OutOfMemory, error.to_string())
         })?;
+        if let Some(plan) = archive_plans.first() {
+            eprintln!(
+                "live archive geometry: io_queues={} queue_size={} poll_queues={} read_lanes={}",
+                plan.geometry.io_queues,
+                plan.geometry.queue_size,
+                plan.geometry.poll_queues,
+                read_lanes,
+            );
+        }
         for (plan, report) in archive_plans.iter().zip(&reports) {
             let needed = usize::try_from(plan.archive_shards)
                 .unwrap_or(usize::MAX)

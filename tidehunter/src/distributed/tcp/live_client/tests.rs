@@ -113,6 +113,8 @@ fn rejects_invalid_initiator_identity_and_queue_limits() {
         leased_durability: crate::distributed::durability::DurabilityTier::Native,
         inline_reads: true,
         queue_geometry: Default::default(),
+        archive_io_queues: None,
+        archive_queue_size: None,
         archive_read_io_cap: None,
     };
     assert!(config.validate().is_ok());
@@ -209,4 +211,76 @@ fn rejects_invalid_initiator_identity_and_queue_limits() {
     config.owner_identities.get_mut(&1).unwrap().host_nqn = second.host_nqn;
     config.owner_identities.get_mut(&1).unwrap().host_id = first.host_id;
     assert!(config.validate().is_err());
+}
+
+#[test]
+fn archive_geometry_knobs_parse_default_and_validate() {
+    let mut config = LiveClientConfig {
+        lease_ahead: true,
+        polled_writes: false,
+        host_nqn: "nqn.2014-08.org.nvmexpress:uuid:11111111-1111-1111-1111-111111111111".into(),
+        host_id: [1; 16],
+        owner_identities: Default::default(),
+        leased_write_window: None,
+        leased_sync: Default::default(),
+        leased_flush_min_frame_bytes: 0,
+        max_inflight_requests: 32,
+        max_inflight_bytes: 4096,
+        connect_timeout_ms: 1000,
+        io_timeout_ms: 1000,
+        leased_durability: crate::distributed::durability::DurabilityTier::Native,
+        inline_reads: true,
+        queue_geometry: Default::default(),
+        archive_io_queues: None,
+        archive_queue_size: None,
+        archive_read_io_cap: None,
+    };
+    let mut serialized = serde_json::to_value(&config).unwrap();
+    assert!(
+        !serialized
+            .as_object()
+            .unwrap()
+            .contains_key("archive_io_queues"),
+        "an absent archive_io_queues is not serialized"
+    );
+    assert!(
+        !serialized
+            .as_object()
+            .unwrap()
+            .contains_key("archive_queue_size"),
+        "an absent archive_queue_size is not serialized"
+    );
+    let restored: LiveClientConfig = serde_json::from_value(serialized.clone()).unwrap();
+    assert_eq!(restored.archive_io_queues, None);
+    assert_eq!(restored.archive_queue_size, None);
+    assert_eq!(restored.archive_read_io_cap, None);
+    serialized["archive_io_queues"] = serde_json::json!(8);
+    serialized["archive_queue_size"] = serde_json::json!(32);
+    serialized["archive_read_io_cap"] = serde_json::json!(4);
+    let restored: LiveClientConfig = serde_json::from_value(serialized).unwrap();
+    assert_eq!(restored.archive_io_queues, Some(8));
+    assert_eq!(restored.archive_queue_size, Some(32));
+    assert_eq!(restored.archive_read_io_cap, Some(4));
+    assert!(restored.validate().is_ok());
+    for (field, value) in [
+        ("archive_io_queues", 0),
+        ("archive_io_queues", 17),
+        ("archive_queue_size", 1),
+        ("archive_queue_size", 129),
+        ("archive_read_io_cap", 0),
+        ("archive_read_io_cap", 17),
+    ] {
+        let mut bad = config.clone();
+        match field {
+            "archive_io_queues" => bad.archive_io_queues = Some(value),
+            "archive_queue_size" => bad.archive_queue_size = Some(value),
+            "archive_read_io_cap" => bad.archive_read_io_cap = Some(value),
+            _ => unreachable!(),
+        }
+        assert!(bad.validate().is_err(), "{field}={value} must be rejected");
+    }
+    config.archive_io_queues = Some(16);
+    config.archive_queue_size = Some(2);
+    config.archive_read_io_cap = Some(16);
+    assert!(config.validate().is_ok());
 }

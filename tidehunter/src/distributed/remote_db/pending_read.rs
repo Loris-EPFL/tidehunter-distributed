@@ -19,8 +19,8 @@ use arc_swap::ArcSwapWeak;
 use smallvec::SmallVec;
 use std::hash::BuildHasher;
 use std::os::fd::RawFd;
-use std::sync::Weak;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{OnceLock, Weak};
 /// One member of a batch: its result slot, its immutable position and its plan.
 struct PlannedMember {
     slot: usize,
@@ -1391,6 +1391,10 @@ struct State {
     /// Read lanes per owner, the stride of the global completion shards.
     read_lanes: usize,
     pin_read_lanes: bool,
+    /// Per-lane hardware-queue CPU resolved once at open after the controller
+    /// leases exist, indexed by the global lane index. `None` means the lane
+    /// has no readable queue CPU list.
+    lane_pin_cpus: Box<[OnceLock<Option<usize>>]>,
     /// The authority generation this read service serves, fixed when it is
     /// built from the open epoch. Every read lane shares it; a permanent export
     /// is used only for a member of this generation (and the read holds an
@@ -2590,19 +2594,21 @@ impl Drop for CacheOwner<'_> {
 }
 
 struct ReadLanePlacement {
-    device: std::io::Result<PathBuf>,
+    cpu: Option<usize>,
     counters: Option<Arc<super::super::nvmeof::live_metrics::LiveNvmeCounters>>,
 }
 /// Affinity is a best-effort placement hint, never part of read correctness.
-fn pin_live_read_lane(placement: Option<ReadLanePlacement>, lane: usize) {
-    let Some(ReadLanePlacement { device, counters }) = placement else {
+fn pin_live_read_lane(placement: Option<ReadLanePlacement>) {
+    let Some(ReadLanePlacement { cpu, counters }) = placement else {
         return;
     };
-    let result = device
-        .and_then(|device| super::super::nvmeof::live_connect::queue_cpus(&device))
-        .and_then(|queues| {
-            super::super::nvmeof::live_connect::pin_current_thread(queues[lane % queues.len()][0])
-        });
+    let result = match cpu {
+        Some(cpu) => super::super::nvmeof::live_connect::pin_current_thread(cpu),
+        None => Err(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "read lane queue CPU list unavailable",
+        )),
+    };
     if result.is_err()
         && let Some(counters) = counters
     {
@@ -2871,6 +2877,14 @@ impl ReadService {
         let lane = lanes.first()?;
         let client = lane.client.lock();
         client.live_archive(epoch).cloned()
+    }
+    #[cfg(test)]
+    pub(crate) fn lane_pin_cpus_for_test(&self) -> Vec<Option<usize>> {
+        self.state
+            .lane_pin_cpus
+            .iter()
+            .map(|slot| slot.get().copied().flatten())
+            .collect()
     }
     #[cfg(not(test))]
     fn max_bytes(&self) -> usize {
@@ -3258,6 +3272,10 @@ impl ReadService {
             failed: AtomicBool::new(false),
             first_failure,
             pin_read_lanes: config.pin_read_lanes,
+            lane_pin_cpus: (0..owners * read_lanes)
+                .map(|_| OnceLock::new())
+                .collect::<Vec<_>>()
+                .into_boxed_slice(),
             live_inline_reads: config.live_nvme.inline_reads,
             max_inline_reads_per_lane: config.max_inline_reads_per_lane,
             read_lanes,
@@ -3457,6 +3475,31 @@ impl ReadService {
                     return Err(transport_error(error));
                 }
                 lanes.push(lane);
+            }
+            let pin_queues = {
+                let client = lock_metrics::mutex_lock(LockClass::ReadClient, &lanes[0].client);
+                client.lane_pin_queues()
+            };
+            let owner_pin_cpus = match pin_queues {
+                Some(queues) => {
+                    super::super::tcp::live_archive::log_lane_map(
+                        read_lanes,
+                        queues.archive.as_deref(),
+                        queues.current.as_deref(),
+                    );
+                    super::super::tcp::live_archive::lane_pin_cpus(
+                        read_lanes,
+                        queues.archive.as_deref(),
+                        queues.current.as_deref(),
+                    )
+                }
+                None => {
+                    super::super::tcp::live_archive::log_lane_map(read_lanes, None, None);
+                    vec![None; read_lanes]
+                }
+            };
+            for (lane, cpu) in owner_pin_cpus.into_iter().enumerate() {
+                let _ = service.state.lane_pin_cpus[base + lane].set(cpu);
             }
             // At most owners * (owner_flight_slots + 1) fixed reactor slots.
             // The global request credit bounds aggregate occupancy; one owner

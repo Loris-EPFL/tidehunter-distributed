@@ -246,6 +246,9 @@ fn open_archive(client: &mut Client, authority: u64) {
     let plan = crate::distributed::tcp::live_archive::ArchiveOpenPlan {
         geometry: crate::distributed::tcp::live_archive::archive_geometry(
             config.queue_geometry,
+            1,
+            config.archive_io_queues,
+            config.archive_queue_size,
             config.archive_read_io_cap,
         ),
         archive_shards: 1,
@@ -735,6 +738,9 @@ fn replay_page_reconnects_after_one_lost_controller() {
         transport: NvmeofTransport::Tcp,
         geometry: crate::distributed::tcp::live_archive::archive_geometry(
             source.live_config.queue_geometry,
+            1,
+            source.live_config.archive_io_queues,
+            source.live_config.archive_queue_size,
             source.live_config.archive_read_io_cap,
         ),
     };
@@ -811,6 +817,9 @@ fn replay_retry_retires_the_failed_lease_that_reads_live_again() {
         transport: NvmeofTransport::Tcp,
         geometry: crate::distributed::tcp::live_archive::archive_geometry(
             source.live_config.queue_geometry,
+            1,
+            source.live_config.archive_io_queues,
+            source.live_config.archive_queue_size,
             source.live_config.archive_read_io_cap,
         ),
     };

@@ -67,6 +67,8 @@ pub(crate) fn configure_local_client(client: &mut Client) {
         leased_durability: crate::distributed::durability::DurabilityTier::Native,
         inline_reads: true,
         queue_geometry: Default::default(),
+        archive_io_queues: None,
+        archive_queue_size: None,
         archive_read_io_cap: None,
     });
 }
@@ -771,6 +773,8 @@ fn lane(slots: usize) -> Lane {
         leased_durability: crate::distributed::durability::DurabilityTier::Native,
         inline_reads: true,
         queue_geometry: Default::default(),
+        archive_io_queues: None,
+        archive_queue_size: None,
         archive_read_io_cap: None,
     });
     let mut cache = LiveReadCache::with_max_requests(4);
@@ -3858,6 +3862,8 @@ fn archive_lane(entries: &[ArchiveEntry], ring_slots: usize) -> ArchiveLane {
         leased_durability: crate::distributed::durability::DurabilityTier::Native,
         inline_reads: true,
         queue_geometry: Default::default(),
+        archive_io_queues: None,
+        archive_queue_size: None,
         archive_read_io_cap: None,
     });
     let mut cache = LiveReadCache::with_max_requests(4);

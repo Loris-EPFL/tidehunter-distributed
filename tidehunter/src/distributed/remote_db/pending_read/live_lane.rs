@@ -557,12 +557,10 @@ pub(super) fn run(
             // failed admission (they come back from poll with their error).
             let polled = cache.poll(&mut client, epoch, &mut inbox.done);
             pin_device = if pin_pending {
-                cache.namespace_device().map(|device| {
-                    pin_pending = false;
-                    ReadLanePlacement {
-                        device,
-                        counters: client.read_lane_pin_counters(),
-                    }
+                pin_pending = false;
+                Some(ReadLanePlacement {
+                    cpu: state.lane_pin_cpus[lane.index].get().copied().flatten(),
+                    counters: client.read_lane_pin_counters(),
                 })
             } else {
                 None
@@ -593,7 +591,7 @@ pub(super) fn run(
         }
         if in_flight == 0 {
             drop(owner);
-            pin_live_read_lane(pin_device, lane.index);
+            pin_live_read_lane(pin_device);
             if !inbox.waiting.is_empty() {
                 inbox.wait_one(Duration::from_micros(100));
             }
@@ -601,7 +599,7 @@ pub(super) fn run(
         }
         // Only active flights keep the ring-owner token. Their global credits
         // and lane outstanding count prevent inline admission.
-        pin_live_read_lane(pin_device, lane.index);
+        pin_live_read_lane(pin_device);
         if !delivered {
             // Sleeps until a CQE is ready, the actor wakes us, or a deadline.
             let Some(cache) = owner.cache() else {

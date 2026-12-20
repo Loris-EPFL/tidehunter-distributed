@@ -23,21 +23,110 @@ pub(crate) struct ArchiveOpenPlan {
     pub write_geometry: LiveQueueGeometry,
 }
 
-/// The archive read geometry for `read_geometry` and an optional configured
-/// cap. The archive controller uses the same I/O and poll queue counts and
-/// queue size as the base read controller; the cap can only lower the I/O
-/// queue count.
+/// The archive read geometry for `read_geometry`, `read_lanes`, and the
+/// optional archive overrides. The archive controller serves every sealed
+/// generation through one controller, so its I/O queue count covers the read
+/// ring cap: one queue per read lane, at least the base read geometry, unless
+/// `archive_io_queues` sets it explicitly. The derived count is clamped to the
+/// target's 16-queue limit; lanes above 16 share archive queues round-robin.
+/// `archive_read_io_cap` can only lower the count. The open validates explicit
+/// values against the target limits.
 pub(crate) fn archive_geometry(
     read_geometry: LiveQueueGeometry,
+    read_lanes: usize,
+    archive_io_queues: Option<u32>,
+    archive_queue_size: Option<u32>,
     configured_cap: Option<u32>,
 ) -> LiveQueueGeometry {
-    let cap = configured_cap
-        .unwrap_or(read_geometry.io_queues)
-        .clamp(1, read_geometry.io_queues);
+    let lanes = u32::try_from(read_lanes).unwrap_or(u32::MAX);
+    let base_io = archive_io_queues.unwrap_or_else(|| read_geometry.io_queues.max(lanes).min(16));
+    let io_queues = configured_cap.map_or(base_io, |cap| cap.min(base_io));
     LiveQueueGeometry {
-        io_queues: cap,
-        queue_size: read_geometry.queue_size,
+        io_queues,
+        queue_size: archive_queue_size.unwrap_or(read_geometry.queue_size),
         poll_queues: read_geometry.poll_queues,
+    }
+}
+
+/// Balanced round-robin lane-to-queue mapping: lane `lane` uses queue
+/// `lane % queues`. With `queues == lanes` each lane owns one queue; with
+/// fewer queues the counts differ by at most one.
+pub(crate) fn lane_queue(lane: usize, queues: usize) -> usize {
+    debug_assert!(queues > 0, "lane mapping needs at least one queue");
+    lane % queues
+}
+
+/// Choose the CPU for `lane`: the first CPU of the archive queue that also
+/// belongs to the balanced current queue, else the first CPU of the archive
+/// queue. The archive queue is `lane % archive_queues.len()` and the current
+/// queue is `lane % current_queues.len()`.
+pub(crate) fn lane_cpu(
+    lane: usize,
+    archive_queues: &[Vec<usize>],
+    current_queues: &[Vec<usize>],
+) -> Option<usize> {
+    let archive_queue = lane_queue(lane, archive_queues.len());
+    let current_queue = lane_queue(lane, current_queues.len());
+    let archive_cpus = archive_queues.get(archive_queue)?;
+    let current_cpus = current_queues.get(current_queue)?;
+    archive_cpus
+        .iter()
+        .find(|cpu| current_cpus.contains(cpu))
+        .or_else(|| archive_cpus.first())
+        .copied()
+}
+
+/// Compute the per-lane CPU table for one owner from the sysfs queue CPU
+/// lists. `archive_queues` is `None` when the database has no archive shards
+/// or its archive queue CPU list is not readable; the current controller is
+/// then used alone.
+pub(crate) fn lane_pin_cpus(
+    read_lanes: usize,
+    archive_queues: Option<&[Vec<usize>]>,
+    current_queues: Option<&[Vec<usize>]>,
+) -> Vec<Option<usize>> {
+    (0..read_lanes)
+        .map(|lane| match (archive_queues, current_queues) {
+            (Some(archive), Some(current)) => lane_cpu(lane, archive, current),
+            (Some(archive), None) => lane_cpu(lane, archive, archive),
+            (None, Some(current)) => lane_cpu(lane, current, current),
+            (None, None) => None,
+        })
+        .collect()
+}
+
+/// Log the final lane -> CPU -> (archive queue, current queue) map once at
+/// open. `archive_queues` and `current_queues` are the per-queue CPU lists
+/// from sysfs; the queue indices include poll queues, matching `lane_cpu`.
+/// `None` logs the CPU as unknown.
+pub(crate) fn log_lane_map(
+    read_lanes: usize,
+    archive_queues: Option<&[Vec<usize>]>,
+    current_queues: Option<&[Vec<usize>]>,
+) {
+    if archive_queues.is_none() && current_queues.is_none() {
+        for lane in 0..read_lanes {
+            eprintln!(
+                "live read lane map: lane={lane} cpu=unknown archive_queue=unknown current_queue=unknown"
+            );
+        }
+        return;
+    }
+    for lane in 0..read_lanes {
+        let archive_queue = archive_queues.map(|queues| lane_queue(lane, queues.len()));
+        let current_queue = current_queues.map(|queues| lane_queue(lane, queues.len()));
+        let cpu = match (archive_queues, current_queues) {
+            (Some(archive), Some(current)) => lane_cpu(lane, archive, current),
+            (Some(archive), None) => lane_cpu(lane, archive, archive),
+            (None, Some(current)) => lane_cpu(lane, current, current),
+            (None, None) => None,
+        };
+        eprintln!(
+            "live read lane map: lane={lane} cpu={} archive_queue={} current_queue={}",
+            cpu.map_or_else(|| "unknown".to_string(), |cpu| cpu.to_string()),
+            archive_queue.map_or_else(|| "none".to_string(), |queue| queue.to_string()),
+            current_queue.map_or_else(|| "none".to_string(), |queue| queue.to_string()),
+        );
     }
 }
 
@@ -52,10 +141,17 @@ pub(crate) fn archive_geometry(
 pub(crate) fn plan_archive_open(
     reports: &[FencePrepareReport],
     config: &LiveClientConfig,
+    read_lanes: usize,
     budget: Option<ControllerResourceBudget>,
 ) -> Result<Vec<ArchiveOpenPlan>, ControllerBudgetExhausted> {
     let write_geometry = config.queue_geometry;
-    let base_geometry = archive_geometry(write_geometry, config.archive_read_io_cap);
+    let base_geometry = archive_geometry(
+        write_geometry,
+        read_lanes,
+        config.archive_io_queues,
+        config.archive_queue_size,
+        config.archive_read_io_cap,
+    );
     let mut shard_counts = Vec::with_capacity(reports.len());
     for report in reports {
         let archive_shards = u32::try_from(
@@ -96,7 +192,15 @@ pub(crate) fn plan_archive_open(
             geometry,
             budget,
         ) {
-            Ok(plans) => return Ok(plans),
+            Ok(plans) => {
+                if geometry.io_queues < base_geometry.io_queues {
+                    eprintln!(
+                        "live archive budget gate reduced io_queues from {} to {} (max_mr={} max_qp={})",
+                        base_geometry.io_queues, geometry.io_queues, budget.max_mr, budget.max_qp,
+                    );
+                }
+                return Ok(plans);
+            }
             Err(error) => last_error = Some(error),
         }
     }

@@ -60,6 +60,8 @@ pub(super) fn live_config(tier: DurabilityTier) -> LiveClientConfig {
         polled_writes: false,
         inline_reads: true,
         queue_geometry: Default::default(),
+        archive_io_queues: None,
+        archive_queue_size: None,
         archive_read_io_cap: None,
     }
 }

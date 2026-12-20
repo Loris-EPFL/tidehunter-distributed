@@ -41,6 +41,8 @@ mod inventory;
 pub(crate) use generation_control::OwnerTrimCrash;
 mod live_client;
 pub(crate) use live_client::{BreakKind, ResumeReaper};
+#[cfg(test)]
+pub(crate) use live_client::{LanePinQueues, set_lane_pin_queues_override};
 mod progress_wait;
 pub(crate) use progress_wait::WakeFd;
 #[cfg(test)]
