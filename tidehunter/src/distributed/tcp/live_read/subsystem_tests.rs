@@ -227,7 +227,10 @@ fn an_open_live_exports_deadline_does_not_quarantine_the_subsystem() {
         controller_losses: 0,
         io_deadline: None,
         trace: None,
-        slots: vec![Slot::Pending],
+        members: vec![MemberState {
+            slot: Slot::Pending,
+            resolved: None,
+        }],
         output: vec![None],
         pending: 1,
         first_pending: 0,
