@@ -12,7 +12,7 @@ use crate::distributed::nvmeof::live_pool::{
     ControllerBudgetExhausted, ControllerResourceBudget, controller_resources,
 };
 use crate::distributed::nvmeof::live_storage::FILES_PER_SUBSYSTEM;
-use crate::distributed::tcp::live_client::LiveClientConfig;
+use crate::distributed::tcp::live_client::{DEFAULT_ARCHIVE_QUEUE_SIZE, LiveClientConfig};
 use crate::distributed::tcp::live_wire::FencePrepareReport;
 
 /// Per-owner archive open plan sent to `OpenLiveArchive`.
@@ -26,10 +26,11 @@ pub(crate) struct ArchiveOpenPlan {
 /// The archive read geometry for `read_geometry` and the optional archive
 /// overrides. The archive controller serves every sealed generation through
 /// one controller, so its I/O queue count defaults to the base read geometry
-/// unless `archive_io_queues` sets it explicitly. Lanes above the archive
-/// queue count share archive queues round-robin. `archive_read_io_cap` can
-/// only lower the count. The open validates explicit values against the
-/// target limits.
+/// unless `archive_io_queues` sets it explicitly. Its queue size defaults to
+/// `DEFAULT_ARCHIVE_QUEUE_SIZE` (128) unless `archive_queue_size` sets it.
+/// Lanes above the archive queue count share archive queues round-robin.
+/// `archive_read_io_cap` can only lower the count. The open validates explicit
+/// values against the target limits.
 pub(crate) fn archive_geometry(
     read_geometry: LiveQueueGeometry,
     archive_io_queues: Option<u32>,
@@ -40,7 +41,7 @@ pub(crate) fn archive_geometry(
     let io_queues = configured_cap.map_or(base_io, |cap| cap.min(base_io));
     LiveQueueGeometry {
         io_queues,
-        queue_size: archive_queue_size.unwrap_or(read_geometry.queue_size),
+        queue_size: archive_queue_size.unwrap_or(DEFAULT_ARCHIVE_QUEUE_SIZE),
         poll_queues: read_geometry.poll_queues,
     }
 }

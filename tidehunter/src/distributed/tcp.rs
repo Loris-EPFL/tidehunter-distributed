@@ -60,8 +60,11 @@ mod listener;
 pub use super::nvmeof::LiveQueueGeometry;
 #[cfg(test)]
 pub(crate) use live_client::leased_tests;
+pub use live_client::{
+    DEFAULT_ARCHIVE_QUEUE_SIZE, LeasedSync, LiveClientConfig, LiveInitiatorIdentity,
+    MAX_ARCHIVE_QUEUE_SIZE,
+};
 pub(crate) use live_client::{LeasedMembers, LeasedSubmit, LiveGroupBudget};
-pub use live_client::{LeasedSync, LiveClientConfig, LiveInitiatorIdentity};
 pub(crate) use reactor::HostClient;
 pub(crate) mod live_archive;
 mod live_control;
