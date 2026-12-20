@@ -919,20 +919,16 @@ impl RemoteDatabaseConfig {
         )
     }
 
-    fn validate_archive_geometry(&self, read_lanes: usize) -> Result<(), LocalDbError> {
+    fn validate_archive_geometry(&self) -> Result<(), LocalDbError> {
         let base = self.live_nvme.queue_geometry;
-        let lanes = u32::try_from(read_lanes).unwrap_or(u32::MAX);
-        let requested = self
-            .live_nvme
-            .archive_io_queues
-            .unwrap_or_else(|| base.io_queues.max(lanes).min(16));
+        let requested = self.live_nvme.archive_io_queues.unwrap_or(base.io_queues);
         let io_queues = self
             .live_nvme
             .archive_read_io_cap
             .map_or(requested, |cap| cap.min(requested));
         if !(1..=16).contains(&io_queues) {
             return Err(LocalDbError::new(format!(
-                "archive I/O queues {io_queues} outside 1..=16 (read_lanes={read_lanes}, base io_queues={})",
+                "archive I/O queues {io_queues} outside 1..=16 (base io_queues={})",
                 base.io_queues
             )));
         }
@@ -1102,7 +1098,7 @@ impl RemoteDatabaseConfig {
                     self.leased_min_batches_per_frame
                 )));
             }
-            self.validate_archive_geometry(self.effective_read_lanes())?;
+            self.validate_archive_geometry()?;
             if !live.owner_identities.is_empty()
                 && (live.owner_identities.len() != self.storage.partitions.len()
                     || self
@@ -2296,7 +2292,6 @@ impl RemoteDatabase {
         let archive_plans = super::tcp::live_archive::plan_archive_open(
             &reports,
             &config.live_nvme,
-            read_lanes,
             archive_budget,
         )
         .map_err(|error| {

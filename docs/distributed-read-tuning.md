@@ -11,7 +11,7 @@ defaults.
 | `read_lanes` | half the coordinator vCPU count, clamped to 1..=16 | Client read threads per owner. Each lane has its own `io_uring` ring. |
 | `live_nvme.queue_geometry.io_queues` | 4 | Current-generation controller I/O queues per owner. |
 | `live_nvme.queue_geometry.queue_size` | 128 | Current-generation controller queue size. |
-| `live_nvme.archive_io_queues` | `min(max(io_queues, read_lanes), 16)` | Archive controller I/O queues per owner. |
+| `live_nvme.archive_io_queues` | `io_queues` (base geometry) | Archive controller I/O queues per owner. |
 | `live_nvme.archive_queue_size` | `queue_size` | Archive controller queue size. |
 | `live_nvme.archive_read_io_cap` | none | Upper cap on the archive I/O queue count. |
 | `pin_read_lanes` | false | Pin each lane thread to a hardware-queue CPU. |
@@ -22,16 +22,22 @@ current controller and one archive controller.
 
 The open validates the values. I/O queues must be in 1..=16. Queue size must
 be in 2..=128. An invalid explicit value fails the open with a typed
-configuration error. The derived `archive_io_queues` is clamped to 16; lanes
-above 16 share archive queues round-robin. An explicit `archive_io_queues <=
-16` below the lane count also gives the balanced round-robin mapping. The RDMA
-MR/QP budget gate is the only reduction after validation. It logs the reduced
-queue count.
+configuration error. An explicit `archive_io_queues` overrides the base
+geometry; lanes above the archive queue count share archive queues
+round-robin. The RDMA MR/QP budget gate is the only reduction after
+validation. It logs the reduced queue count.
 
 ## 2. Rules
 
-- Set `archive_io_queues = read_lanes`. One archive queue per lane gives each
-  lane its own queue and no shared submission lock.
+- Keep archive queues at the base geometry (`archive_io_queues` unset). On
+  interrupt-driven RDMA (irdma), more queues spread completions over more
+  completion queues, so each interrupt reaps fewer CQEs and the client spends
+  more time in interrupt handling. More queues raise interrupts per key and
+  lower throughput.
+- Raise `archive_io_queues` only when the client CPU is idle, the link is
+  below line rate, and queue slots are exhausted (`in_flight per owner >
+  queues x (queue_size - 1)`).
+- Prefer a deeper `archive_queue_size` over more queues.
 - Keep `read_lanes <= vCPU / 2` when the client also runs the application.
 - Estimate the in-flight keys per owner: `offered keys in flight / owners`.
   Little's law gives `in_flight = throughput x latency`.
@@ -65,9 +71,9 @@ queue count.
 
 | Case | Lanes | Archive queues | Queue size |
 | --- | --- | --- | --- |
-| Network-bound (link near line rate) | vCPU / 2 | lanes | 32 |
-| Not network-bound, many cores (32-64 vCPU, 100-200 Gb/s NIC) | up to vCPU / 2 | lanes | 64 if slots < in-flight |
-| Small host or TCP transport | 2-4 | lanes | 32 |
+| Network-bound (link near line rate) | vCPU / 2 | base geometry (4) | 32 |
+| Not network-bound, many cores (32-64 vCPU, 100-200 Gb/s NIC) | up to vCPU / 2 | base geometry (4) | 64 if slots < in-flight |
+| Small host or TCP transport | 2-4 | base geometry (4) | 32 |
 
 RDMA budget per owner: `QPs = current_queues + current_poll_queues +
 archive_queues + archive_poll_queues + 2` (one admin queue per controller).
@@ -75,21 +81,34 @@ archive_queues + archive_poll_queues + 2` (one admin queue per controller).
 (archive_queues + archive_poll_queues + 1) x archive_queue_size`. The open
 also reserves one reconnect controller and one extra current controller.
 
-## 5. Reference example: W1-a attempt 6
+## 5. Measurement: archive queue count on irdma
+
+Host setup: `z4m-highmem-16`, 16 vCPU, irdma RDMA, 5 owners, 10M x 4 KiB
+dataset. Same-fleet A/B results against the old baseline `5fb06ec6`
+(`read-batch-k64-c16` = 16 callers x 64-key multi-get; `read-c64` = 64
+callers single get):
+
+| archive io_queues | read-batch-k64-c16 | read-c64 | client RDMA interrupts per key (batch) |
+| --- | --- | --- | --- |
+| 4 (= base geometry, r2f, attempt 6) | -4% | +6% (noisy baseline) | 0.074 |
+| 8 (= read_lanes, PR #437 default, attempt 7) | -7.3% | -2.6% | n/a |
+| 16 (explicit, attempt 8) | -13.4% | -10.7% | 0.111 |
+| old per-generation controllers | baseline | baseline | 0.057-0.062 |
+
+Writes are equal in all arms. Each extra queue spreads completions over more
+completion queues, so each interrupt reaps fewer CQEs, and the client spends
+more time in interrupt handling. Keep archive queues at the base geometry.
+
+## 6. Reference example: W1-a attempt 6
 
 Host setup: `z4m-highmem-16`, 16 vCPU, 5 owners, 32 Gb/s NIC, native tier,
 `queue_size = 32`, `read_lanes = 8` (auto), `pin_read_lanes = false` (default).
 
 - Offered load: 16 callers x 64 keys = 1024 keys, about 205 keys per owner
   (`regress-audit.md`, attempt 6 follow-up (a)).
-- Before: one archive controller with 4 queues x 31 = 124 SQEs per owner.
-  The old per-generation controllers gave 3 x 124 = 372 SQEs per owner.
-- After: archive controller with 8 queues x 31 = 248 SQEs per owner. The
+- Archive controller: 4 queues x 31 = 124 SQEs per owner (base geometry). The
   current controller stays at 4 queues x 31 = 124 SQEs per owner.
-- RDMA budget for 5 owners: 3328 MR and 104 QP against 16383 MR and 2043 QP.
+- RDMA budget for 5 owners: 2560 MR and 80 QP against 16383 MR and 2043 QP.
   The reconnect reserve is charged once, not per owner.
-- Observed regression before the fix: read-batch-k64-c16 was 5-8% lower,
-  p99 20-30% higher, and p999 50% higher than 5fb06ec6 (`regress-audit.md`).
-- The link is near line rate, but the archive controller's 124 SQEs were
-  below the offered 205 keys per owner. The queue depth, not the link rate,
-  limited the in-flight keys.
+- The link is near line rate. Do not raise archive queues: the measured
+  8-queue and 16-queue arms regressed (section 5).

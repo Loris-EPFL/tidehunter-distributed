@@ -100,8 +100,8 @@ pub struct LiveClientConfig {
     #[serde(default)]
     pub queue_geometry: LiveQueueGeometry,
     /// Optional explicit archive I/O queue count. Absent uses
-    /// `max(queue_geometry.io_queues, read_lanes)`. The value must be in
-    /// `1..=16`; the open rejects an invalid value.
+    /// `queue_geometry.io_queues`. The value must be in `1..=16`; the open
+    /// rejects an invalid value.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub archive_io_queues: Option<u32>,
     /// Optional explicit archive queue size. Absent uses
