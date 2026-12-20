@@ -348,13 +348,13 @@ class NextFleetCampaignTest(unittest.TestCase):
                               document["budget"]["stop_usd"]),
                              (1250.0, 1250.0))
 
-    def test_sui_tool_pins_are_the_391cb970_rocky_builds(self):
+    def test_sui_tool_pins_are_the_e12ddd11_rocky_builds(self):
         self.assertEqual(
             campaign.W2_SUI_TOOL_SHA256,
-            "b32643fd478b6e1527278667ac0cde745094bf496680f75b79172a8113142ede")
+            "dd99e3331b5edf1f4f2dde5d397439d410b6d8800ddedf210a03ac1cde1ea50b")
         self.assertEqual(
             campaign.W2N_SUI_TOOL_SHA256,
-            "9714d07ead3698355a2d8d31702bf1efd3aee67ab4bba4e31e23314d42d333b3")
+            "1462228a036c1d3c494a42ce7007f4756d82ef5dd71c92bcd52629465db59246")
         self.assertEqual(campaign.fleet_cells(campaign.W2)[0]["sui_tool_sha256"],
                          campaign.W2_SUI_TOOL_SHA256)
         self.assertEqual(campaign.fleet_cells(campaign.W2N)[0]["sui_tool_sha256"],
