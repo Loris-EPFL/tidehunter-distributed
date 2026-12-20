@@ -308,17 +308,35 @@ fn rdma_like_limit_refuses_before_any_connect() {
 }
 
 #[test]
-fn archive_geometry_defaults_to_base_and_explicit_override_wins() {
+fn archive_geometry_defaults_to_128_and_explicit_override_wins() {
     let write = LiveQueueGeometry {
         io_queues: 4,
-        queue_size: 128,
+        queue_size: 32,
         poll_queues: 0,
     };
     let plans = plan_archive_open(&[report(1024, 1, 0)], &config(write), irdma())
-        .expect("the base archive geometry fits the irdma budget");
+        .expect("the default archive geometry fits the irdma budget");
     assert_eq!(
-        plans[0].geometry, write,
-        "the archive geometry defaults to the base read geometry"
+        plans[0].geometry,
+        LiveQueueGeometry {
+            io_queues: 4,
+            queue_size: 128,
+            poll_queues: 0,
+        },
+        "the archive queue size defaults to 128, not the base queue size"
+    );
+    let mut explicit = config(write);
+    explicit.archive_queue_size = Some(32);
+    let plans = plan_archive_open(&[report(1024, 1, 0)], &explicit, irdma())
+        .expect("an explicit archive queue size fits the irdma budget");
+    assert_eq!(
+        plans[0].geometry,
+        LiveQueueGeometry {
+            io_queues: 4,
+            queue_size: 32,
+            poll_queues: 0,
+        },
+        "archive_queue_size overrides the default"
     );
     let mut explicit = config(write);
     explicit.archive_io_queues = Some(8);
@@ -430,20 +448,20 @@ fn archive_queue_size_override_sets_the_archive_queue_size() {
 }
 
 #[test]
-fn w1a_budget_usage_is_2560_mr_and_80_qp() {
+fn w1a_budget_usage_is_5440_mr_and_80_qp() {
     let write = LiveQueueGeometry {
         io_queues: 4,
         queue_size: 32,
         poll_queues: 0,
     };
     let reports: Vec<_> = (0..5).map(|_| report(1024, 1, 0)).collect();
-    let exact = plan_archive_open(&reports, &config(write), Some(budget(2560, 80)))
+    let exact = plan_archive_open(&reports, &config(write), Some(budget(5440, 80)))
         .expect("the exact W1-a total fits at four archive queues");
     assert_eq!(
         exact[0].geometry.io_queues, 4,
         "the exact total keeps four archive queues"
     );
-    let reduced = plan_archive_open(&reports, &config(write), Some(budget(2559, 80)))
+    let reduced = plan_archive_open(&reports, &config(write), Some(budget(5439, 80)))
         .expect("one MR below the total reduces the archive queues");
     assert_eq!(
         reduced[0].geometry.io_queues, 3,

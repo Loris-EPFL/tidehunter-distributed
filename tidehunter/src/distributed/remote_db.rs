@@ -29,7 +29,9 @@ use super::storage::{
     encode_metadata, install_metadata, read_metadata,
 };
 use super::storage::{LocalDbError, LocalDbStats, LocalInventoryConfig};
-use super::tcp::{Client, OwnerGenerationState, TlsFiles};
+use super::tcp::{
+    Client, DEFAULT_ARCHIVE_QUEUE_SIZE, MAX_ARCHIVE_QUEUE_SIZE, OwnerGenerationState, TlsFiles,
+};
 use super::types::{BatchId, BatchVersion, MutationVersion};
 use super::write_timeline::{WriteTimeline, WriteTimelineSample, WriteTimelineStage, WriteWait};
 use crate::key_shape::{KeyShape, KeySpace};
@@ -932,10 +934,13 @@ impl RemoteDatabaseConfig {
                 base.io_queues
             )));
         }
-        let queue_size = self.live_nvme.archive_queue_size.unwrap_or(base.queue_size);
-        if !(2..=128).contains(&queue_size) {
+        let queue_size = self
+            .live_nvme
+            .archive_queue_size
+            .unwrap_or(DEFAULT_ARCHIVE_QUEUE_SIZE);
+        if !(2..=MAX_ARCHIVE_QUEUE_SIZE).contains(&queue_size) {
             return Err(LocalDbError::new(format!(
-                "archive queue size {queue_size} outside 2..=128"
+                "archive queue size {queue_size} outside 2..={MAX_ARCHIVE_QUEUE_SIZE}"
             )));
         }
         Ok(())

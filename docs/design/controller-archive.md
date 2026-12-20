@@ -250,7 +250,7 @@ dynamic shard or queue headroom.
 archive geometry = { io_a, poll_a, queue_size qs_a }
 io_a = archive_io_queues if set, else io_read;
 io_a = min(io_a, configured_archive_read_io_cap) if set;
-poll_a = poll_read; qs_a = archive_queue_size if set, else qs_read;
+poll_a = poll_read; qs_a = archive_queue_size if set, else 128;
 ```
 
 The open validates `archive_io_queues` in 1..=16, `archive_queue_size` in
@@ -312,12 +312,15 @@ The archive controller serves every sealed generation through one controller,
 so its I/O queue count defaults to the base read geometry: `io_a = io_read`
 unless `archive_io_queues` sets it explicitly. Lanes above the archive queue
 count share archive queues round-robin. `poll_a = poll_read` and `qs_a =
-archive_queue_size` when set, else `qs_read`. The open validates
-`archive_io_queues` in 1..=16, `archive_queue_size` in 2..=128 and
-`archive_read_io_cap` in 1..=16; an invalid explicit value fails the open with
-a typed configuration error. A configured `archive_read_io_cap` can only lower
-`io_a`: `io_a = min(io_a, configured_archive_read_io_cap)`. CPU queue count
-remains a soft preference.
+archive_queue_size` when set, else 128. The archive queue size defaults to 128
+because all namespaces of one archive controller share one blk-mq tag set,
+with `queue_size - 1` tags per hardware context; the old per-generation layout
+had several tag sets per owner, and a shallow depth parks batch reads in
+io-wq. The open validates `archive_io_queues` in 1..=16, `archive_queue_size`
+in 2..=128 and `archive_read_io_cap` in 1..=16; an invalid explicit value
+fails the open with a typed configuration error. A configured
+`archive_read_io_cap` can only lower `io_a`: `io_a = min(io_a,
+configured_archive_read_io_cap)`. CPU queue count remains a soft preference.
 
 The RDMA budget gate reduces `io_a` only when the base geometry does not fit
 the inequalities above with the extra-current and reconnect reserves. It

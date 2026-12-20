@@ -60,6 +60,18 @@ pub struct LiveInitiatorIdentity {
     pub host_id: [u8; 16],
 }
 
+/// Default archive controller queue size when `archive_queue_size` is unset.
+///
+/// All namespaces of one archive controller share one blk-mq tag set, with
+/// `queue_size - 1` tags per hardware context. The old per-generation layout
+/// had several tag sets per owner. A shallow depth parks batch reads in io-wq.
+pub const DEFAULT_ARCHIVE_QUEUE_SIZE: u32 = 128;
+
+/// Validated maximum archive controller queue size.
+///
+/// The open rejects an explicit `archive_queue_size` above this kernel limit.
+pub const MAX_ARCHIVE_QUEUE_SIZE: u32 = 128;
+
 /// Bounded initiator resources. The permanent per-owner export's namespace
 /// identity is computed from the WAL file index.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -105,8 +117,8 @@ pub struct LiveClientConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub archive_io_queues: Option<u32>,
     /// Optional explicit archive queue size. Absent uses
-    /// `queue_geometry.queue_size`. The value must be in `2..=128`; the open
-    /// rejects an invalid value.
+    /// `DEFAULT_ARCHIVE_QUEUE_SIZE` (128). The value must be in `2..=128`; the
+    /// open rejects an invalid value.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub archive_queue_size: Option<u32>,
     /// Optional cap on the archive read I/O queue count. The archive geometry
@@ -282,7 +294,7 @@ impl LiveClientConfig {
         }
         if self
             .archive_queue_size
-            .is_some_and(|size| !(2..=128).contains(&size))
+            .is_some_and(|size| !(2..=MAX_ARCHIVE_QUEUE_SIZE).contains(&size))
         {
             return Err("invalid archive queue size");
         }
