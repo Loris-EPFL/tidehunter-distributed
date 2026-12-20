@@ -385,7 +385,7 @@ fn expected_controller_nqns_excludes_old_epoch_current_and_archive() {
     let new_archive = archive_shard_nqn(database, 0, epoch, 0);
     let second_new_archive = archive_shard_nqn(database, 0, epoch, 1);
     let (expected, scope_prefixes) =
-        expected_controller_nqns(database, &[endpoint], &[report], epoch);
+        expected_controller_nqns(database, &[endpoint], &[report], epoch, FILES_PER_SUBSYSTEM);
     assert!(
         expected.contains(&new_current),
         "the new current-generation NQN is expected"

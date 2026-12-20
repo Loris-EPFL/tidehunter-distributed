@@ -20,11 +20,12 @@ use crate::distributed::tcp::live_wire::FencePrepareReport;
 pub(crate) struct ArchiveOpenPlan {
     pub geometry: LiveQueueGeometry,
     pub archive_shards: u32,
+    pub files_per_shard: Option<u32>,
     pub write_geometry: LiveQueueGeometry,
 }
 
 /// The archive read geometry for `read_geometry` and the optional archive
-/// overrides. The archive controller serves every sealed generation through
+/// overrides. Each archive shard controller serves its retained files through
 /// one controller, so its I/O queue count defaults to the base read geometry
 /// unless `archive_io_queues` sets it explicitly. Its queue size defaults to
 /// `DEFAULT_ARCHIVE_QUEUE_SIZE` (128) unless `archive_queue_size` sets it.
@@ -148,20 +149,21 @@ pub(crate) fn plan_archive_open(
         config.archive_queue_size,
         config.archive_read_io_cap,
     );
+    let files_per_shard = config
+        .archive_files_per_shard
+        .map_or(FILES_PER_SUBSYSTEM, u64::from);
     let mut shard_counts = Vec::with_capacity(reports.len());
     for report in reports {
-        let archive_shards = u32::try_from(
-            report.archive_owner_files.div_ceil(FILES_PER_SUBSYSTEM),
-        )
-        .map_err(|_| ControllerBudgetExhausted {
-            geometry: base_geometry,
-            used: (0, 0),
-            requested: (0, 0),
-            budget: budget.unwrap_or(ControllerResourceBudget {
-                max_mr: u64::MAX,
-                max_qp: u64::MAX,
-            }),
-        })?;
+        let archive_shards = u32::try_from(report.archive_owner_files.div_ceil(files_per_shard))
+            .map_err(|_| ControllerBudgetExhausted {
+                geometry: base_geometry,
+                used: (0, 0),
+                requested: (0, 0),
+                budget: budget.unwrap_or(ControllerResourceBudget {
+                    max_mr: u64::MAX,
+                    max_qp: u64::MAX,
+                }),
+            })?;
         shard_counts.push(archive_shards);
     }
     let Some(budget) = budget else {
@@ -171,6 +173,7 @@ pub(crate) fn plan_archive_open(
             .map(|(_, &archive_shards)| ArchiveOpenPlan {
                 geometry: base_geometry,
                 archive_shards,
+                files_per_shard: config.archive_files_per_shard,
                 write_geometry,
             })
             .collect());
@@ -184,6 +187,7 @@ pub(crate) fn plan_archive_open(
         match plan_archive_open_with_geometry(
             reports,
             &shard_counts,
+            config.archive_files_per_shard,
             write_geometry,
             geometry,
             budget,
@@ -211,6 +215,7 @@ pub(crate) fn plan_archive_open(
 fn plan_archive_open_with_geometry(
     reports: &[FencePrepareReport],
     shard_counts: &[u32],
+    files_per_shard: Option<u32>,
     write_geometry: LiveQueueGeometry,
     archive_geometry: LiveQueueGeometry,
     budget: ControllerResourceBudget,
@@ -244,6 +249,7 @@ fn plan_archive_open_with_geometry(
         plans.push(ArchiveOpenPlan {
             geometry: archive_geometry,
             archive_shards,
+            files_per_shard,
             write_geometry,
         });
     }

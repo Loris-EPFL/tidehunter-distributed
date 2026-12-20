@@ -1992,15 +1992,15 @@ impl ControlContext {
                     before_stage();
                 }
                 let result = (|| -> Result<(), TcpError> {
-                    let segments = {
+                    let (segments, files_per_shard) = {
                         let mut lifecycle = lifecycle.lock();
                         let mut inventory = inventory.lock();
-                        NodeInventory::staging_segments(&mut inventory, &mut lifecycle, epoch)?
+                        let segments =
+                            NodeInventory::staging_segments(&mut inventory, &mut lifecycle, epoch)?;
+                        let files_per_shard = usize::try_from(inventory.archive_files_per_shard)
+                            .unwrap_or(usize::MAX);
+                        (segments, files_per_shard)
                     };
-                    let files_per_shard = usize::try_from(
-                        crate::distributed::nvmeof::live_storage::FILES_PER_SUBSYSTEM,
-                    )
-                    .unwrap_or(usize::MAX);
                     for (shard, chunk) in segments.chunks(files_per_shard).enumerate() {
                         let shard = u32::try_from(shard)
                             .map_err(|_| TcpError::new("archive shard index exceeds u32"))?;
@@ -2688,6 +2688,7 @@ impl ControlContext {
                 epoch,
                 geometry,
                 archive_shards,
+                archive_files_per_shard,
                 write_geometry,
             } => {
                 #[cfg(test)]
@@ -2707,6 +2708,7 @@ impl ControlContext {
                     epoch,
                     geometry,
                     archive_shards,
+                    archive_files_per_shard,
                     write_geometry,
                 ) {
                     Ok(ready) => {

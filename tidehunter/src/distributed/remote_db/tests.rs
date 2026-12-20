@@ -1095,6 +1095,7 @@ fn live_frame_can_fill_one_fragment() {
         queue_geometry: Default::default(),
         archive_io_queues: None,
         archive_queue_size: None,
+        archive_files_per_shard: None,
         archive_read_io_cap: None,
     };
     assert!(config.validate().is_ok());

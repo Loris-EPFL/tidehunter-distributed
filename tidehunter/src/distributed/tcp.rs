@@ -162,7 +162,9 @@ pub use inventory::{FileMaintenanceStats, NodeInventory};
 /// version is bumped with the payload change, as 29 shipped the transport
 /// field, so a mixed fleet refuses at the preface instead of decoding a reply
 /// with one extra field.
-const PROTOCOL: u32 = 41;
+/// 42 adds the optional `archive_files_per_shard` of OpenLiveArchive (payload
+/// change in place; tags are unchanged).
+const PROTOCOL: u32 = 42;
 pub(crate) const HARD_FRAME_LIMIT: usize = 64 * 1024 * 1024;
 /// Leave one protocol request slot available for ordered checkpoint control.
 pub(super) const APPEND_COMMAND_WINDOW: usize = reactor::SESSION_REQUESTS - 1;
@@ -984,12 +986,14 @@ enum Request {
     },
     /// Tag 33. Build/return the single ArchiveReady barrier for older sealed
     /// files of `epoch`. `archive_shards` is the coordinator's
-    /// `ceil(F_archive_owner / 1024)`; `write_geometry` is the current
+    /// `ceil(F_archive_owner / files_per_shard)`; `archive_files_per_shard`
+    /// absent means `FILES_PER_SUBSYSTEM`; `write_geometry` is the current
     /// generation's write geometry used for the owner budget inequality.
     OpenLiveArchive {
         epoch: u64,
         geometry: super::nvmeof::LiveQueueGeometry,
         archive_shards: u32,
+        archive_files_per_shard: Option<u32>,
         write_geometry: super::nvmeof::LiveQueueGeometry,
     },
     /// Tag 34. Bounded page of the immutable archive snapshot.

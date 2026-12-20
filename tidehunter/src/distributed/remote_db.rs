@@ -129,6 +129,7 @@ pub(crate) fn expected_controller_nqns(
     endpoints: &[RemoteEndpoint],
     reports: &[super::tcp::FencePrepareReport],
     epoch: u64,
+    files_per_shard: u64,
 ) -> (
     std::collections::BTreeSet<String>,
     std::collections::BTreeSet<String>,
@@ -151,9 +152,7 @@ pub(crate) fn expected_controller_nqns(
             )
             .nqn,
         );
-        let archive_shards = report
-            .archive_owner_files
-            .div_ceil(crate::distributed::nvmeof::live_storage::FILES_PER_SUBSYSTEM);
+        let archive_shards = report.archive_owner_files.div_ceil(files_per_shard);
         for shard in 0..archive_shards {
             expected.insert(crate::distributed::nvmeof::live_storage::archive_shard_nqn(
                 database,
@@ -941,6 +940,15 @@ impl RemoteDatabaseConfig {
         if !(2..=MAX_ARCHIVE_QUEUE_SIZE).contains(&queue_size) {
             return Err(LocalDbError::new(format!(
                 "archive queue size {queue_size} outside 2..={MAX_ARCHIVE_QUEUE_SIZE}"
+            )));
+        }
+        if let Some(files) = self.live_nvme.archive_files_per_shard
+            && !(1..=crate::distributed::nvmeof::live_storage::FILES_PER_SUBSYSTEM)
+                .contains(&u64::from(files))
+        {
+            return Err(LocalDbError::new(format!(
+                "archive files per shard {files} outside 1..={}",
+                crate::distributed::nvmeof::live_storage::FILES_PER_SUBSYSTEM
             )));
         }
         Ok(())
@@ -2286,6 +2294,10 @@ impl RemoteDatabase {
                 &config.endpoints,
                 &reports,
                 epoch,
+                config.live_nvme.archive_files_per_shard.map_or(
+                    crate::distributed::nvmeof::live_storage::FILES_PER_SUBSYSTEM,
+                    u64::from,
+                ),
             );
             pool.retire_intents_where(|nqn| {
                 scope_prefixes.iter().any(|prefix| nqn.starts_with(prefix))

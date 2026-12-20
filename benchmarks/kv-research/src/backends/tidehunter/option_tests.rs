@@ -258,6 +258,7 @@ fn archive_geometry_knobs_reach_the_engine_configuration() {
     let mut document = external_document();
     document["live_nvme"]["archive_io_queues"] = serde_json::json!(8);
     document["live_nvme"]["archive_queue_size"] = serde_json::json!(32);
+    document["live_nvme"]["archive_files_per_shard"] = serde_json::json!(1);
     document["live_nvme"]["archive_read_io_cap"] = serde_json::json!(4);
     let value = fixture_options(serde_json::json!({
         "external_remote_config": document,
@@ -268,5 +269,6 @@ fn archive_geometry_knobs_reach_the_engine_configuration() {
         .expect("the archive knobs carry an external document");
     assert_eq!(remote.live_nvme.archive_io_queues, Some(8));
     assert_eq!(remote.live_nvme.archive_queue_size, Some(32));
+    assert_eq!(remote.live_nvme.archive_files_per_shard, Some(1));
     assert_eq!(remote.live_nvme.archive_read_io_cap, Some(4));
 }

@@ -265,6 +265,7 @@ impl Client {
             epoch,
             geometry: plan.geometry,
             archive_shards: plan.archive_shards,
+            archive_files_per_shard: plan.files_per_shard,
             write_geometry: plan.write_geometry,
         })?;
         let Response::LiveArchiveReady(ready) = response else {

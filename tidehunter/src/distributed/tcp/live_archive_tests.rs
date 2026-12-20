@@ -23,6 +23,7 @@ fn config(write_geometry: LiveQueueGeometry) -> LiveClientConfig {
         queue_geometry: write_geometry,
         archive_io_queues: None,
         archive_queue_size: None,
+        archive_files_per_shard: None,
         archive_read_io_cap: None,
     }
 }
@@ -548,5 +549,42 @@ fn lane_cpu_prefers_the_balanced_current_queue() {
         lane_cpu(0, &disjoint_archive, &disjoint_current),
         Some(0),
         "a lane with no shared CPU falls back to the first archive queue CPU"
+    );
+}
+
+#[test]
+fn archive_files_per_shard_sets_the_shard_count() {
+    let write = LiveQueueGeometry::default();
+    for (files, files_per_shard, expected_shards) in [(3, 1, 3), (5, 1, 5), (3, 2, 2), (5, 2, 3)] {
+        let mut configured = config(write);
+        configured.archive_files_per_shard = Some(files_per_shard);
+        let plans = plan_archive_open(&[report(files, 1, 0)], &configured, irdma())
+            .expect("configured shard count fits");
+        assert_eq!(
+            plans[0].archive_shards, expected_shards,
+            "{files} files at {files_per_shard} per shard need {expected_shards} shards"
+        );
+        assert_eq!(
+            plans[0].files_per_shard,
+            Some(files_per_shard),
+            "the plan carries the configured files per shard"
+        );
+    }
+    let default = plan_archive_open(&[report(5, 1, 0)], &config(write), irdma())
+        .expect("default shard count fits");
+    assert_eq!(
+        default[0].archive_shards, 1,
+        "5 files fit one default shard"
+    );
+    assert_eq!(default[0].files_per_shard, None, "unset stays absent");
+    let mut explicit = config(write);
+    explicit.archive_files_per_shard = Some(1024);
+    let explicit_plans =
+        plan_archive_open(&[report(1025, 1, 0)], &explicit, irdma()).expect("explicit 1024 fits");
+    let default_plans = plan_archive_open(&[report(1025, 1, 0)], &config(write), irdma())
+        .expect("default 1024 fits");
+    assert_eq!(
+        explicit_plans[0].archive_shards, default_plans[0].archive_shards,
+        "explicit 1024 matches the unset default"
     );
 }

@@ -251,6 +251,7 @@ fn open_archive(client: &mut Client, authority: u64) {
             config.archive_read_io_cap,
         ),
         archive_shards: 1,
+        files_per_shard: config.archive_files_per_shard,
         write_geometry: config.queue_geometry,
     };
     client.set_archive_plan(plan);

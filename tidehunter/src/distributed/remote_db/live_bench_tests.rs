@@ -43,6 +43,7 @@ fn live_config(tier: DurabilityTier) -> LiveClientConfig {
         queue_geometry: Default::default(),
         archive_io_queues: None,
         archive_queue_size: None,
+        archive_files_per_shard: None,
         archive_read_io_cap: None,
     }
 }
@@ -247,6 +248,16 @@ fn pin_read_lanes_defaults_off_and_archive_geometry_validates() {
     fixture.config.live_nvme.archive_queue_size = Some(2);
     fixture.config.validate().unwrap();
     fixture.config.live_nvme.archive_queue_size = None;
+    fixture.config.validate().unwrap();
+    fixture.config.live_nvme.archive_files_per_shard = Some(0);
+    assert!(fixture.config.validate().is_err());
+    fixture.config.live_nvme.archive_files_per_shard = Some(1025);
+    assert!(fixture.config.validate().is_err());
+    fixture.config.live_nvme.archive_files_per_shard = Some(1);
+    fixture.config.validate().unwrap();
+    fixture.config.live_nvme.archive_files_per_shard = Some(1024);
+    fixture.config.validate().unwrap();
+    fixture.config.live_nvme.archive_files_per_shard = None;
     fixture.config.validate().unwrap();
     fixture.config.pin_read_lanes = true;
     fixture.config.validate().unwrap();

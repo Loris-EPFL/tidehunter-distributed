@@ -141,6 +141,7 @@ impl NodeInventory {
         epoch: u64,
         geometry: LiveQueueGeometry,
         archive_shards: u32,
+        archive_files_per_shard: Option<u32>,
         write_geometry: LiveQueueGeometry,
     ) -> Result<LiveArchiveReady, TcpError> {
         geometry.validate().map_err(TcpError::new)?;
@@ -151,11 +152,21 @@ impl NodeInventory {
             ));
         }
         inventory.active(epoch)?;
+        let max_files_per_shard = u32::try_from(FILES_PER_SUBSYSTEM).unwrap_or(u32::MAX);
+        let files_per_shard_u32 = archive_files_per_shard.unwrap_or(max_files_per_shard);
+        if !(1..=max_files_per_shard).contains(&files_per_shard_u32) {
+            return Err(TcpError::new("invalid archive files per shard"));
+        }
         if let Some(existing) = inventory
             .live_archive
             .as_ref()
             .filter(|archive| archive.epoch == epoch)
         {
+            if inventory.archive_files_per_shard != files_per_shard_u32 {
+                return Err(TcpError::new(
+                    "archive files per shard differs from the open archive",
+                ));
+            }
             return Ok(existing.ready());
         }
         let mut target_slot = live_target(inventory, slot)?;
@@ -163,7 +174,7 @@ impl NodeInventory {
             .as_mut()
             .ok_or_else(|| TcpError::new("live archive requires a configured live target"))?;
         let segments = inventory.retained_archive_segments(epoch, Some(target))?;
-        let files_per_shard = usize::try_from(FILES_PER_SUBSYSTEM).unwrap_or(usize::MAX);
+        let files_per_shard = usize::try_from(files_per_shard_u32).unwrap_or(usize::MAX);
         let expected_shards = u32::try_from(segments.len().div_ceil(files_per_shard))
             .map_err(|_| TcpError::new("archive shard count exceeds u32"))?;
         if archive_shards != expected_shards {
@@ -323,6 +334,7 @@ impl NodeInventory {
             pending: BTreeMap::new(),
         };
         let ready = state.ready();
+        inventory.archive_files_per_shard = files_per_shard_u32;
         inventory.live_archive = Some(state);
         Ok(ready)
     }
@@ -477,7 +489,8 @@ impl NodeInventory {
         epoch: u64,
     ) -> Result<(), TcpError> {
         let segments = Self::staging_segments(inventory, slot, epoch)?;
-        let files_per_shard = usize::try_from(FILES_PER_SUBSYSTEM).unwrap_or(usize::MAX);
+        let files_per_shard =
+            usize::try_from(inventory.archive_files_per_shard).unwrap_or(usize::MAX);
         for (shard, chunk) in segments.chunks(files_per_shard).enumerate() {
             let shard = u32::try_from(shard)
                 .map_err(|_| TcpError::new("archive shard index exceeds u32"))?;

@@ -363,6 +363,11 @@ pub struct NodeInventory {
     archive_budget: crate::distributed::nvmeof::target_accounting::ArchiveBudget,
     /// Write geometry reported by the coordinator at the last archive open.
     write_geometry: Option<super::super::nvmeof::LiveQueueGeometry>,
+    /// Retained archive files per shard from the last archive open. The
+    /// background stager uses the same grouping as the next open. An owner
+    /// restart resets it to the default; the next open rebuilds any staged
+    /// shard whose grouping differs.
+    pub(super) archive_files_per_shard: u32,
     /// Test-only `(epoch, start)` victims whose retirement revoke step reports
     /// nothing revoked, as if their binding were already gone. The revoke
     /// itself runs: a live file without a binding breaks `OpenLiveExports`.
@@ -783,6 +788,10 @@ impl NodeInventory {
             pending_archive_revoke: Vec::new(),
             archive_budget: crate::distributed::nvmeof::target_accounting::ArchiveBudget::default(),
             write_geometry: None,
+            archive_files_per_shard: u32::try_from(
+                super::super::nvmeof::live_storage::FILES_PER_SUBSYSTEM,
+            )
+            .unwrap_or(u32::MAX),
             #[cfg(test)]
             retirement_revoke_report_skips: Vec::new(),
             live_pins: BTreeMap::new(),

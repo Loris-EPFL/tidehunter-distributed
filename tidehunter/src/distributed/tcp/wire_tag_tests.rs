@@ -1,6 +1,6 @@
 //! Frozen owner-protocol wire tags. Bincode encodes an enum variant as its
 //! declaration index, so the ordered variant list below *is* the tag table of
-//! protocol 41. Changing it requires a protocol bump.
+//! protocol 42. Changing it requires a protocol bump.
 
 use super::{HARD_FRAME_LIMIT, PROTOCOL, Request, Response, TcpError, WireError, wire_codec};
 use bincode::Options;
@@ -53,8 +53,8 @@ fn variants<T: for<'de> Deserialize<'de>>() -> &'static [&'static str] {
 }
 
 #[test]
-fn protocol_41_request_tags_are_frozen() {
-    assert_eq!(PROTOCOL, 41);
+fn protocol_42_request_tags_are_frozen() {
+    assert_eq!(PROTOCOL, 42);
     assert_eq!(
         variants::<Request>(),
         [
@@ -103,7 +103,7 @@ fn protocol_41_request_tags_are_frozen() {
 }
 
 #[test]
-fn protocol_41_response_tags_are_frozen() {
+fn protocol_42_response_tags_are_frozen() {
     assert_eq!(
         variants::<Response>(),
         [
@@ -368,4 +368,45 @@ fn session_probe_tag_round_trips() {
             database: Some(database),
         } if database == [3; 16]
     ));
+}
+
+/// The optional archive files per shard round-trips through the wire; absent
+/// stays absent so the owner applies the default.
+#[test]
+fn open_live_archive_carries_optional_files_per_shard() {
+    let geometry = crate::distributed::nvmeof::LiveQueueGeometry::default();
+    for files_per_shard in [None, Some(1), Some(1024)] {
+        let request = Request::OpenLiveArchive {
+            epoch: 7,
+            geometry,
+            archive_shards: 3,
+            archive_files_per_shard: files_per_shard,
+            write_geometry: geometry,
+        };
+        let bytes = wire_codec(HARD_FRAME_LIMIT)
+            .serialize(&request)
+            .expect("encode OpenLiveArchive");
+        let decoded: Request = wire_codec(HARD_FRAME_LIMIT)
+            .deserialize(&bytes)
+            .expect("decode OpenLiveArchive");
+        match decoded {
+            Request::OpenLiveArchive {
+                epoch,
+                geometry: decoded_geometry,
+                archive_shards,
+                archive_files_per_shard: decoded_files_per_shard,
+                write_geometry,
+            } => {
+                assert_eq!(epoch, 7, "epoch round-trips");
+                assert_eq!(decoded_geometry, geometry, "geometry round-trips");
+                assert_eq!(archive_shards, 3, "archive shards round-trip");
+                assert_eq!(
+                    decoded_files_per_shard, files_per_shard,
+                    "archive files per shard round-trips"
+                );
+                assert_eq!(write_geometry, geometry, "write geometry round-trips");
+            }
+            _ => panic!("expected OpenLiveArchive"),
+        }
+    }
 }
