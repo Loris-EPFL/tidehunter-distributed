@@ -83,14 +83,16 @@ also reserves one reconnect controller and one extra current controller.
 
 ## 5. Measurement: archive queue count on irdma
 
-Host setup: `z4m-highmem-16`, 16 vCPU, irdma RDMA, 5 owners, 10M x 4 KiB
-dataset. Same-fleet A/B results against the old baseline `5fb06ec6`
+Host setup: `z4m-highmem-16`, 16 vCPU, 32 Gb/s NIC, irdma RDMA, 5 owners,
+10M x 4 KiB dataset, `queue_size = 32`, `read_lanes = 8` (auto),
+`pin_read_lanes = false` (default). Same-fleet A/B results against the old
+baseline `5fb06ec6`
 (`read-batch-k64-c16` = 16 callers x 64-key multi-get; `read-c64` = 64
 callers single get):
 
 | archive io_queues | read-batch-k64-c16 | read-c64 | client RDMA interrupts per key (batch) |
 | --- | --- | --- | --- |
-| 4 (= base geometry, r2f, attempt 6) | -4% | +6% (noisy baseline) | 0.074 |
+| 4 (= base geometry, attempt 6) | -4% | +6% (noisy baseline) | 0.074 |
 | 8 (= read_lanes, PR #437 default, attempt 7) | -7.3% | -2.6% | n/a |
 | 16 (explicit, attempt 8) | -13.4% | -10.7% | 0.111 |
 | old per-generation controllers | baseline | baseline | 0.057-0.062 |
