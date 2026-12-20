@@ -115,7 +115,7 @@ fn rejects_invalid_initiator_identity_and_queue_limits() {
         queue_geometry: Default::default(),
         archive_io_queues: None,
         archive_queue_size: None,
-        archive_files_per_shard: None,
+        archive_shards: None,
         archive_read_io_cap: None,
     };
     assert!(config.validate().is_ok());
@@ -234,7 +234,7 @@ fn archive_geometry_knobs_parse_default_and_validate() {
         queue_geometry: Default::default(),
         archive_io_queues: None,
         archive_queue_size: None,
-        archive_files_per_shard: None,
+        archive_shards: None,
         archive_read_io_cap: None,
     };
     let mut serialized = serde_json::to_value(&config).unwrap();
@@ -256,22 +256,22 @@ fn archive_geometry_knobs_parse_default_and_validate() {
         !serialized
             .as_object()
             .unwrap()
-            .contains_key("archive_files_per_shard"),
-        "an absent archive_files_per_shard is not serialized"
+            .contains_key("archive_shards"),
+        "an absent archive_shards is not serialized"
     );
     let restored: LiveClientConfig = serde_json::from_value(serialized.clone()).unwrap();
     assert_eq!(restored.archive_io_queues, None);
     assert_eq!(restored.archive_queue_size, None);
-    assert_eq!(restored.archive_files_per_shard, None);
+    assert_eq!(restored.archive_shards, None);
     assert_eq!(restored.archive_read_io_cap, None);
     serialized["archive_io_queues"] = serde_json::json!(8);
     serialized["archive_queue_size"] = serde_json::json!(32);
-    serialized["archive_files_per_shard"] = serde_json::json!(1);
+    serialized["archive_shards"] = serde_json::json!(2);
     serialized["archive_read_io_cap"] = serde_json::json!(4);
     let restored: LiveClientConfig = serde_json::from_value(serialized).unwrap();
     assert_eq!(restored.archive_io_queues, Some(8));
     assert_eq!(restored.archive_queue_size, Some(32));
-    assert_eq!(restored.archive_files_per_shard, Some(1));
+    assert_eq!(restored.archive_shards, Some(2));
     assert_eq!(restored.archive_read_io_cap, Some(4));
     assert!(restored.validate().is_ok());
     for (field, value) in [
@@ -279,8 +279,8 @@ fn archive_geometry_knobs_parse_default_and_validate() {
         ("archive_io_queues", 17),
         ("archive_queue_size", 1),
         ("archive_queue_size", 129),
-        ("archive_files_per_shard", 0),
-        ("archive_files_per_shard", 1025),
+        ("archive_shards", 0),
+        ("archive_shards", 9),
         ("archive_read_io_cap", 0),
         ("archive_read_io_cap", 17),
     ] {
@@ -288,7 +288,7 @@ fn archive_geometry_knobs_parse_default_and_validate() {
         match field {
             "archive_io_queues" => bad.archive_io_queues = Some(value),
             "archive_queue_size" => bad.archive_queue_size = Some(value),
-            "archive_files_per_shard" => bad.archive_files_per_shard = Some(value),
+            "archive_shards" => bad.archive_shards = Some(value),
             "archive_read_io_cap" => bad.archive_read_io_cap = Some(value),
             _ => unreachable!(),
         }
@@ -296,7 +296,7 @@ fn archive_geometry_knobs_parse_default_and_validate() {
     }
     config.archive_io_queues = Some(16);
     config.archive_queue_size = Some(2);
-    config.archive_files_per_shard = Some(1024);
+    config.archive_shards = Some(8);
     config.archive_read_io_cap = Some(16);
     assert!(config.validate().is_ok());
     let mut owned = config.clone();
@@ -309,8 +309,8 @@ fn archive_geometry_knobs_parse_default_and_validate() {
     )]
     .into();
     assert_eq!(
-        owned.for_owner(1).unwrap().archive_files_per_shard,
-        Some(1024),
-        "for_owner copies archive_files_per_shard"
+        owned.for_owner(1).unwrap().archive_shards,
+        Some(8),
+        "for_owner copies archive_shards"
     );
 }

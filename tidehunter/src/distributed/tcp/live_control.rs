@@ -264,8 +264,8 @@ impl Client {
         let response = self.request(Request::OpenLiveArchive {
             epoch,
             geometry: plan.geometry,
+            archive_shard_count: plan.archive_shard_count,
             archive_shards: plan.archive_shards,
-            archive_files_per_shard: plan.files_per_shard,
             write_geometry: plan.write_geometry,
         })?;
         let Response::LiveArchiveReady(ready) = response else {
@@ -298,13 +298,13 @@ impl Client {
                 );
             }
         }
-        if shards.len() as u32 != plan.archive_shards {
+        if shards.len() as u32 != plan.archive_shard_count {
             return self.wrong_response(
                 "OpenLiveArchive",
                 format_args!(
                     "archive shards={} expected={}",
                     shards.len(),
-                    plan.archive_shards
+                    plan.archive_shard_count
                 ),
             );
         }

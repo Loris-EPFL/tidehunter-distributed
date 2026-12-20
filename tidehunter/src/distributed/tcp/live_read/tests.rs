@@ -69,7 +69,7 @@ pub(crate) fn configure_local_client(client: &mut Client) {
         queue_geometry: Default::default(),
         archive_io_queues: None,
         archive_queue_size: None,
-        archive_files_per_shard: None,
+        archive_shards: None,
         archive_read_io_cap: None,
     });
 }
@@ -776,7 +776,7 @@ fn lane(slots: usize) -> Lane {
         queue_geometry: Default::default(),
         archive_io_queues: None,
         archive_queue_size: None,
-        archive_files_per_shard: None,
+        archive_shards: None,
         archive_read_io_cap: None,
     });
     let mut cache = LiveReadCache::with_max_requests(4);
@@ -3866,7 +3866,7 @@ fn archive_lane(entries: &[ArchiveEntry], ring_slots: usize) -> ArchiveLane {
         queue_geometry: Default::default(),
         archive_io_queues: None,
         archive_queue_size: None,
-        archive_files_per_shard: None,
+        archive_shards: None,
         archive_read_io_cap: None,
     });
     let mut cache = LiveReadCache::with_max_requests(4);

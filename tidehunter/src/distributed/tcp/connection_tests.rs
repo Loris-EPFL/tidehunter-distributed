@@ -52,8 +52,8 @@ fn a_read_archive_snapshot_survives_session_replacement() {
     };
     client.set_archive_plan(crate::distributed::tcp::live_archive::ArchiveOpenPlan {
         geometry,
-        archive_shards: 0,
-        files_per_shard: None,
+        archive_shard_count: 0,
+        archive_shards: None,
         write_geometry: geometry,
     });
     client

@@ -5,7 +5,8 @@
 use super::*;
 use crate::distributed::nvmeof::LiveQueueGeometry;
 use crate::distributed::nvmeof::live_storage::{
-    FILES_PER_SUBSYSTEM, LiveWalSegment, archive_export_name, archive_shard_nqn,
+    LiveWalSegment, MAX_ARCHIVE_SHARDS, archive_export_name, archive_shard_count,
+    archive_shard_nqn, archive_shard_range,
 };
 use crate::distributed::nvmeof::target_accounting::ControllerBudgetExhausted;
 use crate::distributed::tcp::live_wire::{
@@ -140,8 +141,8 @@ impl NodeInventory {
         slot: &mut LifecycleSlot,
         epoch: u64,
         geometry: LiveQueueGeometry,
-        archive_shards: u32,
-        archive_files_per_shard: Option<u32>,
+        expected_shard_count: u32,
+        archive_shards: Option<u32>,
         write_geometry: LiveQueueGeometry,
     ) -> Result<LiveArchiveReady, TcpError> {
         geometry.validate().map_err(TcpError::new)?;
@@ -152,19 +153,17 @@ impl NodeInventory {
             ));
         }
         inventory.active(epoch)?;
-        let max_files_per_shard = u32::try_from(FILES_PER_SUBSYSTEM).unwrap_or(u32::MAX);
-        let files_per_shard_u32 = archive_files_per_shard.unwrap_or(max_files_per_shard);
-        if !(1..=max_files_per_shard).contains(&files_per_shard_u32) {
-            return Err(TcpError::new("invalid archive files per shard"));
+        if archive_shards.is_some_and(|shards| !(1..=MAX_ARCHIVE_SHARDS).contains(&shards)) {
+            return Err(TcpError::new("invalid archive shard count"));
         }
         if let Some(existing) = inventory
             .live_archive
             .as_ref()
             .filter(|archive| archive.epoch == epoch)
         {
-            if inventory.archive_files_per_shard != files_per_shard_u32 {
+            if inventory.archive_shards != archive_shards {
                 return Err(TcpError::new(
-                    "archive files per shard differs from the open archive",
+                    "archive shard count differs from the open archive",
                 ));
             }
             return Ok(existing.ready());
@@ -174,10 +173,10 @@ impl NodeInventory {
             .as_mut()
             .ok_or_else(|| TcpError::new("live archive requires a configured live target"))?;
         let segments = inventory.retained_archive_segments(epoch, Some(target))?;
-        let files_per_shard = usize::try_from(files_per_shard_u32).unwrap_or(usize::MAX);
-        let expected_shards = u32::try_from(segments.len().div_ceil(files_per_shard))
+        let files = u64::try_from(segments.len()).unwrap_or(u64::MAX);
+        let expected_shards = u32::try_from(archive_shard_count(files, archive_shards))
             .map_err(|_| TcpError::new("archive shard count exceeds u32"))?;
-        if archive_shards != expected_shards {
+        if expected_shard_count != expected_shards {
             return Err(TcpError::new(
                 "archive shard count differs from retained files",
             ));
@@ -211,10 +210,19 @@ impl NodeInventory {
         let mut shards = Vec::new();
         let mut entries = Vec::new();
         let mut archive_bindings = Vec::new();
-        for (shard_index, chunk) in segments.chunks(files_per_shard).enumerate() {
-            let shard = u32::try_from(shard_index)
-                .map_err(|_| TcpError::new("archive shard index exceeds u32"))?;
-            let nqn = archive_shard_nqn(database, partition, epoch, shard);
+        for shard_index in 0..expected_shards {
+            let (start, len) = archive_shard_range(
+                files,
+                u64::from(expected_shards),
+                u64::from(shard_index),
+                archive_shards,
+            );
+            let start = usize::try_from(start).unwrap_or(usize::MAX);
+            let end = start.saturating_add(usize::try_from(len).unwrap_or(usize::MAX));
+            let chunk = segments
+                .get(start..end)
+                .ok_or_else(|| TcpError::new("archive shard range exceeds retained files"))?;
+            let nqn = archive_shard_nqn(database, partition, epoch, shard_index);
             let mut items = Vec::with_capacity(chunk.len());
             for (slot, segment) in chunk.iter().enumerate() {
                 let slot = slot as u64;
@@ -222,7 +230,7 @@ impl NodeInventory {
                     database,
                     partition,
                     epoch,
-                    shard,
+                    shard_index,
                     slot,
                     segment.generation,
                     segment.file_index,
@@ -231,7 +239,7 @@ impl NodeInventory {
                 entries.push(LiveArchiveEntry {
                     generation: segment.generation,
                     file_index: segment.file_index,
-                    shard,
+                    shard: shard_index,
                     archive_nqn: nqn.clone(),
                     nsid: name.nsid,
                     uuid: name.uuid,
@@ -265,7 +273,7 @@ impl NodeInventory {
                 archive_bindings.push((segment.clone(), binding));
             }
             shards.push(LiveArchiveShard {
-                shard,
+                shard: shard_index,
                 nqn,
                 address,
                 service,
@@ -334,7 +342,7 @@ impl NodeInventory {
             pending: BTreeMap::new(),
         };
         let ready = state.ready();
-        inventory.archive_files_per_shard = files_per_shard_u32;
+        inventory.archive_shards = archive_shards;
         inventory.live_archive = Some(state);
         Ok(ready)
     }
@@ -489,9 +497,16 @@ impl NodeInventory {
         epoch: u64,
     ) -> Result<(), TcpError> {
         let segments = Self::staging_segments(inventory, slot, epoch)?;
-        let files_per_shard =
-            usize::try_from(inventory.archive_files_per_shard).unwrap_or(usize::MAX);
-        for (shard, chunk) in segments.chunks(files_per_shard).enumerate() {
+        let files = u64::try_from(segments.len()).unwrap_or(u64::MAX);
+        let shard_count = archive_shard_count(files, inventory.archive_shards);
+        for shard in 0..shard_count {
+            let (start, len) =
+                archive_shard_range(files, shard_count, shard, inventory.archive_shards);
+            let start = usize::try_from(start).unwrap_or(usize::MAX);
+            let end = start.saturating_add(usize::try_from(len).unwrap_or(usize::MAX));
+            let chunk = segments
+                .get(start..end)
+                .ok_or_else(|| TcpError::new("archive shard range exceeds retained files"))?;
             let shard = u32::try_from(shard)
                 .map_err(|_| TcpError::new("archive shard index exceeds u32"))?;
             Self::stage_next_archive_chunk(inventory, slot, epoch, shard, chunk)?;

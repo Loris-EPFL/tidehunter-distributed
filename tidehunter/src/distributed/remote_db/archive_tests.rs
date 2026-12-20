@@ -384,8 +384,13 @@ fn expected_controller_nqns_excludes_old_epoch_current_and_archive() {
     let new_current = wal_export_name(FILES_PER_SUBSYSTEM, database, 0, epoch, 0).nqn;
     let new_archive = archive_shard_nqn(database, 0, epoch, 0);
     let second_new_archive = archive_shard_nqn(database, 0, epoch, 1);
-    let (expected, scope_prefixes) =
-        expected_controller_nqns(database, &[endpoint], &[report], epoch, FILES_PER_SUBSYSTEM);
+    let (expected, scope_prefixes) = expected_controller_nqns(
+        database,
+        std::slice::from_ref(&endpoint),
+        &[report],
+        epoch,
+        None,
+    );
     assert!(
         expected.contains(&new_current),
         "the new current-generation NQN is expected"
@@ -415,6 +420,27 @@ fn expected_controller_nqns_excludes_old_epoch_current_and_archive() {
             .iter()
             .any(|prefix| other.starts_with(prefix)),
         "another database's controller is outside this open's scope"
+    );
+    let small_report = super::super::tcp::FencePrepareReport {
+        archive_owner_files: 3,
+        current_controllers: 1,
+        current_write_geometry: None,
+        max_mr: 0,
+        max_qp: 0,
+        old_attached_controllers: 0,
+    };
+    let (expected, _) = expected_controller_nqns(
+        database,
+        std::slice::from_ref(&endpoint),
+        &[small_report],
+        epoch,
+        Some(2),
+    );
+    assert!(
+        expected.contains(&archive_shard_nqn(database, 0, epoch, 0))
+            && expected.contains(&archive_shard_nqn(database, 0, epoch, 1))
+            && !expected.contains(&archive_shard_nqn(database, 0, epoch, 2)),
+        "3 files at max 2 shards expect two archive shard NQNs"
     );
 }
 

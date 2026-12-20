@@ -121,11 +121,13 @@ pub struct LiveClientConfig {
     /// open rejects an invalid value.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub archive_queue_size: Option<u32>,
-    /// Optional number of retained archive files per archive shard. Absent
-    /// uses `FILES_PER_SUBSYSTEM` (1024). The value must be in
-    /// `1..=FILES_PER_SUBSYSTEM`; the open rejects an invalid value.
+    /// Optional maximum number of archive controllers per owner. Absent uses
+    /// one shard per `FILES_PER_SUBSYSTEM` (1024) files. The value must be in
+    /// `1..=8`; the open rejects an invalid value. Retained files are split
+    /// into near-equal contiguous shards, never more than 1024 files per
+    /// shard.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub archive_files_per_shard: Option<u32>,
+    pub archive_shards: Option<u32>,
     /// Optional cap on the archive read I/O queue count. The archive geometry
     /// otherwise uses `archive_io_queues`; this cap can only lower it. The
     /// value must be in `1..=16`.
@@ -260,7 +262,7 @@ impl LiveClientConfig {
             queue_geometry: self.queue_geometry,
             archive_io_queues: self.archive_io_queues,
             archive_queue_size: self.archive_queue_size,
-            archive_files_per_shard: self.archive_files_per_shard,
+            archive_shards: self.archive_shards,
             archive_read_io_cap: self.archive_read_io_cap,
         }))
     }
@@ -304,11 +306,10 @@ impl LiveClientConfig {
         {
             return Err("invalid archive queue size");
         }
-        if self.archive_files_per_shard.is_some_and(|files| {
-            !(1..=crate::distributed::nvmeof::live_storage::FILES_PER_SUBSYSTEM)
-                .contains(&u64::from(files))
+        if self.archive_shards.is_some_and(|shards| {
+            !(1..=crate::distributed::nvmeof::live_storage::MAX_ARCHIVE_SHARDS).contains(&shards)
         }) {
-            return Err("invalid archive files per shard");
+            return Err("invalid archive shard count");
         }
         if self
             .archive_read_io_cap
@@ -1577,7 +1578,7 @@ impl super::Client {
             crate::distributed::nvmeof::live_connect::queue_cpus(&lease.binding().namespace_path)
                 .ok()
         });
-        let archive_shards = self.archive_plan.map_or(0, |plan| plan.archive_shards);
+        let archive_shards = self.archive_plan.map_or(0, |plan| plan.archive_shard_count);
         let archive_queues = if archive_shards == 0 {
             None
         } else {

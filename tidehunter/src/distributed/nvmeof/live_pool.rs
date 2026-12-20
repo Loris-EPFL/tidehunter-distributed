@@ -1173,6 +1173,22 @@ impl LiveControllerPool {
         self.resolve_resource_budget(transport)
     }
 
+    /// Current `(MR, QP)` usage of the pool, including kept pre-existing
+    /// intents. The archive open gate counts it as old controllers so the
+    /// plan is never less conservative than the pool.
+    pub(crate) fn resource_usage(&self) -> io::Result<(u64, u64)> {
+        let state = self
+            .state
+            .lock()
+            .map_err(|_| invalid("controller pool poisoned"))?;
+        let state_used = state_resource_usage(&state);
+        let reserved = self.registry.adopt_reserved_resources()?;
+        Ok((
+            state_used.0.saturating_add(reserved.0),
+            state_used.1.saturating_add(reserved.1),
+        ))
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn resolve_resource_budget(
         &self,

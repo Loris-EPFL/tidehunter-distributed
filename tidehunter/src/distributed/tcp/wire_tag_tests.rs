@@ -370,17 +370,17 @@ fn session_probe_tag_round_trips() {
     ));
 }
 
-/// The optional archive files per shard round-trips through the wire; absent
-/// stays absent so the owner applies the default.
+/// The optional archive shard cap round-trips through the wire; absent stays
+/// absent so the owner applies the default.
 #[test]
-fn open_live_archive_carries_optional_files_per_shard() {
+fn open_live_archive_carries_optional_archive_shards() {
     let geometry = crate::distributed::nvmeof::LiveQueueGeometry::default();
-    for files_per_shard in [None, Some(1), Some(1024)] {
+    for archive_shards in [None, Some(1), Some(8)] {
         let request = Request::OpenLiveArchive {
             epoch: 7,
             geometry,
-            archive_shards: 3,
-            archive_files_per_shard: files_per_shard,
+            archive_shard_count: 3,
+            archive_shards,
             write_geometry: geometry,
         };
         let bytes = wire_codec(HARD_FRAME_LIMIT)
@@ -393,16 +393,16 @@ fn open_live_archive_carries_optional_files_per_shard() {
             Request::OpenLiveArchive {
                 epoch,
                 geometry: decoded_geometry,
-                archive_shards,
-                archive_files_per_shard: decoded_files_per_shard,
+                archive_shard_count,
+                archive_shards: decoded_archive_shards,
                 write_geometry,
             } => {
                 assert_eq!(epoch, 7, "epoch round-trips");
                 assert_eq!(decoded_geometry, geometry, "geometry round-trips");
-                assert_eq!(archive_shards, 3, "archive shards round-trip");
+                assert_eq!(archive_shard_count, 3, "archive shard count round-trips");
                 assert_eq!(
-                    decoded_files_per_shard, files_per_shard,
-                    "archive files per shard round-trips"
+                    decoded_archive_shards, archive_shards,
+                    "archive shards round-trip"
                 );
                 assert_eq!(write_geometry, geometry, "write geometry round-trips");
             }

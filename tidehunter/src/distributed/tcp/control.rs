@@ -1992,16 +1992,32 @@ impl ControlContext {
                     before_stage();
                 }
                 let result = (|| -> Result<(), TcpError> {
-                    let (segments, files_per_shard) = {
+                    let (segments, archive_shards) = {
                         let mut lifecycle = lifecycle.lock();
                         let mut inventory = inventory.lock();
                         let segments =
                             NodeInventory::staging_segments(&mut inventory, &mut lifecycle, epoch)?;
-                        let files_per_shard = usize::try_from(inventory.archive_files_per_shard)
-                            .unwrap_or(usize::MAX);
-                        (segments, files_per_shard)
+                        let archive_shards = inventory.archive_shards;
+                        (segments, archive_shards)
                     };
-                    for (shard, chunk) in segments.chunks(files_per_shard).enumerate() {
+                    let files = u64::try_from(segments.len()).unwrap_or(u64::MAX);
+                    let shard_count = crate::distributed::nvmeof::live_storage::archive_shard_count(
+                        files,
+                        archive_shards,
+                    );
+                    for shard in 0..shard_count {
+                        let (start, len) =
+                            crate::distributed::nvmeof::live_storage::archive_shard_range(
+                                files,
+                                shard_count,
+                                shard,
+                                archive_shards,
+                            );
+                        let start = usize::try_from(start).unwrap_or(usize::MAX);
+                        let end = start.saturating_add(usize::try_from(len).unwrap_or(usize::MAX));
+                        let chunk = segments.get(start..end).ok_or_else(|| {
+                            TcpError::new("archive shard range exceeds retained files")
+                        })?;
                         let shard = u32::try_from(shard)
                             .map_err(|_| TcpError::new("archive shard index exceeds u32"))?;
                         let mut lifecycle = lifecycle.lock();
@@ -2687,8 +2703,8 @@ impl ControlContext {
             Request::OpenLiveArchive {
                 epoch,
                 geometry,
+                archive_shard_count,
                 archive_shards,
-                archive_files_per_shard,
                 write_geometry,
             } => {
                 #[cfg(test)]
@@ -2707,8 +2723,8 @@ impl ControlContext {
                     &mut lifecycle,
                     epoch,
                     geometry,
+                    archive_shard_count,
                     archive_shards,
-                    archive_files_per_shard,
                     write_geometry,
                 ) {
                     Ok(ready) => {

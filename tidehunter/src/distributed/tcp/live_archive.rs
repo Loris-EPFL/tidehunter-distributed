@@ -11,7 +11,7 @@ use crate::distributed::nvmeof::LiveQueueGeometry;
 use crate::distributed::nvmeof::live_pool::{
     ControllerBudgetExhausted, ControllerResourceBudget, controller_resources,
 };
-use crate::distributed::nvmeof::live_storage::FILES_PER_SUBSYSTEM;
+use crate::distributed::nvmeof::live_storage::archive_shard_count;
 use crate::distributed::tcp::live_client::{DEFAULT_ARCHIVE_QUEUE_SIZE, LiveClientConfig};
 use crate::distributed::tcp::live_wire::FencePrepareReport;
 
@@ -19,8 +19,8 @@ use crate::distributed::tcp::live_wire::FencePrepareReport;
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) struct ArchiveOpenPlan {
     pub geometry: LiveQueueGeometry,
-    pub archive_shards: u32,
-    pub files_per_shard: Option<u32>,
+    pub archive_shard_count: u32,
+    pub archive_shards: Option<u32>,
     pub write_geometry: LiveQueueGeometry,
 }
 
@@ -137,10 +137,14 @@ pub(crate) fn log_lane_map(
 /// budget gate reduces `io_a` only when the base geometry does not fit.
 ///
 /// `reports` are in endpoint order. The returned plans are in the same order.
+/// `pool_used` is the live controller pool's current `(MR, QP)` usage; the
+/// gate counts it as old controllers so it is never less conservative than
+/// the pool.
 pub(crate) fn plan_archive_open(
     reports: &[FencePrepareReport],
     config: &LiveClientConfig,
     budget: Option<ControllerResourceBudget>,
+    pool_used: (u64, u64),
 ) -> Result<Vec<ArchiveOpenPlan>, ControllerBudgetExhausted> {
     let write_geometry = config.queue_geometry;
     let base_geometry = archive_geometry(
@@ -149,31 +153,31 @@ pub(crate) fn plan_archive_open(
         config.archive_queue_size,
         config.archive_read_io_cap,
     );
-    let files_per_shard = config
-        .archive_files_per_shard
-        .map_or(FILES_PER_SUBSYSTEM, u64::from);
     let mut shard_counts = Vec::with_capacity(reports.len());
     for report in reports {
-        let archive_shards = u32::try_from(report.archive_owner_files.div_ceil(files_per_shard))
-            .map_err(|_| ControllerBudgetExhausted {
-                geometry: base_geometry,
-                used: (0, 0),
-                requested: (0, 0),
-                budget: budget.unwrap_or(ControllerResourceBudget {
-                    max_mr: u64::MAX,
-                    max_qp: u64::MAX,
-                }),
-            })?;
-        shard_counts.push(archive_shards);
+        let shard_count = u32::try_from(archive_shard_count(
+            report.archive_owner_files,
+            config.archive_shards,
+        ))
+        .map_err(|_| ControllerBudgetExhausted {
+            geometry: base_geometry,
+            used: (0, 0),
+            requested: (0, 0),
+            budget: budget.unwrap_or(ControllerResourceBudget {
+                max_mr: u64::MAX,
+                max_qp: u64::MAX,
+            }),
+        })?;
+        shard_counts.push(shard_count);
     }
     let Some(budget) = budget else {
         return Ok(reports
             .iter()
             .zip(&shard_counts)
-            .map(|(_, &archive_shards)| ArchiveOpenPlan {
+            .map(|(_, &archive_shard_count)| ArchiveOpenPlan {
                 geometry: base_geometry,
-                archive_shards,
-                files_per_shard: config.archive_files_per_shard,
+                archive_shard_count,
+                archive_shards: config.archive_shards,
                 write_geometry,
             })
             .collect());
@@ -187,10 +191,11 @@ pub(crate) fn plan_archive_open(
         match plan_archive_open_with_geometry(
             reports,
             &shard_counts,
-            config.archive_files_per_shard,
+            config.archive_shards,
             write_geometry,
             geometry,
             budget,
+            pool_used,
         ) {
             Ok(plans) => {
                 if geometry.io_queues < base_geometry.io_queues {
@@ -215,10 +220,11 @@ pub(crate) fn plan_archive_open(
 fn plan_archive_open_with_geometry(
     reports: &[FencePrepareReport],
     shard_counts: &[u32],
-    files_per_shard: Option<u32>,
+    archive_shards: Option<u32>,
     write_geometry: LiveQueueGeometry,
     archive_geometry: LiveQueueGeometry,
     budget: ControllerResourceBudget,
+    pool_used: (u64, u64),
 ) -> Result<Vec<ArchiveOpenPlan>, ControllerBudgetExhausted> {
     let (write_mr, write_qp) = controller_resources(write_geometry);
     let (archive_mr, archive_qp) = controller_resources(archive_geometry);
@@ -232,27 +238,40 @@ fn plan_archive_open_with_geometry(
     let (old_mr, old_qp) = controller_resources(old_geometry);
     let reconn_mr = write_mr.max(archive_mr);
     let reconn_qp = write_qp.max(archive_qp);
-    let mut used_mr = reconn_mr;
-    let mut used_qp = reconn_qp;
+    let mut new_mr = 0u64;
+    let mut new_qp = 0u64;
+    let mut old_mr_total = 0u64;
+    let mut old_qp_total = 0u64;
     let mut plans = Vec::with_capacity(reports.len());
-    for (report, &archive_shards) in reports.iter().zip(shard_counts) {
+    for (report, &archive_shard_count) in reports.iter().zip(shard_counts) {
         let current = u64::from(report.current_controllers);
         let old = u64::from(report.old_attached_controllers);
-        used_mr = used_mr
+        new_mr = new_mr
             .saturating_add(current.saturating_add(1).saturating_mul(write_mr))
-            .saturating_add(u64::from(archive_shards).saturating_mul(archive_mr))
-            .saturating_add(old.saturating_mul(old_mr));
-        used_qp = used_qp
+            .saturating_add(u64::from(archive_shard_count).saturating_mul(archive_mr));
+        new_qp = new_qp
             .saturating_add(current.saturating_add(1).saturating_mul(write_qp))
-            .saturating_add(u64::from(archive_shards).saturating_mul(archive_qp))
-            .saturating_add(old.saturating_mul(old_qp));
+            .saturating_add(u64::from(archive_shard_count).saturating_mul(archive_qp));
+        old_mr_total = old_mr_total.saturating_add(old.saturating_mul(old_mr));
+        old_qp_total = old_qp_total.saturating_add(old.saturating_mul(old_qp));
         plans.push(ArchiveOpenPlan {
             geometry: archive_geometry,
+            archive_shard_count,
             archive_shards,
-            files_per_shard,
             write_geometry,
         });
     }
+    // The pool can hold controllers that the owner's live bindings no longer
+    // name (for example previous-epoch archive shards). Count the larger of
+    // the owner-reported old controllers and the pool's current usage.
+    let old_mr_total = old_mr_total.max(pool_used.0);
+    let old_qp_total = old_qp_total.max(pool_used.1);
+    let used_mr = reconn_mr
+        .saturating_add(new_mr)
+        .saturating_add(old_mr_total);
+    let used_qp = reconn_qp
+        .saturating_add(new_qp)
+        .saturating_add(old_qp_total);
     if used_mr > budget.max_mr || used_qp > budget.max_qp {
         return Err(ControllerBudgetExhausted {
             geometry: archive_geometry,

@@ -13,20 +13,22 @@ defaults.
 | `live_nvme.queue_geometry.queue_size` | 128 | Current-generation controller queue size. |
 | `live_nvme.archive_io_queues` | `io_queues` (base geometry) | Archive controller I/O queues per owner. |
 | `live_nvme.archive_queue_size` | 128 | Archive controller queue size. |
-| `live_nvme.archive_files_per_shard` | unset (1024 files per archive controller) | Retained archive files per archive shard. Lower values give more archive controllers per owner. |
+| `live_nvme.archive_shards` | unset (one shard per 1024 files) | Maximum archive controllers per owner, 1..=8. Retained files split into near-equal contiguous shards, never more than 1024 files per shard. |
 | `live_nvme.archive_read_io_cap` | none | Upper cap on the archive I/O queue count. |
 | `pin_read_lanes` | false | Pin each lane thread to a hardware-queue CPU. |
 
 A lane is a client thread with its own `io_uring` ring. A queue is one
 NVMe-oF I/O queue pair: one RDMA QP, one CQ, and its MRs. Each owner has one
 current controller and one archive controller per archive shard. The archive
-shard count is `ceil(retained_files / archive_files_per_shard)`; an unset
-`archive_files_per_shard` uses 1024 files per archive controller. The MR/QP
-cost is `shards x (queues + 1) x queue_size` per owner.
+shard count is `ceil(retained_files / 1024)` when `archive_shards` is unset.
+When `archive_shards` is set to `K`, the shard count is
+`max(ceil(retained_files / 1024), min(K, retained_files))`; retained files are
+split into near-equal contiguous shards, never more than 1024 files per shard.
+The MR/QP cost is `shards x (queues + 1) x queue_size` per owner.
 
 The open validates the values. I/O queues must be in 1..=16. Queue size must
-be in 2..=128. Archive files per shard must be in 1..=1024. An invalid
-explicit value fails the open with a typed configuration error. An explicit
+be in 2..=128. Archive shards must be in 1..=8. An invalid explicit value
+fails the open with a typed configuration error. An explicit
 `archive_io_queues` overrides the base geometry; lanes above the archive queue
 count share archive queues round-robin. An unset `archive_queue_size` uses
 128, not the base queue size.

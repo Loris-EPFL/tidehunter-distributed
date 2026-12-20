@@ -3252,8 +3252,8 @@ fn open_live_archive_is_single_barrier_and_disables_old_subsystems() {
         Request::OpenLiveArchive {
             epoch: 2,
             geometry,
-            archive_shards: 1,
-            archive_files_per_shard: None,
+            archive_shard_count: 1,
+            archive_shards: None,
             write_geometry: geometry,
         },
     ) else {
@@ -3331,8 +3331,8 @@ fn consecutive_archive_opens_replace_previous_archive() {
             Request::OpenLiveArchive {
                 epoch,
                 geometry,
-                archive_shards: 1,
-                archive_files_per_shard: None,
+                archive_shard_count: 1,
+                archive_shards: None,
                 write_geometry: geometry,
             },
         ) else {
@@ -3477,8 +3477,8 @@ fn seal_stages_next_archive_shard_unpublished_and_open_reuses_it() {
         Request::OpenLiveArchive {
             epoch: 2,
             geometry,
-            archive_shards: 1,
-            archive_files_per_shard: None,
+            archive_shard_count: 1,
+            archive_shards: None,
             write_geometry: geometry,
         },
     ) else {
@@ -3527,8 +3527,8 @@ fn staged_archive_epoch_mismatch_falls_back_to_full_build() {
         Request::OpenLiveArchive {
             epoch: 3,
             geometry,
-            archive_shards: 1,
-            archive_files_per_shard: None,
+            archive_shard_count: 1,
+            archive_shards: None,
             write_geometry: geometry,
         },
     ) else {
@@ -3601,8 +3601,8 @@ fn staged_archive_set_mismatch_falls_back_to_full_build() {
         Request::OpenLiveArchive {
             epoch: 2,
             geometry,
-            archive_shards: 1,
-            archive_files_per_shard: None,
+            archive_shard_count: 1,
+            archive_shards: None,
             write_geometry: geometry,
         },
     ) else {
@@ -3656,8 +3656,8 @@ fn staging_failure_does_not_quarantine_the_owner() {
         Request::OpenLiveArchive {
             epoch: 2,
             geometry,
-            archive_shards: 1,
-            archive_files_per_shard: None,
+            archive_shard_count: 1,
+            archive_shards: None,
             write_geometry: geometry,
         },
     ) else {
@@ -3781,8 +3781,8 @@ fn back_to_back_archive_open_does_not_wait_for_earlier_teardown() {
         Request::OpenLiveArchive {
             epoch: 2,
             geometry,
-            archive_shards: 1,
-            archive_files_per_shard: None,
+            archive_shard_count: 1,
+            archive_shards: None,
             write_geometry: geometry,
         },
     ) else {
@@ -3812,8 +3812,8 @@ fn back_to_back_archive_open_does_not_wait_for_earlier_teardown() {
         Request::OpenLiveArchive {
             epoch: 3,
             geometry,
-            archive_shards: 1,
-            archive_files_per_shard: None,
+            archive_shard_count: 1,
+            archive_shards: None,
             write_geometry: geometry,
         },
     ) else {
@@ -3867,8 +3867,8 @@ fn open_archive_waits_for_stager_and_keeps_current_shard_published() {
             Request::OpenLiveArchive {
                 epoch: 2,
                 geometry,
-                archive_shards: 1,
-                archive_files_per_shard: None,
+                archive_shard_count: 1,
+                archive_shards: None,
                 write_geometry: geometry,
             },
         );
@@ -3941,8 +3941,8 @@ fn same_epoch_archive_open_retries_after_partial_sweep_failure() {
         Request::OpenLiveArchive {
             epoch: 2,
             geometry,
-            archive_shards: 1,
-            archive_files_per_shard: None,
+            archive_shard_count: 1,
+            archive_shards: None,
             write_geometry: geometry,
         },
     ) else {
@@ -3975,8 +3975,8 @@ fn same_epoch_archive_open_retries_after_partial_sweep_failure() {
             Request::OpenLiveArchive {
                 epoch: 2,
                 geometry,
-                archive_shards: 1,
-                archive_files_per_shard: None,
+                archive_shard_count: 1,
+                archive_shards: None,
                 write_geometry: geometry,
             },
         )
@@ -3990,8 +3990,8 @@ fn same_epoch_archive_open_retries_after_partial_sweep_failure() {
         Request::OpenLiveArchive {
             epoch: 2,
             geometry,
-            archive_shards: 1,
-            archive_files_per_shard: None,
+            archive_shard_count: 1,
+            archive_shards: None,
             write_geometry: geometry,
         },
     ) else {
@@ -4086,8 +4086,8 @@ fn fence_prepare_report_carries_archive_and_budget_fields() {
         Request::OpenLiveArchive {
             epoch: 2,
             geometry,
-            archive_shards: 1,
-            archive_files_per_shard: None,
+            archive_shard_count: 1,
+            archive_shards: None,
             write_geometry: geometry,
         },
     ) else {
@@ -4197,8 +4197,8 @@ fn archive_open_refuses_budget_exhaustion_before_configfs() {
         Request::OpenLiveArchive {
             epoch: 2,
             geometry,
-            archive_shards: 1,
-            archive_files_per_shard: None,
+            archive_shard_count: 1,
+            archive_shards: None,
             write_geometry: geometry,
         },
     );
@@ -4289,8 +4289,8 @@ fn zombie_controller_cannot_write_after_fence_and_archive() {
         Request::OpenLiveArchive {
             epoch: 2,
             geometry,
-            archive_shards: 1,
-            archive_files_per_shard: None,
+            archive_shard_count: 1,
+            archive_shards: None,
             write_geometry: geometry,
         },
     ) else {
@@ -4333,8 +4333,8 @@ fn archive_open_refuses_a_marked_truncated_sealed_file() {
         Request::OpenLiveArchive {
             epoch: 2,
             geometry,
-            archive_shards: 1,
-            archive_files_per_shard: None,
+            archive_shard_count: 1,
+            archive_shards: None,
             write_geometry: geometry,
         },
     );
@@ -4386,8 +4386,8 @@ fn archive_open_crash_cuts_recover_and_retry_returns_same_snapshot() {
             Request::OpenLiveArchive {
                 epoch: 2,
                 geometry,
-                archive_shards: 1,
-                archive_files_per_shard: None,
+                archive_shard_count: 1,
+                archive_shards: None,
                 write_geometry: geometry,
             },
         ) else {
@@ -4398,8 +4398,8 @@ fn archive_open_crash_cuts_recover_and_retry_returns_same_snapshot() {
             Request::OpenLiveArchive {
                 epoch: 2,
                 geometry,
-                archive_shards: 1,
-                archive_files_per_shard: None,
+                archive_shard_count: 1,
+                archive_shards: None,
                 write_geometry: geometry,
             },
         ) else {
@@ -4462,8 +4462,8 @@ fn archive_open_crash_cuts_recover_and_retry_returns_same_snapshot() {
             Request::OpenLiveArchive {
                 epoch: 2,
                 geometry,
-                archive_shards: 1,
-                archive_files_per_shard: None,
+                archive_shard_count: 1,
+                archive_shards: None,
                 write_geometry: geometry,
             },
         );
@@ -4500,8 +4500,8 @@ fn archive_open_crash_cuts_recover_and_retry_returns_same_snapshot() {
                 Request::OpenLiveArchive {
                     epoch: 3,
                     geometry,
-                    archive_shards: 1,
-                    archive_files_per_shard: None,
+                    archive_shard_count: 1,
+                    archive_shards: None,
                     write_geometry: geometry,
                 },
                 4096,
@@ -4553,8 +4553,8 @@ fn archive_open_builds_multiple_shards_for_more_than_1024_files() {
         Request::OpenLiveArchive {
             epoch: 2,
             geometry,
-            archive_shards: 2,
-            archive_files_per_shard: None,
+            archive_shard_count: 2,
+            archive_shards: None,
             write_geometry: geometry,
         },
     ) else {
@@ -4593,14 +4593,17 @@ fn archive_open_builds_multiple_shards_for_more_than_1024_files() {
 }
 
 #[test]
-fn archive_open_groups_files_by_configured_files_per_shard() {
-    for (files, files_per_shard, expected_shards) in [
-        (3u64, 1u32, vec![1u32, 1, 1]),
-        (5, 1, vec![1, 1, 1, 1, 1]),
+fn archive_open_groups_files_by_configured_archive_shards() {
+    for (files, max_shards, expected_groups) in [
+        (3u64, 1u32, vec![3u32]),
         (3, 2, vec![2, 1]),
-        (5, 2, vec![2, 2, 1]),
+        (5, 2, vec![3, 2]),
+        (5, 3, vec![2, 2, 1]),
+        (5, 8, vec![1, 1, 1, 1, 1]),
+        (1025, 2, vec![513, 512]),
+        (2049, 2, vec![683, 683, 683]),
     ] {
-        let temp = tempdir::TempDir::new("archive-files-per-shard").unwrap();
+        let temp = tempdir::TempDir::new("archive-shards").unwrap();
         let (config, node) = live_fencing::open_live(temp.path(), DurabilityTier::Native);
         let Response::LiveLeased(_) =
             live_fencing::extent_exchange(&node, Request::LeaseLiveExtent { epoch: 1 })
@@ -4630,8 +4633,8 @@ fn archive_open_groups_files_by_configured_files_per_shard() {
             Request::OpenLiveArchive {
                 epoch: 2,
                 geometry,
-                archive_shards: expected_shards.len() as u32,
-                archive_files_per_shard: Some(files_per_shard),
+                archive_shard_count: u32::try_from(expected_groups.len()).unwrap(),
+                archive_shards: Some(max_shards),
                 write_geometry: geometry,
             },
         ) else {
@@ -4639,9 +4642,9 @@ fn archive_open_groups_files_by_configured_files_per_shard() {
         };
         assert_eq!(
             ready.archive_shards.len(),
-            expected_shards.len(),
-            "{files} files at {files_per_shard} per shard need {} shards",
-            expected_shards.len()
+            expected_groups.len(),
+            "{files} files at max {max_shards} shards need {} shards",
+            expected_groups.len()
         );
         let allocated: Vec<u32> = ready
             .archive_shards
@@ -4649,8 +4652,8 @@ fn archive_open_groups_files_by_configured_files_per_shard() {
             .map(|shard| shard.allocated_namespaces)
             .collect();
         assert_eq!(
-            allocated, expected_shards,
-            "{files} files at {files_per_shard} per shard group as {expected_shards:?}"
+            allocated, expected_groups,
+            "{files} files at max {max_shards} shards group as {expected_groups:?}"
         );
         assert_eq!(ready.entry_count, files, "every retained file is archived");
         live_fencing::shutdown(&node, 2);
@@ -4677,8 +4680,8 @@ fn archive_retirement_installs_root_revokes_namespace_and_deletes_empty_shard() 
         Request::OpenLiveArchive {
             epoch: 2,
             geometry,
-            archive_shards: 1,
-            archive_files_per_shard: None,
+            archive_shard_count: 1,
+            archive_shards: None,
             write_geometry: geometry,
         },
     ) else {
@@ -4849,8 +4852,8 @@ fn archive_retirement_carryover_survives_coordinator_restart() {
         Request::OpenLiveArchive {
             epoch: 2,
             geometry,
-            archive_shards: 1,
-            archive_files_per_shard: None,
+            archive_shard_count: 1,
+            archive_shards: None,
             write_geometry: geometry,
         },
     ) else {
@@ -4904,8 +4907,8 @@ fn archive_retirement_carryover_survives_coordinator_restart() {
         Request::OpenLiveArchive {
             epoch: 3,
             geometry,
-            archive_shards: 1,
-            archive_files_per_shard: None,
+            archive_shard_count: 1,
+            archive_shards: None,
             write_geometry: geometry,
         },
     ) else {
@@ -4994,8 +4997,8 @@ fn archive_retirement_owner_restart_completes_cleanup() {
         Request::OpenLiveArchive {
             epoch: 2,
             geometry,
-            archive_shards: 1,
-            archive_files_per_shard: None,
+            archive_shard_count: 1,
+            archive_shards: None,
             write_geometry: geometry,
         },
     ) else {
@@ -5059,8 +5062,8 @@ fn archive_retirement_owner_restart_completes_cleanup() {
         Request::OpenLiveArchive {
             epoch: 3,
             geometry,
-            archive_shards: 1,
-            archive_files_per_shard: None,
+            archive_shard_count: 1,
+            archive_shards: None,
             write_geometry: geometry,
         },
     ) else {
@@ -5132,8 +5135,8 @@ fn archive_retirement_fixture(
         Request::OpenLiveArchive {
             epoch: 2,
             geometry,
-            archive_shards: 1,
-            archive_files_per_shard: None,
+            archive_shard_count: 1,
+            archive_shards: None,
             write_geometry: geometry,
         },
     ) else {
@@ -5246,14 +5249,14 @@ fn archive_retirement_crash_after_root_install_cleans_up_on_restart() {
         .retained_archive_segments(3, None)
         .unwrap()
         .len();
-    let archive_shards = u32::try_from(retained.div_ceil(1024)).unwrap();
+    let archive_shard_count = u32::try_from(retained.div_ceil(1024)).unwrap();
     let Response::LiveArchiveReady(ready) = live_fencing::extent_exchange(
         &reopened,
         Request::OpenLiveArchive {
             epoch: 3,
             geometry,
-            archive_shards,
-            archive_files_per_shard: None,
+            archive_shard_count,
+            archive_shards: None,
             write_geometry: geometry,
         },
     ) else {
@@ -5523,8 +5526,8 @@ fn archive_retirement_tears_down_multiple_shards() {
         Request::OpenLiveArchive {
             epoch: 2,
             geometry,
-            archive_shards: 2,
-            archive_files_per_shard: None,
+            archive_shard_count: 2,
+            archive_shards: None,
             write_geometry: geometry,
         },
     ) else {
@@ -5657,8 +5660,8 @@ fn archive_retirement_ack_deduplicates_identities() {
         Request::OpenLiveArchive {
             epoch: 2,
             geometry,
-            archive_shards: 1,
-            archive_files_per_shard: None,
+            archive_shard_count: 1,
+            archive_shards: None,
             write_geometry: geometry,
         },
     ) else {
@@ -5815,8 +5818,8 @@ fn archive_retirement_post_restart_stale_requests_return_not_found() {
         Request::OpenLiveArchive {
             epoch: 2,
             geometry,
-            archive_shards: 1,
-            archive_files_per_shard: None,
+            archive_shard_count: 1,
+            archive_shards: None,
             write_geometry: geometry,
         },
     ) else {
@@ -5876,8 +5879,8 @@ fn archive_retirement_post_restart_stale_requests_return_not_found() {
         Request::OpenLiveArchive {
             epoch: 3,
             geometry,
-            archive_shards: 1,
-            archive_files_per_shard: None,
+            archive_shard_count: 1,
+            archive_shards: None,
             write_geometry: geometry,
         },
     ) else {

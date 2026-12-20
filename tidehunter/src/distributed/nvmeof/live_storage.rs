@@ -32,6 +32,49 @@ use std::sync::Arc;
 /// 1024 files of an epoch, one namespace each.
 pub const FILES_PER_SUBSYSTEM: u64 = 1024;
 
+/// Maximum archive controllers per owner when `live_nvme.archive_shards` is
+/// set.
+pub const MAX_ARCHIVE_SHARDS: u32 = 8;
+
+/// Number of archive shards for `files` retained files and the optional
+/// `archive_shards` cap. `None` uses one shard per `FILES_PER_SUBSYSTEM`
+/// files. `Some(max)` caps the shard count at `max`, never exceeds one shard
+/// per file, and never puts more than `FILES_PER_SUBSYSTEM` files in one
+/// shard.
+pub fn archive_shard_count(files: u64, archive_shards: Option<u32>) -> u64 {
+    if files == 0 {
+        return 0;
+    }
+    let min_shards = files.div_ceil(FILES_PER_SUBSYSTEM);
+    match archive_shards {
+        None => min_shards,
+        Some(max) => min_shards.max(u64::from(max).min(files)),
+    }
+}
+
+/// Contiguous range `(start, len)` of `files` items split into `shards`
+/// groups. With `archive_shards` unset, groups are chunks of
+/// `FILES_PER_SUBSYSTEM` files (today's behaviour). With it set, groups are
+/// near-equal: the first `files % shards` groups have one extra item.
+pub fn archive_shard_range(
+    files: u64,
+    shards: u64,
+    shard: u64,
+    archive_shards: Option<u32>,
+) -> (u64, u64) {
+    debug_assert!(shards > 0 && shard < shards);
+    if archive_shards.is_none() {
+        let start = shard.saturating_mul(FILES_PER_SUBSYSTEM);
+        let len = files.saturating_sub(start).min(FILES_PER_SUBSYSTEM);
+        return (start, len);
+    }
+    let base = files / shards;
+    let extra = files % shards;
+    let start = shard.saturating_mul(base).saturating_add(shard.min(extra));
+    let len = base.saturating_add(u64::from(shard < extra));
+    (start, len)
+}
+
 /// Hard owner-side cap on live epoch pins (`NodeInventory::live_pins`).
 pub(crate) const LIVE_PIN_CAPACITY: usize = 1024;
 

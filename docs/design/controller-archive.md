@@ -71,16 +71,21 @@ namespaces remain writable.
 
 ### Owner archive build
 
-The coordinator computes `A_owner = ceil(F_archive_owner / 1024)` archive
-shards (0 when there are no archived files), selects the uniform archive read
-geometry and its shard count, validates the coordinator and owner MR/QP
-bounds, and sends `OpenLiveArchive { epoch, geometry, archive_shards,
-write_geometry }`. The owner validates `archive_shards` against its retained
-file count, the geometry against its own limits, the PR-1 target accounting
-constants, and the `LiveQueueGeometry` bounds (`1 <= io <= 16`,
-`0 <= poll <= 4`, `16 <= queue_size <= 128`; archive/current configured poll
-is `0` or `1`) before creating any archive configfs object. A budget refusal
-is the typed `ControllerBudgetExhausted` error.
+The coordinator computes `A_owner = archive_shard_count(F_archive_owner,
+archive_shards)` archive shards (0 when there are no archived files). With
+`archive_shards` unset, `A_owner = ceil(F_archive_owner / 1024)`. With
+`archive_shards = K` in 1..=8, `A_owner = max(ceil(F_archive_owner / 1024),
+min(K, F_archive_owner))`; retained files are split into near-equal contiguous
+shards, never more than 1024 files per shard. The coordinator selects the
+uniform archive read geometry and its shard count, validates the coordinator
+and owner MR/QP bounds, and sends `OpenLiveArchive { epoch, geometry,
+archive_shard_count, archive_shards, write_geometry }`. The owner validates
+`archive_shard_count` against its retained file count and `archive_shards`,
+the geometry against its own limits, the PR-1 target accounting constants, and
+the `LiveQueueGeometry` bounds (`1 <= io <= 16`, `0 <= poll <= 4`,
+`16 <= queue_size <= 128`; archive/current configured poll is `0` or `1`)
+before creating any archive configfs object. A budget refusal is the typed
+`ControllerBudgetExhausted` error.
 
 On success the owner:
 
@@ -222,7 +227,7 @@ admin queue and target MR pools.
 ### Controller count per owner
 
 ```text
-A_owner = ceil(F_archive_owner / 1024)       // 0 when no archived files
+A_owner = archive_shard_count(F_archive_owner, archive_shards)  // 0 when no archived files
 C_current_max_owner = C_current_owner + 1    // today's count + one reserved current shard
 C_owner = C_current_max_owner + A_owner
 C_total = sum_owners (C_current_owner + 1 + A_owner)
@@ -254,9 +259,9 @@ poll_a = poll_read; qs_a = archive_queue_size if set, else 128;
 ```
 
 The open validates `archive_io_queues` in 1..=16, `archive_queue_size` in
-2..=128 and `archive_read_io_cap` in 1..=16. An invalid value fails the open
-with a typed configuration error. The only reduction after validation is the
-RDMA budget gate below.
+2..=128, `archive_shards` in 1..=8 and `archive_read_io_cap` in 1..=16. An
+invalid value fails the open with a typed configuration error. The only
+reduction after validation is the RDMA budget gate below.
 
 The device MR/QP budget is the only hard, fail-fast gate. CPU count is a soft
 preference for queue counts: blk-mq permits more queues than CPUs, so total
@@ -292,33 +297,38 @@ Per-owner validation (role = target owner):
   + R_reconn_qp_target <= max_qp_owner - R_qp
 ```
 
-Coordinator validation (role = initiator):
+Coordinator validation (role = initiator). `pool_used` is the live controller
+pool's current `(MR, QP)` usage, including kept pre-existing intents. The gate
+counts the larger of the owner-reported old controllers and `pool_used`, so it
+is never less conservative than the pool:
 
 ```text
 sum_owners (C_current_owner + 1) * C_mr_init(io_w,poll_w,qs_w)
   + A_total * C_mr_init(io_a,poll_a,qs_a)
-  + sum_owners old_owner * C_mr_init(old_geom_owner)
+  + max(sum_owners old_owner * C_mr_init(old_geom_owner), pool_used_mr)
   + R_reconn_mr_init <= max_mr_coord
 
 sum_owners (C_current_owner + 1) * C_qp_init(io_w,poll_w)
   + A_total * C_qp_init(io_a,poll_a)
-  + sum_owners old_owner * C_qp_init(old_geom_owner)
+  + max(sum_owners old_owner * C_qp_init(old_geom_owner), pool_used_qp)
   + R_reconn_qp_init <= max_qp_coord - R_qp
 ```
 
 ### Archive `io_a` selection and reconnect reserve
 
-The archive controller serves every sealed generation through one controller,
-so its I/O queue count defaults to the base read geometry: `io_a = io_read`
-unless `archive_io_queues` sets it explicitly. Lanes above the archive queue
+Each archive shard controller serves its retained files through one
+controller, so its I/O queue count defaults to the base read geometry:
+`io_a = io_read` unless `archive_io_queues` sets it explicitly. Lanes above
+the archive queue
 count share archive queues round-robin. `poll_a = poll_read` and `qs_a =
 archive_queue_size` when set, else 128. The archive queue size defaults to 128
 because all namespaces of one archive controller share one blk-mq tag set,
 with `queue_size - 1` tags per hardware context; the old per-generation layout
 had several tag sets per owner, and a shallow depth parks batch reads in
 io-wq. The open validates `archive_io_queues` in 1..=16, `archive_queue_size`
-in 2..=128 and `archive_read_io_cap` in 1..=16; an invalid explicit value
-fails the open with a typed configuration error. A configured
+in 2..=128, `archive_shards` in 1..=8 and `archive_read_io_cap` in 1..=16; an
+invalid explicit value fails the open with a typed configuration error. A
+configured
 `archive_read_io_cap` can only lower `io_a`: `io_a = min(io_a,
 configured_archive_read_io_cap)`. CPU queue count remains a soft preference.
 

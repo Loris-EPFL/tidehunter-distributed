@@ -129,7 +129,7 @@ pub(crate) fn expected_controller_nqns(
     endpoints: &[RemoteEndpoint],
     reports: &[super::tcp::FencePrepareReport],
     epoch: u64,
-    files_per_shard: u64,
+    archive_shards: Option<u32>,
 ) -> (
     std::collections::BTreeSet<String>,
     std::collections::BTreeSet<String>,
@@ -152,8 +152,11 @@ pub(crate) fn expected_controller_nqns(
             )
             .nqn,
         );
-        let archive_shards = report.archive_owner_files.div_ceil(files_per_shard);
-        for shard in 0..archive_shards {
+        let archive_shard_count = crate::distributed::nvmeof::live_storage::archive_shard_count(
+            report.archive_owner_files,
+            archive_shards,
+        );
+        for shard in 0..archive_shard_count {
             expected.insert(crate::distributed::nvmeof::live_storage::archive_shard_nqn(
                 database,
                 partition,
@@ -942,13 +945,12 @@ impl RemoteDatabaseConfig {
                 "archive queue size {queue_size} outside 2..={MAX_ARCHIVE_QUEUE_SIZE}"
             )));
         }
-        if let Some(files) = self.live_nvme.archive_files_per_shard
-            && !(1..=crate::distributed::nvmeof::live_storage::FILES_PER_SUBSYSTEM)
-                .contains(&u64::from(files))
+        if let Some(shards) = self.live_nvme.archive_shards
+            && !(1..=crate::distributed::nvmeof::live_storage::MAX_ARCHIVE_SHARDS).contains(&shards)
         {
             return Err(LocalDbError::new(format!(
-                "archive files per shard {files} outside 1..={}",
-                crate::distributed::nvmeof::live_storage::FILES_PER_SUBSYSTEM
+                "archive shards {shards} outside 1..={}",
+                crate::distributed::nvmeof::live_storage::MAX_ARCHIVE_SHARDS
             )));
         }
         Ok(())
@@ -2263,6 +2265,7 @@ impl RemoteDatabase {
         // current exports and ask the pool for its device budget: RDMA uses
         // the device limits, TCP has no MR/QP limit.
         let mut archive_budget = None;
+        let mut pool_used = (0u64, 0u64);
         if let Some(pool) = live_pool.as_ref() {
             let mut transport = None;
             for client in clients.iter_mut() {
@@ -2294,22 +2297,23 @@ impl RemoteDatabase {
                 &config.endpoints,
                 &reports,
                 epoch,
-                config.live_nvme.archive_files_per_shard.map_or(
-                    crate::distributed::nvmeof::live_storage::FILES_PER_SUBSYSTEM,
-                    u64::from,
-                ),
+                config.live_nvme.archive_shards,
             );
             pool.retire_intents_where(|nqn| {
                 scope_prefixes.iter().any(|prefix| nqn.starts_with(prefix))
                     && !expected.contains(nqn)
             })
             .map_err(|error| LocalDbError::with_kind(error.kind(), error.to_string()))?;
+            pool_used = pool
+                .resource_usage()
+                .map_err(|error| LocalDbError::with_kind(error.kind(), error.to_string()))?;
         }
         let read_lanes = config.effective_read_lanes();
         let archive_plans = super::tcp::live_archive::plan_archive_open(
             &reports,
             &config.live_nvme,
             archive_budget,
+            pool_used,
         )
         .map_err(|error| {
             LocalDbError::with_kind(std::io::ErrorKind::OutOfMemory, error.to_string())
@@ -2324,7 +2328,7 @@ impl RemoteDatabase {
             );
         }
         for (plan, report) in archive_plans.iter().zip(&reports) {
-            let needed = usize::try_from(plan.archive_shards)
+            let needed = usize::try_from(plan.archive_shard_count)
                 .unwrap_or(usize::MAX)
                 .saturating_add(usize::try_from(report.current_controllers).unwrap_or(usize::MAX));
             if needed > config.read_grants_per_lane {
