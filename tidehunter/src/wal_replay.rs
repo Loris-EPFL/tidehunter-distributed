@@ -78,6 +78,22 @@ pub(crate) trait ReplaySource<P: IndexPosition> {
     fn finish(self, cutoff: Option<P>) -> Result<Self::Output, Self::Error>;
 }
 
+/// Counters accumulated during one replay pass for open-time diagnostics.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct ReplaySpillStats {
+    /// Records and tombstones the replay driver processed.
+    pub(crate) entries_replayed: u64,
+    /// Replay-buffer entry budget at the last spill, or at replay start when
+    /// no spill ran.
+    pub(crate) replay_buffer_budget: usize,
+    /// Number of replay-buffer spills.
+    pub(crate) spills: u64,
+    /// Total wall time spent in replay-buffer spills.
+    pub(crate) spill_total_ns: u64,
+    /// Longest single replay-buffer spill.
+    pub(crate) spill_max_ns: u64,
+}
+
 /// Replay failure: the source failed, or applying an entry to the index did.
 ///
 /// The two sides carry their own error types: a source reports its transport
@@ -293,6 +309,7 @@ pub(crate) fn replay_wal<P: IndexPosition, S: ReplaySource<P>, L: Loader<Positio
     mut source: S,
     metrics: &Metrics,
     loader: &L,
+    stats: &mut ReplaySpillStats,
 ) -> Result<S::Output, ReplayError<S::Error, L::Error>> {
     let frontier = ReplayFrontier::<P>::new();
     let loader = ReplayLoader {
@@ -310,6 +327,7 @@ pub(crate) fn replay_wal<P: IndexPosition, S: ReplaySource<P>, L: Loader<Positio
     // Spills before this one; reported to the test hook only.
     #[cfg(test)]
     let mut spills: usize = 0;
+    stats.replay_buffer_budget = large_table.replay_buffer_budget();
 
     loop {
         // Spill between frames, and only at a batch boundary: a `BatchStart`
@@ -319,12 +337,18 @@ pub(crate) fn replay_wal<P: IndexPosition, S: ReplaySource<P>, L: Loader<Positio
         // records.
         if batch_remaining == 0 && loader.flush_supported() {
             let buffered = buffer.num_entries();
-            if buffered >= large_table.replay_buffer_budget() {
-                #[cfg(test)]
-                let budget = large_table.replay_buffer_budget();
+            let budget = large_table.replay_buffer_budget();
+            if buffered >= budget {
+                let spill_started = std::time::Instant::now();
                 large_table
                     .spill_replay_buffer(&mut buffer, &loader)
                     .map_err(ReplayError::Index)?;
+                let spill_ns =
+                    u64::try_from(spill_started.elapsed().as_nanos()).unwrap_or(u64::MAX);
+                stats.spills += 1;
+                stats.spill_total_ns = stats.spill_total_ns.saturating_add(spill_ns);
+                stats.spill_max_ns = stats.spill_max_ns.max(spill_ns);
+                stats.replay_buffer_budget = budget;
                 #[cfg(test)]
                 {
                     spills += 1;
@@ -383,6 +407,7 @@ pub(crate) fn replay_wal<P: IndexPosition, S: ReplaySource<P>, L: Loader<Positio
             match entry {
                 WalEntry::Record(ks, k, _v, relocated) => {
                     metrics.replayed_wal_records.inc();
+                    stats.entries_replayed += 1;
                     let context = large_table.ks_context(ks);
                     if !relocated && !context.destroyed() {
                         let reduced_key = context.ks_config.reduced_key_bytes(k);
@@ -392,6 +417,7 @@ pub(crate) fn replay_wal<P: IndexPosition, S: ReplaySource<P>, L: Loader<Positio
                 }
                 WalEntry::Remove(ks, k) => {
                     metrics.replayed_wal_records.inc();
+                    stats.entries_replayed += 1;
                     let context = large_table.ks_context(ks);
                     if !context.destroyed() {
                         let reduced_key = context.ks_config.reduced_key_bytes(k);
@@ -413,6 +439,7 @@ pub(crate) fn replay_wal<P: IndexPosition, S: ReplaySource<P>, L: Loader<Positio
         match entry {
             WalEntry::Record(ks, k, _v, relocated) => {
                 metrics.replayed_wal_records.inc();
+                stats.entries_replayed += 1;
                 if relocated {
                     // Nothing needs to be done for the relocated record
                     continue;
@@ -430,6 +457,7 @@ pub(crate) fn replay_wal<P: IndexPosition, S: ReplaySource<P>, L: Loader<Positio
             }
             WalEntry::Remove(ks, k) => {
                 metrics.replayed_wal_records.inc();
+                stats.entries_replayed += 1;
                 let context = large_table.ks_context(ks);
                 if context.destroyed() {
                     continue;
@@ -445,6 +473,7 @@ pub(crate) fn replay_wal<P: IndexPosition, S: ReplaySource<P>, L: Loader<Positio
             }
             WalEntry::DropCells(ks, from_cell, to_cell) => {
                 metrics.replayed_wal_records.inc();
+                stats.entries_replayed += 1;
                 let context = large_table.ks_context(ks);
                 if context.destroyed() {
                     continue;
@@ -464,6 +493,7 @@ pub(crate) fn replay_wal<P: IndexPosition, S: ReplaySource<P>, L: Loader<Positio
                 let decompressed = decompress_wal_entry(entry).expect("matched above");
                 for inner in InnerIter::new(decompressed) {
                     metrics.replayed_wal_records.inc();
+                    stats.entries_replayed += 1;
                     match inner {
                         WalEntry::Record(ks, key, _value, _relocated) => {
                             let context = large_table.ks_context(ks);

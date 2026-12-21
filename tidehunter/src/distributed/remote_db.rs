@@ -2750,6 +2750,15 @@ impl RemoteDatabase {
         let lease_holder = rand::random::<[u8; 16]>();
         let lease_targets = coordinator_lease::targets(&config, &tls_config, &shape);
         eprintln!(
+            "RECOVERY REPLAY: tail_entries={} replay_buffer_budget={} spills={} \
+             spill_total_ns={} spill_max_ns={}",
+            report.tail_entries,
+            report.replay_buffer_budget,
+            report.spills,
+            report.spill_total_ns,
+            report.spill_max_ns,
+        );
+        eprintln!(
             "RECOVERY TIMINGS: archive_open_ns={} table_open_ns={} archive_join_ns={} \
              controller_connect_ns={} replay_ns={} checkpoint_load_ns={} fencing_ns={} \
              connection_setup_ns={} tls_config_ns={} read_lane_setup_ns={} read_lane_wait_ns={}",

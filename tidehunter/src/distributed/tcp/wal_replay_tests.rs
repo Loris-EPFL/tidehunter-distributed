@@ -24,6 +24,8 @@ const PARTITION_RETRY: u32 = u32::MAX - 12;
 const PARTITION_RECONNECT: u32 = u32::MAX - 13;
 const PARTITION_EVICT: u32 = u32::MAX - 14;
 const PARTITION_CONTROL: u32 = u32::MAX - 15;
+const PARTITION_SPILL: u32 = u32::MAX - 16;
+const PARTITION_EXPIRY: u32 = u32::MAX - 17;
 
 fn position_proof(
     node: &StorageNode,
@@ -153,17 +155,50 @@ struct PageSource {
 
 impl PageSource {
     fn new(partition: u32) -> Self {
+        Self::new_with_batches(partition, 3)
+    }
+
+    fn new_with_batches(partition: u32, batch_count: u64) -> Self {
+        Self::new_with_batches_and_groups(partition, batch_count, false)
+    }
+
+    fn new_with_separate_groups(partition: u32, batch_count: u64) -> Self {
+        Self::new_with_batches_and_groups(partition, batch_count, true)
+    }
+
+    fn new_with_batches_and_groups(
+        partition: u32,
+        batch_count: u64,
+        separate_groups: bool,
+    ) -> Self {
         // The owner serves the fixture's first listed partition, so every
         // owner event of this source carries it.
         let fixture = Fixture::new_with_partitions(DurabilityTier::Native, 16384, vec![partition]);
         let (through, live_config, writer, through2) = {
             let mut writer = fixture.writer_without_ahead();
-            let batches: Vec<_> = (0..3).map(|n| fixture.batch(n)).collect();
-            let receipts = writer
-                .submit_and_drain_leased_group(1, batches, &WriteTimeline::default(), 1)
-                .unwrap();
-            let last = receipts.last().unwrap().appended().address();
-            let through = last.offset + u64::from(last.len);
+            let through = if separate_groups {
+                let mut through = 0;
+                for n in 0..batch_count {
+                    let receipts = writer
+                        .submit_and_drain_leased_group(
+                            1,
+                            vec![fixture.batch(n)],
+                            &WriteTimeline::default(),
+                            1,
+                        )
+                        .unwrap();
+                    let last = receipts.last().unwrap().appended().address();
+                    through = last.offset + u64::from(last.len);
+                }
+                through
+            } else {
+                let batches: Vec<_> = (0..batch_count).map(|n| fixture.batch(n)).collect();
+                let receipts = writer
+                    .submit_and_drain_leased_group(1, batches, &WriteTimeline::default(), 1)
+                    .unwrap();
+                let last = receipts.last().unwrap().appended().address();
+                last.offset + u64::from(last.len)
+            };
             // The position proof must not settle or close the unadopted extent.
             writer.checkpoint_position(1, 1, through).unwrap();
             writer.close_leased_extent(&mut Vec::new(), None).unwrap();
@@ -922,6 +957,14 @@ fn replay_page_controlled_uses_one_shared_deadline_and_cancellation() {
         error.to_string().contains("deadline expired"),
         "the timeout names the shared replay deadline: {error}"
     );
+    assert!(
+        error.to_string().contains("stage=owner page request"),
+        "the timeout names the waiting owner page request: {error}"
+    );
+    assert!(
+        error.to_string().contains("stream="),
+        "the timeout names the waiting stream: {error}"
+    );
     let primary = crate::distributed::tcp::RecoveryControl::new(Duration::from_secs(1));
     let first = crate::distributed::tcp::TcpError::with_kind(
         std::io::ErrorKind::ConnectionAborted,
@@ -932,7 +975,7 @@ fn replay_page_controlled_uses_one_shared_deadline_and_cancellation() {
         std::io::ErrorKind::TimedOut,
         "later producer deadline",
     ));
-    let surfaced = primary.failure();
+    let surfaced = primary.cancelled_failure();
     assert_eq!(
         surfaced.kind(),
         std::io::ErrorKind::ConnectionAborted,
@@ -942,5 +985,109 @@ fn replay_page_controlled_uses_one_shared_deadline_and_cancellation() {
         surfaced.to_string(),
         "first producer lost its controller",
         "cancelled producers must surface the stored primary failure"
+    );
+}
+
+#[test]
+fn replay_completes_when_a_producer_waits_on_a_slow_local_spill() {
+    use crate::distributed::durability::DurabilityTier;
+    use crate::distributed::hybrid::config::HybridIndexConfig;
+    use crate::distributed::hybrid::loader::CutSources;
+    use crate::distributed::hybrid::region::StreamFront;
+    use crate::distributed::hybrid::replay::{ReplayTransport, replay_into};
+    use crate::distributed::hybrid::table::HybridTable;
+    use crate::key_shape::{KeyShape, KeySpaceConfig, KeyType};
+    use crate::wal_replay::hooks;
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    let source = PageSource::new_with_separate_groups(PARTITION_SPILL, 4);
+    let mut client = source.client();
+    open_archive(&mut client, 2);
+    let mut clients = [client];
+    let partitions = [PARTITION_SPILL];
+    let shape = Arc::new(KeyShape::new_single_config(
+        4,
+        1,
+        KeyType::uniform(1),
+        KeySpaceConfig::default().with_max_dirty_keys(1),
+    ));
+    let dir = tempdir::TempDir::new("replay-deadline-spill").expect("scratch directory");
+    let cuts = CutSources::new(1, DurabilityTier::Native);
+    let table = HybridTable::open(
+        dir.path(),
+        shape,
+        &HybridIndexConfig::default(),
+        cuts,
+        crate::metrics::Metrics::new(),
+        &partitions,
+    )
+    .expect("open table");
+    let fronts = [StreamFront {
+        partition: PARTITION_SPILL,
+        generation: 1,
+        replay_from: 0,
+    }];
+    let live_streams = [(PARTITION_SPILL, 1)];
+    let spills = Rc::new(RefCell::new(0usize));
+    let log = Rc::clone(&spills);
+    let _hook = hooks::install(move |spill| {
+        *log.borrow_mut() += 1;
+        if spill.ordinal == 1 {
+            // The merge thread is in a spill while the producer waits on the
+            // rendezvous channel. That wait is local, so it must not expire the
+            // shared owner deadline.
+            std::thread::sleep(Duration::from_millis(1000));
+        }
+    });
+    let mut transport = ReplayTransport {
+        clients: &mut clients,
+        partitions: &partitions,
+        page_limit: 1,
+        authority_epoch: 2,
+        fragment_bytes: source.fixture.config.partition.fragment_bytes,
+        recovery_timeout: Duration::from_millis(100),
+    };
+    let report = replay_into(&table, &mut transport, |_| true, &fronts, &live_streams)
+        .expect("a local spill wait must not expire the owner replay deadline");
+    assert_eq!(report.tail_batches, 4, "every sealed batch is replayed");
+    assert!(
+        *spills.borrow() > 0,
+        "the lowered replay buffer budget must force a spill"
+    );
+}
+
+#[test]
+fn stalled_owner_page_expires_with_owner_page_request_stage() {
+    let source = PageSource::new(PARTITION_EXPIRY);
+    let mut client = source.client();
+    open_archive(&mut client, 2);
+    let control = RecoveryControl::new(Duration::from_millis(1));
+    std::thread::sleep(Duration::from_millis(5));
+    let error = match client.replay_live_wal_page_controlled(2, 1, 0, 1, source.through, &control) {
+        Ok(_) => panic!("an expired owner page request must fail"),
+        Err(error) => error,
+    };
+    assert_eq!(
+        error.kind(),
+        std::io::ErrorKind::TimedOut,
+        "a stalled owner page keeps the timeout class: {error}"
+    );
+    let text = error.to_string();
+    assert!(
+        text.starts_with("owner replay deadline expired"),
+        "the expiry keeps the stable leading text: {text}"
+    );
+    assert!(
+        text.contains("stage=owner page request"),
+        "the expiry names the waiting owner page request: {text}"
+    );
+    assert!(
+        text.contains(&format!("stream={PARTITION_EXPIRY}/1")),
+        "the expiry names the waiting stream: {text}"
+    );
+    assert!(
+        text.contains("idle_ms="),
+        "the expiry reports the idle time since the last progress: {text}"
     );
 }

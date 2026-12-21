@@ -41,7 +41,7 @@ use crate::CellId;
 use crate::db::WalEntry;
 use crate::distributed::codec::{CompleteBatch, Mutation};
 use crate::distributed::storage::{LocalDbError, aligned_replay_start};
-use crate::distributed::tcp::{Client, RecoveryControl, RecoveryPage, TcpError};
+use crate::distributed::tcp::{Client, RecoveryControl, RecoveryPage, RecoveryStage, TcpError};
 use crate::distributed::types::{BatchVersion, PhysicalValueAddress, RecordDescriptor};
 use crate::key_shape::KeySpace;
 use crate::wal_replay::{ReplayFrame, ReplaySource};
@@ -276,8 +276,11 @@ impl OwnerPages for PrefetchedPages {
         // A cancelled or expired shared control is a real replay failure, not
         // an invalid page, so surface its stored first cause.
         let (read_from, page) = pages.recv().map_err(|_| {
-            if self.control.cancelled() || std::time::Instant::now() >= self.control.deadline() {
-                ReplaySourceError::Transport(self.control.failure())
+            if let Some(error) =
+                self.control
+                    .check(RecoveryStage::LocalHandOff, partition, generation)
+            {
+                ReplaySourceError::Transport(error)
             } else {
                 ReplaySourceError::InvalidPage("owner replay producer ended before its stream")
             }
@@ -359,7 +362,10 @@ where
     let result = match result {
         Some(result) => result,
         None => {
-            let _ = sender.send((from, Err(ReplaySourceError::Transport(control.failure()))));
+            let _ = sender.send((
+                from,
+                Err(ReplaySourceError::Transport(control.cancelled_failure())),
+            ));
             return ProduceStep::Stop;
         }
     };
@@ -387,6 +393,10 @@ where
             if sender.send((from, Ok(page))).is_err() {
                 return ProduceStep::Stop;
             }
+            // The producer waited only on the local merge, not on an owner or
+            // archive read. A slow spill on the merge thread must not charge
+            // that wait to the shared owner deadline.
+            control.progressed();
             match next {
                 Some(next) => ProduceStep::Continue(next),
                 None => ProduceStep::Stop,
@@ -551,6 +561,16 @@ pub(crate) struct ReplayReport {
     /// Batches below the region cut that were read again and not indexed; not
     /// part of the tail.
     pub(crate) below_cut_skipped: u64,
+    /// Records and tombstones the replay driver processed.
+    pub(crate) tail_entries: u64,
+    /// Replay-buffer entry budget at the last spill, or at replay start.
+    pub(crate) replay_buffer_budget: usize,
+    /// Number of replay-buffer spills.
+    pub(crate) spills: u64,
+    /// Total wall time spent in replay-buffer spills.
+    pub(crate) spill_total_ns: u64,
+    /// Longest single replay-buffer spill.
+    pub(crate) spill_max_ns: u64,
 }
 
 /// One owner stream's read state.
@@ -1066,12 +1086,14 @@ pub(crate) fn replay_pages<P: OwnerPages>(
     )
     .map_err(LocalDbError::component)?;
     let replay_started = std::time::Instant::now();
+    let mut spill_stats = crate::wal_replay::ReplaySpillStats::default();
     let outcome = crate::wal_replay::replay_wal(
         table.large_table(),
         table.shape(),
         source,
         table.metrics(),
         table.loader(),
+        &mut spill_stats,
     )
     .map_err(LocalDbError::component)?;
     let tail_replay_ns = u64::try_from(replay_started.elapsed().as_nanos()).unwrap_or(u64::MAX);
@@ -1090,5 +1112,10 @@ pub(crate) fn replay_pages<P: OwnerPages>(
         skipped_dead: outcome.skipped_dead,
         relocated_skipped: outcome.relocated_skipped,
         below_cut_skipped: outcome.below_cut_skipped,
+        tail_entries: spill_stats.entries_replayed,
+        replay_buffer_budget: spill_stats.replay_buffer_budget,
+        spills: spill_stats.spills,
+        spill_total_ns: spill_stats.spill_total_ns,
+        spill_max_ns: spill_stats.spill_max_ns,
     })
 }

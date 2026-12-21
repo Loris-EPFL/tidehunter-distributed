@@ -221,6 +221,7 @@ impl Db {
             wal: &wal,
         };
         let wal_iterator = wal.wal_iterator_for_writer(control_region.last_position().as_u64())?;
+        let mut replay_stats = crate::wal_replay::ReplaySpillStats::default();
         let wal_writer = crate::wal_replay::replay_wal(
             &large_table,
             &key_shape,
@@ -230,6 +231,7 @@ impl Db {
             },
             &metrics,
             &replay_host,
+            &mut replay_stats,
         )
         .map_err(crate::wal_replay::ReplayError::into_db_error)?;
         let control_region_store = Mutex::new(control_region_store);
