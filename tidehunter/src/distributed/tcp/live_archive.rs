@@ -18,6 +18,15 @@ use crate::distributed::tcp::live_wire::FencePrepareReport;
 /// Maximum archive controllers one owner may hold across all archive shards.
 pub(crate) const MAX_ARCHIVE_CONTROLLERS_PER_OWNER: u32 = 4;
 
+/// Returns whether an archive open exceeds the per-owner controller cap.
+/// A single-path open keeps the pre-existing shard limit; the cap bounds the
+/// multi-path expansion.
+pub(crate) fn archive_controllers_exceed_owner_cap(archive_shards: u32, archive_paths: u8) -> bool {
+    archive_paths > 1
+        && archive_shards.saturating_mul(u32::from(archive_paths))
+            > MAX_ARCHIVE_CONTROLLERS_PER_OWNER
+}
+
 /// Per-owner archive open plan sent to `OpenLiveArchive`.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) struct ArchiveOpenPlan {

@@ -606,3 +606,40 @@ fn archive_paths_scale_the_default_queue_size_and_budget() {
         );
     }
 }
+
+#[test]
+fn owner_archive_controller_cap_applies_only_to_multipath() {
+    let write = LiveQueueGeometry {
+        io_queues: 4,
+        queue_size: 128,
+        poll_queues: 0,
+    };
+    let mut single = config(write);
+    single.archive_paths = Some(1);
+    let plans = plan_archive_open(
+        &[report(
+            5 * crate::distributed::nvmeof::live_storage::FILES_PER_SUBSYSTEM,
+            1,
+            0,
+        )],
+        &single,
+        None,
+    )
+    .expect("P=1 with 5 archive shards keeps the pre-existing behavior");
+    assert_eq!(plans[0].archive_shards, 5);
+    assert_eq!(plans[0].archive_paths, 1);
+    assert!(
+        !archive_controllers_exceed_owner_cap(plans[0].archive_shards, plans[0].archive_paths),
+        "a single-path open with 5 shards must not hit the multipath cap"
+    );
+    assert!(
+        !archive_controllers_exceed_owner_cap(5, 1),
+        "a single-path open keeps the pre-existing shard limit"
+    );
+    assert!(!archive_controllers_exceed_owner_cap(4, 1));
+    assert!(!archive_controllers_exceed_owner_cap(2, 2));
+    assert!(!archive_controllers_exceed_owner_cap(1, 4));
+    assert!(archive_controllers_exceed_owner_cap(3, 2));
+    assert!(archive_controllers_exceed_owner_cap(2, 3));
+    assert!(archive_controllers_exceed_owner_cap(2, 4));
+}

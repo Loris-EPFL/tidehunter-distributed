@@ -2322,10 +2322,13 @@ impl RemoteDatabase {
             );
         }
         for (plan, report) in archive_plans.iter().zip(&reports) {
-            let archive_controllers = plan
-                .archive_shards
-                .saturating_mul(u32::from(plan.archive_paths));
-            if archive_controllers > super::tcp::live_archive::MAX_ARCHIVE_CONTROLLERS_PER_OWNER {
+            if super::tcp::live_archive::archive_controllers_exceed_owner_cap(
+                plan.archive_shards,
+                plan.archive_paths,
+            ) {
+                let archive_controllers = plan
+                    .archive_shards
+                    .saturating_mul(u32::from(plan.archive_paths));
                 return Err(LocalDbError::new(format!(
                     "archive controllers ({archive_controllers}) exceed the per-owner cap ({})",
                     super::tcp::live_archive::MAX_ARCHIVE_CONTROLLERS_PER_OWNER

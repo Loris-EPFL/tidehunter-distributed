@@ -1628,12 +1628,12 @@ impl LiveController {
         self.retire_with_udev_settle(deadline, true)?;
         self.registry.remove_intent(&self.intent_path)
     }
-    /// Counts the visible namespace disks of this controller for sizing the
-    /// delete keep-alive and deadline. A vanished controller has none left.
     #[cfg(test)]
     pub(super) fn visible_namespace_count(&self) -> io::Result<u32> {
         self.namespace_count_for_delete()
     }
+    /// Counts the visible namespace disks of this controller for sizing the
+    /// delete keep-alive and deadline. A vanished controller has none left.
     fn namespace_count_for_delete(&self) -> io::Result<u32> {
         let controller = self.resolver.controller_root.join(&self.resolver.name);
         if original_removed(&controller, self.resolver.device, self.resolver.inode)? {
