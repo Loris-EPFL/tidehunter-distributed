@@ -1,6 +1,6 @@
 //! Frame checks of one live recovery page.
 
-use super::{RecoveryControl, exact_frame_payload, wave_done};
+use super::{RecoveryControl, RecoveryStage, exact_frame_payload, expired_message, wave_done};
 use crate::crc::CrcFrame;
 use crate::distributed::nvmeof::live_namespace::retryable_lost_read;
 use crate::distributed::tcp::TcpError;
@@ -82,6 +82,30 @@ fn recovery_retries_a_lost_controller_but_never_a_live_read_verdict() {
             "an unclassified errno stays fatal even after a loss: {other}"
         );
     }
+}
+
+#[test]
+fn expired_deadline_names_stage_stream_and_idle_time() {
+    assert_eq!(
+        expired_message(RecoveryStage::ArchiveWave, 7, 3, 30012),
+        "owner replay deadline expired: stage=archive wave, stream=7/3, idle_ms=30012",
+        "the expiry text must name the stage, stream and idle time"
+    );
+    let control = RecoveryControl::new(Duration::from_millis(1));
+    std::thread::sleep(Duration::from_millis(5));
+    let error = control.failure(RecoveryStage::OwnerPageRequest, 2, 1);
+    assert_eq!(
+        error.kind(),
+        io::ErrorKind::TimedOut,
+        "an expired deadline keeps the timeout class: {error}"
+    );
+    let text = error.to_string();
+    assert!(
+        text.starts_with(
+            "owner replay deadline expired: stage=owner page request, stream=2/1, idle_ms="
+        ),
+        "the expiry text must keep the stable prefix and name the waiting stage: {text}"
+    );
 }
 
 #[test]

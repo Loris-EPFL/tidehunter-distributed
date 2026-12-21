@@ -70,7 +70,7 @@ pub(crate) mod live_archive;
 mod live_control;
 pub(super) mod live_read;
 mod live_recovery;
-pub(crate) use live_recovery::RecoveryControl;
+pub(crate) use live_recovery::{RecoveryControl, RecoveryStage};
 mod relocation_scan;
 pub use diagnostics::{ConnectionProfile, PollingProfile, SocketProfile, WorkProfile};
 #[cfg(test)]

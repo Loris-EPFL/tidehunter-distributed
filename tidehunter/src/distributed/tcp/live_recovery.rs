@@ -22,6 +22,36 @@ use std::time::{Duration, Instant};
 /// the sysfs probe proved lost was retired.
 const RECOVERY_PAGE_ATTEMPTS: u32 = 2;
 
+/// The wait a replay producer was in when the shared deadline expired.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum RecoveryStage {
+    /// Waiting for an owner page request or its control reply.
+    OwnerPageRequest,
+    /// Waiting for an archive read wave to complete.
+    ArchiveWave,
+    /// Waiting for the local merge to take a produced page.
+    LocalHandOff,
+}
+
+impl RecoveryStage {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::OwnerPageRequest => "owner page request",
+            Self::ArchiveWave => "archive wave",
+            Self::LocalHandOff => "local hand-off",
+        }
+    }
+}
+
+/// The expiry text names the waiting stage, the stream and the idle time since
+/// the last progress. The leading text stays stable for log matchers.
+fn expired_message(stage: RecoveryStage, partition: u32, generation: u64, idle_ms: u128) -> String {
+    format!(
+        "owner replay deadline expired: stage={}, stream={partition}/{generation}, idle_ms={idle_ms}",
+        stage.as_str()
+    )
+}
+
 /// One replay run's shared connect/read deadline and cancellation.
 ///
 /// All retained-stream producers share one control. A page read uses the
@@ -36,6 +66,7 @@ pub(crate) struct RecoveryControl {
 
 struct RecoveryState {
     deadline: Instant,
+    last_progress: Instant,
     cancelled: bool,
     first_error: Option<TcpError>,
 }
@@ -43,10 +74,12 @@ struct RecoveryState {
 impl RecoveryControl {
     pub(crate) fn new(timeout: Duration) -> Self {
         let timeout = timeout.max(Duration::from_millis(1));
+        let now = Instant::now();
         Self {
             timeout,
             state: parking_lot::Mutex::new(RecoveryState {
-                deadline: Instant::now() + timeout,
+                deadline: now + timeout,
+                last_progress: now,
                 cancelled: false,
                 first_error: None,
             }),
@@ -72,27 +105,75 @@ impl RecoveryControl {
     pub(crate) fn progressed(&self) {
         let mut state = self.state.lock();
         if !state.cancelled {
-            state.deadline = Instant::now() + self.timeout;
+            let now = Instant::now();
+            state.deadline = now + self.timeout;
+            state.last_progress = now;
         }
     }
 
-    fn failure_for(state: &RecoveryState) -> TcpError {
+    fn cancelled_failure_for(state: &RecoveryState) -> TcpError {
         if let Some(error) = &state.first_error {
             return error.duplicate();
         }
+        TcpError::with_kind(
+            io::ErrorKind::Interrupted,
+            "owner replay cancelled after another stream failed",
+        )
+    }
+
+    fn expired_failure_for(
+        state: &RecoveryState,
+        stage: RecoveryStage,
+        partition: u32,
+        generation: u64,
+    ) -> TcpError {
+        let idle_ms = state.last_progress.elapsed().as_millis();
+        TcpError::with_kind(
+            io::ErrorKind::TimedOut,
+            expired_message(stage, partition, generation, idle_ms),
+        )
+    }
+
+    /// The stored cancellation failure, or the expiry failure for the stage
+    /// that was waiting.
+    pub(crate) fn failure(
+        &self,
+        stage: RecoveryStage,
+        partition: u32,
+        generation: u64,
+    ) -> TcpError {
+        let state = self.state.lock();
         if state.cancelled {
-            TcpError::with_kind(
-                io::ErrorKind::Interrupted,
-                "owner replay cancelled after another stream failed",
-            )
+            Self::cancelled_failure_for(&state)
         } else {
-            TcpError::with_kind(io::ErrorKind::TimedOut, "owner replay deadline expired")
+            Self::expired_failure_for(&state, stage, partition, generation)
         }
     }
 
-    pub(crate) fn failure(&self) -> TcpError {
+    /// The stored cancellation failure without an expiry stage.
+    pub(crate) fn cancelled_failure(&self) -> TcpError {
         let state = self.state.lock();
-        Self::failure_for(&state)
+        Self::cancelled_failure_for(&state)
+    }
+
+    /// Return the failure when the control is cancelled or its deadline has
+    /// expired, naming the stage that was waiting.
+    pub(crate) fn check(
+        &self,
+        stage: RecoveryStage,
+        partition: u32,
+        generation: u64,
+    ) -> Option<TcpError> {
+        let state = self.state.lock();
+        if state.cancelled {
+            return Some(Self::cancelled_failure_for(&state));
+        }
+        if Instant::now() >= state.deadline {
+            return Some(Self::expired_failure_for(
+                &state, stage, partition, generation,
+            ));
+        }
+        None
     }
 
     /// Complete one healthy wave under a single state lock: either return the
@@ -100,9 +181,11 @@ impl RecoveryControl {
     fn complete_wave(&self) -> Result<Instant, TcpError> {
         let mut state = self.state.lock();
         if state.cancelled {
-            return Err(Self::failure_for(&state));
+            return Err(Self::cancelled_failure_for(&state));
         }
-        state.deadline = Instant::now() + self.timeout;
+        let now = Instant::now();
+        state.deadline = now + self.timeout;
+        state.last_progress = now;
         Ok(state.deadline)
     }
 }
@@ -265,12 +348,19 @@ impl Client {
         let owner_incarnation = Some(self.connected_status().incarnation);
         let mut attempts = 0;
         let mut last_retryable = None;
+        let stream_partition = self.expected.partition;
         let result = loop {
             if control.cancelled() {
-                break Err(control.failure());
+                break Err(control.cancelled_failure());
             }
             if Instant::now() >= control.deadline() {
-                break Err(last_retryable.take().unwrap_or_else(|| control.failure()));
+                break Err(last_retryable.take().unwrap_or_else(|| {
+                    control.failure(
+                        RecoveryStage::OwnerPageRequest,
+                        stream_partition,
+                        source_epoch,
+                    )
+                }));
             }
             attempts += 1;
             let adoption = if attempts == 1 {
@@ -455,8 +545,12 @@ impl Client {
         let mut batches = Vec::with_capacity(page.entries.len());
         let mut index = 0;
         while index < page.entries.len() {
-            if control.cancelled() || Instant::now() >= control.deadline() {
-                return Err(RecoveryAttemptError::fatal(control.failure()));
+            if let Some(error) = control.check(
+                RecoveryStage::ArchiveWave,
+                self.expected.partition,
+                source_epoch,
+            ) {
+                return Err(RecoveryAttemptError::fatal(error));
             }
             let first = &page.entries[index];
             let binding = &first.binding;
@@ -583,8 +677,12 @@ impl Client {
             .map_err(TcpError::component)
             .map_err(RecoveryAttemptError::fatal)?;
             while index < page.entries.len() && page.entries[index].binding == *binding {
-                if control.cancelled() || Instant::now() >= control.deadline() {
-                    return Err(RecoveryAttemptError::fatal(control.failure()));
+                if let Some(error) = control.check(
+                    RecoveryStage::ArchiveWave,
+                    self.expected.partition,
+                    source_epoch,
+                ) {
+                    return Err(RecoveryAttemptError::fatal(error));
                 }
                 let start = index;
                 let mut ranges = Vec::new();
@@ -644,9 +742,13 @@ impl Client {
                 let read_io = LiveReadTiming::start(&self.live_counters, LiveTimingStage::ReadIo);
                 let records = loop {
                     let now = Instant::now();
-                    if control.cancelled() || now >= control.deadline() {
+                    if let Some(error) = control.check(
+                        RecoveryStage::ArchiveWave,
+                        self.expected.partition,
+                        source_epoch,
+                    ) {
                         let _ = io.shutdown();
-                        return Err(RecoveryAttemptError::fatal(control.failure()));
+                        return Err(RecoveryAttemptError::fatal(error));
                     }
                     if now >= wave_deadline {
                         let _ = io.shutdown();
