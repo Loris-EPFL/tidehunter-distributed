@@ -1100,15 +1100,38 @@ def run(args):
             prewrite["reason"] = "first pass cleanup unconfirmed; second pass is unsafe"
         else:
             prewrite["reason"] = "first pass proof is unclean; second pass is unsafe"
+        p2 = {"attempted": False, "archive_paths": 2}
+        if defect is None and result == 0 and prewrite.get("passed") is True:
+            if inventory() == before:
+                p2["attempted"] = True
+                sys.argv = [str(local_multiowner_check.__file__), "--binary", str(args.binary.resolve(strict=True)),
+                            "--libs", str(args.state / "libs"), "--owners", "4",
+                            "--output", str(args.state / "proof-p2"), "--no-wal-prewrite",
+                            "--remote-config-overrides",
+                            json.dumps({"live_nvme": {"archive_paths": 2}}, separators=(",", ":"))]
+                try:
+                    p2["exit_code"] = local_multiowner_check.main()
+                except (Exception, SystemExit) as error:
+                    p2["error"] = str(error)
+                p2["passed"] = p2.get("exit_code") == 0
+                defect = proof_defect(args.state, "proof-p2")
+            else:
+                defect = "prewrite pass left the host inventory changed"
+                p2["reason"] = "previous pass cleanup unconfirmed; P=2 pass is unsafe"
+        else:
+            p2["reason"] = "previous pass proof or exit failed; P=2 pass is unsafe"
+        p2["defect"] = defect
+        dump(args.state / "p2-result.json", p2)
         final = inventory()
         if defect is None and final != before:
             defect = "last pass left the host inventory changed"
         prewrite["defect"] = defect
         dump(args.state / "prewrite-result.json", prewrite)
-        # Both passes carry reviewed evidence and the last pass must restore the
+        # Every pass carries reviewed evidence and the last pass must restore the
         # exact host inventory, so each pass gates the step.
         passed = (result == 0 and prewrite.get("attempted") is True
-                  and prewrite.get("passed") is True and defect is None
+                  and prewrite.get("passed") is True and p2.get("attempted") is True
+                  and p2.get("passed") is True and defect is None
                   and final == before)
         return 0 if passed else 1
     finally:
@@ -1284,6 +1307,11 @@ def cleanup(args):
         prewrite_defect = teardown_defect(args.state, "proof-prewrite")
         defects.append(prewrite_defect)
         dump(args.state / "prewrite-cleanup.json", {"complete": prewrite_defect is None})
+    p2_path = args.state / "proof-p2"
+    if p2_path.exists():
+        p2_defect = teardown_defect(args.state, "proof-p2")
+        defects.append(p2_defect)
+        dump(args.state / "p2-cleanup.json", {"complete": p2_defect is None})
     defects = [defect for defect in defects if defect is not None]
     inventory_restored = before == after
     complete = not defects and inventory_restored

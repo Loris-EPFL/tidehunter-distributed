@@ -3448,15 +3448,23 @@ impl LiveReadCache {
         let mut leases = Vec::with_capacity(paths as usize);
         let mut timings = LivePoolTimings::default();
         let mut acquisition = LivePoolAcquisition::Reused;
-        let mut namespace = None;
-        let mut opened = None;
         for path in 0..paths {
             let mut path_target = target.clone();
             path_target.path = path;
-            let result = if scope.generation == authority_epoch || scope.archive_slots.is_some() {
-                // The serving generation uses the permanent per-owner export and
-                // an archive shard is a read-only shared controller; neither is a
-                // per-generation retirement-eviction target here.
+            let result = if scope.archive_slots.is_some() {
+                // The archive grant holds every path lease; each lease verifies
+                // the expected multipath controller count.
+                pool.acquire_shared_with_paths(
+                    &path_target,
+                    &config.host_nqn,
+                    config.host_id,
+                    access,
+                    adoption,
+                    paths,
+                    connect_deadline,
+                )
+            } else if scope.generation == authority_epoch {
+                // The serving generation uses the permanent per-owner export.
                 pool.acquire_shared(
                     &path_target,
                     &config.host_nqn,
@@ -3498,41 +3506,6 @@ impl LiveReadCache {
                     failed_io(error)
                 }
             })?;
-            if path == 0 {
-                if scope.archive_slots.is_some() && paths > 1 {
-                    // The subsystem's multipath policy is per-subsystem, not a
-                    // host-wide knob. A failed write fails the open.
-                    lease
-                        .set_subsystem_iopolicy("round-robin")
-                        .map_err(|error| {
-                            ConnectError::Failed(TcpError::with_kind(
-                                error.kind(),
-                                format!("archive subsystem iopolicy: {error}"),
-                            ))
-                        })?;
-                }
-                // Open the head namespace once, through the path-0 lease. The
-                // grant holds every path lease, so every path stays non-idle
-                // while the grant lives.
-                let (ns, ns_opened) = lease
-                    .namespace(target.nsid, target.uuid, access, connect_deadline)
-                    .map_err(|error| {
-                        if evict_lost_on_namespace_error
-                            && crate::distributed::nvmeof::live_namespace::controller_lost(&error)
-                        {
-                            // Retire the dead controller before the retry, so the next
-                            // admission connects a new one instead of this lease. The
-                            // teardown keeps its own connect window. Prefetch must never
-                            // evict a live controller.
-                            let teardown =
-                                super::controller_teardown_deadline(config.connect_timeout_ms);
-                            let _ = pool.evict_lost(&target.nqn, teardown);
-                        }
-                        ConnectError::Failed(super::namespace_open_error(error))
-                    })?;
-                namespace = Some(ns);
-                opened = Some(ns_opened);
-            }
             if matches!(path_acquisition, LivePoolAcquisition::Connected) {
                 acquisition = LivePoolAcquisition::Connected;
             }
@@ -3552,11 +3525,41 @@ impl LiveReadCache {
             }
             leases.push(lease);
         }
-        let namespace = namespace.ok_or_else(|| failed("live namespace missing"))?;
-        let opened = opened.ok_or_else(|| failed("live namespace binding missing"))?;
         let lease = leases
             .first()
+            .cloned()
             .ok_or_else(|| failed("live controller lease missing"))?;
+        if scope.archive_slots.is_some() && paths > 1 {
+            // The subsystem's multipath policy is per-subsystem, not a
+            // host-wide knob. A failed write fails the open; retire every
+            // acquired path so the next open does not reuse them.
+            lease.set_subsystem_iopolicy("round-robin").map_err(|error| {
+                let teardown = super::controller_teardown_deadline(config.connect_timeout_ms);
+                let _ = pool.evict_archive_paths(&lease, teardown);
+                ConnectError::Failed(TcpError::with_kind(
+                    error.kind(),
+                    format!("archive subsystem iopolicy: {error}"),
+                ))
+            })?;
+        }
+        // Open the head namespace once, through the path-0 lease, after every
+        // path lease is held. The path-0 verification then requires exactly P
+        // controllers, and every path stays non-idle while the grant lives.
+        let (namespace, opened) = lease
+            .namespace(target.nsid, target.uuid, access, connect_deadline)
+            .map_err(|error| {
+                if evict_lost_on_namespace_error
+                    && crate::distributed::nvmeof::live_namespace::controller_lost(&error)
+                {
+                    // Retire every path before the retry, so the next admission
+                    // connects fresh controllers instead of these leases. The
+                    // teardown keeps its own connect window. Prefetch must never
+                    // evict a live controller.
+                    let teardown = super::controller_teardown_deadline(config.connect_timeout_ms);
+                    let _ = pool.evict_lost(&target.nqn, teardown);
+                }
+                ConnectError::Failed(super::namespace_open_error(error))
+            })?;
         drop(setup);
         if let Some(counters) = &client.live_counters {
             let ns = |d: Duration| d.as_nanos().min(u128::from(u64::MAX)) as u64;

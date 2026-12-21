@@ -251,3 +251,31 @@ class ScopedEvictionTests(unittest.TestCase):
             for path in (foreign, link):
                 with self.subTest(path=path), self.assertRaises(ValueError):
                     local_dry_run.scoped_file_eviction(directory, [path])
+
+class ArchiveReadValidationTests(unittest.TestCase):
+    def test_absolute_balanced_delta_one_sided_fails(self):
+        from local_multiowner_check import validate_archive_reads
+        nqn = "nqn.2026-01.test:archive"
+        results = [{"archive_nqn": nqn, "head": "nvme1n1",
+                    "deltas": {"nvme1c1n1": 30, "nvme1c2n1": 0},
+                    "absolute": {"nvme1c1n1": 100, "nvme1c2n1": 100}}]
+        errors = validate_archive_reads(results, 2, {nqn})
+        self.assertTrue(any("expected > 0" in error for error in errors), errors)
+        self.assertTrue(any("worse than 70/30" in error for error in errors), errors)
+
+    def test_balanced_measurement_deltas_pass(self):
+        from local_multiowner_check import validate_archive_reads
+        nqn = "nqn.2026-01.test:archive"
+        results = [{"archive_nqn": nqn, "head": "nvme1n1",
+                    "deltas": {"nvme1c1n1": 16, "nvme1c2n1": 16},
+                    "absolute": {"nvme1c1n1": 100, "nvme1c2n1": 50}}]
+        self.assertEqual(validate_archive_reads(results, 2, {nqn}), [])
+
+    def test_small_read_head_fails_meaningful_threshold(self):
+        from local_multiowner_check import validate_archive_reads
+        nqn = "nqn.2026-01.test:archive"
+        results = [{"archive_nqn": nqn, "head": "nvme1n1",
+                    "deltas": {"nvme1c1n1": 5, "nvme1c2n1": 5},
+                    "absolute": {"nvme1c1n1": 100, "nvme1c2n1": 100}}]
+        errors = validate_archive_reads(results, 2, {nqn})
+        self.assertTrue(any("reached 20" in error for error in errors), errors)

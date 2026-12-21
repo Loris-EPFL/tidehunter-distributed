@@ -5,7 +5,9 @@ use super::live_connect::{
     LiveController, LiveNamespaceResolver,
 };
 use super::live_metrics::LiveControllerEvidence;
-use super::live_namespace::{LiveNamespace, LiveNamespaceAccess, LiveNamespaceBinding};
+use super::live_namespace::{
+    ExpectedPaths, LiveNamespace, LiveNamespaceAccess, LiveNamespaceBinding,
+};
 use super::live_storage::FILES_PER_SUBSYSTEM;
 use super::{LiveQueueGeometry, NvmeofTransport};
 use crate::distributed::tcp::checkpoint::RetirementResult;
@@ -167,6 +169,8 @@ pub struct LiveControllerLease {
     instance: u32,
     /// Archive controller path index this lease belongs to.
     path: u32,
+    /// Expected controllers in the namespace's subsystem for this lease.
+    expected_paths: u32,
     resolver: Arc<LiveNamespaceResolver>,
     // Cold-path lock only: first file open is serialized and bounded by the
     // connect deadline. In-flight reads hold an Arc and never take this lock.
@@ -191,6 +195,10 @@ impl LiveControllerLease {
     /// Instance returned by the successful kernel fabrics creation.
     pub fn controller_instance(&self) -> u32 {
         self.instance
+    }
+    /// Expected controllers in the namespace's subsystem for this lease.
+    pub(crate) fn expected_paths(&self) -> u32 {
+        self.expected_paths
     }
     /// Write the subsystem's multipath `iopolicy` through this controller's
     /// sysfs `subsystem` link.
@@ -249,7 +257,10 @@ impl LiveControllerLease {
             namespace.controller_lease = Some(self.pin.clone());
             return Ok(namespace);
         }
-        let mut namespace = LiveNamespace::open(&self.binding)?;
+        let mut namespace = LiveNamespace::open_with_paths(
+            &self.binding,
+            ExpectedPaths::Exact(self.expected_paths),
+        )?;
         namespace.controller_lease = Some(self.pin.clone());
         Ok(namespace)
     }
@@ -309,10 +320,15 @@ impl LiveControllerLease {
             namespaces.insert(key, (namespace.clone(), binding.clone()));
             return Ok((namespace, binding));
         }
-        let binding = self
-            .resolver
-            .resolve_namespace(nsid, uuid, access, deadline)?;
-        let mut namespace = LiveNamespace::open(&binding)?;
+        let binding = self.resolver.resolve_namespace_with_paths(
+            nsid,
+            uuid,
+            access,
+            ExpectedPaths::Exact(self.expected_paths),
+            deadline,
+        )?;
+        let mut namespace =
+            LiveNamespace::open_with_paths(&binding, ExpectedPaths::Exact(self.expected_paths))?;
         namespace.controller_lease = Some(self.pin.clone());
         let namespace = Arc::new(namespace);
         namespaces.insert(key, (namespace.clone(), binding.clone()));
@@ -529,6 +545,7 @@ impl LiveControllerPool {
             pin: Arc::new(()),
             instance: 0,
             path: target.path,
+            expected_paths: 1,
             resolver: controller.resolver(),
             namespaces: Mutex::new(HashMap::new()),
             local_fixture: true,
@@ -820,6 +837,43 @@ impl LiveControllerPool {
         if !leases.iter().any(|(_, lease)| lease.controller_lost()) {
             return Ok(());
         }
+        self.evict_ready(leases, deadline)
+    }
+
+    /// Retire every cached path of an archive subsystem after one path failed
+    /// its page read. The failed path may read live again, so this does not
+    /// gate on the liveness probe; it retires the cached leases the grant
+    /// actually holds.
+    pub(crate) fn evict_archive_paths(
+        &self,
+        failed: &Arc<LiveControllerLease>,
+        deadline: Instant,
+    ) -> io::Result<()> {
+        let nqn = failed.binding().nqn.clone();
+        let leases: Vec<(PoolKey, Arc<LiveControllerLease>)> = {
+            let state = self
+                .state
+                .lock()
+                .map_err(|_| invalid("controller pool poisoned"))?;
+            state
+                .entries
+                .iter()
+                .filter_map(|(key, entry)| match entry {
+                    Entry::Ready { lease, .. } if key.0 == nqn => {
+                        Some((key.clone(), lease.clone()))
+                    }
+                    _ => None,
+                })
+                .collect()
+        };
+        self.evict_ready(leases, deadline)
+    }
+
+    fn evict_ready(
+        &self,
+        leases: Vec<(PoolKey, Arc<LiveControllerLease>)>,
+        deadline: Instant,
+    ) -> io::Result<()> {
         let mut first_error = None;
         for (key, lease) in leases {
             let controller = {
@@ -1060,6 +1114,7 @@ impl LiveControllerPool {
         host_id: [u8; 16],
         access: LiveNamespaceAccess,
         adoption: ControllerAdoption,
+        expected_paths: u32,
         deadline: Instant,
     ) -> io::Result<(LiveController, LiveNamespaceBinding)> {
         #[cfg(test)]
@@ -1117,8 +1172,15 @@ impl LiveControllerPool {
                 },
             ));
         }
-        self.registry
-            .connect(target, host_nqn, host_id, access, adoption, deadline)
+        self.registry.connect_with_paths(
+            target,
+            host_nqn,
+            host_id,
+            access,
+            adoption,
+            expected_paths,
+            deadline,
+        )
     }
 
     /// Must run on a bounded setup worker, never the reactor. Existing in-flight
@@ -1139,6 +1201,7 @@ impl LiveControllerPool {
             ControllerAdoption::Adopt {
                 owner_incarnation: None,
             },
+            1,
             deadline,
             None,
         )
@@ -1161,7 +1224,9 @@ impl LiveControllerPool {
         LivePoolAcquisition,
         LivePoolTimings,
     )> {
-        self.acquire_inner(target, host_nqn, host_id, access, adoption, deadline, None)
+        self.acquire_inner(
+            target, host_nqn, host_id, access, adoption, 1, deadline, None,
+        )
     }
 
     /// File grant: tag the subsystem controller with the WAL subsystem it
@@ -1189,6 +1254,7 @@ impl LiveControllerPool {
             host_id,
             access,
             adoption,
+            1,
             deadline,
             Some(file),
         )
@@ -1207,7 +1273,36 @@ impl LiveControllerPool {
         LivePoolAcquisition,
         LivePoolTimings,
     )> {
-        self.acquire_inner(target, host_nqn, host_id, access, adoption, deadline, None)
+        self.acquire_inner(
+            target, host_nqn, host_id, access, adoption, 1, deadline, None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn acquire_shared_with_paths(
+        &self,
+        target: &LiveConnectTarget,
+        host_nqn: &str,
+        host_id: [u8; 16],
+        access: LiveNamespaceAccess,
+        adoption: ControllerAdoption,
+        expected_paths: u32,
+        deadline: Instant,
+    ) -> io::Result<(
+        Arc<LiveControllerLease>,
+        LivePoolAcquisition,
+        LivePoolTimings,
+    )> {
+        self.acquire_inner(
+            target,
+            host_nqn,
+            host_id,
+            access,
+            adoption,
+            expected_paths,
+            deadline,
+            None,
+        )
     }
 
     /// The initiator device budget for `transport`, or `None` when the
@@ -1266,6 +1361,7 @@ impl LiveControllerPool {
         host_id: [u8; 16],
         access: LiveNamespaceAccess,
         adoption: ControllerAdoption,
+        expected_paths: u32,
         deadline: Instant,
         file: Option<(u32, u64, u64)>,
     ) -> io::Result<(
@@ -1315,6 +1411,11 @@ impl LiveControllerPool {
                     }
                     if *current != identity {
                         return Err(invalid("controller identity conflicts with cached target"));
+                    }
+                    if lease.expected_paths != expected_paths {
+                        return Err(invalid(
+                            "controller path count conflicts with cached target",
+                        ));
                     }
                     let lease = lease.clone();
                     let serving = identity.serving;
@@ -1457,7 +1558,15 @@ impl LiveControllerPool {
         }
         drop(state);
         let started = Instant::now();
-        let result = self.connect(target, host_nqn, host_id, access, adoption, deadline);
+        let result = self.connect(
+            target,
+            host_nqn,
+            host_id,
+            access,
+            adoption,
+            expected_paths,
+            deadline,
+        );
         let connect_time = started.elapsed();
         let mut state = self
             .state
@@ -1470,6 +1579,7 @@ impl LiveControllerPool {
                     pin: Arc::new(()),
                     instance: controller.instance(),
                     path: identity.path,
+                    expected_paths,
                     resolver: controller.resolver(),
                     namespaces: Mutex::new(HashMap::new()),
                     #[cfg(any(test, feature = "test-utils"))]

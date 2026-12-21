@@ -146,13 +146,49 @@ pub(crate) fn retryable_lost_read(error: &io::Error, lost: bool) -> bool {
         || matches!(error.raw_os_error(), Some(libc::EIO | libc::EBADF))
         || error.kind() == io::ErrorKind::UnexpectedEof)
 }
-fn verify_transport(sysfs: &Path, nqn: &str, transport: NvmeofTransport) -> io::Result<()> {
+/// How many NVMe controllers a namespace's subsystem must expose.
+///
+/// A single-path namespace requires exactly one. During a multipath archive
+/// open, the path-0 connect can run before the other paths connect, so it
+/// allows one through the expected count and verifies every controller that is
+/// already present. The post-acquire head open requires exactly the expected
+/// count.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum ExpectedPaths {
+    Exact(u32),
+    UpTo(u32),
+}
+
+impl ExpectedPaths {
+    fn min(self) -> u32 {
+        match self {
+            Self::Exact(paths) => paths,
+            Self::UpTo(_) => 1,
+        }
+    }
+    fn max(self) -> u32 {
+        match self {
+            Self::Exact(paths) | Self::UpTo(paths) => paths,
+        }
+    }
+    fn allows(self, count: u32) -> bool {
+        count >= self.min() && count <= self.max()
+    }
+}
+
+fn verify_transport(
+    sysfs: &Path,
+    nqn: &str,
+    transport: NvmeofTransport,
+    expected: ExpectedPaths,
+) -> io::Result<()> {
     verify_transport_at(
         sysfs,
         nqn,
         transport,
         Path::new("/sys/class/nvme"),
         Path::new("/sys/class/nvme-subsystem"),
+        expected,
     )
 }
 
@@ -163,6 +199,7 @@ fn verify_transport_at(
     transport: NvmeofTransport,
     nvme_root: &Path,
     subsystem_root: &Path,
+    expected: ExpectedPaths,
 ) -> io::Result<()> {
     let resolved = std::fs::canonicalize(sysfs).map_err(lost_if_vanished)?;
     let parent = resolved
@@ -172,13 +209,13 @@ fn verify_transport_at(
         .file_name()
         .and_then(|n| n.to_str())
         .ok_or_else(|| identity_error("invalid namespace parent"))?;
-    let expected = match transport {
+    let expected_transport = match transport {
         NvmeofTransport::Tcp => "tcp",
         NvmeofTransport::Rdma => "rdma",
     };
     let verify = |p: &Path| -> io::Result<()> {
         if read_attribute(&p.join("subsysnqn"))? != nqn
-            || read_attribute(&p.join("transport"))? != expected
+            || read_attribute(&p.join("transport"))? != expected_transport
         {
             return Err(identity_error("controller identity or transport mismatch"));
         }
@@ -190,6 +227,9 @@ fn verify_transport_at(
         }
     };
     if controller_name(name) {
+        if !expected.allows(1) {
+            return Err(controller_lost_error());
+        }
         if std::fs::canonicalize(nvme_root.join(name)).map_err(lost_if_vanished)? != parent {
             return Err(controller_lost_error());
         }
@@ -201,7 +241,7 @@ fn verify_transport_at(
     {
         return Err(identity_error("subsystem identity mismatch"));
     }
-    let mut count = 0;
+    let mut count = 0u32;
     for entry in std::fs::read_dir(parent)? {
         let entry = entry?;
         let name = entry.file_name();
@@ -209,8 +249,8 @@ fn verify_transport_at(
         if !controller_name(name) {
             continue;
         }
-        count += 1;
-        if count > 1 {
+        count = count.saturating_add(1);
+        if count > expected.max() {
             return Err(identity_error("multiple controllers"));
         }
         let controller = std::fs::canonicalize(entry.path()).map_err(lost_if_vanished)?;
@@ -219,7 +259,7 @@ fn verify_transport_at(
         }
         verify(&controller)?;
     }
-    if count != 1 {
+    if !expected.allows(count) {
         return Err(controller_lost_error());
     }
     Ok(())
@@ -274,11 +314,18 @@ impl LiveNamespace {
             && bytes.is_multiple_of(u64::from(block_size))
     }
     pub fn open(binding: &LiveNamespaceBinding) -> io::Result<Self> {
+        Self::open_with_paths(binding, ExpectedPaths::Exact(1))
+    }
+
+    pub(crate) fn open_with_paths(
+        binding: &LiveNamespaceBinding,
+        expected: ExpectedPaths,
+    ) -> io::Result<Self> {
         // The lease resolved this path on the pinned controller. A node that
         // vanished since then is that controller's loss, not an identity
         // mismatch: the write and read paths reconnect from it.
         let file = Self::open_device(binding).map_err(lost_if_vanished)?;
-        Self::verify_opened_device(binding, file)
+        Self::verify_opened_device(binding, file, expected)
     }
 
     /// Open separately so readiness retries cannot swallow verification errors.
@@ -301,6 +348,7 @@ impl LiveNamespace {
     pub(crate) fn verify_opened_device(
         binding: &LiveNamespaceBinding,
         file: File,
+        expected: ExpectedPaths,
     ) -> io::Result<Self> {
         let meta = file.metadata()?;
         if !meta.file_type().is_block_device() {
@@ -336,7 +384,7 @@ impl LiveNamespace {
         {
             return Err(identity_error("namespace identity mismatch"));
         }
-        verify_transport(&sysfs, &binding.nqn, binding.transport)?;
+        verify_transport(&sysfs, &binding.nqn, binding.transport, expected)?;
         let fd = file.as_raw_fd();
         // SAFETY: F_GETFL reads status flags from the live descriptor.
         let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };

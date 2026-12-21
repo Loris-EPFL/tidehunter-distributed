@@ -1456,6 +1456,7 @@ impl LiveConnectionRegistry {
         self.inner.keep_alive_tmo
     }
 
+    #[cfg(test)]
     pub(crate) fn connect(
         &self,
         target: &LiveConnectTarget,
@@ -1465,7 +1466,30 @@ impl LiveConnectionRegistry {
         adoption: ControllerAdoption,
         deadline: Instant,
     ) -> io::Result<(LiveController, LiveNamespaceBinding)> {
-        LiveController::connect(self, target, host_nqn, host_id, access, adoption, deadline)
+        self.connect_with_paths(target, host_nqn, host_id, access, adoption, 1, deadline)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn connect_with_paths(
+        &self,
+        target: &LiveConnectTarget,
+        host_nqn: &str,
+        host_id: [u8; 16],
+        access: LiveNamespaceAccess,
+        adoption: ControllerAdoption,
+        expected_paths: u32,
+        deadline: Instant,
+    ) -> io::Result<(LiveController, LiveNamespaceBinding)> {
+        LiveController::connect(
+            self,
+            target,
+            host_nqn,
+            host_id,
+            access,
+            adoption,
+            expected_paths,
+            deadline,
+        )
     }
     /// Connect and verify the controller alone, for admin-only users such as
     /// the commissioning write-protect path.

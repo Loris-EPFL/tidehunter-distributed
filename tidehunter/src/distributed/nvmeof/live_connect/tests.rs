@@ -1754,26 +1754,33 @@ fn real_archive_two_paths_split_reads_across_controllers() {
         owner_incarnation: None,
     };
     let (lease0, _, _) = pool
-        .acquire_shared(
+        .acquire_shared_with_paths(
             &target0,
             &target.host_nqn,
             host_id,
             LiveNamespaceAccess::ReadShared,
             adoption,
+            2,
             deadline,
         )
         .unwrap();
     lease0.set_subsystem_iopolicy("round-robin").unwrap();
     let (lease1, _, _) = pool
-        .acquire_shared(
+        .acquire_shared_with_paths(
             &target1,
             &target.host_nqn,
             host_id,
             LiveNamespaceAccess::ReadShared,
             adoption,
+            2,
             deadline,
         )
         .unwrap();
+    let (head_namespace, head_binding) = lease0
+        .namespace(1, [0x11; 16], LiveNamespaceAccess::ReadShared, deadline)
+        .expect("the engine head open verifies both archive paths");
+    assert_eq!(head_binding.nsid, 1);
+    drop(head_namespace);
     let iopolicy = find_subsystem_iopolicy(&target.subsystem);
     assert_eq!(
         std::fs::read_to_string(&iopolicy).unwrap().trim(),

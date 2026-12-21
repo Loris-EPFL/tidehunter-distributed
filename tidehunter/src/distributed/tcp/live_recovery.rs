@@ -398,7 +398,12 @@ impl Client {
                     if let Some(lease) = failed_lease {
                         let teardown =
                             super::controller_teardown_deadline(config.connect_timeout_ms);
-                        if let Err(error) = pool.evict_lease(&lease, teardown) {
+                        let result = if lease.expected_paths() > 1 {
+                            pool.evict_archive_paths(&lease, teardown)
+                        } else {
+                            pool.evict_lease(&lease, teardown)
+                        };
+                        if let Err(error) = result {
                             break Err(TcpError::with_kind(
                                 io::ErrorKind::ConnectionAborted,
                                 format!(
@@ -611,38 +616,90 @@ impl Client {
                 )
                 .map_err(|error| RecoveryAttemptError::io(error, pool, &target.nqn))?;
             }
-            let setup = LiveReadTiming::start(&self.live_counters, LiveTimingStage::NamespaceSetup);
-            let (lease, acquisition) = if archived {
-                pool.acquire_shared(
-                    &target,
-                    &config.host_nqn,
-                    config.host_id,
-                    access,
-                    adoption,
-                    control.deadline(),
-                )
-                .map(|(lease, acquisition, _)| (lease, acquisition))
-                .map_err(|error| RecoveryAttemptError::io(error, pool, &target.nqn))?
-            } else {
-                pool.acquire_file(
-                    &target,
-                    &config.host_nqn,
-                    config.host_id,
-                    access,
-                    // The first attempt adopts only a controller its intent
-                    // records against this owner incarnation; a retry always
-                    // retires and connects fresh.
-                    adoption,
-                    control.deadline(),
-                    (first.segment.partition, generation, file),
-                )
-                .map(|(lease, acquisition, _)| (lease, acquisition))
-                .map_err(|error| RecoveryAttemptError::io(error, pool, &target.nqn))?
+            let local_fixture = {
+                #[cfg(any(test, feature = "test-utils"))]
+                {
+                    self.live_write_local_fixture
+                }
+                #[cfg(not(any(test, feature = "test-utils")))]
+                {
+                    false
+                }
             };
+            let setup = LiveReadTiming::start(&self.live_counters, LiveTimingStage::NamespaceSetup);
+            let (leases, acquisition) = if archived {
+                let paths = if local_fixture {
+                    1
+                } else {
+                    u32::from(config.archive_paths())
+                };
+                let mut leases = Vec::with_capacity(paths as usize);
+                let mut acquisition = LivePoolAcquisition::Reused;
+                for path in 0..paths {
+                    let mut path_target = target.clone();
+                    path_target.path = path;
+                    let (lease, path_acquisition, _) = pool
+                        .acquire_shared_with_paths(
+                            &path_target,
+                            &config.host_nqn,
+                            config.host_id,
+                            access,
+                            adoption,
+                            paths,
+                            control.deadline(),
+                        )
+                        .map_err(|error| {
+                            let attempt = RecoveryAttemptError::io(error, pool, &target.nqn);
+                            if let Some(first) = leases.first() {
+                                attempt.with_lease(first)
+                            } else {
+                                attempt
+                            }
+                        })?;
+                    if matches!(path_acquisition, LivePoolAcquisition::Connected) {
+                        acquisition = LivePoolAcquisition::Connected;
+                    }
+                    leases.push(lease);
+                }
+                if paths > 1 && !local_fixture {
+                    leases[0]
+                        .set_subsystem_iopolicy("round-robin")
+                        .map_err(|error| {
+                            let teardown =
+                                super::controller_teardown_deadline(config.connect_timeout_ms);
+                            let _ = pool.evict_archive_paths(&leases[0], teardown);
+                            RecoveryAttemptError::fatal(TcpError::with_kind(
+                                error.kind(),
+                                format!("archive subsystem iopolicy: {error}"),
+                            ))
+                        })?;
+                }
+                (leases, acquisition)
+            } else {
+                let (lease, acquisition) = pool
+                    .acquire_file(
+                        &target,
+                        &config.host_nqn,
+                        config.host_id,
+                        access,
+                        // The first attempt adopts only a controller its intent
+                        // records against this owner incarnation; a retry always
+                        // retires and connects fresh.
+                        adoption,
+                        control.deadline(),
+                        (first.segment.partition, generation, file),
+                    )
+                    .map(|(lease, acquisition, _)| (lease, acquisition))
+                    .map_err(|error| RecoveryAttemptError::io(error, pool, &target.nqn))?;
+                (vec![lease], acquisition)
+            };
+            let lease = leases.first().ok_or_else(|| {
+                RecoveryAttemptError::fatal(TcpError::new("live controller lease missing"))
+            })?;
             let (namespace, observed) = lease
                 .namespace(target.nsid, target.uuid, access, control.deadline())
                 .map_err(|error| {
-                    RecoveryAttemptError::io(error, pool, &target.nqn).with_lease(&lease)
+                    RecoveryAttemptError::io(error, pool, &target.nqn).with_lease(lease)
                 })?;
             drop(setup);
             if let Some(counters) = &self.live_counters
@@ -732,7 +789,7 @@ impl Client {
                 match io
                     .submit_reads(1, &ranges, wave_deadline)
                     .map_err(|error| {
-                        RecoveryAttemptError::live_io(error, pool, &target.nqn).with_lease(&lease)
+                        RecoveryAttemptError::live_io(error, pool, &target.nqn).with_lease(lease)
                     })? {
                     LiveSubmitOutcome::Submitted => {}
                     LiveSubmitOutcome::Full => {
@@ -767,7 +824,7 @@ impl Client {
                                 record_read_io_stats(counters, &before, &io.stats(), true);
                             }
                             return Err(RecoveryAttemptError::live_io(error, pool, &target.nqn)
-                                .with_lease(&lease));
+                                .with_lease(lease));
                         }
                     };
                     if let Some(completion) = completions.into_iter().next() {
@@ -788,7 +845,7 @@ impl Client {
                             }
                             Err(LiveIoError::Io(error)) => {
                                 return Err(RecoveryAttemptError::io(error, pool, &target.nqn)
-                                    .with_lease(&lease));
+                                    .with_lease(lease));
                             }
                             Err(error) => {
                                 return Err(RecoveryAttemptError::fatal(TcpError::component(
@@ -835,8 +892,7 @@ impl Client {
                         lease
                             .namespace(target.nsid, target.uuid, access, control.deadline())
                             .map_err(|error| {
-                                RecoveryAttemptError::io(error, pool, &target.nqn)
-                                    .with_lease(&lease)
+                                RecoveryAttemptError::io(error, pool, &target.nqn).with_lease(lease)
                             })?
                             .0,
                         config.max_inflight_requests,
@@ -850,8 +906,8 @@ impl Client {
                     break;
                 }
             }
-            // Each queue and its namespace FD have retired before the page pin.
-            drop(lease);
+            // Each queue and its namespace FD retire before the page pin;
+            // Rust drops `io` (declared after `leases`) first.
         }
         Ok(batches)
     }

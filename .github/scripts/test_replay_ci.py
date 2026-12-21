@@ -341,6 +341,41 @@ class ReplayCITests(unittest.TestCase):
                             kernel.cleanup(args)
                         self.assertFalse(json.loads((state / "cleanup.json").read_text())["complete"])
 
+    def test_p2_pass_uses_archive_paths_override_and_gates_the_run(self):
+        import argparse
+        import local_multiowner_check
+        with tempfile.TemporaryDirectory() as temporary:
+            state = Path(temporary)
+            binary = state / "binary"
+            binary.touch()
+            args = argparse.Namespace(state=state, binary=binary)
+            calls = []
+            def proof():
+                prewrite = "--wal-prewrite" in sys.argv
+                overrides = None
+                if "--remote-config-overrides" in sys.argv:
+                    overrides = json.loads(
+                        sys.argv[sys.argv.index("--remote-config-overrides") + 1])
+                calls.append((prewrite, overrides))
+                output = Path(sys.argv[sys.argv.index("--output") + 1])
+                output.mkdir()
+                kernel.dump(output / "proof.json", {
+                    "complete": True, "cleanup_complete": True,
+                    "fixture_removed": True, "errors": []})
+                return 1 if overrides is not None else 0
+            with patch.object(kernel, "inventory", return_value={}), \
+                    patch.object(kernel.signal, "signal"), \
+                    patch.object(sys, "argv", ["test"]), \
+                    patch.object(local_multiowner_check, "main", side_effect=proof):
+                self.assertEqual(kernel.run(args), 1)
+                self.assertEqual(calls, [(False, None), (True, None),
+                                         (False, {"live_nvme": {"archive_paths": 2}})])
+                p2 = json.loads((state / "p2-result.json").read_text())
+                self.assertTrue(p2["attempted"])
+                self.assertFalse(p2["passed"])
+                self.assertFalse(json.loads((state / "result.json").read_text())["passed"])
+
+
     def test_both_passes_gate_the_run(self):
         import argparse
         import local_multiowner_check
@@ -383,7 +418,7 @@ class ReplayCITests(unittest.TestCase):
                     "complete": True, "cleanup_complete": True,
                     "fixture_removed": True, "errors": []})
                 return 0
-            with patch.object(kernel, "inventory", side_effect=[{}, {}, {"leak": True}]), \
+            with patch.object(kernel, "inventory", side_effect=[{}, {}, {}, {"leak": True}]), \
                     patch.object(kernel.signal, "signal"), \
                     patch.object(sys, "argv", ["test"]), \
                     patch.object(local_multiowner_check, "main", side_effect=proof):

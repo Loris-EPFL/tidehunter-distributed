@@ -5,7 +5,7 @@ pub use super::LiveQueueGeometry;
 use super::NvmeofTransport;
 use super::live_metrics::LiveControllerEvidence;
 use super::live_namespace::{
-    LiveNamespace, LiveNamespaceAccess, LiveNamespaceBinding, controller_lost_error,
+    ExpectedPaths, LiveNamespace, LiveNamespaceAccess, LiveNamespaceBinding, controller_lost_error,
     identity_error, lost_if_vanished,
 };
 use crate::distributed::sys;
@@ -692,6 +692,7 @@ impl LiveController {
     /// intent records the owner incarnation this reopen sees; a different or
     /// unknown incarnation retires the identity and connects fresh. `Fresh`
     /// never adopts: it retires the identity's intent and controller first.
+    #[allow(clippy::too_many_arguments)]
     fn connect(
         registry: &LiveConnectionRegistry,
         target: &LiveConnectTarget,
@@ -699,6 +700,7 @@ impl LiveController {
         host_id: [u8; 16],
         access: LiveNamespaceAccess,
         adoption: ControllerAdoption,
+        expected_paths: u32,
         deadline: Instant,
     ) -> io::Result<(Self, LiveNamespaceBinding)> {
         // Reject an invalid request before it can be compared against a durable
@@ -715,7 +717,13 @@ impl LiveController {
         if adopt {
             match registry.try_adopt_controller(target, host_nqn, host_id, deadline) {
                 Ok(Some(controller)) => {
-                    return Self::finish_connect(controller, target, access, deadline);
+                    return Self::finish_connect(
+                        controller,
+                        target,
+                        access,
+                        expected_paths,
+                        deadline,
+                    );
                 }
                 Ok(None) => {}
                 Err(error) => return Err(error),
@@ -746,7 +754,13 @@ impl LiveController {
                 if multi_path {
                     match registry.try_adopt_controller(target, host_nqn, host_id, deadline)? {
                         Some(controller) => {
-                            return Self::finish_connect(controller, target, access, deadline);
+                            return Self::finish_connect(
+                                controller,
+                                target,
+                                access,
+                                expected_paths,
+                                deadline,
+                            );
                         }
                         None => {
                             registry.remove_intent_for_path(target, host_nqn, host_id)?;
@@ -784,7 +798,7 @@ impl LiveController {
             }
             Err(error) => return Err(error),
         };
-        Self::finish_connect(controller, target, access, deadline)
+        Self::finish_connect(controller, target, access, expected_paths, deadline)
     }
 
     /// Finish a connect: path 0 resolves and verifies the head namespace;
@@ -794,6 +808,7 @@ impl LiveController {
         mut controller: Self,
         target: &LiveConnectTarget,
         access: LiveNamespaceAccess,
+        expected_paths: u32,
         deadline: Instant,
     ) -> io::Result<(Self, LiveNamespaceBinding)> {
         if target.path > 0 {
@@ -819,7 +834,12 @@ impl LiveController {
                 },
             ));
         }
-        match controller.resolve_verified(access, deadline) {
+        let expected = if expected_paths > 1 {
+            ExpectedPaths::UpTo(expected_paths)
+        } else {
+            ExpectedPaths::Exact(1)
+        };
+        match controller.resolve_verified_with_paths(access, deadline, expected) {
             Ok(binding) => Ok((controller, binding)),
             Err(error) => Err(connect_error_after_cleanup(
                 error,
@@ -1260,11 +1280,29 @@ impl LiveNamespaceResolver {
 
     /// Resolve the single namespace owned by this controller, then perform the
     /// block, NVMe identity, geometry, access and transport verification.
+    #[cfg(test)]
     pub(crate) fn resolve_namespace(
         &self,
         expected_nsid: u32,
         expected_uuid: [u8; 16],
         access: LiveNamespaceAccess,
+        deadline: Instant,
+    ) -> io::Result<LiveNamespaceBinding> {
+        self.resolve_namespace_with_paths(
+            expected_nsid,
+            expected_uuid,
+            access,
+            ExpectedPaths::Exact(1),
+            deadline,
+        )
+    }
+
+    pub(crate) fn resolve_namespace_with_paths(
+        &self,
+        expected_nsid: u32,
+        expected_uuid: [u8; 16],
+        access: LiveNamespaceAccess,
+        expected: ExpectedPaths,
         deadline: Instant,
     ) -> io::Result<LiveNamespaceBinding> {
         let (path, dev) =
@@ -1326,7 +1364,9 @@ impl LiveNamespaceResolver {
             || self.verify(),
             || LiveNamespace::open_device(&binding),
         )?;
-        drop(LiveNamespace::verify_opened_device(&binding, file)?);
+        drop(LiveNamespace::verify_opened_device(
+            &binding, file, expected,
+        )?);
         self.verify()?;
         Ok(binding)
     }
@@ -1489,10 +1529,20 @@ impl LiveController {
         access: LiveNamespaceAccess,
         deadline: Instant,
     ) -> io::Result<LiveNamespaceBinding> {
-        self.resolver.resolve_namespace(
+        self.resolve_verified_with_paths(access, deadline, ExpectedPaths::Exact(1))
+    }
+
+    pub(crate) fn resolve_verified_with_paths(
+        &mut self,
+        access: LiveNamespaceAccess,
+        deadline: Instant,
+        expected: ExpectedPaths,
+    ) -> io::Result<LiveNamespaceBinding> {
+        self.resolver.resolve_namespace_with_paths(
             self.resolver.target.nsid,
             self.resolver.target.uuid,
             access,
+            expected,
             deadline,
         )
     }
