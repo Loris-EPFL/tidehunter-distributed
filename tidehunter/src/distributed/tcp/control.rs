@@ -2689,6 +2689,7 @@ impl ControlContext {
                 geometry,
                 archive_shards,
                 write_geometry,
+                archive_paths,
             } => {
                 #[cfg(test)]
                 {
@@ -2708,6 +2709,7 @@ impl ControlContext {
                     geometry,
                     archive_shards,
                     write_geometry,
+                    archive_paths,
                 ) {
                     Ok(ready) => {
                         *self.failed_archive_stage.lock() = None;

@@ -112,6 +112,7 @@ fn a_namespace_attach_deadline_keeps_the_grant() {
     );
     let name = wal_export_name(1024, database, 2, 1, 0);
     let target = LiveConnectTarget {
+        path: 0,
         nqn: name.nqn.clone(),
         uuid: name.uuid,
         nsid: name.nsid,

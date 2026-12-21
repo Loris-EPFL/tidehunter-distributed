@@ -41,6 +41,7 @@ fn cached_permanent_pool(lane: &Lane) -> (Arc<LiveControllerPool>, LiveExportInf
             file,
         );
         let target = LiveConnectTarget {
+            path: 0,
             nqn: name.nqn.clone(),
             uuid: name.uuid,
             nsid: name.nsid,
@@ -106,6 +107,7 @@ fn permanent_pool_local_targets(lane: &Lane) -> (Arc<LiveControllerPool>, LiveEx
             file,
         );
         let target = LiveConnectTarget {
+            path: 0,
             nqn: name.nqn.clone(),
             uuid: name.uuid,
             nsid: name.nsid,
@@ -355,14 +357,14 @@ fn a_lost_controller_read_reconnects_and_returns_the_same_member() {
         .expect("the first read cached its grant")
         .0;
     let nqn = lane.cache.grants[index]
-        .lease
-        .as_ref()
+        .leases
+        .first()
         .expect("the pooled grant holds its lease")
         .binding()
         .nqn
         .clone();
     let cached = pool
-        .cached_lease(&nqn)
+        .cached_lease(&nqn, 0)
         .expect("the read cached its controller");
     // A local-file lease has no kernel controller to probe: the test reports
     // the deletion the kernel would report.
@@ -391,7 +393,7 @@ fn a_lost_controller_read_reconnects_and_returns_the_same_member() {
         "a lost controller must not quarantine the subsystem"
     );
     let reopened = pool
-        .cached_lease(&nqn)
+        .cached_lease(&nqn, 0)
         .expect("the retry connected a new controller");
     assert!(
         !Arc::ptr_eq(&cached, &reopened),
@@ -434,6 +436,7 @@ fn a_lost_archive_controller_read_reconnects_the_same_archive_nqn() {
         archived_file,
     );
     let target = LiveConnectTarget {
+        path: 0,
         nqn: archive_nqn.clone(),
         uuid: name.uuid,
         nsid: name.nsid,
@@ -467,6 +470,7 @@ fn a_lost_archive_controller_read_reconnects_the_same_archive_nqn() {
         service: target.service,
         transport: target.transport,
         geometry: target.geometry,
+        paths: 1,
         allocated_namespaces: 1,
         live_namespaces: 1,
         state: ArchiveShardState::Active,
@@ -507,7 +511,7 @@ fn a_lost_archive_controller_read_reconnects_the_same_archive_nqn() {
         .expect("the first read cached its archive grant")
         .0;
     let cached = pool
-        .cached_lease(&archive_nqn)
+        .cached_lease(&archive_nqn, 0)
         .expect("the read cached the archive controller");
     let resumes_before = lane.metrics.snapshot().counts.read_controller_resumes;
     let attempts_before = pool.connect_attempts();
@@ -534,7 +538,7 @@ fn a_lost_archive_controller_read_reconnects_the_same_archive_nqn() {
         "a lost archive controller must not quarantine the subsystem"
     );
     let reopened = pool
-        .cached_lease(&archive_nqn)
+        .cached_lease(&archive_nqn, 0)
         .expect("the retry reconnected the same archive NQN");
     assert!(
         !Arc::ptr_eq(&cached, &reopened),
@@ -644,8 +648,8 @@ fn a_lost_controller_inline_read_declines_without_quarantining() {
         .expect("the first read cached its grant")
         .0;
     let nqn = lane.cache.grants[index]
-        .lease
-        .as_ref()
+        .leases
+        .first()
         .expect("the pooled grant holds its lease")
         .binding()
         .nqn
@@ -679,14 +683,14 @@ fn a_lost_controller_inline_read_declines_without_quarantining() {
         .cache
         .grants
         .iter()
-        .find(|grant| grant.lease.is_some())
+        .find(|grant| !grant.leases.is_empty())
         .expect("the pooled grant remains for retirement");
     assert!(
         grant.broken && grant.lost,
         "the dead grant is broken and marked lost"
     );
     assert!(
-        pool.cached_lease(&nqn).is_some(),
+        pool.cached_lease(&nqn, 0).is_some(),
         "the fixture lease reports live, so the decline never depended on its eviction"
     );
     // The lane now reconnects and serves the member.
@@ -777,14 +781,14 @@ fn one_controller_loss_requeues_every_flight_of_the_request() {
     );
     lane.cache.grants[index].controller_lost = Some(true);
     let nqn = lane.cache.grants[index]
-        .lease
-        .as_ref()
+        .leases
+        .first()
         .expect("the pooled grant holds its lease")
         .binding()
         .nqn
         .clone();
     let cached = pool
-        .cached_lease(&nqn)
+        .cached_lease(&nqn, 0)
         .expect("the read cached its controller");
     cached.force_controller_lost(true);
     let attempts = pool.connect_attempts();
@@ -943,14 +947,14 @@ fn a_short_read_on_a_lost_controller_reconnects_and_returns_the_same_member() {
         .expect("the first read cached its grant")
         .0;
     let nqn = lane.cache.grants[index]
-        .lease
-        .as_ref()
+        .leases
+        .first()
         .expect("the pooled grant holds its lease")
         .binding()
         .nqn
         .clone();
     let cached = pool
-        .cached_lease(&nqn)
+        .cached_lease(&nqn, 0)
         .expect("the read cached its controller");
     // A local-file lease has no kernel controller to probe: the test reports
     // the deletion the kernel would report.
@@ -979,7 +983,7 @@ fn a_short_read_on_a_lost_controller_reconnects_and_returns_the_same_member() {
         "a lost controller must not quarantine the subsystem"
     );
     let reopened = pool
-        .cached_lease(&nqn)
+        .cached_lease(&nqn, 0)
         .expect("the retry connected a new controller");
     assert!(
         !Arc::ptr_eq(&cached, &reopened),
@@ -1082,11 +1086,12 @@ fn a_second_loss_in_one_request_is_not_retried() {
     let cached = pool
         .cached_lease(
             &lane.cache.grants[index]
-                .lease
-                .as_ref()
+                .leases
+                .first()
                 .expect("the pooled grant holds its lease")
                 .binding()
                 .nqn,
+            0,
         )
         .expect("the read cached its controller");
     cached.force_controller_lost(true);
@@ -1156,13 +1161,13 @@ fn a_short_read_inline_declines_without_quarantining() {
         .expect("the first read cached its grant")
         .0;
     let nqn = lane.cache.grants[index]
-        .lease
-        .as_ref()
+        .leases
+        .first()
         .expect("the pooled grant holds its lease")
         .binding()
         .nqn
         .clone();
-    if let Some(cached) = pool.cached_lease(&nqn) {
+    if let Some(cached) = pool.cached_lease(&nqn, 0) {
         cached.force_controller_lost(true);
     }
     lane.cache.grants[index].controller_lost = Some(true);
@@ -1205,7 +1210,7 @@ fn a_short_read_inline_declines_without_quarantining() {
         .cache
         .grants
         .iter()
-        .find(|grant| grant.lease.is_some())
+        .find(|grant| !grant.leases.is_empty())
         .expect("the pooled grant remains for retirement");
     assert!(
         grant.broken && grant.lost,

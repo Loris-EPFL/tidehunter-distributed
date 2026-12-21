@@ -1177,6 +1177,7 @@ impl LiveTargetManager {
             .first()
             .ok_or_else(|| invalid("empty commissioning group"))?;
         let local = LiveConnectTarget {
+            path: 0,
             nqn: first.nqn.clone(),
             uuid: first.uuid,
             nsid: first.nsid,

@@ -560,6 +560,7 @@ impl Client {
                 || self.live_config.is_none()
             {
                 let target = LiveConnectTarget {
+                    path: 0,
                     nqn: binding.nqn.clone(),
                     uuid: binding.uuid,
                     nsid: binding.nsid,
@@ -586,6 +587,7 @@ impl Client {
                     )))
                 })?;
                 let target = LiveConnectTarget {
+                    path: 0,
                     nqn: archive_binding.nqn.clone(),
                     uuid: archive_binding.uuid,
                     nsid: archive_binding.nsid,

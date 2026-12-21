@@ -7,6 +7,7 @@ fn local_resolver(dir: &std::path::Path) -> Arc<LiveNamespaceResolver> {
     let registry =
         LiveConnectionRegistry::open(&dir.join("resolver-registry"), RegistryMode::Retire).unwrap();
     let target = LiveConnectTarget {
+        path: 0,
         nqn: "nqn.2026-01.test:wal".into(),
         uuid: [1; 16],
         nsid: 1,
@@ -86,6 +87,7 @@ fn strict_and_shared_acquisitions_share_one_subsystem_controller() {
 
 fn fixture_target(nqn: &str, nsid: u32, uuid: [u8; 16], bytes: u64) -> LiveConnectTarget {
     LiveConnectTarget {
+        path: 0,
         nqn: nqn.into(),
         uuid,
         nsid,
@@ -213,6 +215,7 @@ fn pending_and_capacity_are_bounded_without_connecting() {
         LiveConnectionRegistry::open(&dir.path().join("registry"), RegistryMode::Retire).unwrap();
     let pool = LiveControllerPool::new(registry, 1, 1).unwrap();
     let target = LiveConnectTarget {
+        path: 0,
         nqn: "nqn.2026-01.test:one".into(),
         uuid: [1; 16],
         nsid: 1,
@@ -228,6 +231,7 @@ fn pending_and_capacity_are_bounded_without_connecting() {
         host_nqn: "nqn.2026-01.test:host".into(),
         host_id: [2; 16],
         access: LiveNamespaceAccess::ReadWrite,
+        path: target.path,
         serving: false,
         file: None,
     };
@@ -238,7 +242,7 @@ fn pending_and_capacity_are_bounded_without_connecting() {
         .lock()
         .unwrap()
         .entries
-        .insert(target.nqn.clone(), Entry::Pending(identity));
+        .insert((target.nqn.clone(), target.path), Entry::Pending(identity));
     let mut other = target.clone();
     other.nqn = "nqn.2026-01.test:two".into();
     let deadline = Instant::now() + PROGRESS_CAP;
@@ -261,13 +265,14 @@ fn pending_and_capacity_are_bounded_without_connecting() {
         host_nqn: "nqn.2026-01.test:host".into(),
         host_id: [2; 16],
         access: LiveNamespaceAccess::ReadWrite,
+        path: target.path,
         serving: false,
         file: None,
     };
     quarantined_identity.target.nsid = 0;
     quarantined_identity.target.uuid = [0; 16];
     pool.state.lock().unwrap().entries.insert(
-        target.nqn.clone(),
+        (target.nqn.clone(), target.path),
         Entry::Quarantined {
             cause: QuarantineCause::Completed,
             identity: quarantined_identity,
@@ -292,7 +297,11 @@ fn pending_and_capacity_are_bounded_without_connecting() {
         .is_err()
     );
     assert!(matches!(
-        pool.state.lock().unwrap().entries.get(&target.nqn),
+        pool.state
+            .lock()
+            .unwrap()
+            .entries
+            .get(&(target.nqn.clone(), target.path)),
         Some(Entry::Quarantined { .. })
     ));
     assert!(matches!(pool.shutdown(deadline), Err(e) if e.kind() == io::ErrorKind::WouldBlock));
@@ -319,6 +328,7 @@ fn idle_requires_released_lease_and_local_namespace_fd() {
         },
         pin: Arc::new(()),
         instance: 0,
+        path: 0,
         resolver: local_resolver(dir.path()),
         namespaces: Mutex::new(HashMap::new()),
         local_fixture: false,
@@ -367,6 +377,7 @@ impl LiveControllerPool {
             },
             pin: Arc::new(()),
             instance: 0,
+            path: 0,
             resolver: controller.resolver(),
             namespaces: Mutex::new(HashMap::new()),
             local_fixture: false,
@@ -378,6 +389,7 @@ impl LiveControllerPool {
             host_nqn: host_nqn.to_owned(),
             host_id,
             access: LiveNamespaceAccess::ReadWrite,
+            path: target.path,
             serving: false,
             file: None,
         };
@@ -388,7 +400,7 @@ impl LiveControllerPool {
             .map_err(|_| invalid("controller pool poisoned"))?
             .entries
             .insert(
-                target.nqn.clone(),
+                (target.nqn.clone(), target.path),
                 Entry::Ready {
                     identity,
                     lease,
@@ -403,6 +415,7 @@ impl LiveControllerPool {
 
 fn ready_idle(pool: &LiveControllerPool, dir: &std::path::Path, nqn: &str) -> LiveConnectTarget {
     let target = LiveConnectTarget {
+        path: 0,
         nqn: nqn.into(),
         uuid: [1; 16],
         nsid: 1,
@@ -426,6 +439,7 @@ fn ready_idle(pool: &LiveControllerPool, dir: &std::path::Path, nqn: &str) -> Li
         },
         pin: Arc::new(()),
         instance: 0,
+        path: 0,
         resolver: local_resolver(dir),
         namespaces: Mutex::new(HashMap::new()),
         local_fixture: false,
@@ -438,13 +452,14 @@ fn ready_idle(pool: &LiveControllerPool, dir: &std::path::Path, nqn: &str) -> Li
         host_nqn: "nqn.2026-01.test:host".into(),
         host_id: [2; 16],
         access: LiveNamespaceAccess::ReadWrite,
+        path: target.path,
         serving: false,
         file: None,
     };
     identity.target.nsid = 0;
     identity.target.uuid = [0; 16];
     pool.state.lock().unwrap().entries.insert(
-        nqn.to_owned(),
+        (nqn.to_owned(), target.path),
         Entry::Ready {
             identity,
             lease,
@@ -528,12 +543,12 @@ fn resource_budget_evicts_lru_non_serving_controller_before_refusing() {
     drop(third);
     let state = pool.state.lock().unwrap();
     assert!(
-        !state.entries.contains_key(&first_target.nqn),
+        !state.entries.contains_key(&(first_target.nqn.clone(), 0)),
         "the least recently used sealed controller is evicted for the new controller"
     );
     assert!(
-        state.entries.contains_key(&second_target.nqn)
-            && state.entries.contains_key(&third_target.nqn),
+        state.entries.contains_key(&(second_target.nqn.clone(), 0))
+            && state.entries.contains_key(&(third_target.nqn.clone(), 0)),
         "the newer sealed and current controllers stay cached"
     );
     drop(state);
@@ -621,7 +636,7 @@ fn resource_budget_refuses_before_evicting_a_serving_controller() {
             .lock()
             .unwrap()
             .entries
-            .contains_key(&serving_target.nqn),
+            .contains_key(&(serving_target.nqn.clone(), 0)),
         "the serving controller stays cached"
     );
     pool.shutdown(deadline).unwrap();
@@ -659,11 +674,11 @@ fn shutdown_closes_healthy_idle_controllers_despite_a_busy_entry() {
     {
         let state = pool.state.lock().unwrap();
         assert!(
-            state.entries.contains_key(&busy_target.nqn),
+            state.entries.contains_key(&(busy_target.nqn.clone(), 0)),
             "the busy controller is retained for recovery"
         );
         assert!(
-            !state.entries.contains_key(&idle_target.nqn),
+            !state.entries.contains_key(&(idle_target.nqn.clone(), 0)),
             "the healthy idle controller is closed despite the busy entry"
         );
     }
@@ -694,13 +709,14 @@ fn quarantined_entry_counts_against_the_resource_budget() {
         host_nqn: "nqn.2026-01.test:host".into(),
         host_id: [2; 16],
         access: LiveNamespaceAccess::ReadWrite,
+        path: quarantined_target.path,
         serving: false,
         file: None,
     };
     identity.target.nsid = 0;
     identity.target.uuid = [0; 16];
     pool.state.lock().unwrap().entries.insert(
-        quarantined_target.nqn.clone(),
+        (quarantined_target.nqn.clone(), quarantined_target.path),
         Entry::Quarantined {
             cause: QuarantineCause::Completed,
             identity,
@@ -762,11 +778,11 @@ fn shutdown_idle_each_keeps_busy_controllers_and_disconnects_idle_ones() {
     {
         let state = pool.state.lock().unwrap();
         assert!(
-            state.entries.contains_key(&busy_target.nqn),
+            state.entries.contains_key(&(busy_target.nqn.clone(), 0)),
             "the busy controller is retained for recovery"
         );
         assert!(
-            !state.entries.contains_key(&idle_target.nqn),
+            !state.entries.contains_key(&(idle_target.nqn.clone(), 0)),
             "the idle controller is disconnected"
         );
     }
@@ -797,7 +813,9 @@ fn eviction_defers_a_busy_subsystem_controller_and_retires_it_idle() {
     assert_eq!(how, LivePoolAcquisition::Reused);
     {
         let mut state = pool.state.lock().unwrap();
-        if let Some(Entry::Ready { identity, .. }) = state.entries.get_mut(&target.nqn) {
+        if let Some(Entry::Ready { identity, .. }) =
+            state.entries.get_mut(&(target.nqn.clone(), target.path))
+        {
             // This controller serves subsystem 0.
             identity.file = Some((0, 1, 0));
         }
@@ -809,7 +827,11 @@ fn eviction_defers_a_busy_subsystem_controller_and_retires_it_idle() {
         RetirementResult::Completed
     );
     assert!(
-        pool.state.lock().unwrap().entries.contains_key(&target.nqn),
+        pool.state
+            .lock()
+            .unwrap()
+            .entries
+            .contains_key(&(target.nqn.clone(), target.path)),
         "an unrelated subsystem keeps its controller"
     );
     // Its own victim defers while an external lease keeps it busy.
@@ -818,7 +840,11 @@ fn eviction_defers_a_busy_subsystem_controller_and_retires_it_idle() {
         RetirementResult::Busy
     );
     assert!(
-        pool.state.lock().unwrap().entries.contains_key(&target.nqn),
+        pool.state
+            .lock()
+            .unwrap()
+            .entries
+            .contains_key(&(target.nqn.clone(), target.path)),
         "a busy controller stays cached"
     );
     drop(held);
@@ -827,7 +853,12 @@ fn eviction_defers_a_busy_subsystem_controller_and_retires_it_idle() {
         RetirementResult::Completed
     );
     assert!(
-        !pool.state.lock().unwrap().entries.contains_key(&target.nqn),
+        !pool
+            .state
+            .lock()
+            .unwrap()
+            .entries
+            .contains_key(&(target.nqn.clone(), target.path)),
         "an idle controller of the victim subsystem is retired"
     );
     pool.shutdown(deadline).unwrap();
@@ -841,7 +872,7 @@ fn delete_runs_without_the_pool_lock_and_failure_keeps_an_unusable_entry() {
     let pool = LiveControllerPool::new(registry, 2, 1).unwrap();
     let target = ready_idle(&pool, dir.path(), "nqn.2026-01.test:one");
     let deadline = Instant::now() + PROGRESS_CAP;
-    let key = target.nqn.clone();
+    let key = (target.nqn.clone(), target.path);
 
     let mut state = pool.state.lock().unwrap();
     let controller = LiveControllerPool::begin_close(&mut state, &key).unwrap();
@@ -895,7 +926,7 @@ fn callers_for_a_closing_target_wait_for_the_delete_to_end() {
         LiveConnectionRegistry::open(&dir.path().join("registry"), RegistryMode::Retire).unwrap();
     let pool = LiveControllerPool::new(registry, 2, 1).unwrap();
     let target = ready_idle(&pool, dir.path(), "nqn.2026-01.test:two");
-    let key = target.nqn.clone();
+    let key = (target.nqn.clone(), target.path);
     let deleted = AtomicBool::new(false);
     let mut state = pool.state.lock().unwrap();
     let controller = LiveControllerPool::begin_close(&mut state, &key).unwrap();
@@ -944,7 +975,7 @@ fn eviction_removes_a_lost_entry_whose_delete_does_not_confirm() {
     let pool = LiveControllerPool::new(registry, 2, 1).unwrap();
     let target = ready_idle(&pool, dir.path(), "nqn.2026-01.test:lost");
     let lease = pool
-        .cached_lease(&target.nqn)
+        .cached_lease(&target.nqn, 0)
         .expect("the fixture entry is cached");
     assert!(lease.controller_lost(), "the fixture controller is gone");
     // The teardown cannot remove its durable intent, so `disconnect` fails.
@@ -994,7 +1025,7 @@ fn eviction_leaves_a_live_controller_cached() {
     pool.evict_lost(&target.nqn, deadline)
         .expect("a live controller is left alone");
     assert!(
-        pool.cached_lease(&target.nqn).is_some(),
+        pool.cached_lease(&target.nqn, 0).is_some(),
         "a live replacement stays cached"
     );
     drop(lease);
@@ -1036,7 +1067,7 @@ fn acquire_types_a_first_connect_loss_as_lost() {
         "the loss keeps the resumable class: {error}"
     );
     assert!(
-        pool.cached_lease(&target.nqn).is_none(),
+        pool.cached_lease(&target.nqn, 0).is_none(),
         "the failed entry is released"
     );
     let path = dir.path().join("wal");
@@ -1072,7 +1103,7 @@ fn a_lost_cached_lease_is_evicted_and_the_next_acquire_reconnects() {
     let pool = LiveControllerPool::new(registry, 2, 1).unwrap();
     let target = ready_idle(&pool, dir.path(), "nqn.2026-01.test:replay");
     let lost = pool
-        .cached_lease(&target.nqn)
+        .cached_lease(&target.nqn, 0)
         .expect("the fixture entry is cached");
     lost.force_controller_lost(true);
     assert!(
@@ -1087,7 +1118,7 @@ fn a_lost_cached_lease_is_evicted_and_the_next_acquire_reconnects() {
     pool.evict_lost(&target.nqn, deadline)
         .expect("a verifiably lost lease is retired");
     assert!(
-        pool.cached_lease(&target.nqn).is_none(),
+        pool.cached_lease(&target.nqn, 0).is_none(),
         "the retry must connect instead of reusing the lost lease"
     );
     // The first reconnect verifies a controller the kernel stopped, exactly as
@@ -1111,7 +1142,7 @@ fn a_lost_cached_lease_is_evicted_and_the_next_acquire_reconnects() {
         "the reconnect loss keeps its typed cause: {error}"
     );
     assert!(
-        pool.cached_lease(&target.nqn).is_none(),
+        pool.cached_lease(&target.nqn, 0).is_none(),
         "a lost reconnect releases its entry"
     );
     let (fresh, how, _) = pool
@@ -1179,7 +1210,11 @@ fn a_fresh_acquisition_clears_a_quarantined_entry_but_adopt_fails_stop() {
     );
     assert!(
         matches!(
-            pool.state.lock().unwrap().entries.get(&target.nqn),
+            pool.state
+                .lock()
+                .unwrap()
+                .entries
+                .get(&(target.nqn.clone(), target.path)),
             Some(Entry::Quarantined {
                 cause: QuarantineCause::Completed,
                 ..
@@ -1305,13 +1340,17 @@ fn definitive_connect_rejection_resolves_absent_and_retry_succeeds() {
     );
     assert!(
         !registry
-            .has_intent(&target.nqn, HOST)
+            .has_intent(&target.nqn, HOST, target.path)
             .expect("read registry intents"),
         "an absent controller resolves the durable intent"
     );
     assert!(
         !matches!(
-            pool.state.lock().unwrap().entries.get(&target.nqn),
+            pool.state
+                .lock()
+                .unwrap()
+                .entries
+                .get(&(target.nqn.clone(), target.path)),
             Some(Entry::Quarantined { .. })
         ),
         "the pool clears the entry instead of quarantining it"
@@ -1390,13 +1429,17 @@ fn ambiguous_connect_rejection_stays_quarantined() {
     );
     assert!(
         registry
-            .has_intent(&target.nqn, HOST)
+            .has_intent(&target.nqn, HOST, target.path)
             .expect("read registry intents"),
         "a matching controller keeps the durable intent"
     );
     assert!(
         matches!(
-            pool.state.lock().unwrap().entries.get(&target.nqn),
+            pool.state
+                .lock()
+                .unwrap()
+                .entries
+                .get(&(target.nqn.clone(), target.path)),
             Some(Entry::Quarantined {
                 cause: QuarantineCause::Completed,
                 ..
@@ -1478,7 +1521,11 @@ fn a_fresh_acquisition_does_not_clear_a_worker_uncertain_quarantine() {
         .expect("the connect worker must have spawned before the deadline check expired");
     assert!(
         matches!(
-            pool.state.lock().unwrap().entries.get(&target.nqn),
+            pool.state
+                .lock()
+                .unwrap()
+                .entries
+                .get(&(target.nqn.clone(), target.path)),
             Some(Entry::Quarantined {
                 cause: QuarantineCause::WorkerUncertain,
                 ..
@@ -1535,7 +1582,7 @@ fn evict_lease_retires_the_failed_lease_even_when_it_reads_live_again() {
     let pool = LiveControllerPool::new(registry, 2, 1).unwrap();
     let target = ready_idle(&pool, dir.path(), "nqn.2026-01.test:failed-lease");
     let failed = pool
-        .cached_lease(&target.nqn)
+        .cached_lease(&target.nqn, 0)
         .expect("the fixture entry is cached");
     // The read reported the controller lost; the veto scenario is that its
     // liveness probe reads live again before the retry.
@@ -1553,7 +1600,7 @@ fn evict_lease_retires_the_failed_lease_even_when_it_reads_live_again() {
     pool.evict_lease(&failed, deadline)
         .expect("the exact failed lease is retired without a liveness veto");
     assert!(
-        pool.cached_lease(&target.nqn).is_none(),
+        pool.cached_lease(&target.nqn, 0).is_none(),
         "the failed lease is no longer cached"
     );
     // A Fresh retry reaches the connect path instead of reusing the lease.
@@ -1598,11 +1645,11 @@ fn shutdown_each_parallelizes_with_independent_deadlines_and_bounded_workers() {
     let registry =
         LiveConnectionRegistry::open(&dir.path().join("registry"), RegistryMode::Retire).unwrap();
     let pool = LiveControllerPool::new(registry, 12, 1).unwrap();
-    let keys: Vec<String> = (0..10)
-        .map(|index| format!("nqn.2026-01.test:parallel-{index}"))
+    let keys: Vec<PoolKey> = (0..10)
+        .map(|index| (format!("nqn.2026-01.test:parallel-{index}"), 0))
         .collect();
     for key in &keys {
-        let _ = ready_idle(&pool, dir.path(), key);
+        let _ = ready_idle(&pool, dir.path(), &key.0);
     }
     let per_controller = Duration::from_secs(1);
     let slow_key = keys[0].clone();
@@ -1610,9 +1657,9 @@ fn shutdown_each_parallelizes_with_independent_deadlines_and_bounded_workers() {
     {
         let mut state = pool.state.lock().unwrap();
         for key in &keys {
-            let hook_key = key.clone();
+            let hook_key = key.0.clone();
             let hook_probe = Arc::clone(&probe);
-            let slow = hook_key == slow_key;
+            let slow = hook_key == slow_key.0;
             let hook: Arc<dyn Fn(Instant) -> io::Result<()> + Send + Sync> =
                 Arc::new(move |deadline| {
                     let entered = Instant::now();
@@ -1749,6 +1796,7 @@ fn shutdown_settles_udev_once_for_batch_and_restores_entries_on_settle_failure()
             },
             pin: Arc::new(()),
             instance: 0,
+            path: 0,
             resolver: controller.resolver(),
             namespaces: Mutex::new(HashMap::new()),
             local_fixture: false,
@@ -1761,13 +1809,14 @@ fn shutdown_settles_udev_once_for_batch_and_restores_entries_on_settle_failure()
             host_nqn: "nqn.2026-01.test:host".into(),
             host_id: [2; 16],
             access: LiveNamespaceAccess::ReadWrite,
+            path: target.path,
             serving: false,
             file: None,
         };
         identity.target.nsid = 0;
         identity.target.uuid = [0; 16];
         pool.state.lock().unwrap().entries.insert(
-            target.nqn.clone(),
+            (target.nqn.clone(), target.path),
             Entry::Ready {
                 identity,
                 lease,
@@ -1791,7 +1840,7 @@ fn shutdown_settles_udev_once_for_batch_and_restores_entries_on_settle_failure()
         for target in &targets {
             assert!(
                 matches!(
-                    state.entries.get(&target.nqn),
+                    state.entries.get(&(target.nqn.clone(), target.path)),
                     Some(Entry::Ready { usable: false, .. })
                 ),
                 "a failed settle retains {} unusable for retry",
@@ -1804,4 +1853,161 @@ fn shutdown_settles_udev_once_for_batch_and_restores_entries_on_settle_failure()
     pool.shutdown(Instant::now() + PROGRESS_CAP)
         .expect("the retry after the queue is clear deletes the controllers");
     assert!(pool.state.lock().unwrap().entries.is_empty());
+}
+
+fn cache_two_archive_paths(
+    pool: &LiveControllerPool,
+    dir: &std::path::Path,
+    nqn: &str,
+) -> (LiveConnectTarget, LiveConnectTarget) {
+    let target0 = fixture_target(nqn, 1, [1; 16], 4096);
+    let mut target1 = target0.clone();
+    target1.path = 1;
+    let path0 = dir.join("archive-0");
+    let path1 = dir.join("archive-1");
+    std::fs::File::create(&path0)
+        .unwrap()
+        .set_len(4096)
+        .unwrap();
+    std::fs::File::create(&path1)
+        .unwrap()
+        .set_len(4096)
+        .unwrap();
+    pool.cache_local_shared_namespace(&target0, "nqn.2026-01.test:host", [2; 16], &path0)
+        .unwrap();
+    pool.cache_local_shared_namespace(&target1, "nqn.2026-01.test:host", [2; 16], &path1)
+        .unwrap();
+    (target0, target1)
+}
+
+#[test]
+fn pool_keys_archive_paths_separately() {
+    let dir = tempdir::TempDir::new("live-pool-paths").unwrap();
+    let registry =
+        LiveConnectionRegistry::open(&dir.path().join("registry"), RegistryMode::Retire).unwrap();
+    let pool = LiveControllerPool::new(registry, 4, 2).unwrap();
+    let (target0, _target1) =
+        cache_two_archive_paths(&pool, dir.path(), "nqn.2026-01.test:archive");
+    assert_eq!(
+        pool.state.lock().unwrap().entries.len(),
+        2,
+        "one pool entry per archive path"
+    );
+    assert!(pool.cached_lease(&target0.nqn, 0).is_some());
+    assert!(pool.cached_lease(&target0.nqn, 1).is_some());
+    assert_eq!(
+        pool.cached_leases(&target0.nqn).len(),
+        2,
+        "the per-NQN lease list returns every path"
+    );
+    pool.shutdown(Instant::now() + PROGRESS_CAP).unwrap();
+}
+
+#[test]
+fn any_path_loss_evicts_all_archive_paths() {
+    let dir = tempdir::TempDir::new("live-pool-path-loss").unwrap();
+    let registry =
+        LiveConnectionRegistry::open(&dir.path().join("registry"), RegistryMode::Retire).unwrap();
+    let pool = LiveControllerPool::new(registry, 4, 2).unwrap();
+    let (target0, _target1) =
+        cache_two_archive_paths(&pool, dir.path(), "nqn.2026-01.test:archive");
+    let lease0 = pool.cached_lease(&target0.nqn, 0).unwrap();
+    lease0.force_controller_lost(true);
+    pool.evict_lost(&target0.nqn, Instant::now() + PROGRESS_CAP)
+        .unwrap();
+    assert!(
+        pool.cached_lease(&target0.nqn, 0).is_none(),
+        "the lost path is evicted"
+    );
+    assert!(
+        pool.cached_lease(&target0.nqn, 1).is_none(),
+        "every path of the NQN is evicted on any path loss"
+    );
+}
+
+#[test]
+fn archive_retirement_evicts_all_paths() {
+    let dir = tempdir::TempDir::new("live-pool-path-retire").unwrap();
+    let registry =
+        LiveConnectionRegistry::open(&dir.path().join("registry"), RegistryMode::Retire).unwrap();
+    let pool = LiveControllerPool::new(registry, 4, 2).unwrap();
+    let (target0, _target1) =
+        cache_two_archive_paths(&pool, dir.path(), "nqn.2026-01.test:archive");
+    let leases = pool.cached_leases(&target0.nqn);
+    assert_eq!(leases.len(), 2);
+    let deadline = Instant::now() + PROGRESS_CAP;
+    for lease in leases {
+        pool.evict_lease(&lease, deadline).unwrap();
+    }
+    assert!(
+        pool.cached_leases(&target0.nqn).is_empty(),
+        "retirement evicts every path before the shard is deleted"
+    );
+}
+
+#[test]
+fn resource_budget_counts_each_archive_path() {
+    let dir = tempdir::TempDir::new("live-pool-path-budget").unwrap();
+    let registry =
+        LiveConnectionRegistry::open(&dir.path().join("registry"), RegistryMode::Retire).unwrap();
+    let pool = LiveControllerPool::with_resource_budget(
+        registry,
+        4,
+        2,
+        Some(ControllerResourceBudget {
+            max_mr: 640,
+            max_qp: 5,
+        }),
+    )
+    .unwrap();
+    let target0 = fixture_target("nqn.2026-01.test:archive", 1, [1; 16], 4096);
+    let mut target1 = target0.clone();
+    target1.path = 1;
+    let path0 = dir.path().join("archive-0");
+    let path1 = dir.path().join("archive-1");
+    std::fs::File::create(&path0)
+        .unwrap()
+        .set_len(4096)
+        .unwrap();
+    std::fs::File::create(&path1)
+        .unwrap()
+        .set_len(4096)
+        .unwrap();
+    pool.register_local_target(&target0, LiveNamespaceAccess::ReadOnly, path0)
+        .unwrap();
+    pool.register_local_target(&target1, LiveNamespaceAccess::ReadOnly, path1)
+        .unwrap();
+    let deadline = Instant::now() + PROGRESS_CAP;
+    let (lease0, _, _) = pool
+        .acquire_shared(
+            &target0,
+            "nqn.2026-01.test:host",
+            [2; 16],
+            LiveNamespaceAccess::ReadOnly,
+            ControllerAdoption::Adopt {
+                owner_incarnation: None,
+            },
+            deadline,
+        )
+        .unwrap();
+    drop(lease0);
+    let error = match pool.acquire_shared(
+        &target1,
+        "nqn.2026-01.test:host",
+        [2; 16],
+        LiveNamespaceAccess::ReadOnly,
+        ControllerAdoption::Adopt {
+            owner_incarnation: None,
+        },
+        deadline,
+    ) {
+        Ok(_) => panic!("a second archive path must not exceed the budget"),
+        Err(error) => error,
+    };
+    assert_eq!(
+        error.kind(),
+        io::ErrorKind::OutOfMemory,
+        "the budget counts each archive path: {error}"
+    );
+    pool.shutdown(deadline).unwrap();
 }

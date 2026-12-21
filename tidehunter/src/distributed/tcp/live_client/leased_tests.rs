@@ -163,6 +163,7 @@ impl Fixture {
         client
             .configure_live_nvme(
                 &LiveClientConfig {
+                    archive_paths: None,
                     lease_ahead: true,
                     polled_writes: false,
                     host_nqn: "nqn.2026-01.test:leased".into(),

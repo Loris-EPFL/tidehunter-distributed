@@ -1278,7 +1278,7 @@ fn data_break_evicts_the_cached_controller_before_the_reopen() {
         .nqn
         .clone();
     let cached = pool
-        .cached_lease(&nqn)
+        .cached_lease(&nqn, 0)
         .expect("the first queue cached its controller");
     // A local-file lease has no kernel controller to probe: the test reports
     // the deletion the kernel would report.
@@ -1299,7 +1299,7 @@ fn data_break_evicts_the_cached_controller_before_the_reopen() {
         .drain_leased_flights(&mut released, None)
         .expect("the EIO submission is resumed");
     let reopened = pool
-        .cached_lease(&nqn)
+        .cached_lease(&nqn, 0)
         .expect("the resume cached the controller it reconnected");
     assert!(
         !Arc::ptr_eq(&cached, &reopened),
@@ -1339,7 +1339,7 @@ fn eio_resume_fails_stop_when_the_lease_lapses_mid_episode() {
         .binding
         .nqn
         .clone();
-    pool.cached_lease(&nqn)
+    pool.cached_lease(&nqn, 0)
         .expect("the first queue cached its controller")
         .force_controller_lost(true);
     let validity = Arc::new(LeaseValidity::fresh_for_test());
@@ -1385,7 +1385,7 @@ fn eio_resume_fails_stop_when_the_lease_lapses_mid_episode() {
         "the first attempt stops at the rewrite step and the retry at its probe"
     );
     assert!(
-        pool.cached_lease(&nqn).is_none(),
+        pool.cached_lease(&nqn, 0).is_none(),
         "the lost controller was evicted, and the refused resume cached nothing"
     );
 }
@@ -3425,6 +3425,7 @@ fn a_lost_acquire_resumes_the_write() {
         .expect("a fresh connection registry");
     let pool = Arc::new(LiveControllerPool::new(registry, 2, 1).expect("a controller pool"));
     let target = LiveConnectTarget {
+        path: 0,
         nqn: binding.nqn.clone(),
         uuid: binding.uuid,
         nsid: binding.nsid,
@@ -3525,6 +3526,7 @@ fn a_definitive_acquire_rejection_resumes_the_write() {
                 .expect("a fresh connection registry");
         let pool = Arc::new(LiveControllerPool::new(registry, 2, 1).expect("a controller pool"));
         let target = LiveConnectTarget {
+            path: 0,
             nqn: binding.nqn.clone(),
             uuid: binding.uuid,
             nsid: binding.nsid,

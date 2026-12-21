@@ -38,6 +38,8 @@ pub struct LiveArchiveShard {
     pub service: u16,
     pub transport: NvmeofTransport,
     pub geometry: crate::distributed::nvmeof::LiveQueueGeometry,
+    /// Number of controllers the coordinator connects to this shard.
+    pub paths: u8,
     pub allocated_namespaces: u32,
     pub live_namespaces: u32,
     pub state: ArchiveShardState,

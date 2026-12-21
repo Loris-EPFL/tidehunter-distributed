@@ -20,7 +20,8 @@ pub(super) fn note_namespace_watch_degraded(reason: &str) {
 
 /// CPUs serving each hardware queue, in numeric queue-index order.
 /// Native multipath heads have no `mq`: use the first per-path disk in sorted
-/// path-name order. Our connections normally have exactly one such path.
+/// path-name order. All archive paths share the same hctx CPU map, so the
+/// first path is representative.
 pub(crate) fn queue_cpus(namespace_device: &Path) -> io::Result<Vec<Vec<usize>>> {
     let device = std::fs::canonicalize(namespace_device)
         .map_err(|error| with_context("resolve namespace", namespace_device, error))?;

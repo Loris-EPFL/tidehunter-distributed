@@ -142,9 +142,13 @@ impl NodeInventory {
         geometry: LiveQueueGeometry,
         archive_shards: u32,
         write_geometry: LiveQueueGeometry,
+        archive_paths: u8,
     ) -> Result<LiveArchiveReady, TcpError> {
         geometry.validate().map_err(TcpError::new)?;
         write_geometry.validate().map_err(TcpError::new)?;
+        if !(1..=4).contains(&archive_paths) {
+            return Err(TcpError::new("invalid archive path count"));
+        }
         if geometry.poll_queues > 1 || write_geometry.poll_queues > 1 {
             return Err(TcpError::new(
                 "archive poll geometry exceeds configured mode",
@@ -188,6 +192,7 @@ impl NodeInventory {
                 write_geometry,
                 u64::from(expected_shards),
                 geometry,
+                u64::from(archive_paths),
                 old_attached,
                 old_geometry,
             )
@@ -260,6 +265,7 @@ impl NodeInventory {
                 service,
                 transport,
                 geometry,
+                paths: archive_paths,
                 allocated_namespaces: u32::try_from(chunk.len()).unwrap_or(u32::MAX),
                 live_namespaces: u32::try_from(chunk.len()).unwrap_or(u32::MAX),
                 state: ArchiveShardState::Active,

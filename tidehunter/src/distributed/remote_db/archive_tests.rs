@@ -96,14 +96,14 @@ fn old_data_reads_after_reopen_use_only_archive_controllers_across_generations()
     }
     let pool = db.core.reads.live_pool_for_test().expect("live pool");
     assert!(
-        pool.cached_lease(&archive_nqn).is_some(),
+        pool.cached_lease(&archive_nqn, 0).is_some(),
         "the archive shard controller is cached"
     );
     for (&(generation, file), _) in archive.entries() {
         let old_nqn =
             wal_export_name(FILES_PER_SUBSYSTEM, database, partition, generation, file).nqn;
         assert!(
-            pool.cached_lease(&old_nqn).is_none(),
+            pool.cached_lease(&old_nqn, 0).is_none(),
             "no per-generation controller {old_nqn} for generation {generation} file {file} is cached"
         );
     }
@@ -161,7 +161,7 @@ fn controller_count_stays_flat_as_generations_grow() {
             );
             let pool = db.core.reads.live_pool_for_test().expect("live pool");
             assert!(
-                pool.cached_lease(&archive_nqn).is_some(),
+                pool.cached_lease(&archive_nqn, 0).is_some(),
                 "generation {generation}: the archive shard controller is cached"
             );
             for (&(old_generation, file), _) in archive.entries() {
@@ -174,7 +174,7 @@ fn controller_count_stays_flat_as_generations_grow() {
                 )
                 .nqn;
                 assert!(
-                    pool.cached_lease(&old_nqn).is_none(),
+                    pool.cached_lease(&old_nqn, 0).is_none(),
                     "generation {generation}: no per-generation controller {old_nqn} for generation {old_generation} file {file} is cached"
                 );
             }
@@ -226,7 +226,7 @@ fn zombie_write_to_an_archived_file_fails() {
     );
     let pool = db.core.reads.live_pool_for_test().expect("live pool");
     let lease = pool
-        .cached_lease(&archive_nqn)
+        .cached_lease(&archive_nqn, 0)
         .expect("the archive shard controller is cached");
     let deadline = Instant::now() + Duration::from_secs(1);
     assert!(
@@ -333,7 +333,7 @@ fn crash_with_archive_controllers_attached_retires_them_before_reconnect() {
     let old_archive_nqn = archive_shard_nqn(database, partition, epoch, 0);
     let pool = db.core.reads.live_pool_for_test().expect("live pool");
     assert!(
-        pool.cached_lease(&old_archive_nqn).is_some(),
+        pool.cached_lease(&old_archive_nqn, 0).is_some(),
         "the generation-2 archive controller is cached"
     );
     drop(pool);
@@ -352,11 +352,11 @@ fn crash_with_archive_controllers_attached_retires_them_before_reconnect() {
     let new_archive_nqn = archive_shard_nqn(database, partition, epoch, 0);
     let pool = db.core.reads.live_pool_for_test().expect("live pool");
     assert!(
-        pool.cached_lease(&old_archive_nqn).is_none(),
+        pool.cached_lease(&old_archive_nqn, 0).is_none(),
         "the previous-epoch archive controller is gone"
     );
     assert!(
-        pool.cached_lease(&new_archive_nqn).is_some(),
+        pool.cached_lease(&new_archive_nqn, 0).is_some(),
         "the new archive controller is connected within the budget"
     );
     db.shutdown().expect("shutdown");
@@ -451,11 +451,11 @@ fn crash_with_current_and_archive_controllers_attached_retires_old_current() {
     let old_archive_nqn = archive_shard_nqn(database, partition, epoch, 0);
     let pool = db.core.reads.live_pool_for_test().expect("live pool");
     assert!(
-        pool.cached_lease(&old_current_nqn).is_some(),
+        pool.cached_lease(&old_current_nqn, 0).is_some(),
         "the generation-2 current controller is cached"
     );
     assert!(
-        pool.cached_lease(&old_archive_nqn).is_some(),
+        pool.cached_lease(&old_archive_nqn, 0).is_some(),
         "the generation-2 archive controller is cached"
     );
     drop(pool);
@@ -473,19 +473,19 @@ fn crash_with_current_and_archive_controllers_attached_retires_old_current() {
     let new_archive_nqn = archive_shard_nqn(database, partition, epoch, 0);
     let pool = db.core.reads.live_pool_for_test().expect("live pool");
     assert!(
-        pool.cached_lease(&old_current_nqn).is_none(),
+        pool.cached_lease(&old_current_nqn, 0).is_none(),
         "the previous-generation current controller is gone"
     );
     assert!(
-        pool.cached_lease(&old_archive_nqn).is_none(),
+        pool.cached_lease(&old_archive_nqn, 0).is_none(),
         "the previous-epoch archive controller is gone"
     );
     assert!(
-        pool.cached_lease(&new_current_nqn).is_some(),
+        pool.cached_lease(&new_current_nqn, 0).is_some(),
         "the new current controller is connected within the budget"
     );
     assert!(
-        pool.cached_lease(&new_archive_nqn).is_some(),
+        pool.cached_lease(&new_archive_nqn, 0).is_some(),
         "the new archive controller is connected within the budget"
     );
     db.shutdown().expect("shutdown");

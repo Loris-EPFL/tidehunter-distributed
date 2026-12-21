@@ -15,12 +15,16 @@ use crate::distributed::nvmeof::live_storage::FILES_PER_SUBSYSTEM;
 use crate::distributed::tcp::live_client::{DEFAULT_ARCHIVE_QUEUE_SIZE, LiveClientConfig};
 use crate::distributed::tcp::live_wire::FencePrepareReport;
 
+/// Maximum archive controllers one owner may hold across all archive shards.
+pub(crate) const MAX_ARCHIVE_CONTROLLERS_PER_OWNER: u32 = 4;
+
 /// Per-owner archive open plan sent to `OpenLiveArchive`.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) struct ArchiveOpenPlan {
     pub geometry: LiveQueueGeometry,
     pub archive_shards: u32,
     pub write_geometry: LiveQueueGeometry,
+    pub archive_paths: u8,
 }
 
 /// The archive read geometry for `read_geometry` and the optional archive
@@ -36,12 +40,14 @@ pub(crate) fn archive_geometry(
     archive_io_queues: Option<u32>,
     archive_queue_size: Option<u32>,
     configured_cap: Option<u32>,
+    paths: u8,
 ) -> LiveQueueGeometry {
     let base_io = archive_io_queues.unwrap_or(read_geometry.io_queues);
     let io_queues = configured_cap.map_or(base_io, |cap| cap.min(base_io));
+    let default_queue_size = (DEFAULT_ARCHIVE_QUEUE_SIZE / u32::from(paths)).max(2);
     LiveQueueGeometry {
         io_queues,
-        queue_size: archive_queue_size.unwrap_or(DEFAULT_ARCHIVE_QUEUE_SIZE),
+        queue_size: archive_queue_size.unwrap_or(default_queue_size),
         poll_queues: read_geometry.poll_queues,
     }
 }
@@ -142,11 +148,13 @@ pub(crate) fn plan_archive_open(
     budget: Option<ControllerResourceBudget>,
 ) -> Result<Vec<ArchiveOpenPlan>, ControllerBudgetExhausted> {
     let write_geometry = config.queue_geometry;
+    let archive_paths = config.archive_paths();
     let base_geometry = archive_geometry(
         write_geometry,
         config.archive_io_queues,
         config.archive_queue_size,
         config.archive_read_io_cap,
+        archive_paths,
     );
     let mut shard_counts = Vec::with_capacity(reports.len());
     for report in reports {
@@ -172,6 +180,7 @@ pub(crate) fn plan_archive_open(
                 geometry: base_geometry,
                 archive_shards,
                 write_geometry,
+                archive_paths,
             })
             .collect());
     };
@@ -186,6 +195,7 @@ pub(crate) fn plan_archive_open(
             &shard_counts,
             write_geometry,
             geometry,
+            archive_paths,
             budget,
         ) {
             Ok(plans) => {
@@ -213,6 +223,7 @@ fn plan_archive_open_with_geometry(
     shard_counts: &[u32],
     write_geometry: LiveQueueGeometry,
     archive_geometry: LiveQueueGeometry,
+    archive_paths: u8,
     budget: ControllerResourceBudget,
 ) -> Result<Vec<ArchiveOpenPlan>, ControllerBudgetExhausted> {
     let (write_mr, write_qp) = controller_resources(write_geometry);
@@ -233,18 +244,21 @@ fn plan_archive_open_with_geometry(
     for (report, &archive_shards) in reports.iter().zip(shard_counts) {
         let current = u64::from(report.current_controllers);
         let old = u64::from(report.old_attached_controllers);
+        let archive_controllers =
+            u64::from(archive_shards).saturating_mul(u64::from(archive_paths));
         used_mr = used_mr
             .saturating_add(current.saturating_add(1).saturating_mul(write_mr))
-            .saturating_add(u64::from(archive_shards).saturating_mul(archive_mr))
+            .saturating_add(archive_controllers.saturating_mul(archive_mr))
             .saturating_add(old.saturating_mul(old_mr));
         used_qp = used_qp
             .saturating_add(current.saturating_add(1).saturating_mul(write_qp))
-            .saturating_add(u64::from(archive_shards).saturating_mul(archive_qp))
+            .saturating_add(archive_controllers.saturating_mul(archive_qp))
             .saturating_add(old.saturating_mul(old_qp));
         plans.push(ArchiveOpenPlan {
             geometry: archive_geometry,
             archive_shards,
             write_geometry,
+            archive_paths,
         });
     }
     if used_mr > budget.max_mr || used_qp > budget.max_qp {

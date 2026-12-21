@@ -259,6 +259,7 @@ fn archive_geometry_knobs_reach_the_engine_configuration() {
     document["live_nvme"]["archive_io_queues"] = serde_json::json!(8);
     document["live_nvme"]["archive_queue_size"] = serde_json::json!(32);
     document["live_nvme"]["archive_read_io_cap"] = serde_json::json!(4);
+    document["live_nvme"]["archive_paths"] = serde_json::json!(2);
     let value = fixture_options(serde_json::json!({
         "external_remote_config": document,
     }));
@@ -269,4 +270,5 @@ fn archive_geometry_knobs_reach_the_engine_configuration() {
     assert_eq!(remote.live_nvme.archive_io_queues, Some(8));
     assert_eq!(remote.live_nvme.archive_queue_size, Some(32));
     assert_eq!(remote.live_nvme.archive_read_io_cap, Some(4));
+    assert_eq!(remote.live_nvme.archive_paths, Some(2));
 }

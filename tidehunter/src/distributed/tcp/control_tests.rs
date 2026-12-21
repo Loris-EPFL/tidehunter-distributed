@@ -3250,6 +3250,7 @@ fn open_live_archive_is_single_barrier_and_disables_old_subsystems() {
     let Response::LiveArchiveReady(ready) = live_fencing::extent_exchange(
         &node,
         Request::OpenLiveArchive {
+            archive_paths: 1,
             epoch: 2,
             geometry,
             archive_shards: 1,
@@ -3328,6 +3329,7 @@ fn consecutive_archive_opens_replace_previous_archive() {
         let Response::LiveArchiveReady(ready) = live_fencing::extent_exchange(
             &node,
             Request::OpenLiveArchive {
+                archive_paths: 1,
                 epoch,
                 geometry,
                 archive_shards: 1,
@@ -3473,6 +3475,7 @@ fn seal_stages_next_archive_shard_unpublished_and_open_reuses_it() {
     let Response::LiveArchiveReady(ready) = live_fencing::extent_exchange(
         &node,
         Request::OpenLiveArchive {
+            archive_paths: 1,
             epoch: 2,
             geometry,
             archive_shards: 1,
@@ -3522,6 +3525,7 @@ fn staged_archive_epoch_mismatch_falls_back_to_full_build() {
     let Response::LiveArchiveReady(ready) = live_fencing::extent_exchange(
         &node,
         Request::OpenLiveArchive {
+            archive_paths: 1,
             epoch: 3,
             geometry,
             archive_shards: 1,
@@ -3595,6 +3599,7 @@ fn staged_archive_set_mismatch_falls_back_to_full_build() {
     let Response::LiveArchiveReady(ready) = live_fencing::extent_exchange(
         &node,
         Request::OpenLiveArchive {
+            archive_paths: 1,
             epoch: 2,
             geometry,
             archive_shards: 1,
@@ -3649,6 +3654,7 @@ fn staging_failure_does_not_quarantine_the_owner() {
     let Response::LiveArchiveReady(ready) = live_fencing::extent_exchange(
         &node,
         Request::OpenLiveArchive {
+            archive_paths: 1,
             epoch: 2,
             geometry,
             archive_shards: 1,
@@ -3773,6 +3779,7 @@ fn back_to_back_archive_open_does_not_wait_for_earlier_teardown() {
     let Response::LiveArchiveReady(_) = live_fencing::extent_exchange(
         &node,
         Request::OpenLiveArchive {
+            archive_paths: 1,
             epoch: 2,
             geometry,
             archive_shards: 1,
@@ -3803,6 +3810,7 @@ fn back_to_back_archive_open_does_not_wait_for_earlier_teardown() {
     let Response::LiveArchiveReady(ready) = live_fencing::extent_exchange(
         &node,
         Request::OpenLiveArchive {
+            archive_paths: 1,
             epoch: 3,
             geometry,
             archive_shards: 1,
@@ -3857,6 +3865,7 @@ fn open_archive_waits_for_stager_and_keeps_current_shard_published() {
         let response = live_fencing::extent_exchange(
             &open_node,
             Request::OpenLiveArchive {
+                archive_paths: 1,
                 epoch: 2,
                 geometry,
                 archive_shards: 1,
@@ -3930,6 +3939,7 @@ fn same_epoch_archive_open_retries_after_partial_sweep_failure() {
     let Response::LiveArchiveReady(twin_ready) = live_fencing::extent_exchange(
         &twin,
         Request::OpenLiveArchive {
+            archive_paths: 1,
             epoch: 2,
             geometry,
             archive_shards: 1,
@@ -3967,6 +3977,7 @@ fn same_epoch_archive_open_retries_after_partial_sweep_failure() {
                 geometry,
                 archive_shards: 1,
                 write_geometry: geometry,
+                archive_paths: 1,
             },
         )
         .to_string()
@@ -3977,6 +3988,7 @@ fn same_epoch_archive_open_retries_after_partial_sweep_failure() {
     let Response::LiveArchiveReady(ready) = live_fencing::extent_exchange(
         &node,
         Request::OpenLiveArchive {
+            archive_paths: 1,
             epoch: 2,
             geometry,
             archive_shards: 1,
@@ -4072,6 +4084,7 @@ fn fence_prepare_report_carries_archive_and_budget_fields() {
     let Response::LiveArchiveReady(ready) = live_fencing::extent_exchange(
         &node,
         Request::OpenLiveArchive {
+            archive_paths: 1,
             epoch: 2,
             geometry,
             archive_shards: 1,
@@ -4182,6 +4195,7 @@ fn archive_open_refuses_budget_exhaustion_before_configfs() {
     let error = archive_exchange_error(
         &node,
         Request::OpenLiveArchive {
+            archive_paths: 1,
             epoch: 2,
             geometry,
             archive_shards: 1,
@@ -4273,6 +4287,7 @@ fn zombie_controller_cannot_write_after_fence_and_archive() {
     let Response::LiveArchiveReady(ready) = live_fencing::extent_exchange(
         &node,
         Request::OpenLiveArchive {
+            archive_paths: 1,
             epoch: 2,
             geometry,
             archive_shards: 1,
@@ -4316,6 +4331,7 @@ fn archive_open_refuses_a_marked_truncated_sealed_file() {
     let error = archive_exchange_error(
         &node,
         Request::OpenLiveArchive {
+            archive_paths: 1,
             epoch: 2,
             geometry,
             archive_shards: 1,
@@ -4368,6 +4384,7 @@ fn archive_open_crash_cuts_recover_and_retry_returns_same_snapshot() {
         let Response::LiveArchiveReady(first) = live_fencing::extent_exchange(
             &node,
             Request::OpenLiveArchive {
+                archive_paths: 1,
                 epoch: 2,
                 geometry,
                 archive_shards: 1,
@@ -4379,6 +4396,7 @@ fn archive_open_crash_cuts_recover_and_retry_returns_same_snapshot() {
         let Response::LiveArchiveReady(second) = live_fencing::extent_exchange(
             &node,
             Request::OpenLiveArchive {
+                archive_paths: 1,
                 epoch: 2,
                 geometry,
                 archive_shards: 1,
@@ -4442,6 +4460,7 @@ fn archive_open_crash_cuts_recover_and_retry_returns_same_snapshot() {
         let error = archive_exchange_error(
             &node,
             Request::OpenLiveArchive {
+                archive_paths: 1,
                 epoch: 2,
                 geometry,
                 archive_shards: 1,
@@ -4483,6 +4502,7 @@ fn archive_open_crash_cuts_recover_and_retry_returns_same_snapshot() {
                     geometry,
                     archive_shards: 1,
                     write_geometry: geometry,
+                    archive_paths: 1,
                 },
                 4096,
                 &completed,
@@ -4531,6 +4551,7 @@ fn archive_open_builds_multiple_shards_for_more_than_1024_files() {
     let Response::LiveArchiveReady(ready) = live_fencing::extent_exchange(
         &node,
         Request::OpenLiveArchive {
+            archive_paths: 1,
             epoch: 2,
             geometry,
             archive_shards: 2,
@@ -4589,6 +4610,7 @@ fn archive_retirement_installs_root_revokes_namespace_and_deletes_empty_shard() 
     let Response::LiveArchiveReady(ready) = live_fencing::extent_exchange(
         &node,
         Request::OpenLiveArchive {
+            archive_paths: 1,
             epoch: 2,
             geometry,
             archive_shards: 1,
@@ -4760,6 +4782,7 @@ fn archive_retirement_carryover_survives_coordinator_restart() {
     let Response::LiveArchiveReady(ready) = live_fencing::extent_exchange(
         &node,
         Request::OpenLiveArchive {
+            archive_paths: 1,
             epoch: 2,
             geometry,
             archive_shards: 1,
@@ -4814,6 +4837,7 @@ fn archive_retirement_carryover_survives_coordinator_restart() {
     let Response::LiveArchiveReady(ready) = live_fencing::extent_exchange(
         &node,
         Request::OpenLiveArchive {
+            archive_paths: 1,
             epoch: 3,
             geometry,
             archive_shards: 1,
@@ -4903,6 +4927,7 @@ fn archive_retirement_owner_restart_completes_cleanup() {
     let Response::LiveArchiveReady(ready) = live_fencing::extent_exchange(
         &node,
         Request::OpenLiveArchive {
+            archive_paths: 1,
             epoch: 2,
             geometry,
             archive_shards: 1,
@@ -4967,6 +4992,7 @@ fn archive_retirement_owner_restart_completes_cleanup() {
     let Response::LiveArchiveReady(ready) = live_fencing::extent_exchange(
         &reopened,
         Request::OpenLiveArchive {
+            archive_paths: 1,
             epoch: 3,
             geometry,
             archive_shards: 1,
@@ -5039,6 +5065,7 @@ fn archive_retirement_fixture(
     let Response::LiveArchiveReady(ready) = live_fencing::extent_exchange(
         &node,
         Request::OpenLiveArchive {
+            archive_paths: 1,
             epoch: 2,
             geometry,
             archive_shards: 1,
@@ -5158,6 +5185,7 @@ fn archive_retirement_crash_after_root_install_cleans_up_on_restart() {
     let Response::LiveArchiveReady(ready) = live_fencing::extent_exchange(
         &reopened,
         Request::OpenLiveArchive {
+            archive_paths: 1,
             epoch: 3,
             geometry,
             archive_shards,
@@ -5428,6 +5456,7 @@ fn archive_retirement_tears_down_multiple_shards() {
     let Response::LiveArchiveReady(ready) = live_fencing::extent_exchange(
         &node,
         Request::OpenLiveArchive {
+            archive_paths: 1,
             epoch: 2,
             geometry,
             archive_shards: 2,
@@ -5561,6 +5590,7 @@ fn archive_retirement_ack_deduplicates_identities() {
     let Response::LiveArchiveReady(ready) = live_fencing::extent_exchange(
         &node,
         Request::OpenLiveArchive {
+            archive_paths: 1,
             epoch: 2,
             geometry,
             archive_shards: 1,
@@ -5718,6 +5748,7 @@ fn archive_retirement_post_restart_stale_requests_return_not_found() {
     let Response::LiveArchiveReady(ready) = live_fencing::extent_exchange(
         &node,
         Request::OpenLiveArchive {
+            archive_paths: 1,
             epoch: 2,
             geometry,
             archive_shards: 1,
@@ -5778,6 +5809,7 @@ fn archive_retirement_post_restart_stale_requests_return_not_found() {
     let Response::LiveArchiveReady(ready) = live_fencing::extent_exchange(
         &reopened,
         Request::OpenLiveArchive {
+            archive_paths: 1,
             epoch: 3,
             geometry,
             archive_shards: 1,

@@ -284,9 +284,11 @@ fn open_archive(client: &mut Client, authority: u64) {
             config.archive_io_queues,
             config.archive_queue_size,
             config.archive_read_io_cap,
+            config.archive_paths(),
         ),
         archive_shards: 1,
         write_geometry: config.queue_geometry,
+        archive_paths: config.archive_paths(),
     };
     client.set_archive_plan(plan);
     client.open_live_archive(authority).expect("archive open");
@@ -762,6 +764,7 @@ fn replay_page_reconnects_after_one_lost_controller() {
         0,
     );
     let target = LiveConnectTarget {
+        path: 0,
         nqn: archive_shard_nqn(config.inventory.database, PARTITION_RECONNECT, 2, 0),
         uuid: archive_name.uuid,
         nsid: archive_name.nsid,
@@ -775,6 +778,7 @@ fn replay_page_reconnects_after_one_lost_controller() {
             source.live_config.archive_io_queues,
             source.live_config.archive_queue_size,
             source.live_config.archive_read_io_cap,
+            source.live_config.archive_paths(),
         ),
     };
     let mut client = source.client();
@@ -840,6 +844,7 @@ fn replay_retry_retires_the_failed_lease_that_reads_live_again() {
         archive_export_name(config.inventory.database, PARTITION_EVICT, 2, 0, 0, 1, 0);
     let archive_nqn = archive_shard_nqn(config.inventory.database, PARTITION_EVICT, 2, 0);
     let page_target = LiveConnectTarget {
+        path: 0,
         nqn: archive_nqn.clone(),
         uuid: archive_name.uuid,
         nsid: archive_name.nsid,
@@ -853,6 +858,7 @@ fn replay_retry_retires_the_failed_lease_that_reads_live_again() {
             source.live_config.archive_io_queues,
             source.live_config.archive_queue_size,
             source.live_config.archive_read_io_cap,
+            source.live_config.archive_paths(),
         ),
     };
     let mut client = source.client();
@@ -879,7 +885,7 @@ fn replay_retry_retires_the_failed_lease_that_reads_live_again() {
         .unwrap();
     let seed = source
         .pool
-        .cached_lease(&archive_nqn)
+        .cached_lease(&archive_nqn, 0)
         .expect("the seed lease is cached");
     seed.force_controller_lost(true);
     // The read failed; before the retry, the liveness probe reads live again.
@@ -894,7 +900,7 @@ fn replay_retry_retires_the_failed_lease_that_reads_live_again() {
     assert_eq!(page.batches.len(), 3, "the page keeps every batch");
     let fresh = source
         .pool
-        .cached_lease(&archive_nqn)
+        .cached_lease(&archive_nqn, 0)
         .expect("the retry caches its fresh lease");
     assert!(
         !Arc::ptr_eq(&fresh, &seed),

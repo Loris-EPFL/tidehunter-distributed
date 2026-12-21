@@ -271,6 +271,7 @@ fn registry_excludes_duplicate_intents_and_holds_lock() {
     let intent = Intent {
         owner_incarnation: None,
         target: LiveConnectTarget {
+            path: 0,
             nqn: "nqn.2026-01.test:wal".into(),
             uuid: [1; 16],
             nsid: 1,
@@ -283,17 +284,18 @@ fn registry_excludes_duplicate_intents_and_holds_lock() {
         },
         host_nqn: "nqn.2026-01.test:host".into(),
         host_id: [2; 16],
+        path: 0,
     };
     std::fs::write(path.join("interrupted.tmp"), b"{\"target\":").unwrap();
     assert!(
         !registry
-            .has_intent(&intent.target.nqn, &intent.host_nqn)
+            .has_intent(&intent.target.nqn, &intent.host_nqn, intent.target.path)
             .unwrap()
     );
     let journal = registry.reserve(&intent).unwrap();
     assert!(
         registry
-            .has_intent(&intent.target.nqn, &intent.host_nqn)
+            .has_intent(&intent.target.nqn, &intent.host_nqn, intent.target.path)
             .unwrap()
     );
     assert!(registry.reserve(&intent).is_err());
@@ -303,7 +305,7 @@ fn registry_excludes_duplicate_intents_and_holds_lock() {
     registry.remove_intent(&journal).unwrap();
     assert!(
         !registry
-            .has_intent(&intent.target.nqn, &intent.host_nqn)
+            .has_intent(&intent.target.nqn, &intent.host_nqn, intent.target.path)
             .unwrap()
     );
     drop(registry);
@@ -349,7 +351,7 @@ fn expired_deadline_after_reserve_returns_deadline_without_spawning_worker() {
     );
     assert!(
         !registry
-            .has_intent(&target.nqn, ADOPT_HOST)
+            .has_intent(&target.nqn, ADOPT_HOST, target.path)
             .expect("read registry intents"),
         "the expired connect must roll back its durable intent"
     );
@@ -1525,6 +1527,7 @@ fn real_commissioning_disconnect_repeats_without_failed_block_io() {
     let registry = LiveConnectionRegistry::open(&target.registry, RegistryMode::Retire).unwrap();
     let nqn = target.subsystem.clone();
     let connect = LiveConnectTarget {
+        path: 0,
         nqn: nqn.clone(),
         uuid: [0x11; 16],
         nsid: 1,
@@ -1583,6 +1586,234 @@ fn real_commissioning_disconnect_repeats_without_failed_block_io() {
             .unwrap_or_else(|error| panic!("iteration {iteration} disconnect: {error}"));
     }
     assert_no_failed_namespace_io(&marker);
+}
+
+#[cfg(target_os = "linux")]
+fn find_subsystem_iopolicy(nqn: &str) -> PathBuf {
+    for entry in std::fs::read_dir("/sys/class/nvme-subsystem").unwrap() {
+        let path = entry.unwrap().path();
+        let subsysnqn = std::fs::read_to_string(path.join("subsysnqn")).unwrap_or_default();
+        if subsysnqn.trim() == nqn {
+            return path.join("iopolicy");
+        }
+    }
+    panic!("no subsystem for {nqn}");
+}
+
+#[cfg(target_os = "linux")]
+fn find_multipath_head(nqn: &str) -> PathBuf {
+    for entry in std::fs::read_dir("/sys/block").unwrap() {
+        let path = entry.unwrap().path();
+        let name = path.file_name().unwrap().to_string_lossy();
+        if !name.starts_with("nvme") {
+            continue;
+        }
+        let subsysnqn = std::fs::read_to_string(path.join("device/subsysnqn")).unwrap_or_default();
+        if subsysnqn.trim() == nqn && path.join("multipath").exists() {
+            return path;
+        }
+    }
+    panic!("no multipath head for {nqn}");
+}
+
+#[cfg(target_os = "linux")]
+fn path_disks(nqn: &str) -> Vec<PathBuf> {
+    let mut disks = Vec::new();
+    for entry in std::fs::read_dir("/sys/block").unwrap() {
+        let path = entry.unwrap().path();
+        let name = path.file_name().unwrap().to_string_lossy().into_owned();
+        if !name.starts_with("nvme") || !name.contains('c') {
+            continue;
+        }
+        let subsysnqn = std::fs::read_to_string(path.join("device/subsysnqn")).unwrap_or_default();
+        if subsysnqn.trim() == nqn {
+            disks.push(path);
+        }
+    }
+    disks.sort();
+    disks
+}
+
+#[cfg(target_os = "linux")]
+fn read_ios(disk: &Path) -> u64 {
+    let stat = std::fs::read_to_string(disk.join("stat")).unwrap();
+    stat.split_whitespace()
+        .next()
+        .unwrap()
+        .parse::<u64>()
+        .unwrap()
+}
+
+#[cfg(target_os = "linux")]
+fn submit_thirteen_reads(head: &Path) {
+    use io_uring::{IoUring, opcode, types};
+    use std::os::fd::AsRawFd;
+    use std::os::unix::fs::OpenOptionsExt;
+
+    struct Aligned {
+        ptr: *mut u8,
+        layout: std::alloc::Layout,
+    }
+    impl Aligned {
+        fn new(size: usize, align: usize) -> Self {
+            let layout = std::alloc::Layout::from_size_align(size, align).unwrap();
+            // SAFETY: the layout has nonzero size and a power-of-two alignment.
+            let ptr = unsafe { std::alloc::alloc(layout) };
+            assert!(!ptr.is_null(), "aligned allocation failed");
+            Self { ptr, layout }
+        }
+    }
+    impl Drop for Aligned {
+        fn drop(&mut self) {
+            // SAFETY: the pointer and layout are the ones allocated above.
+            unsafe { std::alloc::dealloc(self.ptr, self.layout) };
+        }
+    }
+
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECT)
+        .open(head)
+        .unwrap();
+    let fd = file.as_raw_fd();
+    let mut buffers: Vec<Aligned> = (0..13).map(|_| Aligned::new(4096, 4096)).collect();
+    let mut ring = IoUring::new(16).unwrap();
+    {
+        let mut sq = ring.submission();
+        for (index, buffer) in buffers.iter_mut().enumerate() {
+            let read = opcode::Read::new(types::Fd(fd), buffer.ptr, 4096)
+                .offset((index * 8192) as u64)
+                .build()
+                .user_data(index as u64);
+            // SAFETY: the SQE references a live aligned buffer and the open fd.
+            unsafe {
+                sq.push(&read).unwrap();
+            }
+        }
+    }
+    ring.submit_and_wait(13).unwrap();
+    let mut completed = 0;
+    while completed < 13 {
+        let cqe = ring.completion().next().unwrap();
+        assert_eq!(cqe.result(), 4096, "read {completed} result");
+        completed += 1;
+    }
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+#[ignore = "needs root and nvmet-tcp"]
+fn real_archive_two_paths_split_reads_across_controllers() {
+    use crate::distributed::nvmeof::live_namespace::LiveNamespaceAccess;
+    use crate::distributed::nvmeof::live_pool::LiveControllerPool;
+
+    let target = LoopbackTarget::create();
+    let host_id = [0x22; 16];
+    let geometry = LiveQueueGeometry {
+        io_queues: 4,
+        queue_size: 64,
+        poll_queues: 0,
+    };
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let probe_target = LiveConnectTarget {
+        path: 0,
+        nqn: target.subsystem.clone(),
+        uuid: [0x11; 16],
+        nsid: 1,
+        bytes: 128 << 20,
+        block_size: 4096,
+        address: "127.0.0.1".into(),
+        service: 4421,
+        transport: NvmeofTransport::Tcp,
+        geometry,
+    };
+    // Probe the namespace geometry the target actually exports, then remove
+    // the probe controller before the pool connects both paths.
+    let probe_registry =
+        LiveConnectionRegistry::open(&target.registry, RegistryMode::Retire).unwrap();
+    let mut probe = probe_registry
+        .connect_controller(&probe_target, &target.host_nqn, host_id, None, deadline)
+        .unwrap();
+    let binding = probe
+        .resolver()
+        .resolve_namespace(1, [0x11; 16], LiveNamespaceAccess::ReadShared, deadline)
+        .unwrap();
+    let block_size = binding.block_size;
+    let bytes = binding.bytes;
+    probe.disconnect(deadline).unwrap();
+    drop(probe);
+    drop(probe_registry);
+    let registry = LiveConnectionRegistry::open(&target.registry, RegistryMode::Adopt).unwrap();
+    let pool = LiveControllerPool::new(registry, 4, 2).unwrap();
+    let mut target0 = probe_target;
+    target0.block_size = block_size;
+    target0.bytes = bytes;
+    let mut target1 = target0.clone();
+    target1.path = 1;
+    let adoption = ControllerAdoption::Adopt {
+        owner_incarnation: None,
+    };
+    let (lease0, _, _) = pool
+        .acquire_shared(
+            &target0,
+            &target.host_nqn,
+            host_id,
+            LiveNamespaceAccess::ReadShared,
+            adoption,
+            deadline,
+        )
+        .unwrap();
+    lease0.set_subsystem_iopolicy("round-robin").unwrap();
+    let (lease1, _, _) = pool
+        .acquire_shared(
+            &target1,
+            &target.host_nqn,
+            host_id,
+            LiveNamespaceAccess::ReadShared,
+            adoption,
+            deadline,
+        )
+        .unwrap();
+    let iopolicy = find_subsystem_iopolicy(&target.subsystem);
+    assert_eq!(
+        std::fs::read_to_string(&iopolicy).unwrap().trim(),
+        "round-robin",
+        "the subsystem iopolicy is round-robin"
+    );
+    let head = find_multipath_head(&target.subsystem);
+    let head_dev = PathBuf::from("/dev").join(head.file_name().unwrap());
+    let paths = loop {
+        let paths = path_disks(&target.subsystem);
+        if paths.len() == 2 {
+            break paths;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "two path disks did not appear: {paths:?}"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    let before: Vec<u64> = paths.iter().map(|path| read_ios(path)).collect();
+    submit_thirteen_reads(&head_dev);
+    let after: Vec<u64> = paths.iter().map(|path| read_ios(path)).collect();
+    let deltas: Vec<u64> = before
+        .iter()
+        .zip(&after)
+        .map(|(before, after)| after - before)
+        .collect();
+    eprintln!("archive path read I/O deltas: {deltas:?}");
+    assert_eq!(
+        deltas.iter().sum::<u64>(),
+        13,
+        "13 reads on the head: {deltas:?}"
+    );
+    assert!(
+        deltas.iter().all(|&delta| delta > 0),
+        "both paths serve reads: {deltas:?}"
+    );
+    drop(lease0);
+    drop(lease1);
+    pool.shutdown(deadline).unwrap();
 }
 
 #[test]
@@ -1674,6 +1905,7 @@ fn controller_evidence_is_the_geometry_the_check_observed_and_is_recorded_once()
     let registry =
         LiveConnectionRegistry::open(&temp.path().join("registry"), RegistryMode::Retire).unwrap();
     let target = LiveConnectTarget {
+        path: 0,
         nqn: "nqn.2026-01.test:wal".into(),
         uuid: [1; 16],
         nsid: 1,
@@ -1806,6 +2038,7 @@ const ADOPT_HOST_ID: [u8; 16] = [2; 16];
 
 fn adoption_target(nqn: &str, nsid: u32) -> LiveConnectTarget {
     LiveConnectTarget {
+        path: 0,
         nqn: nqn.into(),
         uuid: [1; 16],
         nsid,
@@ -1877,6 +2110,7 @@ fn adoption_intent(target: &LiveConnectTarget) -> Intent {
         host_nqn: ADOPT_HOST.into(),
         host_id: ADOPT_HOST_ID,
         owner_incarnation: None,
+        path: target.path,
     }
 }
 
@@ -2017,7 +2251,9 @@ fn kept_adopt_intents_count_against_the_pool_budget_before_a_fresh_connect() {
     );
     assert_eq!(error.kind(), io::ErrorKind::OutOfMemory);
     assert!(
-        !registry.has_intent(&fresh.nqn, ADOPT_HOST).unwrap(),
+        !registry
+            .has_intent(&fresh.nqn, ADOPT_HOST, fresh.path)
+            .unwrap(),
         "the bound refuses before publishing a fresh intent"
     );
     let remover = remove_controller_when_deleted(controller_dir.clone());
@@ -2321,6 +2557,50 @@ fn adopt_reuses_the_live_controller_and_keeps_its_intent() {
         !intent_path.exists(),
         "disconnect removes the adopted intent"
     );
+}
+
+#[test]
+fn path_one_connect_does_not_wait_for_a_namespace_disk() {
+    let temp = tempdir::TempDir::new("adopt-path-one").unwrap();
+    let (registry, root) = adoption_registry(temp.path());
+    let target0 = adoption_target("nqn.2026-01.test:wal", 1);
+    let mut target1 = target0.clone();
+    target1.path = 1;
+    let controller_dir = fixture_controller(
+        &root,
+        3,
+        &target1,
+        ADOPT_HOST,
+        ADOPT_HOST_ID,
+        "live",
+        target1.geometry,
+    );
+    let intent_path = registry.seed_intent(&adoption_intent(&target1)).unwrap();
+    registry.reconcile().unwrap();
+    let deadline = Instant::now() + PROGRESS_CAP;
+    let (mut controller, binding) = registry
+        .connect(
+            &target1,
+            ADOPT_HOST,
+            ADOPT_HOST_ID,
+            LiveNamespaceAccess::ReadShared,
+            ControllerAdoption::Adopt {
+                owner_incarnation: None,
+            },
+            deadline,
+        )
+        .expect("path 1 adopts without resolving a namespace disk");
+    assert_eq!(binding.nqn, target1.nqn);
+    assert_eq!(binding.nsid, target1.nsid);
+    assert!(
+        binding.namespace_path.as_os_str().is_empty(),
+        "path 1 shares the head namespace opened through path 0"
+    );
+    let remover = remove_controller_when_deleted(controller_dir.clone());
+    controller.disconnect(deadline).unwrap();
+    remover.join().unwrap();
+    assert!(!controller_dir.exists());
+    assert!(!intent_path.exists());
 }
 
 /// A recovery read must not reuse the controller a killed coordinator left on
@@ -2801,6 +3081,179 @@ fn two_matching_controllers_adopt_the_lowest_and_retire_the_other() {
 }
 
 #[test]
+fn connect_options_request_duplicate_connect_for_paths_above_zero() {
+    let mut target = adoption_target("nqn.2026-01.test:wal", 1);
+    let path0 = connect_options(&target, ADOPT_HOST, ADOPT_HOST_ID, KEEP_ALIVE_TMO_SECS);
+    assert!(
+        !path0.contains("duplicate_connect"),
+        "path 0 keeps today's connect options: {path0}"
+    );
+    target.path = 1;
+    let path1 = connect_options(&target, ADOPT_HOST, ADOPT_HOST_ID, KEEP_ALIVE_TMO_SECS);
+    assert!(
+        path1.contains(",duplicate_connect"),
+        "path 1 requests a duplicate controller: {path1}"
+    );
+    target.path = 3;
+    let path3 = connect_options(&target, ADOPT_HOST, ADOPT_HOST_ID, KEEP_ALIVE_TMO_SECS);
+    assert!(
+        path3.contains(",duplicate_connect"),
+        "path 3 requests a duplicate controller: {path3}"
+    );
+}
+
+#[test]
+fn reserve_allows_distinct_paths_and_rejects_a_duplicate_path() {
+    let temp = tempdir::TempDir::new("reserve-paths").unwrap();
+    let (registry, _root) = adoption_registry(temp.path());
+    let mut target = adoption_target("nqn.2026-01.test:wal", 1);
+    let path0 = registry.reserve(&adoption_intent(&target)).unwrap();
+    target.path = 1;
+    let path1 = registry.reserve(&adoption_intent(&target)).unwrap();
+    assert!(
+        path0.exists() && path1.exists(),
+        "two paths reserve two intents"
+    );
+    let error = registry
+        .reserve(&adoption_intent(&target))
+        .expect_err("a duplicate path must be rejected");
+    assert_eq!(error.kind(), io::ErrorKind::AlreadyExists);
+    assert!(registry.has_intent(&target.nqn, ADOPT_HOST, 0).unwrap());
+    assert!(registry.has_intent(&target.nqn, ADOPT_HOST, 1).unwrap());
+    assert!(!registry.has_intent(&target.nqn, ADOPT_HOST, 2).unwrap());
+}
+
+#[test]
+fn reconcile_adopts_p_paths_and_retires_extras() {
+    let temp = tempdir::TempDir::new("adopt-paths").unwrap();
+    let (registry, root) = adoption_registry(temp.path());
+    let target0 = adoption_target("nqn.2026-01.test:wal", 1);
+    let mut target1 = target0.clone();
+    target1.path = 1;
+    let low = fixture_controller(
+        &root,
+        2,
+        &target0,
+        ADOPT_HOST,
+        ADOPT_HOST_ID,
+        "live",
+        target0.geometry,
+    );
+    let mid = fixture_controller(
+        &root,
+        5,
+        &target0,
+        ADOPT_HOST,
+        ADOPT_HOST_ID,
+        "live",
+        target0.geometry,
+    );
+    let high = fixture_controller(
+        &root,
+        8,
+        &target0,
+        ADOPT_HOST,
+        ADOPT_HOST_ID,
+        "live",
+        target0.geometry,
+    );
+    let intent0 = registry.reserve(&adoption_intent(&target0)).unwrap();
+    let intent1 = registry.reserve(&adoption_intent(&target1)).unwrap();
+    let remover = remove_controller_when_deleted(high.clone());
+    registry.reconcile().unwrap();
+    remover.join().unwrap();
+    assert!(
+        low.exists() && mid.exists(),
+        "two paths keep two controllers"
+    );
+    assert!(!high.exists(), "the extra controller is retired");
+    assert!(intent0.exists() && intent1.exists());
+    let deadline = Instant::now() + PROGRESS_CAP;
+    let mut first = registry
+        .try_adopt_controller(&target0, ADOPT_HOST, ADOPT_HOST_ID, deadline)
+        .unwrap()
+        .expect("path 0 adopts one controller");
+    let mut second = registry
+        .try_adopt_controller(&target1, ADOPT_HOST, ADOPT_HOST_ID, deadline)
+        .unwrap()
+        .expect("path 1 adopts the other controller");
+    assert_eq!(first.instance(), 2, "path 0 adopts the lowest instance");
+    assert_eq!(second.instance(), 5, "path 1 adopts the remaining instance");
+    let remover_low = remove_controller_when_deleted(low.clone());
+    let remover_mid = remove_controller_when_deleted(mid.clone());
+    first.disconnect(deadline).unwrap();
+    second.disconnect(deadline).unwrap();
+    remover_low.join().unwrap();
+    remover_mid.join().unwrap();
+    assert!(!low.exists() && !mid.exists());
+}
+
+#[test]
+fn crash_recovery_adopts_or_retires_orphan_path_controllers() {
+    let temp = tempdir::TempDir::new("adopt-orphan-paths").unwrap();
+    let (registry, root) = adoption_registry(temp.path());
+    let target0 = adoption_target("nqn.2026-01.test:wal", 1);
+    let mut target1 = target0.clone();
+    target1.path = 1;
+    let low = fixture_controller(
+        &root,
+        2,
+        &target0,
+        ADOPT_HOST,
+        ADOPT_HOST_ID,
+        "live",
+        target0.geometry,
+    );
+    let mid = fixture_controller(
+        &root,
+        5,
+        &target0,
+        ADOPT_HOST,
+        ADOPT_HOST_ID,
+        "live",
+        target0.geometry,
+    );
+    let orphan = fixture_controller(
+        &root,
+        8,
+        &target0,
+        ADOPT_HOST,
+        ADOPT_HOST_ID,
+        "live",
+        target0.geometry,
+    );
+    let intent0 = registry.seed_intent(&adoption_intent(&target0)).unwrap();
+    let intent1 = registry.seed_intent(&adoption_intent(&target1)).unwrap();
+    let remover = remove_controller_when_deleted(orphan.clone());
+    registry.reconcile().unwrap();
+    remover.join().unwrap();
+    assert!(
+        low.exists() && mid.exists(),
+        "two intents keep two controllers"
+    );
+    assert!(!orphan.exists(), "the orphan path controller is retired");
+    assert!(intent0.exists() && intent1.exists());
+    let deadline = Instant::now() + PROGRESS_CAP;
+    let mut first = registry
+        .try_adopt_controller(&target0, ADOPT_HOST, ADOPT_HOST_ID, deadline)
+        .unwrap()
+        .expect("path 0 adopts a controller");
+    let mut second = registry
+        .try_adopt_controller(&target1, ADOPT_HOST, ADOPT_HOST_ID, deadline)
+        .unwrap()
+        .expect("path 1 adopts a controller");
+    assert_eq!(first.instance(), 2);
+    assert_eq!(second.instance(), 5);
+    let remover_low = remove_controller_when_deleted(low.clone());
+    let remover_mid = remove_controller_when_deleted(mid.clone());
+    first.disconnect(deadline).unwrap();
+    second.disconnect(deadline).unwrap();
+    remover_low.join().unwrap();
+    remover_mid.join().unwrap();
+    assert!(!low.exists() && !mid.exists());
+}
+
+#[test]
 fn non_live_controller_is_retired_and_its_intent_removed() {
     let temp = tempdir::TempDir::new("adopt-non-live").unwrap();
     let (registry, root) = adoption_registry(temp.path());
@@ -2945,6 +3398,47 @@ fn already_connected_outcome_retries_only_when_no_controller_remains() {
             .already_connected_outcome(&target, ADOPT_HOST, ADOPT_HOST_ID, deadline)
             .unwrap()
             .is_none()
+    );
+}
+
+#[test]
+fn single_path_stale_controller_still_fail_stops_on_ealready() {
+    let temp = tempdir::TempDir::new("adopt-ealready-p1").unwrap();
+    let (registry, root) = adoption_registry(temp.path());
+    let target = adoption_target("nqn.2026-01.test:wal", 1);
+    let stale = fixture_controller(
+        &root,
+        1,
+        &target,
+        ADOPT_HOST,
+        ADOPT_HOST_ID,
+        "live",
+        target.geometry,
+    );
+    registry.fail_next_connect_ealready();
+    let deadline = Instant::now() + PROGRESS_CAP;
+    let error = match registry.connect(
+        &target,
+        ADOPT_HOST,
+        ADOPT_HOST_ID,
+        LiveNamespaceAccess::ReadShared,
+        ControllerAdoption::Adopt {
+            owner_incarnation: None,
+        },
+        deadline,
+    ) {
+        Ok(_) => panic!("a stale live controller must fail stop at P=1"),
+        Err(error) => error,
+    };
+    assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+    assert!(
+        error.to_string().contains("unowned NVMe controller"),
+        "the fail-stop names the unowned identity: {error}"
+    );
+    assert!(stale.exists(), "the stale controller is not adopted");
+    assert!(
+        !registry.has_intent(&target.nqn, ADOPT_HOST, 0).unwrap(),
+        "the failed connect removes its path intent"
     );
 }
 
@@ -3128,6 +3622,7 @@ fn resolver_verify_types_a_vanished_or_replaced_controller_as_lost() {
     let controller = controllers.join("nvme7");
     std::fs::create_dir_all(&controller).unwrap();
     let target = LiveConnectTarget {
+        path: 0,
         nqn: "nqn.2026-01.test:sub".into(),
         uuid: [1; 16],
         nsid: 1,
@@ -3213,6 +3708,7 @@ fn resolver_waits_for_a_connecting_controller_and_keeps_identity_fatal() {
     let controller = controllers.join("nvme7");
     std::fs::create_dir_all(&controller).unwrap();
     let target = LiveConnectTarget {
+        path: 0,
         nqn: "nqn.2026-01.test:sub".into(),
         uuid: [1; 16],
         nsid: 1,
@@ -3534,6 +4030,7 @@ fn namespace_resolver_fixture(
     let block_root = temp.path().join("block");
     std::fs::create_dir_all(&block_root).unwrap();
     let target = LiveConnectTarget {
+        path: 0,
         nqn: "nqn.2026-01.test:sub".into(),
         uuid: [1; 16],
         nsid: 1,
@@ -3891,6 +4388,7 @@ fn live_controller_without_expected_namespace_times_out_before_connect_deadline(
     let block_root = temp.path().join("block");
     std::fs::create_dir_all(&block_root).unwrap();
     let target = LiveConnectTarget {
+        path: 0,
         nqn: "nqn.2026-01.test:sub".into(),
         uuid: [1; 16],
         nsid: 1,
@@ -3954,6 +4452,7 @@ fn live_controller_without_expected_namespace_short_deadline_stays_timeout() {
     let block_root = temp.path().join("block");
     std::fs::create_dir_all(&block_root).unwrap();
     let target = LiveConnectTarget {
+        path: 0,
         nqn: "nqn.2026-01.test:sub".into(),
         uuid: [1; 16],
         nsid: 1,

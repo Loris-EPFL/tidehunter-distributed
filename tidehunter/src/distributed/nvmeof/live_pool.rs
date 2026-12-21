@@ -132,6 +132,8 @@ struct Identity {
     host_nqn: String,
     host_id: [u8; 16],
     access: LiveNamespaceAccess,
+    /// Archive controller path index; part of the pool key.
+    path: u32,
     /// Whether this controller serves the current serving generation's full
     /// geometry. Non-serving (sealed/read-only) generations are evictable
     /// first when the RDMA MR/QP budget is tight.
@@ -146,6 +148,7 @@ impl PartialEq for Identity {
             && self.host_nqn == other.host_nqn
             && self.host_id == other.host_id
             && self.access == other.access
+            && self.path == other.path
     }
 }
 impl Eq for Identity {}
@@ -162,6 +165,8 @@ pub struct LiveControllerLease {
     binding: LiveNamespaceBinding,
     pin: Arc<()>,
     instance: u32,
+    /// Archive controller path index this lease belongs to.
+    path: u32,
     resolver: Arc<LiveNamespaceResolver>,
     // Cold-path lock only: first file open is serialized and bounded by the
     // connect deadline. In-flight reads hold an Arc and never take this lock.
@@ -186,6 +191,11 @@ impl LiveControllerLease {
     /// Instance returned by the successful kernel fabrics creation.
     pub fn controller_instance(&self) -> u32 {
         self.instance
+    }
+    /// Write the subsystem's multipath `iopolicy` through this controller's
+    /// sysfs `subsystem` link.
+    pub(crate) fn set_subsystem_iopolicy(&self, policy: &str) -> io::Result<()> {
+        self.resolver.set_subsystem_iopolicy(policy)
     }
     /// Queue geometry and sysfs identity the connect-time check recorded;
     /// `None` for a local-file fixture.
@@ -271,10 +281,11 @@ impl LiveControllerLease {
                 Some(self.binding.namespace_path.clone())
             } else {
                 self.local_targets.as_ref().and_then(|targets| {
-                    targets
-                        .lock()
-                        .ok()
-                        .and_then(|targets| targets.get(&(self.binding.nqn.clone(), nsid)).cloned())
+                    targets.lock().ok().and_then(|targets| {
+                        targets
+                            .get(&(self.binding.nqn.clone(), nsid, self.path))
+                            .cloned()
+                    })
                 })
             };
             let Some(path) = path else {
@@ -322,13 +333,14 @@ pub struct LivePoolTimings {
     /// Deletion of an idle controller evicted to make room.
     pub disconnect: Option<Duration>,
 }
-/// One controller per subsystem NQN: a permanent export shares its subsystem
-/// NQN across up to 1024 files, and the kernel groups every controller of a
-/// subsystem under one `nvme-subsysN`. Namespaces resolve through that lease.
-type PoolKey = String;
-/// Fixture-only export path by subsystem NQN and namespace.
+/// One controller per `(subsystem NQN, archive path)`: a permanent export
+/// shares its subsystem NQN across up to 1024 files, and the kernel groups
+/// every controller of a subsystem under one `nvme-subsysN`. Namespaces
+/// resolve through that lease.
+type PoolKey = (String, u32);
+/// Fixture-only export path by subsystem NQN, namespace and archive path.
 #[cfg(any(test, feature = "test-utils"))]
-type LocalTargetKey = (String, u32);
+type LocalTargetKey = (String, u32, u32);
 
 fn idle(lease: &Arc<LiveControllerLease>) -> bool {
     // A setup caller holds an external lease while resolving a namespace.
@@ -491,7 +503,7 @@ impl LiveControllerPool {
                 .state
                 .lock()
                 .map_err(|_| invalid("controller pool poisoned"))?;
-            match state.entries.get(&target.nqn) {
+            match state.entries.get(&(target.nqn.clone(), target.path)) {
                 Some(Entry::Ready { lease, .. }) => Some(lease.clone()),
                 _ => None,
             }
@@ -516,6 +528,7 @@ impl LiveControllerPool {
             },
             pin: Arc::new(()),
             instance: 0,
+            path: target.path,
             resolver: controller.resolver(),
             namespaces: Mutex::new(HashMap::new()),
             local_fixture: true,
@@ -529,6 +542,7 @@ impl LiveControllerPool {
             host_nqn: host_nqn.to_owned(),
             host_id,
             access: LiveNamespaceAccess::ReadWrite,
+            path: target.path,
             serving: true,
             file: None,
         };
@@ -539,7 +553,7 @@ impl LiveControllerPool {
             .map_err(|_| invalid("controller pool poisoned"))?
             .entries
             .insert(
-                target.nqn.clone(),
+                (target.nqn.clone(), target.path),
                 Entry::Ready {
                     identity,
                     lease,
@@ -564,7 +578,7 @@ impl LiveControllerPool {
             .lock()
             .map_err(|_| invalid("controller pool poisoned"))?
             .entries
-            .get(&target.nqn)
+            .get(&(target.nqn.clone(), target.path))
         {
             Some(Entry::Ready { lease, .. }) => lease.clone(),
             _ => return Err(invalid("fixture controller absent")),
@@ -781,68 +795,80 @@ impl LiveControllerPool {
     /// durable intent stays in the registry and the next connect reconciles it,
     /// so a slow teardown never quarantines the subsystem.
     pub(crate) fn evict_lost(&self, nqn: &str, deadline: Instant) -> io::Result<()> {
-        let key = nqn.to_owned();
-        let lease = {
+        // Every path of the subsystem is evicted when any path is lost: the
+        // archive grant holds all paths and has no per-path partial state.
+        let leases: Vec<(PoolKey, Arc<LiveControllerLease>)> = {
             let state = self
                 .state
                 .lock()
                 .map_err(|_| invalid("controller pool poisoned"))?;
-            match state.entries.get(&key) {
-                // Nothing cached: the next acquisition connects its controller.
-                None => return Ok(()),
-                // A pending connect owns its entry, a closing one is already
-                // being retired, and a quarantined outcome has no controller.
-                Some(Entry::Pending(_) | Entry::Closing { .. } | Entry::Quarantined { .. }) => {
-                    return Ok(());
-                }
-                Some(Entry::Ready { lease, .. }) => lease.clone(),
-            }
+            state
+                .entries
+                .iter()
+                .filter_map(|(key, entry)| match entry {
+                    Entry::Ready { lease, .. } if key.0 == nqn => {
+                        Some((key.clone(), lease.clone()))
+                    }
+                    _ => None,
+                })
+                .collect()
         };
-        // The probe reads sysfs, so it runs with no pool lock held.
-        if !lease.controller_lost() {
+        if leases.is_empty() {
             return Ok(());
         }
-        let controller = {
+        // The probe reads sysfs, so it runs with no pool lock held.
+        if !leases.iter().any(|(_, lease)| lease.controller_lost()) {
+            return Ok(());
+        }
+        let mut first_error = None;
+        for (key, lease) in leases {
+            let controller = {
+                let mut state = self
+                    .state
+                    .lock()
+                    .map_err(|_| invalid("controller pool poisoned"))?;
+                match state.entries.get(&key) {
+                    Some(Entry::Ready { lease: current, .. }) if Arc::ptr_eq(current, &lease) => {}
+                    // Another lane retired or replaced it between the probe and now.
+                    _ => continue,
+                }
+                Self::begin_close(&mut state, &key)?
+            };
+            let mut controller = controller;
+            let result = controller.disconnect(deadline);
+            let remaining_lost = result.is_err() && lease.controller_lost();
             let mut state = self
                 .state
                 .lock()
                 .map_err(|_| invalid("controller pool poisoned"))?;
-            match state.entries.get(&key) {
-                Some(Entry::Ready { lease: current, .. }) if Arc::ptr_eq(current, &lease) => {}
-                // Another lane retired or replaced it between the probe and now.
-                _ => return Ok(()),
+            if result.is_ok() || remaining_lost {
+                state.entries.remove(&key);
+            } else if let Some(Entry::Closing { identity, lease }) = state.entries.remove(&key) {
+                // The lease is live again, so the delete failed for another reason:
+                // keep the controller for reconciliation, unusable until then.
+                state.entries.insert(
+                    key.clone(),
+                    Entry::Ready {
+                        identity,
+                        lease,
+                        controller,
+                        usable: false,
+                        last_used: 0,
+                    },
+                );
             }
-            Self::begin_close(&mut state, &key)?
-        };
-        let mut controller = controller;
-        let result = controller.disconnect(deadline);
-        let remaining_lost = result.is_err() && lease.controller_lost();
-        let mut state = self
-            .state
-            .lock()
-            .map_err(|_| invalid("controller pool poisoned"))?;
-        if result.is_ok() || remaining_lost {
-            state.entries.remove(&key);
-        } else if let Some(Entry::Closing { identity, lease }) = state.entries.remove(&key) {
-            // The lease is live again, so the delete failed for another reason:
-            // keep the controller for reconciliation, unusable until then.
-            state.entries.insert(
-                key.clone(),
-                Entry::Ready {
-                    identity,
-                    lease,
-                    controller,
-                    usable: false,
-                    last_used: 0,
-                },
-            );
+            self.notify_changed();
+            drop(state);
+            if let Err(error) = result
+                && !remaining_lost
+                && first_error.is_none()
+            {
+                first_error = Some(error);
+            }
         }
-        self.notify_changed();
-        drop(state);
-        if result.is_ok() || remaining_lost {
-            Ok(())
-        } else {
-            result
+        match first_error {
+            Some(error) => Err(error),
+            None => Ok(()),
         }
     }
 
@@ -859,7 +885,7 @@ impl LiveControllerPool {
         failed: &Arc<LiveControllerLease>,
         deadline: Instant,
     ) -> io::Result<()> {
-        let key = failed.binding().nqn.clone();
+        let key = (failed.binding().nqn.clone(), failed.path);
         let mut state = self
             .state
             .lock()
@@ -938,27 +964,48 @@ impl LiveControllerPool {
     /// Whether the subsystem's cached controller is verifiably not live. Reads
     /// sysfs, so a caller runs it only after an acquisition failed.
     pub(crate) fn entry_lost(&self, nqn: &str) -> bool {
-        let lease = {
+        let leases: Vec<Arc<LiveControllerLease>> = {
             let Ok(state) = self.state.lock() else {
                 return false;
             };
-            match state.entries.get(nqn) {
-                Some(Entry::Ready { lease, .. }) => lease.clone(),
-                _ => return false,
-            }
+            state
+                .entries
+                .iter()
+                .filter_map(|(key, entry)| match entry {
+                    Entry::Ready { lease, .. } if key.0 == nqn => Some(lease.clone()),
+                    _ => None,
+                })
+                .collect()
         };
-        lease.controller_lost()
+        leases.iter().any(|lease| lease.controller_lost())
     }
 
     /// The lease a subsystem currently caches, if it is `Ready`. A test reads
     /// it before and after a data break to prove the resume evicted the lost
     /// controller instead of reopening on it; archive retirement reads it to
     /// disconnect an empty shard's controller before deleting the shard.
-    pub(crate) fn cached_lease(&self, nqn: &str) -> Option<Arc<LiveControllerLease>> {
-        match self.state.lock().ok()?.entries.get(nqn) {
+    pub(crate) fn cached_lease(&self, nqn: &str, path: u32) -> Option<Arc<LiveControllerLease>> {
+        match self.state.lock().ok()?.entries.get(&(nqn.to_owned(), path)) {
             Some(Entry::Ready { lease, .. }) => Some(lease.clone()),
             _ => None,
         }
+    }
+
+    /// Every cached lease of one subsystem, ordered by path.
+    pub(crate) fn cached_leases(&self, nqn: &str) -> Vec<Arc<LiveControllerLease>> {
+        let Ok(state) = self.state.lock() else {
+            return Vec::new();
+        };
+        let mut leases: Vec<(u32, Arc<LiveControllerLease>)> = state
+            .entries
+            .iter()
+            .filter_map(|(key, entry)| match entry {
+                Entry::Ready { lease, .. } if key.0 == nqn => Some((key.1, lease.clone())),
+                _ => None,
+            })
+            .collect();
+        leases.sort_unstable_by_key(|(path, _)| *path);
+        leases.into_iter().map(|(_, lease)| lease).collect()
     }
 
     #[cfg(any(test, feature = "test-utils"))]
@@ -971,7 +1018,7 @@ impl LiveControllerPool {
         self.local_targets
             .lock()
             .map_err(|_| invalid("local target map poisoned"))?
-            .insert((nqn.to_owned(), nsid), path);
+            .insert((nqn.to_owned(), nsid, 0), path);
         Ok(())
     }
 
@@ -986,7 +1033,7 @@ impl LiveControllerPool {
         self.local_targets
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .insert((target.nqn.clone(), target.nsid), path.clone());
+            .insert((target.nqn.clone(), target.nsid, target.path), path.clone());
         // A subsystem lease already serving another file resolves this member
         // through its own map, not the kernel.
         let lease = self
@@ -994,7 +1041,7 @@ impl LiveControllerPool {
             .lock()
             .map_err(|_| invalid("controller pool poisoned"))?
             .entries
-            .get(&target.nqn)
+            .get(&(target.nqn.clone(), target.path))
             .and_then(|entry| match entry {
                 Entry::Ready { lease, .. } => Some(lease.clone()),
                 _ => None,
@@ -1051,7 +1098,7 @@ impl LiveControllerPool {
             .local_targets
             .lock()
             .map_err(|_| invalid("local target map poisoned"))?
-            .get(&(target.nqn.clone(), target.nsid))
+            .get(&(target.nqn.clone(), target.nsid, target.path))
         {
             let parent = path
                 .parent()
@@ -1236,13 +1283,14 @@ impl LiveControllerPool {
             host_nqn: host_nqn.to_owned(),
             host_id,
             access: LiveNamespaceAccess::ReadWrite,
+            path: target.path,
             serving: file.is_none(),
             file: file
                 .map(|(partition, epoch, file)| (partition, epoch, file / FILES_PER_SUBSYSTEM)),
         };
         identity.target.nsid = 0;
         identity.target.uuid = [0; 16];
-        let key = identity.target.nqn.clone();
+        let key = (identity.target.nqn.clone(), identity.path);
         let mut timings = LivePoolTimings::default();
         let mut state = self
             .state
@@ -1421,6 +1469,7 @@ impl LiveControllerPool {
                     binding,
                     pin: Arc::new(()),
                     instance: controller.instance(),
+                    path: identity.path,
                     resolver: controller.resolver(),
                     namespaces: Mutex::new(HashMap::new()),
                     #[cfg(any(test, feature = "test-utils"))]
@@ -1428,7 +1477,7 @@ impl LiveControllerPool {
                         .local_targets
                         .lock()
                         .map_err(|_| invalid("local target map poisoned"))?
-                        .contains_key(&(target.nqn.clone(), target.nsid)),
+                        .contains_key(&(target.nqn.clone(), target.nsid, target.path)),
                     #[cfg(any(test, feature = "test-utils"))]
                     local_targets: Some(Arc::clone(&self.local_targets)),
                     #[cfg(test)]
@@ -1458,7 +1507,7 @@ impl LiveControllerPool {
                     // the intent currently reads absent.
                     QuarantineCause::WorkerUncertain
                 } else {
-                    match self.registry.has_intent(&target.nqn, host_nqn) {
+                    match self.registry.has_intent(&target.nqn, host_nqn, target.path) {
                         Ok(false) => {
                             drop(state);
                             // No kernel intent exists: the failed connect left
@@ -1548,7 +1597,7 @@ impl LiveControllerPool {
     pub(crate) fn entry_keys(&self) -> Vec<String> {
         self.state
             .lock()
-            .map(|state| state.entries.keys().cloned().collect())
+            .map(|state| state.entries.keys().map(|(nqn, _)| nqn.clone()).collect())
             .unwrap_or_default()
     }
 
@@ -1563,6 +1612,7 @@ impl LiveControllerPool {
             host_nqn: host_nqn.to_owned(),
             host_id,
             access: LiveNamespaceAccess::ReadWrite,
+            path: target.path,
             serving: false,
             file: None,
         };
@@ -1579,11 +1629,10 @@ impl LiveControllerPool {
         host_id: [u8; 16],
     ) {
         let identity = Self::identity_for_test(target, host_nqn, host_id);
-        self.state
-            .lock()
-            .expect("pool lock")
-            .entries
-            .insert(identity.target.nqn.clone(), Entry::Pending(identity));
+        self.state.lock().expect("pool lock").entries.insert(
+            (identity.target.nqn.clone(), identity.path),
+            Entry::Pending(identity),
+        );
     }
 
     #[cfg(test)]
@@ -1595,7 +1644,7 @@ impl LiveControllerPool {
     ) {
         let identity = Self::identity_for_test(target, host_nqn, host_id);
         self.state.lock().expect("pool lock").entries.insert(
-            identity.target.nqn.clone(),
+            (identity.target.nqn.clone(), identity.path),
             Entry::Quarantined {
                 cause: QuarantineCause::Completed,
                 identity,
@@ -1613,7 +1662,7 @@ impl LiveControllerPool {
         self.state
             .lock()
             .ok()
-            .and_then(|state| match state.entries.get(key) {
+            .and_then(|state| match state.entries.get(&(key.to_owned(), 0)) {
                 Some(Entry::Ready { lease, .. }) => Some(lease.clone()),
                 _ => None,
             })

@@ -299,6 +299,7 @@ fn lane_open_grant_sets_waiting_pins_through_ensure_pin() {
                     service: 4420,
                     transport: crate::distributed::nvmeof::NvmeofTransport::Tcp,
                     geometry: config.queue_geometry,
+                    paths: 1,
                     allocated_namespaces: 1,
                     live_namespaces: 1,
                     state: crate::distributed::tcp::live_wire::ArchiveShardState::Active,
@@ -554,6 +555,7 @@ fn startup_prefetch_preopens_both_namespaces_without_ready_slots() {
     let name0 = wal_export_name(FILES_PER_SUBSYSTEM, database, partition, 2, 0);
     let name1 = wal_export_name(FILES_PER_SUBSYSTEM, database, partition, 2, 1);
     let target0 = LiveConnectTarget {
+        path: 0,
         nqn: name0.nqn.clone(),
         uuid: name0.uuid,
         nsid: name0.nsid,
@@ -592,8 +594,9 @@ fn startup_prefetch_preopens_both_namespaces_without_ready_slots() {
         "prefetch opens namespaces but marks no slot ready without a pin"
     );
     let lease = lane.cache.grants[0]
-        .lease
-        .clone()
+        .leases
+        .first()
+        .cloned()
         .expect("the prefetched grant owns a controller lease");
     let cached = lease.namespace(
         name1.nsid,
@@ -767,6 +770,7 @@ fn startup_prefetch_k64_attaches_64_slots_across_two_lanes_with_64_resolves() {
     let database = seed_lane.client.expected.inventory.database;
     let name0 = wal_export_name(FILES_PER_SUBSYSTEM, database, partition, 2, 0);
     let target0 = LiveConnectTarget {
+        path: 0,
         nqn: name0.nqn.clone(),
         uuid: name0.uuid,
         nsid: name0.nsid,

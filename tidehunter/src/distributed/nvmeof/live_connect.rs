@@ -108,6 +108,11 @@ pub struct LiveConnectTarget {
     pub transport: NvmeofTransport,
     #[serde(default)]
     pub geometry: LiveQueueGeometry,
+    /// Archive controller path index. Path 0 keeps the default connect
+    /// options; paths above 0 request `duplicate_connect` so the kernel
+    /// creates a second controller for the same subsystem identity.
+    #[serde(default)]
+    pub path: u32,
 }
 
 /// How a connect treats a controller a durable intent records.
@@ -251,6 +256,9 @@ fn connect_options(
     );
     if geometry.poll_queues > 0 {
         options.push_str(&format!(",nr_poll_queues={}", geometry.poll_queues));
+    }
+    if target.path > 0 {
+        options.push_str(",duplicate_connect");
     }
     options
 }
@@ -706,15 +714,9 @@ impl LiveController {
         };
         if adopt {
             match registry.try_adopt_controller(target, host_nqn, host_id, deadline) {
-                Ok(Some(mut controller)) => match controller.resolve_verified(access, deadline) {
-                    Ok(binding) => return Ok((controller, binding)),
-                    Err(error) => {
-                        let cleanup = controller.disconnect_inner(Instant::now() + CLEANUP_TIMEOUT);
-                        if cleanup.is_err() {
-                            return Err(connect_error_after_cleanup(error, cleanup));
-                        }
-                    }
-                },
+                Ok(Some(controller)) => {
+                    return Self::finish_connect(controller, target, access, deadline);
+                }
                 Ok(None) => {}
                 Err(error) => return Err(error),
             }
@@ -724,14 +726,99 @@ impl LiveController {
             // have kept) before the fresh connect.
             registry.retire_identity(target, host_nqn, host_id, deadline)?;
         }
-        let mut controller = Self::connect_controller(
+        let controller = match Self::connect_controller_once(
             registry,
             target,
             host_nqn,
             host_id,
             adoption.owner_incarnation(),
             deadline,
-        )?;
+        ) {
+            Ok(controller) => controller,
+            Err(error) if already_connected(&error) => {
+                // A multi-path identity may adopt an unclaimed controller for
+                // this path. A single-path identity keeps the stale-controller
+                // fail-stop: remove this path's intent, reconcile, and retry
+                // once only when no controller remains.
+                let multi_path = adopt
+                    && (target.path > 0
+                        || registry.identity_has_other_path_intent(target, host_nqn, host_id)?);
+                if multi_path {
+                    match registry.try_adopt_controller(target, host_nqn, host_id, deadline)? {
+                        Some(controller) => {
+                            return Self::finish_connect(controller, target, access, deadline);
+                        }
+                        None => {
+                            registry.remove_intent_for_path(target, host_nqn, host_id)?;
+                            if let Some(failure) = registry
+                                .already_connected_outcome(target, host_nqn, host_id, deadline)?
+                            {
+                                return Err(failure);
+                            }
+                            Self::connect_controller_once(
+                                registry,
+                                target,
+                                host_nqn,
+                                host_id,
+                                adoption.owner_incarnation(),
+                                deadline,
+                            )?
+                        }
+                    }
+                } else {
+                    registry.remove_intent_for_path(target, host_nqn, host_id)?;
+                    if let Some(failure) =
+                        registry.already_connected_outcome(target, host_nqn, host_id, deadline)?
+                    {
+                        return Err(failure);
+                    }
+                    Self::connect_controller_once(
+                        registry,
+                        target,
+                        host_nqn,
+                        host_id,
+                        adoption.owner_incarnation(),
+                        deadline,
+                    )?
+                }
+            }
+            Err(error) => return Err(error),
+        };
+        Self::finish_connect(controller, target, access, deadline)
+    }
+
+    /// Finish a connect: path 0 resolves and verifies the head namespace;
+    /// paths above 0 share that head and only verify the controller and its
+    /// queue geometry.
+    fn finish_connect(
+        mut controller: Self,
+        target: &LiveConnectTarget,
+        access: LiveNamespaceAccess,
+        deadline: Instant,
+    ) -> io::Result<(Self, LiveNamespaceBinding)> {
+        if target.path > 0 {
+            // `connect_controller_once` and adoption already verified the
+            // queue geometry; only the controller identity is re-checked here.
+            if let Err(error) = controller.verify() {
+                return Err(connect_error_after_cleanup(
+                    error,
+                    controller.disconnect_inner(Instant::now() + CLEANUP_TIMEOUT),
+                ));
+            }
+            return Ok((
+                controller,
+                LiveNamespaceBinding {
+                    namespace_path: PathBuf::new(),
+                    transport: target.transport,
+                    nqn: target.nqn.clone(),
+                    uuid: target.uuid,
+                    nsid: target.nsid,
+                    bytes: target.bytes,
+                    block_size: target.block_size,
+                    access,
+                },
+            ));
+        }
         match controller.resolve_verified(access, deadline) {
             Ok(binding) => Ok((controller, binding)),
             Err(error) => Err(connect_error_after_cleanup(
@@ -762,6 +849,9 @@ impl LiveController {
         ) {
             Ok(controller) => Ok(controller),
             Err(error) if already_connected(&error) => {
+                // The failed attempt kept its intent. Remove this path's intent
+                // before the bounded reconcile and retry.
+                registry.remove_intent_for_path(target, host_nqn, host_id)?;
                 // One bounded reconcile, then retry once only when the kernel
                 // no longer tracks any controller for this identity.
                 if let Some(failure) =
@@ -827,6 +917,7 @@ impl LiveController {
             host_nqn: host_nqn.to_owned(),
             host_id,
             owner_incarnation,
+            path: target.path,
         };
         let intent_path = registry.reserve(&intent)?;
         // `reserve` persists the intent with blocking fsyncs and has no
@@ -843,10 +934,6 @@ impl LiveController {
             // for reconciliation, exactly as a `create` verify loss leaves it.
             return Err(controller_lost_error());
         }
-        // Kept after the worker takes its own copy: an `-EALREADY` means no
-        // controller was created and the durable intent must not block the
-        // bounded retry.
-        let intent_cleanup = intent_path.clone();
         let worker_registry = registry.clone();
         let target_copy = intent.target;
         let worker_host_nqn = intent.host_nqn;
@@ -890,7 +977,9 @@ impl LiveController {
             Ok(Ok(controller)) => controller,
             Ok(Err(error)) => {
                 if already_connected(&error) {
-                    registry.remove_intent(&intent_cleanup)?;
+                    // Keep the durable intent: the caller may adopt an
+                    // unclaimed controller for this path, or remove the intent
+                    // before its bounded retry.
                     return Err(error);
                 }
                 if fabrics_write_failed(&error) {
@@ -933,6 +1022,12 @@ impl LiveController {
                 libc::ECONNRESET,
             )));
         }
+        #[cfg(test)]
+        if registry.take_connect_ealready_for_test() {
+            return Err(fabrics_connect_error(io::Error::from_raw_os_error(
+                libc::EALREADY,
+            )));
+        }
         let mut control = OpenOptions::new()
             .read(true)
             .write(true)
@@ -963,6 +1058,7 @@ impl LiveController {
             .parse::<u32>()
             .map_err(|_| invalid("invalid fabrics controller instance"))?;
         let name = format!("nvme{instance}");
+        registry.remember_claimed_controller(&intent_path, &name);
         let controller_path = Path::new("/sys/class/nvme").join(&name);
         let directory = File::open(&controller_path).map_err(|error| {
             with_context("open owned controller sysfs", &controller_path, error)
@@ -1010,6 +1106,35 @@ impl LiveController {
     }
 }
 impl LiveNamespaceResolver {
+    /// Write the subsystem's multipath `iopolicy` through this controller's
+    /// sysfs `subsystem` link. This is a per-subsystem attribute, not a
+    /// host-wide knob.
+    pub(crate) fn set_subsystem_iopolicy(&self, policy: &str) -> io::Result<()> {
+        let controller = self.controller_root.join(&self.name);
+        let subsystem = std::fs::canonicalize(controller.join("subsystem"))
+            .map_err(|error| with_context("resolve controller subsystem", &controller, error))?;
+        let path = subsystem.join("iopolicy");
+        if path.exists() {
+            return std::fs::write(&path, policy)
+                .map_err(|error| with_context("write subsystem iopolicy", &path, error));
+        }
+        // On kernels whose controller `subsystem` link names the nvme class,
+        // resolve the nvme-subsystem device by the controller's subsystem NQN.
+        let nqn = std::fs::read_to_string(controller.join("subsysnqn"))
+            .map_err(|error| with_context("read controller subsysnqn", &controller, error))?;
+        let nqn = nqn.trim();
+        for entry in std::fs::read_dir("/sys/class/nvme-subsystem")? {
+            let candidate = entry?.path();
+            let candidate_nqn =
+                std::fs::read_to_string(candidate.join("subsysnqn")).unwrap_or_default();
+            if candidate_nqn.trim() == nqn {
+                let path = candidate.join("iopolicy");
+                return std::fs::write(&path, policy)
+                    .map_err(|error| with_context("write subsystem iopolicy", &path, error));
+            }
+        }
+        Err(invalid("no nvme subsystem for controller"))
+    }
     /// What the connect-time geometry check observed on this controller. `None`
     /// before that check, so a fixture controller never reports a geometry.
     pub(crate) fn evidence(&self) -> Option<LiveControllerEvidence> {
@@ -1505,6 +1630,10 @@ impl LiveController {
     }
     /// Counts the visible namespace disks of this controller for sizing the
     /// delete keep-alive and deadline. A vanished controller has none left.
+    #[cfg(test)]
+    pub(super) fn visible_namespace_count(&self) -> io::Result<u32> {
+        self.namespace_count_for_delete()
+    }
     fn namespace_count_for_delete(&self) -> io::Result<u32> {
         let controller = self.resolver.controller_root.join(&self.resolver.name);
         if original_removed(&controller, self.resolver.device, self.resolver.inode)? {

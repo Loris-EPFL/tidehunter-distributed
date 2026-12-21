@@ -147,6 +147,7 @@ fn per_owner_rebind_route_names_the_opened_member() {
     let config = client.live_config.clone().unwrap();
     pool.cache_local_member_for_test(
         &LiveConnectTarget {
+            path: 0,
             nqn: binding.nqn.clone(),
             uuid: binding.uuid,
             nsid: binding.nsid,

@@ -52,6 +52,7 @@ fn failed_grant_drains_error_cqe_before_releasing_flights() {
 
 pub(crate) fn configure_local_client(client: &mut Client) {
     client.live_config = Some(super::super::live_client::LiveClientConfig {
+        archive_paths: None,
         lease_ahead: true,
         polled_writes: false,
         host_nqn: "nqn.2026-01.test:inline".into(),
@@ -115,6 +116,7 @@ fn permanent_local_target(client: &Client, position: &PhysicalValueAddress) -> L
         position.offset / client.expected.wal_file_bytes,
     );
     LiveConnectTarget {
+        path: 0,
         nqn: name.nqn,
         uuid: name.uuid,
         nsid: name.nsid,
@@ -180,13 +182,13 @@ pub(crate) fn install_owner_local_leased(
     {
         return false;
     }
-    let Some(lease) = pool.cached_lease(&target.nqn) else {
+    let Some(lease) = pool.cached_lease(&target.nqn, 0) else {
         return false;
     };
     let Some(grant) = cache.grants.last_mut() else {
         return false;
     };
-    grant.lease = Some(lease);
+    grant.leases = vec![lease];
     true
 }
 
@@ -202,7 +204,7 @@ pub(crate) fn arm_inline_short_read_loss(
         return false;
     };
     let grant = &mut cache.grants[index];
-    let Some(lease) = grant.lease.clone() else {
+    let Some(lease) = grant.leases.first().cloned() else {
         return false;
     };
     grant.controller_lost = Some(true);
@@ -354,7 +356,7 @@ pub(crate) fn install_existing_local(
         lost: false,
         #[cfg(test)]
         controller_lost: None,
-        lease: None,
+        leases: Vec::new(),
     });
     cache.next_grant += 1;
 }
@@ -758,6 +760,7 @@ fn lane(slots: usize) -> Lane {
     let metrics = LiveNvmeMetrics::new();
     client.live_counters = Some(metrics.register().unwrap());
     client.live_config = Some(super::super::live_client::LiveClientConfig {
+        archive_paths: None,
         lease_ahead: true,
         polled_writes: false,
         host_nqn: "nqn.2026-01.test:host".into(),
@@ -814,7 +817,7 @@ fn lane(slots: usize) -> Lane {
             lost: false,
             #[cfg(test)]
             controller_lost: None,
-            lease: None,
+            leases: Vec::new(),
         });
     }
     cache.ring = Some(shared_ring);
@@ -959,7 +962,7 @@ fn subsystem_lane() -> Lane {
         lost: false,
         #[cfg(test)]
         controller_lost: None,
-        lease: None,
+        leases: Vec::new(),
     });
     lane.client.expected.wal_file_bytes = 8192;
     // This fixture fakes the owner's permanent export with a local pool; there
@@ -1017,7 +1020,7 @@ fn one_subsystem_grant_reuses_all_sixteen_namespaces_without_eviction() {
         lost: false,
         #[cfg(test)]
         controller_lost: None,
-        lease: None,
+        leases: Vec::new(),
     });
     for file in 0..16u64 {
         let mut position = lane.a;
@@ -1085,7 +1088,7 @@ fn twelve_live_subsystems_under_load_stay_within_capacity() {
             lost: false,
             #[cfg(test)]
             controller_lost: None,
-            lease: None,
+            leases: Vec::new(),
         });
     }
     lane.cache.ring = Some(ring);
@@ -1186,7 +1189,7 @@ fn an_old_grant_never_detaches_a_slot_of_a_recreated_ring() {
         lost: false,
         #[cfg(test)]
         controller_lost: None,
-        lease: None,
+        leases: Vec::new(),
     });
     // A grant from the dropped ring still names the old slot number; it must
     // not detach the new ring's slot when it retires.
@@ -1212,7 +1215,7 @@ fn an_old_grant_never_detaches_a_slot_of_a_recreated_ring() {
         lost: false,
         #[cfg(test)]
         controller_lost: None,
-        lease: None,
+        leases: Vec::new(),
     });
     let stale = lane
         .cache
@@ -1265,6 +1268,7 @@ fn a_ring_failure_reopens_the_same_subsystem_on_a_fresh_ring() {
     let database = lane.client.expected.inventory.database;
     let name = wal_export_name(FILES_PER_SUBSYSTEM, database, partition, 1, 0);
     let target = crate::distributed::nvmeof::live_connect::LiveConnectTarget {
+        path: 0,
         nqn: name.nqn,
         uuid: name.uuid,
         nsid: name.nsid,
@@ -1394,6 +1398,7 @@ fn shared_grant_route_names_the_opened_member() {
     lane.client.set_live_pool(pool.clone());
     let config = lane.client.live_config.clone().unwrap();
     let member = |nsid: u32| LiveConnectTarget {
+        path: 0,
         nqn: "nqn.2026-01.test:wal".into(),
         uuid: [nsid as u8; 16],
         nsid,
@@ -1488,7 +1493,7 @@ fn subsystem_grant_reads_two_files_in_one_flight_and_checks_generation() {
         lost: false,
         #[cfg(test)]
         controller_lost: None,
-        lease: None,
+        leases: Vec::new(),
     };
     lane.cache.grants.push(second);
     let served = &lane.cache.grants[1];
@@ -1593,6 +1598,7 @@ fn healthy_subsystem_retirement_does_not_block_later_use() {
     let config = lane.client.live_config.as_ref().unwrap();
     let name = wal_export_name(1024, lane.client.expected.inventory.database, 2, 1, 0);
     let target = LiveConnectTarget {
+        path: 0,
         nqn: name.nqn,
         uuid: name.uuid,
         nsid: name.nsid,
@@ -2118,6 +2124,7 @@ fn pooled_file_grants() -> (
     let path1 = lane._dir.path().join("wal-1");
     let name0 = wal_export_name(FILES_PER_SUBSYSTEM, database, partition, 1, 0);
     let target = LiveConnectTarget {
+        path: 0,
         nqn: name0.nqn,
         uuid: name0.uuid,
         nsid: name0.nsid,
@@ -2160,7 +2167,7 @@ fn pooled_file_grants() -> (
     target1.uuid = name1.uuid;
     pool.cache_local_member_for_test(&target1, LiveNamespaceAccess::ReadShared, &path1)
         .unwrap();
-    let lease = grant.lease.clone().expect("the pooled lease");
+    let lease = grant.leases.first().cloned().expect("the pooled lease");
     let (handle, _) = lease
         .namespace(
             name1.nsid,
@@ -3678,7 +3685,7 @@ fn archive_grant_is_keyed_by_shard_and_serves_every_generation() {
         lost: false,
         #[cfg(test)]
         controller_lost: None,
-        lease: None,
+        leases: Vec::new(),
     };
     cache.push_grant(grant);
     cache.grants[0].scope.slots[0] = Some(NamespaceSlot(0));
@@ -3829,7 +3836,7 @@ fn archive_grant(
         lost: false,
         #[cfg(test)]
         controller_lost: None,
-        lease: None,
+        leases: Vec::new(),
     }
 }
 
@@ -3847,6 +3854,7 @@ fn archive_lane(entries: &[ArchiveEntry], ring_slots: usize) -> ArchiveLane {
     let metrics = LiveNvmeMetrics::new();
     client.live_counters = Some(metrics.register().unwrap());
     client.live_config = Some(super::super::live_client::LiveClientConfig {
+        archive_paths: None,
         lease_ahead: true,
         polled_writes: false,
         host_nqn: "nqn.2026-01.test:host".into(),

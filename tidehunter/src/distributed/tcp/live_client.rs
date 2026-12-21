@@ -126,6 +126,12 @@ pub struct LiveClientConfig {
     /// value must be in `1..=16`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub archive_read_io_cap: Option<u32>,
+    /// Number of archive controllers connected to one archive subsystem.
+    /// Absent means 1 (today's single controller). Values 2..=4 connect that
+    /// many controllers with `duplicate_connect` and set the subsystem
+    /// `iopolicy` to `round-robin`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub archive_paths: Option<u8>,
 }
 fn default_inline_reads() -> bool {
     true
@@ -204,6 +210,14 @@ impl LiveClientConfig {
         65536
     }
 
+    /// Resolved archive path count: absent means one path.
+    pub(crate) const fn archive_paths(&self) -> u8 {
+        match self.archive_paths {
+            Some(paths) => paths,
+            None => 1,
+        }
+    }
+
     /// Bytes retained for a resume: two write windows, hard capped. The
     /// adaptive seal policy validates that its `target_inflight` frames fit.
     pub(crate) const fn resume_retain_bytes_for(max_inflight_bytes: usize) -> usize {
@@ -256,6 +270,7 @@ impl LiveClientConfig {
             archive_io_queues: self.archive_io_queues,
             archive_queue_size: self.archive_queue_size,
             archive_read_io_cap: self.archive_read_io_cap,
+            archive_paths: self.archive_paths,
         }))
     }
 
@@ -303,6 +318,12 @@ impl LiveClientConfig {
             .is_some_and(|cap| !(1..=16).contains(&cap))
         {
             return Err("invalid archive read I/O cap");
+        }
+        if self
+            .archive_paths
+            .is_some_and(|paths| !(1..=4).contains(&paths))
+        {
+            return Err("invalid archive path count");
         }
         if self.host_id == [0; 16]
             || !self.host_nqn.starts_with("nqn.")
@@ -1561,7 +1582,7 @@ impl super::Client {
         }
         let pool = self.live_pool.as_ref()?;
         let (archive_nqn, current_nqn) = self.lane_controller_nqns()?;
-        let current_queues = pool.cached_lease(&current_nqn).and_then(|lease| {
+        let current_queues = pool.cached_lease(&current_nqn, 0).and_then(|lease| {
             crate::distributed::nvmeof::live_connect::queue_cpus(&lease.binding().namespace_path)
                 .ok()
         });
@@ -1569,7 +1590,7 @@ impl super::Client {
         let archive_queues = if archive_shards == 0 {
             None
         } else {
-            pool.cached_lease(&archive_nqn).and_then(|lease| {
+            pool.cached_lease(&archive_nqn, 0).and_then(|lease| {
                 crate::distributed::nvmeof::live_connect::queue_cpus(
                     &lease.binding().namespace_path,
                 )
@@ -2957,6 +2978,7 @@ impl super::Client {
             .as_ref()
             .ok_or_else(|| super::TcpError::new("live NVMe is not configured"))?;
         let target = LiveConnectTarget {
+            path: 0,
             nqn: binding.nqn.clone(),
             uuid: binding.uuid,
             nsid: binding.nsid,

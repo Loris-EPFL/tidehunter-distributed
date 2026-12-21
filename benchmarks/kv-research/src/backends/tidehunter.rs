@@ -140,6 +140,8 @@ struct ExternalLiveNvmeof {
     archive_queue_size: Option<u32>,
     #[serde(default)]
     archive_read_io_cap: Option<u32>,
+    #[serde(default)]
+    archive_paths: Option<u8>,
     #[serde(default = "default_resident_first")]
     lease_ahead: bool,
     #[serde(default)]
@@ -518,6 +520,7 @@ pub fn prepare_external_case_file(input: &Path, output: &Path) -> BackendResult<
         archive_io_queues: live.archive_io_queues,
         archive_queue_size: live.archive_queue_size,
         archive_read_io_cap: live.archive_read_io_cap,
+        archive_paths: live.archive_paths,
     };
     tcp_cluster::prepare_external_case(
         &prepared,

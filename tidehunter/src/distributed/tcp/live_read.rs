@@ -40,7 +40,7 @@ use crate::distributed::nvmeof::live_metrics::{
 };
 use crate::distributed::nvmeof::live_namespace::LiveNamespaceAccess;
 use crate::distributed::nvmeof::live_pool::{
-    LiveControllerLease, LiveControllerPool, LivePoolAcquisition, PoolWakeWaiter,
+    LiveControllerLease, LiveControllerPool, LivePoolAcquisition, LivePoolTimings, PoolWakeWaiter,
 };
 use crate::distributed::nvmeof::live_storage::{FILES_PER_SUBSYSTEM, wal_export_name};
 use crate::distributed::remote_db::ReadTraceChild;
@@ -681,10 +681,11 @@ struct Grant {
     /// kernel controller to inspect.
     #[cfg(test)]
     controller_lost: Option<bool>,
-    // The lease outlives every descriptor on the shared ring: retirement
-    // detaches the grant's namespace slots before dropping the lease.
-    // `None` only for grants over local files in tests.
-    lease: Option<Arc<LiveControllerLease>>,
+    // The leases outlive every descriptor on the shared ring: retirement
+    // detaches the grant's namespace slots before dropping the leases. An
+    // archive grant holds one lease per path; other grants hold one. Empty
+    // only for grants over local files in tests.
+    leases: Vec<Arc<LiveControllerLease>>,
 }
 
 /// One owner WAL subsystem, keyed by `(generation, partition, subsystem)`.
@@ -1019,10 +1020,7 @@ fn grant_controller_lost(grant: &Grant) -> bool {
     if let Some(lost) = grant.controller_lost {
         return lost;
     }
-    grant
-        .lease
-        .as_ref()
-        .is_some_and(|lease| lease.controller_lost())
+    grant.leases.iter().any(|lease| lease.controller_lost())
 }
 
 /// Verdict for one failed live read, with the bounded second probe a short
@@ -2406,7 +2404,8 @@ impl LiveReadCache {
                             if let Some(ring) = &mut self.inline_ring {
                                 ring.override_next_completion_result(0);
                             }
-                            if lost && let Some(lease) = self.grants[index].lease.clone() {
+                            if lost && let Some(lease) = self.grants[index].leases.first().cloned()
+                            {
                                 lease.force_controller_lost(true);
                                 self.grants[index].controller_lost = Some(true);
                             }
@@ -2723,6 +2722,7 @@ impl LiveReadCache {
             .as_ref()
             .map_or(location.bytes, |binding| binding.bytes);
         let target = LiveConnectTarget {
+            path: 0,
             nqn: name.nqn.clone(),
             uuid: name.uuid,
             nsid: name.nsid,
@@ -2814,8 +2814,9 @@ impl LiveReadCache {
     ) -> Result<(), TcpError> {
         (|| -> Result<(), TcpError> {
             let lease = self.grants[index]
-                .lease
-                .clone()
+                .leases
+                .first()
+                .cloned()
                 .ok_or_else(|| TcpError::new("live controller lease unavailable"))?;
             let _setup =
                 LiveReadTiming::start(&client.live_counters, LiveTimingStage::NamespaceSetup);
@@ -2954,7 +2955,7 @@ impl LiveReadCache {
                 && grant.scope.covers(&state.positions[position])
         });
         if let Some(index) = reusable {
-            let lease = self.grants[index].lease.clone();
+            let lease = self.grants[index].leases.first().cloned();
             let dead = grant_controller_lost(&self.grants[index]);
             if dead {
                 // Retire the dead controller before the connect below: without
@@ -3016,8 +3017,9 @@ impl LiveReadCache {
                 LiveReadTiming::start(&client.live_counters, LiveTimingStage::NamespaceSetup);
             let result = (|| {
                 let lease = self.grants[index]
-                    .lease
-                    .clone()
+                    .leases
+                    .first()
+                    .cloned()
                     .ok_or_else(|| TcpError::new("live controller lease unavailable"))?;
                 let (handle, _) = lease
                     .namespace(
@@ -3107,6 +3109,7 @@ impl LiveReadCache {
         // The member is pinned above, before this grant connects: the permanent
         // export is a transport optimization, never an unpinned read.
         let target = LiveConnectTarget {
+            path: 0,
             nqn: name.nqn,
             uuid: name.uuid,
             nsid: name.nsid,
@@ -3233,7 +3236,7 @@ impl LiveReadCache {
                 // Pre-open every exported namespace of the current generation
                 // in the cached lease, not only the first namespace that
                 // connected the controller.
-                let Some(lease) = self.grants[index].lease.clone() else {
+                let Some(lease) = self.grants[index].leases.first().cloned() else {
                     continue;
                 };
                 let name = wal_export_name(files, database, partition, authority, file);
@@ -3250,6 +3253,7 @@ impl LiveReadCache {
             }
             let name = wal_export_name(files, database, partition, authority, file);
             let target = LiveConnectTarget {
+                path: 0,
                 nqn: name.nqn,
                 uuid: name.uuid,
                 nsid: name.nsid,
@@ -3346,6 +3350,7 @@ impl LiveReadCache {
             }
             let slot_map = archive.slot_map(shard.shard);
             let target = LiveConnectTarget {
+                path: 0,
                 nqn: shard.nqn.clone(),
                 uuid: first.uuid,
                 nsid: first.nsid,
@@ -3390,7 +3395,7 @@ impl LiveReadCache {
                 Err(ConnectError::Failed(error)) => return Err(error),
             };
             self.next_grant += 1;
-            if let Some(lease) = grant.lease.clone() {
+            if let Some(lease) = grant.leases.first().cloned() {
                 for entry in &entries {
                     lease
                         .namespace(
@@ -3435,66 +3440,123 @@ impl LiveReadCache {
         let adoption = ControllerAdoption::Adopt {
             owner_incarnation: Some(client.connected_status().incarnation),
         };
-        let acquisition = if scope.generation == authority_epoch || scope.archive_slots.is_some() {
-            // The serving generation uses the permanent per-owner export and
-            // an archive shard is a read-only shared controller; neither is a
-            // per-generation retirement-eviction target here.
-            pool.acquire_shared(
-                &target,
-                &config.host_nqn,
-                config.host_id,
-                access,
-                adoption,
-                connect_deadline,
-            )
+        let paths = if scope.archive_slots.is_some() {
+            u32::from(config.archive_paths())
         } else {
-            // Older generations are tagged with their WAL subsystem so the
-            // owner's retirement eviction (`evict_files`) disconnects them.
-            pool.acquire_file(
-                &target,
-                &config.host_nqn,
-                config.host_id,
-                access,
-                adoption,
-                connect_deadline,
-                (
-                    scope.partition,
-                    scope.generation,
-                    scope.subsystem * scope.files_per_subsystem,
-                ),
-            )
+            1
         };
-        let (lease, acquisition, timings) = acquisition.map_err(|error| {
-            if error.kind() == std::io::ErrorKind::WouldBlock {
-                ConnectError::PoolFull(error)
-            } else if crate::distributed::nvmeof::live_namespace::controller_lost(&error)
-                || pool.entry_lost(&target.nqn)
-            {
-                // A first connect that failed its verify, or a cached dead
-                // lease: the read requeues and reconnects.
-                ConnectError::Failed(TcpError::with_kind(
-                    std::io::ErrorKind::ConnectionAborted,
-                    format!("live controller pool lost the controller: {error}"),
-                ))
+        let mut leases = Vec::with_capacity(paths as usize);
+        let mut timings = LivePoolTimings::default();
+        let mut acquisition = LivePoolAcquisition::Reused;
+        let mut namespace = None;
+        let mut opened = None;
+        for path in 0..paths {
+            let mut path_target = target.clone();
+            path_target.path = path;
+            let result = if scope.generation == authority_epoch || scope.archive_slots.is_some() {
+                // The serving generation uses the permanent per-owner export and
+                // an archive shard is a read-only shared controller; neither is a
+                // per-generation retirement-eviction target here.
+                pool.acquire_shared(
+                    &path_target,
+                    &config.host_nqn,
+                    config.host_id,
+                    access,
+                    adoption,
+                    connect_deadline,
+                )
             } else {
-                failed_io(error)
-            }
-        })?;
-        let (namespace, opened) = lease
-            .namespace(target.nsid, target.uuid, access, connect_deadline)
-            .map_err(|error| {
-                if evict_lost_on_namespace_error
-                    && crate::distributed::nvmeof::live_namespace::controller_lost(&error)
+                // Older generations are tagged with their WAL subsystem so the
+                // owner's retirement eviction (`evict_files`) disconnects them.
+                pool.acquire_file(
+                    &path_target,
+                    &config.host_nqn,
+                    config.host_id,
+                    access,
+                    adoption,
+                    connect_deadline,
+                    (
+                        scope.partition,
+                        scope.generation,
+                        scope.subsystem * scope.files_per_subsystem,
+                    ),
+                )
+            };
+            let (lease, path_acquisition, path_timings) = result.map_err(|error| {
+                if error.kind() == std::io::ErrorKind::WouldBlock {
+                    ConnectError::PoolFull(error)
+                } else if crate::distributed::nvmeof::live_namespace::controller_lost(&error)
+                    || pool.entry_lost(&path_target.nqn)
                 {
-                    // Retire the dead controller before the retry, so the next
-                    // admission connects a new one instead of this lease. The
-                    // teardown keeps its own connect window. Prefetch must never
-                    // evict a live controller.
-                    let teardown = super::controller_teardown_deadline(config.connect_timeout_ms);
-                    let _ = pool.evict_lost(&target.nqn, teardown);
+                    // A first connect that failed its verify, or a cached dead
+                    // lease: the read requeues and reconnects.
+                    ConnectError::Failed(TcpError::with_kind(
+                        std::io::ErrorKind::ConnectionAborted,
+                        format!("live controller pool lost the controller: {error}"),
+                    ))
+                } else {
+                    failed_io(error)
                 }
-                ConnectError::Failed(super::namespace_open_error(error))
             })?;
+            if path == 0 {
+                if scope.archive_slots.is_some() && paths > 1 {
+                    // The subsystem's multipath policy is per-subsystem, not a
+                    // host-wide knob. A failed write fails the open.
+                    lease
+                        .set_subsystem_iopolicy("round-robin")
+                        .map_err(|error| {
+                            ConnectError::Failed(TcpError::with_kind(
+                                error.kind(),
+                                format!("archive subsystem iopolicy: {error}"),
+                            ))
+                        })?;
+                }
+                // Open the head namespace once, through the path-0 lease. The
+                // grant holds every path lease, so every path stays non-idle
+                // while the grant lives.
+                let (ns, ns_opened) = lease
+                    .namespace(target.nsid, target.uuid, access, connect_deadline)
+                    .map_err(|error| {
+                        if evict_lost_on_namespace_error
+                            && crate::distributed::nvmeof::live_namespace::controller_lost(&error)
+                        {
+                            // Retire the dead controller before the retry, so the next
+                            // admission connects a new one instead of this lease. The
+                            // teardown keeps its own connect window. Prefetch must never
+                            // evict a live controller.
+                            let teardown =
+                                super::controller_teardown_deadline(config.connect_timeout_ms);
+                            let _ = pool.evict_lost(&target.nqn, teardown);
+                        }
+                        ConnectError::Failed(super::namespace_open_error(error))
+                    })?;
+                namespace = Some(ns);
+                opened = Some(ns_opened);
+            }
+            if matches!(path_acquisition, LivePoolAcquisition::Connected) {
+                acquisition = LivePoolAcquisition::Connected;
+            }
+            if let Some(connect) = path_timings.connect {
+                timings.connect = Some(
+                    timings
+                        .connect
+                        .map_or(connect, |current| current.saturating_add(connect)),
+                );
+            }
+            if let Some(disconnect) = path_timings.disconnect {
+                timings.disconnect = Some(
+                    timings
+                        .disconnect
+                        .map_or(disconnect, |current| current.saturating_add(disconnect)),
+                );
+            }
+            leases.push(lease);
+        }
+        let namespace = namespace.ok_or_else(|| failed("live namespace missing"))?;
+        let opened = opened.ok_or_else(|| failed("live namespace binding missing"))?;
+        let lease = leases
+            .first()
+            .ok_or_else(|| failed("live controller lease missing"))?;
         drop(setup);
         if let Some(counters) = &client.live_counters {
             let ns = |d: Duration| d.as_nanos().min(u128::from(u64::MAX)) as u64;
@@ -3680,7 +3742,7 @@ impl LiveReadCache {
             lost: false,
             #[cfg(test)]
             controller_lost: None,
-            lease: Some(lease),
+            leases,
         })
     }
 
@@ -3984,7 +4046,7 @@ impl LiveReadCache {
         if !read_controller_lost(error, deadline, || grant_controller_lost(grant)) {
             return Ok(false);
         }
-        let Some(lease) = grant.lease.as_ref() else {
+        let Some(lease) = grant.leases.first() else {
             return Ok(false);
         };
         // A flight that fails after this grant was already marked lost belongs
@@ -4055,13 +4117,8 @@ impl LiveReadCache {
         // Every grant of that subsystem shares the pooled lease, so all of them
         // are dead: mark them lost (never a subsystem failure) so no admission
         // reuses one while the reconnect runs.
-        let dead = Arc::clone(lease);
         for grant in &mut self.grants {
-            if grant
-                .lease
-                .as_ref()
-                .is_some_and(|other| Arc::ptr_eq(other, &dead))
-            {
+            if grant.leases.iter().any(|other| other.binding().nqn == nqn) {
                 grant.broken = true;
                 grant.lost = true;
             }

@@ -48,6 +48,15 @@ pub const TARGET_QUEUE_ACCOUNTING: &[TargetQueueRow] = &[
     TargetQueueRow {
         geometry: LiveQueueGeometry {
             io_queues: 4,
+            queue_size: 64,
+            poll_queues: 0,
+        },
+        mr: 320,
+        qp: 5,
+    },
+    TargetQueueRow {
+        geometry: LiveQueueGeometry {
+            io_queues: 4,
             queue_size: 128,
             poll_queues: 1,
         },
@@ -121,6 +130,7 @@ impl Default for ArchiveBudget {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ControllerBudgetExhausted {
     pub geometry: LiveQueueGeometry,
+    pub archive_paths: u64,
     pub used_mr: u64,
     pub used_qp: u64,
     pub requested_mr: u64,
@@ -133,12 +143,13 @@ impl fmt::Display for ControllerBudgetExhausted {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(
             f,
-            "controller budget exhausted: archive geometry {io}/{poll}/{size} needs \
+            "controller budget exhausted: archive geometry {io}/{poll}/{size} x {paths} paths needs \
              {requested_mr} MRs and {requested_qp} QPs; owner uses {used_mr}/{used_qp}; \
              bound is {max_mr} MRs and {max_qp} QPs",
             io = self.geometry.io_queues,
             poll = self.geometry.poll_queues,
             size = self.geometry.queue_size,
+            paths = self.archive_paths,
             requested_mr = self.requested_mr,
             requested_qp = self.requested_qp,
             used_mr = self.used_mr,
@@ -156,12 +167,16 @@ impl ArchiveBudget {
     /// object is created. `current_shards` is the current-generation shard
     /// count at `write_geometry`; one extra current shard is reserved. The
     /// reconnect reserve is one largest-geometry controller.
+    // The archive budget inequality has one input per geometry and reserve;
+    // grouping them into a struct would only rename the same fields.
+    #[allow(clippy::too_many_arguments)]
     pub fn validate_archive(
         self,
         current_shards: u64,
         write_geometry: LiveQueueGeometry,
         archive_shards: u64,
         archive_geometry: LiveQueueGeometry,
+        archive_paths: u64,
         old_attached: u64,
         old_geometry: LiveQueueGeometry,
     ) -> Result<(), ControllerBudgetExhausted> {
@@ -170,16 +185,17 @@ impl ArchiveBudget {
         let (old_mr, old_qp) = controller_resources(old_geometry);
         let reconn_mr = write_mr.max(archive_mr);
         let reconn_qp = write_qp.max(archive_qp);
+        let archive_controllers = archive_shards.saturating_mul(archive_paths);
         let used_mr = current_shards
             .saturating_add(1)
             .saturating_mul(write_mr)
-            .saturating_add(archive_shards.saturating_mul(archive_mr))
+            .saturating_add(archive_controllers.saturating_mul(archive_mr))
             .saturating_add(old_attached.saturating_mul(old_mr))
             .saturating_add(reconn_mr);
         let used_qp = current_shards
             .saturating_add(1)
             .saturating_mul(write_qp)
-            .saturating_add(archive_shards.saturating_mul(archive_qp))
+            .saturating_add(archive_controllers.saturating_mul(archive_qp))
             .saturating_add(old_attached.saturating_mul(old_qp))
             .saturating_add(reconn_qp);
         let max_mr = self.max_mr.saturating_sub(self.reserve_mr);
@@ -187,6 +203,7 @@ impl ArchiveBudget {
         if used_mr > max_mr || used_qp > max_qp {
             return Err(ControllerBudgetExhausted {
                 geometry: archive_geometry,
+                archive_paths,
                 used_mr,
                 used_qp,
                 requested_mr: archive_mr,

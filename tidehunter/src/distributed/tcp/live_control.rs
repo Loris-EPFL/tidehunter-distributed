@@ -266,6 +266,7 @@ impl Client {
             geometry: plan.geometry,
             archive_shards: plan.archive_shards,
             write_geometry: plan.write_geometry,
+            archive_paths: plan.archive_paths,
         })?;
         let Response::LiveArchiveReady(ready) = response else {
             return self.wrong_variant("OpenLiveArchive", &response, "LiveArchiveReady");
@@ -288,6 +289,7 @@ impl Client {
                 || shard.allocated_namespaces > 1024
                 || shard.live_namespaces > shard.allocated_namespaces
                 || shard.geometry != plan.geometry
+                || shard.paths != plan.archive_paths
                 || shard.state != ArchiveShardState::Active
                 || shards.insert(shard.shard, shard.clone()).is_some()
             {

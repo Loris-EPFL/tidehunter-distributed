@@ -140,6 +140,7 @@ fn a_late_namespace_on_the_write_path_waits_and_the_batch_succeeds() {
             .expect("connection registry");
     let pool = Arc::new(LiveControllerPool::new(registry, 2, 1).expect("controller pool"));
     let target = LiveConnectTarget {
+        path: 0,
         nqn: binding.nqn.clone(),
         uuid: binding.uuid,
         nsid: binding.nsid,

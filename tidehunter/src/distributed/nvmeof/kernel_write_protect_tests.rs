@@ -87,6 +87,7 @@ fn write_protect_blocks_a_remote_write_and_keeps_the_export() {
         .export_permanent(&name, file.clone(), false)
         .expect("export the permanent writable namespace");
     let target = LiveConnectTarget {
+        path: 0,
         nqn: binding.nqn.clone(),
         uuid: binding.uuid,
         nsid: binding.nsid,
@@ -243,6 +244,7 @@ fn many_namespace_fixture(
     }
     let binding = first_binding.expect("at least one exported namespace");
     let target = LiveConnectTarget {
+        path: 0,
         nqn: binding.nqn.clone(),
         uuid: binding.uuid,
         nsid: binding.nsid,
@@ -269,6 +271,22 @@ fn many_namespace_fixture(
         )
         .expect("connect a remote controller");
     drop(namespace);
+    let expected = u32::try_from(namespaces).expect("namespace count fits in u32");
+    let visible_deadline = Instant::now() + Duration::from_secs(60);
+    loop {
+        if controller
+            .visible_namespace_count()
+            .expect("count the controller's visible namespaces")
+            == expected
+        {
+            break;
+        }
+        assert!(
+            Instant::now() < visible_deadline,
+            "all exported namespaces did not become visible"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
     (root, manager, connections, controller)
 }
 

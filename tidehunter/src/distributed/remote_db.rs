@@ -2015,8 +2015,17 @@ impl RemoteDatabase {
                 .len()
                 .checked_mul(config.effective_read_lanes() + 1)
                 .ok_or_else(|| LocalDbError::new("live client capacity overflow"))?;
+            let archive_paths = usize::from(config.live_nvme.archive_paths());
+            let controllers_per_client = config
+                .read_grants_per_lane
+                .checked_mul(archive_paths)
+                .and_then(|count| count.checked_add(1))
+                .ok_or_else(|| LocalDbError::new("live controller capacity overflow"))?;
             let controllers = clients
-                .checked_mul(config.read_grants_per_lane + 1)
+                .checked_mul(controllers_per_client)
+                .ok_or_else(|| LocalDbError::new("live controller capacity overflow"))?;
+            let max_pending = clients
+                .checked_mul(archive_paths)
                 .ok_or_else(|| LocalDbError::new("live controller capacity overflow"))?;
             let resource_budget = {
                 #[cfg(test)]
@@ -2032,7 +2041,7 @@ impl RemoteDatabase {
                 super::nvmeof::live_pool::LiveControllerPool::with_resource_budget(
                     registry,
                     controllers,
-                    clients,
+                    max_pending,
                     resource_budget,
                 )
                 .map_err(|error| {
@@ -2304,14 +2313,24 @@ impl RemoteDatabase {
         })?;
         if let Some(plan) = archive_plans.first() {
             eprintln!(
-                "live archive geometry: io_queues={} queue_size={} poll_queues={} read_lanes={}",
+                "live archive geometry: io_queues={} queue_size={} poll_queues={} paths={} read_lanes={}",
                 plan.geometry.io_queues,
                 plan.geometry.queue_size,
                 plan.geometry.poll_queues,
+                plan.archive_paths,
                 read_lanes,
             );
         }
         for (plan, report) in archive_plans.iter().zip(&reports) {
+            let archive_controllers = plan
+                .archive_shards
+                .saturating_mul(u32::from(plan.archive_paths));
+            if archive_controllers > super::tcp::live_archive::MAX_ARCHIVE_CONTROLLERS_PER_OWNER {
+                return Err(LocalDbError::new(format!(
+                    "archive controllers ({archive_controllers}) exceed the per-owner cap ({})",
+                    super::tcp::live_archive::MAX_ARCHIVE_CONTROLLERS_PER_OWNER
+                )));
+            }
             let needed = usize::try_from(plan.archive_shards)
                 .unwrap_or(usize::MAX)
                 .saturating_add(usize::try_from(report.current_controllers).unwrap_or(usize::MAX));

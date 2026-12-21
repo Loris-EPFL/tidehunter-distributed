@@ -26,6 +26,7 @@ fn metrics() -> Arc<Metrics> {
 }
 fn live_config(tier: DurabilityTier) -> LiveClientConfig {
     LiveClientConfig {
+        archive_paths: None,
         lease_ahead: true,
         polled_writes: false,
         host_nqn: "nqn.2026-01.test:p11-bench".into(),

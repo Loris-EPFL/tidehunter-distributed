@@ -46,6 +46,7 @@ pub(super) fn configure(config: &mut RemoteDatabaseConfig, profile: LeasedCase) 
     config.max_pending_bytes = (4 * 1024 * 1024).max(config.storage.partitions.len() * 320 * 1024);
     config.owner_append_occupancy = 4;
     config.live_nvme = LiveClientConfig {
+        archive_paths: None,
         host_nqn: "nqn.2026-01.test:write-model".into(),
         host_id: [1; 16],
         owner_identities: Default::default(),

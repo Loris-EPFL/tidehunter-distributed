@@ -6,6 +6,7 @@ use crate::distributed::tcp::live_wire::FencePrepareReport;
 
 fn config(write_geometry: LiveQueueGeometry) -> LiveClientConfig {
     LiveClientConfig {
+        archive_paths: None,
         host_nqn: "nqn.2026-01.test:coordinator".into(),
         host_id: [1; 16],
         owner_identities: Default::default(),
@@ -549,4 +550,59 @@ fn lane_cpu_prefers_the_balanced_current_queue() {
         Some(0),
         "a lane with no shared CPU falls back to the first archive queue CPU"
     );
+}
+
+#[test]
+fn archive_paths_scale_the_default_queue_size_and_budget() {
+    let write = LiveQueueGeometry {
+        io_queues: 4,
+        queue_size: 128,
+        poll_queues: 0,
+    };
+    for (paths, queue_size) in [(1u8, 128u32), (2, 64), (3, 42), (4, 32)] {
+        let mut cfg = config(write);
+        cfg.archive_paths = Some(paths);
+        let plans = plan_archive_open(&[report(1024, 1, 0)], &cfg, irdma())
+            .expect("the default geometry fits the irdma budget");
+        assert_eq!(plans[0].archive_paths, paths);
+        assert_eq!(
+            plans[0].geometry.queue_size, queue_size,
+            "paths={paths} default queue size"
+        );
+        assert_eq!(plans[0].geometry.io_queues, 4);
+    }
+    let mut explicit = config(write);
+    explicit.archive_paths = Some(2);
+    explicit.archive_queue_size = Some(32);
+    let plans = plan_archive_open(&[report(1024, 1, 0)], &explicit, irdma()).unwrap();
+    assert_eq!(
+        plans[0].geometry.queue_size, 32,
+        "an explicit archive_queue_size wins for every path count"
+    );
+    // One archive shard at 4/64/0 is 320 MR, 5 QP per path. The reconnect
+    // reserve is one largest controller (640 MR, 5 QP) and the current
+    // controller plus its reserve is 1280 MR, 10 QP.
+    for (paths, used_mr, used_qp) in [(2u8, 2560u64, 25u64), (3, 2550, 30), (4, 2560, 35)] {
+        let mut cfg = config(write);
+        cfg.archive_paths = Some(paths);
+        let exact = plan_archive_open(&[report(1024, 1, 0)], &cfg, Some(budget(used_mr, used_qp)))
+            .expect("the exact P-path total fits");
+        assert_eq!(exact[0].archive_paths, paths);
+        let reduced = plan_archive_open(
+            &[report(1024, 1, 0)],
+            &cfg,
+            Some(budget(used_mr - 1, used_qp)),
+        )
+        .expect("the budget gate reduces the archive queue count");
+        assert_eq!(
+            reduced[0].geometry.io_queues, 3,
+            "paths={paths} one MR below the four-queue total reduces to three queues"
+        );
+        let error = plan_archive_open(&[report(1024, 1, 0)], &cfg, Some(budget(1000, 100)))
+            .expect_err("a budget below one archive queue must be refused");
+        assert_eq!(
+            error.geometry.io_queues, 1,
+            "paths={paths} the refusal names the smallest archive geometry"
+        );
+    }
 }

@@ -324,14 +324,14 @@ fn retire_owner_generation(
         if shard.live_namespaces != 0 {
             continue;
         }
-        if let Some(pool) = core.live_pool.as_ref()
-            && let Some(lease) = pool.cached_lease(&shard.nqn)
-        {
+        if let Some(pool) = core.live_pool.as_ref() {
             let teardown = super::super::tcp::controller_teardown_deadline(
                 core.config.live_nvme.connect_timeout_ms,
             );
-            pool.evict_lease(&lease, teardown)
-                .map_err(|error| LocalDbError::with_kind(error.kind(), error.to_string()))?;
+            for lease in pool.cached_leases(&shard.nqn) {
+                pool.evict_lease(&lease, teardown)
+                    .map_err(|error| LocalDbError::with_kind(error.kind(), error.to_string()))?;
+            }
         }
         let request_id = next_request_id();
         client

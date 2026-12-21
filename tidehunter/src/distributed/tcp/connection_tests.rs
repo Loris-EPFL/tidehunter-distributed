@@ -54,6 +54,7 @@ fn a_read_archive_snapshot_survives_session_replacement() {
         geometry,
         archive_shards: 0,
         write_geometry: geometry,
+        archive_paths: 1,
     });
     client
         .open_live_archive(1)

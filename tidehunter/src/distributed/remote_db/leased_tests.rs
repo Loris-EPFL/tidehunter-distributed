@@ -1151,6 +1151,7 @@ fn leased_database_shutdown_drain_failure_closes_healthy_idle_controllers() {
         .hold_entry_lease(&busy_key)
         .expect("the writer's controller lease is cached");
     let healthy_target = LiveConnectTarget {
+        path: 0,
         nqn: "nqn.2026-01.test:healthy-idle".into(),
         uuid: [9; 16],
         nsid: 1,

@@ -53,7 +53,7 @@ fn inline_controller_lost(
     if !read_controller_lost(error, deadline, || grant_controller_lost(grant)) {
         return false;
     }
-    let Some(lease) = grant.lease.as_ref() else {
+    let Some(lease) = grant.leases.first() else {
         return false;
     };
     // One String and no Arc clone: only the lost-controller error path.

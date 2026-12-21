@@ -106,6 +106,7 @@ fn close_rebind_retries_rejected_connect_and_waits_for_delayed_namespace() {
             .unwrap();
     let pool = Arc::new(LiveControllerPool::new(registry, 2, 1).unwrap());
     let target = LiveConnectTarget {
+        path: 0,
         nqn: binding.nqn.clone(),
         uuid: binding.uuid,
         nsid: binding.nsid,

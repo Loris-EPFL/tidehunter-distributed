@@ -15,6 +15,7 @@ fn archive_state(entries: usize) -> LiveArchiveState {
             service: 4420,
             transport: crate::distributed::nvmeof::NvmeofTransport::Tcp,
             geometry: LiveQueueGeometry::default(),
+            paths: 1,
             allocated_namespaces: 1024,
             live_namespaces: 1024,
             state: ArchiveShardState::Active,

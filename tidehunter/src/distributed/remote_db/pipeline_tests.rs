@@ -45,6 +45,7 @@ pub(super) const LIVE_HOST_NQN: &str = "nqn.2026-01.test:pipeline";
 /// buffers of the fixture's batch limits (validated at open).
 pub(super) fn live_config(tier: DurabilityTier) -> LiveClientConfig {
     LiveClientConfig {
+        archive_paths: None,
         host_nqn: LIVE_HOST_NQN.into(),
         host_id: [1; 16],
         owner_identities: Default::default(),
