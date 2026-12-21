@@ -3533,14 +3533,16 @@ impl LiveReadCache {
             // The subsystem's multipath policy is per-subsystem, not a
             // host-wide knob. A failed write fails the open; retire every
             // acquired path so the next open does not reuse them.
-            lease.set_subsystem_iopolicy("round-robin").map_err(|error| {
-                let teardown = super::controller_teardown_deadline(config.connect_timeout_ms);
-                let _ = pool.evict_archive_paths(&lease, teardown);
-                ConnectError::Failed(TcpError::with_kind(
-                    error.kind(),
-                    format!("archive subsystem iopolicy: {error}"),
-                ))
-            })?;
+            lease
+                .set_subsystem_iopolicy("round-robin")
+                .map_err(|error| {
+                    let teardown = super::controller_teardown_deadline(config.connect_timeout_ms);
+                    let _ = pool.evict_archive_paths(&lease, teardown);
+                    ConnectError::Failed(TcpError::with_kind(
+                        error.kind(),
+                        format!("archive subsystem iopolicy: {error}"),
+                    ))
+                })?;
         }
         // Open the head namespace once, through the path-0 lease, after every
         // path lease is held. The path-0 verification then requires exactly P
