@@ -211,13 +211,13 @@ class NextFleetCampaignTest(unittest.TestCase):
         self.assertEqual(plan["restore_image_receipt"], {
             "minted_by": campaign.W2, "pinned_by": [campaign.W2N]})
         self.assertEqual((plan["budget"]["cap_usd"], plan["budget"]["stop_usd"]),
-                         (2000.0, 2000.0))
+                         (2200.0, 2200.0))
         self.assertEqual((plan["estimated_cents"], plan["admitted_ceiling_cents"]),
                          (23112, 42700))
         self.assertEqual(plan["launchable_windows"], 6)
         text = campaign.format_plan(plan)
         self.assertNotIn("NOT LAUNCHABLE", text)
-        refused = campaign.format_plan(campaign.plan(spent_cents=200000))
+        refused = campaign.format_plan(campaign.plan(spent_cents=220000))
         self.assertIn("NOT LAUNCHABLE fair_sui_restore:", refused)
 
     def test_caps_and_admission_for_all_six_windows(self):
@@ -229,7 +229,7 @@ class NextFleetCampaignTest(unittest.TestCase):
             budget = fair_campaign.fair_budget_document(
                 selection=selection)["campaign"]
             self.assertEqual((budget["cap_usd"], budget["watch_stop_usd"]),
-                             (2000.0, 2000.0))
+                             (2200.0, 2200.0))
         for row in campaign.plan(spent_cents=0)["windows"]:
             selection = row["fleet"]
             spec = campaign.cloud_spec(selection)
@@ -237,16 +237,16 @@ class NextFleetCampaignTest(unittest.TestCase):
                 selection=selection)["campaign"],
                 "spent_usd": row["budget"]["spent_cents"] / 100}
             admitted = fair_campaign.admit_window_budget(
-                spec, (), {"campaign": budget}, 2000.0)
+                spec, (), {"campaign": budget}, 2200.0)
             self.assertEqual((admitted["cap_usd"], admitted["watch_stop_usd"]),
-                             (2000.0, 2000.0))
+                             (2200.0, 2200.0))
         fresh_budget = {**fair_campaign.fair_budget_document(
             selection=campaign.W2)["campaign"], "spent_usd": 0.0}
         admitted = fair_campaign.admit_window_budget(
             campaign.cloud_spec(campaign.W2), (),
-            {"campaign": fresh_budget}, 2000.0)
+            {"campaign": fresh_budget}, 2200.0)
         self.assertEqual((admitted["cap_usd"], admitted["watch_stop_usd"]),
-                         (2000.0, 2000.0))
+                         (2200.0, 2200.0))
         with self.assertRaisesRegex(ValueError, "watch stop"):
             fair_campaign.admit_window_budget(
                 campaign.cloud_spec(campaign.W2), (),
@@ -321,11 +321,11 @@ class NextFleetCampaignTest(unittest.TestCase):
             for path, (stem, pinned) in zip(paths, expected):
                 go = json.loads(Path(path).read_text())
                 self.assertEqual(go["execution_status"], "DRAFT")
-                self.assertEqual(go["watch_stop_usd"], 2000.0)
+                self.assertEqual(go["watch_stop_usd"], 2200.0)
                 budget = json.loads(Path(go["budget_document"]).read_text())
                 self.assertEqual((budget["campaign"]["cap_usd"],
                                   budget["campaign"]["watch_stop_usd"]),
-                                 (2000.0, 2000.0))
+                                 (2200.0, 2200.0))
                 self.assertEqual(go["arguments"]["config"]["max_distance"], 1)
                 config = go["arguments"]["config"]
                 if pinned:
@@ -346,7 +346,7 @@ class NextFleetCampaignTest(unittest.TestCase):
                 "minted_by": campaign.W2, "pinned_by": [campaign.W2N]})
             self.assertEqual((document["budget"]["cap_usd"],
                               document["budget"]["stop_usd"]),
-                             (2000.0, 2000.0))
+                             (2200.0, 2200.0))
 
     def test_sui_tool_pins_are_the_e23df9cf_rocky_builds(self):
         self.assertEqual(
