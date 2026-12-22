@@ -18,9 +18,9 @@ use crate::distributed::storage::LocalDbError;
 #[cfg(feature = "test_methods")]
 use crate::distributed::types::BatchVersion;
 use parking_lot::{Condvar, Mutex};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
+use std::sync::{Arc, Weak};
 use std::thread::JoinHandle;
 use std::time::Instant;
 
@@ -115,6 +115,9 @@ struct Shared {
 pub(super) struct RemoteRelocator {
     shared: Arc<Shared>,
     thread: Option<JoinHandle<()>>,
+    /// Ends the running pass's durable waits at shutdown. Weak: the worker
+    /// thread owns the database.
+    db: Weak<ConcurrentRemoteDatabase>,
 }
 
 impl RemoteRelocator {
@@ -125,12 +128,14 @@ impl RemoteRelocator {
             cancel: AtomicBool::new(false),
         });
         let worker = Arc::clone(&shared);
+        let waker = Arc::downgrade(&db);
         let thread = std::thread::Builder::new()
             .name("remote-relocator".into())
             .spawn(move || run(&worker, &db))?;
         Ok(Self {
             shared,
             thread: Some(thread),
+            db: waker,
         })
     }
 
@@ -185,6 +190,9 @@ impl Drop for RemoteRelocator {
             // it only as a cancellation hint.
             self.shared.cancel.store(true, Ordering::Relaxed);
             self.shared.wake.notify_one();
+        }
+        if let Some(db) = self.db.upgrade() {
+            db.wake_relocation_waits();
         }
         if let Some(thread) = self.thread.take() {
             // A pass error never unwinds (production fail-stops the
