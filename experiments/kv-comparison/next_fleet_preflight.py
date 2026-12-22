@@ -177,14 +177,14 @@ def check_budget(pair, args):
     admitted = [_preflight(go, selections) for go in pair.gos]
     ceiling = sum(result["ceiling_cents"] for result, _ in admitted)
     pending = "".join("; " + note for _, note in admitted if note)
-    spent, limits = set(), []
+    spent, limits = [], []
     for go in pair.gos:
         campaign = json.loads(Path(go["budget_document"]).read_text())["campaign"]
-        spent.add(campaign["spent_usd"])
+        # A window relaunched alone records the later spend; take the larger.
+        spent.append(campaign["spent_usd"])
         limits.append(min(campaign["cap_usd"], go.get(
             "watch_stop_usd", manual_campaign.CAMPAIGN_CAP_WATCH_STOP_USD)))
-    _require(len(spent) == 1, f"the two budget documents differ in spent_usd: {sorted(spent)}")
-    total, limit = spent.pop() + ceiling / 100, min(limits)
+    total, limit = max(spent) + ceiling / 100, min(limits)
     _require(total <= limit, f"spent plus pair ceiling USD {total:.2f} exceeds USD {limit:.2f}")
     return f"spent plus pair ceiling USD {total:.2f} of USD {limit:.2f}{pending}"
 
