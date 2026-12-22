@@ -1444,7 +1444,28 @@ impl PartitionLog {
             && let Some(after) = after
             && let Some((extent, profile)) = self.repeated_prelease_locked(&state, authority, after)
         {
-            return Ok((extent, profile, false));
+            if state
+                .namespace_synced_file
+                .is_some_and(|file| file.as_u64() >= extent.segment.file_index)
+            {
+                return Ok((extent, profile, false));
+            }
+            // The first grant installed the successor before its namespace
+            // witness was durable. It still holds persistence through that sync;
+            // wait for it, then recheck the reservation under the state lock.
+            drop(state);
+            #[cfg(test)]
+            self.pause_live_at(LivePausePoint::LeaseWaitingForPersistence);
+            let persistence = self.persistence.lock();
+            state = self.state.lock();
+            if let Some((extent, profile)) = self.repeated_prelease_locked(&state, authority, after)
+                && state
+                    .namespace_synced_file
+                    .is_some_and(|file| file.as_u64() >= extent.segment.file_index)
+            {
+                return Ok((extent, profile, false));
+            }
+            drop(persistence);
         }
         #[cfg(test)]
         let initial_state_wait_ns = duration_ns(state_started.elapsed());
