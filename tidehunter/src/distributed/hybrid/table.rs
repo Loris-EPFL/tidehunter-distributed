@@ -784,21 +784,16 @@ impl TableInner {
         LIVE_CUT
     }
 
-    /// The index lookup behind [`Self::get_value`].
-    fn resolve_value(
+    /// The index lookup behind [`Self::get_value`], for a caller that has
+    /// reduced the key, so that a read hashes a hashed key once.
+    pub(crate) fn resolve_value(
         &self,
         ks: KeySpace,
-        key: &[u8],
+        reduced: &[u8],
         cut: BatchVersion,
     ) -> Result<Option<ResolvedValue>, LocalDbError> {
         let context = self.contexts.ks_context(ks);
-        let reduced = context.ks_config.reduce_key(key);
-        match self.table.get_checkpoint_cached(
-            context,
-            reduced.as_ref(),
-            cut,
-            self.loader.as_ref(),
-        )? {
+        match self.table.get_checkpoint_cached(context, reduced, cut, self.loader.as_ref())? {
             GetResult::WalPosition(position) => Ok(position
                 .is_valid()
                 .then_some(ResolvedValue::Position(position))),
@@ -1125,7 +1120,8 @@ impl TableInner {
         key: &[u8],
         cut: BatchVersion,
     ) -> Result<Option<ResolvedValue>, LocalDbError> {
-        self.resolve_value(ks, key, cut)
+        let reduced = self.contexts.ks_context(ks).ks_config.reduce_key(key);
+        self.resolve_value(ks, &reduced, cut)
     }
 
     /// Installs a value the coordinator just fetched from its owner into the

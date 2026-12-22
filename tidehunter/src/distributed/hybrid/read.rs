@@ -250,17 +250,15 @@ impl ValueReader {
     /// [`Self::read_with_resolve`], and this one fails closed rather than
     /// retrying an address it cannot re-derive.
     ///
-    /// `indexed_key` is the index's own (already reduced) key, not the caller's
-    /// full key: for `Hash` and `Reduction` keyspaces the member's full key is
-    /// reduced and compared with it, so a full key here rejects every member.
+    /// `key` is the full key; the member must carry it.
     #[cfg(test)]
     pub(crate) fn read(
         &self,
         ks: KeySpace,
-        indexed_key: &[u8],
+        key: &[u8],
         position: VersionPosition,
     ) -> Result<Option<Bytes>, LocalDbError> {
-        self.read_position(ks, indexed_key, position)
+        self.read_position(ks, key, position)
     }
 
     /// Read with exactly one re-resolve.
@@ -287,7 +285,7 @@ impl ValueReader {
     pub(crate) fn read_with_resolve(
         &self,
         ks: KeySpace,
-        indexed_key: &[u8],
+        key: &[u8],
         position: VersionPosition,
         resolve: impl FnOnce() -> Result<Option<ResolvedValue>, LocalDbError>,
         latched: bool,
@@ -295,7 +293,7 @@ impl ValueReader {
         let result = self.resolve_retrying(
             position,
             resolve,
-            |at| self.read_position(ks, indexed_key, at),
+            |at| self.read_position(ks, key, at),
             |_full_key, value| Ok(Some(value)),
         );
         latched_absent(result, latched)
@@ -386,7 +384,7 @@ impl ValueReader {
     fn read_position(
         &self,
         ks: KeySpace,
-        indexed_key: &[u8],
+        key: &[u8],
         position: VersionPosition,
     ) -> Result<Option<Bytes>, LocalDbError> {
         Self::check_position(position)?;
@@ -396,8 +394,8 @@ impl ValueReader {
             return Ok(Some(value));
         }
         self.misses.fetch_add(1, Ordering::Relaxed);
-        let frame = self.fetch(position, indexed_key.len())?;
-        let value = self.decode(ks, indexed_key, position, &frame)?;
+        let frame = self.fetch(position, key.len())?;
+        let value = self.decode(ks, key, position, &frame)?;
         if let Some(value) = &value {
             let prepared = self.cache.prepare(identity, ks.0, value);
             self.cache.insert_prepared(prepared);
@@ -431,7 +429,7 @@ impl ValueReader {
     ) -> Result<Option<(Bytes, Bytes)>, LocalDbError> {
         Self::check_position(position)?;
         let frame = self.fetch(position, indexed_key.len())?;
-        decode_entry_at(desc, indexed_key, position, &frame).inspect_err(|_| {
+        decode_entry_at(desc, MemberKey::Indexed(indexed_key), position, &frame).inspect_err(|_| {
             self.decode_failures.fetch_add(1, Ordering::Relaxed);
         })
     }
@@ -458,6 +456,9 @@ impl ValueReader {
     /// are grouped by owner and fetched as bounded read batches through the same
     /// lanes as scalar reads. A missing or mismatched member fails the whole
     /// call, exactly like a scalar read.
+    ///
+    /// Each row holds the full key of its member. A reducing keyspace reads
+    /// through [`Self::read_many_entries`] instead.
     pub(crate) fn read_many(
         &self,
         ks: KeySpace,
@@ -494,7 +495,7 @@ impl ValueReader {
         let desc = self.shape.ks(ks);
         let mut slots = Vec::with_capacity(rows.len());
         let mut tasks = Vec::with_capacity(rows.len());
-        for (slot, (indexed_key, position)) in rows.iter().enumerate() {
+        for (slot, (key, position)) in rows.iter().enumerate() {
             if remote[slot].is_none() {
                 continue;
             }
@@ -503,7 +504,7 @@ impl ValueReader {
                 .ok_or_else(|| LocalDbError::new("missing remote read result"))?;
             slots.push(slot);
             tasks.push(DecodeTask {
-                indexed_key: indexed_key.clone(),
+                key: MemberKey::Full(key.clone()),
                 position: *position,
                 frame,
             });
@@ -576,7 +577,7 @@ impl ValueReader {
                 .ok_or_else(|| LocalDbError::new("missing remote read result"))?;
             slots.push(slot);
             tasks.push(DecodeTask {
-                indexed_key: indexed_key.clone(),
+                key: MemberKey::Indexed(indexed_key.clone()),
                 position: *position,
                 frame,
             });
@@ -638,11 +639,11 @@ impl ValueReader {
     fn decode(
         &self,
         ks: KeySpace,
-        indexed_key: &[u8],
+        key: &[u8],
         position: VersionPosition,
         frame: &Bytes,
     ) -> Result<Option<Bytes>, LocalDbError> {
-        decode_member(&self.shape, ks, indexed_key, position, frame).inspect_err(|_| {
+        decode_member(&self.shape, ks, key, position, frame).inspect_err(|_| {
             self.decode_failures.fetch_add(1, Ordering::Relaxed);
         })
     }
@@ -757,11 +758,31 @@ impl ValueReader {
 fn decode_inline(desc: &KeySpaceDesc, tasks: &[DecodeTask]) -> Vec<DecodeOutcome> {
     tasks
         .iter()
-        .map(|task| decode_entry_at(desc, &task.indexed_key, task.position, &task.frame))
+        .map(|task| decode_entry_at(desc, task.key.borrowed(), task.position, &task.frame))
         .collect()
 }
 
-/// Verify and decode one member frame.
+/// The key a member must carry.
+#[derive(Clone, Copy, Debug)]
+pub(super) enum MemberKey<K> {
+    /// The caller's full key, compared with the member's full key, as native's
+    /// record read compares it.
+    Full(K),
+    /// The index key, for a read that holds no full key (scan, relocation):
+    /// the member's key must reduce to it.
+    Indexed(K),
+}
+
+impl MemberKey<Bytes> {
+    pub(super) fn borrowed(&self) -> MemberKey<&[u8]> {
+        match self {
+            Self::Full(key) => MemberKey::Full(key),
+            Self::Indexed(key) => MemberKey::Indexed(key),
+        }
+    }
+}
+
+/// Verify and decode one member frame for a read of `key`.
 ///
 /// The frame is `[entry length u32][identity checksum u32][native entry]`. The
 /// identity checksum is a write-side binding the hybrid does not keep; the
@@ -769,38 +790,23 @@ fn decode_inline(desc: &KeySpaceDesc, tasks: &[DecodeTask]) -> Vec<DecodeOutcome
 /// bytes at the address — corruption or a substituted member — change that CRC,
 /// so the check is what makes a position trustworthy.
 ///
-/// The decoded entry must still name the key the index asked for. The native
-/// decoder only enforces that for a compressed batch, so the comparison is made
-/// here for every member: a position whose CRC was itself corrupted must not
-/// serve another key's value.
+/// The decoded entry must still carry the key. A position whose CRC was itself
+/// corrupted must not serve another key's value.
 fn decode_member(
     shape: &KeyShape,
     ks: KeySpace,
-    indexed_key: &[u8],
+    key: &[u8],
     position: VersionPosition,
     frame: &Bytes,
 ) -> Result<Option<Bytes>, LocalDbError> {
-    decode_member_entry(shape, ks, indexed_key, position, frame)
+    decode_entry_at(shape.ks(ks), MemberKey::Full(key), position, frame)
         .map(|entry| entry.map(|(_, value)| value))
 }
 
-/// [`decode_member`] returning the member's full key with its value.
+/// Verify one member frame and return the member's full key with its value.
+/// `Ok(None)` is a tombstone, or for [`MemberKey::Full`] a member of another
+/// full key with the same index key, which native's record read answers absent.
 ///
-/// A native iterator yields the full key and the index holds the reduced one, so
-/// a scan needs the key the member carries; every check is the same as for a
-/// point read. `Ok(None)` is a tombstone.
-fn decode_member_entry(
-    shape: &KeyShape,
-    ks: KeySpace,
-    indexed_key: &[u8],
-    position: VersionPosition,
-    frame: &Bytes,
-) -> Result<Option<(Bytes, Bytes)>, LocalDbError> {
-    decode_entry_at(shape.ks(ks), indexed_key, position, frame)
-}
-
-/// The checks of [`decode_member_entry`] against an already-resolved keyspace
-/// descriptor, for callers (relocation) that hold the descriptor, not the shape.
 /// The frame is a `Bytes` so the entry handed to the native decoder is a slice
 /// of it: the returned key and value share the fetched allocation and no payload
 /// byte is copied on a read.
@@ -809,7 +815,7 @@ fn decode_member_entry(
 /// documented once on [`ValueReader::fetch`].
 pub(super) fn decode_entry_at(
     desc: &KeySpaceDesc,
-    indexed_key: &[u8],
+    expected: MemberKey<&[u8]>,
     position: VersionPosition,
     frame: &Bytes,
 ) -> Result<Option<(Bytes, Bytes)>, LocalDbError> {
@@ -829,26 +835,27 @@ pub(super) fn decode_entry_at(
     }
     // A decode failure is a content failure, whatever the native decoder's own
     // error kind: mark it `InvalidData` so the value path never retries it.
-    let Some((key, value)) = decode_record_frame(desc, indexed_key, payload).map_err(|error| {
+    let (key, value) = decode_record_frame(payload).map_err(|error| {
         LocalDbError::with_kind(io::ErrorKind::InvalidData, format!("{error:?}"))
-    })?
-    else {
-        return Ok(None);
+    })?;
+    // An index key is already reduced, so only the member's key is reduced:
+    // never both sides.
+    let named = match expected {
+        MemberKey::Full(full) => key.as_ref() == full,
+        MemberKey::Indexed(indexed) => desc.reduce_key(&key).as_ref() == indexed,
     };
-    // `indexed_key` is the index's key and is already reduced, so only the
-    // member's full key is reduced here — never both sides. `reduce_key` is the
-    // identity for fixed and variable-length keys, a slice for `Reduction` and a
-    // hash for `Hash`, so one comparison is right for every indexing. Native's
-    // `need_check_index_key()` is not used: it is false for `Hash`, which would
-    // compare the full key with the hashed index key and reject every member.
-    let names_requested_key = desc.reduce_key(&key).as_ref() == indexed_key;
-    if !names_requested_key {
-        return Err(member_error(
+    if named {
+        return Ok(value.map(|value| (key, value)));
+    }
+    match expected {
+        // Another full key under the same index key: the keys are hashed only
+        // on this path.
+        MemberKey::Full(full) if desc.reduce_key(&key) == desc.reduce_key(full) => Ok(None),
+        _ => Err(member_error(
             position,
             "member entry names another key than the index asked for",
-        ));
+        )),
     }
-    Ok(Some((key, value)))
 }
 
 /// Error for a member frame that does not match the position that names it.
