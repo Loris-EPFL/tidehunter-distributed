@@ -26,7 +26,7 @@ struct Harness {
 }
 
 impl Harness {
-    fn new(synchronous: bool) -> Self {
+    fn new() -> Self {
         let fixture = Fixture::new_with_root(
             tempdir::TempDir::new("remote-fencing-generations").unwrap(),
             2,
@@ -36,11 +36,6 @@ impl Harness {
             |_| {},
             |_| {},
         );
-        let fixture = if synchronous {
-            fixture.synchronous()
-        } else {
-            fixture
-        };
         let root = fixture.temp.path().join("authority");
         Self { fixture, root }
     }
@@ -132,12 +127,12 @@ impl Harness {
 
     /// Generation 1 holds data that is never overwritten; generation 2 is an
     /// empty served generation, the trim candidate of the next open.
-    fn seeded(synchronous: bool) -> Self {
-        Self::seeded_with(synchronous, Seed::RootByOne)
+    fn seeded() -> Self {
+        Self::seeded_with(Seed::RootByOne)
     }
 
-    fn seeded_with(synchronous: bool, seed: Seed) -> Self {
-        let harness = Self::new(synchronous);
+    fn seeded_with(seed: Seed) -> Self {
+        let harness = Self::new();
         let db = harness.open().unwrap();
         harness.put(&db, 1, 7);
         harness.put(&db, 2, 9);
@@ -187,7 +182,7 @@ fn ids(manifest: &AuthorityManifest) -> Vec<u64> {
 }
 
 fn sample_manifest() -> AuthorityManifest {
-    let harness = Harness::new(false);
+    let harness = Harness::new();
     drop(harness.open().unwrap());
     harness.manifest()
 }
@@ -347,10 +342,10 @@ fn trim_marker(point: TrimCrash) -> &'static str {
     }
 }
 
-fn cycles(synchronous: bool, cycles: usize, failed: usize) {
+fn cycles(cycles: usize, failed: usize) {
     // Every open trims its predecessor: the cycle seeded both watermark terms
     // and retired its sealed files before closing.
-    let harness = Harness::seeded_with(synchronous, Seed::RootByTwo);
+    let harness = Harness::seeded_with(Seed::RootByTwo);
     let base_bytes = harness.manifest_bytes();
     let mut next = harness.manifest().next_generation;
     let mut high_waters = harness.high_waters();
@@ -393,19 +388,14 @@ fn cycles(synchronous: bool, cycles: usize, failed: usize) {
 }
 
 #[test]
-fn open_close_cycles_and_failed_opens_keep_retained_state_bounded_native() {
-    cycles(false, 48, 8);
-}
-
-#[test]
-fn open_close_cycles_and_failed_opens_keep_retained_state_bounded_synchronous() {
-    cycles(true, 24, 4);
+fn open_close_cycles_and_failed_opens_keep_retained_state_bounded() {
+    cycles(48, 8);
 }
 
 #[test]
 #[ignore = "L1 acceptance: 5,000 open/close cycles and 100 failed opens; run explicitly"]
 fn five_thousand_cycles_and_one_hundred_failed_opens_keep_retained_state_bounded() {
-    cycles(false, 5_000, 100);
+    cycles(5_000, 100);
 }
 
 /// After the reopen, the authority and both owners hold exactly generation 1
@@ -424,60 +414,58 @@ fn assert_recovered(harness: &Harness) {
 
 #[test]
 fn coordinator_crash_cuts_before_and_during_reservation_and_fencing() {
-    for synchronous in [false, true] {
-        // After the reservation is durable, before any fence.
-        let harness = Harness::seeded(synchronous);
-        assert_injected(
-            harness.open_with(OpenInterruption::AfterReservation),
-            "injected interruption after reservation",
-        );
-        let manifest = harness.manifest();
-        assert_eq!(reserved(&manifest), vec![3]);
-        assert_eq!(harness.high_waters(), vec![2, 2]);
-        assert_recovered(&harness);
+    // After the reservation is durable, before any fence.
+    let harness = Harness::seeded();
+    assert_injected(
+        harness.open_with(OpenInterruption::AfterReservation),
+        "injected interruption after reservation",
+    );
+    let manifest = harness.manifest();
+    assert_eq!(reserved(&manifest), vec![3]);
+    assert_eq!(harness.high_waters(), vec![2, 2]);
+    assert_recovered(&harness);
 
-        // Two consecutive partial fences: the first reservation is folded into
-        // Aborted by the second, so no durable manifest holds two reservations
-        // and no owner receives the same generation twice.
-        let harness = Harness::seeded(synchronous);
-        harness.fail_after_one_fence();
-        assert_eq!(harness.high_waters(), vec![3, 2]);
-        harness.fail_after_one_fence();
-        let manifest = harness.manifest();
-        assert_eq!(reserved(&manifest), vec![4]);
-        assert!(manifest.generations.contains(&AuthorityGeneration {
-            generation: 3,
-            state: GenerationState::Aborted,
-        }));
-        assert_eq!(harness.high_waters(), vec![4, 2]);
-        assert_recovered(&harness);
+    // Two consecutive partial fences: the first reservation is folded into
+    // Aborted by the second, so no durable manifest holds two reservations
+    // and no owner receives the same generation twice.
+    let harness = Harness::seeded();
+    harness.fail_after_one_fence();
+    assert_eq!(harness.high_waters(), vec![3, 2]);
+    harness.fail_after_one_fence();
+    let manifest = harness.manifest();
+    assert_eq!(reserved(&manifest), vec![4]);
+    assert!(manifest.generations.contains(&AuthorityGeneration {
+        generation: 3,
+        state: GenerationState::Aborted,
+    }));
+    assert_eq!(harness.high_waters(), vec![4, 2]);
+    assert_recovered(&harness);
 
-        // After the open-time cut record, before Served(g).
-        let harness = Harness::seeded(synchronous);
-        assert_injected(
-            harness.open_with(OpenInterruption::AfterCutRecord),
-            "injected interruption after cut record",
-        );
-        assert_eq!(reserved(&harness.manifest()), vec![3]);
-        assert_eq!(harness.high_waters(), vec![3, 3]);
-        assert_recovered(&harness);
+    // After the open-time cut record, before Served(g).
+    let harness = Harness::seeded();
+    assert_injected(
+        harness.open_with(OpenInterruption::AfterCutRecord),
+        "injected interruption after cut record",
+    );
+    assert_eq!(reserved(&harness.manifest()), vec![3]);
+    assert_eq!(harness.high_waters(), vec![3, 3]);
+    assert_recovered(&harness);
 
-        // After Served(g), before any trim: g is never aborted or reused.
-        let harness = Harness::seeded(synchronous);
-        assert_injected(
-            harness.open_with(OpenInterruption::AfterServed),
-            "injected interruption after served",
-        );
-        let manifest = harness.manifest();
-        assert_eq!(ids(&manifest), vec![1, 2, 3]);
-        assert!(
-            manifest
-                .generations
-                .iter()
-                .any(|entry| { entry.generation == 3 && entry.state == GenerationState::Served })
-        );
-        assert_recovered(&harness);
-    }
+    // After Served(g), before any trim: g is never aborted or reused.
+    let harness = Harness::seeded();
+    assert_injected(
+        harness.open_with(OpenInterruption::AfterServed),
+        "injected interruption after served",
+    );
+    let manifest = harness.manifest();
+    assert_eq!(ids(&manifest), vec![1, 2, 3]);
+    assert!(
+        manifest
+            .generations
+            .iter()
+            .any(|entry| { entry.generation == 3 && entry.state == GenerationState::Served })
+    );
+    assert_recovered(&harness);
 }
 
 #[test]
@@ -489,12 +477,9 @@ fn coordinator_crash_cuts_inside_the_trim_transaction() {
         TrimCrash::AfterOwnerAcks(2),
         TrimCrash::BeforeClear,
     ];
-    for (synchronous, seed) in [false, true]
-        .into_iter()
-        .flat_map(|synchronous| [Seed::RootByOne, Seed::RootByTwo].map(|seed| (synchronous, seed)))
-    {
+    for seed in [Seed::RootByOne, Seed::RootByTwo] {
         for point in points {
-            let harness = Harness::seeded_with(synchronous, seed);
+            let harness = Harness::seeded_with(seed);
             assert_injected(
                 harness.open_with(OpenInterruption::Trim(point)),
                 trim_marker(point),
@@ -525,7 +510,7 @@ fn coordinator_crash_cuts_inside_the_trim_transaction() {
 
 #[test]
 fn trim_retry_forgets_trimmed_generation_when_recovery_changed_nothing() {
-    let harness = Harness::seeded_with(false, Seed::RootByOne);
+    let harness = Harness::seeded_with(Seed::RootByOne);
     assert_injected(
         harness.open_with(OpenInterruption::Trim(TrimCrash::AfterCommit)),
         trim_marker(TrimCrash::AfterCommit),
@@ -557,20 +542,14 @@ fn trim_retry_forgets_trimmed_generation_when_recovery_changed_nothing() {
 #[test]
 fn owner_crash_inside_trim_resumes_at_owner_restart() {
     let points = [OwnerTrimCrash::AfterLedger, OwnerTrimCrash::AfterUnlink];
-    for (synchronous, point) in [false, true]
-        .into_iter()
-        .flat_map(|synchronous| points.map(|point| (synchronous, point)))
-    {
-        let mut harness = Harness::seeded_with(synchronous, Seed::RootByTwo);
+    for point in points {
+        let mut harness = Harness::seeded_with(Seed::RootByTwo);
         harness.fixture.nodes[0].fail_next_generation_trim(point);
         assert!(harness.open().is_err());
         let manifest = harness.manifest();
         assert_eq!(manifest.trim_pending, Some(2));
         harness.fixture.stop_owners();
         harness.fixture.restart_owners().unwrap();
-        if synchronous {
-            harness.fixture = harness.fixture.synchronous();
-        }
         // Owner restart finished the named deletion before serving.
         assert_eq!(harness.owner_generations()[0], vec![1, 3]);
         assert_recovered(&harness);
@@ -579,7 +558,7 @@ fn owner_crash_inside_trim_resumes_at_owner_restart() {
 
 #[test]
 fn retained_generation_unknown_to_the_authority_fails_closed() {
-    let harness = Harness::seeded(false);
+    let harness = Harness::seeded();
     let mut manifest = harness.manifest();
     manifest.generations.retain(|entry| entry.generation != 1);
     persist_manifest(&harness.root, &manifest, CoordinatorIoCategory::Open).unwrap();
@@ -594,7 +573,7 @@ fn retained_generation_unknown_to_the_authority_fails_closed() {
 
 #[test]
 fn exhausted_generation_counter_mutates_nothing() {
-    let harness = Harness::seeded(false);
+    let harness = Harness::seeded();
     let mut manifest = harness.manifest();
     manifest.next_generation = u64::MAX;
     persist_manifest(&harness.root, &manifest, CoordinatorIoCategory::Open).unwrap();
@@ -612,7 +591,7 @@ fn exhausted_generation_counter_mutates_nothing() {
 
 #[test]
 fn aborted_generation_with_accepted_data_fails_closed() {
-    let harness = Harness::new(true);
+    let harness = Harness::new();
     let db = harness.open().unwrap();
     harness.put(&db, 1, 7);
     db.core.test_hooks.lock().skip_shutdown_checkpoint = true;
@@ -633,123 +612,117 @@ fn aborted_generation_with_accepted_data_fails_closed() {
 
 #[test]
 fn repeated_failed_opens_leave_aborted_reservations_that_the_next_open_trims() {
-    for synchronous in [false, true] {
-        let harness = Harness::seeded(synchronous);
-        // Two reservations that no owner saw, then one partial fence: owner 0
-        // activated generation 5, owner 1 never heard of 3, 4 or 5.
-        for _ in 0..2 {
-            assert!(
-                harness
-                    .open_with(OpenInterruption::AfterReservation)
-                    .is_err()
-            );
-        }
-        harness.fail_after_one_fence();
-        let manifest = harness.manifest();
-        assert_eq!(
-            manifest.generations,
-            vec![
-                AuthorityGeneration {
-                    generation: 1,
-                    state: GenerationState::Served,
-                },
-                AuthorityGeneration {
-                    generation: 2,
-                    state: GenerationState::Served,
-                },
-                AuthorityGeneration {
-                    generation: 3,
-                    state: GenerationState::Aborted,
-                },
-                AuthorityGeneration {
-                    generation: 4,
-                    state: GenerationState::Aborted,
-                },
-                AuthorityGeneration {
-                    generation: 5,
-                    state: GenerationState::Reserved,
-                },
-            ]
+    let harness = Harness::seeded();
+    // Two reservations that no owner saw, then one partial fence: owner 0
+    // activated generation 5, owner 1 never heard of 3, 4 or 5.
+    for _ in 0..2 {
+        assert!(
+            harness
+                .open_with(OpenInterruption::AfterReservation)
+                .is_err()
         );
-        assert_eq!(manifest.next_generation, 6);
-        assert_eq!(harness.high_waters(), vec![5, 2]);
-        assert_eq!(harness.owner_generations(), vec![vec![1, 2, 5], vec![1, 2]]);
-        // The next open folds 5 into Aborted, serves 6 and trims 2 to 5: the
-        // never-fenced reservations are absent on both owners, and the
-        // partially fenced one is an empty sealed stream on owner 0.
-        assert_eq!(harness.cycle(), 6);
-        let manifest = harness.manifest();
-        assert_eq!(ids(&manifest), vec![1, 6]);
-        assert_eq!(manifest.trim_pending, None);
-        assert_eq!(harness.high_waters(), vec![6, 6]);
-        assert_eq!(harness.owner_generations(), vec![vec![1, 6]; 2]);
-        assert_recovered(&harness);
     }
+    harness.fail_after_one_fence();
+    let manifest = harness.manifest();
+    assert_eq!(
+        manifest.generations,
+        vec![
+            AuthorityGeneration {
+                generation: 1,
+                state: GenerationState::Served,
+            },
+            AuthorityGeneration {
+                generation: 2,
+                state: GenerationState::Served,
+            },
+            AuthorityGeneration {
+                generation: 3,
+                state: GenerationState::Aborted,
+            },
+            AuthorityGeneration {
+                generation: 4,
+                state: GenerationState::Aborted,
+            },
+            AuthorityGeneration {
+                generation: 5,
+                state: GenerationState::Reserved,
+            },
+        ]
+    );
+    assert_eq!(manifest.next_generation, 6);
+    assert_eq!(harness.high_waters(), vec![5, 2]);
+    assert_eq!(harness.owner_generations(), vec![vec![1, 2, 5], vec![1, 2]]);
+    // The next open folds 5 into Aborted, serves 6 and trims 2 to 5: the
+    // never-fenced reservations are absent on both owners, and the
+    // partially fenced one is an empty sealed stream on owner 0.
+    assert_eq!(harness.cycle(), 6);
+    let manifest = harness.manifest();
+    assert_eq!(ids(&manifest), vec![1, 6]);
+    assert_eq!(manifest.trim_pending, None);
+    assert_eq!(harness.high_waters(), vec![6, 6]);
+    assert_eq!(harness.owner_generations(), vec![vec![1, 6]; 2]);
+    assert_recovered(&harness);
 }
 
 #[test]
 fn unreferenced_generation_with_data_stays_retained_until_its_files_retire() {
-    for synchronous in [false, true] {
-        let harness = Harness::seeded(synchronous);
-        // Generation 3 overwrites every key of generation 1, so no index value
-        // names generation 1 any more; its WAL files still exist on the owners.
+    let harness = Harness::seeded();
+    // Generation 3 overwrites every key of generation 1, so no index value
+    // names generation 1 any more; its WAL files still exist on the owners.
+    let mut db = harness.open().unwrap();
+    assert_eq!(db.epoch(), 3);
+    harness.put(&db, 1, 8);
+    harness.put(&db, 2, 10);
+    assert_eq!(value(&mut db, 1), Some(vec![8; 32]));
+    db.shutdown().unwrap();
+    drop(db);
+    assert_eq!(ids(&harness.manifest()), vec![1, 3]);
+    for expected in [4, 5] {
         let mut db = harness.open().unwrap();
-        assert_eq!(db.epoch(), 3);
-        harness.put(&db, 1, 8);
-        harness.put(&db, 2, 10);
+        assert_eq!(db.epoch(), expected);
         assert_eq!(value(&mut db, 1), Some(vec![8; 32]));
+        assert_eq!(value(&mut db, 2), Some(vec![10; 32]));
         db.shutdown().unwrap();
         drop(db);
-        assert_eq!(ids(&harness.manifest()), vec![1, 3]);
-        for expected in [4, 5] {
-            let mut db = harness.open().unwrap();
-            assert_eq!(db.epoch(), expected);
-            assert_eq!(value(&mut db, 1), Some(vec![8; 32]));
-            assert_eq!(value(&mut db, 2), Some(vec![10; 32]));
-            db.shutdown().unwrap();
-            drop(db);
-            // Generation 1 is never trimmed while its files are present (the
-            // owner reports it Blocked); generation 3 holds the live values;
-            // the empty generation before this open is gone.
-            let manifest = harness.manifest();
-            assert_eq!(ids(&manifest), vec![1, 3, expected]);
-            assert_eq!(manifest.trim_pending, None);
-            assert_eq!(harness.owner_generations(), vec![vec![1, 3, expected]; 2]);
-        }
+        // Generation 1 is never trimmed while its files are present (the
+        // owner reports it Blocked); generation 3 holds the live values;
+        // the empty generation before this open is gone.
+        let manifest = harness.manifest();
+        assert_eq!(ids(&manifest), vec![1, 3, expected]);
+        assert_eq!(manifest.trim_pending, None);
+        assert_eq!(harness.owner_generations(), vec![vec![1, 3, expected]; 2]);
     }
 }
 
 #[test]
 fn empty_generation_without_data_is_trimmed() {
-    for synchronous in [false, true] {
-        let harness = Harness::new(synchronous);
-        // Generation 1 writes and stores its snapshot. Generation 2 starts
-        // after it and writes nothing, so it needs no replay and no owner file.
-        let db = harness.open().unwrap();
-        harness.put(&db, 1, 7);
-        db.core.table.snapshot().unwrap();
-        fail_stop_without_checkpoint(db);
-        let db = harness.open().unwrap();
-        assert_eq!(db.epoch(), 2);
-        fail_stop_without_checkpoint(db);
+    let harness = Harness::new();
+    // Generation 1 writes and stores its snapshot. Generation 2 starts
+    // after it and writes nothing, so it needs no replay and no owner file.
+    let db = harness.open().unwrap();
+    harness.put(&db, 1, 7);
+    db.core.table.snapshot().unwrap();
+    fail_stop_without_checkpoint(db);
+    let db = harness.open().unwrap();
+    assert_eq!(db.epoch(), 2);
+    fail_stop_without_checkpoint(db);
 
-        let mut db = harness.open().unwrap();
-        assert_eq!(db.epoch(), 3);
-        assert_eq!(value(&mut db, 1), Some(vec![7; 32]));
-        // One plain manifest replacement trimmed generation 2: no replay of it
-        // is planned and no index root takes part.
-        let manifest = harness.manifest();
-        assert_eq!(ids(&manifest), vec![1, 3]);
-        assert_eq!(manifest.trim_pending, None);
-        assert_eq!(harness.owner_generations(), vec![vec![1, 3]; 2]);
-        db.shutdown().unwrap();
-        drop(db);
-        let mut db = harness.open().unwrap();
-        assert_eq!(db.epoch(), 4);
-        assert_eq!(value(&mut db, 1), Some(vec![7; 32]));
-        db.shutdown().unwrap();
-        assert_eq!(ids(&harness.manifest()), vec![1, 4]);
-    }
+    let mut db = harness.open().unwrap();
+    assert_eq!(db.epoch(), 3);
+    assert_eq!(value(&mut db, 1), Some(vec![7; 32]));
+    // One plain manifest replacement trimmed generation 2: no replay of it
+    // is planned and no index root takes part.
+    let manifest = harness.manifest();
+    assert_eq!(ids(&manifest), vec![1, 3]);
+    assert_eq!(manifest.trim_pending, None);
+    assert_eq!(harness.owner_generations(), vec![vec![1, 3]; 2]);
+    db.shutdown().unwrap();
+    drop(db);
+    let mut db = harness.open().unwrap();
+    assert_eq!(db.epoch(), 4);
+    assert_eq!(value(&mut db, 1), Some(vec![7; 32]));
+    db.shutdown().unwrap();
+    assert_eq!(ids(&harness.manifest()), vec![1, 4]);
 }
 
 // ---------------------------------------------------------------------------

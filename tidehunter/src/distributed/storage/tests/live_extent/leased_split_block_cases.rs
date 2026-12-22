@@ -381,7 +381,7 @@ fn owner_read_of_preleased_extent_frame_while_old_extent_closes() {
 }
 
 #[test]
-fn position_crash_cuts_with_interleaved_adoption_recover_in_both_tiers() {
+fn position_crash_cuts_with_interleaved_adoption_recover() {
     // Root write, root file sync, rename, before data, after data, after root.
     for phase in 1..=6 {
         let (temp, config, log) = fixture();

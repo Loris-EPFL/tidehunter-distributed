@@ -783,7 +783,7 @@ fn seal_during_file_preparation_prevents_publication() {
 }
 
 #[test]
-fn prepared_file_crash_cuts_recover_acknowledged_state_in_both_tiers() {
+fn prepared_file_crash_cuts_recover_acknowledged_state() {
     for cut in 0..6 {
         let (temp, config, log) = fixture();
         let log = Arc::new(log);

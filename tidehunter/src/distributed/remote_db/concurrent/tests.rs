@@ -726,7 +726,7 @@ fn write_profile_is_sampled_only_on_owning_append_connections() {
 
 #[test]
 fn wait_metrics_reconcile_concurrent_tcp_puts_beyond_timeline_limit() {
-    let fixture = Fixture::new().synchronous();
+    let fixture = Fixture::new();
     let db = ConcurrentRemoteDatabase::new(fixture.open()).unwrap();
     db.arm_write_timeline(1, 1).unwrap();
     let gate = std::sync::Barrier::new(4);
@@ -1034,8 +1034,7 @@ fn snapshot_stores_the_post_drain_owner_fronts() {
         2,
         |config| config.index.snapshot_unload_threshold = 0,
         |_| {},
-    )
-    .synchronous();
+    );
     let db = fixture.open();
     for seed in 1..=3u64 {
         db.write_batch(fixture.operation(0, seed), vec![put(seed as u32, 1)])
@@ -1095,8 +1094,7 @@ fn snapshot_cadence_baseline_is_the_stored_replay_from_when_a_cell_lags() {
             config.max_pending_bytes = 16 * 1024 * 1024;
         },
         |_| {},
-    )
-    .synchronous();
+    );
     let db = Arc::new(fixture.open());
     let metrics = db.core.table.metrics();
     let samples = || {
