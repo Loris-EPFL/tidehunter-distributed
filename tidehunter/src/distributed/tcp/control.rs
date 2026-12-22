@@ -1828,12 +1828,9 @@ fn run(shared: &Shared) {
                 | Request::Fence { .. }
         );
         let response = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            shared.context.handle_profiled_draining(
-                session,
-                request,
-                limits,
-                |log| shared.retire_syncer(log),
-            )
+            shared
+                .context
+                .handle_profiled_draining(session, request, limits, |log| shared.retire_syncer(log))
         }))
         .unwrap_or_else(|_| {
             shared.context.poison_readers();
