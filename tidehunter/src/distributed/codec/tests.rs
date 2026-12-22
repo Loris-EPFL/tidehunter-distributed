@@ -174,8 +174,10 @@ fn construction_and_decode_drop_oversized_input_owners_without_changing_records(
         dropped: dropped.clone(),
     });
     let decoded = CompleteBatch::decode(&shape(), input, limits()).unwrap();
-    let decoded = decoded.into_canonical_owned();
-    assert!(dropped.load(Ordering::SeqCst));
+    assert!(
+        dropped.load(Ordering::SeqCst),
+        "decode keeps no input buffer"
+    );
     assert_eq!(decoded.encoded(), canonical.encoded());
     assert_eq!(decoded.mutations(), canonical.mutations());
 }

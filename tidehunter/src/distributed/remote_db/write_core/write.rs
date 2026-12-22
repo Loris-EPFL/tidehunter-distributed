@@ -1025,17 +1025,19 @@ impl WriteCore {
                         sequence: allocation.sequence,
                     };
                     self.write_timeline.batch(plan.operation, version);
-                    let batch = plan
-                        .validated
-                        .encode(
-                            BatchId {
-                                database: self.config.storage.database,
-                                operation: plan.operation,
-                            },
-                            version,
-                        )
-                        .map_err(LocalDbError::component)?
-                        .into_canonical_owned();
+                    // One batch per put, shared by the slot, the owner queue
+                    // and the frame that carries it.
+                    let batch = Arc::new(
+                        plan.validated
+                            .encode(
+                                BatchId {
+                                    database: self.config.storage.database,
+                                    operation: plan.operation,
+                                },
+                                version,
+                            )
+                            .map_err(LocalDbError::component)?,
+                    );
                     self.write_timeline.batch_event(
                         version,
                         WriteTimelineStage::Prepared,

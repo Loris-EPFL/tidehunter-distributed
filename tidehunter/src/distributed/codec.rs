@@ -242,13 +242,7 @@ impl<'a> ValidatedMutations<'a> {
         id: BatchId,
         version: BatchVersion,
     ) -> Result<CompleteBatch, CodecError> {
-        CompleteBatch::encode_validated(
-            id,
-            version,
-            self.mutations.to_vec(),
-            self.encoded_len,
-            self.format,
-        )
+        CompleteBatch::encode_validated(id, version, self.mutations, self.encoded_len, self.format)
     }
 }
 
