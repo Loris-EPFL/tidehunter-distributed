@@ -114,7 +114,7 @@ fn dirty_handoff(early_mark: bool) {
                 if dirty.mark() {
                     queue.push(index);
                 }
-                marked_tx.send(index).unwrap();
+                assert!(marked_tx.send(index).is_ok(), "marked channel closed");
                 let _ = promoted_rx.recv();
                 lock(&row).0[index] = true;
             } else {
@@ -122,7 +122,7 @@ fn dirty_handoff(early_mark: bool) {
                 if dirty.mark() {
                     queue.push(index);
                 }
-                marked_tx.send(index).unwrap();
+                assert!(marked_tx.send(index).is_ok(), "marked channel closed");
                 let _ = promoted_rx.recv();
             }
         }));
@@ -134,7 +134,10 @@ fn dirty_handoff(early_mark: bool) {
         let queue = Arc::clone(&queue);
         thread::spawn(move || {
             for _ in 0..2 {
-                let index = marked_rx.recv().unwrap();
+                let index = match marked_rx.recv() {
+                    Ok(index) => index,
+                    Err(error) => panic!("marked recv failed: {error:?}"),
+                };
                 let mut entries = Vec::new();
                 queue.drain_into(&mut entries);
                 if dirty.take() {
