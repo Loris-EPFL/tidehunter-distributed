@@ -176,8 +176,8 @@ fn parallel_concurrent_harvesters_across_owners() {
 }
 
 /// Same-key order: a deterministic chain, then two concurrent writers of one
-/// key. The gate serializes them by sequence; the higher sequence's value is
-/// the visible one, and both writes acknowledge.
+/// key. The two may apply in either order; the higher sequence's value is the
+/// visible one, and both writes acknowledge.
 #[test]
 fn parallel_same_key_chain_orders_writes() {
     let fixture = Fixture::new();

@@ -1,8 +1,8 @@
 //! Writes to one key may apply in any order: the index keeps the greatest
 //! `(version, operation_index)` live and stores a lower one behind it.
 //!
-//! The publisher's same-key gate prevents this order today, so these tests drive
-//! the table below it. What they rest on is one invariant of live publication:
+//! These tests drive the table below the publisher, to pin each order. What they
+//! rest on is one invariant of live publication:
 //! every flush and promotion cut is `<=` the applied prefix, and the applied
 //! prefix is `<=` every version still unapplied. Hence a newer version never
 //! leaves the in-memory overlay while an older one is still to come.
