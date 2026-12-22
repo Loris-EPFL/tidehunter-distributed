@@ -12,6 +12,7 @@ miss returns non-zero and launches nothing.
 from __future__ import annotations
 
 import argparse
+import copy
 import hashlib
 import json
 import os
@@ -150,9 +151,32 @@ def check_settings(pair, args):
     return f"{len(rows)} file pairs matched"
 
 
+def _preflight(go, selections):
+    """The offline admission of one window, and the receipt it still waits for.
+
+    A window whose image receipt its pair partner mints has none before the
+    partner launches. Its GO is admitted with a placeholder of the receipt's
+    shape; the launcher refuses the window itself until the receipt is set.
+    """
+    spec, config = go["arguments"]["spec"], go["arguments"]["config"]
+    source = spec.get("image_receipt_from")
+    if (source is None or source not in selections
+            or config.get("image_qualification") is not None):
+        return manual_campaign.offline_preflight(go), None
+    go = copy.deepcopy(go)
+    go["arguments"]["config"]["image_qualification"] = {
+        "bucket": config["bucket"], "generation": "1", "sha256": "0" * 64,
+        "object": "runs/bench-0000000000000000/qualification/image-receipt.json"}
+    return (manual_campaign.offline_preflight(go),
+            f"image receipt of {spec['selection']} pending from {source}")
+
+
 def check_budget(pair, args):
     """Spent money plus both ceilings stays under the cap and the watch stop."""
-    ceiling = sum(manual_campaign.offline_preflight(go)["ceiling_cents"] for go in pair.gos)
+    selections = {go["arguments"]["spec"].get("selection") for go in pair.gos}
+    admitted = [_preflight(go, selections) for go in pair.gos]
+    ceiling = sum(result["ceiling_cents"] for result, _ in admitted)
+    pending = "".join("; " + note for _, note in admitted if note)
     spent, limits = set(), []
     for go in pair.gos:
         campaign = json.loads(Path(go["budget_document"]).read_text())["campaign"]
@@ -162,7 +186,7 @@ def check_budget(pair, args):
     _require(len(spent) == 1, f"the two budget documents differ in spent_usd: {sorted(spent)}")
     total, limit = spent.pop() + ceiling / 100, min(limits)
     _require(total <= limit, f"spent plus pair ceiling USD {total:.2f} exceeds USD {limit:.2f}")
-    return f"spent plus pair ceiling USD {total:.2f} of USD {limit:.2f}"
+    return f"spent plus pair ceiling USD {total:.2f} of USD {limit:.2f}{pending}"
 
 
 def check_login(pair, args):

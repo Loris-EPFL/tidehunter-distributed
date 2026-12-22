@@ -9,7 +9,12 @@ import tempfile
 import unittest
 from unittest import mock
 
+import cloud_package
+import emit_next_fleet_six as emitter
+import manual_campaign
+import next_fleet_campaign as campaign
 import next_fleet_preflight as preflight
+import test_emit_next_fleet_six as emit_fixture
 
 ENGINE = "1" * 40
 QUOTAS = [{"metric": name, "limit": 10_000_000, "usage": 0}
@@ -140,6 +145,48 @@ with mock.patch.object(p.manual_campaign, "offline_preflight",
                 self.assertFalse(launched)
                 failed = [line for line in output.splitlines() if line.startswith("FAIL")]
                 self.assertEqual([line.split(":")[0] for line in failed], ["FAIL " + item], output)
+
+
+class PairReceiptTest(unittest.TestCase):
+    """The real offline admission on emitted GOs; only package bytes are faked."""
+
+    def admit(self, names):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            package, engine = emit_fixture._package_fixture(temp, "b" * 40)
+            (root / "repo").mkdir()
+
+            def sealed(package_dir, revision, spec):
+                return (json.loads((package_dir / "package-receipt.json").read_text()),
+                        json.loads((package_dir / "package/source.json").read_text()))
+
+            with mock.patch.object(cloud_package, "admit_sui_tool_engines",
+                                   return_value=engine), \
+                 mock.patch.object(manual_campaign, "_admit_package", side_effect=sealed), \
+                 mock.patch.object(manual_campaign, "_qualify_observer", return_value={}), \
+                 mock.patch.object(manual_campaign, "_check_snapshot"):
+                launch = root / "launch"
+                emitter.emit(root / "repo", package, launch, root / "out", 893.0)
+                pair = preflight.Pair([launch / (name + "-go.json") for name in names])
+                ceiling = sum(manual_campaign.reservation_quote(
+                    go["arguments"]["spec"], go["arguments"]["config"]["machine_type"])[2]
+                    for go in pair.gos)
+                return preflight.check_budget(pair, None), 893.0 + ceiling / 100
+
+    def test_a_receipt_minted_by_the_partner_is_pending_and_its_ceiling_counts(self):
+        for names, pending, source in (
+                (("01-fair_sui_restore", "02-fair_sui_restore_native"),
+                 campaign.W2N, campaign.W2),
+                (("03-fair_nextfleet_w1a", "04-fair_nextfleet_w3a"),
+                 campaign.W3A, campaign.W1A)):
+            with self.subTest(pending=pending):
+                detail, total = self.admit(names)
+                self.assertIn(f"image receipt of {pending} pending from {source}", detail)
+                self.assertIn(f"USD {total:.2f} of", detail)
+
+    def test_a_receipt_from_outside_the_pair_is_required(self):
+        with self.assertRaisesRegex(ValueError, "requires the pinned full-profile image"):
+            self.admit(("05-fair_nextfleet_w1b", "06-fair_nextfleet_w3b"))
 
 
 if __name__ == "__main__":
