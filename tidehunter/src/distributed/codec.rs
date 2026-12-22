@@ -405,18 +405,27 @@ impl CompleteBatch {
     /// Transfer an exclusively owned input buffer before parsing/hashing. Excess
     /// Vec capacity is released, so a short wire record cannot pin an oversized
     /// allocation. No second payload copy or cryptographic pass is required.
+    pub(crate) fn decode_replay(
+        shape: &KeyShape,
+        encoded: Bytes,
+        limits: BatchLimits,
+    ) -> Result<Self, CodecError> {
+        check_encoded_len(encoded.len(), limits)?;
+        let owned = encoded.as_ref().to_vec().into_boxed_slice();
+        Self::decode_canonical(shape, owned.into(), limits, true)
+    }
+
+    #[allow(
+        dead_code,
+        reason = "strict owned decode remains the codec test oracle"
+    )]
     pub fn decode_owned(
         shape: &KeyShape,
         encoded: Vec<u8>,
         limits: BatchLimits,
     ) -> Result<Self, CodecError> {
         check_encoded_len(encoded.len(), limits)?;
-        Self::decode_canonical(
-            shape,
-            encoded.into_boxed_slice().into(),
-            limits,
-            false,
-        )
+        Self::decode_canonical(shape, encoded.into_boxed_slice().into(), limits, false)
     }
 
     pub(crate) fn decode_owned_replay(
@@ -539,11 +548,8 @@ impl CompleteBatch {
             let checksum = MemberChecksum(cursor.u32()?);
             let start = cursor.position;
             cursor.take(len)?;
-            let mutation = decode_native(
-                shape,
-                &encoded.slice(start..start + len),
-                allow_destroyed,
-            )?;
+            let mutation =
+                decode_native(shape, &encoded.slice(start..start + len), allow_destroyed)?;
             let mut descriptor = describe_mutation(operation_index as u32, offset, &mutation)
                 .ok_or(CodecError::InvalidMutation)?;
             descriptor.checksum = checksum;
@@ -720,17 +726,6 @@ impl CompleteBatch {
         let mut mutations = Vec::with_capacity(records.len());
         for (reference, bytes) in records {
             mutations.push(decode_record_mutation(shape, reference, bytes, false)?);
-        }
-        Ok(mutations)
-    }
-
-    pub(crate) fn decode_records_replay(
-        shape: &KeyShape,
-        records: &[(ValueRecordReference, Bytes)],
-    ) -> Result<Vec<Mutation>, CodecError> {
-        let mut mutations = Vec::with_capacity(records.len());
-        for (reference, bytes) in records {
-            mutations.push(decode_record_mutation(shape, reference, bytes, true)?);
         }
         Ok(mutations)
     }

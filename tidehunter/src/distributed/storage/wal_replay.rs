@@ -643,7 +643,7 @@ impl PartitionLog {
         }
         let bytes = self.read_checked_frame(file, offset, frame_len)?;
         let shape = self.shape.load();
-        let group = CompleteGroup::decode(
+        let group = CompleteGroup::decode_replay(
             shape.as_ref(),
             bytes,
             self.config().batch_limits,
@@ -737,7 +737,7 @@ impl PartitionLog {
             .read_checked_frame(file, address.offset, address.len as usize)
             .map_err(|_| invalid())?;
         let shape = self.shape.load();
-        let batch = CompleteBatch::decode(shape.as_ref(), bytes, self.config().batch_limits)
+        let batch = CompleteBatch::decode_replay(shape.as_ref(), bytes, self.config().batch_limits)
             .map_err(|_| invalid())?;
         validate_batch(self.config(), &batch).map_err(|_| invalid())?;
         let receipt = receipt_for(

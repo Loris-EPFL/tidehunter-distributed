@@ -2157,6 +2157,20 @@ impl Db {
         };
         Ok((observation, Some(receipt)))
     }
+    pub fn destroy_key_space(&self, name: &str) -> Result<()> {
+        match &self.backend {
+            Backend::Native(db) => db.destroy_key_space(name)?,
+            Backend::Remote(remote) => remote.db.destroy_key_space(name).map_err(remote_error)?,
+        }
+        if let Some(desc) = self
+            .shape
+            .iter_ks()
+            .find(|desc| desc.name() == name && !desc.destroyed())
+        {
+            desc.mark_destroyed();
+        }
+        Ok(())
+    }
     pub fn drop_cells_in_range(
         self: &Arc<Self>,
         ks: KeySpace,

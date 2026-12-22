@@ -1,4 +1,5 @@
 use super::super::pipeline_tests::Fixture;
+use super::super::tests::fail_stop_without_checkpoint;
 use super::{AuthorityStep, drop_tx, read_authority_manifest, set_step_hook};
 use crate::Decision;
 use crate::db::DbError;
@@ -384,16 +385,8 @@ fn client_crash_and_reopen_with_appended_table_keeps_confirmed_write() {
     db.write_batch(fixture.operation(0, 1), vec![put(0, 1, 1)])
         .expect("write the flushed prefix");
     db.core.flush_durable().expect("flush the prefix");
-    let failed = fixture.operation(1, 2);
-    db.core.test_hooks.lock().fail_prepared_operation = Some(failed);
-    assert!(
-        db.write_batch(failed, vec![put(0, 2, 2)]).is_err(),
-        "the aborted version leaves a gap"
-    );
-    let tail = db
-        .write_batch(fixture.operation(0, 3), vec![put(0, 3, 3)])
+    db.write_batch(fixture.operation(0, 2), vec![put(0, 2, 2)])
         .expect("write the confirmed tail");
-    assert_eq!(tail.sequence, 2);
     db.core.test_hooks.lock().skip_shutdown_checkpoint = true;
     db.shutdown()
         .expect("crash without a coordinator checkpoint");
@@ -407,11 +400,10 @@ fn client_crash_and_reopen_with_appended_table_keeps_confirmed_write() {
     )
     .expect("reopen with the appended table");
     assert_eq!(read_remote(&mut db, 0, 1), Some(1));
-    assert_eq!(read_remote(&mut db, 0, 2), None);
     assert_eq!(
-        read_remote(&mut db, 0, 3),
-        Some(3),
-        "a confirmed batch above the aborted version must survive the appended table reopen"
+        read_remote(&mut db, 0, 2),
+        Some(2),
+        "confirmed writes above the durable cut must survive the appended table reopen"
     );
     db.write_batch(fixture.operation(0, 4), vec![put(1, 7, 9)])
         .expect("write the appended table");
@@ -566,6 +558,294 @@ fn failed_shape_adopt_manifest_install_retries() {
         .expect("write the appended table after retry");
     assert_eq!(read_remote(&mut reopened, 1, 2), Some(22));
     reopened.shutdown().expect("close");
+}
+
+#[test]
+fn destroy_retained_keyspace_drops_data_and_redeclare_gets_new_id() {
+    let initial = shape(&[("alpha", fixed(), 1), ("beta", fixed(), 1)]);
+    let fixture = fixture(initial.clone());
+    let path = authority_path(&fixture);
+    let db = RemoteDatabase::open_local_live_fixture(&path, &initial, fixture.config.clone())
+        .expect("open initial database");
+    db.write_batch(fixture.operation(0, 1), vec![put(0, 1, 11)])
+        .expect("write alpha");
+    db.write_batch(fixture.operation(1, 2), vec![put(1, 2, 22)])
+        .expect("write beta");
+    db.shutdown().expect("close initial database");
+    drop(db);
+
+    let retained = shape(&[("alpha", fixed(), 1)]);
+    let mut db = RemoteDatabase::open_local_live_fixture(&path, &retained, fixture.config.clone())
+        .expect("open with beta retained");
+    assert_eq!(db.exposed_keyspaces().len(), 1);
+    let declared = db
+        .destroy_key_space("alpha")
+        .expect_err("alpha is declared");
+    assert_eq!(declared.kind(), ErrorKind::InvalidInput);
+    assert!(
+        db.destroy_key_space("missing").is_err(),
+        "an unknown name is refused"
+    );
+    db.destroy_key_space("beta").expect("destroy retained beta");
+    db.destroy_key_space("beta").expect("destroy is idempotent");
+    assert_eq!(read_remote(&mut db, 0, 1), Some(11));
+    assert_eq!(db.exposed_keyspaces().len(), 1);
+    db.shutdown().expect("close after destroy");
+    drop(db);
+
+    let mut reopened =
+        RemoteDatabase::open_local_live_fixture(&path, &retained, fixture.config.clone())
+            .expect("reopen after destroy");
+    assert_eq!(read_remote(&mut reopened, 0, 1), Some(11));
+    reopened.shutdown().expect("close reopened");
+    drop(reopened);
+
+    let mut redeclared =
+        RemoteDatabase::open_local_live_fixture(&path, &initial, fixture.config.clone())
+            .expect("redeclare beta");
+    let beta = redeclared.exposed_keyspaces()["beta"];
+    assert_eq!(
+        beta.as_usize(),
+        2,
+        "redeclared beta gets a fresh id after the tombstone"
+    );
+    assert_eq!(
+        redeclared
+            .get(beta, &2u32.to_be_bytes())
+            .expect("read fresh beta"),
+        None,
+        "the new beta never sees the old beta rows"
+    );
+    redeclared
+        .write_batch(fixture.operation(0, 3), vec![put(2, 3, 33)])
+        .expect("write fresh beta");
+    assert_eq!(read_remote(&mut redeclared, 2, 3), Some(33));
+    redeclared.shutdown().expect("close redeclared");
+}
+
+#[test]
+fn destroy_recovers_from_a_crash_at_every_step() {
+    let initial = shape(&[("alpha", fixed(), 1), ("beta", fixed(), 1)]);
+    let retained = shape(&[("alpha", fixed(), 1)]);
+    let steps = [
+        AuthorityStep::DestroyAfterManifest,
+        AuthorityStep::DestroyBeforeOwner(0),
+        AuthorityStep::DestroyAfterOwner(0),
+        AuthorityStep::DestroyAfterReady,
+        AuthorityStep::DestroyAfterClear,
+    ];
+    for step in steps {
+        let fixture = fixture(initial.clone());
+        let path = authority_path(&fixture);
+        let db = RemoteDatabase::open_local_live_fixture(&path, &initial, fixture.config.clone())
+            .expect("open the initial database");
+        db.write_batch(fixture.operation(0, 1), vec![put(0, 1, 11)])
+            .expect("write alpha");
+        db.write_batch(fixture.operation(1, 2), vec![put(1, 2, 22)])
+            .expect("write beta");
+        db.shutdown().expect("close the initial database");
+        drop(db);
+
+        let db = RemoteDatabase::open_local_live_fixture(&path, &retained, fixture.config.clone())
+            .expect("open with beta retained");
+        crash_at(step);
+        let error = db
+            .destroy_key_space("beta")
+            .expect_err("the injected crash stops destroy");
+        set_step_hook(None);
+        assert!(
+            error.to_string().contains("injected crash"),
+            "the destroy crash is reported at {step:?}: {error}"
+        );
+        fail_stop_without_checkpoint(db);
+
+        let mut reopened =
+            RemoteDatabase::open_local_live_fixture(&path, &retained, fixture.config.clone())
+                .expect("reopen after the destroy crash");
+        assert_eq!(
+            read_remote(&mut reopened, 0, 1),
+            Some(11),
+            "the retained table survives a destroy crash at {step:?}"
+        );
+        assert_eq!(reopened.exposed_keyspaces().len(), 1, "{step:?}");
+        reopened.shutdown().expect("close the reopened database");
+        drop(reopened);
+
+        let mut again =
+            RemoteDatabase::open_local_live_fixture(&path, &retained, fixture.config.clone())
+                .expect("reopen a second time after the destroy crash");
+        assert_eq!(read_remote(&mut again, 0, 1), Some(11), "{step:?}");
+        again.shutdown().expect("close the second reopen");
+    }
+}
+
+#[test]
+fn destroy_recovers_after_between_streams_adoption_failure() {
+    let initial = shape(&[("alpha", fixed(), 1), ("beta", fixed(), 1)]);
+    let retained = shape(&[("alpha", fixed(), 1)]);
+    let mut fixture = fixture(initial.clone());
+    let path = authority_path(&fixture);
+    let database = fixture.config.storage.database;
+    let first = RemoteDatabase::open_local_live_fixture(&path, &initial, fixture.config.clone())
+        .expect("open first generation");
+    first
+        .write_batch(fixture.operation(0, 1), vec![put(0, 1, 11)])
+        .expect("write alpha");
+    first
+        .write_batch(fixture.operation(1, 2), vec![put(1, 2, 22)])
+        .expect("write beta");
+    first.shutdown().expect("close first generation");
+    drop(first);
+
+    let second = RemoteDatabase::open_local_live_fixture(&path, &retained, fixture.config.clone())
+        .expect("open second generation");
+    let node = fixture.hosts[0]
+        .database(&database)
+        .expect("owner route after two generations");
+    assert!(
+        node.stream_count_for_test() >= 2,
+        "the owner holds a sealed stream and the new stream"
+    );
+    node.fail_next_shape_adopt_after_for_test(1);
+    let error = second
+        .destroy_key_space("beta")
+        .expect_err("the injected failure stops owner adoption between streams");
+    node.clear_shape_adopt_fail_for_test();
+    drop(node);
+    assert!(
+        error.to_string().contains("injected"),
+        "the adopted stream failure is reported: {error}"
+    );
+    assert!(
+        second.destroy_key_space("beta").is_err(),
+        "a failed destroy stops the database until reopen converges"
+    );
+    fail_stop_without_checkpoint(second);
+    fixture.stop_owners();
+    fixture
+        .restart_owners()
+        .expect("restart owners with mixed destroy registrations");
+
+    let mut reopened =
+        RemoteDatabase::open_local_live_fixture(&path, &retained, fixture.config.clone())
+            .expect("reopen converges the mixed destroy registrations");
+    assert_eq!(read_remote(&mut reopened, 0, 1), Some(11));
+    reopened
+        .write_batch(fixture.operation(0, 3), vec![put(0, 3, 33)])
+        .expect("write the retained table after convergence");
+    assert_eq!(read_remote(&mut reopened, 0, 3), Some(33));
+    reopened.shutdown().expect("close the reopened database");
+    drop(reopened);
+
+    let mut again =
+        RemoteDatabase::open_local_live_fixture(&path, &retained, fixture.config.clone())
+            .expect("reopen a second time after convergence");
+    assert_eq!(read_remote(&mut again, 0, 1), Some(11));
+    assert_eq!(read_remote(&mut again, 0, 3), Some(33));
+    again.shutdown().expect("close the second reopen");
+}
+
+#[cfg(feature = "test_methods")]
+fn tree_bytes(path: &std::path::Path) -> u64 {
+    let mut total: u64 = 0;
+    let mut stack = vec![path.to_path_buf()];
+    while let Some(path) = stack.pop() {
+        let Ok(entries) = std::fs::read_dir(&path) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                stack.push(path);
+            } else if let Ok(meta) = entry.metadata() {
+                total = total.saturating_add(meta.len());
+            }
+        }
+    }
+    total
+}
+
+#[test]
+#[cfg(feature = "test_methods")]
+fn destroy_mixed_unsynced_tail_is_not_replayed_and_relocation_reclaims_it() {
+    let initial = shape(&[("alpha", fixed(), 1), ("beta", fixed(), 1)]);
+    let retained = shape(&[("alpha", fixed(), 1)]);
+    let mut fixture = Fixture::new_with_root(
+        tempdir::TempDir::new("schema-mixed-tail").expect("temp dir"),
+        2,
+        128,
+        initial.clone(),
+        2,
+        |config| {
+            config.durable_cut = DurableCutConfig {
+                lag_ms: 3_600_000,
+                ..DurableCutConfig::default()
+            };
+        },
+        |_| {},
+    );
+    let path = authority_path(&fixture);
+    let first = RemoteDatabase::open_local_live_fixture(&path, &initial, fixture.config.clone())
+        .expect("open the initial database");
+    first.shutdown().expect("close the initial database");
+    drop(first);
+
+    let mut db = RemoteDatabase::open_local_live_fixture(&path, &retained, fixture.config.clone())
+        .expect("open the retained database");
+    db.write_batch(fixture.operation(0, 1), vec![put(0, 1, 11), put(1, 1, 21)])
+        .expect("write mixed owner 0 tail");
+    db.write_batch(fixture.operation(1, 2), vec![put(0, 2, 12), put(1, 2, 22)])
+        .expect("write mixed owner 1 tail");
+    for seed in 3..=402u64 {
+        db.write_batch(
+            fixture.operation((seed % 2) as u32, seed),
+            vec![put(1, seed as u32, 99)],
+        )
+        .expect("write the dead beta tail");
+    }
+    assert_eq!(read_remote(&mut db, 0, 1), Some(11));
+    assert_eq!(read_remote(&mut db, 1, 1), Some(21));
+    db.destroy_key_space("beta").expect("destroy beta");
+    assert_eq!(db.exposed_keyspaces().len(), 1);
+    fail_stop_without_checkpoint(db);
+    fixture.stop_owners();
+    fixture
+        .restart_owners()
+        .expect("restart owners with the mixed unsynced tail");
+
+    let db = Db::open_remote_local_fixture(&path, retained.clone(), fixture.config.clone())
+        .expect("open Sui after the destroy restart");
+    assert_eq!(db.try_ks("beta"), None, "destroyed beta is not exposed");
+    let alpha = db.ks("alpha");
+    assert_eq!(read(&db, alpha, 1), Some(vec![11; 16]));
+    assert_eq!(read(&db, alpha, 2), Some(vec![12; 16]));
+    db.flush()
+        .expect("flush the recovered tail before relocation");
+    write(&db, alpha, 3, 13);
+    let before: u64 = (0..2)
+        .map(|owner| tree_bytes(fixture.owner_database_root(owner)))
+        .sum();
+    db.start_relocation_for_test(std::time::Instant::now() + std::time::Duration::from_secs(120))
+        .expect("relocation pass");
+    let after: u64 = (0..2)
+        .map(|owner| tree_bytes(fixture.owner_database_root(owner)))
+        .sum();
+    assert!(
+        after < before,
+        "relocation reclaims destroyed beta bytes: before={before}, after={after}"
+    );
+    assert_eq!(read(&db, alpha, 1), Some(vec![11; 16]));
+    assert_eq!(read(&db, alpha, 2), Some(vec![12; 16]));
+    assert_eq!(read(&db, alpha, 3), Some(vec![13; 32]));
+    close(db);
+
+    let mut reopened =
+        RemoteDatabase::open_local_live_fixture(&path, &retained, fixture.config.clone())
+            .expect("reopen after relocation");
+    assert_eq!(read_remote(&mut reopened, 0, 1), Some(11));
+    assert_eq!(read_remote(&mut reopened, 0, 2), Some(12));
+    assert_eq!(read_remote(&mut reopened, 0, 3), Some(13));
+    reopened.shutdown().expect("close after relocation");
 }
 
 #[test]

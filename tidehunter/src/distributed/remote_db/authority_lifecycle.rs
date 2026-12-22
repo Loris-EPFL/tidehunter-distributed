@@ -123,6 +123,11 @@ pub(crate) enum AuthorityStep {
     ProvisionAfterManifest,
     ProvisionAfterOwner(usize),
     ProvisionAfterReady,
+    DestroyAfterManifest,
+    DestroyBeforeOwner(usize),
+    DestroyAfterOwner(usize),
+    DestroyAfterReady,
+    DestroyAfterClear,
     DropAfterNamespace,
     DropAfterIntent,
     DropAfterChildren,
@@ -289,6 +294,40 @@ fn resolve_identity(
     Ok(())
 }
 
+fn provision_one_owner(
+    config: &RemoteDatabaseConfig,
+    manifest: &AuthorityManifest,
+    control: &OwnerControlConfig,
+    endpoint: &RemoteEndpoint,
+    shape_yaml: &str,
+) -> Result<(), LocalDbError> {
+    let live_target = control
+        .live_targets
+        .get(&endpoint.partition)
+        .cloned()
+        .ok_or_else(|| {
+            invalid_data(format!(
+                "owner {} has no provision spec",
+                endpoint.partition
+            ))
+        })?;
+    let spec = DatabaseProvisionSpec {
+        partition: config.partition_config(1, endpoint.partition),
+        shape_yaml: shape_yaml.to_owned(),
+        live_target,
+    };
+    let (mut client, _) = connect_owner(control, endpoint)?;
+    client
+        .provision(manifest.storage.database, &spec)
+        .map_err(|error| {
+            LocalDbError::with_kind(
+                error.kind(),
+                format!("owner {} ProvisionDatabase: {error}", endpoint.partition),
+            )
+        })?;
+    Ok(())
+}
+
 /// Send the exact provision of every partition, in endpoint order. Owners
 /// acknowledge an identical retry; a timeout keeps the manifest and retries.
 fn provision_owners(
@@ -301,31 +340,27 @@ fn provision_owners(
         .as_ref()
         .ok_or_else(|| invalid_data("provisioning authority has no owner control data"))?;
     for (index, endpoint) in manifest.endpoints.iter().enumerate() {
-        let live_target = control
-            .live_targets
-            .get(&endpoint.partition)
-            .cloned()
-            .ok_or_else(|| {
-                invalid_data(format!(
-                    "owner {} has no provision spec",
-                    endpoint.partition
-                ))
-            })?;
-        let spec = DatabaseProvisionSpec {
-            partition: config.partition_config(1, endpoint.partition),
-            shape_yaml: shape_yaml.to_owned(),
-            live_target,
-        };
-        let (mut client, _) = connect_owner(control, endpoint)?;
-        client
-            .provision(manifest.storage.database, &spec)
-            .map_err(|error| {
-                LocalDbError::with_kind(
-                    error.kind(),
-                    format!("owner {} ProvisionDatabase: {error}", endpoint.partition),
-                )
-            })?;
+        provision_one_owner(config, manifest, control, endpoint, shape_yaml)?;
         step(AuthorityStep::ProvisionAfterOwner(index))?;
+    }
+    Ok(())
+}
+
+/// Update every owner to a canonical shape whose tombstone change is already
+/// durable in the authority manifest.
+pub(super) fn provision_owners_for_destroy(
+    config: &RemoteDatabaseConfig,
+    manifest: &AuthorityManifest,
+    shape_yaml: &str,
+) -> Result<(), LocalDbError> {
+    let control = manifest
+        .owner_control
+        .as_ref()
+        .ok_or_else(|| invalid_data("provisioning authority has no owner control data"))?;
+    for (index, endpoint) in manifest.endpoints.iter().enumerate() {
+        step(AuthorityStep::DestroyBeforeOwner(index))?;
+        provision_one_owner(config, manifest, control, endpoint, shape_yaml)?;
+        step(AuthorityStep::DestroyAfterOwner(index))?;
     }
     Ok(())
 }

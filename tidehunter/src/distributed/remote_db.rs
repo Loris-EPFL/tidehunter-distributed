@@ -1737,6 +1737,102 @@ impl RemoteDatabase {
         &self.keyspaces
     }
 
+    /// Destroy a retained keyspace: persist its tombstone in the authority
+    /// manifest, update every owner to the tombstoned canonical shape, persist
+    /// the ready lifecycle, then clear its coordinator cells. A crash before
+    /// the manifest commit leaves the old shape; a crash after it leaves the
+    /// tombstone, and reopening converges the owners before serving. An error
+    /// after the tombstone enters memory fail-stops the database: the durable
+    /// shape and this process's view must not diverge.
+    pub fn destroy_key_space(&self, name: &str) -> Result<(), LocalDbError> {
+        self.ensure_healthy()?;
+        let _shape_guard = self.core.shape_change.lock();
+        if self.keyspaces.contains_key(name) {
+            return Err(LocalDbError::with_kind(
+                std::io::ErrorKind::InvalidInput,
+                format!(
+                    "Cannot destroy key space '{name}': it is declared in the current shape. \
+                     Remove it from the declared KeyShape (making it retained) first."
+                ),
+            ));
+        }
+        let Some(live) = self
+            .core
+            .shape
+            .iter_ks()
+            .find(|desc| desc.name() == name && !desc.destroyed())
+            .map(|desc| desc.id())
+        else {
+            let Some(desc) = self.core.shape.iter_ks().find(|desc| desc.name() == name) else {
+                return Err(LocalDbError::with_kind(
+                    std::io::ErrorKind::NotFound,
+                    format!("Unknown key space '{name}'"),
+                ));
+            };
+            let ks = desc.id();
+            self.core.table.drop_all_cells(ks);
+            self.core.read_cache.evict_dropped(
+                ks,
+                BatchVersion {
+                    epoch: u64::MAX,
+                    sequence: u64::MAX,
+                },
+            );
+            return Ok(());
+        };
+
+        let desc = self.core.shape.ks(live);
+        if desc.mark_destroyed() {
+            return Ok(());
+        }
+        let shape_yaml = match self.core.shape.to_yaml() {
+            Ok(yaml) => yaml,
+            Err(error) => {
+                desc.unmark_destroyed();
+                return Err(LocalDbError::component(error));
+            }
+        };
+        let manifest = self
+            .core
+            .update_manifest(|manifest| {
+                manifest.shape_yaml = shape_yaml.clone();
+                manifest.lifecycle = Some(AuthorityLifecycle::Provisioning);
+            })
+            .map_err(|error| self.failed_shape_change(error))?;
+        authority_lifecycle::step(authority_lifecycle::AuthorityStep::DestroyAfterManifest)
+            .map_err(|error| self.failed_shape_change(error.into()))?;
+        authority_lifecycle::provision_owners_for_destroy(
+            &self.core.config,
+            &manifest,
+            &shape_yaml,
+        )
+        .map_err(|error| self.failed_shape_change(error))?;
+        self.core
+            .update_manifest(|manifest| {
+                manifest.lifecycle = Some(AuthorityLifecycle::Ready);
+            })
+            .map_err(|error| self.failed_shape_change(error))?;
+        authority_lifecycle::step(authority_lifecycle::AuthorityStep::DestroyAfterReady)
+            .map_err(|error| self.failed_shape_change(error.into()))?;
+        self.core.table.drop_all_cells(live);
+        self.core.read_cache.evict_dropped(
+            live,
+            BatchVersion {
+                epoch: u64::MAX,
+                sequence: u64::MAX,
+            },
+        );
+        authority_lifecycle::step(authority_lifecycle::AuthorityStep::DestroyAfterClear)
+            .map_err(|error| self.failed_shape_change(error.into()))?;
+        Ok(())
+    }
+
+    fn failed_shape_change(&self, error: LocalDbError) -> LocalDbError {
+        let cause = LocalDbError::with_kind(error.kind(), error.message());
+        self.core.fail(cause);
+        error
+    }
+
     pub fn live_nvmeof_stats(&self) -> Option<super::nvmeof::live_metrics::LiveNvmeStats> {
         self.core
             .live_metrics

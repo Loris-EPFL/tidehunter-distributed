@@ -2620,7 +2620,7 @@ impl PartitionLog {
             return Err(StorageError::IncompleteLiveFrame);
         }
         let shape = self.shape.load();
-        let group = CompleteGroup::decode_owned(
+        let group = CompleteGroup::decode_owned_replay(
             shape.as_ref(),
             payload,
             self.config().batch_limits,
@@ -4052,7 +4052,7 @@ impl PartitionLog {
             self.wal.read(position).map_err(StorageError::Wal)?.1
         };
         let shape = self.shape.load();
-        let batch = CompleteBatch::decode(
+        let batch = CompleteBatch::decode_replay(
             shape.as_ref(),
             bytes.ok_or(StorageError::Invalid("authoritative value disappeared"))?,
             self.config().batch_limits,
@@ -4253,7 +4253,7 @@ impl PartitionLog {
     /// owners survive retirement. Retired addresses are never reused.
     pub fn read_record(&self, reference: &ValueRecordReference) -> Result<Mutation, StorageError> {
         let shape = self.shape.load();
-        Ok(CompleteBatch::decode_record(
+        Ok(CompleteBatch::decode_record_replay(
             shape.as_ref(),
             reference,
             self.read_record_encoded(reference)?,
@@ -4791,7 +4791,7 @@ impl PartitionLog {
         let wal_range_ns = started.elapsed().as_nanos().min(u64::MAX as u128) as u64;
         let started = Instant::now();
         let shape = self.shape.load();
-        let mutation = CompleteBatch::decode_record(shape.as_ref(), reference, bytes)?;
+        let mutation = CompleteBatch::decode_record_replay(shape.as_ref(), reference, bytes)?;
         let verification_decode_ns = started.elapsed().as_nanos().min(u64::MAX as u128) as u64;
         Ok((
             mutation,

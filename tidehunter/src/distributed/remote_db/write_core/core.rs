@@ -2,11 +2,12 @@
 //! batches to the publication actor, which is the only writer of the
 //! publication state. Checkpoint persistence owns no foreground lock.
 
+use super::super::coordinator_io::CoordinatorIoCategory;
 use super::super::{
     AuthorityManifest, AuthorityWriteStats, ControlHandle, LocalDbError, LocalDbStats,
     MutationVersion, ReadCache, ReadService, RecentReceipt, RecoveryStats, RemoteDatabaseConfig,
     ShutdownStats, StaticInventory, StreamPosition, WriteProfileSnapshot, WriteTimeline,
-    concurrent, failure_context, record_first_failure,
+    concurrent, failure_context, persist_manifest, record_first_failure,
 };
 use super::dependencies::DependencyRegistry;
 use super::floor::{FloorWait, PublishedFloor};
@@ -314,6 +315,8 @@ pub(in crate::distributed::remote_db) struct WriteCore {
     /// relocation pass. It carries no state: the watermark is computed from the
     /// stored terms under this lock.
     pub(crate) retirement: Mutex<()>,
+    /// Serialises destroy-key-space shape changes with each other.
+    pub(crate) shape_change: Mutex<()>,
     /// Opt-in ordered R1 evidence stream; inert until enabled.
     pub(crate) r1_events: super::super::r1_events::R1EventSlot,
     pub stats: CoreCounters,
@@ -427,6 +430,7 @@ impl WriteCore {
             floor,
             range,
             retirement: Mutex::new(()),
+            shape_change: Mutex::new(()),
             r1_events: Default::default(),
             stats: CoreCounters::new(open.recovery),
             admission,
@@ -464,6 +468,33 @@ impl WriteCore {
             metrics.arm_write_stages(core.config.write_profile_limit as u64);
         }
         Ok(core)
+    }
+
+    pub(in crate::distributed::remote_db) fn manifest(
+        &self,
+    ) -> Result<AuthorityManifest, LocalDbError> {
+        self.publisher
+            .request(|reply| super::publisher_actor::ControlMsg::Manifest { reply })
+    }
+
+    /// Replace the authority manifest after a durable install. The caller must
+    /// hold `shape_change` when this is a shape transition; `retirement`
+    /// serializes it with callback-start adoption and retirement writers.
+    pub(in crate::distributed::remote_db) fn update_manifest(
+        &self,
+        update: impl FnOnce(&mut AuthorityManifest),
+    ) -> Result<AuthorityManifest, LocalDbError> {
+        let _writer = self.retirement.lock();
+        let mut manifest = self.manifest()?;
+        update(&mut manifest);
+        persist_manifest(&self.path, &manifest, CoordinatorIoCategory::ManifestAdopt)?;
+        self.publisher.request(
+            |reply| super::publisher_actor::ControlMsg::InstallManifest {
+                manifest: Box::new(manifest.clone()),
+                reply,
+            },
+        )?;
+        Ok(manifest)
     }
 
     pub(in crate::distributed::remote_db) fn ensure_writable(&self) -> Result<(), LocalDbError> {

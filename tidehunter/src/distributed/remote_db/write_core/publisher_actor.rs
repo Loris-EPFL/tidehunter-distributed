@@ -161,6 +161,11 @@ pub(in crate::distributed::remote_db) enum ControlMsg {
     Manifest {
         reply: mpsc::SyncSender<AuthorityManifest>,
     },
+    /// Install a manifest whose replacement the caller already persisted.
+    InstallManifest {
+        manifest: Box<AuthorityManifest>,
+        reply: mpsc::SyncSender<()>,
+    },
     /// Step one of the three-step callback-start adoption: merge and hand the
     /// manifest back for the caller to persist. No state changes.
     PrepareCallbackStarts {
@@ -1283,6 +1288,10 @@ impl PublisherActor {
                     }
                     ControlMsg::Manifest { reply } => {
                         let _ = reply.send(state.manifest.clone());
+                    }
+                    ControlMsg::InstallManifest { manifest, reply } => {
+                        state.manifest = *manifest;
+                        let _ = reply.send(());
                     }
                     ControlMsg::PrepareCallbackStarts { proposed, reply } => {
                         let _ = reply.send(prepare_callback_starts(&self.core, &state, &proposed));
