@@ -144,6 +144,13 @@ pub(in crate::distributed::remote_db) fn core_retire_dead_wal_files(
                 }
                 continue;
             };
+            // No adopted start: no file lies below it, so nothing can be
+            // retired or left behind. Do not page such a stream. An owner file
+            // roll during paging makes the page unstable, which would report
+            // the pass incomplete and stop the next stripe or pass.
+            if watermark.callback_from == 0 {
+                continue;
+            }
             if generation == core.epoch {
                 complete &= retire_serving_stream(
                     core,
@@ -303,6 +310,11 @@ fn retire_serving_stream(
 ) -> Result<bool, LocalDbError> {
     // An owner whose allocator, lease or root moved during paging yields no
     // trustworthy proof: defer it to the next pass.
+    // Test hook: every page is unstable, as during an owner file roll.
+    #[cfg(test)]
+    if core.test_hooks.lock().retirement_unstable_inventory {
+        return Ok(false);
+    }
     let Some(rows) = page_serving_stream(client, core.epoch)? else {
         return Ok(false);
     };
