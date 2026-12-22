@@ -198,14 +198,19 @@ impl RingPool {
     /// Try one slot, starting at `hint`. One successful CAS marks it in use.
     #[must_use]
     pub fn try_checkout(&self, hint: usize) -> Option<usize> {
+        // AcqRel: publish the new owner before it reads the slot's ring, and
+        // observe the previous owner's release before reuse. A stale refusal
+        // only leads to the ordered rescan under the gate.
+        self.claim(hint, Ordering::AcqRel, Ordering::Acquire)
+    }
+
+    fn claim(&self, hint: usize, success: Ordering, failure: Ordering) -> Option<usize> {
         let count = self.slots.len();
         let start = hint % count;
         for offset in 0..count {
             let index = (start + offset) % count;
-            // AcqRel: publish the new owner before it reads the slot's ring,
-            // and observe the previous owner's release before reuse.
             if self.slots[index]
-                .compare_exchange(0, 1, Ordering::AcqRel, Ordering::Acquire)
+                .compare_exchange(0, 1, success, failure)
                 .is_ok()
             {
                 return Some(index);
@@ -275,7 +280,11 @@ impl RingPool {
             // SeqCst: register the waiter before rescanning, so a releaser
             // either observes this waiter or this waiter observes its slot.
             self.waiters.fetch_add(1, Ordering::SeqCst);
-            if let Some(slot) = self.try_checkout(hint) {
+            // SeqCst also when a slot is refused: `release` stores the slot
+            // and then reads `waiters`, both SeqCst. A release that missed
+            // this waiter is then before this load, which sees the free slot;
+            // a weaker load may read the older value and park past it.
+            if let Some(slot) = self.claim(hint, Ordering::SeqCst, Ordering::SeqCst) {
                 self.waiters.fetch_sub(1, Ordering::SeqCst);
                 if self.closed.load(Ordering::SeqCst) || stop() {
                     if let Some(state) = self.slots.get(slot) {
