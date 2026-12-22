@@ -331,25 +331,24 @@ class CampaignModeTests(unittest.TestCase):
 
     def test_prepared_live_client_exact_contract(self):
         host_nqn = 'nqn.2014-08.org.nvmexpress:uuid:01234567-89ab-4def-8123-456789abcdef'
-        for inline in (False, True):
-            prep = {'max_inflight_requests': 32, 'max_inflight_bytes': 16777216,
-                    'connect_timeout_ms': 30000, 'io_timeout_ms': 30000,
-                    'inline_reads': inline, 'export_mode': 'per_owner',
-                    'lease_ahead': True, 'polled_writes': False,
-                    'queue_geometry': {'io_queues': 1, 'queue_size': 32, 'poll_queues': 0}}
-            client = {**prep, 'host_nqn': host_nqn,
-                      'host_id': controller.live_host_identity(host_nqn)}
-            self.assertEqual(controller.admit_prepared_live_client(client, prep), host_nqn)
-            polled_prep = dict(prep, polled_writes=True)
-            polled_client = dict(client, polled_writes=True)
-            self.assertEqual(controller.admit_prepared_live_client(polled_client, polled_prep), host_nqn)
-            for field in client:
-                changed = dict(client)
-                changed[field] = None
-                if changed[field] == client[field]:
-                    changed[field] = 'changed'
-                with self.assertRaises(controller.SafetyError):
-                    controller.admit_prepared_live_client(changed, prep)
+        prep = {'max_inflight_requests': 32, 'max_inflight_bytes': 16777216,
+                'connect_timeout_ms': 30000, 'io_timeout_ms': 30000,
+                'export_mode': 'per_owner',
+                'lease_ahead': True, 'polled_writes': False,
+                'queue_geometry': {'io_queues': 1, 'queue_size': 32, 'poll_queues': 0}}
+        client = {**prep, 'host_nqn': host_nqn,
+                  'host_id': controller.live_host_identity(host_nqn)}
+        self.assertEqual(controller.admit_prepared_live_client(client, prep), host_nqn)
+        polled_prep = dict(prep, polled_writes=True)
+        polled_client = dict(client, polled_writes=True)
+        self.assertEqual(controller.admit_prepared_live_client(polled_client, polled_prep), host_nqn)
+        for field in client:
+            changed = dict(client)
+            changed[field] = None
+            if changed[field] == client[field]:
+                changed[field] = 'changed'
+            with self.assertRaises(controller.SafetyError):
+                controller.admit_prepared_live_client(changed, prep)
 
     def test_live_compact_admission_is_exact(self):
         jobs = cloud_campaign.make_focused_matrix('nvmeof_path_core')
@@ -656,7 +655,8 @@ class ControllerBoundaryTests(unittest.TestCase):
         job = {'backend': 'tidehunter_nvme_tcp', 'sealed_dataset': {'source_id': 'source'}, 'read_lanes': 4}
         self.c.prepare_tide = Mock(side_effect=AssertionError('must reuse prepared dataset'))
         actual = self.c.prepared_tide_options(job, self.root / 'case')
-        self.assertEqual(actual['external_remote_config']['read_lanes'], 4)
+        self.assertNotIn('read_lanes', actual['external_remote_config'])
+        self.assertNotIn('pin_read_lanes', actual['external_remote_config'])
         self.assertEqual(actual['evidence'], str(self.root / 'case' / 'read-evidence'))
         self.assertEqual(self.c.shared_tide['options'], options)
         self.c.prepare_tide.assert_not_called()

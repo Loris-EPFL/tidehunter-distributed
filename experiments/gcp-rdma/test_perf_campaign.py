@@ -108,7 +108,7 @@ class PerfSpecTest(unittest.TestCase):
         prep = controller.external_prepare_input(
             _offline_config(), job, '/tmp/perf-lanes8/guest', storage_batches=16384)
         self.assertEqual(prep['coordinator_read_memory_allowance_bytes'], expected)
-        self.assertEqual(prep['read_lanes'], 8)
+        self.assertNotIn('read_lanes', prep)
         self.assertEqual(len(prep['addresses']), 5)
         # The engine's own gate accepts this document in
         # PreparedAdmissionTest.test_every_perf_cell_is_prepared_and_admitted,
@@ -138,7 +138,7 @@ class PerfSpecTest(unittest.TestCase):
         prep = controller.external_prepare_input(
             _offline_config(), auto, '/tmp/perf-lanesauto/guest', storage_batches=16384)
         self.assertEqual(prep['coordinator_read_memory_allowance_bytes'], expected)
-        self.assertEqual(prep['read_lanes'], 8)
+        self.assertNotIn('read_lanes', prep)
         # The five-owner matrix keeps its reviewed binding.
         two_tier = manual._reviewed_jobs(manual.two_tier_spec())
         self.assertEqual(manual._digest(manual._json(two_tier)), manual.TWO_TIER_MATRIX_SHA256)
