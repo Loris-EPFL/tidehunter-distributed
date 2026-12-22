@@ -3676,14 +3676,17 @@ fn a_slow_owner_probe_past_the_lease_window_heals() {
     // The probe is capped by the episode ceiling, not a short live lease.
     let validity = Arc::new(LeaseValidity::fresh_for_test());
     client.set_lease_validity(Arc::clone(&validity));
-    validity.renew_for_test(Duration::from_millis(200));
+    validity.renew_for_test(Duration::from_millis(1_500));
+    let lease_remaining = validity
+        .admitted_until()
+        .saturating_duration_since(Instant::now());
     let ceiling = Instant::now() + PROGRESS_CAP;
     let probe_timeout = client
         .within_probe_budget(ceiling, |client| Ok(client.timeout))
         .expect("the read-only probe uses the ceiling");
     assert!(
-        probe_timeout > Duration::from_millis(200),
-        "the probe was capped by the lease instead of the ceiling: {probe_timeout:?}"
+        probe_timeout > lease_remaining,
+        "the probe was capped by the lease {lease_remaining:?}: {probe_timeout:?}"
     );
     validity.renew_for_test(Duration::from_secs(3600));
     // Set the lease window after the probe's entry check, then park the
@@ -3712,7 +3715,7 @@ fn a_slow_owner_probe_past_the_lease_window_heals() {
             probe_entered_rx
                 .recv_timeout(PROGRESS_CAP)
                 .expect("the probe passed its entry lease check");
-            validity.renew_for_test(Duration::from_millis(200));
+            validity.renew_for_test(Duration::from_millis(1_500));
             probe_release_tx
                 .send(())
                 .expect("the probe waits at its entry gate");
