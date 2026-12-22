@@ -1159,7 +1159,8 @@ impl PartitionLog {
         ),
         StorageError,
     > {
-        self.lease_live_extent_impl(authority, None)
+        self.lease_live_extent_impl(authority, None, false)
+            .map(|(extent, profile, _)| (extent, profile))
     }
 
     pub fn prelease_live_extent(
@@ -1173,7 +1174,26 @@ impl PartitionLog {
         ),
         StorageError,
     > {
-        self.lease_live_extent_impl(authority, Some(after))
+        self.lease_live_extent_impl(authority, Some(after), false)
+            .map(|(extent, profile, _)| (extent, profile))
+    }
+
+    /// Grant the successor after `after`, or return the reservation an earlier
+    /// request already made for the same open extent. The returned flag is
+    /// true only when this call created the grant.
+    pub(crate) fn prelease_live_extent_or_repeated(
+        &self,
+        authority: RequestAuthority,
+        after: [u8; 16],
+    ) -> Result<
+        (
+            super::nvmeof::live_storage::LiveWriteExtent,
+            super::tcp::LeaseProfile,
+            bool,
+        ),
+        StorageError,
+    > {
+        self.lease_live_extent_impl(authority, Some(after), true)
     }
 
     /// The reservation a *repeated* prelease already holds, when the request is
@@ -1184,6 +1204,7 @@ impl PartitionLog {
     ///
     /// `None` sends the caller to the ordinary grant path, which refuses every
     /// other case exactly as before.
+    #[cfg(test)]
     pub(crate) fn repeated_prelease(
         &self,
         authority: RequestAuthority,
@@ -1192,8 +1213,20 @@ impl PartitionLog {
         super::nvmeof::live_storage::LiveWriteExtent,
         super::tcp::LeaseProfile,
     )> {
-        let config = self.config();
         let state = self.state.lock();
+        self.repeated_prelease_locked(&state, authority, after)
+    }
+
+    fn repeated_prelease_locked(
+        &self,
+        state: &State,
+        authority: RequestAuthority,
+        after: [u8; 16],
+    ) -> Option<(
+        super::nvmeof::live_storage::LiveWriteExtent,
+        super::tcp::LeaseProfile,
+    )> {
+        let config = self.config();
         if authority.epoch != config.inventory.epoch
             || state.poison.is_some()
             || state.sealed
@@ -1392,26 +1425,48 @@ impl PartitionLog {
         &self,
         authority: RequestAuthority,
         after: Option<[u8; 16]>,
+        allow_repeated: bool,
     ) -> Result<
         (
             super::nvmeof::live_storage::LiveWriteExtent,
             super::tcp::LeaseProfile,
+            bool,
         ),
         StorageError,
     > {
         #[cfg(test)]
         let state_started = Instant::now();
         let mut state = self.state.lock();
+        if allow_repeated
+            && let Some(after) = after
+            && let Some((extent, profile)) = self.repeated_prelease_locked(&state, authority, after)
+        {
+            if state
+                .namespace_synced_file
+                .is_some_and(|file| file.as_u64() >= extent.segment.file_index)
+            {
+                return Ok((extent, profile, false));
+            }
+            // The first grant installed the successor before its namespace
+            // witness was durable. It still holds persistence through that sync;
+            // wait for it, then recheck the reservation under the state lock.
+            drop(state);
+            #[cfg(test)]
+            self.pause_live_at(LivePausePoint::LeaseWaitingForPersistence);
+            let persistence = self.persistence.lock();
+            state = self.state.lock();
+            if let Some((extent, profile)) = self.repeated_prelease_locked(&state, authority, after)
+                && state
+                    .namespace_synced_file
+                    .is_some_and(|file| file.as_u64() >= extent.segment.file_index)
+            {
+                return Ok((extent, profile, false));
+            }
+            drop(persistence);
+        }
         #[cfg(test)]
         let initial_state_wait_ns = duration_ns(state_started.elapsed());
         let (range, ready) = self.validate_live_extent_grant(&state, authority, after)?;
-        let lease_grant_span = super::owner_events::OwnerEventSpan::new(
-            super::owner_events::OwnerEventKind::LeaseGrantStart,
-            super::owner_events::OwnerEventKind::LeaseGrantEnd,
-            self.config().partition,
-            range.start,
-            0,
-        );
         if ready {
             #[cfg(test)]
             {
@@ -1423,15 +1478,21 @@ impl PartitionLog {
             }
             // Readiness proves reserve_external needs no mapper request.
             // The pinned allocator range cannot retire while this state owns it.
-            let granted = self.reserve_live_extent_grant(&mut state, range, after.is_some())?;
-            lease_grant_span.end_at(granted.0.start);
-            return Ok(granted);
+            let lease_grant_span = super::owner_events::OwnerEventSpan::new(
+                super::owner_events::OwnerEventKind::LeaseGrantStart,
+                super::owner_events::OwnerEventKind::LeaseGrantEnd,
+                self.config().partition,
+                range.start,
+                0,
+            );
+            let (extent, profile) =
+                self.reserve_live_extent_grant(&mut state, range, after.is_some())?;
+            lease_grant_span.end_at(extent.start);
+            return Ok((extent, profile, true));
         }
         drop(state);
         #[cfg(test)]
-        if self.persistence.is_locked() {
-            self.pause_live_at(LivePausePoint::LeaseWaitingForPersistence);
-        }
+        self.pause_live_at(LivePausePoint::LeaseWaitingForPersistence);
         #[cfg(test)]
         let persistence_started = Instant::now();
         let _persistence = self.persistence.lock();
@@ -1440,6 +1501,12 @@ impl PartitionLog {
         #[cfg(test)]
         let state_started = Instant::now();
         let mut state = self.state.lock();
+        if allow_repeated
+            && let Some(after) = after
+            && let Some((extent, profile)) = self.repeated_prelease_locked(&state, authority, after)
+        {
+            return Ok((extent, profile, false));
+        }
         #[cfg(test)]
         {
             state.live_test_diagnostics.lease = LiveTestLeaseTiming {
@@ -1476,10 +1543,24 @@ impl PartitionLog {
                 .ensure_fragment(fragment)
                 .map_err(|error| StorageError::Unknown(WalError::Io(error)))?;
             state = self.state.lock();
+            if allow_repeated
+                && let Some(after) = after
+                && let Some((extent, profile)) =
+                    self.repeated_prelease_locked(&state, authority, after)
+            {
+                return Ok((extent, profile, false));
+            }
             range = self.validate_live_extent_grant(&state, authority, after)?.0;
         }
         let start = range.start;
         let previous_namespace = state.namespace_synced_file.map(|file| file.as_u64());
+        let lease_grant_span = super::owner_events::OwnerEventSpan::new(
+            super::owner_events::OwnerEventKind::LeaseGrantStart,
+            super::owner_events::OwnerEventKind::LeaseGrantEnd,
+            self.config().partition,
+            range.start,
+            0,
+        );
         let (extent, mut profile) =
             self.reserve_live_extent_grant(&mut state, range, after.is_some())?;
         let last_file = extent.segment.file_index;
@@ -1545,7 +1626,7 @@ impl PartitionLog {
         }
         state.poison = None;
         lease_grant_span.end_at(extent.start);
-        Ok((extent, profile))
+        Ok((extent, profile, true))
     }
 
     /// Typed refusal for a current-generation file at or beyond the per-owner
