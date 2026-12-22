@@ -150,6 +150,7 @@ fn fixture() -> Fixture {
         2,
         |config| {
             config.storage.batch_limits.max_operations = 32;
+            config.pin_hash_owner = false;
         },
         |_| {},
     )

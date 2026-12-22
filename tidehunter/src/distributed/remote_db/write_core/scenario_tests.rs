@@ -2371,10 +2371,13 @@ fn a_busy_hash_owner_sends_the_write_to_its_second_owner() {
     held.recv_timeout(WAIT).unwrap().unwrap();
     core.wait_settled().unwrap();
     assert_eq!(core.admission.charges(), AdmissionCharges::default());
+    // A crash before any index store: the reopen pages the routed batch from
+    // an owner its id does not hash to.
+    core.begin_failure(&LocalDbError::new("test: coordinator crash"));
+    core.finish_failure();
     drop(core);
-    db.shutdown().unwrap();
+    assert!(db.shutdown().is_err());
     drop(db);
-    // Recovery pages the routed batch from an owner its id does not hash to.
     let mut reopened = fixture.open();
     assert_eq!(value(&mut reopened, 3), Some(vec![3; 32]));
     reopened.shutdown().unwrap();
