@@ -46,6 +46,9 @@ const QUIET_LAG_MS: u64 = 3_600_000;
 /// observed progress (a parked persist, a counter or a joined pass), so this is
 /// a hang guard, not a latency premise (TST-9).
 pub(super) const WAIT: Duration = Duration::from_secs(120);
+/// The bound for the retirement at open. It is below the snapshot thread's
+/// first check after 60 s, so only the thread's start can meet it.
+const OPEN_RETIREMENT: Duration = Duration::from_secs(30);
 
 /// A cut above every version of every epoch: the index holds only published
 /// batches, so a lookup at it answers "what is indexed now".
@@ -275,9 +278,9 @@ fn offsets(db: &Db, ks: KeySpace) -> Vec<(u64, u64)> {
 /// to cover every copy, and only then re-point, so after it returns the owner
 /// holds the copies durably.
 ///
-/// Negative control (mutation run `m01`): delete the `await_copies_durable`
-/// call in `flush_relocated` and the `targeted_syncs` delta stays 0 although
-/// survivors were re-pointed.
+/// The pass also waits for every allocated version before it adopts starts, so
+/// this test does not isolate the copy wait; the negative control of that wait
+/// is `a_pass_whose_copies_cannot_be_synced_applies_nothing_and_the_next_pass_completes`.
 #[test]
 fn a_native_tier_pass_syncs_its_copies_before_it_re_points() {
     let fixture = fixture();
@@ -1003,9 +1006,10 @@ fn assert_front_within_root(db: &Db, fixture: &Fixture, label: &str) {
 /// certifies, which owner recovery rightly rejects (`replay position is not a
 /// frame boundary`).
 ///
-/// Negative control (mutation run `m01`): remove the `await_copies_durable`
-/// call in `flush_relocated`: the pass applies, stores and retires under the
-/// parked sync, and a key reads `None` or errors after the restart.
+/// Negative control: remove both durable waits, the copy wait of
+/// `flush_relocated` and the stripe's wait before it adopts starts: the pass
+/// applies, stores and retires under the parked sync, and a key reads `None` or
+/// errors after the restart.
 #[test]
 fn a_native_tier_crash_after_a_cancelled_pass_loses_no_value() {
     let mut fixture = fixture_with_batch_bytes(shape(), 128 * KIB as usize);
@@ -1494,6 +1498,76 @@ fn a_pass_completes_after_a_drop_captured_by_its_store() {
     });
     assert!(!receipt.deferred, "{receipt:?}");
     assert!(receipt.stored_target.is_some(), "{receipt:?}");
+    db.wait_for_background_threads_to_finish().unwrap();
+}
+
+/// Range drops that never stop: each store of the stripe captures a new one.
+/// The run ends deferred after a fixed number of stores, adopts no start, and
+/// after a reopen every drop holds and the write after the last drop is there.
+///
+/// Negative control (mutation run): remove the bound on the stores and the
+/// drop count passes the limit of this test.
+#[test]
+fn a_run_that_captures_a_new_drop_in_every_store_ends_deferred() {
+    let fixture = eager_two_owner_fixture();
+    let db = open(&fixture);
+    put_on(&db, 0, KEPT_KEY, 0x01);
+    for sequence in 0..200 {
+        put_on(&db, 0, PAD_BASE + sequence % 20, 1);
+    }
+    stop_marker(&db);
+    flush_durable(&db);
+    let epoch = serving_epoch(&db);
+    let partition = db.remote_for_test().write_core().config.endpoints[0].partition;
+    let mut parked = db.remote_for_test().hybrid_table().pause_next_pass();
+    let cancel = AtomicBool::new(false);
+    let (done, finished) = std::sync::mpsc::sync_channel(1);
+    let (receipt, drops) = std::thread::scope(|scope| {
+        scope.spawn(|| done.send(db.remote_for_test().relocation_pass(false, &cancel)));
+        let deadline = Instant::now() + WAIT;
+        let mut drops = 0u64;
+        loop {
+            if let Ok(receipt) = finished.try_recv() {
+                break (receipt.expect("relocation pass"), drops);
+            }
+            assert!(Instant::now() < deadline, "the run did not end");
+            if parked.0.recv_timeout(Duration::from_millis(10)).is_err() {
+                continue;
+            }
+            // Arm the next store before this one resumes.
+            let next = db.remote_for_test().hybrid_table().pause_next_pass();
+            db.remote_for_test()
+                .drop_cells(
+                    operation_on(&db, 0),
+                    db.ks("a"),
+                    crate::cell::CellId::Integer(0),
+                    crate::cell::CellId::Integer(0),
+                )
+                .expect("range drop during a store");
+            put_on(&db, 0, CUT_KEY, 0xb2);
+            drops += 1;
+            assert!(drops <= 8, "the stores of one stripe have no bound");
+            parked.1.send(()).expect("resume the store");
+            parked = next;
+        }
+    });
+    assert!(drops >= 4, "premise: every store captured a drop: {drops}");
+    assert!(receipt.deferred, "{receipt:?}");
+    assert_eq!(receipt.stored_target, None, "{receipt:?}");
+    let adopted = db
+        .remote_for_test()
+        .write_core()
+        .with_publisher(move |state| state.callback_starts.get(&(partition, epoch)).copied())
+        .expect("read the adopted starts");
+    assert_eq!(adopted.unwrap_or(0), 0, "no start was adopted");
+    assert!(owner_wal_exists(&fixture, 0, epoch, 0));
+    // Disarms the last pause.
+    drop(parked);
+    db.wait_for_background_threads_to_finish().unwrap();
+    let db = open(&fixture);
+    assert_eq!(value_of(&db, KEPT_KEY), None, "the drops hold");
+    assert_eq!(value_of(&db, PAD_BASE), None, "the drops hold");
+    assert_eq!(value_of(&db, CUT_KEY), Some(vec![0xb2; VALUE]));
     db.wait_for_background_threads_to_finish().unwrap();
 }
 
@@ -2769,7 +2843,7 @@ fn close_and_open_retire_a_left_file() {
             );
         }
         let db = open(&fixture);
-        let deadline = Instant::now() + WAIT;
+        let deadline = Instant::now() + OPEN_RETIREMENT;
         while owner_wal_exists(&fixture, 0, generation, 0) {
             assert!(Instant::now() < deadline, "open did not retire the file");
             std::thread::yield_now();
@@ -2880,7 +2954,7 @@ fn a_crashed_final_sealed_stripe_retires_on_reopen() {
         .skip_shutdown_checkpoint = true;
     drop(db);
     let db = open(&fixture);
-    let deadline = Instant::now() + WAIT;
+    let deadline = Instant::now() + OPEN_RETIREMENT;
     while owner_wal_exists(&fixture, 0, generation, last_file) {
         assert!(
             Instant::now() < deadline,

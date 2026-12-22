@@ -368,6 +368,9 @@ pub(in crate::distributed::remote_db) struct WriteCore {
     /// one: an earlier run may have left files. Relaxed: a count, the
     /// `retirement` lock orders the retirements.
     pub(crate) retirement_left: AtomicU64,
+    /// A failed retry of left files was logged since the last relocation run
+    /// started.
+    pub(crate) retirement_warned: AtomicBool,
     /// True while a relocation pass runs. The snapshot cadence thread reads it
     /// to turn off the byte trigger (native `Db::relocation_running`): the
     /// pass's own copies advance the owner tails. The flag only selects the
@@ -478,6 +481,7 @@ impl WriteCore {
             admission,
             read_resolve_ns: AtomicU64::new(0),
             retirement_left: AtomicU64::new(1),
+            retirement_warned: AtomicBool::new(false),
             relocation_running: AtomicBool::new(false),
             retirement_missing_rows: AtomicU64::new(0),
             retirement_busy_replies: AtomicU64::new(0),

@@ -374,6 +374,8 @@ impl ConcurrentRemoteDatabase {
         self.ensure_healthy()?;
         let core = self.write_core();
         let _running = RelocationRunning::new(&core.relocation_running);
+        // Relaxed: it only limits the log.
+        core.retirement_warned.store(false, Ordering::Relaxed);
         let (cut, streams, any_adopted_start) = self.freeze_relocation_scan()?;
         let file = core.config.storage.wal_file_bytes;
         let pct = core.config.index.relocation_max_reclaim_pct;

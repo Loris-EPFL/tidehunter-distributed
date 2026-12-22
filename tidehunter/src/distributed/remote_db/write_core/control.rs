@@ -13,6 +13,10 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
+/// Stores of one relocation stripe that may each capture a new range drop
+/// before the pass defers; see [`WriteCore::relocation_store`].
+const RELOCATION_STORE_ATTEMPTS: u32 = 4;
+
 /// A `wait_through` timeout is retryable: it defers a cadence snapshot and is
 /// returned to an explicit `flush_index` caller without fail-stop. Terminal
 /// owner failures set `cut_failed` and are not matched here.
@@ -113,14 +117,19 @@ impl WriteCore {
 
     /// The store that covers one relocation stripe: the ordinary store, or the
     /// forced one when that does not cover `q`. A store that captured a range
-    /// drop which is not yet durable waits for it without a bound, as native's
-    /// value WAL sync does, and runs again. Setting `cancel` ends the pass.
+    /// drop which is not yet durable waits for it without a time bound, as
+    /// native's value WAL sync does, and runs again. After
+    /// [`RELOCATION_STORE_ATTEMPTS`] stores that each captured a new drop it
+    /// returns the unstored result, and the pass defers. Setting `cancel` ends
+    /// the wait.
     pub(in crate::distributed::remote_db) fn relocation_store(
         &self,
         q: BatchVersion,
         cancel: &AtomicBool,
     ) -> Result<StoredSnapshot, LocalDbError> {
+        let mut attempts = 0;
         loop {
+            attempts += 1;
             let (older, durable_ends) = self.region_streams()?;
             let first = self.table.snapshot_with(&older, &durable_ends)?;
             let store = if first.deferred_sync.is_none() && !(first.stored && first.cut >= q) {
@@ -129,10 +138,9 @@ impl WriteCore {
                 first
             };
             // Without a durable cut every applied write is durable already.
-            let Some(floor) = store
-                .deferred_sync
-                .filter(|_| self.durable_cut.get().is_some())
-            else {
+            let Some(floor) = store.deferred_sync.filter(|_| {
+                self.durable_cut.get().is_some() && attempts < RELOCATION_STORE_ATTEMPTS
+            }) else {
                 return Ok(store);
             };
             if floor.epoch != self.epoch {
@@ -140,12 +148,6 @@ impl WriteCore {
                     "snapshot target {floor:?} is outside epoch {}",
                     self.epoch
                 )));
-            }
-            // Only a drop made during the store raises the floor again. The
-            // wait returns without reading `cancel` when the cut already covers
-            // the floor, so the loop reads it here.
-            if cancel.load(Ordering::Relaxed) {
-                return Err(LocalDbError::new("relocation store cancelled"));
             }
             // The floor is an exclusive cut.
             self.await_durable_below(floor.sequence, cancel)?;

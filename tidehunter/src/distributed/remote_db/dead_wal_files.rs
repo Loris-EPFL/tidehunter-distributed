@@ -91,14 +91,23 @@ struct Snapshot {
 
 impl WriteCore {
     /// Deletes the files an earlier retirement left, as native's gc takes them
-    /// on a later call. An error changes no state and a later call retries.
+    /// on a later call. An error changes no state and a later call retries; the
+    /// first one after a relocation run started is logged.
     pub(in crate::distributed::remote_db) fn retire_left_files(&self) {
         // Relaxed: a count; the lock below orders the retirements.
-        if self.retirement_left.load(Ordering::Relaxed) == 0 {
+        let left = self.retirement_left.load(Ordering::Relaxed);
+        if left == 0 {
             return;
         }
         let _retirement = self.retirement.lock();
-        let _ = core_retire_dead_wal_files(self);
+        if let Err(error) = core_retire_dead_wal_files(self)
+            // Relaxed: it only limits the log.
+            && !self.retirement_warned.swap(true, Ordering::Relaxed)
+        {
+            eprintln!(
+                "warning: retirement of {left} left files failed, later retirements retry: {error}"
+            );
+        }
     }
 }
 
