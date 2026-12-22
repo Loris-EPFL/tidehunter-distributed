@@ -458,7 +458,7 @@ impl HybridTable {
         let (senders, receivers): (Vec<_>, Vec<_>) = (0..config.num_flusher_threads)
             .map(|_| mpsc::channel())
             .unzip();
-        let table = LargeTable::from_unloaded(
+        let mut table = LargeTable::from_unloaded(
             &shape,
             snapshot,
             native_config,
@@ -467,6 +467,7 @@ impl HybridTable {
             SharedLastProcessed::default(),
             loader.as_ref(),
         );
+        table.attach_background_health(health.clone());
         let opened_fronts = region
             .as_ref()
             .map(|region| region.streams.clone())
@@ -1489,6 +1490,9 @@ impl TableInner {
                 Ok(((), changed))
             })
             .map_err(|error| match error {
+                CellUpdateError::Background(error) => {
+                    LocalDbError::new(format!("relocation apply: {error:?}"))
+                }
                 CellUpdateError::Loader(error) => error,
             })?;
         Ok(())
@@ -1763,8 +1767,9 @@ impl TableInner {
             sequence: version.sequence.saturating_add(1),
         });
         let context = self.contexts.ks_context(ks);
-        self.table.drop_cells_in_range_hybrid(context, &from, &to);
-        Ok(())
+        self.table
+            .drop_cells_in_range_hybrid(context, &from, &to)
+            .map_err(|error| LocalDbError::new(format!("drop cells in range: {error:?}")))
     }
 
     /// The exclusive version through which a stored region must be durable

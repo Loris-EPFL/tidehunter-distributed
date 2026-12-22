@@ -27,6 +27,7 @@ use std::sync::Arc;
 
 mod anchor;
 mod boundary;
+mod health_waits;
 mod index_blob_cache;
 mod layout;
 mod parallel_insert;
