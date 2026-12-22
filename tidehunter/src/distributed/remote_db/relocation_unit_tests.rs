@@ -222,7 +222,11 @@ fn stripe_plan_shares_one_stripe_over_owners_in_generation_order() {
             end - start
         })
         .sum();
-    assert_eq!(moved, 3 * FILE, "the stripe budget is shared, not per stream");
+    assert_eq!(
+        moved,
+        3 * FILE,
+        "the stripe budget is shared, not per stream"
+    );
 }
 
 #[test]

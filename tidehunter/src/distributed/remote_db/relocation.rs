@@ -563,9 +563,7 @@ impl ConcurrentRemoteDatabase {
                             .get(&(partition, generation))
                             .copied()
                             .map(|terminal| (partition, generation, terminal))
-                            .ok_or_else(|| {
-                                LocalDbError::new("relocation cutoff lost a stream")
-                            }),
+                            .ok_or_else(|| LocalDbError::new("relocation cutoff lost a stream")),
                     )
                 })
                 .collect::<Result<Vec<_>, _>>()?;
@@ -579,9 +577,7 @@ impl ConcurrentRemoteDatabase {
             // key is not applied.
             let callback_starts: BTreeMap<(u32, u64), u64> = plan
                 .iter()
-                .filter(|&&(partition, generation, _)| {
-                    !blocked.contains(&(partition, generation))
-                })
+                .filter(|&&(partition, generation, _)| !blocked.contains(&(partition, generation)))
                 .map(|&(partition, generation, end)| ((partition, generation), end))
                 .collect();
             // The durable index, the control-region fronts and the allocation
@@ -678,9 +674,10 @@ impl ConcurrentRemoteDatabase {
                     });
                     continue;
                 }
-                if let Some(span) = spans.iter_mut().find(|span| {
-                    span.partition == partition && span.generation == generation
-                }) {
+                if let Some(span) = spans
+                    .iter_mut()
+                    .find(|span| span.partition == partition && span.generation == generation)
+                {
                     span.start = span.start.max(end);
                 }
                 pending_cutoff.remove(&(partition, generation));
@@ -688,9 +685,7 @@ impl ConcurrentRemoteDatabase {
             spans.retain(|span| span.start < span.target);
         }
         let Some((cut, forced, promotion_cut)) = last_store else {
-            return Err(LocalDbError::new(
-                "relocation stripe loop made no progress",
-            ));
+            return Err(LocalDbError::new("relocation stripe loop made no progress"));
         };
         Ok(RelocationReport {
             gate: RelocationGate::DidWork,

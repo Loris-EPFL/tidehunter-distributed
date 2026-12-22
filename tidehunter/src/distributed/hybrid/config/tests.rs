@@ -76,7 +76,10 @@ fn from_native_preserves_index_fields_and_reports_compression() {
     assert_eq!(hybrid.wal_file_size, native.wal_file_size);
     assert_eq!(hybrid.relocation_max_reclaim_pct, 17);
     assert_eq!(hybrid.relocation_stripe_bytes, 8 * 1024 * 1024);
-    assert_eq!(hybrid.to_native_config().relocation_stripe_bytes, 8 * 1024 * 1024);
+    assert_eq!(
+        hybrid.to_native_config().relocation_stripe_bytes,
+        8 * 1024 * 1024
+    );
     assert!(hybrid.batch_compression_requested());
     assert!(
         hybrid

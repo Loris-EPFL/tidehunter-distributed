@@ -1832,7 +1832,10 @@ fn a_held_checkpoint_during_a_stripe_defers_after_the_first_stripe() {
         let (keyspace, first) = paused
             .recv_timeout(WAIT)
             .expect("the pass parked between its first copy and re-point");
-        assert_eq!(keyspace, ks, "premise: the parked cell is the data keyspace");
+        assert_eq!(
+            keyspace, ks,
+            "premise: the parked cell is the data keyspace"
+        );
         assert!(first.is_some(), "premise: the parked chunk names a key");
         // Latch a checkpoint below the scan cut while the stripe is in flight.
         let latch = db.remote_for_test().hybrid_table().pin_cut(early);
