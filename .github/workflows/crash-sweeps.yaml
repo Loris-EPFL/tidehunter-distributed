@@ -1,0 +1,175 @@
+name: Crash sweeps
+
+# The long crash sweeps that the pull-request suites leave out. No schedule.
+# GitHub starts workflow_dispatch only from the default branch, so a push to a
+# sweeps/** branch also starts it, on that branch's code. No other workflow runs
+# on those branches.
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: "Git ref to sweep; default: the dispatching commit"
+        type: string
+        required: false
+        default: ""
+  push:
+    branches: ["sweeps/**"]
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: never
+  CARGO_BUILD_JOBS: "4"
+  RUST_BACKTRACE: "1"
+
+jobs:
+  build:
+    name: Build the sweep executable
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.ref || github.sha }}
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@4be9e76fd7c4901c61fb841f559994984270fce7
+        with:
+          toolchain: "1.90"
+          components: rustfmt, clippy
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+          key: ${{ runner.os }}-${{ runner.arch }}-rust-1.90-deps-${{ hashFiles('Cargo.lock') }}
+      - name: Prepare native dependencies
+        run: bash .github/scripts/setup.sh core
+      - name: Build the library test executable
+        run: |
+          set -euo pipefail
+          cargo +1.90 test --locked --offline -p tidehunter \
+            --features experimental-distributed,test-utils,test_methods --lib --no-run \
+            --message-format=json >build.json
+          exe=$(python3 - <<'PY'
+          import json
+          found = [message["executable"] for message in map(json.loads, open("build.json"))
+                   if message.get("reason") == "compiler-artifact"
+                   and message["target"]["name"] == "tidehunter" and message.get("executable")]
+          if len(found) != 1:
+              raise SystemExit(f"expected one tidehunter test executable, found {found}")
+          print(found[0])
+          PY
+          )
+          mkdir sweep-bin
+          cp "$exe" sweep-bin/tidehunter-tests
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: sweep-executable
+          path: sweep-bin/tidehunter-tests
+          retention-days: 2
+
+  sweep:
+    name: ${{ matrix.name }}
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 350
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: Concurrent, every leased boundary
+            test: distributed::remote_db::model_check_tests::concurrent_model::write_model_concurrent_every_leased_boundary
+          - name: Seeded crash soak
+            test: distributed::remote_db::model_check_tests::write_model_crash_soak
+          - name: Drop cells crash table
+            test: distributed::remote_db::model_check_tests::drop_cells_crash::drop_cells_crash_table
+          - name: Fencing, 5000 open and close cycles
+            test: distributed::remote_db::fencing_generations::tests::five_thousand_cycles_and_one_hundred_failed_opens_keep_retained_state_bounded
+          - name: Retry window metadata plateau
+            test: distributed::remote_db::lifecycle_tests::completed_owner_metadata_plateaus_once_the_retry_window_is_full
+    steps:
+      # The test sources' compile-time paths must exist where the tests run.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.ref || github.sha }}
+          persist-credentials: false
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
+        with:
+          name: sweep-executable
+          path: sweep-bin
+      - name: Run the sweep
+        timeout-minutes: 340
+        run: |
+          set -euo pipefail
+          # Test data in memory: these sweeps test process crashes, not the disk.
+          export TMPDIR=/dev/shm/sweeps
+          mkdir -p "$TMPDIR" logs
+          chmod +x sweep-bin/tidehunter-tests
+          cd tidehunter
+          bash ../.github/scripts/sweep.sh ../sweep-bin/tidehunter-tests ../logs/sweep.log "${{ matrix.test }}"
+      - name: Archive the failed case
+        if: failure() || cancelled()
+        # Upload rejects the colons in the case's NQN directory names.
+        run: tar -C /dev/shm --sparse -czf logs/case.tar.gz sweeps
+      - name: Keep the seed, log and failed case of a failure
+        if: failure() || cancelled()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: sweep-failure-${{ strategy.job-index }}
+          path: logs/
+          if-no-files-found: warn
+          retention-days: 20
+
+  thousand-schedules:
+    name: 1000 concurrent schedules from ${{ matrix.start }}
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 350
+    strategy:
+      fail-fast: false
+      # Leave runners for the pull requests.
+      max-parallel: 10
+      matrix:
+        start: [0, 25, 50, 75, 100, 125, 150, 175, 200, 225, 250, 275, 300, 325, 350, 375,
+                400, 425, 450, 475, 500, 525, 550, 575, 600, 625, 650, 675, 700, 725, 750,
+                775, 800, 825, 850, 875, 900, 925, 950, 975]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.ref || github.sha }}
+          persist-credentials: false
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
+        with:
+          name: sweep-executable
+          path: sweep-bin
+      - name: Run schedules ${{ matrix.start }} to ${{ matrix.start }} plus 25, hot and uniform keys in parallel
+        timeout-minutes: 340
+        run: |
+          set -euo pipefail
+          export TMPDIR=/dev/shm/sweeps
+          mkdir -p "$TMPDIR" logs
+          chmod +x sweep-bin/tidehunter-tests
+          cd tidehunter
+          test=distributed::remote_db::model_check_tests::concurrent_model::write_model_concurrent_leased_thousand_schedules
+          pids=()
+          for hot in 0 1; do
+            TH_MODEL_START=${{ matrix.start }} TH_MODEL_ITERATIONS=25 TH_MODEL_HOT=$hot \
+              bash ../.github/scripts/sweep.sh ../sweep-bin/tidehunter-tests "../logs/hot-$hot.log" "$test" &
+            pids+=($!)
+          done
+          failed=0
+          for pid in "${pids[@]}"; do wait "$pid" || failed=1; done
+          exit "$failed"
+      - name: Archive the failed case
+        if: failure() || cancelled()
+        # Upload rejects the colons in the case's NQN directory names.
+        run: tar -C /dev/shm --sparse -czf logs/case.tar.gz sweeps
+      - name: Keep the seed, log and failed case of a failure
+        if: failure() || cancelled()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: sweep-failure-schedules-${{ matrix.start }}
+          path: logs/
+          if-no-files-found: warn
+          retention-days: 20

@@ -134,10 +134,21 @@ impl PublishedFloor {
     /// described in the module docs, and an uncontended gate costs three
     /// instructions.
     pub fn advance(&self, from: u64, to: u64) {
+        self.advance_with(from, to, Ordering::Release);
+    }
+
+    /// Model-only weakened advance: the negative control of the Loom model
+    /// that shows the cover's `Release` store carries the publication.
+    #[cfg(all(test, feature = "loom"))]
+    fn advance_relaxed(&self, from: u64, to: u64) {
+        self.advance_with(from, to, Ordering::Relaxed);
+    }
+
+    fn advance_with(&self, from: u64, to: u64, order: Ordering) {
         if to <= from {
             return;
         }
-        self.next.0.store(to, Ordering::Release);
+        self.next.0.store(to, order);
         // The sequences that became covered are `from + 1..=to`; a waiter for
         // `next` parks on shard `next & MASK`.
         let first = shard_index(from + 1);
@@ -264,7 +275,9 @@ impl PublishedFloor {
     }
 }
 
+#[cfg(all(test, feature = "loom"))]
+mod loom_tests;
 #[cfg(all(test, feature = "shuttle"))]
 mod model_tests;
-#[cfg(all(test, not(feature = "shuttle")))]
+#[cfg(all(test, not(any(feature = "shuttle", feature = "loom"))))]
 mod tests;

@@ -288,21 +288,13 @@ fn the_configured_open_lock_retry_timeout_bounds_the_authority_lock_wait() {
         open_lock_retry_timeout: Duration::from_secs(30),
         ..zero
     };
-    let (started, started_rx) = std::sync::mpsc::sync_channel(1);
+    let (entered, entered_rx) = std::sync::mpsc::sync_channel(1);
+    crate::lock::watch_acquire_wait_for_test(&target, entered).unwrap();
     let path = target.clone();
-    let waiter = std::thread::spawn(move || {
-        let _ = started.send(());
-        acquire_authority_lock(&path, &windowed)
-    });
-    started_rx.recv().expect("the opener thread started");
-    // Give the opener the processor without waiting on a clock: each yield lets
-    // it run, and a zero-window implementation would have returned by now.
-    for _ in 0..10_000 {
-        if waiter.is_finished() {
-            break;
-        }
-        std::thread::yield_now();
-    }
+    let waiter = std::thread::spawn(move || acquire_authority_lock(&path, &windowed));
+    entered_rx
+        .recv_timeout(Duration::from_secs(120))
+        .expect("the opener entered the held-lock wait");
     assert!(
         !waiter.is_finished(),
         "the wait must stay open while the directory is held",
