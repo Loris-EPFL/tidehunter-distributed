@@ -241,7 +241,7 @@ pub(crate) fn max_region_cells(shape: &KeyShape) -> usize {
         })
 }
 
-/// The V5 control-region file of one hybrid database.
+/// The V6 control-region file of one hybrid database.
 pub(crate) struct HybridRegionStore {
     path: PathBuf,
     last_position: BatchVersion,

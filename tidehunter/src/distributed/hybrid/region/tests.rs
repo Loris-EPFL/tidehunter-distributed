@@ -152,7 +152,7 @@ fn the_native_v3_reader_refuses_v6() {
     let mut store = HybridRegionStore::new(path.clone());
     store.store(region(v(1, 1))).expect("store");
     let error = ControlRegion::<crate::wal::position::LastProcessed>::read(&path, &shape())
-        .expect_err("native must refuse V5");
+        .expect_err("native must refuse V6");
     let message = error.to_string();
     assert!(
         message.contains(crate::control::CONTROL_REGION_VERSION_MISMATCH),
