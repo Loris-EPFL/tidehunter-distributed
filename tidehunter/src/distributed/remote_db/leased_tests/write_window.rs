@@ -288,11 +288,19 @@ fn packed_worker_seals_withheld_groups_on_drain_and_close() {
         };
         worker.client.lock().leased_test_release_held();
         assert_eq!(receive(first).len(), 1);
-        assert_eq!(receive(withheld).len(), 1);
         if let Some(ack) = drain {
             ack.recv_timeout(PROGRESS_CAP)
                 .expect("the drain control answers")
                 .expect("the drain control succeeds");
+            // The drain answers only after it released the batch it names, so
+            // that reply is there without a wait.
+            let receipts = withheld
+                .try_recv()
+                .expect("the drain answered before the withheld batch")
+                .expect("the write succeeds");
+            assert_eq!(receipts.len(), 1);
+        } else {
+            assert_eq!(receive(withheld).len(), 1);
         }
         drop(worker);
         assert!(!failure.load(Ordering::Acquire));
