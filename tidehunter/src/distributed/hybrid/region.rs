@@ -150,6 +150,10 @@ pub(crate) struct HybridControlRegion {
 }
 
 impl HybridControlRegion {
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "constructor mirrors the persisted control-region fields"
+    )]
     pub(crate) fn new(
         snapshot: LargeTableContainer<SnapshotEntryData<BatchVersion>>,
         cut: BatchVersion,
