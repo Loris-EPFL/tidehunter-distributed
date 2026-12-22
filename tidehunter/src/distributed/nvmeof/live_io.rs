@@ -466,6 +466,13 @@ pub struct LiveIo {
     /// queued SQEs stay queued so a later progress call can submit them.
     #[cfg(test)]
     next_enter_result: Option<i32>,
+    /// Every later enter fails with this errno and takes no entry.
+    #[cfg(test)]
+    refused_enters: Option<i32>,
+    /// The next waiting enter takes this many entries, then fails with the
+    /// errno.
+    #[cfg(test)]
+    partial_enter: Option<(u32, i32)>,
     /// `(offset, len)` of every accepted write, in submission order. Test only:
     /// a resume test proves where a rewrite landed.
     #[cfg(test)]
@@ -642,6 +649,10 @@ impl LiveIo {
             next_pending_submit_result: None,
             #[cfg(test)]
             next_enter_result: None,
+            #[cfg(test)]
+            refused_enters: None,
+            #[cfg(test)]
+            partial_enter: None,
             #[cfg(test)]
             submitted_writes: Vec::new(),
             #[cfg(test)]
@@ -987,24 +998,17 @@ impl LiveIo {
         let pending = self.ring.queued();
         let started = Instant::now();
         #[cfg(test)]
-        if let Some(errno) = self.next_enter_result.take() {
-            self.account_submissions(pending, started);
-            if matches!(
-                errno,
-                libc::ETIME | libc::EINTR | libc::EBUSY | libc::EAGAIN
-            ) {
-                return Ok(false);
+        let injected = self.injected_enter();
+        #[cfg(not(test))]
+        let injected: Option<io::Result<usize>> = None;
+        let result = match injected {
+            Some(result) => result,
+            None if self.polled => self.ring.submit(true),
+            None => {
+                let wait_nr = u32::try_from(wait_nr)
+                    .map_err(|_| LiveIoError::Invalid("wait count overflow"))?;
+                self.ring.submit_and_wait_n_timeout(wait_nr, timeout)
             }
-            let error = io::Error::from_raw_os_error(errno);
-            self.mark_submission_error(&error);
-            return Err(LiveIoError::Io(error));
-        }
-        let result = if self.polled {
-            self.ring.submit(true)
-        } else {
-            let wait_nr =
-                u32::try_from(wait_nr).map_err(|_| LiveIoError::Invalid("wait count overflow"))?;
-            self.ring.submit_and_wait_n_timeout(wait_nr, timeout)
         };
         self.account_submissions(pending, started);
         match result {
@@ -1122,11 +1126,11 @@ impl LiveIo {
     pub(crate) fn pending_return_bytes(&self) -> usize {
         self.lane.queued_bytes.load(Ordering::Relaxed)
     }
-    /// The descriptors of the reads still in flight.
-    pub(crate) fn pending_fds(&self) -> impl Iterator<Item = RawFd> + '_ {
+    /// Descriptor and submission time of each operation the kernel holds.
+    pub(crate) fn pending_fds(&self) -> impl Iterator<Item = (RawFd, Instant)> + '_ {
         self.operations
             .values()
-            .filter_map(|operation| operation.retry.map(|retry| retry.target.file))
+            .filter_map(|operation| Some((operation.retry?.target.file, operation.submitted?)))
     }
 
     /// Accepted SQE operations without a terminal CQE.
@@ -1158,7 +1162,11 @@ impl LiveIo {
     /// entries in an enter of the owning thread alone, and the caller never
     /// enters this queue again.
     pub(crate) fn abandon_unsubmitted(&mut self) -> bool {
-        if self.ring.queued() < self.operations.len() {
+        if self
+            .operations
+            .values()
+            .any(|operation| operation.submitted.is_some())
+        {
             return false;
         }
         self.operations.clear();
@@ -1936,7 +1944,16 @@ impl LiveIo {
             return Ok(());
         }
         let started = Instant::now();
-        let result = self.ring.submit(self.polled);
+        #[cfg(test)]
+        let refused = self
+            .refused_enters
+            .map(|errno| Err(io::Error::from_raw_os_error(errno)));
+        #[cfg(not(test))]
+        let refused: Option<io::Result<usize>> = None;
+        let result = match refused {
+            Some(result) => result,
+            None => self.ring.submit(self.polled),
+        };
         self.account_submissions(pending, started);
         if let Err(error) = result {
             if matches!(
