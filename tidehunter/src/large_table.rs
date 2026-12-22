@@ -1151,6 +1151,9 @@ impl<P: IndexPosition> LargeTable<P> {
         }
         // drop row to avoid holding mutex during IO
         drop(row);
+        for reader in &index_readers {
+            loader.validate_index_reader(reader)?;
+        }
 
         Ok(self.lookup_disk_levels(context, index_readers, k))
     }
@@ -1282,6 +1285,9 @@ impl<P: IndexPosition> LargeTable<P> {
         }
         // drop row to avoid holding mutex during IO
         drop(row);
+        for reader in &index_readers {
+            loader.validate_index_reader(reader)?;
+        }
 
         Ok(self.lookup_disk_levels(context, index_readers, k))
     }
@@ -1623,7 +1629,12 @@ impl<P: IndexPosition> LargeTable<P> {
             below_l0.len() <= 1 || entry.levels().is_sharded(),
             "levels below L0 must be one L1 blob or the shards"
         );
-        Ok(Some(CellAsOfView { top, below_l0 }))
+        let view = CellAsOfView { top, below_l0 };
+        drop(row);
+        for reader in &view.below_l0 {
+            loader.validate_index_reader(reader)?;
+        }
+        Ok(Some(view))
     }
 
     /// Flushes a cell for relocation and returns once the cell's levels
@@ -1933,6 +1944,11 @@ impl<P: IndexPosition> LargeTable<P> {
                     caches,
                 )?
             };
+            if let Some(plan) = &plan {
+                for reader in &plan.readers {
+                    loader.validate_index_reader(reader)?;
+                }
+            }
 
             // Phase 2 (no lock): k-way merge across the snapshot and the
             // on-disk readers. Disk I/O happens here without holding the row
@@ -2982,6 +2998,13 @@ pub trait Loader {
     /// blob as one whole frame.
     fn index_scan_reader(&self, position: WalPosition) -> Result<WalRandomRead, Self::Error> {
         self.index_reader(position)
+    }
+
+    /// Validates a lazily checked index reader after the row lock is released.
+    /// Native readers are fully resolved by `index_reader`, so the default is
+    /// a no-op; the hybrid validates its deferred V5 tag here.
+    fn validate_index_reader(&self, _reader: &WalRandomRead) -> Result<(), Self::Error> {
+        Ok(())
     }
 
     fn flush_supported(&self) -> bool;

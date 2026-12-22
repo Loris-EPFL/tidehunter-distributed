@@ -1882,6 +1882,10 @@ impl Loader for TableInner {
         self.loader.index_scan_reader(position)
     }
 
+    fn validate_index_reader(&self, reader: &WalRandomRead) -> Result<(), LocalDbError> {
+        self.loader.validate_index_reader(reader)
+    }
+
     fn flush_supported(&self) -> bool {
         self.loader.flush_supported()
     }

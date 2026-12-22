@@ -1496,6 +1496,77 @@ fn an_untagged_or_v4_blob_is_refused_by_load_and_both_readers() {
 }
 
 #[test]
+fn a_file_path_blob_validates_its_own_tag_after_the_row_lock() {
+    let dir = tempdir::TempDir::new("hybrid-blob-file-tag").expect("scratch directory");
+    let cuts = CutSources::new(1, DurabilityTier::Native);
+    let config = HybridIndexConfig {
+        frag_size: 4096,
+        wal_file_size: 16 * 1024,
+        max_maps: 3,
+        max_index_maps: Some(3),
+        ..HybridIndexConfig::default()
+    };
+    let table = HybridTable::open(
+        dir.path(),
+        shape(),
+        &config,
+        cuts,
+        Metrics::new(),
+        &[0],
+    )
+    .expect("open table");
+    let desc = table.shape().iter_ks().next().expect("keyspace");
+    let ks = desc.id();
+    let loader = table.loader();
+    let mut data = IndexTable::<VersionPosition>::default();
+    data.insert(
+        Bytes::copy_from_slice(&[7; 4]),
+        varied(11, 1_000, 3, 0x1234_5678),
+    );
+    let valid_at = loader.flush(ks, &data).expect("valid tagged blob");
+    let body = desc.index_format().serialize_index(&data, desc);
+    let bad_at = write_raw_index_blob(&table, ks, body);
+    assert_ne!(valid_at, bad_at, "each blob has its own position");
+    // Move the index writer past the mmap window so both readers take the
+    // syscall path, where the tag is not read under the row lock.
+    let target = 6 * config.frag_size;
+    while loader.index_writer().position() < target {
+        loader.flush(ks, &data).expect("churn the index window");
+    }
+    let reader = loader.index_reader(valid_at).expect("open valid reader");
+    assert!(
+        matches!(reader, crate::wal::WalRandomRead::Tagged(_)),
+        "the reader must defer file-path tag validation past the row lock"
+    );
+    loader
+        .validate_index_reader(&reader)
+        .expect("the valid blob's own tag is accepted");
+
+    let bad_reader = loader.index_reader(bad_at).expect("open bad reader");
+    assert!(matches!(
+        bad_reader,
+        crate::wal::WalRandomRead::Tagged(_)
+    ));
+    let error = loader
+        .validate_index_reader(&bad_reader)
+        .expect_err("a new untagged blob is not covered by an older accepted tag");
+    assert_eq!(error.kind(), std::io::ErrorKind::InvalidData, "{error}");
+    assert!(
+        error.message().contains("no V5 format tag"),
+        "the deferred refusal names the missing tag: {error}"
+    );
+
+    let scan = loader
+        .index_scan_reader(bad_at)
+        .expect("open bad scan reader");
+    assert!(matches!(scan, crate::wal::WalRandomRead::Tagged(_)));
+    let error = loader
+        .validate_index_reader(&scan)
+        .expect_err("a scan reader validates its own blob");
+    assert_eq!(error.kind(), std::io::ErrorKind::InvalidData, "{error}");
+}
+
+#[test]
 fn a_wrong_format_or_position_length_tag_is_refused() {
     let dir = tempdir::TempDir::new("hybrid-blob-wrong-tag").expect("scratch directory");
     let cuts = CutSources::new(1, DurabilityTier::Native);
