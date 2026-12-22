@@ -1278,7 +1278,7 @@ fn sui_presence_checks_do_not_refill_reduced_value_cache() {
     );
 
     let before_multi = remote.live_read_submission_count();
-    let present = db.multi_exists(ks, &keys[1..].to_vec());
+    let present = db.multi_exists(ks, &keys[1..]);
     assert!(
         present
             .iter()
