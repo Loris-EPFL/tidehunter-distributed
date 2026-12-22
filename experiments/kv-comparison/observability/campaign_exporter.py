@@ -1580,50 +1580,13 @@ def read_diagnostic_metrics(evidence, labels):
         for population in coverage_populations:
             result += sample("kv_case_read_diagnostic_operations", coverage[population], local | {"population": population})
     for partition, observations, group_counters in groups:
-        # A run that carries an error record keeps its per-owner populations: the counters
-        # do not depend on the removed coordinator resolution sampler.
-        population_eligible = eligible or (
-            evidence["phase_attempted"] and evidence["runtime_enabled"]
-            and profile is not None and evidence["error"] is not None)
-        if population_eligible:
-            for field in ("read_profile_completed", "read_profile_errors",
-                          "read_profile_failed_owner_profile_retained", "read_profile_failed_owner_profile_unavailable",
-                          "read_profile_failed_owner_profile_not_applicable"):
-                if field in group_counters:
-                    result += sample("kv_case_read_diagnostic_operations", group_counters[field],
-                                     local | {"partition": partition, "population": field})
         if not eligible:
             continue
-        transport_fields = ("cq_timed_calls", "tx_all_slots_pending_polls", "rx_no_posted_slots_polls",
-                            "rx_unread_slots_polls", "send_post_would_block", "receive_post_would_block")
-        denominator = group_counters.get("read_profile_transport_cq_timed_calls")
-        if denominator is not None and count(denominator) > 0:
-            for suffix in transport_fields:
-                field = "read_profile_transport_" + suffix
-                if field in group_counters:
-                    result += sample("kv_case_read_transport_observations", group_counters[field],
-                                     local | {"partition": partition, "counter": suffix})
-        if group_counters.get("read_profile_transport_progress_available") == 1:
-            for suffix in ("sweeps", "frame_gate_stalls", "retirement_stalls", "cq_polls",
-                           "cq_empty_polls", "cq_completions", "send_size_le_4k", "send_size_le_16k",
-                           "send_size_le_64k", "send_size_gt_64k", "send_post_eagain",
-                           "send_post_retries", "cq_idle_waits"):
-                field = "read_profile_transport_" + suffix
-                if field in group_counters:
-                    result += sample("kv_case_read_transport_observations", group_counters[field],
-                                     local | {"partition": partition, "counter": suffix})
         if selected:
             # Wave-2 read bookkeeping counters. They stay cumulative after the
             # finite profile sample, so they are exported with the same gate as
             # the admission counters they extend.
-            for suffix in ("admission_retry_credit", "admission_retry_flight", "admission_retry_lane",
-                           "admission_retry_paused",
-                           "live_lane_full", "live_lane_depth_max", "live_lane_pending_max",
-                           "admission_parks", "batch_pages", "batch_waves",
-                           "admission_retry_owner_bytes", "decode_pool_batches",
-                           "decode_inline_batches", "decode_pool_queue_wait_ns",
-                           "live_inline_max_per_lane", "live_inline_reap_handoffs",
-                           "live_inline_reap_contentions"):
+            for suffix in ("admission_parks", "batch_pages"):
                 field = "read_profile_" + suffix
                 if field in group_counters:
                     result += sample("kv_case_read_diagnostic_stage_count", group_counters[field],
@@ -1639,11 +1602,6 @@ def read_diagnostic_metrics(evidence, labels):
                 result += sample("kv_case_read_diagnostic_stage_seconds", value["max_ns"] / 1e9,
                                  dimensions | {"stage": stage, "statistic": "max"})
             result += sample("kv_case_read_diagnostic_stage_count", value["count"], dimensions | {"counter": stage})
-            for field, counter_value in sorted(group_counters.items()):
-                if (field.endswith(("_errors", "_partial", "_deferred"))
-                        and field.startswith("read_profile_" + stage + "_")):
-                    result += sample("kv_case_read_diagnostic_stage_count", counter_value,
-                                     dimensions | {"counter": field})
     resolution = profile.get("coordinator_resolution") if profile is not None else None
     if resolution is not None:
         populations = ("selected", "point", "bulk", "errors", "logical_members",
