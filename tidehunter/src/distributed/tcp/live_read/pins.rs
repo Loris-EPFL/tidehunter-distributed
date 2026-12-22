@@ -37,7 +37,7 @@ pub(crate) struct PinLocation {
     pub address: String,
     pub service: u16,
     pub transport: NvmeofTransport,
-    #[cfg_attr(not(any(test, feature = "test-utils")), allow(dead_code))]
+    #[cfg(any(test, feature = "test-utils"))]
     pub path: Option<std::path::PathBuf>,
 }
 
@@ -432,6 +432,7 @@ impl OwnerPins {
                 address: entry.binding.address,
                 service: entry.binding.service,
                 transport: entry.binding.transport,
+                #[cfg(any(test, feature = "test-utils"))]
                 path: Some(entry.segment.path),
             };
             (token, location, session)

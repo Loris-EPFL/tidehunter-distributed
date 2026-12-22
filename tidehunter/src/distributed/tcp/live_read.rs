@@ -1154,6 +1154,7 @@ impl LiveReadCache {
                         address: String::new(),
                         service: 0,
                         transport: crate::distributed::nvmeof::NvmeofTransport::Tcp,
+                        #[cfg(any(test, feature = "test-utils"))]
                         path: None,
                     },
                 )
@@ -1264,6 +1265,7 @@ impl LiveReadCache {
                     address: String::new(),
                     service: 0,
                     transport: crate::distributed::nvmeof::NvmeofTransport::Tcp,
+                    #[cfg(any(test, feature = "test-utils"))]
                     path: None,
                 },
             ) {
@@ -1740,6 +1742,7 @@ impl LiveReadCache {
                     address: String::new(),
                     service: 0,
                     transport: crate::distributed::nvmeof::NvmeofTransport::Tcp,
+                    #[cfg(any(test, feature = "test-utils"))]
                     path: None,
                 },
             )
