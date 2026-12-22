@@ -32,7 +32,7 @@ LIVE_FIELDS = {'host_nqn', 'host_id', 'owner_identities', 'max_inflight_requests
 LAUNCH_FIELDS = {'partition', 'host', 'tls', 'limits', 'listen', 'ready_file', 'stop_file',
                  'launch_nonce', 'durability'}
 HOST_FIELDS = {'root', 'max_databases', 'live_target_pool', 'wal_member_read_policy',
-               'wal_prewrite', 'max_device_reads_per_status', 'durability'}
+               'wal_prewrite', 'durability'}
 POOL_FIELDS = {'address', 'transport', 'public_port_base', 'public_service_base',
                'commissioning_port_base', 'commissioning_service_base'}
 CAMPAIGN_NAMESPACES = ('live/checkpoints', 'live/store/epoch_0', 'live/store/perpetual')

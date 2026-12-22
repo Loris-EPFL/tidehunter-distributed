@@ -14,14 +14,15 @@ use super::*;
 #[path = "reactor_wait_tests.rs"]
 mod tests;
 
-/// poll(2) timeout for one readiness wait: never past the deadline, and never
-/// past the shutdown recheck interval.
-pub(super) fn idle_wait_timeout(deadline: Instant, now: Instant) -> libc::c_int {
-    // Milliseconds, rounded DOWN: the final sub-millisecond turn is nonblocking.
-    deadline
-        .saturating_duration_since(now)
-        .min(IDLE_SHUTDOWN_CHECK_INTERVAL)
-        .as_millis() as libc::c_int
+/// The idle wait chosen for one drained session sweep.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum IdleWait {
+    /// No wait: active work or a policy that does not park.
+    Skip,
+    /// Wait for readiness until this deadline.
+    Until(Instant),
+    /// Wait for readiness until socket, shutdown or database close wakes it.
+    Forever,
 }
 
 /// A control exchange that spent its budget is a typed timeout: an idempotent
@@ -68,6 +69,75 @@ impl Session {
     /// Adds this session's transport readiness to `set`. `Ok(false)`: the OFI
     /// provider has queued work (`fi_trywait` returned `-FI_EAGAIN`) or the
     /// endpoint is not quiescent; the caller returns to its normal progress.
+    /// The idle wait for a drained session. For TCP, an initialized session
+    /// waits without a deadline on its socket and stop wakes; an initial
+    /// handshake or partial frame keeps its I/O deadline. A fabric session
+    /// keeps the provider's bounded CQ wait.
+    pub(super) fn idle_wait(
+        &self,
+        limits: TcpLimits,
+        progressed: bool,
+        work_pending: bool,
+        initialized: bool,
+        idle_since: Instant,
+    ) -> IdleWait {
+        if limits.polling != PollingPolicy::Adaptive
+            || progressed
+            || work_pending
+            || !self.output.is_empty()
+            || self.wants_tls_write()
+            || self.plaintext_pending != 0
+            || self.peer_closed
+        {
+            return IdleWait::Skip;
+        }
+        if self.is_fabric() {
+            if !initialized || self.input_started.is_some() || !self.supports_fabric_idle_wait() {
+                return IdleWait::Skip;
+            }
+            return IdleWait::Until(Instant::now() + IDLE_SHUTDOWN_CHECK_INTERVAL);
+        }
+        let handshake = (!initialized).then(|| idle_since + limits.io_timeout);
+        let partial = self.input_started.map(|began| began + limits.io_timeout);
+        match (handshake, partial) {
+            (Some(left), Some(right)) => IdleWait::Until(left.min(right)),
+            (Some(deadline), None) | (None, Some(deadline)) => IdleWait::Until(deadline),
+            (None, None) => IdleWait::Forever,
+        }
+    }
+
+    /// Wait until the socket is readable, shutdown stops, or the database
+    /// closes. Descriptors are armed first, then the stop flag is checked,
+    /// then poll runs: a stop before the check ends the wait; a later stop
+    /// signals the armed wake descriptor.
+    pub(super) fn wait_idle(
+        &mut self,
+        deadline: Option<Instant>,
+        shutdown: &ServeShutdown,
+        close: &WakeFd,
+        profile: Option<&mut ConnectionProfile>,
+    ) -> Result<bool, TcpError> {
+        if !self.wait_quiet() {
+            return Ok(false);
+        }
+        let mut set = WaitSet::new_until(deadline);
+        set.socket(&self.sock.socket)?;
+        set.stop(shutdown.wake())?;
+        set.stop(close)?;
+        if shutdown.is_stopped() {
+            return Ok(false);
+        }
+        let began = profile.as_ref().map(|_| Instant::now());
+        if set.wait().map_err(TcpError::wait_unavailable)? == Woke::Transport {
+            self.check_control_peer(true)?;
+        }
+        if let Some(profile) = profile {
+            profile.polling.idle_wait_calls += 1;
+            profile.polling.idle_wait_ns += began.map_or(0, elapsed_ns);
+        }
+        Ok(true)
+    }
+
     fn add_transport(&mut self, set: &mut WaitSet) -> Result<bool, TcpError> {
         #[cfg(feature = "experimental-fabric")]
         if let Some(endpoint) = self.sock.fabric.as_mut() {
@@ -92,7 +162,7 @@ pub(super) struct OwnerProgress<'a> {
 }
 
 impl<'a> OwnerProgress<'a> {
-    pub(super) fn new(node: &'a StorageNode, shutdown: &'a WakeFd) -> Self {
+    pub(super) fn new(node: &'a StorageNode, shutdown: &'a ServeShutdown) -> Self {
         #[cfg_attr(not(test), allow(unused_mut))]
         let mut completion = CompletionWake::new();
         #[cfg(test)]
@@ -100,7 +170,7 @@ impl<'a> OwnerProgress<'a> {
             completion.hook = node.progress_wait_hook.lock().clone();
         }
         Self {
-            shutdown,
+            shutdown: shutdown.wake(),
             close: &node.close_wake,
             completion,
             request: None,
@@ -271,7 +341,6 @@ impl Client {
         if control != id
             || self.reactor.progressed
             || self.reactor.control_result.is_some()
-            || self.reactor.position.is_some()
             || !self.stream.wait_quiet()
         {
             return Ok(None);
@@ -299,10 +368,8 @@ impl Client {
         &mut self,
         wake_fd: std::os::fd::RawFd,
     ) -> Result<bool, TcpError> {
-        let deadline = match (self.reactor.control, self.reactor.position) {
-            (Some((_, left)), Some((_, right))) => left.min(right),
-            (Some((_, deadline)), None) | (None, Some((_, deadline))) => deadline,
-            (None, None) => return Ok(false),
+        let Some((_, deadline)) = self.reactor.control else {
+            return Ok(false);
         };
         if !self.stream.wait_quiet() {
             return Ok(false);

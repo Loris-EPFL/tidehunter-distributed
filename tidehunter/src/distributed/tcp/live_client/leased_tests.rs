@@ -1,15 +1,14 @@
 use super::*;
 use crate::distributed::durability::{DurabilityConfig, DurabilityTier};
 use crate::distributed::nvmeof::{live_metrics::LiveNvmeMetrics, live_target::LiveTargetManager};
-use crate::distributed::tcp::{self, Client, NodeConfig, StorageNode, TlsFiles, Transport};
+use crate::distributed::tcp::{
+    self, Client, NodeConfig, ServeShutdown, StorageNode, TlsFiles, Transport,
+};
 use crate::distributed::test_bounds::PROGRESS_CAP;
 use crate::distributed::write_timeline::WriteTimeline;
 use std::net::TcpListener;
 use std::path::PathBuf;
-use std::sync::{
-    Arc,
-    atomic::{AtomicBool, Ordering},
-};
+use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -20,7 +19,7 @@ pub(crate) struct Fixture {
     pub(crate) endpoint: String,
     pub(crate) tls: TlsFiles,
     client_timeout: Duration,
-    stop: Arc<AtomicBool>,
+    stop: Arc<ServeShutdown>,
     server: Option<thread::JoinHandle<()>>,
     _temp: tempdir::TempDir,
 }
@@ -115,7 +114,7 @@ impl Fixture {
         };
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let endpoint = listener.local_addr().unwrap().to_string();
-        let stop = Arc::new(AtomicBool::new(false));
+        let stop = Arc::new(ServeShutdown::new().unwrap());
         let server_node = node.clone();
         let server_stop = stop.clone();
         let server_tls = tls.clone();
@@ -296,8 +295,7 @@ pub(crate) fn owner_read(
 
 impl Drop for Fixture {
     fn drop(&mut self) {
-        // Release wakes the server's shutdown checks; no stream state travels.
-        self.stop.store(true, Ordering::Release);
+        self.stop.stop();
         if let Some(server) = self.server.take() {
             let result = server.join();
             // A Drop must not panic, and a panic that starts here while the
@@ -1914,33 +1912,25 @@ fn leased_switch_harvests_delayed_adoption_before_replacing_extent() {
 }
 
 #[test]
-fn control_timeline_captures_leased_requests_and_owner_position_phases() {
+fn control_timeline_captures_leased_requests_and_owner_phases() {
     let fixture = Fixture::new(DurabilityTier::Native, 128 * 1024);
     let mut client = fixture.writer();
     let timeline = Arc::new(WriteTimeline::default());
     client.trace_controls(timeline.clone(), 2);
     client.owner_timeline_arm(32).unwrap();
     timeline.arm(32, 1).unwrap();
-    let first = client
+    client
         .submit_and_drain_leased_group(1, vec![fixture.batch(0)], &timeline, 2)
-        .unwrap()[0];
+        .unwrap();
     client.wait_leased_control(&mut Vec::new(), None).unwrap();
     client.submit_leased_adoption(true).unwrap();
     client.wait_leased_control(&mut Vec::new(), None).unwrap();
-    let through = first.appended().address().offset + u64::from(first.appended().address().len);
-    client.checkpoint_position(1, 1, through).unwrap();
     client.close_leased_extent(&mut Vec::new(), None).unwrap();
     let (records, dropped, incomplete, error) = client.owner_timeline_fetch_partial();
     assert!(error.is_none());
     assert_eq!((dropped, incomplete), (0, 0));
     let export = timeline.finish().unwrap();
-    for kind in [
-        "lease",
-        "prelease",
-        "adoption",
-        "closing_adoption",
-        "position",
-    ] {
+    for kind in ["lease", "prelease", "adoption", "closing_adoption"] {
         let submitted = export
             .control_events
             .iter()
@@ -1959,12 +1949,6 @@ fn control_timeline_captures_leased_requests_and_owner_position_phases() {
             .unwrap();
         assert!(owner.control_queue_ns.is_some());
         assert!(owner.handler_ns.is_some());
-        if kind == "position" {
-            assert_eq!(submitted.target.through, Some(through));
-            assert!(owner.wal_file_persist_ns.is_some());
-            assert!(owner.namespace_persist_ns.is_some());
-            assert!(owner.append_persist_ns.is_some());
-        }
     }
 }
 #[test]
@@ -2920,8 +2904,7 @@ fn leased_retention_pressure_flushes_a_prefix_below_the_coalescing_trigger() {
 }
 
 #[test]
-fn leased_control_flushes_the_prefix_before_a_checkpoint_proof_starts() {
-    use crate::distributed::storage::LivePausePoint;
+fn leased_control_flushes_the_prefix_before_closing_the_extent() {
     let fixture = Fixture::new(DurabilityTier::Native, 16384);
     let mut client = fixture.writer_without_ahead();
     write(&mut client, &fixture.batch(0));
@@ -2930,10 +2913,8 @@ fn leased_control_flushes_the_prefix_before_a_checkpoint_proof_starts() {
     client.submit_leased_adoption(false).unwrap();
     assert!(!client.leased_adoption_pending());
     let log = fixture.node.log_for_test(1);
-    // A checkpoint control settles the leased route first and exchanges its
-    // position proof afterwards. Pin that order: the proof cannot even start
-    // before the synchronous adoption completed.
-    let (entered, release) = log.pause_live(LivePausePoint::PositionBeforeData);
+    // A closing control settles the leased route first and closes the extent
+    // afterwards. Pin the synchronous adoption before the control returns.
     client
         .close_leased_extent_for_control(&mut Vec::new(), None)
         .unwrap();
@@ -2949,46 +2930,6 @@ fn leased_control_flushes_the_prefix_before_a_checkpoint_proof_starts() {
         counts.adoption_sync_exchanges, 1,
         "the settle flushed synchronously"
     );
-    let deadline = Instant::now() + PROGRESS_CAP;
-    assert!(
-        client
-            .submit_position(
-                &tcp::Request::CheckpointPosition {
-                    authority_epoch: 1,
-                    epoch: 1,
-                    through: 4096,
-                },
-                deadline,
-            )
-            .unwrap(),
-        "the position proof is admitted only after the flush"
-    );
-    loop {
-        client.progress_session().unwrap();
-        if entered.try_recv().is_ok() {
-            break;
-        }
-        assert!(Instant::now() < deadline);
-        thread::yield_now();
-    }
-    release.send(()).unwrap();
-    loop {
-        client.progress_session().unwrap();
-        if let Some(proof) = client.take_position() {
-            let proof = proof.unwrap();
-            assert!(
-                matches!(
-                    proof,
-                    tcp::Response::CheckpointPosition { durable_end, .. }
-                        if durable_end >= 4096
-                ),
-                "the proof must cover the flushed frame"
-            );
-            break;
-        }
-        assert!(Instant::now() < deadline);
-        thread::yield_now();
-    }
     drop(client);
 }
 

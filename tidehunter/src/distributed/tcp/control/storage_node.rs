@@ -33,16 +33,25 @@ impl StorageNode {
     }
 
     /// Test-only: one control through the owner's queue that still joins the
-    /// owner-wide flush barrier. The read-only `Stats` request is the vehicle:
-    /// `Status` stopped joining that barrier, and `Stats` leaves no owner state
-    /// behind. A stopped queue answers with an owner-stopped error.
+    /// owner-wide flush barrier. The read-only `InventoryPage` request is the
+    /// vehicle; diagnostics leave the barrier. A stopped queue answers with an
+    /// owner-stopped error.
     #[cfg(test)]
     pub(crate) fn barrier_control_for_test(&self, id: u64) -> Result<(), TcpError> {
+        let (incarnation, revision) = {
+            let inventory = self.inventory.lock();
+            (inventory.incarnation(), inventory.inventory_revision())
+        };
         let (completed, received) = mpsc::sync_channel(1);
         let admitted = self.control.try_submit(ControlWork {
             id,
             session: 0,
-            request: Request::Stats,
+            request: Request::InventoryPage(generation_control::InventoryPageRequest {
+                incarnation,
+                revision,
+                after: None,
+                limit: 1,
+            }),
             limits: TcpLimits::default(),
             measured: false,
             queued: None,

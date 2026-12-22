@@ -5976,9 +5976,6 @@ impl super::Client {
     pub(crate) fn leased_test_lost_prelease(&self) -> Option<super::LiveLeased> {
         self.live_leased.lost_prelease.clone()
     }
-    pub(crate) fn leased_test_enable_ahead(&mut self) {
-        self.live_config.as_mut().unwrap().lease_ahead = true;
-    }
     pub(crate) fn leased_test_largest_close_profile(&self) -> super::AdoptProfile {
         self.live_leased.largest_close_profile
     }
@@ -6120,6 +6117,11 @@ impl super::Client {
     }
     pub(crate) fn leased_test_single_batch_groups(&mut self) {
         self.expected.group_limits.max_batches = 1;
+    }
+    pub(crate) fn leased_test_restore_expected_partition(&mut self) {
+        if let Some(status) = &self.connected_status {
+            self.expected = status.partition.clone();
+        }
     }
     pub(crate) fn leased_test_hold_next_completion(&mut self) {
         let id = self.live_leased.next_flight_id.checked_add(1).unwrap();

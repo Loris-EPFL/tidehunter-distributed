@@ -1570,6 +1570,7 @@ impl KvBackend for TidehunterBackend {
                 "live_frontier_deferred": stats.live_frontier_deferred,
                 "read_persist_requests": stats.read_persist_requests,
                 "cold_grant_syncs": stats.cold_grant_syncs,
+                "deferred_retirements": stats.deferred_retirements,
                 "live_frontier_file_syncs": stats.live_frontier_file_syncs,
                 "live_frontier_namespace_syncs": stats.live_frontier_namespace_syncs,
                 "scope": "summed over owners; latest epoch handle; cumulative",
