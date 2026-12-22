@@ -1,0 +1,192 @@
+"""The campaign report over the evidence of desktop rehearsal 95321acc.
+
+The fixture holds the files the report reads from six paper cells and the W2 and
+W2N restores, and the package manifest and tool receipts of their binaries.
+"""
+import json
+from pathlib import Path
+import shutil
+import tarfile
+import tempfile
+import unittest
+
+import next_fleet_report as report
+
+FIXTURE = Path(__file__).resolve().parent / "fixtures/rehearsal-95321acc.tar.xz"
+READ_CELL = "REH-NXW1-paper-next-w1-4096"
+
+
+class ReportTest(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.temp = tempfile.TemporaryDirectory()
+        cls.evidence = Path(cls.temp.name)
+        with tarfile.open(FIXTURE) as bundle:
+            bundle.extractall(cls.evidence, filter="data")
+        cls.manifest = json.loads((cls.evidence / "manifest.json").read_text())
+        cls.receipts = [json.loads(path.read_text())
+                        for path in cls.evidence.glob("*.build.json")]
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.temp.cleanup()
+
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name)
+
+    def round(self, name):
+        target = self.root / name
+        shutil.copytree(self.evidence / "round", target)
+        return target
+
+    def cell(self, round_path, prefix):
+        return next(path for path in round_path.iterdir() if path.name.startswith(prefix))
+
+    def edit(self, path, change):
+        value = json.loads(path.read_text())
+        change(value)
+        path.write_text(json.dumps(value))
+
+    def build(self, rounds, **options):
+        out = self.root / "report"
+        report.build({name: [path] for name, path in rounds.items()}, out,
+                     manifest=self.manifest, rehearsal=True,
+                     tool_receipts=self.receipts, **options)
+        values = json.loads((out / "values.json").read_text())
+        return (out / "report.md").read_text(), {
+            (metric, row["value"], row["workload"]): row
+            for metric, rows in values.items() for row in rows}
+
+    def line(self, text, title, value, workload):
+        section = text.split(f"**{title} (", 1)[1].split("\n**", 1)[0]
+        return next(row for row in section.splitlines()
+                    if row.startswith(f"| {value} | {workload} |"))
+
+    def test_one_round_reports_every_value_and_claims_nothing(self):
+        text, values = self.build({"r1": self.round("r1")})
+        row = values[("throughput", "4 KiB", "read-c1")]
+        self.assertEqual(round(row["distributed"][0]), 46485)
+        self.assertIn("| no claim (1 run) |",
+                      self.line(text, "Throughput", "4 KiB", "read-c1"))
+        self.assertIn("20 phase pairs compared", text)
+        self.assertIn("95321acc1a62bc087ed6767b25b798729d06c904", text)
+        self.assertEqual(round(values[("restore_s", "restore", "restore")]["distributed"][0]), 214)
+        # The rehearsal predates the between-phase samples.
+        self.assertEqual(values[("cpu_total", "4 KiB", "read-c1")]["distributed"], [None])
+        self.assertTrue((self.root / "report/figures/throughput.pdf").is_file())
+        self.assertIn(r"\begin{longtable}",
+                      (self.root / "report/tables/p99.tex").read_text())
+
+    def test_rounds_claim_only_when_the_ranges_do_not_overlap(self):
+        rounds = {"r1": self.round("r1"), "r2": self.round("r2")}
+
+        def throughput(factor):
+            def change(result):
+                phase = next(p for p in result["phases"] if p["workload"]["name"] == "read-c1")
+                phase["ops_per_second"] = 46485.135 * factor
+            return change
+
+        path = self.cell(rounds["r2"], READ_CELL) / "paper_result.json"
+        self.edit(path, throughput(1.02))
+        text, _ = self.build(rounds)
+        # Two close distributed runs, far from both single-node runs: a claim.
+        line = self.line(text, "Throughput", "4 KiB", "read-c1")
+        self.assertIn("| 46,485 | 47,415 | 46,950 [46,485 to 47,415] |", line)
+        self.assertIn("distributed/single = 0.117", line)
+        self.edit(path, throughput(10))
+        text, _ = self.build(rounds)
+        self.assertIn("no claim (ranges overlap)",
+                      self.line(text, "Throughput", "4 KiB", "read-c1"))
+
+    def test_cells_must_be_exactly_the_campaigns(self):
+        missing = self.round("r1")
+        shutil.rmtree(self.cell(missing, "REH-SUIRN"))
+        with self.assertRaisesRegex(report.ReportError, "lacks cells"):
+            self.build({"r1": missing})
+        twice = self.round("r2")
+        shutil.copytree(self.cell(twice, READ_CELL), twice / "again")
+        with self.assertRaisesRegex(report.ReportError, "two copies"):
+            self.build({"r2": twice})
+
+    def test_an_accepted_missing_cell_claims_nothing(self):
+        rounds = {"r1": self.round("r1"), "r2": self.round("r2")}
+        shutil.rmtree(self.cell(rounds["r2"], "REH-SUIRN"))
+        text, _ = self.build(rounds, accept_missing={"r2:fair_sui_restore_native:None"})
+        self.assertIn("round missing", self.line(text, "Restore time", "restore", "restore"))
+
+    def test_an_unrecorded_workload_is_refused_and_a_skip_is_no_comparison(self):
+        rounds = self.round("r1")
+        path = self.cell(rounds, READ_CELL) / "paper_result.json"
+
+        def drop(result):
+            result["phases"] = [p for p in result["phases"]
+                                if p["workload"]["name"] != "write-batch-k4-c16"]
+
+        self.edit(path, drop)
+        with self.assertRaisesRegex(report.ReportError, "write-batch-k4-c16"):
+            self.build({"r1": rounds})
+        self.edit(path, lambda result: result.update(skipped_workloads=[
+            {"name": "write-batch-k4-c16", "reason": "201 s reopen exceeds 200 s"}]))
+        text, _ = self.build({"r1": rounds})
+        self.assertIn("no comparison (not run: distributed)",
+                      self.line(text, "Throughput", "4 KiB", "write-batch-k4-c16"))
+        self.assertIn("| 4 KiB | write-batch-k4-c16 | r1: 201 s reopen exceeds 200 s | ran |", text)
+
+    def test_unmatched_settings_or_other_binaries_are_refused(self):
+        rounds = self.round("r1")
+        path = self.cell(rounds, READ_CELL) / "workloads/read-c1/effective-settings.json"
+        self.edit(path, lambda value: value["workload"].update(write_threads=5))
+        with self.assertRaisesRegex(report.ReportError, "read-c1"):
+            self.build({"r1": rounds})
+        other = self.round("r2")
+        self.edit(self.cell(other, READ_CELL) / "paper_result.json",
+                  lambda result: result.update(binary_sha256="0" * 64))
+        with self.assertRaisesRegex(report.ReportError, "paper-benchmark"):
+            self.build({"r2": other})
+
+    def test_samples_give_cpu_and_netdev_only_when_it_saw_the_payload(self):
+        rounds = self.round("r1")
+
+        def sample(tx, usage):
+            fabric = {"devices": {"irdma0": {"tx_bytes": tx, "rx_bytes": 0}}}
+            return {"coordinator_fabric": fabric,
+                    "owners": [{"cpu_usage_nsec": usage, "fabric": fabric}]}
+
+        def instrument(tx):
+            def change(result):
+                for phase in result["phases"]:
+                    phase["between_phase"] = {"before": sample(0, 0),
+                                              "after": sample(tx, 2_000_000_000)}
+                    phase["engine_io"] = {"fabric_write_bytes": 1000,
+                                          "local_wal_write_bytes": 0}
+            return change
+
+        for prefix in ("REH-NXW1-paper-next-w1-1024", "REH-NXW1-paper-next-w1-4096",
+                       "REH-NXW1-paper-next-w1-16384", "REH-NXW3"):
+            for directory in [p for p in rounds.iterdir() if p.name.startswith(prefix)]:
+                self.edit(directory / "paper_result.json", instrument(5000))
+        _, values = self.build({"r1": rounds})
+        row = values[("cpu_total", "4 KiB", "read-c1")]
+        self.assertGreater(row["distributed"][0], row["single node"][0] * 0 + 2e6 / 92975)
+        self.assertEqual(values[("netdev", "4 KiB", "read-c1")]["distributed"][0], 5000 / 92975)
+        for directory in [p for p in rounds.iterdir() if p.name.startswith("REH-NXW1")]:
+            self.edit(directory / "paper_result.json", instrument(10))
+        text, values = self.build({"r1": rounds})
+        self.assertEqual(values[("netdev", "4 KiB", "read-c1")]["distributed"], [None])
+        self.assertIn("does not count the RDMA payload", text)
+
+    def test_the_empty_template_has_every_table_and_no_value(self):
+        out = self.root / "empty"
+        report.build({}, out)
+        text = (out / "report.md").read_text()
+        self.assertNotIn("{{", text)
+        for title in [title for _, title, _ in report.PAPER_TABLES + report.RESTORE_TABLES]:
+            self.assertIn(f"**{title} (", text)
+        line = self.line(text, "Throughput", "4 KiB", "read-c1")
+        self.assertEqual({cell.strip() for cell in line.split("|")[3:-1]}, {""}, line)
+
+
+if __name__ == "__main__":
+    unittest.main()
