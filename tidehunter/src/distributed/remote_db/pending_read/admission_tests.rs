@@ -6,7 +6,7 @@
 //! and cheap. A wait that must happen follows an observed counter or signal;
 //! no test uses a sleep as a premise.
 
-use super::admission::{ReserveRefusal, with_cas_attempt_limits};
+use super::admission::{ReserveRefusal, Turn, with_cas_attempt_limits};
 use super::*;
 use std::sync::Barrier;
 
@@ -827,4 +827,40 @@ fn a_charge_wider_than_the_packed_field_is_refused() {
         (0, 0),
         "a refused charge leaves both fields untouched"
     );
+}
+
+/// A request above an owner's share is admitted only alone. Once refused it
+/// holds its turn: younger calls wait, so reads already in flight end and it
+/// is admitted, while another owner stays open.
+#[test]
+fn an_oversized_request_is_not_starved_by_younger_ones() {
+    const MAX_REQUESTS: usize = 8;
+    const MAX_BYTES: usize = 8 * 4096;
+    let state = State::for_test(2, 4);
+    let reserve = |turn: &mut Turn<'_>, owner, bytes| {
+        state.reserve_in_turn(turn, owner, 1, bytes, MAX_REQUESTS, MAX_BYTES)
+    };
+    let in_flight = reserve(&mut Turn::new(&state), 0, 4096).expect("an idle owner admits");
+    let mut oversized = Turn::new(&state);
+    let whole_budget_of_owner = MAX_BYTES / 2 + 1;
+    assert!(
+        reserve(&mut oversized, 0, whole_budget_of_owner).is_err(),
+        "the oversized request waits for the read in flight"
+    );
+    let mut younger = Turn::new(&state);
+    assert!(
+        reserve(&mut younger, 0, 4096).is_err(),
+        "a younger read does not pass the waiting one"
+    );
+    drop(reserve(&mut Turn::new(&state), 1, 4096).expect("another owner is not held back"));
+    drop(in_flight);
+    assert!(
+        reserve(&mut younger, 0, 4096).is_err(),
+        "the freed share still belongs to the older call"
+    );
+    let admitted = reserve(&mut oversized, 0, whole_budget_of_owner)
+        .expect("alone on its owner, the oversized request is admitted");
+    oversized.release();
+    drop(admitted);
+    drop(reserve(&mut younger, 0, 4096).expect("the younger read follows"));
 }

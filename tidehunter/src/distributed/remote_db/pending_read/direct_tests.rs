@@ -44,6 +44,14 @@ impl Case {
     }
 
     fn build(batches: usize, max_pending_reads: usize, read_timeout: Duration) -> Self {
+        Self::try_build(batches, max_pending_reads, read_timeout).expect("read service")
+    }
+
+    fn try_build(
+        batches: usize,
+        max_pending_reads: usize,
+        read_timeout: Duration,
+    ) -> Result<Self, LocalDbError> {
         let fixture = Fixture::single_partition(16384);
         let mut client = fixture.writer();
         client
@@ -116,16 +124,13 @@ impl Case {
             .expect("pin client metrics");
         pin_client.set_live_pool(Arc::clone(&pool));
         let clients = vec![pin_client, client];
-        let reads = Arc::new(
-            ReadService::from_clients(
-                &config,
-                1,
-                clients,
-                &mut RecoveryStats::default(),
-                Arc::new(std::sync::OnceLock::new()),
-            )
-            .expect("read service"),
-        );
+        let reads = Arc::new(ReadService::from_clients(
+            &config,
+            1,
+            clients,
+            &mut RecoveryStats::default(),
+            Arc::new(std::sync::OnceLock::new()),
+        )?);
         let shape = Arc::new(KeyShape::from_yaml(&fixture.config.shape_yaml).expect("shape"));
         let locations = Arc::new(
             LocationTable::from_stored(
@@ -144,7 +149,7 @@ impl Case {
             Arc::clone(&locations),
             read_timeout,
         );
-        Self {
+        Ok(Self {
             _fixture: fixture,
             pool,
             reads,
@@ -156,7 +161,7 @@ impl Case {
             key,
             values,
             _registry: registry_dir,
-        }
+        })
     }
 
     fn new_reader(&self, read_timeout: Duration) -> ValueReader {
@@ -1214,5 +1219,24 @@ fn stop_waits_for_an_active_read_waiter() {
     assert!(
         !case.reads.failed(),
         "a read stopped by clean shutdown does not poison the service"
+    );
+}
+
+#[test]
+fn a_failed_construction_leaves_no_control_actor() {
+    direct::fail_start::arm(0);
+    let error = Case::try_build(1, 4, WAIT)
+        .err()
+        .expect("the injected failure fails the construction");
+    assert!(
+        error.to_string().contains("injected construction failure"),
+        "unexpected error: {error}"
+    );
+    let clients = direct::fail_start::clients();
+    assert_eq!(clients.len(), 1, "one control actor had started");
+    assert_eq!(
+        clients[0].strong_count(),
+        0,
+        "the actor was joined, so it holds its client no longer"
     );
 }

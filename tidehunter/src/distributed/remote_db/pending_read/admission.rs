@@ -39,6 +39,7 @@
 //! 5. A waiter parks only while its observed generation is current.
 //! 6. A poisoned or closed authority wakes every registered waiter.
 use super::*;
+use smallvec::SmallVec;
 use tidehunter_sync_core::CacheLine;
 
 #[cfg(test)]
@@ -123,6 +124,10 @@ pub(super) const BYTE_LIMIT: usize = BYTE_MASK as usize;
 /// reservation that keeps one page wave from being split by others' retained
 /// bytes.
 pub(super) struct Admission {
+    /// The oldest ticket waiting for each owner's share, then for the global
+    /// budget; `u64::MAX` when nobody waits. See [`Turn`].
+    turns: Box<[AtomicU64]>,
+    tickets: AtomicU64,
     /// Reserved request count in the low 24 bits and byte charge in the high
     /// 40 bits. One compare-and-exchange loop reserves the pair only when both
     /// limits fit; the release is one `fetch_sub`, so both limits share one
@@ -174,6 +179,10 @@ impl Admission {
     pub(super) fn new(owners: usize) -> Self {
         Self {
             retained: CacheLine(AtomicU64::new(0)),
+            turns: (0..=owners.max(1))
+                .map(|_| AtomicU64::new(u64::MAX))
+                .collect(),
+            tickets: AtomicU64::new(0),
             owner_usage: (0..owners.max(1))
                 .map(|_| CacheLine(AtomicU64::new(0)))
                 .collect(),
@@ -420,6 +429,63 @@ impl Admission {
 
 /// One registered waiter. Registration precedes the generation read, so a
 /// producer that misses the registration cannot also miss the generation.
+/// A call's place among the calls waiting for the budget, ordered by when
+/// each was first refused. Dropping it frees the turns it holds.
+pub(super) struct Turn<'a> {
+    state: &'a State,
+    ticket: Option<u64>,
+    claimed: SmallVec<[usize; 3]>,
+}
+
+impl<'a> Turn<'a> {
+    pub(super) fn new(state: &'a State) -> Self {
+        Self {
+            state,
+            ticket: None,
+            claimed: SmallVec::new(),
+        }
+    }
+
+    fn claim(&mut self, index: usize) {
+        let admission = &self.state.admission;
+        let Some(held) = admission.turns.get(index) else {
+            return;
+        };
+        // Relaxed: tickets only order the waiters.
+        let ticket = *self
+            .ticket
+            .get_or_insert_with(|| admission.tickets.fetch_add(1, Ordering::Relaxed));
+        // Relaxed: see `reserve_in_turn`.
+        held.fetch_min(ticket, Ordering::Relaxed);
+        if !self.claimed.contains(&index) {
+            self.claimed.push(index);
+        }
+    }
+
+    /// Free the turns held and wake the calls behind them.
+    pub(super) fn release(&mut self) {
+        let Some(ticket) = self.ticket else {
+            return;
+        };
+        let mut freed = false;
+        for index in self.claimed.drain(..) {
+            // Relaxed: the generation bump below publishes the release.
+            freed |= self.state.admission.turns[index]
+                .compare_exchange(ticket, u64::MAX, Ordering::Relaxed, Ordering::Relaxed)
+                .is_ok();
+        }
+        if freed {
+            self.state.note_admission_progress();
+        }
+    }
+}
+
+impl Drop for Turn<'_> {
+    fn drop(&mut self) {
+        self.release();
+    }
+}
+
 struct AdmissionWaiter<'a>(&'a Admission);
 
 impl<'a> AdmissionWaiter<'a> {
@@ -633,6 +699,47 @@ impl State {
             owner,
             committed: false,
         })
+    }
+
+    /// [`Self::reserve_for_owner`] that lets older waiters go first. A refusal
+    /// takes the turn of the budget that refused, unless an older call holds
+    /// it; while a turn is held, younger calls are refused there, so a request
+    /// that needs the whole budget gets it once the reads in flight end.
+    pub(super) fn reserve_in_turn(
+        self: &Arc<Self>,
+        turn: &mut Turn<'_>,
+        owner: usize,
+        requests: usize,
+        bytes: usize,
+        max_requests: usize,
+        max_bytes: usize,
+    ) -> Result<Reservation, ReserveRefusal> {
+        let global = self.admission.turns.len() - 1;
+        let own = turn.ticket.unwrap_or(u64::MAX);
+        // Relaxed: a turn orders waiters only, the budget words decide
+        // capacity. A released turn is visible to a waiter that observed the
+        // generation bump which follows it.
+        for (index, refusal) in [
+            (owner, ReserveRefusal::Owner),
+            (global, ReserveRefusal::Global),
+        ] {
+            if self
+                .admission
+                .turns
+                .get(index)
+                .is_some_and(|held| held.load(Ordering::Relaxed) < own)
+            {
+                turn.claim(index);
+                return Err(refusal);
+            }
+        }
+        self.reserve_for_owner(owner, requests, bytes, max_requests, max_bytes)
+            .inspect_err(|refusal| {
+                turn.claim(match refusal {
+                    ReserveRefusal::Owner => owner,
+                    ReserveRefusal::Global => global,
+                });
+            })
     }
 
     /// One admission wake, emitted only when a waiter is registered.

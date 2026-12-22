@@ -280,6 +280,8 @@ struct FileTarget {
 pub(crate) struct ReadPlan {
     reads: SmallVec<[PlannedRead; 1]>,
     charge: usize,
+    /// Alignment slack counted once for each read in `charge`.
+    slack: usize,
 }
 
 impl ReadPlan {
@@ -292,6 +294,15 @@ impl ReadPlan {
     /// Bytes this plan charges.
     pub(crate) fn bytes(&self) -> usize {
         self.charge
+    }
+
+    /// The buffer bytes of each planned direct read with its descriptor; they
+    /// add up to [`Self::bytes`].
+    pub(crate) fn charges(&self) -> impl Iterator<Item = (RawFd, usize)> + '_ {
+        self.reads
+            .iter()
+            .filter(|read| read.len != 0)
+            .filter_map(|read| Some((read.direct_fd?, read.len + self.slack)))
     }
 }
 struct Operation {
@@ -930,8 +941,7 @@ impl LiveIo {
             .and_then(Option::as_ref)
             .ok_or(LiveIoError::Invalid("invalid namespace slot"))?;
         let reads = self.plan_reads_single(slot.0 as usize + 1, namespace.bytes, ranges)?;
-        let charge = self.plan_charge(&reads)?;
-        Ok(ReadPlan { reads, charge })
+        self.read_plan(reads)
     }
 
     /// Plan one read against this queue's own namespace.
@@ -944,8 +954,7 @@ impl LiveIo {
             .as_ref()
             .ok_or(LiveIoError::Invalid("queue has no own namespace"))?;
         let reads = self.plan_reads_single(0, namespace.bytes, ranges)?;
-        let charge = self.plan_charge(&reads)?;
-        Ok(ReadPlan { reads, charge })
+        self.read_plan(reads)
     }
 
     /// Plan one read whose ranges name namespaces by plain descriptor.
@@ -954,8 +963,7 @@ impl LiveIo {
         ranges: &[(RawFd, u64, u64, usize)],
     ) -> Result<ReadPlan, LiveIoError> {
         let reads = self.plan_reads_direct(ranges)?;
-        let charge = self.plan_charge(&reads)?;
-        Ok(ReadPlan { reads, charge })
+        self.read_plan(reads)
     }
 
     /// Queue one planned direct read without entering the kernel. The caller
@@ -1158,8 +1166,22 @@ impl LiveIo {
     pub(crate) fn capacity(&self) -> (usize, usize) {
         (self.slots, self.max_bytes)
     }
+    fn read_plan(&self, reads: SmallVec<[PlannedRead; 1]>) -> Result<ReadPlan, LiveIoError> {
+        let charge = self.plan_charge(&reads)?;
+        let slack = self.charge_slack();
+        Ok(ReadPlan {
+            reads,
+            charge,
+            slack,
+        })
+    }
+
+    fn charge_slack(&self) -> usize {
+        (self.block_size as usize).max(4096) - 1
+    }
+
     fn plan_charge(&self, reads: &[PlannedRead]) -> Result<usize, LiveIoError> {
-        let slack = (self.block_size as usize).max(4096) - 1;
+        let slack = self.charge_slack();
         reads
             .iter()
             .try_fold(0usize, |total, read| {

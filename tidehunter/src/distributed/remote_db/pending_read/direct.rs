@@ -18,7 +18,7 @@
 //! times out hands its ring, file-slot references and admission reservation to
 //! one bounded reaper until the terminal CQE retires them.
 
-use super::admission::Reservation;
+use super::admission::{Reservation, Turn};
 use super::{
     BYTE_BUDGET, PositionHashBuilder, ReadTraceChild, State, deadline_error, member_charge,
     transport_error,
@@ -747,7 +747,7 @@ impl DirectReads {
         let owners_count = startup.len();
         let mailbox_capacity = max_requests.saturating_add(CONTROL_SLACK).max(1);
         let mut owners = Vec::with_capacity(owners_count);
-        let mut control_threads = Vec::with_capacity(owners_count);
+        let mut actors = StartingActors::default();
         let mut io_timeouts = Vec::with_capacity(owners_count);
         let mut profile_clients = Vec::with_capacity(owners_count);
         for (node, OwnerStartup { client, owner_pins }) in startup.into_iter().enumerate() {
@@ -809,6 +809,9 @@ impl DirectReads {
                 wait: Arc::clone(&wait),
                 retire_pending: Arc::clone(&retire_pending),
             };
+            #[cfg(test)]
+            let started = Arc::clone(&client);
+            actors.mailboxes.push(Arc::clone(&mailbox));
             owners.push(owner_control);
             io_timeouts.push(io_timeout);
             profile_clients.push(Arc::clone(&client));
@@ -844,7 +847,9 @@ impl DirectReads {
                     }
                 })
                 .map_err(LocalDbError::component)?;
-            control_threads.push(handle);
+            actors.threads.push(handle);
+            #[cfg(test)]
+            fail_start::check(node, &started)?;
         }
         let owners = Arc::new(owners.into_boxed_slice());
         let wake_fd = crate::distributed::sys::eventfd().map_err(LocalDbError::component)?;
@@ -869,7 +874,7 @@ impl DirectReads {
             slab,
             reaper,
             reaper_thread: Mutex::new(Some(reaper_thread)),
-            control_threads: Mutex::new(control_threads),
+            control_threads: Mutex::new(std::mem::take(&mut actors.threads)),
             wal_file_bytes,
             timeout,
             epoch,
@@ -1268,6 +1273,8 @@ impl DirectReads {
             return Err(LocalDbError::new("live WAL file size is not set"));
         }
 
+        // Kept across retries, so a call keeps its age while it waits.
+        let mut turn = Turn::new(&self.state);
         let mut controller_losses = 0u8;
         let mut start_retries = 0u8;
         let mut retire_races = 0u32;
@@ -1439,8 +1446,26 @@ impl DirectReads {
                     owner_charges.push((node, member));
                 }
             }
+            // Each owner pays for the padded buffers of its own reads.
+            let mut padding = 0usize;
+            for (fd, bytes) in plan.charges() {
+                let node = ranges
+                    .iter()
+                    .position(|range| range.0 == fd)
+                    .map(|index| resolved[index].1);
+                if let Some((_, charged)) = owner_charges
+                    .iter_mut()
+                    .find(|(owner, _)| Some(*owner) == node)
+                {
+                    *charged = charged
+                        .checked_add(bytes)
+                        .ok_or_else(|| LocalDbError::new("read budget overflow"))?;
+                    padding += bytes;
+                }
+            }
+            // The rest is the call's own metadata; the first owner pays it.
             let overhead = charge
-                .checked_sub(unique_charge)
+                .checked_sub(unique_charge + padding)
                 .ok_or_else(|| LocalDbError::new("read budget overflow"))?;
             if let Some((_, bytes)) = owner_charges.first_mut() {
                 *bytes = bytes
@@ -1455,10 +1480,14 @@ impl DirectReads {
             let mut reservations: SmallVec<[Reservation; 2]> = SmallVec::new();
             let mut refused = false;
             for (owner, bytes) in owner_charges {
-                match self
-                    .state
-                    .reserve_for_owner(owner, 1, bytes, max_requests, max_bytes)
-                {
+                match self.state.reserve_in_turn(
+                    &mut turn,
+                    owner,
+                    1,
+                    bytes,
+                    max_requests,
+                    max_bytes,
+                ) {
                     Ok(reservation) => reservations.push(reservation),
                     Err(_) => {
                         refused = true;
@@ -1490,6 +1519,8 @@ impl DirectReads {
                     .wait_admission(observed.wrapping_add(own), Some(deadline))?;
                 continue;
             }
+            // Admitted: the calls behind may try beside this one.
+            turn.release();
             call.set_reservations(reservations);
             match call.acquire_files(&distinct) {
                 Ok(true) => {}
@@ -2081,6 +2112,65 @@ impl DirectReads {
 /// half of `bound` to answer.
 fn had_time(asked: Instant, until: Instant, bound: Duration) -> bool {
     until.saturating_duration_since(asked) >= bound / 2
+}
+
+/// Control actors of a construction in progress. A failed construction drops
+/// this, which stops and joins them.
+#[derive(Default)]
+struct StartingActors {
+    mailboxes: Vec<Arc<Mailbox>>,
+    threads: Vec<JoinHandle<()>>,
+}
+
+impl Drop for StartingActors {
+    fn drop(&mut self) {
+        if self.threads.is_empty() {
+            return;
+        }
+        for mailbox in &self.mailboxes {
+            mailbox.close();
+        }
+        for handle in self.threads.drain(..) {
+            // A panic of the actor already poisoned the state.
+            let _ = handle.join();
+        }
+    }
+}
+
+/// Fails a construction on this thread after some actors started.
+#[cfg(test)]
+pub(super) mod fail_start {
+    use super::{Arc, Client, LocalDbError, Mutex};
+    use std::cell::RefCell;
+    use std::sync::Weak;
+
+    std::thread_local! {
+        static ARMED: RefCell<Option<(usize, Vec<Weak<Mutex<Client>>>)>> =
+            const { RefCell::new(None) };
+    }
+
+    /// Fail at owner `node`.
+    pub(in super::super) fn arm(node: usize) {
+        ARMED.set(Some((node, Vec::new())));
+    }
+
+    /// The control clients the failed construction had taken.
+    pub(in super::super) fn clients() -> Vec<Weak<Mutex<Client>>> {
+        ARMED.take().map_or_else(Vec::new, |(_, clients)| clients)
+    }
+
+    pub(super) fn check(node: usize, client: &Arc<Mutex<Client>>) -> Result<(), LocalDbError> {
+        ARMED.with_borrow_mut(|armed| match armed {
+            Some((fail_at, clients)) => {
+                clients.push(Arc::downgrade(client));
+                if node == *fail_at {
+                    return Err(LocalDbError::new("injected construction failure"));
+                }
+                Ok(())
+            }
+            None => Ok(()),
+        })
+    }
 }
 
 /// Grant and retirement service of one owner control actor.
