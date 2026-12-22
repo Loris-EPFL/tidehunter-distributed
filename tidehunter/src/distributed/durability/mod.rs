@@ -17,7 +17,7 @@ use frontier::{FrontierConfig, SyncPolicy};
 /// What a receipt says about the acknowledged batch. In-memory label only.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub enum ReceiptDurability {
-    /// In the owner page cache, with every earlier batch. Survives an owner process crash.
+    /// In the owner page cache; survives an owner process crash. Earlier batches may be missing.
     Appended,
 }
 

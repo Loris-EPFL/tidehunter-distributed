@@ -215,17 +215,17 @@ impl WriteCore {
     }
 
     /// Explicit durability barrier for the prefix captured at entry: every
-    /// batch below `next` is published and, on the Native tier, synced on its
-    /// owner and covered by the persisted durable cut before this returns.
+    /// batch below `next` is published, synced on its owner and covered by the
+    /// durable cut before this returns.
     ///
     /// Concurrent writers take sequences at or above `next`. A write above the
     /// target on another owner can add at most one sync of that owner (its next
     /// sync covers the newer batch); if that owner is wedged, this flush ends in
     /// the timeout below. A terminal owner failure returns
     /// [`LocalDbError::durable_cut_failed`]; a wedged owner returns a
-    /// `TimedOut` error after `config.timeout`. On the Synchronous tier (no
-    /// durable cut) each owner already synced every acknowledged batch before
-    /// its acknowledgement, so the published prefix is durable on return.
+    /// `TimedOut` error after `config.timeout`. Open attaches the durable cut
+    /// before it returns the database; without an attached cut this waits only
+    /// for publication.
     pub(in crate::distributed::remote_db) fn flush_durable(&self) -> Result<(), LocalDbError> {
         self.ensure_healthy()?;
         let next = self.sequencer.next();

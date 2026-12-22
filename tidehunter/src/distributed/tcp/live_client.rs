@@ -82,7 +82,7 @@ pub struct LiveClientConfig {
     #[serde(default = "default_lease_ahead")]
     pub lease_ahead: bool,
     /// Use IOPOLL for leased writes; requires a controller poll queue.
-    /// IOPOLL rings cannot submit Fsync, so polled writes keep per-frame FUA.
+    /// No write sets FUA or DSYNC, polled or not; the owner's sync makes it durable.
     #[serde(default)]
     pub polled_writes: bool,
     #[serde(default)]
