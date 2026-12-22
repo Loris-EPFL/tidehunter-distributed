@@ -2839,10 +2839,10 @@ impl RemoteDatabase {
     }
 
     /// Validate the entire window, including retry conflicts, before allocating
-    /// any member. A window larger than one partition's metadata window spills
-    /// into consecutive segments; each later segment waits for the earlier
-    /// segments' publication. A capacity, deadline or closed error in a later
-    /// segment can leave earlier segments admitted (an uncertain prefix).
+    /// any member. A window is admitted in consecutive segments, one per run of
+    /// one owner within its share; later segments wait for their owner's
+    /// credit. A capacity, deadline or closed error in a later segment can leave
+    /// earlier segments admitted (an uncertain prefix).
     /// `drain` remains the durable acknowledgement.
     pub fn submit_many(
         &self,

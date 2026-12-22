@@ -1381,6 +1381,7 @@ fn owner_admission(share: usize, unfinished: usize) -> Arc<Admission> {
 
 fn owner_grant(owner: usize, batches: usize) -> WriteGrant {
     WriteGrant {
+        requests: batches,
         slots: batches,
         owner: Some(OwnerCharge {
             owner,
@@ -1501,10 +1502,10 @@ fn an_owner_leaves_bytes_for_the_others_but_takes_one_grant_when_it_holds_none()
 #[test]
 fn release_validates_all_dimensions_before_returning_any_credit() {
     let admission = owner_admission(4, 4);
-    let held = reserve_now(&admission, owner_grant(0, 2)).unwrap();
+    let mut held = reserve_now(&admission, owner_grant(0, 2)).unwrap();
     let charges = admission.charges();
     let excess: [fn(&mut WriteGrant); 6] = [
-        |part| part.requests = 2,
+        |part| part.requests = 3,
         |part| part.bytes = 2,
         |part| part.slots = 3,
         |part| part.owner.as_mut().unwrap().batches = 3,
@@ -1517,9 +1518,10 @@ fn release_validates_all_dimensions_before_returning_any_credit() {
         assert!(admission.release(&part).is_err(), "{part:?}");
         assert_eq!(admission.charges(), charges);
     }
+    // The version returns everything at its terminal state.
+    held.hand_to_slot(&owner_grant(0, 2));
     admission.release(&owner_grant(0, 2)).unwrap();
     assert_eq!(admission.charges(), AdmissionCharges::default());
-    std::mem::forget(held);
 }
 
 #[test]

@@ -22,11 +22,14 @@ pub(super) struct WriteBounds {
     /// Unfinished batches of one owner: versions without a terminal state,
     /// and retries waiting for one.
     pub(super) share: usize,
-    /// Unfinished batches of all owners, and writes waiting for an outcome.
+    /// Pending requests of all owners: writes and their duplicates until their
+    /// terminal state. The unfinished batches never exceed them.
     pub(super) unfinished: usize,
     /// Allocated versions the published prefix has not crossed yet.
     pub(super) ring: usize,
-    /// Pending bytes of one owner that already holds some.
+    /// Pending bytes of one owner that already holds some. A write larger than
+    /// the free bytes can wait at the head of the queue of all owners, holding
+    /// back later writes of every owner while one owner holds its full part.
     pub(super) owner_bytes: usize,
 }
 
@@ -171,6 +174,7 @@ pub(in crate::distributed::remote_db) struct AdmissionCharges {
     pub slots: usize,
     pub partition_batches: usize,
     pub partition_records: usize,
+    pub partition_bytes: usize,
 }
 
 pub(super) struct Admission {
@@ -274,11 +278,6 @@ impl WriteBudget {
     fn queued(&self) -> usize {
         self.waiters.len() + self.owner_waiters.iter().map(VecDeque::len).sum::<usize>()
     }
-
-    /// Unfinished batches of all owners.
-    fn unfinished(&self) -> usize {
-        self.checkpoint.partition_batches.iter().sum()
-    }
 }
 
 fn wake_granted(granted: SmallVec<[Arc<AdmissionWaiter>; 4]>) {
@@ -339,6 +338,7 @@ impl Admission {
             slots: budget.slots,
             partition_batches: budget.checkpoint.partition_batches.iter().sum(),
             partition_records: budget.checkpoint.partition_records.iter().sum(),
+            partition_bytes: budget.checkpoint.partition_bytes.iter().sum(),
         }
     }
 
@@ -411,11 +411,6 @@ impl Admission {
         within(budget.requests, grant.requests, self.bounds.unfinished)
             && within(budget.bytes, grant.bytes, self.max_bytes)
             && within(budget.slots, grant.slots, self.bounds.ring)
-            && within(
-                budget.unfinished(),
-                grant.owner.map_or(0, |charge| charge.batches),
-                self.bounds.unfinished,
-            )
     }
 
     /// The owner whose share, byte share or reference directory `grant`

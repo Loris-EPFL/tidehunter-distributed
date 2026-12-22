@@ -1279,22 +1279,25 @@ impl PublisherHandle {
         let suppress_wakes = core.test_hooks.lock().suppress_backlog_wakes;
         #[cfg(not(test))]
         let suppress_wakes = false;
-        // Above an unpublished head the cursor cannot move, so a backlog
-        // there does not wake the tracker.
+        // Above an unpublished head the cursor cannot move, so neither a
+        // backlog nor a parked tracker is a reason to wake it there; the head's
+        // own publication wakes it.
         let head_published =
             || core.sequencer.resolution(self.shared.floor.value()) == Some(Resolution::Published);
+        let cold_waiter = || self.shared.cold_waiters.load(Ordering::Acquire) > 0;
         if !suppress_wakes
             // Relaxed: the backlog only picks when to wake; a stale `crossed`
             // wakes early, a newer one means the tracker is already passing.
             && ((published.saturating_sub(self.shared.crossed.load(Ordering::Relaxed))
                 >= self.shared.cursor_wake_k as u64
                 && head_published())
-                || self.shared.cold_waiters.load(Ordering::Acquire) > 0)
+                || cold_waiter())
         {
             self.wake();
         }
         if !suppress_wakes
             && self.shared.park_state.load(Ordering::SeqCst) == PARK_STATE_INDEFINITELY
+            && (head_published() || cold_waiter())
             && self
                 .shared
                 .park_state

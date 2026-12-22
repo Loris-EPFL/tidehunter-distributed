@@ -69,7 +69,9 @@ impl Planned<'_> {
     }
 
     /// What this plan holds of its owner's share: its inputs count, so retries
-    /// and duplicates of a slow owner do not take the global request budget.
+    /// of a slow owner do not take the global request budget. Duplicates in one
+    /// window count in the share's batches, capped at it, while the request
+    /// budget counts each of them.
     fn owner_charge(&self, share: usize) -> Result<OwnerCharge, LocalDbError> {
         Ok(OwnerCharge {
             owner: self.owner,
@@ -356,9 +358,9 @@ impl WriteCore {
 
     /// Admits the window in input order without acknowledging durability.
     /// Validation and retry conflicts reject the whole window before any
-    /// allocation. A window whose batches exceed one partition's fresh
-    /// reference capacity is admitted in consecutive segments; each later
-    /// segment waits for the earlier segments' publications. An error in a
+    /// allocation. The window is admitted in consecutive segments, one per run
+    /// of one owner within its share (see `partition_segments`); later segments
+    /// wait for their owner's credit. An error in a
     /// later segment leaves the earlier segments admitted: it carries the
     /// window's first allocated version as `uncertain_version` (an uncertain
     /// prefix, as admission pressure did); retry the whole window.

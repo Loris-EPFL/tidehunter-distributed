@@ -122,8 +122,12 @@ fn hold_owner_fixture() -> Fixture {
 fn assert_partition_charges_returned(core: &WriteCore) {
     let charges = core.admission.charges();
     assert_eq!(
-        (charges.partition_batches, charges.partition_records),
-        (0, 0),
+        (
+            charges.partition_batches,
+            charges.partition_records,
+            charges.partition_bytes
+        ),
+        (0, 0, 0),
         "{charges:?}"
     );
 }
@@ -2264,6 +2268,33 @@ fn a_held_owner_does_not_stop_writes_to_other_owners() {
     slow.recv_timeout(WAIT).unwrap().unwrap();
     core.wait_settled().unwrap();
     assert_eq!(value(&mut db, 1000), Some(vec![1; 32]));
+    assert_eq!(core.admission.charges(), AdmissionCharges::default());
+    drop(core);
+    db.shutdown().unwrap();
+}
+
+/// A window over several owners runs as one segment per owner change, with
+/// versions in input order.
+#[test]
+fn a_window_over_several_owners_keeps_input_order() {
+    let fixture = Fixture::new();
+    let mut db = fixture.open();
+    let core = Arc::clone(&db.core);
+    let inputs: Vec<_> = (0..12u32)
+        .map(|key| {
+            (
+                fixture.operation(key % 3, u64::from(key)),
+                vec![put(key, 1)],
+            )
+        })
+        .collect();
+    let versions = core.submit_many(&inputs).unwrap();
+    assert_eq!(
+        versions,
+        (0..12).map(|n| version(&core, n)).collect::<Vec<_>>()
+    );
+    core.wait_settled().unwrap();
+    assert_eq!(value(&mut db, 11), Some(vec![1; 32]));
     assert_eq!(core.admission.charges(), AdmissionCharges::default());
     drop(core);
     db.shutdown().unwrap();
