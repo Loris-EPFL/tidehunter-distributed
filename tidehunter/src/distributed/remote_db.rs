@@ -656,10 +656,10 @@ pub struct RemoteDatabaseConfig {
     /// acknowledgement waits for it. Snapshots, held checkpoints, iterators at
     /// a held cut, the durable cut and recovery always use the global floor.
     ///
-    /// `native` needs one publication thread: the batch fence serializes one
-    /// `insert_published` member loop at a time. This engine has exactly one
-    /// publication actor and no insert fan-out setting, so both modes satisfy
-    /// it.
+    /// `native` uses pending entries and one `Transaction::commit` per batch,
+    /// so live reads see each batch whole or not at all with parallel
+    /// publication enabled or disabled. `global_prefix` restores the earlier
+    /// prefix contract.
     #[serde(default, skip_serializing_if = "VisibilityMode::is_default")]
     pub visibility: VisibilityMode,
     /// Physical frame layout of the leased owner-WAL stream. An explicit value
