@@ -241,9 +241,44 @@ pub(in crate::distributed::remote_db) struct TestHooks {
     /// Test-only pause after a caller observes its handoff and before it
     /// consumes or claims the slot.
     pub before_handoff_claim: Option<(mpsc::SyncSender<()>, mpsc::Receiver<()>)>,
+    /// Test-only: panic in the caller wait after handoff is visible.
+    pub panic_before_handoff_claim: bool,
+    /// Test-only: pause with the post-insert slot guard held, before publish.
+    pub pause_before_published_check: Option<(mpsc::SyncSender<()>, mpsc::Receiver<()>)>,
+    /// Test-only: pause after terminal capture, before its charge token drops.
+    pub before_terminal_drop: Option<(mpsc::SyncSender<()>, mpsc::Receiver<()>)>,
+    /// Test-only: pause after READY/enqueue and before the owning wait.
+    pub before_wait: Option<(mpsc::SyncSender<()>, mpsc::Receiver<()>)>,
+    /// Test-only: panic after Published install, before dependent dispatch.
+    pub panic_after_published: Option<u64>,
     pub fail_publication: Option<u64>,
     /// Test-only: panic while publishing this sequence, after its claim.
     pub panic_publication: Option<u64>,
+    /// Test-only: panic under the slot guard immediately after the caller
+    /// claim wins, before the payload is taken. The armed ApplyGuard must
+    /// fail-stop after the slot guard drops.
+    pub panic_after_claim: Option<u64>,
+    /// Test-only: pause after a caller won its claim and before it inserts.
+    pub pause_after_claim: Option<(mpsc::SyncSender<()>, mpsc::Receiver<()>)>,
+    /// Test-only: return an injected error while a caller dispatches this
+    /// dependent sequence. The caller's own Published outcome must still win.
+    pub fail_dependent_dispatch: Option<u64>,
+    /// Test-only: panic while a caller dispatches this dependent sequence.
+    pub panic_dependent_dispatch: Option<u64>,
+    /// Test-only: fail cache warm after this sequence installed Published.
+    pub fail_warm_published: Option<u64>,
+    /// Test-only: panic after the Published CAS and before outcome install.
+    pub panic_after_published_transition: Option<u64>,
+    /// Test-only: panic with the terminal charge in its token, before drop.
+    pub panic_before_terminal_drop: Option<u64>,
+    /// Test-only: every unfinished charge returned, with its terminal tag.
+    pub(super) terminal_returns: Vec<(usize, super::sequencer::TerminalTag)>,
+    /// Test-only: outcome waits of owning callers and of retries, entered and
+    /// woken.
+    pub caller_parks: usize,
+    pub caller_wakes: usize,
+    pub retry_parks: usize,
+    pub retry_wakes: usize,
     /// Parallel publication: suppress the backlog wakes in `publish_sequence`
     /// so the tracker sleeps. The write path's ring-occupancy pre-wake and
     /// the cold-consumer wakes still fire — this proves slot reuse never
