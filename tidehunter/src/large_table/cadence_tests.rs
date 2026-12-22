@@ -168,7 +168,7 @@ fn native_cadence_follows_the_stored_frontier() {
         Arc::new(Config::small()),
         IndexFlusher::new_unstarted_for_test(),
         Metrics::new(),
-        SharedLastProcessed::default(),
+        SharedLastProcessed::with_value(LastProcessed::new(150)),
         &loader,
     );
     let context = table.ks_context(KeySpace::first());

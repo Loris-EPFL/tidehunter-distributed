@@ -11,7 +11,6 @@ use crate::distributed::durability::DurabilityTier;
 use crate::distributed::hybrid::config::HybridIndexConfig;
 use crate::distributed::hybrid::loader::CutSources;
 use crate::distributed::hybrid::position::VersionPosition;
-use crate::distributed::remote_db::VisibilityMode;
 use crate::distributed::types::{
     BatchVersion, MemberChecksum, PhysicalValueAddress, RecordDescriptor,
 };
@@ -421,7 +420,7 @@ fn a_reopened_epoch_keeps_earlier_epoch_entries_through_the_l1_clean_up() {
     // Exactly what the flusher runs over an L1 blob.
     let mut blob = IndexTable::<VersionPosition>::default();
     blob.insert(vec![1u8; 4].into(), earlier_epoch);
-    blob.retain_above_position(floor);
+    blob.retain_above_position(floor, false);
     assert_eq!(blob.len(), 1, "the clean-up dropped an earlier-epoch entry");
 
     // Negative control: a floor at the new epoch's first version is above
@@ -431,7 +430,7 @@ fn a_reopened_epoch_keeps_earlier_epoch_entries_through_the_l1_clean_up() {
         sequence: 0,
     };
     assert!(earlier_epoch.below(old_default));
-    blob.retain_above_position(old_default);
+    blob.retain_above_position(old_default, false);
     assert_eq!(blob.len(), 0);
 }
 
@@ -649,7 +648,6 @@ fn a_region_naming_an_unconfigured_partition_is_refused() {
         Metrics::new(),
         &[0, 1],
         &[],
-        VisibilityMode::Native,
     )
     .expect("open table");
     // A first open has stored nothing, so any configuration is acceptable.
@@ -669,7 +667,6 @@ fn a_region_naming_an_unconfigured_partition_is_refused() {
         Metrics::new(),
         &[0, 1],
         &[],
-        VisibilityMode::Native,
     )
     .expect("reopen table");
     assert_eq!(reopened.opened_fronts().len(), 2);
@@ -693,7 +690,6 @@ fn the_stream_fronts_follow_the_partitions_the_table_was_opened_with() {
         Metrics::new(),
         &[7, 3],
         &[],
-        VisibilityMode::Native,
     )
     .expect("open table");
     let fronts = table.stream_fronts();
@@ -1542,7 +1538,6 @@ fn a_crash_before_the_first_region_store_does_not_reuse_a_stored_location_id() {
         Metrics::new(),
         &[0, 1],
         &[],
-        VisibilityMode::Native,
     )
     .expect("open table");
     // The serving generation's location IDs are allocated in memory, but the
@@ -1562,7 +1557,6 @@ fn a_crash_before_the_first_region_store_does_not_reuse_a_stored_location_id() {
         Metrics::new(),
         &[0, 1],
         &[],
-        VisibilityMode::Native,
     )
     .expect("reopen table");
     assert_eq!(reopened.locations().location_id(0, 2), Some(0));
@@ -1585,7 +1579,6 @@ fn a_crash_between_the_location_append_and_the_region_store_keeps_the_stored_tab
         Metrics::new(),
         &[0, 1],
         &[],
-        VisibilityMode::Native,
     )
     .expect("open table");
     first.advance_applied(version(2));
@@ -1604,7 +1597,6 @@ fn a_crash_between_the_location_append_and_the_region_store_keeps_the_stored_tab
         Metrics::new(),
         &[0, 1],
         &[],
-        VisibilityMode::Native,
     )
     .expect("reopen table");
     assert_eq!(second.locations().location_id(0, 2), Some(2));
@@ -1621,7 +1613,6 @@ fn a_crash_between_the_location_append_and_the_region_store_keeps_the_stored_tab
         Metrics::new(),
         &[0, 1],
         &[],
-        VisibilityMode::Native,
     )
     .expect("reopen after the crash");
     assert_eq!(third.locations().location_id(0, 1), Some(0));

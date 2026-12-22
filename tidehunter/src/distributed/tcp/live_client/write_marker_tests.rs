@@ -123,6 +123,14 @@ fn assert_reads_back(fixture: &Fixture, batch: &CompleteBatch, receipt: &Durable
 }
 
 fn rollover_state(fixture: Fixture, packing: FramePacking) -> Scenario {
+    rollover_state_with(fixture, packing, |_| {})
+}
+
+fn rollover_state_with(
+    fixture: Fixture,
+    packing: FramePacking,
+    before_switch: impl FnOnce(&mut Client),
+) -> Scenario {
     let mut client = fixture.writer();
     client.set_frame_packing(packing);
     client.leased_test_resume(true);
@@ -240,6 +248,7 @@ fn rollover_state(fixture: Fixture, packing: FramePacking) -> Scenario {
         .extent
         .token;
     batches.extend(switch_batches.iter().cloned());
+    before_switch(&mut client);
     match client
         .submit_leased_group(1, switch_batches, &WriteTimeline::default(), 2, true, false)
         .expect("leased switch submission")
@@ -465,6 +474,52 @@ fn second_break_while_rewriting_the_marker_recovers() {
         .client
         .close_leased_extent(&mut scenario.released, None)
         .expect("the close succeeds after the retried marker rewrite");
+    scenario.assert_all_readable();
+}
+
+/// Packed default layout: the marker's completion is lost while
+/// `write_leased_skip` waits in its own drain. Resume rewrites the marker
+/// bytes, drops its retained entry, and the later close succeeds.
+#[test]
+fn packed_marker_completion_lost_during_drain_is_rewritten() {
+    let mut scenario = rollover_state_with(
+        Fixture::new(DurabilityTier::Native, 6 * 4096),
+        FramePacking::Pack,
+        |client| client.leased_test_fail_write(-libc::ENODEV),
+    );
+    let marker = scenario.marker_bytes();
+    assert_eq!(
+        &marker[..8],
+        crate::crc::CrcFrame::skip_marker().as_ref(),
+        "the marker header was rewritten after the lost completion"
+    );
+    assert!(
+        marker[8..].iter().all(|byte| *byte == 0),
+        "the marker body is zero"
+    );
+    assert!(
+        scenario
+            .client
+            .leased_test_rewrites()
+            .iter()
+            .any(|(token, start, len, _)| {
+                *token == scenario.closing_token && *start == scenario.marker && *len == 4096
+            }),
+        "the marker was not rewritten"
+    );
+    assert!(
+        !scenario
+            .client
+            .live_leased
+            .retained
+            .iter()
+            .any(|frame| matches!(&frame.payload, RetainedBytes::Skip)),
+        "the rewritten marker stayed in the retained list"
+    );
+    scenario
+        .client
+        .close_leased_extent(&mut scenario.released, None)
+        .expect("the close succeeds after the marker rewrite");
     scenario.assert_all_readable();
 }
 

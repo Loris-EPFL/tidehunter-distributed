@@ -7,6 +7,8 @@ use prometheus::{
 };
 use std::fmt;
 use std::sync::Arc;
+#[cfg(any(test, feature = "experimental-distributed"))]
+use std::sync::OnceLock;
 use std::sync::atomic::AtomicUsize;
 use std::time::Instant;
 
@@ -272,9 +274,6 @@ pub struct Metrics {
     pub skip_stale_update: MetricIntCounterVec,
 
     pub snapshot_lock_time_mcs: MetricHistogram,
-    /// Duration of one cold memory-gauge walk in microseconds, published by
-    /// [`LargeTable::report_memory_stats`].
-    pub memory_stats_walk_mcs: MetricHistogram,
     pub snapshot_force_unload: MetricIntCounterVec,
     pub snapshot_forced_relocation: MetricIntCounterVec,
     pub snapshot_written_bytes: MetricIntCounter,
@@ -314,8 +313,28 @@ pub struct Metrics {
     /// region's replay position when that is lower.
     pub relocation_stripes: MetricIntCounter,
     pub relocation_terminal_position: MetricIntGauge,
+    /// Bytes of live records in each side WAL (`wal` label) below its tail
+    /// file, as counted by the last relocation run.
+    pub side_wal_live_bytes: MetricIntGaugeVec,
+    /// Bytes the files of each side WAL below its tail file take on disk,
+    /// at the same moment as `side_wal_live_bytes`.
+    pub side_wal_file_bytes: MetricIntGaugeVec,
+    /// Bytes of live records copied out of side-WAL files being reclaimed.
+    pub side_wal_compacted_bytes: MetricIntCounter,
+    /// Side-WAL files deleted after reclamation.
+    pub side_wal_reclaimed_files: MetricIntCounter,
+    /// Files of each WAL (`wal` label) control-region stores synced: the
+    /// files written since the previous store.
+    pub control_region_synced_files: MetricIntCounterVec,
     pub gc_position: MetricIntGaugeVec,
     pub relocation_kept: MetricIntCounterVec,
+    /// Records a WAL-based relocation pass copied that were themselves the
+    /// copy an earlier pass made: they survived a whole relocation cycle.
+    /// `relocation_kept` counts them too.
+    pub relocation_recopied: MetricIntCounterVec,
+    /// Records a relocation pass promoted to a side WAL. `relocation_kept`
+    /// counts them too.
+    pub relocation_promoted: MetricIntCounterVec,
     pub relocation_removed: MetricIntCounterVec,
 
     // Index-based relocation metrics
@@ -326,31 +345,12 @@ pub struct Metrics {
 
     pub dirty_keys: MetricIntGaugeVec,
 
-    /// Per-keyspace index memory accounting, refreshed by
-    /// [`LargeTable::report_memory_stats`]. These are cold snapshots: a
-    /// periodic reader walks the cell rows under their locks and sets them;
-    /// no insert or lookup path updates them.
-    pub index_flat_bytes: MetricIntGaugeVec,
-    pub index_blob_bytes: MetricIntGaugeVec,
-    pub index_flat_entries: MetricIntGaugeVec,
-    pub data_map_entries: MetricIntGaugeVec,
-    pub data_map_key_bytes: MetricIntGaugeVec,
-    pub data_map_bytes: MetricIntGaugeVec,
-    pub index_resident_bytes: MetricIntGaugeVec,
-    pub bloom_bytes: MetricIntGaugeVec,
-    pub index_loaded_cells: MetricIntGaugeVec,
-    pub index_dirty_cells: MetricIntGaugeVec,
-    pub index_loaded_clean_cells: MetricIntGaugeVec,
-    pub index_dirty_loaded_cells: MetricIntGaugeVec,
-    pub index_dirty_unloaded_cells: MetricIntGaugeVec,
-    pub index_empty_cells: MetricIntGaugeVec,
-    pub index_unloaded_cells: MetricIntGaugeVec,
-    pub index_loaded_bytes: MetricIntGaugeVec,
-    pub index_dirty_bytes: MetricIntGaugeVec,
-    pub entry_state_bytes: MetricIntGaugeVec,
-    /// Process-wide glibc allocator state from `mallinfo2`, separate from the
-    /// logical index gauges. `kind` is `arena`, `in_use`, `free` or `mmap`.
-    pub process_allocator_bytes: MetricIntGaugeVec,
+    /// Cold memory gauges, constructed on the first distributed memory walk.
+    /// Native `Metrics::new` creates no memory gauge series.
+    #[cfg(any(test, feature = "experimental-distributed"))]
+    memory_registry: Registry,
+    #[cfg(any(test, feature = "experimental-distributed"))]
+    memory_gauges: OnceLock<MemoryGauges>,
 
     pub memory_estimate: MetricIntGaugeVec,
     pub value_cache_size: MetricIntGaugeVec,
@@ -427,6 +427,86 @@ macro_rules! histogram_vec (
         }
     };
 );
+/// Cold index-memory gauges. Built only when the distributed adapter or a
+/// test performs a memory walk; native startup registers none of them.
+#[cfg(any(test, feature = "experimental-distributed"))]
+pub(crate) struct MemoryGauges {
+    pub(crate) memory_stats_walk_mcs: MetricHistogram,
+    pub(crate) index_flat_bytes: MetricIntGaugeVec,
+    pub(crate) index_blob_bytes: MetricIntGaugeVec,
+    pub(crate) index_flat_entries: MetricIntGaugeVec,
+    pub(crate) data_map_entries: MetricIntGaugeVec,
+    pub(crate) data_map_key_bytes: MetricIntGaugeVec,
+    pub(crate) data_map_bytes: MetricIntGaugeVec,
+    pub(crate) index_resident_bytes: MetricIntGaugeVec,
+    pub(crate) bloom_bytes: MetricIntGaugeVec,
+    pub(crate) index_loaded_cells: MetricIntGaugeVec,
+    pub(crate) index_dirty_cells: MetricIntGaugeVec,
+    pub(crate) index_loaded_clean_cells: MetricIntGaugeVec,
+    pub(crate) index_dirty_loaded_cells: MetricIntGaugeVec,
+    pub(crate) index_dirty_unloaded_cells: MetricIntGaugeVec,
+    pub(crate) index_empty_cells: MetricIntGaugeVec,
+    pub(crate) index_unloaded_cells: MetricIntGaugeVec,
+    pub(crate) index_loaded_bytes: MetricIntGaugeVec,
+    pub(crate) index_dirty_bytes: MetricIntGaugeVec,
+    pub(crate) entry_state_bytes: MetricIntGaugeVec,
+    pub(crate) process_allocator_bytes: MetricIntGaugeVec,
+}
+
+#[cfg(any(test, feature = "experimental-distributed"))]
+impl MemoryGauges {
+    fn new(registry: &Registry, enabled: bool) -> Self {
+        let memory_stats_walk_buckets = exponential_buckets(100., 2., 22).unwrap();
+        Self {
+            memory_stats_walk_mcs: histogram!(
+                "memory_stats_walk_mcs",
+                memory_stats_walk_buckets,
+                registry,
+                enabled
+            ),
+            index_flat_bytes: gauge_vec!("index_flat_bytes", &["ks"], registry, enabled),
+            index_blob_bytes: gauge_vec!("index_blob_bytes", &["ks"], registry, enabled),
+            index_flat_entries: gauge_vec!("index_flat_entries", &["ks"], registry, enabled),
+            data_map_entries: gauge_vec!("data_map_entries", &["ks"], registry, enabled),
+            data_map_key_bytes: gauge_vec!("data_map_key_bytes", &["ks"], registry, enabled),
+            data_map_bytes: gauge_vec!("data_map_bytes", &["ks"], registry, enabled),
+            index_resident_bytes: gauge_vec!("index_resident_bytes", &["ks"], registry, enabled),
+            bloom_bytes: gauge_vec!("bloom_bytes", &["ks"], registry, enabled),
+            index_loaded_cells: gauge_vec!("index_loaded_cells", &["ks"], registry, enabled),
+            index_dirty_cells: gauge_vec!("index_dirty_cells", &["ks"], registry, enabled),
+            index_loaded_clean_cells: gauge_vec!(
+                "index_loaded_clean_cells",
+                &["ks"],
+                registry,
+                enabled
+            ),
+            index_dirty_loaded_cells: gauge_vec!(
+                "index_dirty_loaded_cells",
+                &["ks"],
+                registry,
+                enabled
+            ),
+            index_dirty_unloaded_cells: gauge_vec!(
+                "index_dirty_unloaded_cells",
+                &["ks"],
+                registry,
+                enabled
+            ),
+            index_empty_cells: gauge_vec!("index_empty_cells", &["ks"], registry, enabled),
+            index_unloaded_cells: gauge_vec!("index_unloaded_cells", &["ks"], registry, enabled),
+            index_loaded_bytes: gauge_vec!("index_loaded_bytes", &["ks"], registry, enabled),
+            index_dirty_bytes: gauge_vec!("index_dirty_bytes", &["ks"], registry, enabled),
+            entry_state_bytes: gauge_vec!("entry_state_bytes", &["ks", "state"], registry, enabled),
+            process_allocator_bytes: gauge_vec!(
+                "process_allocator_bytes",
+                &["kind"],
+                registry,
+                enabled
+            ),
+        }
+    }
+}
+
 impl Metrics {
     /// Metric handles for the decompressed-batch `PositionCache`.
     pub(crate) fn decompress_cache_metrics(&self) -> PositionCacheMetrics {
@@ -470,11 +550,14 @@ impl Metrics {
         let db_op_buckets = exponential_buckets(5., 1.4, 25).unwrap();
         let lock_buckets = exponential_buckets(1., 1.5, 12).unwrap();
         let lookup_iterations_buckets = linear_buckets(1., 1.0, 10).unwrap();
-        let memory_stats_walk_buckets = exponential_buckets(100., 2., 22).unwrap();
 
         let this = Metrics {
             #[cfg(any(test, feature = "experimental-distributed"))]
             enabled,
+            #[cfg(any(test, feature = "experimental-distributed"))]
+            memory_registry: registry.clone(),
+            #[cfg(any(test, feature = "experimental-distributed"))]
+            memory_gauges: OnceLock::new(),
             replayed_wal_records: counter!("replayed_wal_records", registry, enabled),
             max_index_size: AtomicUsize::new(0),
             index_size: histogram!("index_size", index_size_buckets, registry, enabled),
@@ -621,12 +704,6 @@ impl Metrics {
                 registry,
                 enabled
             ),
-            memory_stats_walk_mcs: histogram!(
-                "memory_stats_walk_mcs",
-                memory_stats_walk_buckets,
-                registry,
-                enabled
-            ),
             snapshot_force_unload: counter_vec!(
                 "snapshot_force_unload",
                 &["ks"],
@@ -671,8 +748,20 @@ impl Metrics {
             relocation_target_position: gauge!("relocation_target_position", registry, enabled),
             relocation_stripes: counter!("relocation_stripes", registry, enabled),
             relocation_terminal_position: gauge!("relocation_terminal_position", registry, enabled),
+            side_wal_live_bytes: gauge_vec!("side_wal_live_bytes", &["wal"], registry, enabled),
+            side_wal_file_bytes: gauge_vec!("side_wal_file_bytes", &["wal"], registry, enabled),
+            side_wal_compacted_bytes: counter!("side_wal_compacted_bytes", registry, enabled),
+            side_wal_reclaimed_files: counter!("side_wal_reclaimed_files", registry, enabled),
+            control_region_synced_files: counter_vec!(
+                "control_region_synced_files",
+                &["wal"],
+                registry,
+                enabled
+            ),
             gc_position: gauge_vec!("gc_position", &["kind"], registry, enabled),
             relocation_kept: counter_vec!("relocation_kept", &["ks"], registry, enabled),
+            relocation_recopied: counter_vec!("relocation_recopied", &["ks"], registry, enabled),
+            relocation_promoted: counter_vec!("relocation_promoted", &["ks"], registry, enabled),
             relocation_removed: counter_vec!("relocation_removed", &["ks"], registry, enabled),
 
             // Index-based relocation metrics
@@ -687,46 +776,6 @@ impl Metrics {
             wal_mmap_bytes: gauge!("wal_mmap_bytes", registry, enabled),
 
             dirty_keys: gauge_vec!("dirty_keys", &["ks"], registry, enabled),
-
-            index_flat_bytes: gauge_vec!("index_flat_bytes", &["ks"], registry, enabled),
-            index_blob_bytes: gauge_vec!("index_blob_bytes", &["ks"], registry, enabled),
-            index_flat_entries: gauge_vec!("index_flat_entries", &["ks"], registry, enabled),
-            data_map_entries: gauge_vec!("data_map_entries", &["ks"], registry, enabled),
-            data_map_key_bytes: gauge_vec!("data_map_key_bytes", &["ks"], registry, enabled),
-            data_map_bytes: gauge_vec!("data_map_bytes", &["ks"], registry, enabled),
-            index_resident_bytes: gauge_vec!("index_resident_bytes", &["ks"], registry, enabled),
-            bloom_bytes: gauge_vec!("bloom_bytes", &["ks"], registry, enabled),
-            index_loaded_cells: gauge_vec!("index_loaded_cells", &["ks"], registry, enabled),
-            index_dirty_cells: gauge_vec!("index_dirty_cells", &["ks"], registry, enabled),
-            index_loaded_clean_cells: gauge_vec!(
-                "index_loaded_clean_cells",
-                &["ks"],
-                registry,
-                enabled
-            ),
-            index_dirty_loaded_cells: gauge_vec!(
-                "index_dirty_loaded_cells",
-                &["ks"],
-                registry,
-                enabled
-            ),
-            index_dirty_unloaded_cells: gauge_vec!(
-                "index_dirty_unloaded_cells",
-                &["ks"],
-                registry,
-                enabled
-            ),
-            index_empty_cells: gauge_vec!("index_empty_cells", &["ks"], registry, enabled),
-            index_unloaded_cells: gauge_vec!("index_unloaded_cells", &["ks"], registry, enabled),
-            index_loaded_bytes: gauge_vec!("index_loaded_bytes", &["ks"], registry, enabled),
-            index_dirty_bytes: gauge_vec!("index_dirty_bytes", &["ks"], registry, enabled),
-            entry_state_bytes: gauge_vec!("entry_state_bytes", &["ks", "state"], registry, enabled),
-            process_allocator_bytes: gauge_vec!(
-                "process_allocator_bytes",
-                &["kind"],
-                registry,
-                enabled
-            ),
 
             memory_estimate: gauge_vec!("memory_estimate", &["ks", "kind"], registry, enabled),
             value_cache_size: gauge_vec!("value_cache_size", &["ks"], registry, enabled),
@@ -843,11 +892,19 @@ impl Metrics {
         self.enabled
     }
 
+    /// Access the cold memory gauges, initializing them on first use.
+    pub(crate) fn memory_gauges(&self) -> &MemoryGauges {
+        self.memory_gauges
+            .get_or_init(|| MemoryGauges::new(&self.memory_registry, self.enabled))
+    }
+
     /// Publish the process-wide glibc allocator gauges from a sample the cold
     /// periodic reporter already took; no hot path calls this.
     pub(crate) fn report_process_allocator(&self, stats: &AllocatorStats) {
+        let gauges = self.memory_gauges();
         let set = |kind: &str, value: u64| {
-            self.process_allocator_bytes
+            gauges
+                .process_allocator_bytes
                 .with_label_values(&[kind])
                 .set(i64::try_from(value).unwrap_or(i64::MAX));
         };

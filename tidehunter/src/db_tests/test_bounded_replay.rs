@@ -17,7 +17,10 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 fn config() -> Arc<Config> {
-    Arc::new(Config::small())
+    let mut config = Config::small();
+    // These tests exercise the opt-in bounded replay path.
+    config.replay_buffer_max_entries = Some(usize::MAX);
+    Arc::new(config)
 }
 
 /// Two generations of values per key, a delete every third key, and one
@@ -52,6 +55,47 @@ const BATCH_KEYS: u32 = 8;
 /// Every buffered-entry count a spill reported, in order.
 fn spill_log(hook: &Rc<RefCell<Vec<hooks::Spill>>>) -> Vec<hooks::Spill> {
     hook.borrow().clone()
+}
+
+#[test]
+fn native_default_replay_spills_nothing_and_keeps_cells_loaded() {
+    let dir = tempdir::TempDir::new("replay-native-default").unwrap();
+    let shape = tiny_budget_shape();
+    let db = Db::open(
+        dir.path(),
+        shape.clone(),
+        Arc::new(Config::small()),
+        Metrics::new(),
+    )
+    .unwrap();
+    let ks = db.single_ks();
+    // More dirty keys in one cell than its max_dirty_keys bound (2): the
+    // automatic budget would spill if bounded replay were enabled.
+    for key in 0u16..200u16 {
+        db.insert(ks, vec![0, 0, (key >> 8) as u8, key as u8], vec![1; 8])
+            .unwrap();
+    }
+    drop(db);
+
+    let spills = Rc::new(RefCell::new(Vec::new()));
+    let log = spills.clone();
+    let hook = hooks::install(move |spill| log.borrow_mut().push(*spill));
+    let db = Db::open(dir.path(), shape, Arc::new(Config::small()), Metrics::new()).unwrap();
+    drop(hook);
+    assert!(
+        spill_log(&spills).is_empty(),
+        "the native default must not spill during replay: {:?}",
+        spill_log(&spills)
+    );
+    let mut entries = 0usize;
+    db.large_table.each_entry(|entry| {
+        entries += 1;
+        assert!(
+            entry.is_index_loaded(),
+            "native replay must leave the replayed cell loaded"
+        );
+    });
+    assert!(entries > 0, "replay must have created a cell");
 }
 
 #[test]
@@ -285,6 +329,7 @@ fn an_incomplete_batch_at_the_tail_is_discarded_after_spills() {
         use crate::wal::WalFailPointsInner;
         db.wal_writer.fp.0.store(Arc::new(WalFailPointsInner {
             fp_multi_write_before_write_buf: crate::failpoints::FailPoint::panic_after_n_calls(2),
+            ..WalFailPointsInner::default()
         }));
         let ks = db.single_ks();
         let mut batch = db.write_batch();
@@ -337,6 +382,7 @@ fn a_spill_flushes_sharded_levels_and_reproduces_the_contents() {
     // the sharded-promote tombstone placeholder is built from. Replay answers
     // it from its frontier; an unbounded replay never reaches that call.
     let mut config = Config::small();
+    config.replay_buffer_max_entries = Some(usize::MAX);
     config.with_index_auto_shard_threshold(64);
     let config = Arc::new(config);
     let dir = tempdir::TempDir::new("replay-sharded").unwrap();

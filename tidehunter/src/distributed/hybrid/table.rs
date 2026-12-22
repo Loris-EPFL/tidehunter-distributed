@@ -64,7 +64,7 @@ use crate::db::{CONTROL_REGION_FILE, DbError};
 use crate::distributed::durability::DurabilityTier;
 use crate::distributed::hybrid::loader::KsContextVec;
 use crate::distributed::nvmeof::live_metrics::LiveNvmeCounters;
-use crate::distributed::remote_db::{StreamControls, VisibilityMode};
+use crate::distributed::remote_db::StreamControls;
 use crate::distributed::storage::LocalDbError;
 use crate::distributed::types::{BatchVersion, RecordKind};
 use crate::flusher::{FlusherHost, IndexFlusher};
@@ -214,9 +214,6 @@ pub(crate) struct TableInner {
     >,
     cuts: CutSources,
     allocation: Arc<AllocationView>,
-    /// Live-read visibility of the database that owns this table
-    /// (`RemoteDatabaseConfig::visibility`).
-    visibility: VisibilityMode,
     /// Batches currently inside `insert_published` (Relaxed evidence peak).
     native_commits_in_flight: AtomicU64,
     /// Lifetime maximum of `native_commits_in_flight` (Relaxed gauge peak).
@@ -276,6 +273,12 @@ pub(crate) struct TableInner {
     /// this staged member index (0-based), before `Transaction::commit`.
     #[cfg(test)]
     fail_insert_member: AtomicU64,
+    /// Test-only: wait until this many shard groups have staged before failing.
+    #[cfg(test)]
+    fail_after_staged_groups: AtomicUsize,
+    /// Test-only: number of shard groups staged in the current failure run.
+    #[cfg(test)]
+    staged_insert_groups: AtomicUsize,
     /// Test-only: panic `insert_published` after staging the group containing
     /// this staged member index (0-based), before `Transaction::commit`.
     #[cfg(test)]
@@ -324,9 +327,20 @@ impl HybridTable {
         metrics: Arc<Metrics>,
         partitions: &[u32],
         retained_streams: &[(u32, u64)],
-        visibility: VisibilityMode,
     ) -> Result<Self, LocalDbError> {
         config.validate()?;
+        for ks in shape.iter_ks() {
+            if ks.promote_during_relocation() {
+                return Err(LocalDbError::with_kind(
+                    std::io::ErrorKind::InvalidInput,
+                    format!(
+                        "distributed index refuses promotion for key space {}: \
+                         promotion and side WALs are off",
+                        ks.name()
+                    ),
+                ));
+            }
+        }
         let native_config = Arc::new(config.to_native_config());
         let health = Arc::new(BackgroundHealth::default());
         let index_wal = Wal::open_with_background_health(
@@ -503,7 +517,6 @@ impl HybridTable {
             pass_pause: Mutex::new(None),
             cuts,
             allocation,
-            visibility,
             native_commits_in_flight: AtomicU64::new(0),
             max_native_commits_in_flight: AtomicU64::new(0),
             publication_counters: OnceLock::new(),
@@ -527,6 +540,10 @@ impl HybridTable {
             insert_member_pause: Mutex::new(None),
             #[cfg(test)]
             fail_insert_member: AtomicU64::new(u64::MAX),
+            #[cfg(test)]
+            fail_after_staged_groups: AtomicUsize::new(0),
+            #[cfg(test)]
+            staged_insert_groups: AtomicUsize::new(0),
             #[cfg(test)]
             panic_insert_member: AtomicU64::new(u64::MAX),
             #[cfg(test)]
@@ -564,16 +581,7 @@ impl HybridTable {
         metrics: Arc<Metrics>,
         partitions: &[u32],
     ) -> Result<Self, LocalDbError> {
-        Self::open_with_partitions(
-            dir,
-            shape,
-            config,
-            cuts,
-            metrics,
-            partitions,
-            &[],
-            VisibilityMode::Native,
-        )
+        Self::open_with_partitions(dir, shape, config, cuts, metrics, partitions, &[])
     }
 
     /// One native snapshot pass (the cadence thread's call). `older` names every
@@ -721,6 +729,13 @@ impl TableInner {
     }
 
     #[cfg(test)]
+    pub(crate) fn fail_insert_after_staged_groups(&self, groups: usize) {
+        self.staged_insert_groups.store(0, Ordering::SeqCst);
+        self.fail_after_staged_groups
+            .store(groups, Ordering::SeqCst);
+    }
+
+    #[cfg(test)]
     pub(crate) fn panic_insert_at_member(&self, member: usize) {
         self.panic_insert_member
             .store(member as u64, Ordering::Relaxed);
@@ -784,18 +799,12 @@ impl TableInner {
         self.loader.current()
     }
 
-    /// The cut a live point or batch read resolves at.
-    ///
-    /// `native` uses [`LIVE_CUT`], which admits every inserted entry of every
-    /// epoch (a position's epoch is its fencing generation, far below the
-    /// maximum). A committed pending batch becomes visible at `Transaction`
-    /// commit, never member by member. `global_prefix` is the published
-    /// watermark, unchanged.
+    /// The cut a live point or batch read resolves at: [`LIVE_CUT`], which
+    /// admits every inserted entry of every epoch (a position's epoch is its
+    /// fencing generation, far below the maximum). A committed pending batch
+    /// becomes visible at `Transaction` commit, never member by member.
     pub(crate) fn live_cut(&self) -> BatchVersion {
-        match self.visibility {
-            VisibilityMode::Native => LIVE_CUT,
-            VisibilityMode::GlobalPrefix => self.current(),
-        }
+        LIVE_CUT
     }
 
     /// Attaches the owning database's live counters for the overlap gauge.
@@ -1520,8 +1529,7 @@ impl TableInner {
     /// makes the whole batch visible with one `Transaction::commit`, exactly
     /// as native `Db::do_write_batch`. A live read promotes committed entries
     /// under its row lock, so it sees each batch whole or not at all; an
-    /// uncommitted pending entry is invisible. `global_prefix` keeps its
-    /// published-cut filter; both visibility modes share this path.
+    /// uncommitted pending entry is invisible.
     ///
     /// A `Put` carries the value the batch wrote, so the native per-cell LRU is
     /// filled at the visibility point and only there: a batch that never
@@ -1617,8 +1625,16 @@ impl TableInner {
                 .apply_pending_batch(context, mutex, &ops, &transaction);
             #[cfg(test)]
             {
+                let _: usize = self.staged_insert_groups.fetch_add(1, Ordering::SeqCst);
                 let fail_at = self.fail_insert_member.load(Ordering::Relaxed);
                 if fail_at >= start as u64 && fail_at < end as u64 {
+                    let wait_for = self.fail_after_staged_groups.load(Ordering::SeqCst);
+                    for _ in 0..10_000_000 {
+                        if self.staged_insert_groups.load(Ordering::SeqCst) >= wait_for {
+                            break;
+                        }
+                        std::thread::yield_now();
+                    }
                     self.fail_insert_member.store(u64::MAX, Ordering::Relaxed);
                     return Err(LocalDbError::new("injected insert member failure"));
                 }
@@ -1632,34 +1648,24 @@ impl TableInner {
         };
         if let Some(pool) = &self.commit_pool {
             use rayon::prelude::*;
-            #[cfg(test)]
-            let failed = AtomicBool::new(false);
             pool.install(|| {
                 ranges
                     .par_iter()
                     .enumerate()
                     .with_min_len(1)
-                    .for_each(|(group, &range)| {
+                    .try_for_each(|(group, &range)| {
                         #[cfg(test)]
                         {
                             let _: usize = self.commit_pool_tasks.fetch_add(1, Ordering::Relaxed);
-                            if apply_range(range).is_err() {
-                                failed.store(true, Ordering::Relaxed);
-                            } else {
-                                self.run_insert_member_pause(group);
-                            }
                         }
+                        apply_range(range)?;
+                        #[cfg(test)]
+                        self.run_insert_member_pause(group);
                         #[cfg(not(test))]
-                        {
-                            let _ = group;
-                            let _ = apply_range(range);
-                        }
-                    });
-            });
-            #[cfg(test)]
-            if failed.load(Ordering::Relaxed) {
-                return Err(LocalDbError::new("injected insert member failure"));
-            }
+                        let _ = group;
+                        Ok::<(), LocalDbError>(())
+                    })
+            })?;
         } else {
             #[cfg(not(test))]
             for &range in &ranges {

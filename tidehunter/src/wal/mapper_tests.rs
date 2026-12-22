@@ -23,6 +23,7 @@ fn layout(frag_size: u64) -> WalLayout {
         max_maps: INITIAL_MAPS_BUFFER + 1,
         direct_io: false,
         wal_file_size: 8 * frag_size,
+        label: "wal".to_string(),
         kind: WalKind::Replay,
     }
 }

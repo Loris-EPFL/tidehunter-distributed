@@ -89,19 +89,35 @@ impl<P: IndexPosition> ReplayBuffer<P> {
         }
     }
 
-    pub(crate) fn insert(&mut self, ks: KeySpace, cell: CellId, key: Bytes, position: P) {
+    pub(crate) fn insert<const COUNT: bool>(
+        &mut self,
+        ks: KeySpace,
+        cell: CellId,
+        key: Bytes,
+        position: P,
+    ) {
         // Detach: a zero-copy slice would pin its backing buffer (a
         // multi-MB decompressed `CompressedBatch` body, or a WAL mmap
         // region) for the rest of replay.
         self.cell_mut(ks, cell)
             .push((key.into_owned(), P::tag(position, IndexEntryKind::Modified)));
-        self.num_entries += 1;
+        if COUNT {
+            self.num_entries += 1;
+        }
     }
 
-    pub(crate) fn remove(&mut self, ks: KeySpace, cell: CellId, key: Bytes, position: P) {
+    pub(crate) fn remove<const COUNT: bool>(
+        &mut self,
+        ks: KeySpace,
+        cell: CellId,
+        key: Bytes,
+        position: P,
+    ) {
         self.cell_mut(ks, cell)
             .push((key.into_owned(), P::tag(position, IndexEntryKind::Removed)));
-        self.num_entries += 1;
+        if COUNT {
+            self.num_entries += 1;
+        }
     }
 
     /// Entries held across every keyspace: what the driver's spill budget
@@ -123,7 +139,7 @@ impl<P: IndexPosition> ReplayBuffer<P> {
     /// writes sitting in the buffer would otherwise be applied to
     /// `large_table` after `drop_cells_in_range` had already cleared the
     /// cells, resurrecting the dropped data.
-    pub(crate) fn drop_cells_in_range(
+    pub(crate) fn drop_cells_in_range<const COUNT: bool>(
         &mut self,
         ks: KeySpace,
         from_cell: &CellId,
@@ -133,14 +149,16 @@ impl<P: IndexPosition> ReplayBuffer<P> {
             (KsReplayBuffer::Integer(vec), CellId::Integer(from), CellId::Integer(to)) => {
                 let end = (*to).min(vec.len().saturating_sub(1));
                 for slot in vec[*from..=end].iter_mut() {
-                    self.num_entries -= slot.len();
+                    if COUNT {
+                        self.num_entries -= slot.len();
+                    }
                     slot.clear();
                 }
             }
             (KsReplayBuffer::Bytes(map), CellId::Bytes(_), CellId::Bytes(_)) => {
                 map.retain(|cell, buf| {
                     let drop = cell >= from_cell && cell <= to_cell;
-                    if drop {
+                    if drop && COUNT {
                         self.num_entries -= buf.len();
                     }
                     !drop
@@ -155,7 +173,10 @@ impl<P: IndexPosition> ReplayBuffer<P> {
     /// take a row lock just to discover there's no work. Returns a flat
     /// `Vec<(CellId, CellReplayBuffer)>` regardless of underlying storage
     /// variant — apply code can group by mutex shard uniformly.
-    pub(crate) fn take_ks(&mut self, ks_idx: usize) -> Vec<(CellId, CellReplayBuffer<P>)> {
+    pub(crate) fn take_ks<const COUNT: bool>(
+        &mut self,
+        ks_idx: usize,
+    ) -> Vec<(CellId, CellReplayBuffer<P>)> {
         let taken: Vec<(CellId, CellReplayBuffer<P>)> = match &mut self.by_ks[ks_idx] {
             KsReplayBuffer::Integer(vec) => vec
                 .iter_mut()
@@ -165,7 +186,9 @@ impl<P: IndexPosition> ReplayBuffer<P> {
                 .collect(),
             KsReplayBuffer::Bytes(map) => std::mem::take(map).into_iter().collect(),
         };
-        self.num_entries -= taken.iter().map(|(_, buf)| buf.len()).sum::<usize>();
+        if COUNT {
+            self.num_entries -= taken.iter().map(|(_, buf)| buf.len()).sum::<usize>();
+        }
         taken
     }
 

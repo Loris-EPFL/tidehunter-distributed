@@ -22,6 +22,7 @@ use crate::lock::DbLock;
 use crate::metrics::Metrics;
 use crate::wal::{PreparedWalWrite, Wal, WalError, WalWriter};
 use crate::{WalKind, WalLayout, WalPosition};
+use arc_swap::ArcSwap;
 use minibytes::Bytes;
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
@@ -199,6 +200,7 @@ impl PartitionConfig {
                 RESEARCH_MAX_MAPS
             },
             direct_io: false,
+            label: "wal".to_string(),
             kind: WalKind::Replay,
         }
     }
@@ -747,7 +749,7 @@ pub struct PartitionLog {
     fail_after_live_publish: AtomicBool,
     wal: Arc<Wal>,
     registration: Registration,
-    shape: KeyShape,
+    shape: ArcSwap<KeyShape>,
     path: PathBuf,
     _lock: DbLock,
     // A local database root cannot reopen while any partition/worker handle
@@ -932,7 +934,7 @@ impl PartitionLog {
             fail_after_live_publish: AtomicBool::new(false),
             wal,
             registration,
-            shape,
+            shape: ArcSwap::new(Arc::new(shape)),
             path,
             _lock: lock,
             _local_authority: None,
@@ -1101,8 +1103,34 @@ impl PartitionLog {
         self
     }
 
-    pub(crate) fn key_shape(&self) -> &KeyShape {
-        &self.shape
+    pub(crate) fn key_shape(&self) -> Arc<KeyShape> {
+        self.shape.load_full()
+    }
+
+    /// Adopt a compatible canonical shape without restarting the stream.
+    /// The registration write is the durable commit point; hot paths load the
+    /// new descriptor only after that write succeeds.
+    pub(crate) fn adopt_shape(&self, shape: KeyShape) -> Result<(), StorageError> {
+        let stored = self.shape.load_full();
+        crate::distributed::shape_compat::prefix_extension(&stored, &shape)
+            .map_err(|_| StorageError::Invalid("stream key shape differs"))?;
+        let shape_yaml = shape
+            .to_yaml()
+            .map_err(|_| StorageError::Invalid("invalid key shape"))?;
+        let stored_yaml = stored
+            .to_yaml()
+            .map_err(|_| StorageError::Invalid("invalid key shape"))?;
+        if stored_yaml != shape_yaml {
+            let registration = Registration {
+                format: 5,
+                config: self.registration.config.clone(),
+                shape_yaml,
+            };
+            let metadata = encode_metadata(&registration)?;
+            install_metadata(&self.path, REGISTRATION, &metadata).map_err(StorageError::from)?;
+        }
+        self.shape.store(Arc::new(shape));
+        Ok(())
     }
 
     /// Check local evidence for this exact immutable receipt without initiating
@@ -1158,7 +1186,8 @@ impl PartitionLog {
         ),
         StorageError,
     > {
-        self.lease_live_extent_impl(authority, None)
+        self.lease_live_extent_impl(authority, None, false)
+            .map(|(extent, profile, _)| (extent, profile))
     }
 
     pub fn prelease_live_extent(
@@ -1172,7 +1201,26 @@ impl PartitionLog {
         ),
         StorageError,
     > {
-        self.lease_live_extent_impl(authority, Some(after))
+        self.lease_live_extent_impl(authority, Some(after), false)
+            .map(|(extent, profile, _)| (extent, profile))
+    }
+
+    /// Grant the successor after `after`, or return the reservation an earlier
+    /// request already made for the same open extent. The returned flag is
+    /// true only when this call created the grant.
+    pub(crate) fn prelease_live_extent_or_repeated(
+        &self,
+        authority: RequestAuthority,
+        after: [u8; 16],
+    ) -> Result<
+        (
+            super::nvmeof::live_storage::LiveWriteExtent,
+            super::tcp::LeaseProfile,
+            bool,
+        ),
+        StorageError,
+    > {
+        self.lease_live_extent_impl(authority, Some(after), true)
     }
 
     /// The reservation a *repeated* prelease already holds, when the request is
@@ -1183,6 +1231,7 @@ impl PartitionLog {
     ///
     /// `None` sends the caller to the ordinary grant path, which refuses every
     /// other case exactly as before.
+    #[cfg(test)]
     pub(crate) fn repeated_prelease(
         &self,
         authority: RequestAuthority,
@@ -1191,8 +1240,20 @@ impl PartitionLog {
         super::nvmeof::live_storage::LiveWriteExtent,
         super::tcp::LeaseProfile,
     )> {
-        let config = self.config();
         let state = self.state.lock();
+        self.repeated_prelease_locked(&state, authority, after)
+    }
+
+    fn repeated_prelease_locked(
+        &self,
+        state: &State,
+        authority: RequestAuthority,
+        after: [u8; 16],
+    ) -> Option<(
+        super::nvmeof::live_storage::LiveWriteExtent,
+        super::tcp::LeaseProfile,
+    )> {
+        let config = self.config();
         if authority.epoch != config.inventory.epoch
             || state.poison.is_some()
             || state.sealed
@@ -1391,26 +1452,48 @@ impl PartitionLog {
         &self,
         authority: RequestAuthority,
         after: Option<[u8; 16]>,
+        allow_repeated: bool,
     ) -> Result<
         (
             super::nvmeof::live_storage::LiveWriteExtent,
             super::tcp::LeaseProfile,
+            bool,
         ),
         StorageError,
     > {
         #[cfg(test)]
         let state_started = Instant::now();
         let mut state = self.state.lock();
+        if allow_repeated
+            && let Some(after) = after
+            && let Some((extent, profile)) = self.repeated_prelease_locked(&state, authority, after)
+        {
+            if state
+                .namespace_synced_file
+                .is_some_and(|file| file.as_u64() >= extent.segment.file_index)
+            {
+                return Ok((extent, profile, false));
+            }
+            // The first grant installed the successor before its namespace
+            // witness was durable. It still holds persistence through that sync;
+            // wait for it, then recheck the reservation under the state lock.
+            drop(state);
+            #[cfg(test)]
+            self.pause_live_at(LivePausePoint::LeaseWaitingForPersistence);
+            let persistence = self.persistence.lock();
+            state = self.state.lock();
+            if let Some((extent, profile)) = self.repeated_prelease_locked(&state, authority, after)
+                && state
+                    .namespace_synced_file
+                    .is_some_and(|file| file.as_u64() >= extent.segment.file_index)
+            {
+                return Ok((extent, profile, false));
+            }
+            drop(persistence);
+        }
         #[cfg(test)]
         let initial_state_wait_ns = duration_ns(state_started.elapsed());
         let (range, ready) = self.validate_live_extent_grant(&state, authority, after)?;
-        let lease_grant_span = super::owner_events::OwnerEventSpan::new(
-            super::owner_events::OwnerEventKind::LeaseGrantStart,
-            super::owner_events::OwnerEventKind::LeaseGrantEnd,
-            self.config().partition,
-            range.start,
-            0,
-        );
         if ready {
             #[cfg(test)]
             {
@@ -1422,15 +1505,21 @@ impl PartitionLog {
             }
             // Readiness proves reserve_external needs no mapper request.
             // The pinned allocator range cannot retire while this state owns it.
-            let granted = self.reserve_live_extent_grant(&mut state, range, after.is_some())?;
-            lease_grant_span.end_at(granted.0.start);
-            return Ok(granted);
+            let lease_grant_span = super::owner_events::OwnerEventSpan::new(
+                super::owner_events::OwnerEventKind::LeaseGrantStart,
+                super::owner_events::OwnerEventKind::LeaseGrantEnd,
+                self.config().partition,
+                range.start,
+                0,
+            );
+            let (extent, profile) =
+                self.reserve_live_extent_grant(&mut state, range, after.is_some())?;
+            lease_grant_span.end_at(extent.start);
+            return Ok((extent, profile, true));
         }
         drop(state);
         #[cfg(test)]
-        if self.persistence.is_locked() {
-            self.pause_live_at(LivePausePoint::LeaseWaitingForPersistence);
-        }
+        self.pause_live_at(LivePausePoint::LeaseWaitingForPersistence);
         #[cfg(test)]
         let persistence_started = Instant::now();
         let _persistence = self.persistence.lock();
@@ -1439,6 +1528,12 @@ impl PartitionLog {
         #[cfg(test)]
         let state_started = Instant::now();
         let mut state = self.state.lock();
+        if allow_repeated
+            && let Some(after) = after
+            && let Some((extent, profile)) = self.repeated_prelease_locked(&state, authority, after)
+        {
+            return Ok((extent, profile, false));
+        }
         #[cfg(test)]
         {
             state.live_test_diagnostics.lease = LiveTestLeaseTiming {
@@ -1475,10 +1570,24 @@ impl PartitionLog {
                 .ensure_fragment(fragment)
                 .map_err(|error| StorageError::Unknown(WalError::Io(error)))?;
             state = self.state.lock();
+            if allow_repeated
+                && let Some(after) = after
+                && let Some((extent, profile)) =
+                    self.repeated_prelease_locked(&state, authority, after)
+            {
+                return Ok((extent, profile, false));
+            }
             range = self.validate_live_extent_grant(&state, authority, after)?.0;
         }
         let start = range.start;
         let previous_namespace = state.namespace_synced_file.map(|file| file.as_u64());
+        let lease_grant_span = super::owner_events::OwnerEventSpan::new(
+            super::owner_events::OwnerEventKind::LeaseGrantStart,
+            super::owner_events::OwnerEventKind::LeaseGrantEnd,
+            self.config().partition,
+            range.start,
+            0,
+        );
         let (extent, mut profile) =
             self.reserve_live_extent_grant(&mut state, range, after.is_some())?;
         let last_file = extent.segment.file_index;
@@ -1544,7 +1653,7 @@ impl PartitionLog {
         }
         state.poison = None;
         lease_grant_span.end_at(extent.start);
-        Ok((extent, profile))
+        Ok((extent, profile, true))
     }
 
     /// Typed refusal for a current-generation file at or beyond the per-owner
@@ -2510,8 +2619,9 @@ impl PartitionLog {
         {
             return Err(StorageError::IncompleteLiveFrame);
         }
+        let shape = self.shape.load();
         let group = CompleteGroup::decode_owned(
-            &self.shape,
+            shape.as_ref(),
             payload,
             self.config().batch_limits,
             self.config().group_limits,
@@ -2981,8 +3091,9 @@ impl PartitionLog {
         authority: RequestAuthority,
         batch: &CompleteBatch,
     ) -> Result<AppendedBatch, StorageError> {
+        let shape = self.shape.load();
         let group = CompleteGroup::new(
-            &self.shape,
+            shape.as_ref(),
             vec![batch.clone()],
             self.config().batch_limits,
             self.config().group_limits,
@@ -3054,7 +3165,8 @@ impl PartitionLog {
         // constructor/decoder. Recheck schema and admission limits here without
         // hashing/copying all values again under the partition's admission lock.
         // Raw network/disk bytes must still use the complete group decoder.
-        group.validate_for(&self.shape, config.batch_limits, config.group_limits)?;
+        let shape = self.shape.load();
+        group.validate_for(shape.as_ref(), config.batch_limits, config.group_limits)?;
         let mut previous = Vec::new();
         for batch in group.batches() {
             timing.stage(Some(WriteStage::AppendBasicValidation));
@@ -3939,8 +4051,9 @@ impl PartitionLog {
         } else {
             self.wal.read(position).map_err(StorageError::Wal)?.1
         };
+        let shape = self.shape.load();
         let batch = CompleteBatch::decode(
-            &self.shape,
+            shape.as_ref(),
             bytes.ok_or(StorageError::Invalid("authoritative value disappeared"))?,
             self.config().batch_limits,
         )?;
@@ -4139,8 +4252,9 @@ impl PartitionLog {
     /// Cold CRC authority is paged under the metadata budget; native file/mapping
     /// owners survive retirement. Retired addresses are never reused.
     pub fn read_record(&self, reference: &ValueRecordReference) -> Result<Mutation, StorageError> {
+        let shape = self.shape.load();
         Ok(CompleteBatch::decode_record(
-            &self.shape,
+            shape.as_ref(),
             reference,
             self.read_record_encoded(reference)?,
         )?)
@@ -4676,7 +4790,8 @@ impl PartitionLog {
         let bytes = self.read_member_range(reference, WalMemberReadPolicy::Mapped)?;
         let wal_range_ns = started.elapsed().as_nanos().min(u64::MAX as u128) as u64;
         let started = Instant::now();
-        let mutation = CompleteBatch::decode_record(&self.shape, reference, bytes)?;
+        let shape = self.shape.load();
+        let mutation = CompleteBatch::decode_record(shape.as_ref(), reference, bytes)?;
         let verification_decode_ns = started.elapsed().as_nanos().min(u64::MAX as u128) as u64;
         Ok((
             mutation,
@@ -5175,6 +5290,36 @@ impl PartitionLog {
             .store(end.physical_end, Ordering::Release);
         Ok(())
     }
+}
+
+/// Adopt a compatible canonical shape before WAL recovery. The stored
+/// registration must keep the same entries and may only be extended by
+/// appended keyspaces; the replacement is atomic and idempotent.
+pub(crate) fn update_registration_shape(
+    path: &Path,
+    expected: &PartitionConfig,
+    expected_shape: &KeyShape,
+) -> Result<(), StorageError> {
+    let registration_path = path.join(REGISTRATION);
+    let mut registration: Registration = read_metadata(&registration_path)?;
+    if registration.format != 5 || registration.config != *expected {
+        return Err(StorageError::Invalid(
+            "registration differs from expected inventory/configuration",
+        ));
+    }
+    let stored = KeyShape::from_yaml(&registration.shape_yaml)
+        .map_err(|_| StorageError::Invalid("invalid stored key shape"))?;
+    crate::distributed::shape_compat::prefix_extension(&stored, expected_shape)
+        .map_err(|_| StorageError::Invalid("registered key shape differs"))?;
+    let shape_yaml = expected_shape
+        .to_yaml()
+        .map_err(|_| StorageError::Invalid("invalid key shape"))?;
+    if registration.shape_yaml != shape_yaml {
+        registration.shape_yaml = shape_yaml;
+        let metadata = encode_metadata(&registration)?;
+        install_metadata(path, REGISTRATION, &metadata).map_err(StorageError::from)?;
+    }
+    Ok(())
 }
 
 /// True when every byte in `bytes` is zero. Whole words compare as one `u64`,
