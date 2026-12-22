@@ -3552,7 +3552,7 @@ impl super::Client {
             id,
             offset,
             len,
-            matches!(seal, FrameSeal::Skip),
+            matches!(seal, FrameSeal::Skip { .. }),
         );
         if writer.failed_accounting.is_none()
             && let Some(counters) = &self.live_counters

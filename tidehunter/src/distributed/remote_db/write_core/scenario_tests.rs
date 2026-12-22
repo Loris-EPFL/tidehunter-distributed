@@ -2238,10 +2238,10 @@ fn a_held_owner_does_not_stop_writes_to_other_owners() {
     let fixture = hold_owner_fixture();
     let mut db = fixture.open();
     let core = Arc::clone(&db.core);
-    core.clients[0]
+    let _hold = core.clients[0]
         .client
         .lock()
-        .leased_test_hold_next_completion();
+        .leased_test_hold(HeldWrite::Frame(0));
     let slow = spawn_write(&core, fixture.operation(0, 1), vec![put(1000, 1)]);
     wait_for("the slow owner frame is in flight", || {
         core.clients[0].client.lock().leased_flights_in_flight() == 1
@@ -2290,15 +2290,17 @@ fn a_window_above_one_owners_share_is_admitted_in_segments() {
     db.shutdown().unwrap();
 }
 
-/// Holds owner 0's next completion and starts one write on it.
+/// Holds owner 0's next completion and starts one write on it. The hold checks
+/// here, once the frame is in flight, that it matched; it lasts until
+/// `release_held`.
 fn hold_a_write(
     core: &Arc<WriteCore>,
     fixture: &Fixture,
 ) -> mpsc::Receiver<Result<BatchVersion, LocalDbError>> {
-    core.clients[0]
+    let _hold = core.clients[0]
         .client
         .lock()
-        .leased_test_hold_next_completion();
+        .leased_test_hold(HeldWrite::Frame(0));
     let held = spawn_write(core, fixture.operation(0, 1), vec![put(1000, 1)]);
     wait_for("the held owner frame is in flight", || {
         core.clients[0].client.lock().leased_flights_in_flight() == 1
@@ -2388,10 +2390,10 @@ fn one_owner_admits_every_pending_batch() {
     );
     let db = fixture.open();
     let core = Arc::clone(&db.core);
-    core.clients[0]
+    let _hold = core.clients[0]
         .client
         .lock()
-        .leased_test_hold_next_completion();
+        .leased_test_hold(HeldWrite::Frame(0));
     let writers: Vec<_> = (0..128u32)
         .map(|key| {
             spawn_write(
