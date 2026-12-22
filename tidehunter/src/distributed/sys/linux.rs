@@ -245,7 +245,9 @@ impl Ring {
 
     /// Every look at the completion queue goes through here: on a cooperative
     /// ring a finished request is invisible until the submitting thread enters
-    /// the kernel, and `IORING_SQ_TASKRUN` says that one waits.
+    /// the kernel, and `IORING_SQ_TASKRUN` says that one waits. An unset flag
+    /// proves nothing: the kernel sets it only when the thread had no other
+    /// work pending. The next wait posts such a completion.
     fn post_pending_completions(&mut self) {
         if self.features.coop_taskrun
             && self.ring.completion().is_empty()

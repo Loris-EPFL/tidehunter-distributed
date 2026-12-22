@@ -505,8 +505,8 @@ impl LiveIo {
     ) -> Result<Self, LiveIoError> {
         let namespace = namespace.into();
         let block_size = namespace.block_size;
-        // A write queue is submitted and waited by its owner worker. A close at
-        // shutdown waits from another thread only while the worker is idle.
+        // No cooperative task running: the resume reaper drains a detached
+        // write queue while the worker that submitted its requests runs on.
         Self::create(
             Some(namespace),
             block_size,
@@ -514,7 +514,7 @@ impl LiveIo {
             max_inflight_bytes,
             polled,
             true,
-            true,
+            false,
         )
     }
 
