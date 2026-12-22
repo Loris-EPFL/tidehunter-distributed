@@ -3080,9 +3080,9 @@ impl ControlContext {
             Request::ReleaseLiveEpochPin { .. } => {
                 unreachable!("release handled before health check")
             }
-            Request::RetiredCheckpointPosition { .. } => Err(TcpError::new(
-                "CheckpointPosition protocol step is retired",
-            )),
+            Request::RetiredCheckpointPosition { .. } => {
+                Err(TcpError::new("CheckpointPosition protocol step is retired"))
+            }
             Request::FileInventoryPage {
                 authority_generation,
                 source_generation,
