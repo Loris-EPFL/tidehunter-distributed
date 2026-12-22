@@ -33,18 +33,15 @@ use super::{LiveInlineExportStats, NodeConfig, StorageNode, TcpError, TcpLimits,
 use crate::distributed::durability::DurabilityConfig;
 use crate::lock::DbLock;
 use crate::metrics::Metrics;
-#[cfg(test)]
-use parking_lot::Mutex;
-use parking_lot::RwLock;
+use parking_lot::{Condvar, Mutex, RwLock};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fs::{self, File};
 use std::io::{self, Read};
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, OnceLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// Default host database bound: perpetual, checkpoints, the current and next
 /// epoch databases and their consensus stores at Sui's default retention,
@@ -89,12 +86,11 @@ pub struct OwnerHostConfig {
     /// trusted (no-TLS) transports, where no client CA defines the principal.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub trusted_coordinator_id: Option<[u8; 32]>,
+    /// Retained owner read policy setting; it no longer changes owner behavior.
     #[serde(default = "super::default_async_read_policy")]
     pub wal_member_read_policy: crate::distributed::storage::WalMemberReadPolicy,
     #[serde(default = "super::default_wal_prewrite")]
     pub wal_prewrite: bool,
-    #[serde(default = "super::default_device_reads")]
-    pub max_device_reads_per_status: usize,
     #[serde(default)]
     pub durability: HostDurabilityDefaults,
 }
@@ -108,8 +104,7 @@ impl OwnerHostConfig {
                 format!("max_databases must be in 1..={MAX_DATABASES}"),
             ));
         }
-        self.live_target_pool.validate(self.max_databases)?;
-        super::validate_device_read_limit(self.max_device_reads_per_status)
+        self.live_target_pool.validate(self.max_databases)
     }
 }
 
@@ -162,6 +157,10 @@ pub(super) struct HostCore {
     /// Routed (Ready and open) databases. Short lock: copy or replace one
     /// handle; never held across I/O or a wait.
     routes: RwLock<BTreeMap<[u8; 16], Arc<StorageNode>>>,
+    /// Bound database sessions by database. Lock order: `routes` before
+    /// `session_counts`; the actor drops the `routes` guard before waiting.
+    session_counts: Mutex<HashMap<[u8; 16], usize>>,
+    sessions_done: Condvar,
     /// Fixed by the first `serve`: transport limits and the client-trust
     /// principal derived from its credentials.
     serving: OnceLock<(TcpLimits, [u8; 32])>,
@@ -173,9 +172,68 @@ pub(super) struct HostCore {
     open_hook: Option<DatabaseOpenHook>,
 }
 
+/// A database-bound host session holds one lease until its loop returns.
+pub(super) struct HostSessionLease {
+    core: Arc<HostCore>,
+    database: [u8; 16],
+}
+
+impl Drop for HostSessionLease {
+    fn drop(&mut self) {
+        self.core.end_session(&self.database);
+    }
+}
+
 impl HostCore {
     pub(super) fn route(&self, database: &[u8; 16]) -> Option<Arc<StorageNode>> {
         self.routes.read().get(database).cloned()
+    }
+
+    /// Clone the routed database and count the session under one route read
+    /// lock, so a concurrent close cannot observe zero sessions before this
+    /// session holds its node.
+    pub(super) fn route_for_session(
+        self: &Arc<Self>,
+        database: &[u8; 16],
+    ) -> Option<(Arc<StorageNode>, HostSessionLease)> {
+        let node = {
+            let routes = self.routes.read();
+            let node = routes.get(database).cloned()?;
+            *self.session_counts.lock().entry(*database).or_insert(0) += 1;
+            node
+        };
+        Some((
+            node,
+            HostSessionLease {
+                core: Arc::clone(self),
+                database: *database,
+            },
+        ))
+    }
+
+    fn end_session(&self, database: &[u8; 16]) {
+        let mut counts = self.session_counts.lock();
+        if let Some(count) = counts.get_mut(database) {
+            *count = count.saturating_sub(1);
+            if *count == 0 {
+                counts.remove(database);
+            }
+        }
+        self.sessions_done.notify_all();
+    }
+
+    /// Wait until no session holds `database`, or `deadline` passes.
+    pub(super) fn wait_sessions(&self, database: &[u8; 16], deadline: Instant) -> bool {
+        let mut counts = self.session_counts.lock();
+        loop {
+            if counts.get(database).copied().unwrap_or(0) == 0 {
+                return true;
+            }
+            if Instant::now() >= deadline {
+                return false;
+            }
+            self.sessions_done.wait_until(&mut counts, deadline);
+        }
     }
 
     pub(super) fn serving(&self) -> Result<(TcpLimits, [u8; 32]), TcpError> {
@@ -224,7 +282,6 @@ impl HostCore {
             shape_yaml: entry.spec.shape_yaml.clone(),
             wal_member_read_policy: self.config.wal_member_read_policy,
             wal_prewrite: self.config.wal_prewrite,
-            max_device_reads_per_status: self.config.max_device_reads_per_status,
             live_target: Some(live_target),
         })
     }
@@ -372,6 +429,8 @@ impl OwnerHost {
             metrics,
             r1_events,
             routes: RwLock::new(BTreeMap::new()),
+            session_counts: Mutex::new(HashMap::new()),
+            sessions_done: Condvar::new(),
             serving: OnceLock::new(),
             #[cfg(any(test, feature = "test-utils"))]
             fixture_configfs,
@@ -402,7 +461,7 @@ impl OwnerHost {
         listener: TcpListener,
         tls: TlsFiles,
         limits: TcpLimits,
-        shutdown: Arc<AtomicBool>,
+        shutdown: Arc<super::ServeShutdown>,
     ) -> Result<(), TcpError> {
         limits.validate()?;
         let principal = trust_principal(&tls, self.core.config.trusted_coordinator_id)?;
@@ -420,7 +479,7 @@ impl OwnerHost {
             tls,
             limits,
             shutdown,
-            Arc::new(move |session_id, session, verifier, shutdown, wake| {
+            Arc::new(move |session_id, session, verifier, shutdown| {
                 super::reactor::serve_host_session(
                     &host.core,
                     &host.actor,
@@ -428,7 +487,6 @@ impl OwnerHost {
                     session,
                     limits,
                     shutdown,
-                    wake,
                     verifier,
                 )
             }),

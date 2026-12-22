@@ -27,6 +27,27 @@ fn layout(frag_size: u64) -> WalLayout {
     }
 }
 
+/// Bound one mapper round trip in tests so a missing reply fails with a
+/// deadline instead of blocking the test process.
+#[cfg(feature = "experimental-distributed")]
+fn mapper_call<T: Send + 'static>(
+    what: &str,
+    deadline: Duration,
+    call: impl FnOnce() -> std::io::Result<T> + Send + 'static,
+) -> std::io::Result<T> {
+    let (done, response) = mpsc::sync_channel(1);
+    let worker = thread::spawn(move || {
+        let _ = done.send(call());
+    });
+    match response.recv_timeout(deadline) {
+        Ok(result) => {
+            worker.join().expect("mapper call test worker panicked");
+            result
+        }
+        Err(error) => panic!("{what} did not reply within {deadline:?}: {error}"),
+    }
+}
+
 /// Read the published maps once the mapper has created the writer fragment and
 /// its lookahead. The mapper publishes each map as it creates it, so the wait
 /// follows that progress rather than sleeping for a fixed time.
@@ -135,4 +156,81 @@ fn wait_for_owner_prefault(wal: &Wal) -> Arc<WalMaps> {
         );
         thread::yield_now();
     }
+}
+
+/// A lagging map id must not make a replacement map target a removed victim
+/// file. The successor file exists (current = 1), while map id 2 still lies in
+/// victim file 0 and map id 3 is its last fragment. The dropped writeable maps
+/// restart at the current file and leave the lookahead count unchanged.
+#[cfg(feature = "experimental-distributed")]
+#[test]
+fn detach_replaces_maps_past_a_removed_victim_file() {
+    const FRAG: u64 = 4096;
+    let layout = layout(FRAG);
+    assert_eq!(layout.file_for_map(MapId::new(3)), WalFileId(0));
+    let dir = tempdir::TempDir::new("wal-detach-lagging-maps").expect("temp dir");
+    let wal = Wal::open_owner(dir.path(), layout.clone(), Metrics::new(), false)
+        .expect("open the owner WAL");
+    let writer = wal.writer_after(None).expect("first owner writer");
+    assert_eq!(wait_for_full_lookahead(&wal).len(), INITIAL_MAPS_BUFFER + 1);
+    let preparer = writer.external_file_preparer();
+    {
+        let preparer = preparer.clone();
+        mapper_call("create successor file", MAP_PUBLISH_TIMEOUT, move || {
+            preparer.ensure(WalFileId(1))
+        })
+    }
+    .expect("create successor file");
+    let detached = {
+        let preparer = preparer.clone();
+        mapper_call("detach retired files", MAP_PUBLISH_TIMEOUT, move || {
+            preparer.detach_retired_files(vec![WalFileId(0)], WalFileId(1))
+        })
+    }
+    .expect("detach the retired victim while the map id lags");
+    assert_eq!(detached.len(), 1);
+    assert_eq!(detached[0].0, WalFileId(0));
+    let maps = wal.maps.load();
+    assert_eq!(
+        maps.len(),
+        INITIAL_MAPS_BUFFER + 1,
+        "the lookahead count must not shrink after a detach"
+    );
+    assert!(
+        maps.maps
+            .keys()
+            .all(|id| layout.file_for_map(*id) == WalFileId(1)),
+        "replacement maps belong to the current file: {:?}",
+        maps.maps.keys().collect::<Vec<_>>()
+    );
+    drop(preparer);
+    drop(writer);
+}
+
+/// A passed victim that is still the mapper's current file has no successor to
+/// hold replacement maps. It must defer with WouldBlock, not fail as an
+/// invalid request.
+#[cfg(feature = "experimental-distributed")]
+#[test]
+fn detach_defers_a_passed_current_file() {
+    const FRAG: u64 = 4096;
+    let dir = tempdir::TempDir::new("wal-detach-current-file").expect("temp dir");
+    let wal = Wal::open_owner(dir.path(), layout(FRAG), Metrics::new(), false)
+        .expect("open the owner WAL");
+    let writer = wal.writer_after(None).expect("first owner writer");
+    let preparer = writer.external_file_preparer();
+    let error = {
+        let preparer = preparer.clone();
+        mapper_call("detach current file", MAP_PUBLISH_TIMEOUT, move || {
+            preparer.detach_retired_files(vec![WalFileId(0)], WalFileId(1))
+        })
+    }
+    .expect_err("the current file has no successor yet");
+    assert_eq!(error.kind(), std::io::ErrorKind::WouldBlock, "{error}");
+    assert!(
+        wal.files.load().get_checked(WalFileId(0)).is_some(),
+        "a deferred detach keeps the current file"
+    );
+    drop(preparer);
+    drop(writer);
 }

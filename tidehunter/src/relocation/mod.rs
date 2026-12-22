@@ -545,7 +545,16 @@ impl RelocationDriver {
         let mut terminal_position = 0;
         loop {
             let entry = wal_iterator.next();
-            if matches!(entry, Err(WalError::Crc(_) | WalError::EndOfWal)) {
+            if let Err(error @ (WalError::Crc(_) | WalError::EndOfWal)) = &entry {
+                // The processed prefix is complete only when the scan ends
+                // exactly at the frontier on EndOfWal or a zeroed header. A
+                // stop below the frontier sets its own terminal in the loop;
+                // a torn or corrupt frame at the frontier leaves it at zero.
+                if wal_iterator.position() == upper_limit
+                    && (matches!(error, WalError::EndOfWal) || wal_iterator.is_zeroed_header())
+                {
+                    terminal_position = upper_limit;
+                }
                 break;
             }
             let (position, raw_entry) = entry?;

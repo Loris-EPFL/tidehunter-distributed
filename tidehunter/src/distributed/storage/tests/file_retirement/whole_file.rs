@@ -394,25 +394,20 @@ fn retirement_completes_while_the_stream_serves_and_the_root_stays_bounded() {
     let mut next = 0;
     let mut sizes = Vec::new();
     for _ in 0..12 {
-        let allocator_end = fill(&log, &config, next, 4);
+        fill(&log, &config, next, 4);
         next += 4;
         log.persist_wal_through(log.appended_frontier()).unwrap();
         log.seal_ready_files().unwrap();
-        // The file that ends exactly at the allocator keeps a writable last
-        // fragment map until the next fragment is allocated, so the mapper
-        // refuses to detach it (`WouldBlock`) and refuses its whole batch:
-        // it is left out here (the test below pins that refusal). Finalization
-        // of every other file is asynchronous, so wait for the maintenance
-        // threads first: the pass then sees the final map state.
+        // Finalization of the non-current files is asynchronous; wait for the
+        // maintenance threads first, then retire every sealed file, including
+        // the one that ends exactly at the allocator.
         log.quiesce_wal_maps();
-        let mut victims = proofs(&log);
-        victims.retain(|proof| proof.file_start + FILE != allocator_end);
-        if !victims.is_empty() {
-            assert_eq!(
-                log.retire_proved_files(&victims, Some(&witness())).unwrap(),
-                RetirementOutcome::Completed
-            );
-        }
+        let victims = proofs(&log);
+        assert!(!victims.is_empty(), "premise: sealed files exist");
+        assert_eq!(
+            log.retire_proved_files(&victims, Some(&witness())).unwrap(),
+            RetirementOutcome::Completed
+        );
         let (seals, pending) = log.file_retirement_state();
         assert!(
             pending.is_empty(),
@@ -427,15 +422,13 @@ fn retirement_completes_while_the_stream_serves_and_the_root_stays_bounded() {
     fill(&log, &config, next, 1);
 }
 
-/// The deferral IS the mechanism: a batch that holds the file ending exactly at
-/// the allocator is refused whole by the mapper (the writer's last fragment map
-/// stays writable until the next fragment is allocated). The retirement is
-/// durable (the pass returns `Completed`), nothing is unlinked, every file stays
-/// in the cleanup set, and the next allocation plus a repeat unlinks all of
-/// them. No sleeps: `quiesce_wal_maps` waits for the maintenance threads.
+/// A sealed file ending exactly at the allocator is passed by the allocator:
+/// the owner's retirement drops its stale writeable map and unlinks it while
+/// idle, with no next lease and no repeat request. No sleeps:
+/// `quiesce_wal_maps` waits for the maintenance threads.
 #[test]
-fn retiring_the_file_that_ends_at_the_allocator_is_deferred_until_the_next_lease() {
-    let (temp, config, log) = sealed_stream_at_the_allocator();
+fn retiring_the_file_that_ends_at_the_allocator_completes_while_idle() {
+    let (temp, _config, log) = sealed_stream_at_the_allocator();
     let path = temp.path().join("stream");
     let victims = proofs(&log);
     assert_eq!(victims.len(), 3);
@@ -444,26 +437,15 @@ fn retiring_the_file_that_ends_at_the_allocator_is_deferred_until_the_next_lease
         log.retire_proved_files(&victims, Some(&witness())).unwrap(),
         RetirementOutcome::Completed
     );
-    let (_, pending) = log.file_retirement_state();
-    assert_eq!(pending.len(), 3, "the whole batch is deferred: {pending:?}");
-    for file in 0..3 {
-        assert!(wal_exists(&path, file), "file {file} was unlinked early");
-    }
-    // The next lease allocates a new fragment: the last map is finalized.
-    lease_and_resolve(&log, &config);
-    log.quiesce_wal_maps();
-    // The repeat of the same proofs (the serving stream takes the watermark
-    // witness) unlinks what the first pass deferred.
-    assert_eq!(
-        log.retire_proved_files(&victims, Some(&witness())).unwrap(),
-        RetirementOutcome::Completed
-    );
     assert!(
         log.file_retirement_state().1.is_empty(),
-        "the repeat clears the cleanup set"
+        "idle retirement must not wait for a new allocation"
     );
     for file in 0..3 {
-        assert!(!wal_exists(&path, file), "file {file} was not unlinked");
+        assert!(
+            !wal_exists(&path, file),
+            "file {file} was not unlinked while idle"
+        );
     }
 }
 

@@ -43,7 +43,7 @@ use super::write_core::core::WriteCore;
 use super::{Client, LocalDbError};
 use crate::distributed::storage::{RetireProof, RetirementWitness, WalInode};
 use crate::distributed::tcp::checkpoint::RetirementResult;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::Ordering;
 
 /// Owner inventory pages per pass and owner; a stream has far fewer files.
@@ -70,6 +70,10 @@ struct StreamWatermark {
 /// Version B cut of the serving generation.
 struct Snapshot {
     watermark: BTreeMap<(u32, u64), StreamWatermark>,
+    /// Adopted callback start of every retained stream, including a stream
+    /// with no position or replay row: a non-zero start still means files
+    /// below it must be retired before the next stripe copies.
+    callback_starts: BTreeMap<(u32, u64), u64>,
     /// Contiguous durable end per stream, from the publisher positions. It
     /// bounds the per-owner span budget, never a victim's coverage.
     durable_end: BTreeMap<(u32, u64), u64>,
@@ -88,17 +92,20 @@ struct Snapshot {
 
 /// Retire every dead sealed file of every retained stream. The caller holds
 /// `core.retirement` (as `gate`); no other coordinator lock is held across a
-/// page, an RPC or an unlink. Every early `Ok(())` below is a deferral that made
-/// no decision; the next pass retries.
+/// page, an RPC or an unlink. Returns `true` when no file below any stream's
+/// adopted callback start remains; `false` when a deferral (`Busy`, a skipped
+/// eviction, an unstable page or an unsealed file) left one on an owner. The
+/// next pass retries an incomplete retirement.
 pub(in crate::distributed::remote_db) fn core_retire_dead_wal_files(
     core: &WriteCore,
-) -> Result<(), LocalDbError> {
+) -> Result<bool, LocalDbError> {
     let snapshot = take_snapshot(core)?;
     let tls_config = core
         .config
         .tls
         .client_config_with_identity()
         .map_err(LocalDbError::component)?;
+    let mut complete = true;
     for node in 0..core.config.endpoints.len() {
         let endpoint = &core.config.endpoints[node];
         let mut tls = core.config.tls.clone();
@@ -132,10 +139,13 @@ pub(in crate::distributed::remote_db) fn core_retire_dead_wal_files(
             let (Some(&watermark), Some(&stream_end)) =
                 (snapshot.watermark.get(&key), snapshot.durable_end.get(&key))
             else {
+                if snapshot.callback_starts.get(&key).copied().unwrap_or(0) > 0 {
+                    complete = false;
+                }
                 continue;
             };
             if generation == core.epoch {
-                retire_serving_stream(
+                complete &= retire_serving_stream(
                     core,
                     &mut client,
                     node,
@@ -145,7 +155,7 @@ pub(in crate::distributed::remote_db) fn core_retire_dead_wal_files(
                     snapshot.persisted_cut_next,
                 )?;
             } else {
-                retire_sealed_stream(
+                complete &= retire_sealed_stream(
                     core,
                     &mut client,
                     node,
@@ -157,7 +167,7 @@ pub(in crate::distributed::remote_db) fn core_retire_dead_wal_files(
             }
         }
     }
-    Ok(())
+    Ok(complete)
 }
 
 fn take_snapshot(core: &WriteCore) -> Result<Snapshot, LocalDbError> {
@@ -169,32 +179,34 @@ fn take_snapshot(core: &WriteCore) -> Result<Snapshot, LocalDbError> {
     // rule (never ahead of an unapplied batch), and the relocation term below
     // guarantees every live value in a reclaimed file was copied first. Reads
     // hold their cut latches (I6), which clamps the frontier they need.
-    let (starts, durable_end, retained) = {
+    let (starts, adopted_starts, durable_end, retained) = {
         // One consistent view from the actor: `published_next` names a prefix
         // every position below covers, and no lock is held across the store.
         let state = core.capture_publisher()?;
         let mut starts = BTreeMap::new();
+        let mut adopted_starts = BTreeMap::new();
         let mut durable_end = BTreeMap::new();
         let retained = state.retained_epochs.clone();
         for (node, generations) in state.retained_epochs.iter().enumerate() {
             let partition = core.config.endpoints[node].partition;
             for &generation in generations {
                 let key = (partition, generation);
-                // A stream without a position has no proven end: nothing of it
-                // can be proven dead, so it is skipped, never read as empty.
-                let Some(position) = state.positions.get(&key) else {
-                    continue;
-                };
                 // No adopted start means no relocation pass reached this
                 // stream yet: no byte of it can be proven dead, with or
                 // without a filter. An unfiltered shape still copies every
                 // record it reclaims, so the term is never vacuous.
                 let callback_from = state.callback_starts.get(&key).copied().unwrap_or(0);
+                adopted_starts.insert(key, callback_from);
+                // A stream without a position has no proven end: nothing of it
+                // can be proven dead, so it is skipped, never read as empty.
+                let Some(position) = state.positions.get(&key) else {
+                    continue;
+                };
                 starts.insert(key, callback_from);
                 durable_end.insert(key, position.durable_end);
             }
         }
-        (starts, durable_end, retained)
+        (starts, adopted_starts, durable_end, retained)
     };
     // Per stream, never one global term: independent owner offset spaces.
     //
@@ -271,6 +283,7 @@ fn take_snapshot(core: &WriteCore) -> Result<Snapshot, LocalDbError> {
     }
     Ok(Snapshot {
         watermark,
+        callback_starts: adopted_starts,
         durable_end,
         persisted_cut_next,
         retained,
@@ -287,14 +300,18 @@ fn retire_serving_stream(
     watermark: StreamWatermark,
     durable_end: u64,
     persisted_cut_next: Option<u64>,
-) -> Result<(), LocalDbError> {
+) -> Result<bool, LocalDbError> {
     // An owner whose allocator, lease or root moved during paging yields no
     // trustworthy proof: defer it to the next pass.
     let Some(rows) = page_serving_stream(client, core.epoch)? else {
-        return Ok(());
+        return Ok(false);
     };
     let file_bytes = core.config.partition_config(1, partition).wal_file_bytes;
     let proofs = victims(core, &rows, watermark, durable_end, persisted_cut_next)?;
+    let proof_starts: BTreeSet<u64> = proofs.iter().map(|proof| proof.file_start).collect();
+    let mut complete = !rows.iter().any(|row| {
+        row.file_start < watermark.callback_from && !proof_starts.contains(&row.file_start)
+    });
     let witness = RetirementWitness {
         replay_from: watermark.replay_from,
         callback_from: watermark.callback_from,
@@ -308,6 +325,7 @@ fn retire_serving_stream(
             .evict_retirement_grants(node, core.epoch, &offsets)
         {
             core.retirement_busy_replies.fetch_add(1, Ordering::Relaxed);
+            complete = false;
             break;
         }
         let claim = core
@@ -329,10 +347,11 @@ fn retire_serving_stream(
         if outcome == RetirementResult::Busy {
             // Relaxed: a diagnostic count; nothing is ordered against it.
             core.retirement_busy_replies.fetch_add(1, Ordering::Relaxed);
+            complete = false;
             break;
         }
     }
-    Ok(())
+    Ok(complete)
 }
 
 /// Older retained generation: push the same watermark as a bare proof. The
@@ -345,8 +364,9 @@ fn retire_sealed_stream(
     generation: u64,
     watermark: StreamWatermark,
     stream_end: u64,
-) -> Result<(), LocalDbError> {
+) -> Result<bool, LocalDbError> {
     let mut after = None;
+    let mut complete = true;
     loop {
         let files = client
             .retirement_files(core.epoch, generation, after, MAX_FILES_PER_PAGE)
@@ -356,7 +376,7 @@ fn retire_sealed_stream(
                 ))
             })?;
         if files.is_empty() {
-            return Ok(());
+            return Ok(complete);
         }
         after = files.last().copied();
         // A sealed stream can never append, so its last file is dead once the
@@ -366,11 +386,18 @@ fn retire_sealed_stream(
         // the serving stream: a mid-file target leaves live bytes above it.
         let size = core.config.partition_config(1, partition).wal_file_bytes;
         let dead: Vec<u64> = files
-            .into_iter()
+            .iter()
+            .copied()
             .filter(|&start| sealed_file_is_dead(start, size, watermark.end, stream_end))
             .collect();
+        if files
+            .iter()
+            .any(|&start| start < watermark.callback_from && !dead.contains(&start))
+        {
+            complete = false;
+        }
         if dead.is_empty() {
-            return Ok(());
+            continue;
         }
         let offsets = super::super::tcp::live_read::WalFileOffsets::from_offsets(dead.clone());
         if !core
@@ -378,7 +405,7 @@ fn retire_sealed_stream(
             .evict_retirement_grants(node, generation, &offsets)
         {
             core.retirement_busy_replies.fetch_add(1, Ordering::Relaxed);
-            return Ok(());
+            return Ok(false);
         }
         if client
             .retire_files_if_idle(core.epoch, generation, dead)
@@ -391,7 +418,7 @@ fn retire_sealed_stream(
         {
             // Relaxed: a diagnostic count; nothing is ordered against it.
             core.retirement_busy_replies.fetch_add(1, Ordering::Relaxed);
-            return Ok(());
+            return Ok(false);
         }
     }
 }

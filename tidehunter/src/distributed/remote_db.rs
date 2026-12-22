@@ -656,10 +656,10 @@ pub struct RemoteDatabaseConfig {
     /// acknowledgement waits for it. Snapshots, held checkpoints, iterators at
     /// a held cut, the durable cut and recovery always use the global floor.
     ///
-    /// `native` needs one publication thread: the batch fence serializes one
-    /// `insert_published` member loop at a time. This engine has exactly one
-    /// publication actor and no insert fan-out setting, so both modes satisfy
-    /// it.
+    /// `native` uses pending entries and one `Transaction::commit` per batch,
+    /// so live reads see each batch whole or not at all with parallel
+    /// publication enabled or disabled. `global_prefix` restores the earlier
+    /// prefix contract.
     #[serde(default, skip_serializing_if = "VisibilityMode::is_default")]
     pub visibility: VisibilityMode,
     /// Physical frame layout of the leased owner-WAL stream. An explicit value
@@ -1969,10 +1969,13 @@ impl RemoteDatabase {
         if config.cpu_dma_latency {
             super::pm_qos::hold_process_request()?;
         }
-        // Reported once per open and never an error: native batch compression has
-        // no meaning on the leased route, which carries whole owner frames.
+        // The leased value route carries whole owner frames, not native
+        // compressed batches. A request must not silently write raw data.
         if let Some(report) = config.index.unsupported_report(&path.display().to_string()) {
-            eprintln!("{report}");
+            return Err(LocalDbError::with_kind(
+                std::io::ErrorKind::InvalidInput,
+                report,
+            ));
         }
         let shape_yaml = shape.to_yaml().map_err(LocalDbError::component)?;
         // Preserve callback closures; YAML describes the shape, not its policy.
@@ -2532,6 +2535,12 @@ impl RemoteDatabase {
                 &live_streams,
             )?
         };
+        // Count the replayed suffix in the index's value-byte counter before
+        // any snapshot thread or close checkpoint can run. The stored cells'
+        // `flushed_at` and this counter share the publication value-byte unit
+        // (`address.len`), so replayed cells look as old as they are instead of
+        // appearing fresh until a new run writes `snapshot_unload_threshold`.
+        table.cuts().add_bytes(report.tail_value_bytes);
         recovery_stats.tail_batches = report.tail_batches;
         recovery_stats.tail_bytes = report.tail_bytes;
         recovery_stats.retired_leftover_controllers = live_pool
@@ -2712,11 +2721,10 @@ impl RemoteDatabase {
                     durable_cut::PollTarget {
                         partition: endpoint.partition,
                         // The owner requires a Status handshake on every new
-                        // session, and Status flushes the owner's logs. The
-                        // first session therefore opens in `start`, before
-                        // this epoch can append; a reconnect after a failed
-                        // poll costs one extra owner sync. The lane waits on
-                        // readiness and the poller's stop wake.
+                        // session. Status reports the in-memory inventory and
+                        // does not flush the owner's logs. The first session
+                        // opens in `start`, before this epoch can append; the
+                        // lane waits on readiness and the poller's stop wake.
                         connect: Box::new(move |stop| {
                             Client::connect_progress_shared(
                                 &address,
@@ -3528,6 +3536,7 @@ impl RemoteDatabase {
             total.live_frontier_deferred += stats.live_frontier_deferred;
             total.read_persist_requests += stats.read_persist_requests;
             total.cold_grant_syncs += stats.cold_grant_syncs;
+            total.deferred_retirements += stats.deferred_retirements;
             total.registered_records += stats.registered_records;
             total.reference_metadata_bytes += stats.reference_metadata_bytes;
         }

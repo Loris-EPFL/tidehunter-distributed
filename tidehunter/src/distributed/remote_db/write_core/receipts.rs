@@ -175,7 +175,8 @@ impl ReceiptWindow {
     /// Record one published batch. The oldest entry leaves once the window is
     /// full; a re-applied operation id replaces its older entry in place.
     ///
-    /// Only the publication actor calls this, which is what serializes every
+    /// Callers hold the mutex that guards this window (`PublisherState` or the
+    /// retry-window lock under parallel publication), which serializes every
     /// `order` mutation against `iter` and the checkpoint capture.
     pub(in crate::distributed::remote_db) fn push(&mut self, receipt: RecentReceipt) {
         if let Some(previous) = self.index.insert(receipt) {

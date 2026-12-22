@@ -109,7 +109,10 @@ pub(crate) fn spawn_snapshot_thread(
     // Native initialises the distance at the WAL position current when the
     // thread starts, so the first root after a restart comes a full window
     // later. Owner stream tails are the hybrid analogue and use the same bytes
-    // as the stored rows' `replay_from`.
+    // as the stored rows' `replay_from`. This initial seed is the current
+    // stream-tail sum, matching native's start position, not the stored
+    // region's `replay_from`; every completed pass resets it to that pass's
+    // `replay_from`.
     let mut stored = db.upgrade().map_or(0, |db| db.owner_stream_tail_bytes());
     thread::Builder::new()
         .name("hybrid-snapshot".to_owned())
@@ -188,34 +191,11 @@ pub(crate) struct StoredSnapshot {
     /// serving stream with no stored row for its current generation contributes
     /// 0, because a new generation replays from its start.
     pub(crate) replay_from: u64,
+    /// A `DropCells` clear included in the captured cells requires this
+    /// version to be durable before the region may be stored. The pass stored
+    /// nothing; the caller syncs owners through this version and retries.
+    pub(crate) deferred_sync: Option<BatchVersion>,
 }
-
-/// The snapshot's frontier fell below the stored region cut during a forced
-/// store. Storing at the stored cut would name a region whose dirty cells are
-/// older than its cut, so the pass fails with this typed cause instead of a
-/// message built at the call site. A defensive fail-closed invariant: the
-/// forced pass flushes every dirty cell before the snapshot, so it is not
-/// expected to fire when the promotion cut is at or above `stored`. A cadence
-/// pass in the same state stores nothing and
-/// counts a deferral (`snapshot_latch_deferrals`).
-#[derive(Debug)]
-struct CutBelowStored {
-    cut: BatchVersion,
-    stored: BatchVersion,
-}
-
-impl std::fmt::Display for CutBelowStored {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(
-            f,
-            "snapshot cut {:?} is below the stored region cut {:?}: a reader latch is \
-             pinned below the stored head",
-            self.cut, self.stored
-        )
-    }
-}
-
-impl std::error::Error for CutBelowStored {}
 
 /// One native snapshot pass over the hybrid index.
 ///
@@ -250,12 +230,19 @@ pub(crate) fn rebuild_control_region(
         ));
     }
     // A frontier above the head would flush cells past the cut the region stores,
-    // so the stored region would name positions its own head excludes. Fail
-    // closed on the caller's precondition before doing any work.
+    // so the stored region would name positions its own head excludes. A
+    // checkpoint latch can be visible during the head read while the promotion
+    // frontier was read before it; defer the forced store instead of failing the
+    // relocation pass. The previous region and files remain authoritative.
     if flush_frontier > head {
-        return Err(LocalDbError::new(
-            "forced promotion cut above the stored target",
-        ));
+        return Ok(StoredSnapshot {
+            cut: stored,
+            stored: false,
+            forced: false,
+            promotion_cut: flush_frontier,
+            replay_from: stored_serving_replay_from(table),
+            deferred_sync: None,
+        });
     }
     // Pin the clamp across both passes. Without it the frontier advances while
     // the pass runs, and the region would name flushed cells above the head this
@@ -307,6 +294,10 @@ pub(crate) fn rebuild_control_region(
         .mcs_timer();
     let _snapshot_timer = table.metrics().snapshot_lock_time_mcs.clone().mcs_timer();
     let snapshot = large_table.relocate_and_snapshot(loader, &relocate_files);
+    // Read the DropCells floor after the snapshot captured every cell under its
+    // row lock. A clear the capture saw released that row lock after raising
+    // the floor (Release), so this Acquire read cannot miss it.
+    let stored_head = head.max(table.drop_cells_floor());
 
     // Sparse GC: a file is reclaimable iff no position in the snapshot names it
     // and it sits below both safety bounds — a file written during this pass
@@ -362,41 +353,23 @@ pub(crate) fn rebuild_control_region(
     // the unlink: both passes above always run, so a stalled cut still
     // force-flushes, relocates and collects garbage exactly as native does.
     //
-    // `cut < stored` cannot come from `stored_target()` (monotone) or from the
-    // pin above, and a reader latch below `stored` no longer lowers a CLEAN
-    // cell: native `ks_snapshot` assigns the loader's `last_processed()` only
-    // when it is not below the cell's own frontier (`large_table.rs`,
-    // `loader_last_processed >= entry.last_processed`). What remains reachable
-    // in a cadence pass is a DIRTY cell whose own frontier is below `stored`
-    // (a re-pointed cell keeps its older frontier until its flush); the pass
-    // then stores nothing and the table counts the deferral.
-    //
-    // The two modes answer it differently on purpose. A cadence pass stores
-    // nothing: the previous region and its fronts stay valid and
-    // byte-identical, the same safe no-op as an unmoved cut, and an error
-    // would fail-stop the database over a frontier that lost no data. A forced
-    // store must store something and storing at `stored` would name a region
-    // whose dirty cells are older than its cut, so it keeps the check as a
-    // fail-closed invariant. What backs it (checked): (i) a forced pass flushes
-    // with threshold `value_bytes()` (pass 1 above) and a cell's `flushed_at`
-    // never exceeds the counter (seeded at open, `table.rs` `seed_cell_bytes`),
-    // so the cadence filter skips no dirty cell; (ii) a flush completion
-    // stores `max(old, request cut)` (`large_table.rs` `commit_flushed_cut`,
-    // `position.rs` `committed_cut`), so a flushed cell's frontier is at or
-    // above the flush frontier; (iii) `mark_dirty` (`large_table.rs`) anchors
-    // only an Empty cell, at `min(first batch, applied)`, so an insert into a
-    // non-Empty cell during pass 1 lowers no frontier; (iv) a failed flush is a
-    // fatal background-health error and the pass returns before the region
-    // store, never a silent skip. The remaining clause, flush frontier at or
-    // above `stored`, is not a theorem: the flush frontier is the loader's
-    // `last_processed()` at capture, below `stored` only while a latch below
-    // `stored` is held. The latch analysis closes it: the checkpoint and
-    // snapshot pins are never below `stored`, the NONE window defers through
-    // `q > promotion_cut`, and relocation latches are dropped before
-    // `snapshot_for_relocation`. The error is defensive and not expected to
-    // fire when the promotion cut is at or above `stored`.
-    if cut < stored && force_store {
-        return Err(LocalDbError::component(CutBelowStored { cut, stored }));
+    // A forced store whose snapshot cut falls below its promotion frontier
+    // cannot have flushed every dirty cell below that frontier: a concurrent
+    // checkpoint pin latched NONE after the head read and lowered the loader
+    // frontier during the pass. No region is stored, the previous one stays
+    // authoritative, and the next trigger retries.
+    if force_store && cut < flush_frontier {
+        return Ok(StoredSnapshot {
+            cut: stored,
+            stored: false,
+            forced: false,
+            promotion_cut: cut,
+            replay_from: matched_serving_replay_from(
+                region.stream_fronts(),
+                &table.stream_fronts(),
+            ),
+            deferred_sync: None,
+        });
     }
     if !force_store && cut <= stored {
         if cut < stored {
@@ -422,6 +395,24 @@ pub(crate) fn rebuild_control_region(
             forced: false,
             promotion_cut: stored,
             replay_from: matched_serving_replay_from(region.stream_fronts(), &serving),
+            deferred_sync: None,
+        });
+    }
+    // A DropCells clear included in the captured cells must be durable on the
+    // owners before the region can store it. Defer without storing or unlinking
+    // so the caller can sync through `stored_head` and retry outside every
+    // snapshot lock.
+    if stored_head > table.durable_cut() {
+        return Ok(StoredSnapshot {
+            cut: stored,
+            stored: false,
+            forced: false,
+            promotion_cut: if force_store { flush_frontier } else { stored },
+            replay_from: matched_serving_replay_from(
+                region.stream_fronts(),
+                &table.stream_fronts(),
+            ),
+            deferred_sync: Some(stored_head),
         });
     }
     // A forced pass whose cut did move is an ordinary store: the re-pointed
@@ -436,7 +427,7 @@ pub(crate) fn rebuild_control_region(
     // above `cut`, so that is the frontier proved, not the cut. A frontier above
     // the durable cut is a Version B defect and must fail closed, before the
     // store, so no region ever names an unproven position.
-    loader.ensure_durable_target(flush_frontier)?;
+    loader.ensure_durable_target(flush_frontier.max(stored_head))?;
     #[cfg(test)]
     if let Some(error) = injected(SnapshotBoundary::AfterDurableTarget) {
         return Err(error);
@@ -464,6 +455,16 @@ pub(crate) fn rebuild_control_region(
     let serving = table.stream_fronts();
     let replay_from = serving_replay_from(&serving);
     let streams = region_rows(table, &region, cut, serving, older);
+    // Record the live byte counter with the exclusive published floor. Read
+    // the floor first, then the counter: every batch below the floor was
+    // published before the floor read and is therefore in the counter, so
+    // replaying only batches at or above the floor can never undercount. If
+    // the thread is descheduled between the loads, batches published in that
+    // window are in the counter and at or above the floor, so replay counts
+    // them again; that only makes one index save come earlier. It never
+    // undercounts or loses a byte, and the counter is pacing only.
+    let published_floor = table.current();
+    let byte_counter = table.value_bytes();
     let next_region = HybridControlRegion::new(
         snapshot.data,
         cut,
@@ -471,6 +472,8 @@ pub(crate) fn rebuild_control_region(
         streams,
         table.cell_bytes(),
         table.locations().stored(),
+        byte_counter,
+        published_floor,
     );
     // Fail closed: a region over the stream or cell bound is never written
     // (and never truncated), so the previous region stays authoritative.
@@ -484,6 +487,7 @@ pub(crate) fn rebuild_control_region(
         forced: forced_same_cut,
         promotion_cut: stored_promotion,
         replay_from,
+        deferred_sync: None,
     })
 }
 
