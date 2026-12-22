@@ -310,6 +310,27 @@ fn assert_injected(result: Result<RemoteDatabase, LocalDbError>, marker: &str) {
     }
 }
 
+fn cut_record_entries(harness: &Harness) -> Vec<(u64, u64)> {
+    let path = harness.root.join(super::durable_cut::RECORD);
+    if !path.exists() {
+        return Vec::new();
+    }
+    let value: serde_yaml::Value = read_metadata(&path).unwrap();
+    value["truncations"]
+        .as_sequence()
+        .map_or_else(Vec::new, |entries| {
+            entries
+                .iter()
+                .map(|entry| {
+                    (
+                        entry["epoch"].as_u64().unwrap(),
+                        entry["next"].as_u64().unwrap(),
+                    )
+                })
+                .collect()
+        })
+}
+
 /// The error the maintenance step injects at `point`.
 fn trim_marker(point: TrimCrash) -> &'static str {
     match point {
@@ -500,6 +521,37 @@ fn coordinator_crash_cuts_inside_the_trim_transaction() {
             assert_recovered(&harness);
         }
     }
+}
+
+#[test]
+fn trim_retry_forgets_trimmed_generation_when_recovery_changed_nothing() {
+    let harness = Harness::seeded_with(false, Seed::RootByOne);
+    assert_injected(
+        harness.open_with(OpenInterruption::Trim(TrimCrash::AfterCommit)),
+        trim_marker(TrimCrash::AfterCommit),
+    );
+    let manifest = harness.manifest();
+    assert_eq!(ids(&manifest), vec![1, 3]);
+    assert_eq!(manifest.trim_pending, Some(2));
+    let before = cut_record_entries(&harness);
+    assert!(
+        before.iter().any(|(epoch, _)| *epoch == 2),
+        "premise: the cut record still names the committed trim victim: {before:?}"
+    );
+    let mut db = harness.open().unwrap();
+    assert_eq!(value(&mut db, 1), Some(vec![7; 32]));
+    assert_eq!(value(&mut db, 2), Some(vec![9; 32]));
+    db.shutdown().unwrap();
+    drop(db);
+    let manifest = harness.manifest();
+    assert_eq!(manifest.trim_pending, None);
+    assert!(!ids(&manifest).contains(&2));
+    let after = cut_record_entries(&harness);
+    assert!(
+        !after.iter().any(|(epoch, _)| *epoch == 2),
+        "a trim retry after an unchanged recovery must forget generation 2: {after:?}"
+    );
+    assert_recovered(&harness);
 }
 
 #[test]
