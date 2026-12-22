@@ -141,3 +141,42 @@ fn removed_publication_knobs_are_refused_with_their_names() {
         );
     }
 }
+
+#[test]
+fn json_owner_identities_round_trip_and_removed_key_is_named() {
+    let mut config = document();
+    config.live_nvme.owner_identities.insert(
+        0,
+        crate::distributed::tcp::LiveInitiatorIdentity {
+            host_nqn: "nqn.2026-01.test:identity".into(),
+            host_id: [7; 16],
+        },
+    );
+    let json = serde_json::to_string(&config).expect("serialize the config as JSON");
+    let parsed: RemoteDatabaseConfig =
+        serde_json::from_str(&json).expect("JSON integer map keys must parse");
+    assert_eq!(
+        parsed.live_nvme.owner_identities,
+        config.live_nvme.owner_identities
+    );
+    let yaml = serde_yaml::to_string(&config).expect("serialize the config as YAML");
+    let parsed: RemoteDatabaseConfig =
+        serde_yaml::from_str(&yaml).expect("YAML must parse the same config");
+    assert_eq!(
+        parsed.live_nvme.owner_identities,
+        config.live_nvme.owner_identities
+    );
+    for removed in [false, true] {
+        let mut value: serde_json::Value =
+            serde_json::from_str(&json).expect("parse the JSON document");
+        value["parallel_publication"] = serde_json::Value::Bool(removed);
+        let document = serde_json::to_string(&value).expect("rewrite the JSON document");
+        let error = serde_json::from_str::<RemoteDatabaseConfig>(&document)
+            .expect_err("a removed publication key in JSON must fail")
+            .to_string();
+        assert!(
+            error.contains("remote_db.parallel_publication") && error.contains("remove the key"),
+            "the JSON refusal must name the removed key: {error}"
+        );
+    }
+}

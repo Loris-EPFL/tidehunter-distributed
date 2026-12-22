@@ -582,39 +582,28 @@ pub struct RemoteDatabaseConfig {
     pub index: HybridIndexConfig,
 }
 
+enum RemovedConfigKey {
+    ParallelPublication,
+    Named(&'static str),
+}
+
 /// The named removal of the serial publication mode and its two companion
 /// settings. A present key fails at parse, before the unknown-field pass can
 /// turn it into a generic error; a new document never writes any of them.
-fn reject_removed_publication_keys(value: &serde_yaml::Value) -> Result<(), String> {
-    let serde_yaml::Value::Mapping(mapping) = value else {
-        return Ok(());
-    };
-    if let Some(value) = mapping.get(serde_yaml::Value::from("parallel_publication")) {
-        return Err(match value.as_bool() {
-            Some(false) => "remote_db.parallel_publication=false was removed: serial publication is gone and the parallel harvester path is the only publication; remove the key".into(),
-            Some(true) => "remote_db.parallel_publication=true is redundant: parallel publication is the only path; remove the key".into(),
-            None => "remote_db.parallel_publication was removed: parallel publication is the only path; remove the key".into(),
-        });
+fn removed_config_key(key: &str) -> Option<RemovedConfigKey> {
+    match key {
+        "parallel_publication" => Some(RemovedConfigKey::ParallelPublication),
+        "publication_defer_finalize" => Some(RemovedConfigKey::Named(
+            "remote_db.publication_defer_finalize was removed: publication finalizes inline; remove the key",
+        )),
+        "publication_combine_budget_us" => Some(RemovedConfigKey::Named(
+            "remote_db.publication_combine_budget_us was removed: publication has no combine budget; remove the key",
+        )),
+        "visibility" => Some(RemovedConfigKey::Named(
+            "remote_db.visibility was removed from the main line; the only visibility is native. Remove the key. The stronger contract is on feat/nvmeof-extras.",
+        )),
+        _ => None,
     }
-    if mapping.contains_key(serde_yaml::Value::from("publication_defer_finalize")) {
-        return Err(
-            "remote_db.publication_defer_finalize was removed: publication finalizes inline; remove the key"
-                .into(),
-        );
-    }
-    if mapping.contains_key(serde_yaml::Value::from("publication_combine_budget_us")) {
-        return Err(
-            "remote_db.publication_combine_budget_us was removed: publication has no combine budget; remove the key"
-                .into(),
-        );
-    }
-    if mapping.contains_key(serde_yaml::Value::from("visibility")) {
-        return Err(
-            "remote_db.visibility was removed from the main line; the only visibility is native. Remove the key. The stronger contract is on feat/nvmeof-extras."
-                .into(),
-        );
-    }
-    Ok(())
 }
 
 /// Mirror of [`RemoteDatabaseConfig`] for the serde remote derive. It exists
@@ -690,11 +679,74 @@ struct RemoteDatabaseConfigDef {
     index: HybridIndexConfig,
 }
 
+/// Checks removed keys while forwarding each value untouched to the derived
+/// remote deserializer, so JSON integer map keys keep their on-wire conversion.
+struct RemovedKeyCheckedMap<A> {
+    inner: A,
+}
+
+impl<'de, A: serde::de::MapAccess<'de>> serde::de::MapAccess<'de> for RemovedKeyCheckedMap<A> {
+    type Error = A::Error;
+
+    fn next_key_seed<K>(&mut self, seed: K) -> Result<Option<K::Value>, Self::Error>
+    where
+        K: serde::de::DeserializeSeed<'de>,
+    {
+        let Some(key) = self.inner.next_key::<String>()? else {
+            return Ok(None);
+        };
+        if let Some(removed) = removed_config_key(&key) {
+            let message = match removed {
+                RemovedConfigKey::ParallelPublication => {
+                    let value: serde_yaml::Value = self.inner.next_value()?;
+                    match value.as_bool() {
+                        Some(false) => "remote_db.parallel_publication=false was removed: serial publication is gone and the parallel harvester path is the only publication; remove the key".to_owned(),
+                        Some(true) => "remote_db.parallel_publication=true is redundant: parallel publication is the only path; remove the key".to_owned(),
+                        None => "remote_db.parallel_publication was removed: parallel publication is the only path; remove the key".to_owned(),
+                    }
+                }
+                RemovedConfigKey::Named(message) => {
+                    let _: serde::de::IgnoredAny = self.inner.next_value()?;
+                    message.to_owned()
+                }
+            };
+            return Err(<A::Error as serde::de::Error>::custom(message));
+        }
+        seed.deserialize(serde::de::value::StringDeserializer::<A::Error>::new(key))
+            .map(Some)
+    }
+
+    fn next_value_seed<V>(&mut self, seed: V) -> Result<V::Value, Self::Error>
+    where
+        V: serde::de::DeserializeSeed<'de>,
+    {
+        self.inner.next_value_seed(seed)
+    }
+
+    fn size_hint(&self) -> Option<usize> {
+        self.inner.size_hint()
+    }
+}
+
+struct RemoteDatabaseConfigVisitor;
+
+impl<'de> serde::de::Visitor<'de> for RemoteDatabaseConfigVisitor {
+    type Value = RemoteDatabaseConfig;
+
+    fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("a RemoteDatabaseConfig map")
+    }
+
+    fn visit_map<A: serde::de::MapAccess<'de>>(self, map: A) -> Result<Self::Value, A::Error> {
+        RemoteDatabaseConfigDef::deserialize(serde::de::value::MapAccessDeserializer::new(
+            RemovedKeyCheckedMap { inner: map },
+        ))
+    }
+}
+
 impl<'de> Deserialize<'de> for RemoteDatabaseConfig {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        let value = serde_yaml::Value::deserialize(deserializer)?;
-        reject_removed_publication_keys(&value).map_err(serde::de::Error::custom)?;
-        RemoteDatabaseConfigDef::deserialize(value).map_err(serde::de::Error::custom)
+        deserializer.deserialize_map(RemoteDatabaseConfigVisitor)
     }
 }
 
