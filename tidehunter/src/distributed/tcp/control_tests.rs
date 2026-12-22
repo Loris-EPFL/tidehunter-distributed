@@ -396,10 +396,7 @@ fn partition_stats_exports_deferred_retirements() {
     let temp = tempdir::TempDir::new("partition-stats-deferred").unwrap();
     let config = config(&temp.path().join("node"));
     let node = StorageNode::open(config, metrics()).unwrap();
-    node.inventory
-        .lock()
-        .file_maintenance
-        .deferred_retirements = 7;
+    node.inventory.lock().file_maintenance.deferred_retirements = 7;
     let (completed, completions) = mpsc::sync_channel(1);
     assert!(command(&node, 1, Request::PartitionStats, 1, &completed).is_ok());
     let response = receive(&completions, 1).response;
