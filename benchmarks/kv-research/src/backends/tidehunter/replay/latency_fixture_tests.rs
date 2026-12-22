@@ -112,7 +112,7 @@ fn driver_at_the_owner_and_node_database_bounds_is_accepted() {
 
 fn owners_with(servers: Vec<JoinHandle<Result<(), TcpError>>>) -> Owners {
     Owners {
-        stop: Arc::new(AtomicBool::new(false)),
+        stop: Arc::new(ServeShutdown::new().expect("owner shutdown wake")),
         servers,
     }
 }
@@ -126,7 +126,7 @@ fn stop_joins_every_owner_and_reports_each_failure_by_partition() {
     let stop = Arc::clone(&owners.stop);
     let failures = owners.stop();
     assert!(
-        stop.load(Ordering::Acquire),
+        stop.is_stopped(),
         "stop must raise the shutdown flag"
     );
     assert_eq!(
