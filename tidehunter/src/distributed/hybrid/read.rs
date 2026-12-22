@@ -57,9 +57,7 @@ pub(crate) fn is_empty_value_position(
 ) -> bool {
     !desc.need_check_index_key()
         && usize::try_from(position.len()).ok()
-            == full_key
-                .len()
-                .checked_add(MEMBER_HEADER_LEN + 1 + 1 + 2)
+            == full_key.len().checked_add(MEMBER_HEADER_LEN + 1 + 1 + 2)
 }
 
 /// Rows one `read_many` call may hold as fetched frames, the same page size the

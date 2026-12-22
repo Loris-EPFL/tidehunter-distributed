@@ -22,11 +22,8 @@ fn a_zero_length_value_is_answered_from_the_index_without_an_owner_read() {
     let empty = [1u8, 2, 3, 4];
     let nonempty = [5u8, 6, 7, 8];
     let mut db: RemoteDatabase = fixture.open();
-    db.write_batch(
-        [1; 16],
-        vec![put(&empty, &[]), put(&nonempty, &[9])],
-    )
-    .expect("write");
+    db.write_batch([1; 16], vec![put(&empty, &[]), put(&nonempty, &[9])])
+        .expect("write");
     db.drain().expect("drain");
     db.core.wait_settled().expect("settled");
     db.clear_read_cache();
