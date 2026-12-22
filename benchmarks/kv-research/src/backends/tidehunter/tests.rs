@@ -110,7 +110,9 @@ fn external_live_options_default_and_reject_unknown_fields() {
     let error = serde_json::from_value::<ExternalLiveNvmeof>(stale)
         .expect_err("the removed inline route selector must be refused");
     assert!(
-        error.to_string().contains("live_nvmeof.inline_reads was removed"),
+        error
+            .to_string()
+            .contains("live_nvmeof.inline_reads was removed"),
         "{error}"
     );
 }
