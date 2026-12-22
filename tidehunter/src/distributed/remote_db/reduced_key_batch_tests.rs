@@ -415,6 +415,12 @@ fn a_reduced_multi_get_across_a_page_boundary_keeps_every_slot() {
     db.wait_for_background_threads_to_finish().unwrap();
 }
 
+/// The first request that meets a poisoned owner log carries the storage error
+/// itself (`Poisoned`); every later one names the poisoned authority.
+fn names_poisoned_log(error: &str) -> bool {
+    error.contains("log control authority is poisoned") || error.contains("Poisoned")
+}
+
 /// A damaged member frame on a reduced page fails only its own slot, like
 /// native `multi_get`. The damage is detected at one of two layers: the reader
 /// refuses the payload CRC, or the owner refuses the damaged log before it
@@ -470,8 +476,7 @@ fn a_corrupt_member_frame_fails_only_its_own_slot_of_a_reduced_batch() {
         .err()
         .map(|cause| format!("{cause:?}"))
         .unwrap_or_default();
-    let named = message.contains("member payload CRC mismatch")
-        || recorded.contains("log control authority is poisoned");
+    let named = message.contains("member payload CRC mismatch") || names_poisoned_log(&recorded);
     assert!(
         named,
         "the failure names the damaged member, got {message} and {recorded}",
@@ -498,7 +503,7 @@ fn a_corrupt_member_frame_fails_only_its_own_slot_of_a_reduced_batch() {
         // failure is still a test failure.
         if let Err(error) = db.wait_for_background_threads_to_finish() {
             assert!(
-                format!("{error:?}").contains("log control authority is poisoned"),
+                names_poisoned_log(&format!("{error:?}")),
                 "cleanup failed for a reason other than the damaged log: {error:?}"
             );
         }
