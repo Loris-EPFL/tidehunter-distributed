@@ -1313,6 +1313,98 @@ fn sui_presence_checks_do_not_refill_reduced_value_cache() {
 }
 
 #[test]
+fn iterator_refill_uses_the_value_read_cache() {
+    use crate::distributed::sui::Db;
+    let mut fixture = Fixture::new();
+    fixture.config.read_cache_bytes = 1024 * 1024;
+    let path = fixture.temp.path().join("authority");
+    {
+        let db = Db::open_remote_local_fixture(&path, fixture.shape.clone(), fixture.config.clone())
+            .expect("open the fixture database");
+        let ks = db.ks("root");
+        for first in (0u32..32).step_by(4) {
+            let mut batch = db.write_batch();
+            for key in first..first + 4 {
+                batch.write(ks, key.to_be_bytes().to_vec(), vec![key as u8; 32]);
+            }
+            batch.commit().expect("commit the fixture batch");
+        }
+        db.wait_for_background_threads_to_finish()
+            .expect("close the fixture database");
+    }
+
+    let db = Db::open_remote_local_fixture(&path, fixture.shape.clone(), fixture.config.clone())
+        .expect("reopen the fixture database");
+    let ks = db.ks("root");
+    let remote = db.remote_for_test();
+    let expected: Vec<_> = (0u32..32)
+        .map(|key| (key.to_be_bytes().to_vec(), vec![key as u8; 32]))
+        .collect();
+    let first: Vec<_> = db
+        .iterator(ks)
+        .map(|row| {
+            let (key, value) = row.expect("the first scan row");
+            (key.to_vec(), value.to_vec())
+        })
+        .collect();
+    assert_eq!(first, expected, "the first scan returns every row");
+    let after_first = remote.read_cache_stats();
+    assert!(
+        after_first.misses >= 32,
+        "the reopened scan fills the value read cache: {after_first:?}"
+    );
+
+    let submissions = remote.live_read_submission_count();
+    let second: Vec<_> = db
+        .iterator(ks)
+        .map(|row| {
+            let (key, value) = row.expect("the cached scan row");
+            (key.to_vec(), value.to_vec())
+        })
+        .collect();
+    assert_eq!(second, expected, "the cached scan returns every row");
+    let after_second = remote.read_cache_stats();
+    assert!(
+        after_second.hits > after_first.hits,
+        "a repeated scan uses the value read cache: {after_second:?}"
+    );
+    assert_eq!(
+        remote.live_read_submission_count(),
+        submissions,
+        "a repeated scan needs no owner read"
+    );
+    assert_eq!(
+        after_second.misses, after_first.misses,
+        "a repeated scan adds no value-cache miss"
+    );
+
+    let reader = &db.remote_for_test().reader;
+    reader.set_read_many_fault_for_test(Some(std::io::ErrorKind::PermissionDenied));
+    let fallback: Vec<_> = db
+        .iterator(ks)
+        .map(|row| {
+            let (key, value) = row.expect("the scalar fallback row");
+            (key.to_vec(), value.to_vec())
+        })
+        .collect();
+    reader.set_read_many_fault_for_test(None);
+    assert_eq!(
+        fallback, expected,
+        "the scalar fallback returns every row"
+    );
+    let after_fallback = remote.read_cache_stats();
+    assert_eq!(
+        after_fallback.misses, after_second.misses,
+        "the scalar fallback also reads through the value cache"
+    );
+    assert!(
+        after_fallback.hits > after_second.hits,
+        "the scalar fallback records cache hits"
+    );
+    let _ = db.wait_for_background_threads_to_finish();
+}
+
+#[test]
 fn remote_traced_commit_is_visible_to_capture() {
     let root = tempdir::TempDir::new("sui-traced-capture").unwrap();
     let output = std::process::Command::new(std::env::current_exe().unwrap())
