@@ -9,8 +9,10 @@ Distributed Tidehunter has one write-acknowledgement contract: native Tidehunter
 An owner acknowledges a batch when its contiguous appended frontier covers the
 batch (page cache); no fsync wait is part of acknowledgement. It is the default
 in the engine (`DurabilityConfig::default`), in the kv-research adapter, and in
-the comparison campaign. A config that names the removed `durability.tier` or
-`live_client.leased_durability` key is refused at parse with a removal message.
+the comparison campaign. A config with the removed `durability.tier` key, or
+with `live_nvme.leased_durability` set to anything but `native`, is refused at
+parse with a removal message. `TH_SYNC_WRITES=true` on the distributed backend
+is refused by name at `set_native_durable`.
 
 After an owner kernel crash or power loss, acknowledged batches above the
 owner's synced frontier can be lost. One frontier tracker and one syncer run for

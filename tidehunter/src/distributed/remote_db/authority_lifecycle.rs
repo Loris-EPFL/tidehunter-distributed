@@ -250,8 +250,7 @@ pub(super) struct OpenedAuthority {
     pub(super) exposed: HashMap<String, KeySpace>,
 }
 
-/// Configured initiator and requested tier of every partition, exactly as
-/// sent in its provision.
+/// Configured initiator of every partition, exactly as sent in its provision.
 fn live_targets(config: &RemoteDatabaseConfig) -> BTreeMap<u32, DatabaseLiveTarget> {
     config
         .endpoints
@@ -355,6 +354,19 @@ fn resolve_identity(
 
 /// Send the exact provision of every partition, in endpoint order. Owners
 /// acknowledge an identical retry; a timeout keeps the manifest and retries.
+fn reject_legacy_synchronous(manifest: &AuthorityManifest) -> Result<(), LocalDbError> {
+    if manifest.owner_control.as_ref().is_some_and(|control| {
+        control
+            .legacy_tiers
+            .values()
+            .any(|tier| *tier == PersistedTier::Synchronous)
+    }) {
+        let error = synchronous_tier_removed(&manifest.storage.database);
+        return Err(LocalDbError::with_kind(error.kind(), error.to_string()));
+    }
+    Ok(())
+}
+
 fn provision_owners(
     config: &RemoteDatabaseConfig,
     manifest: &AuthorityManifest,
@@ -452,6 +464,7 @@ pub(super) fn open_authority(
                 format!("database at {} was dropped", path.display()),
             ));
         }
+        reject_legacy_synchronous(&manifest)?;
         resolve_identity(config, manifest.storage.database)?;
         if manifest.storage != config.storage
             || manifest.endpoints != config.endpoints

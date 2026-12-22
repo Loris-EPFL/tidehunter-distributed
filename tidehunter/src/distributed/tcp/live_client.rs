@@ -110,7 +110,7 @@ where
 {
     let _ = <serde::de::IgnoredAny as serde::Deserialize>::deserialize(deserializer)?;
     Err(serde::de::Error::custom(
-        "live_client.leased_sync was removed from the main line; the only durability is native. Remove the key. Synchronous durability is on feat/nvmeof-extras.",
+        "live_nvme.leased_sync was removed from the main line; the only durability is native. Remove the key. Synchronous durability is on feat/nvmeof-extras.",
     ))
 }
 
@@ -120,18 +120,20 @@ where
 {
     let _ = <serde::de::IgnoredAny as serde::Deserialize>::deserialize(deserializer)?;
     Err(serde::de::Error::custom(
-        "live_client.leased_flush_min_frame_bytes was removed from the main line; the only durability is native. Remove the key. Synchronous durability is on feat/nvmeof-extras.",
+        "live_nvme.leased_flush_min_frame_bytes was removed from the main line; the only durability is native. Remove the key. Synchronous durability is on feat/nvmeof-extras.",
     ))
 }
 
-fn reject_removed_leased_durability<'de, D>(deserializer: D) -> Result<(), D::Error>
+fn accept_only_native_leased_durability<'de, D>(deserializer: D) -> Result<(), D::Error>
 where
     D: serde::Deserializer<'de>,
 {
-    let _ = <serde::de::IgnoredAny as serde::Deserialize>::deserialize(deserializer)?;
-    Err(serde::de::Error::custom(
-        "live_client.leased_durability was removed from the main line; the only durability is native. Remove the key. Synchronous durability is on feat/nvmeof-extras.",
-    ))
+    match <String as serde::Deserialize>::deserialize(deserializer) {
+        Ok(tier) if tier == "native" => Ok(()),
+        _ => Err(serde::de::Error::custom(
+            "live_nvme.leased_durability was removed from the main line; the only durability is native. Remove the key. Synchronous durability is on feat/nvmeof-extras.",
+        )),
+    }
 }
 
 #[derive(serde::Deserialize)]
@@ -151,7 +153,7 @@ struct LiveClientConfigInput {
     max_inflight_bytes: usize,
     connect_timeout_ms: u64,
     io_timeout_ms: u64,
-    #[serde(default, deserialize_with = "reject_removed_leased_durability")]
+    #[serde(default, deserialize_with = "accept_only_native_leased_durability")]
     leased_durability: (),
     #[serde(default = "default_inline_reads")]
     lease_ahead: bool,
@@ -4248,7 +4250,6 @@ impl super::Client {
         }
         Ok(())
     }
-
 
     pub(crate) fn drain_leased_flights(
         &mut self,

@@ -17,7 +17,7 @@ use super::catalog::{self, DatabaseProvisionSpec, DropPhase, HostCatalog, HostEn
 use super::tombstone::{self, DroppedDb};
 use super::{HostCore, HostStep, identity};
 use crate::distributed::shape_compat;
-use crate::distributed::storage::PartitionLog;
+
 use crate::distributed::tcp::{LIFECYCLE_TIMEOUT, StorageNode, TcpError, TcpLimits, WakeFd};
 use crate::key_shape::KeyShape;
 use crate::lock::DbLock;
@@ -479,6 +479,8 @@ impl Actor {
             database: request.database,
             generation: request.generation,
         };
+        // Dropping a legacy synchronous database is allowed: it removes the
+        // refused entry, its old live target and its files.
         let Some(entry) = self.catalog.entry(&request.database).cloned() else {
             if let Some(dropped) = tombstone::load(&self.core.root, &request.database)? {
                 if dropped.principal != request.authority {
@@ -674,6 +676,7 @@ impl Actor {
         let mut next = self.catalog.clone();
         next.remove(&entry.database);
         self.persist(next)?;
+        self.core.forget_legacy_synchronous(&entry.database);
         self.core.step(HostStep::DropAfterCatalogClear)?;
         Ok(DropAck {
             database: entry.database,
@@ -684,75 +687,6 @@ impl Actor {
     /// `TargetCleanup`: reconcile the journal and prove target absence. The
     /// marker and journal stay until the proof, so a crash resumes here.
     fn teardown_target(&self, entry: &HostEntry) -> Result<(), TcpError> {
-        let root = catalog::database_root(&self.core.root, &entry.database);
-        let hex = identity::database_hex(&entry.database);
-        if !fs::symlink_metadata(&root).is_ok_and(|metadata| metadata.file_type().is_dir()) {
-            // The intent recorded TargetCleanup only for a present root.
-            return Err(corrupt(format!(
-                "database {hex} root vanished before target cleanup"
-            )));
-        }
-        let _lock = DbLock::acquire(&root, Duration::ZERO)?;
-        {
-            use crate::distributed::nvmeof::live_target::LiveTargetManager;
-            let fixture = self.core.fixture_configfs();
-            if let Some((config, identity)) =
-                crate::distributed::tcp::inventory::read_live_target_marker(&root)?
-            {
-                return LiveTargetManager::teardown(config, Some(identity), fixture).map_err(
-                    |error| {
-                        TcpError::with_kind(
-                            error.kind(),
-                            format!(
-                                "DropDatabase {hex} partition {} target cleanup in {}: {error}",
-                                entry.spec.partition.partition,
-                                root.display()
-                            ),
-                        )
-                    },
-                );
-            }
-            // No marker: a target identity written before the marker was
-            // installed (the first open died in between) still owns objects.
-            let state_dir = root.join(catalog::LIVE_TARGET_DIR);
-            if fs::symlink_metadata(state_dir.join(LiveTargetManager::identity_name())).is_ok() {
-                let config = self
-                    .core
-                    .database_config(entry)?
-                    .live_target
-                    .ok_or_else(|| {
-                        corrupt(format!(
-                            "database {hex} has a target journal but no live target"
-                        ))
-                    })?;
-                return LiveTargetManager::teardown(config, None, fixture).map_err(|error| {
-                    TcpError::with_kind(
-                        error.kind(),
-                        format!(
-                            "DropDatabase {hex} target cleanup in {}: {error}",
-                            root.display()
-                        ),
-                    )
-                });
-            }
-        }
-        // Neither marker nor journal: no target was ever commissioned, unless
-        // a live WAL exists, which would make the absence unexplained.
-        for child in fs::read_dir(&root)? {
-            let child = child?;
-            let is_epoch = child
-                .file_name()
-                .to_str()
-                .is_some_and(|name| name.starts_with("epoch_"));
-            if is_epoch
-                && child.file_type()?.is_dir()
-                && PartitionLog::is_live_path(&child.path()).map_err(TcpError::component)?
-            {
-                return Err(corrupt(format!(
-                    "database {hex}: live WAL target identity marker is missing"
-                )));
-            }
-        }
-        Ok(())
+        self.core.teardown_target(entry)
     }
 }

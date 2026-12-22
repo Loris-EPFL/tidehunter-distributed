@@ -1008,13 +1008,13 @@ fn omitted_optional_keys_default_and_removed_write_mode_is_rejected() {
     assert!(config.inline_reads);
     assert!(config.lease_ahead);
     assert!(!config.polled_writes);
-    for key in [
-        "leased_durability",
-        "leased_sync",
-        "leased_flush_min_frame_bytes",
+    for (key, refused) in [
+        ("leased_durability", "synchronous"),
+        ("leased_sync", "native"),
+        ("leased_flush_min_frame_bytes", "native"),
     ] {
         let mut removed = value.clone();
-        removed[key] = serde_json::json!("native");
+        removed[key] = serde_json::json!(refused);
         let error = serde_json::from_value::<LiveClientConfig>(removed)
             .unwrap_err()
             .to_string();

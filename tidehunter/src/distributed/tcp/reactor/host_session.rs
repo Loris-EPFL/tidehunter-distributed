@@ -182,6 +182,17 @@ pub(in super::super) fn serve_host_session(
     }
     let bound = first_request_binding(&first.body)?;
     if let Some(database) = bound {
+        if let Some(error) = core.legacy_synchronous_error(&database) {
+            send_response(
+                &mut stream,
+                first.id,
+                Response::Error(error.into()),
+                limits,
+                shutdown,
+            )?;
+            stream.abort();
+            return Ok(());
+        }
         let Some((node, lease)) = core.route_for_session(&database) else {
             // Typed absence for the coordinator, then close the session.
             let error = kind_error(

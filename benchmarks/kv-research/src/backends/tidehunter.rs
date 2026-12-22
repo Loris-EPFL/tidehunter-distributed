@@ -109,6 +109,51 @@ pub fn maybe_run_storage_node() -> BackendResult<bool> {
     tcp_cluster::maybe_run_storage_node().map_err(|error| error.to_string().into())
 }
 
+fn reject_removed_leased_sync<'de, D>(deserializer: D) -> Result<(), D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let _ = <serde::de::IgnoredAny as Deserialize>::deserialize(deserializer)?;
+    Err(serde::de::Error::custom(
+        "live_nvmeof.leased_sync was removed from the main line; the only durability is native. Remove the key.",
+    ))
+}
+
+fn reject_removed_leased_flush<'de, D>(deserializer: D) -> Result<(), D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let _ = <serde::de::IgnoredAny as Deserialize>::deserialize(deserializer)?;
+    Err(serde::de::Error::custom(
+        "live_nvmeof.leased_flush_min_frame_bytes was removed from the main line; the only durability is native. Remove the key.",
+    ))
+}
+
+fn accept_only_native_leased_durability<'de, D>(deserializer: D) -> Result<(), D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    match String::deserialize(deserializer) {
+        Ok(tier) if tier == "native" => Ok(()),
+        _ => Err(serde::de::Error::custom(
+            "live_nvmeof.leased_durability was removed from the main line; the only durability is native. Remove the key.",
+        )),
+    }
+}
+
+fn deserialize_native_tier<'de, D>(deserializer: D) -> Result<DurabilityTier, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let tier = String::deserialize(deserializer)?;
+    match tier.as_str() {
+        "native" => Ok(DurabilityTier::Native),
+        other => Err(serde::de::Error::custom(format!(
+            "prepared case durability_tier '{other}' was removed from the main line; the only durability is native. Remove the key."
+        ))),
+    }
+}
+
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ExternalLiveNvmeof {
@@ -139,6 +184,24 @@ struct ExternalLiveNvmeof {
     lease_ahead: bool,
     #[serde(default)]
     polled_writes: bool,
+    #[serde(
+        default,
+        rename = "leased_sync",
+        deserialize_with = "reject_removed_leased_sync"
+    )]
+    _leased_sync: (),
+    #[serde(
+        default,
+        rename = "leased_flush_min_frame_bytes",
+        deserialize_with = "reject_removed_leased_flush"
+    )]
+    _leased_flush_min_frame_bytes: (),
+    #[serde(
+        default,
+        rename = "leased_durability",
+        deserialize_with = "accept_only_native_leased_durability"
+    )]
+    _leased_durability: (),
 }
 
 #[derive(Debug, Deserialize)]
@@ -177,13 +240,16 @@ struct ExternalPreparationInput {
     #[serde(default = "default_pin_read_lanes")]
     pin_read_lanes: bool,
     owner_wal_member_read: tidehunter::distributed::storage::WalMemberReadPolicy,
-    /// Tier written into every owner launch file; absent means the native tier.
-    #[serde(default)]
-    durability_tier: DurabilityTier,
+    /// Prepared acknowledgement contract; absent or `native` only.
+    #[serde(
+        default,
+        rename = "durability_tier",
+        deserialize_with = "deserialize_native_tier"
+    )]
+    _durability_tier: DurabilityTier,
     /// Coordinator frame layout written into `remote.yaml`; absent means
     /// `off`, the block layout, so a prepare input from before the key still
-    /// parses. The prepared document names the layout explicitly because the
-    /// engine's absent key resolves by durability tier.
+    /// parses. The prepared document names the layout explicitly.
     #[serde(default)]
     frame_packing: Option<tidehunter::distributed::remote_db::FramePacking>,
     polling: PollingPolicy,
@@ -372,7 +438,7 @@ pub fn prepare_external_case_file(input: &Path, output: &Path) -> BackendResult<
     }) {
         return Err("invalid owner WAL file size override".into());
     }
-    let _ = input.durability_tier;
+
     let live = &input.live_nvmeof;
     live.queue_geometry.validate()?;
     if live.queue_geometry.poll_queues > 0 && !live.inline_reads {

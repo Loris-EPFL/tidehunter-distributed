@@ -87,14 +87,21 @@ fn external_live_options_default_inline_and_reject_unknown_fields() {
         serde_json::to_value(parsed.queue_geometry).unwrap(),
         serde_json::json!({"io_queues": 4, "queue_size": 128, "poll_queues": 0})
     );
-    for key in [
+    for (key, value) in [
         ("leased_flush_min_frame_bytes", serde_json::json!(0)),
         ("leased_sync", serde_json::json!("group_flush")),
         ("leased_durability", serde_json::json!("native")),
     ] {
         let mut stale = input.clone();
-        stale[key.0] = key.1;
-        assert!(serde_json::from_value::<ExternalLiveNvmeof>(stale).is_err());
+        stale[key] = value;
+        let error = serde_json::from_value::<ExternalLiveNvmeof>(stale)
+            .expect_err("a removed durability key must be refused");
+        assert!(
+            error
+                .to_string()
+                .contains(&format!("live_nvmeof.{key} was removed from the main line")),
+            "{key}: {error}"
+        );
     }
     input["inline_reads"] = serde_json::json!(false);
     assert!(
@@ -318,6 +325,20 @@ fn controller_live_preparation_input() -> serde_json::Value {
             "kind": "ofi", "security": "trusted"
         }
     })
+}
+
+#[test]
+fn external_preparation_rejects_synchronous_tier_with_a_named_error() {
+    let mut value = controller_live_preparation_input();
+    value["durability_tier"] = serde_json::json!("synchronous");
+    let error = serde_json::from_value::<ExternalPreparationInput>(value)
+        .expect_err("the removed tier must be refused");
+    assert!(
+        error
+            .to_string()
+            .contains("durability_tier 'synchronous' was removed from the main line"),
+        "{error}"
+    );
 }
 
 #[test]

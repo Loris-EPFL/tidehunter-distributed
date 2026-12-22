@@ -110,13 +110,16 @@ fn rejects_invalid_initiator_identity_and_queue_limits() {
     assert!(config.validate().is_ok());
     let mut old = serde_json::to_value(&config).unwrap();
     old.as_object_mut().unwrap().remove("queue_geometry");
-    for key in [
-        "leased_durability",
-        "leased_sync",
-        "leased_flush_min_frame_bytes",
+    let mut native = serde_json::to_value(&config).unwrap();
+    native["leased_durability"] = serde_json::json!("native");
+    assert!(serde_json::from_value::<LiveClientConfig>(native).is_ok());
+    for (key, value) in [
+        ("leased_durability", "synchronous"),
+        ("leased_sync", "native"),
+        ("leased_flush_min_frame_bytes", "native"),
     ] {
         let mut removed = serde_json::to_value(&config).unwrap();
-        removed[key] = serde_json::json!("native");
+        removed[key] = serde_json::json!(value);
         let error = serde_json::from_value::<LiveClientConfig>(removed)
             .unwrap_err()
             .to_string();

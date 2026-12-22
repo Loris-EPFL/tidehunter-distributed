@@ -74,9 +74,12 @@ Distributed Tidehunter has one acknowledgement contract: native Tidehunter
 (`durability/{mod,native}.rs`, `DURABILITY_TIERS.md`). An owner acknowledges a
 batch when its contiguous **appended** frontier covers the batch (page cache).
 No fsync wait is part of acknowledgement; background fsync follows the native
-cadence and explicit flush is a separate barrier. The removed `synchronous`
-tier and `durability.tier` and `live_client.leased_durability` keys are refused
-at parse with a removal message.
+cadence and explicit flush is a separate barrier. The `synchronous` tier was
+removed. A config with `durability.tier`, or with `live_nvme.leased_durability`
+set to anything but `native`, is refused at parse with a removal message. The
+distributed backend refuses the Sui setting `TH_SYNC_WRITES=true`:
+`set_native_durable(true)` panics with a named message. `false`, the default, is
+accepted.
 
 ## 4. Read path
 

@@ -369,6 +369,9 @@ impl Arm {
                 db
             }
             Kind::Leased => {
+                if spec.durable {
+                    return Err("leased arm: the trace asks for durable writes; synchronous durability was removed, the distributed backend has only native durability".into());
+                }
                 if owner.is_none() {
                     let dir = self
                         .path
