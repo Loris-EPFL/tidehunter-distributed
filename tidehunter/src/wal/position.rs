@@ -548,18 +548,14 @@ pub trait IndexPosition:
     type Extra: EntryExtra;
     /// The request-time cut a flush command carries. Native uses `()`, so the
     /// command keeps upstream's fields and reads the live frontier at execution.
-    type RequestCut: Copy + Default;
+    type RequestCut: Copy + Send + Sync;
 
     /// True only when the cut has no byte meaning and the entry carries its
     /// value-byte cadence in `Extra`. False for native so every const branch
     /// below is removed by monomorphization.
     const SEPARATE_CADENCE: bool = false;
 
-    #[inline]
-    fn request_cut(cut: Self::Cut) -> Self::RequestCut {
-        let _ = cut;
-        Self::RequestCut::default()
-    }
+    fn request_cut(cut: Self::Cut) -> Self::RequestCut;
 
     #[inline]
     fn unpack_request_cut(cut: Self::RequestCut) -> Self::Cut {
@@ -842,6 +838,9 @@ impl IndexPosition for WalPosition {
     type Rows<V: Send> = crate::primitives::sharded_mutex::ShardedMutex<V>;
     type Extra = NativeEntryExtra;
     type RequestCut = ();
+
+    #[inline]
+    fn request_cut(_cut: Self::Cut) -> Self::RequestCut {}
 
     #[inline]
     fn native_mark_cut(write: LastProcessed, bound: LastProcessed) -> Self::Cut {

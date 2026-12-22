@@ -7,6 +7,7 @@ use prometheus::{
 };
 use std::fmt;
 use std::sync::Arc;
+#[cfg(any(test, feature = "experimental-distributed"))]
 use std::sync::OnceLock;
 use std::sync::atomic::AtomicUsize;
 use std::time::Instant;

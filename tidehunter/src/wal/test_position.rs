@@ -52,6 +52,9 @@ impl IndexPosition for TestPosition {
     type RequestCut = ();
     const SEPARATE_CADENCE: bool = true;
 
+    #[inline]
+    fn request_cut(_cut: Self::Cut) -> Self::RequestCut {}
+
     const LENGTH: usize = WalPosition::LENGTH;
     const INVALID: Self = Self(WalPosition::INVALID);
 
@@ -259,6 +262,9 @@ impl IndexPosition for LogicalPosition {
     type Extra = crate::wal::position::CadenceEntryExtra;
     type RequestCut = ();
     const SEPARATE_CADENCE: bool = true;
+
+    #[inline]
+    fn request_cut(_cut: Self::Cut) -> Self::RequestCut {}
 
     // [ordinal: u64][address | kind << 30: u32], the native flat row size.
     const LENGTH: usize = 12;

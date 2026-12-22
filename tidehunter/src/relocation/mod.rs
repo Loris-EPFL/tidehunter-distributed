@@ -9,7 +9,9 @@ use crate::key_shape::KeySpace;
 use crate::metrics::Metrics;
 use crate::relocation::watermark::RelocationWatermarks;
 use crate::wal::WalError;
-use crate::wal::position::{IndexCut, LastProcessed, WalFileId};
+#[cfg(any(test, feature = "test_methods"))]
+use crate::wal::position::IndexCut;
+use crate::wal::position::{LastProcessed, WalFileId};
 pub use cell_reference::CellReference;
 use minibytes::Bytes;
 use serde::{Deserialize, Serialize};

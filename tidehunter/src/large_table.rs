@@ -4036,7 +4036,7 @@ impl<P: IndexPosition> LargeTableEntry<P> {
         };
 
         // Perform a synchronous flush
-        let Some((original_index, new_levels)) = handle_command(
+        let Some((_original_index, new_levels)) = handle_command(
             loader,
             &IndexFlushCommand::new(self.context.id(), self.cell.clone(), flush_kind),
             &self.context,
