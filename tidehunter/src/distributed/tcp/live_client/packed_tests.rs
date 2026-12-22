@@ -1850,7 +1850,9 @@ fn marker_in_the_last_page(resume: bool) {
                 break;
             }
             LeasedSubmit::Deferred(deferred) => {
-                next = deferred.into_iter().next().expect("one batch");
+                next = std::sync::Arc::unwrap_or_clone(
+                    deferred.into_iter().next().expect("one batch"),
+                );
                 client
                     .drain_leased_flights(&mut released, None)
                     .expect("the deferred switch settles");
@@ -2322,7 +2324,9 @@ fn pack_extent_switch_waits_until_every_page_write_completed() {
                 LeasedSubmit::Submitted(_) => break,
                 LeasedSubmit::Deferred(deferred) => {
                     assert_eq!(deferred.len(), 1, "the deferred group is returned whole");
-                    batch = deferred.into_iter().next().expect("one batch");
+                    batch = std::sync::Arc::unwrap_or_clone(
+                        deferred.into_iter().next().expect("one batch"),
+                    );
                     client
                         .drain_leased_flights(&mut released, Some(&timeline))
                         .expect("the deferred switch settles the packed page");
@@ -2547,7 +2551,9 @@ fn pack_continuous_appends_settle_a_rollover_and_land_in_the_next_extent() {
             {
                 LeasedSubmit::Submitted(_) => break,
                 LeasedSubmit::Deferred(deferred) => {
-                    batch = deferred.into_iter().next().expect("one batch");
+                    batch = std::sync::Arc::unwrap_or_clone(
+                        deferred.into_iter().next().expect("one batch"),
+                    );
                     client
                         .drain_leased_flights(&mut released, Some(&timeline))
                         .expect("the deferred turn settles");

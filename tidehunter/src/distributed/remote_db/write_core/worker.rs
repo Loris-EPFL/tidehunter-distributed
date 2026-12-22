@@ -145,7 +145,7 @@ impl ClientWorker {
                 let mut controls: VecDeque<OrderedCommand> =
                     VecDeque::with_capacity(queue_capacity);
                 let mut disconnected = false;
-                let mut deferred: Option<(u64, Vec<CompleteBatch>, LeasedMembers)> = None;
+                let mut deferred: Option<(u64, FrameBatches, LeasedMembers)> = None;
                 // First turn a ready stage found no free flight below
                 // `K_target`. Read only when `max_wait_us` is non-zero.
                 let mut seal_wait_since: Option<Instant> = None;
@@ -153,7 +153,7 @@ impl ClientWorker {
                 let prepare_leased_command =
                     |client: &mut Client,
                      command: &WorkerItem,
-                     released: &mut Vec<(u64, Vec<DurableBatch>)>| {
+                     released: &mut Vec<(u64, Receipts)>| {
                         if !client.live_nvme_configured() {
                             return true;
                         }
@@ -190,7 +190,7 @@ impl ClientWorker {
                         let result = result.and_then(|()| {
                             release_leased_replies(
                                 released,
-                                client.take_released_members(),
+                                client.drain_released_members(),
                                 &write_timeline,
                             )
                         });
@@ -528,8 +528,8 @@ impl ClientWorker {
                                 seal_wait_since = None;
                             }
                             if seal_now {
-                                let mut merged = Vec::new();
-                                let mut members: LeasedMembers = Vec::with_capacity(take);
+                                let mut merged = FrameBatches::new();
+                                let mut members = LeasedMembers::with_capacity(take);
                                 for _ in 0..take {
                                     let Some(WorkerItem::Append(batches, reply)) =
                                         queued.pop_front()
@@ -587,8 +587,8 @@ impl ClientWorker {
                                         // The frame's caller handles live in its
                                         // slot from here until the release walk
                                         // exports them with its receipts.
-                                        if let Err((members, error)) =
-                                            client.attach_leased_members(id, members)
+                                        if let Err(error) =
+                                            client.attach_leased_members(id, &mut members)
                                         {
                                             let message = error.to_string();
                                             for (version, _, reply) in members {
@@ -616,7 +616,7 @@ impl ClientWorker {
                                         deferred = Some((epoch, batches, members));
                                     }
                                     Err(error) => {
-                                        deferred = Some((epoch, Vec::new(), members));
+                                        deferred = Some((epoch, FrameBatches::new(), members));
                                         client.record_live_write_error();
                                         let stage = leased_failure_stage(&mut client, "live_group");
                                         record_first_failure(
@@ -636,7 +636,7 @@ impl ClientWorker {
                         // F1a moved in front of it.
                         if let Err(error) = release_leased_replies(
                             &mut released,
-                            client.take_released_members(),
+                            client.drain_released_members(),
                             &write_timeline,
                         ) {
                             record_first_failure(
@@ -755,11 +755,11 @@ impl ClientWorker {
                                 worker_queue.unpark();
                                 continue;
                             }
-                            match receiver.recv_timeout(Duration::from_millis(1)) {
+                            match receiver.park_recv(Some(Duration::from_millis(1))) {
                                 Ok(ordered) if matches!(ordered.command, Command::QueueReady) => {}
                                 Ok(ordered) => controls.push_back(ordered),
-                                Err(mpsc::RecvTimeoutError::Timeout) => {}
-                                Err(mpsc::RecvTimeoutError::Disconnected) => disconnected = true,
+                                Err(mpsc::TryRecvError::Empty) => {}
+                                Err(mpsc::TryRecvError::Disconnected) => disconnected = true,
                             }
                             worker_queue.unpark();
                             continue;
@@ -800,11 +800,12 @@ impl ClientWorker {
                             if controls.len() == queue_capacity {
                                 receiver.park_full();
                             } else {
-                                match receiver.recv() {
+                                match receiver.park_recv(None) {
                                     Ok(ordered)
                                         if matches!(ordered.command, Command::QueueReady) => {}
                                     Ok(ordered) => controls.push_back(ordered),
-                                    Err(_) => disconnected = true,
+                                    Err(mpsc::TryRecvError::Empty) => {}
+                                    Err(mpsc::TryRecvError::Disconnected) => disconnected = true,
                                 }
                             }
                             worker_queue.unpark();
@@ -817,16 +818,17 @@ impl ClientWorker {
                         if controls.len() == queue_capacity {
                             receiver.park_full();
                         } else {
-                            match receiver.recv() {
+                            match receiver.park_recv(None) {
                                 Ok(ordered) if matches!(ordered.command, Command::QueueReady) => {}
                                 Ok(ordered) => controls.push_back(ordered),
-                                Err(_) => disconnected = true,
+                                Err(mpsc::TryRecvError::Empty) => {}
+                                Err(mpsc::TryRecvError::Disconnected) => disconnected = true,
                             }
                         }
                         worker_queue.unpark();
                         continue;
                     }
-                    if let Some((epoch, batches, members)) = deferred.take() {
+                    if let Some((epoch, batches, mut members)) = deferred.take() {
                         let sampled = members
                             .iter()
                             .any(|(_, _, completion)| completion.sampled());
@@ -851,9 +853,7 @@ impl ClientWorker {
                                     profile_requests += 1;
                                     write_profile.lock().sampled_requests += 1;
                                 }
-                                if let Err((members, error)) =
-                                    client.attach_leased_members(id, members)
-                                {
+                                if let Err(error) = client.attach_leased_members(id, &mut members) {
                                     let message = error.to_string();
                                     for (version, _, reply) in members {
                                         let _ = reply
@@ -876,7 +876,7 @@ impl ClientWorker {
                                 deferred = Some((epoch, batches, members));
                             }
                             Err(error) => {
-                                deferred = Some((epoch, Vec::new(), members));
+                                deferred = Some((epoch, FrameBatches::new(), members));
                                 client.record_live_write_error();
                                 let stage = leased_failure_stage(&mut client, "live_group");
                                 record_first_failure(

@@ -11,7 +11,8 @@ fn lease_ahead_switch_into_a_new_wal_file_rebinds_the_writer_queue() {
         let mut first_binding = None;
         let timeline = WriteTimeline::default();
         for sequence in 0..9 {
-            let mut batches = vec![fixture.batch(sequence)];
+            let mut batches: crate::distributed::group::FrameBatches =
+                smallvec::smallvec![std::sync::Arc::new(fixture.batch(sequence))];
             loop {
                 match client
                     .submit_leased_group(1, batches, &timeline, 2, true, false)
@@ -132,7 +133,8 @@ fn per_owner_rebind_route_names_the_opened_member() {
     let timeline = WriteTimeline::default();
     let mut released = Vec::new();
     for sequence in 0..9 {
-        let mut batches = vec![fixture.batch(sequence)];
+        let mut batches: crate::distributed::group::FrameBatches =
+            smallvec::smallvec![std::sync::Arc::new(fixture.batch(sequence))];
         loop {
             match client
                 .submit_leased_group(1, batches, &timeline, 2, true, false)

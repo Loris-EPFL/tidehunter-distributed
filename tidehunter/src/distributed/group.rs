@@ -22,7 +22,9 @@ use crate::key_shape::KeyShape;
 use bytes::{BufMut, BytesMut};
 use minibytes::Bytes;
 use smallvec::SmallVec;
+use std::borrow::Borrow;
 use std::fmt;
+use std::sync::Arc;
 
 pub(crate) mod packed;
 #[cfg(test)]
@@ -67,9 +69,37 @@ pub struct CompleteGroup {
     encoded: Bytes,
 }
 
+/// The batches of one frame or owner group, inline for a lone put.
+pub(crate) type FrameBatches = SmallVec<[Arc<CompleteBatch>; 1]>;
+
+/// The inputs a frame takes. Production passes [`FrameBatches`] through.
+pub(crate) trait IntoFrameBatches {
+    fn into_frame_batches(self) -> FrameBatches;
+}
+
+impl IntoFrameBatches for FrameBatches {
+    fn into_frame_batches(self) -> FrameBatches {
+        self
+    }
+}
+
+impl IntoFrameBatches for Vec<Arc<CompleteBatch>> {
+    fn into_frame_batches(self) -> FrameBatches {
+        FrameBatches::from_vec(self)
+    }
+}
+
+#[cfg(test)]
+impl IntoFrameBatches for Vec<CompleteBatch> {
+    fn into_frame_batches(self) -> FrameBatches {
+        self.into_iter().map(Arc::new).collect()
+    }
+}
+
 /// Validated live members without an intermediate encoded payload.
 pub(crate) struct LiveFrame {
-    batches: Vec<CompleteBatch>,
+    /// Shared with the slot that publishes them.
+    batches: FrameBatches,
     len: usize,
     /// Exact-length frame (`FORMAT_VERSION` header, no block tail). The block
     /// layout keeps `LIVE_FORMAT_VERSION` and its rounded tail.
@@ -79,10 +109,11 @@ pub(crate) struct LiveFrame {
 impl LiveFrame {
     pub(crate) fn new(
         shape: &KeyShape,
-        batches: Vec<CompleteBatch>,
+        batches: impl IntoFrameBatches,
         batch_limits: BatchLimits,
         limits: GroupLimits,
     ) -> Result<Self, GroupError> {
+        let batches = batches.into_frame_batches();
         limits.validate()?;
         batch_limits.validate()?;
         check_count(batches.len(), limits)?;
@@ -106,10 +137,11 @@ impl LiveFrame {
     /// the packed layout of design `local://ParLeased.md` §15.1.
     pub(crate) fn new_exact(
         shape: &KeyShape,
-        batches: Vec<CompleteBatch>,
+        batches: impl IntoFrameBatches,
         batch_limits: BatchLimits,
         limits: GroupLimits,
     ) -> Result<Self, GroupError> {
+        let batches = batches.into_frame_batches();
         limits.validate()?;
         batch_limits.validate()?;
         check_count(batches.len(), limits)?;
@@ -131,8 +163,8 @@ impl LiveFrame {
 
     /// Exact physical length without the block rounding: outer header plus the
     /// 8-aligned group payload.
-    pub(crate) fn exact_frame_len_for_batches(
-        batches: &[CompleteBatch],
+    pub(crate) fn exact_frame_len_for_batches<B: Borrow<CompleteBatch>>(
+        batches: &[B],
     ) -> Result<usize, GroupError> {
         exact_frame_len(CompleteGroup::encoded_len_for_batches(batches)?)
     }
@@ -141,7 +173,9 @@ impl LiveFrame {
     /// The live writer derives the length from the payload size it computed
     /// while building the frame, so only tests call this form now.
     #[cfg(test)]
-    pub(crate) fn frame_len_for_batches(batches: &[CompleteBatch]) -> Result<usize, GroupError> {
+    pub(crate) fn frame_len_for_batches<B: Borrow<CompleteBatch>>(
+        batches: &[B],
+    ) -> Result<usize, GroupError> {
         live_frame_len(CompleteGroup::encoded_len_for_batches(batches)?)
     }
 
@@ -149,11 +183,11 @@ impl LiveFrame {
         self.len
     }
 
-    pub(crate) fn batches(&self) -> &[CompleteBatch] {
+    pub(crate) fn batches(&self) -> &[Arc<CompleteBatch>] {
         &self.batches
     }
 
-    pub(crate) fn into_batches(self) -> Vec<CompleteBatch> {
+    pub(crate) fn into_batches(self) -> FrameBatches {
         self.batches
     }
 
@@ -525,12 +559,14 @@ impl CompleteGroup {
     }
 
     /// Exact group payload size, including inner CRC frames and zero padding.
-    pub fn encoded_len_for_batches(batches: &[CompleteBatch]) -> Result<usize, GroupError> {
+    pub fn encoded_len_for_batches<B: Borrow<CompleteBatch>>(
+        batches: &[B],
+    ) -> Result<usize, GroupError> {
         if batches.is_empty() {
             return Err(GroupError::InvalidBatchCount);
         }
         let mut size = GROUP_HEADER_LEN;
-        for batch in batches {
+        for batch in batches.iter().map(Borrow::borrow) {
             size = size
                 .checked_add(Self::encoded_member_len(batch.encoded().len())?)
                 .ok_or(GroupError::TooLarge)?;
@@ -589,12 +625,12 @@ fn check_count(count: usize, limits: GroupLimits) -> Result<(), GroupError> {
     Ok(())
 }
 
-fn check_members(batches: &[CompleteBatch]) -> Result<(), GroupError> {
+fn check_members<B: Borrow<CompleteBatch>>(batches: &[B]) -> Result<(), GroupError> {
     // A singleton has no cross-member identity or authority conflict.
     if batches.len() == 1 {
         return Ok(());
     }
-    let first = &batches[0]; // caller has already checked a nonzero bounded count
+    let first: &CompleteBatch = batches[0].borrow(); // caller has already checked a nonzero bounded count
     // A sealed frame is built on the ordering thread for every put, so this
     // check must not allocate for the usual one- to eight-member frame. The
     // sort keeps the bounded-group bound (max_batches is a caller-supplied
@@ -604,7 +640,7 @@ fn check_members(batches: &[CompleteBatch]) -> Result<(), GroupError> {
     // identity class.
     let mut identities: SmallVec<[BatchId; 8]> = SmallVec::new();
     let mut versions: SmallVec<[BatchVersion; 8]> = SmallVec::new();
-    for batch in batches {
+    for batch in batches.iter().map(Borrow::borrow) {
         if batch.id().database != first.id().database
             || batch.version().epoch != first.version().epoch
         {
