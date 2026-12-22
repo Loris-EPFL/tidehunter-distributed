@@ -6,14 +6,16 @@ use crate::distributed::durability::DurabilityTier;
 use crate::distributed::hybrid::location::{LocationTable, StreamLocation};
 use crate::distributed::hybrid::position::VersionPosition;
 use crate::distributed::hybrid::read::ValueReader;
-use crate::distributed::nvmeof::live_connect::LiveConnectionRegistry;
+use crate::distributed::nvmeof::live_connect::{LiveConnectTarget, LiveConnectionRegistry};
 use crate::distributed::nvmeof::live_pool::LiveControllerPool;
+use crate::distributed::nvmeof::live_storage::{FILES_PER_SUBSYSTEM, wal_export_name};
 use crate::distributed::remote_db::RemoteEndpoint;
 use crate::distributed::remote_db::read_cache::ReadCache;
 use crate::distributed::tcp::leased_tests::Fixture;
 use crate::distributed::types::PhysicalValueAddress;
 use crate::distributed::write_timeline::WriteTimeline;
 use crate::key_shape::{KeyShape, KeySpace};
+use std::io;
 use std::sync::{Arc, Barrier};
 use std::time::{Duration, Instant};
 
@@ -21,6 +23,7 @@ const WAIT: Duration = Duration::from_secs(10);
 
 struct Case {
     _fixture: Fixture,
+    pool: Arc<LiveControllerPool>,
     reads: Arc<ReadService>,
     reader: ValueReader,
     shape: Arc<KeyShape>,
@@ -145,6 +148,7 @@ impl Case {
         );
         Self {
             _fixture: fixture,
+            pool,
             reads,
             reader,
             shape,
@@ -170,8 +174,38 @@ impl Case {
 
 impl Drop for Case {
     fn drop(&mut self) {
-        self.reads.stop();
+        let _ = self.reads.stop();
     }
+}
+
+fn register_reconnect_target(
+    pool: &LiveControllerPool,
+    fixture: &Fixture,
+    file_index: u64,
+) {
+    let partition = &fixture.config.partition;
+    let name = wal_export_name(
+        FILES_PER_SUBSYSTEM,
+        partition.inventory.database,
+        partition.partition,
+        1,
+        file_index,
+    );
+    let lease = pool.cached_lease(&name.nqn).expect("cached lease");
+    let binding = lease.binding();
+    let target = LiveConnectTarget {
+        nqn: binding.nqn.clone(),
+        uuid: binding.uuid,
+        nsid: binding.nsid,
+        bytes: binding.bytes,
+        block_size: binding.block_size,
+        address: "127.0.0.1".into(),
+        service: 4420,
+        transport: binding.transport,
+        geometry: Default::default(),
+    };
+    pool.register_local_target(&target, binding.access, binding.namespace_path.clone())
+        .expect("local reconnect target registers");
 }
 
 fn position(batch: &CompleteBatch, batch_address: PhysicalValueAddress) -> VersionPosition {
@@ -356,8 +390,12 @@ fn direct_read_resumes_after_controller_loss_single_key() {
         .read_member_before(0, &address, 0, Instant::now() + WAIT, None)
         .expect("first direct read");
     assert_eq!(first[0], case.frames[0], "first read returns the member");
+    let file = address.offset / case._fixture.config.partition.wal_file_bytes;
+    register_reconnect_target(&case.pool, &case._fixture, file);
     case.reads
         .direct
+        .as_ref()
+        .expect("direct reads are built")
         .force_next_controller_loss_for_test()
         .expect("inject lost controller");
     let resumed = case
@@ -514,8 +552,15 @@ fn direct_read_resumes_after_controller_loss_across_owners() {
         .read_members_before(&case.positions, Instant::now() + WAIT, None)
         .expect("initial multi-owner read");
     assert_eq!(first, case.frames, "initial multi-owner frames match");
+    for (owner, address) in &case.positions {
+        let fixture = &case._fixtures[*owner];
+        let file = address.offset / fixture.config.partition.wal_file_bytes;
+        register_reconnect_target(&case._pools[*owner], fixture, file);
+    }
     case.reads
         .direct
+        .as_ref()
+        .expect("direct reads are built")
         .force_next_controller_loss_for_test()
         .expect("inject lost controllers");
     let resumed = case
@@ -523,11 +568,20 @@ fn direct_read_resumes_after_controller_loss_across_owners() {
         .read_members_before(&case.positions, Instant::now() + WAIT, None)
         .expect("multi-owner read resumes after controller loss");
     assert_eq!(resumed, case.frames, "resumed multi-owner frames match");
+    let resumes: u64 = case
+        ._fixtures
+        .iter()
+        .map(|fixture| fixture.metrics.snapshot().counts.read_controller_resumes)
+        .sum();
+    assert!(
+        resumes > 0,
+        "multi-owner controller loss records a resume: {resumes}"
+    );
 }
 
 impl Drop for MultiOwnerCase {
     fn drop(&mut self) {
-        self.reads.stop();
+        let _ = self.reads.stop();
     }
 }
 
@@ -561,5 +615,81 @@ fn two_hundred_fifty_six_callers_complete_with_bounded_lazy_rings() {
     assert!(
         (1..=256).contains(&created),
         "ring creation stays bounded by max_pending_reads: {created}"
+    );
+}
+
+#[test]
+fn direct_read_refuses_after_session_loss_without_submitting() {
+    let case = Case::new(1);
+    let address = case.positions[0]
+        .resolve_address(&case.locations)
+        .expect("position resolves");
+    let before = case._fixture.metrics.snapshot().counts.completed_read_ops;
+    case.reads.owner_pins[0].mark_session_lost_for_test();
+    let error = case
+        .reads
+        .read_member_before(0, &address, 0, Instant::now() + WAIT, None)
+        .expect_err("a lost pin session refuses the read");
+    assert_eq!(
+        error.kind(),
+        io::ErrorKind::Other,
+        "session loss keeps its typed error: {error}"
+    );
+    let after = case._fixture.metrics.snapshot().counts.completed_read_ops;
+    assert_eq!(
+        after, before,
+        "no live namespace I/O is submitted after session loss"
+    );
+}
+
+#[test]
+fn stop_waits_for_an_active_read_waiter() {
+    let case = Case::build(1, 1, WAIT);
+    let address = case.positions[0]
+        .resolve_address(&case.locations)
+        .expect("position resolves");
+    let held = case
+        .reads
+        .state
+        .reserve(1, 1, 1, 1)
+        .expect("hold the only request credit");
+    let (parked, resume) = case.reads.pause_admission_wait();
+    let reads = Arc::clone(&case.reads);
+    let reader = std::thread::spawn(move || {
+        reads.read_member_before(0, &address, 0, Instant::now() + WAIT, None)
+    });
+    let _observed = parked.recv_timeout(WAIT).expect("reader parks");
+    let stopped = Arc::clone(&case.reads);
+    let (stop_done, stop_result) = std::sync::mpsc::sync_channel(1);
+    let stopper = std::thread::spawn(move || {
+        let result = stopped.stop();
+        let _ = stop_done.send(result);
+    });
+    while !case.reads.state.stopped.load(std::sync::atomic::Ordering::Acquire) {
+        std::thread::yield_now();
+    }
+    assert!(
+        stop_result.try_recv().is_err(),
+        "stop must wait for the active read waiter"
+    );
+    resume.send(()).expect("release the parked admission wait");
+    drop(held);
+    let error = reader
+        .join()
+        .expect("reader thread completes")
+        .expect_err("the stopped read fails");
+    assert!(
+        error.message().contains("poisoned or closed"),
+        "the active read observes stop: {}",
+        error.message()
+    );
+    stop_result
+        .recv_timeout(WAIT)
+        .expect("stop completes after the read exits")
+        .expect("stop succeeds");
+    stopper.join().expect("stop thread completes");
+    assert!(
+        !case.reads.failed(),
+        "a read stopped by clean shutdown does not poison the service"
     );
 }

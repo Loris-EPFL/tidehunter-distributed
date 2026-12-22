@@ -400,6 +400,29 @@ pub(crate) fn member_read_is_retired(error: &LocalDbError) -> bool {
     error.kind() == std::io::ErrorKind::NotFound
 }
 
+/// Whether a failed read poisons the authority. Only deadlines, the one
+/// retryable retired-member error, inline handback and an allowed controller
+/// loss are non-poisoning; every other refusal (including a fenced or stale
+/// control authority) stops the read service.
+pub(super) fn read_error_poisons(
+    error: &LocalDbError,
+    allow_controller_loss: bool,
+    inline_handback: bool,
+) -> bool {
+    let kind = error.kind();
+    if kind == std::io::ErrorKind::TimedOut || member_read_is_retired(error) {
+        return false;
+    }
+    if inline_handback && kind == std::io::ErrorKind::ConnectionAborted {
+        return false;
+    }
+    let controller_loss = matches!(
+        kind,
+        std::io::ErrorKind::ConnectionAborted | std::io::ErrorKind::ConnectionReset
+    );
+    !(allow_controller_loss && controller_loss)
+}
+
 /// Map a transport error to a database error **without losing its kind**.
 ///
 /// The wire carries the owner's `io::ErrorKind` code, so a retired address
@@ -862,9 +885,28 @@ fn read_direct_wave(
             Ok(())
         }
         Err(error) if error.message() == BYTE_BUDGET && members.len() > 1 => {
-            let mid = members.len() / 2;
-            read_direct_wave(service, &members[..mid], &slots[..mid], deadline, values)?;
-            read_direct_wave(service, &members[mid..], &slots[mid..], deadline, values)
+            // Members arrive grouped by owner. Split at the first owner
+            // boundary so each owner's batch stays one submission; only a
+            // single-owner wave splits by position.
+            let split = members
+                .iter()
+                .position(|(node, _)| *node != members[0].0)
+                .filter(|split| *split > 0 && *split < members.len())
+                .unwrap_or(members.len() / 2);
+            read_direct_wave(
+                service,
+                &members[..split],
+                &slots[..split],
+                deadline,
+                values,
+            )?;
+            read_direct_wave(
+                service,
+                &members[split..],
+                &slots[split..],
+                deadline,
+                values,
+            )
         }
         Err(error) => Err(error),
     }
@@ -2055,15 +2097,11 @@ impl Request {
         // let each consumer report the typed error. `read_timeouts` counts a
         // caller-visible timeout where a consumer observes it, not here.
         if let Err(error) = &result
-            && error.kind() != std::io::ErrorKind::TimedOut
-            && !member_read_is_retired(error)
-            && !((self.flight.inline_handback.load(Ordering::Acquire))
-                && error.kind() == std::io::ErrorKind::ConnectionAborted)
-            && !(allow_controller_loss
-                && matches!(
-                    error.kind(),
-                    std::io::ErrorKind::ConnectionAborted | std::io::ErrorKind::ConnectionReset
-                ))
+            && read_error_poisons(
+                error,
+                allow_controller_loss,
+                self.flight.inline_handback.load(Ordering::Acquire),
+            )
         {
             // A retired member is the one retryable read class: the value path
             // re-resolves it once (`hybrid::read::retry_once`). It must reach
@@ -3891,10 +3929,11 @@ impl ReadService {
             })
             .collect()
     }
-    pub(super) fn stop(&self) {
-        if let Some(direct) = &self.direct {
-            direct.stop();
-        }
+    pub(super) fn stop(&self) -> Result<(), LocalDbError> {
+        let direct_result = match &self.direct {
+            Some(direct) => direct.stop(),
+            None => Ok(()),
+        };
         self.stop_actor();
         for lanes in &self.lanes {
             lanes.write().clear();
@@ -3912,6 +3951,7 @@ impl ReadService {
                 let _ = pool.shutdown_each(self.timeout);
             }
         }
+        direct_result
     }
     fn stop_actor(&self) {
         self.state.stopped.store(true, Ordering::Release);
@@ -4531,7 +4571,7 @@ impl ReadService {
 }
 impl Drop for ReadService {
     fn drop(&mut self) {
-        self.stop();
+        let _ = self.stop();
     }
 }
 

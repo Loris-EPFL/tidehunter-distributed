@@ -105,8 +105,7 @@ impl GrantSnapshot {
         let slot = self
             .map
             .get(&(position.segment_generation, position.partition, file))?;
-        (!slot.is_retiring() && !slot.lease().is_some_and(|lease| lease.controller_lost()))
-            .then(|| Arc::clone(slot))
+        (!slot.is_retiring() && !slot.controller_lost()).then(|| Arc::clone(slot))
     }
 }
 
@@ -371,7 +370,7 @@ struct QuarantineJob {
     ring: LiveIo,
     recorded: LiveIoStats,
     files: SmallVec<[(Arc<FileSlot>, usize); 4]>,
-    reservation: Option<Reservation>,
+    reservation: SmallVec<[Reservation; 2]>,
     drain_deadline: Instant,
 }
 
@@ -413,8 +412,7 @@ struct ActiveCall<'a> {
     ring: Option<LiveIo>,
     recorded: LiveIoStats,
     files: SmallVec<[(Arc<FileSlot>, usize); 4]>,
-    reservation: Option<Reservation>,
-    io_deadline: Instant,
+    reservation: SmallVec<[Reservation; 2]>,
 }
 
 impl<'a> ActiveCall<'a> {
@@ -423,7 +421,6 @@ impl<'a> ActiveCall<'a> {
         slot: usize,
         ring: LiveIo,
         recorded: LiveIoStats,
-        io_deadline: Instant,
     ) -> Self {
         Self {
             direct,
@@ -431,8 +428,7 @@ impl<'a> ActiveCall<'a> {
             ring: Some(ring),
             recorded,
             files: SmallVec::new(),
-            reservation: None,
-            io_deadline,
+            reservation: SmallVec::new(),
         }
     }
 
@@ -458,8 +454,8 @@ impl<'a> ActiveCall<'a> {
         self.ring.as_mut().expect("active call ring")
     }
 
-    fn set_reservation(&mut self, reservation: Reservation) {
-        self.reservation = Some(reservation);
+    fn set_reservations(&mut self, reservations: SmallVec<[Reservation; 2]>) {
+        self.reservation = reservations;
     }
 
     /// Acquire one active reference per distinct file slot after admission.
@@ -531,7 +527,7 @@ impl<'a> ActiveCall<'a> {
             return Ok(());
         }
         let release = self.release_files();
-        self.reservation = None;
+        self.reservation.clear();
         self.record_stats();
         if let Some(ring) = self.ring.take() {
             if ring.fatal() {
@@ -560,7 +556,7 @@ impl<'a> ActiveCall<'a> {
             ring,
             recorded: self.recorded,
             files: std::mem::take(&mut self.files),
-            reservation: self.reservation.take(),
+            reservation: std::mem::take(&mut self.reservation),
             drain_deadline: Instant::now() + DRAIN_TIMEOUT,
         };
         self.direct.reaper.push(job);
@@ -573,14 +569,16 @@ struct ActiveRead<'a> {
 
 impl<'a> ActiveRead<'a> {
     fn new(count: &'a AtomicU64) -> Self {
-        count.fetch_add(1, Ordering::AcqRel);
+        // SeqCst: pairs with stop's stopped store and active_reads load so a
+        // stopping service cannot miss an active call.
+        count.fetch_add(1, Ordering::SeqCst);
         Self { count }
     }
 }
 
 impl Drop for ActiveRead<'_> {
     fn drop(&mut self) {
-        self.count.fetch_sub(1, Ordering::AcqRel);
+        self.count.fetch_sub(1, Ordering::SeqCst);
     }
 }
 
@@ -592,7 +590,7 @@ impl Drop for ActiveCall<'_> {
                 self.quarantine_ring(ring);
             } else {
                 let _ = self.release_files();
-                self.reservation = None;
+                self.reservation.clear();
                 if ring.fatal() {
                     self.direct.slab.discard(self.slot, ring);
                 } else {
@@ -601,7 +599,7 @@ impl Drop for ActiveCall<'_> {
             }
         } else {
             let _ = self.release_files();
-            self.reservation = None;
+            self.reservation.clear();
         }
     }
 }
@@ -620,6 +618,8 @@ pub(super) struct DirectReads {
     counters: Option<Arc<LiveNvmeCounters>>,
     epoch: u64,
     active_reads: AtomicU64,
+    stop_done: AtomicBool,
+    stop_failed: AtomicBool,
 }
 
 impl DirectReads {
@@ -775,6 +775,8 @@ impl DirectReads {
             counters: live_counters,
             epoch,
             active_reads: AtomicU64::new(0),
+            stop_done: AtomicBool::new(false),
+            stop_failed: AtomicBool::new(false),
         })
     }
 
@@ -791,18 +793,29 @@ impl DirectReads {
             .owners
             .get(node)
             .ok_or_else(|| LocalDbError::new("read owner index out of range"))?;
+        // One session-lost check at the start covers both the snapshot hit
+        // and the control path. A read that began before session loss may
+        // finish because retirement revokes the namespace (enable=0 drains
+        // target I/O and leaves a durable tombstone) before the root commit
+        // and unlink; the FileSlot pin does not survive session loss. Reads
+        // use the descriptor opened by FileSlot (slot.fd(), never a path or
+        // namespace ID). Each namespace gets a distinct UUID: live_storage.rs
+        // sets WAL uuid from file_index (line 180) and archive uuid from
+        // generation and file_index (line 126), written to device_uuid at
+        // live_target.rs lines 876 and 1004, so a reused ID is a new device
+        // and the old descriptor stays dead.
+        if owner.pins.session_lost() {
+            return Err(transport_error(owner.pins.session_lost_error()));
+        }
         let mut reconnect_retries = 0u8;
         loop {
             if Instant::now() >= deadline {
                 return Err(deadline_error("remote read deadline expired"));
             }
             if self.state.failed.load(Ordering::Acquire)
-                || self.state.stopped.load(Ordering::Acquire)
+                || self.state.stopped.load(Ordering::SeqCst)
             {
                 return Err(LocalDbError::new("read authority is poisoned or closed"));
-            }
-            if owner.pins.session_lost() {
-                return Err(transport_error(owner.pins.session_lost_error()));
             }
             if self.state.serving_generation.load(Ordering::Acquire) != self.epoch {
                 return Err(LocalDbError::new("read authority changed"));
@@ -837,7 +850,7 @@ impl DirectReads {
             }
             match responses.recv_timeout(remaining) {
                 Ok(Ok(Some(slot))) => {
-                    if slot.is_retiring() {
+                    if slot.is_retiring() || slot.controller_lost() {
                         continue;
                     }
                     return Ok(slot);
@@ -853,7 +866,23 @@ impl DirectReads {
                         reconnect_retries += 1;
                         continue;
                     }
-                    return Err(transport_error(error));
+                    let local = transport_error(error);
+                    // A racing stop makes the actor refuse with Other; keep a
+                    // clean shutdown clean as long as failed/stopped is set.
+                    if !self.state.failed.load(Ordering::Acquire)
+                        && !self.state.stopped.load(Ordering::SeqCst)
+                        && super::read_error_poisons(&local, true, false)
+                    {
+                        super::super::record_first_failure(
+                            &self.state.first_failure,
+                            None,
+                            None,
+                            "read_control",
+                            &local,
+                        );
+                        self.state.poison();
+                    }
+                    return Err(local);
                 }
                 Err(mpsc::RecvTimeoutError::Timeout) => {
                     return Err(deadline_error("remote read deadline expired"));
@@ -1046,16 +1075,27 @@ impl DirectReads {
                 slots_for_member.push(index);
             }
         }
-        // Charge all requested members' metadata once; the call's reservation
-        // covers the input slots and the aligned plan blocks.
+        // Charge metadata once per distinct position plus one output slot for
+        // each duplicate; disk padding is added from the plan below.
         let mut base_charge = extra_bytes
             .checked_add(512)
             .ok_or_else(|| LocalDbError::new("read budget overflow"))?;
-        for &(_, position) in members {
+        for &(_, position) in &unique {
             base_charge = base_charge
                 .checked_add(member_charge(&position)?)
                 .ok_or_else(|| LocalDbError::new("read budget overflow"))?;
         }
+        let duplicates = members
+            .len()
+            .checked_sub(unique.len())
+            .ok_or_else(|| LocalDbError::new("read budget overflow"))?;
+        base_charge = base_charge
+            .checked_add(
+                duplicates
+                    .checked_mul(std::mem::size_of::<Bytes>())
+                    .ok_or_else(|| LocalDbError::new("read budget overflow"))?,
+            )
+            .ok_or_else(|| LocalDbError::new("read budget overflow"))?;
         if base_charge > max_bytes {
             return Err(LocalDbError::new(BYTE_BUDGET));
         }
@@ -1068,7 +1108,7 @@ impl DirectReads {
         let mut retire_races = 0u32;
         loop {
             if self.state.failed.load(Ordering::Acquire)
-                || self.state.stopped.load(Ordering::Acquire)
+                || self.state.stopped.load(Ordering::SeqCst)
             {
                 return Err(LocalDbError::new("read authority is poisoned or closed"));
             }
@@ -1090,7 +1130,7 @@ impl DirectReads {
             let hint = RING_HINT.with(Cell::get);
             let ring_slot = match self.slab.pool.checkout_until(hint, deadline, || {
                 self.state.failed.load(Ordering::Acquire)
-                    || self.state.stopped.load(Ordering::Acquire)
+                    || self.state.stopped.load(Ordering::SeqCst)
             }) {
                 Checkout::Ring(slot) => slot,
                 Checkout::Stopped => {
@@ -1120,10 +1160,11 @@ impl DirectReads {
                 Some(timeout) => deadline.min(Instant::now() + timeout),
                 None => deadline,
             };
-            let mut call = ActiveCall::new(self, ring_slot, ring, recorded, io_deadline);
+            let mut call = ActiveCall::new(self, ring_slot, ring, recorded);
             #[cfg(test)]
             if self.slab.take_fail_next_read() {
-                call.ring_mut().override_read_eio_exhausted(REQUEST_ID);
+                call.ring_mut()
+                    .override_completion_result(REQUEST_ID, -libc::EBADF);
             }
 
             let mut ranges = SmallVec::<[(RawFd, u64, u64, usize); 8]>::new();
@@ -1172,26 +1213,72 @@ impl DirectReads {
                 continue;
             }
             if self.state.failed.load(Ordering::Acquire)
-                || self.state.stopped.load(Ordering::Acquire)
+                || self.state.stopped.load(Ordering::SeqCst)
             {
                 return Err(LocalDbError::new("read authority is poisoned or closed"));
             }
-            let owner = resolved.first().map_or(0, |(_, node)| *node);
-            let reservation =
+            let mut unique_charge = 0usize;
+            let mut owner_charges: SmallVec<[(usize, usize); 2]> = SmallVec::new();
+            for &(node, position) in &unique {
+                let member = member_charge(&position)?;
+                unique_charge = unique_charge
+                    .checked_add(member)
+                    .ok_or_else(|| LocalDbError::new("read budget overflow"))?;
+                if let Some((_, bytes)) = owner_charges.iter_mut().find(|(owner, _)| *owner == node)
+                {
+                    *bytes = bytes
+                        .checked_add(member)
+                        .ok_or_else(|| LocalDbError::new("read budget overflow"))?;
+                } else {
+                    owner_charges.push((node, member));
+                }
+            }
+            let overhead = charge
+                .checked_sub(unique_charge)
+                .ok_or_else(|| LocalDbError::new("read budget overflow"))?;
+            if let Some((_, bytes)) = owner_charges.first_mut() {
+                *bytes = bytes
+                    .checked_add(overhead)
+                    .ok_or_else(|| LocalDbError::new("read budget overflow"))?;
+            }
+            let owners_touched = owner_charges.len();
+            if owners_touched > max_requests {
+                drop(call);
+                return Err(LocalDbError::new(BYTE_BUDGET));
+            }
+            let mut reservations: SmallVec<[Reservation; 2]> = SmallVec::new();
+            let mut refused = false;
+            for (owner, bytes) in owner_charges {
+                match self
+                    .state
+                    .reserve_for_owner(owner, 1, bytes, max_requests, max_bytes)
+                {
+                    Ok(reservation) => reservations.push(reservation),
+                    Err(_) => {
+                        refused = true;
+                        break;
+                    }
+                }
+            }
+            if refused {
+                // Each dropped reservation bumps the generation once; skip
+                // only those own bumps so a concurrent release is not lost.
+                let own = reservations.len() as u64;
+                drop(reservations);
+                drop(call);
                 self.state
-                    .reserve_for_owner(owner, 1, charge, max_requests, max_bytes);
-            let Ok(reservation) = reservation else {
-                drop(call);
-                self.state.wait_admission(observed, Some(deadline))?;
-                continue;
-            };
-            if self.state.admission_paused.load(Ordering::SeqCst) {
-                drop(reservation);
-                drop(call);
-                self.state.wait_admission(observed, Some(deadline))?;
+                    .wait_admission(observed.wrapping_add(own), Some(deadline))?;
                 continue;
             }
-            call.set_reservation(reservation);
+            if self.state.admission_paused.load(Ordering::SeqCst) {
+                let own = reservations.len() as u64;
+                drop(reservations);
+                drop(call);
+                self.state
+                    .wait_admission(observed.wrapping_add(own), Some(deadline))?;
+                continue;
+            }
+            call.set_reservations(reservations);
             match call.acquire_files(&distinct) {
                 Ok(true) => {}
                 Ok(false) => {
@@ -1207,7 +1294,7 @@ impl DirectReads {
             }
 
             if self.state.failed.load(Ordering::Acquire)
-                || self.state.stopped.load(Ordering::Acquire)
+                || self.state.stopped.load(Ordering::SeqCst)
             {
                 return Err(LocalDbError::new("read authority is poisoned or closed"));
             }
@@ -1215,7 +1302,11 @@ impl DirectReads {
                 .ring_mut()
                 .submit_planned_direct(REQUEST_ID, plan, io_deadline, trace)
             {
-                Ok(LiveSubmitOutcome::Submitted) => {}
+                Ok(LiveSubmitOutcome::Submitted) => {
+                    self.state
+                        .live_read_submissions
+                        .fetch_add(owners_touched as u64, Ordering::Relaxed);
+                }
                 Ok(LiveSubmitOutcome::Full) | Err(LiveIoError::Full) => {
                     drop(call);
                     start_retries += 1;
@@ -1314,19 +1405,15 @@ impl DirectReads {
                     continue;
                 }
                 let waited = call.ring_mut().submit_and_wait_reads(pending, remaining);
-                if let Err(error) = waited {
-                    match error {
-                        other => {
-                            let outstanding = call.ring().outstanding();
-                            let local = self.ring_error(&other);
-                            if outstanding > 0 {
-                                call.quarantine();
-                            } else {
-                                let _ = call.finish();
-                            }
-                            return Err(local);
-                        }
+                if let Err(other) = waited {
+                    let outstanding = call.ring().outstanding();
+                    let local = self.ring_error(&other);
+                    if outstanding > 0 {
+                        call.quarantine();
+                    } else {
+                        let _ = call.finish();
                     }
+                    return Err(local);
                 }
                 match call.ring_mut().progress() {
                     Ok(mut completions) => {
@@ -1378,7 +1465,7 @@ impl DirectReads {
                     // Poison or fence wins the handoff race: withhold the
                     // result even though the I/O completed.
                     if self.state.failed.load(Ordering::Acquire)
-                        || self.state.stopped.load(Ordering::Acquire)
+                        || self.state.stopped.load(Ordering::SeqCst)
                     {
                         return Err(LocalDbError::new("read authority is poisoned or closed"));
                     }
@@ -1510,11 +1597,17 @@ impl DirectReads {
         let deadline = Instant::now() + self.timeout;
         for owner in self.owners.iter() {
             let (reply, responses) = mpsc::sync_channel(1);
-            owner
-                .send(ControlCommand::Quiesce { reply }, deadline)
-                .map_err(|_| {
-                    LocalDbError::new("live read grant drain is busy; retry retirement")
-                })?;
+            match owner.send(ControlCommand::Quiesce { reply }, deadline) {
+                Ok(()) => {}
+                Err(ControlSendError::Closed) => {
+                    return Err(LocalDbError::new("read control actor stopped"));
+                }
+                Err(ControlSendError::TimedOut) => {
+                    return Err(LocalDbError::new(
+                        "live read grant drain is busy; retry retirement",
+                    ));
+                }
+            }
             let remaining = deadline.saturating_duration_since(Instant::now());
             if remaining.is_zero() {
                 return Err(LocalDbError::new(
@@ -1542,15 +1635,22 @@ impl DirectReads {
     /// Stop the pool, wait for active calls, quiesce every owner, then join
     /// the control actors and reaper. Never queue a ring or a command to an
     /// actor that has already exited.
-    pub(super) fn stop(&self) {
-        self.state.stopped.store(true, Ordering::Release);
+    pub(super) fn stop(&self) -> Result<(), LocalDbError> {
+        if self.stop_done.swap(true, Ordering::AcqRel) {
+            return if self.stop_failed.load(Ordering::Acquire) {
+                Err(LocalDbError::new("live read stop previously failed"))
+            } else {
+                Ok(())
+            };
+        }
+        self.state.stopped.store(true, Ordering::SeqCst);
         self.slab.pool.close();
         self.state.wake_all_admission_waiters();
         let deadline = Instant::now() + self.timeout;
-        while self.active_reads.load(Ordering::Acquire) != 0 && Instant::now() < deadline {
+        while self.active_reads.load(Ordering::SeqCst) != 0 && Instant::now() < deadline {
             thread::sleep(Duration::from_micros(100));
         }
-        if self.active_reads.load(Ordering::Acquire) != 0 {
+        if self.active_reads.load(Ordering::SeqCst) != 0 {
             let message = "live read stop timed out with active callers";
             super::super::record_first_failure(
                 &self.state.first_failure,
@@ -1559,51 +1659,61 @@ impl DirectReads {
                 "live_read_stop",
                 &message,
             );
+            self.stop_failed.store(true, Ordering::Release);
             self.state.poison();
-            eprintln!("live read stop: {message}");
-            std::process::abort();
+            return Err(LocalDbError::new(message));
         }
-        loop {
-            match self.quiesce() {
-                Ok(()) => break,
-                Err(error) => {
-                    if Instant::now() >= deadline {
-                        let message = format!("live read quiesce failed: {error}");
-                        super::super::record_first_failure(
-                            &self.state.first_failure,
-                            None,
-                            None,
-                            "live_read_stop",
-                            &message,
-                        );
-                        self.state.poison();
-                        eprintln!("live read stop: {message}");
-                        std::process::abort();
-                    }
-                    thread::sleep(Duration::from_micros(100));
-                }
-            }
-        }
-        for owner in self.owners.iter() {
-            let (reply, responses) = mpsc::sync_channel(1);
-            if owner
-                .send(ControlCommand::Shutdown { reply }, deadline)
-                .is_ok()
-            {
-                let remaining = deadline.saturating_duration_since(Instant::now());
-                let _ = responses.recv_timeout(remaining);
-            }
-        }
-        let mut threads = self.control_threads.lock();
-        for handle in threads.drain(..) {
-            let _ = handle.join();
-        }
-        drop(threads);
+        // Drain quarantined rings while the owner actors can still process
+        // their deferred retirements.
         self.reaper.stop.store(true, Ordering::SeqCst);
         let _ = crate::distributed::sys::signal_eventfd(self.reaper.wake.as_raw_fd());
         if let Some(handle) = self.reaper_thread.lock().take() {
             let _ = handle.join();
         }
+        // One quiesce pass, after the reaper released every file slot. An
+        // error is reported after the actors are shut down; it is never
+        // retried into a hang.
+        let quiesce_error = match self.quiesce() {
+            Ok(()) => None,
+            Err(error) => {
+                if !error.message().contains("control actor stopped") {
+                    self.state.poison();
+                }
+                Some(error)
+            }
+        };
+        let shutdown_deadline = Instant::now() + self.timeout;
+        for owner in self.owners.iter() {
+            let (reply, responses) = mpsc::sync_channel(1);
+            let sent = owner
+                .send(ControlCommand::Shutdown { reply }, shutdown_deadline)
+                .is_ok();
+            if sent {
+                let remaining = shutdown_deadline.saturating_duration_since(Instant::now());
+                if responses.recv_timeout(remaining).is_err() {
+                    owner.mailbox.close();
+                }
+            } else {
+                owner.mailbox.close();
+            }
+        }
+        let mut threads = self.control_threads.lock();
+        let mut join_failed = false;
+        for handle in threads.drain(..) {
+            if handle.join().is_err() {
+                join_failed = true;
+            }
+        }
+        drop(threads);
+        if join_failed {
+            self.stop_failed.store(true, Ordering::Release);
+            return Err(LocalDbError::new("live read control actor panicked on stop"));
+        }
+        if let Some(error) = quiesce_error {
+            self.stop_failed.store(true, Ordering::Release);
+            return Err(error);
+        }
+        Ok(())
     }
 }
 
@@ -1781,7 +1891,7 @@ fn run_owner_control(
             }
             #[cfg(test)]
             ControlCommand::ForceControllerLost { reply } => {
-                let mut client_guard = client.lock();
+                let client_guard = client.lock();
                 cache.force_controller_lost_for_test();
                 publish_snapshot(
                     &cache,
@@ -1976,7 +2086,7 @@ fn finish_job(shared: &ReaperShared, mut job: QuarantineJob) {
             }
         }
     }
-    drop(job.reservation.take());
+    drop(job.reservation);
     record_ring_stats(shared.counters.as_ref(), &job.ring, &mut job.recorded);
     if job.ring.fatal() {
         shared.slab.discard(job.slot, job.ring);

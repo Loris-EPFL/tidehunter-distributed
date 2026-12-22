@@ -378,7 +378,11 @@ fn read_lane_memory_charge_refuses_an_oversized_lane_count() {
     let meta = config.read_grants_per_lane * grant_meta;
     let lane_bytes = config.live_nvme.max_inflight_bytes + meta;
     let owner_pin_bytes = config.owner_live_pin_capacity() * pin_meta;
-    let need = 2 * owners * lane_bytes + owners * owner_pin_bytes + config.max_pending_read_bytes;
+    let direct_bytes = config.max_pending_reads * config.direct_read_ring_bytes();
+    let need = 2 * owners * lane_bytes
+        + owners * owner_pin_bytes
+        + direct_bytes
+        + config.max_pending_read_bytes;
     config.read_memory_allowance_bytes = need;
     assert!(
         config.validate().is_ok(),
@@ -416,8 +420,10 @@ fn read_lane_memory_charge_refuses_an_oversized_lane_count() {
     config.read_lanes = Some(2);
     config.live_nvme.queue_geometry.poll_queues = 2;
     let polled_lane = 2 * config.live_nvme.max_inflight_bytes + meta;
-    let polled_need =
-        2 * owners * polled_lane + owners * owner_pin_bytes + config.max_pending_read_bytes;
+    let polled_need = 2 * owners * polled_lane
+        + owners * owner_pin_bytes
+        + direct_bytes
+        + config.max_pending_read_bytes;
     config.read_memory_allowance_bytes = polled_need;
     assert!(
         config.validate().is_ok(),
@@ -448,6 +454,7 @@ fn campaign_lanes8_five_owner_cell_fits_its_planned_allowance() {
         * crate::distributed::tcp::live_read::LIVE_READ_PIN_METADATA_BYTES;
     let need = (8 * 5 * config.read_lane_bytes()
         + 5 * owner_pin_bytes
+        + config.max_pending_reads * config.direct_read_ring_bytes()
         + config.max_pending_read_bytes) as u64;
     assert!(
         need < planned,

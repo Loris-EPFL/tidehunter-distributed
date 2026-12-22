@@ -361,7 +361,7 @@ impl Case {
 
 impl Drop for Case {
     fn drop(&mut self) {
-        self.reads.stop();
+        let _ = self.reads.stop();
     }
 }
 
@@ -1163,7 +1163,7 @@ fn an_idle_lane_releases_its_unserved_pins_after_the_bound() {
     wait_for(&case, "the idle lane to release its pin", |case| {
         !owner_holds_live_pin(&case.fixture.node, OWNER_LOCAL_PIN)
     });
-    case.reads.stop();
+    let _ = case.reads.stop();
 }
 
 /// A transport deadline is a transient, idempotent-read failure, not a
@@ -2092,7 +2092,7 @@ fn shutdown_keeps_the_cache_until_an_inline_call_retires_its_flight() {
     });
     // Joining the reactor joins the worker; the cache must have drained the
     // real CQE after the caller retired its flight.
-    case.reads.stop();
+    let _ = case.reads.stop();
     assert!(
         !owner_holds_live_pin(&case.fixture.node, OWNER_LOCAL_PIN),
         "the lane releases the owner pin after its final drain"
@@ -2589,7 +2589,7 @@ fn stop_wakes_an_idle_lane_without_the_grant_release_timeout() {
             waits.parked(0) == 1 && waits.parked(1) == 1
         },
     );
-    case.reads.stop();
+    let _ = case.reads.stop();
     assert!(
         case.reads.state.stopped.load(Ordering::Acquire),
         "the stop published its state before it returned"

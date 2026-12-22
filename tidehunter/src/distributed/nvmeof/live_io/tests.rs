@@ -2185,7 +2185,12 @@ fn direct_read_completion_names_the_failed_descriptor() {
     let good =
         LiveNamespace::open_local_file(&good_path, 4096, 4096, LiveNamespaceAccess::ReadShared)
             .unwrap();
-    let bad_file = std::fs::File::open(&bad_path).unwrap();
+    // Keep the descriptor open in write-only mode: the read fails with
+    // EBADF without releasing the fd number for another thread to reuse.
+    let bad_file = std::fs::OpenOptions::new()
+        .write(true)
+        .open(&bad_path)
+        .unwrap();
     let bad_fd = bad_file.as_raw_fd();
     let mut ring = LiveIo::new_read_ring(4096, 4, 128 * 1024, false).unwrap();
     let plan = ring
@@ -2194,7 +2199,6 @@ fn direct_read_completion_names_the_failed_descriptor() {
             (bad_fd, 4096, 0, 512),
         ])
         .unwrap();
-    drop(bad_file);
     let deadline = Instant::now() + Duration::from_secs(10);
     ring.submit_planned_direct(9, plan, deadline, None).unwrap();
     let _ = ring.submit_and_wait_reads(2, Duration::from_secs(5));
@@ -2209,6 +2213,9 @@ fn direct_read_completion_names_the_failed_descriptor() {
         Some(bad_fd),
         "the completion names the failing file, not the healthy one"
     );
+    drop(completions);
+    drop(bad_file);
+    ring.shutdown().unwrap();
 }
 
 /// Small idle blocks stay in the read ring cache, while a block larger than
@@ -2275,6 +2282,58 @@ fn direct_read_ring_bounds_its_retained_buffer_cache() {
         "allocated bytes stay near the retained cap: {}",
         ring.allocated_bytes
     );
+    ring.shutdown().unwrap();
+}
+
+#[test]
+fn direct_read_ring_retries_an_eagain_submit() {
+    let dir = tempdir::TempDir::new("direct-eagain").unwrap();
+    let path = dir.path().join("namespace");
+    let expected = vec![0x5au8; 8192];
+    std::fs::write(&path, &expected).unwrap();
+    let namespace =
+        LiveNamespace::open_local_file(&path, 8192, 4096, LiveNamespaceAccess::ReadShared)
+            .unwrap();
+    let mut ring = LiveIo::new_read_ring(4096, 4, 128 * 1024, false).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let plan = ring
+        .plan_read_request_direct(&[(namespace.file.as_raw_fd(), 8192, 0, 512)])
+        .unwrap();
+    ring.submit_planned_direct(1, plan, deadline, None)
+        .unwrap();
+    ring.override_enter_result(libc::EAGAIN);
+    assert!(
+        !ring
+            .submit_and_wait_reads(1, Duration::from_millis(10))
+            .unwrap(),
+        "an EAGAIN enter is a transient wait, not fatal"
+    );
+    assert_eq!(
+        ring.stats().errors,
+        0,
+        "EAGAIN does not mark the ring failed"
+    );
+    assert!(
+        ring.submit_and_wait_reads(1, Duration::from_secs(5))
+            .unwrap()
+    );
+    let mut completion = None;
+    let wait_until = Instant::now() + Duration::from_secs(10);
+    while completion.is_none() {
+        if let Some(done) = ring.progress().unwrap().pop() {
+            completion = Some(done);
+            break;
+        }
+        assert!(Instant::now() < wait_until, "EAGAIN retry did not submit");
+        let _ = ring
+            .submit_and_wait_reads(1, Duration::from_millis(10))
+            .unwrap();
+    }
+    let done = completion.expect("completion");
+    let Ok(LiveIoResult::Reads(records)) = done.result else {
+        panic!("EAGAIN retry must complete the read");
+    };
+    assert_eq!(records[0].as_ref(), &expected[..512]);
     ring.shutdown().unwrap();
 }
 

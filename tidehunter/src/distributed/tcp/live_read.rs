@@ -1098,6 +1098,7 @@ fn read_controller_lost(
 pub(crate) struct FileSlot {
     namespace: Arc<LiveNamespace>,
     gate: RetireGate,
+    controller_lost: std::sync::atomic::AtomicBool,
     key: PinKey,
     lease: Option<Arc<LiveControllerLease>>,
 }
@@ -1111,6 +1112,7 @@ impl FileSlot {
         Self {
             namespace,
             gate: RetireGate::new(),
+            controller_lost: std::sync::atomic::AtomicBool::new(false),
             key,
             lease,
         }
@@ -1119,6 +1121,14 @@ impl FileSlot {
     /// The controller lease this file's namespace belongs to, if any.
     pub(crate) fn lease(&self) -> Option<&Arc<LiveControllerLease>> {
         self.lease.as_ref()
+    }
+
+    pub(crate) fn mark_controller_lost(&self) {
+        self.controller_lost.store(true, Ordering::Release);
+    }
+
+    pub(crate) fn controller_lost(&self) -> bool {
+        self.controller_lost.load(Ordering::Acquire)
     }
 
     pub(crate) fn fd(&self) -> RawFd {
@@ -1435,10 +1445,14 @@ impl LiveReadCache {
         self.inline_ring = None;
         self.ring_polled = None;
         self.ring_epoch = self.ring_epoch.wrapping_add(1);
-        for grant in &mut self.grants {
-            Self::release_grant_pin_refs_from_scope(&self.owner_pins, grant);
+        // Remove each FileSlot and detach its pin exactly once; the grant
+        // stays for a ring failure, with no attached slots left behind.
+        let mut grants = std::mem::take(&mut self.grants);
+        for grant in &mut grants {
+            self.release_grant_pin_refs(grant);
             grant.scope.slots.fill(None);
         }
+        self.grants = grants;
         self.ring_recorded = LiveIoStats::default();
         self.inline_ring_recorded = LiveIoStats::default();
         drained
@@ -2171,29 +2185,6 @@ impl LiveReadCache {
             } else {
                 self.owner_pins
                     .detach((grant.authority, scope.partition, generation, file));
-            }
-        }
-    }
-
-    /// Release the shared pin references fallback used for test fixtures that
-    /// attach namespace slots without a direct file slot.
-    fn release_grant_pin_refs_from_scope(pins: &OwnerPins, grant: &Grant) {
-        let scope = &grant.scope;
-        if let Some(map) = &scope.archive_slots {
-            for (&(generation, file), &slot) in map {
-                if scope.slots.get(slot as usize).is_some_and(Option::is_some) {
-                    pins.detach((grant.authority, scope.partition, generation, file));
-                }
-            }
-            return;
-        }
-        for (index, slot) in scope.slots.iter().enumerate() {
-            if slot.is_some() {
-                let file = scope
-                    .subsystem
-                    .saturating_mul(scope.files_per_subsystem)
-                    .saturating_add(index as u64);
-                pins.detach((grant.authority, scope.partition, scope.generation, file));
             }
         }
     }
@@ -3219,6 +3210,15 @@ impl LiveReadCache {
                     ids.push(grant.id);
                 }
             }
+            for ((grant_id, _), slot) in &self.files {
+                if ids.contains(grant_id)
+                    || slot
+                        .lease()
+                        .is_some_and(|lease| target_leases.iter().any(|target| Arc::ptr_eq(lease, target)))
+                {
+                    slot.mark_controller_lost();
+                }
+            }
             target_grant_ids = ids;
         } else {
             for grant in &mut self.grants {
@@ -4051,12 +4051,10 @@ impl LiveReadCache {
                 ));
             }
             self.ring_polled = Some(lane_polled);
-        } else {
-            if self.ring_polled.is_some_and(|polled| polled != lane_polled) {
-                return Err(failed(
-                    "live lane namespace io_poll mode differs from the shared ring",
-                ));
-            }
+        } else if self.ring_polled.is_some_and(|polled| polled != lane_polled) {
+            return Err(failed(
+                "live lane namespace io_poll mode differs from the shared ring",
+            ));
         }
         if !self.control_only && self.ring.is_none() {
             let ring = LiveIo::new_shared(

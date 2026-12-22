@@ -4250,6 +4250,7 @@ fn direct_control_cache_with_grant(lane: &mut Lane, slot: &Arc<FileSlot>) -> Liv
 
 #[test]
 fn resolve_direct_reopens_a_live_file_while_a_prior_slot_retires() {
+    use crate::distributed::nvmeof::live_connect::LiveConnectionRegistry;
     use crate::distributed::nvmeof::live_pool::LiveControllerPool;
     let mut lane = lane(4);
     let pool = Arc::new(

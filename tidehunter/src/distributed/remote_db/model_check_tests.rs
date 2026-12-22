@@ -383,6 +383,7 @@ fn write_child(directory: &Path, case: &Case) {
                             crate::distributed::tcp::live_read::LIVE_READ_PIN_METADATA_BYTES,
                         ),
                 )
+                .saturating_add(config.max_pending_reads * config.direct_read_ring_bytes())
                 .saturating_add(config.read_cache_bytes)
                 .saturating_add(config.max_pending_read_bytes);
         },

@@ -612,51 +612,43 @@ fn an_owner_is_admitted_up_to_its_share_under_one_budget() {
     );
 }
 
-/// Both the owner request share and byte share are hard, even for an owner
-/// that holds nothing; a wide page must not take another owner's capacity.
+/// An owner that holds nothing may take one oversized request up to the
+/// global cap; while it retains that charge, the owner share is hard.
 #[test]
-fn an_owner_share_is_hard_even_when_empty() {
+fn an_oversized_request_is_admitted_when_the_owner_is_alone() {
     const UNIT: usize = 4096;
     let state = State::for_test(2, 8);
     let max_requests = 64;
     let max_bytes = 8 * UNIT;
-    assert!(
-        matches!(
-            state.reserve_for_owner(0, 1, 5 * UNIT, max_requests, max_bytes),
-            Err(ReserveRefusal::Owner)
-        ),
-        "an empty owner cannot exceed its byte share"
-    );
-    assert!(
-        matches!(
-            state.reserve_for_owner(0, 33, UNIT, max_requests, max_bytes),
-            Err(ReserveRefusal::Owner)
-        ),
-        "an empty owner cannot exceed its request share"
-    );
+    let held = state
+        .reserve_for_owner(0, 1, 5 * UNIT, max_requests, max_bytes)
+        .expect("an empty owner may take more than its byte share");
     assert_eq!(
-        state.retained_bytes(),
-        0,
-        "refused reservations hold nothing"
+        state.retained_owner_bytes(0),
+        5 * UNIT,
+        "the wide page is charged to its owner"
     );
+    assert!(
+        matches!(
+            state.reserve_for_owner(0, 1, UNIT, max_requests, max_bytes),
+            Err(ReserveRefusal::Owner)
+        ),
+        "the owner is back under its share while it retains bytes"
+    );
+    drop(held);
+    let wide_requests = state
+        .reserve_for_owner(0, 33, UNIT, max_requests, max_bytes)
+        .expect("an empty owner may take an oversized request count");
+    assert_eq!(
+        state.retained_requests(),
+        33,
+        "the oversized request is charged globally"
+    );
+    drop(wide_requests);
     assert_eq!(
         state.retained_requests(),
         0,
-        "refused reservations hold no request credit"
-    );
-    let held = state
-        .reserve_for_owner(0, 4, 4 * UNIT, max_requests, max_bytes)
-        .expect("the owner fits its share");
-    assert_eq!(
-        state.retained_owner_bytes(0),
-        4 * UNIT,
-        "the owner charge is published"
-    );
-    drop(held);
-    assert_eq!(
-        state.retained_owner_bytes(0),
-        0,
-        "dropping the credit releases its owner charge"
+        "the oversized request releases its charge"
     );
 }
 

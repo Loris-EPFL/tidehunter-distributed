@@ -1073,7 +1073,7 @@ impl LiveIo {
             self.account_submissions(pending, started);
             if matches!(
                 errno,
-                libc::ETIME | libc::EINTR | libc::EBUSY | libc::EAGAIN | libc::EWOULDBLOCK
+                libc::ETIME | libc::EINTR | libc::EBUSY | libc::EAGAIN
             ) {
                 return Ok(false);
             }
@@ -1094,9 +1094,7 @@ impl LiveIo {
             Err(error)
                 if matches!(
                     error.raw_os_error(),
-                    Some(
-                        libc::ETIME | libc::EINTR | libc::EBUSY | libc::EAGAIN | libc::EWOULDBLOCK
-                    )
+                    Some(libc::ETIME | libc::EINTR | libc::EBUSY | libc::EAGAIN)
                 ) =>
             {
                 Ok(false)
@@ -2089,9 +2087,7 @@ impl LiveIo {
             Err(error)
                 if matches!(
                     error.raw_os_error(),
-                    Some(
-                        libc::ETIME | libc::EINTR | libc::EBUSY | libc::EAGAIN | libc::EWOULDBLOCK
-                    )
+                    Some(libc::ETIME | libc::EINTR | libc::EBUSY | libc::EAGAIN)
                 ) =>
             {
                 Ok(false)

@@ -254,6 +254,11 @@ impl OwnerPins {
         self.session_lost.load(Ordering::Acquire)
     }
 
+    #[cfg(test)]
+    pub(crate) fn mark_session_lost_for_test(&self) {
+        self.session_lost.store(true, Ordering::Release);
+    }
+
     pub(crate) fn session_lost_error(&self) -> TcpError {
         TcpError::new("owner pin control session lost with attached namespace slots")
     }

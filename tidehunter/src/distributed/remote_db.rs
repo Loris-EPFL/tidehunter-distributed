@@ -829,6 +829,13 @@ impl RemoteDatabaseConfig {
     /// buffer budget per `(lane, owner)` (two rings when a poll queue needs
     /// the dedicated inline ring), plus bounded grant and pin metadata. The
     /// grant count no longer multiplies ring bytes.
+    /// Bytes charged for one lazily retained direct read ring: a conservative
+    /// 32 KiB kernel ring plus its two 64 KiB idle retain caps (block cache
+    /// and return channel). Active in-flight bytes are charged separately.
+    pub(crate) const fn direct_read_ring_bytes(&self) -> usize {
+        32 * 1024 + 2 * super::nvmeof::live_io::READ_RING_RETAIN_BYTES
+    }
+
     fn read_lane_bytes(&self) -> usize {
         let rings = self
             .read_rings_per_lane()
@@ -958,20 +965,31 @@ impl RemoteDatabaseConfig {
         let owner_pin_bytes = self
             .owner_live_pin_capacity()
             .saturating_mul(super::tcp::live_read::LIVE_READ_PIN_METADATA_BYTES);
+        // The direct path lazily retains up to `max_pending_reads` private
+        // rings. Charge each with a conservative 32 KiB kernel ring plus its
+        // two 64 KiB idle retain caps (block cache and return channel).
+        let direct_ring_bytes = self.direct_read_ring_bytes();
+        let direct_bytes = self
+            .max_pending_reads
+            .checked_mul(direct_ring_bytes)
+            .ok_or_else(|| LocalDbError::new("direct read ring memory charge overflows"))?;
         let needed = lanes
             .checked_mul(owners)
             .and_then(|lane_budgets| lane_budgets.checked_mul(lane_bytes))
             .and_then(|bytes| bytes.checked_add(owner_pin_bytes.checked_mul(owners)?))
+            .and_then(|bytes| bytes.checked_add(direct_bytes))
             .and_then(|bytes| bytes.checked_add(self.read_cache_bytes))
             .and_then(|bytes| bytes.checked_add(self.max_pending_read_bytes))
             .ok_or_else(|| LocalDbError::new("read lane memory charge overflows"))?;
         if needed > self.read_memory_allowance_bytes {
             return Err(LocalDbError::new(format!(
-                "read lanes exceed the coordinator read memory allowance: {lanes} lanes per owner x {owners} owners x {rings} shared rings per lane x {ring_bytes} bytes per ring, plus {} grants x {} bytes metadata per lane, plus {} owner-wide pins x {} bytes metadata per owner, {} cache and {} pending bytes, need {needed} bytes; the allowance is {} bytes",
+                "read lanes exceed the coordinator read memory allowance: {lanes} lanes per owner x {owners} owners x {rings} shared rings per lane x {ring_bytes} bytes per ring, plus {} grants x {} bytes metadata per lane, plus {} owner-wide pins x {} bytes metadata per owner, {} direct read rings x {} bytes, {} cache and {} pending bytes, need {needed} bytes; the allowance is {} bytes",
                 self.read_grants_per_lane,
                 super::tcp::live_read::LIVE_READ_GRANT_METADATA_BYTES,
                 self.owner_live_pin_capacity(),
                 super::tcp::live_read::LIVE_READ_PIN_METADATA_BYTES,
+                self.max_pending_reads,
+                direct_ring_bytes,
                 self.read_cache_bytes,
                 self.max_pending_read_bytes,
                 self.read_memory_allowance_bytes

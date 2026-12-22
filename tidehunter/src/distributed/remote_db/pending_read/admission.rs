@@ -257,12 +257,14 @@ impl Admission {
         let share_bytes = max_bytes / owners;
         if let Some(counter) = owner_counter {
             let current = counter.load(Ordering::Acquire);
-            let next_requests = Self::packed_requests(current).checked_add(requests);
-            let next_bytes = Self::packed_bytes(current).checked_add(bytes);
-            if next_requests.is_none_or(|next| next > share_requests)
-                || next_bytes.is_none_or(|next| next > share_bytes)
-            {
-                return Err(ReserveRefusal::Owner);
+            if current != 0 {
+                let next_requests = Self::packed_requests(current).checked_add(requests);
+                let next_bytes = Self::packed_bytes(current).checked_add(bytes);
+                if next_requests.is_none_or(|next| next > share_requests)
+                    || next_bytes.is_none_or(|next| next > share_bytes)
+                {
+                    return Err(ReserveRefusal::Owner);
+                }
             }
         }
         // One compare-exchange loop reserves both global limits only when both
@@ -562,6 +564,12 @@ fn add_owner(
     for _ in 0..owner_cas_attempts() {
         let current_requests = (current & REQUEST_MASK) as usize;
         let current_bytes = (current >> REQUEST_BITS) as usize;
+        let request_limit = if current == 0 {
+            REQUEST_LIMIT
+        } else {
+            request_limit
+        };
+        let byte_limit = if current == 0 { BYTE_LIMIT } else { byte_limit };
         let Some(next_requests) = current_requests
             .checked_add(requests)
             .filter(|next| *next <= request_limit)
