@@ -32,13 +32,6 @@ use std::cmp::Ordering;
 
 // ---- Variable-length helpers (operate on the flat buffer directly) --------
 
-// `#[inline]` on these three: `flat_entry_at::<P>` is instantiated in the
-// crate that uses it (the bench and downstream crates), while these are
-// non-generic and live in this crate. Without the attribute a native lookup
-// calls them across the crate boundary, so the fixed-length path also pays the
-// callee-saved register spills of the variable-length path (measured on the
-// linked `index_iter_benchmarks`: 7 pushes/pops per `flat_entry_at` call).
-#[inline]
 fn var_flat_entry_count(flat: &[u8]) -> usize {
     if flat.len() < 4 {
         return 0;
@@ -46,12 +39,10 @@ fn var_flat_entry_count(flat: &[u8]) -> usize {
     u32::from_be_bytes(flat[0..4].try_into().unwrap()) as usize
 }
 
-#[inline]
 fn var_flat_entries_section_start(count: usize) -> usize {
     4 + 4 * count
 }
 
-#[inline]
 fn var_flat_read_entry_offset(flat: &[u8], idx: usize) -> usize {
     let pos = 4 + 4 * idx;
     u32::from_be_bytes(flat[pos..pos + 4].try_into().unwrap()) as usize

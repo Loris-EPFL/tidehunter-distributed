@@ -2114,6 +2114,143 @@ mod tests {
     }
 
     #[test]
+    fn sharded_relocation_updates_repoint_keys_in_their_shard() {
+        // Shards A [1, 100] and B [200, 300] (position == key); the dirty
+        // overlay holds 50 (also in A) and 400 (in no shard). Updates for 10
+        // (A only), 50 (overlay shadows A), 250 (B only) and 400 (overlay
+        // only): the overlay keys re-point in the new L0, the shard-only keys
+        // in their shard, and the shadowed shard copy of 50 is left alone.
+        let ctx = make_ctx(true, 1024 * 1024);
+        let (loader, positions, new_levels) = sharded_relocation_flush(
+            &ctx,
+            &[(50, Some(5_000)), (400, Some(5_001))],
+            relocation_updates(
+                LastProcessed::new(6_000),
+                &[(10, 10_010), (50, 10_050), (250, 10_250), (400, 10_400)],
+            ),
+        );
+
+        assert!(new_levels.is_sharded());
+        assert_eq!(
+            index_entries(&loader, new_levels.l0().expect("new L0 written")),
+            vec![(50, 10_050), (400, 10_400)]
+        );
+        let a = new_levels.shards().get(&shard_key(1)).unwrap();
+        assert_ne!(a.position, positions[0], "shard A rewritten");
+        assert_eq!(a.max_key, shard_key(100), "shard A bounds unchanged");
+        let a_entries = index_entries(&loader, a.position);
+        assert_eq!(a_entries.len(), 100);
+        assert!(a_entries.contains(&(10, 10_010)));
+        assert!(
+            a_entries.contains(&(50, 50)),
+            "shadowed shard copy untouched"
+        );
+        let b = new_levels.shards().get(&shard_key(200)).unwrap();
+        assert_ne!(b.position, positions[1], "shard B rewritten");
+        let b_entries = index_entries(&loader, b.position);
+        assert_eq!(b_entries.len(), 101);
+        assert!(b_entries.contains(&(250, 10_250)));
+        assert!(b_entries.contains(&(200, 200)));
+        // Shard A, shard B, the new L0.
+        assert_eq!(loader.flush_count(), 3);
+    }
+
+    #[test]
+    fn sharded_relocation_updates_leave_other_shards_in_place() {
+        // Only shard A owns a re-pointed key; B keeps its blob. The update for
+        // 150 sits in the gap between the shards: no level holds it, so it is
+        // dropped.
+        let ctx = make_ctx(true, 1024 * 1024);
+        let (loader, positions, new_levels) = sharded_relocation_flush(
+            &ctx,
+            &[(400, Some(5_001))],
+            relocation_updates(LastProcessed::new(6_000), &[(10, 10_010), (150, 10_150)]),
+        );
+
+        assert_eq!(new_levels.shards().len(), 2);
+        let a = new_levels.shards().get(&shard_key(1)).unwrap();
+        assert_ne!(a.position, positions[0], "shard A rewritten");
+        assert!(index_entries(&loader, a.position).contains(&(10, 10_010)));
+        let b = new_levels.shards().get(&shard_key(200)).unwrap();
+        assert_eq!(b.position, positions[1], "shard B untouched");
+        // Shard A and the new L0.
+        assert_eq!(loader.flush_count(), 2);
+        assert_eq!(
+            ctx.metrics
+                .l1_shard_rewritten_total
+                .with_label_values(&[ctx.name()])
+                .get(),
+            1,
+            "only shard A counts as rewritten"
+        );
+    }
+
+    #[test]
+    fn sharded_relocation_updates_skip_keys_at_or_past_the_frontier() {
+        // The compare-and-set only re-points positions below the relocation
+        // frontier. With the frontier at 5, key 10 (position 10) stays put
+        // and its shard is not rewritten.
+        let ctx = make_ctx(true, 1024 * 1024);
+        let (loader, positions, new_levels) = sharded_relocation_flush(
+            &ctx,
+            &[(400, Some(5_001))],
+            relocation_updates(LastProcessed::new(5), &[(10, 10_010)]),
+        );
+
+        assert_eq!(
+            new_levels.shards().get(&shard_key(1)).unwrap().position,
+            positions[0]
+        );
+        assert_eq!(
+            new_levels.shards().get(&shard_key(200)).unwrap().position,
+            positions[1]
+        );
+        // Only the new L0.
+        assert_eq!(loader.flush_count(), 1);
+        assert_eq!(
+            ctx.metrics
+                .l1_shard_rewritten_total
+                .with_label_values(&[ctx.name()])
+                .get(),
+            0,
+            "a shard the compare-and-set leaves alone is not counted as rewritten"
+        );
+    }
+
+    #[test]
+    fn sharded_promote_applies_relocation_updates() {
+        // 65 dirty overwrites in A's range force a re-sharding promote. The
+        // update for key 1 hits its dirty copy; those for 70 (A, not dirty)
+        // and 250 (B) go to their shards before the promote folds the dirty
+        // keys into A.
+        let ctx = make_ctx(true, 1024 * 1024);
+        let dirty: Vec<(u64, Option<u64>)> = (1..=65u64).map(|k| (k, Some(k + 1_000))).collect();
+        let (loader, positions, new_levels) = sharded_relocation_flush(
+            &ctx,
+            &dirty,
+            relocation_updates(
+                LastProcessed::new(6_000),
+                &[(1, 20_001), (70, 20_070), (250, 20_250)],
+            ),
+        );
+
+        assert!(new_levels.is_sharded());
+        assert_eq!(new_levels.l0(), None, "promote leaves no L0");
+        let a = new_levels.shards().get(&shard_key(1)).unwrap();
+        let a_entries = index_entries(&loader, a.position);
+        assert_eq!(a_entries.len(), 100);
+        assert!(a_entries.contains(&(1, 20_001)), "dirty copy re-pointed");
+        assert!(a_entries.contains(&(2, 1_002)), "dirty copy kept");
+        assert!(a_entries.contains(&(70, 20_070)), "shard copy re-pointed");
+        assert!(a_entries.contains(&(80, 80)), "untouched shard copy kept");
+        let b = new_levels.shards().get(&shard_key(200)).unwrap();
+        assert_ne!(b.position, positions[1], "shard B rewritten");
+        let b_entries = index_entries(&loader, b.position);
+        assert_eq!(b_entries.len(), 101);
+        assert!(b_entries.contains(&(250, 20_250)));
+    }
+
+    #[test]
     fn relocation_updates_repoint_shard_entries() {
         // Relocated keys that live only in a shard are re-pointed. A newer
         // write or a tombstone in the overlay wins over the relocated copy.

@@ -3101,12 +3101,15 @@ impl<P: IndexPosition> LargeTableEntry<P> {
     /// The value-byte cadence this cell compares with the snapshot thresholds.
     /// Native uses the cut's own byte position, exactly as upstream compared
     /// `last_processed`; a version-carrying position uses its stored counter.
-    #[inline]
     fn value_cache_bytes(&self) -> usize {
         if P::SEPARATE_CADENCE {
             self.extra.value_cache_bytes()
         } else {
-            0
+            self.value_lru.as_ref().map_or(0, |lru| {
+                lru.iter()
+                    .map(|(key, (full_key, value))| key.len() + full_key.len() + value.len())
+                    .sum()
+            })
         }
     }
 
@@ -4404,6 +4407,13 @@ impl<P: IndexPosition> LargeTableEntry<P> {
 
     /// Test hook: overrides the cell's frontier, e.g. to model a control
     /// region stored with a frontier above a write its levels do not hold.
+    #[cfg(test)]
+    pub(crate) fn set_levels_for_test(&mut self, levels: IndexLevels) {
+        assert!(!levels.is_empty(), "test helper needs a non-empty blob");
+        self.levels = levels;
+        self.state = LargeTableEntryState::Unloaded;
+    }
+
     #[cfg(test)]
     pub(crate) fn set_last_processed_for_test(&mut self, last_processed: P::Cut) {
         self.last_processed = last_processed;

@@ -2982,11 +2982,12 @@ impl Db {
             .name(format!("pending-promotion-{shard_idx}"))
             .spawn(move || {
                 let run = move || {
-                    if let Some(initial) = db.upgrade() {
-                        initial.pending_promotion_threads[shard_idx]
-                            .set(thread::current())
-                            .ok();
-                    }
+                    let Some(initial) = db.upgrade() else { return };
+                    // OnceLock::set can only fail if set twice; this thread runs once so it always succeeds.
+                    initial.pending_promotion_threads[shard_idx]
+                        .set(thread::current())
+                        .ok();
+                    drop(initial);
                     loop {
                         thread::park();
                         let Some(db) = db.upgrade() else { break };
@@ -3190,50 +3191,39 @@ impl Db {
         receiver
     }
 
-    /// Wait for all background threads to finish by polling until no strong references remain.
-    ///
-    /// The caller is responsible to make sure there are no other live user-owned
-    /// `Arc` references to the database.
-    ///
-    /// Panics if other owners exceed the shutdown poll limit; their database
-    /// remains locked. Joining storage workers afterward can wait indefinitely.
     pub fn wait_for_background_threads_to_finish(self: Arc<Self>) {
+        use std::thread;
+        use std::time::Duration;
         #[cfg(test)]
         const POLL_LIMIT: usize = 10_000;
         #[cfg(not(test))]
         const POLL_LIMIT: usize = 100_000;
-        self.wait_for_background_threads_to_finish_with_poll_limit(POLL_LIMIT);
-    }
 
-    fn wait_for_background_threads_to_finish_with_poll_limit(self: Arc<Self>, poll_limit: usize) {
-        // Keep the database alive while transient background owners finish,
-        // then run its destructor here so field drops and worker joins complete
-        // before the database lock is released.
-        let mut db = self;
+        // Take the lock out before releasing the Arc. This ensures the registry removal
+        // happens exactly once, here in the calling thread, after all background threads
+        // have finished — not racing with DbLock::drop in a background thread.
+        let lock = self._lock.lock().take();
+
+        let weak_db = Arc::downgrade(&self);
+        drop(self);
+
         let mut poll_count = 0usize;
         loop {
-            match Arc::try_unwrap(db) {
-                Ok(db) => {
-                    // Transfer the lock only after all other owners are gone.
-                    // A timeout panic must leave it inside the surviving Db.
-                    let lock = db._lock.lock().take();
-                    drop(db);
-                    // Field drops and storage-worker joins finish before unlock.
-                    drop(lock);
-                    return;
-                }
-                Err(shared) => {
-                    db = shared;
-                    poll_count += 1;
-                    if poll_count > poll_limit {
-                        panic!(
-                            "Database shutdown timeout: background threads not terminating after {poll_count} polls"
-                        );
-                    }
-                    thread::sleep(Duration::from_millis(10));
-                }
+            if weak_db.upgrade().is_none() {
+                break;
             }
+            poll_count += 1;
+            if poll_count > POLL_LIMIT {
+                panic!(
+                    "Database shutdown timeout: background threads not terminating after {poll_count} polls"
+                );
+            }
+            thread::sleep(Duration::from_millis(10));
         }
+
+        // Drop the lock now that all background threads are done.
+        // DbLock::drop removes from the registry and releases the fcntl lock.
+        drop(lock);
     }
 
     /// Test utility accessor methods

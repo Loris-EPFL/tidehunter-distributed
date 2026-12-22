@@ -29,6 +29,13 @@ impl SharedLastProcessed {
     fn set(&self, value: LastProcessed) {
         self.0.store(value.as_u64(), Ordering::SeqCst);
     }
+
+    #[cfg(test)]
+    pub(crate) fn with_value(value: LastProcessed) -> Self {
+        let shared = Self::default();
+        shared.set(value);
+        shared
+    }
 }
 
 /// WalTracker tracks "last processed position" for the wal.

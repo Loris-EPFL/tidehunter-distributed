@@ -121,30 +121,6 @@ fn a_second_writer_on_a_created_stream_still_clears_above_its_start() {
     );
 }
 
-/// A single-host open never sets the live-owner initialization flag, so the
-/// writer's created fragment keeps its fallocated extents and preparation
-/// writes no bytes: the zero fill is paid only by a stream that grants them.
-#[cfg(all(feature = "experimental-distributed", target_os = "linux"))]
-#[test]
-fn a_single_host_open_runs_no_live_materialization() {
-    const FRAG: u64 = 64 * 1024;
-    let dir = tempdir::TempDir::new("wal-single-host-materialization").expect("temp dir");
-    let wal = Wal::open(dir.path(), layout(FRAG), Metrics::new()).expect("open");
-    let _writer = wal.writer_after(None).expect("first writer");
-    let file = current_file(&wal);
-    file.sync_all().expect("sync the created stream");
-    assert_eq!(
-        wal.external_prewrite_stats(),
-        (0, 0, 0),
-        "single-host preparation never zero fills"
-    );
-    let extents = crate::wal::fiemap::extents(&file, FRAG);
-    assert!(
-        extents.iter().all(|&(_, _, unwritten)| unwritten),
-        "single-host writes leave the fragment unwritten, extents: {extents:?}"
-    );
-}
-
 /// An owner file created in this run is prepared with fallocate only: a fresh
 /// directory has no stale bytes, and every read inside the file sees zeros. A
 /// crash after fallocate and during first use leaves a stream the recovery

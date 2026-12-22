@@ -1165,7 +1165,7 @@ mod tests {
 
     impl IndexCut for VersionFourCut {
         const NONE: Self = Self(0);
-        const CONTROL_REGION_VERSION: u32 = 4;
+        const CONTROL_REGION_VERSION: u32 = 5;
 
         fn saturating_lag(self, later: Self) -> u64 {
             later.0.saturating_sub(self.0)
@@ -1211,7 +1211,7 @@ mod tests {
         assert!(err.to_string().contains("version 3"), "got: {err}");
     }
 
-    /// I9, other direction: the native instantiation must refuse a V4 file.
+    /// I9, other direction: the native instantiation must refuse a V5 file.
     #[test]
     fn native_instantiation_refuses_v4_region() {
         let dir = tempdir::TempDir::new("cr_refuse_v4").unwrap();
@@ -1226,13 +1226,13 @@ mod tests {
         std::fs::write(&path, &bytes).unwrap();
 
         let err = ControlRegion::<LastProcessed>::read(&path, &shape)
-            .expect_err("the native instantiation must refuse a V4 file");
+            .expect_err("the native instantiation must refuse a V5 file");
         assert_eq!(err.kind(), ErrorKind::InvalidData);
         assert!(
             err.to_string().contains(CONTROL_REGION_VERSION_MISMATCH),
             "expected the named I9 refusal, got: {err}"
         );
-        assert!(err.to_string().contains("version 4"), "got: {err}");
+        assert!(err.to_string().contains("version 5"), "got: {err}");
     }
 
     #[test]

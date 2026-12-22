@@ -382,6 +382,7 @@ fn a_spill_flushes_sharded_levels_and_reproduces_the_contents() {
     // the sharded-promote tombstone placeholder is built from. Replay answers
     // it from its frontier; an unbounded replay never reaches that call.
     let mut config = Config::small();
+    config.replay_buffer_max_entries = Some(usize::MAX);
     config.with_index_auto_shard_threshold(64);
     let config = Arc::new(config);
     let dir = tempdir::TempDir::new("replay-sharded").unwrap();

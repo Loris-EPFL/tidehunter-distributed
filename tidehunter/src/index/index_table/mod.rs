@@ -218,7 +218,6 @@ pub(super) fn data_latest_per_key<P: IndexPosition>(
 /// naming the sentinel. `from_disk_position(P::INVALID)` is that decoded form
 /// for every instantiation. Debug/test assertions only: it names a value, it
 /// is not on a production path.
-#[inline]
 fn disk_tombstone<P: IndexPosition>() -> IndexWalPosition<P> {
     P::from_disk_position(P::INVALID)
 }
@@ -310,9 +309,7 @@ impl<P: IndexPosition> IndexTable<P> {
                     // Offsets are unique per key, so the slot found by offset
                     // is the slot in IWP order.
                     let positions = oc.get_mut();
-                    let slot = match positions
-                        .binary_search_by(|p| P::tagged_position(*p).cmp(&P::tagged_position(v)))
-                    {
+                    let slot = match positions.binary_search_by(|p| P::tagged_search_cmp(*p, v)) {
                         Err(slot) => slot,
                         Ok(_) => panic!("Index WAL position must be unique per key"),
                     };
@@ -1303,9 +1300,7 @@ impl<P: IndexPosition> IndexTable<P> {
                 }
             }
             prev_key = Some(key);
-            let mut row = &chunk[key_size..];
-            let position = P::read_blob(&mut row);
-            if !position.is_valid() {
+            if P::fixed_size_row_is_tombstone(&chunk[key_size..]) {
                 has_tombstone = true;
             }
         }
@@ -2084,12 +2079,6 @@ impl<P: IndexPosition> IndexTable<P> {
     /// Return the first flat entry with key strictly greater than `prev`
     /// (or the first entry at all when `prev` is `None`).
     /// Returns `WalPosition` (INVALID for Removed entries).
-    // `#[inline(never)]` on both `flat_next_*`: in the pre-generic crate they
-    // were separate functions behind `next_entry_at`. As generics, a downstream
-    // crate instantiates only `next_entry_at`, which would otherwise inline
-    // both and their binary searches into one frame (without the attribute, the
-    // linked bench exe had 8 `div` in `next_entry_at` where base has 0).
-    #[inline(never)]
     fn flat_next_forward(&self, prev: Option<&[u8]>) -> Option<(Bytes, P)> {
         if self.flat.is_empty() {
             return None;
@@ -2111,7 +2100,6 @@ impl<P: IndexPosition> IndexTable<P> {
     /// Return the last flat entry with key strictly less than `prev`
     /// (or the last entry at all when `prev` is `None`).
     /// Returns the position (INVALID for Removed entries).
-    #[inline(never)]
     fn flat_next_reverse(&self, prev: Option<&[u8]>) -> Option<(Bytes, P)> {
         if self.flat.is_empty() {
             return None;
@@ -2170,17 +2158,14 @@ impl<P: IndexPosition> IndexTable<P> {
 }
 
 impl TaggedWalPosition {
-    #[inline]
     pub(crate) fn from_parts(offset: u64, len: u32, kind: IndexEntryKind) -> Self {
         Self { offset, len, kind }
     }
 
-    #[inline]
     pub(crate) fn kind(self) -> IndexEntryKind {
         self.kind
     }
 
-    #[inline]
     pub(crate) fn with_kind(self, kind: IndexEntryKind) -> Self {
         Self { kind, ..self }
     }
@@ -2252,7 +2237,6 @@ impl TaggedWalPosition {
     /// `INVALID`. Decoding already turns such entries from blobs into
     /// Removed ones; this covers one inserted into the overlay from such a
     /// position.
-    #[inline]
     pub(crate) fn into_wal_position(self) -> WalPosition {
         match self.kind {
             IndexEntryKind::Removed => WalPosition::INVALID,

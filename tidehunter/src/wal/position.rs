@@ -698,6 +698,21 @@ pub trait IndexPosition:
         position
     }
 
+    /// Whether one fixed-size on-disk index-blob row is a tombstone.
+    /// Native checks only the offset sentinel, as upstream does; a
+    /// version-carrying position decodes its full sentinel.
+    #[inline]
+    fn fixed_size_row_is_tombstone(row: &[u8]) -> bool {
+        !Self::read_blob_exact(row).is_valid()
+    }
+
+    /// Compare two tagged entries in the sorted overlay search order.
+    /// Native compares the WAL offset alone, as upstream does.
+    #[inline]
+    fn tagged_search_cmp(a: Self::Tagged, b: Self::Tagged) -> std::cmp::Ordering {
+        Self::tagged_position(a).cmp(&Self::tagged_position(b))
+    }
+
     #[inline]
     fn kind(tagged: Self::Tagged) -> IndexEntryKind {
         Self::untag(tagged).1
@@ -1032,6 +1047,17 @@ impl IndexPosition for WalPosition {
     #[inline]
     fn read_blob_exact(row: &[u8]) -> Self {
         WalPosition::from_slice(row)
+    }
+
+    #[inline]
+    fn fixed_size_row_is_tombstone(row: &[u8]) -> bool {
+        let offset = u64::from_be_bytes(row[..8].try_into().unwrap());
+        offset == Self::INVALID.offset()
+    }
+
+    #[inline]
+    fn tagged_search_cmp(a: Self::Tagged, b: Self::Tagged) -> std::cmp::Ordering {
+        a.offset().cmp(&b.offset())
     }
 }
 

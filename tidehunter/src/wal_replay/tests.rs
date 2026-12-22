@@ -234,6 +234,44 @@ fn version_replay_keeps_entries_below_a_stale_empty_cell_frontier() {
     assert_eq!(fixture.lookup(2), Some(p5));
 }
 
+#[cfg(feature = "experimental-distributed")]
+#[test]
+fn version_replay_filters_entries_below_a_non_empty_cell_frontier() {
+    // A non-empty cell has a stored blob covering every entry below its
+    // frontier. Replaying a lower version from another cell's lagging cut
+    // must not put that older value over the blob's newer one.
+    use crate::distributed::hybrid::position::VersionPosition;
+    use crate::distributed::types::BatchVersion;
+    let fixture = Fixture::<VersionPosition>::new(|_| 0);
+    let context = fixture.table.ks_context(KeySpace::first());
+    let (_, cell) = fixture.cell_of(1);
+    let stale = BatchVersion {
+        epoch: 1,
+        sequence: 5,
+    };
+    fixture.table.with_entry_for_test(&context, &cell, |entry| {
+        entry.set_levels_for_test(crate::index::levels::IndexLevels::single(
+            crate::wal::position::WalPosition::test_value(1),
+        ));
+        entry.set_last_processed_for_test(stale);
+        assert!(
+            !entry.state_is_empty_for_test(),
+            "premise: the stored cell has a blob"
+        );
+        assert!(!entry.levels().is_empty(), "premise: it has levels");
+    });
+    let version = |sequence| BatchVersion { epoch: 1, sequence };
+    let p4 = VersionPosition::from_parts(version(4), 0, 100, 64, 0, 0).expect("valid position");
+    let p5 = VersionPosition::from_parts(version(5), 0, 200, 64, 0, 0).expect("valid position");
+    fixture.replay(vec![record(p4, 1), record(p5, 2)]);
+    assert_eq!(
+        fixture.lookup(1),
+        None,
+        "v4 below the stored frontier is covered by the blob and dropped"
+    );
+    assert_eq!(fixture.lookup(2), Some(p5));
+}
+
 #[test]
 fn native_spill_replay_keeps_entries_below_a_stale_empty_cell_frontier() {
     let shape = KeyShape::new_single_config(
