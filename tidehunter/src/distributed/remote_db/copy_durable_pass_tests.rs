@@ -898,15 +898,21 @@ fn shutdown_after_a_failed_owner_persist_returns_without_the_owner_deadline() {
     );
 }
 
-/// Copies `from` over `to`, keeping the inode of an existing `to`, and writes
-/// only the nonzero chunks: owner and coordinator files are preallocated and
-/// sparse, and a dense copy of them fills the test disk.
-fn copy_sparse(from: &std::path::Path, to: &std::path::Path) {
-    use std::os::unix::fs::FileExt;
+/// Copies `from` over `to`, keeping the inode of an existing `to`. A fully
+/// allocated file (an owner's preallocated WAL file, whose geometry the owner
+/// checks) stays fully allocated; a sparse file stays sparse, because a dense
+/// copy of the coordinator's large sparse files fills the test disk.
+fn copy_file(from: &std::path::Path, to: &std::path::Path) {
+    use std::os::unix::fs::{FileExt, MetadataExt};
     const CHUNK: usize = 64 * KIB as usize;
     let source = std::fs::File::open(from).expect("open the copied file");
-    let len = source.metadata().expect("stat the copied file").len();
+    let metadata = source.metadata().expect("stat the copied file");
+    let len = metadata.len();
+    let dense = metadata.blocks().saturating_mul(512) >= len;
     let target = std::fs::File::create(to).expect("create the file copy");
+    target
+        .set_permissions(metadata.permissions())
+        .expect("copy the permissions");
     target.set_len(len).expect("size the file copy");
     let mut chunk = vec![0; CHUNK];
     let mut offset = 0;
@@ -915,7 +921,7 @@ fn copy_sparse(from: &std::path::Path, to: &std::path::Path) {
         source
             .read_exact_at(&mut chunk[..take], offset)
             .expect("read the copied file");
-        if chunk[..take].iter().any(|&byte| byte != 0) {
+        if dense || chunk[..take].iter().any(|&byte| byte != 0) {
             target
                 .write_all_at(&chunk[..take], offset)
                 .expect("write the file copy");
@@ -963,7 +969,7 @@ fn restore_in_place(image: &std::path::Path, live: &std::path::Path) {
             restore_in_place(&entry.path(), &target);
         } else {
             // Onto an existing path this truncates and rewrites that inode.
-            copy_sparse(&entry.path(), &target);
+            copy_file(&entry.path(), &target);
         }
     }
 }
@@ -1431,7 +1437,8 @@ fn a_parked_pass_stores_the_durable_end_it_reads_after_the_park() {
 /// Negative control (base): the open fails after the power cut.
 #[test]
 fn a_forced_relocation_store_over_an_unsynced_write_opens_after_a_power_cut() {
-    let mut fixture = fixture_with_owners(2, shape(), 128 * KIB as usize, 256 * KIB as usize);
+    // Eager flushes: the first store reaches the head.
+    let mut fixture = eager_two_owner_fixture();
     let db = open(&fixture);
     let epoch = serving_epoch(&db);
     put_on(&db, 0, KEPT_KEY, 0x01);
