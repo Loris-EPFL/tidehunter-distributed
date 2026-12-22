@@ -723,11 +723,14 @@ impl PublisherHandle {
         self.shared.harvesters_in_flight.load(Ordering::Acquire)
     }
 
-    /// Test-only: a second dispatch of one sequence, as a duplicate worklist
-    /// entry or a racing resolver makes.
+    /// Test-only: publishes one sequence and its chain on the calling thread,
+    /// as `publish_one` does; also a duplicate or racing dispatch.
     #[cfg(test)]
     pub(super) fn redispatch(&self, core: &WriteCore, sequence: u64) -> Result<bool, LocalDbError> {
-        self.publish_sequence(core, sequence, &mut SmallVec::new(), false, true)
+        let mut work = SmallVec::new();
+        let applied = self.publish_sequence(core, sequence, &mut work, false, true)?;
+        self.drain_work(core, &mut work)?;
+        Ok(applied)
     }
 
     /// Test-only: the request a caller's dependent dispatch raises.
@@ -933,6 +936,10 @@ impl PublisherHandle {
         // every predecessor resolves; otherwise it registers on the first
         // unresolved predecessor and stops.
         if self.gate_dependencies(core, sequence)? {
+            return Ok(false);
+        }
+        #[cfg(test)]
+        if core.test_hooks.lock().hold_publication == Some(sequence) {
             return Ok(false);
         }
         let slot = core.sequencer.slot(sequence);

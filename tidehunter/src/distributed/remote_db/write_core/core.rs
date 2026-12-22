@@ -253,6 +253,8 @@ pub(in crate::distributed::remote_db) struct TestHooks {
     pub before_wait: Option<(mpsc::SyncSender<()>, mpsc::Receiver<()>)>,
     /// Test-only: panic after Published install, before dependent dispatch.
     pub panic_after_published: Option<u64>,
+    /// Test-only: leave this durable sequence unpublished until cleared.
+    pub hold_publication: Option<u64>,
     pub fail_publication: Option<u64>,
     /// Test-only: panic while publishing this sequence, after its claim.
     pub panic_publication: Option<u64>,
