@@ -158,6 +158,7 @@ fn anchor_setup(name: &str, shape: Arc<KeyShape>) -> AnchorSetup {
 
 fn finish_anchor(setup: AnchorSetup) {
     let AnchorSetup {
+        _dir: _dir,
         table,
         ks,
         resume,
