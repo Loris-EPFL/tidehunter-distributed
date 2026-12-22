@@ -100,7 +100,7 @@ impl ReplayTask {
         }
     }
 
-    const fn start(&self) -> u64 {
+    const fn position(&self) -> u64 {
         self.start
     }
 }
@@ -1263,11 +1263,12 @@ impl Client {
                 }
                 cover(&mut covered, start, end);
             }
-            tasks.sort_by_key(ReplayTask::start);
+            tasks.sort_by_key(ReplayTask::position);
             plan.extend(tasks);
         }
         let mut rewritten = 0u64;
         let mut result = Ok(());
+        let mut drop_marker = vec![false; retained.len()];
         for task in plan {
             let replay = if task.whole {
                 self.rewrite_frame(&retained[task.frame], deadline)
@@ -1293,9 +1294,29 @@ impl Client {
                 result = Err(error);
                 break;
             }
+            if task.whole && matches!(retained[task.frame].payload, RetainedBytes::Skip) {
+                drop_marker[task.frame] = true;
+            }
             rewritten += 1;
         }
-        self.live_leased.retained = retained.into();
+        // A marker whose completed rewrite is on disk needs no second resend;
+        // the owner validates it at close. Keep every other frame for the next
+        // resume or adoption prune, including frames after a failed task.
+        let mut dropped = 0usize;
+        let kept: Vec<RetainedFrame> = retained
+            .into_iter()
+            .enumerate()
+            .filter_map(|(index, frame)| {
+                if drop_marker.get(index).copied().unwrap_or(false) {
+                    dropped += frame.payload.byte_len();
+                    None
+                } else {
+                    Some(frame)
+                }
+            })
+            .collect();
+        self.live_leased.retained_bytes = self.live_leased.retained_bytes.saturating_sub(dropped);
+        self.live_leased.retained = kept.into();
         result.map(|()| rewritten)
     }
 
@@ -1316,6 +1337,11 @@ impl Client {
                 "live resume retained a packed page of an extent that is no longer open",
             ));
         };
+        if self.token_closed_at_owner(token) {
+            return Err(TcpError::new(
+                "live resume cannot rewrite a packed page of a closed extent",
+            ));
+        }
         if !self
             .live_writer
             .as_ref()
@@ -1382,6 +1408,11 @@ impl Client {
                 "live resume retained a frame of an extent that is no longer open",
             ));
         };
+        if self.token_closed_at_owner(frame.token) {
+            return Err(TcpError::new(
+                "live resume cannot rewrite a frame of a closed extent",
+            ));
+        }
         if !self
             .live_writer
             .as_ref()
@@ -1540,6 +1571,16 @@ impl Client {
         .flatten()
         .find(|extent| extent.lease.extent.token == token)
         .map(|extent| extent.lease.clone())
+    }
+
+    fn token_closed_at_owner(&self, token: [u8; 16]) -> bool {
+        [
+            self.live_leased.current.as_ref(),
+            self.live_leased.closing.as_ref(),
+        ]
+        .into_iter()
+        .flatten()
+        .any(|extent| extent.lease.extent.token == token && extent.closed_at_owner)
     }
 
     /// Harvest the CQE of one rewritten frame before the next is submitted.
@@ -1711,11 +1752,7 @@ impl Client {
                         self.check_leased_adoption(pending, &reply)?;
                         if close {
                             if self.live_leased.slots.has_token(token) {
-                                if let Some(closing) = self.live_leased.closing.as_mut() {
-                                    closing.closed_at_owner = true;
-                                }
-                                self.live_leased
-                                    .clear_pending_close(PendingTarget::Closing, token);
+                                self.mark_closing_closed_at_owner(token);
                             } else {
                                 self.recycle_closing()?;
                             }
@@ -1921,17 +1958,11 @@ impl Client {
                 let owed = self.live_leased.closing.as_ref().map(|closing| {
                     (
                         closing.lease.extent.token,
-                        self.live_leased
-                            .slots
-                            .has_token(closing.lease.extent.token),
+                        self.live_leased.slots.has_token(closing.lease.extent.token),
                     )
                 });
                 if let Some((token, true)) = owed {
-                    if let Some(closing) = self.live_leased.closing.as_mut() {
-                        closing.closed_at_owner = true;
-                    }
-                    self.live_leased
-                        .clear_pending_close(PendingTarget::Closing, token);
+                    self.mark_closing_closed_at_owner(token);
                     Ok(())
                 } else {
                     self.recycle_closing()
