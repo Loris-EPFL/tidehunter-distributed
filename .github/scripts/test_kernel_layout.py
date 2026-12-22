@@ -140,7 +140,7 @@ class ReadAllowanceBudget(unittest.TestCase):
         self.assertNotIn("read_lanes", document)
         self.assertNotIn("inline_reads", document["live_nvme"])
         owner_metadata = (
-            document["read_grants_per_owner"] * read_allowance.READ_GRANT_METADATA_BYTES
+            read_allowance.READ_GRANTS_PER_OWNER * read_allowance.READ_GRANT_METADATA_BYTES
             + read_allowance.OWNER_LIVE_PIN_CAPACITY * read_allowance.READ_PIN_METADATA_BYTES
         )
         charge = (
