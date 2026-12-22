@@ -298,12 +298,24 @@ fn with_context(operation: &str, path: &Path, error: io::Error) -> io::Error {
     )
 }
 
+/// What a connect worker that outlived its caller left behind.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum LateReturn {
+    /// No controller and no intent remain.
+    Gone,
+    /// A controller may remain, named by its durable intent.
+    MayRemain,
+}
+
+/// Set by the worker when it returns.
+pub(crate) type LateConnect = Arc<OnceLock<LateReturn>>;
+
 /// A connect whose worker may still create a controller after the caller
-/// stopped waiting. Its durable intent must not be cleared or reused until a
-/// process restart reconciles it: a late worker could otherwise create a
-/// controller no reopen can retire.
+/// stopped waiting. Until the worker returns its durable intent must not be
+/// cleared or reused: a late worker could otherwise create a controller no
+/// reopen can retire.
 #[derive(Debug)]
-pub(crate) struct ConnectWorkerUncertain;
+pub(crate) struct ConnectWorkerUncertain(LateConnect);
 
 impl std::fmt::Display for ConnectWorkerUncertain {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -313,26 +325,20 @@ impl std::fmt::Display for ConnectWorkerUncertain {
 
 impl std::error::Error for ConnectWorkerUncertain {}
 
-fn worker_uncertain_error(kind: io::ErrorKind) -> io::Error {
-    io::Error::new(kind, ConnectWorkerUncertain)
+fn worker_uncertain_error(kind: io::ErrorKind, late: &LateConnect) -> io::Error {
+    io::Error::new(kind, ConnectWorkerUncertain(Arc::clone(late)))
 }
 
-/// Whether `error` reports a connect whose worker may still create a
-/// controller. Walks the source chain, so a context wrapper still classifies;
-/// never matches a message.
-pub(crate) fn connect_worker_uncertain(error: &io::Error) -> bool {
-    let Some(cause) = error.get_ref() else {
-        return false;
-    };
-    let mut current: &(dyn std::error::Error + 'static) = cause;
+/// The return slot of a connect whose worker may still create a controller.
+/// Walks the source chain, so a context wrapper still classifies; never
+/// matches a message.
+pub(crate) fn connect_worker_uncertain(error: &io::Error) -> Option<LateConnect> {
+    let mut current: &(dyn std::error::Error + 'static) = error.get_ref()?;
     loop {
-        if current.downcast_ref::<ConnectWorkerUncertain>().is_some() {
-            return true;
+        if let Some(uncertain) = current.downcast_ref::<ConnectWorkerUncertain>() {
+            return Some(Arc::clone(&uncertain.0));
         }
-        match current.source() {
-            Some(next) => current = next,
-            None => return false,
-        }
+        current = current.source()?;
     }
 }
 
@@ -847,19 +853,25 @@ impl LiveController {
         let worker_registry = registry.clone();
         let target_copy = intent.target;
         let worker_host_nqn = intent.host_nqn;
+        // What a late return needs to remove what it left.
+        let (late_target, late_host_nqn) = (target_copy.clone(), worker_host_nqn.clone());
+        let late_registry = registry.clone();
+        let late = LateConnect::default();
+        let late_slot = Arc::clone(&late);
         let (tx, rx) = mpsc::sync_channel(0);
         std::thread::Builder::new()
             .name("live-nvme-connect".into())
             .spawn(move || {
                 #[cfg(test)]
                 let result = match worker_registry.pause_worker() {
-                    Ok(()) => Self::create(
+                    Ok(false) => Self::create(
                         target_copy,
                         worker_host_nqn,
                         host_id,
                         worker_registry,
                         intent_path,
                     ),
+                    Ok(true) => Self::late_for_test(&worker_registry, intent_path, &target_copy),
                     Err(error) => Err(error),
                 };
                 #[cfg(not(test))]
@@ -870,19 +882,26 @@ impl LiveController {
                     worker_registry,
                     intent_path,
                 );
-                if let Err(mpsc::SendError(Ok(mut controller))) = tx.send(result)
-                    && let Err(error) =
-                        controller.disconnect_inner(Instant::now() + CLEANUP_TIMEOUT)
-                {
-                    eprintln!("late NVMe controller cleanup failed; intent quarantined: {error}");
+                if let Err(mpsc::SendError(result)) = tx.send(result) {
+                    // The caller stopped waiting. Remove what this connect
+                    // left and report it, which ends the pool's block.
+                    let returned = Self::settle_late_connect(
+                        result,
+                        &late_registry,
+                        &late_target,
+                        &late_host_nqn,
+                        host_id,
+                    );
+                    // The only writer of this slot.
+                    let _ = late_slot.set(returned);
                 }
             })?;
         // The worker exists from here on: a timeout is a worker whose outcome
         // is unknown, not a connect that completed without effect. Recompute
         // the wait after spawn, so thread startup time is charged to the
         // caller's deadline.
-        let wait =
-            remaining_at(deadline, now()).map_err(|error| worker_uncertain_error(error.kind()))?;
+        let wait = remaining_at(deadline, now())
+            .map_err(|error| worker_uncertain_error(error.kind(), &late))?;
         let mut controller = match rx.recv_timeout(wait) {
             Ok(Ok(controller)) => controller,
             Ok(Err(error)) => {
@@ -901,12 +920,12 @@ impl LiveController {
                 return Err(error);
             }
             // The worker may still create a controller: its intent must stay
-            // sealed for reconciliation, not be cleared by a recovery retry.
+            // sealed until it returns, not be cleared by a recovery retry.
             Err(mpsc::RecvTimeoutError::Timeout) => {
-                return Err(worker_uncertain_error(io::ErrorKind::TimedOut));
+                return Err(worker_uncertain_error(io::ErrorKind::TimedOut, &late));
             }
             Err(mpsc::RecvTimeoutError::Disconnected) => {
-                return Err(worker_uncertain_error(io::ErrorKind::InvalidData));
+                return Err(worker_uncertain_error(io::ErrorKind::InvalidData, &late));
             }
         };
         match controller.verify_queue_geometry() {
@@ -917,6 +936,53 @@ impl LiveController {
             )),
         }
     }
+    /// Remove the controller and intent of a connect that returned after its
+    /// caller gave up.
+    fn settle_late_connect(
+        result: io::Result<Self>,
+        registry: &LiveConnectionRegistry,
+        target: &LiveConnectTarget,
+        host_nqn: &str,
+        host_id: [u8; 16],
+    ) -> LateReturn {
+        let gone = match result {
+            Ok(mut controller) => controller
+                .disconnect_inner(Instant::now() + CLEANUP_TIMEOUT)
+                .map_err(|error| {
+                    eprintln!("late NVMe controller cleanup failed; intent kept: {error}");
+                })
+                .is_ok(),
+            // `-EALREADY` created no controller; a rejected fabrics write
+            // may prove the same.
+            Err(error) if fabrics_write_failed(&error) && !already_connected(&error) => matches!(
+                registry.resolve_definitive_connect_failure(target, host_nqn, host_id),
+                Ok(true)
+            ),
+            Err(_) => matches!(registry.has_intent(&target.nqn, host_nqn), Ok(false)),
+        };
+        if gone {
+            LateReturn::Gone
+        } else {
+            LateReturn::MayRemain
+        }
+    }
+
+    /// A late success for tests: a controller that is already gone and owns
+    /// the real intent.
+    #[cfg(test)]
+    fn late_for_test(
+        registry: &LiveConnectionRegistry,
+        intent_path: PathBuf,
+        target: &LiveConnectTarget,
+    ) -> io::Result<Self> {
+        let directory = intent_path
+            .parent()
+            .ok_or_else(|| invalid("intent without a directory"))?;
+        let mut controller = Self::deleted_for_test(registry, directory, target)?;
+        controller.intent_path = intent_path;
+        Ok(controller)
+    }
+
     fn create(
         target: LiveConnectTarget,
         host_nqn: String,

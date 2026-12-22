@@ -3089,7 +3089,8 @@ impl RemoteDatabase {
 
     /// Both batch reads. A failed owner page is re-read through the scalar path
     /// per slot, which re-resolves each key exactly once and reports the error
-    /// only on the slot whose member failed, matching native `multi_get`.
+    /// only on the slot whose member failed, matching native `multi_get`. A
+    /// page deadline fails the keys of that page alone.
     fn get_many_with<K: AsRef<[u8]>>(
         &self,
         ks: KeySpace,
@@ -3113,6 +3114,15 @@ impl RemoteDatabase {
         // Relaxed: page diagnostic time only, and only while the read profile is
         // armed; one relaxed load per page otherwise.
         let timing = self.reader.profile_timing();
+        // Owners whose read deadline passed in this call: they are not waited
+        // for again, so one dead owner costs one timeout per call.
+        let mut late: Vec<usize> = Vec::new();
+        let waited = || {
+            LocalDbError::with_kind(
+                std::io::ErrorKind::TimedOut,
+                "owner timed out earlier in this multi-get",
+            )
+        };
         for page in keys.chunks(PAGE_KEYS) {
             let resolve_started = timing.then(Instant::now);
             // Allocated on the first position of the page: a page answered
@@ -3162,6 +3172,24 @@ impl RemoteDatabase {
                 self.core
                     .read_resolve_ns
                     .fetch_add(elapsed(started), std::sync::atomic::Ordering::Relaxed);
+            }
+            let waits_on_late = |position: VersionPosition| {
+                self.reader
+                    .owner_to_fetch(ks, position, descriptor.need_check_index_key())
+            };
+            if !late.is_empty() {
+                let mut kept = 0;
+                for index in 0..rows.len() {
+                    if waits_on_late(rows[index].1).is_some_and(|node| late.contains(&node)) {
+                        results[slots[index]] = Err(waited());
+                    } else {
+                        rows.swap(kept, index);
+                        slots.swap(kept, index);
+                        kept += 1;
+                    }
+                }
+                rows.truncate(kept);
+                slots.truncate(kept);
             }
             if rows.is_empty() {
                 continue;
@@ -3225,10 +3253,24 @@ impl RemoteDatabase {
             // member fails only its own key, like native `multi_get`. The
             // scalar read also re-resolves a retired member exactly once and
             // verifies the full key for a reduced index. A deadline is not a
-            // member error: the re-reads would wait it out once per slot.
-            let fetched: Result<(), LocalDbError> = match fetched {
-                Err(error) if error.kind() != std::io::ErrorKind::TimedOut => {
+            // member error: the re-reads would wait it out once per slot, so it
+            // fails the keys of this page as it is.
+            match fetched {
+                Ok(()) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::TimedOut => {
+                    late.extend_from_slice(error.late_owners());
+                    for &slot in &slots {
+                        results[slot] = Err(LocalDbError::with_kind(error.kind(), error.message()));
+                    }
+                }
+                Err(_) => {
                     for (slot, (_, position)) in slots.iter().copied().zip(&rows) {
+                        if !late.is_empty()
+                            && waits_on_late(*position).is_some_and(|node| late.contains(&node))
+                        {
+                            results[slot] = Err(waited());
+                            continue;
+                        }
                         results[slot] = self.read_value(
                             ks,
                             keys[slot].as_ref(),
@@ -3236,17 +3278,17 @@ impl RemoteDatabase {
                             ResolvedValue::Position(*position),
                             refill,
                         );
+                        if let Err(error) = &results[slot] {
+                            late.extend_from_slice(error.late_owners());
+                        }
                     }
-                    Ok(())
                 }
-                other => other,
-            };
+            }
             if let Some(started) = fetch_started {
                 self.core
                     .value_read_ns
                     .fetch_add(elapsed(started), std::sync::atomic::Ordering::Relaxed);
             }
-            fetched?;
         }
         self.ensure_healthy()?;
         Ok(results)

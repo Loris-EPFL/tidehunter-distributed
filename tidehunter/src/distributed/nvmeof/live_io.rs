@@ -1119,6 +1119,13 @@ impl LiveIo {
     pub(crate) fn pending_return_bytes(&self) -> usize {
         self.lane.queued_bytes.load(Ordering::Relaxed)
     }
+    /// The descriptors of the reads still in flight.
+    pub(crate) fn pending_fds(&self) -> impl Iterator<Item = RawFd> + '_ {
+        self.operations
+            .values()
+            .filter_map(|operation| operation.retry.map(|retry| retry.target.file))
+    }
+
     /// Accepted SQE operations without a terminal CQE.
     pub(crate) fn outstanding(&self) -> usize {
         self.operations.len()
