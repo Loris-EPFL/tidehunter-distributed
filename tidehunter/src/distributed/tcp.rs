@@ -61,8 +61,7 @@ pub use super::nvmeof::LiveQueueGeometry;
 #[cfg(test)]
 pub(crate) use live_client::leased_tests;
 pub use live_client::{
-    DEFAULT_ARCHIVE_QUEUE_SIZE, LiveClientConfig, LiveInitiatorIdentity,
-    MAX_ARCHIVE_QUEUE_SIZE,
+    DEFAULT_ARCHIVE_QUEUE_SIZE, LiveClientConfig, LiveInitiatorIdentity, MAX_ARCHIVE_QUEUE_SIZE,
 };
 pub(crate) use live_client::{LeasedMembers, LeasedSubmit, LiveGroupBudget};
 pub(crate) use reactor::HostClient;
@@ -1315,10 +1314,7 @@ enum Response {
     /// Tag 26. Boxed like FileInventoryPage.
     RelocationPage(Box<super::storage::RelocationPage>),
     /// Tag 27.
-    ProvisionDatabase {
-        database: [u8; 16],
-        partition: u32,
-    },
+    ProvisionDatabase { database: [u8; 16], partition: u32 },
     /// Tag 28.
     DropDatabase { database: [u8; 16], generation: u64 },
     /// Tag 29. The clamped lease duration this owner granted.
@@ -2038,12 +2034,6 @@ impl Client {
         self.polling
     }
 
-    /// Outstanding leased transport groups, distinct from worker-local queued
-    /// groups.
-    #[cfg(test)]
-    pub(crate) fn append_flights_in_flight(&self) -> usize {
-        self.leased_flights_in_flight()
-    }
     pub fn connect(
         endpoint: &str,
         tls: &TlsFiles,

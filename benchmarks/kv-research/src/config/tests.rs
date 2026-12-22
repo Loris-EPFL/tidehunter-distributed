@@ -568,20 +568,14 @@ fn tidehunter_durability_tier_defaults_to_native_and_rejects_other_values() {
     c.backend.kind = "tidehunter".to_owned();
     c.backend.options = serde_json::json!({});
     assert_eq!(c.durability_tier().unwrap(), Some(DurabilityTier::Native));
-    c.backend.options = serde_json::json!({"durability_tier": "synchronous"});
-    assert_eq!(
-        c.durability_tier().unwrap(),
-        Some(DurabilityTier::Synchronous)
-    );
-    assert!(c.validate().is_ok());
-    for bad in [serde_json::json!("sync"), serde_json::json!(1)] {
+    for bad in [
+        serde_json::json!("synchronous"),
+        serde_json::json!("sync"),
+        serde_json::json!(1),
+    ] {
         c.backend.options = serde_json::json!({"durability_tier": bad});
         assert!(c.validate().is_err());
     }
-    assert_ne!(
-        DurabilityTier::Native.comparison_cohort(),
-        DurabilityTier::Synchronous.comparison_cohort()
-    );
 }
 
 #[test]

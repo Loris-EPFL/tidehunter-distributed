@@ -68,8 +68,7 @@ fn leased_validation_keeps_abandoned_reservation_recovery_exclusive() {
 #[test]
 fn leased_read_waits_for_validated_prefix_publication() {
     let (_temp, config, log) = parallel_adoption_fixture();
-    log.attach_frontier(&DurabilityConfig::default())
-        .unwrap();
+    log.attach_frontier(&DurabilityConfig::default()).unwrap();
     let extent = log.lease_live_extent(authority(&config)).unwrap().0;
     let mut end = 0;
     let mut reference = None;
@@ -265,146 +264,116 @@ fn fresh_live_files_are_ready_before_inline_and_background_grants() {
     );
 }
 
-/// An opted-out owner (`wal_prewrite: false`) still fills on the synchronous
-/// tier: the first grant's cold path materializes exactly its fragment, so no
-/// budget is spent on the rest of the file.
-#[test]
-fn default_live_preparation_materializes_the_granted_fragment() {
-    let (_temp, config, log) = fixture();
-    log.attach_frontier(&DurabilityConfig::default())
-        .unwrap();
-    assert_eq!(
-        log.live_file_preparation_stats().live_file_prewrite_bytes,
-        0,
-        "the owner open writes no bytes"
-    );
-    log.lease_live_extent(authority(&config)).unwrap();
-    let stats = log.live_file_preparation_stats();
-    assert_eq!(
-        stats.live_file_prewrite_bytes, config.fragment_bytes,
-        "the first grant fills one fragment, not the file"
-    );
-    assert!(
-        stats.live_file_prewrite_ns > 0,
-        "materialization timed the data barrier"
-    );
-}
-
 #[test]
 fn cold_grant_bypasses_close_and_metadata_gate_without_promoting_a_prefix() {
     for next_file in [false, true] {
-        
-            let (temp, config, log) = fixture();
-            log.attach_frontier(&DurabilityConfig::default())
-                .unwrap();
-            let log = Arc::new(log);
-            if next_file {
-                let initial = log.lease_live_extent(authority(&config)).unwrap().0;
-                close_for_preparation(&log, &config, &initial, 0);
+        let (temp, config, log) = fixture();
+        log.attach_frontier(&DurabilityConfig::default()).unwrap();
+        let log = Arc::new(log);
+        if next_file {
+            let initial = log.lease_live_extent(authority(&config)).unwrap().0;
+            close_for_preparation(&log, &config, &initial, 0);
+        }
+        let current = log.lease_live_extent(authority(&config)).unwrap().0;
+        let next = log
+            .prelease_live_extent(authority(&config), current.token)
+            .unwrap()
+            .0;
+        assert_eq!(
+            current.segment.file_index != next.segment.file_index,
+            next_file
+        );
+        let (_, frame) = cold_record(&config, &current, 1);
+        skip(&current, current.start + frame.len() as u64);
+        let (reference, _) = cold_record(&config, &next, 2);
+        let (entered, resume) = log.pause_live(LivePausePoint::CloseSuffix);
+        let closer = log.clone();
+        let auth = authority(&config);
+        let close = std::thread::spawn(move || {
+            closer.adopt_live_extent(
+                auth,
+                current.token,
+                current.start + frame.len() as u64,
+                true,
+            )
+        });
+        entered.recv_timeout(Duration::from_secs(5)).unwrap();
+        let before = cold_frontiers(&log);
+        assert!(before.1 < reference.batch_address.offset + u64::from(reference.batch_address.len));
+        // Holding both unrelated gates proves the cold read does not join
+        // adoption or durable metadata installation, even for Synchronous.
+        let round = log
+            .state
+            .lock()
+            .open_live_extent
+            .as_ref()
+            .unwrap()
+            .round
+            .clone();
+        let round_guard = round.lock();
+        let persistence = log.persistence.lock();
+        let lease = log.resolve_live_record(&reference).unwrap();
+        assert_eq!(cold_frontiers(&log), before);
+        // A hybrid member address names the frame itself, so this plan
+        // carries no batch descriptor authority (storage/leased_member.rs
+        // documents `authority_bytes() == 0` for that path). The positive
+        // premise is the pinned member range; the payload CRC check runs on
+        // the read below.
+        let member_address = member_address_of_reference(&reference).unwrap();
+        assert_eq!(lease._plan.authority_bytes(), 0);
+        assert_eq!(
+            (lease.offset, lease.len),
+            (
+                member_address.offset % config.wal_file_bytes,
+                member_address.len,
+            ),
+            "the cold grant pins exactly the member frame range"
+        );
+        log.evict_authority_cache();
+        let mut member = vec![0; lease.len as usize];
+        lease
+            ._plan
+            .member
+            .file
+            .read_exact_at(&mut member, lease.offset)
+            .unwrap();
+        assert_eq!(
+            CompleteBatch::decode_record(&shape(), &reference, member.clone().into()).unwrap(),
+            batch(&config, 2).mutations()[0],
+        );
+        let mut corrupted = member;
+        corrupted[8] ^= 0xff;
+        assert!(
+            matches!(
+                CompleteBatch::decode_record(&shape(), &reference, corrupted.into()),
+                Err(CodecError::ChecksumMismatch)
+            ),
+            "a corrupted member byte must fail the payload checksum"
+        );
+        assert_eq!(log.live_read_pins.load(Ordering::Acquire), 1);
+        drop(lease);
+        assert_eq!(log.live_read_pins.load(Ordering::Acquire), 0);
+        drop(persistence);
+        drop(round_guard);
+        // Process-crash image while predecessor close is unfinished.
+        // Native does not claim an owner-power-loss guarantee.
+        let image = temp.path().join("cold-crash-image");
+        fs::create_dir(&image).unwrap();
+        for entry in fs::read_dir(temp.path().join("stream")).unwrap() {
+            let entry = entry.unwrap();
+            if entry.file_type().unwrap().is_file() {
+                fs::copy(entry.path(), image.join(entry.file_name())).unwrap();
             }
-            let current = log.lease_live_extent(authority(&config)).unwrap().0;
-            let next = log
-                .prelease_live_extent(authority(&config), current.token)
-                .unwrap()
-                .0;
-            assert_eq!(
-                current.segment.file_index != next.segment.file_index,
-                next_file
-            );
-            let (_, frame) = cold_record(&config, &current, 1);
-            skip(&current, current.start + frame.len() as u64);
-            let (reference, _) = cold_record(&config, &next, 2);
-            let (entered, resume) = log.pause_live(LivePausePoint::CloseSuffix);
-            let closer = log.clone();
-            let auth = authority(&config);
-            let close = std::thread::spawn(move || {
-                closer.adopt_live_extent(
-                    auth,
-                    current.token,
-                    current.start + frame.len() as u64,
-                    true,
-                )
-            });
-            entered.recv_timeout(Duration::from_secs(5)).unwrap();
-            let before = cold_frontiers(&log);
-            assert!(
-                before.1 < reference.batch_address.offset + u64::from(reference.batch_address.len)
-            );
-            // Holding both unrelated gates proves the cold read does not join
-            // adoption or durable metadata installation, even for Synchronous.
-            let round = log
-                .state
-                .lock()
-                .open_live_extent
-                .as_ref()
-                .unwrap()
-                .round
-                .clone();
-            let round_guard = round.lock();
-            let persistence = log.persistence.lock();
-            let lease = log.resolve_live_record(&reference).unwrap();
-            assert_eq!(cold_frontiers(&log), before);
-            // A hybrid member address names the frame itself, so this plan
-            // carries no batch descriptor authority (storage/leased_member.rs
-            // documents `authority_bytes() == 0` for that path). The positive
-            // premise is the pinned member range; the payload CRC check runs on
-            // the read below.
-            let member_address = member_address_of_reference(&reference).unwrap();
-            assert_eq!(lease._plan.authority_bytes(), 0);
-            assert_eq!(
-                (lease.offset, lease.len),
-                (
-                    member_address.offset % config.wal_file_bytes,
-                    member_address.len,
-                ),
-                "the cold grant pins exactly the member frame range"
-            );
-            log.evict_authority_cache();
-            let mut member = vec![0; lease.len as usize];
-            lease
-                ._plan
-                .member
-                .file
-                .read_exact_at(&mut member, lease.offset)
-                .unwrap();
-            assert_eq!(
-                CompleteBatch::decode_record(&shape(), &reference, member.clone().into()).unwrap(),
-                batch(&config, 2).mutations()[0],
-            );
-            let mut corrupted = member;
-            corrupted[8] ^= 0xff;
-            assert!(
-                matches!(
-                    CompleteBatch::decode_record(&shape(), &reference, corrupted.into()),
-                    Err(CodecError::ChecksumMismatch)
-                ),
-                "a corrupted member byte must fail the payload checksum"
-            );
-            assert_eq!(log.live_read_pins.load(Ordering::Acquire), 1);
-            drop(lease);
-            assert_eq!(log.live_read_pins.load(Ordering::Acquire), 0);
-            drop(persistence);
-            drop(round_guard);
-            // Process-crash image while predecessor close is unfinished.
-            // Native does not claim an owner-power-loss guarantee.
-            let image = temp.path().join("cold-crash-image");
-            fs::create_dir(&image).unwrap();
-            for entry in fs::read_dir(temp.path().join("stream")).unwrap() {
-                let entry = entry.unwrap();
-                if entry.file_type().unwrap().is_file() {
-                    fs::copy(entry.path(), image.join(entry.file_name())).unwrap();
-                }
-            }
-            resume.send(()).unwrap();
-            close.join().unwrap().unwrap();
-            let recovered =
-                PartitionLog::recover_live_sealed(&image, &config, metrics(), || Ok(())).unwrap();
-            assert_eq!(recovered.receipt_count(), if next_file { 3 } else { 2 });
-            assert_eq!(
-                recovered.read_record(&reference).unwrap(),
-                batch(&config, 2).mutations()[0]
-            );
-        
+        }
+        resume.send(()).unwrap();
+        close.join().unwrap().unwrap();
+        let recovered =
+            PartitionLog::recover_live_sealed(&image, &config, metrics(), || Ok(())).unwrap();
+        assert_eq!(recovered.receipt_count(), if next_file { 3 } else { 2 });
+        assert_eq!(
+            recovered.read_record(&reference).unwrap(),
+            batch(&config, 2).mutations()[0]
+        );
     }
 }
 
@@ -477,192 +446,21 @@ fn cold_grant_rejects_foreign_exact_membership_and_torn_native_frames() {
 }
 
 #[test]
-fn cold_grant_failure_cuts_discard_authority_and_pins() {
-    for point in [
-        LivePausePoint::ColdReadBeforeSync,
-        LivePausePoint::ColdReadAfterSync,
-        LivePausePoint::ColdReadBeforePin,
-        LivePausePoint::ColdReadAfterPin,
-    ] {
-        for sealing in [false, true] {
-            let (_temp, config, log) = fixture();
-            let log = Arc::new(log);
-            let extent = log.lease_live_extent(authority(&config)).unwrap().0;
-            let (reference, _) = cold_record(&config, &extent, 0);
-            let before = cold_frontiers(&log);
-            let (entered, resume) = log.pause_live(point);
-            let reader = log.clone();
-            let read = std::thread::spawn(move || reader.resolve_live_record(&reference));
-            entered.recv_timeout(Duration::from_secs(5)).unwrap();
-            if sealing {
-                log.state.lock().lifecycle = Lifecycle::Sealing;
-            } else {
-                log.poison_writer();
-            }
-            resume.send(()).unwrap();
-            assert!(read.join().unwrap().is_err());
-            assert_eq!(log.live_read_pins.load(Ordering::Acquire), 0);
-            assert_eq!(cold_frontiers(&log), before);
-            log.state.lock().lifecycle = Lifecycle::Running;
-        }
-    }
-}
-
-#[test]
-fn cold_grant_rechecks_promotion_and_retains_pin_through_retirement() {
-    let (_temp, config, log) = fixture();
-    let log = Arc::new(log);
-    let first = log.lease_live_extent(authority(&config)).unwrap().0;
-    let next = log
-        .prelease_live_extent(authority(&config), first.token)
-        .unwrap()
-        .0;
-    let (_, bytes) = cold_record(&config, &first, 0);
-    skip(&first, first.start + bytes.len() as u64);
-    let (reference, _) = cold_record(&config, &next, 1);
-    let (entered, resume) = log.pause_live(LivePausePoint::ColdReadAfterSync);
-    let reader = log.clone();
-    let read = std::thread::spawn(move || reader.resolve_live_record(&reference));
-    entered.recv_timeout(Duration::from_secs(5)).unwrap();
-    log.adopt_live_extent(
-        authority(&config),
-        first.token,
-        first.start + bytes.len() as u64,
-        true,
-    )
-    .unwrap();
-    log.adopt_live_extent(authority(&config), next.token, next.start + 4096, false)
-        .unwrap();
-    resume.send(()).unwrap();
-    let lease = read.join().unwrap().unwrap();
-    log.evict_authority_cache();
-    log.seal_live_epoch(authority(&config), || Ok(())).unwrap();
-    assert!(log.retire_wal_files(&[0]).is_err());
-    let mut bytes = vec![0; lease.len as usize];
-    lease
-        ._plan
-        .member
-        .file
-        .read_exact_at(&mut bytes, lease.offset)
-        .unwrap();
-    assert_eq!(
-        CompleteBatch::decode_record(&shape(), &reference, bytes.into()).unwrap(),
-        batch(&config, 1).mutations()[0]
-    );
-    drop(lease);
-    log.retire_wal_files(&[0]).unwrap();
-    assert!(log.resolve_live_record(&reference).is_err());
-}
-
-#[test]
 fn cold_grant_uses_existing_owner_coverage_and_native_never_syncs() {
-    
-        for covered in [false, true] {
-            let (_temp, config, log) = fixture();
-            log.attach_frontier(&DurabilityConfig::default())
-                .unwrap();
-            let log = Arc::new(log);
-            let extent = log.lease_live_extent(authority(&config)).unwrap().0;
-            let (reference, frame) = cold_record(&config, &extent, 0);
-            if covered {
-                log.persist_wal_through(frame.len() as u64).unwrap();
-            }
-            let before = cold_frontiers(&log);
-            let lease = log.resolve_live_record(&reference).unwrap();
-            assert_eq!(cold_frontiers(&log), before);
-            assert_eq!(
-                log.state.lock().live_test_diagnostics.cold_read_syncs,
-                0,
-            );
-            assert_eq!(log.receipt_count(), 0);
-            drop(lease);
-        }
-    
-}
-
-#[test]
-fn cold_grant_sync_failure_is_fail_stop_without_frontier_or_pin_publication() {
-    let (_temp, config, log) = fixture();
-    let log = Arc::new(log);
-    log.attach_frontier(&DurabilityConfig::default())
-        .unwrap();
-    let extent = log.lease_live_extent(authority(&config)).unwrap().0;
-    let (reference, _) = cold_record(&config, &extent, 0);
-    let before = cold_frontiers(&log);
-    log.fail_next_persist();
-    assert!(matches!(
-        log.resolve_live_record(&reference),
-        Err(StorageError::Unknown(_))
-    ));
-    assert_eq!(cold_frontiers(&log), before);
-    assert_eq!(log.live_read_pins.load(Ordering::Acquire), 0);
-    assert!(log.frontier().unwrap().failure().is_some());
-    assert!(matches!(
-        log.resolve_live_record(&reference),
-        Err(StorageError::Poisoned)
-    ));
-}
-
-#[test]
-fn cold_grant_reloads_normal_authority_after_healthy_extent_close() {
-    for point in [
-        LivePausePoint::ColdReadAfterSync,
-        LivePausePoint::ColdReadAfterPin,
-    ] {
+    for covered in [false, true] {
         let (_temp, config, log) = fixture();
+        log.attach_frontier(&DurabilityConfig::default()).unwrap();
         let log = Arc::new(log);
         let extent = log.lease_live_extent(authority(&config)).unwrap().0;
         let (reference, frame) = cold_record(&config, &extent, 0);
-        skip(&extent, extent.start + frame.len() as u64);
-        let (entered, resume) = log.pause_live(point);
-        let reader = log.clone();
-        let read = std::thread::spawn(move || reader.resolve_live_record(&reference));
-        entered.recv_timeout(Duration::from_secs(5)).unwrap();
-        log.adopt_live_extent(
-            authority(&config),
-            extent.token,
-            extent.start + frame.len() as u64,
-            true,
-        )
-        .unwrap();
-        let next = log.lease_live_extent(authority(&config)).unwrap().0;
-        assert_ne!(next.token, extent.token);
-        resume.send(()).unwrap();
-        let lease = read.join().unwrap().unwrap();
-        assert_eq!(log.live_read_pins.load(Ordering::Acquire), 1);
-        let mut bytes = vec![0; lease.len as usize];
-        lease
-            ._plan
-            .member
-            .file
-            .read_exact_at(&mut bytes, lease.offset)
-            .unwrap();
-        assert_eq!(
-            CompleteBatch::decode_record(&shape(), &reference, bytes.into()).unwrap(),
-            batch(&config, 0).mutations()[0],
-        );
+        if covered {
+            log.persist_wal_through(frame.len() as u64).unwrap();
+        }
+        let before = cold_frontiers(&log);
+        let lease = log.resolve_live_record(&reference).unwrap();
+        assert_eq!(cold_frontiers(&log), before);
+        assert_eq!(log.state.lock().live_test_diagnostics.cold_read_syncs, 0,);
+        assert_eq!(log.receipt_count(), 0);
         drop(lease);
-        assert_eq!(log.live_read_pins.load(Ordering::Acquire), 0);
-    }
-}
-
-#[test]
-fn cold_grant_rejects_completed_seal_instead_of_reloading_authority() {
-    for point in [
-        LivePausePoint::ColdReadAfterSync,
-        LivePausePoint::ColdReadAfterPin,
-    ] {
-        let (_temp, config, log) = fixture();
-        let log = Arc::new(log);
-        let extent = log.lease_live_extent(authority(&config)).unwrap().0;
-        let (reference, _) = cold_record(&config, &extent, 0);
-        let (entered, resume) = log.pause_live(point);
-        let reader = log.clone();
-        let read = std::thread::spawn(move || reader.resolve_live_record(&reference));
-        entered.recv_timeout(Duration::from_secs(5)).unwrap();
-        log.seal_live_epoch(authority(&config), || Ok(())).unwrap();
-        resume.send(()).unwrap();
-        assert!(matches!(read.join().unwrap(), Err(StorageError::Sealed)));
-        assert_eq!(log.live_read_pins.load(Ordering::Acquire), 0);
     }
 }

@@ -32,13 +32,14 @@ pub fn maybe_run_leased_fixture_owner() -> BackendResult<bool> {
 }
 
 use crate::backend::{BackendInfo, BackendResult, BatchAtomicity, KvBackend, native_error};
+use crate::config::DurabilityTier;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 // Only the Linux live-route boundary snapshot waits with a timeout.
 use std::time::Duration;
-use tidehunter::distributed::durability::{DurabilityConfig, DurabilityTier};
+use tidehunter::distributed::durability::DurabilityConfig;
 use tidehunter::distributed::nvmeof::NvmeofTransport;
 use tidehunter::distributed::remote_db::{RemoteDatabaseConfig, VisibilityMode};
 use tidehunter::distributed::storage::{
@@ -121,12 +122,6 @@ struct ExternalLiveNvmeof {
     max_inflight_requests: usize,
     #[serde(default)]
     leased_write_window: Option<usize>,
-    #[serde(default)]
-    leased_sync: tidehunter::distributed::tcp::LeasedSync,
-    #[serde(
-        default = "tidehunter::distributed::tcp::LiveClientConfig::default_leased_flush_min_frame_bytes"
-    )]
-    leased_flush_min_frame_bytes: usize,
     max_inflight_bytes: usize,
     connect_timeout_ms: u64,
     io_timeout_ms: u64,
@@ -381,6 +376,7 @@ pub fn prepare_external_case_file(input: &Path, output: &Path) -> BackendResult<
     }) {
         return Err("invalid owner WAL file size override".into());
     }
+    let _ = input.durability_tier;
     let live = &input.live_nvmeof;
     live.queue_geometry.validate()?;
     if live.queue_geometry.poll_queues > 0 && !live.inline_reads {
@@ -503,12 +499,9 @@ pub fn prepare_external_case_file(input: &Path, output: &Path) -> BackendResult<
             .collect(),
         max_inflight_requests: live.max_inflight_requests,
         leased_write_window: live.leased_write_window,
-        leased_sync: live.leased_sync,
-        leased_flush_min_frame_bytes: live.leased_flush_min_frame_bytes,
         max_inflight_bytes: live.max_inflight_bytes,
         connect_timeout_ms: live.connect_timeout_ms,
         io_timeout_ms: live.io_timeout_ms,
-        leased_durability: input.durability_tier,
         inline_reads: live.inline_reads,
         queue_geometry: live.queue_geometry,
         archive_io_queues: live.archive_io_queues,
@@ -527,7 +520,7 @@ pub fn prepare_external_case_file(input: &Path, output: &Path) -> BackendResult<
         input.read_lanes,
         input.owner_wal_member_read,
         input.polling,
-        DurabilityConfig::with_tier(input.durability_tier),
+        DurabilityConfig::default(),
         live_client,
     )
     .map_err(|error| std::io::Error::other(error.to_string()))?;
@@ -681,7 +674,6 @@ pub struct TidehunterBackend {
     endpoints: Vec<(u32, String)>,
     owners: usize,
     backend_name: &'static str,
-    durability_tier: DurabilityTier,
     evidence_path: PathBuf,
     effective_configuration: serde_json::Value,
     read_evidence_written: bool,
@@ -709,7 +701,6 @@ fn confirm_owner_receipts(
     receipts: &[tcp_cluster::OwnerReceipt],
     partitions: &[u32],
     endpoints: &[(u32, String)],
-    tier: DurabilityTier,
 ) -> Result<(), String> {
     if receipts.len() != partitions.len() {
         return Err(format!(
@@ -731,12 +722,9 @@ fn confirm_owner_receipts(
             .iter()
             .find(|(candidate, _)| candidate == partition)
             .map(|(_, address)| address);
-        if address != Some(&receipt.address)
-            || receipt.launch_nonce.is_empty()
-            || receipt.durability.tier != tier
-        {
+        if address != Some(&receipt.address) || receipt.launch_nonce.is_empty() {
             return Err(format!(
-                "owner receipt for partition {partition} does not match its endpoint or tier {tier}"
+                "owner receipt for partition {partition} does not match its endpoint"
             ));
         }
     }
@@ -946,7 +934,6 @@ async fn open_with_shape_and_index(
                 &options.path,
                 &evidence_path,
                 options.owners,
-                options.durability_tier,
                 options.max_batches_per_partition,
                 options.batch_limits,
                 LocalFixtureTuning {
@@ -999,12 +986,11 @@ async fn open_with_shape_and_index(
             &owner_receipts,
             &remote_config.storage.partitions,
             &receipt_endpoints,
-            options.durability_tier,
         )?;
     }
     let durability_receipt = serde_json::json!({
         "requested_tier": options.durability_tier.as_str(),
-        "receipt_durability": options.durability_tier.receipt_durability().as_str(),
+        "receipt_durability": "appended",
         "comparison_cohort": options.durability_tier.comparison_cohort(),
         "source": if local {
             "ordinary-file fixture; provisioned tier verified by the engine"
@@ -1148,9 +1134,6 @@ async fn open_with_shape_and_index(
     let live = &remote_config.live_nvme;
     effective_configuration["live_leased_write_window"] =
         serde_json::json!(live.leased_write_window);
-    effective_configuration["live_leased_sync"] = serde_json::json!(live.leased_sync);
-    effective_configuration["live_leased_flush_min_frame_bytes"] =
-        serde_json::json!(live.leased_flush_min_frame_bytes);
     let occupancy = if live.leased_write_window.is_none() {
         RemoteDatabaseConfig::MAX_OWNER_APPEND_OCCUPANCY
     } else {
@@ -1161,9 +1144,8 @@ async fn open_with_shape_and_index(
     effective_configuration["live_lease_ahead"] = serde_json::json!(live.lease_ahead);
     effective_configuration["live_polled_writes"] = serde_json::json!(live.polled_writes);
     let live_write_evidence = serde_json::json!({
-        "leased_durability": live.leased_durability,
         "inline_reads": live.inline_reads,
-        "acknowledgement_contract": tidehunter::distributed::tcp::LiveClientConfig::acknowledgement(options.durability_tier),
+        "acknowledgement_contract": tidehunter::distributed::tcp::LiveClientConfig::acknowledgement(),
         "recovery_outcome": "an operation with a lost acknowledgement can be present after recovery: unknown outcome, not exactly-once",
     });
     fs::create_dir_all(&coordinator_path)?;
@@ -1284,7 +1266,6 @@ async fn open_with_shape_and_index(
         endpoints,
         owners: options.owners,
         backend_name: selected_backend,
-        durability_tier: options.durability_tier,
         evidence_path,
         effective_configuration,
         read_evidence_written: false,
@@ -1310,7 +1291,6 @@ fn open_local_fixture(
     path: &Path,
     evidence: &Path,
     owner_count: usize,
-    tier: DurabilityTier,
     max_batches: usize,
     batch_limits: Option<tidehunter::distributed::codec::BatchLimits>,
     tuning: LocalFixtureTuning,
@@ -1349,7 +1329,7 @@ fn open_local_fixture(
         durable_cut,
         index,
     }
-    .spec(root, tier, addresses);
+    .spec(root, addresses);
     if let Some(limits) = batch_limits {
         spec.batch_limits = limits;
     }
@@ -1448,16 +1428,12 @@ impl TidehunterBackend {
             name: self.backend_name.to_owned(),
             server_version: "Tidehunter 0.1.0".to_owned(),
             client_version: env!("CARGO_PKG_VERSION").to_owned(),
-            acknowledgement: match self.durability_tier {
-                DurabilityTier::Native => "RF1 complete batch and all earlier batches appended to the configured owner Value-WAL (page cache); background fsync, explicit flush; no replication".to_owned(),
-                DurabilityTier::Synchronous => "RF1 complete Value-WAL batch persisted (covering fsync complete) on the configured owner; no replication".to_owned(),
-            },
+            acknowledgement: "RF1 complete batch and all earlier batches appended to the configured owner Value-WAL (page cache); background fsync, explicit flush; no replication".to_owned(),
             consistency: "single coordinator native index (LargeTable over the index WAL) with complete-batch owner allocation; RF1; no replication, serializable multi-key transaction, or failover".to_owned(),
             replication_factor: 1,
             measurement_boundary: format!(
-                "coordinator API on the phase dispatch thread with one call in flight, or on a dedicated benchmark worker when the shard admits more than one, through {} owner processing and the {} durability tier",
-                self.backend_name.strip_prefix("tidehunter_").unwrap_or("transport"),
-                self.durability_tier
+                "coordinator API on the phase dispatch thread with one call in flight, or on a dedicated benchmark worker when the shard admits more than one, through {} owner processing and the native durability tier",
+                self.backend_name.strip_prefix("tidehunter_").unwrap_or("transport")
             ),
             get_many_strategy: "distributed ordered grouped reads; one result per caller key".to_owned(),
             batch_atomicity: BatchAtomicity::CrashRecovery,

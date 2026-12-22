@@ -60,7 +60,7 @@ LIVE_NVMEOF_EXTRA_FIELDS = (
     # Frame shape: exact encoded bytes before block rounding and the user
     # payload bytes of released frames (padding and amplification evidence).
     "leased_frame_encoded_bytes", "leased_payload_bytes",
-    "adoption_sync_exchanges", "fua_writes", "leased_failed_writes", "leased_short_writes",
+    "adoption_sync_exchanges", "leased_failed_writes", "leased_short_writes",
     "leased_timed_out_writes", "leased_full_writes", "failed_write_ops", "short_write_ops",
     "short_write_bytes", "adoption_history_full_settles",
     # Run 13: owner lease and adoption profiles, lease-ahead counts. The `_ns` totals use
@@ -73,8 +73,6 @@ LIVE_NVMEOF_EXTRA_FIELDS = (
     # Opt-in hand-off spins: worker inbox and caller ack, hit and skip.
     "leased_inbox_spin_hits", "leased_inbox_spin_skips",
     "leased_ack_spin_hits", "leased_ack_spin_skips",
-    "leased_flushes", "leased_flush_ns", "leased_flush_samples", "leased_flush_covered_frames",
-    "leased_flush_bytes",
     "leased_page_bytes", "leased_pages", "leased_packed_overlapped_writes",
     "leased_packed_page_deferrals", "leased_packed_page_deferral_ns",
     "leased_packed_page_overlap_waits", "leased_packed_page_overlap_wait_ns",
@@ -177,7 +175,7 @@ LIVE_NVMEOF_EXTRA_STAGES = ("read_io_inline", "grant_resolve",
 # Lifetime maxima (gauge peaks): exported as boundary snapshots, never as deltas.
 LIVE_NVMEOF_PEAKS = ("lane_inflight_request_max", "lane_inflight_op_max", "max_leased_in_flight",
                     "max_publication_queue_depth", "max_leased_seal_members",
-                    "max_leased_slots_in_flight", "max_leased_flush_covered_frames",
+                    "max_leased_slots_in_flight",
                     # Deepest per-slot dependent mailbox observed at a gate
                     # registration (parallel publication).
                     "max_parallel_dependents",
@@ -196,7 +194,10 @@ def live_nvmeof_expected_counters():
 ARCHIVE_LIVE_NVME_FIELDS = ("reserve_exchanges", "complete_exchanges", "payload_rpc_requests",
                             "native_fence_reresolves", "native_insert_hold_ns",
                             "native_insert_hold_samples", "native_insert_park_ns",
-                            "native_insert_park_samples")
+                            "native_insert_park_samples",
+                            "fua_writes", "leased_flushes", "leased_flush_ns",
+                            "leased_flush_samples", "leased_flush_covered_frames",
+                            "leased_flush_bytes")
 ARCHIVE_LIVE_NVME_STAGES = ("owner_completion", "allocation", "persistence",
                             "wal_persistence", "wal_namespace", "frontier_file", "frontier_namespace")
 ARCHIVE_LIVE_NVME_COUNTERS = set(ARCHIVE_LIVE_NVME_FIELDS) | {
@@ -1173,13 +1174,11 @@ LIVE_NVME_WRITE_COUNTERS = {
     "grant_hits", "grant_misses", "grant_evictions", "copy_bytes_avoided",
     "lease_exchanges", "leased_frames", "leased_bytes",
     "leased_skip_markers", "extents_leased", "adoption_async_exchanges", "adoption_sync_exchanges",
-    "fua_writes", "leased_failed_writes", "leased_short_writes", "leased_timed_out_writes",
+    "leased_failed_writes", "leased_short_writes", "leased_timed_out_writes",
     "leased_full_writes", "failed_write_ops", "short_write_ops", "short_write_bytes",
     "adoption_history_full_settles", "leased_eventfd_unavailable",
     "leased_worker_waits", "leased_worker_wait_timeouts", "leased_worker_wait_polls",
     "leased_worker_spin_hits", "leased_worker_spin_skips",
-    "leased_flushes", "leased_flush_ns", "leased_flush_samples", "leased_flush_covered_frames",
-    "leased_flush_bytes",
     "leased_page_bytes", "leased_pages",
     "leased_copy_lane_jobs", "leased_copy_inline",
     "read_lane_pin_failures", "lane_poll_unsupported_grants",

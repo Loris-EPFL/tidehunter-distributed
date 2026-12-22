@@ -874,8 +874,8 @@ fn read_input(input_path: &Path) -> BackendResult<(Input, Vec<u8>)> {
 }
 fn validate_tier(input: &Input) -> BackendResult<()> {
     check(
-        matches!(input.durability_tier.as_str(), "native" | "synchronous"),
-        "durability_tier must be native or synchronous",
+        input.durability_tier == "native",
+        "durability_tier must be native; synchronous was removed",
     )
 }
 

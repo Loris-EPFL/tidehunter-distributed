@@ -193,13 +193,6 @@ counter_fields!(
     /// zero unless the inbox spin budget opts in.
     leased_inbox_spin_hits,
     leased_inbox_spin_skips,
-    leased_flushes,
-    /// Flush submission to local CQE harvest; includes worker wake delay.
-    leased_flush_ns,
-    leased_flush_samples,
-    leased_flush_covered_frames,
-    /// Leased frame bytes made durable by submitted namespace flushes.
-    leased_flush_bytes,
     read_lane_pin_failures,
     /// Lane grants whose opened block device has queue/io_poll=0, so the grant
     /// used an interrupt ring instead of IOPOLL. Expected 0 on a GCP owner.
@@ -251,7 +244,6 @@ counter_fields!(
     adoption_async_samples,
     adoption_settle_ns,
     adoption_settle_samples,
-    fua_writes,
     /// Submission return to local CQE harvest; includes worker wake delay; not device time.
     leased_write_ns,
     /// Samples of submission return to local CQE harvest; includes worker wake delay; not device time.
@@ -510,8 +502,6 @@ counter_fields!(
     max:
     // Peak over each producer's lifetime; aggregation keeps the largest peak.
     max_leased_in_flight,
-    // Most leased frames one namespace flush covered: frames per flush, peak.
-    max_leased_flush_covered_frames,
     lane_inflight_request_max,
     lane_inflight_op_max,
     // Deepest per-slot dependent mailbox observed at a gate registration
@@ -835,21 +825,6 @@ impl LiveNvmeCounters {
         self.leased_worker_wait_polls
             .fetch_add(polls, Ordering::Relaxed);
     }
-    pub(crate) fn record_leased_flush(&self, covered_frames: u64, covered_bytes: u64) {
-        // Relaxed: evidence counters publish no durability state.
-        self.leased_flushes.fetch_add(1, Ordering::Relaxed);
-        self.leased_flush_covered_frames
-            .fetch_add(covered_frames, Ordering::Relaxed);
-        self.leased_flush_bytes
-            .fetch_add(covered_bytes, Ordering::Relaxed);
-        self.max_leased_flush_covered_frames
-            .fetch_max(covered_frames, Ordering::Relaxed);
-    }
-    pub(crate) fn record_leased_flush_completion(&self, ns: u64) {
-        // Relaxed: local observation times do not publish the durable prefix.
-        self.leased_flush_ns.fetch_add(ns, Ordering::Relaxed);
-        self.leased_flush_samples.fetch_add(1, Ordering::Relaxed);
-    }
     pub(crate) fn record_read_lane_pin_failure(&self) {
         // Relaxed: diagnostic evidence, not lane-state publication.
         self.read_lane_pin_failures.fetch_add(1, Ordering::Relaxed);
@@ -951,10 +926,6 @@ impl LiveNvmeCounters {
         // Relaxed: success evidence only, not prefix-history publication.
         self.adoption_history_full_settles
             .fetch_add(1, Ordering::Relaxed);
-    }
-    pub fn record_fua_write(&self) {
-        // Relaxed: evidence only; the CQE establishes completion.
-        self.fua_writes.fetch_add(1, Ordering::Relaxed);
     }
     pub fn record_read(&self, operations: u64, bytes: u64) {
         self.completed_read_ops

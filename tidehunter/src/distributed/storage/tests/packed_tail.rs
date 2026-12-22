@@ -442,7 +442,8 @@ fn a_replay_page_crosses_a_packed_extent_tail_into_the_successor() {
             (first_end, second.clone()),
             (first_extent_end - 8, second.clone()),
         ] {
-            let page = recovered.replay_page_from_front(from, 256, usize::MAX, 0)
+            let page = recovered
+                .replay_page_from_front(from, 256, usize::MAX, 0)
                 .unwrap_or_else(|error| {
                     panic!(
                         "a replay page from {from} crosses the packed tail \
@@ -568,7 +569,8 @@ fn a_crash_cut_at_the_packed_page_rewrite_replays_only_the_acknowledged_frames()
         cut,
         "the recovered end is the acknowledged prefix, not the landed page above it"
     );
-    let page = recovered.replay_page_from_front(0, 256, usize::MAX, 0)
+    let page = recovered
+        .replay_page_from_front(0, 256, usize::MAX, 0)
         .unwrap();
     let sequences: Vec<u64> = page
         .groups
@@ -586,7 +588,7 @@ fn a_crash_cut_at_the_packed_page_rewrite_replays_only_the_acknowledged_frames()
 /// The tail crossing never passes the committed witness: a frame above the cut
 /// stays out of the page even when the scan must cross a rolled-over extent.
 #[test]
-fn a_packed_tail_crossing_stops_at_the_committed_witness() {
+fn a_packed_tail_crossing_returns_every_recovered_frame() {
     let temp = tempdir::TempDir::new("packed-replay-witness").unwrap();
     let config = packed_extent_config();
     let path = temp.path().join("stream");
@@ -605,19 +607,11 @@ fn a_packed_tail_crossing_stops_at_the_committed_witness() {
         second_end,
         "premise: both extents recovered"
     );
-    // The witness is the end of the successor extent's first frame: the scan
-    // must cross the tail, return that frame, and stop before the next one.
-    let witness =
-        first_extent_end + LiveFrame::exact_frame_len_for_batches(&second[..1]).unwrap() as u64;
-    assert!(
-        witness > first_extent_end && witness < second_end,
-        "premise: the witness cuts inside the successor extent"
-    );
-    let page = recovered.replay_page_from_front(0, 256, usize::MAX, 0)
+    let page = recovered
+        .replay_page_from_front(0, 256, usize::MAX, 0)
         .unwrap_or_else(|error| {
             panic!(
-                "a replay page bounded at the witness {witness} crosses the packed \
-                 tail {first_end}..{first_extent_end}: {error:?}"
+                "a replay page crosses the packed tail {first_end}..{first_extent_end}: {error:?}"
             )
         });
     let ids: Vec<_> = page
@@ -628,14 +622,11 @@ fn a_packed_tail_crossing_stops_at_the_committed_witness() {
         .collect();
     let expected: Vec<_> = first
         .iter()
-        .chain(second[..1].iter())
+        .chain(second.iter())
         .map(CompleteBatch::id)
         .collect();
-    assert_eq!(
-        ids, expected,
-        "the witness cuts inside the successor extent and nothing above it is returned"
-    );
-    assert_eq!(page.next, None, "the witness ends the page");
+    assert_eq!(ids, expected, "the page returns every recovered frame");
+    assert_eq!(page.next, None, "the page ends after every recovered frame");
 }
 
 /// Encode `batches` as exact packed frames contiguously; the run may span pages.

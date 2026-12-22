@@ -19,7 +19,7 @@ fn local_file_qualification_persists_and_recovers_real_frames() {
             "coordinator_path": root.join("stream"),
             "namespace": [1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1],
             "expected_route": "local_file",
-            "durability_tier": "synchronous",
+            "durability_tier": "native",
             "value_bytes": 256
         }))
         .unwrap(),
@@ -47,7 +47,7 @@ fn qualification_requires_explicit_valid_tier() {
         let mut value = base.clone();
         value["durability_tier"] = serde_json::json!(tier);
         let input: Input = serde_json::from_value(value).unwrap();
-        assert_eq!(validate_tier(&input).is_ok(), tier != "invalid");
+        assert_eq!(validate_tier(&input).is_ok(), tier == "native");
     }
 }
 

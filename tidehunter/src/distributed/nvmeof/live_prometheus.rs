@@ -111,42 +111,6 @@ fn fields(s: &LiveNvmeStats) -> Vec<(&'static str, u64, bool, &'static str)> {
             "ppoll slices spent by parked acknowledgement waits, one syscall each, at most 20 per wait",
         ),
         (
-            "leased_flushes_total",
-            c.leased_flushes,
-            false,
-            "Submitted namespace flushes",
-        ),
-        (
-            "leased_flush_seconds_total",
-            c.leased_flush_ns,
-            false,
-            "Flush submission to local CQE harvest, including worker wake delay",
-        ),
-        (
-            "leased_flush_samples_total",
-            c.leased_flush_samples,
-            false,
-            "Successful namespace flush observations",
-        ),
-        (
-            "leased_flush_covered_frames_total",
-            c.leased_flush_covered_frames,
-            false,
-            "Non-FUA frames captured by submitted namespace flushes",
-        ),
-        (
-            "leased_flush_bytes_total",
-            c.leased_flush_bytes,
-            false,
-            "Leased frame bytes made durable by submitted namespace flushes",
-        ),
-        (
-            "leased_flush_covered_frames_max",
-            c.max_leased_flush_covered_frames,
-            true,
-            "Most non-FUA frames one submitted namespace flush captured",
-        ),
-        (
             "read_lane_pin_failures_total",
             c.read_lane_pin_failures,
             false,
@@ -583,12 +547,6 @@ fn fields(s: &LiveNvmeStats) -> Vec<(&'static str, u64, bool, &'static str)> {
             c.leased_full_writes,
             false,
             "Leased writes rejected by queue credit",
-        ),
-        (
-            "fua_writes_total",
-            c.fua_writes,
-            false,
-            "Admitted Data FUA writes including skip markers; not a terminal success count",
         ),
         (
             "failed_write_ops_total",

@@ -456,7 +456,7 @@ fn leased_worker_merges_ready_appends_and_splits_receipts_in_order() {
         assert_eq!(receipts[0].appended().version(), batch.version());
     }
     let counts = fixture.metrics.snapshot().counts;
-    assert_eq!((counts.leased_frames, counts.fua_writes), (1, 1));
+    assert_eq!(counts.leased_frames, 1);
     let client = worker.client.clone();
     drop(worker);
     assert!(!client.lock().leased_test_frontier().1);

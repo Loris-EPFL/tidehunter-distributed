@@ -2,7 +2,6 @@
 //! a shutdown without its checkpoint: owners keep every appended batch, and the
 //! reopen fence syncs them, so only the cut decides what recovery keeps.
 
-use super::durable_cut::RECORD;
 use super::pipeline_tests::Fixture;
 use super::*;
 use crate::distributed::test_bounds::PROGRESS_CAP;
@@ -238,10 +237,6 @@ fn a_slow_owner_defers_the_drop_snapshot_without_failing_the_database() {
 fn crash(db: RemoteDatabase) {
     db.core.test_hooks.lock().skip_shutdown_checkpoint = true;
     db.shutdown().unwrap();
-}
-
-fn record_path(fixture: &Fixture) -> PathBuf {
-    fixture.temp.path().join("authority").join(RECORD)
 }
 
 /// v0 (owner 0) and v1 (owner 1) are flushed; v2 (owner 0) is acknowledged
@@ -602,36 +597,6 @@ fn reopened_byte_counter_restores_the_quiet_counter_across_four_reopens() {
         );
     }
     db.shutdown().unwrap();
-}
-
-#[test]
-fn synchronous_recovery_is_unchanged() {
-    let fixture = fixture(2, quiet()).synchronous();
-    let db = fixture.open();
-    assert_eq!(db.durable_cut_stats(), DurableCutStats::default());
-    db.write_batch(fixture.operation(0, 1), vec![put(1, 1)])
-        .unwrap();
-    db.write_batch(fixture.operation(1, 2), vec![put(2, 2)])
-        .unwrap();
-    db.core.flush_durable().unwrap();
-    db.write_batch(fixture.operation(0, 3), vec![put(3, 3)])
-        .unwrap();
-    crash(db);
-    let mut db = fixture.open();
-    let stats = db.recovery_stats();
-    assert_eq!(
-        (
-            stats.cut_discarded_batches,
-            stats.cut_extended_batches,
-            stats.recovered_cut
-        ),
-        (0, 0, None)
-    );
-    assert_eq!(
-        [1, 2, 3].map(|key| value(&mut db, key)),
-        [Some(1), Some(2), Some(3)]
-    );
-    assert!(!record_path(&fixture).exists());
 }
 
 /// Owner 1 never receives a batch and stays idle; owner 0 lags until the actor

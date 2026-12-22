@@ -5,9 +5,7 @@ use crate::distributed::codec::BatchLimits;
 
 use crate::distributed::group::GroupLimits;
 use crate::distributed::nvmeof::live_metrics::{LiveNvmeCounts, LiveNvmeMetrics};
-use crate::distributed::tcp::{
-    LiveClientConfig, OwnerHost, ServeShutdown, StorageNode, Transport,
-};
+use crate::distributed::tcp::{LiveClientConfig, OwnerHost, ServeShutdown, StorageNode, Transport};
 use crate::distributed::types::PhysicalValueAddress;
 use crate::key_shape::KeyType;
 use serde_json::{Value, json};
@@ -78,12 +76,7 @@ impl Fixture {
         Self::with_limits(base, case, 128 * MIB as u64, 256 * MIB as u64)
     }
 
-    fn with_limits(
-        base: &Path,
-        case: &str,
-        fragment_bytes: u64,
-        wal_file_bytes: u64,
-    ) -> Self {
+    fn with_limits(base: &Path, case: &str, fragment_bytes: u64, wal_file_bytes: u64) -> Self {
         let directory = tempdir::TempDir::new_in(base, case).unwrap();
         let root = directory.path();
         let shape = KeyShape::new_single(32, 1, KeyType::uniform(1));
@@ -544,14 +537,7 @@ fn run_write(
     let count = full_count;
     let (samples, elapsed) = write_phase(&db, writers, 512, count, &value);
     let counters = write_counters(&fixture, before, owner, syncer_before);
-    let mut result = row(
-        case,
-        arm,
-        (size, writers, rep),
-        &samples,
-        elapsed,
-        counters,
-    );
+    let mut result = row(case, arm, (size, writers, rep), &samples, elapsed, counters);
     result.reduced_sync_counts = false;
     result.interference = before_case["interference"] == true;
     result.before_case = before_case;
@@ -566,7 +552,6 @@ fn run_write(
         let c = &result.lifetime_counters;
         assert_eq!(c["lease_exchanges"], c["extents_leased"]);
         assert_eq!(c["leased_skip_markers"], 0);
-        assert_eq!(c["fua_writes"], json!(0));
     }
     save_raw(output, &result.case, &samples);
     println!("live_bench pipeline={:?}", db.pipeline_stats());
@@ -645,70 +630,69 @@ fn configure_reads(
 fn leased_settled_dataset_matches_inline_and_worker_lanes() {
     let root = tempdir::TempDir::new("leased-read-routes").unwrap();
     let fixture = Fixture::new(root.path(), "leased-read-routes");
-        let db = ConcurrentRemoteDatabase::new(fixture.open("C")).unwrap();
-        let value: Bytes = vec![0x5a; 1024].into();
-        for sequence in 0..8 {
-            db.write_batch(operation(sequence), vec![put(sequence, &value)])
-                .unwrap();
+    let db = ConcurrentRemoteDatabase::new(fixture.open("C")).unwrap();
+    let value: Bytes = vec![0x5a; 1024].into();
+    for sequence in 0..8 {
+        db.write_batch(operation(sequence), vec![put(sequence, &value)])
+            .unwrap();
+    }
+    db.write_core().flush_index().unwrap();
+    let reference = db
+        .write_core()
+        .table
+        .get(KeySpace(0), &key(0), newest_cut())
+        .unwrap()
+        .expect("the written key is indexed")
+        .resolve_address(db.write_core().table.locations())
+        .expect("the written position resolves");
+    for inline_reads in [true, false] {
+        configure_reads(&db, &fixture, reference, inline_reads);
+        db.set_read_profile_limit(32);
+        let parked = inline_reads.then(|| db.write_core().reads.bench_park_live_lane(0));
+        if inline_reads {
+            db.write_core()
+                .reads
+                .bench_install_owner_local(fixture.node(), reference);
         }
-        db.write_core().flush_index().unwrap();
-        let reference = db
-            .write_core()
-            .table
-            .get(KeySpace(0), &key(0), newest_cut())
-            .unwrap()
-            .expect("the written key is indexed")
-            .resolve_address(db.write_core().table.locations())
-            .expect("the written position resolves");
-        for inline_reads in [true, false] {
-            configure_reads(&db, &fixture, reference, inline_reads);
-            db.set_read_profile_limit(32);
-            let parked = inline_reads.then(|| db.write_core().reads.bench_park_live_lane(0));
-            if inline_reads {
-                db.write_core()
-                    .reads
-                    .bench_install_owner_local(fixture.node(), reference);
-            }
-            let live_before = fixture.live.snapshot().counts.completed_read_ops;
-            let before = profile(&db);
-            for sequence in 0..8 {
-                assert_eq!(
-                    db.get(KeySpace(0), &key(sequence)).unwrap(),
-                    Some(value.clone())
-                );
-            }
-            let after = profile(&db);
-            if inline_reads {
-                assert!(
-                    after["read_profile_live_inline"].as_u64().unwrap()
-                        > before["read_profile_live_inline"].as_u64().unwrap()
-                );
-            } else {
-                assert_eq!(
-                    after["read_profile_actor_completed"].as_u64().unwrap()
-                        - before["read_profile_actor_completed"].as_u64().unwrap(),
-                    8
-                );
-                for name in [
-                    "read_profile_live_inline",
-                    "read_profile_live_inline_fallback_drain",
-                    "read_profile_live_inline_fallback_busy",
-                    "read_profile_live_inline_fallback_grant",
-                    "read_profile_live_inline_fallback_credit",
-                    "read_profile_live_inline_fallback_paused",
-                    "read_profile_live_inline_fallback_coalesced",
-                ] {
-                    assert_eq!(after[name], before[name], "{name}");
-                }
-            }
+        let live_before = fixture.live.snapshot().counts.completed_read_ops;
+        let before = profile(&db);
+        for sequence in 0..8 {
             assert_eq!(
-                fixture.live.snapshot().counts.completed_read_ops - live_before,
+                db.get(KeySpace(0), &key(sequence)).unwrap(),
+                Some(value.clone())
+            );
+        }
+        let after = profile(&db);
+        if inline_reads {
+            assert!(
+                after["read_profile_live_inline"].as_u64().unwrap()
+                    > before["read_profile_live_inline"].as_u64().unwrap()
+            );
+        } else {
+            assert_eq!(
+                after["read_profile_actor_completed"].as_u64().unwrap()
+                    - before["read_profile_actor_completed"].as_u64().unwrap(),
                 8
             );
-            drop(parked);
+            for name in [
+                "read_profile_live_inline",
+                "read_profile_live_inline_fallback_drain",
+                "read_profile_live_inline_fallback_busy",
+                "read_profile_live_inline_fallback_grant",
+                "read_profile_live_inline_fallback_credit",
+                "read_profile_live_inline_fallback_paused",
+                "read_profile_live_inline_fallback_coalesced",
+            ] {
+                assert_eq!(after[name], before[name], "{name}");
+            }
         }
-        db.shutdown().unwrap();
-    
+        assert_eq!(
+            fixture.live.snapshot().counts.completed_read_ops - live_before,
+            8
+        );
+        drop(parked);
+    }
+    db.shutdown().unwrap();
 }
 
 fn run_reads(base: &Path, output: &Path, arms: &[String], repetitions: &[usize]) -> Vec<Row> {
@@ -975,7 +959,6 @@ fn markdown(rows: &[Row], environment: &Value) -> String {
             "adoption_async_exchanges",
             "adoption_sync_exchanges",
             "completed_write_ops",
-            "fua_writes",
             "leased_skip_markers",
             "extents_leased",
             "frames",
@@ -1050,7 +1033,6 @@ fn markdown(rows: &[Row], environment: &Value) -> String {
             "lease_exchanges",
             "extents_leased",
             "leased_frames",
-            "fua_writes",
             "adoption_async_exchanges",
             "adoption_sync_exchanges",
             "leased_skip_markers",
@@ -1700,9 +1682,7 @@ fn write_overhead_attribution() {
     let native_calls = setting("TH_OVERHEAD_NATIVE_CALLS", 65536);
     let repetitions = setting("TH_OVERHEAD_REPETITIONS", 3);
     let idle = Duration::from_millis(setting("TH_OVERHEAD_IDLE_MS", 2000) as u64);
-    assert!(
-        (1024..=1 << 20).contains(&native_calls) && (1..=20).contains(&repetitions)
-    );
+    assert!((1024..=1 << 20).contains(&native_calls) && (1..=20).contains(&repetitions));
     let label = std::env::var("TH_OVERHEAD_LABEL").unwrap_or_else(|_| "run".into());
     let output = PathBuf::from(OUTPUT).join(format!("overhead-{label}-{}", std::process::id()));
     fs::create_dir_all(&output).unwrap();
@@ -1711,37 +1691,31 @@ fn write_overhead_attribution() {
     let environment = environment(Path::new(CACHE));
     let mut rows = Vec::new();
     for repetition in 1..=repetitions {
-        
-            let mut order: Vec<_> = writers
-                .iter()
-                .map(|n| n.parse::<usize>().unwrap())
-                .collect();
-            if repetition % 2 == 0 {
-                order.reverse();
-            }
-            for &writer_count in &order {
-                for arm in &arms {
-                    rows.push(overhead_case(
-                        &probe,
-                        arm,
-                        writer_count,
-                        
-                            native_calls
-                        ,
-                        repetition,
-                        idle,
-                    ));
-                    fs::write(
-                        output.join("results.json"),
-                        serde_json::to_vec_pretty(
-                            &json!({"environment": environment, "rows": rows}),
-                        )
+        let mut order: Vec<_> = writers
+            .iter()
+            .map(|n| n.parse::<usize>().unwrap())
+            .collect();
+        if repetition % 2 == 0 {
+            order.reverse();
+        }
+        for &writer_count in &order {
+            for arm in &arms {
+                rows.push(overhead_case(
+                    &probe,
+                    arm,
+                    writer_count,
+                    native_calls,
+                    repetition,
+                    idle,
+                ));
+                fs::write(
+                    output.join("results.json"),
+                    serde_json::to_vec_pretty(&json!({"environment": environment, "rows": rows}))
                         .unwrap(),
-                    )
-                    .unwrap();
-                }
+                )
+                .unwrap();
             }
-        
+        }
     }
     println!("write_overhead output: {}", output.display());
 }
@@ -1751,50 +1725,44 @@ fn write_overhead_attribution() {
 /// other caller, and exactly one frame carrying one batch was released.
 #[test]
 fn lone_batch_with_empty_queue_is_submitted_without_waiting() {
-    
-        let fixture = super::pipeline_tests::Fixture::new_with_root(
-            tempdir::TempDir::new("lone-batch").unwrap(),
-            1,
-            64,
-            KeyShape::new_single(32, 1, KeyType::uniform(1)),
-            32,
-            |config| {
-                config.storage.batch_limits.max_encoded_bytes = 128 * 1024;
-                config.storage.group_limits.max_encoded_bytes = 2 * MIB;
-                config.storage.fragment_bytes = 8 * MIB as u64;
-                config.storage.wal_file_bytes = 16 * MIB as u64;
-                let mut live = live_config();
-                live.leased_write_window = None;
-                live.max_inflight_bytes = 16 * MIB;
-                config.live_nvme = live;
-                config.max_pending_bytes = 64 * MIB;
-                // Reads must reach the owner path, not a coordinator cache.
-                config.read_cache_bytes = 0;
-            },
-            |_| {},
-        );
-        
-        let original = fixture.open();
-        let live = LiveNvmeMetrics::new();
-        for worker in &original.core.clients {
-            let mut client = worker.client.lock();
-            client.bench_local_live_fixture(true);
-            client.set_live_metrics(live.clone()).unwrap();
-        }
-        let db = ConcurrentRemoteDatabase::new(original).unwrap();
-        let value: Bytes = vec![0x5a; 512].into();
-        db.write_batch(operation(0), vec![put(0, &value)]).unwrap();
-        let counts = live.snapshot().counts;
-        assert_eq!(counts.leased_frames, 1);
-        assert_eq!(counts.leased_frame_batches, 1);
-        assert_eq!(counts.leased_deferred_submits, 0);
-        assert_eq!(counts.fua_writes, 0);
-        // Immediate read of the newest batch. With no per-adoption sync, a
-        // synchronous owner read of it persists on demand before serving.
-        assert_eq!(
-            db.get(KeySpace(0), &key(0)).unwrap(),
-            Some(value.clone())
-        );
-        db.shutdown().unwrap();
-    
+    let fixture = super::pipeline_tests::Fixture::new_with_root(
+        tempdir::TempDir::new("lone-batch").unwrap(),
+        1,
+        64,
+        KeyShape::new_single(32, 1, KeyType::uniform(1)),
+        32,
+        |config| {
+            config.storage.batch_limits.max_encoded_bytes = 128 * 1024;
+            config.storage.group_limits.max_encoded_bytes = 2 * MIB;
+            config.storage.fragment_bytes = 8 * MIB as u64;
+            config.storage.wal_file_bytes = 16 * MIB as u64;
+            let mut live = live_config();
+            live.leased_write_window = None;
+            live.max_inflight_bytes = 16 * MIB;
+            config.live_nvme = live;
+            config.max_pending_bytes = 64 * MIB;
+            // Reads must reach the owner path, not a coordinator cache.
+            config.read_cache_bytes = 0;
+        },
+        |_| {},
+    );
+
+    let original = fixture.open();
+    let live = LiveNvmeMetrics::new();
+    for worker in &original.core.clients {
+        let mut client = worker.client.lock();
+        client.bench_local_live_fixture(true);
+        client.set_live_metrics(live.clone()).unwrap();
+    }
+    let db = ConcurrentRemoteDatabase::new(original).unwrap();
+    let value: Bytes = vec![0x5a; 512].into();
+    db.write_batch(operation(0), vec![put(0, &value)]).unwrap();
+    let counts = live.snapshot().counts;
+    assert_eq!(counts.leased_frames, 1);
+    assert_eq!(counts.leased_frame_batches, 1);
+    assert_eq!(counts.leased_deferred_submits, 0);
+    // Immediate read of the newest batch. With no per-adoption sync, a
+    // synchronous owner read of it persists on demand before serving.
+    assert_eq!(db.get(KeySpace(0), &key(0)).unwrap(), Some(value.clone()));
+    db.shutdown().unwrap();
 }

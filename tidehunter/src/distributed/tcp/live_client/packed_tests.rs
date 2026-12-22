@@ -88,11 +88,18 @@ fn pack_mode_lays_frames_back_to_back_and_adopts_them() {
             .expect("exact length")) as u64,
         "packed stream holds exactly the two frame lengths"
     );
-    let scan = packed::scan(|offset, out| {
-        let local = usize::try_from(offset - start).expect("local offset");
-        out.copy_from_slice(&bytes[local..local + out.len()]);
-        Ok(())
-    }, start, end, end, 1024 * 1024, usize::MAX)
+    let scan = packed::scan(
+        |offset, out| {
+            let local = usize::try_from(offset - start).expect("local offset");
+            out.copy_from_slice(&bytes[local..local + out.len()]);
+            Ok(())
+        },
+        start,
+        end,
+        end,
+        1024 * 1024,
+        usize::MAX,
+    )
     .expect("scan");
     assert_eq!(scan.frames.len(), 2, "both frames parse");
     assert_eq!(scan.frames[0].start, start);
@@ -129,22 +136,6 @@ fn off_mode_keeps_every_frame_block_aligned() {
     );
     assert_eq!(end - start, len, "one block-rounded frame");
     assert!(start.is_multiple_of(4096));
-}
-
-#[test]
-fn pack_mode_rejects_the_synchronous_tier() {
-    let fixture = Fixture::single_partition(1 << 20);
-    let mut client = fixture.writer();
-    client.set_frame_packing(FramePacking::Pack);
-    let timeline = WriteTimeline::default();
-    let batch: CompleteBatch = fixture.batch(1);
-    let error = client
-        .submit_and_drain_leased_group(1, vec![batch], &timeline, 2)
-        .expect_err("packed frames require the native tier");
-    assert!(
-        error.to_string().contains("native durability tier"),
-        "the refusal names the tier: {error}"
-    );
 }
 
 /// A packed assembly over one extent, driven by hand so a test can script
@@ -752,11 +743,18 @@ fn pack_resume_rewrites_buffered_pages_after_a_data_break() {
     );
     let (bytes, file_start, end) = read_extent(&client);
     let shape = crate::key_shape::KeyShape::from_yaml(&fixture.config.shape_yaml).expect("shape");
-    let parsed = packed::scan(|offset, out| {
-        let local = usize::try_from(offset - file_start).expect("local offset");
-        out.copy_from_slice(&bytes[local..local + out.len()]);
-        Ok(())
-    }, file_start, end, end, 1024 * 1024, usize::MAX)
+    let parsed = packed::scan(
+        |offset, out| {
+            let local = usize::try_from(offset - file_start).expect("local offset");
+            out.copy_from_slice(&bytes[local..local + out.len()]);
+            Ok(())
+        },
+        file_start,
+        end,
+        end,
+        1024 * 1024,
+        usize::MAX,
+    )
     .expect("scan the resumed page");
     assert_eq!(
         parsed.frames.len(),
@@ -910,11 +908,18 @@ fn pack_page_eio_is_rewritten_before_the_page_flushes_again() {
         "the page write covered exactly the three frames"
     );
     let shape = crate::key_shape::KeyShape::from_yaml(&fixture.config.shape_yaml).expect("shape");
-    let parsed = packed::scan(|offset, out| {
-        let local = usize::try_from(offset - file_start).expect("local offset");
-        out.copy_from_slice(&bytes[local..local + out.len()]);
-        Ok(())
-    }, file_start, end, end, 1024 * 1024, usize::MAX)
+    let parsed = packed::scan(
+        |offset, out| {
+            let local = usize::try_from(offset - file_start).expect("local offset");
+            out.copy_from_slice(&bytes[local..local + out.len()]);
+            Ok(())
+        },
+        file_start,
+        end,
+        end,
+        1024 * 1024,
+        usize::MAX,
+    )
     .expect("scan the rewritten page");
     assert_eq!(parsed.frames.len(), 3, "the three frames parse in order");
     for placed in &parsed.frames {
@@ -957,11 +962,18 @@ fn submit_packed_batch(
 fn scan_released_frames(client: &Client, fixture: &Fixture, expected: usize) {
     let (bytes, file_start, end) = read_extent(client);
     let shape = crate::key_shape::KeyShape::from_yaml(&fixture.config.shape_yaml).expect("shape");
-    let parsed = packed::scan(|offset, out| {
-        let local = usize::try_from(offset - file_start).expect("local offset");
-        out.copy_from_slice(&bytes[local..local + out.len()]);
-        Ok(())
-    }, file_start, end, end, 1024 * 1024, usize::MAX)
+    let parsed = packed::scan(
+        |offset, out| {
+            let local = usize::try_from(offset - file_start).expect("local offset");
+            out.copy_from_slice(&bytes[local..local + out.len()]);
+            Ok(())
+        },
+        file_start,
+        end,
+        end,
+        1024 * 1024,
+        usize::MAX,
+    )
     .expect("scan the released packed prefix");
     assert_eq!(
         parsed.frames.len(),

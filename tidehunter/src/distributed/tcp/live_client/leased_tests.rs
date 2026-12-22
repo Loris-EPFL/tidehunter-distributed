@@ -413,9 +413,6 @@ fn polled_leased_frame_and_skip_complete_or_report_unsupported() {
         client.drain_leased_flights(&mut Vec::new(), None).unwrap();
         assert_eq!(client.live_writer.as_ref().unwrap().io.outstanding(), 0);
         assert_eq!(fixture.metrics.snapshot().counts.completed_write_ops, 2);
-        let counts = fixture.metrics.snapshot().counts;
-        assert_eq!(counts.leased_flushes, 0);
-        assert_eq!(counts.fua_writes, 0);
         let file = std::fs::File::open(path).unwrap();
         let mut marker = [0; 8];
         std::os::unix::fs::FileExt::read_exact_at(&file, &mut marker, cursor).unwrap();
@@ -521,7 +518,6 @@ fn leased_acknowledge_cqe_and_match_owner_receipts() {
             (1, 3, 3)
         );
         assert_eq!(counts.lease_exchanges, 1);
-        assert_eq!(counts.fua_writes, 0);
         assert_eq!(counts.leased_write_samples, 3);
         client.close_leased_extent(&mut Vec::new(), None).unwrap();
         assert!(client.live_leased.current.is_none());
@@ -697,12 +693,8 @@ fn leased_extent_switch_writes_skip_and_continues_at_fragment_start() {
         (2, 3, 1)
     );
     assert_eq!(
-        (
-            counts.adoption_sync_exchanges,
-            counts.extent_switch_samples,
-            counts.fua_writes
-        ),
-        (1, 1, 4)
+        (counts.adoption_sync_exchanges, counts.extent_switch_samples),
+        (1, 1)
     );
     for (batch, receipt) in [&first, &second, &third].into_iter().zip(receipts) {
         let reference = batch
@@ -1295,7 +1287,6 @@ fn polled_writes_require_a_poll_queue() {
     assert!(config.validate().is_ok());
 }
 
-
 #[test]
 fn leased_frame_bytes_equal_the_descriptor_path() {
     let fixture = Fixture::new(16384);
@@ -1323,13 +1314,8 @@ fn leased_full_admission_has_no_latency_sample_and_retains_dma() {
     let io = &mut client.live_writer.as_mut().unwrap().io;
     for id in 2..6 {
         assert_eq!(
-            io.submit_write(
-                id,
-                0,
-                &[0; 4096],
-                Instant::now() + Duration::from_secs(5)
-            )
-            .unwrap(),
+            io.submit_write(id, 0, &[0; 4096], Instant::now() + Duration::from_secs(5))
+                .unwrap(),
             LiveSubmitOutcome::Submitted
         );
     }

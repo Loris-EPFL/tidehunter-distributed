@@ -7,6 +7,7 @@ use super::trace::{FilterDecision, OpenSpec};
 use super::{RowHasher, sha256};
 use crate::backend::BackendResult;
 use crate::backends::replay::ReplayBackend;
+use crate::config::DurabilityTier;
 use crate::leased_fixture::{
     CoordinatorSpec, FixtureSpec, LeasedOwner, LiveSpec, fresh_host_id, fresh_owners,
 };
@@ -17,7 +18,6 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
 use tidehunter::config::Config;
 use tidehunter::distributed::codec::BatchLimits;
-use tidehunter::distributed::durability::DurabilityTier;
 use tidehunter::distributed::group::GroupLimits;
 use tidehunter::distributed::sui;
 use tidehunter::key_shape::{
@@ -292,10 +292,7 @@ pub(super) fn leased_owner(
             max_pending_bytes: MAX_PENDING_BYTES,
             read_memory_allowance_bytes: 256 * MIB,
         },
-        live: LiveSpec {
-            write_window: None,
-            per_frame_fua: false,
-        },
+        live: LiveSpec { write_window: None },
         // Owner-only fixture: the coordinator is opened elsewhere.
         index: None,
         durable_cut: None,
@@ -376,11 +373,7 @@ impl Arm {
                 db
             }
             Kind::Leased => {
-                let tier = if spec.durable {
-                    DurabilityTier::Synchronous
-                } else {
-                    DurabilityTier::Native
-                };
+                let tier = DurabilityTier::Native;
                 if owner.is_none() {
                     let dir = self
                         .path

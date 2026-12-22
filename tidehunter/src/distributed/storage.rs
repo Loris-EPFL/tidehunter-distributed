@@ -463,8 +463,6 @@ pub(crate) enum LivePausePoint {
     LeaseWaitingForPersistence,
     LeasePreparingFile,
     PrepareBeforePublish,
-    ColdReadBeforeSync,
-    ColdReadAfterSync,
     ColdReadBeforePin,
     ColdReadAfterPin,
     ReadPinBeforeIncrement,
@@ -1587,8 +1585,8 @@ impl PartitionLog {
             .external_file_preparer();
         // Allocation and namespace gate the grant; the mapper never fills
         // native fragments.
-        let ready = state.namespace_synced_file.is_some_and(|last| last >= file)
-            && preparer.is_ready(file);
+        let ready =
+            state.namespace_synced_file.is_some_and(|last| last >= file) && preparer.is_ready(file);
         Ok((start..end, ready))
     }
 
@@ -1622,9 +1620,7 @@ impl PartitionLog {
         // The check precedes the fatal poison below, so this refusal leaves
         // state unchanged.
         if !preparer.is_ready(file) {
-            return Err(StorageError::Invalid(
-                "live extent file is not prepared",
-            ));
+            return Err(StorageError::Invalid("live extent file is not prepared"));
         }
         state.poison = Some(WriterPoison::Fatal);
         let reserve_started = Instant::now();

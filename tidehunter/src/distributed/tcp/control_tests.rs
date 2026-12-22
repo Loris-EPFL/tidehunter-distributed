@@ -499,7 +499,6 @@ fn native_tier_controls_flush_the_appended_frontier_first() {
     assert_eq!(log.synced_frontier(), log.appended_frontier());
 }
 
-
 #[test]
 fn position_root_does_not_replace_read_barriers() {
     use crate::distributed::storage::PartitionLog;
@@ -638,7 +637,7 @@ pub(super) mod live_fencing {
     // FIEMAP is Linux only.
     #[cfg(target_os = "linux")]
     #[test]
-    fn default_owner_grants_fallocated_files_and_materializes_the_sync_fragment() {
+    fn default_owner_grants_fallocated_files_without_fill() {
         let temp = tempdir::TempDir::new("default-owner-prewrite").unwrap();
         // An owner launch that omits the key gets the default.
         let mut value = serde_yaml::to_value(config(&temp.path().join("node"))).unwrap();
@@ -653,42 +652,20 @@ pub(super) mod live_fencing {
             (0, 0, 0),
             "a fresh epoch opens fallocated, no whole-file zero fill"
         );
-        // The synchronous tier materializes the granted fragment before the
-        // lease exposes it. Later fragments may be filled by the background
-        // preparer, so the granted fragment is the only extent guaranteed here.
+        // Native leases expose fallocated extents without a data fill.
         let (file, _bytes) = leased_wal_file(&node);
-        crate::wal::fiemap::assert_written_extents(&file, config.partition.fragment_bytes);
-    }
-
-    /// `wal_prewrite: false` moves the zero fill off the owner open, not out
-    /// of the write path: a synchronous owner materializes the granted
-    /// fragment before the lease exposes it, and only that fragment.
-    #[cfg(target_os = "linux")]
-    #[test]
-    fn explicit_false_owner_materializes_the_granted_fragment() {
-        let temp = tempdir::TempDir::new("explicit-false-owner-prewrite").unwrap();
-        let mut explicit = config(&temp.path().join("node"));
-        explicit.wal_prewrite = false;
-        let (config, node) = open_live_with(temp.path(), explicit);
-        assert_eq!(
-            node.wal_prewrite_stats(),
-            (0, 0, 0),
-            "the owner open itself writes no file bytes"
-        );
-        let (file, _bytes) = leased_wal_file(&node);
-        let fragment = config.partition.fragment_bytes;
-        crate::wal::fiemap::assert_written_extents(&file, fragment);
+        let extents = crate::wal::fiemap::extents(&file, config.partition.fragment_bytes);
         assert!(
-            node.wal_prewrite_stats().0 >= fragment,
-            "the grant path filled the granted fragment, not the whole file"
+            extents.iter().all(|&(_, _, unwritten)| unwritten),
+            "the default owner's lease leaves the fragment unwritten, extents: {extents:?}"
         );
     }
 
-    /// The native tier acknowledges at the page cache: its grants must not pay
-    /// a fragment fill, unlike the synchronous tier above.
+    /// An explicit false prewrite does not change the lease fill: grants never
+    /// fill a fragment.
     #[cfg(target_os = "linux")]
     #[test]
-    fn native_tier_grants_the_fragment_unwritten() {
+    fn explicit_false_owner_grants_the_fragment_unwritten() {
         let temp = tempdir::TempDir::new("native-owner-no-fill").unwrap();
         let mut native = config(&temp.path().join("node"));
         native.wal_prewrite = false;
@@ -704,53 +681,6 @@ pub(super) mod live_fencing {
             extents.iter().all(|&(_, _, unwritten)| unwritten),
             "native-tier fallocation stays unwritten, extents: {extents:?}"
         );
-    }
-
-    /// Preparation diagnostics survive fencing: the synchronous tier
-    /// materializes a lease's fragment, and retiring the stream by fence keeps
-    /// that cost in the owner receipt. A fresh epoch itself allocates without
-    /// zero fill.
-    #[test]
-    fn prewrite_shutdown_diagnostics_include_fenced_streams() {
-        let temp = tempdir::TempDir::new("prewrite-shutdown-diagnostics").unwrap();
-        let (config, node) = open_live(temp.path());
-        assert_eq!(
-            node.wal_prewrite_stats(),
-            (0, 0, 0),
-            "a fresh epoch allocates without zero fill"
-        );
-        // The first lease materializes its fragment: the only prewrite work a
-        // fallocated fresh epoch pays.
-        let Response::LiveLeased(_) = extent_exchange(&node, Request::LeaseLiveExtent { epoch: 1 })
-        else {
-            panic!("expected lease")
-        };
-        let leased = node.wal_prewrite_stats();
-        assert!(
-            leased.0 >= config.partition.fragment_bytes,
-            "the first lease materialized its fragment: {leased:?}"
-        );
-        // Fencing drops the original log and recovers a new sealed handle.
-        // Costs from that original handle must remain in the owner receipt.
-        fence(&node, 2).unwrap();
-        let after_fence = node.wal_prewrite_stats();
-        assert!(
-            after_fence.0 >= leased.0,
-            "the retired stream's fill survives the fence: {after_fence:?} >= {leased:?}"
-        );
-        assert!(
-            after_fence.1 > 0,
-            "the fragment fill timed its data barrier"
-        );
-        assert!(after_fence.2 >= 1, "the fragment fill completed once");
-        fence(&node, 3).unwrap();
-        node.finish_live_target_shutdown().unwrap();
-        let final_stats = node.wal_prewrite_stats();
-        assert!(
-            final_stats.0 >= after_fence.0,
-            "shutdown keeps the fenced totals: {final_stats:?} >= {after_fence:?}"
-        );
-        assert_eq!(node.wal_prewrite_stats(), final_stats);
     }
 
     pub(in crate::distributed::tcp::control) fn wait_prepared(
@@ -857,11 +787,7 @@ pub(super) mod live_fencing {
         }
         let third = node
             .control_context
-            .lease_live_published(
-                1,
-                None,
-                inventory::InlineExport::Lease,
-            )
+            .lease_live_published(1, None, inventory::InlineExport::Lease)
             .unwrap();
         assert_eq!(third.extent.segment.file_index, 1);
         assert_eq!(third.binding, binding);
@@ -3030,7 +2956,7 @@ fn protocol_rejects_the_previous_version() {
     let mut preface = std::io::Cursor::new(Vec::new());
     write_transport_mode(&mut preface, &Transport::TcpTrusted).unwrap();
     let mut preface = preface.into_inner();
-    assert_eq!(PROTOCOL, 44);
+    assert_eq!(PROTOCOL, 45);
     preface[4..6].copy_from_slice(&u16::try_from(PROTOCOL - 1).unwrap().to_be_bytes());
     assert!(read_transport_mode(&mut &preface[..], &Transport::TcpTrusted).is_err());
 }

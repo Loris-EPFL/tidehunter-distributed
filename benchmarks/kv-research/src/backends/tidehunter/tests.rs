@@ -80,11 +80,6 @@ fn external_live_options_default_inline_and_reject_unknown_fields() {
     let parsed: ExternalLiveNvmeof = serde_json::from_value(input.clone()).unwrap();
     assert!(parsed.inline_reads);
     assert_eq!(parsed.max_databases, 1);
-    assert_eq!(
-        parsed.leased_sync,
-        tidehunter::distributed::tcp::LeasedSync::GroupFlush
-    );
-    assert_eq!(parsed.leased_flush_min_frame_bytes, 65536);
     let mut removed = input.clone();
     removed["export_mode"] = serde_json::json!("per_owner");
     assert!(serde_json::from_value::<ExternalLiveNvmeof>(removed).is_err());
@@ -92,21 +87,21 @@ fn external_live_options_default_inline_and_reject_unknown_fields() {
         serde_json::to_value(parsed.queue_geometry).unwrap(),
         serde_json::json!({"io_queues": 4, "queue_size": 128, "poll_queues": 0})
     );
-    input["leased_flush_min_frame_bytes"] = serde_json::json!(0);
-    assert_eq!(
-        serde_json::from_value::<ExternalLiveNvmeof>(input.clone())
-            .unwrap()
-            .leased_flush_min_frame_bytes,
-        0
-    );
+    for key in [
+        ("leased_flush_min_frame_bytes", serde_json::json!(0)),
+        ("leased_sync", serde_json::json!("group_flush")),
+        ("leased_durability", serde_json::json!("native")),
+    ] {
+        let mut stale = input.clone();
+        stale[key.0] = key.1;
+        assert!(serde_json::from_value::<ExternalLiveNvmeof>(stale).is_err());
+    }
     input["inline_reads"] = serde_json::json!(false);
     assert!(
-        !serde_json::from_value::<ExternalLiveNvmeof>(input.clone())
+        !serde_json::from_value::<ExternalLiveNvmeof>(input)
             .unwrap()
             .inline_reads
     );
-    input["leased_durability"] = serde_json::json!("native");
-    assert!(serde_json::from_value::<ExternalLiveNvmeof>(input).is_err());
 }
 
 #[test]
@@ -331,18 +326,11 @@ fn external_live_input_accepts_explicit_write_settings() {
     value["live_nvmeof"]["lease_ahead"] = serde_json::json!(false);
     value["live_nvmeof"]["polled_writes"] = serde_json::json!(true);
     value["live_nvmeof"]["leased_write_window"] = serde_json::json!(8);
-    value["live_nvmeof"]["leased_sync"] = serde_json::json!("per_frame_fua");
-    value["live_nvmeof"]["leased_flush_min_frame_bytes"] = serde_json::json!(8192);
     let input: ExternalPreparationInput = serde_json::from_value(value).unwrap();
     let live = input.live_nvmeof;
     assert!(!live.lease_ahead);
     assert!(live.polled_writes);
     assert_eq!(live.leased_write_window, Some(8));
-    assert_eq!(
-        live.leased_sync,
-        tidehunter::distributed::tcp::LeasedSync::PerFrameFua
-    );
-    assert_eq!(live.leased_flush_min_frame_bytes, 8192);
 }
 
 #[test]
@@ -356,11 +344,6 @@ fn external_live_input_defaults_write_settings_when_absent() {
     assert!(live.lease_ahead);
     assert!(!live.polled_writes);
     assert_eq!(live.leased_write_window, None);
-    assert_eq!(
-        live.leased_sync,
-        tidehunter::distributed::tcp::LeasedSync::GroupFlush
-    );
-    assert_eq!(live.leased_flush_min_frame_bytes, 65536);
 }
 
 #[cfg(feature = "fabric")]
@@ -373,7 +356,6 @@ fn controller_live_input_preserves_write_settings_and_owner_documents() {
         let mut value = controller_live_preparation_input();
         value["live_nvmeof"]["lease_ahead"] = serde_json::json!(ahead);
         value["live_nvmeof"]["polled_writes"] = serde_json::json!(polled);
-        value["live_nvmeof"]["leased_flush_min_frame_bytes"] = serde_json::json!(8192);
         value["live_nvmeof"]["queue_geometry"]["poll_queues"] = serde_json::json!(u8::from(polled));
         fs::write(&input, serde_json::to_vec(&value).unwrap()).unwrap();
         let output = root.join(name);
@@ -383,7 +365,6 @@ fn controller_live_input_preserves_write_settings_and_owner_documents() {
         assert!(remote.get("history_persistence").is_none());
         assert_eq!(remote["live_nvme"]["lease_ahead"], ahead);
         assert_eq!(remote["live_nvme"]["polled_writes"], polled);
-        assert_eq!(remote["live_nvme"]["leased_flush_min_frame_bytes"], 8192);
         assert_eq!(
             remote["live_nvme"]["queue_geometry"],
             value["live_nvmeof"]["queue_geometry"]
@@ -466,14 +447,11 @@ fn external_coordinator_allowance_derives_the_grant_cache_and_keeps_a_declared_v
         prepare_external_case_file(&input, &output).unwrap();
         let remote: serde_json::Value =
             serde_json::from_slice(&fs::read(output.join("remote.json")).unwrap()).unwrap();
-        assert_eq!(remote["live_nvme"]["leased_durability"], "native");
         assert_eq!(remote["pin_read_lanes"], false);
         assert!(remote.get("read_lanes").is_none());
         assert_eq!(remote["live_nvme"]["inline_reads"], true);
         assert_eq!(remote["live_nvme"]["lease_ahead"], true);
         assert_eq!(remote["live_nvme"]["polled_writes"], false);
-        assert_eq!(remote["live_nvme"]["leased_sync"], "group_flush");
-        assert_eq!(remote["live_nvme"]["leased_flush_min_frame_bytes"], 65536);
         assert_eq!(
             remote["live_nvme"]["queue_geometry"],
             serde_json::json!({"io_queues": 4, "queue_size": 128, "poll_queues": 0})
@@ -555,16 +533,14 @@ fn external_coordinator_allowance_derives_the_grant_cache_and_keeps_a_declared_v
             serde_json::json!({"io_queues": 4, "queue_size": 32, "poll_queues": 0});
         config["pin_read_lanes"] = serde_json::json!(true);
         config["read_lanes"] = serde_json::json!(4);
-        for tier in ["native", "synchronous"] {
-            for inline_reads in [true, false] {
+        for inline_reads in [true, false] {
+            {
                 config["live_nvmeof"]["inline_reads"] = serde_json::json!(inline_reads);
-                config["durability_tier"] = serde_json::json!(tier);
                 write_input(&config);
-                let output = root.join(format!("live-{tier}-{inline_reads}"));
+                let output = root.join(format!("live-native-{inline_reads}"));
                 prepare_external_case_file(&input, &output).unwrap();
                 let remote: serde_json::Value =
                     serde_json::from_slice(&fs::read(output.join("remote.json")).unwrap()).unwrap();
-                assert_eq!(remote["live_nvme"]["leased_durability"], tier);
                 assert_eq!(remote["pin_read_lanes"], true);
                 assert_eq!(remote["read_lanes"], 4);
                 assert_eq!(remote["live_nvme"]["inline_reads"], inline_reads);
@@ -639,7 +615,7 @@ fn rejects_authority_limit_above_engine_bound_before_emitting_launch_files() {
     assert!(!output_exists);
 }
 
-fn receipt(partition: u32, address: &str, tier: DurabilityTier) -> tcp_cluster::OwnerReceipt {
+fn receipt(partition: u32, address: &str) -> tcp_cluster::OwnerReceipt {
     tcp_cluster::OwnerReceipt {
         partition,
         address: address.to_owned(),
@@ -648,7 +624,6 @@ fn receipt(partition: u32, address: &str, tier: DurabilityTier) -> tcp_cluster::
         boot_id: "b".to_owned(),
         started_unix_ns: 1,
         durability: tcp_cluster::ReceiptDurability {
-            tier,
             max_unsynced_age_ms: None,
             max_pending_completions: 8,
         },
@@ -661,29 +636,22 @@ fn one_owner_receipt_cannot_confirm_several_partitions_or_foreign_identities() {
         (0, "10.0.0.1:9400".to_owned()),
         (1, "10.0.0.2:9400".to_owned()),
     ];
-    let good = [
-        receipt(0, "10.0.0.1:9400", DurabilityTier::Synchronous),
-        receipt(1, "10.0.0.2:9400", DurabilityTier::Synchronous),
-    ];
-    let confirm = |receipts: &[tcp_cluster::OwnerReceipt], tier| {
-        confirm_owner_receipts(receipts, &[0, 1], &endpoints, tier)
+    let good = [receipt(0, "10.0.0.1:9400"), receipt(1, "10.0.0.2:9400")];
+    let confirm = |receipts: &[tcp_cluster::OwnerReceipt]| {
+        confirm_owner_receipts(receipts, &[0, 1], &endpoints)
     };
-    assert!(confirm(&good, DurabilityTier::Synchronous).is_ok());
+    assert!(confirm(&good).is_ok());
     // The same receipt listed for both partitions.
     let copied = [good[0].clone(), good[0].clone()];
-    assert!(confirm(&copied, DurabilityTier::Synchronous).is_err());
-    // A receipt from another endpoint or another tier.
-    let foreign = [
-        good[0].clone(),
-        receipt(1, "10.0.0.9:9400", DurabilityTier::Synchronous),
-    ];
-    assert!(confirm(&foreign, DurabilityTier::Synchronous).is_err());
-    assert!(confirm(&good, DurabilityTier::Native).is_err());
+    assert!(confirm(&copied).is_err());
+    // A receipt from another endpoint.
+    let foreign = [good[0].clone(), receipt(1, "10.0.0.9:9400")];
+    assert!(confirm(&foreign).is_err());
     // A missing receipt, and a receipt with no launch nonce.
-    assert!(confirm(&good[..1], DurabilityTier::Synchronous).is_err());
+    assert!(confirm(&good[..1]).is_err());
     let mut unlaunched = good;
     unlaunched[1].launch_nonce.clear();
-    assert!(confirm(&unlaunched, DurabilityTier::Synchronous).is_err());
+    assert!(confirm(&unlaunched).is_err());
 }
 
 #[test]
@@ -838,8 +806,7 @@ fn external_remote_options() -> serde_json::Value {
             "max_inflight_requests": 32,
             "max_inflight_bytes": 16_777_216,
             "connect_timeout_ms": 30_000,
-            "io_timeout_ms": 30_000,
-            "leased_durability": "native"
+            "io_timeout_ms": 30_000
         }
     })
 }

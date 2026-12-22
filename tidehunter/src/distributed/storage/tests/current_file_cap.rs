@@ -159,7 +159,7 @@ fn preallocation_accepts_the_2048th_file_and_refuses_the_2049th() {
 }
 
 #[test]
-fn cap_refusal_still_prefills_the_last_fragments_of_the_2048th_file() {
+fn cap_refusal_prefills_nothing() {
     let (_temp, _config, log) = cap_fixture();
     let durability = DurabilityConfig::default();
     log.attach_frontier(&durability).unwrap();
@@ -174,9 +174,9 @@ fn cap_refusal_still_prefills_the_last_fragments_of_the_2048th_file() {
         "the next file is refused: {refused:?}"
     );
     let after = log.live_file_preparation_stats().live_file_prewrite_bytes;
-    assert!(
-        after > before,
-        "the cap refusal still prefills the last fragment of file {last}: {before} -> {after}"
+    assert_eq!(
+        after, before,
+        "the cap refusal writes no fragment of file {last}: {before} -> {after}"
     );
     assert!(
         !wal_path(&log, MAX_CURRENT_FILES_PER_OWNER).exists(),

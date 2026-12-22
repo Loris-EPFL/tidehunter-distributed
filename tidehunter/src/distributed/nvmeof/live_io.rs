@@ -1513,34 +1513,6 @@ impl LiveIo {
             None,
         )
     }
-    /// Flush all writes completed before admission on this namespace. A flush
-    /// owns one slot and no DMA buffer until its terminal CQE; an uncertain
-    /// completion has the same unknown-outcome class as a data-sync write.
-    pub(crate) fn submit_flush(&mut self, id: u64, deadline: Instant) -> Result<u64, LiveIoError> {
-        if self.own_namespace()?.access != LiveNamespaceAccess::ReadWrite {
-            return Err(LiveIoError::Invalid("namespace is read only"));
-        }
-        // Only flush admission passes a zero-length operation to `submit`.
-        match self.submit(
-            id,
-            smallvec::smallvec![PlannedRead {
-                file_index: 0,
-                offset: 0,
-                len: 0,
-                members: SmallVec::new(),
-            }],
-            Some(WriteData::Borrowed(&[])),
-            deadline,
-            None,
-        )? {
-            LiveSubmitOutcome::Submitted => {
-                // Submit before the worker waits on its CQE eventfd.
-                let _ = self.flush_submissions();
-                Ok(id)
-            }
-            LiveSubmitOutcome::Full => Err(LiveIoError::Full),
-        }
-    }
     pub fn submit_reads(
         &mut self,
         id: u64,

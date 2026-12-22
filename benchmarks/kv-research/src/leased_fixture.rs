@@ -20,6 +20,7 @@
 
 use crate::backend::BackendResult;
 use crate::backends::tidehunter::FixtureIndexGeometry;
+use crate::config::DurabilityTier;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::fs::{self, OpenOptions};
@@ -30,7 +31,7 @@ use std::sync::Arc;
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 use tidehunter::distributed::codec::BatchLimits;
-use tidehunter::distributed::durability::{DurabilityTier, DurableCutConfig};
+use tidehunter::distributed::durability::DurableCutConfig;
 use tidehunter::distributed::group::GroupLimits;
 use tidehunter::distributed::nvmeof::NvmeofTransport;
 use tidehunter::distributed::remote_db::RemoteDatabaseConfig;
@@ -76,9 +77,6 @@ pub(crate) struct CoordinatorSpec {
 pub(crate) struct LiveSpec {
     /// `None` uses queue credit and owner append occupancy only.
     pub write_window: Option<usize>,
-    /// Per-frame FUA instead of group flush (Synchronous tier only; the
-    /// Native tier acknowledges at completion either way).
-    pub per_frame_fua: bool,
 }
 
 /// One owner host: its partition and fixed loopback listen address.
@@ -182,10 +180,7 @@ impl FixtureSpec {
     }
 
     fn tier_name(&self) -> &'static str {
-        match self.tier {
-            DurabilityTier::Native => "native",
-            DurabilityTier::Synchronous => "synchronous",
-        }
+        self.tier.as_str()
     }
 
     /// Owner host root of `partition`.
@@ -252,16 +247,12 @@ impl FixtureSpec {
             "host_nqn": self.host_nqn, "host_id": self.host_id,
             "max_inflight_requests": 16, "max_inflight_bytes": 2 * frame + 4 * PAGE,
             "connect_timeout_ms": 10_000, "io_timeout_ms": 60_000,
-            "leased_durability": self.tier_name(),
             "lease_ahead": true, "inline_reads": true, "polled_writes": false,
         });
         if let Some(window) = self.live.write_window {
             live["leased_write_window"] = json!(window);
         }
-        if self.live.per_frame_fua {
-            live["leased_sync"] = json!("per_frame_fua");
-            live["leased_flush_min_frame_bytes"] = json!(0);
-        }
+        let _ = self.tier_name();
         let partitions: Vec<u32> = self.owners.iter().map(|owner| owner.partition).collect();
         let endpoints: Vec<_> = self
             .owners
@@ -705,7 +696,7 @@ pub(crate) fn maybe_run_owner_child() -> BackendResult<bool> {
 /// route, from the benchmark adapter's checked overrides: batch 32 ops /
 /// 320 KiB, group at most 32 batches / 2 MiB, pending 64 batches / 32 MiB,
 /// reference metadata 64 MiB, read memory 128 MiB per side, one leased write
-/// flight, per-frame FUA for Synchronous, no coordinator value cache.
+/// flight, no coordinator value cache.
 pub(crate) struct BenchmarkGeometry {
     pub fragment_bytes: u64,
     pub wal_file_bytes: u64,
@@ -718,17 +709,12 @@ pub(crate) struct BenchmarkGeometry {
 }
 
 impl BenchmarkGeometry {
-    pub(crate) fn spec(
-        &self,
-        root: PathBuf,
-        tier: DurabilityTier,
-        owners: Vec<FixtureOwner>,
-    ) -> FixtureSpec {
+    pub(crate) fn spec(&self, root: PathBuf, owners: Vec<FixtureOwner>) -> FixtureSpec {
         FixtureSpec {
             root,
             host_id: fresh_host_id(),
             owners,
-            tier,
+            tier: DurabilityTier::Native,
             host_nqn: "nqn.2026-11.test:leased-fixture".into(),
             fragment_bytes: self.fragment_bytes,
             wal_file_bytes: self.wal_file_bytes,
@@ -754,7 +740,6 @@ impl BenchmarkGeometry {
             },
             live: LiveSpec {
                 write_window: Some(1),
-                per_frame_fua: true,
             },
             index: self.index,
             durable_cut: self.durable_cut,

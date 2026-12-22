@@ -16,23 +16,15 @@ const LEASED_BOUNDARIES: &[&str] = &[
     "publication_before",
     "publication_after",
 ];
-const FLUSH_BOUNDARIES: &[&str] = &["flush_submitted_to_kernel", "leased_flush_completed"];
-
 pub(super) fn profile(index: usize) -> LeasedCase {
-    assert!(index < 8);
+    assert!(index < 2);
     LeasedCase {
-        synchronous: index & 4 != 0,
-        per_frame_fua: index & 2 != 0,
         window_one: index & 1 != 0,
     }
 }
 
-pub(super) fn boundaries(case: &Case) -> Vec<&'static str> {
-    let mut boundaries = LEASED_BOUNDARIES.to_vec();
-    if case.flush_probe() {
-        boundaries.extend_from_slice(FLUSH_BOUNDARIES);
-    }
-    boundaries
+pub(super) fn boundaries(_case: &Case) -> Vec<&'static str> {
+    LEASED_BOUNDARIES.to_vec()
 }
 
 pub(super) fn configure(config: &mut RemoteDatabaseConfig, profile: LeasedCase) {
@@ -77,39 +69,7 @@ pub(super) fn quiesce(clients: &[Arc<Mutex<Client>>]) {
     }
 }
 
-/// Keep the first large frame pending until the second is admitted. This makes
-/// GroupFlush coverage independent of kernel completion speed and RPC grouping.
-pub(super) fn flush_probe(
-    db: &ConcurrentRemoteDatabase,
-    recorder: &Recorder,
-    case: &Case,
-    operations: &[[u8; 16]],
-    plan: &[Vec<Edit>],
-    client: &Arc<Mutex<Client>>,
-) {
-    client.lock().leased_test_hold_next_completion();
-    thread::scope(|scope| {
-        scope.spawn(|| write_call(db, recorder, case, operations, plan, WAVES * 2 + 2));
-        wait_flights(client, 1);
-        scope.spawn(|| write_call(db, recorder, case, operations, plan, WAVES * 2 + 3));
-        wait_flights(client, 2);
-        client.lock().leased_test_release_held();
-    });
-}
-
-fn wait_flights(client: &Arc<Mutex<Client>>, count: usize) {
-    // Progress wait on the in-flight counter.
-    let deadline = Instant::now() + PROGRESS_CAP;
-    while client.lock().leased_flights_in_flight() < count {
-        assert!(
-            Instant::now() < deadline,
-            "flush probe never admitted {count} frames"
-        );
-        thread::yield_now();
-    }
-}
-
-pub(super) fn verify_counts(profile: LeasedCase, metrics: &LiveNvmeMetrics, directory: &Path) {
+pub(super) fn verify_counts(_profile: LeasedCase, metrics: &LiveNvmeMetrics, directory: &Path) {
     let counts = metrics.snapshot().counts;
     fs::write(
         directory.join("live-counts.json"),
@@ -117,35 +77,15 @@ pub(super) fn verify_counts(profile: LeasedCase, metrics: &LiveNvmeMetrics, dire
     )
     .unwrap();
     assert!(counts.leased_frames > 0);
-    // Includes every LiveIo namespace barrier from process start, even before
-    // the crash gate opens, rather than only the GroupFlush policy counter.
+    // Only native writes exist: the control never submits a namespace flush.
     let flushes = write_model::flush_submissions();
     fs::write(directory.join("flush-submissions.txt"), flushes.to_string()).unwrap();
-    if profile.synchronous && !profile.per_frame_fua && !profile.window_one {
-        assert!(flushes > 0, "GroupFlush submitted no initiator flush");
-        assert!(
-            counts.leased_flushes > 0,
-            "GroupFlush control did not issue a flush"
-        );
-        assert!(
-            counts.leased_flush_samples > 0,
-            "GroupFlush control did not finish a flush"
-        );
-    } else {
-        assert_eq!(
-            flushes, 0,
-            "native/FUA/window-1 submitted an initiator flush"
-        );
-        assert_eq!(
-            counts.leased_flushes, 0,
-            "native/FUA/window-1 issued a flush"
-        );
-    }
+    assert_eq!(flushes, 0, "native writes submitted a namespace flush");
 }
 
 #[test]
 fn write_model_leased_seeded_crashes() {
-    for index in 0..8 {
+    for index in 0..2 {
         let case = Case::new(
             0x5a17 + index as u64,
             [1, 2, 4][index % 3],

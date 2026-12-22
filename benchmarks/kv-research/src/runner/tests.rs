@@ -533,7 +533,7 @@ async fn native_group_barrier_receipt_has_synchronous_cohort() {
     assert_eq!(receipt["tier"], "value_wal_group_barrier");
     assert_eq!(
         receipt["comparison_cohort"],
-        DurabilityTier::Synchronous.comparison_cohort()
+        "value_wal_barrier_and_valkey_appendfsync_always"
     );
     backend.shutdown().await.unwrap();
 }
@@ -558,7 +558,7 @@ fn external_acknowledgement_receipts_preserve_defaults_and_classify_relaxed_cont
         };
         let expected = if name.starts_with("valkey") {
             serde_json::json!({"system":name,"tier":"appendfsync_always",
-                "comparison_cohort":DurabilityTier::Synchronous.comparison_cohort()})
+                "comparison_cohort":"value_wal_barrier_and_valkey_appendfsync_always"})
         } else {
             serde_json::json!({"system":name,"tier":"unclassified","comparison_cohort":"none"})
         };
@@ -3875,11 +3875,6 @@ fn live_interval_requires_complete_monotone_route_counters() {
         "leased_inbox_spin_skips",
         "leased_ack_spin_hits",
         "leased_ack_spin_skips",
-        "leased_flushes",
-        "leased_flush_ns",
-        "leased_flush_samples",
-        "leased_flush_covered_frames",
-        "leased_flush_bytes",
         "leased_page_bytes",
         "leased_pages",
         "leased_packed_overlapped_writes",
@@ -3898,7 +3893,6 @@ fn live_interval_requires_complete_monotone_route_counters() {
         "adoption_async_exchanges",
         "adoption_sync_exchanges",
         "adoption_history_full_settles",
-        "fua_writes",
         "leased_failed_writes",
         "leased_short_writes",
         "leased_timed_out_writes",
