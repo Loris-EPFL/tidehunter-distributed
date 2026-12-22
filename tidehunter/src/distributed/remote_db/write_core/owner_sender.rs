@@ -2,6 +2,7 @@ use super::super::{Command, LocalDbError};
 use super::owner_queue::OwnerQueue;
 use parking_lot::{Condvar, Mutex};
 use std::os::fd::OwnedFd;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock, Weak, mpsc};
 use std::thread::{self, Thread};
 use std::time::{Duration, Instant};
@@ -22,6 +23,9 @@ struct CapacityState {
 struct Capacity {
     state: Mutex<CapacityState>,
     changed: Condvar,
+    /// Set once the channel is closed or its receiver is gone, for the READY
+    /// wake, which sends nothing and takes no lock.
+    stopped: AtomicBool,
     #[cfg(test)]
     full_park: Mutex<Option<mpsc::SyncSender<()>>>,
 }
@@ -77,6 +81,11 @@ impl OwnerSender {
         let _ = self.worker.set(worker);
     }
 
+    /// True when the worker takes no more work.
+    pub fn stopped(&self) -> bool {
+        self.capacity.stopped.load(Ordering::Acquire)
+    }
+
     /// Wakes the worker's park, without a lock. A wake before the park is kept
     /// as the thread's token, so it is not lost.
     pub fn unpark_worker(&self) {
@@ -94,6 +103,7 @@ impl OwnerSender {
     pub fn close(&self) {
         let sender = self.sender.lock().take();
         drop(sender);
+        self.capacity.stopped.store(true, Ordering::Release);
         {
             let mut state = self.capacity.state.lock();
             state.closed = true;
@@ -280,6 +290,7 @@ impl OwnerReceiver {
 
 impl Drop for OwnerReceiver {
     fn drop(&mut self) {
+        self.capacity.stopped.store(true, Ordering::Release);
         // Under the guard `wait_until` checks `closed` under: a parking_lot
         // notify outside it can fall between the check and the park and be
         // dropped, which costs the sender one full wait before it sees the

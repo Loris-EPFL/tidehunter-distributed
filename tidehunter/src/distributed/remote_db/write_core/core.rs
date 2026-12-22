@@ -568,11 +568,12 @@ impl WriteCore {
             .get(owner)
             .ok_or_else(|| LocalDbError::new("unknown write owner"))?
             .1;
-        handle
+        let sender = handle
             .sender
             .upgrade()
-            .ok_or_else(|| LocalDbError::new("TCP worker stopped"))?
-            .unpark_worker();
+            .filter(|sender| !sender.stopped())
+            .ok_or_else(|| LocalDbError::new("TCP worker stopped"))?;
+        sender.unpark_worker();
         handle.wake_worker()
     }
 

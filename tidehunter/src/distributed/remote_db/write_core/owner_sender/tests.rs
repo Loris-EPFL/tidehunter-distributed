@@ -190,6 +190,15 @@ fn control_handles_preserve_closed_and_deadline_admission_errors() {
     database.shutdown().unwrap();
 }
 
+#[test]
+fn a_dropped_receiver_stops_the_sender() {
+    let queue = Arc::new(OwnerQueue::new(4));
+    let (sender, receiver) = OwnerSender::channel(1, queue, Duration::from_secs(5));
+    assert!(!sender.stopped(), "the worker holds its receiver");
+    drop(receiver);
+    assert!(sender.stopped(), "a gone worker is seen without a send");
+}
+
 /// The worker's wait returns on every wake: a control whose token another park
 /// consumed first, a READY unpark and the close of the sender.
 #[test]
