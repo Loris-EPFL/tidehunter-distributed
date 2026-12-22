@@ -28,71 +28,69 @@ fn long_deadline() -> Instant {
     Instant::now() + Duration::from_secs(3_600)
 }
 
-/// One reader and the retirer race: if the reader entered before the retirer
-/// observed a nonzero active count, the retirer must defer; the reader's
-/// release must then report the completion notice. If retirement wins first,
-/// the reader must not enter.
+/// Whether this release returned the notice of a deferred retirement.
+fn release_notice(gate: &RetireGate) -> bool {
+    matches!(gate.release(), Release::Released { notify: true })
+}
+
+/// One reader and the retirer race. The retirer frees the resource only when
+/// it saw no active reader, so a reader that entered never finds it freed. A
+/// deferred retirement gets a notice from the reader's release or from its
+/// back-off. A notice without a deferred retirement is allowed: the retirer
+/// can see the count at zero while the last release sees `retiring`.
 fn retirement_handshake_is_total() {
     let gate = Arc::new(RetireGate::new());
+    let freed = Arc::new(AtomicBool::new(false));
     let reader = {
         let gate = Arc::clone(&gate);
-        thread::spawn(move || {
-            let acquired = gate.try_enter() == Acquire::Entered;
-            let released = if acquired { Some(gate.release()) } else { None };
-            (acquired, released)
+        let freed = Arc::clone(&freed);
+        thread::spawn(move || match gate.try_enter() {
+            Acquire::Entered => {
+                assert!(
+                    !freed.load(Ordering::SeqCst),
+                    "the resource was freed under an active reader"
+                );
+                release_notice(&gate)
+            }
+            Acquire::Retiring { notify } => notify,
         })
     };
     let retirer = {
         let gate = Arc::clone(&gate);
-        thread::spawn(move || gate.begin_retire())
+        thread::spawn(move || {
+            let retire = gate.begin_retire();
+            if retire == Retire::Retired {
+                freed.store(true, Ordering::SeqCst);
+            }
+            retire
+        })
     };
-    let (acquired, released) = join(reader);
-    let retire = join(retirer);
-    match retire {
-        Retire::Retired => {
-            assert!(
-                released.is_none() || matches!(released, Some(Release::Released { notify: false })),
-                "a retired gate noticed a reader after release"
-            );
-        }
-        Retire::Deferred => {
-            assert!(acquired, "retirement deferred without an active reader");
-            assert!(
-                matches!(released, Some(Release::Released { notify: true })),
-                "the last reader missed the retirement notice: {released:?}"
-            );
-        }
+    let noticed = join(reader);
+    if join(retirer) == Retire::Deferred {
+        assert!(noticed, "the last reader missed the retirement notice");
+        assert_eq!(gate.begin_retire(), Retire::Retired, "a reference stayed");
     }
 }
 
 /// One reader takes the gate, the retirer starts retirement, and the reader
-/// backs off or completes. Its single release must publish the notice.
+/// backs off or completes. The last reference it returns publishes the notice.
 fn back_off_and_completion_use_the_same_release() {
     let gate = Arc::new(RetireGate::new());
-    let entered = Arc::new(AtomicBool::new(false));
     let reader = {
         let gate = Arc::clone(&gate);
-        let entered = Arc::clone(&entered);
         thread::spawn(move || {
             let first = gate.try_enter();
-            if first == Acquire::Entered {
-                entered.store(true, Ordering::SeqCst);
-            }
             // If retirement began before this second try, this is the back-off
             // path. Both paths return through `release`.
             let second = gate.try_enter();
-            let mut notices = 0u64;
-            if first == Acquire::Entered
-                && matches!(gate.release(), Release::Released { notify: true })
-            {
-                notices += 1;
-            }
-            if second == Acquire::Entered
-                && matches!(gate.release(), Release::Released { notify: true })
-            {
-                notices += 1;
-            }
-            notices
+            [first, second]
+                .into_iter()
+                .map(|acquired| match acquired {
+                    Acquire::Entered => release_notice(&gate),
+                    Acquire::Retiring { notify } => notify,
+                })
+                .filter(|&notice| notice)
+                .count()
         })
     };
     let retirer = {
@@ -109,17 +107,17 @@ fn back_off_and_completion_use_the_same_release() {
     }
 }
 
-/// Injected bug: release never checks `retiring`. The model detects a
-/// deferred retirement with no completion notice.
-fn buggy_release_without_retiring_check_is_detected() {
+/// Injected bug: release never checks `retiring`, so it never returns a
+/// notice. The model detects a deferred retirement with no notice.
+fn buggy_release_without_retiring_check() {
     let active = Arc::new(AtomicUsize::new(0));
     let retiring = Arc::new(AtomicBool::new(false));
     let reader = {
         let active = Arc::clone(&active);
         thread::spawn(move || {
             active.fetch_add(1, Ordering::SeqCst);
-            // Buggy decrement: no read of `retiring` after the store.
-            active.fetch_sub(1, Ordering::SeqCst) == 1
+            // Buggy decrement: no read of `retiring` after it, so no notice.
+            active.fetch_sub(1, Ordering::SeqCst);
         })
     };
     let retirer = {
@@ -130,12 +128,9 @@ fn buggy_release_without_retiring_check_is_detected() {
             active.load(Ordering::SeqCst) != 0
         })
     };
-    let noticed = join(reader);
+    join(reader);
     let deferred = join(retirer);
-    assert!(
-        !deferred || noticed,
-        "buggy release did not notice a deferred retirement"
-    );
+    assert!(!deferred, "no notice for a deferred retirement");
 }
 
 /// Two threads repeatedly check out and release one pool slot. Both complete
@@ -212,14 +207,9 @@ fn back_off_and_completion_use_the_same_release_under_shuttle() {
 }
 
 #[test]
-fn buggy_release_without_retiring_check_is_detected_under_shuttle() {
-    let result = std::panic::catch_unwind(|| {
-        shuttle::check_dfs(buggy_release_without_retiring_check_is_detected, Some(200));
-    });
-    assert!(
-        result.is_err(),
-        "the injected release bug must fail the model"
-    );
+#[should_panic(expected = "no notice for a deferred retirement")]
+fn buggy_release_without_retiring_check_is_detected() {
+    shuttle::check_dfs(buggy_release_without_retiring_check, Some(DFS_ITERATIONS));
 }
 
 #[test]

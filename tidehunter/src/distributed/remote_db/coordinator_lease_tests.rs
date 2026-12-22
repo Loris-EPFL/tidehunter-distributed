@@ -248,3 +248,55 @@ fn a_shutdown_slower_than_the_lease_keeps_the_owner_leased_until_the_seal() {
     );
     assert!(epoch > 0, "the fixture opened a fenced epoch");
 }
+
+#[test]
+fn open_asks_every_owner_for_its_first_grant_at_once() {
+    let fixture = Fixture::new();
+    let path = fixture.temp.path().join("authority");
+    let db = RemoteDatabase::open_local_live_fixture(&path, &fixture.shape, fixture.config.clone())
+        .expect("the database opens");
+    let tls = fixture.config.tls.client_config_with_identity().unwrap();
+    let mut targets = super::targets(&fixture.config, &tls, &fixture.shape);
+    // Each session waits until the other owner's session has started. A serial
+    // sweep reports the missing partner instead of the owner's refusal.
+    let (first, first_started) = std::sync::mpsc::sync_channel(1);
+    let (second, second_started) = std::sync::mpsc::sync_channel(1);
+    for (target, (started, other)) in targets
+        .iter_mut()
+        .zip([(first, second_started), (second, first_started)])
+    {
+        let connect = std::mem::replace(
+            &mut target.connect,
+            Box::new(|_| unreachable!("replaced below")),
+        );
+        target.connect = Box::new(move |stop| {
+            started.send(()).expect("the other session listens");
+            other.recv_timeout(PROGRESS_CAP).map_err(|_| {
+                crate::distributed::tcp::TcpError::with_kind(
+                    std::io::ErrorKind::TimedOut,
+                    "no partner session",
+                )
+            })?;
+            connect(stop)
+        });
+    }
+    // Another holder is refused while the database renews: every owner fails,
+    // and the first one in endpoint order names the error.
+    let error = super::CoordinatorLease::start(
+        targets,
+        db.epoch(),
+        [9; 16],
+        fixture.config.coordinator_lease_ms,
+        db.core.clone(),
+        None,
+    )
+    .err()
+    .expect("a second holder is refused");
+    assert!(
+        error
+            .to_string()
+            .contains("coordinator lease renewal to partition 0 at open"),
+        "{error}"
+    );
+    assert!(error.to_string().contains("held by another"), "{error}");
+}
