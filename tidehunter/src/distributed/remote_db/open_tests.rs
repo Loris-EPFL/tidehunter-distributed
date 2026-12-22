@@ -577,9 +577,9 @@ fn open_records_resolved_settings_and_owner_served_settings() {
             owner["max_reads"].as_u64(),
             Some(fixture.limits.max_reads as u64)
         );
-        assert_eq!(
-            owner["durability_tier"],
-            serde_json::to_value(fixture.config.live_nvme.leased_durability).unwrap()
+        assert!(
+            owner.get("durability_tier").is_none(),
+            "removed durability_tier must not be written in owner evidence"
         );
     }
     let leftovers: Vec<_> = fs::read_dir(&authority)
