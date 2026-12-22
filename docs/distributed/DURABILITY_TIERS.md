@@ -7,9 +7,13 @@ the durable prefix is `remote_db/durable_cut.rs`.
 ## Decision
 
 Distributed Tidehunter has one write-confirmation contract, that of native
-Tidehunter. A write is confirmed when its own leased write completes, so its
-bytes are in the owner's page cache. It does not wait for earlier writes, and
-no fsync wait is part of the confirmation. A config with the removed
+Tidehunter. A batch's receipt is released when its own leased write completes,
+so its bytes are in the owner's page cache; no fsync wait is part of that. The
+put returns once the batch is applied, and that also waits for earlier batches
+that share a key.
+<!-- changes with #525: same-key order -->
+
+A config with the removed
 `durability.tier` key, or with `live_nvme.leased_durability` set to anything
 but `native`, is refused at parse (`durability/mod.rs:31-38`,
 `tcp/live_client.rs:139-149`). `TH_SYNC_WRITES=true` on the distributed backend
@@ -21,8 +25,8 @@ synced end can be lost.
 | Property | Native |
 |---|---|
 | Receipt label (`ReceiptDurability::as_str`) | `appended` |
-| Confirmation condition | the batch's own write completed |
-| Waits for earlier writes | no |
+| Receipt released | when the batch's own write completed |
+| Put returns | once the batch is applied, after earlier batches with a common key |
 | Waits for fsync | no |
 | Background fsync | at a fragment boundary; no age bound by default; at once on request |
 | Explicit flush | waits for the durable cut (`remote_db/write_core/control.rs:229`) |
@@ -99,9 +103,10 @@ had.
 
 **Contract.** Recovery keeps an exact prefix of the coordinator version order:
 it stops at the first missing batch. Batches above it are dropped, even if they
-were confirmed and survived on their owner. A write does not wait for earlier
-writes, so a confirmed write can lie above a batch that never reached its
-owner. No live cut is persisted.
+were confirmed and survived on their owner. A put does not wait for earlier
+batches with no key in common, so a confirmed write can lie above a batch that
+never reached its owner. No live cut is persisted.
+<!-- changes with #525: same-key order -->
 
 **Config** (`RemoteDatabaseConfig::durable_cut`, `durability/mod.rs:118-139`):
 `lag_ms`, default 1000; `lag_bytes`, default one owner WAL fragment for each

@@ -48,7 +48,10 @@ A write goes through these steps.
    (`tcp/live_client.rs:3611`) and can lease the next extent ahead
    (`lease_ahead`, default true: `tcp/live_client.rs:82-83,106`).
 6. **Confirm.** A frame's receipts are released when its own write completes.
-   The write does not wait for earlier frames. The one exception is the tail
+   The write does not wait for earlier frames, with two exceptions. In the
+   default `pack` layout, a frame that shares a 4 KiB page with a write in
+   flight is submitted only after that write completes
+   (`tcp/live_client.rs:1124-1150`, `writable_pages`). The other is the tail
    marker that ends an extent: no frame behind an incomplete marker is
    confirmed, because recovery could not reach it (`tcp/live_client.rs:4167-4199`).
    A completed write is in the owner's page cache. No fsync is part of the
@@ -62,8 +65,9 @@ A write goes through these steps.
    (`remote_db/write_core/publisher_actor.rs:1-11`).
 
 A batch is applied after every earlier batch that shares a key with it has been
-applied (`remote_db/write_core/publisher_actor.rs:392`, registration at
-`remote_db/write_core/write.rs:870`).
+applied (`remote_db/write_core/publisher_actor.rs:929-933`, registration at
+`remote_db/write_core/write.rs:870`). The put returns once its batch is
+applied, so it also waits for those earlier batches.
 <!-- changes with #525: same-key order -->
 
 ### Frame layout: packed page writes
@@ -91,12 +95,13 @@ must still be valid. Otherwise the database fails and must be reopened.
 
 ## 3. Durability
 
-There is one durability: native (`durability/mod.rs:25-38`). An owner confirms
-a batch when its write is complete in the owner's page cache. One background
-syncer thread per owner WAL syncs the appended bytes (`tcp/control.rs:511`,
-`durability/frontier.rs:987-992`). An explicit flush is a separate
-barrier: it waits until the durable cut covers every version allocated before
-it (`remote_db/durable_cut.rs:31-35`,
+There is one durability: native (`durability/mod.rs:25-38`). The coordinator
+confirms a batch when its own write completes; the bytes are then in the
+owner's page cache. The owner learns of the batch later, at adoption. One
+background syncer thread per owner WAL syncs the appended bytes
+(`tcp/control.rs:511`, `durability/frontier.rs:987-992`). An explicit flush is a
+separate barrier: it waits until the durable cut covers every version
+allocated before it (`remote_db/durable_cut.rs:26-28`,
 `remote_db/write_core/control.rs:229`).
 
 ## 4. Read path
@@ -187,10 +192,12 @@ dropped ends are recorded in `durable-cut.v1` (format 3), so a discarded batch
 never returns (`remote_db/durable_cut.rs:55-70`). When a retained epoch ends
 below its recorded end, every newer epoch is rejected.
 
-**What this means for confirmed writes.** A write does not wait for earlier
-writes to be confirmed (section 2). So a write can be confirmed while an earlier
-one is not yet in any owner log. If that earlier batch is then lost, recovery
-stops there and drops the confirmed batch too. An owner power loss can also
+**What this means for confirmed writes.** A put does not wait for earlier
+batches with no key in common (section 2). So such a write can be confirmed
+while an earlier one is not yet in any owner log. If that earlier batch is then
+lost, recovery stops there and drops the confirmed batch too.
+<!-- changes with #525: same-key order -->
+An owner power loss can also
 lose batches above the owner's synced end. After a crash, the database holds a
 consistent prefix, not every confirmed write. A flush that returned before the
 crash is covered: its batches are durable on their owners.
