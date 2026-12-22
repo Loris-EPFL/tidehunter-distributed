@@ -251,7 +251,6 @@ fn adopt_with_lease_next_at_the_cap_is_refused_before_applying_the_adoption() {
                 through: leased.extent.start,
                 close: true,
                 lease_next: true,
-                witness: None,
             },
             4096,
             &completed,
@@ -277,7 +276,6 @@ fn adopt_with_lease_next_at_the_cap_is_refused_before_applying_the_adoption() {
             through: leased.extent.start,
             close: false,
             lease_next: false,
-            witness: None,
         },
     ) else {
         panic!("expected adoption");
@@ -295,7 +293,6 @@ fn adopt_with_lease_next_at_the_cap_is_refused_before_applying_the_adoption() {
             through: leased.extent.start,
             close: true,
             lease_next: false,
-            witness: None,
         },
     ) else {
         panic!("expected adoption");

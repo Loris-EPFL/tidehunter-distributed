@@ -924,16 +924,13 @@ enum Request {
     ShutdownLiveTarget { epoch: u64 },
     /// Tag 17.
     LeaseLiveExtent { epoch: u64 },
-    /// Tag 18. `witness` is the coordinator's committed-prefix witness of the
-    /// extent: the owner adopts and publishes nothing beyond `committed_end`
-    /// and verifies the receipt count and digest when `through` reaches it.
+    /// Tag 18.
     AdoptLiveExtent {
         epoch: u64,
         token: [u8; 16],
         through: u64,
         close: bool,
         lease_next: bool,
-        witness: Option<super::nvmeof::live_storage::LiveCommitWitness>,
     },
     /// Tag 19.
     OpenLiveExports { authority_epoch: u64 },

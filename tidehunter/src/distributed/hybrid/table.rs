@@ -47,14 +47,13 @@
 
 use super::config::HybridIndexConfig;
 use super::loader::{
-    AllocationView, BLOB_TAG_LEN, CutLatch, CutSources, HybridLoader, next_stored_target,
+    AllocationView, BLOB_TAG_LEN, CutFront, CutLatch, CutSources, HybridLoader, next_stored_target,
     validate_blob_tag,
 };
 use super::location::LocationTable;
 use super::position::VersionPosition;
 use super::region::{
-    HybridRegionStore, MAX_REGION_STREAMS, OlderStream, StreamFront, max_flushed_at,
-    max_region_cells,
+    HybridRegionStore, MAX_REGION_STREAMS, OlderStream, StreamFront, max_region_cells,
 };
 use super::snapshot::{self, StoredSnapshot};
 use crate::background_health::{BackgroundHealth, BackgroundThread};
@@ -90,7 +89,7 @@ use std::collections::{BTreeMap, HashSet};
 use std::ops::Deref;
 use std::path::Path;
 #[cfg(test)]
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, AtomicUsize};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock, mpsc};
 use std::thread;
@@ -184,6 +183,9 @@ pub(crate) struct TableInner {
     /// The cut of the region loaded at open ([`IndexCut::NONE`] without one).
     /// Fixed at open: recovery replays from it, never from a later store.
     opened_cut: BatchVersion,
+    /// The exclusive published floor stored with the region. Replay adds value
+    /// bytes only for batches at or above it; `NONE` without a region.
+    opened_published_floor: BatchVersion,
     /// Whether the open found a stored control region (native: a snapshot to
     /// load), and how long reading and validating it took. Recovery
     /// diagnostics only (`RecoveryStats::checkpoint_loaded/_load_ns`).
@@ -228,6 +230,15 @@ pub(crate) struct TableInner {
     /// flush frontier below the stored head (S5c2). Diagnostic; a relaxed
     /// counter is enough, nothing orders against it.
     latch_deferrals: AtomicU64,
+    /// Monotone `DropCells` floor: one above the highest dropped version, a
+    /// whole `BatchVersion` published through the cut cell. Raised before the
+    /// first cell clear and read after all cells are captured, so a stored
+    /// region cannot omit a clear that the durable cut does not cover.
+    ///
+    /// Recovery replay does not raise this floor: the owner fence seals and
+    /// syncs replayed DropCells bytes before the coordinator replays them, so
+    /// a replayed clear is already device-durable and cannot be lost.
+    drop_cells_floor: CutFront,
     /// Older-generation rows written without a known durable end (carried, not
     /// advanced). The coordinator seeds a position for every retained
     /// generation, so a non-zero value is a broken invariant that stays
@@ -261,6 +272,13 @@ pub(crate) struct TableInner {
     /// this staged member index (0-based), before `Transaction::commit`.
     #[cfg(test)]
     fail_insert_member: AtomicU64,
+    /// Test-only: panic `insert_published` after staging the group containing
+    /// this staged member index (0-based), before `Transaction::commit`.
+    #[cfg(test)]
+    panic_insert_member: AtomicU64,
+    /// Test-only: number of shard-group tasks executed through `commit_pool`.
+    #[cfg(test)]
+    commit_pool_tasks: AtomicUsize,
 }
 
 /// RAII decrement of [`TableInner::native_commits_in_flight`].
@@ -440,10 +458,16 @@ impl HybridTable {
             .map_or(<BatchVersion as IndexCut>::NONE, |region| {
                 region.last_position()
             });
+        let opened_published_floor = region
+            .as_ref()
+            .map_or(<BatchVersion as IndexCut>::NONE, |region| {
+                region.published_floor
+            });
         let stored_cell_bytes = region
             .as_ref()
             .map(|region| region.cell_bytes.clone())
             .unwrap_or_default();
+        let stored_byte_counter = region.as_ref().map_or(0, |region| region.byte_counter);
         let allocation = Arc::new(AllocationView::new(partitions.len()));
         for (stream, partition) in partitions.iter().enumerate() {
             let stream = u32::try_from(stream)
@@ -461,6 +485,7 @@ impl HybridTable {
             locations,
             opened_fronts,
             opened_cut,
+            opened_published_floor,
             region_loaded: region.is_some(),
             region_load_ns,
             pass: Mutex::new(()),
@@ -475,6 +500,7 @@ impl HybridTable {
             health,
             streams: OnceLock::new(),
             latch_deferrals: AtomicU64::new(0),
+            drop_cells_floor: CutFront::new(<BatchVersion as IndexCut>::NONE),
             older_rows_without_end: AtomicU64::new(0),
             pending_promotion_threads: (0..config.num_pending_promotion_threads.max(1))
                 .map(|_| OnceLock::new())
@@ -491,8 +517,12 @@ impl HybridTable {
             insert_member_pause: Mutex::new(None),
             #[cfg(test)]
             fail_insert_member: AtomicU64::new(u64::MAX),
+            #[cfg(test)]
+            panic_insert_member: AtomicU64::new(u64::MAX),
+            #[cfg(test)]
+            commit_pool_tasks: AtomicUsize::new(0),
         });
-        inner.seed_cell_bytes(&stored_cell_bytes);
+        inner.seed_cell_bytes(&stored_cell_bytes, stored_byte_counter);
         // The threads hold only a `Weak`; dropping the handles detaches them and
         // they exit when the last table handle drops, as in native `Db`.
         drop(IndexFlusher::start_threads(
@@ -576,6 +606,7 @@ impl HybridTable {
                 forced: false,
                 promotion_cut,
                 replay_from: snapshot::stored_serving_replay_from(self),
+                deferred_sync: None,
             });
         }
         snapshot::rebuild_control_region(self, true, Some(promotion_cut), older)
@@ -615,14 +646,14 @@ impl TableInner {
     /// A reopened cell starts with `flushed_at = 0`, which the cadence reads as
     /// "as old as the counter": with the counter also starting at 0 every dirty
     /// cell would be force-flushed on the first pass (a storm, not one stale
-    /// flush). The stored per-cell positions are what the previous run last
-    /// wrote; the counter restarts at their maximum so no cell looks older than
-    /// the counter it is compared with. A missing entry leaves the cell at 0,
-    /// which the cadence treats as stale: the documented one-time flush.
-    fn seed_cell_bytes(&self, stored: &BTreeMap<(u8, CellId), u64>) {
-        let seed = max_flushed_at(stored);
-        if seed != 0 {
-            self.cuts.add_bytes(seed);
+    /// flush). The saved byte counter restores the counter position and the
+    /// saved per-cell positions restore each cell; a missing entry leaves the
+    /// cell at 0, which the cadence treats as stale (the documented one-time
+    /// flush). Replay then adds the value bytes of batches at or above the
+    /// saved published floor.
+    fn seed_cell_bytes(&self, stored: &BTreeMap<(u8, CellId), u64>, byte_counter: u64) {
+        if byte_counter != 0 {
+            self.cuts.add_bytes(byte_counter);
         }
         for ((ks, cell), bytes) in stored {
             let context = self.contexts.ks_context(KeySpace(*ks));
@@ -680,14 +711,14 @@ impl TableInner {
     }
 
     #[cfg(test)]
-    fn after_staged_group(&self, group: usize, range: (usize, usize)) -> Result<(), LocalDbError> {
-        let fail_at = self.fail_insert_member.load(Ordering::Relaxed);
-        if fail_at >= range.0 as u64 && fail_at < range.1 as u64 {
-            self.fail_insert_member.store(u64::MAX, Ordering::Relaxed);
-            return Err(LocalDbError::new("injected insert member failure"));
-        }
-        self.run_insert_member_pause(group);
-        Ok(())
+    pub(crate) fn panic_insert_at_member(&self, member: usize) {
+        self.panic_insert_member
+            .store(member as u64, Ordering::Relaxed);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn commit_pool_task_count(&self) -> usize {
+        self.commit_pool_tasks.load(Ordering::Relaxed)
     }
 
     #[cfg(test)]
@@ -940,6 +971,10 @@ impl TableInner {
     /// Drains this promotion shard's hybrid queue and promotes every
     /// `(keyspace, mutex)` whose flag is still set. The queue lock is released
     /// before any row lock is taken.
+    ///
+    /// A promotion error is fatal: the worker calls `BackgroundHealth::record_error`,
+    /// so `check_background_health` refuses every later mutation and snapshot. The
+    /// database has stopped and a requeue is not needed.
     fn promote_dirty_queue(&self, shard_idx: usize, num_shards: usize) -> Result<(), LocalDbError> {
         self.table.fp.fp_promote_dirty_pending();
         debug_assert_eq!(num_shards, self.pending_queues.len());
@@ -987,6 +1022,11 @@ impl TableInner {
     /// stored blobs, so recovery replay applies none (`replay::replay_into`).
     pub(crate) fn opened_cut(&self) -> BatchVersion {
         self.opened_cut
+    }
+
+    /// The exclusive published floor stored with the opened region.
+    pub(crate) fn opened_published_floor(&self) -> BatchVersion {
+        self.opened_published_floor
     }
 
     /// A stored control region was loaded at open.
@@ -1549,7 +1589,7 @@ impl TableInner {
             touched.push((keyspace, mutex));
             start = end;
         }
-        let apply_range = |(start, end): (usize, usize)| {
+        let apply_range = |(start, end): (usize, usize)| -> Result<(), LocalDbError> {
             let keyspace = staged[start].keyspace;
             let mutex = staged[start].mutex;
             let ops: SmallVec<[(CellId, &PendingBatchOp, VersionPosition); 16]> = staged
@@ -1560,24 +1600,60 @@ impl TableInner {
             let context = self.contexts.ks_context(keyspace);
             self.table
                 .apply_pending_batch(context, mutex, &ops, &transaction);
+            #[cfg(test)]
+            {
+                let fail_at = self.fail_insert_member.load(Ordering::Relaxed);
+                if fail_at >= start as u64 && fail_at < end as u64 {
+                    self.fail_insert_member.store(u64::MAX, Ordering::Relaxed);
+                    return Err(LocalDbError::new("injected insert member failure"));
+                }
+                let panic_at = self.panic_insert_member.load(Ordering::Relaxed);
+                if panic_at >= start as u64 && panic_at < end as u64 {
+                    self.panic_insert_member.store(u64::MAX, Ordering::Relaxed);
+                    panic!("injected insert member panic");
+                }
+            }
+            Ok(())
         };
         if let Some(pool) = &self.commit_pool {
             use rayon::prelude::*;
+            #[cfg(test)]
+            let failed = AtomicBool::new(false);
             pool.install(|| {
                 ranges
                     .par_iter()
+                    .enumerate()
                     .with_min_len(1)
-                    .for_each(|&range| apply_range(range));
+                    .for_each(|(group, &range)| {
+                        #[cfg(test)]
+                        {
+                            let _: usize = self.commit_pool_tasks.fetch_add(1, Ordering::Relaxed);
+                            if apply_range(range).is_err() {
+                                failed.store(true, Ordering::Relaxed);
+                            } else {
+                                self.run_insert_member_pause(group);
+                            }
+                        }
+                        #[cfg(not(test))]
+                        {
+                            let _ = group;
+                            let _ = apply_range(range);
+                        }
+                    });
             });
+            #[cfg(test)]
+            if failed.load(Ordering::Relaxed) {
+                return Err(LocalDbError::new("injected insert member failure"));
+            }
         } else {
             #[cfg(not(test))]
             for &range in &ranges {
-                apply_range(range);
+                apply_range(range)?;
             }
             #[cfg(test)]
             for (group, &range) in ranges.iter().enumerate() {
-                apply_range(range);
-                self.after_staged_group(group, range)?;
+                apply_range(range)?;
+                self.run_insert_member_pause(group);
             }
         }
         transaction.commit();
@@ -1648,12 +1724,33 @@ impl TableInner {
         ks: KeySpace,
         from: CellId,
         to: CellId,
-        _version: BatchVersion,
+        version: BatchVersion,
     ) -> Result<(), LocalDbError> {
         self.check_background_health()?;
+        // Publish the whole floor version before the first cell clear. A
+        // snapshot captures every cell under the same row locks and reads the
+        // floor after the capture, so a clear it sees always has its floor in
+        // view; the cut cell publishes epoch and sequence as one value.
+        self.drop_cells_floor.advance(BatchVersion {
+            epoch: version.epoch,
+            sequence: version.sequence.saturating_add(1),
+        });
         let context = self.contexts.ks_context(ks);
         self.table.drop_cells_in_range_hybrid(context, &from, &to);
         Ok(())
+    }
+
+    /// The exclusive version through which a stored region must be durable
+    /// after any `DropCells` clear already applied to the index. Recovery
+    /// replay does not raise it: the owner fence and seal sync replayed
+    /// DropCells bytes before the coordinator reads them.
+    pub(crate) fn drop_cells_floor(&self) -> BatchVersion {
+        self.drop_cells_floor.get()
+    }
+
+    /// The coordinator's durable cut, fed by the persisted durable-cut record.
+    pub(crate) fn durable_cut(&self) -> BatchVersion {
+        self.cuts.durable()
     }
 
     /// Native `Db::check_background_health`: once a flusher (or any worker the

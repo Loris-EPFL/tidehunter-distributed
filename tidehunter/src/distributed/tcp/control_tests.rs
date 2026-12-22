@@ -852,7 +852,6 @@ pub(super) mod live_fencing {
                     through: extent.start,
                     close: true,
                     lease_next: false,
-                    witness: None,
                 },
             );
         }
@@ -1185,7 +1184,6 @@ pub(super) mod live_fencing {
                 through: leased.extent.start + frame.len() as u64,
                 close: true,
                 lease_next: false,
-                witness: None,
             },
         );
         let receipt = log.receipt_page(0, 1).unwrap()[0];
@@ -1261,7 +1259,6 @@ pub(super) mod live_fencing {
                             through: current.extent.start,
                             close: true,
                             lease_next: true,
-                            witness: None,
                         },
                     ) else {
                         panic!("expected next lease")
@@ -1444,7 +1441,6 @@ pub(super) mod live_fencing {
                             through,
                             close: false,
                             lease_next: false,
-                            witness: None,
                         },
                     );
                     adopted.send(response).expect("test receiver dropped");
@@ -1793,7 +1789,6 @@ pub(super) mod live_fencing {
                 through: offset + frame.len() as u64,
                 close: false,
                 lease_next: false,
-                witness: None,
             },
         ) else {
             panic!("expected adoption")
@@ -1880,7 +1875,6 @@ pub(super) mod live_fencing {
                     through: leased.extent.start + frame.len() as u64,
                     close: true,
                     lease_next: sequence + 1 < extents,
-                    witness: None,
                 },
             ) else {
                 panic!("expected adopted history")
@@ -2163,7 +2157,6 @@ pub(super) mod live_fencing {
                     through: end,
                     close: true,
                     lease_next: extent_index == 0,
-                    witness: None,
                 },
             ) else {
                 panic!("expected adopted history")
@@ -2383,7 +2376,6 @@ pub(super) mod live_fencing {
                     through: leased.extent.start + 2 * 4096,
                     close: true,
                     lease_next: false,
-                    witness: None,
                 },
                 4096,
                 &completed,
@@ -2490,7 +2482,6 @@ pub(super) mod live_fencing {
                 through: leased.extent.start + frame.len() as u64,
                 close: false,
                 lease_next: false,
-                witness: None,
             };
             assert!(is_stream_request(&request));
             let encoded = wire_codec(HARD_FRAME_LIMIT).serialize(&request).unwrap();
@@ -2525,7 +2516,6 @@ pub(super) mod live_fencing {
                 through: frame.len() as u64,
                 close: true,
                 lease_next: true,
-                witness: None,
             };
             assert!(command(&node, 3, request, 4096, &completed).is_ok());
             let Response::LiveAdopted(closed) = receive(&completions, 3).response.unwrap() else {
@@ -2577,7 +2567,6 @@ pub(super) mod live_fencing {
                     through: (sequence + 1) * 4096,
                     close: false,
                     lease_next: false,
-                    witness: None,
                 },
             ) else {
                 panic!("expected native adoption")
@@ -2600,7 +2589,6 @@ pub(super) mod live_fencing {
                 through: 3 * 4096,
                 close: true,
                 lease_next: false,
-                witness: None,
             },
         ) else {
             panic!("expected native close")
@@ -2692,7 +2680,6 @@ pub(super) mod live_fencing {
                         through: frame.len() as u64,
                         close: false,
                         lease_next: false,
-                        witness: None,
                     },
                     4096,
                     &completed
@@ -2744,7 +2731,6 @@ pub(super) mod live_fencing {
                         through: frame.len() as u64,
                         close: false,
                         lease_next: false,
-                        witness: None,
                     },
                     4096,
                     &completed
@@ -2931,7 +2917,6 @@ pub(super) mod live_fencing {
                 through: first.extent.start + 4096,
                 close: true,
                 lease_next: true,
-                witness: None,
             },
         ) else {
             panic!("expected current writer's next extent")
@@ -2963,7 +2948,6 @@ pub(super) mod live_fencing {
                 through: next.extent.start + 4096,
                 close: false,
                 lease_next: false,
-                witness: None,
             },
         ) else {
             panic!("current writer must remain valid")

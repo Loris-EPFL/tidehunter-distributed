@@ -86,6 +86,154 @@ fn value(db: &mut RemoteDatabase, key: u32) -> Option<u8> {
         .map(|value| value[0])
 }
 
+/// An unsynced DropCells clear must not reach a stored region. The owner
+/// persist fails while the snapshot tries to sync the drop floor; the owner
+/// then loses the drop bytes. On the defective path the snapshot stores the
+/// cleared cells before the sync and the reopen loses a key whose batch is
+/// still in the surviving prefix.
+#[test]
+fn an_unsynced_drop_cells_clear_never_reaches_the_stored_region() {
+    let mut fixture = wide_fixture(1, quiet());
+    let db = fixture.open();
+    let epoch = db.epoch();
+    let baseline = db
+        .write_batch(fixture.operation(0, 1), vec![put(10, 1)])
+        .unwrap();
+    db.core
+        .await_copies_durable(baseline)
+        .expect("sync the baseline batch");
+    let log = fixture.nodes[0].log_for_test(epoch);
+    let durable_end = log.durable_progress().synced_end;
+    let ks = fixture.shape.iter_ks().next().expect("one keyspace");
+    let cell = ks.cell_id(&10u32.to_be_bytes());
+    let dropped = db
+        .core
+        .write_drop_cells(
+            fixture.operation(0, 2),
+            Mutation::DropCells {
+                keyspace: ks.id(),
+                first_cell: cell.clone(),
+                last_cell: cell,
+            },
+        )
+        .unwrap();
+    let drop_end = {
+        let address = db
+            .core
+            .durable_receipt(dropped.sequence)
+            .expect("the drop has a receipt")
+            .appended()
+            .address();
+        address.offset + u64::from(address.len)
+    };
+    assert!(
+        drop_end > durable_end,
+        "premise: the drop frame is above the synced end"
+    );
+    log.fail_next_persist();
+    // The pass must defer and sync through the drop floor. The injected owner
+    // failure turns that sync into an error and leaves the previous region
+    // untouched; the defective path stores the cleared cells here.
+    let _ = db.core.snapshot_table();
+    drop(log);
+    super::tests::fail_stop_without_checkpoint(db);
+    fixture.stop_owners();
+    lose_wal_bytes_above(&fixture, 0, epoch, durable_end);
+    fixture.restart_owners().unwrap();
+    let mut db = fixture.open();
+    assert_eq!(
+        value(&mut db, 10),
+        Some(1),
+        "a lost unsynced drop must not remove a surviving key"
+    );
+    db.shutdown().unwrap();
+}
+
+/// A slow owner during a DropCells snapshot pass defers the pass without
+/// stopping the database; the next pass stores once the owner sync completes.
+#[test]
+fn a_slow_owner_defers_the_drop_snapshot_without_failing_the_database() {
+    let fixture = Fixture::new_with_root(
+        tempdir::TempDir::new("durable-cut-slow-drop-snapshot").unwrap(),
+        1,
+        128,
+        KeyShape::new_single(4, 1, KeyType::uniform(1)),
+        2,
+        |config| {
+            config.durable_cut = quiet();
+            config.storage.fragment_bytes = 64 * 1024;
+            config.storage.wal_file_bytes = 1024 * 1024;
+        },
+        |_| {},
+    );
+    let db = fixture.open();
+    let epoch = db.epoch();
+    let baseline = db
+        .write_batch(fixture.operation(0, 1), vec![put(10, 1)])
+        .unwrap();
+    db.core
+        .await_copies_durable(baseline)
+        .expect("sync the baseline batch");
+    db.core.flush_index().expect("store the initial region");
+    let ks = fixture.shape.iter_ks().next().expect("one keyspace");
+    let cell = ks.cell_id(&10u32.to_be_bytes());
+    let dropped = db
+        .core
+        .write_drop_cells(
+            fixture.operation(0, 2),
+            Mutation::DropCells {
+                keyspace: ks.id(),
+                first_cell: cell.clone(),
+                last_cell: cell,
+            },
+        )
+        .unwrap();
+    let drop_end = {
+        let address = db
+            .core
+            .durable_receipt(dropped.sequence)
+            .expect("the drop has a receipt")
+            .appended()
+            .address();
+        address.offset + u64::from(address.len)
+    };
+    let log = fixture.nodes[0].log_for_test(epoch);
+    let (entered, resume) = log.pause_persist_covering(drop_end);
+    let deferred = db
+        .core
+        .snapshot_table()
+        .expect("a slow owner defers the pass instead of failing");
+    assert!(
+        !deferred.stored,
+        "a timed-out owner sync must not store the pass: {deferred:?}"
+    );
+    assert_eq!(
+        deferred.deferred_sync,
+        Some(BatchVersion {
+            epoch: dropped.epoch,
+            sequence: dropped.sequence.saturating_add(1),
+        }),
+        "the deferred pass reports the drop floor"
+    );
+    assert!(
+        entered.try_recv().is_ok(),
+        "the pass nudged the owner sync into its pause"
+    );
+    db.core
+        .ensure_healthy()
+        .expect("the deferred pass leaves the database healthy");
+    resume.send(()).expect("release the owner persist");
+    let stored = db
+        .core
+        .snapshot_table()
+        .expect("the next pass stores after the owner sync");
+    assert!(
+        stored.stored,
+        "the next pass stores once the floor is durable"
+    );
+    db.shutdown().unwrap();
+}
+
 /// Shutdown without the checkpoint: the tail stays in the owner WALs.
 fn crash(db: RemoteDatabase) {
     db.core.test_hooks.lock().skip_shutdown_checkpoint = true;
@@ -390,6 +538,70 @@ fn truncation_survives_every_later_crash() {
             db.shutdown().unwrap();
         }
     }
+}
+
+/// The saved byte counter plus replay at or above the saved published floor
+/// must restore the live counter across four reopens. In this quiet fixture no
+/// batch publishes between the floor and counter reads, so the overcount bound
+/// (the admitted in-flight ring) is zero and every reopen must match exactly.
+/// Removing the replay byte addition leaves the counter below the pre-close
+/// value and fails the lower bound.
+#[test]
+fn reopened_byte_counter_restores_the_quiet_counter_across_four_reopens() {
+    const PHASE_VALUE: usize = 512;
+    let fixture = Fixture::new_with_root(
+        tempdir::TempDir::new("durable-cut-byte-pair").unwrap(),
+        1,
+        128,
+        KeyShape::new_single(4, 1, KeyType::uniform(1)),
+        2,
+        |config| {
+            config.durable_cut = quiet();
+            config.index.snapshot_unload_threshold = 0;
+            config.index.snapshot_written_bytes = u64::MAX;
+            config.index.unload_jitter_pct = 0;
+        },
+        |_| {},
+    );
+    let put_value = |key: u32, value: u8| Mutation::Put {
+        keyspace: KeySpace(0),
+        key: key.to_be_bytes().to_vec().into(),
+        value: vec![value; PHASE_VALUE].into(),
+    };
+    let mut db = fixture.open();
+    let mut observed = Vec::new();
+    for phase in 0..4u32 {
+        let first = db
+            .write_batch(
+                fixture.operation(0, u64::from(phase) * 2 + 1),
+                vec![put_value(phase * 2 + 1, (phase + 1) as u8)],
+            )
+            .unwrap();
+        db.core
+            .await_copies_durable(first)
+            .expect("sync the first batch");
+        db.core.flush_index().expect("store the region pair");
+        db.write_batch(
+            fixture.operation(0, u64::from(phase) * 2 + 2),
+            vec![put_value(phase * 2 + 2, (phase + 11) as u8)],
+        )
+        .unwrap();
+        let before_close = db.core.table.index_value_bytes();
+        crash(db);
+        db = fixture.open();
+        let after = db.core.table.index_value_bytes();
+        observed.push((phase, before_close, after));
+        assert!(
+            after >= before_close,
+            "reopen {phase}: replay must restore the saved counter: before={before_close}, after={after}, all={observed:?}"
+        );
+        assert_eq!(
+            after - before_close,
+            0,
+            "reopen {phase}: quiet overcount bound is zero: before={before_close}, after={after}, all={observed:?}"
+        );
+    }
+    db.shutdown().unwrap();
 }
 
 #[test]

@@ -217,7 +217,9 @@ fn source_at<P: OwnerPages, K: FnMut(BatchVersion) -> bool>(
 ) -> Result<HybridReplaySource<P, K>, ReplaySourceError> {
     let live = live_of(fronts);
     let locations = locations_for(fronts, &live);
-    HybridReplaySource::new(pages, keep, fronts, &live, region_cut, 8, 64, &locations)
+    HybridReplaySource::new(
+        pages, keep, fronts, &live, region_cut, region_cut, 8, 64, &locations,
+    )
 }
 
 /// Acknowledges everything below `exclusive` in epoch 1, like a plan whose open
@@ -421,6 +423,7 @@ fn a_front_for_a_dead_generation_is_skipped() {
         &fronts,
         &[(0, 2)],
         NO_CUT,
+        NO_CUT,
         8,
         64,
         &locations,
@@ -444,6 +447,7 @@ fn a_live_generation_without_a_front_is_refused() {
         |_| true,
         &fronts,
         &[(0, 1), (0, 2)],
+        NO_CUT,
         NO_CUT,
         8,
         64,
@@ -632,6 +636,7 @@ fn invalid_pages_are_rejected() {
         |_| true,
         &fronts,
         &[(0, 1)],
+        NO_CUT,
         NO_CUT,
         1,
         64,
@@ -911,6 +916,57 @@ fn a_relocated_copy_never_overrides_a_newer_user_write() {
     // The copy's version is a processed no-op: the cut moves past it instead of
     // stalling at the last published batch.
     assert_eq!(outcome.applied, Some(version(5)));
+}
+
+#[test]
+fn replay_counts_relocated_copies_and_excludes_range_clears() {
+    let ordinary = batch(1, &[(KEY, b"ordinary")]);
+    let copy = relocated_batch(2, &[(KEY, b"old")]);
+    let shape = shape();
+    let keyspace = shape.iter_ks().next().expect("one keyspace").id();
+    let clear = CompleteBatch::new(
+        &shape,
+        BatchId {
+            database: [7; 16],
+            operation: [3; 16],
+        },
+        version(3),
+        vec![Mutation::DropCells {
+            keyspace,
+            first_cell: CellId::Integer(0),
+            last_cell: CellId::Integer(0),
+        }],
+        limits(),
+    )
+    .expect("range clear")
+    .into_canonical_owned();
+    let expected = u64::from(address(0, 0, &ordinary).len) + u64::from(address(0, 128, &copy).len);
+    let pages = ScriptedPages::new().page(
+        0,
+        1,
+        0,
+        vec![(ordinary, 0), (copy, 128), (clear, 256)],
+        None,
+    );
+    let fronts = [front(0, 1, 0)];
+    let locations = locations_for(&fronts, &[(0, 1)]);
+    let source = HybridReplaySource::new(
+        pages,
+        |_| true,
+        &fronts,
+        &[(0, 1)],
+        NO_CUT,
+        NO_CUT,
+        8,
+        64,
+        &locations,
+    )
+    .expect("source");
+    let (_, outcome) = drain(source);
+    assert_eq!(
+        outcome.tail_value_bytes, expected,
+        "the counter counts the point batch and the relocated copy, not the range clear"
+    );
 }
 
 #[test]

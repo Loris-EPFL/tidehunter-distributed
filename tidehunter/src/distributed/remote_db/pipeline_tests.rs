@@ -126,7 +126,7 @@ pub(super) fn coordinator_config(
         resume_transient_writes: true,
         live_nvme: live_config(),
         durable_cut: Default::default(),
-        recovery: Default::default(),
+        recovery: None,
         visibility: Default::default(),
         frame_packing: Default::default(),
         index: Default::default(),

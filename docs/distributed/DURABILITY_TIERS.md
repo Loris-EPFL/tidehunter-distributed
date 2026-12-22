@@ -74,8 +74,7 @@ below its fill point identically. A later rewrite can therefore change only
 bytes no acknowledged frame owns. Recovery parses exact frame lengths from the
 durable root and stops at the first shape-invalid or CRC-invalid frame; zero
 bytes are not a frame, so the unwritten tail of the last page terminates the
-scan. The `committed_witness` recovery contract bounds that scan at an exact
-frame end, not at a block boundary. Counters `leased_page_bytes` and
+scan. Counters `leased_page_bytes` and
 `leased_pages` report bytes submitted in page writes (not the owner
 block-device delta) and the page-write count next to `leased_bytes` (exact
 file bytes).
@@ -126,17 +125,23 @@ Mechanism.
 
 ## Owner-stream recovery contract
 
-Config: `RemoteDatabaseConfig::recovery` (`RecoveryContract`, serde `snake_case`). The key is absent from a document that does not name it, and absent means `native`. An unknown value fails at parse. The contract is fixed for the lifetime of a database: it is read at open, before the first replay, and every client of that open keeps it.
+Main-line recovery is native Tidehunter's rule (paper §3.1). Recovery replays
+the owner stream from the replay-from position and keeps the contiguous
+CRC-valid prefix: every whole, checked frame up to the first missing or invalid
+one. A frame that reached the owner WAL is recovered even if its writer crashed
+or got an error before the acknowledgement. A hole ends the scan; nothing above
+a hole is replayed. This is the contract of the native WAL scan
+(`tidehunter/src/wal`) and its replay driver (`tidehunter/src/wal_replay.rs`).
 
-`native` (default). This is native Tidehunter's rule (paper §3.1). Recovery replays the owner stream from the replay-from position and keeps the contiguous CRC-valid prefix: every whole, checked frame up to the first missing or invalid one. A frame that reached the owner WAL is recovered even if its writer crashed or got an error before the acknowledgement. An uncertain leased write whose reply was lost is therefore recovered instead of dropped. A hole ends the scan; nothing above a hole is replayed. This is the contract of the native WAL scan (`tidehunter/src/wal`) and its replay driver (`tidehunter/src/wal_replay.rs`), and it is what the append, leased and model-check suites assert.
+The `committed_witness` recovery contract, its coordinator `recovery` key, its
+commit ledgers and its wire `AdoptLiveExtent` witness field were removed from
+the main line (the design record is on `feat/nvmeof-extras`). A config document
+that still names `recovery` fails at parse with a removal message; an authority
+directory that holds a `commit-<partition>.log` ledger fails open, and native
+recovery does not read or remove that ledger. No on-disk frame format changes.
+The durable cut above applies to every tracked owner stream.
 
-Why an acknowledged frame is never above a hole. The write path releases (acknowledges) receipts only in frame order, and the owner appends frames in the order it submitted them. So when a frame is released, every earlier frame of the stream is already released, and a released frame's own bytes were written before its receipt. No released frame can sit above a missing or invalid predecessor: the scan keeps it, and it can only drop frames that were never released because an earlier one never completed. The default therefore needs no ledger: the release gate is exactly the tier's acknowledgement condition (appended for `native`, synced for `synchronous`), the same gate as before the witness existed.
-
-`committed_witness` (opt-in). The stricter contract of design I8/I9. A frame is released only after a commit record covering it is on the device, so an acknowledgement also proves the record. Recovery stops at the epoch's highest record instead of at the owner's scan end. A frame whose bytes are CRC-valid on the owner but that no record covers is never replayed: a write whose reply was lost is dropped on reopen. Costs: one ledger append for each release group (`commit-<partition>.log`), one group-committed `fdatasync` before the acknowledgement at the `synchronous` tier, and a committer thread for each owner stream. A contiguous epoch (window 1 at the `synchronous` tier) and a lost ledger both fall back to the native contiguous prefix, because a bound that was not synced must never exclude an acknowledged frame.
-
-The wire protocol is unchanged (38): the witness is declared in the existing `AdoptLiveExtent` request and its absence means the plain adoption. No on-disk format changes. The durable cut above is orthogonal and applies under both contracts.
-
-### Crash-point table, default (`native`)
+### Crash-point table
 
 `Recovered` means the frame is in the contiguous prefix of its owner stream at open. A write is *acknowledged* only after its release, so an unacknowledged frame may or may not be recovered, as in native Tidehunter.
 
@@ -146,10 +151,10 @@ The wire protocol is unchanged (38): the witness is declared in the existing `Ad
 | Frame completion reported, receipt not yet released (no ack) | whole frame | Recovered |
 | Frame released (acknowledged), before any checkpoint | whole frame | Recovered |
 | Owner reported `EIO` on a submission whose bytes did land | whole frame | Recovered; the write is uncertain, not lost |
-| Coordinator crash before it released anything of the epoch | possibly valid frames | Recovered (no witness record can exclude them) |
+| Coordinator crash before it released anything of the epoch | possibly valid frames | Recovered |
 | Hole: a frame is missing or corrupt, later frames are valid | hole plus a valid suffix | Prefix up to the hole recovered; the suffix above it dropped |
 | Owner power loss above its synced frontier | suffix may be absent or torn | Scan ends at the first missing frame; acknowledged batches above it can be lost (the `native` acknowledgement contract) |
-| Owner process restart (new incarnation) | page-cache tail survived | Same contiguous-prefix scan; no cut applies |
+| Owner process restart (new incarnation) | page-cache tail survived | Same contiguous-prefix scan |
 | `fsync` error at the `synchronous` tier | sticky failure, stream poisoned | Reopen recovers the contiguous prefix that the device kept |
 | Crash exactly while the scan rewrites an accepted frame | rewrite is idempotent (same bytes, same offset) | Next open accepts the same prefix |
 | Recovery reads a frame whose successor is missing | prefix ends there | Prefix kept; no frame above the hole is published |

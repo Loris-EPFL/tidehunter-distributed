@@ -762,8 +762,7 @@ impl PartitionLog {
         max_bytes: usize,
         require_end: u64,
     ) -> Result<ReplayPage, StorageError> {
-        self.replay_page_bounded(from, limit, max_bytes, require_end, false)
-    }
+        self.replay_page_bounded(from, limit, max_bytes, require_end, false)    }
 
     /// Replay bounded by the committed-prefix witness, starting at the largest
     /// group boundary at or below `from`.

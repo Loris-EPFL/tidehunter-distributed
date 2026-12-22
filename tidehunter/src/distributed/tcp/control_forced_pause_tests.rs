@@ -31,7 +31,6 @@ fn close_empty(
                 through: extent.start,
                 close: true,
                 lease_next: false,
-                witness: None,
             },
         ),
         Response::LiveAdopted(_)

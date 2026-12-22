@@ -242,6 +242,118 @@ fn a_cadence_pass_stores_the_cut_it_covered_and_survives_a_reopen() {
 }
 
 #[test]
+fn a_drop_cells_clear_defers_the_store_until_its_floor_is_durable() {
+    let mut fixture = Fixture::eager("hybrid-snapshot-drop-cells-floor");
+    fixture.put(4);
+    fixture.advance(5);
+    let first =
+        rebuild_control_region(&fixture.table, false, None, &[]).expect("initial cadence pass");
+    assert!(first.stored, "the initial cut must store a region");
+    assert_eq!(fixture.table.stored_cut(), version(5));
+
+    let keyspace = fixture.shape.iter_ks().next().expect("one keyspace").id();
+    let cell = fixture.cell_of(4);
+    fixture.cuts.set_published(version(8));
+    fixture.cuts.set_applied(version(8));
+    fixture.cuts.set_durable(version(6));
+    fixture
+        .table
+        .drop_cells(keyspace, cell.clone(), cell.clone(), version(7))
+        .expect("drop cells");
+    let deferred = rebuild_control_region(&fixture.table, false, None, &[])
+        .expect("the pass defers instead of failing");
+    assert!(
+        !deferred.stored,
+        "a clear above the durable cut must not store a region: {deferred:?}"
+    );
+    assert_eq!(
+        fixture.table.stored_cut(),
+        version(5),
+        "the previous region remains authoritative"
+    );
+    fixture.reopen();
+    assert!(
+        fixture.indexed(4).is_some(),
+        "the deferred clear must not remove the key from the stored region"
+    );
+
+    // Reopen dropped the in-memory clear with the old region; apply the clear
+    // again once its version is durable and prove the next store keeps it.
+    fixture.cuts.set_durable(version(8));
+    fixture
+        .table
+        .drop_cells(keyspace, cell.clone(), cell, version(7))
+        .expect("drop cells");
+    let stored = rebuild_control_region(&fixture.table, false, None, &[])
+        .expect("the durable clear must store");
+    assert!(stored.stored, "the pass stores once the floor is durable");
+    fixture.reopen();
+    assert!(
+        fixture.indexed(4).is_none(),
+        "the stored clear removes the key"
+    );
+}
+
+#[test]
+fn a_forced_store_defers_a_captured_drop_floor_and_keeps_the_old_region() {
+    let mut fixture = Fixture::eager("hybrid-snapshot-drop-cells-forced");
+    fixture.put(4);
+    fixture.advance(5);
+    let first =
+        rebuild_control_region(&fixture.table, false, None, &[]).expect("initial cadence pass");
+    assert!(first.stored, "the initial cut must store a region");
+    assert_eq!(fixture.table.stored_cut(), version(5));
+
+    let keyspace = fixture.shape.iter_ks().next().expect("one keyspace").id();
+    let cell = fixture.cell_of(4);
+    fixture.cuts.set_published(version(8));
+    fixture.cuts.set_applied(version(8));
+    fixture.cuts.set_durable(version(6));
+    fixture
+        .table
+        .drop_cells(keyspace, cell.clone(), cell.clone(), version(7))
+        .expect("drop cells");
+    let deferred = rebuild_control_region(&fixture.table, true, Some(version(6)), &[])
+        .expect("the forced pass defers instead of failing");
+    assert!(
+        !deferred.stored,
+        "a forced store must not write a clear above the durable cut: {deferred:?}"
+    );
+    assert_eq!(
+        deferred.deferred_sync,
+        Some(version(8)),
+        "the forced pass reports the sync target"
+    );
+    assert_eq!(
+        fixture.table.stored_cut(),
+        version(5),
+        "the previous region remains authoritative"
+    );
+    fixture.reopen();
+    assert!(
+        fixture.indexed(4).is_some(),
+        "the deferred forced store must leave the old key readable"
+    );
+
+    fixture.cuts.set_durable(version(8));
+    fixture
+        .table
+        .drop_cells(keyspace, cell.clone(), cell, version(7))
+        .expect("drop cells");
+    let stored = rebuild_control_region(&fixture.table, true, Some(version(6)), &[])
+        .expect("the durable clear must store");
+    assert!(
+        stored.stored,
+        "the forced pass stores once the floor is durable"
+    );
+    fixture.reopen();
+    assert!(
+        fixture.indexed(4).is_none(),
+        "the durable clear removes the key"
+    );
+}
+
+#[test]
 fn a_forced_pass_that_moves_the_cut_is_an_ordinary_store() {
     let fixture = Fixture::new("hybrid-snapshot-store");
     fixture.put(5);
