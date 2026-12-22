@@ -232,9 +232,7 @@ fn seal_with_open_and_preleased_extents_adopts_across_the_skip_marker() {
 #[test]
 fn seal_after_a_retired_syncer_adopts_a_written_unadopted_frame() {
     let (temp, config, log) = fixture();
-    let frontier = log
-        .attach_frontier(&DurabilityConfig::with_tier(DurabilityTier::Native))
-        .unwrap();
+    let frontier = log.attach_frontier(&DurabilityConfig::default()).unwrap();
     let extent = log.lease_live_extent(authority(&config)).unwrap().0;
     let (_, frame) = encoded(&config, vec![batch(&config, 0)]);
     write(&extent, extent.start, &frame);
@@ -269,9 +267,7 @@ fn seal_after_a_retired_syncer_adopts_a_written_unadopted_frame() {
 #[test]
 fn seal_fails_when_its_persist_cannot_cover_an_adopted_frame() {
     let (temp, config, log) = fixture();
-    let frontier = log
-        .attach_frontier(&DurabilityConfig::with_tier(DurabilityTier::Native))
-        .unwrap();
+    let frontier = log.attach_frontier(&DurabilityConfig::default()).unwrap();
     let extent = log.lease_live_extent(authority(&config)).unwrap().0;
     let (_, frame) = encoded(&config, vec![batch(&config, 0)]);
     write(&extent, extent.start, &frame);
@@ -325,240 +321,196 @@ fn seal_rejects_live_frames_beyond_a_torn_extent_tail() {
 #[test]
 fn owner_read_of_preleased_extent_frame_while_old_extent_closes() {
     {
-        for tier in [DurabilityTier::Native, DurabilityTier::Synchronous] {
-            let (_temp, config, log) = fixture();
-            log.attach_frontier(&DurabilityConfig::with_tier(tier))
-                .unwrap();
-            let log = Arc::new(log);
-            let first = log.lease_live_extent(authority(&config)).unwrap().0;
-            let next = log
-                .prelease_live_extent(authority(&config), first.token)
-                .unwrap()
-                .0;
-            let (_, frame) = encoded(&config, vec![batch(&config, 0)]);
-            write(&first, first.start, &frame);
-            skip(&first, first.start + frame.len() as u64);
-            let (group, frame) = encoded(&config, vec![batch(&config, 1)]);
-            write(&next, next.start, &frame);
-            let receipt = expected(&config, &group, next.start, frame.len())[0];
-            let reference = group.batches()[0]
-                .record_reference(receipt.address(), 0)
-                .unwrap();
-            let (entered, resume) = log.pause_live(LivePausePoint::CloseSuffix);
-            let closer = log.clone();
-            let auth = authority(&config);
-            let close = std::thread::spawn(move || {
-                closer.adopt_live_extent(auth, first.token, first.start + 4096, true)
-            });
-            entered.recv_timeout(Duration::from_secs(5)).unwrap();
-            assert!(log.state.lock().open_live_extent.as_ref().unwrap().closing);
-            if tier == DurabilityTier::Native {
-                let plan = log.plan_record_read(&reference).unwrap();
-                let mut bytes = vec![0; plan.member.len];
-                plan.member
-                    .file
-                    .read_exact_at(&mut bytes, plan.member.offset)
-                    .unwrap();
-                assert_eq!(
-                    CompleteBatch::decode_record(&shape(), &reference, bytes.into()).unwrap(),
-                    group.batches()[0].mutations()[0]
-                );
-                drop(plan);
-                assert!(log.resolve_live_record(&reference).is_ok());
-            } else {
-                assert!(matches!(
-                    log.plan_record_read(&reference),
-                    Err(StorageError::NeedsPersistence)
-                ));
-                assert!(log.resolve_live_record(&reference).is_ok());
-            }
-            let mut invalid = reference;
-            invalid.batch_address.len += 8;
-            assert!(matches!(
-                log.plan_record_read(&invalid),
-                Err(StorageError::Invalid(
-                    "WAL member differs from the reference"
-                ))
-            ));
-            resume.send(()).unwrap();
-            close.join().unwrap().unwrap();
-            log.adopt_live_extent(authority(&config), next.token, next.start + 4096, false)
-                .unwrap();
-            log.persist_appended().unwrap();
-            assert_eq!(
-                log.read_record(&reference).unwrap(),
-                group.batches()[0].mutations()[0]
-            );
-        }
+        let (_temp, config, log) = fixture();
+        log.attach_frontier(&DurabilityConfig::default()).unwrap();
+        let log = Arc::new(log);
+        let first = log.lease_live_extent(authority(&config)).unwrap().0;
+        let next = log
+            .prelease_live_extent(authority(&config), first.token)
+            .unwrap()
+            .0;
+        let (_, frame) = encoded(&config, vec![batch(&config, 0)]);
+        write(&first, first.start, &frame);
+        skip(&first, first.start + frame.len() as u64);
+        let (group, frame) = encoded(&config, vec![batch(&config, 1)]);
+        write(&next, next.start, &frame);
+        let receipt = expected(&config, &group, next.start, frame.len())[0];
+        let reference = group.batches()[0]
+            .record_reference(receipt.address(), 0)
+            .unwrap();
+        let (entered, resume) = log.pause_live(LivePausePoint::CloseSuffix);
+        let closer = log.clone();
+        let auth = authority(&config);
+        let close = std::thread::spawn(move || {
+            closer.adopt_live_extent(auth, first.token, first.start + 4096, true)
+        });
+        entered.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(log.state.lock().open_live_extent.as_ref().unwrap().closing);
+
+        let plan = log.plan_record_read(&reference).unwrap();
+        let mut bytes = vec![0; plan.member.len];
+        plan.member
+            .file
+            .read_exact_at(&mut bytes, plan.member.offset)
+            .unwrap();
+        assert_eq!(
+            CompleteBatch::decode_record(&shape(), &reference, bytes.into()).unwrap(),
+            group.batches()[0].mutations()[0]
+        );
+        drop(plan);
+        assert!(log.resolve_live_record(&reference).is_ok());
+
+        let mut invalid = reference;
+        invalid.batch_address.len += 8;
+        assert!(matches!(
+            log.plan_record_read(&invalid),
+            Err(StorageError::Invalid(
+                "WAL member differs from the reference"
+            ))
+        ));
+        resume.send(()).unwrap();
+        close.join().unwrap().unwrap();
+        log.adopt_live_extent(authority(&config), next.token, next.start + 4096, false)
+            .unwrap();
+        log.persist_appended().unwrap();
+        assert_eq!(
+            log.read_record(&reference).unwrap(),
+            group.batches()[0].mutations()[0]
+        );
     }
 }
 
 #[test]
 fn position_crash_cuts_with_interleaved_adoption_recover_in_both_tiers() {
-    for tier in [DurabilityTier::Native, DurabilityTier::Synchronous] {
-        // Root write, root file sync, rename, before data, after data, after root.
-        for phase in 1..=6 {
-            let (temp, config, log) = fixture();
-            let log = Arc::new(log);
-            log.attach_frontier(&DurabilityConfig::with_tier(tier))
+    // Root write, root file sync, rename, before data, after data, after root.
+    for phase in 1..=6 {
+        let (temp, config, log) = fixture();
+        let log = Arc::new(log);
+        log.attach_frontier(&DurabilityConfig::default()).unwrap();
+        let extent = log.lease_live_extent(authority(&config)).unwrap().0;
+        let (first, bytes) = encoded(&config, vec![batch(&config, 0)]);
+        write(&extent, 0, &bytes);
+        log.self_adopt_live_extent().unwrap();
+        let (second, bytes) = encoded(&config, vec![batch(&config, 1)]);
+        write(&extent, 4096, &bytes);
+
+        let (entered, release) = log.pause_live(LivePausePoint::PositionBeforeData);
+        let proof_log = log.clone();
+        let proof = std::thread::spawn(move || proof_log.persist_wal_through(4096));
+        entered.recv_timeout(Duration::from_secs(5)).unwrap();
+        // Adoption moves beyond the captured cut while the proof has no lock.
+        let adopted = log.self_adopt_live_extent();
+        log.fail_wal_root.store(phase, Ordering::Release);
+        release.send(()).unwrap();
+        adopted.unwrap();
+        assert!(proof.join().unwrap().is_err(), "phase {phase}");
+        drop(log);
+        let recovered = PartitionLog::recover_live_sealed(
+            &temp.path().join("stream"),
+            &config,
+            metrics(),
+            // This direct-file fixture has no exported writable target.
+            || Ok(()),
+        )
+        .unwrap();
+        for (n, group, offset) in [(0, first, 0), (1, second, 4096)] {
+            let receipt = expected(&config, &group, offset, 4096)[0];
+            let reference = group.batches()[0]
+                .record_reference(receipt.address(), 0)
                 .unwrap();
-            let extent = log.lease_live_extent(authority(&config)).unwrap().0;
-            let (first, bytes) = encoded(&config, vec![batch(&config, 0)]);
-            write(&extent, 0, &bytes);
-            log.self_adopt_live_extent().unwrap();
-            let (second, bytes) = encoded(&config, vec![batch(&config, 1)]);
-            write(&extent, 4096, &bytes);
-            if tier == DurabilityTier::Synchronous {
-                // The initiator's data-sync completion is independent of proof metadata.
-                OpenOptions::new()
-                    .write(true)
-                    .open(&extent.segment.path)
-                    .unwrap()
-                    .sync_data()
-                    .unwrap();
-            }
-            let (entered, release) = log.pause_live(LivePausePoint::PositionBeforeData);
-            let proof_log = log.clone();
-            let proof = std::thread::spawn(move || proof_log.persist_wal_through(4096));
-            entered.recv_timeout(Duration::from_secs(5)).unwrap();
-            // Adoption moves beyond the captured cut while the proof has no lock.
-            let adopted = log.self_adopt_live_extent();
-            log.fail_wal_root.store(phase, Ordering::Release);
-            release.send(()).unwrap();
-            adopted.unwrap();
-            assert!(proof.join().unwrap().is_err(), "phase {phase}, tier {tier}");
-            drop(log);
-            let recovered = PartitionLog::recover_live_sealed(
-                &temp.path().join("stream"),
-                &config,
-                metrics(),
-                // This direct-file fixture has no exported writable target.
-                || Ok(()),
-            )
-            .unwrap();
-            for (n, group, offset) in [(0, first, 0), (1, second, 4096)] {
-                let receipt = expected(&config, &group, offset, 4096)[0];
-                let reference = group.batches()[0]
-                    .record_reference(receipt.address(), 0)
-                    .unwrap();
-                assert_eq!(
-                    recovered.read_record(&reference).unwrap(),
-                    batch(&config, n).mutations()[0]
-                );
-            }
+            assert_eq!(
+                recovered.read_record(&reference).unwrap(),
+                batch(&config, n).mutations()[0]
+            );
         }
     }
 }
 
 #[test]
 fn position_proof_covers_completed_leased_bytes_before_owner_adoption() {
-    for tier in [DurabilityTier::Native, DurabilityTier::Synchronous] {
-        for read_kind in 0..3 {
-            let (_temp, config, log) = fixture();
-            let log = Arc::new(log);
-            log.attach_frontier(&DurabilityConfig::with_tier(tier))
-                .unwrap();
-            let extent = log.lease_live_extent(authority(&config)).unwrap().0;
-            let (group, bytes) = encoded(&config, vec![batch(&config, 0)]);
-            write(&extent, 0, &bytes);
-            let through = bytes.len() as u64;
-            if tier == DurabilityTier::Synchronous {
-                OpenOptions::new()
-                    .write(true)
-                    .open(&extent.segment.path)
-                    .unwrap()
-                    .sync_data()
-                    .unwrap();
-            }
-            assert!(
-                through > log.appended_frontier(),
-                "the requested leased cut must exceed the owner's adopted frontier"
-            );
-            assert!(log.persist_wal_through(through).unwrap() >= through);
-            assert_eq!(log.position_frontier_for_test(), through);
-            assert!(
-                log.appended_frontier() < through,
-                "proof must not require adoption"
-            );
-            assert!(log.synced_frontier() < through);
-            assert_eq!(log.receipt_count(), 0);
-            let receipt = expected(&config, &group, extent.start, bytes.len())[0];
-            let reference = group.batches()[0]
-                .record_reference(receipt.address(), 0)
-                .unwrap();
-            match read_kind {
-                0 => assert_eq!(
-                    log.read_record(&reference).unwrap(),
-                    batch(&config, 0).mutations()[0]
-                ),
-                1 => assert_eq!(
-                    log.read_batch(receipt).unwrap().mutations(),
-                    batch(&config, 0).mutations()
-                ),
-                _ => assert_eq!(
-                    log.resolve_live_batch(receipt).unwrap().len,
-                    receipt.address().len
-                ),
-            }
-            // Existing lookup still discovers and validates/adopts the frame;
-            // the durable position root is not a substitute for that authority.
-            assert_eq!(log.receipt_count(), 1);
-            if tier == DurabilityTier::Synchronous {
-                assert!(
-                    log.synced_frontier() >= through,
-                    "the read must obtain its own receipt barrier"
-                );
-            }
+    for read_kind in 0..3 {
+        let (_temp, config, log) = fixture();
+        let log = Arc::new(log);
+        log.attach_frontier(&DurabilityConfig::default()).unwrap();
+        let extent = log.lease_live_extent(authority(&config)).unwrap().0;
+        let (group, bytes) = encoded(&config, vec![batch(&config, 0)]);
+        write(&extent, 0, &bytes);
+        let through = bytes.len() as u64;
+
+        assert!(
+            through > log.appended_frontier(),
+            "the requested leased cut must exceed the owner's adopted frontier"
+        );
+        assert!(log.persist_wal_through(through).unwrap() >= through);
+        assert_eq!(log.position_frontier_for_test(), through);
+        assert!(
+            log.appended_frontier() < through,
+            "proof must not require adoption"
+        );
+        assert!(log.synced_frontier() < through);
+        assert_eq!(log.receipt_count(), 0);
+        let receipt = expected(&config, &group, extent.start, bytes.len())[0];
+        let reference = group.batches()[0]
+            .record_reference(receipt.address(), 0)
+            .unwrap();
+        match read_kind {
+            0 => assert_eq!(
+                log.read_record(&reference).unwrap(),
+                batch(&config, 0).mutations()[0]
+            ),
+            1 => assert_eq!(
+                log.read_batch(receipt).unwrap().mutations(),
+                batch(&config, 0).mutations()
+            ),
+            _ => assert_eq!(
+                log.resolve_live_batch(receipt).unwrap().len,
+                receipt.address().len
+            ),
         }
+        // Existing lookup still discovers and validates/adopts the frame;
+        // the durable position root is not a substitute for that authority.
+        assert_eq!(log.receipt_count(), 1);
     }
 }
 
 #[test]
 fn position_root_does_not_authorize_an_above_cut_read() {
-    for tier in [DurabilityTier::Native, DurabilityTier::Synchronous] {
-        let (_temp, config, log) = fixture();
-        let log = Arc::new(log);
-        log.attach_frontier(&DurabilityConfig::with_tier(tier))
-            .unwrap();
-        let extent = log.lease_live_extent(authority(&config)).unwrap().0;
-        let (_, first) = encoded(&config, vec![batch(&config, 0)]);
-        write(&extent, 0, &first);
-        let cut = first.len() as u64;
-        assert_eq!(log.persist_wal_through(cut).unwrap(), cut);
-        let (second, bytes) = encoded(&config, vec![batch(&config, 1)]);
-        write(&extent, cut, &bytes);
-        let receipt = expected(&config, &second, cut, bytes.len())[0];
-        assert!(receipt.address().offset + u64::from(receipt.address().len) > cut);
-        let reference = second.batches()[0]
-            .record_reference(receipt.address(), 0)
-            .unwrap();
-        let record_read = log.read_record(&reference);
-        let profiled_read = log.read_record_profiled(&reference);
-        let batch_read = log.read_batch(receipt);
-        let lease_read = log.resolve_live_batch(receipt);
-        if tier == DurabilityTier::Synchronous {
-            assert!(matches!(batch_read, Err(StorageError::NeedsPersistence)));
-            assert!(matches!(lease_read, Err(StorageError::NeedsPersistence)));
-            assert!(matches!(record_read, Err(StorageError::NeedsPersistence)));
-            assert!(matches!(profiled_read, Err(StorageError::NeedsPersistence)));
-        } else {
-            // Native already permits complete, validated page-cache reads.
-            assert_eq!(
-                batch_read.unwrap().mutations(),
-                batch(&config, 1).mutations()
-            );
-            assert_eq!(lease_read.unwrap().len, receipt.address().len);
-            assert_eq!(record_read.unwrap(), batch(&config, 1).mutations()[0]);
-            assert_eq!(profiled_read.unwrap().0, batch(&config, 1).mutations()[0]);
-        }
-        assert_eq!(
-            log.receipt_count(),
-            2,
-            "existing lookup must adopt/validate"
-        );
-        assert_eq!(log.position_frontier_for_test(), cut);
-        assert_eq!(log.synced_frontier(), 0);
-    }
+    let (_temp, config, log) = fixture();
+    let log = Arc::new(log);
+    log.attach_frontier(&DurabilityConfig::default()).unwrap();
+    let extent = log.lease_live_extent(authority(&config)).unwrap().0;
+    let (_, first) = encoded(&config, vec![batch(&config, 0)]);
+    write(&extent, 0, &first);
+    let cut = first.len() as u64;
+    assert_eq!(log.persist_wal_through(cut).unwrap(), cut);
+    let (second, bytes) = encoded(&config, vec![batch(&config, 1)]);
+    write(&extent, cut, &bytes);
+    let receipt = expected(&config, &second, cut, bytes.len())[0];
+    assert!(receipt.address().offset + u64::from(receipt.address().len) > cut);
+    let reference = second.batches()[0]
+        .record_reference(receipt.address(), 0)
+        .unwrap();
+    let record_read = log.read_record(&reference);
+    let profiled_read = log.read_record_profiled(&reference);
+    let batch_read = log.read_batch(receipt);
+    let lease_read = log.resolve_live_batch(receipt);
+
+    // Native already permits complete, validated page-cache reads.
+    assert_eq!(
+        batch_read.unwrap().mutations(),
+        batch(&config, 1).mutations()
+    );
+    assert_eq!(lease_read.unwrap().len, receipt.address().len);
+    assert_eq!(record_read.unwrap(), batch(&config, 1).mutations()[0]);
+    assert_eq!(profiled_read.unwrap().0, batch(&config, 1).mutations()[0]);
+
+    assert_eq!(
+        log.receipt_count(),
+        2,
+        "existing lookup must adopt/validate"
+    );
+    assert_eq!(log.position_frontier_for_test(), cut);
+    assert_eq!(log.synced_frontier(), 0);
 }
 
 #[test]
@@ -891,53 +843,43 @@ fn leased_seal_during_validation_discards_the_stale_round() {
 
 #[test]
 fn leased_crash_after_validation_before_publication_recovers_acknowledged_bytes() {
-    for tier in [DurabilityTier::Native, DurabilityTier::Synchronous] {
-        let (temp, config, log) = parallel_adoption_fixture();
-        log.attach_frontier(&DurabilityConfig::with_tier(tier))
-            .unwrap();
-        let extent = log.lease_live_extent(authority(&config)).unwrap().0;
-        let mut end = 0;
-        let mut receipts = Vec::new();
-        for sequence in 0..3 {
-            let (group, frame) = encoded(&config, vec![sized_batch(&config, sequence, 600 * 1024)]);
-            receipts.extend(expected(&config, &group, end, frame.len()));
-            write(&extent, end, &frame);
-            end += frame.len() as u64;
+    let (temp, config, log) = parallel_adoption_fixture();
+    log.attach_frontier(&DurabilityConfig::default()).unwrap();
+    let extent = log.lease_live_extent(authority(&config)).unwrap().0;
+    let mut end = 0;
+    let mut receipts = Vec::new();
+    for sequence in 0..3 {
+        let (group, frame) = encoded(&config, vec![sized_batch(&config, sequence, 600 * 1024)]);
+        receipts.extend(expected(&config, &group, end, frame.len()));
+        write(&extent, end, &frame);
+        end += frame.len() as u64;
+    }
+
+    let (entered, resume) = log.pause_live(LivePausePoint::ValidatedBeforePublish);
+    let adopter = log.clone();
+    let token = extent.token;
+    let auth = authority(&config);
+    let adopt = std::thread::spawn(move || adopter.adopt_live_extent(auth, token, end, false));
+    entered.recv_timeout(Duration::from_secs(5)).unwrap();
+    assert_eq!(log.receipt_count(), 0);
+    let image = temp.path().join("crash-image");
+    fs::create_dir(&image).unwrap();
+    for entry in fs::read_dir(temp.path().join("stream")).unwrap() {
+        let entry = entry.unwrap();
+        if entry.file_type().unwrap().is_file() {
+            fs::copy(entry.path(), image.join(entry.file_name())).unwrap();
         }
-        if tier == DurabilityTier::Synchronous {
-            OpenOptions::new()
-                .write(true)
-                .open(&extent.segment.path)
-                .unwrap()
-                .sync_data()
-                .unwrap();
-        }
-        let (entered, resume) = log.pause_live(LivePausePoint::ValidatedBeforePublish);
-        let adopter = log.clone();
-        let token = extent.token;
-        let auth = authority(&config);
-        let adopt = std::thread::spawn(move || adopter.adopt_live_extent(auth, token, end, false));
-        entered.recv_timeout(Duration::from_secs(5)).unwrap();
-        assert_eq!(log.receipt_count(), 0);
-        let image = temp.path().join("crash-image");
-        fs::create_dir(&image).unwrap();
-        for entry in fs::read_dir(temp.path().join("stream")).unwrap() {
-            let entry = entry.unwrap();
-            if entry.file_type().unwrap().is_file() {
-                fs::copy(entry.path(), image.join(entry.file_name())).unwrap();
-            }
-        }
-        resume.send(()).unwrap();
-        adopt.join().unwrap().unwrap();
-        let recovered =
-            PartitionLog::recover_live_sealed(&image, &config, metrics(), || Ok(())).unwrap();
-        assert_eq!(recovered.receipt_page(0, 16).unwrap(), receipts);
-        assert_eq!(recovered.appended_frontier(), end);
-        for (sequence, receipt) in receipts.into_iter().enumerate() {
-            assert_eq!(
-                recovered.read_batch(receipt).unwrap().mutations(),
-                sized_batch(&config, sequence as u64, 600 * 1024).mutations()
-            );
-        }
+    }
+    resume.send(()).unwrap();
+    adopt.join().unwrap().unwrap();
+    let recovered =
+        PartitionLog::recover_live_sealed(&image, &config, metrics(), || Ok(())).unwrap();
+    assert_eq!(recovered.receipt_page(0, 16).unwrap(), receipts);
+    assert_eq!(recovered.appended_frontier(), end);
+    for (sequence, receipt) in receipts.into_iter().enumerate() {
+        assert_eq!(
+            recovered.read_batch(receipt).unwrap().mutations(),
+            sized_batch(&config, sequence as u64, 600 * 1024).mutations()
+        );
     }
 }

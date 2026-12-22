@@ -52,11 +52,6 @@ const COUNTERS: &[&str] = &[
     "leased_worker_wait_polls",
     "leased_worker_spin_hits",
     "leased_worker_spin_skips",
-    "leased_flushes",
-    "leased_flush_ns",
-    "leased_flush_samples",
-    "leased_flush_covered_frames",
-    "leased_flush_bytes",
     "leased_page_bytes",
     "leased_pages",
     "leased_copy_lane_jobs",
@@ -73,7 +68,6 @@ const COUNTERS: &[&str] = &[
     "adoption_settle_ns",
     "adoption_settle_samples",
     "adoption_history_full_settles",
-    "fua_writes",
     "leased_write_ns",
     "leased_write_samples",
     // The five stages of one sampled leased put: caller admission, frame
@@ -117,7 +111,6 @@ const PEAKS: &[&str] = &[
     "lane_inflight_request_max",
     "lane_inflight_op_max",
     "max_leased_in_flight",
-    "max_leased_flush_covered_frames",
 ];
 
 fn counts(stats: Option<LiveNvmeStats>) -> Result<Value, String> {

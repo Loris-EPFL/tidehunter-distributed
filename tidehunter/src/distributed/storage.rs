@@ -33,8 +33,8 @@ use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 #[cfg(test)]
-use std::sync::atomic::AtomicU8;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 const REGISTRATION: &str = "partition-registration-v5";
@@ -465,8 +465,6 @@ pub(crate) enum LivePausePoint {
     LeaseWaitingForPersistence,
     LeasePreparingFile,
     PrepareBeforePublish,
-    ColdReadBeforeSync,
-    ColdReadAfterSync,
     ColdReadBeforePin,
     ColdReadAfterPin,
     ReadPinBeforeIncrement,
@@ -561,9 +559,6 @@ pub struct PartitionStats {
     /// Completed on-demand data barriers requested by owner reads beyond the
     /// durable prefix (a barrier finding nothing pending also counts).
     pub read_persist_requests: u64,
-    /// Scoped cold-grant fdatasyncs of a pinned WAL inode; they never advance
-    /// the durable prefix, so they can repeat until a barrier does.
-    pub cold_grant_syncs: u64,
     /// Retirement finish passes deferred because the allocator had not passed
     /// a victim. Exported from the owner's file maintenance counters.
     pub deferred_retirements: u64,
@@ -609,7 +604,6 @@ pub(crate) struct LiveTestDiagnostics {
     exports: Vec<LiveTestExport>,
     dropped_exports: u64,
     pub adoption: LiveTestAdoption,
-    cold_read_syncs: u64,
 }
 
 #[cfg(test)]
@@ -682,8 +676,6 @@ pub struct PartitionLog {
     frontier: std::sync::OnceLock<Arc<super::durability::frontier::Frontier>>,
     // Stage timings of background syncs, taken by whoever waits for them.
     sync_profile: Mutex<StorageWriteProfile>,
-    // Native tier: readers may use groups that are appended but not yet synced.
-    serve_unsynced: AtomicBool,
     // Serialize disk barriers/sealing without blocking immutable reference reads.
     persistence: Mutex<()>,
     // New file pins serialize only with retirement, never ordinary WAL fsync.
@@ -890,7 +882,6 @@ impl PartitionLog {
             replay_decodes: AtomicU64::new(0),
             frontier: std::sync::OnceLock::new(),
             sync_profile: Mutex::new(StorageWriteProfile::default()),
-            serve_unsynced: AtomicBool::new(false),
             persistence: Mutex::new(()),
             read_admission: parking_lot::RwLock::new(true),
             serving_retirement: Mutex::new(()),
@@ -1278,46 +1269,9 @@ impl PartitionLog {
         Some((next.extent.clone(), next.lease))
     }
 
-    /// Materialize exactly the fragment the next grant will expose: bounded
-    /// lookahead of one, not a whole-file fill. Best effort; a failed fill
-    /// leaves the grant path's cold fallback as the retry. The mapper
-    /// serializes fills and refuses any fragment below the grant watermark, so
-    /// this can never rewrite a granted fragment.
-    pub fn prepare_live_fragments(&self) {
-        let config = self.config();
-        let (position, preparer) = {
-            let state = self.state.lock();
-            if !state.live || state.sealed || state.is_sealing() || state.poison.is_some() {
-                return;
-            }
-            let Some(writer) = state.writer.as_ref() else {
-                return;
-            };
-            (writer.position(), writer.external_file_preparer())
-        };
-        let fragment = position - position % config.fragment_bytes;
-        if fragment / config.wal_file_bytes >= super::nvmeof::MAX_CURRENT_FILES_PER_OWNER {
-            return;
-        }
-        if preparer.ensure_fragment(fragment).is_err() {
-            self.state
-                .lock()
-                .live_file_preparation
-                .live_file_prepare_failures += 1;
-        }
-    }
-
-    /// Prepare the next file and the fragment the next grant will expose.
-    /// Preparing a file implies its first lease fragment is materialized, so a
-    /// grant that follows a completed preparation never pays the cold fill.
+    /// Prepare the next file before the next grant exposes it.
     pub fn prepare_next_live_file(&self) -> Result<Option<u64>, StorageError> {
-        let prepared = self.prepare_next_live_file_inner();
-        // A cap refusal means there is no next file, but the writer may still
-        // be in the last file: keep its remaining fragment lookahead.
-        if prepared.is_ok() || matches!(prepared, Err(StorageError::CurrentFileCapExhausted(_))) {
-            self.prepare_live_fragments();
-        }
-        prepared
+        self.prepare_next_live_file_inner()
     }
 
     /// Prepare the file after the durable namespace highwater, or the file the
@@ -1546,13 +1500,11 @@ impl PartitionLog {
         // lifecycle, token, geometry and readiness before any allocator mutation.
         let (mut range, ready) = self.validate_live_extent_grant(&state, authority, after)?;
         if !ready {
-            // Prepare the file and, on the synchronous tier, its lease fragment
-            // before taking `state` again: the mapper's fallocate and fragment
-            // fill must never hold the owner state lock. Holding persistence
+            // Prepare the file before taking `state` again: the mapper's
+            // fallocate must never hold the owner state lock. Holding persistence
             // freezes the writer position, so the validated range cannot move
             // while it is prepared.
             let config = self.config();
-            let fragment = range.start - range.start % config.fragment_bytes;
             let file =
                 crate::wal::position::WalFileId::from_u64(range.start / config.wal_file_bytes);
             let preparer = state
@@ -1565,9 +1517,6 @@ impl PartitionLog {
             self.pause_live_at(LivePausePoint::LeasePreparingFile);
             preparer
                 .ensure(file)
-                .map_err(|error| StorageError::Unknown(WalError::Io(error)))?;
-            preparer
-                .ensure_fragment(fragment)
                 .map_err(|error| StorageError::Unknown(WalError::Io(error)))?;
             state = self.state.lock();
             if allow_repeated
@@ -1734,17 +1683,15 @@ impl PartitionLog {
         if file.as_u64() >= super::nvmeof::MAX_CURRENT_FILES_PER_OWNER {
             return Err(Self::current_file_cap_exhausted(config, file.as_u64()));
         }
-        let fragment = start - start % config.fragment_bytes;
         let preparer = state
             .writer
             .as_ref()
             .ok_or(StorageError::Sealed)?
             .external_file_preparer();
-        // Allocation, namespace and the fragment's own block state all gate the
-        // grant: a synchronous-tier lease may not expose a fallocated fragment.
-        let ready = state.namespace_synced_file.is_some_and(|last| last >= file)
-            && preparer.is_ready(file)
-            && preparer.is_fragment_ready(fragment);
+        // Allocation and namespace gate the grant; the mapper never fills
+        // native fragments.
+        let ready =
+            state.namespace_synced_file.is_some_and(|last| last >= file) && preparer.is_ready(file);
         Ok((start..end, ready))
     }
 
@@ -1767,21 +1714,18 @@ impl PartitionLog {
         let start = range.start;
         let end = range.end;
         let file = crate::wal::position::WalFileId::from_u64(start / config.wal_file_bytes);
-        let fragment = start - start % config.fragment_bytes;
         let preparer = state
             .writer
             .as_ref()
             .ok_or(StorageError::Sealed)?
             .external_file_preparer();
         // Never enter the mapper's file preparation while `state` is held. The
-        // lease slow path prepared the file and fragment before this lock; a
-        // refusal here is a caller invariant failure, not a reason to fallocate
-        // under `state`. The check precedes the fatal poison below, so this
-        // refusal leaves state unchanged.
-        if !preparer.is_ready(file) || !preparer.is_fragment_ready(fragment) {
-            return Err(StorageError::Invalid(
-                "live extent file or fragment is not prepared",
-            ));
+        // lease slow path prepared the file before this lock; a refusal here is
+        // a caller invariant failure, not a reason to fallocate under `state`.
+        // The check precedes the fatal poison below, so this refusal leaves
+        // state unchanged.
+        if !preparer.is_ready(file) {
+            return Err(StorageError::Invalid("live extent file is not prepared"));
         }
         state.poison = Some(WriterPoison::Fatal);
         let reserve_started = Instant::now();
@@ -1791,14 +1735,6 @@ impl PartitionLog {
             .ok_or(StorageError::Sealed)?
             .reserve_external((end - start) as u32)
             .map_err(|error| StorageError::Unknown(WalError::Io(error)))?;
-        // No fill may touch this fragment again: the coordinator can name its
-        // bytes from the moment this grant returns.
-        state
-            .writer
-            .as_ref()
-            .ok_or(StorageError::Sealed)?
-            .external_file_preparer()
-            .note_granted_through(end);
         let reserve_ns = duration_ns(reserve_started.elapsed());
         let metadata = allocation
             .file
@@ -2467,7 +2403,6 @@ impl PartitionLog {
             end,
             max_frame,
             ADOPTION_ROUND_FRAMES,
-            None,
         );
         let scan = match scan {
             Ok(scan) => scan,
@@ -3046,8 +2981,8 @@ impl PartitionLog {
         if let Some(last) = group.batches().last() {
             state.progress.appended(last.version());
         }
-        // Adoption proves APPENDED bytes only. Synchronous reads and checkpoint
-        // proofs still require the owner's separate covering persistence barrier.
+        // Adoption proves APPENDED bytes only. Checkpoint proofs still require
+        // the owner's separate covering persistence barrier.
         if let Some(frontier) = self.frontier.get() {
             match frontier.publish_appended(group_end, group.batches().len() as u64) {
                 Ok(()) => {}
@@ -3476,7 +3411,7 @@ impl PartitionLog {
         self.persist_scope(PersistScope::Appended, None)
     }
 
-    /// Synchronous live-progress barrier: make everything appended durable and
+    /// Live-progress barrier: make everything appended durable and
     /// install the strict live root over it, so the next report covers it (see
     /// [`Self::durable_progress`]). A no-op when the report already covers the
     /// appended end, as on a recovered handle. Returns false when the stream is not
@@ -3574,22 +3509,6 @@ impl PartitionLog {
         if let Some(existing) = self.frontier.get() {
             return Ok(existing.clone());
         }
-        // The tier is frozen with the frontier, so the fragment-fill policy is
-        // fixed here too: only a synchronous owner pays an extent conversion on
-        // its acknowledgement path. Native acknowledges at the page cache.
-        self.wal.set_live_materialize_sync(
-            config.tier == super::durability::DurabilityTier::Synchronous,
-        );
-        // Synchronous-tier owner: queue the mapper's deferred prefault of the
-        // owner's open-path maps (writer fragment and lookahead). Fire-and-forget
-        // into the mapper, which runs independently of this state lock. A
-        // native-tier owner never queues it, so its mapper never prefaults and
-        // the native write tier is unchanged.
-        if config.tier == super::durability::DurabilityTier::Synchronous
-            && let Some(writer) = state.writer.as_ref()
-        {
-            writer.external_file_preparer().prefault_owner_maps();
-        }
         let frontier = super::durability::frontier::Frontier::with_config(
             config.frontier_config(state.durable_end, self.config().fragment_bytes),
         )
@@ -3599,11 +3518,6 @@ impl PartitionLog {
                 .publish_appended(state.appended_end, 0)
                 .map_err(|_| StorageError::Invalid("durability frontier rejected backlog"))?;
         }
-        // Release pairs with the Acquire load in `readable_frontier`.
-        self.serve_unsynced.store(
-            config.tier == super::durability::DurabilityTier::Native,
-            Ordering::Release,
-        );
         let _ = self.frontier.set(frontier.clone());
         Ok(frontier)
     }
@@ -4168,15 +4082,11 @@ impl PartitionLog {
             })
     }
 
-    /// End of the WAL prefix a reader may use: the synced frontier, or under the
-    /// native tier the appended frontier. An appended group is in the page cache
-    /// and already indexed, so serving it is correct for a live process; only a
-    /// kernel crash can lose it, which is the native contract.
+    /// End of the WAL prefix a reader may use: the appended frontier. An
+    /// appended group is in the page cache and already indexed, so serving it
+    /// is correct for a live process; only a kernel crash can lose it.
     fn readable_frontier(&self) -> u64 {
         let durable = self.durable_frontier.load(Ordering::Acquire);
-        if !self.serve_unsynced.load(Ordering::Acquire) {
-            return durable;
-        }
         self.frontier
             .get()
             .map_or(durable, |frontier| durable.max(frontier.appended()))
@@ -4189,13 +4099,10 @@ impl PartitionLog {
     ) -> Result<(), StorageError> {
         registered.validate_reference(reference)?;
         if registered.group_end() > self.readable_frontier() {
-            // A native-tier caller may already have written a pre-leased frame
-            // while close of the old extent is pending. Its checked WAL member
-            // is readable without adoption, but never without a synchronous
-            // tier's durable frontier.
-            if !self.serve_unsynced.load(Ordering::Acquire)
-                || !Self::leased_address(&self.state.lock(), reference.batch_address)
-            {
+            // A caller may already have written a pre-leased frame while close
+            // of the old extent is pending. Its checked WAL member is readable
+            // without adoption, but never without a durable frontier.
+            if !Self::leased_address(&self.state.lock(), reference.batch_address) {
                 return Err(StorageError::NeedsPersistence);
             }
         }
@@ -4330,7 +4237,6 @@ impl PartitionLog {
     fn resolve_leased_member(
         self: &Arc<Self>,
         address: PhysicalValueAddress,
-        group_end: Option<u64>,
     ) -> Result<Option<super::nvmeof::live_storage::LiveRecordLease>, StorageError> {
         let captured = {
             let state = self.state.lock();
@@ -4338,43 +4244,9 @@ impl PartitionLog {
             let Some(open) = Self::record_extent(&state, address) else {
                 return Ok(None);
             };
-            (
-                open.extent.clone(),
-                Arc::clone(&open.allocation.file),
-                state.wal_root.as_ref().map_or(0, |root| root.synced_end),
-            )
+            (open.extent.clone(), Arc::clone(&open.allocation.file))
         };
-        let (extent, file, synced_end) = captured;
-        #[cfg(test)]
-        self.pause_live_at(LivePausePoint::ColdReadBeforeSync);
-        if !self.serve_unsynced.load(Ordering::Acquire)
-            && group_end.is_none_or(|end| end > self.readable_frontier())
-            && address.offset + u64::from(address.len) > synced_end
-        {
-            // The lease made the inode and its name durable before export.
-            // fdatasync covers this checked member independently of the owner's
-            // receipt prefix. Never install this sparse proof in any frontier.
-            #[cfg(test)]
-            let result = if self.fail_persist.swap(false, Ordering::AcqRel) {
-                Err(io::Error::other("injected cold read persistence failure"))
-            } else {
-                file.sync_data()
-            };
-            #[cfg(not(test))]
-            let result = file.sync_data();
-            if let Err(error) = result {
-                self.poison_writer();
-                return Err(StorageError::Unknown(WalError::Io(error)));
-            }
-            let mut state = self.state.lock();
-            state.stats.cold_grant_syncs += 1;
-            #[cfg(test)]
-            {
-                state.live_test_diagnostics.cold_read_syncs += 1;
-            }
-        }
-        #[cfg(test)]
-        self.pause_live_at(LivePausePoint::ColdReadAfterSync);
+        let (extent, file) = captured;
         {
             let state = self.state.lock();
             if !self.check_cold_read_extent(&state, address, &extent)? {
@@ -4436,9 +4308,7 @@ impl PartitionLog {
                 };
                 registered.validate_reference(reference)?;
                 let address = member_address_of_reference(reference)?;
-                if let Some(lease) =
-                    self.resolve_leased_member(address, Some(registered.group_end()))?
-                {
+                if let Some(lease) = self.resolve_leased_member(address)? {
                     return Ok(lease);
                 }
             }

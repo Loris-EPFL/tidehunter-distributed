@@ -1,9 +1,8 @@
 use super::*;
 use tidehunter::distributed::remote_db::HybridIndexConfig;
-use tidehunter::distributed::tcp::LeasedSync;
 use tidehunter::key_shape::KeyType;
 
-fn spec(root: PathBuf, tier: DurabilityTier, owners: Vec<FixtureOwner>) -> FixtureSpec {
+fn spec(root: PathBuf, owners: Vec<FixtureOwner>) -> FixtureSpec {
     BenchmarkGeometry {
         fragment_bytes: 4 * MIB as u64,
         wal_file_bytes: 64 * MIB as u64,
@@ -11,7 +10,7 @@ fn spec(root: PathBuf, tier: DurabilityTier, owners: Vec<FixtureOwner>) -> Fixtu
         index: None,
         durable_cut: None,
     }
-    .spec(root, tier, owners)
+    .spec(root, owners)
 }
 
 fn fixed_owners(count: u32) -> Vec<FixtureOwner> {
@@ -31,13 +30,11 @@ fn scratch(name: &str) -> tempfile::TempDir {
 
 #[test]
 fn benchmark_spec_translates_to_the_leased_per_owner_route() {
-    for tier in [DurabilityTier::Native, DurabilityTier::Synchronous] {
-        let spec = spec(PathBuf::from("/fixture"), tier, fixed_owners(2));
+    {
+        let spec = spec(PathBuf::from("/fixture"), fixed_owners(2));
         let config = spec.remote_config().unwrap();
         let live = &config.live_nvme;
-        assert_eq!(live.leased_durability, tier);
         assert_eq!(live.leased_write_window, Some(1));
-        assert_eq!(live.leased_sync, LeasedSync::PerFrameFua);
         assert!(live.lease_ahead && live.inline_reads && !live.polled_writes);
         assert_eq!(live.host_id, spec.host_id);
         assert_eq!(config.read_cache_bytes, 0);
@@ -54,11 +51,7 @@ fn benchmark_spec_translates_to_the_leased_per_owner_route() {
 #[test]
 fn qualification_index_geometry_reaches_the_coordinator_config() {
     let production = HybridIndexConfig::default();
-    let spec = spec(
-        PathBuf::from("/fixture"),
-        DurabilityTier::Native,
-        fixed_owners(1),
-    );
+    let spec = spec(PathBuf::from("/fixture"), fixed_owners(1));
     let config = spec.remote_config().unwrap();
     assert_eq!(
         config.index.frag_size, production.frag_size,
@@ -88,11 +81,7 @@ fn qualification_index_geometry_reaches_the_coordinator_config() {
 
 #[test]
 fn owner_hosts_take_disjoint_slot_ranges_and_the_fixture_principal() {
-    let spec = spec(
-        PathBuf::from("/fixture"),
-        DurabilityTier::Native,
-        fixed_owners(2),
-    );
+    let spec = spec(PathBuf::from("/fixture"), fixed_owners(2));
     let first = spec.host_config(0).unwrap();
     let second = spec.host_config(1).unwrap();
     assert_eq!(first.root, PathBuf::from("/fixture/owner-p0"));
@@ -108,11 +97,7 @@ fn owner_hosts_take_disjoint_slot_ranges_and_the_fixture_principal() {
 
 #[test]
 fn spec_round_trips_and_rejects_unknown_fields_bad_owners_and_oversized_frames() {
-    let spec = spec(
-        PathBuf::from("/fixture"),
-        DurabilityTier::Native,
-        fixed_owners(1),
-    );
+    let spec = spec(PathBuf::from("/fixture"), fixed_owners(1));
     let mut document = serde_json::to_value(&spec).unwrap();
     assert_eq!(
         serde_json::from_value::<FixtureSpec>(document.clone()).unwrap(),
@@ -145,11 +130,7 @@ fn spec_round_trips_and_rejects_unknown_fields_bad_owners_and_oversized_frames()
 fn saved_spec_keeps_identity_and_rejects_duplicate_endpoints() {
     let guard = scratch("leased-fixture-spec");
     let root = guard.path().to_path_buf();
-    let mut saved = spec(
-        root.join("fixture"),
-        DurabilityTier::Native,
-        fixed_owners(2),
-    );
+    let mut saved = spec(root.join("fixture"), fixed_owners(2));
     saved.create().unwrap();
     assert_eq!(FixtureSpec::read(&saved.root).unwrap(), saved);
     assert!(saved.create().is_err());
@@ -161,11 +142,7 @@ fn saved_spec_keeps_identity_and_rejects_duplicate_endpoints() {
 fn in_process_owners_serve_reopen_with_owner_state_kept() {
     let guard = scratch("in-process");
     let root = guard.path().to_path_buf();
-    let spec = spec(
-        root.join("fixture"),
-        DurabilityTier::Native,
-        fresh_owners(2).unwrap(),
-    );
+    let spec = spec(root.join("fixture"), fresh_owners(2).unwrap());
     let shape = KeyShape::new_single(32, 16, KeyType::uniform(64));
     let owner = LeasedOwner::start(&spec).unwrap();
     let coordinator = root.join("coordinator");

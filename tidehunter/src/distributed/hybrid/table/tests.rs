@@ -7,7 +7,6 @@
 use super::{HybridTable, PublishedMutation, RelocationApply, ResolvedValue};
 use crate::db::WalEntry;
 use crate::distributed::codec::RecordKind;
-use crate::distributed::durability::DurabilityTier;
 use crate::distributed::hybrid::config::HybridIndexConfig;
 use crate::distributed::hybrid::loader::CutSources;
 use crate::distributed::hybrid::position::VersionPosition;
@@ -102,7 +101,7 @@ impl Fixture {
 
     fn with_config(name: &str, config: HybridIndexConfig) -> Self {
         let dir = tempdir::TempDir::new(name).expect("scratch directory");
-        let cuts = CutSources::new(1, DurabilityTier::Native);
+        let cuts = CutSources::new(1);
         let table = HybridTable::open(
             dir.path(),
             shape(),
@@ -116,7 +115,7 @@ impl Fixture {
     }
 
     fn reopen(&mut self) {
-        self.cuts = CutSources::new(2, DurabilityTier::Native);
+        self.cuts = CutSources::new(2);
         self.table = open(&self.dir, &self.cuts);
     }
 
@@ -641,7 +640,7 @@ fn the_fixture_member_address_is_the_member_frame() {
 #[test]
 fn a_region_naming_an_unconfigured_partition_is_refused() {
     let dir = tempdir::TempDir::new("hybrid-table-partitions").expect("scratch directory");
-    let cuts = CutSources::new(1, DurabilityTier::Native);
+    let cuts = CutSources::new(1);
     let first = HybridTable::open_with_partitions(
         dir.path(),
         shape(),
@@ -665,7 +664,7 @@ fn a_region_naming_an_unconfigured_partition_is_refused() {
         dir.path(),
         shape(),
         &HybridIndexConfig::default(),
-        CutSources::new(2, DurabilityTier::Native),
+        CutSources::new(2),
         Metrics::new(),
         &[0, 1],
         &[],
@@ -688,7 +687,7 @@ fn the_stream_fronts_follow_the_partitions_the_table_was_opened_with() {
         dir.path(),
         shape(),
         &HybridIndexConfig::default(),
-        CutSources::new(1, DurabilityTier::Native),
+        CutSources::new(1),
         Metrics::new(),
         &[7, 3],
         &[],
@@ -1094,7 +1093,7 @@ fn two_keyspace_table(dir: &tempdir::TempDir, cuts: &CutSources) -> HybridTable 
 #[test]
 fn a_flushed_cell_loads_back_through_the_real_index_wal_and_agrees_with_the_reader() {
     let dir = tempdir::TempDir::new("hybrid-loader-roundtrip").expect("scratch directory");
-    let cuts = CutSources::new(1, DurabilityTier::Native);
+    let cuts = CutSources::new(1);
     let table = two_keyspace_table(&dir, &cuts);
     let loader = table.loader();
     let spaces: Vec<_> = table.shape().iter_ks().collect();
@@ -1234,7 +1233,7 @@ fn a_damaged_index_frame_is_a_typed_crc_error_not_a_panic() {
 #[test]
 fn a_frame_of_another_type_or_keyspace_is_a_typed_load_error() {
     let dir = tempdir::TempDir::new("hybrid-loader-wrong-entry").expect("scratch directory");
-    let cuts = CutSources::new(1, DurabilityTier::Native);
+    let cuts = CutSources::new(1);
     let table = two_keyspace_table(&dir, &cuts);
     let loader = table.loader();
     let spaces: Vec<_> = table.shape().iter_ks().collect();
@@ -1411,7 +1410,7 @@ fn write_raw_index_blob(
 #[test]
 fn a_flushed_blob_carries_the_v5_tag_and_load_strips_it() {
     let dir = tempdir::TempDir::new("hybrid-blob-tag").expect("scratch directory");
-    let cuts = CutSources::new(1, DurabilityTier::Native);
+    let cuts = CutSources::new(1);
     let table = two_keyspace_table(&dir, &cuts);
     let desc = table.shape().iter_ks().next().expect("keyspace");
     let ks = desc.id();
@@ -1436,7 +1435,7 @@ fn a_flushed_blob_carries_the_v5_tag_and_load_strips_it() {
 #[test]
 fn an_untagged_or_v4_blob_is_refused_by_load_and_both_readers() {
     let dir = tempdir::TempDir::new("hybrid-blob-untagged").expect("scratch directory");
-    let cuts = CutSources::new(1, DurabilityTier::Native);
+    let cuts = CutSources::new(1);
     let table = two_keyspace_table(&dir, &cuts);
     let desc = table.shape().iter_ks().next().expect("keyspace");
     let ks = desc.id();
@@ -1503,7 +1502,7 @@ fn a_file_path_blob_validates_its_own_tag_after_the_row_lock() {
 
 fn assert_untagged_file_blob_is_refused(index_blob_cache_bytes: Option<usize>) {
     let dir = tempdir::TempDir::new("hybrid-blob-file-tag").expect("scratch directory");
-    let cuts = CutSources::new(1, DurabilityTier::Native);
+    let cuts = CutSources::new(1);
     let config = HybridIndexConfig {
         frag_size: 4096,
         wal_file_size: 16 * 1024,
@@ -1577,7 +1576,7 @@ fn assert_untagged_file_blob_is_refused(index_blob_cache_bytes: Option<usize>) {
 #[test]
 fn a_wrong_format_or_position_length_tag_is_refused() {
     let dir = tempdir::TempDir::new("hybrid-blob-wrong-tag").expect("scratch directory");
-    let cuts = CutSources::new(1, DurabilityTier::Native);
+    let cuts = CutSources::new(1);
     let table = two_keyspace_table(&dir, &cuts);
     let desc = table.shape().iter_ks().next().expect("keyspace");
     let ks = desc.id();
@@ -1617,7 +1616,7 @@ fn a_crash_before_the_first_region_store_does_not_reuse_a_stored_location_id() {
         dir.path(),
         shape(),
         &HybridIndexConfig::default(),
-        CutSources::new(1, DurabilityTier::Native),
+        CutSources::new(1),
         Metrics::new(),
         &[0, 1],
         &[],
@@ -1636,7 +1635,7 @@ fn a_crash_before_the_first_region_store_does_not_reuse_a_stored_location_id() {
         dir.path(),
         shape(),
         &HybridIndexConfig::default(),
-        CutSources::new(2, DurabilityTier::Native),
+        CutSources::new(2),
         Metrics::new(),
         &[0, 1],
         &[],
@@ -1658,7 +1657,7 @@ fn a_crash_between_the_location_append_and_the_region_store_keeps_the_stored_tab
         dir.path(),
         shape(),
         &HybridIndexConfig::default(),
-        CutSources::new(1, DurabilityTier::Native),
+        CutSources::new(1),
         Metrics::new(),
         &[0, 1],
         &[],
@@ -1676,7 +1675,7 @@ fn a_crash_between_the_location_append_and_the_region_store_keeps_the_stored_tab
         dir.path(),
         shape(),
         &HybridIndexConfig::default(),
-        CutSources::new(2, DurabilityTier::Native),
+        CutSources::new(2),
         Metrics::new(),
         &[0, 1],
         &[],
@@ -1692,7 +1691,7 @@ fn a_crash_between_the_location_append_and_the_region_store_keeps_the_stored_tab
         dir.path(),
         shape(),
         &HybridIndexConfig::default(),
-        CutSources::new(3, DurabilityTier::Native),
+        CutSources::new(3),
         Metrics::new(),
         &[0, 1],
         &[],

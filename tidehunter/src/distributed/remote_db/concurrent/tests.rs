@@ -1041,6 +1041,7 @@ fn snapshot_stores_the_post_drain_owner_fronts() {
         db.write_batch(fixture.operation(0, seed), vec![put(seed as u32, 1)])
             .unwrap();
     }
+    db.core.flush_durable().expect("certify the writes");
     let pre_drain = db.core.table.stream_fronts()[0].replay_from;
     let tail = db.owner_stream_tail_bytes();
     assert!(

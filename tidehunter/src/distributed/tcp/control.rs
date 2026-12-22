@@ -7,7 +7,6 @@
 //! ordered flush queue.
 
 use super::super::durability::DurabilityConfig;
-use super::super::durability::DurabilityTier;
 use super::super::durability::frontier::{Frontier, Syncer, flush_all};
 use super::super::storage::LogDurableProgress;
 use super::archive_retirement_wait;
@@ -160,11 +159,6 @@ pub(super) struct ControlContext {
     /// kind code. Index 0 is an undecoded frame or a session that sent no
     /// `Status`.
     pub(super) deadline_closes: [std::sync::atomic::AtomicU64; DEADLINE_CLOSE_KINDS],
-    /// The configured write tier, as a lock-free code for the status and probe
-    /// replies. `set_durability` is the only mutator and runs before the first
-    /// stream frontier; a reply never takes the durability mutex, which
-    /// `frontier_for` may hold across storage I/O.
-    pub(super) durability_tier: std::sync::atomic::AtomicU8,
     /// Test hook: parks every admitted live-extent control (lease, prelease,
     /// adoption) before its handler reads the extent. The control worker is the
     /// owner path the design names as the stalled storage reader.
@@ -323,23 +317,6 @@ struct Shared {
 /// Highest request kind code plus one, so every recorded close has a slot.
 pub(super) const DEADLINE_CLOSE_KINDS: usize = 64;
 
-/// Stable code of a write tier for [`ControlContext::durability_tier`].
-pub(super) const fn tier_code(tier: super::super::durability::DurabilityTier) -> u8 {
-    match tier {
-        super::super::durability::DurabilityTier::Native => 0,
-        super::super::durability::DurabilityTier::Synchronous => 1,
-    }
-}
-
-fn tier_from_code(code: u8) -> super::super::durability::DurabilityTier {
-    use super::super::durability::DurabilityTier;
-    if code == tier_code(DurabilityTier::Synchronous) {
-        DurabilityTier::Synchronous
-    } else {
-        DurabilityTier::Native
-    }
-}
-
 struct DurabilityState {
     config: DurabilityConfig,
     // Remains fixed even after a live fence retires the last syncer slot.
@@ -373,7 +350,6 @@ struct TestGrantProfile {
     timing: super::super::storage::LiveTestLeaseTiming,
     prelog_inventory_ns: u64,
     prelog_frontier_ns: u64,
-    prelog_tier_ns: u64,
 }
 
 impl Shared {
@@ -539,15 +515,8 @@ impl Shared {
             syncer,
         });
         durability.started = true;
-        let synchronous = durability.config.tier == DurabilityTier::Synchronous;
-        // Release the control locks before the preparer can run: the lookahead
-        // starts exactly when the tier is frozen, and the trigger must not park
-        // control work behind a fragment fill.
         drop(slots);
         drop(durability);
-        if synchronous {
-            self.trigger_file_preparation(log);
-        }
         Ok(frontier)
     }
 
@@ -770,17 +739,11 @@ impl ControlOwner {
                 Ok(())
             } else {
                 Err(TcpError::new(
-                    "durability tier cannot change after a stream frontier starts",
+                    "durability configuration cannot change after a stream frontier starts",
                 ))
             };
         }
         current.config = config;
-        // Release pairs with the Acquire load of a status or probe reply. The
-        // tier is frozen once a frontier starts, so this is the last write.
-        self.shared
-            .context
-            .durability_tier
-            .store(tier_code(config.tier), Ordering::Release);
         Ok(())
     }
 
@@ -1462,12 +1425,7 @@ fn run(shared: &Shared) {
 });
                     // frontier_for freezes this authoritative policy before
                     // any extent can be returned to the coordinator.
-                    #[cfg(test)]
-                    let prelog_started = Instant::now();
-                    let tier = shared.durability.lock().config.tier;
-                    #[cfg(test)]
-                    let prelog_tier_ns = prelog_started.elapsed().as_nanos().min(u64::MAX as u128) as u64;
-                    let reply = shared.context.handle_live_extent(request, tier)?;
+                    let reply = shared.context.handle_live_extent(request)?;
                     #[cfg(test)]
                     {
                         let lease = match &reply {
@@ -1491,7 +1449,6 @@ fn run(shared: &Shared) {
                                     timing: log.live_test_lease_timing(),
                                     prelog_inventory_ns,
                                     prelog_frontier_ns,
-                                    prelog_tier_ns,
                                 });
                             } else {
                                 profiles.1 += 1;
@@ -1503,16 +1460,9 @@ fn run(shared: &Shared) {
                     {
                         shared.trigger_file_preparation(&log);
                     }
-                    // Neither tier requests a per-frame sync on adoption.
-                    // Synchronous frames are already FUA- or flush-covered
-                    // before acknowledgement; synchronous owner reads of a
-                    // newer batch persist on demand. Extent close requests the
-                    // fragment-boundary sync (and root install) in both tiers.
-                    // The test-only baseline arm restores the pre-change
-                    // per-adoption synchronous sync request for measurement.
-                    let baseline = tier == DurabilityTier::Synchronous
-                        && crate::distributed::storage::baseline_write_path();
-                    if adoption && (closes_extent || baseline) {
+                    // Adoption itself requests no per-frame sync. Extent close
+                    // requests the fragment-boundary sync and root install.
+                    if adoption && closes_extent {
                         log.note_live_frontier_request();
                         frontier.request_sync().map_err(TcpError::component)?;
                     }
@@ -1852,14 +1802,6 @@ fn run(shared: &Shared) {
             profile.control_execution_ns =
                 began.map_or(0, elapsed_ns).saturating_sub(barrier_wait_ns);
         }
-        // The tier lives here, not in the inventory that builds the status.
-        let response = response.map(|response| match response {
-            Response::Status(StatusReply::Database(mut status)) => {
-                status.durability_tier = shared.durability.lock().config.tier;
-                Response::Status(StatusReply::Database(status))
-            }
-            response => response,
-        });
         complete(
             shared, id, charge, completed, response, profile, measured, began, diag,
         );
@@ -2156,7 +2098,6 @@ impl ControlContext {
             ));
         }
         let mut status = self.status()?;
-        status.durability_tier = tier_from_code(self.durability_tier.load(Ordering::Acquire));
         status.max_frame_bytes = limits.max_frame_bytes;
         status.max_reads = limits.max_reads;
         status.recovery_page_batches = limits.recovery_page_batches;
@@ -2373,7 +2314,6 @@ impl ControlContext {
     pub(super) fn lease_live_published(
         &self,
         epoch: u64,
-        tier: DurabilityTier,
         after: Option<[u8; 16]>,
         kind: super::inventory::InlineExport,
     ) -> Result<LiveLeased, TcpError> {
@@ -2430,7 +2370,6 @@ impl ControlContext {
                     return Ok(LiveLeased {
                         extent,
                         binding,
-                        tier,
                         profile,
                     });
                 }
@@ -2512,16 +2451,11 @@ impl ControlContext {
         Ok(LiveLeased {
             extent,
             binding,
-            tier,
             profile,
         })
     }
 
-    fn handle_live_extent(
-        &self,
-        request: Request,
-        tier: DurabilityTier,
-    ) -> Result<Response, TcpError> {
+    fn handle_live_extent(&self, request: Request) -> Result<Response, TcpError> {
         // Acquire observes a terminal authority published after queue admission.
         if self.poison_pending.load(Ordering::Acquire) || self.terminal.load(Ordering::Acquire) {
             return Err(TcpError::new(
@@ -2530,15 +2464,10 @@ impl ControlContext {
         }
         match request {
             Request::LeaseLiveExtent { epoch } => self
-                .lease_live_published(epoch, tier, None, super::inventory::InlineExport::Lease)
+                .lease_live_published(epoch, None, super::inventory::InlineExport::Lease)
                 .map(Response::LiveLeased),
             Request::PreleaseLiveExtent { epoch, after } => self
-                .lease_live_published(
-                    epoch,
-                    tier,
-                    Some(after),
-                    super::inventory::InlineExport::Prelease,
-                )
+                .lease_live_published(epoch, Some(after), super::inventory::InlineExport::Prelease)
                 .map(Response::LiveLeased),
             Request::AdoptLiveExtent {
                 epoch,
@@ -2600,7 +2529,6 @@ impl ControlContext {
                 let next = if lease_next {
                     Some(self.lease_live_published(
                         epoch,
-                        tier,
                         None,
                         super::inventory::InlineExport::Rollover,
                     )?)
@@ -2948,7 +2876,6 @@ impl ControlContext {
                 from,
                 limit,
                 require_end,
-                through,
             } => {
                 #[cfg(test)]
                 {
@@ -2975,7 +2902,6 @@ impl ControlContext {
                             limit,
                             limits.max_frame_bytes.saturating_sub(32),
                             require_end,
-                            through,
                         )
                         .map_err(TcpError::component)?;
                     let mut receipts = Vec::new();

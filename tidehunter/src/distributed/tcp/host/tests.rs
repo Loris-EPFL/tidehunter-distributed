@@ -81,7 +81,6 @@ fn spec(database: [u8; 16]) -> DatabaseProvisionSpec {
         live_target: DatabaseLiveTarget {
             initiator_nqn: "nqn.2026-01.test:owner-host".into(),
             initiator_id: [1; 16],
-            durability_tier: Default::default(),
         },
     }
 }
@@ -242,6 +241,7 @@ fn catalogue_slots_and_pool_bounds() {
             slot,
             spec: spec(database(seed)),
             state: HostState::Ready,
+            legacy_tier: None,
         });
     }
     catalog.validate(4).unwrap();
@@ -254,6 +254,68 @@ fn catalogue_slots_and_pool_bounds() {
     assert_eq!(
         target.host_nqn,
         identity::effective_host_nqn(&database(1), 0)
+    );
+}
+
+#[test]
+fn a_legacy_synchronous_database_is_refused_by_name_and_the_others_serve() {
+    use crate::distributed::tcp::Client;
+
+    let temp = tempdir::TempDir::new("host-legacy-synchronous").unwrap();
+    let served = Served::open(temp.path(), 2);
+    let (native, legacy) = (database(1), database(7));
+    let mut client = served.client();
+    client.provision(native, &spec(native)).unwrap();
+    client.provision(legacy, &spec(legacy)).unwrap();
+    drop(client);
+    // The provisioning order gives the legacy database slot 1.
+    let ports = temp.path().join("configfs").join("ports");
+    let legacy_port = ports.join((pool().public_port_base + 1).to_string());
+    assert!(legacy_port.is_dir(), "provisioning created no target");
+    let root = served.host.core.root.clone();
+    served.crash();
+    let mut catalog = HostCatalog::load(&root).unwrap().unwrap();
+    catalog.entry_mut(&legacy).unwrap().legacy_tier = Some(PersistedTier::Synchronous);
+    catalog.persist(&root, 2).unwrap();
+
+    let served = Served::open(temp.path(), 2);
+    assert!(
+        !legacy_port.exists(),
+        "the old target must not stay exported"
+    );
+    let shape = KeyShape::from_yaml(&spec(native).shape_yaml).unwrap();
+    let probe = |id| {
+        Client::connect_probe(
+            &served.address,
+            &trusted(),
+            Duration::from_secs(5),
+            spec(id).partition,
+            &shape,
+        )
+        .map(drop)
+    };
+    probe(native).expect("the native database of the same host serves");
+    let error = probe(legacy).expect_err("a session bound to the legacy entry is refused");
+    assert!(
+        error.to_string().contains("durability_tier=synchronous"),
+        "{error}"
+    );
+    served
+        .client()
+        .drop_database(legacy, COORDINATOR, 0)
+        .expect("dropping a legacy synchronous database is allowed");
+    assert!(!catalog::database_root(&root, &legacy).exists());
+    served.crash();
+}
+
+#[test]
+fn a_removed_host_durability_tier_is_refused_with_the_removal_reason() {
+    let error = serde_yaml::from_str::<HostDurabilityDefaults>("tier: synchronous").unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("host.durability.tier was removed"),
+        "{error}"
     );
 }
 

@@ -353,7 +353,6 @@ impl Client {
                 source_epoch,
                 from,
                 require_end,
-                None,
                 page_limit,
                 per_batch,
                 cursor,
@@ -415,7 +414,6 @@ impl Client {
         source_epoch: u64,
         from: u64,
         require_end: u64,
-        through: Option<u64>,
         page_limit: usize,
         per_batch: usize,
         cursor: usize,
@@ -436,7 +434,6 @@ impl Client {
                     from,
                     limit: page_limit,
                     require_end,
-                    through,
                 })
                 .map_err(RecoveryAttemptError::fatal)?;
             self.validate_live_recovery_page(

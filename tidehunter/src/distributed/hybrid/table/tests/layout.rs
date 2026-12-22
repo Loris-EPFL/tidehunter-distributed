@@ -22,7 +22,6 @@
 //! on its first row comparison.
 
 use super::{assert_rows, varied};
-use crate::distributed::durability::DurabilityTier;
 use crate::distributed::hybrid::config::HybridIndexConfig;
 use crate::distributed::hybrid::loader::CutSources;
 use crate::distributed::hybrid::position::VersionPosition;
@@ -55,7 +54,7 @@ fn table(
         dir.path(),
         Arc::new(builder.build()),
         &HybridIndexConfig::default(),
-        CutSources::new(1, DurabilityTier::Native),
+        CutSources::new(1),
         Metrics::new(),
         &[0],
     )

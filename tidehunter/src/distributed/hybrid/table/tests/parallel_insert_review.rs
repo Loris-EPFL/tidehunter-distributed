@@ -4,7 +4,6 @@ use super::parallel_insert::{keys_for_mutex, open, single_cell_shape};
 use super::{HybridTable, PublishedMutation, RelocationApply, ResolvedValue, position, version};
 use crate::cell::CellId;
 use crate::distributed::codec::RecordKind;
-use crate::distributed::durability::DurabilityTier;
 use crate::distributed::hybrid::config::HybridIndexConfig;
 use crate::distributed::hybrid::loader::CutSources;
 use crate::distributed::hybrid::position::VersionPosition;
@@ -538,7 +537,7 @@ fn snapshot_clean_cell_advance_replays_a_staged_batch() {
         .expect("the lower batch commits");
     drop(table);
 
-    let reopened_cuts = CutSources::new(2, DurabilityTier::Native);
+    let reopened_cuts = CutSources::new(2);
     let reopened = HybridTable::open(
         dir.path(),
         single_cell_shape(),
@@ -977,7 +976,7 @@ fn commit_pool_concurrent_batches_over_many_shards_survive_reopen() {
     );
     drop(table);
 
-    let reopened_cuts = CutSources::new(2, DurabilityTier::Native);
+    let reopened_cuts = CutSources::new(2);
     let reopened = HybridTable::open(
         dir.path(),
         shape,

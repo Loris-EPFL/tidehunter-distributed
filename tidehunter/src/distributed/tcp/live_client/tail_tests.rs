@@ -1,6 +1,5 @@
 use super::super::Client;
 use super::leased_tests::Fixture;
-use crate::distributed::durability::DurabilityTier;
 use crate::distributed::tcp;
 use crate::distributed::write_timeline::WriteTimeline;
 use std::thread;
@@ -33,7 +32,7 @@ fn submit_one(client: &mut Client, fixture: &Fixture, timeline: &WriteTimeline, 
 
 #[test]
 fn leased_tail_skips_pre_arm_frames_and_collects_completed_ring_slots() {
-    let fixture = Fixture::new(DurabilityTier::Native, 32768);
+    let fixture = Fixture::new(32768);
     let mut client = fixture.writer_without_ahead();
     client.leased_test_set_window(4);
     let timeline = WriteTimeline::default();
@@ -79,7 +78,7 @@ fn leased_tail_skips_pre_arm_frames_and_collects_completed_ring_slots() {
 
 #[test]
 fn leased_tail_records_each_popped_frame_and_skips_a_tail_marker() {
-    let fixture = Fixture::new(DurabilityTier::Native, 32768);
+    let fixture = Fixture::new(32768);
     let mut client = fixture.writer_without_ahead();
     client.leased_test_set_window(4);
     let timeline = WriteTimeline::default();
@@ -120,8 +119,8 @@ fn leased_tail_records_each_popped_frame_and_skips_a_tail_marker() {
 
 #[test]
 fn leased_tail_side_tables_are_per_client_for_colliding_frame_ids() {
-    let first_fixture = Fixture::new_with_partitions(DurabilityTier::Native, 32768, vec![2]);
-    let second_fixture = Fixture::new_with_partitions(DurabilityTier::Native, 32768, vec![3]);
+    let first_fixture = Fixture::new_with_partitions(32768, vec![2]);
+    let second_fixture = Fixture::new_with_partitions(32768, vec![3]);
     let mut first = first_fixture.writer_without_ahead();
     let mut second = second_fixture.writer_without_ahead();
     let timeline = WriteTimeline::default();

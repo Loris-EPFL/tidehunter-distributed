@@ -9,7 +9,7 @@ use super::super::leased_tests::{Fixture, owner_read};
 use super::super::{Client, LeasedSubmit};
 use super::RetainedBytes;
 use crate::distributed::codec::CompleteBatch;
-use crate::distributed::durability::DurabilityTier;
+
 use crate::distributed::group::LiveFrame;
 use crate::distributed::group::packed;
 use crate::distributed::remote_db::FramePacking;
@@ -357,15 +357,12 @@ fn prepare(fixture: Fixture, packing: FramePacking, second_break: bool) -> Scena
 #[test]
 fn next_extent_frame_is_not_confirmed_before_the_tail_marker() {
     for client_dies in [false, true] {
-        let mut scenario = rollover_state_with(
-            Fixture::new(DurabilityTier::Native, 6 * 4096),
-            FramePacking::Off,
-            |client| {
+        let mut scenario =
+            rollover_state_with(Fixture::new(6 * 4096), FramePacking::Off, |client| {
                 // The switch submits the marker first: it takes the next id.
                 let marker = client.live_leased.next_flight_id + 1;
                 client.leased_test_hold_completions(&[marker]);
-            },
-        );
+            });
         let deadline = Instant::now() + Duration::from_secs(10);
         while scenario
             .client
@@ -445,10 +442,7 @@ fn next_extent_frame_is_not_confirmed_before_the_tail_marker() {
 /// extent, so no such frame is ever in flight beside an incomplete marker.
 #[test]
 fn packed_rollover_completes_the_marker_before_the_next_extent() {
-    let mut scenario = rollover_state(
-        Fixture::new(DurabilityTier::Native, 6 * 4096),
-        FramePacking::Pack,
-    );
+    let mut scenario = rollover_state(Fixture::new(6 * 4096), FramePacking::Pack);
     assert_eq!(scenario.counters().leased_skip_markers, 1);
     assert!(
         scenario
@@ -472,11 +466,7 @@ fn packed_rollover_completes_the_marker_before_the_next_extent() {
 #[test]
 fn lost_marker_is_rewritten_in_order_and_the_close_succeeds() {
     let packing = FramePacking::Off;
-    let mut scenario = prepare(
-        Fixture::new(DurabilityTier::Native, 6 * 4096),
-        packing,
-        false,
-    );
+    let mut scenario = prepare(Fixture::new(6 * 4096), packing, false);
     assert_eq!(
         scenario.counters().resume_attempts,
         1,
@@ -534,11 +524,7 @@ fn lost_marker_is_rewritten_in_order_and_the_close_succeeds() {
 #[test]
 fn lost_marker_then_owner_recovery_loses_nothing_confirmed() {
     let packing = FramePacking::Off;
-    let mut scenario = prepare(
-        Fixture::new(DurabilityTier::Native, 6 * 4096),
-        packing,
-        false,
-    );
+    let mut scenario = prepare(Fixture::new(6 * 4096), packing, false);
     scenario
         .client
         .drain_leased_flights(&mut scenario.released, None)
@@ -588,11 +574,7 @@ fn lost_marker_then_owner_recovery_loses_nothing_confirmed() {
 #[test]
 fn second_break_while_rewriting_the_marker_recovers() {
     let packing = FramePacking::Off;
-    let mut scenario = prepare(
-        Fixture::new(DurabilityTier::Native, 6 * 4096),
-        packing,
-        true,
-    );
+    let mut scenario = prepare(Fixture::new(6 * 4096), packing, true);
     assert_eq!(
         scenario.counters().resume_attempts,
         2,
@@ -634,11 +616,9 @@ fn second_break_while_rewriting_the_marker_recovers() {
 /// bytes, drops its retained entry, and the later close succeeds.
 #[test]
 fn packed_marker_completion_lost_during_drain_is_rewritten() {
-    let mut scenario = rollover_state_with(
-        Fixture::new(DurabilityTier::Native, 6 * 4096),
-        FramePacking::Pack,
-        |client| client.leased_test_fail_write(-libc::ENODEV),
-    );
+    let mut scenario = rollover_state_with(Fixture::new(6 * 4096), FramePacking::Pack, |client| {
+        client.leased_test_fail_write(-libc::ENODEV)
+    });
     let marker = scenario.marker_bytes();
     assert_eq!(
         &marker[..8],
@@ -681,18 +661,9 @@ fn packed_marker_completion_lost_during_drain_is_rewritten() {
 #[test]
 fn completed_marker_is_dropped_before_close() {
     let cases = [
-        (
-            Fixture::new(DurabilityTier::Native, 6 * 4096),
-            FramePacking::Pack,
-        ),
-        (
-            Fixture::new_at_file_end(DurabilityTier::Native, 6 * 4096),
-            FramePacking::Off,
-        ),
-        (
-            Fixture::new_at_file_end(DurabilityTier::Native, 6 * 4096),
-            FramePacking::Pack,
-        ),
+        (Fixture::new(6 * 4096), FramePacking::Pack),
+        (Fixture::new_at_file_end(6 * 4096), FramePacking::Off),
+        (Fixture::new_at_file_end(6 * 4096), FramePacking::Pack),
     ];
     for (fixture, packing) in cases {
         let mut scenario = rollover_state(fixture, packing);
@@ -721,9 +692,9 @@ fn completed_marker_is_dropped_before_close() {
 fn close_done_with_lost_reply_then_break_skips_closed_extent() {
     for at_file_end in [false, true] {
         let fixture = if at_file_end {
-            Fixture::new_at_file_end(DurabilityTier::Native, 6 * 4096)
+            Fixture::new_at_file_end(6 * 4096)
         } else {
-            Fixture::new(DurabilityTier::Native, 6 * 4096)
+            Fixture::new(6 * 4096)
         };
         let mut scenario = rollover_state(fixture, FramePacking::Off);
         let closing = scenario
@@ -781,11 +752,7 @@ fn close_done_with_lost_reply_then_break_skips_closed_extent() {
 /// resume settles their slots without rewriting the closed extent.
 #[test]
 fn second_break_after_closed_at_owner_skips_closed_extent() {
-    let mut scenario = prepare(
-        Fixture::new(DurabilityTier::Native, 6 * 4096),
-        FramePacking::Off,
-        false,
-    );
+    let mut scenario = prepare(Fixture::new(6 * 4096), FramePacking::Off, false);
     let closing = scenario
         .client
         .live_leased
@@ -840,10 +807,7 @@ fn second_break_after_closed_at_owner_skips_closed_extent() {
 /// extent's tail marker in front of it in the retained queue.
 #[test]
 fn prune_retained_drops_adopted_current_frames_behind_closing_marker() {
-    let mut scenario = rollover_state(
-        Fixture::new(DurabilityTier::Native, 6 * 4096),
-        FramePacking::Off,
-    );
+    let mut scenario = rollover_state(Fixture::new(6 * 4096), FramePacking::Off);
     let current_end = scenario
         .client
         .live_leased
@@ -890,10 +854,7 @@ fn prune_retained_drops_adopted_current_frames_behind_closing_marker() {
 /// retained budget admit the next write instead of deferring forever.
 #[test]
 fn prune_retained_prevents_tight_budget_deferral() {
-    let mut scenario = rollover_state(
-        Fixture::new(DurabilityTier::Native, 6 * 4096),
-        FramePacking::Off,
-    );
+    let mut scenario = rollover_state(Fixture::new(6 * 4096), FramePacking::Off);
     let closing_end = scenario
         .client
         .live_leased
@@ -931,10 +892,7 @@ fn prune_retained_prevents_tight_budget_deferral() {
 /// resent even when its bytes were never torn.
 #[test]
 fn lost_marker_completion_is_rewritten_without_tearing_bytes() {
-    let mut scenario = rollover_state(
-        Fixture::new(DurabilityTier::Native, 6 * 4096),
-        FramePacking::Off,
-    );
+    let mut scenario = rollover_state(Fixture::new(6 * 4096), FramePacking::Off);
     scenario.wait_marker_landed();
     let marker_before = scenario.marker_bytes();
     scenario.client.leased_test_fail_submit(libc::ENODEV);
@@ -964,7 +922,7 @@ fn lost_marker_completion_is_rewritten_without_tearing_bytes() {
 
 #[test]
 fn skip_marker_above_incomplete_front_releases_without_a_receipt() {
-    let fixture = Fixture::single_partition(DurabilityTier::Native, 1 << 20);
+    let fixture = Fixture::single_partition(1 << 20);
     let mut client = fixture.writer();
     client.set_frame_packing(FramePacking::Off);
     client.leased_test_hold_completions(&[1]);

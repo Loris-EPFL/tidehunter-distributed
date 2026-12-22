@@ -39,14 +39,12 @@ pub(crate) enum Sqe {
         offset: u64,
         fixed_file: bool,
     },
-    /// `data_sync` requests `RWF_DSYNC` (FUA on a block namespace).
     /// `fixed_file` is the same registered-file index as on `Read`.
     Write {
         fd: std::os::fd::RawFd,
         buf: *const u8,
         len: u32,
         offset: u64,
-        data_sync: bool,
         fixed_file: bool,
     },
     /// `fixed_file` is the same registered-file index as on `Read`.

@@ -13,7 +13,6 @@
 
 use super::{Fixture, open, position, version};
 use crate::distributed::codec::RecordKind;
-use crate::distributed::durability::DurabilityTier;
 use crate::distributed::hybrid::loader::CutSources;
 use crate::distributed::hybrid::table::PublishedMutation;
 use minibytes::Bytes;
@@ -51,7 +50,7 @@ fn v5_then_v4_in_one_cell_survives_a_snapshot_a_drop_and_a_reopen() {
     // region alone cannot serve v4 after the reopen and the replay must.
     drop(table);
 
-    let reopened_cuts = CutSources::new(2, DurabilityTier::Native);
+    let reopened_cuts = CutSources::new(2);
     let reopened = open(&dir, &reopened_cuts);
     let replay_from = reopened.stored_cut();
     assert!(replay_from <= version(4), "{replay_from:?}");

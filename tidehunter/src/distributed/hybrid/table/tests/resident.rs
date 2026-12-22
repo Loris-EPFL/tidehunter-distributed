@@ -2,7 +2,6 @@
 
 use super::{Fixture, version};
 use crate::distributed::codec::RecordKind;
-use crate::distributed::durability::DurabilityTier;
 use crate::distributed::hybrid::config::HybridIndexConfig;
 use crate::distributed::hybrid::loader::CutSources;
 use crate::distributed::hybrid::position::VersionPosition;
@@ -120,7 +119,7 @@ fn resident_index_keys_and_bytes_stay_bounded_above_the_unload_threshold() {
         ..HybridIndexConfig::default()
     };
     let dir = tempdir::TempDir::new("hybrid-resident-bounded").expect("scratch directory");
-    let cuts = CutSources::new(1, DurabilityTier::Native);
+    let cuts = CutSources::new(1);
     let metrics = Metrics::new();
     let table = HybridTable::open(
         dir.path(),

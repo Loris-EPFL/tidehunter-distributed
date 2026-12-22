@@ -46,7 +46,6 @@ fn the_wake_poll_ends_the_enter_and_is_not_a_frame_cqe() {
         1,
         0,
         &[0x5a; 4096],
-        LiveWriteSync::None,
         Instant::now() + Duration::from_secs(10),
     )
     .unwrap();
@@ -129,7 +128,6 @@ fn the_wake_poll_loses_no_wake_across_a_thousand_alternations() {
                     id,
                     offset,
                     &[step as u8; 4096],
-                    LiveWriteSync::None,
                     Instant::now() + Duration::from_secs(10),
                 )
                 .unwrap();
@@ -153,7 +151,6 @@ fn the_wake_poll_loses_no_wake_across_a_thousand_alternations() {
                         id,
                         offset,
                         &[step as u8; 4096],
-                        LiveWriteSync::None,
                         Instant::now() + Duration::from_secs(10),
                     )
                     .unwrap();
@@ -167,7 +164,6 @@ fn the_wake_poll_loses_no_wake_across_a_thousand_alternations() {
                         id,
                         offset,
                         &[step as u8; 4096],
-                        LiveWriteSync::None,
                         Instant::now() + Duration::from_secs(10),
                     )
                     .unwrap();
@@ -298,16 +294,10 @@ fn polled_ring_writes_or_reports_unsupported() {
         Err(error) => panic!("polled write ring setup failed: {error}"),
     };
     let expected = vec![0xa5; 4096];
-    for (id, sync) in [(1, LiveWriteSync::None), (2, LiveWriteSync::Data)] {
+    for id in [1, 2] {
         assert_eq!(
             polled
-                .submit_write(
-                    id,
-                    0,
-                    &expected,
-                    sync,
-                    Instant::now() + Duration::from_secs(10)
-                )
+                .submit_write(id, 0, &expected, Instant::now() + Duration::from_secs(10))
                 .unwrap(),
             LiveSubmitOutcome::Submitted
         );
@@ -377,7 +367,7 @@ fn owned_write_buffer_recycles_on_drop_success_and_failed_cqe() {
         }
         assert_eq!(
             buffer
-                .submit_write_buffer(&mut io, id, 0, LiveWriteSync::Data, deadline)
+                .submit_write_buffer(&mut io, id, 0, deadline)
                 .unwrap(),
             LiveSubmitOutcome::Submitted
         );
@@ -421,7 +411,7 @@ fn owned_write_buffer_rejects_unaligned_geometry_and_restores_credit() {
     let deadline = Instant::now() + Duration::from_secs(10);
     let buffer = io.write_buffer(4096).unwrap();
     assert!(matches!(
-        buffer.submit_write_buffer(&mut io, 1, 1, LiveWriteSync::None, deadline),
+        buffer.submit_write_buffer(&mut io, 1, 1, deadline),
         Err(LiveIoError::Invalid(_))
     ));
     assert_eq!(io.credit(), initial);
@@ -483,9 +473,7 @@ fn owned_write_buffer_returns_to_the_pool_only_after_its_cqe() {
     );
     let deadline = Instant::now() + Duration::from_secs(10);
     assert_eq!(
-        buffer
-            .submit_write_buffer(&mut io, 1, 0, LiveWriteSync::Data, deadline)
-            .unwrap(),
+        buffer.submit_write_buffer(&mut io, 1, 0, deadline).unwrap(),
         LiveSubmitOutcome::Submitted
     );
     // Submitted: the device may DMA from the allocation, so the pool reports
@@ -523,9 +511,7 @@ fn write_buffer_filled_on_another_thread_writes_the_same_bytes() {
         to_filler.send(buffer).unwrap();
         let buffer = filled.recv().unwrap();
         assert_eq!(
-            buffer
-                .submit_write_buffer(&mut io, 1, 0, LiveWriteSync::Data, deadline)
-                .unwrap(),
+            buffer.submit_write_buffer(&mut io, 1, 0, deadline).unwrap(),
             LiveSubmitOutcome::Submitted
         );
     });
@@ -554,7 +540,7 @@ fn failed_write_buffer_submission_returns_the_buffer_exactly_once() {
     // A refused geometry never names the buffer in an SQE.
     let buffer = io.write_buffer(4096).unwrap();
     assert!(matches!(
-        buffer.submit_write_buffer(&mut io, 1, 1, LiveWriteSync::None, deadline),
+        buffer.submit_write_buffer(&mut io, 1, 1, deadline),
         Err(LiveIoError::Invalid(_))
     ));
     assert_eq!(io.write_pool.free_buffers(), 1);
@@ -563,14 +549,12 @@ fn failed_write_buffer_submission_returns_the_buffer_exactly_once() {
     // returns, the first stays in flight.
     let first = io.write_buffer(4096).unwrap();
     assert_eq!(
-        first
-            .submit_write_buffer(&mut io, 2, 0, LiveWriteSync::None, deadline)
-            .unwrap(),
+        first.submit_write_buffer(&mut io, 2, 0, deadline).unwrap(),
         LiveSubmitOutcome::Submitted
     );
     let second = io.write_buffer(4096).unwrap();
     assert!(matches!(
-        second.submit_write_buffer(&mut io, 2, 4096, LiveWriteSync::None, deadline),
+        second.submit_write_buffer(&mut io, 2, 4096, deadline),
         Err(LiveIoError::Invalid(_))
     ));
     assert_eq!(
@@ -600,7 +584,7 @@ fn write_buffer_cannot_be_submitted_to_another_queue() {
     for other in [&mut b, &mut c] {
         let buffer = a.write_buffer(4096).unwrap();
         assert!(matches!(
-            buffer.submit_write_buffer(&mut *other, 1, 0, LiveWriteSync::None, deadline),
+            buffer.submit_write_buffer(&mut *other, 1, 0, deadline),
             Err(LiveIoError::Invalid(_))
         ));
         assert_eq!(a.write_pool.free_buffers(), 1, "queue A regained its slot");
@@ -612,9 +596,7 @@ fn write_buffer_cannot_be_submitted_to_another_queue() {
     // The refused allocation is still the one queue A hands out and writes.
     let buffer = a.write_buffer(4096).unwrap();
     assert_eq!(
-        buffer
-            .submit_write_buffer(&mut a, 2, 0, LiveWriteSync::None, deadline)
-            .unwrap(),
+        buffer.submit_write_buffer(&mut a, 2, 0, deadline).unwrap(),
         LiveSubmitOutcome::Submitted
     );
     assert!(matches!(
@@ -637,7 +619,7 @@ fn shutdown_with_in_flight_write_buffers_waits_for_every_completion() {
         buffer.fill(id as u8);
         assert_eq!(
             buffer
-                .submit_write_buffer(&mut io, id, (id - 1) * 4096, LiveWriteSync::Data, deadline)
+                .submit_write_buffer(&mut io, id, (id - 1) * 4096, deadline)
                 .unwrap(),
             LiveSubmitOutcome::Submitted
         );
@@ -740,7 +722,7 @@ fn attached_files_read_the_selected_namespace_and_reject_wrong_block_size() {
         LiveNamespace::open_local_file(&path, 8192, 4096, LiveNamespaceAccess::ReadShared).unwrap();
     let mut readonly = LiveIo::new(namespace, 2, 16384, false).unwrap();
     assert!(matches!(
-        readonly.submit_write(3, 0, &[0; 4096], LiveWriteSync::None, deadline),
+        readonly.submit_write(3, 0, &[0; 4096], deadline),
         Err(LiveIoError::Invalid("namespace is read only"))
     ));
     assert!(matches!(
@@ -769,8 +751,7 @@ fn scalar_plans_and_member_metadata_stay_inline() {
     let plan = io.plan_read_request(&[(20, 8)]).unwrap();
     assert_eq!((plan.slots(), plan.bytes()), (1, 8191));
     let deadline = Instant::now() + Duration::from_secs(10);
-    io.submit_write(1, 0, &[7; 4096], LiveWriteSync::Data, deadline)
-        .unwrap();
+    io.submit_write(1, 0, &[7; 4096], deadline).unwrap();
     assert_eq!(io.requests[&1].records.capacity(), 0);
     assert!(!io.operations.values().next().unwrap().members.spilled());
     assert!(matches!(
@@ -790,8 +771,7 @@ fn local_file_exact_write_and_ordered_ranged_reads() {
     let data: Vec<u8> = (0..4096).map(|n| (n % 251) as u8).collect();
     let deadline = Instant::now() + Duration::from_secs(10);
     assert_eq!(
-        io.submit_write(1, 0, &data, LiveWriteSync::Data, deadline)
-            .unwrap(),
+        io.submit_write(1, 0, &data, deadline).unwrap(),
         LiveSubmitOutcome::Submitted
     );
     assert!(matches!(
@@ -817,7 +797,7 @@ fn local_file_exact_write_and_ordered_ranged_reads() {
     );
     assert_eq!(io.stats().copy_bytes_avoided, 46);
     assert_eq!(io.stats().completions, 2);
-    assert_eq!(io.stats().data_sync_writes, 1);
+
     assert_eq!(io.stats().merged_members, 2);
     assert_eq!(io.stats().read_sqes_saved, 2);
     assert_eq!(io.stats().barrier_count, 0);
@@ -854,14 +834,8 @@ fn write_pattern(io: &mut LiveIo, offset: u64, seed: u8) -> Vec<u8> {
     let data: Vec<u8> = (0..4096).map(|n| (n % 250) as u8 ^ seed).collect();
     let deadline = Instant::now() + Duration::from_secs(10);
     assert_eq!(
-        io.submit_write(
-            900 + u64::from(seed),
-            offset,
-            &data,
-            LiveWriteSync::None,
-            deadline
-        )
-        .unwrap(),
+        io.submit_write(900 + u64::from(seed), offset, &data, deadline)
+            .unwrap(),
         LiveSubmitOutcome::Submitted
     );
     assert!(matches!(completion(io).result, Ok(LiveIoResult::Written)));
@@ -1041,19 +1015,12 @@ fn failed_partial_preparation_restores_buffer_capacity() {
 fn rejects_bad_ranges_and_cancelled_write_is_unknown_after_retirement() {
     let (_dir, mut io) = fixture();
     let deadline = Instant::now() + Duration::from_secs(10);
-    assert!(
-        io.submit_write(1, 1, &[0; 4096], LiveWriteSync::None, deadline)
-            .is_err()
-    );
-    assert!(
-        io.submit_write(1, 0, &[0; 17], LiveWriteSync::None, deadline)
-            .is_err()
-    );
+    assert!(io.submit_write(1, 1, &[0; 4096], deadline).is_err());
+    assert!(io.submit_write(1, 0, &[0; 17], deadline).is_err());
     assert!(io.submit_reads(1, &[(8190, 4)], deadline).is_err());
     assert!(io.submit_reads(1, &[(0, 0)], deadline).is_err());
     assert_eq!(
-        io.submit_write(2, 0, &[7; 4096], LiveWriteSync::None, deadline)
-            .unwrap(),
+        io.submit_write(2, 0, &[7; 4096], deadline).unwrap(),
         LiveSubmitOutcome::Submitted
     );
     io.cancel(2);
@@ -1425,50 +1392,10 @@ fn merged_requests_use_exact_credit_and_cancel_only_after_retirement() {
 }
 
 #[test]
-fn namespace_flush_uses_one_slot_without_a_buffer_and_retires_unknown_outcomes() {
+fn failed_and_expired_writes_remain_unknown() {
     let (_dir, mut io) = fixture();
     let deadline = Instant::now() + Duration::from_secs(10);
-    let before = io.credit();
-    let allocated = io.allocated_bytes;
-    let id = io.submit_flush(100, deadline).unwrap();
-    assert_eq!(id, 100);
-    assert_eq!(io.credit().0, before.0 - 1);
-    assert_eq!(io.credit().1, before.1);
-    assert_eq!(io.allocated_bytes, allocated);
-    assert!(matches!(
-        completion(&mut io).result,
-        Ok(LiveIoResult::Flushed)
-    ));
-    assert_eq!(io.credit(), before);
-    assert_eq!(io.stats().barrier_count, 1);
-    assert_eq!(io.stats().completed_write_ops, 0);
-    assert_eq!(io.stats().completed_read_ops, 0);
-    for (id, expire, cancel) in [(101, false, false), (102, true, false), (103, false, true)] {
-        if !expire && !cancel {
-            io.override_completion_result(id, -libc::EIO);
-        }
-        io.submit_flush(id, deadline).unwrap();
-        if expire {
-            io.requests.get_mut(&id).unwrap().deadline = Instant::now();
-        }
-        if cancel {
-            io.cancel(id);
-        }
-        assert!(matches!(
-            completion(&mut io).result,
-            Err(LiveIoError::UnknownWrite)
-        ));
-        assert_eq!(io.credit(), before);
-        assert_eq!(io.allocated_bytes, allocated);
-    }
-}
-
-#[test]
-fn failed_and_expired_data_sync_writes_remain_unknown() {
-    let (_dir, mut io) = fixture();
-    let deadline = Instant::now() + Duration::from_secs(10);
-    io.submit_write(1, 0, &[9; 4096], LiveWriteSync::Data, deadline)
-        .unwrap();
+    io.submit_write(1, 0, &[9; 4096], deadline).unwrap();
     // Force expiry after admission but before harvesting a terminal CQE.
     io.requests.get_mut(&1).unwrap().deadline = Instant::now();
     assert!(matches!(
@@ -1476,7 +1403,7 @@ fn failed_and_expired_data_sync_writes_remain_unknown() {
         Err(LiveIoError::UnknownWrite)
     ));
     assert_eq!(io.stats().timeouts, 1);
-    assert_eq!(io.stats().data_sync_writes, 1);
+
     assert_eq!(io.credit(), io.capacity());
     let (dir, mut failed) = fixture();
     // A read-only file descriptor forces a real failing write CQE.
@@ -1492,9 +1419,7 @@ fn failed_and_expired_data_sync_writes_remain_unknown() {
     {
         failed.own_registered = true;
     }
-    failed
-        .submit_write(2, 0, &[9; 4096], LiveWriteSync::Data, deadline)
-        .unwrap();
+    failed.submit_write(2, 0, &[9; 4096], deadline).unwrap();
     assert!(matches!(
         completion(&mut failed).result,
         Err(LiveIoError::UnknownWrite)
@@ -1512,8 +1437,7 @@ fn terminal_write_result_override_is_one_shot_and_keeps_unknown_outcomes() {
     // terminal.
     for (id, result) in [(1, 2048), (2, -libc::EINVAL)] {
         io.override_next_completion_result(result);
-        io.submit_write(id, 0, &[7; 4096], LiveWriteSync::Data, deadline)
-            .unwrap();
+        io.submit_write(id, 0, &[7; 4096], deadline).unwrap();
         assert_eq!(io.outstanding(), 1);
         assert!(matches!(
             completion(&mut io).result,
@@ -1523,8 +1447,7 @@ fn terminal_write_result_override_is_one_shot_and_keeps_unknown_outcomes() {
         assert_eq!(io.credit(), io.capacity());
         assert_eq!(io.allocated_bytes, 8191);
     }
-    io.submit_write(3, 0, &[8; 4096], LiveWriteSync::Data, deadline)
-        .unwrap();
+    io.submit_write(3, 0, &[8; 4096], deadline).unwrap();
     assert!(matches!(
         completion(&mut io).result,
         Ok(LiveIoResult::Written)
@@ -1729,15 +1652,12 @@ fn a_failed_frame_keeps_its_own_errno_after_a_later_success() {
     io.hold_completions(&[1, 2]);
     // A device verdict other than `EIO`: `EIO` alone starts a page rewrite.
     io.override_completion_result(1, -libc::EINVAL);
-    io.submit_write(1, 0, &[7; 4096], LiveWriteSync::None, deadline)
-        .unwrap();
-    io.submit_write(2, 4096, &[9; 4096], LiveWriteSync::None, deadline)
-        .unwrap();
+    io.submit_write(1, 0, &[7; 4096], deadline).unwrap();
+    io.submit_write(2, 4096, &[9; 4096], deadline).unwrap();
     wait_until(&mut io, |io| io.held_completions.len() == 2);
     // A later successful CQE clears the queue-level errno. The two held
     // completions still name their own outcomes.
-    io.submit_write(3, 8192, &[5; 4096], LiveWriteSync::None, deadline)
-        .unwrap();
+    io.submit_write(3, 8192, &[5; 4096], deadline).unwrap();
     wait_until(&mut io, |io| {
         io.stats().completed_write_ops == 2 && io.held_completions.len() == 2
     });
@@ -1846,8 +1766,7 @@ fn write_eio_is_rewritten_in_place() {
     let data: Vec<u8> = (0..4096).map(|n| (n % 251) as u8 ^ 0x5a).collect();
     let deadline = Instant::now() + Duration::from_secs(10);
     io.override_completion_result(9, -libc::EIO);
-    io.submit_write(9, 0, &data, LiveWriteSync::None, deadline)
-        .unwrap();
+    io.submit_write(9, 0, &data, deadline).unwrap();
     let done = completion(&mut io);
     assert!(
         matches!(done.result, Ok(LiveIoResult::Written)),
@@ -1895,8 +1814,7 @@ fn a_multi_page_write_eio_is_rewritten_page_by_page() {
     data.extend((0..4096).map(|n| (n % 253) as u8 ^ 0x22));
     let deadline = Instant::now() + Duration::from_secs(10);
     io.override_completion_result(10, -libc::EIO);
-    io.submit_write(10, 0, &data, LiveWriteSync::None, deadline)
-        .unwrap();
+    io.submit_write(10, 0, &data, deadline).unwrap();
     let done = completion(&mut io);
     assert!(
         matches!(done.result, Ok(LiveIoResult::Written)),
@@ -1931,8 +1849,7 @@ fn a_failed_page_rewrite_ends_the_write_retry() {
     let (_dir, mut io) = fixture();
     let deadline = Instant::now() + Duration::from_secs(10);
     io.override_write_eio_exhausted(11);
-    io.submit_write(11, 0, &[3; 4096], LiveWriteSync::None, deadline)
-        .unwrap();
+    io.submit_write(11, 0, &[3; 4096], deadline).unwrap();
     let done = completion(&mut io);
     assert!(
         matches!(done.result, Err(LiveIoError::UnknownWrite)),
@@ -1959,8 +1876,7 @@ fn another_write_errno_is_not_retried() {
     let (_dir, mut io) = fixture();
     let deadline = Instant::now() + Duration::from_secs(10);
     io.override_completion_result(12, -libc::ENOSPC);
-    io.submit_write(12, 0, &[4; 4096], LiveWriteSync::None, deadline)
-        .unwrap();
+    io.submit_write(12, 0, &[4; 4096], deadline).unwrap();
     let done = completion(&mut io);
     assert!(
         matches!(done.result, Err(LiveIoError::UnknownWrite)),
@@ -1982,14 +1898,8 @@ fn a_write_eio_after_its_deadline_is_not_retried() {
     let (_dir, mut io) = fixture();
     io.expire_after_submit();
     io.override_completion_result(13, -libc::EIO);
-    io.submit_write(
-        13,
-        0,
-        &[5; 4096],
-        LiveWriteSync::None,
-        Instant::now() + Duration::from_secs(10),
-    )
-    .unwrap();
+    io.submit_write(13, 0, &[5; 4096], Instant::now() + Duration::from_secs(10))
+        .unwrap();
     let done = completion(&mut io);
     assert!(
         matches!(done.result, Err(LiveIoError::UnknownWrite)),
@@ -2012,14 +1922,8 @@ fn a_write_eio_after_its_deadline_is_not_retried() {
 #[test]
 fn a_cancelled_write_eio_is_not_retried() {
     let (_dir, mut io) = fixture();
-    io.submit_write(
-        14,
-        0,
-        &[6; 4096],
-        LiveWriteSync::None,
-        Instant::now() + Duration::from_secs(10),
-    )
-    .unwrap();
+    io.submit_write(14, 0, &[6; 4096], Instant::now() + Duration::from_secs(10))
+        .unwrap();
     io.cancel(14);
     io.override_completion_result(14, -libc::EIO);
     let done = completion(&mut io);
@@ -2048,8 +1952,7 @@ fn a_write_eio_after_shutdown_is_not_retried() {
     let (_dir, mut io) = fixture();
     let deadline = Instant::now() + Duration::from_secs(10);
     io.override_completion_result(16, -libc::EIO);
-    io.submit_write(16, 0, &[7; 4096], LiveWriteSync::None, deadline)
-        .unwrap();
+    io.submit_write(16, 0, &[7; 4096], deadline).unwrap();
     io.begin_shutdown();
     let done = completion(&mut io);
     assert!(
@@ -2071,25 +1974,6 @@ fn a_write_eio_after_shutdown_is_not_retried() {
 }
 
 /// A flush has no retry: its outcome is the existing unknown-write class.
-#[test]
-fn a_flush_eio_is_not_retried() {
-    let (_dir, mut io) = fixture();
-    io.override_completion_result(15, -libc::EIO);
-    io.submit_flush(15, Instant::now() + Duration::from_secs(10))
-        .unwrap();
-    let done = completion(&mut io);
-    assert!(
-        matches!(done.result, Err(LiveIoError::UnknownWrite)),
-        "a failed flush is an unknown write: {:?}",
-        done.result
-    );
-    assert_eq!(
-        (io.stats().write_eio_retries, io.stats().write_eio_exhausted),
-        (0, 0),
-        "a flush is never rewritten"
-    );
-}
-
 /// A re-read spanning several pages issues one command per page, in order,
 /// into the same buffer, and returns the whole range.
 #[test]
@@ -2127,7 +2011,6 @@ fn re_read_pages_stop_at_page_boundaries() {
         },
         offset: 4096 + 512,
         len: 9000,
-        data_sync: false,
         paged: Some(0),
     };
     assert_eq!(retry.next_page(0), (0, 3584), "first page ends at 8192");

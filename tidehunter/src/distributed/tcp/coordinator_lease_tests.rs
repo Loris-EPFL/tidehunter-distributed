@@ -212,10 +212,9 @@ fn a_stale_seal_leaves_the_newer_epoch_lease_alone() {
 /// frame: an expired lease refuses it before any DMA and writes no marker.
 #[test]
 fn an_expired_lease_refuses_the_closing_skip_frame() {
-    use crate::distributed::durability::DurabilityTier;
     use crate::distributed::tcp::leased_tests::Fixture;
 
-    let fixture = Fixture::new(DurabilityTier::Synchronous, 16384);
+    let fixture = Fixture::new(16384);
     let mut client = fixture.writer_without_ahead();
     let leased = client
         .lease_live_extent(1)

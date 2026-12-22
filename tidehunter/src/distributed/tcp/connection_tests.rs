@@ -4,7 +4,7 @@
 //! deadline, and the promoted cap bounds the lifecycle Status handshake.
 
 use super::*;
-use crate::distributed::durability::DurabilityTier;
+
 use crate::distributed::storage::WalMemberReadPolicy;
 use crate::distributed::tcp::connect_shared::{self, SessionSetup};
 use crate::distributed::tcp::leased_tests::Fixture;
@@ -16,7 +16,7 @@ use std::path::PathBuf;
 /// forced failure; the second run serves on the replaced session.
 #[test]
 fn a_read_control_after_a_forced_failure_runs_on_the_new_session() {
-    let fixture = Fixture::single_partition(DurabilityTier::Native, 16384);
+    let fixture = Fixture::single_partition(16384);
     let mut client = fixture.writer();
     client
         .open_live_exports(1)
@@ -43,7 +43,7 @@ fn a_read_control_after_a_forced_failure_runs_on_the_new_session() {
 /// The archive snapshot opens once and survives a read-session replacement.
 #[test]
 fn a_read_archive_snapshot_survives_session_replacement() {
-    let fixture = Fixture::single_partition(DurabilityTier::Native, 16384);
+    let fixture = Fixture::single_partition(16384);
     let mut client = fixture.writer();
     let geometry = crate::distributed::nvmeof::LiveQueueGeometry {
         io_queues: 1,

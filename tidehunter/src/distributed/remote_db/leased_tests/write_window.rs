@@ -54,7 +54,7 @@ fn receive(reply: mpsc::Receiver<Result<Vec<DurableBatch>, LocalDbError>>) -> Ve
 /// an overlap wait.
 #[test]
 fn packed_worker_withholds_and_coalesces_overlapping_small_frames() {
-    let fixture = Fixture::new(DurabilityTier::Native, 64 * 1024);
+    let fixture = Fixture::new(64 * 1024);
     let mut client = packed_client(&fixture);
     let page_id = client.leased_test_next_flight_id() + 2;
     client.leased_test_hold_completions(&[page_id]);
@@ -109,7 +109,7 @@ fn packed_worker_withholds_and_coalesces_overlapping_small_frames() {
 /// rewritten when the older write completes.
 #[test]
 fn packed_worker_keeps_large_frames_pipelined_and_rewrites_only_the_hole() {
-    let fixture = Fixture::new(DurabilityTier::Native, 64 * 1024);
+    let fixture = Fixture::new(64 * 1024);
     let mut client = packed_client(&fixture);
     let first_page = client.leased_test_next_flight_id() + 2;
     let second_page = first_page + 2;
@@ -158,7 +158,7 @@ fn packed_worker_keeps_large_frames_pipelined_and_rewrites_only_the_hole() {
 /// unknown; it never hangs on a completion that will not come.
 #[test]
 fn packed_worker_reports_withheld_groups_unknown_on_error() {
-    let fixture = Fixture::new(DurabilityTier::Native, 64 * 1024);
+    let fixture = Fixture::new(64 * 1024);
     let mut client = packed_client(&fixture);
     let page_id = client.leased_test_next_flight_id() + 2;
     client.leased_test_hold_completions(&[page_id]);
@@ -194,7 +194,7 @@ fn packed_worker_reports_withheld_groups_unknown_on_error() {
 /// succeeds.
 #[test]
 fn packed_worker_seals_withheld_groups_across_a_rollover() {
-    let fixture = Fixture::new(DurabilityTier::Native, 20 * 1024);
+    let fixture = Fixture::new(20 * 1024);
     let mut client = packed_client(&fixture);
     client.leased_test_no_window(8);
     let first_page = client.leased_test_next_flight_id() + 2;
@@ -265,7 +265,7 @@ fn packed_worker_seals_withheld_groups_across_a_rollover() {
 #[test]
 fn packed_worker_seals_withheld_groups_on_drain_and_close() {
     for close in [false, true] {
-        let fixture = Fixture::new(DurabilityTier::Native, 64 * 1024);
+        let fixture = Fixture::new(64 * 1024);
         let mut client = packed_client(&fixture);
         let page_id = client.leased_test_next_flight_id() + 2;
         client.leased_test_hold_completions(&[page_id]);
@@ -308,14 +308,13 @@ fn packed_worker_seals_withheld_groups_on_drain_and_close() {
     }
 }
 
-/// Synchronous tier: the block layout stays page-aligned and never withholds;
-/// two frames may be in flight together with the default window unchanged.
+/// Explicit block layout stays page-aligned and never withholds; two frames
+/// may be in flight together with the default window unchanged.
 #[test]
-fn synchronous_tier_keeps_block_pipelining_without_withholding() {
-    let fixture = Fixture::new(DurabilityTier::Synchronous, 64 * 1024);
+fn block_layout_keeps_pipelining_without_withholding() {
+    let fixture = Fixture::new(64 * 1024);
     let mut client = fixture.writer();
     client.set_frame_packing(FramePacking::Off);
-    client.leased_test_group_flush();
     client.leased_test_set_window(4);
     let first_write = client.leased_test_next_flight_id() + 1;
     let second_write = first_write + 1;
@@ -361,7 +360,7 @@ fn synchronous_tier_keeps_block_pipelining_without_withholding() {
 /// frame in flight even with the packed gate active.
 #[test]
 fn explicit_window_one_still_serializes_packed_frames() {
-    let fixture = Fixture::new(DurabilityTier::Native, 64 * 1024);
+    let fixture = Fixture::new(64 * 1024);
     let mut client = packed_client(&fixture);
     client.leased_test_set_window(1);
     let page_id = client.leased_test_next_flight_id() + 2;

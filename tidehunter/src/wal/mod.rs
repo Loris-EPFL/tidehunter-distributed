@@ -87,9 +87,7 @@ pub struct Wal {
     /// file by the coordinator (the owner writes only skip markers through the
     /// map), a non-live append faults the pages it writes anyway, and
     /// populating a freshly allocated WAL would read holes at open for no
-    /// benefit. A synchronous-tier owner instead queues a deferred prefault
-    /// of its open-path maps once `attach_frontier` freezes the tier; a
-    /// native-tier owner never does, so the native write tier is unchanged.
+    /// benefit.
     populate_maps: bool,
 }
 
@@ -127,12 +125,9 @@ pub(crate) struct Map {
     id: MapId,
     pub data: Bytes,
     writeable: bool,
-    /// Whether the pages were pre-faulted: `MAP_POPULATE` at mmap time, or
-    /// `MADV_POPULATE_READ` from the deferred owner prefault. False for the
-    /// read-only historical maps restored by `WalIterator::premap_live_fragments`,
-    /// for native-tier owner maps (never prefaulted), and for a synchronous
-    /// owner's maps until its deferred `PrefaultOwnerMaps` trigger runs. See
-    /// `Wal::frame_source` for how reads treat them.
+    /// Whether the pages were pre-faulted with `MAP_POPULATE` at mmap time.
+    /// False for the read-only historical maps restored by
+    /// `WalIterator::premap_live_fragments` and for distributed owner maps.
     populated: bool,
 }
 
@@ -508,8 +503,8 @@ impl Wal {
         metrics: Arc<Metrics>,
         prewrite: bool,
     ) -> io::Result<Arc<Self>> {
-        // The owner grants fragments to a remote writer: materialize them in
-        // the background preparer before readiness publishes, never at open.
+        // The owner grants fragments to a remote writer: the background
+        // preparer prepares their files before readiness publishes, never at open.
         Self::open_inner(
             base_path,
             layout,
@@ -550,8 +545,8 @@ impl Wal {
             // load that created the directory fresh has none (its file 0 is a
             // hole or a fallocated extent, and every read inside it sees
             // zeros). The prewrite knob zeroes reopened files at open; fresh
-            // files are allocated only, and the synchronous tier materializes
-            // their lease fragments one at a time.
+            // files are allocated only, and the background preparer prepares
+            // each lease file before readiness publishes it.
             let prewritten_through = if prewrite && !registry.created {
                 registry.files.keys().next_back().map_or(0, |&id| id.0 + 1)
             } else {
@@ -560,7 +555,6 @@ impl Wal {
             let preparation = Arc::new(external::ExternalPreparation::new(
                 prewrite,
                 live_owner,
-                layout.wal_file_size,
                 prewritten_through,
             ));
             if prewrite {
@@ -609,7 +603,6 @@ impl Wal {
         metrics: Arc<Metrics>,
     ) -> io::Result<Arc<Self>> {
         layout.assert_layout();
-        let wal_file_size = layout.wal_file_size;
         let files = WalFiles::load_retained(base_path, &layout)?;
         let deletions = files.deletions.clone();
         Ok(Arc::new(Self {
@@ -622,12 +615,7 @@ impl Wal {
             background_health: Arc::default(),
             retained: true,
             #[cfg(feature = "experimental-distributed")]
-            external_preparation: Arc::new(external::ExternalPreparation::new(
-                false,
-                false,
-                wal_file_size,
-                0,
-            )),
+            external_preparation: Arc::new(external::ExternalPreparation::new(false, false, 0)),
             synced_below: AtomicU64::new(0),
             first_file_created: None,
             // A retained stream is sealed and never gets a writer; its maps
@@ -639,14 +627,6 @@ impl Wal {
     #[cfg(feature = "experimental-distributed")]
     pub(crate) fn external_prewrite_stats(&self) -> (u64, u64, u64) {
         self.external_preparation.stats()
-    }
-
-    /// Fix whether this stream's leases need a fragment zero fill before they
-    /// are exposed. Called once with the durability tier that `attach_frontier`
-    /// freezes on the owner log.
-    #[cfg(feature = "experimental-distributed")]
-    pub(crate) fn set_live_materialize_sync(&self, synchronous: bool) {
-        self.external_preparation.set_materialize_sync(synchronous);
     }
 
     fn is_retained(&self) -> bool {

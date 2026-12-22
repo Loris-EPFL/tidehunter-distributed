@@ -68,29 +68,18 @@ completed stripes stored and retired. `commit_pool_size` sizes the native
 value-batch commit pool, while the hybrid's value-commit parallelism is one
 worker per owner, so the coordinator sets it to 0 in `to_native_config`.
 
-## 3. Acknowledgement tiers
+## 3. Acknowledgement contract
 
-Two tiers (`durability/{mod,native,synchronous}.rs`, `DURABILITY_TIERS.md`):
-
-| | `native` (default) | `synchronous` |
-|---|---|---|
-| Ack when | owner **appended** frontier covers the batch | owner **synced** frontier covers the batch |
-| Waits for fsync | no | yes (group commit) |
-
-Sui maps `TH_SYNC_WRITES` to the tier. In the Sui fork
-(`crates/typed-store/src/tidehunter_util.rs`, Sui tree `d2c2245f`; these anchors
-are in the Sui repository, not the engine tree), the adapter parses it once in
-`open` (`:91`) before any backend opens and passes it into `open_backend` (`:95`).
-
-`check_leased_durability` (`:363-375`, called from `engine_config` at
-`:346`) requires: unset or `false` → `live_nvme.leased_durability = native`;
-`true` → `synchronous`. A mismatch panics:
-`TH_SYNC_WRITES={sync_writes} requires leased_durability={required} for namespace {namespace}`.
-No silent override in either direction. The engine rechecks each owner at
-provision (`remote_db/authority_lifecycle.rs:200` installs
-`live.leased_durability`) and at every leased grant
-(`tcp/live_client.rs:1005-1010`, "leased durability mismatch: requested …,
-owner …"). `set_native_durable` is native-only.
+Distributed Tidehunter has one acknowledgement contract: native Tidehunter
+(`durability/{mod,native}.rs`, `DURABILITY_TIERS.md`). An owner acknowledges a
+batch when its contiguous **appended** frontier covers the batch (page cache).
+No fsync wait is part of acknowledgement; background fsync follows the native
+cadence and explicit flush is a separate barrier. The `synchronous` tier was
+removed. A config with `durability.tier`, or with `live_nvme.leased_durability`
+set to anything but `native`, is refused at parse with a removal message. The
+distributed backend refuses the Sui setting `TH_SYNC_WRITES=true`:
+`set_native_durable(true)` panics with a named message. `false`, the default, is
+accepted.
 
 ## 4. Read path
 
@@ -257,8 +246,8 @@ lowered to its start in one record before the new epoch activates. `finish`
 writes one entry for every served retained epoch and every epoch seen or
 stopped globally. No periodic persisted live cut exists; the serving actor
 keeps its cut in memory. Format 2 (and any other format) is refused with a
-named error and no migration. Synchronous owners are per-batch durable and are
-never truncated. A stored region names only positions that are owner-synced;
+named error and no migration. Every current owner acknowledges at the native
+tier and is tracked. A stored region names only positions that are owner-synced;
 `stored_head` proves the stored index against the recovered cut. Owner recovery
 (`storage/wal_replay.rs`) validates everything inside the persisted root. It
 adopts complete valid frames beyond the root across skip markers. It stops at

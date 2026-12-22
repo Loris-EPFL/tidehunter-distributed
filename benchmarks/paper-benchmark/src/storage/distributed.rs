@@ -54,7 +54,7 @@ fn require_native_tier(options: &serde_json::Value) -> Result<(), String> {
     {
         None | Some("native") => Ok(()),
         Some(other) => Err(format!(
-            "prepared case durability tier '{other}' is not 'native' (owner page cache)"
+            "prepared case durability tier '{other}' was removed from the main line; the only durability is native (owner page cache). Remove the key."
         )),
     }
 }

@@ -32,19 +32,7 @@ fn lose_wal_bytes_above(fixture: &Fixture, owner: usize, epoch: u64, synced: u64
     std::os::unix::fs::FileExt::write_all_at(&file, &zeros, start).expect("zero unsynced WAL tail");
 }
 
-fn fixture(owners: usize, durable_cut: DurableCutConfig) -> Fixture {
-    Fixture::new_with_root(
-        tempdir::TempDir::new("durable-cut").unwrap(),
-        owners,
-        128,
-        KeyShape::new_single(4, 1, KeyType::uniform(1)),
-        2,
-        |config| config.durable_cut = durable_cut,
-        |_| {},
-    )
-}
-
-/// `fixture` with 64 KiB fragments in 1 MiB WAL files. A leased frame is at
+/// 64 KiB fragments in 1 MiB WAL files. A leased frame is at
 /// least one 4 KiB block, so with the default 4 KiB fragments every write
 /// fills its extent and the extent close requests a sync. Here a frame stays
 /// far below a fragment: no close, no new WAL file, so after the first lease
@@ -1118,30 +1106,6 @@ fn reopened_byte_counter_restores_the_quiet_counter_across_four_reopens() {
         );
     }
     db.shutdown().unwrap();
-}
-
-#[test]
-fn synchronous_recovery_is_unchanged() {
-    let fixture = fixture(2, quiet()).synchronous();
-    let db = fixture.open();
-    assert_eq!(db.durable_cut_stats(), DurableCutStats::default());
-    db.write_batch(fixture.operation(0, 1), vec![put(1, 1)])
-        .unwrap();
-    db.write_batch(fixture.operation(1, 2), vec![put(2, 2)])
-        .unwrap();
-    db.core.flush_durable().unwrap();
-    db.write_batch(fixture.operation(0, 3), vec![put(3, 3)])
-        .unwrap();
-    crash(db);
-    let mut db = fixture.open();
-    let stats = db.recovery_stats();
-    assert_eq!(stats.cut_discarded_batches, 0);
-    assert!(stats.recovered_epochs.is_empty());
-    assert_eq!(
-        [1, 2, 3].map(|key| value(&mut db, key)),
-        [Some(1), Some(2), Some(3)]
-    );
-    assert!(!record_path(&fixture).exists());
 }
 
 /// Owner 1 never receives a batch and stays idle; owner 0 lags until the actor

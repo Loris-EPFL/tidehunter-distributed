@@ -34,7 +34,7 @@ fn segment_for(root: &std::path::Path, config: &NodeConfig, file_index: u64) -> 
 #[test]
 fn publication_accepts_the_2048th_file_and_refuses_the_2049th() {
     let temp = tempdir::TempDir::new("current-file-cap-publication").unwrap();
-    let (config, node) = super::live_fencing::open_live(temp.path(), DurabilityTier::Native);
+    let (config, node) = super::live_fencing::open_live(temp.path());
     node.stop_file_preparers_for_test();
     let before = node
         .with_live_target(|target| target.stats())
@@ -104,7 +104,7 @@ fn publication_accepts_the_2048th_file_and_refuses_the_2049th() {
 #[test]
 fn preparer_refuses_the_2049th_file_without_poisoning() {
     let temp = tempdir::TempDir::new("current-file-cap-preparer").unwrap();
-    let (config, node) = super::live_fencing::open_live(temp.path(), DurabilityTier::Native);
+    let (config, node) = super::live_fencing::open_live(temp.path());
     node.stop_file_preparers_for_test();
     let before = node
         .with_live_target(|target| target.stats())
@@ -143,12 +143,7 @@ fn preparer_refuses_the_2049th_file_without_poisoning() {
     // The refusal is not a fatal I/O error: the log still grants a lease.
     let leased = node
         .control_context
-        .lease_live_published(
-            1,
-            DurabilityTier::Native,
-            None,
-            inventory::InlineExport::Lease,
-        )
+        .lease_live_published(1, None, inventory::InlineExport::Lease)
         .unwrap();
     assert_eq!(
         leased.extent.segment.file_index, 0,
@@ -159,7 +154,7 @@ fn preparer_refuses_the_2049th_file_without_poisoning() {
 #[test]
 fn concurrent_publication_cannot_pass_the_cap() {
     let temp = tempdir::TempDir::new("current-file-cap-concurrent").unwrap();
-    let (config, node) = super::live_fencing::open_live(temp.path(), DurabilityTier::Native);
+    let (config, node) = super::live_fencing::open_live(temp.path());
     node.stop_file_preparers_for_test();
     let before = node
         .with_live_target(|target| target.stats())
@@ -208,7 +203,7 @@ fn concurrent_publication_cannot_pass_the_cap() {
 #[test]
 fn adopt_with_lease_next_at_the_cap_is_refused_before_applying_the_adoption() {
     let temp = tempdir::TempDir::new("current-file-cap-adopt").unwrap();
-    let (config, node) = super::live_fencing::open_live(temp.path(), DurabilityTier::Native);
+    let (config, node) = super::live_fencing::open_live(temp.path());
     node.stop_file_preparers_for_test();
     let log = node.inventory.lock().active(1).unwrap();
     let last = MAX_CURRENT_FILES_PER_OWNER - 1;
@@ -222,12 +217,7 @@ fn adopt_with_lease_next_at_the_cap_is_refused_before_applying_the_adoption() {
     // would try to seal the empty files of this boundary fixture.
     let leased = node
         .control_context
-        .lease_live_published(
-            1,
-            DurabilityTier::Native,
-            None,
-            inventory::InlineExport::Lease,
-        )
+        .lease_live_published(1, None, inventory::InlineExport::Lease)
         .unwrap();
     assert_eq!(
         leased.extent.segment.file_index, last,

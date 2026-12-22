@@ -9,7 +9,7 @@ use super::super::super::generation_control::{
     CheckTrimRequest, OwnerTrimCrash, TrimReadiness, TrimRequest,
 };
 use super::*;
-use crate::distributed::durability::{DurabilityConfig, DurabilityTier};
+use crate::distributed::durability::DurabilityConfig;
 use crate::distributed::nvmeof::live_storage::LiveWalSegment;
 use crate::distributed::tcp::tests::{config, metrics};
 
@@ -290,9 +290,7 @@ fn grant_completes_between_two_file_steps_of_an_online_trim() {
     let temporary = tempdir::TempDir::new("owner-online-trim-interleave").unwrap();
     let fixture = LiveFixture::new(temporary.path());
     let node = fixture.open();
-    let tier = DurabilityTier::Native;
-    node.set_durability(DurabilityConfig::with_tier(tier))
-        .unwrap();
+    node.set_durability(DurabilityConfig::default()).unwrap();
     let segment = trimmable_generation(&node, 1);
     let upper = wal_name(
         &epoch_path(&node.inventory.lock().config.root, 1),
@@ -340,9 +338,9 @@ fn grant_completes_between_two_file_steps_of_an_online_trim() {
     let lessee = {
         let node = node.clone();
         std::thread::spawn(move || {
-            let leased =
-                node.control_context
-                    .lease_live_published(2, tier, None, InlineExport::Lease);
+            let leased = node
+                .control_context
+                .lease_live_published(2, None, InlineExport::Lease);
             let _ = done.send(leased.is_ok());
         })
     };

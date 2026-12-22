@@ -843,7 +843,7 @@ impl Shared {
 /// Diagnostic snapshot of the durable cut. Counters are weakly consistent.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct DurableCutStats {
-    /// False when this epoch is not tracked (a Synchronous owner).
+    /// False when no durable-cut service is attached.
     pub enabled: bool,
     pub epoch: u64,
     /// In-memory exclusive cut: every batch of `epoch` below this sequence is

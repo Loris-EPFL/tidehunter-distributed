@@ -411,7 +411,6 @@ fn an_oversized_region_file_is_rejected_before_reading() {
 /// succeeds.
 #[test]
 fn a_hand_crafted_over_bound_region_file_is_refused_when_the_table_opens() {
-    use crate::distributed::durability::DurabilityTier;
     use crate::distributed::hybrid::config::HybridIndexConfig;
     use crate::distributed::hybrid::loader::CutSources;
     use crate::distributed::hybrid::table::HybridTable;
@@ -431,7 +430,7 @@ fn a_hand_crafted_over_bound_region_file_is_refused_when_the_table_opens() {
         dir.path(),
         Arc::new(shape()),
         &HybridIndexConfig::default(),
-        CutSources::new(2, DurabilityTier::Native),
+        CutSources::new(2),
         Metrics::new(),
         &[],
     );

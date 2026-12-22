@@ -513,5 +513,4 @@ fn clean_restart_replays_only_the_tail_and_creates_no_export() {
         true,
         "native, flushed before the close",
     );
-    clean_restart(Fixture::new().synchronous(), false, false, "synchronous");
 }

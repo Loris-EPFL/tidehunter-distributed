@@ -588,7 +588,7 @@ fn a_front_at_a_retired_sealed_end_replays_nothing() {
         "premise: the fragment floor {floor} lies in a retired file"
     );
     let page = recovered
-        .replay_page_from_front(end, 4, usize::MAX, 0, None)
+        .replay_page_from_front(end, 4, usize::MAX, 0)
         .unwrap_or_else(|error| {
             panic!("a front at the sealed end {end} replays nothing: {error:?}")
         });
@@ -645,7 +645,7 @@ fn a_front_inside_a_retired_interval_resumes_at_its_end() {
     // instead of accepting the front as a boundary, and the page must resume
     // at file 1.
     let page = recovered
-        .replay_page_from_front(config.fragment_bytes + 8, 8, usize::MAX, 0, None)
+        .replay_page_from_front(config.fragment_bytes + 8, 8, usize::MAX, 0)
         .unwrap_or_else(|error| {
             panic!("a front inside the retired interval 0..{FILE} resumes at {FILE}: {error:?}")
         });
