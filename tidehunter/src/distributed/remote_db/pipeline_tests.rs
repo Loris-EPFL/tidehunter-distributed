@@ -1905,7 +1905,9 @@ fn held_owner_frame_does_not_block_later_or_cross_owner_confirmation() {
     });
     let mut db = fixture.open();
     let reaped = hold_first_frame(&db, 0);
-    let held = db.submit(fixture.operation(0, 1), vec![put(10, 1)]).unwrap();
+    let held = db
+        .submit(fixture.operation(0, 1), vec![put(10, 1)])
+        .unwrap();
     assert!(wait_frames_written(&db, 0, reaped, 1));
     let later_owner = db
         .submit(fixture.operation(0, 2), vec![put(11, 2)])

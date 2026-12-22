@@ -3794,8 +3794,7 @@ fn release_leased_replies(
     members: Vec<(u64, LeasedMembers)>,
     write_timeline: &WriteTimeline,
 ) -> Result<(), super::tcp::TcpError> {
-    let mut members: std::collections::HashMap<u64, LeasedMembers> =
-        members.into_iter().collect();
+    let mut members: std::collections::HashMap<u64, LeasedMembers> = members.into_iter().collect();
     for (id, receipts) in released.drain(..) {
         let Some(mut frame_members) = members.remove(&id) else {
             return Err(std::io::Error::other(

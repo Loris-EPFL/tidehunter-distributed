@@ -829,8 +829,13 @@ fn skip_marker_above_incomplete_front_releases_without_a_receipt() {
         {
             break;
         }
-        assert!(Instant::now() < deadline, "the skip marker CQE is harvested");
-        client.wait_leased_flights().expect("wait for the marker CQE");
+        assert!(
+            Instant::now() < deadline,
+            "the skip marker CQE is harvested"
+        );
+        client
+            .wait_leased_flights()
+            .expect("wait for the marker CQE");
         client
             .progress_leased_flights(&mut released, None)
             .expect("harvest the marker CQE");
@@ -840,7 +845,12 @@ fn skip_marker_above_incomplete_front_releases_without_a_receipt() {
     assert!(!client.live_leased.slots.at(0).expect("frame").released);
     assert!(client.live_leased.slots.at(1).expect("marker").released);
     assert_eq!(
-        client.live_leased.current.as_ref().expect("extent").written_end,
+        client
+            .live_leased
+            .current
+            .as_ref()
+            .expect("extent")
+            .written_end,
         0,
         "the held front keeps the written frontier"
     );
