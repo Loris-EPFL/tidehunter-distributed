@@ -310,62 +310,61 @@ fn prepare(fixture: Fixture, packing: FramePacking, second_break: bool) -> Scena
 /// every confirmed batch reads back.
 #[test]
 fn lost_marker_is_rewritten_in_order_and_the_close_succeeds() {
-    for packing in [FramePacking::Off] {
-        let mut scenario = prepare(
-            Fixture::new(DurabilityTier::Native, 6 * 4096),
-            packing,
-            false,
-        );
-        assert_eq!(
-            scenario.counters().resume_attempts,
-            1,
-            "{packing:?}: one resume attempt"
-        );
-        let rewrites = scenario.client.leased_test_rewrites();
-        let marker_index = rewrites
+    let packing = FramePacking::Off;
+    let mut scenario = prepare(
+        Fixture::new(DurabilityTier::Native, 6 * 4096),
+        packing,
+        false,
+    );
+    assert_eq!(
+        scenario.counters().resume_attempts,
+        1,
+        "{packing:?}: one resume attempt"
+    );
+    let rewrites = scenario.client.leased_test_rewrites();
+    let marker_index = rewrites
+        .iter()
+        .position(|(token, start, len, _)| {
+            *token == scenario.closing_token && *start == scenario.marker && *len == 4096
+        })
+        .unwrap_or_else(|| panic!("{packing:?}: the marker was not resent"));
+    assert!(
+        marker_index > 0,
+        "{packing:?}: the closing extent's frames precede the marker"
+    );
+    assert!(
+        rewrites[..marker_index]
             .iter()
-            .position(|(token, start, len, _)| {
-                *token == scenario.closing_token && *start == scenario.marker && *len == 4096
-            })
-            .unwrap_or_else(|| panic!("{packing:?}: the marker was not resent"));
-        assert!(
-            marker_index > 0,
-            "{packing:?}: the closing extent's frames precede the marker"
-        );
-        assert!(
-            rewrites[..marker_index]
-                .iter()
-                .all(|(token, _, _, _)| *token == scenario.closing_token),
-            "{packing:?}: no next-extent frame is resent before the marker"
-        );
-        assert!(
-            rewrites[marker_index + 1..]
-                .iter()
-                .all(|(token, _, _, _)| *token == scenario.current_token),
-            "{packing:?}: all next-extent frames are resent after the marker"
-        );
-        assert!(
-            rewrites[marker_index + 1..]
-                .iter()
-                .any(|(token, _, _, _)| *token == scenario.current_token),
-            "{packing:?}: the next-extent frame is resent"
-        );
-        let marker = scenario.marker_bytes();
-        assert_eq!(
-            &marker[..8],
-            crate::crc::CrcFrame::skip_marker().as_ref(),
-            "{packing:?}: the marker header was rewritten"
-        );
-        assert!(
-            marker[8..].iter().all(|byte| *byte == 0),
-            "{packing:?}: the marker body is zero"
-        );
-        scenario
-            .client
-            .close_leased_extent(&mut scenario.released, None)
-            .expect("the close succeeds after the marker rewrite");
-        scenario.assert_all_readable();
-    }
+            .all(|(token, _, _, _)| *token == scenario.closing_token),
+        "{packing:?}: no next-extent frame is resent before the marker"
+    );
+    assert!(
+        rewrites[marker_index + 1..]
+            .iter()
+            .all(|(token, _, _, _)| *token == scenario.current_token),
+        "{packing:?}: all next-extent frames are resent after the marker"
+    );
+    assert!(
+        rewrites[marker_index + 1..]
+            .iter()
+            .any(|(token, _, _, _)| *token == scenario.current_token),
+        "{packing:?}: the next-extent frame is resent"
+    );
+    let marker = scenario.marker_bytes();
+    assert_eq!(
+        &marker[..8],
+        crate::crc::CrcFrame::skip_marker().as_ref(),
+        "{packing:?}: the marker header was rewritten"
+    );
+    assert!(
+        marker[8..].iter().all(|byte| *byte == 0),
+        "{packing:?}: the marker body is zero"
+    );
+    scenario
+        .client
+        .close_leased_extent(&mut scenario.released, None)
+        .expect("the close succeeds after the marker rewrite");
+    scenario.assert_all_readable();
 }
 
 /// (b) The same loss, then the owner fences and recovers the log from disk in
@@ -373,54 +372,53 @@ fn lost_marker_is_rewritten_in_order_and_the_close_succeeds() {
 /// batch in the next extent. This is a recovery check, not a process restart.
 #[test]
 fn lost_marker_then_owner_recovery_loses_nothing_confirmed() {
-    for packing in [FramePacking::Off] {
-        let mut scenario = prepare(
-            Fixture::new(DurabilityTier::Native, 6 * 4096),
-            packing,
-            false,
-        );
-        scenario
-            .client
-            .drain_leased_flights(&mut scenario.released, None)
-            .expect("the confirmed frames release after the resume");
-        let map = scenario.receipts();
+    let packing = FramePacking::Off;
+    let mut scenario = prepare(
+        Fixture::new(DurabilityTier::Native, 6 * 4096),
+        packing,
+        false,
+    );
+    scenario
+        .client
+        .drain_leased_flights(&mut scenario.released, None)
+        .expect("the confirmed frames release after the resume");
+    let map = scenario.receipts();
+    assert_eq!(
+        map.len(),
+        scenario.batches.len(),
+        "{packing:?}: every batch was confirmed before the crash"
+    );
+    let batches = scenario.batches.clone();
+    let fixture = scenario.fixture;
+    drop(scenario.client);
+    let mut recovered = fixture.client();
+    recovered.fence_to(2).expect("fence the restarted owner");
+    let log = fixture
+        .node
+        .inventory
+        .lock()
+        .live_recovery_log(2, 1)
+        .expect("recover the owner log")
+        .expect("a recovered log");
+    for batch in &batches {
+        let receipt = map
+            .get(&batch.version().sequence)
+            .expect("every batch has a receipt");
+        let reference = batch
+            .record_reference(receipt.appended().address(), 0)
+            .expect("record reference");
         assert_eq!(
-            map.len(),
-            scenario.batches.len(),
-            "{packing:?}: every batch was confirmed before the crash"
-        );
-        let batches = scenario.batches.clone();
-        let fixture = scenario.fixture;
-        drop(scenario.client);
-        let mut recovered = fixture.client();
-        recovered.fence_to(2).expect("fence the restarted owner");
-        let log = fixture
-            .node
-            .inventory
-            .lock()
-            .live_recovery_log(2, 1)
-            .expect("recover the owner log")
-            .expect("a recovered log");
-        for batch in &batches {
-            let receipt = map
-                .get(&batch.version().sequence)
-                .expect("every batch has a receipt");
-            let reference = batch
-                .record_reference(receipt.appended().address(), 0)
-                .expect("record reference");
-            assert_eq!(
-                log.read_record(&reference).expect("recovered record"),
-                batch.mutations()[0],
-                "{packing:?}: batch {} is lost after restart",
-                batch.version().sequence
-            );
-        }
-        assert_eq!(
-            log.receipt_count(),
-            batches.len(),
-            "{packing:?}: recovery keeps every confirmed batch"
+            log.read_record(&reference).expect("recovered record"),
+            batch.mutations()[0],
+            "{packing:?}: batch {} is lost after restart",
+            batch.version().sequence
         );
     }
+    assert_eq!(
+        log.receipt_count(),
+        batches.len(),
+        "{packing:?}: recovery keeps every confirmed batch"
+    );
 }
 
 /// (c) A second break while the marker is being rewritten: the marker is
@@ -428,47 +426,46 @@ fn lost_marker_then_owner_recovery_loses_nothing_confirmed() {
 /// still succeeds with every batch readable.
 #[test]
 fn second_break_while_rewriting_the_marker_recovers() {
-    for packing in [FramePacking::Off] {
-        let mut scenario = prepare(
-            Fixture::new(DurabilityTier::Native, 6 * 4096),
-            packing,
-            true,
-        );
-        assert_eq!(
-            scenario.counters().resume_attempts,
-            2,
-            "{packing:?}: the injected marker break took a second attempt"
-        );
-        let rewrites = scenario.client.leased_test_rewrites();
-        let marker_rewrites: Vec<(u64, usize)> = rewrites
-            .iter()
-            .filter(|(token, start, len, _)| {
-                *token == scenario.closing_token && *start == scenario.marker && *len == 4096
-            })
-            .map(|(_, start, len, _)| (*start, *len))
-            .collect();
-        assert_eq!(
-            marker_rewrites,
-            vec![(scenario.marker, 4096)],
-            "{packing:?}: the marker was rewritten once successfully"
-        );
-        {
-            let client = &scenario.client;
-            for slot in client.live_leased.slots.iter() {
-                if slot.frame_len == 0 {
-                    assert!(
-                        slot.completed,
-                        "{packing:?}: the marker slot settles only after its rewrite completes"
-                    );
-                }
+    let packing = FramePacking::Off;
+    let mut scenario = prepare(
+        Fixture::new(DurabilityTier::Native, 6 * 4096),
+        packing,
+        true,
+    );
+    assert_eq!(
+        scenario.counters().resume_attempts,
+        2,
+        "{packing:?}: the injected marker break took a second attempt"
+    );
+    let rewrites = scenario.client.leased_test_rewrites();
+    let marker_rewrites: Vec<(u64, usize)> = rewrites
+        .iter()
+        .filter(|(token, start, len, _)| {
+            *token == scenario.closing_token && *start == scenario.marker && *len == 4096
+        })
+        .map(|(_, start, len, _)| (*start, *len))
+        .collect();
+    assert_eq!(
+        marker_rewrites,
+        vec![(scenario.marker, 4096)],
+        "{packing:?}: the marker was rewritten once successfully"
+    );
+    {
+        let client = &scenario.client;
+        for slot in client.live_leased.slots.iter() {
+            if slot.frame_len == 0 {
+                assert!(
+                    slot.completed,
+                    "{packing:?}: the marker slot settles only after its rewrite completes"
+                );
             }
         }
-        scenario
-            .client
-            .close_leased_extent(&mut scenario.released, None)
-            .expect("the close succeeds after the retried marker rewrite");
-        scenario.assert_all_readable();
     }
+    scenario
+        .client
+        .close_leased_extent(&mut scenario.released, None)
+        .expect("the close succeeds after the retried marker rewrite");
+    scenario.assert_all_readable();
 }
 
 /// A marker whose own completion was harvested is already on disk: the
