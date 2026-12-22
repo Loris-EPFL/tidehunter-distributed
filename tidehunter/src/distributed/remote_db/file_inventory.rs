@@ -94,7 +94,7 @@ pub(crate) struct FileInventoryReply {
 ///
 /// The budget is per owner because each owner log has its own disk. An owner
 /// receives `pct` percent of its own span, with at least one whole file;
-/// across N owners the aggregate can exceed `pct` by less than N whole files.
+/// across N owners the aggregate can exceed `pct` by at most N whole files.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) struct OwnerSpan {
     pub generation: u64,
@@ -106,8 +106,8 @@ pub(crate) struct OwnerSpan {
 /// generations first: `max(wal_file_bytes, floor(total * pct / 100))`,
 /// rounded down to whole files. Each owner has its own log and disk, so this
 /// is called once per owner: `pct` percent of that owner's span with at least
-/// one whole file; across N owners the aggregate can exceed `pct` by less
-/// than N whole files. Offsets of different streams are never subtracted from
+/// one whole file; across N owners the aggregate can exceed `pct` by at most
+/// N whole files. Offsets of different streams are never subtracted from
 /// each other.
 pub(crate) fn span_budget_end(
     spans: &[OwnerSpan],

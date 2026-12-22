@@ -27,7 +27,7 @@
 //!    rule `round_down_to_file(min(terminal, lo + budget))` with the per-owner
 //!    `relocation_max_reclaim_pct` budget. Each owner has its own WAL and disk,
 //!    so its budget is `pct` percent of that owner's span, with at least one
-//!    whole file; across N owners the aggregate can exceed `pct` by less than
+//!    whole file; across N owners the aggregate can exceed `pct` by at most
 //!    N whole files. Without one complete file before a target the pass is
 //!    `NoWork`: no copy, no start, no snapshot. It still runs retirement when
 //!    a stream has a non-zero whole-file target or an adopted start, as native
