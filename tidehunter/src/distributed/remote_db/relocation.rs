@@ -617,6 +617,14 @@ impl ConcurrentRemoteDatabase {
                 .collect::<Result<Vec<_>, _>>()?;
             let (stripe_copied, stripe_rejected, blocked) =
                 self.relocate_cells(q, &plan, &drop_targets, cancel)?;
+            // A newer write applied during the copies can make a re-point
+            // miss, and a delete or range drop can hide a value; either way the
+            // old value in a reclaimed file stays hidden only while that write
+            // survives. Native syncs the value WAL before it deletes files.
+            // Wait until every version allocated so far is durable before this
+            // stripe's starts are adopted, so a power loss never needs a
+            // retired value back.
+            core.await_allocated_durable()?;
             copied = copied.saturating_add(stripe_copied);
             rejected = rejected.saturating_add(stripe_rejected);
             // A survivor this stripe could not verify or copy keeps its

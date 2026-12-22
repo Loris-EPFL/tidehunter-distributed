@@ -6,13 +6,10 @@
 use super::*;
 use crate::distributed::remote_db::FramePacking;
 use std::sync::atomic::AtomicBool;
-use std::time::{Duration, Instant};
-
-/// Liveness guard for a completion handshake; never a latency bound.
-const WAIT: Duration = Duration::from_secs(10);
+use std::time::Instant;
 
 fn wait_until(what: &str, mut condition: impl FnMut() -> bool) {
-    let deadline = Instant::now() + WAIT;
+    let deadline = Instant::now() + PROGRESS_CAP;
     while !condition() {
         assert!(Instant::now() < deadline, "{what}");
         thread::yield_now();
@@ -43,7 +40,7 @@ fn packed_client(fixture: &Fixture) -> Client {
 
 fn receive(reply: mpsc::Receiver<Result<Vec<DurableBatch>, LocalDbError>>) -> Vec<DurableBatch> {
     reply
-        .recv_timeout(WAIT)
+        .recv_timeout(PROGRESS_CAP)
         .expect("the owner worker answers")
         .expect("the write succeeds")
 }
@@ -176,7 +173,7 @@ fn packed_worker_reports_withheld_groups_unknown_on_error() {
     worker.client.lock().leased_test_release_held();
     for (sequence, reply) in [first, withheld].into_iter().enumerate() {
         let error = reply
-            .recv_timeout(WAIT)
+            .recv_timeout(PROGRESS_CAP)
             .expect("the fail-stop resolves the withheld group")
             .expect_err("a failed page write must not acknowledge");
         assert_eq!(
@@ -291,11 +288,19 @@ fn packed_worker_seals_withheld_groups_on_drain_and_close() {
         };
         worker.client.lock().leased_test_release_held();
         assert_eq!(receive(first).len(), 1);
-        assert_eq!(receive(withheld).len(), 1);
         if let Some(ack) = drain {
-            ack.recv_timeout(WAIT)
+            ack.recv_timeout(PROGRESS_CAP)
                 .expect("the drain control answers")
                 .expect("the drain control succeeds");
+            // The drain answers only after it released the batch it names, so
+            // that reply is there without a wait.
+            let receipts = withheld
+                .try_recv()
+                .expect("the drain answered before the withheld batch")
+                .expect("the write succeeds");
+            assert_eq!(receipts.len(), 1);
+        } else {
+            assert_eq!(receive(withheld).len(), 1);
         }
         drop(worker);
         assert!(!failure.load(Ordering::Acquire));

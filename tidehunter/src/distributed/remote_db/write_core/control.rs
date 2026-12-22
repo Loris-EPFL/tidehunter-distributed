@@ -238,6 +238,20 @@ impl WriteCore {
         self.ensure_healthy()
     }
 
+    /// [`Self::await_copies_durable`] through the last version allocated so
+    /// far.
+    pub(in crate::distributed::remote_db) fn await_allocated_durable(
+        &self,
+    ) -> Result<(), LocalDbError> {
+        match self.sequencer.next().checked_sub(1) {
+            Some(sequence) => self.await_copies_durable(BatchVersion {
+                epoch: self.epoch,
+                sequence,
+            }),
+            None => Ok(()),
+        }
+    }
+
     /// Blocks until the owners made every relocation copy up to `last` durable
     /// and the durable cut says so; the relocation pass calls it before it
     /// re-points the index at those copies.
