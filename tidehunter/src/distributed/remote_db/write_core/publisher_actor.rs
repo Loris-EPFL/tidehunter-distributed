@@ -827,8 +827,15 @@ impl PublisherHandle {
             }
         }
         #[cfg(test)]
-        if core.test_hooks.lock().hold_publication == Some(sequence) {
-            return Ok(false);
+        {
+            let hooks = core.test_hooks.lock();
+            if hooks.hold_publication == Some(sequence)
+                || hooks
+                    .hold_publication_above
+                    .is_some_and(|floor| sequence > floor)
+            {
+                return Ok(false);
+            }
         }
         let slot = core.sequencer.slot(sequence);
         // Declared before the slot lock: see `claim_payload`.

@@ -226,6 +226,13 @@ fn publication_failure_fences_and_recovers_dispatched_successor_group() {
         }
     }
     drop(held_predecessor);
+    // Sequence 0 must be in its owner's log before the fail-stop: recovery
+    // keeps only a prefix of the version order.
+    while db.core.published_next() == 0 {
+        db.core.ensure_healthy().unwrap();
+        assert!(Instant::now() < deadline, "the predecessor did not publish");
+        thread::yield_now();
+    }
     {
         let mut hooks = db.core.test_hooks.lock();
         hooks.fail_publication = Some(failing);

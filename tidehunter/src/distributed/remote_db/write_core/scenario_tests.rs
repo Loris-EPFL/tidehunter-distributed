@@ -1022,9 +1022,9 @@ fn publication_failure_with_appended_successor_group_recovers_it_once() {
             core.write(acknowledged, vec![put(2, 50)], None).unwrap(),
             version(&core, 0)
         );
-        // Sequences 1-4 all write key 1 on owner 0, so each depends on the
-        // previous one. Holding the worker until all four are READY makes
-        // the two-batch group limit form A = [1, 2] and B = [3, 4].
+        // Sequences 1-4 all write key 1 on owner 0. Holding the worker until
+        // all four are READY makes the two-batch group limit form A = [1, 2]
+        // and B = [3, 4].
         let connection = Arc::clone(&core.clients[0].client);
         let mut held = connection.lock();
         held.leased_test_hold_completions(&[1, 2]);
@@ -1049,7 +1049,13 @@ fn publication_failure_with_appended_successor_group_recovers_it_once() {
                 .collect::<Vec<_>>(),
             vec![1, 2, 3, 4]
         );
-        core.test_hooks.lock().fail_publication = Some(1);
+        {
+            // Writes of one key publish in any order: without the hold, 2-4
+            // could publish before 1 fails.
+            let mut hooks = core.test_hooks.lock();
+            hooks.fail_publication = Some(1);
+            hooks.hold_publication_above = Some(1);
+        }
         drop(held);
         // Both frames are in the owner WAL file: their writes completed (CQEs
         // reaped, held or not). The owner indexes a leased frame only at

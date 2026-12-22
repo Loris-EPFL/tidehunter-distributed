@@ -256,6 +256,8 @@ pub(in crate::distributed::remote_db) struct TestHooks {
     pub panic_after_published: Option<u64>,
     /// Test-only: leave this durable sequence unpublished until cleared.
     pub hold_publication: Option<u64>,
+    /// Holds every sequence above this one back from publication.
+    pub hold_publication_above: Option<u64>,
     pub fail_publication: Option<u64>,
     /// Test-only: panic while publishing this sequence, after its claim.
     pub panic_publication: Option<u64>,
