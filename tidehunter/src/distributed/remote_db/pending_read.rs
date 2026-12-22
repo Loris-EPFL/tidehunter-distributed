@@ -199,7 +199,10 @@ impl std::hash::BuildHasher for PositionHashBuilder {
     }
 }
 
-#[cfg_attr(test, allow(dead_code, reason = "lane-only test hooks until lane removal"))]
+#[cfg_attr(
+    test,
+    allow(dead_code, reason = "lane-only test hooks until lane removal")
+)]
 impl FlightRegistry {
     /// Per-slot bytes outside [`ReadService::FLIGHT_SLOT_BYTES`]: the key, the
     /// weak slot and the credit bit.
@@ -486,7 +489,10 @@ pub(crate) struct ReadBatch {
     inline_waves: Vec<InlineBatchWave>,
 }
 
-#[cfg_attr(test, allow(dead_code, reason = "lane-only test hooks until lane removal"))]
+#[cfg_attr(
+    test,
+    allow(dead_code, reason = "lane-only test hooks until lane removal")
+)]
 impl ReadBatch {
     pub(crate) fn new(
         service: &ReadService,
@@ -1819,7 +1825,10 @@ struct LaneScheduling {
     /// Lane-work callers waiting for this lane's inline flights to retire.
     priority_waiters: AtomicUsize,
 }
-#[cfg_attr(test, allow(dead_code, reason = "lane-only test hooks until lane removal"))]
+#[cfg_attr(
+    test,
+    allow(dead_code, reason = "lane-only test hooks until lane removal")
+)]
 impl LaneScheduling {
     const WORK_STEP: usize = 1 << (usize::BITS / 2);
     const INLINE_MASK: usize = Self::WORK_STEP - 1;
@@ -2493,7 +2502,10 @@ struct CacheOwner<'a> {
     _hold: lock_metrics::LockHold,
 }
 
-#[cfg_attr(test, allow(dead_code, reason = "lane-only test hooks until lane removal"))]
+#[cfg_attr(
+    test,
+    allow(dead_code, reason = "lane-only test hooks until lane removal")
+)]
 impl<'a> CacheOwner<'a> {
     /// Whether the lane's ring token is currently free without taking it.
     /// A selection hint only: the real acquisition still owns the cache.
@@ -2978,7 +2990,10 @@ pub(crate) struct ReadService {
     #[cfg(test)]
     test_inline_reads: std::sync::atomic::AtomicU8,
 }
-#[cfg_attr(test, allow(dead_code, reason = "lane-only test hooks until lane removal"))]
+#[cfg_attr(
+    test,
+    allow(dead_code, reason = "lane-only test hooks until lane removal")
+)]
 impl ReadService {
     #[cfg(test)]
     pub(crate) fn live_pool_for_test(
@@ -3213,7 +3228,10 @@ impl Drop for ReadRequest {
         }
     }
 }
-#[cfg_attr(test, allow(dead_code, reason = "lane-only test hooks until lane removal"))]
+#[cfg_attr(
+    test,
+    allow(dead_code, reason = "lane-only test hooks until lane removal")
+)]
 impl ReadService {
     /// Number of owner endpoints this service reads from.
     pub(crate) fn owner_count(&self) -> usize {

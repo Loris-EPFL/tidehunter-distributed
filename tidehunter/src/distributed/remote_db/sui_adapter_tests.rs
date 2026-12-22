@@ -999,7 +999,6 @@ fn iterator_prefetch_yields_prefix_rows_before_a_per_member_error() {
     let _ = db.wait_for_background_threads_to_finish();
 }
 
-
 #[test]
 fn multi_get_reports_one_corrupt_key_without_stopping_the_database() {
     use crate::distributed::sui::Db;
@@ -1035,8 +1034,7 @@ fn multi_get_reports_one_corrupt_key_without_stopping_the_database() {
     assert_eq!(results.len(), keys.len(), "every key has a result");
     for (key, result) in results.iter().enumerate() {
         if key == 3 {
-            let crate::db::DbError::Io(error) =
-                result.as_ref().expect_err("the corrupt key fails")
+            let crate::db::DbError::Io(error) = result.as_ref().expect_err("the corrupt key fails")
             else {
                 panic!("the corrupt key fails as an I/O error");
             };
@@ -1063,7 +1061,11 @@ fn multi_get_reports_one_corrupt_key_without_stopping_the_database() {
         .get(ks, &key_bytes(0))
         .expect("a later read succeeds")
         .expect("the key is present");
-    assert_eq!(value.as_ref(), vec![0u8; 32].as_slice(), "the later read returns the value");
+    assert_eq!(
+        value.as_ref(),
+        vec![0u8; 32].as_slice(),
+        "the later read returns the value"
+    );
     let _ = db.wait_for_background_threads_to_finish();
 }
 

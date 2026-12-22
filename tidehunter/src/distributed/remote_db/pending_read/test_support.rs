@@ -18,7 +18,10 @@ pub(super) struct IdleWaitEnters {
     /// Stop wakes accepted into each lane's inbox.
     stop_wakes: Box<[AtomicU64]>,
 }
-#[cfg_attr(test, allow(dead_code, reason = "lane-only test hooks until lane removal"))]
+#[cfg_attr(
+    test,
+    allow(dead_code, reason = "lane-only test hooks until lane removal")
+)]
 impl IdleWaitEnters {
     pub(super) fn new(lanes: usize) -> Self {
         let lanes = lanes.max(1);

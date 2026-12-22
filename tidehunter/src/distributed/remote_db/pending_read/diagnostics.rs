@@ -252,7 +252,10 @@ impl OwnerRequestShards {
     }
 }
 
-#[cfg_attr(test, allow(dead_code, reason = "lane-only test hooks until lane removal"))]
+#[cfg_attr(
+    test,
+    allow(dead_code, reason = "lane-only test hooks until lane removal")
+)]
 impl ReadDiagnostics {
     /// One completed owner read request on `slot` (an owner lane): its
     /// admission-to-completion duration goes into the fixed log2 histogram.
@@ -397,7 +400,10 @@ impl FlightShards {
     }
 }
 
-#[cfg_attr(test, allow(dead_code, reason = "lane-only test hooks until lane removal"))]
+#[cfg_attr(
+    test,
+    allow(dead_code, reason = "lane-only test hooks until lane removal")
+)]
 impl ReadDiagnostics {
     /// One sampled completion of the actor route on `slot` (an owner lane).
     pub(super) fn nvme_complete(&self, slot: usize, elapsed_ns: Option<u64>, failed: bool) {

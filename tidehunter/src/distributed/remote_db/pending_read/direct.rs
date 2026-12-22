@@ -40,9 +40,9 @@ use std::collections::{HashMap, VecDeque};
 use std::io;
 use std::os::fd::{AsRawFd, OwnedFd, RawFd};
 use std::panic::AssertUnwindSafe;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 #[cfg(test)]
 use std::sync::atomic::AtomicI32;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, mpsc};
 use std::thread::{self, JoinHandle, Thread};
 use std::time::{Duration, Instant};
@@ -330,7 +330,9 @@ impl RingSlab {
 
     #[cfg(test)]
     fn take_completion(&self) -> Option<i32> {
-        let result = self.next_completion.swap(NO_TEST_OVERRIDE, Ordering::SeqCst);
+        let result = self
+            .next_completion
+            .swap(NO_TEST_OVERRIDE, Ordering::SeqCst);
         (result != NO_TEST_OVERRIDE).then_some(result)
     }
 
@@ -436,12 +438,7 @@ struct ActiveCall<'a> {
 }
 
 impl<'a> ActiveCall<'a> {
-    fn new(
-        direct: &'a DirectReads,
-        slot: usize,
-        ring: LiveIo,
-        recorded: LiveIoStats,
-    ) -> Self {
+    fn new(direct: &'a DirectReads, slot: usize, ring: LiveIo, recorded: LiveIoStats) -> Self {
         Self {
             direct,
             slot,
@@ -1183,7 +1180,8 @@ impl DirectReads {
             let mut call = ActiveCall::new(self, ring_slot, ring, recorded);
             #[cfg(test)]
             if let Some(result) = self.slab.take_completion() {
-                call.ring_mut().override_completion_result(REQUEST_ID, result);
+                call.ring_mut()
+                    .override_completion_result(REQUEST_ID, result);
             }
             #[cfg(test)]
             if let Some(errno) = self.slab.take_enter() {
@@ -1757,7 +1755,9 @@ impl DirectReads {
         drop(threads);
         if join_failed {
             self.stop_failed.store(true, Ordering::Release);
-            return Err(LocalDbError::new("live read control actor panicked on stop"));
+            return Err(LocalDbError::new(
+                "live read control actor panicked on stop",
+            ));
         }
         if let Some(error) = quiesce_error {
             self.stop_failed.store(true, Ordering::Release);

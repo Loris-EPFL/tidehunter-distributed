@@ -105,7 +105,10 @@ fn inline_controller_lost_client(
     )
 }
 
-#[cfg_attr(test, allow(dead_code, reason = "lane-only test hooks until lane removal"))]
+#[cfg_attr(
+    test,
+    allow(dead_code, reason = "lane-only test hooks until lane removal")
+)]
 impl LiveReadCache {
     /// Only an exclusive idle lane may borrow its cached grant. No control
     /// exchange, controller setup, eviction or pin release runs on this path.
@@ -644,7 +647,10 @@ pub(crate) struct InlineHandle {
     pub(crate) deadline: Instant,
 }
 
-#[cfg_attr(test, allow(dead_code, reason = "lane-only test hooks until lane removal"))]
+#[cfg_attr(
+    test,
+    allow(dead_code, reason = "lane-only test hooks until lane removal")
+)]
 impl LiveReadCache {
     /// Record this lane's counters and transport timeout. Called once when the
     /// lane is built, so an inline submission needs neither the client lock

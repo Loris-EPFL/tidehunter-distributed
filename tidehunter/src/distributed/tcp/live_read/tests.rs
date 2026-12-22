@@ -156,7 +156,10 @@ pub(crate) fn register_permanent_local(
 ///
 /// `token` is this lane's owner pin: the inventory keeps one live pin per
 /// token, so two lanes of one owner pass two tokens.
-#[cfg_attr(test, allow(dead_code, reason = "lane-only test hook until lane removal"))]
+#[cfg_attr(
+    test,
+    allow(dead_code, reason = "lane-only test hook until lane removal")
+)]
 pub(crate) fn install_owner_local_leased(
     cache: &mut LiveReadCache,
     client: &Client,
@@ -195,7 +198,10 @@ pub(crate) fn install_owner_local_leased(
 /// of a controller the probe reports gone. A grant without its own inline queue
 /// shares the lane queue, so the caller must hold the lane (no lane submission
 /// in flight) until the inline attempt consumes the armed completion.
-#[cfg_attr(test, allow(dead_code, reason = "lane-only test hook until lane removal"))]
+#[cfg_attr(
+    test,
+    allow(dead_code, reason = "lane-only test hook until lane removal")
+)]
 pub(crate) fn arm_inline_short_read_loss(
     cache: &mut LiveReadCache,
     position: &PhysicalValueAddress,
@@ -221,7 +227,10 @@ pub(crate) fn arm_inline_short_read_loss(
 pub(crate) const OWNER_LOCAL_PIN: [u8; 16] = [42; 16];
 
 /// Whether the owner's inventory still holds this live pin token.
-#[cfg_attr(test, allow(dead_code, reason = "lane-only test hook until lane removal"))]
+#[cfg_attr(
+    test,
+    allow(dead_code, reason = "lane-only test hook until lane removal")
+)]
 pub(crate) fn owner_holds_live_pin(node: &super::super::StorageNode, token: [u8; 16]) -> bool {
     node.inventory.lock().live_pins.contains_key(&token)
 }
