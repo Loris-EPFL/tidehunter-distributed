@@ -1832,7 +1832,6 @@ fn run(shared: &Shared) {
                 session,
                 request,
                 limits,
-                measured.then_some(&mut profile),
                 |log| shared.retire_syncer(log),
             )
         }))
@@ -2625,9 +2624,8 @@ impl ControlContext {
         &self,
         request: Request,
         limits: TcpLimits,
-        profile: Option<&mut ConnectionProfile>,
     ) -> Result<Response, TcpError> {
-        self.handle_profiled_draining(0, request, limits, profile, |_| Ok(()))
+        self.handle_profiled_draining(0, request, limits, |_| Ok(()))
     }
 
     fn handle_profiled_draining(
@@ -2635,7 +2633,6 @@ impl ControlContext {
         session: u64,
         request: Request,
         limits: TcpLimits,
-        _profile: Option<&mut ConnectionProfile>,
         _drain_log: impl FnOnce(&Arc<super::super::storage::PartitionLog>) -> Result<(), TcpError>,
     ) -> Result<Response, TcpError> {
         if let Request::ReleaseLiveEpochPin { epoch, token } = &request {
