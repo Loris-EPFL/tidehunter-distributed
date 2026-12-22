@@ -24,7 +24,7 @@ fn compatibility_ignores_runtime_key_space_settings() {
 }
 
 #[test]
-fn prefix_extension_rejects_a_live_to_tombstone_change() {
+fn prefix_extension_reports_a_live_to_tombstone_change() {
     let stored = shape(&[("root", KeyIndexing::fixed(4), 1)]);
     let requested = shape(&[("root", KeyIndexing::fixed(4), 1)]);
     requested
@@ -32,14 +32,15 @@ fn prefix_extension_rejects_a_live_to_tombstone_change() {
         .next()
         .expect("one key space")
         .mark_destroyed();
-    let error = prefix_extension(&stored, &requested).expect_err("tombstone is refused");
-    assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput);
     assert!(
-        error.to_string().contains("cannot become destroyed"),
-        "{error}"
+        prefix_extension(&stored, &requested).expect("tombstone is a prefix change"),
+        "a live-to-tombstone change must persist the catalog"
     );
     assert!(same_compatible(&stored, &requested).is_err());
-    assert!(prefix_extension(&requested, &stored).is_err());
+    assert!(
+        prefix_extension(&requested, &stored).is_err(),
+        "a tombstone must not become live at the same id"
+    );
 }
 
 #[test]
