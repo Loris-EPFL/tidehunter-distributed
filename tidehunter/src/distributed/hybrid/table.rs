@@ -91,8 +91,8 @@ use std::collections::{BTreeMap, HashSet};
 use std::ops::Deref;
 use std::path::Path;
 #[cfg(test)]
-use std::sync::atomic::AtomicBool;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock, mpsc};
 use std::thread;
 use tidehunter_sync_core::pending::{DirtyFlag, DirtyQueue};
@@ -1603,7 +1603,10 @@ impl TableInner {
                             }
                         }
                         #[cfg(not(test))]
-                        let _ = apply_range(range);
+                        {
+                            let _ = group;
+                            let _ = apply_range(range);
+                        }
                     });
             });
             #[cfg(test)]

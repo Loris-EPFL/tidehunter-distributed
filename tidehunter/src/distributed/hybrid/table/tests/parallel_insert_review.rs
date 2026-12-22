@@ -343,7 +343,7 @@ fn anchor_bound_holds_through_the_flusher_callback() {
     park_promotion.store(true, Ordering::SeqCst);
 
     let lower_keys = vec![[0u8, 0, 0, 10], [0u8, 0, 0, 11]];
-    let upper_keys = vec![[0u8, 0, 0, 12], [0u8, 0, 0, 13]];
+    let upper_keys = [[0u8, 0, 0, 12], [0u8, 0, 0, 13]];
     let cell = table.shape().ks(ks).cell_id(&lower_keys[0]);
     let (entered, resume) = table.pause_after_member(0);
     let lower = {
@@ -854,11 +854,11 @@ fn commit_pool_concurrent_batches_over_many_shards_survive_reopen() {
                     Instant::now() < deadline,
                     "the concurrent whole-batch reader must finish within its deadline",
                 );
-                for writer in 0..WRITERS {
+                for (writer, writer_keys) in unique_keys.iter().enumerate() {
                     let cut = version(100 + writer as u64 + 1);
                     let mut observed_any = false;
                     for (ks_idx, &ks) in ks_ids.iter().enumerate() {
-                        for key in &unique_keys[writer][ks_idx] {
+                        for key in &writer_keys[ks_idx] {
                             let found = table
                                 .get_value(ks, key, cut)
                                 .expect("reader lookup succeeds");
@@ -875,7 +875,7 @@ fn commit_pool_concurrent_batches_over_many_shards_survive_reopen() {
                     if observed_any {
                         let mut rechecked = 0usize;
                         for (ks_idx, &ks) in ks_ids.iter().enumerate() {
-                            for key in &unique_keys[writer][ks_idx] {
+                            for key in &writer_keys[ks_idx] {
                                 let found = table
                                     .get_value(ks, key, cut)
                                     .expect("reader recheck succeeds");
