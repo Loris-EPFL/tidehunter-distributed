@@ -163,6 +163,9 @@ pub struct CompleteBatch {
     /// CRC-32 of each point member's native entry, as construction hashed it.
     /// Empty for a decoded or `DropCells` batch.
     member_crcs: MemberCrcs,
+    /// CRC-32 of `encoded`, so that sealing a frame does not hash it again.
+    /// `None` for a decoded or `DropCells` batch.
+    encoded_crc: Option<u32>,
 }
 
 type MemberCrcs = SmallVec<[u32; 4]>;
@@ -382,6 +385,7 @@ impl CompleteBatch {
                 encoded: encoded.freeze().into(),
                 canonical_owned: false,
                 member_crcs: MemberCrcs::new(),
+                encoded_crc: None,
             });
         }
         let mut descriptors = Vec::with_capacity(mutations.len());
@@ -438,6 +442,9 @@ impl CompleteBatch {
         append_bytes(&mut digest_crc, body, body_crc);
         let digest = digest_from(digest_crc.finalize());
         encoded[DIGEST_OFFSET..HEADER_LEN].copy_from_slice(&digest.0);
+        let mut encoded_crc = Hasher::new();
+        encoded_crc.update(&encoded[..HEADER_LEN]);
+        append_bytes(&mut encoded_crc, &encoded[HEADER_LEN..], body_crc);
         Ok(Self {
             id,
             version,
@@ -447,7 +454,13 @@ impl CompleteBatch {
             encoded: encoded.freeze().into(),
             canonical_owned: false,
             member_crcs,
+            encoded_crc: Some(encoded_crc.finalize()),
         })
+    }
+
+    /// CRC-32 of the whole encoding, when this batch was constructed here.
+    pub(crate) fn encoded_crc(&self) -> Option<u32> {
+        self.encoded_crc
     }
 
     /// CRC-32 of point member `operation_index`'s native entry, when this batch
@@ -574,6 +587,7 @@ impl CompleteBatch {
                 encoded,
                 canonical_owned: true,
                 member_crcs: MemberCrcs::new(),
+                encoded_crc: None,
             });
         }
         let mut mutations = Vec::with_capacity(count);
@@ -610,6 +624,7 @@ impl CompleteBatch {
             encoded,
             canonical_owned: true,
             member_crcs: MemberCrcs::new(),
+            encoded_crc: None,
         })
     }
 
