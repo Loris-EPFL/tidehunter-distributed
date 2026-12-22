@@ -2341,15 +2341,16 @@ fn owner_read_serves_a_preleased_rollover_frame_on_the_synchronous_tier() {
     let fixture = Fixture::new(DurabilityTier::Synchronous, 16384);
     let mut client = resumed_writer(&fixture);
     let mut released = Vec::new();
-    let (closing, current) =
-        rollover_with_current_frames(&fixture, &mut client, &mut released, 0);
+    let (closing, current) = rollover_with_current_frames(&fixture, &mut client, &mut released, 0);
     assert_eq!(closing.cursor, closing.end, "the closing extent is full");
     assert_eq!(
         current.start, closing.end,
         "the acknowledged frame is in the preleased successor"
     );
     let (_, receipts) = released.last().expect("the successor's frame receipt");
-    let receipt = receipts.first().expect("one receipt for the successor frame");
+    let receipt = receipts
+        .first()
+        .expect("one receipt for the successor frame");
     assert_reads_back(&fixture, &fixture.batch(8), receipt);
 }
 

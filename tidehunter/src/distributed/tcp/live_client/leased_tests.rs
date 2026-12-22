@@ -296,14 +296,12 @@ pub(crate) fn owner_read(
                 .expect("the owner reads its record"),
         ],
         Err(StorageError::NeedsPersistence) => {
-            let lease = log
-                .resolve_live_record(reference)
-                .unwrap_or_else(|error| {
-                    panic!(
-                        "the owner cannot resolve live record {}: {error}",
-                        reference.batch_address.offset
-                    )
-                });
+            let lease = log.resolve_live_record(reference).unwrap_or_else(|error| {
+                panic!(
+                    "the owner cannot resolve live record {}: {error}",
+                    reference.batch_address.offset
+                )
+            });
             let mut bytes = vec![0; lease._plan.member.len];
             std::os::unix::fs::FileExt::read_exact_at(
                 lease._plan.member.file.as_ref(),
