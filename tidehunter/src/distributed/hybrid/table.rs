@@ -259,7 +259,7 @@ pub(crate) struct TableInner {
     #[cfg(test)]
     insert_member_pause: Mutex<Option<InsertMemberPause>>,
     /// Test-only: fail `insert_published` after staging the group containing
-    /// this member index (0-based), before `Transaction::commit`.
+    /// this staged member index (0-based), before `Transaction::commit`.
     #[cfg(test)]
     fail_insert_member: AtomicU64,
 }
@@ -677,6 +677,21 @@ impl TableInner {
     pub(crate) fn fail_insert_at_member(&self, member: usize) {
         self.fail_insert_member
             .store(member as u64, Ordering::Relaxed);
+    }
+
+    #[cfg(test)]
+    fn after_staged_group(
+        &self,
+        group: usize,
+        range: (usize, usize),
+    ) -> Result<(), LocalDbError> {
+        let fail_at = self.fail_insert_member.load(Ordering::Relaxed);
+        if fail_at >= range.0 as u64 && fail_at < range.1 as u64 {
+            self.fail_insert_member.store(u64::MAX, Ordering::Relaxed);
+            return Err(LocalDbError::new("injected insert member failure"));
+        }
+        self.run_insert_member_pause(group);
+        Ok(())
     }
 
     #[cfg(test)]
@@ -1552,19 +1567,14 @@ impl TableInner {
                     .for_each(|&range| apply_range(range));
             });
         } else {
-            for (group, &range) in ranges.iter().enumerate() {
-                let _ = group;
+            #[cfg(not(test))]
+            for &range in &ranges {
                 apply_range(range);
-                #[cfg(test)]
-                {
-                    if self.fail_insert_member.swap(u64::MAX, Ordering::Relaxed) < range.1 as u64 {
-                        // Simulates a member failure after the earlier groups
-                        // were staged: dropping `transaction` reverts every
-                        // staged entry; it is never committed.
-                        return Err(LocalDbError::new("injected insert member failure"));
-                    }
-                    self.run_insert_member_pause(group);
-                }
+            }
+            #[cfg(test)]
+            for (group, &range) in ranges.iter().enumerate() {
+                apply_range(range);
+                self.after_staged_group(group, range)?;
             }
         }
         transaction.commit();
