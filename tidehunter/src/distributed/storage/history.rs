@@ -89,11 +89,8 @@ impl History {
         for batch in batches {
             let receipt = batch.receipt();
             if memory
-                .ids
-                .contains_key(&u128::from_be_bytes(receipt.id().operation))
-                || memory
-                    .versions
-                    .contains_key(&u128::from(receipt.version().sequence))
+                .versions
+                .contains_key(&u128::from(receipt.version().sequence))
             {
                 return Err(StorageError::Invalid("duplicate history radix authority"));
             }
@@ -104,9 +101,11 @@ impl History {
             if memory.entries.len() == WAL_REPLAY_WINDOW_BATCHES
                 && let Some(oldest) = memory.entries.pop_front()
             {
-                memory
-                    .ids
-                    .remove(&u128::from_be_bytes(oldest.receipt.id().operation));
+                // A later batch of the same operation id keeps its entry.
+                let id = u128::from_be_bytes(oldest.receipt.id().operation);
+                if memory.ids.get(&id) == Some(&memory.base) {
+                    memory.ids.remove(&id);
+                }
                 memory
                     .versions
                     .remove(&u128::from(oldest.receipt.version().sequence));

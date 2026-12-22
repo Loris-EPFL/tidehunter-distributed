@@ -9,6 +9,7 @@
 
 use super::pipeline_tests::Fixture;
 use super::*;
+use crate::key_shape::KeyType;
 use crate::distributed::test_bounds::PROGRESS_CAP;
 
 fn put(value: u8) -> Mutation {
@@ -537,4 +538,46 @@ fn cancelled_control_reply_drains_before_worker_shutdown() {
     let retried = reopened.write_batch(operation, vec![put(2)]).unwrap();
     assert!(retried.epoch > version.epoch);
     reopened.shutdown().unwrap();
+}
+
+/// The coordinator forgot an operation id that its owner still holds: the
+/// late retry is a new batch, live and after every process restarts.
+#[test]
+fn a_retry_after_the_receipt_window_writes_again() {
+    let mut fixture = Fixture::new_with_root(
+        tempdir::TempDir::new("late-retry").unwrap(),
+        2,
+        128,
+        KeyShape::new_single(4, 1, KeyType::uniform(1)),
+        2,
+        |_| {},
+        |_| {},
+    );
+    let db = fixture.open();
+    let original = fixture.operation(0, 1);
+    let first = db.write_batch(original, vec![put_key(1, 1)]).unwrap();
+    // The other owner takes the whole receipt window, so only the first
+    // owner still knows the operation.
+    for number in 0..WAL_REPLAY_WINDOW_BATCHES as u64 {
+        db.write_batch(fixture.operation(1, 2 + number), vec![put_key(2, 2)])
+            .unwrap();
+    }
+    let retried = db.write_batch(original, vec![put_key(1, 3)]).unwrap();
+    assert!(
+        retried.sequence > first.sequence,
+        "the late retry answered {retried:?}, the first write was {first:?}"
+    );
+    db.core
+        .flush_durable()
+        .expect("the owner adopts the retried operation");
+    super::tests::fail_stop_without_checkpoint(db);
+    fixture.stop_owners();
+    fixture.restart_owners().unwrap();
+    let mut db = fixture.open();
+    assert_eq!(
+        db.get(KeySpace(0), &1u32.to_be_bytes()).unwrap().as_deref(),
+        Some(&[3u8; 32][..]),
+        "recovery keeps the newer write of the retried operation"
+    );
+    db.shutdown().unwrap();
 }
