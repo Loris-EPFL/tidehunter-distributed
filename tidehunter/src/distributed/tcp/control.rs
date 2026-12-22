@@ -2590,9 +2590,12 @@ impl ControlContext {
                         }
                         TcpError::component(error)
                     })?;
-                // A close that asks for a successor is not replayed after a
-                // lost reply, and the client never re-issues this pair, so no
-                // prelease can split the close from its successor grant.
+                // A close-and-successor pair whose owner reply was lost is not
+                // replayed by resume; if the owner applied the close, probing
+                // Current as closed is refused as a mismatch before any second
+                // grant. If the owner had not applied it, the retried pair can
+                // overlap the old session and lose at live extent already open,
+                // which is a fail-stop, not a double grant.
                 let next = if lease_next {
                     Some(self.lease_live_published(
                         epoch,
