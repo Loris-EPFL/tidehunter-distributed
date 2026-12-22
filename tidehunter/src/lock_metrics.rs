@@ -46,6 +46,7 @@ use std::fmt;
 use std::ops::{Deref, DerefMut};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
+use tidehunter_sync_core::CacheLine;
 
 /// One instrumented lock class, its exported name suffix and the number of
 /// acquisitions between hold samples (`1` times every hold).
@@ -155,9 +156,9 @@ impl LockClass {
 /// Classes the snapshot covers.
 pub(crate) const LOCK_CLASSES: usize = LockClass::ALL.len();
 
-/// Shards of a [`ShardedCounter`]. One shard per core is the useful bound; more
-/// only lengthens the snapshot.
-const SHARDS: usize = 16;
+/// Shards of a [`ShardedCounter`] and of other per-thread placement. One shard
+/// per core is the useful bound; more only lengthens the snapshot.
+pub(crate) const SHARDS: usize = 16;
 
 thread_local! {
     /// This thread's counter shard, assigned once. More threads than shards
@@ -172,20 +173,9 @@ fn next_shard() -> usize {
     NEXT.fetch_add(1, Ordering::Relaxed) % SHARDS
 }
 
-fn shard() -> usize {
+/// This thread's shard, below [`SHARDS`].
+pub(crate) fn shard() -> usize {
     SHARD.with(Cell::get)
-}
-
-/// A value on its own cache line, so that writes to it do not invalidate the
-/// line of its neighbours.
-#[repr(align(64))]
-pub(crate) struct CacheLine<T>(pub(crate) T);
-
-impl<T> Deref for CacheLine<T> {
-    type Target = T;
-    fn deref(&self) -> &T {
-        &self.0
-    }
 }
 
 /// A counter for events that every operation records: a write goes to the

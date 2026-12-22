@@ -4,7 +4,7 @@ use super::core::PendingExtent;
 use crate::distributed::remote_db::concurrent::WriteGrant;
 use crate::distributed::storage::{DurableBatch, LocalDbError};
 use crate::distributed::types::{BatchId, BatchVersion, PayloadDigest};
-use crate::lock_metrics::{CacheLine, LockClass, ProbedMutex};
+use crate::lock_metrics::{LockClass, ProbedMutex};
 use parking_lot::Condvar;
 use smallvec::SmallVec;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};

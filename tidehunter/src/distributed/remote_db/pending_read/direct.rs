@@ -28,13 +28,13 @@ use crate::distributed::nvmeof::live_io::{
 };
 use crate::distributed::nvmeof::live_metrics::{LiveNvmeCounters, LiveNvmeMetrics};
 use crate::distributed::nvmeof::live_namespace::retryable_lost_read;
-use crate::distributed::sharded::{SHARDS, home_shard};
 use crate::distributed::storage::LocalDbError;
 use crate::distributed::tcp::live_read::{
     FileSlot, LiveReadCache, OwnerPins, WalFileOffsets, record_read_io_delta,
 };
 use crate::distributed::tcp::{Client, TcpError};
 use crate::distributed::types::PhysicalValueAddress;
+use crate::lock_metrics::{SHARDS, shard};
 use arc_swap::{ArcSwap, Guard};
 use minibytes::Bytes;
 use parking_lot::{Condvar, Mutex};
@@ -1184,7 +1184,7 @@ impl DirectReads {
         if members.len() > READ_RING_ENTRIES {
             return Err(LocalDbError::new("read request exceeds page bound"));
         }
-        let _active = self.active_reads.enter(home_shard());
+        let _active = self.active_reads.enter(shard());
         #[cfg(test)]
         {
             // Taken before the wait: a parked read holds no lock.
@@ -1482,7 +1482,7 @@ impl DirectReads {
                 Ok(LiveSubmitOutcome::Submitted) => {
                     self.state
                         .live_read_submissions
-                        .add_at(ring_slot, owners_touched as u64);
+                        .fetch_add(owners_touched as u64, Ordering::Relaxed);
                 }
                 Ok(LiveSubmitOutcome::Full) | Err(LiveIoError::Full) => {
                     drop(call);

@@ -22,10 +22,10 @@ use crate::db::decode_record_frame;
 use crate::distributed::hybrid::table::ResolvedValue;
 use crate::distributed::remote_db::pending_read::{ReadBatch, ReadService};
 use crate::distributed::remote_db::read_cache::ReadCache;
-use crate::distributed::sharded::ShardedCounter;
 use crate::distributed::storage::LocalDbError;
 use crate::distributed::types::{BatchVersion, PhysicalValueAddress};
 use crate::key_shape::{KeyShape, KeySpace, KeySpaceDesc};
+use crate::lock_metrics::ShardedCounter;
 use minibytes::Bytes;
 use std::io;
 use std::sync::Arc;
@@ -205,8 +205,8 @@ impl ValueReader {
             locations,
             read_timeout,
             decode_pool: LazyLock::new(DecodePool::new),
-            hits: ShardedCounter::default(),
-            misses: ShardedCounter::default(),
+            hits: ShardedCounter::new(),
+            misses: ShardedCounter::new(),
             decode_failures: AtomicU64::new(0),
             #[cfg(test)]
             read_many_fault: AtomicU8::new(0),
@@ -387,10 +387,10 @@ impl ValueReader {
         Self::check_position(position)?;
         let identity = position.identity();
         if let Some(value) = self.cache.get(identity, ks.0) {
-            self.hits.add(1);
+            self.hits.fetch_add(1, Ordering::Relaxed);
             return Ok(Some(value));
         }
-        self.misses.add(1);
+        self.misses.fetch_add(1, Ordering::Relaxed);
         let frame = self.fetch(position, indexed_key.len())?;
         let value = self.decode(ks, indexed_key, position, &frame)?;
         if let Some(value) = &value {
@@ -468,11 +468,11 @@ impl ValueReader {
         for (slot, (_, position)) in rows.iter().enumerate() {
             Self::check_position(*position)?;
             if let Some(value) = self.cache.get(position.identity(), ks.0) {
-                self.hits.add(1);
+                self.hits.fetch_add(1, Ordering::Relaxed);
                 values[slot] = Some(value);
                 continue;
             }
-            self.misses.add(1);
+            self.misses.fetch_add(1, Ordering::Relaxed);
             remote[slot] = Some(*position);
             let (node, address) = self.resolve(*position)?;
             groups[node].push((slot, address));
@@ -674,11 +674,11 @@ impl ValueReader {
     }
 
     pub(crate) fn cache_hits(&self) -> u64 {
-        self.hits.sum()
+        self.hits.load(Ordering::Relaxed)
     }
 
     pub(crate) fn cache_misses(&self) -> u64 {
-        self.misses.sum()
+        self.misses.load(Ordering::Relaxed)
     }
 
     pub(crate) fn decode_failure_count(&self) -> u64 {

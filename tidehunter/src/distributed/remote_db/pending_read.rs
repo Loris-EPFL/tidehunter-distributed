@@ -9,9 +9,9 @@
 //! ring nor a file-slot reference.
 use super::*;
 use crate::distributed::nvmeof::live_pool::LiveControllerPool;
-use crate::distributed::sharded::ShardedCounter;
 use crate::distributed::tcp::live_read::{OWNER_PIN_CAPACITY, OwnerPins};
 use crate::distributed::types::PhysicalValueAddress;
+use crate::lock_metrics::ShardedCounter;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use tidehunter_sync_core::read::RingPool;
 
@@ -381,7 +381,7 @@ impl ReadService {
             direct_pool: Mutex::new(None),
             #[cfg(test)]
             admission_wait_pause: Mutex::new(None),
-            live_read_submissions: ShardedCounter::default(),
+            live_read_submissions: ShardedCounter::new(),
             diagnostics: ReadDiagnostics::default(),
             owner_diagnostics: config
                 .endpoints
@@ -493,7 +493,7 @@ impl ReadService {
     /// Live read submissions so far.
     #[cfg(test)]
     pub(super) fn live_read_submissions_for_test(&self) -> u64 {
-        self.state.live_read_submissions.sum()
+        self.state.live_read_submissions.load(Ordering::Relaxed)
     }
 
     #[cfg(test)]

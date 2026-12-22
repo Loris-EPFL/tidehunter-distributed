@@ -39,7 +39,7 @@
 //! 5. A waiter parks only while its observed generation is current.
 //! 6. A poisoned or closed authority wakes every registered waiter.
 use super::*;
-use tidehunter_sync_core::read::CacheLine;
+use tidehunter_sync_core::CacheLine;
 
 #[cfg(test)]
 mod test_support;

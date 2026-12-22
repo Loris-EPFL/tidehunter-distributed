@@ -56,6 +56,9 @@ impl ConcurrentRemoteDatabase {
 
     /// Number of remote value requests handed to a live lane so far.
     pub fn live_read_submission_count(&self) -> u64 {
-        self.reads.state.live_read_submissions.sum()
+        self.reads
+            .state
+            .live_read_submissions
+            .load(Ordering::Relaxed)
     }
 }

@@ -52,7 +52,7 @@ use super::sequencer::{Resolution, SlotData, SlotPublication};
 use crate::distributed::nvmeof::live_metrics::LiveNvmeCounters;
 use crate::distributed::remote_db::concurrent::WriteGrant;
 use crate::distributed::types::{BatchVersion, PhysicalValueAddress};
-use crate::lock_metrics::{CacheLine, ShardedCounter};
+use crate::lock_metrics::ShardedCounter;
 use arc_swap::ArcSwap;
 use parking_lot::Mutex;
 use smallvec::SmallVec;

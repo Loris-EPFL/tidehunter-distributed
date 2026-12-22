@@ -19,22 +19,9 @@
 //! cannot be lost. The pool bound is the caller's choice; this core does not
 //! create or own rings.
 
+use crate::CacheLine;
 use crate::sync::{AtomicBool, AtomicUsize, Condvar, Mutex, MutexGuard, Ordering, PoisonError};
 use std::time::Instant;
-
-/// One value alone on its cache lines, so writers of neighbouring values do not
-/// share a line. 128 bytes, because x86-64 prefetches lines in pairs.
-#[derive(Debug, Default)]
-#[repr(align(128))]
-pub struct CacheLine<T>(pub T);
-
-impl<T> std::ops::Deref for CacheLine<T> {
-    type Target = T;
-
-    fn deref(&self) -> &T {
-        &self.0
-    }
-}
 
 /// Calls in progress, counted in shards so that callers do not write one shared
 /// word, for a stop that must wait for every call, also one that holds no pool
