@@ -5644,22 +5644,32 @@ fn test_auto_sharding_concurrent() {
     }
 
     let label = &["root"];
-    // Informational: which flushes land during the churn above depends on the
-    // schedule, so these counters vary and no assertion rides on them.
+    let shards_total = metrics.l1_shards_total.with_label_values(label).get();
+    let splits = metrics.l1_shard_split_total.with_label_values(label).get();
+    let resharding = metrics
+        .l1_shard_rewritten_total
+        .with_label_values(label)
+        .get();
+    let forced_reloc = metrics
+        .snapshot_forced_relocation
+        .with_label_values(label)
+        .get();
     println!(
-        "auto-sharding counters: l1_shards_total={} l1_shard_split_total={} \
-         l1_shard_rewritten_total={} snapshot_forced_relocation={}",
-        metrics.l1_shards_total.with_label_values(label).get(),
-        metrics.l1_shard_split_total.with_label_values(label).get(),
-        metrics
-            .l1_shard_rewritten_total
-            .with_label_values(label)
-            .get(),
-        metrics
-            .snapshot_forced_relocation
-            .with_label_values(label)
-            .get(),
+        "auto-sharding counters: l1_shards_total={shards_total} \
+         l1_shard_split_total={splits} l1_shard_rewritten_total={resharding} \
+         snapshot_forced_relocation={forced_reloc}"
     );
+    assert!(
+        resharding > 0,
+        "expected re-sharding (incremental sharded promote) to fire"
+    );
+}
+
+#[test]
+fn test_auto_sharding_deterministic_reshard() {
+    let key_shape = KeyShape::new_single(8, 2, KeyType::uniform(1));
+    let ks = KeySpaces::from_key_shape(&key_shape).single();
+    let label = &["root"];
 
     // Re-sharding must fire by construction, not by the churn's luck. A
     // promote rewrites shards only when the cell is already sharded and the
