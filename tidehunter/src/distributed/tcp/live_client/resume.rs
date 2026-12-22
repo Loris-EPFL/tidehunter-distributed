@@ -846,6 +846,17 @@ impl Client {
             return Err(error);
         }
         self.live_leased.probe_bound_lease = false;
+        #[cfg(test)]
+        if let Some((entered, release)) = self
+            .live_leased
+            .probe_entry_gate
+            .lock()
+            .ok()
+            .and_then(|mut gate| gate.take())
+        {
+            let _ = entered.send(());
+            let _ = release.recv();
+        }
         let remaining = ceiling.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
             return Err(TcpError::with_kind(
@@ -1250,8 +1261,14 @@ impl Client {
                 if frame.token != *token {
                     continue;
                 }
-                if let RetainedBytes::Packed { start, len, .. } = &frame.payload {
-                    sources.push((Some(index), *start, start.saturating_add(*len as u64)));
+                match &frame.payload {
+                    RetainedBytes::Packed { start, len, .. } => {
+                        sources.push((Some(index), *start, start.saturating_add(*len as u64)));
+                    }
+                    // The marker block supersedes older snapshots of its page;
+                    // it is written whole above.
+                    RetainedBytes::Skip { .. } => sources.push((None, frame.start, frame.end)),
+                    RetainedBytes::Frame(_) => {}
                 }
             }
             if let Some((open_token, start, end)) = open
@@ -1296,14 +1313,17 @@ impl Client {
                 result = Err(error);
                 break;
             }
-            if task.whole && matches!(retained[task.frame].payload, RetainedBytes::Skip) {
+            if task.whole
+                && matches!(&retained[task.frame].payload, RetainedBytes::Skip { lead } if lead.is_empty())
+            {
                 drop_marker[task.frame] = true;
             }
             rewritten += 1;
         }
-        // A marker whose completed rewrite is on disk needs no second resend;
-        // the owner validates it at close. Keep every other frame for the next
-        // resume or adoption prune, including frames after a failed task.
+        // A marker block of its own needs no second resend once its rewrite is
+        // on disk; the owner validates it at close. Keep every other frame for
+        // the next resume or adoption prune, including frames after a failed
+        // task.
         let mut dropped = 0usize;
         let kept: Vec<RetainedFrame> = retained
             .into_iter()
@@ -1469,7 +1489,7 @@ impl Client {
                 )?;
                 (id, *len)
             }
-            RetainedBytes::Skip => {
+            RetainedBytes::Skip { lead } => {
                 #[cfg(test)]
                 if std::mem::take(&mut self.live_leased.fail_marker_rewrite_once) {
                     return Err(TcpError::with_kind(
@@ -1486,7 +1506,7 @@ impl Client {
                         len: crate::distributed::group::LIVE_BLOCK_SIZE,
                         deadline: frame_deadline,
                     },
-                    &mut super::FrameSeal::Skip,
+                    &mut super::FrameSeal::Skip { lead },
                     false,
                     None,
                 )?;
@@ -1511,7 +1531,7 @@ impl Client {
             validity.lapse_for_test();
         }
         self.harvest_rewrite(id, frame_deadline)?;
-        if matches!(frame.payload, RetainedBytes::Skip) {
+        if matches!(frame.payload, RetainedBytes::Skip { .. }) {
             for slot in self.live_leased.slots.iter_mut() {
                 if slot.token == frame.token && slot.frame_len == 0 {
                     slot.completed = true;

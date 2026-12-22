@@ -61,7 +61,7 @@ W1B_FLEET = {
 }
 NATIVE_FLEET = {
     "key": "w3a", "selection": W3A, "window": 5,
-    "fills": ((4096, True), (16384, "device-ra")), **NATIVE_BASE,
+    "fills": ((4096, True), (16384, False)), **NATIVE_BASE,
 }
 W3B_FLEET = {
     "key": "w3b", "selection": W3B, "window": 6,
@@ -98,8 +98,7 @@ FILL_RATES = device_tier.DEVICE_FILL_RATES
 # (65 s distributed: two host snapshots and the owner RPCs; 6 s native), the
 # 30 s inter-row gap, and its reopen: ~30 s per distributed row, while native
 # reopen starts at the fill-tail replay and grows ~31 s (4/16 KiB) or ~24 s
-# (1 KiB) per preceding write row, plus the measured 1 KiB write-batch-k64
-# replay step.  These price the window and never enter a measured row.
+# (1 KiB) per preceding write row.  These price the window and never enter a measured row.
 PLAN_MEASUREMENT_SECONDS = paper_campaign.PARALLEL_MEASUREMENT_SECONDS
 PLAN_ROW_GAP_SECONDS = paper_campaign.PARALLEL_GAP_SECONDS
 PLAN_ROW_OVERHEAD_SECONDS = {"w1": 65.0, "w3": 6.0}
@@ -115,7 +114,6 @@ PLAN_CASE_REOPEN_PROBE_SECONDS = {
 }
 PLAN_NATIVE_REOPEN_SECONDS = {4096: 66.684, 1024: 75.748, 16384: 70.0}
 PLAN_NATIVE_WRITE_REOPEN_SECONDS = {4096: 31.0, 1024: 24.15, 16384: 31.0}
-PLAN_NATIVE_K64_REOPEN_SECONDS = {1024: 411.8}
 PLAN_FLEET_SECONDS = device_tier.PLAN_FLEET_OVERHEAD_SECONDS
 PLAN_MARGIN = device_tier.PLAN_RESERVATION_MARGIN
 MIN_RESERVATION_HOURS = device_tier.PLAN_MIN_RESERVATION_HOURS
@@ -174,104 +172,48 @@ def _read_allowance():
         owners=5, cache_bytes=0, max_pending_reads=256, pending_read_bytes=64 * 1024**2)
 
 
-def _part_a_workloads(cluster, value_size):
-    """Part A's 17 measured rows; the four 4 KiB window-control rows lead."""
-    workloads = []
-    if cluster and value_size == 4096:
-        workloads.extend(paper_campaign.parallel_readahead_window_workloads())
-        workloads = workloads[:4]
-    elif not cluster and value_size == 4096:
-        # Native has no leased-write-window control; replace each with the
-        # same-shape write so native reaches the same post-write state.
-        for name, kind, k in (
-                ("state-match-write-c16-k1-a", "write", 1),
-                ("state-match-write-c16-k1-b", "write", 1),
-                ("state-match-write-batch-c16-k16-a", "write", 16),
-                ("state-match-write-batch-c16-k16-b", "write", 16)):
-            if kind == "write" and k == 1:
-                workload = paper_campaign._parallel_workload("write", 16)
-            else:
-                workload = paper_campaign._device_batch_workload("write", 16, k)
-            workload["name"] = name
-            workload["state_matching"] = True
-            workloads.append(workload)
+def _named(kind, callers, name):
+    workload = paper_campaign._parallel_workload(kind, callers)
+    workload["name"] = name
+    return workload
+
+
+def _case_workloads(fleet, value_size, wide):
+    """One cell's rows, the same for both arms in the same order.
+
+    Reads run first, on the filled state; `-again` reads repeat two of them in
+    the same cell. `wide` (4 and 1 KiB) adds the high-concurrency rows, the
+    ones that exercise the lock and serialization work. The distributed cell
+    adds one polled single-caller read, a transport option the single node has
+    not; it changes no state.
+    """
+    workloads = [paper_campaign._parallel_workload("read", 1)]
+    if wide and not fleet["native"]:
+        polled = _named("read", 1, "sweep-read-c1-polled")
+        polled["live_poll_queues"] = 1
+        polled["live_polled_writes"] = False
+        workloads.append(polled)
+    workloads.extend(paper_campaign._parallel_workload("read", callers)
+                     for callers in (4, 8, 16))
+    workloads.extend([_named("read", 1, "read-c1-again"),
+                      _named("read", 16, "read-c16-again")])
+    if wide:
+        workloads.extend([_named("read", 64, "sweep-read-c64"),
+                          _named("read", 256, "sweep-read-c256")])
+    workloads.extend(paper_campaign._parallel_workload("write", callers)
+                     for callers in (1, 8, 16))
+    workloads.extend(paper_campaign._parallel_workload("mix50", callers)
+                     for callers in (8, 16))
+    if wide:
+        # Before the last batched write, so both arms reach it under the 200 s
+        # reopen bound.
+        workloads.append(_named("write", 64, "sweep-write-c64"))
     workloads.extend([
-        paper_campaign._parallel_workload("read", 1),
-        paper_campaign._parallel_workload("read", 4),
-        paper_campaign._parallel_workload("read", 8),
-        paper_campaign._parallel_workload("read", 16),
-        paper_campaign._parallel_workload("write", 8),
-        paper_campaign._parallel_workload("write", 16),
-        paper_campaign._parallel_workload("mix50", 8),
-        paper_campaign._parallel_workload("mix50", 16),
-        paper_campaign._device_batch_workload("write", 16, 4),
         paper_campaign._device_batch_workload("write", 16, 16),
-        paper_campaign._device_batch_workload("write", 16, 64),
-        paper_campaign._device_batch_workload("write", 1, 16),
-    ])
-    post = paper_campaign._parallel_workload("read", 16)
-    post["name"] = "read-c16-post"
-    workloads.append(post)
-    loads = [
-        paper_campaign._device_batch_workload("read", 16, 4),
+        _named("read", 16, "read-c16-post"),
         paper_campaign._device_batch_workload("read", 16, 16),
-        paper_campaign._device_batch_workload("read", 16, 64),
         paper_campaign._device_batch_workload("read", 1, 16),
-    ]
-    workloads.extend(loads)
-    return workloads
-
-
-def _part_b_workloads(cluster):
-    """Part B's matching sweep: 26 cluster rows, 18 native rows."""
-    workloads = []
-    for callers in (1, 16, 32, 64, 128, 256):
-        workload = paper_campaign._parallel_workload("read", callers)
-        workload["name"] = f"sweep-read-c{callers}"
-        workloads.append(workload)
-    for callers in (16, 64, 128):
-        workload = paper_campaign._parallel_workload("write", callers)
-        workload["name"] = f"sweep-write-c{callers}"
-        workloads.append(workload)
-    for callers in (16, 64, 128):
-        workload = paper_campaign._parallel_workload("mix50", callers)
-        workload["name"] = f"sweep-mix50-c{callers}"
-        workloads.append(workload)
-    for callers in (16, 64):
-        for k in (16, 64):
-            workload = paper_campaign._device_batch_workload("write", callers, k)
-            workload["name"] = f"sweep-write-batch-k{k}-c{callers}"
-            workloads.append(workload)
-    for callers in (16, 64):
-        workload = paper_campaign._device_batch_workload("read", callers, 16)
-        workload["name"] = f"sweep-read-batch-k16-c{callers}"
-        workloads.append(workload)
-    if cluster:
-        for mode, poll, polled_writes in (
-                ("interrupt", 0, False), ("polled", 1, False)):
-            workload = paper_campaign._parallel_workload("read", 1)
-            workload["name"] = f"sweep-read-c1-{mode}"
-            workload["live_poll_queues"] = poll
-            workload["live_polled_writes"] = polled_writes
-            workloads.append(workload)
-        for mode, poll, polled_writes in (
-                ("interrupt", 0, False), ("polled", 1, True)):
-            workload = paper_campaign._parallel_workload("write", 1)
-            workload["name"] = f"sweep-write-c1-{mode}"
-            workload["live_poll_queues"] = poll
-            workload["live_polled_writes"] = polled_writes
-            workloads.append(workload)
-    return workloads
-
-
-def _case_workloads(fleet, value_size, with_part_b):
-    if fleet["native"] and with_part_b == "device-ra":
-        # Add the native 16 KiB Part A row list lost from the device-ra native
-        # window (default readahead, block layout).
-        return copy.deepcopy(paper_campaign.parallel_device_workloads())
-    workloads = _part_a_workloads(not fleet["native"], value_size)
-    if with_part_b:
-        workloads.extend(_part_b_workloads(not fleet["native"]))
+    ])
     names = [workload["name"] for workload in workloads]
     if len(names) != len(set(names)):
         raise ValueError(f"duplicate workload name in {fleet['selection']} {value_size}")
@@ -289,10 +231,10 @@ def _case_workloads(fleet, value_size, with_part_b):
 
 def _device_jobs(fleet):
     jobs = []
-    for value_size, with_part_b in fleet["fills"]:
+    for value_size, wide in fleet["fills"]:
         kind = "native" if fleet["native"] else "dist"
         packing = "pack" if not fleet["native"] else "off"
-        workloads = _case_workloads(fleet, value_size, with_part_b)
+        workloads = _case_workloads(fleet, value_size, wide)
         job = paper_campaign.parallel_job(
             fleet["selection"], kind,
             backend=fleet["backend"], value_size=value_size,
@@ -346,6 +288,48 @@ def fleet_cells(selection):
     return [copy.deepcopy(job) for job in _CACHE[selection]]
 
 
+def restrict(job, names):
+    """The reviewed cell with only `names`, in its order, under its own case ID."""
+    wanted = set(names)
+    workloads = [row for row in job["paper"]["workloads"] if row["name"] in wanted]
+    if len(workloads) != len(wanted):
+        missing = sorted(wanted - {row["name"] for row in workloads})
+        raise ValueError(f"{job['case_id']} has no workloads {missing}")
+    reduced = copy.deepcopy(job)
+    reduced["paper"]["workloads"] = workloads
+    del reduced["case_id"]
+    identity = hashlib.sha256(json.dumps(
+        reduced, sort_keys=True, separators=(",", ":")).encode()).hexdigest()[:20]
+    reduced["case_id"] = f"{job['case_id'].rsplit('-', 1)[0]}-{identity}"
+    return reduced
+
+
+def cells_for(selection, drops=()):
+    """The cells of one window without the dropped `value_size:workload` rows.
+
+    A repeat round drops every row it does not run again; a cell left without
+    rows is not run. A restore window has one row and no drops.
+    """
+    cells = fleet_cells(selection)
+    if not drops:
+        return cells
+    known = {f"{cell['value_size']}:{row['name']}"
+             for cell in cells for row in cell.get("paper", {}).get("workloads", ())}
+    if list(drops) != sorted(set(drops)) or not set(drops) <= known:
+        raise ValueError(f"{selection}: drops are not sorted reviewed rows: {list(drops)}")
+    reduced = []
+    for cell in cells:
+        names = [row["name"] for row in cell["paper"]["workloads"]
+                 if f"{cell['value_size']}:{row['name']}" not in drops]
+        if len(names) == len(cell["paper"]["workloads"]):
+            reduced.append(cell)
+        elif names:
+            reduced.append(restrict(cell, names))
+    if not reduced:
+        raise ValueError(f"{selection}: the drops leave no cell")
+    return reduced
+
+
 def matrix(profile_name=None):
     jobs = []
     for fleet in FLEETS:
@@ -353,10 +337,6 @@ def matrix(profile_name=None):
         if profile_name is None or fleet_profile == profile_name:
             jobs.extend(fleet_cells(fleet["selection"]))
     return jobs
-
-
-def _matrix_digest(selection):
-    return fair_campaign._canonical(fleet_cells(selection))
 
 
 def _model_fleet_key(fleet):
@@ -411,11 +391,7 @@ def modeled_case_seconds(selection, value_size, workloads=None):
                     > paper_campaign.PARALLEL_REOPEN_BOUND_SECONDS):
                 stopped = True
             if workload.get("kind") != "read":
-                if value_size in PLAN_NATIVE_K64_REOPEN_SECONDS and workload.get(
-                        "write_batch_size") == 64:
-                    reopen += PLAN_NATIVE_K64_REOPEN_SECONDS[value_size]
-                else:
-                    reopen += PLAN_NATIVE_WRITE_REOPEN_SECONDS[value_size]
+                reopen += PLAN_NATIVE_WRITE_REOPEN_SECONDS[value_size]
     else:
         row = (PLAN_MEASUREMENT_SECONDS
                + PLAN_ROW_OVERHEAD_SECONDS[model_key]
@@ -424,17 +400,18 @@ def modeled_case_seconds(selection, value_size, workloads=None):
     return total
 
 
-def _modeled_seconds(fleet):
+def _modeled_seconds(fleet, cells):
     if fleet["key"] in ("w2", "w2n"):
         return W2_MODELED_SECONDS
-    return sum(modeled_case_seconds(fleet["selection"], value_size)
-               for value_size, _ in fleet["fills"])
+    return sum(modeled_case_seconds(fleet["selection"], cell["value_size"],
+                                    cell["paper"]["workloads"])
+               for cell in cells)
 
 
-def _reservation_hours(fleet):
+def _reservation_hours(fleet, cells):
     if fleet["key"] in ("w2", "w2n"):
         return W2_RESERVATION_HOURS
-    modeled_hours = (_modeled_seconds(fleet) + PLAN_FLEET_SECONDS) / 3600
+    modeled_hours = (_modeled_seconds(fleet, cells) + PLAN_FLEET_SECONDS) / 3600
     hours = max(MIN_RESERVATION_HOURS, math.ceil(modeled_hours * PLAN_MARGIN))
     if hours + 1e-9 < modeled_hours * PLAN_MARGIN:
         raise ValueError("next-fleet reservation lost its 30% margin")
@@ -444,29 +421,30 @@ def _reservation_hours(fleet):
     return hours
 
 
-def _case_deadline_seconds(selection):
+def _case_deadline_seconds(selection, cells):
     fleet = FLEET_BY_SELECTION[selection]
     if fleet["key"] in ("w2", "w2n"):
         return W2_DEADLINE_SECONDS
-    modeled = max(modeled_case_seconds(selection, value_size)
-                  for value_size, _ in fleet["fills"])
+    modeled = max(modeled_case_seconds(selection, cell["value_size"],
+                                       cell["paper"]["workloads"])
+                  for cell in cells)
     return max(7200, math.ceil(modeled * 1.05))
 
 
-def cloud_spec(selection):
+def cloud_spec(selection, drops=()):
     fleet = FLEET_BY_SELECTION.get(selection)
     if fleet is None:
         raise ValueError("not a next-fleet selection: " + str(selection))
-    cells = fleet_cells(selection)
-    hours = _reservation_hours(fleet)
+    cells = cells_for(selection, drops)
+    hours = _reservation_hours(fleet, cells)
     spec = {
         "schema_version": 1, "suite": "kv", "mode": fleet["mode"],
-        "selection": selection, "matrix_sha256": _matrix_digest(selection),
-        "drops": [], "job_count": len(cells), "max_cases": len(cells),
+        "selection": selection, "matrix_sha256": fair_campaign._canonical(cells),
+        "drops": list(drops), "job_count": len(cells), "max_cases": len(cells),
         "seed": 1775, "repeats": 1, "backends": [fleet["backend"]],
         "keys": 4096, "direct_control_arm": True,
         "machine_type": fleet["machine"],
-        "case_deadline_seconds": _case_deadline_seconds(selection),
+        "case_deadline_seconds": _case_deadline_seconds(selection, cells),
         "hard_deadline_seconds": hours * 3600,
         "export_reserve_seconds": fair_campaign.EXPORT_RESERVE_SECONDS,
         "max_extension_seconds": fair_campaign.MAX_EXTENSION_SECONDS,
@@ -497,21 +475,19 @@ def admit_spec(spec):
     fleet = FLEET_BY_SELECTION.get(spec.get("selection") if isinstance(spec, dict) else None)
     if fleet is None:
         raise ValueError("next-fleet window specification required")
-    base = cloud_spec(fleet["selection"])
+    drops = spec.get("drops") or []
+    base = cloud_spec(fleet["selection"], drops)
     if json.dumps(spec, sort_keys=True, separators=(",", ":")) != json.dumps(
             base, sort_keys=True, separators=(",", ":")):
         raise ValueError("an exact reviewed next-fleet fleet specification is required")
-    cells = fleet_cells(fleet["selection"])
-    if len(cells) != spec["job_count"] or _matrix_digest(fleet["selection"]) != spec["matrix_sha256"]:
-        raise ValueError("next-fleet fleet matrix differs from the reviewed specification")
-    return cells
+    return cells_for(fleet["selection"], drops)
 
 
-def _window(fleet):
-    cells = fleet_cells(fleet["selection"])
-    modeled = _modeled_seconds(fleet)
-    hours = _reservation_hours(fleet)
-    spec = cloud_spec(fleet["selection"])
+def _window(fleet, drops=()):
+    cells = cells_for(fleet["selection"], drops)
+    modeled = _modeled_seconds(fleet, cells)
+    hours = _reservation_hours(fleet, cells)
+    spec = cloud_spec(fleet["selection"], drops)
     overhead = 0 if fleet["key"] in ("w2", "w2n") else PLAN_FLEET_SECONDS
     window = {
         "fleet": fleet["selection"], "window": fleet["window"],
@@ -592,8 +568,8 @@ def dry_run(spec):
     fleet = FLEET_BY_SELECTION.get(spec.get("selection") if isinstance(spec, dict) else None)
     if fleet is None:
         raise ValueError("a next-fleet window specification is required")
-    cells = fleet_cells(fleet["selection"])
-    window = _window(fleet)
+    cells = cells_for(fleet["selection"], spec.get("drops") or ())
+    window = _window(fleet, spec.get("drops") or ())
     quote_row = _quote(window)
     minutes = window["modeled_hours_with_overhead"] * 60
     fits_window = (
@@ -628,13 +604,19 @@ def dry_run(spec):
     }
 
 
-def plan(*, value=None, spent_cents=0):
+def plan(*, value=None, spent_cents=0, rows=None):
+    """Price and admit the windows in launch order.
+
+    `rows` limits the plan to `{selection: drops}`, the windows of a repeat.
+    """
     campaign = fair_campaign.fair_budget_document(
         value, selection=FLEET_BY_KEY[LAUNCH_ORDER[0]]["selection"])["campaign"]
     planned, spent = [], spent_cents
-    for rank, key in enumerate(LAUNCH_ORDER, start=1):
+    order = [key for key in LAUNCH_ORDER
+             if rows is None or FLEET_BY_KEY[key]["selection"] in rows]
+    for rank, key in enumerate(order, start=1):
         fleet = FLEET_BY_KEY[key]
-        window = _window(fleet)
+        window = _window(fleet, () if rows is None else rows[fleet["selection"]])
         try:
             decision = _admit_window(window, spent_cents=spent, value=value)
         except ValueError as exc:
@@ -662,7 +644,7 @@ def plan(*, value=None, spent_cents=0):
     first_refused = next((row for row in planned if not row["launchable"]), None)
     return {
         "profile": PROFILE,
-        "launch_order": [FLEET_BY_KEY[key]["selection"] for key in LAUNCH_ORDER],
+        "launch_order": [FLEET_BY_KEY[key]["selection"] for key in order],
         "applied_drops": [], "drop_notes": {}, "rehearsal_cases": 0,
         "budget": {"cap_usd": campaign["cap_usd"],
                    "stop_usd": campaign["watch_stop_usd"],

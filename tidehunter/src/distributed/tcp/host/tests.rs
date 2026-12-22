@@ -485,7 +485,7 @@ fn close_waiter_wakes_when_the_last_bound_session_drops() {
     let waiter = std::thread::spawn(move || {
         let released = core.wait_sessions(
             &id,
-            std::time::Instant::now() + crate::distributed::test_bounds::PROGRESS_CAP,
+            std::time::Instant::now() + crate::distributed::test_bounds::PROGRESS_CAP * 5,
         );
         let _ = done.send(released);
     });

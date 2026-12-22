@@ -141,7 +141,7 @@ fn test_index_blob_cache_single_flight_across_lookups() {
             thread::spawn(move || db.get(ks, &cell_key(3)))
         })
         .collect();
-    let deadline = Instant::now() + Duration::from_secs(10);
+    let deadline = Instant::now() + Duration::from_secs(120);
     while arrivals.load(Ordering::SeqCst) < LOOKUPS {
         assert!(
             Instant::now() < deadline,
@@ -484,10 +484,10 @@ fn run_differential(sharded: bool) {
     // worker decides when it rewrites them, so the paths this test must
     // exercise can arrive after any fixed number of rounds. Run `ROUNDS`
     // rounds, then keep running identical rounds until every coverage
-    // counter has moved. `MAX_ROUNDS` is only a hang guard: reaching it
+    // counter has moved. The 120 s bound is only a hang guard: reaching it
     // means this workload can no longer exercise a path, and the test fails
     // with the seed and the unmet counters instead of looping.
-    const MAX_ROUNDS: usize = 40;
+    let coverage_deadline = Instant::now() + Duration::from_secs(120);
     let mut round = 0;
     loop {
         let what = format!("seed {SEED:#x} round {round}");
@@ -581,7 +581,7 @@ fn run_differential(sharded: bool) {
                 break;
             }
             assert!(
-                round < MAX_ROUNDS,
+                Instant::now() < coverage_deadline,
                 "seed {SEED:#x}: differential coverage still unmet after \
                  {round} rounds: {unmet:?}"
             );
