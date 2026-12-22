@@ -1828,6 +1828,11 @@ impl StorageNode {
     }
 
     #[cfg(test)]
+    pub(crate) fn set_before_open_live_exports_hook(&self, hook: Box<dyn FnOnce() + Send>) {
+        *self.control_context.before_open_live_exports.lock() = Some(hook);
+    }
+
+    #[cfg(test)]
     pub(crate) fn set_before_stage_shard_hook(&self, hook: Box<dyn FnOnce() + Send>) {
         *self.control_context.before_stage_shard.lock() = Some(hook);
     }

@@ -9,6 +9,7 @@
 use super::pipeline_tests::Fixture;
 use super::tests::{checkpoint_put, fail_stop_without_checkpoint};
 use super::*;
+use crate::distributed::test_bounds::PROGRESS_CAP;
 use std::fs;
 
 /// A cut above every version of every epoch: the lookup answers "what is
@@ -572,4 +573,29 @@ fn open_records_resolved_settings_and_owner_served_settings() {
             .expect("reopened settings are JSON");
     assert_eq!(reopened["schema_version"], 1);
     db.shutdown().expect("clean reopen shutdown");
+}
+
+#[test]
+fn open_asks_every_owner_for_live_exports_at_once() {
+    let fixture = Fixture::new();
+    let (entered, parked) = std::sync::mpsc::sync_channel(1);
+    let (release, resumed) = std::sync::mpsc::sync_channel::<()>(1);
+    // The hooks run on owner control threads, which must not panic.
+    fixture.nodes[0].set_before_open_live_exports_hook(Box::new(move || {
+        let _ = entered.send(());
+        let _ = resumed.recv_timeout(PROGRESS_CAP);
+    }));
+    let (second, asked) = std::sync::mpsc::sync_channel(1);
+    fixture.nodes[1].set_before_open_live_exports_hook(Box::new(move || {
+        let _ = second.send(());
+    }));
+    std::thread::scope(|scope| {
+        let open = scope.spawn(|| fixture.open());
+        parked.recv_timeout(PROGRESS_CAP).unwrap();
+        asked
+            .recv_timeout(PROGRESS_CAP)
+            .expect("owner 1 is asked while owner 0 has not answered");
+        release.send(()).unwrap();
+        open.join().unwrap().shutdown().unwrap();
+    });
 }
