@@ -139,6 +139,129 @@ fn batch(id: u8, sequence: u64) -> CompleteBatch {
     .unwrap()
 }
 
+/// FNV-1a 64: a stable fingerprint for golden vectors.
+fn fingerprint(bytes: &[u8]) -> u64 {
+    bytes.iter().fold(0xcbf2_9ce4_8422_2325, |hash, &byte| {
+        (hash ^ u64::from(byte)).wrapping_mul(0x0000_0100_0000_01b3)
+    })
+}
+
+/// Batches and frames written by the checksum code that hashed every byte at
+/// each layer. The bytes include every member checksum, batch digest,
+/// member-frame CRC and frame CRC, so equal bytes mean that either code
+/// verifies what the other wrote. Lengths lie on both sides of the limit at
+/// which a known CRC is combined instead of hashed again.
+#[test]
+fn golden_batches_and_frames_keep_their_bytes() {
+    let shape = shape();
+    let keyspace = shape.iter_ks().next().unwrap().id();
+    let bytes = |len: usize, seed: u8| {
+        let bytes: Vec<u8> = (0..len)
+            .map(|i| seed.wrapping_add((i * 7 + i / 251) as u8))
+            .collect();
+        Bytes::from(bytes)
+    };
+    let put = |len: usize, seed: u8| Mutation::Put {
+        keyspace,
+        key: bytes(32, seed),
+        value: bytes(len, seed),
+    };
+    let delete = |seed: u8| Mutation::Delete {
+        keyspace,
+        key: bytes(32, seed),
+    };
+    let members = vec![
+        vec![put(0, 1)],
+        vec![put(17, 2)],
+        vec![put(511, 3)],
+        vec![put(1024, 4)],
+        vec![put(4096, 5)],
+        vec![put(4095, 6)],
+        vec![put(16_384, 7)],
+        vec![put(70_000, 8)],
+        vec![put(4096, 9), delete(10), put(10, 11), put(65_536, 12)],
+        vec![put(40, 13), delete(14)],
+        vec![Mutation::DropCells {
+            keyspace,
+            first_cell: crate::cell::CellId::Integer(0),
+            last_cell: crate::cell::CellId::Integer(0),
+        }],
+    ];
+    let batch_limits = BatchLimits {
+        max_operations: 16,
+        max_encoded_bytes: 1 << 20,
+    };
+    let group_limits = GroupLimits {
+        max_batches: 8,
+        max_encoded_bytes: 4 << 20,
+    };
+    let batches: Vec<_> = members
+        .into_iter()
+        .enumerate()
+        .map(|(index, mutations)| {
+            CompleteBatch::new(
+                &shape,
+                BatchId {
+                    database: [3; 16],
+                    operation: [index as u8 + 1; 16],
+                },
+                BatchVersion {
+                    epoch: 5,
+                    sequence: index as u64,
+                },
+                mutations,
+                batch_limits,
+            )
+            .unwrap()
+        })
+        .collect();
+    let mut got: Vec<(usize, u64)> = batches
+        .iter()
+        .map(|batch| (batch.encoded().len(), fingerprint(batch.encoded())))
+        .collect();
+    for range in [0..1, 1..4, 4..7, 7..8, 8..11] {
+        for exact in [false, true] {
+            let group = batches[range.clone()].to_vec();
+            let frame = if exact {
+                LiveFrame::new_exact(&shape, group, batch_limits, group_limits)
+            } else {
+                LiveFrame::new(&shape, group, batch_limits, group_limits)
+            }
+            .unwrap();
+            let mut encoded = vec![0xa5; frame.len()];
+            frame.encode_into(&mut encoded).unwrap();
+            got.push((encoded.len(), fingerprint(&encoded)));
+        }
+    }
+    assert_eq!(got, GOLDEN, "{got:#018x?}");
+}
+
+/// Written by `14e98f8d`: the batches, then per group the block and the packed
+/// frame.
+const GOLDEN: [(usize, u64); 21] = [
+    (140, 0x91c6_93ab_869c_3a5f),
+    (157, 0xa3ce_8023_8cab_dd15),
+    (651, 0xc8bd_2308_99fe_f4f3),
+    (1164, 0x06cd_e94c_6c2c_1834),
+    (4236, 0xcce9_72d7_b4f0_2114),
+    (4235, 0xb3e4_cfac_8ebd_fa1e),
+    (16524, 0x17a2_11e2_5db0_9650),
+    (70140, 0x127c_11d3_b8ef_779a),
+    (69912, 0xe8ed_c55f_0e4e_8f75),
+    (222, 0x2d73_4404_8598_d8ad),
+    (124, 0xebf0_9e6f_cc25_e209),
+    (4096, 0x1eae_0d41_5ce5_9114),
+    (176, 0x5513_f90a_a32c_2829),
+    (4096, 0x5a68_2f9e_36f0_606c),
+    (2032, 0xdab6_a9b3_f4c4_2ce6),
+    (28672, 0x2daa_1a41_5f49_be69),
+    (25056, 0x62ac_69fc_3c62_563d),
+    (73728, 0x4c74_717e_3433_64f1),
+    (70176, 0x71d4_54e3_4cfd_d44a),
+    (73728, 0x41ae_6651_11ee_81fd),
+    (70312, 0xf309_32aa_0346_fd4b),
+];
+
 #[test]
 fn live_group_is_canonical_and_crc_covers_padding() {
     let (bl, gl) = limits();

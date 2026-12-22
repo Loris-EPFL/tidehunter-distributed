@@ -11,8 +11,7 @@ use super::{LiveQueueGeometry, NvmeofTransport};
 use crate::distributed::tcp::checkpoint::RetirementResult;
 use std::collections::{HashMap, VecDeque};
 use std::io;
-use std::os::fd::{AsRawFd, OwnedFd, RawFd};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, Weak};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
 
 mod rdma;
@@ -427,16 +426,6 @@ struct State {
     #[cfg(test)]
     parked_waiters: u64,
 }
-/// One read lane's private pool-capacity eventfd. Dropping it unregisters the
-/// waiter on the pool's next registration sweep; a release writes every live
-/// waiter, so no lane can consume another lane's wake.
-pub(crate) struct PoolWakeWaiter(Arc<OwnedFd>);
-impl PoolWakeWaiter {
-    pub(crate) fn wake_fd(&self) -> RawFd {
-        self.0.as_raw_fd()
-    }
-}
-
 pub struct LiveControllerPool {
     registry: LiveConnectionRegistry,
     capacity: usize,
@@ -451,10 +440,6 @@ pub struct LiveControllerPool {
     adopt_budget: Mutex<Option<Option<ControllerResourceBudget>>>,
     state: Mutex<State>,
     changed: Condvar,
-    /// One eventfd per waiting read lane. The releasing side writes every live
-    /// waiter; each lane drains only its own descriptor, so a lane that has
-    /// not entered poll yet still observes its counter.
-    waiters: Mutex<Vec<Weak<OwnedFd>>>,
     #[cfg(any(test, feature = "test-utils"))]
     local_targets: Arc<Mutex<HashMap<LocalTargetKey, std::path::PathBuf>>>,
     /// Test only: the next connects report a controller the kernel stopped,
@@ -608,7 +593,6 @@ impl LiveControllerPool {
                 parked_waiters: 0,
             }),
             changed: Condvar::new(),
-            waiters: Mutex::new(Vec::new()),
             #[cfg(any(test, feature = "test-utils"))]
             local_targets: Arc::new(Mutex::new(HashMap::new())),
             #[cfg(test)]
@@ -622,97 +606,8 @@ impl LiveControllerPool {
         })
     }
 
-    /// Register one read lane's private capacity wake descriptor.
-    pub(crate) fn register_waiter(&self) -> io::Result<PoolWakeWaiter> {
-        let fd = Arc::new(crate::distributed::sys::eventfd()?);
-        let mut waiters = self
-            .waiters
-            .lock()
-            .map_err(|_| invalid("controller pool waiter list poisoned"))?;
-        waiters.retain(|waiter| waiter.strong_count() > 0);
-        waiters.push(Arc::downgrade(&fd));
-        Ok(PoolWakeWaiter(fd))
-    }
-
-    /// Wake every read lane waiting for controller pool capacity.
-    ///
-    /// Called whenever a controller slot changes state: a connect completes or
-    /// fails, a controller is evicted or closed, or a read grant releases its
-    /// lease. Each lane has its own eventfd, so one lane draining its wake
-    /// cannot consume another lane's notification; dead waiters are pruned here.
-    pub(crate) fn wake_waiters(&self) {
-        let Ok(mut waiters) = self.waiters.lock() else {
-            return;
-        };
-        waiters.retain(|waiter| {
-            let Some(fd) = waiter.upgrade() else {
-                return false;
-            };
-            // A saturated eventfd already reads as ready, so a failed write
-            // means notification is pending and is ignored.
-            let _ = crate::distributed::sys::signal_eventfd(fd.as_raw_fd());
-            true
-        });
-    }
-
     fn notify_changed(&self) {
         self.changed.notify_all();
-        self.wake_waiters();
-    }
-
-    /// Poison cleanup on a bounded setup/lane worker, never an I/O reactor.
-    /// One capacity-bounded snapshot; active and pending entries are left for
-    /// their owners to drain. Every uncertain outcome keeps its connection pin.
-    pub(crate) fn drain_idle(&self, deadline: Instant) -> io::Result<()> {
-        let keys: Vec<_> = {
-            let mut state = self
-                .state
-                .lock()
-                .map_err(|_| invalid("controller pool poisoned"))?;
-            state.closing = true;
-            state
-                .entries
-                .iter()
-                .filter_map(|(key, entry)| match entry {
-                    Entry::Ready {
-                        lease,
-                        usable: true,
-                        ..
-                    } if idle(lease) => Some(key.clone()),
-                    _ => None,
-                })
-                .take(self.capacity)
-                .collect()
-        };
-        let mut first_error = None;
-        for key in keys {
-            if Instant::now() >= deadline {
-                return Err(first_error.unwrap_or_else(timeout));
-            }
-            let mut state = self
-                .state
-                .lock()
-                .map_err(|_| invalid("controller pool poisoned"))?;
-            // Another lane may already have tried this snapshot's entry.
-            // Never retry its uncertain delete/release during poison cleanup.
-            if !matches!(state.entries.get(&key), Some(Entry::Ready { lease, usable: true, .. }) if idle(lease))
-            {
-                continue;
-            }
-            let controller = Self::begin_close(&mut state, &key)?;
-            let (state, result) =
-                self.finish_close(state, &key, controller, |c| c.disconnect(deadline))?;
-            drop(state);
-            if let Err(error) = result
-                && first_error.is_none()
-            {
-                first_error = Some(error);
-            }
-        }
-        match first_error {
-            Some(error) => Err(error),
-            None => Ok(()),
-        }
     }
 
     /// Disconnect only controllers for the exact retirement files. Busy/pending

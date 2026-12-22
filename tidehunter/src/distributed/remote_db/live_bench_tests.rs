@@ -1,12 +1,11 @@
 //! Opt-in workstation latency measurements; never hardware qualification.
-use super::pipeline_tests::{coordinator_config, newest_cut, trusted_owner_host_config};
+use super::pipeline_tests::{coordinator_config, trusted_owner_host_config};
 use super::*;
 use crate::distributed::codec::BatchLimits;
 
 use crate::distributed::group::GroupLimits;
 use crate::distributed::nvmeof::live_metrics::{LiveNvmeCounts, LiveNvmeMetrics};
 use crate::distributed::tcp::{LiveClientConfig, OwnerHost, ServeShutdown, StorageNode, Transport};
-use crate::distributed::types::PhysicalValueAddress;
 use crate::key_shape::KeyType;
 use serde_json::{Value, json};
 use std::fs;
@@ -36,7 +35,6 @@ fn live_config() -> LiveClientConfig {
         max_inflight_bytes: 4 * MIB,
         connect_timeout_ms: 10000,
         io_timeout_ms: 30000,
-        inline_reads: true,
         queue_geometry: Default::default(),
         archive_io_queues: None,
         archive_queue_size: None,
@@ -105,7 +103,6 @@ impl Fixture {
         config.owner_append_occupancy = 16;
         config.read_cache_bytes = 0;
         config.read_memory_allowance_bytes = 128 * MIB;
-        config.read_lanes = Some(1);
         config.max_pending_reads = 64;
         config.max_pending_read_bytes = 16 * MIB;
         config.live_nvme = live_config();
@@ -206,51 +203,6 @@ impl Drop for Fixture {
             );
         }
     }
-}
-
-#[test]
-fn pin_read_lanes_defaults_off_and_archive_geometry_validates() {
-    let base = tempdir::TempDir::new("pin-read-lanes").unwrap();
-    let mut fixture = Fixture::new(base.path(), "config");
-    let mut serialized = serde_json::to_value(&fixture.config).unwrap();
-    serialized.as_object_mut().unwrap().remove("pin_read_lanes");
-    let legacy: RemoteDatabaseConfig = serde_json::from_value(serialized).unwrap();
-    assert!(!legacy.pin_read_lanes, "pin_read_lanes defaults off");
-    fixture.config.live_nvme = live_config();
-    // The grant-cache charge needs room for the lanes this test resolves.
-    fixture.config.read_memory_allowance_bytes = 4096 * MIB;
-    fixture.config.pin_read_lanes = true;
-    fixture.config.read_lanes = Some(4);
-    fixture.config.validate().unwrap();
-    fixture.config.read_lanes = Some(5);
-    fixture.config.validate().unwrap();
-    fixture.config.read_lanes = Some(8);
-    fixture.config.validate().unwrap();
-    fixture.config.read_lanes = Some(17);
-    fixture.config.validate().unwrap();
-    fixture.config.live_nvme.archive_io_queues = Some(17);
-    assert!(fixture.config.validate().is_err());
-    fixture.config.live_nvme.archive_io_queues = None;
-    fixture.config.read_lanes = None;
-    fixture.config.live_nvme.archive_queue_size = Some(1);
-    assert!(fixture.config.validate().is_err());
-    fixture.config.live_nvme.archive_queue_size = Some(2);
-    fixture.config.validate().unwrap();
-    fixture.config.live_nvme.archive_queue_size = None;
-    fixture.config.validate().unwrap();
-    fixture.config.pin_read_lanes = true;
-    fixture.config.validate().unwrap();
-    let serialized = serde_json::to_value(&fixture.config).unwrap();
-    assert_eq!(
-        serialized["pin_read_lanes"],
-        serde_json::json!(true),
-        "an explicit true pin_read_lanes is serialized"
-    );
-    let restored: RemoteDatabaseConfig = serde_json::from_value(serialized).unwrap();
-    assert!(
-        restored.pin_read_lanes,
-        "an explicit true pin_read_lanes round-trips"
-    );
 }
 
 #[test]
@@ -565,269 +517,6 @@ fn save_raw(output: &Path, case: &str, samples: &[u64]) {
         writeln!(file, "{index},{ns}").unwrap();
     }
 }
-fn profile(db: &ConcurrentRemoteDatabase) -> Value {
-    let mut fields = serde_json::Map::new();
-    db.read_profile_monitor().visit(&mut |name, value| {
-        fields.insert(name.into(), json!(value));
-    });
-    Value::Object(fields)
-}
-fn value_delta(after: &Value, before: &Value) -> Value {
-    Value::Object(
-        after
-            .as_object()
-            .unwrap()
-            .iter()
-            .map(|(name, value)| {
-                (
-                    name.clone(),
-                    json!(
-                        value
-                            .as_u64()
-                            .unwrap()
-                            .saturating_sub(before[name].as_u64().unwrap())
-                    ),
-                )
-            })
-            .collect(),
-    )
-}
-/// The read core is immutable and a reopen would seal the live epoch that the
-/// inline route reads. Switch the inline-read policy and configure the
-/// existing read-lane clients for the local live route in place, on the same
-/// epoch and dataset.
-fn configure_reads(
-    db: &ConcurrentRemoteDatabase,
-    fixture: &Fixture,
-    reference: PhysicalValueAddress,
-    inline_reads: bool,
-) {
-    // Release every cached live grant and owner pin, as the removed rebuild's
-    // stop did; the returned admission pause resumes on drop.
-    drop(db.write_core().reads.pause_live_for_retirement().unwrap());
-    db.write_core()
-        .reads
-        .set_inline_reads_for_test(inline_reads);
-    for node in 0..db.write_core().config.endpoints.len() {
-        for lane in 0..db.write_core().config.effective_read_lanes() {
-            let client = db.write_core().reads.lane_client(node, lane);
-            {
-                let mut client = client.lock();
-                super::super::tcp::live_read::tests::configure_local_client(&mut client);
-                client.set_live_metrics(fixture.live.clone()).unwrap();
-            }
-            // The inline route folds grant stats into the counters the lane
-            // captured at build time, before this fixture installed its live
-            // metrics on the client; adopt them so both routes count here.
-            db.write_core().reads.bench_adopt_lane_counters(node, lane);
-        }
-    }
-    db.write_core()
-        .reads
-        .bench_install_owner_local(fixture.node(), reference);
-}
-#[test]
-fn leased_settled_dataset_matches_inline_and_worker_lanes() {
-    let root = tempdir::TempDir::new("leased-read-routes").unwrap();
-    let fixture = Fixture::new(root.path(), "leased-read-routes");
-    let db = ConcurrentRemoteDatabase::new(fixture.open("C")).unwrap();
-    let value: Bytes = vec![0x5a; 1024].into();
-    for sequence in 0..8 {
-        db.write_batch(operation(sequence), vec![put(sequence, &value)])
-            .unwrap();
-    }
-    db.write_core().flush_index().unwrap();
-    let reference = db
-        .write_core()
-        .table
-        .get(KeySpace(0), &key(0), newest_cut())
-        .unwrap()
-        .expect("the written key is indexed")
-        .resolve_address(db.write_core().table.locations())
-        .expect("the written position resolves");
-    for inline_reads in [true, false] {
-        configure_reads(&db, &fixture, reference, inline_reads);
-        db.set_read_profile_limit(32);
-        let parked = inline_reads.then(|| db.write_core().reads.bench_park_live_lane(0));
-        if inline_reads {
-            db.write_core()
-                .reads
-                .bench_install_owner_local(fixture.node(), reference);
-        }
-        let live_before = fixture.live.snapshot().counts.completed_read_ops;
-        let before = profile(&db);
-        for sequence in 0..8 {
-            assert_eq!(
-                db.get(KeySpace(0), &key(sequence)).unwrap(),
-                Some(value.clone())
-            );
-        }
-        let after = profile(&db);
-        if inline_reads {
-            assert!(
-                after["read_profile_live_inline"].as_u64().unwrap()
-                    > before["read_profile_live_inline"].as_u64().unwrap()
-            );
-        } else {
-            assert_eq!(
-                after["read_profile_actor_completed"].as_u64().unwrap()
-                    - before["read_profile_actor_completed"].as_u64().unwrap(),
-                8
-            );
-            for name in [
-                "read_profile_live_inline",
-                "read_profile_live_inline_fallback_drain",
-                "read_profile_live_inline_fallback_busy",
-                "read_profile_live_inline_fallback_grant",
-                "read_profile_live_inline_fallback_credit",
-                "read_profile_live_inline_fallback_paused",
-                "read_profile_live_inline_fallback_coalesced",
-            ] {
-                assert_eq!(after[name], before[name], "{name}");
-            }
-        }
-        assert_eq!(
-            fixture.live.snapshot().counts.completed_read_ops - live_before,
-            8
-        );
-        drop(parked);
-    }
-    db.shutdown().unwrap();
-}
-
-fn run_reads(base: &Path, output: &Path, arms: &[String], repetitions: &[usize]) -> Vec<Row> {
-    let fixture = Fixture::new(base, "reads");
-    let db = ConcurrentRemoteDatabase::new(fixture.open("C")).unwrap();
-    let value: Bytes = vec![0x5a; 1024].into();
-    for sequence in 0..4096 {
-        db.write_batch(operation(sequence), vec![put(sequence, &value)])
-            .unwrap();
-    }
-    db.write_batch(
-        operation(4096),
-        (4096..4128).map(|n| put(n, &value)).collect(),
-    )
-    .unwrap();
-    db.write_core().flush_index().unwrap();
-    let reference = db
-        .write_core()
-        .table
-        .get(KeySpace(0), &key(0), newest_cut())
-        .unwrap()
-        .expect("the written key is indexed")
-        .resolve_address(db.write_core().table.locations())
-        .expect("the written position resolves");
-    configure_reads(&db, &fixture, reference, true);
-    let keys: Vec<_> = (0..4096).map(key).collect();
-    let batch_keys: Vec<_> = (4096..4128).map(key).collect();
-    // Warm every scalar key through the actual live route, not the value cache.
-    for key in &keys {
-        assert_eq!(db.get(KeySpace(0), key).unwrap().as_ref(), Some(&value));
-    }
-    let mut rows = Vec::new();
-    for &rep in repetitions {
-        for arm in if rep % 2 == 1 {
-            ["R1", "R2"]
-        } else {
-            ["R2", "R1"]
-        } {
-            if !arms.iter().any(|selected| selected == arm) {
-                continue;
-            }
-            let before_case = process_snapshot();
-            configure_reads(&db, &fixture, reference, arm == "R1");
-            let parked = (arm == "R1").then(|| db.write_core().reads.bench_park_live_lane(0));
-            if parked.is_some() {
-                db.write_core()
-                    .reads
-                    .bench_install_owner_local(fixture.node(), reference);
-            }
-            // Warm the exact measured route after its final grant/queue setup.
-            for key in &keys {
-                assert_eq!(db.get(KeySpace(0), key).unwrap().as_ref(), Some(&value));
-            }
-            let before = fixture.live.snapshot().counts;
-            let diagnostics = profile(&db);
-            let mut samples = Vec::with_capacity(8192);
-            let began = Instant::now();
-            for n in 0..8192 {
-                let key = &keys[(n * 4051) % keys.len()];
-                let start = Instant::now();
-                let actual = db.get(KeySpace(0), key).unwrap();
-                samples.push(start.elapsed().as_nanos() as u64);
-                assert_eq!(actual.as_ref(), Some(&value));
-            }
-            let elapsed = began.elapsed();
-            let mut counters = delta(fixture.live.snapshot().counts, before);
-            counters["read_diagnostics"] = value_delta(&profile(&db), &diagnostics);
-            let inline = counters["read_diagnostics"]["read_profile_live_inline"]
-                .as_u64()
-                .unwrap();
-            if arm == "R1" {
-                assert_eq!(inline, samples.len() as u64);
-            } else {
-                assert_eq!(inline, 0);
-            }
-            drop(parked);
-            let mut result = row(
-                format!("{arm}-native-1024-r{rep}"),
-                arm,
-                (1024, 1, rep),
-                &samples,
-                elapsed,
-                counters,
-            );
-            result.operation = "get".into();
-            result.warmup = 4096;
-            result.interference = before_case["interference"] == true;
-            result.before_case = before_case;
-            save_raw(output, &result.case, &samples);
-            rows.push(result);
-        }
-    }
-    // Batch reads always use the lane. Keep its warmed queue and file grant.
-    for &rep in repetitions
-        .iter()
-        .filter(|_| arms.iter().any(|arm| arm == "R3"))
-    {
-        let before_case = process_snapshot();
-        let before = fixture.live.snapshot().counts;
-        let diagnostics = profile(&db);
-        let mut samples = Vec::with_capacity(512);
-        let began = Instant::now();
-        for _ in 0..512 {
-            let start = Instant::now();
-            let actual = db.get_many(KeySpace(0), &batch_keys).unwrap();
-            samples.push(start.elapsed().as_nanos() as u64);
-            assert_eq!(actual.len(), 32);
-            assert!(
-                actual
-                    .iter()
-                    .all(|v| v.as_ref().is_ok_and(|v| v.as_ref() == Some(&value)))
-            );
-        }
-        let elapsed = began.elapsed();
-        let mut counters = delta(fixture.live.snapshot().counts, before);
-        counters["read_diagnostics"] = value_delta(&profile(&db), &diagnostics);
-        let mut result = row(
-            format!("R3-native-1024-b32-r{rep}"),
-            "R3",
-            (1024, 1, rep),
-            &samples,
-            elapsed,
-            counters,
-        );
-        result.operation = "get_many_32".into();
-        result.warmup = 4096;
-        result.interference = before_case["interference"] == true;
-        result.before_case = before_case;
-        save_raw(output, &result.case, &samples);
-        rows.push(result);
-    }
-    db.shutdown().unwrap();
-    rows
-}
-
 fn command(program: &str, args: &[&str]) -> String {
     let output = Process::new(program).args(args).output().unwrap();
     assert!(
@@ -1084,11 +773,7 @@ fn live_bench_closed_loop() {
         !cfg!(debug_assertions),
         "run this ignored measurement with --release"
     );
-    let arms = selection(
-        "P11_BENCH_ARMS",
-        "C,C-buf,R1,R2,R3",
-        &["C", "C-buf", "R1", "R2", "R3"],
-    );
+    let arms = selection("P11_BENCH_ARMS", "C,C-buf", &["C", "C-buf"]);
     let sizes = selection("P11_BENCH_VALUE_BYTES", "1024,65536", &["1024", "65536"]);
     let writers = selection("P11_BENCH_WRITERS", "1,16", &["1", "16"]);
     let repetitions: Vec<usize> = std::env::var("P11_BENCH_REPETITIONS")
@@ -1138,12 +823,6 @@ fn live_bench_closed_loop() {
                 }
             }
         }
-    }
-    if sizes.iter().any(|size| size == "1024")
-        && writers.iter().any(|writers| writers == "1")
-        && arms.iter().any(|arm| arm.starts_with('R'))
-    {
-        rows.extend(run_reads(&base, &output, &arms, &repetitions));
     }
     env["after"] = process_snapshot();
     env["interference"] = json!(

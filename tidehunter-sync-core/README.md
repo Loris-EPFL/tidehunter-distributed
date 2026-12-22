@@ -37,6 +37,10 @@ is Apache-2.0; it is enabled only by model tests.
   is now a re-export, so the protocol and its orderings are unchanged.
 - `src/floor/tests.rs` and `src/floor/model_tests.rs`: the original protocol
   coverage (without the feature) and the shuttle models.
+- `src/range_flag.rs`: `RangeFlag`, which lets a publication skip the
+  fresh-range barrier mutex while no range drop is pending. The engine's
+  `write_core/range.rs` raises it before a range draws its sequence.
+- `src/range_flag/model_tests.rs`: the shuttle models.
 
 ## Models
 
@@ -62,6 +66,10 @@ is Apache-2.0; it is enabled only by model tests.
   gate, the registration race the production protocol excludes;
   `floor_unguarded_waiter_count_is_detected` deadlocks under `check_dfs` as
   designed.
+- `RangeFlag`: no sequence above an unresolved range applies before it.
+  Injected bug: `Raise::AfterDraw` raises the flag after the range drew its
+  sequence; `a_flag_raised_after_the_draw_is_detected` fails under `check_dfs`
+  as designed.
 
 `slot_core_long_random_sweep` is `#[ignore]`d; run it before changing a claim,
 release or publish ordering. The floor models are exhaustive only over their

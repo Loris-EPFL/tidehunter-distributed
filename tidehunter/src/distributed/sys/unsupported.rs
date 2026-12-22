@@ -25,11 +25,6 @@ pub(crate) fn direct_io_flag() -> io::Result<libc::c_int> {
     Err(unsupported())
 }
 
-/// No CPU can be pinned.
-pub(crate) fn affinity_cpu_limit() -> usize {
-    0
-}
-
 pub(crate) fn eventfd() -> io::Result<OwnedFd> {
     Err(unsupported())
 }
@@ -46,10 +41,6 @@ pub(crate) fn signal_eventfd(_fd: RawFd) -> io::Result<()> {
 /// No kernel io_uring exists here, so no timed wait is supported.
 pub(crate) fn timed_wait_supported() -> bool {
     false
-}
-
-pub(crate) fn set_thread_affinity(_cpu: usize) -> io::Result<()> {
-    Err(unsupported())
 }
 
 /// Empty: never equal to a sysfs `major:minor` value.
