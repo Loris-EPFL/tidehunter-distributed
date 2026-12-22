@@ -1,4 +1,5 @@
 import copy
+import hashlib
 import json
 import tempfile
 import unittest
@@ -7,6 +8,14 @@ from pathlib import Path
 import yaml
 
 import matched_settings as settings
+
+
+_PACKAGE = tempfile.TemporaryDirectory()
+_BINARY = Path(_PACKAGE.name) / "paper-benchmark"
+_BINARY.write_bytes(b"rustc version 1.90.0 (1159e78c4 2025-09-14)")
+_BINARY.with_name(_BINARY.name + ".build.json").write_text(json.dumps({
+    "sha256": hashlib.sha256(_BINARY.read_bytes()).hexdigest(),
+    "cargo_profile": "bench-release", "lto": "fat"}))
 
 
 SHAPE = {
@@ -81,7 +90,7 @@ def distributed_document(profile, database=None, *, index=None, owners=None,
         "workload": workload if workload is not None else {
             "write_threads": 12, "write_size": 4096},
         "binary_sha256": "b" * 64,
-        "host_fingerprint": settings.host_fingerprint(),
+        "host_fingerprint": settings.host_fingerprint(binary=_BINARY),
     }
 
 
@@ -96,7 +105,7 @@ def native_evidence(profile, database=None, **edits):
         "binary_sha256": "a" * 64,
         "workload": edits.pop("workload", {"write_threads": 12, "write_size": 4096}),
         "environment": edits.pop("environment", {"TH_SETTING": "1"}),
-        "host_fingerprint": settings.host_fingerprint(),
+        "host_fingerprint": settings.host_fingerprint(binary=_BINARY),
     }
 
 
@@ -236,6 +245,21 @@ class MatchedSettingsTest(unittest.TestCase):
         self.assertTrue(result["environment_differences"])
         self.assertTrue(result["workload_differences"])
 
+    def test_arm_without_a_matching_build_receipt_is_refused(self):
+        native = native_evidence("paper_w1_w3")
+        distributed = distributed_evidence("paper_w1_w3")
+        with tempfile.TemporaryDirectory() as tmp:
+            binary = Path(tmp) / "sui-tool"
+            binary.write_bytes(b"_rjem_malloc")
+            binary.with_name("sui-tool.build.json").write_text(json.dumps(
+                {"sha256": "0" * 64, "cargo_profile": "release"}))
+            distributed["host_fingerprint"] = settings.host_fingerprint(binary=binary)
+        result = settings.compare_arm_evidence(native, distributed, "paper_w1_w3")
+        self.assertIn("distributed binary has no build receipt that matches it",
+                      result["errors"])
+        self.assertIn({"host_fingerprint.build_profile.allocator"},
+                      [{row["setting"]} for row in result["host_differences"]])
+
     def test_host_fingerprint_and_read_cache_are_checked(self):
         native = native_evidence("paper_w1_w3")
         document = distributed_document("paper_w1_w3")
@@ -280,14 +304,14 @@ class MatchedSettingsTest(unittest.TestCase):
         native_doc = settings.native_phase_document(
             native_dir, environment={"TH_SETTING": "1"},
             workload={"write_threads": 12, "write_size": 4096},
-            binary_sha256="a" * 64)
+            binary_sha256="a" * 64, binary=_BINARY)
         engine = Path(tempfile.mkdtemp()) / "engine.json"
         self.addCleanup(lambda: __import__("shutil").rmtree(engine.parent))
         engine.write_text(json.dumps(distributed_document("paper_w1_w3")))
         distributed_doc = settings.distributed_phase_document(
             engine, environment={"TH_SETTING": "1"},
             workload={"write_threads": 12, "write_size": 4096},
-            binary_sha256="b" * 64)
+            binary_sha256="b" * 64, binary=_BINARY)
         native_path = settings.write_phase_evidence(
             native_dir / "effective-settings.json", native_doc)
         distributed_path = settings.write_phase_evidence(

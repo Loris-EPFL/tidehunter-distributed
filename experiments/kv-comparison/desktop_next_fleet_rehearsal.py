@@ -197,6 +197,10 @@ def _restore_config(job, inputs, data_root):
                        (inputs.sui_tool_native, "sui-tool-native")):
         shutil.copy2(tool, package_root / "runtime/bin" / name)
         (package_root / "runtime/bin" / name).chmod(0o755)
+        # The settings check fails when a tool has no build receipt.
+        receipt = tool.with_name(tool.name + ".build.json")
+        if receipt.is_file():
+            shutil.copy2(receipt, package_root / "runtime/bin" / (name + ".build.json"))
     owners = 0 if job["selection"] == campaign.W2N else job["owners_per_database"]
     nodes = [{"instance_id": f"local-{index}",
               "address": f"127.0.0.{11 + index}",

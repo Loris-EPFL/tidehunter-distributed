@@ -88,7 +88,8 @@ def _write_json(path, value):
 
 
 def _collect_effective_settings(job, restore_root, directory, receipt,
-                                instance_type=None, memory_limit_mib=None):
+                                instance_type=None, memory_limit_mib=None,
+                                binary=None):
     """Copy each database's engine-written settings file into the case."""
     output = directory / "effective-settings"
     output.mkdir(exist_ok=True)
@@ -113,12 +114,14 @@ def _collect_effective_settings(job, restore_root, directory, receipt,
                 document = matched_settings.distributed_phase_document(
                     distributed_file, environment=environment, workload=workload,
                     binary_sha256=binary_sha256, database=namespace,
-                    instance_type=instance_type, memory_limit_mib=memory_limit_mib)
+                    instance_type=instance_type, memory_limit_mib=memory_limit_mib,
+                    binary=binary)
             else:
                 document = matched_settings.native_phase_document(
                     database_dir, environment=environment, workload=workload,
                     binary_sha256=binary_sha256, database=namespace,
-                    instance_type=instance_type, memory_limit_mib=memory_limit_mib)
+                    instance_type=instance_type, memory_limit_mib=memory_limit_mib,
+                    binary=binary)
             name = namespace.replace("/", "__") + ".json"
             matched_settings.write_phase_evidence(output / name, document)
             written.append(name)
@@ -2024,10 +2027,13 @@ def run_case(controller, job, api_module):
             shutil.copy2(workspace / "logs/sui-tool.log", directory / "sui-tool.log")
         try:
             fleet = config.get("fleet") or {}
+            tool = (Path(config["repository_root"]).parent / "runtime/bin"
+                    / ("sui-tool-native" if native_restore else "sui-tool"))
             _collect_effective_settings(
                 job, restore_root, directory, receipt,
                 fleet.get("instance_type"),
-                fleet.get("client_memory_mib", fleet.get("server_memory_mib")))
+                fleet.get("client_memory_mib", fleet.get("server_memory_mib")),
+                tool if tool.is_file() else None)
         except Exception as exc:
             receipt["effective_settings_error"] = type(exc).__name__ + ": " + str(exc)[:256]
         try:

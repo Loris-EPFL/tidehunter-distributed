@@ -14,8 +14,10 @@ listed separately and never reported as differences.
 from __future__ import annotations
 
 from dataclasses import dataclass
+import functools
 import hashlib
 import json
+import mmap
 import os
 from pathlib import Path
 import re
@@ -431,23 +433,60 @@ def _mount_fingerprint(directory):
     }
 
 
-def _build_profile():
-    try:
-        import cloud_package
-        codegen = dict(cloud_package.CODEGEN)
-    except (ImportError, AttributeError):
-        codegen = {}
-    return {
-        **codegen,
-        "opt_level": 3,
-        "codegen_units": 1,
-        "allocator": "system_glibc",
-        "jemalloc": False,
-    }
+# Codegen settings a build receipt states; `features` differ between the arms.
+BUILD_RECEIPT_KEYS = ("cargo_profile", "lto", "codegen_units", "panic",
+                      "target_cpu", "rustflags")
+_RUSTC_VERSION = re.compile(rb"rustc version ([0-9][0-9.a-z-]* \([0-9a-f]+ [0-9-]+\))")
+# Symbol prefixes of the allocators a Rust binary can link instead of glibc.
+_ALLOCATOR_SYMBOLS = ((b"_rjem_", "jemalloc"), (b"mi_malloc", "mimalloc"))
+
+
+def _binary_facts(path):
+    """Compiler and allocator recorded in the binary itself."""
+    with open(path, "rb") as stream, mmap.mmap(
+            stream.fileno(), 0, access=mmap.ACCESS_READ) as image:
+        rustc = _RUSTC_VERSION.search(image)
+        allocator = next((name for symbol, name in _ALLOCATOR_SYMBOLS
+                          if image.find(symbol) >= 0), "system_glibc")
+        return rustc.group(1).decode() if rustc else None, allocator
+
+
+def _build_receipt(path, digest):
+    """Codegen of one binary from its sidecar receipt or its sealed package."""
+    sidecar = path.with_name(path.name + ".build.json")
+    if sidecar.is_file():
+        receipt = json.loads(sidecar.read_text())
+        if receipt.get("sha256") == digest:
+            return {key: receipt[key] for key in BUILD_RECEIPT_KEYS if key in receipt}
+        return None
+    # A sealed package holds the binary at runtime/bin/<name>.
+    manifest = path.parents[2] / "manifest.json"
+    if manifest.is_file():
+        document = json.loads(manifest.read_text())
+        entry = document.get("files", {}).get("runtime/bin/" + path.name)
+        if entry and entry.get("sha256") == digest:
+            return dict(document.get("codegen") or {}) or None
+    return None
+
+
+@functools.lru_cache(maxsize=8)
+def _profile_of(path, digest):
+    rustc, allocator = _binary_facts(path)
+    receipt = _build_receipt(Path(path), digest)
+    return {**(receipt or {}), "rustc": rustc, "allocator": allocator,
+            "receipt": receipt is not None}
+
+
+def build_profile(binary):
+    """How the binary of one arm was built, read from it and its build receipt."""
+    if binary is None:
+        return {"receipt": False}
+    path = Path(binary).resolve()
+    return dict(_profile_of(str(path), binary_sha256(path)))
 
 
 def host_fingerprint(directory=None, environment=None, *, metrics_enabled=None,
-                     instance_type=None, memory_limit_mib=None):
+                     instance_type=None, memory_limit_mib=None, binary=None):
     """Host and build environment that must match between the two arms.
 
     Reads the running host, not the launcher document. The settings check
@@ -525,7 +564,7 @@ def host_fingerprint(directory=None, environment=None, *, metrics_enabled=None,
         "io_uring_disabled": _read_text("/proc/sys/kernel/io_uring_disabled"),
         "io_uring_group": _read_text("/proc/sys/kernel/io_uring_group"),
         "mount": _mount_fingerprint(directory),
-        "build_profile": _build_profile(),
+        "build_profile": build_profile(binary),
         "log_level": source.get("RUST_LOG") if isinstance(source, dict) else None,
         "metrics_enabled": metrics_enabled,
     }
@@ -845,7 +884,7 @@ def write_phase_evidence(path, document):
 
 def native_phase_document(database_dir, *, environment=None, workload=None,
                           binary_sha256=None, database=None, instance_type=None,
-                          memory_limit_mib=None):
+                          memory_limit_mib=None, binary=None):
     """The JSON evidence harness saves for a native engine open."""
     native = load_native_evidence(
         database_dir, binary_sha256=binary_sha256,
@@ -862,13 +901,15 @@ def native_phase_document(database_dir, *, environment=None, workload=None,
         "host_fingerprint": host_fingerprint(
             database_dir, environment=environment,
             metrics_enabled=native["config"].get("metrics_enabled"),
-            instance_type=instance_type, memory_limit_mib=memory_limit_mib),
+            instance_type=instance_type, memory_limit_mib=memory_limit_mib,
+            binary=binary),
     }
 
 
 def distributed_phase_document(source, *, environment=None, workload=None,
                                binary_sha256=None, database=None,
-                               instance_type=None, memory_limit_mib=None):
+                               instance_type=None, memory_limit_mib=None,
+                               binary=None):
     """The JSON evidence harness saves for a distributed engine open."""
     source = Path(source)
     document = json.loads(source.read_text())
@@ -885,7 +926,8 @@ def distributed_phase_document(source, *, environment=None, workload=None,
     document["host_fingerprint"] = host_fingerprint(
         source.parent, environment=environment,
         metrics_enabled=index.get("metrics_enabled"),
-        instance_type=instance_type, memory_limit_mib=memory_limit_mib)
+        instance_type=instance_type, memory_limit_mib=memory_limit_mib,
+        binary=binary)
     return document
 
 
@@ -971,6 +1013,10 @@ def compare_arm_evidence(native, distributed, profile):
         errors.append(
             "distributed cpu_dma_latency must be off: native has no PM QoS request; "
             "both arms must stay equal")
+    for arm, document in (("native", native), ("distributed", distributed)):
+        profile_of_binary = (document.get("host_fingerprint") or {}).get("build_profile")
+        if not (profile_of_binary or {}).get("receipt"):
+            errors.append(f"{arm} binary has no build receipt that matches it")
     differences = []
     profile_mismatches = []
 

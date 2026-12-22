@@ -16,6 +16,26 @@ if [ -n "$(git -C "$WT" status --porcelain)" ]; then echo "$WT is dirty" >&2; ex
 SUI_COMMIT=$(git -C "$WT" rev-parse HEAD)
 mkdir -p "$ART" "$LOGS"
 
+# The campaign settings check reads each tool's codegen from <tool>.build.json.
+receipt() {
+  local binary=$1 feat=$2
+  python3 - "$binary" "$feat" "$WT" <<'PY'
+import hashlib, json, pathlib, sys, tomllib
+binary, features, worktree = sys.argv[1:]
+root = pathlib.Path(worktree)
+release = tomllib.loads((root / "Cargo.toml").read_text())["profile"]["release"]
+config = tomllib.loads((root / ".cargo/config.toml").read_text())
+pathlib.Path(binary + ".build.json").write_text(json.dumps({
+    "schema_version": 1,
+    "sha256": hashlib.sha256(pathlib.Path(binary).read_bytes()).hexdigest(),
+    "cargo_profile": "release", "lto": release.get("lto", False),
+    "codegen_units": release.get("codegen-units", 16),
+    "panic": release.get("panic", "unwind"), "target_cpu": None,
+    "rustflags": config.get("build", {}).get("rustflags", []),
+    "features": features}, indent=1, sort_keys=True) + "\n")
+PY
+}
+
 build_host() {
   local kind=$1 feat=$2
   /home/hybr1d/th/run-slot.sh bash -c "
@@ -28,6 +48,7 @@ build_host() {
   "
   cp /home/hybr1d/th/target/sui-pr16-target/release/sui-tool "$ART/sui-tool-$SHORT-$kind-host"
   chmod 755 "$ART/sui-tool-$SHORT-$kind-host"
+  receipt "$ART/sui-tool-$SHORT-$kind-host" "$feat"
 }
 
 build_rocky() {
@@ -44,6 +65,7 @@ build_rocky() {
     bash -c "set -o pipefail; nice -n 19 cargo build --release --locked -p sui-tool --features $feat 2>&1 | tee '$LOGS/next-$SHORT-rocky-$kind-build.log'"
   cp /home/hybr1d/th/target/sui-pr16-rocky/release/sui-tool "$ART/sui-tool-$SHORT-$kind-rocky"
   chmod 755 "$ART/sui-tool-$SHORT-$kind-rocky"
+  receipt "$ART/sui-tool-$SHORT-$kind-rocky" "$feat"
 }
 
 build_host native typed-store/tidehunter

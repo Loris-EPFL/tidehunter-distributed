@@ -1466,7 +1466,8 @@ def _save_phase_settings_evidence(controller, job, argv, directory, is_dist,
         document = matched_settings.distributed_phase_document(
             source, environment=environment, workload=workload,
             binary_sha256=binary_sha256, database=job.get("case_id"),
-            instance_type=instance_type, memory_limit_mib=memory_limit_mib)
+            instance_type=instance_type, memory_limit_mib=memory_limit_mib,
+            binary=binary)
     else:
         database_dir = _argv_value(argv, "db-path") or _argv_value(argv, "reuse")
         if not database_dir:
@@ -1474,7 +1475,8 @@ def _save_phase_settings_evidence(controller, job, argv, directory, is_dist,
         document = matched_settings.native_phase_document(
             database_dir, environment=environment, workload=workload,
             binary_sha256=binary_sha256, database=job.get("case_id"),
-            instance_type=instance_type, memory_limit_mib=memory_limit_mib)
+            instance_type=instance_type, memory_limit_mib=memory_limit_mib,
+            binary=binary)
     return matched_settings.write_phase_evidence(
         Path(directory) / "effective-settings.json", document)
 
