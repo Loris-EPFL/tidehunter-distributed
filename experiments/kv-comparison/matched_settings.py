@@ -288,6 +288,9 @@ PROFILE_VALUES = {
     "paper_w1_w3": PAPER_W1_W3_VALUES,
     "sui_w2_w2n": SUI_W2_W2N_VALUES,
     "desktop_rehearsal": DESKTOP_REHEARSAL_VALUES,
+    # The desktop Sui restore runs the fork's release settings; only the
+    # fixture's epoch differs from the cloud windows.
+    "desktop_sui_rehearsal": SUI_W2_W2N_VALUES,
 }
 
 PROFILE_WORKLOAD = {
@@ -320,6 +323,10 @@ PROFILE_WORKLOAD = {
         "max_dirty_keys": 1024,
         "snapshot_written_bytes": 1 << 30,
     },
+}
+PROFILE_WORKLOAD["desktop_sui_rehearsal"] = {
+    name: value for name, value in PROFILE_WORKLOAD["sui_w2_w2n"].items()
+    if name != "epoch"
 }
 
 WINDOW_PROFILES = {
@@ -362,7 +369,7 @@ def profile_values(profile, database=None):
         values = dict(PROFILE_VALUES[profile])
     except KeyError as error:
         raise MatchedSettingsError(f"unknown settings profile {profile!r}") from error
-    if (profile == "sui_w2_w2n" and database is not None
+    if (values == SUI_W2_W2N_VALUES and database is not None
             and str(database).rsplit("/", 1)[-1].startswith("perpetual")):
         values["max_maps"] = 16
     return values

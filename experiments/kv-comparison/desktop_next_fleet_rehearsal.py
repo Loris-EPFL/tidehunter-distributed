@@ -1,16 +1,15 @@
 #!/usr/bin/env python3
-"""Desktop rehearsal of every next-fleet paper cell, both matched arms.
+"""Desktop rehearsal of all six next-fleet windows, both arms of every pair.
 
-The run exercises the cloud case path (`paper_campaign.run_case`) on the
-local one-owner TCP harness for the three value sizes (1 KiB, 4 KiB, 16 KiB)
-and both arms (distributed and native) with a small dataset. Every case
-starts its owners where applicable, fills, reopens, runs a plain read, a
-mixed row, a batch write and a post-write read, saves the index at phase end,
-stops, archives its evidence, exports its metrics, and is checked against the
-same case admission functions and postcheck rules as the cloud run. After all
-six cases the native and distributed phases are compared field by field with
-the matched-settings profile. A failed postcheck, settings mismatch, kernel
-defect, leak or cleanup failure makes the command return non-zero.
+One command runs, at small size on the desktop, the paper cells of W1-a, W1-b,
+W3-a and W3-b through the cloud case path (`paper_campaign.run_case`) and the
+Sui restore of W2 and W2N through the cloud controller (`Controller.run_case`).
+Every case passes the same admission functions and postcheck rules as the cloud
+run, its evidence is archived and its work is removed. Each distributed case is
+then compared field by field with its native twin with the matched-settings
+profile. A failed postcheck, settings difference, archive or cleanup failure,
+left-over process or new kernel defect makes the command return non-zero. A
+`--only` subset is never a complete rehearsal and also returns non-zero.
 
 Counts, geometry and documents only: the run is not a timing comparison.
 """
@@ -18,6 +17,8 @@ from __future__ import annotations
 
 import argparse
 import copy
+import datetime as dt
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -46,6 +47,8 @@ import read_allowance
 from observability import campaign_exporter
 
 REHEARSAL_PROFILE = "desktop_rehearsal"
+SUI_PROFILE = "desktop_sui_rehearsal"
+RESTORE_CASE_IDS = {campaign.W2: "REH-SUIR-r0", campaign.W2N: "REH-SUIRN-r0"}
 REHEARSAL_ENTRIES = 1200
 REHEARSAL_WRITE_THREADS = 4
 REHEARSAL_WORKLOADS = (
@@ -142,6 +145,129 @@ def _dump(path, value):
     path.write_text(json.dumps(value, indent=2, sort_keys=True) + "\n")
 
 
+def restore_job(selection, inputs):
+    """One Sui restore window on the desktop fixture, with the cloud job values."""
+    native = selection == campaign.W2N
+    job = copy.deepcopy(campaign.W2N_JOB if native else campaign.W2_JOB)
+    job.update({
+        "case_id": RESTORE_CASE_IDS[selection],
+        "selection": selection,
+        "epoch": inputs.epoch,
+        "network": inputs.network,
+        "chain_override": inputs.chain_override,
+        "databases": ["live/store/perpetual", "live/checkpoints",
+                      f"live/store/epoch_{inputs.epoch}",
+                      f"live/store/epoch_{inputs.epoch + 1}"],
+        "input_uri": str(inputs.fixture),
+        "input_manifest_sha256": base._sha256(inputs.fixture / "SHA256SUMS"),
+        "sui_tool_sha256": base._sha256(
+            inputs.sui_tool_native if native else inputs.sui_tool),
+        "metrics_port": 19187,
+    })
+    if not native:
+        job.update({"schema_dir": str(inputs.schema), "transport": "tcp",
+                    "live_transport": "tcp"})
+    return job
+
+
+class _LocalRestoreMode:
+    """Guest actions run in this process instead of on owner hosts."""
+
+    def __init__(self, config, clients):
+        self.config = config
+        self.clients = clients
+
+    def validate_config(self, config):
+        return config
+
+    def guard(self):
+        return {"scope": "local Sui restore rehearsal"}
+
+    def request(self, index, request, *, case, timeout, export):
+        del case, timeout, export
+        return cloud_controller.guest_operation(
+            self.config, dict(request, index=index), self.clients)
+
+
+def _restore_config(job, inputs, data_root):
+    package_root = data_root / "package"
+    (package_root / "source").mkdir(parents=True)
+    (package_root / "runtime/bin").mkdir(parents=True)
+    for tool, name in ((inputs.sui_tool, "sui-tool"),
+                       (inputs.sui_tool_native, "sui-tool-native")):
+        shutil.copy2(tool, package_root / "runtime/bin" / name)
+        (package_root / "runtime/bin" / name).chmod(0o755)
+    owners = 0 if job["selection"] == campaign.W2N else job["owners_per_database"]
+    nodes = [{"instance_id": f"local-{index}",
+              "address": f"127.0.0.{11 + index}",
+              "rdma_address": f"127.0.0.{11 + index}"} for index in range(owners)]
+    owner_binary = Path(base.OWNER_BINARY)
+    return {
+        "fleet": {"data_root": str(data_root), "nodes": nodes,
+                  "coordinator": {"instance_id": "local-client",
+                                  "address": "127.0.0.10"},
+                  "instance_type": "desktop-rehearsal",
+                  "client_memory_mib": REHEARSAL_MEMORY_MIB,
+                  "server_memory_mib": REHEARSAL_MEMORY_MIB},
+        "prefix": job["case_id"],
+        "binary": str(owner_binary),
+        "binary_sha256": base._sha256(owner_binary),
+        "binary_blake2b512": hashlib.blake2b(owner_binary.read_bytes()).hexdigest(),
+        "source_revision": "0" * 40,
+        "source_sha256": "0" * 64,
+        "repository_root": str(package_root / "source"),
+        "fdb_library_dir": str(package_root / "runtime/lib"),
+        "deadline_utc": (dt.datetime.now(dt.timezone.utc)
+                         + dt.timedelta(hours=2)).isoformat(),
+        "spec": {"selection": job["selection"], "hard_deadline_seconds": 7200,
+                 "export_reserve_seconds": 300},
+    }
+
+
+def _restore_case_dir(data_root, job):
+    """Where the cloud controller writes the evidence of one restore case."""
+    return data_root / "results" / "cases" / job["case_id"]
+
+
+def _postcheck_restore(job, receipt):
+    case = job["case_id"]
+    if receipt.get("status") != "completed":
+        raise RuntimeError(f"{case}: receipt status {receipt.get('status')!r}")
+    if receipt.get("error") is not None:
+        raise RuntimeError(f"{case}: receipt error {receipt['error']!r}")
+    logs = receipt.get("kernel_logs") or {}
+    if "new_bad" not in logs or any(logs["new_bad"].values()):
+        raise RuntimeError(f"{case}: kernel log check {logs}")
+    teardown = receipt.get("teardown")
+    if job["selection"] != campaign.W2N and teardown is None:
+        raise RuntimeError(f"{case}: owner teardown evidence missing")
+    if teardown is not None and not teardown.get("complete"):
+        raise RuntimeError(f"{case}: owner teardown failed {teardown}")
+    settings = receipt.get("effective_settings") or {}
+    if (receipt.get("effective_settings_error") or settings.get("errors")
+            or settings.get("missing")
+            or len(settings.get("databases", ())) != len(job["databases"])):
+        raise RuntimeError(
+            f"{case}: settings evidence incomplete "
+            f"{receipt.get('effective_settings_error') or settings}")
+    return [f"effective-settings/{name}" for name in sorted(settings["databases"])]
+
+
+def _run_restore_case(job, inputs, data_root):
+    """Run one restore through the cloud controller and apply its postchecks."""
+    data_root.mkdir(parents=True)
+    config = _restore_config(job, inputs, data_root)
+    clients = {}
+    controller = cloud_controller.Controller(
+        config, clients, local_mode=_LocalRestoreMode(config, clients))
+    controller.root.mkdir(parents=True, exist_ok=True)
+    receipt = controller.run_case(copy.deepcopy(job))
+    paths = _postcheck_restore(job, receipt)
+    loaded = _verify_phase_settings(
+        job, _restore_case_dir(data_root, job), paths)
+    return {"effective_settings": loaded}
+
+
 def _row_context(job):
     return {"machine_type": "z4m-highmem-16",
             "owner_hosts": 1 if job.get("owner_count") else 0}
@@ -178,6 +304,8 @@ def _postcheck_result(job, receipt, result):
                 f"{phase['effective_settings_error']}")
         if phase.get("effective_settings") != "effective-settings.json":
             raise RuntimeError(f"{job['case_id']}/{name}: settings evidence missing")
+    # Only the measured rows bracket the live counters; fill and reopen do not.
+    for name, phase in zip(expected, phases):
         if job["backend"] != "native":
             if not isinstance(phase.get("read_counters"), dict):
                 raise RuntimeError(f"{job['case_id']}/{name}: read bracket missing")
@@ -201,7 +329,7 @@ def _phase_evidence_paths(job, case_dir, result):
     return paths
 
 
-def _verify_phase_settings(job, case_dir, result, evidence_paths):
+def _verify_phase_settings(job, case_dir, evidence_paths):
     """Load each phase's engine-written effective settings."""
     loaded = []
     for relative in evidence_paths:
@@ -263,7 +391,7 @@ def _archive_case(case_dir, destination):
     shutil.copytree(case_dir, destination, ignore=ignore)
 
 
-def _run_case(controller, job, case_dir, parameters_path):
+def _run_paper_case(controller, job, case_dir, parameters_path):
     os.environ["TH_LOCAL_UNREVIEWED_CELLS"] = "1"
     controller.root = Path(controller.work_root)
     controller.config = {
@@ -298,7 +426,7 @@ def _run_case(controller, job, case_dir, parameters_path):
             raise RuntimeError(f"{job['case_id']}: paper result digest differs")
         rows = _postcheck_result(job, receipt, result)
         evidence_paths = _phase_evidence_paths(job, case_dir, result)
-        loaded = _verify_phase_settings(job, case_dir, result, evidence_paths)
+        loaded = _verify_phase_settings(job, case_dir, evidence_paths)
         after, _ = base._read_ahead_for(controller.data_path)
         if after != before:
             raise RuntimeError(f"{job['case_id']}: read_ahead_kb changed")
@@ -309,20 +437,10 @@ def _run_case(controller, job, case_dir, parameters_path):
             "workloads": [workload["name"] for workload in job["paper"]["workloads"]],
             "rows": rows, "read_ahead_kb": before,
         })
-        return {
-            "case_id": job["case_id"], "selection": job["selection"],
-            "backend": job["backend"], "value_size": job["value_size"],
-            "status": "completed",
-            "workloads": [workload["name"] for workload in job["paper"]["workloads"]],
-            "effective_settings": loaded,
-            "read_ahead_kb": before,
-            "metrics": "metrics.prom",
-        }
+        return {"effective_settings": loaded, "read_ahead_kb": before,
+                "metrics": "metrics.prom"}
     finally:
-        try:
-            controller.stop_tide()
-        except BaseException:
-            pass
+        controller.stop_tide()
 
 
 def _ancestor_pids():
@@ -359,7 +477,7 @@ def leak_check(work):
             leaked.append(int(entry.name))
     if leaked:
         raise RuntimeError(f"processes still reference rehearsal work: {leaked}")
-    for path in (work / "dist-data", work / "cases"):
+    for path in (work / "dist-data", work / "cases", work / "restore"):
         if path.exists():
             remaining = list(path.iterdir())
             if remaining:
@@ -373,128 +491,156 @@ def _kernel_bad(summary):
             + sum(summary["journal_bad"].values()))
 
 
-def _compare_all_settings(evidence):
-    native, distributed = {}, {}
-    for record in evidence:
-        if record["backend"] == "native":
-            native[record["value_size"]] = record
-        else:
-            distributed[record["value_size"]] = record
+def _compare_all_settings(records):
+    """Compare every native case with its distributed twin, file by file."""
+    pairs = {}
+    for record in records:
+        key = (record["kind"], record.get("value_size") or 0)
+        arm = "native" if record["backend"] == "native" else "distributed"
+        pairs.setdefault(key, {})[arm] = record
     comparisons = []
-    if set(native) != set(distributed):
-        raise matched_settings.MatchedSettingsError(
-            f"rehearsal arm coverage differs: native={sorted(native)} "
-            f"distributed={sorted(distributed)}")
-    for size in sorted(native):
-        n_dir = Path(native[size]["archive"])
-        d_dir = Path(distributed[size]["archive"])
-        n_paths = [item["path"] for item in native[size]["effective_settings"]]
-        d_paths = [item["path"] for item in distributed[size]["effective_settings"]]
+    for (kind, size), pair in sorted(pairs.items()):
+        if set(pair) != {"native", "distributed"}:
+            raise matched_settings.MatchedSettingsError(
+                f"rehearsal pair {kind} {size} has only {sorted(pair)}")
+        native, distributed = pair["native"], pair["distributed"]
+        n_paths = [item["path"] for item in native["effective_settings"]]
+        d_paths = [item["path"] for item in distributed["effective_settings"]]
         if n_paths != d_paths:
             raise matched_settings.MatchedSettingsError(
-                f"rehearsal phase paths differ at {size} B: {n_paths} != {d_paths}")
+                f"rehearsal evidence paths differ for {kind} {size}: "
+                f"{n_paths} != {d_paths}")
+        profile = REHEARSAL_PROFILE if kind == "paper" else SUI_PROFILE
         for relative in n_paths:
             result = matched_settings.compare_phase_files(
-                n_dir / relative, d_dir / relative, REHEARSAL_PROFILE)
+                Path(native["archive"]) / relative,
+                Path(distributed["archive"]) / relative, profile)
             comparisons.append({
-                "value_size": size, "phase": relative,
-                "matched": result["matched"],
-                "profile": result["profile"],
+                "kind": kind, "value_size": size, "evidence": relative,
+                "matched": result["matched"], "profile": result["profile"],
             })
     return comparisons
 
 
-def main(argv=None):
-    parser = argparse.ArgumentParser()
+def _error(errors, case_id, error):
+    errors.append({"case_id": case_id, "error": f"{type(error).__name__}: {error}"})
+
+
+def _rehearse(controller, job, inputs, work, evidence, parameters, errors):
+    """Run, archive and remove one case; every failure is added to `errors`."""
+    restore = job["selection"] in RESTORE_CASE_IDS
+    scratch = work / ("restore" if restore else "cases") / job["case_id"]
+    case_dir = _restore_case_dir(scratch, job) if restore else scratch
+    archive = evidence / "cases" / job["case_id"]
+    record = {
+        "case_id": job["case_id"], "selection": job["selection"],
+        "kind": "sui_restore" if restore else "paper",
+        "backend": job["backend"], "value_size": job.get("value_size"),
+        "archive": str(archive), "status": "failed",
+    }
+    try:
+        if restore:
+            record.update(_run_restore_case(job, inputs, scratch))
+        else:
+            record.update(_run_paper_case(controller, job, case_dir, parameters))
+        record["status"] = "completed"
+    except BaseException as exc:
+        _error(errors, job["case_id"], exc)
+        record["error"] = errors[-1]["error"]
+        record["traceback"] = traceback.format_exc()[-4096:]
+        try:
+            controller.stop_tide()
+        except BaseException as stop:
+            _error(errors, job["case_id"], stop)
+    try:
+        if case_dir.exists():
+            _archive_case(case_dir, archive)
+        else:
+            raise RuntimeError("case left no evidence directory")
+        for log in scratch.glob("sui-restore/*/deploy/**/owner.log"):
+            logs = archive / "owner-logs"
+            logs.mkdir(exist_ok=True)
+            shutil.copy2(log, logs / ("-".join(log.parts[-3:-1]) + ".log"))
+    except BaseException as exc:
+        _error(errors, job["case_id"], exc)
+    try:
+        if scratch.exists():
+            shutil.rmtree(scratch)
+    except BaseException as exc:
+        _error(errors, job["case_id"], exc)
+    return record
+
+
+def _parse_arguments(argv):
+    parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--evidence", type=Path, required=True)
     parser.add_argument("--work", type=Path, required=True)
     parser.add_argument("--only", default=None,
-                        help="debug subset: case_id substring (settings check skipped)")
-    args = parser.parse_args(argv)
+                        help="debug subset by case_id substring; never passes")
+    parser.add_argument("--fixture", type=Path, help="Sui restore input with SHA256SUMS")
+    parser.add_argument("--schema", type=Path, help="Sui adapter schema directory")
+    parser.add_argument("--sui-tool", type=Path, help="sharded-wal sui-tool (W2)")
+    parser.add_argument("--sui-tool-native", type=Path, help="native sui-tool (W2N)")
+    parser.add_argument("--epoch", type=int, help="epoch of the restore fixture")
+    parser.add_argument("--network", default="testnet")
+    parser.add_argument("--chain-override", default="testnet")
+    return parser.parse_args(argv)
+
+
+def main(argv=None):
+    args = _parse_arguments(argv)
     evidence = args.evidence.resolve()
     work = args.work.resolve()
     if evidence.exists():
         raise SystemExit(f"evidence directory exists: {evidence}")
     if work.exists():
         raise SystemExit(f"work directory exists: {work}")
+    jobs = rehearsal_jobs()
+    restores = [selection for selection, case_id in RESTORE_CASE_IDS.items()
+                if args.only is None or args.only in case_id]
+    if args.only is not None:
+        jobs = [job for job in jobs if args.only in job["case_id"]]
+    if restores:
+        missing = [name for name in ("fixture", "schema", "sui_tool", "sui_tool_native", "epoch")
+                   if getattr(args, name) is None]
+        if missing:
+            raise SystemExit("the Sui restore cases need: "
+                             + ", ".join("--" + name.replace("_", "-") for name in missing))
+        for name in ("fixture", "schema", "sui_tool", "sui_tool_native"):
+            setattr(args, name, getattr(args, name).resolve(strict=True))
+        jobs = jobs + [restore_job(selection, args) for selection in restores]
+    if not jobs:
+        raise SystemExit("--only selected no rehearsal case")
     evidence.mkdir(parents=True)
     work.mkdir(parents=True)
     before_kernel, before_dmesg, before_journal = base.kernel_summary()
     (evidence / "dmesg-before.txt").write_text(before_dmesg)
     (evidence / "journal-before.txt").write_text(before_journal)
-    parameters = write_parameters(work / PARAMETERS_NAME)
-    jobs = rehearsal_jobs()
-    if args.only is not None:
-        jobs = [job for job in jobs if args.only in job["case_id"]]
-        if not jobs:
-            raise SystemExit("--only selected no rehearsal case")
+    parameters = write_parameters(evidence / PARAMETERS_NAME)
     controller = base.LocalHarnessController(work, base.OWNER_BINARY)
     records, errors = [], []
-    complete = False
     settings = None
     leak = None
-    cleanup_error = None
+    finished = False
     started = time.monotonic()
     try:
         for job in jobs:
-            case_dir = work / "cases" / job["case_id"]
-            archive = evidence / "cases" / job["case_id"]
-            record = {
-                "case_id": job["case_id"], "selection": job["selection"],
-                "backend": job["backend"], "value_size": job["value_size"],
-                "archive": str(archive),
-            }
-            try:
-                result = _run_case(controller, job, case_dir, parameters)
-                record.update(result)
-                record["status"] = "completed"
-            except BaseException as exc:
-                record.update({
-                    "status": "failed",
-                    "error": f"{type(exc).__name__}: {exc}",
-                    "traceback": traceback.format_exc()[-4096:],
-                })
-                errors.append({"case_id": job["case_id"],
-                               "error": record["error"]})
-                try:
-                    controller.stop_tide()
-                except BaseException:
-                    pass
-            if case_dir.exists() and not archive.exists():
-                try:
-                    _archive_case(case_dir, archive)
-                    record["archive"] = str(archive)
-                except BaseException as exc:
-                    record["archive_error"] = f"{type(exc).__name__}: {exc}"
-            if record["status"] == "completed":
-                records.append(record)
-            else:
-                records.append(record)
-            # Remove each finished case tree; evidence lives in the archive.
-            try:
-                if case_dir.exists():
-                    shutil.rmtree(case_dir)
-            except BaseException as exc:
-                errors.append({"case_id": job["case_id"],
-                               "error": f"cleanup: {type(exc).__name__}: {exc}"})
-            if record["status"] != "completed":
+            records.append(_rehearse(controller, job, args, work, evidence,
+                                     parameters, errors))
+            if errors:
                 break
-        if not errors:
-            if args.only is not None:
-                settings = {"skipped": "debug --only subset"}
-            else:
-                try:
-                    settings = _compare_all_settings(records)
-                    errors.extend(
-                        {"case_id": "settings", "error": f"settings mismatch at {row}"}
-                        for row in settings if not row["matched"])
-                except BaseException as exc:
-                    errors.append({"case_id": "settings",
-                                   "error": f"{type(exc).__name__}: {exc}"})
+        if not errors and args.only is None:
+            try:
+                settings = _compare_all_settings(records)
+                errors.extend(
+                    {"case_id": "settings", "error": f"settings mismatch at {row}"}
+                    for row in settings if not row["matched"])
+            except BaseException as exc:
+                _error(errors, "settings", exc)
         try:
             leak = leak_check(work)
         except BaseException as exc:
-            errors.append({"case_id": "leak", "error": f"{type(exc).__name__}: {exc}"})
+            _error(errors, "leak", exc)
         after_kernel, after_dmesg, after_journal = base.kernel_summary()
         (evidence / "dmesg-after.txt").write_text(after_dmesg)
         (evidence / "journal-after.txt").write_text(after_journal)
@@ -504,39 +650,29 @@ def main(argv=None):
                     errors.append({"case_id": "kernel",
                                    "error": f"new {name} {pattern}: "
                                             f"{before_kernel[name].get(pattern, 0)} -> {count}"})
-        complete = not errors
+        finished = True
     finally:
         try:
             controller.stop_tide()
         except BaseException as exc:
-            cleanup_error = f"{type(exc).__name__}: {exc}"
+            _error(errors, "cleanup", exc)
         try:
-            if work.exists():
-                shutil.rmtree(work)
+            shutil.rmtree(work)
         except BaseException as exc:
-            cleanup_error = (cleanup_error + "; " if cleanup_error else "") + (
-                f"work removal: {type(exc).__name__}: {exc}")
-        if cleanup_error:
-            errors.append({"case_id": "cleanup", "error": cleanup_error})
-            complete = False
+            _error(errors, "cleanup", exc)
+        complete = finished and not errors and args.only is None
         _dump(evidence / "rehearsal.json", {
-            "schema_version": 1, "complete": complete,
+            "schema_version": 1, "complete": complete, "only": args.only,
             "case_count": len(records), "cases": records,
             "settings_check": settings, "errors": errors,
-            "leak_check": leak, "cleanup_error": cleanup_error,
-            "work_directory": str(work), "removed_work": not work.exists(),
+            "leak_check": leak, "removed_work": not work.exists(),
             "duration_seconds": round(time.monotonic() - started, 3),
             "package": str(base.PACKAGE),
             "paper_binary_sha256": base._sha256(base.PAPER_BINARY),
             "owner_binary_sha256": base._sha256(base.OWNER_BINARY),
-            "parameters": str(evidence / "rehearsal-parameters.yaml"),
         })
-        try:
-            shutil.copy2(parameters, evidence / "rehearsal-parameters.yaml")
-        except OSError:
-            pass
-        print(json.dumps({"complete": complete, "cases": len(records),
-                          "errors": errors}, sort_keys=True))
+    print(json.dumps({"complete": complete, "cases": len(records),
+                      "errors": errors}, sort_keys=True))
     return 0 if complete else 1
 
 
