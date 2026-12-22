@@ -1505,8 +1505,8 @@ fn a_pass_completes_after_a_drop_captured_by_its_store() {
 /// The run ends deferred after a fixed number of stores, adopts no start, and
 /// after a reopen every drop holds and the write after the last drop is there.
 ///
-/// Negative control (mutation run): remove the bound on the stores and the
-/// drop count passes the limit of this test.
+/// Without the bound on the stores, the drop count passes the limit of this
+/// test.
 #[test]
 fn a_run_that_captures_a_new_drop_in_every_store_ends_deferred() {
     let fixture = eager_two_owner_fixture();
