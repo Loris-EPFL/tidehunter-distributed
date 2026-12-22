@@ -724,9 +724,30 @@ fn settle(db: &RemoteDatabase) {
     db.core.wait_settled().unwrap();
 }
 
+/// Waits until the publication tail of `batches` batches is complete, counted
+/// from the open of `core`. The publisher wakes the caller and releases the
+/// batch's charge before it removes the dependency keys, records the retry
+/// receipt, retires the operation id and warms the read cache, so `drain`,
+/// `wait_settled` and `wait_unpublished` do not cover those steps. The warm is
+/// the last step and counts itself.
+pub(super) fn wait_publication_tails(core: &write_core::core::WriteCore, batches: u64) {
+    let deadline = Instant::now() + PROGRESS_CAP;
+    loop {
+        let finished = core.test_hooks.lock().warmed_batches;
+        if finished >= batches {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "publication tail finished for {finished} of {batches} batches"
+        );
+        thread::yield_now();
+    }
+}
+
 /// Wait until exactly `batches` admitted generations still hold their
-/// partition charge. Finalization (outcome, key cleanup) precedes that
-/// release, so every other generation has finished its publication pass.
+/// partition charge. The other generations have their outcome, but their
+/// publication tail can still run (see `wait_publication_tails`).
 fn wait_unpublished(db: &RemoteDatabase, batches: usize) {
     assert!(
         db.core
