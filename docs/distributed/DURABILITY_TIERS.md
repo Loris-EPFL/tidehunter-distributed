@@ -200,7 +200,19 @@ owner, so it drops a recovered frame above such a batch, confirmed or not.
 | Connection break with a new owner incarnation, a lapsed coordinator lease or an owner that is not recovery-clean | The database fails and must be reopened |
 | `EIO`, `EBADF` or `ENOSPC` while the controller is verified gone | Treated as a connection break (`tcp/live_client.rs:1683-1699`) |
 | fsync error | Sticky. The frontier fails, its waiters get `FrontierError::Failed` and later completions are refused. There is no retry |
-| Loss of an owner disk | An owner holds the only copy of its WAL. There is no replica |
+| Loss of an owner disk | An owner holds the only copy of its WAL. See the runbook below |
+
+## Permanent loss of one owner disk
+
+Each batch goes to one owner, chosen by a hash of its operation id
+(`storage.rs:124-132`, `remote_db/write_core/write.rs:459`). Data is placed
+over the owners without replication: owners hold no copies of each other.
+
+1. Stop the database.
+2. Restore the validator from a Sui snapshot.
+3. Reopen the database.
+
+Never rebuild only the lost owner.
 
 ## Counters (`Frontier::stats`)
 
