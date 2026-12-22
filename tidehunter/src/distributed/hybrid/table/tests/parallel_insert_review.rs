@@ -93,7 +93,7 @@ fn anchor_setup(name: &str, shape: Arc<KeyShape>) -> AnchorSetup {
     let (entered, resume) = table.pause_after_member(0);
     let lower = {
         let table = table.clone();
-        let keys = lower_keys.clone();
+        let keys = lower_keys;
         std::thread::spawn(move || {
             let value = Bytes::from_static(b"v");
             let mutations: Vec<PublishedMutation<'_>> = keys
@@ -150,8 +150,8 @@ fn anchor_setup(name: &str, shape: Arc<KeyShape>) -> AnchorSetup {
         resume,
         park_guard,
         cell,
-        lower_keys,
-        upper_keys,
+        lower_keys: lower_keys.to_vec(),
+        upper_keys: upper_keys.to_vec(),
         upper_position,
     }
 }
@@ -315,7 +315,7 @@ fn anchor_bound_holds_through_the_flusher_callback() {
     let (entered, resume) = table.pause_after_member(0);
     let lower = {
         let table = table.clone();
-        let keys = lower_keys.clone();
+        let keys = lower_keys;
         std::thread::spawn(move || {
             let value = Bytes::from_static(b"v");
             let mutations: Vec<PublishedMutation<'_>> = keys
@@ -459,7 +459,7 @@ fn snapshot_clean_cell_advance_replays_a_staged_batch() {
     let (entered, resume) = table.pause_after_member(0);
     let lower = {
         let table = table.clone();
-        let keys = lower_keys.clone();
+        let keys = lower_keys;
         std::thread::spawn(move || {
             let value = Bytes::from_static(b"staged");
             let mutations: Vec<PublishedMutation<'_>> = keys
