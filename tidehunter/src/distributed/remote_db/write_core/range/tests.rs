@@ -58,7 +58,12 @@ fn a_barrier_defers_only_above_itself_and_releases_in_order() {
 #[test]
 fn the_flag_follows_the_installed_range() {
     let gate = RangeGate::new(4);
-    drop(gate.allocate());
+    let allocation = gate.allocate();
+    assert!(
+        gate.pending.raised(),
+        "raised before the caller draws the range's sequence"
+    );
+    drop(allocation);
     assert!(!gate.pending.raised(), "no range was installed");
     gate.allocate().install(3);
     drop(gate.allocate());
