@@ -1,4 +1,5 @@
 use super::super::Client;
+use super::HeldWrite;
 use super::leased_tests::Fixture;
 use crate::distributed::tcp;
 use crate::distributed::test_bounds::PROGRESS_CAP;
@@ -38,7 +39,7 @@ fn leased_tail_skips_pre_arm_frames_and_collects_completed_ring_slots() {
     client.leased_test_set_window(4);
     let timeline = WriteTimeline::default();
     timeline.arm(1, 1).unwrap();
-    client.leased_test_hold_completions(&[1]);
+    let _hold = client.leased_test_hold(HeldWrite::Frame(0));
     submit_one(&mut client, &fixture, &timeline, 0);
     client.leased_tail_arm(1);
     client.leased_test_release_held();
@@ -52,7 +53,7 @@ fn leased_tail_skips_pre_arm_frames_and_collects_completed_ring_slots() {
     assert_eq!(pre_arm.sum_ns, 0);
 
     client.leased_tail_arm(1);
-    client.leased_test_hold_completions(&[2]);
+    let _hold = client.leased_test_hold(HeldWrite::Frame(0));
     submit_one(&mut client, &fixture, &timeline, 1);
     submit_one(&mut client, &fixture, &timeline, 2);
     progress_until(&mut client, &mut released, &timeline, |client| {
@@ -85,7 +86,7 @@ fn leased_tail_records_each_popped_frame_and_skips_a_tail_marker() {
     let timeline = WriteTimeline::default();
     timeline.arm(1, 1).unwrap();
     client.leased_tail_arm(1);
-    client.leased_test_hold_completions(&[1]);
+    let _hold = client.leased_test_hold(HeldWrite::Frame(0));
     submit_one(&mut client, &fixture, &timeline, 0);
     submit_one(&mut client, &fixture, &timeline, 1);
     let mut released = Vec::new();
@@ -127,7 +128,7 @@ fn leased_tail_side_tables_are_per_client_for_colliding_frame_ids() {
     let timeline = WriteTimeline::default();
     timeline.arm(1, 1).unwrap();
     first.leased_tail_arm(1);
-    first.leased_test_hold_completions(&[1]);
+    let _hold = first.leased_test_hold(HeldWrite::Frame(0));
     submit_one(&mut first, &first_fixture, &timeline, 0);
     submit_one(&mut first, &first_fixture, &timeline, 1);
     let mut first_released = Vec::new();

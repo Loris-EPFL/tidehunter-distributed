@@ -2,7 +2,8 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! Explicit Sui adapter. Committed reads do not borrow the write-progress owner.
-//! Ordinary remote writes overlap; only maintenance requires write quiescence.
+//! Remote writes share no write gate word and no flush stops them; only a
+//! diagnostic write-profile arm or disarm requires write quiescence.
 //!
 //! Remote pruning runs native `WalBased` relocation semantics asynchronously
 //! on one background worker per database (`relocation`): it calls the filters
@@ -26,7 +27,7 @@ use parking_lot::RwLock;
 use std::collections::HashMap;
 use std::path::Path;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
 use std::time::Instant;
 
 mod coordinator_evidence;
@@ -139,6 +140,47 @@ impl Drop for StageTimer<'_> {
         self.stage.record(ns, self.failed);
     }
 }
+/// Shards of the [`ArmGate`]; more committing threads than this share shards.
+const ARM_GATE_SHARDS: usize = 16;
+
+/// Which diagnostic write sample is armed; the commit stage timers record only
+/// while one is.
+const WRITE_PROFILE_ARMED: u8 = 1;
+const WRITE_TIMELINE_ARMED: u8 = 2;
+
+static NEXT_ARM_SHARD: AtomicUsize = AtomicUsize::new(0);
+
+thread_local! {
+    static ARM_SHARD: usize = NEXT_ARM_SHARD.fetch_add(1, Ordering::Relaxed) % ARM_GATE_SHARDS;
+}
+
+/// One shard on its own cache line, so commits on different shards share none.
+#[repr(align(64))]
+#[derive(Default)]
+struct ArmShard(RwLock<()>);
+
+/// Keeps a diagnostic write-profile arm or disarm from seeing a remote commit
+/// half recorded. A commit holds its thread's shard, shared; an arm holds every
+/// shard. A flush takes nothing: it waits for every version allocated before
+/// it began, as native, and lets later commits run.
+#[derive(Default)]
+struct ArmGate([ArmShard; ARM_GATE_SHARDS]);
+impl ArmGate {
+    fn thread_shard(&self) -> &RwLock<()> {
+        &self.0[ARM_SHARD.with(|shard| *shard)].0
+    }
+    /// Every shard, taken in index order so two arms never deadlock.
+    fn arm(&self) -> [parking_lot::RwLockWriteGuard<'_, ()>; ARM_GATE_SHARDS] {
+        std::array::from_fn(|shard| self.0[shard].0.write())
+    }
+    fn arm_until(&self, deadline: Instant) -> Option<Vec<parking_lot::RwLockWriteGuard<'_, ()>>> {
+        self.0
+            .iter()
+            .map(|shard| shard.0.try_write_until(deadline))
+            .collect()
+    }
+}
+
 macro_rules! visit_stages {
     ($set:ident, $owner:expr, $($field:ident),+ $(,)?) => {
         $(
@@ -512,7 +554,10 @@ pub struct Db {
     /// Engine `db_op` and `write_batch_times` handles of the remote backend;
     /// `None` on native, whose `Db` records them itself.
     engine_ops: Option<EngineOpMetrics>,
+    /// The native backend's durability gate; remote commits use `commits`.
     writes: RwLock<()>,
+    commits: ArmGate,
+    write_armed: AtomicU8,
     write_gate_wait: Stage,
     durable_native: AtomicBool,
     native_write_profile: NativeWriteProfile,
@@ -952,6 +997,8 @@ impl Db {
             capture_id,
             engine_ops,
             writes: RwLock::new(()),
+            commits: ArmGate::default(),
+            write_armed: AtomicU8::new(0),
             write_gate_wait: Stage::default(),
             durable_native: AtomicBool::new(false),
             native_write_profile: NativeWriteProfile::default(),
@@ -961,18 +1008,48 @@ impl Db {
             scan_records: Arc::new(AtomicU64::new(0)),
         })
     }
-    /// The exclusive gate of a flush or eviction. Charged to one lock class,
-    /// so its wait is comparable with the shared commit acquisitions that it
-    /// excludes.
+    /// The native backend's exclusive gate. Charged to one lock class, so its
+    /// wait is comparable with the shared commit acquisitions.
     fn write_gate(&self) -> crate::lock_metrics::RwWriteProbe<'_, ()> {
         self.write_gate_wait
             .measure(|| lock_metrics::rwlock_write(LockClass::SuiWriteGate, &self.writes))
     }
-    fn shared_write_gate(&self) -> crate::lock_metrics::RwReadProbe<'_, ()> {
-        // Hold through acknowledgement so maintenance cannot scan a cut while
-        // an earlier writer is still unpublished. Independent writers overlap.
-        self.write_gate_wait
-            .measure(|| lock_metrics::rwlock_read(LockClass::SuiWriteGate, &self.writes))
+    /// A remote commit holds its shard through acknowledgement, so an arm or
+    /// disarm never resets counters under it. Independent writers overlap.
+    fn commit_gate(&self) -> crate::lock_metrics::RwReadProbe<'_, ()> {
+        let take =
+            || lock_metrics::rwlock_read(LockClass::SuiWriteGate, self.commits.thread_shard());
+        if self.write_armed() {
+            self.write_gate_wait.measure(take)
+        } else {
+            take()
+        }
+    }
+    /// Relaxed: a sample switch. It changes under every shard of `commits`,
+    /// whose lock orders it for every commit holding one; only a timeline
+    /// disarm that misses its deadline clears it without them, and a commit
+    /// then records or skips one sample.
+    fn write_armed(&self) -> bool {
+        self.write_armed.load(Ordering::Relaxed) != 0
+    }
+    fn set_write_armed(&self, sample: u8, armed: bool) {
+        if armed {
+            self.write_armed.fetch_or(sample, Ordering::Relaxed);
+        } else {
+            self.write_armed.fetch_and(!sample, Ordering::Relaxed);
+        }
+    }
+    /// Run one commit, timing it only while a write sample is armed. The call
+    /// count is `operations`, so only a failure touches a shared word here.
+    fn run_commit<T>(&self, stage: &Stage, commit: impl FnOnce() -> Result<T>) -> Result<T> {
+        if self.write_armed() {
+            return stage.run(commit);
+        }
+        let result = commit();
+        if result.is_err() {
+            stage.errors.fetch_add(1, Ordering::Relaxed);
+        }
+        result
     }
     /// Select the first N native foreground durability barriers; zero adds no clocks.
     /// Configure before serving. Maintenance/audit persistence is not sampled.
@@ -990,9 +1067,9 @@ impl Db {
         if limit > 65_536 {
             return Err(error("write profile limit exceeds 65536"));
         }
-        let _gate = self.write_gate();
         match &self.backend {
             Backend::Native(_) => {
+                let _gate = self.write_gate();
                 let profile = &self.native_write_profile;
                 profile.limit.store(limit as u64, Ordering::Relaxed);
                 profile.remaining.store(limit as u64, Ordering::Relaxed);
@@ -1009,42 +1086,49 @@ impl Db {
                 }
             }
             Backend::Remote(remote) => {
+                let _gate = self.commits.arm();
                 remote.db.arm_write_profile(limit).map_err(remote_error)?;
+                self.set_write_armed(WRITE_PROFILE_ARMED, limit != 0);
             }
         }
         Ok(())
     }
     /// Arm request-linked coordinator diagnostics at a quiescent benchmark boundary.
     pub fn arm_write_timeline(&self, limit: usize, sample_every: usize) -> Result<()> {
-        let _gate = self.write_gate();
-        match &self.backend {
-            Backend::Remote(remote) => remote
-                .db
-                .arm_write_timeline(limit, sample_every)
-                .map_err(remote_error),
-            Backend::Native(_) => Err(error("write timeline requires a remote backend")),
-        }
+        let Backend::Remote(remote) = &self.backend else {
+            return Err(error("write timeline requires a remote backend"));
+        };
+        let _gate = self.commits.arm();
+        remote
+            .db
+            .arm_write_timeline(limit, sample_every)
+            .map_err(remote_error)?;
+        self.set_write_armed(WRITE_TIMELINE_ARMED, limit != 0);
+        Ok(())
     }
 
     /// Export after foreground measurement; incomplete records remain explicit.
     pub fn finish_write_timeline(&self) -> Result<WriteTimelineExport> {
-        let _gate = self.write_gate();
-        match &self.backend {
-            Backend::Remote(remote) => remote.db.finish_write_timeline().map_err(remote_error),
-            Backend::Native(_) => Err(error("write timeline requires a remote backend")),
-        }
+        let Backend::Remote(remote) = &self.backend else {
+            return Err(error("write timeline requires a remote backend"));
+        };
+        let _gate = self.commits.arm();
+        self.set_write_armed(WRITE_TIMELINE_ARMED, false);
+        remote.db.finish_write_timeline().map_err(remote_error)
     }
     /// Finish diagnostics before an absolute monotonic deadline.
     pub fn finish_write_timeline_until(&self, deadline: Instant) -> Result<WriteTimelineExport> {
         let Backend::Remote(remote) = &self.backend else {
             return Err(error("write timeline requires a remote backend"));
         };
-        let Some(_gate) = self.writes.try_write_until(deadline) else {
+        let Some(_gate) = self.commits.arm_until(deadline) else {
+            self.set_write_armed(WRITE_TIMELINE_ARMED, false);
             remote.db.write_timeline.abort();
             return Err(error(
                 "write timeline gate deadline expired; owner disarm may be incomplete",
             ));
         };
+        self.set_write_armed(WRITE_TIMELINE_ARMED, false);
         remote
             .db
             .finish_write_timeline_until(deadline)
@@ -1085,9 +1169,16 @@ impl Db {
     /// Drain admitted remote writes and finalize finite per-connection profile
     /// samples before a local metrics snapshot is collected.
     pub fn finish_write_profile(&self) -> Result<()> {
-        let _gate = self.write_gate();
-        if let Backend::Remote(remote) = &self.backend {
-            remote.db.finish_write_profile().map_err(remote_error)?;
+        match &self.backend {
+            // Waits for a durable native commit still recording its sample.
+            Backend::Native(_) => {
+                let _gate = self.write_gate();
+            }
+            Backend::Remote(remote) => {
+                let _gate = self.commits.arm();
+                self.set_write_armed(WRITE_PROFILE_ARMED, false);
+                remote.db.finish_write_profile().map_err(remote_error)?;
+            }
         }
         Ok(())
     }
@@ -1188,7 +1279,24 @@ impl Db {
                 "coordinator_outcome_resident_bytes",
                 remote.db.metadata_history_bytes() as u64,
             );
-            visit_stages!(set, remote, scalar_read, bulk_read, write_commit);
+            visit_stages!(set, remote, scalar_read, bulk_read);
+            set(
+                "write_commit_ns",
+                remote.write_commit.ns.load(Ordering::Relaxed),
+            );
+            set(
+                "write_commit_calls",
+                self.operations.load(Ordering::Relaxed),
+            );
+            // The population of `write_commit_ns`.
+            set(
+                "write_commit_timed_calls",
+                remote.write_commit.calls.load(Ordering::Relaxed),
+            );
+            set(
+                "write_commit_errors",
+                remote.write_commit.errors.load(Ordering::Relaxed),
+            );
             remote.profile.visit(&mut set);
             set(
                 "iterator_latched_skips",
@@ -1264,10 +1372,6 @@ impl Db {
                 set(
                     "write_out_of_prefix_published_batches",
                     authority.out_of_prefix_published_batches,
-                );
-                set(
-                    "write_dependency_wait_batches",
-                    authority.dependency_wait_batches,
                 );
                 let pipeline = snapshot.pipeline;
                 set("write_append_requests", pipeline.append_requests);
@@ -1400,7 +1504,24 @@ impl Db {
                 "coordinator_outcome_resident_bytes",
                 remote.db.try_metadata_history_bytes()? as u64,
             );
-            visit_stages!(set, remote, scalar_read, bulk_read, write_commit);
+            visit_stages!(set, remote, scalar_read, bulk_read);
+            set(
+                "write_commit_ns",
+                remote.write_commit.ns.load(Ordering::Relaxed),
+            );
+            set(
+                "write_commit_calls",
+                self.operations.load(Ordering::Relaxed),
+            );
+            // The population of `write_commit_ns`.
+            set(
+                "write_commit_timed_calls",
+                remote.write_commit.calls.load(Ordering::Relaxed),
+            );
+            set(
+                "write_commit_errors",
+                remote.write_commit.errors.load(Ordering::Relaxed),
+            );
             remote.profile.visit(&mut set);
             set(
                 "iterator_latched_skips",
@@ -1476,10 +1597,6 @@ impl Db {
                 set(
                     "write_out_of_prefix_published_batches",
                     authority.out_of_prefix_published_batches,
-                );
-                set(
-                    "write_dependency_wait_batches",
-                    authority.dependency_wait_batches,
                 );
                 let pipeline = snapshot.pipeline;
                 set("write_append_requests", pipeline.append_requests);
@@ -1562,7 +1679,7 @@ impl Db {
     }
     #[cfg(test)]
     pub(crate) fn shared_write_gate_for_test(&self) -> parking_lot::RwLockReadGuard<'_, ()> {
-        self.writes.read()
+        self.commits.thread_shard().read()
     }
     /// The remote backend returns the reconciled shape; the native backend returns the persisted registry, which omits callback closures on a config-only reopen.
     pub fn shape(&self) -> &KeyShape {
@@ -1888,7 +2005,7 @@ impl Db {
         if let Some(sample) = sample {
             remote.db.write_timeline.operation(sample, operation);
         }
-        remote.write_commit.run(|| {
+        self.run_commit(&remote.write_commit, || {
             remote
                 .db
                 .write_batch_traced(operation, mutations, sample)
@@ -1911,7 +2028,7 @@ impl Db {
     pub fn evict_mapped_wal_for_benchmark(
         &self,
     ) -> Result<Vec<(u32, crate::read_probe::ReadEvidence)>> {
-        let _guard = self.write_gate();
+        let _guard = self.commits.arm();
         match &self.backend {
             Backend::Remote(remote) => remote
                 .db
@@ -1927,9 +2044,13 @@ impl Db {
     /// `force_rebuild_control_region`, as native's `flush` leaves the control
     /// region alone.
     pub fn flush(&self) -> Result<()> {
-        let _guard = self.write_gate();
         match &self.backend {
-            Backend::Native(db) => db.persist_value_wal_for_benchmark(),
+            Backend::Native(db) => {
+                let _guard = self.write_gate();
+                db.persist_value_wal_for_benchmark()
+            }
+            // Covers every version allocated before this call; commits that
+            // start later keep running, as under native's flush.
             Backend::Remote(remote) => remote.db.flush_durable().map_err(remote_error),
         }
     }
@@ -2190,7 +2311,7 @@ impl Db {
             db.drop_cells_in_range(ks, from, to)?;
             return self.native_barrier(false);
         }
-        // One singleton DropCells batch under the shared gate; see
+        // One singleton DropCells batch under the commit gate; see
         // `drop_cells::drop_remote_cells`.
         self.drop_remote_cells(ks, from, to)
     }
@@ -2249,7 +2370,7 @@ impl WriteBatch {
                 .then(|| self.db.write_gate());
             batch.commit().and_then(|()| self.db.native_barrier(true))
         } else {
-            let _guard = self.db.shared_write_gate();
+            let _guard = self.db.commit_gate();
             self.db.commit_remote(self.mutations, None)
         };
         if let Some(capture) = self.capture {
@@ -2267,7 +2388,7 @@ impl WriteBatch {
         let result = match &self.db.backend {
             Backend::Remote(remote) => {
                 let sample = remote.db.write_timeline.begin(caller_sample_id);
-                let _guard = self.db.shared_write_gate();
+                let _guard = self.db.commit_gate();
                 if let Some(sample) = sample {
                     remote
                         .db

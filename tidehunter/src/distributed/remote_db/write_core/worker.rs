@@ -177,13 +177,15 @@ impl ClientWorker {
                             WorkerItem::Control(Command::Stats(_))
                             | WorkerItem::Control(Command::ArmProfile(..))
                             | WorkerItem::Control(Command::OwnerTimelineArm(..))
-                            | WorkerItem::Control(Command::DrainTo(..))
                             | WorkerItem::Control(Command::FinishProfile(_)) => {
                                 client.wait_leased_control(released, Some(&write_timeline))
                             }
-                            WorkerItem::Append(..) | WorkerItem::Control(Command::QueueReady) => {
-                                Ok(())
-                            }
+                            // A save's drain needs only the reservations this
+                            // worker recorded at each submission: the frames in
+                            // flight and their adoption need no wait.
+                            WorkerItem::Append(..)
+                            | WorkerItem::Control(Command::QueueReady)
+                            | WorkerItem::Control(Command::DrainTo(..)) => Ok(()),
                         };
                         let result = result.and_then(|()| {
                             release_leased_replies(
