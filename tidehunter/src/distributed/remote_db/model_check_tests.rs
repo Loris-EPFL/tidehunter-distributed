@@ -701,6 +701,22 @@ impl RecoveryReport {
             .collect()
     }
 
+    /// The process-crash cases keep the owner page cache, so the first missing
+    /// version of an epoch can never be an acknowledged batch. `lost` is taken
+    /// from recovery's own end; this rejects an early stop that drops an
+    /// acknowledged batch as the first missing one.
+    fn first_missing_acknowledged(&self, calls: &[Call]) -> Option<(BatchVersion, usize)> {
+        calls.iter().enumerate().find_map(|(index, call)| {
+            if call.end.is_none() || !matches!(call.action, Action::Write { .. }) {
+                return None;
+            }
+            let version = receipt_version(call.receipt.as_deref()?);
+            (version.epoch < self.recovery_epoch
+                && self.end(version.epoch) == Some(version.sequence))
+            .then_some((version, index))
+        })
+    }
+
     fn assert_lost_is_suffix(
         &self,
         calls: &[Call],
@@ -1026,6 +1042,13 @@ fn run_case(case: &Case) {
         .iter()
         .filter(|call| call.end.is_none() && matches!(call.action, Action::Write { .. }))
         .count() as u64;
+    if let Some((version, index)) = report.first_missing_acknowledged(&calls) {
+        panic!(
+            "durable cut dropped acknowledged batch {version:?} as the first missing batch \
+             (call {index}) {case:?} artifacts={}",
+            directory.display()
+        );
+    }
     let lost = report.lost(&calls);
     report
         .assert_lost_is_suffix(
@@ -1191,4 +1214,53 @@ fn write_model_oracle_rejects_lost_ack_partial_batch_and_reordered_real_time() {
             ..read(stale)
         }
     ]));
+}
+
+#[test]
+fn recovery_report_rejects_an_acknowledged_first_missing_batch() {
+    let report = RecoveryReport {
+        recovery_epoch: 2,
+        epochs: vec![Discard { epoch: 1, next: 1 }],
+    };
+    let acknowledged = Call {
+        action: Action::Write {
+            operation: 0,
+            edits: Vec::new(),
+        },
+        begin: 0,
+        end: Some(1),
+        values: None,
+        receipt: Some(format!(
+            "{:?}",
+            BatchVersion {
+                epoch: 1,
+                sequence: 1
+            }
+        )),
+    };
+    assert_eq!(
+        report.first_missing_acknowledged(std::slice::from_ref(&acknowledged)),
+        Some((
+            BatchVersion {
+                epoch: 1,
+                sequence: 1
+            },
+            0
+        ))
+    );
+    let later = Call {
+        receipt: Some(format!(
+            "{:?}",
+            BatchVersion {
+                epoch: 1,
+                sequence: 2
+            }
+        )),
+        ..acknowledged
+    };
+    assert_eq!(
+        report.first_missing_acknowledged(&[later]),
+        None,
+        "later acknowledged batches above the missing version are allowed to be lost"
+    );
 }
