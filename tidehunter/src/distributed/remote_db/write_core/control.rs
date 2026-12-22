@@ -576,7 +576,11 @@ impl WriteCore {
             cut.stop();
         }
         let started = Instant::now();
-        self.reads.stop();
+        if let Err(error) = self.reads.stop()
+            && result.is_ok()
+        {
+            result = Err(error);
+        }
         self.stats
             .shutdown_join_ns
             .store(elapsed(started), Ordering::Relaxed);

@@ -373,7 +373,7 @@ fn a_full_lane_queue_copies_inline_and_stays_bounded() {
             .send(LaneDone {
                 stage: job.stage,
                 member: job.member,
-                block: fill_block(job.block, &job.encoded),
+                block: fill_block(job.block, &job.encoded, job.encoded_crc),
             })
             .unwrap();
     }

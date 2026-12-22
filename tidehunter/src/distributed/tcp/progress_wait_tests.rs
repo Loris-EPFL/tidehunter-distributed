@@ -968,6 +968,10 @@ fn wake_fd_coalesces_and_close_notices_classify_the_route() {
     assert!(TcpError::owner_closed(&notice).is_wait_unavailable());
     assert!(!TcpError::owner_closed("owner node is shutting down").is_wait_unavailable());
     assert!(!TcpError::new("peer closed the connection").is_wait_unavailable());
+    let deadline = TcpError::owner_closed(
+        "owner request deadline expired: request 7 (kind 29) was still executing",
+    );
+    assert_eq!(deadline.kind(), std::io::ErrorKind::TimedOut);
 }
 
 /// The client-visible nudge contract over a real lane: the owner caps the wait,
