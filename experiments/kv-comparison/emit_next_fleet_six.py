@@ -105,7 +105,14 @@ def _validate_package(repo, package, campaign):
         source, receipt, engine
 
 
-def emit(repo, package, launch, output_root, spent_usd, *, run_preflight=True):
+def emit(repo, package, launch, output_root, spent_usd, *, run_preflight=True,
+         round_number=1):
+    """Emit one round: the full six windows, on fresh fleets.
+
+    Each round has its own launch and output directories and unit names. In an
+    even round the single-node window of each pair launches first; its image
+    receipt then comes from round 1 of the same package.
+    """
     import fair_campaign
     import manual_campaign
     import next_fleet_campaign as campaign
@@ -119,6 +126,8 @@ def emit(repo, package, launch, output_root, spent_usd, *, run_preflight=True):
             or spent_usd < 0):
         raise ValueError("spent_usd must be a finite nonnegative number")
     spent_usd = float(spent_usd)
+    if round_number not in (1, 2, 3):
+        raise ValueError("a campaign has rounds 1 to 3")
     if launch.exists():
         raise SystemExit(f"launch directory already exists: {launch}")
     qualified_package, source, receipt, engine = _validate_package(
@@ -299,9 +308,11 @@ def emit(repo, package, launch, output_root, spent_usd, *, run_preflight=True):
         pair_details = []
         for pair in pair_rows:
             entries = [entry for entry in prepared if entry["pair"]["key"] == pair["key"]]
+            if round_number % 2 == 0:
+                entries.reverse()
             pair_details.append({
                 "key": pair["key"],
-                "units": list(pair["units"]),
+                "units": [f"{entry['unit']}-r{round_number}" for entry in entries],
                 "launch_order": [entry["selection"] for entry in entries],
                 "go": [str(launch / (entry["stem"] + "-go.json")) for entry in entries],
                 "ceiling_cents": pair["ceiling_cents"],
@@ -388,8 +399,10 @@ def emit(repo, package, launch, output_root, spent_usd, *, run_preflight=True):
         }, indent=2, sort_keys=True) + "\n")
         (launch / "launch-order.json").write_text(json.dumps({
             "profile": campaign.PROFILE,
-            "launch_order": [row["fleet"] for row in plan_rows],
-            "go": go_paths,
+            "round": round_number,
+            "launch_order": [selection for pair in pair_details
+                             for selection in pair["launch_order"]],
+            "go": [go for pair in pair_details for go in pair["go"]],
             "pairs": [{"key": pair["key"], "go": pair["go"],
                        "units": pair["units"]} for pair in pair_details],
         }, indent=2, sort_keys=True) + "\n")
@@ -417,11 +430,14 @@ def main():
     parser.add_argument("--launch", required=True, type=Path)
     parser.add_argument("--output-root", required=True, type=Path)
     parser.add_argument("--spent-usd", required=True, type=float)
+    parser.add_argument("--round", type=int, default=1, choices=(1, 2, 3),
+                        help="campaign round; each is a full set with its own directories")
     parser.add_argument("--skip-preflight", action="store_true",
                         help="emit and validate locally without running offline_preflight")
     args = parser.parse_args()
     result = emit(args.repo, args.package, args.launch, args.output_root,
-                  args.spent_usd, run_preflight=not args.skip_preflight)
+                  args.spent_usd, run_preflight=not args.skip_preflight,
+                  round_number=args.round)
     print(json.dumps(result, sort_keys=True))
 
 
