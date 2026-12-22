@@ -1981,8 +1981,6 @@ pub(super) fn serve_session(
                 let waits_for_appends =
                     !is_append && !control::is_sealed_replay_page(&request) && active_appends != 0;
                 if blocked_control || barrier_active || waits_for_appends {
-                    #[cfg(test)]
-                    node.control.note_session_barrier_wait();
                     controls.push_back((id, request));
                     blocked_control = true;
                     continue;

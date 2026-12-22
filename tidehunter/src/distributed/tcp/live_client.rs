@@ -5881,9 +5881,6 @@ impl super::Client {
     pub(crate) fn leased_test_lost_prelease(&self) -> Option<super::LiveLeased> {
         self.live_leased.lost_prelease.clone()
     }
-    pub(crate) fn leased_test_enable_ahead(&mut self) {
-        self.live_config.as_mut().unwrap().lease_ahead = true;
-    }
     pub(crate) fn leased_test_largest_close_profile(&self) -> super::AdoptProfile {
         self.live_leased.largest_close_profile
     }
