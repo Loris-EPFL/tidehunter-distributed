@@ -28,6 +28,8 @@ use std::ops::DerefMut;
 pub(super) struct InFlightEntry {
     pub(super) version: BatchVersion,
     pub(super) seq: u64,
+    /// The endpoint the original write was routed to.
+    pub(super) owner: usize,
 }
 
 type Entries = HashMap<[u8; 16], InFlightEntry, OperationState>;

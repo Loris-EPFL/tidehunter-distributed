@@ -279,7 +279,7 @@ write.
 
 Transports: `Tcp` (mTLS), `TcpTrusted` (loopback tests and local benchmarks)
 and OFI verbs control (`remote_db/transports.rs` `connect`, `tcp.rs`).
-The protocol version is 37 (`PROTOCOL` in `tcp.rs`). Every request and
+The protocol version is 46 (`PROTOCOL` in `tcp.rs`). Every request and
 response variant has an explicit documented wire tag. `tcp/wire_tag_tests.rs`
 freezes the tags.
 
@@ -295,6 +295,14 @@ Protocol history:
   the inventory sweep.
 - 36: exports live as long as their files; removed the export pins.
 - 37: added `RenewCoordinatorLease` and its granted-duration reply.
+- 38 to 45: see the `PROTOCOL` comment in `tcp.rs`.
+- 46: a fresh write may go to a second owner; an owner accepts any batch of its
+  database and epoch.
+
+**No downgrade.** An older binary must not open a database that protocol 46
+wrote. A batch can sit on an owner its operation id does not hash to. An older
+owner reads that frame as invalid, and its restart drops it and every later
+frame above the synced root: confirmed writes are lost.
 
 The remaining request classes are: control, live lease/grant/pin, lifecycle,
 durable progress, file inventory, relocation and host provision/drop.
@@ -545,7 +553,9 @@ Accepted weakenings against the Exact index (owner decision, 2026-11-20):
 
 - The member CRC-32 replaces the reference digests as the value integrity check.
 - Iterators are live; there is no retained view of an older cut for a scan.
-- A retry of a batch that left the retry window applies again.
+- A retry of a batch that left the retry window applies again. If the owner that
+  takes it still holds the id in its own last 4096 batches, adoption refuses the
+  frame and the database fail-stops.
 - After a restart, the retry window is empty until new batches fill it.
 
 ## 11. Test surfaces

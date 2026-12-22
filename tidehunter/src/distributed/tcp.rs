@@ -172,7 +172,11 @@ pub use inventory::{FileMaintenanceStats, NodeInventory};
 /// place; tag unchanged). This is the committed-witness removal.
 /// 45 removes `durability_tier` from status, provision, ack and lease
 /// payloads and removes the ReplayLiveWal `through` cut; it adds no fields.
-const PROTOCOL: u32 = 45;
+/// 46 lets a write go to a second owner: an owner accepts any batch of its
+/// database and epoch. An older owner would refuse such a batch at adoption
+/// and drop it and every later frame at its restart, so the pair must not
+/// connect.
+const PROTOCOL: u32 = 46;
 pub(crate) const HARD_FRAME_LIMIT: usize = 64 * 1024 * 1024;
 /// Leave one protocol request slot available for ordered checkpoint control.
 pub(super) const APPEND_COMMAND_WINDOW: usize = reactor::SESSION_REQUESTS - 1;
@@ -2090,11 +2094,11 @@ impl Client {
         self.broken
     }
 
-    /// Read counters, I/O timeout, pool and connect timeout captured once when
-    /// the owner control actor starts.
+    /// Read counters and their registry, I/O timeout, pool and connect timeout
+    /// captured once when the owner control actor starts.
     #[allow(
         clippy::type_complexity,
-        reason = "the four values are one direct read service's immutable context"
+        reason = "the five values are one direct read service's immutable context"
     )]
     pub(crate) fn read_context(
         &self,
@@ -2103,6 +2107,7 @@ impl Client {
         Option<Duration>,
         Option<Arc<super::nvmeof::live_pool::LiveControllerPool>>,
         u64,
+        Option<Arc<super::nvmeof::live_metrics::LiveNvmeMetrics>>,
     ) {
         (
             self.live_counters.clone(),
@@ -2113,6 +2118,7 @@ impl Client {
             self.live_config
                 .as_ref()
                 .map_or(0, |config| config.connect_timeout_ms),
+            self.live_metrics.clone(),
         )
     }
 
@@ -2717,12 +2723,6 @@ impl Client {
             || receipt.version != batch.version()
             || receipt.digest != batch.digest()
             || receipt.id.database != self.expected.inventory.database
-            || self
-                .expected
-                .inventory
-                .partition_for(receipt.id)
-                .map_err(TcpError::component)?
-                != self.expected.partition
             || address.partition != self.expected.partition
             || address.segment_generation != receipt.version.epoch
             || usize::try_from(address.len).ok() != batch.encoded().len().checked_add(8)

@@ -52,7 +52,7 @@ use super::sequencer::{Resolution, SlotData, SlotPublication};
 use crate::distributed::nvmeof::live_metrics::LiveNvmeCounters;
 use crate::distributed::remote_db::concurrent::WriteGrant;
 use crate::distributed::types::{BatchVersion, PhysicalValueAddress};
-use crate::lock_metrics::{CacheLine, ShardedCounter};
+use crate::lock_metrics::ShardedCounter;
 use arc_swap::ArcSwap;
 use parking_lot::Mutex;
 use smallvec::SmallVec;
@@ -61,6 +61,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Weak, mpsc};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
+use tidehunter_sync_core::CacheLine;
 
 /// Control requests the actor keeps queued. A full inbox means the actor is
 /// behind a burst; the producer waits with its own deadline instead of growing
@@ -1104,22 +1105,25 @@ impl PublisherHandle {
         let suppress_wakes = core.test_hooks.lock().suppress_backlog_wakes;
         #[cfg(not(test))]
         let suppress_wakes = false;
-        // Above an unpublished head the cursor cannot move, so a backlog
-        // there does not wake the tracker.
+        // Above an unpublished head the cursor cannot move, so neither a
+        // backlog nor a parked tracker is a reason to wake it there; the head's
+        // own publication wakes it.
         let head_published =
             || core.sequencer.resolution(self.shared.floor.value()) == Some(Resolution::Published);
+        let cold_waiter = || self.shared.cold_waiters.load(Ordering::Acquire) > 0;
         if !suppress_wakes
             // Relaxed: the backlog only picks when to wake; a stale `crossed`
             // wakes early, a newer one means the tracker is already passing.
             && ((published.saturating_sub(self.shared.crossed.load(Ordering::Relaxed))
                 >= self.shared.cursor_wake_k as u64
                 && head_published())
-                || self.shared.cold_waiters.load(Ordering::Acquire) > 0)
+                || cold_waiter())
         {
             self.wake();
         }
         if !suppress_wakes
             && self.shared.park_state.load(Ordering::SeqCst) == PARK_STATE_INDEFINITELY
+            && (head_published() || cold_waiter())
             && self
                 .shared
                 .park_state

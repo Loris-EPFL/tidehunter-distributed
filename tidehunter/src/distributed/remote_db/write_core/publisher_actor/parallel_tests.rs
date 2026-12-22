@@ -455,6 +455,22 @@ fn parallel_idle_db_with_hole_does_no_periodic_wakes() {
         after, before,
         "the idle database with a hole woke periodically"
     );
+    // Further writes above the hole leave the parked tracker alone.
+    for key in 3..7u32 {
+        core.write(
+            fixture.operation(1, u64::from(key)),
+            vec![put(key, 3)],
+            None,
+        )
+        .expect("a write above the hole acknowledges");
+    }
+    thread::sleep(Duration::from_millis(50));
+    let woken = db
+        .live_nvmeof_stats()
+        .expect("the live counters")
+        .counts
+        .parallel_tracker_lag_samples;
+    assert_eq!(woken, before, "a write above the hole woke the tracker");
     // Release the hole and clean up.
     let _ = resume.send(());
     hole.join()
