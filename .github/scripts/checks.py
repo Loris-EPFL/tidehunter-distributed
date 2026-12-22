@@ -342,10 +342,11 @@ def check(profile, env, shard=None):
               "--", "-D", "warnings")
         cargo(env, "clippy", *PAPER_BENCHMARK, "--all-targets", "--", "-D", "warnings")
         # The sync core is built by tidehunter without the model feature; the
-        # shuttle pass compiles the models and the shuttle-typed core.
+        # shuttle and loom passes compile the models and the model-typed core.
         cargo(env, "clippy", "-p", "tidehunter-sync-core", "--all-targets", "--", "-D", "warnings")
-        cargo(env, "clippy", "-p", "tidehunter-sync-core", "--all-targets",
-              "--features", "shuttle", "--", "-D", "warnings")
+        for model in ("shuttle", "loom"):
+            cargo(env, "clippy", "-p", "tidehunter-sync-core", "--all-targets",
+                  "--features", model, "--", "-D", "warnings")
         # The -p clippy runs above do not build every workspace member, for
         # example benchmarks/index_benchmark. The vendored third-party/minibytes
         # bench needs nightly #![feature(test)], so exclude it on stable.
@@ -365,10 +366,11 @@ def check(profile, env, shard=None):
                          "experimental-distributed,test-utils,test_methods"), shard)
         cargo_test(env, ("-p", "kv-research", "--features", "test-utils"), shard)
         cargo_test(env, PAPER_BENCHMARK, shard)
-        # Shuttle models run in seconds and do not need the service build.
+        # Shuttle and Loom models run in seconds and do not need the service build.
         cargo_test(env, ("-p", "tidehunter-sync-core", "--features", "shuttle"), None)
+        cargo_test(env, ("-p", "tidehunter-sync-core", "--features", "loom"), None)
         # The ordinary unit coverage (`slots`, `floor`, `committer`) is gated
-        # `not(shuttle)`, so the model pass above never runs it.
+        # off both model features, so the model passes above never run it.
         cargo_test(env, ("-p", "tidehunter-sync-core"), None)
     elif profile == "fabric":
         fabric = fabric_environment(env)

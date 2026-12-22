@@ -54,7 +54,17 @@ impl RangeFlag {
         // Release: pairs with the Acquire load in `raised`. A publication that
         // reads `false` from this store must see the range's clear, which the
         // releasing thread observed before; `Relaxed` would not order them.
-        self.0.store(false, Ordering::Release);
+        self.lower_with(Ordering::Release);
+    }
+
+    /// Model-only weakened lower: the negative control of the Loom model.
+    #[cfg(all(test, feature = "loom"))]
+    fn lower_relaxed(&self) {
+        self.lower_with(Ordering::Relaxed);
+    }
+
+    fn lower_with(&self, order: Ordering) {
+        self.0.store(false, order);
     }
 
     /// Whether the publication must consult the barrier.
@@ -66,5 +76,7 @@ impl RangeFlag {
     }
 }
 
+#[cfg(all(test, feature = "loom"))]
+mod loom_tests;
 #[cfg(all(test, feature = "shuttle"))]
 mod model_tests;
