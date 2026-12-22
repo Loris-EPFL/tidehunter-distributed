@@ -57,10 +57,10 @@ class NextFleetCampaignTest(unittest.TestCase):
         w1a = campaign.fleet_cells(campaign.W1A)
         self.assertEqual([job["value_size"] for job in w1a], [4096, 16384])
         self.assertEqual([len(job["paper"]["workloads"]) for job in w1a],
-                         [47, 17])
+                         [43, 17])
         w1b = campaign.fleet_cells(campaign.W1B)
         self.assertEqual([job["value_size"] for job in w1b], [1024])
-        self.assertEqual([len(job["paper"]["workloads"]) for job in w1b], [43])
+        self.assertEqual([len(job["paper"]["workloads"]) for job in w1b], [39])
         w3a = campaign.fleet_cells(campaign.W3A)
         self.assertEqual([job["value_size"] for job in w3a], [4096, 16384])
         self.assertEqual([len(job["paper"]["workloads"]) for job in w3a],
@@ -86,7 +86,7 @@ class NextFleetCampaignTest(unittest.TestCase):
         sweep_writes = [i for i, n in enumerate(names)
                         if n.startswith(("sweep-write-c", "sweep-mix50-c"))]
         self.assertLess(max(sweep_reads[:6]), min(sweep_writes))
-        self.assertEqual(sum(1 for n in names if "-lanes" in n), 4)
+        self.assertEqual(sum(1 for n in names if "-lanes" in n), 0)
         self.assertEqual(sum(1 for n in names if n.endswith(("-interrupt", "-polled"))), 4)
 
         w3_4k = campaign.fleet_cells(campaign.W3A)[0]["paper"]["workloads"]
@@ -103,8 +103,7 @@ class NextFleetCampaignTest(unittest.TestCase):
         w3_1k = campaign.fleet_cells(campaign.W3B)[0]["paper"]["workloads"]
         self.assertEqual([w["name"] for w in w3_1k],
                          [w["name"] for w in w1_1k if not (
-                             w["name"].endswith(("-interrupt", "-polled"))
-                             or "-lanes" in w["name"])])
+                             w["name"].endswith(("-interrupt", "-polled")))])
         self.assertEqual(
             [w["name"] for w in campaign.fleet_cells(campaign.W3A)[1]["paper"]["workloads"]],
             [w["name"] for w in paper_campaign.parallel_device_workloads()])
@@ -177,8 +176,8 @@ class NextFleetCampaignTest(unittest.TestCase):
                              101 * 1024 if selection in (campaign.W2N, campaign.W3A, campaign.W3B)
                              else 108 * 1024)
         self.assertEqual(prices[campaign.W2], (4, 9668, 3616))
-        self.assertEqual(prices[campaign.W1A], (6, 14500, 8734))
-        self.assertEqual(prices[campaign.W1B], (5, 12084, 7457))
+        self.assertEqual(prices[campaign.W1A], (6, 14500, 8329))
+        self.assertEqual(prices[campaign.W1B], (5, 12084, 7052))
         self.assertEqual(prices[campaign.W3A], (6, 2418, 1322))
         self.assertEqual(prices[campaign.W3B], (6, 2418, 1380))
         self.assertEqual(prices[campaign.W2N], (4, 1612, 603))
@@ -204,9 +203,9 @@ class NextFleetCampaignTest(unittest.TestCase):
         self.assertEqual([row["launchable"] for row in plan["windows"]],
                          [True] * 6)
         self.assertEqual([row["budget"]["spent_cents"] for row in plan["windows"]],
-                         [80542, 84158, 84761, 93495, 100952, 102274])
+                         [80542, 84158, 84761, 93090, 100142, 101464])
         self.assertEqual([row["budget"]["estimated_cents"] for row in plan["windows"]],
-                         [3616, 603, 8734, 7457, 1322, 1380])
+                         [3616, 603, 8329, 7052, 1322, 1380])
         self.assertEqual([row["budget"]["ceiling_cents"] for row in plan["windows"]],
                          [9668, 1612, 14500, 12084, 2418, 2418])
         self.assertEqual(plan["image_receipt"], {
@@ -217,7 +216,7 @@ class NextFleetCampaignTest(unittest.TestCase):
         self.assertEqual((plan["budget"]["cap_usd"], plan["budget"]["stop_usd"]),
                          (2400.0, 2400.0))
         self.assertEqual((plan["estimated_cents"], plan["admitted_ceiling_cents"]),
-                         (23112, 42700))
+                         (22302, 42700))
         self.assertEqual(plan["launchable_windows"], 6)
         text = campaign.format_plan(plan)
         self.assertNotIn("NOT LAUNCHABLE", text)
@@ -364,23 +363,20 @@ class NextFleetCampaignTest(unittest.TestCase):
         self.assertEqual(campaign.fleet_cells(campaign.W2N)[0]["sui_tool_sha256"],
                          campaign.W2N_SUI_TOOL_SHA256)
 
-    def test_workload_document_overrides_lanes_and_polled_queues(self):
+    def test_workload_document_overrides_polled_queues(self):
         options = {"path": "/tmp/db", "external_remote_config": {
-            "read_lanes": 8,
             "live_nvme": {"queue_geometry": {"io_queues": 4, "queue_size": 128,
                                              "poll_queues": 0},
                           "polled_writes": False}}}
         calls = []
         api = mock.MagicMock()
         api.dump.side_effect = lambda path, value: calls.append((path, value))
-        workload = {"name": "sweep-read-c64-lanes16", "read_lanes": 16}
-        path = paper_campaign._workload_config_document(
+        workload = {"name": "sweep-write-c1-interrupt", "live_poll_queues": 0,
+                    "live_polled_writes": False}
+        paper_campaign._workload_config_document(
             Path("/tmp/case"), None, options, workload, api)
-        self.assertEqual(path.name, "paper-config-row-sweep-read-c64-lanes16.json")
-        document = calls[-1][1]
-        self.assertEqual(document["external_remote_config"]["read_lanes"], 16)
-        self.assertEqual(
-            document["external_remote_config"]["live_nvme"]["queue_geometry"]["poll_queues"], 0)
+        self.assertEqual(calls[-1][0].name,
+                         "paper-config-row-sweep-write-c1-interrupt.json")
         workload = {"name": "sweep-write-c1-polled", "live_poll_queues": 1,
                     "live_polled_writes": True}
         paper_campaign._workload_config_document(
@@ -388,6 +384,7 @@ class NextFleetCampaignTest(unittest.TestCase):
         live = calls[-1][1]["external_remote_config"]["live_nvme"]
         self.assertEqual(live["queue_geometry"]["poll_queues"], 1)
         self.assertTrue(live["polled_writes"])
+        self.assertNotIn("read_lanes", calls[-1][1]["external_remote_config"])
 
 
 if __name__ == "__main__":

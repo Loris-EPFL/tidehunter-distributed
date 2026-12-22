@@ -102,7 +102,6 @@ def _sample_remote(profile, owners=1):
             "max_inflight_bytes": 16 * 1024 ** 2,
             "connect_timeout_ms": 30000,
             "io_timeout_ms": 30000,
-            "inline_reads": True,
             "queue_geometry": {"io_queues": 4, "queue_size": 128,
                                "poll_queues": 0},
         },

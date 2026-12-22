@@ -17,23 +17,6 @@ HERE = Path(__file__).resolve().parent
 
 class CampaignModeTests(unittest.TestCase):
     @staticmethod
-    def f6_evidence(**values):
-        names = (*cloud_campaign.LIVE_NVME_COUNTERS,
-                 'leased_frames', 'leased_skip_markers', 'fua_writes', 'grant_misses',
-                 'controller_connect_ns', 'controller_connect_samples', 'leased_flushes',
-                 'leased_flush_covered_frames', 'read_lane_pin_failures',
-                 'lane_poll_unsupported_grants')
-        start = dict.fromkeys(names, 7)
-        counters = dict.fromkeys(names, 0)
-        counters.update(values)
-        end = {name: start[name] + value for name, value in counters.items()}
-        return {'measurement_attempted': True, 'measurement_drained': True,
-                'start': {'live_nvmeof': start, 'coordinator': {'read_profile_live_inline': 0}},
-                'end': {'live_nvmeof': end, 'coordinator': {'read_profile_live_inline': 0}},
-                'deltas': {'coordinator': {'available': True, 'counters': {'read_profile_live_inline': 0}}},
-                'live_nvmeof': {'available': True, 'counters': counters}}
-
-    @staticmethod
     def exported(job):
         """Simulate the effective configuration exported by the current binary."""
         return {'configuration': {
@@ -48,47 +31,6 @@ class CampaignModeTests(unittest.TestCase):
 
 
 
-
-    def test_f6_read_pinning_and_inline_qualification(self):
-        jobs = cloud_campaign.make_focused_matrix('nvmeof_f6')
-        for group in ('G29R', 'G29G'):
-            job = next(j for j in jobs if j['group'] == group and
-                       (group == 'G29G' or j.get('live_pin_read_lanes')))
-            job = dict(job, live_inline_reads=False)
-            evidence = self.f6_evidence(completed_read_ops=4, completed_read_bytes=4096)
-            self.assertTrue(cloud_campaign.qualify_live_nvme_measurement(evidence, job)['qualified'])
-            bad = copy.deepcopy(evidence)
-            bad['end']['coordinator']['read_profile_live_inline'] = 1
-            bad['deltas']['coordinator']['counters']['read_profile_live_inline'] = 1
-            self.assertIn('live inline admission evidence differs',
-                          cloud_campaign.qualify_live_nvme_measurement(bad, job)['reasons'])
-            if group == 'G29R':
-                for value in (1, None):
-                    bad = copy.deepcopy(evidence)
-                    if value is None:
-                        del bad['live_nvmeof']['counters']['read_lane_pin_failures']
-                    else:
-                        bad['end']['live_nvmeof']['read_lane_pin_failures'] += value
-                        bad['live_nvmeof']['counters']['read_lane_pin_failures'] = value
-                    self.assertFalse(cloud_campaign.qualify_live_nvme_measurement(bad, job)['qualified'])
-                bad = copy.deepcopy(evidence)
-                bad['live_nvmeof']['counters']['read_lane_pin_failures'] = 0
-                bad['end']['live_nvmeof']['read_lane_pin_failures'] += 1
-                self.assertIn('invalid live NVMe counter read_lane_pin_failures',
-                              cloud_campaign.qualify_live_nvme_measurement(bad, job)['reasons'])
-
-
-
-
-
-    def test_optional_effective_configuration_admission(self):
-        with self.assertRaises(ValueError):
-            cloud_campaign.admit_live_write_contract(
-                {'live_pin_read_lanes': True}, {'configuration': {}})
-        cloud_campaign.admit_live_write_contract(
-            {'live_pin_read_lanes': True},
-            {'configuration': {'client': {'pin_read_lanes': True}}})
-        cloud_campaign.admit_live_write_contract({}, {'configuration': {}})
 
     def test_owner_history_receipt_defaults_and_freshness(self):
         launch = {'ready_file': '/tmp/ready', 'launch_nonce': 'nonce', 'listen': '127.0.0.1:1',
@@ -247,40 +189,6 @@ class CampaignModeTests(unittest.TestCase):
             explicit_info['configuration'][field] = default
             cloud_campaign.admit_live_write_contract(explicit_job, explicit_info)
 
-    def test_f7_sized_windows_admit_limits_and_keep_source_qualification(self):
-        for job in cloud_campaign.make_focused_matrix('nvmeof_f7_highmem32'):
-            config = cloud_campaign.make_run_config(job, '/tmp/f7-sized', {}, 'revision', 600)
-            self.assertEqual(config['phases']['warmup_operations'], job['warmup_operations'])
-            self.assertEqual(config['phases']['measurement_operations'], job['measurement_operations'])
-            self.assertEqual(config['limits']['max_operations'],
-                             job['keys'] + job['warmup_operations'] + job['measurement_operations'] + 4096)
-            self.assertLessEqual(config['dataset']['keys'], config['limits']['max_keys'])
-            self.assertLessEqual(job['keys'] * job['value_size'], config['limits']['max_bytes'])
-            capacity = controller.planned_write_batches_per_partition(job)
-            self.assertLessEqual(capacity, 1000000)
-            if job['mix']['read'] == 100:
-                self.assertEqual(capacity, 65536 + 4096)
-                self.assertTrue(config['phases']['warmup_key_sweep'])
-                self.assertGreaterEqual(config['phases']['warmup_operations'], config['dataset']['keys'])
-                evidence = self.f6_evidence(completed_read_ops=job['measurement_operations'],
-                    completed_read_bytes=job['measurement_operations'] * job['value_size'])
-            else:
-                self.assertEqual(capacity, 4096 + 70000 + 350000 + 4096)
-                evidence = self.f6_evidence(completed_write_ops=job['measurement_operations'],
-                    completed_write_bytes=job['measurement_operations'] * job['value_size'],
-                    leased_frames=job['measurement_operations'])
-            result = cloud_campaign.qualify_live_nvme_measurement(evidence, job, self.exported(job))
-            self.assertTrue(result['qualified'], (job['case_id'], result))
-            if job['mix']['read'] == 100:
-                del evidence['deltas']['coordinator']['counters']['read_profile_live_inline']
-                self.assertIn('live inline admission evidence differs',
-                    cloud_campaign.qualify_live_nvme_measurement(evidence, job, self.exported(job))['reasons'])
-            else:
-                evidence['end']['live_nvmeof']['fua_writes'] += 1
-                evidence['live_nvmeof']['counters']['fua_writes'] += 1
-                self.assertIn('native leased writes submitted FUA',
-                    cloud_campaign.qualify_live_nvme_measurement(evidence, job, self.exported(job))['reasons'])
-
     def test_planned_write_capacity_counts_writes_and_rounds_up_per_owner(self):
         job = dict(owner_count=5, keys=11, warmup_operations=2, measurement_operations=8,
                    mix=cloud_campaign.mix(read=100))
@@ -366,67 +274,21 @@ class CampaignModeTests(unittest.TestCase):
             with self.assertRaises(controller.SafetyError):
                 controller.live_nvme_preparation(config, live['case_id'], 'rdma')
 
-    def test_native_leased_measurement_rejects_counter_changes(self):
-        job = next(j for j in cloud_campaign.make_focused_matrix('nvmeof_path_core')
-                   if j['group'] == 'G18W')
-        names = (*cloud_campaign.LIVE_NVME_COUNTERS, 'grant_misses', 'controller_connect_ns',
-                 'controller_connect_samples', 'leased_frames', 'leased_skip_markers', 'fua_writes')
-        start = {name: 0 for name in names}
-        end = dict(start, completed_write_ops=2, completed_write_bytes=2048, leased_frames=2)
-        evidence = {'measurement_attempted': True, 'measurement_drained': True,
-                    'start': {'live_nvmeof': start}, 'end': {'live_nvmeof': end},
-                    'live_nvmeof': {'available': True, 'counters': dict(end)}}
-        self.assertTrue(cloud_campaign.qualify_live_nvme_measurement(evidence, job)['qualified'])
-        for group in ('G23W', 'G23X', 'G28W', 'G28C'):
-            current = dict(job, group=group)
-            self.assertTrue(cloud_campaign.qualify_live_nvme_measurement(evidence, current)['qualified'])
-            bad = copy.deepcopy(evidence)
-            bad['end']['live_nvmeof']['fua_writes'] = 1
-            bad['live_nvmeof']['counters']['fua_writes'] = 1
-            self.assertIn('native leased writes submitted FUA',
-                          cloud_campaign.qualify_live_nvme_measurement(bad, current)['reasons'])
-        for name, value in [('leased_frames', 0)]:
-            changed = copy.deepcopy(evidence)
-            changed['end']['live_nvmeof'][name] = value
-            changed['live_nvmeof']['counters'][name] = value
-            self.assertFalse(cloud_campaign.qualify_live_nvme_measurement(changed, job)['qualified'], name)
-        missing = copy.deepcopy(evidence)
-        del missing['live_nvmeof']['counters']['leased_skip_markers']
-        self.assertFalse(cloud_campaign.qualify_live_nvme_measurement(missing, job)['qualified'])
-
-    def test_live_contract_and_inline_admission(self):
+    def test_live_contract_admission_rejects_another_acknowledgement(self):
         jobs = cloud_campaign.make_focused_matrix('nvmeof_path_compact')
-        for inline in (False, True):
-            job = next(j for j in jobs if j['group'] == 'G18R'
-                       and j.get('live_inline_reads') is inline and j['concurrency'] == 1
-                       and j['mix']['read'] == 100)
-            info = {'configuration': {
-                'live_export_mode': job['live_export_mode'], 'live_lease_ahead': True, 'live_polled_writes': False,
-                'live_queue_geometry': {'io_queues': job['live_io_queues'], 'queue_size': job['live_io_queue_size'],
-                                        'poll_queues': job['live_poll_queues']},
-                'live_write': {
-                'acknowledgement_contract': 'leased extent: page-cache write'}}}
+        job = next(j for j in jobs if j['group'] == 'G18R' and j['concurrency'] == 1
+                   and j['mix']['read'] == 100)
+        info = {'configuration': {
+            'live_export_mode': job['live_export_mode'], 'live_lease_ahead': True,
+            'live_polled_writes': False,
+            'live_queue_geometry': {'io_queues': job['live_io_queues'],
+                                    'queue_size': job['live_io_queue_size'],
+                                    'poll_queues': job['live_poll_queues']},
+            'live_write': {'acknowledgement_contract': 'leased extent: page-cache write'}}}
+        cloud_campaign.admit_live_write_contract(job, info)
+        info['configuration']['live_write']['acknowledgement_contract'] = 'wrong'
+        with self.assertRaises(ValueError):
             cloud_campaign.admit_live_write_contract(job, info)
-            for field in ('acknowledgement_contract',):
-                bad = copy.deepcopy(info)
-                bad['configuration']['live_write'][field] = 'wrong'
-                with self.assertRaises(ValueError):
-                    cloud_campaign.admit_live_write_contract(job, bad)
-            names = (*cloud_campaign.LIVE_NVME_COUNTERS, 'grant_misses', 'controller_connect_ns',
-                     'controller_connect_samples',
-                     'leased_frames', 'leased_skip_markers', 'fua_writes')
-            start = {name: 0 for name in names}
-            end = dict(start, completed_read_ops=1, completed_read_bytes=1024)
-            n = int(inline)
-            evidence = {'measurement_attempted': True, 'measurement_drained': True,
-                        'start': {'live_nvmeof': start, 'coordinator': {'read_profile_live_inline': 0}},
-                        'end': {'live_nvmeof': end, 'coordinator': {'read_profile_live_inline': n}},
-                        'deltas': {'coordinator': {'available': True, 'counters': {'read_profile_live_inline': n}}},
-                        'live_nvmeof': {'available': True, 'counters': dict(end)}}
-            self.assertTrue(cloud_campaign.qualify_live_nvme_measurement(evidence, job)['qualified'])
-            evidence['end']['coordinator']['read_profile_live_inline'] = 1 - n
-            evidence['deltas']['coordinator']['counters']['read_profile_live_inline'] = 1 - n
-            self.assertFalse(cloud_campaign.qualify_live_nvme_measurement(evidence, job)['qualified'])
 
     def test_standard_live_matrix_plans_only_leased_remote_payloads(self):
         spec = json.loads((HERE / 'cloud-nvmeof-campaign.json').read_text())

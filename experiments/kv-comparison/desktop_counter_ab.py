@@ -257,8 +257,6 @@ def local_prepare_input(job, *, guest_root, address, service):
     if job.get("coordinator_read_memory_allowance_bytes") is not None:
         prep["coordinator_read_memory_allowance_bytes"] = (
             job["coordinator_read_memory_allowance_bytes"])
-    if job.get("read_lanes") is not None:
-        prep["read_lanes"] = job["read_lanes"]
     return prep
 
 

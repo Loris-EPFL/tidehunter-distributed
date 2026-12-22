@@ -769,9 +769,7 @@ PHASE_END_MARKER = "RAW phase="
 DEVICE_MARKER_PAUSE_SECONDS = 3
 METRICS_URL = "http://127.0.0.1:9092/metrics"
 # Live-engine counters bracketed at the same open-complete/RAW markers as the
-# device counters. The publisher's inline-fallback family is write-side; the
-# read-side ReadDiagnostics fallbacks arrive as paper-benchmark RAW-line keys
-# (see READ_INLINE_FALLBACK_RAW_KEYS).
+# device counters.
 READ_COUNTER_METRICS = {
     "grant_hits": "tidehunter_nvmeof_live_grant_hits_total",
     "grant_misses": "tidehunter_nvmeof_live_grant_misses_total",
@@ -808,21 +806,10 @@ WRITE_STALL_RAW_KEYS = (
     "leased_packed_page_overlap_waits", "leased_packed_page_overlap_wait_ns",
     "leased_write_ns", "leased_write_samples",
 )
-READ_INLINE_FALLBACK_REASONS = (
-    "drain", "busy", "ring", "grant", "credit", "paused", "coalesced",
-)
-READ_INLINE_FALLBACK_FIELDS = tuple(
-    "read_inline_fallback_" + reason
-    for reason in READ_INLINE_FALLBACK_REASONS)
-# WriteStall's paper-benchmark RAW line emits the seven per-phase deltas and
-# their sum alongside the leased_packed_page_* keys. No Prometheus metric is
-# added for this read-side family.
-READ_INLINE_FALLBACK_RAW_KEYS = (
-    "read_inline_fallbacks", *READ_INLINE_FALLBACK_FIELDS)
-# Engine diagnostics exported on the same RAW line: inline-flight leader
-# contention and handoffs between callers reaping one shared flight.
-READ_INLINE_REAP_RAW_KEYS = (
-    "live_inline_reap_contentions", "live_inline_reap_handoffs")
+# Keys of the paper client's `RAW` result line beyond the rate and latency.
+RAW_LINE_KEYS = (
+    "leased_write_window", "leased_window_bound", "leased_window_frames_mean",
+    "leased_window_frames_max", "leased_window_samples", *WRITE_STALL_RAW_KEYS)
 # Coordinator-host kernel counters bracketed at the same measured-phase
 # markers as the engine and device counters.
 COORDINATOR_KERNEL_FIELDS = (
@@ -1414,11 +1401,7 @@ def _parse_raw(text):
             result[name] = float(tokens[name]) if "." in tokens[name] else int(tokens[name])
     if "read_strategy" in tokens:
         result["read_strategy"] = tokens["read_strategy"]
-    for name in ("leased_write_window", "leased_window_bound",
-                 "leased_window_frames_mean", "leased_window_frames_max",
-                 "leased_window_samples", *WRITE_STALL_RAW_KEYS,
-                 *READ_INLINE_FALLBACK_RAW_KEYS,
-                 *READ_INLINE_REAP_RAW_KEYS):
+    for name in RAW_LINE_KEYS:
         if name in tokens:
             result[name] = _raw_token_value(tokens[name])
     return result
@@ -2165,11 +2148,7 @@ def run_phase(controller, job, paper, argv, log_path, api, *, deadline,
             parsed["ops_per_second"] = raw["ops_per_second"]
         for key in ("keys", "keys_per_second", "calls_per_second",
                     "write_batch_size", "read_batch_size", "read_strategy",
-                    "leased_write_window", "leased_window_bound",
-                    "leased_window_frames_mean", "leased_window_frames_max",
-                    "leased_window_samples", *WRITE_STALL_RAW_KEYS,
-                    *READ_INLINE_FALLBACK_RAW_KEYS,
-                    *READ_INLINE_REAP_RAW_KEYS):
+                    *RAW_LINE_KEYS):
             if key in raw:
                 parsed[key] = raw[key]
         if "mean_latency_micros" in raw:
@@ -2557,16 +2536,13 @@ def _workload_config_document(directory, base_document, options, workload, api,
     window = workload.get("leased_write_window")
     if window is not None and (type(window) is not int or window <= 0):
         raise api.SafetyError("leased_write_window must be a positive integer")
-    lanes = workload.get("read_lanes")
-    if lanes is not None and (type(lanes) is not int or lanes <= 0):
-        raise api.SafetyError("read_lanes must be a positive integer")
     poll = workload.get("live_poll_queues")
     if poll is not None and (type(poll) is not int or poll < 0 or poll > 4):
         raise api.SafetyError("live_poll_queues must be an integer from 0 to 4")
     polled_writes = workload.get("live_polled_writes")
     if polled_writes is not None and type(polled_writes) is not bool:
         raise api.SafetyError("live_polled_writes must be a boolean")
-    if (not cache_off and window is None and lanes is None and poll is None
+    if (not cache_off and window is None and poll is None
             and polled_writes is None):
         return base_document
     if options is None:
@@ -2574,7 +2550,7 @@ def _workload_config_document(directory, base_document, options, workload, api,
     document = dict(options)
     if cache_off:
         document["coordinator_read_cache_bytes"] = 0
-    if window is not None or lanes is not None or poll is not None or polled_writes is not None:
+    if window is not None or poll is not None or polled_writes is not None:
         remote = document.get("external_remote_config")
         if not isinstance(remote, dict) or not isinstance(remote.get("live_nvme"), dict):
             raise api.SafetyError(
@@ -2583,8 +2559,6 @@ def _workload_config_document(directory, base_document, options, workload, api,
         live = dict(remote["live_nvme"])
         if window is not None:
             live["leased_write_window"] = window
-        if lanes is not None:
-            remote["read_lanes"] = lanes
         if poll is not None or polled_writes is not None:
             geometry = dict(live.get("queue_geometry") or {})
             if poll is not None:
@@ -2600,7 +2574,7 @@ def _workload_config_document(directory, base_document, options, workload, api,
         name = "paper-config"
     if window is not None:
         name += "-window-" + workload["name"]
-    if lanes is not None or poll is not None or polled_writes is not None:
+    if poll is not None or polled_writes is not None:
         name += "-row-" + workload["name"]
     path = directory / (name + ".json")
     api.dump(path, document)
@@ -3060,8 +3034,6 @@ PARALLEL_REPORT_COLUMNS = (
     "leased_packed_page_overlap_waits",
     "leased_packed_page_overlap_wait_ns",
     "leased_write_ns", "leased_write_samples",
-    "read_inline_fallbacks", *READ_INLINE_FALLBACK_FIELDS,
-    "live_inline_reap_contentions", "live_inline_reap_handoffs",
     "softirq_net_rx", "softirq_block", "softirq_tasklet",
     "rdma_interrupts",
     "system_cpu_user_ns", "system_cpu_sys_ns", "system_cpu_softirq_ns")
@@ -3319,12 +3291,6 @@ def _paper_phase_rows(result, spec, job):
                 phase.get("leased_packed_page_overlap_wait_ns"),
             "leased_write_ns": phase.get("leased_write_ns"),
             "leased_write_samples": phase.get("leased_write_samples"),
-            "read_inline_fallbacks": phase.get("read_inline_fallbacks"),
-            **{field: phase.get(field) for field in READ_INLINE_FALLBACK_FIELDS},
-            "live_inline_reap_contentions":
-                phase.get("live_inline_reap_contentions"),
-            "live_inline_reap_handoffs":
-                phase.get("live_inline_reap_handoffs"),
             "softirq_net_rx": phase.get("softirq_net_rx"),
             "softirq_block": phase.get("softirq_block"),
             "softirq_tasklet": phase.get("softirq_tasklet"),
@@ -3474,9 +3440,6 @@ def report(root):
                 "leased_write_window, leased_window_bound and the frames-in-flight "
                 "mean/max/samples are the distributed client's per-owner leased "
                 "window occupancy during the row.",
-                "live_inline_reap_contentions and live_inline_reap_handoffs are the "
-                "engine's inline-flight leader contention and reap-handoff deltas "
-                "over the measured phase.",
                 "softirq_net_rx, softirq_block and softirq_tasklet are the summed "
                 "per-CPU /proc/softirqs deltas, and rdma_interrupts is the summed "
                 "RDMA/irdma vector delta from /proc/interrupts, both on the "

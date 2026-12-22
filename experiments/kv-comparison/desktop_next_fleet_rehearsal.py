@@ -82,17 +82,13 @@ def _small_job(selection, value_size):
     job["paper"]["measure_open"] = True
     if job["backend"] != "native":
         job["owner_count"] = 1
-        job["read_lanes"] = 8
         job["owner_wal_geometry"] = "research"
         job["owner_wal_file_bytes"] = 8 * 1024 * 1024
         job["coordinator_cache_bytes"] = 0
-        job["coordinator_read_memory_allowance_bytes"] = max(
+        job["coordinator_read_memory_allowance_bytes"] = (
             read_allowance.coordinator_read_allowance_bytes(
-                owners=1, read_lanes=16, coordinator_cpus=16, requests=32,
-                poll_queues=0, cache_bytes=0),
-            read_allowance.coordinator_read_allowance_bytes(
-                owners=1, read_lanes=8, coordinator_cpus=16, requests=32,
-                poll_queues=1, cache_bytes=0))
+                owners=1, cache_bytes=0, max_pending_reads=256,
+                pending_read_bytes=64 * 1024**2))
         job.pop("cpu_dma_latency", None)
     else:
         for key in ("owner_count", "read_lanes", "owner_wal_geometry",

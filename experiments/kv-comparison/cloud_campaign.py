@@ -4076,29 +4076,6 @@ LIVE_NVME_COUNTERS = ("completed_read_ops", "completed_read_bytes", "completed_w
                       "namespace_setup_ns", "namespace_setup_samples", "read_io_ns", "read_io_samples",
                       "route_evidence_dropped", "fence_evidence_dropped")
 
-def requested_leased_sync(job):
-    return job.get("live_leased_sync", "group_flush")
-
-
-def requested_leased_flush_min_frame_bytes(job):
-    return job.get("live_leased_flush_min_frame_bytes", 65536)
-
-
-def executed_leased_settings(backend_info):
-    """Resolve execution from the binary export, not from requested job keys."""
-    if backend_info is not None and not isinstance(backend_info, dict):
-        raise ValueError("invalid executed backend information")
-    configuration = (backend_info or {}).get("configuration", {})
-    if not isinstance(configuration, dict):
-        raise ValueError("invalid executed leased sync configuration")
-    if "live_leased_sync" not in configuration:
-        return "per_frame_fua", 0
-    mode = configuration["live_leased_sync"]
-    minimum = configuration.get("live_leased_flush_min_frame_bytes", 0)
-    if mode not in ("per_frame_fua", "group_flush") or type(minimum) is not int or minimum < 0:
-        raise ValueError("invalid executed leased sync configuration")
-    return mode, minimum
-
 
 # Each exchange increments metadata_requests at the same submission site.
 WRITE_METADATA_EXCHANGES = ("adoption_async_exchanges", "adoption_sync_exchanges",
@@ -4253,12 +4230,6 @@ def qualify_live_nvme_measurement(evidence, job, backend_info=None):
 
 
 def admit_live_write_contract(job, backend_info):
-    if "live_pin_read_lanes" in job and type(job["live_pin_read_lanes"]) is not bool:
-        raise ValueError("invalid live_pin_read_lanes")
-    configuration = backend_info.get("configuration", {})
-    if ("live_pin_read_lanes" in job
-            and configuration.get("client", {}).get("pin_read_lanes") != job["live_pin_read_lanes"]):
-        raise ValueError("live_pin_read_lanes differs")
     if job.get("selection") not in ("valkey_rdma_reads", *NVMEOF_PATH_SELECTIONS) or job.get("nvmeof_route") != "live":
         return
     if job.get("selection") in ("valkey_rdma_reads", *NVMEOF_PATH_SELECTIONS):

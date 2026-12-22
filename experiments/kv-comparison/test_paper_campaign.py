@@ -2057,27 +2057,13 @@ class PerPhaseReadCounterTest(unittest.TestCase):
             "leased_packed_page_deferral_ns=1200 "
             "leased_packed_page_overlap_waits=2 "
             "leased_packed_page_overlap_wait_ns=800 "
-            "read_inline_fallback_drain=4 read_inline_fallback_busy=2 "
-            "read_inline_fallback_ring=1 read_inline_fallback_grant=5 "
-            "read_inline_fallback_credit=3 read_inline_fallback_paused=1 "
-            "read_inline_fallback_coalesced=7 read_inline_fallbacks=23 "
             "leased_write_ns=5000 leased_write_samples=4\n")
         self.assertEqual(raw["leased_packed_page_deferrals"], 3)
         self.assertEqual(raw["leased_packed_page_deferral_ns"], 1200)
         self.assertEqual(raw["leased_packed_page_overlap_waits"], 2)
         self.assertEqual(raw["leased_packed_page_overlap_wait_ns"], 800)
-        self.assertEqual(raw["read_inline_fallback_drain"], 4)
-        self.assertEqual(raw["read_inline_fallback_coalesced"], 7)
-        self.assertEqual(raw["read_inline_fallbacks"], 23)
         self.assertEqual(raw["leased_write_ns"], 5000)
         self.assertEqual(raw["leased_write_samples"], 4)
-
-    def test_parse_raw_reads_inline_reap_counters(self):
-        raw = paper_campaign._parse_raw(
-            "[1] RAW phase=mixed ops=10 elapsed_ns=1000000 keys=10 "
-            "live_inline_reap_contentions=11 live_inline_reap_handoffs=3\n")
-        self.assertEqual(raw["live_inline_reap_contentions"], 11)
-        self.assertEqual(raw["live_inline_reap_handoffs"], 3)
 
     def test_coordinator_kernel_snapshot_parses_and_brackets_deltas(self):
         softirqs = (
@@ -2216,16 +2202,6 @@ class PerPhaseReadCounterTest(unittest.TestCase):
             "leased_packed_page_overlap_waits": 5,
             "leased_packed_page_overlap_wait_ns": 600,
             "leased_write_ns": 9000, "leased_write_samples": 8,
-            "read_inline_fallbacks": 6,
-            "read_inline_fallback_drain": 2,
-            "read_inline_fallback_busy": 1,
-            "read_inline_fallback_ring": 1,
-            "read_inline_fallback_grant": 2,
-            "read_inline_fallback_credit": 0,
-            "read_inline_fallback_paused": 0,
-            "read_inline_fallback_coalesced": 0,
-            "live_inline_reap_contentions": 13,
-            "live_inline_reap_handoffs": 4,
             "softirq_net_rx": 70, "softirq_block": 4, "softirq_tasklet": 4,
             "rdma_interrupts": 30,
             "system_cpu_user_ns": 500_000_000,
@@ -2247,10 +2223,6 @@ class PerPhaseReadCounterTest(unittest.TestCase):
         self.assertEqual(row["leased_packed_page_deferral_ns"], 700)
         self.assertEqual(row["leased_write_ns"], 9000)
         self.assertEqual(row["leased_write_samples"], 8)
-        self.assertEqual(row["read_inline_fallback_grant"], 2)
-        self.assertEqual(row["read_inline_fallbacks"], 6)
-        self.assertEqual(row["live_inline_reap_contentions"], 13)
-        self.assertEqual(row["live_inline_reap_handoffs"], 4)
         self.assertEqual(row["softirq_net_rx"], 70)
         self.assertEqual(row["rdma_interrupts"], 30)
         self.assertEqual(row["system_cpu_softirq_ns"], 100_000_000)
@@ -2259,10 +2231,8 @@ class PerPhaseReadCounterTest(unittest.TestCase):
         for column in ("grant_hits", "grant_misses", "grant_evictions",
                        "lane_cpu_share",
                        "submit_samples", "leased_packed_page_deferrals",
-                       "read_inline_fallbacks", "read_inline_fallback_grant",
                        "leased_write_ns", "leased_write_samples",
-                       "live_inline_reap_contentions",
-                       "live_inline_reap_handoffs", "softirq_net_rx",
+                       "softirq_net_rx",
                        "softirq_block", "softirq_tasklet", "rdma_interrupts",
                        "system_cpu_user_ns", "system_cpu_sys_ns",
                        "system_cpu_softirq_ns",
@@ -2422,7 +2392,6 @@ class PerPhaseReadCounterTest(unittest.TestCase):
                 "leased_packed_page_overlap_waits": 5,
                 "leased_packed_page_overlap_wait_ns": 600,
                 "leased_write_ns": 9000, "leased_write_samples": 8,
-                "read_inline_fallbacks": 6,
                 "read_inline_fallback_drain": 2,
                 "read_inline_fallback_busy": 1,
                 "read_inline_fallback_ring": 1,

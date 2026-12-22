@@ -168,7 +168,7 @@ W2N_JOB.update({
 })
 
 
-def _read_lanes_allowance():
+def _read_allowance():
     """The allowance covering the direct ring pool for five owners."""
     return read_allowance.coordinator_read_allowance_bytes(
         owners=5, cache_bytes=0, max_pending_reads=256, pending_read_bytes=64 * 1024**2)
@@ -247,12 +247,6 @@ def _part_b_workloads(cluster):
         workload["name"] = f"sweep-read-batch-k16-c{callers}"
         workloads.append(workload)
     if cluster:
-        for callers in (64, 128):
-            for lanes in (8, 16):
-                workload = paper_campaign._parallel_workload("read", callers)
-                workload["name"] = f"sweep-read-c{callers}-lanes{lanes}"
-                workload["read_lanes"] = lanes
-                workloads.append(workload)
         for mode, poll, polled_writes in (
                 ("interrupt", 0, False), ("polled", 1, False)):
             workload = paper_campaign._parallel_workload("read", 1)
@@ -312,7 +306,7 @@ def _device_jobs(fleet):
             batch_limits=(dict(device_tier.DEVICE_BATCH_LIMITS)
                           if not fleet["native"] else None))
         if not fleet["native"]:
-            job["coordinator_read_memory_allowance_bytes"] = _read_lanes_allowance()
+            job["coordinator_read_memory_allowance_bytes"] = _read_allowance()
         jobs.append(job)
     return jobs
 

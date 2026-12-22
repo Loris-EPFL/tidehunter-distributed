@@ -2856,21 +2856,12 @@ def external_prepare_input(config, job, guest_root, *, storage_batches, binary_s
             raise SafetyError("coordinator_read_memory_allowance_bytes must be an integer in 512 MiB..16 GiB")
         prep["coordinator_read_memory_allowance_bytes"] = memory
     if prep.get("live_nvmeof") is not None and binary_seal is None:
-        # The engine charges every lane its full grant cache: lanes x owners x
-        # grants x rings x max_inflight_bytes, plus the cache and the pending
-        # window. Derive that budget from the coordinator host, never the
-        # preparing host. A declared value below it, or a charge above the host
-        # cap, fails the plan instead of over-committing.
-        live = prep["live_nvmeof"]
+        # The engine charges the bounded direct-read ring pool, one owner-wide
+        # grant table and one owner-wide live-pin set per owner, plus the cache
+        # and the pending window. Derive that budget from the prepared document,
+        # never the preparing host. A declared value below it, or a charge above
+        # the host cap, fails the plan instead of over-committing.
         fleet = config["fleet"]
-        # A fleet that names no client CPU count budgets the automatic worst
-        # case: half the CPUs that resolve to MAX_AUTO_READ_LANES, per owner.
-        cpus = fleet.get("client_cpus")
-        if job.get("perf_family"):
-            # The perf campaign's coordinator is the reviewed machine.
-            cpus = cloud_campaign.PERF_COORDINATOR_VCPUS
-        elif type(cpus) is not int or cpus < 1:
-            cpus = cloud_campaign.MAX_AUTO_READ_LANES * 2
         derived = cloud_campaign.coordinator_read_allowance_bytes(
             owners=len(owner_hosts),
             max_pending_reads=prep.get("max_pending_reads", 256),
@@ -2880,8 +2871,8 @@ def external_prepare_input(config, job, guest_root, *, storage_batches, binary_s
         declared = prep.get("coordinator_read_memory_allowance_bytes")
         if declared is not None and declared < derived:
             raise SafetyError(
-                f"coordinator_read_memory_allowance_bytes {declared} is below the lane "
-                f"charge {derived}")
+                f"coordinator_read_memory_allowance_bytes {declared} is below the read "
+                f"memory charge {derived}")
         allowance = derived if declared is None else declared
         memory_mib = fleet.get("client_memory_mib")
         if type(memory_mib) is int and memory_mib > 0:
