@@ -559,9 +559,6 @@ pub struct PartitionStats {
     /// Completed on-demand data barriers requested by owner reads beyond the
     /// durable prefix (a barrier finding nothing pending also counts).
     pub read_persist_requests: u64,
-    /// Scoped cold-grant fdatasyncs of a pinned WAL inode; they never advance
-    /// the durable prefix, so they can repeat until a barrier does.
-    pub cold_grant_syncs: u64,
     /// Retirement finish passes deferred because the allocator had not passed
     /// a victim. Exported from the owner's file maintenance counters.
     pub deferred_retirements: u64,
@@ -607,7 +604,6 @@ pub(crate) struct LiveTestDiagnostics {
     exports: Vec<LiveTestExport>,
     dropped_exports: u64,
     pub adoption: LiveTestAdoption,
-    cold_read_syncs: u64,
 }
 
 #[cfg(test)]
@@ -3415,7 +3411,7 @@ impl PartitionLog {
         self.persist_scope(PersistScope::Appended, None)
     }
 
-    /// Synchronous live-progress barrier: make everything appended durable and
+    /// Live-progress barrier: make everything appended durable and
     /// install the strict live root over it, so the next report covers it (see
     /// [`Self::durable_progress`]). A no-op when the report already covers the
     /// appended end, as on a recovered handle. Returns false when the stream is not

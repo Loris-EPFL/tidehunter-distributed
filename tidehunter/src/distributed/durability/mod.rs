@@ -76,7 +76,7 @@ impl<'de> serde::Deserialize<'de> for DurabilityConfig {
 pub struct DurabilityConfig {
     /// Opt-in: also sync once the oldest unsynced byte is this old (milliseconds). `None`
     /// (default) is native Tidehunter: sync only when a WAL fragment is finalized, or on
-    /// demand (flush, Synchronous acknowledgement, checkpoint capture).
+    /// demand (explicit flush, checkpoint capture).
     pub max_unsynced_age_ms: Option<u64>,
     /// Capacity of each owner's out-of-order completion buffer.
     pub max_pending_completions: usize,

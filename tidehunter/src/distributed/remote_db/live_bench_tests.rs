@@ -1466,7 +1466,6 @@ fn owner_delta(
         "live_frontier_bytes": sum(|s| s.0.live_frontier_bytes),
         "live_frontier_deferred": sum(|s| s.0.live_frontier_deferred),
         "read_persist_requests": sum(|s| s.0.read_persist_requests),
-        "cold_grant_syncs": sum(|s| s.0.cold_grant_syncs),
         "live_frontier_file_syncs": sum(|s| s.0.live_frontier_file_syncs),
         "live_frontier_namespace_syncs": sum(|s| s.0.live_frontier_namespace_syncs),
         "frontier_syncer_runs": sum(|s| s.1),

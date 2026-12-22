@@ -69,8 +69,8 @@ pub struct RetirementWitness {
     /// every adopted pass start. Bytes below it hold no live value: a `Keep`
     /// survivor is copied to the serving generation and re-pointed first.
     pub callback_from: u64,
-    /// Persisted Version B `CutRecord.live.next` (Native tier); `None` for
-    /// the Synchronous tier, which has no B cut.
+    /// Persisted durable-cut position for this stream; `None` when the live
+    /// stream has no durable cut.
     pub persisted_cut_next: Option<u64>,
 }
 

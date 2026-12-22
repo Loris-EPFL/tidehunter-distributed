@@ -3489,7 +3489,6 @@ impl RemoteDatabase {
             total.live_frontier_bytes += stats.live_frontier_bytes;
             total.live_frontier_deferred += stats.live_frontier_deferred;
             total.read_persist_requests += stats.read_persist_requests;
-            total.cold_grant_syncs += stats.cold_grant_syncs;
             total.deferred_retirements += stats.deferred_retirements;
             total.registered_records += stats.registered_records;
             total.reference_metadata_bytes += stats.reference_metadata_bytes;

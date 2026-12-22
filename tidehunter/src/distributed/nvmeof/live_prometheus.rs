@@ -595,7 +595,7 @@ fn fields(s: &LiveNvmeStats) -> Vec<(&'static str, u64, bool, &'static str)> {
         "extent_switch",
         extent_switch_ns,
         extent_switch_samples,
-        "Synchronous leased extent switch seconds including skip and adoption"
+        "Leased extent switch seconds including skip and adoption"
     );
     values.extend([
         (

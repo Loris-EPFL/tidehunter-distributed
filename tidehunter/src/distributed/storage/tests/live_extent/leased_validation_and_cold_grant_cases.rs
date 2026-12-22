@@ -456,10 +456,13 @@ fn cold_grant_uses_existing_owner_coverage_and_native_never_syncs() {
         if covered {
             log.persist_wal_through(frame.len() as u64).unwrap();
         }
-        let before = cold_frontiers(&log);
+        let syncs = || {
+            let stats = log.stats();
+            (stats.wal_file_syncs, stats.persistence_barriers)
+        };
+        let before = (cold_frontiers(&log), syncs());
         let lease = log.resolve_live_record(&reference).unwrap();
-        assert_eq!(cold_frontiers(&log), before);
-        assert_eq!(log.state.lock().live_test_diagnostics.cold_read_syncs, 0,);
+        assert_eq!((cold_frontiers(&log), syncs()), before);
         assert_eq!(log.receipt_count(), 0);
         drop(lease);
     }

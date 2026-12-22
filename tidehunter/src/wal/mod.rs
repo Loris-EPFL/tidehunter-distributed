@@ -503,8 +503,8 @@ impl Wal {
         metrics: Arc<Metrics>,
         prewrite: bool,
     ) -> io::Result<Arc<Self>> {
-        // The owner grants fragments to a remote writer: materialize them in
-        // the background preparer before readiness publishes, never at open.
+        // The owner grants fragments to a remote writer: the background
+        // preparer prepares their files before readiness publishes, never at open.
         Self::open_inner(
             base_path,
             layout,
@@ -545,8 +545,8 @@ impl Wal {
             // load that created the directory fresh has none (its file 0 is a
             // hole or a fallocated extent, and every read inside it sees
             // zeros). The prewrite knob zeroes reopened files at open; fresh
-            // files are allocated only, and the synchronous tier materializes
-            // their lease fragments one at a time.
+            // files are allocated only, and the background preparer prepares
+            // each lease file before readiness publishes it.
             let prewritten_through = if prewrite && !registry.created {
                 registry.files.keys().next_back().map_or(0, |&id| id.0 + 1)
             } else {

@@ -1,11 +1,11 @@
-//! Owner-side append frontier and group-commit syncer, shared by both durability tiers.
+//! Owner-side append frontier and group-commit syncer.
 //!
 //! One [`Frontier`] tracks one owner WAL. It mirrors the native Tidehunter tracker
 //! (paper §3.1/§5): writers finish in any order, and the *appended frontier* is the
 //! highest WAL offset below which every position is complete. One [`Syncer`] thread
 //! per owner WAL fsyncs up to the current appended frontier in a single call and then
-//! publishes the *synced frontier*. The tiers differ only in what an acknowledgement
-//! waits for (see `native.rs` and `synchronous.rs`); nothing here depends on the tier.
+//! publishes the *synced frontier*. An acknowledgement waits only for the appended
+//! frontier (see `native.rs`).
 //!
 //! Positions are WAL byte offsets. A range is `[start, end)`; frontiers are exclusive ends.
 //!
@@ -50,9 +50,8 @@ use std::time::{Duration, Instant};
 /// trigger (paper §3.1). The default policy is the same: the syncer runs when the appended
 /// frontier crosses a fragment boundary. This is a sync trigger, not a lag bound: a stalled
 /// or slow fsync cannot be interrupted, and writes accumulate meanwhile without backpressure.
-/// Waiters (Synchronous acknowledgements, explicit flush, checkpoint capture) and a
-/// queued nudge barrier demand ([`Frontier::request_barrier_sync`]) always trigger
-/// an immediate sync in addition.
+/// Waiters (explicit flush, checkpoint capture) and a queued nudge barrier demand
+/// ([`Frontier::request_barrier_sync`]) always trigger an immediate sync in addition.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct SyncPolicy {
     /// Size of the owner WAL fragment. Crossing a multiple of it triggers a sync.
