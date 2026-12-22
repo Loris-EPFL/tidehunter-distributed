@@ -147,6 +147,11 @@ pub enum WalRandomRead {
     /// lock is released, fills the cache or joins an in-flight fill, and
     /// every read is then a slice of the cached blob.
     CachedFill(IndexBlobFill),
+    /// A syscall-path hybrid index blob whose fixed V5 tag is validated on
+    /// first use, after the row lock is released. Built under the row lock
+    /// from the `File` reader; reads delegate to the body after the tag.
+    #[cfg(feature = "experimental-distributed")]
+    Tagged(crate::distributed::hybrid::loader::TaggedReader),
 }
 
 /// Native allocation pin for an externally written final frame. The tracker
@@ -1803,6 +1808,8 @@ impl WalRandomRead {
             WalRandomRead::File(_) => ReadType::Syscall,
             WalRandomRead::Cached(_) => ReadType::Cached,
             WalRandomRead::CachedFill(fill) => fill.read_type(),
+            #[cfg(feature = "experimental-distributed")]
+            WalRandomRead::Tagged(tagged) => tagged.read_type(),
         }
     }
 
@@ -1814,6 +1821,20 @@ impl WalRandomRead {
             WalRandomRead::Cached(bytes) => WalRandomRead::Cached(bytes.slice(offset..)),
             WalRandomRead::File(range) => WalRandomRead::File(range.skip(offset)),
             WalRandomRead::CachedFill(fill) => WalRandomRead::Mapped(fill.read(offset..fill.len())),
+            #[cfg(feature = "experimental-distributed")]
+            WalRandomRead::Tagged(tagged) => tagged.skip(offset),
+        }
+    }
+
+    /// Validates the hybrid index tag on first use. Native readers have no
+    /// tag and return `Ok`.
+    #[cfg(feature = "experimental-distributed")]
+    pub(crate) fn validate_index_tag(
+        &self,
+    ) -> Result<(), crate::distributed::storage::LocalDbError> {
+        match self {
+            WalRandomRead::Tagged(tagged) => tagged.validate(),
+            _ => Ok(()),
         }
     }
 }
@@ -1824,6 +1845,8 @@ impl RandomRead for WalRandomRead {
             WalRandomRead::Mapped(bytes) | WalRandomRead::Cached(bytes) => bytes.slice(range),
             WalRandomRead::File(fr) => fr.read(range),
             WalRandomRead::CachedFill(fill) => fill.read(range),
+            #[cfg(feature = "experimental-distributed")]
+            WalRandomRead::Tagged(tagged) => tagged.read(range),
         }
     }
 
@@ -1832,6 +1855,8 @@ impl RandomRead for WalRandomRead {
             WalRandomRead::Mapped(bytes) | WalRandomRead::Cached(bytes) => bytes.len(),
             WalRandomRead::File(range) => range.len(),
             WalRandomRead::CachedFill(fill) => fill.len(),
+            #[cfg(feature = "experimental-distributed")]
+            WalRandomRead::Tagged(tagged) => tagged.len(),
         }
     }
 }

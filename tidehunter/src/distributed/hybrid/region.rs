@@ -1,4 +1,4 @@
-//! Control-region V6 and the byte-cadence arithmetic of the hybrid index.
+//! Control-region V7 and the byte-cadence arithmetic of the hybrid index.
 //!
 //! Native Tidehunter stores a [`ControlRegion`] (sentinel, version, bincode)
 //! whose cut is a local WAL offset. The hybrid control region stores the same
@@ -18,12 +18,12 @@
 //!   durable.
 //!
 //! The file uses the native layout — 8-byte sentinel `u64::MAX`, 4-byte
-//! little-endian version, then the bincode payload — with version 6 from
+//! little-endian version, then the bincode payload — with version 7 from
 //! [`IndexCut::CONTROL_REGION_VERSION`]. The native V3 reader refuses it and
 //! this reader refuses every other version (plan invariant I9): a hybrid
 //! directory is never silently reinterpreted as a native one, whose 12-byte
-//! positions would be read as 48-byte positions, and a V6 binary refuses a V5
-//! region instead of migrating its old byte-counter semantics.
+//! positions would be read as 48-byte positions, and a V7 binary refuses older
+//! regions instead of migrating their semantics.
 
 use super::location::{LocationTable, LocationTableBuilder, MAX_LOCATIONS, StreamLocation};
 use crate::cell::CellId;
@@ -147,6 +147,10 @@ pub(crate) struct HybridControlRegion {
     /// Exclusive published floor read immediately before `byte_counter` at this
     /// store. Replay adds only bytes of batches at or above this version.
     pub(crate) published_floor: BatchVersion,
+    /// Highest snapshot head plus `DropCells` floor stored so far, never
+    /// lowered; `{0, 0}` with no region. Open compares it with the recovered
+    /// state cut and refuses a stored index above the recovered end.
+    pub(crate) stored_head: BatchVersion,
 }
 
 impl HybridControlRegion {
@@ -163,6 +167,7 @@ impl HybridControlRegion {
         locations: Vec<StreamLocation>,
         byte_counter: u64,
         published_floor: BatchVersion,
+        stored_head: BatchVersion,
     ) -> Self {
         Self {
             region: ControlRegion::new(snapshot, cut, key_shape, None),
@@ -171,6 +176,7 @@ impl HybridControlRegion {
             locations,
             byte_counter,
             published_floor,
+            stored_head,
         }
     }
 
@@ -245,10 +251,11 @@ pub(crate) fn max_region_cells(shape: &KeyShape) -> usize {
         })
 }
 
-/// The V6 control-region file of one hybrid database.
+/// The V7 control-region file of one hybrid database.
 pub(crate) struct HybridRegionStore {
     path: PathBuf,
     last_position: BatchVersion,
+    stored_head: BatchVersion,
     streams: Vec<StreamFront>,
     /// The stored location table; a store must extend it by an append-only
     /// prefix and never remove, change or reorder an entry.
@@ -274,6 +281,7 @@ impl HybridRegionStore {
         Self {
             path,
             last_position: <BatchVersion as IndexCut>::NONE,
+            stored_head: <BatchVersion as IndexCut>::NONE,
             streams: Vec::new(),
             locations: Vec::new(),
             #[cfg(test)]
@@ -297,6 +305,7 @@ impl HybridRegionStore {
             Some(mut region) => {
                 region.prepare_for_open(key_shape);
                 store.last_position = region.last_position();
+                store.stored_head = region.stored_head;
                 store.streams = region.streams.clone();
                 store.locations = region.locations.clone();
                 Some(region)
@@ -368,11 +377,12 @@ impl HybridRegionStore {
         let found = read_u32(&bytes, 8);
         let expected = <BatchVersion as IndexCut>::CONTROL_REGION_VERSION;
         if found != expected {
-            let reason = if found == 5 {
-                "version 5 is an older hybrid format and is refused without migration; \
-                 load the database new"
+            let reason = if found == 5 || found == 6 {
+                "an older hybrid format is refused without migration; load the database \
+                 again into a new directory"
             } else {
-                "a native version-3 or Exact directory is also refused"
+                "a native version-3 or Exact directory is also refused; load the \
+                 database again into a new directory"
             };
             return Err(LocalDbError::new(format!(
                 "control region {} has version {found}; the hybrid index requires \
@@ -388,6 +398,11 @@ impl HybridRegionStore {
                     path.display()
                 ))
             })
+    }
+
+    /// The `stored_head` of the loaded region (`{0, 0}` with no region).
+    pub(crate) fn stored_head(&self) -> BatchVersion {
+        self.stored_head
     }
 
     /// Durably replaces the control region. When this returns, a crash reopens
@@ -415,6 +430,12 @@ impl HybridRegionStore {
                 self.last_position
             )));
         }
+        if region.stored_head < self.stored_head {
+            return Err(LocalDbError::new(format!(
+                "control region stored_head regressed: new={:?} < old={:?}",
+                region.stored_head, self.stored_head
+            )));
+        }
         // The location table is append-only and never reused: a new region may
         // extend the stored table but may not remove, change or reorder an
         // entry, or an old index row would resolve to another stream.
@@ -430,6 +451,7 @@ impl HybridRegionStore {
         }
         let streams = region.streams.clone();
         let locations = region.locations.clone();
+        let stored_head = region.stored_head;
         let mut serialized = Vec::with_capacity(HEADER_LEN + 64 * 1024);
         serialized.extend_from_slice(&SENTINEL.to_le_bytes());
         serialized
@@ -441,7 +463,7 @@ impl HybridRegionStore {
             ))
         })?;
 
-        let temp = self.path.with_extension("v6.tmp");
+        let temp = self.path.with_extension("v7.tmp");
         let write = || -> std::io::Result<()> {
             let mut file = fs::File::create(&temp)?;
             file.write_all(&serialized)?;
@@ -464,6 +486,7 @@ impl HybridRegionStore {
         if let Some(hook) = &self.after_rename_hook {
             hook();
         }
+        self.stored_head = stored_head;
         // Make the new name durable. Until then a crash can reopen the
         // previous control region, which can reference files the caller
         // deletes after this call.

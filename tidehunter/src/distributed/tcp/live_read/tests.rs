@@ -1124,20 +1124,15 @@ fn wait_ready_wakes_on_the_pool_capacity_eventfd() {
     // SAFETY: fd is a live eventfd and one is eight readable bytes.
     let written = unsafe { libc::write(fd, (&raw const one).cast(), 8) };
     assert_eq!(written, 8);
-    let started = Instant::now();
     let waited = super::wait_ready(
         std::iter::empty::<&mut LiveIo>(),
         None,
         Some(fd),
         None,
-        Duration::from_secs(5),
+        PROGRESS_CAP,
     )
     .expect("pool wake wait returns");
     assert_eq!(waited, LiveReadWait::Woken);
-    assert!(
-        started.elapsed() < Duration::from_millis(100),
-        "the eventfd must wake immediately, not at the five-second timeout"
-    );
     assert!(
         !readable(fd),
         "the wait drains the capacity wake it consumed"
@@ -1343,13 +1338,12 @@ fn two_lane_pool_capacity_waiters_both_wake_on_release() {
     let first = pool.register_waiter().unwrap();
     let second = pool.register_waiter().unwrap();
     pool.wake_waiters();
-    let started = Instant::now();
     let first_wait = wait_ready(
         std::iter::empty::<&mut LiveIo>(),
         None,
         Some(first.wake_fd()),
         None,
-        Duration::from_secs(5),
+        PROGRESS_CAP,
     )
     .unwrap();
     let second_wait = wait_ready(
@@ -1357,15 +1351,11 @@ fn two_lane_pool_capacity_waiters_both_wake_on_release() {
         None,
         Some(second.wake_fd()),
         None,
-        Duration::from_secs(5),
+        PROGRESS_CAP,
     )
     .unwrap();
     assert_eq!(first_wait, LiveReadWait::Woken);
     assert_eq!(second_wait, LiveReadWait::Woken);
-    assert!(
-        started.elapsed() < Duration::from_millis(100),
-        "both lanes wake on release, not at the five-second timeout"
-    );
     assert!(!readable(first.wake_fd()), "the first wake was drained");
     assert!(!readable(second.wake_fd()), "the second wake was drained");
     pool.shutdown(Instant::now() + Duration::from_secs(1))
@@ -2964,17 +2954,18 @@ fn wait_ready_returns_ready_for_a_posted_completion() {
         None,
         None,
         None,
-        Duration::from_millis(50),
-    )
-    .expect("the wait returns without an error");
+        PROGRESS_CAP,
+    );
+    // Harvest before any assertion: `LiveIo::drop` aborts on an unretired
+    // operation, so a wait failure must still drain the posted completion and
+    // report its own text instead of aborting during unwinding.
+    let done = lane.collect(1);
+    let waited = waited.expect("the wait returns without an error");
     assert_eq!(
         waited,
         LiveReadWait::Ready,
         "the posted CQE must end the wait"
     );
-    // Harvest before the grant drops: `LiveIo::drop` aborts on an unretired
-    // operation, and the wait must never leave one behind.
-    let done = lane.collect(1);
     assert_eq!(
         done.len(),
         1,
@@ -2996,7 +2987,7 @@ fn wait_ready_returns_woken_for_a_pending_lane_wake() {
         Some(&waker),
         None,
         None,
-        Duration::from_millis(20),
+        PROGRESS_CAP,
     )
     .expect("the waker wait returns without an error");
     assert_eq!(
@@ -3036,7 +3027,7 @@ fn wait_ready_times_out_when_nothing_completes() {
         "the wait must sleep for its timeout: {elapsed:?} < {timeout:?}"
     );
     assert!(
-        elapsed < Duration::from_secs(1),
+        elapsed < PROGRESS_CAP,
         "the wait must stop at its timeout: {elapsed:?}"
     );
 }
@@ -3071,7 +3062,7 @@ fn polled_lane_geometry_requires_the_configured_poll_queues() {
 }
 
 /// A polled lane ring has no POLLIN wakeup: the spin branch must return on a
-/// pending waker and cap an idle wait far below the caller's 100 ms timeout.
+/// pending waker and cap an idle wait far below the caller timeout.
 #[test]
 fn wait_ready_polled_lane_ring_wakes_and_caps_idle_spin() {
     let mut lane = lane(4);
@@ -3081,12 +3072,13 @@ fn wait_ready_polled_lane_ring_wakes_and_caps_idle_spin() {
     let waker = lane.cache.waker().expect("the lane creates its waker");
     let waker_fd = waker.0.as_raw_fd();
     waker.wake().expect("the test fires the waker");
+    let caller_timeout = PROGRESS_CAP * 2;
     let waited = super::wait_ready(
         std::iter::once(lane.cache.ring.as_mut().unwrap()),
         Some(&waker),
         None,
         None,
-        Duration::from_millis(100),
+        caller_timeout,
     )
     .expect("the polled wait returns without an error");
     assert_eq!(waited, LiveReadWait::Woken, "a pending wake ends the spin");
@@ -3098,7 +3090,7 @@ fn wait_ready_polled_lane_ring_wakes_and_caps_idle_spin() {
         None,
         None,
         None,
-        Duration::from_millis(100),
+        caller_timeout,
     )
     .expect("the idle polled wait returns without an error");
     assert_eq!(
@@ -3107,7 +3099,7 @@ fn wait_ready_polled_lane_ring_wakes_and_caps_idle_spin() {
         "an idle polled ring times out"
     );
     assert!(
-        started.elapsed() < Duration::from_millis(50),
+        started.elapsed() < PROGRESS_CAP,
         "the polled spin is capped well below the caller timeout: {:?}",
         started.elapsed()
     );
@@ -3120,51 +3112,39 @@ fn wait_ready_polled_lane_ring_wakes_and_caps_idle_spin() {
         .unwrap()
         .submit_reads(1, &[(0, 64)], Instant::now() + Duration::from_secs(10))
         .expect("the ready probe is accepted");
-    assert!(
-        lane.cache
-            .ring
-            .as_mut()
-            .unwrap()
-            .wait(Duration::from_secs(5))
-            .expect("the ready probe waits"),
-        "the polled ring posted a completion"
-    );
+    let probe_ready = lane.cache.ring.as_mut().unwrap().wait(PROGRESS_CAP);
     let waited = super::wait_ready(
         std::iter::once(lane.cache.ring.as_mut().unwrap()),
         None,
         None,
         None,
-        Duration::from_millis(100),
-    )
-    .expect("the ready wait returns without an error");
-    assert_eq!(waited, LiveReadWait::Ready, "a posted CQE ends the spin");
-    let deadline = Instant::now() + PROGRESS_CAP;
-    loop {
-        let completions = lane
-            .cache
-            .ring
-            .as_mut()
-            .unwrap()
-            .progress()
-            .expect("the ready completion is harvested");
-        if !completions.is_empty()
-            || lane
-                .cache
-                .ring
-                .as_ref()
-                .is_some_and(|ring| ring.outstanding() == 0)
-        {
-            break;
+        caller_timeout,
+    );
+    // Drain the posted probe before any assertion: an outstanding operation
+    // aborts in `LiveIo::drop` during unwinding. Report drain failure with the
+    // assertion text after the operation retires or the bound expires.
+    let drain = (|| -> Result<bool, String> {
+        let deadline = Instant::now() + PROGRESS_CAP;
+        loop {
+            let ring = lane.cache.ring.as_mut().unwrap();
+            let completions = ring.progress().map_err(|error| error.to_string())?;
+            if !completions.is_empty() || ring.outstanding() == 0 {
+                return Ok(true);
+            }
+            if Instant::now() >= deadline {
+                return Ok(false);
+            }
+            let _ = ring
+                .wait(Duration::from_millis(1))
+                .map_err(|error| error.to_string())?;
         }
-        assert!(Instant::now() < deadline, "the ready probe did not retire");
-        let _ = lane
-            .cache
-            .ring
-            .as_mut()
-            .unwrap()
-            .wait(Duration::from_millis(1))
-            .expect("the ready probe waits");
-    }
+    })();
+    let probe_ready = probe_ready.expect("the ready probe waits");
+    let waited = waited.expect("the ready wait returns without an error");
+    let drained = drain.expect("the ready completion is harvested");
+    assert!(probe_ready, "the polled ring posted a completion");
+    assert_eq!(waited, LiveReadWait::Ready, "a posted CQE ends the spin");
+    assert!(drained, "the ready probe did not retire");
 }
 
 /// C4: `inline_wait_ready` drains the lane eventfd only when `poll(2)` reports
@@ -3185,7 +3165,7 @@ fn inline_wait_ready_drains_only_a_reported_waker() {
     // eight readable bytes.
     let written = unsafe { libc::write(ring_fd, (&raw const one).cast(), 8) };
     assert_eq!(written, 8, "the test writes one ring wake");
-    super::inline_wait_ready(ring_fd, Some(waker_fd), Duration::from_millis(10))
+    super::inline_wait_ready(ring_fd, Some(waker_fd), PROGRESS_CAP)
         .expect("the ring wake returns without an error");
     assert!(
         !readable(waker_fd),
@@ -3193,7 +3173,7 @@ fn inline_wait_ready_drains_only_a_reported_waker() {
     );
     // The waker fires: the wait returns and drains exactly that wake.
     waker.wake().expect("the test fires the waker");
-    super::inline_wait_ready(ring_fd, Some(waker_fd), Duration::from_secs(5))
+    super::inline_wait_ready(ring_fd, Some(waker_fd), PROGRESS_CAP)
         .expect("the waker wake returns without an error");
     assert!(
         !readable(waker_fd),

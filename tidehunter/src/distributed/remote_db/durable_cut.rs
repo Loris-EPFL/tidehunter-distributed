@@ -3,36 +3,29 @@
 //! A Native acknowledgement waits for the owner page cache, not for an fsync
 //! (paper §3.1). One native WAL loses at most a suffix after a power loss. With
 //! one WAL per owner, each owner can lose a different suffix, so plain recovery
-//! can keep a later batch and lose an earlier one. The coordinator therefore
-//! persists a cut: every batch of the epoch with a sequence below `next` is
-//! synced on its owner or was aborted. Recovery extends the cut over the run of
-//! surviving sequences that starts at it and discards every batch above that
-//! run, which keeps an exact prefix of the coordinator's version order.
+//! can keep a later batch and lose an earlier one. Recovery stops at the first
+//! missing batch in version order and keeps the exact prefix before it; a
+//! recorded `truncations` entry `{epoch, next}` rejects every batch of that
+//! epoch at or above `next`, so a discarded batch never returns. When a
+//! retained epoch ends below its recorded end, every newer epoch is rejected
+//! and recorded at its start.
 //!
-//! Owner continuity: an owner is continuous when its incarnation at the
-//! recovery fence equals the incarnation recorded for the epoch and its recovery
-//! found no hole and it saw no persistence failure (`NodeStatus::recovery_clean`).
-//! The incarnation is random per owner open, so every owner process restart
-//! changes it: a failed fsync can drop dirty pages without a reboot, and the
-//! owner then stops. A continuous owner is the same process that appended, with
-//! no failed sync, so it lost nothing it appended. The continuity bound is the minimum
-//! recorded synced end over the other owners (unbounded when every owner is
-//! continuous). A sequence missing below the bound was never written (aborted):
-//! the run skips it. A sequence missing at or above it may have been lost: the run
-//! stops there.
-//!
-//! Live cut (exclusive) = min(published floor, synced end of every owner that
-//! holds a receipted batch its last report does not cover). An idle owner does
-//! not pin the cut. The minimum is O(owners) at report cadence, never on the
+//! The open-time record (format 3) holds only `format`, `database` and
+//! `truncations`; open persists it only when its entries change. The serving
+//! epoch's cut is in memory: exclusive end below every batch of the epoch is
+//! synced on its owner. It is min(published floor, synced end of every owner
+//! that holds a receipted batch its last report does not cover); an idle owner
+//! does not pin it. The minimum is O(owners) at report cadence, never on the
 //! write path; the write path stores one atomic per receipt group and one per
-//! publication call.
+//! publication call. The actor advances the in-memory cut without rewriting
+//! the record.
 //!
 //! Threads: one poller per owner (`value-wal-durable-{partition}`) on its own
 //! plain connection, and one actor (`value-wal-durable-cut`). The actor owns the
-//! tracker and is the only writer of the record while the database serves.
-//! The cut advances only from owner-reported synced ends; no caller certifies a
-//! prefix. An explicit flush waits through this tracker, so it returns only
-//! after the record covers the prefix captured at flush entry.
+//! tracker and the in-memory cut. The cut advances only from owner-reported
+//! synced ends; no caller certifies a prefix. An explicit flush waits through
+//! this tracker, so it returns only after the in-memory cut covers the prefix
+//! captured at flush entry.
 
 use super::super::durability::DurableCutConfig;
 use super::super::storage::{
@@ -47,18 +40,20 @@ use crate::distributed::hybrid::loader::CutSources;
 use parking_lot::{Condvar, Mutex};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, VecDeque};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, mpsc};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-/// Record file in the authority directory. Written by open before the epoch is
-/// activated, then by the actor only. The name stays fixed across formats, so an
-/// older record fails to load instead of reading as absent.
+/// Record file in the authority directory. Written by open before an epoch
+/// activates, and by offline trim when it forgets a retired generation. The
+/// name stays fixed across formats, so an older record fails to load instead of
+/// reading as absent.
 pub(super) const RECORD: &str = "durable-cut.v1";
-/// 2: owner marks hold the owner incarnation instead of the kernel boot id.
-const FORMAT: u32 = 2;
+/// 2: the old record also held a periodic live cut and owner continuity marks.
+/// 3: `format`, `database` and `truncations` only.
+const FORMAT: u32 = 3;
 /// Lag samples kept by the tracker. When full, the newest sample absorbs new
 /// floors and keeps its older time: the age can only be overestimated.
 const MAX_SAMPLES: usize = 256;
@@ -71,48 +66,61 @@ pub(super) struct EpochCut {
     pub next: u64,
 }
 
-/// Continuity evidence of one owner in the tracked epoch.
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub(super) struct OwnerMark {
-    pub partition: u32,
-    /// The owner's incarnation at the epoch's fence. Zero once a report showed
-    /// another incarnation: such an owner is never continuous.
-    pub incarnation: [u8; 16],
-    /// One above the highest sequence the owner reported synced.
-    pub synced_next: u64,
-}
-
-/// What the recovery fence reported about one owner.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(super) struct OwnerFence {
-    pub partition: u32,
-    pub incarnation: [u8; 16],
-    pub recovery_clean: bool,
-}
-
 /// The persisted cut record (CRC-framed YAML, like the authority manifest).
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct CutRecord {
     format: u32,
     database: [u8; 16],
-    /// The epoch that runs under the durable-prefix contract and its persisted
-    /// cut. `None` when the current epoch is not tracked.
-    live: Option<EpochCut>,
-    /// One mark per owner of the `live` epoch, in endpoint order; empty when
-    /// `live` is `None`. Written with the cut, so a mark can lag its owner's
-    /// reports; a lagging mark only lowers the continuity bound.
-    owners: Vec<OwnerMark>,
-    /// One entry per tracked epoch, written by the first recovery after it:
-    /// that recovery kept only the batches of `epoch` below `next`. Every later
-    /// recovery honours it, so a discarded batch never returns. Epochs ascend;
-    /// at most one entry per retained fencing generation: an offline open drops
-    /// the entry of a trimmed generation (`forget_retired_generation`).
+    /// One entry per tracked epoch: recovery kept only the batches of `epoch`
+    /// below `next`. Every later recovery honours it, so a discarded batch
+    /// never returns. Epochs ascend; at most one entry per retained fencing
+    /// generation: an offline open drops the entry of a trimmed generation
+    /// (`forget_retired_generation`).
     truncations: Vec<EpochCut>,
 }
 
 impl CutRecord {
+    /// Probe the top-level `format` before any full-struct deserialization.
+    /// A missing record is `Ok(())`; any other read error fails the open.
+    pub(super) fn probe_format(path: &Path) -> Result<(), LocalDbError> {
+        let file = path.join(RECORD);
+        let value: serde_yaml::Value = match read_metadata(&file) {
+            Ok(value) => value,
+            Err(StorageError::Io(error)) if error.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(());
+            }
+            Err(error) => {
+                return Err(LocalDbError::new(format!(
+                    "durable cut record {}: {error}",
+                    file.display()
+                )));
+            }
+        };
+        let format = value
+            .as_mapping()
+            .and_then(|mapping| mapping.get(serde_yaml::Value::from("format")));
+        let integer = format
+            .and_then(serde_yaml::Value::as_i64)
+            .map(i128::from)
+            .or_else(|| format.and_then(serde_yaml::Value::as_u64).map(i128::from));
+        match integer {
+            Some(3) => Ok(()),
+            Some(2) => Err(LocalDbError::new(format!(
+                "durable cut record {} has format 2, written by b3dbcdaf and older native builds; this release requires format 3 and does not migrate old databases. Load the database again into a new directory.",
+                file.display()
+            ))),
+            Some(other) => Err(LocalDbError::new(format!(
+                "durable cut record {} has unsupported format {other}; this release requires format 3. Load the database again into a new directory.",
+                file.display()
+            ))),
+            None => Err(LocalDbError::new(format!(
+                "durable cut record {} has an invalid format field; expected integer 3",
+                file.display()
+            ))),
+        }
+    }
+
     /// Read and validate the record; `None` only when the file does not exist.
     /// Any other error (permission, I/O, a directory in its place) fails the open:
     /// an unreadable record must never read as "no truncations".
@@ -121,6 +129,7 @@ impl CutRecord {
         database: [u8; 16],
         current_epoch: u64,
     ) -> Result<Option<Self>, LocalDbError> {
+        Self::probe_format(path)?;
         let file = path.join(RECORD);
         let record: Self = match read_metadata(&file) {
             Ok(record) => record,
@@ -143,10 +152,6 @@ impl CutRecord {
             || record.database != database
             || !ascending
             || last.is_some_and(|epoch| epoch >= current_epoch)
-            || record.live.is_some_and(|live| {
-                live.epoch >= current_epoch || last.is_some_and(|e| e >= live.epoch)
-            })
-            || (record.live.is_none() && !record.owners.is_empty())
         {
             return Err(LocalDbError::new(format!(
                 "durable cut record {} differs from the authority",
@@ -174,207 +179,332 @@ impl CutRecord {
         Ok(())
     }
 
-    /// The tracked generation, if any.
-    pub(super) fn live_generation(&self) -> Option<u64> {
-        self.live.map(|live| live.epoch)
-    }
-
     /// Drop the truncation of a trimmed fencing generation. Offline open only:
     /// after every owner acknowledged the trim and before a durable-cut actor
-    /// starts. Never touches `live`. Returns whether the record changed.
-    pub(super) fn forget_retired_generation(
-        &mut self,
-        generation: u64,
-    ) -> Result<bool, LocalDbError> {
-        if self.live.is_some_and(|live| live.epoch == generation) {
-            return Err(LocalDbError::new(format!(
-                "durable cut still tracks fencing generation {generation}"
-            )));
-        }
+    /// starts. Returns whether the record changed.
+    pub(super) fn forget_retired_generation(&mut self, generation: u64) -> bool {
         let before = self.truncations.len();
         self.truncations.retain(|cut| cut.epoch != generation);
-        Ok(self.truncations.len() != before)
+        self.truncations.len() != before
     }
 }
-
-/// The bound recovery applied to the tracked epoch: it kept only the batches of
-/// `epoch` with a sequence below `next`.
+/// One recovered epoch's end and the reason it stopped.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct RecoveredCut {
     pub epoch: u64,
-    pub next: u64,
+    /// First sequence not kept for this epoch.
+    pub recovered_end: u64,
+    /// The previous `truncations` end for this epoch, if one existed.
+    pub last_persisted_cut: Option<u64>,
+    /// A prior entry existed and `recovered_end < last_persisted_cut`.
+    pub recovered_below_last: bool,
+    pub reason: RecoveryReason,
 }
 
-/// The epoch whose bound this recovery decides.
-struct OpenTruncation {
-    epoch: u64,
-    next: u64,
-    /// No lost sequence seen yet.
-    extending: bool,
-    /// Continuity bound (exclusive): a missing sequence below it was never written.
-    bound: u64,
+/// Why a recovered epoch ended where it did.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum RecoveryReason {
+    /// No gap and no older-epoch stop.
+    None,
+    /// A missing sequence or a tail below a prior recorded end.
+    Gap,
+    /// A newer epoch rejected because an older retained epoch ended below its
+    /// recorded end.
+    OlderEpoch,
+}
+
+impl RecoveryReason {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::Gap => "gap",
+            Self::OlderEpoch => "older_epoch",
+        }
+    }
+}
+
+/// The open-time recovery decision.
+pub(super) struct RecoveryResult {
+    /// The record to persist when open changed its entries.
+    pub record: Option<CutRecord>,
+    /// One entry per recovered epoch (including newer epochs stopped globally).
+    pub recovered: Vec<RecoveredCut>,
+    /// The recovered state's cut for the stored-head check: the global stop,
+    /// else the latest served epoch's recovered end.
+    pub recovered_state_cut: BatchVersion,
+}
+
+/// Progress of one tracked epoch (`epoch >= cut.epoch`).
+#[derive(Clone, Copy)]
+struct EpochProgress {
+    /// Next sequence the contiguous surviving prefix expects.
+    expected: u64,
+    /// A batch with `sequence > expected` was observed.
+    gap: bool,
+    /// No later batch of this epoch is kept.
+    stopped: bool,
 }
 
 /// Replay filter built at open from the record, before tail replay.
 pub(super) struct RecoveryPlan {
     database: [u8; 16],
-    existed: bool,
+    cut: BatchVersion,
     truncations: Vec<EpochCut>,
     recorded: BTreeMap<u64, u64>,
-    open: Option<OpenTruncation>,
+    epochs: BTreeMap<u64, EpochProgress>,
+    /// Batches at or after this version are rejected after an older retained
+    /// epoch ended below its recorded end.
+    global_stop: Option<BatchVersion>,
     pub discarded: u64,
-    pub extended: u64,
-    /// Missing sequences the extension skipped as never written.
-    pub skipped: u64,
-    /// The continuity bound of an Extend truncation; `u64::MAX` when every owner
-    /// was continuous.
-    pub continuity_bound: Option<u64>,
-}
-
-/// Minimum recorded synced end over the owners that are not continuous;
-/// `u64::MAX` when all are. No evidence for an owner (no mark) gives 0.
-fn continuity_bound(marks: &[OwnerMark], fenced: &[OwnerFence]) -> u64 {
-    if marks.is_empty() {
-        return 0;
-    }
-    let unmarked = fenced
-        .iter()
-        .any(|owner| !marks.iter().any(|mark| mark.partition == owner.partition));
-    if unmarked {
-        return 0;
-    }
-    marks
-        .iter()
-        .map(|mark| {
-            let continuous = fenced.iter().any(|owner| {
-                owner.partition == mark.partition
-                    && owner.incarnation == mark.incarnation
-                    && owner.recovery_clean
-            });
-            if continuous {
-                u64::MAX
-            } else {
-                mark.synced_next
-            }
-        })
-        .min()
-        .unwrap_or(0)
 }
 
 impl RecoveryPlan {
-    /// `checkpoint` is the last batch of the committed checkpoint. Every batch
-    /// it covers was synced before the checkpoint committed. `fenced` holds the
-    /// fence status of every owner, for the continuity rule.
-    pub(super) fn new(
-        record: Option<CutRecord>,
-        database: [u8; 16],
-        checkpoint: Option<BatchVersion>,
-        fenced: &[OwnerFence],
-    ) -> Self {
-        let existed = record.is_some();
-        let (live, marks, truncations) = record.map_or((None, Vec::new(), Vec::new()), |record| {
-            (record.live, record.owners, record.truncations)
-        });
+    /// `cut` is the loaded table's opened cut (exclusive): epochs below its
+    /// epoch are already in the stored index and are not replayed or checked.
+    pub(super) fn new(record: Option<CutRecord>, database: [u8; 16], cut: BatchVersion) -> Self {
+        let truncations = record.map_or_else(Vec::new, |record| record.truncations);
         let recorded: BTreeMap<_, _> = truncations
             .iter()
             .map(|cut| (cut.epoch, cut.next))
             .collect();
-        let open = live
-            .filter(|live| !recorded.contains_key(&live.epoch))
-            .map(|live| OpenTruncation {
-                epoch: live.epoch,
-                next: live.next.max(
-                    checkpoint
-                        .filter(|version| version.epoch == live.epoch)
-                        .map_or(0, |version| version.sequence.saturating_add(1)),
-                ),
-                extending: true,
-                bound: continuity_bound(&marks, fenced),
-            });
-        let continuity_bound = open.as_ref().map(|open| open.bound);
-        Self {
+        let mut plan = Self {
             database,
-            existed,
+            cut,
             truncations,
             recorded,
-            open,
+            epochs: BTreeMap::new(),
+            global_stop: None,
             discarded: 0,
-            extended: 0,
-            skipped: 0,
-            continuity_bound,
+        };
+        // Seed every epoch the record names at or above the cut with its start.
+        let seeded: Vec<u64> = plan
+            .recorded
+            .keys()
+            .copied()
+            .filter(|&epoch| epoch >= plan.cut.epoch)
+            .collect();
+        for epoch in seeded {
+            plan.touch(epoch);
+        }
+        plan
+    }
+
+    fn start(&self, epoch: u64) -> u64 {
+        if epoch == self.cut.epoch {
+            self.cut.sequence
+        } else {
+            0
         }
     }
 
-    /// Whether replay keeps this batch. Replay visits each epoch in ascending
-    /// version order, which makes the extension a single pass.
-    pub(super) fn keep(&mut self, version: BatchVersion) -> bool {
-        let keep = if let Some(&next) = self.recorded.get(&version.epoch) {
-            version.sequence < next
-        } else {
-            match &mut self.open {
-                Some(open) if open.epoch == version.epoch => {
-                    if version.sequence < open.next {
-                        true
-                    } else if open.extending
-                        && (version.sequence == open.next || version.sequence <= open.bound)
-                    {
-                        // Every missing sequence in [next, sequence) is below
-                        // the continuity bound: it was never written.
-                        self.skipped += version.sequence - open.next;
-                        open.next = version.sequence.saturating_add(1);
-                        self.extended += 1;
-                        true
-                    } else {
-                        open.extending = false;
-                        false
-                    }
-                }
-                _ => true,
+    fn touch(&mut self, epoch: u64) -> &mut EpochProgress {
+        let start = self.start(epoch);
+        self.epochs.entry(epoch).or_insert(EpochProgress {
+            expected: start,
+            gap: false,
+            stopped: false,
+        })
+    }
+
+    /// Stop globally when an earlier retained epoch with a recorded end is
+    /// already below that end. Returns true when a batch of `epoch` must be
+    /// rejected for that reason.
+    fn stop_from_older_epoch(&mut self, epoch: u64) -> bool {
+        let earlier: Vec<(u64, u64)> = self
+            .recorded
+            .iter()
+            .filter(|entry| *entry.0 >= self.cut.epoch && *entry.0 < epoch)
+            .map(|(&earlier, &next)| (earlier, next))
+            .collect();
+        for (earlier, next) in earlier {
+            let expected = self
+                .epochs
+                .get(&earlier)
+                .map_or_else(|| self.start(earlier), |progress| progress.expected);
+            if expected < next {
+                self.global_stop = Some(BatchVersion {
+                    epoch: earlier,
+                    sequence: expected,
+                });
+                return true;
             }
+        }
+        false
+    }
+
+    /// Whether replay keeps this batch. Replay visits streams in ascending
+    /// version order, so each epoch's surviving prefix is one pass.
+    pub(super) fn keep(&mut self, version: BatchVersion) -> bool {
+        if version < self.cut {
+            // Below the stored region cut: read again and dropped by the
+            // replay source, never checked as a recovery epoch.
+            return true;
+        }
+        if let Some(stop) = self.global_stop
+            && version >= stop
+        {
+            self.touch(version.epoch);
+            self.discarded += 1;
+            return false;
+        }
+        if self.global_stop.is_none() && self.stop_from_older_epoch(version.epoch) {
+            self.touch(version.epoch);
+            self.discarded += 1;
+            return false;
+        }
+        let recorded = self.recorded.get(&version.epoch).copied();
+        let progress = self.touch(version.epoch);
+        let keep = if progress.stopped {
+            false
+        } else if recorded.is_some_and(|next| version.sequence >= next) {
+            progress.stopped = true;
+            false
+        } else if version.sequence == progress.expected {
+            progress.expected = progress.expected.saturating_add(1);
+            true
+        } else {
+            if version.sequence > progress.expected {
+                progress.gap = true;
+            }
+            progress.stopped = true;
+            false
         };
         self.discarded += u64::from(!keep);
         keep
     }
 
-    /// The record to persist before `epoch` activates, and the bound this
-    /// recovery decided. No record is written when none existed and `epoch` is
-    /// not tracked (a Synchronous owner). A tracked
-    /// epoch starts with one mark per fenced owner (its incarnation, nothing synced).
-    pub(super) fn finish(
-        mut self,
-        epoch: u64,
-        tracked: bool,
-        fenced: &[OwnerFence],
-    ) -> (Option<CutRecord>, Option<RecoveredCut>) {
-        let decided = self.open.take().map(|open| RecoveredCut {
-            epoch: open.epoch,
-            next: open.next,
-        });
-        if let Some(cut) = decided {
-            self.truncations.push(EpochCut {
-                epoch: cut.epoch,
-                next: cut.next,
+    /// Persist the open-time entries before `epoch` activates, and report every
+    /// recovered epoch. `retained` is the authority's served retained
+    /// generations below the new serving epoch, ascending.
+    pub(super) fn finish(mut self, epoch: u64, retained: &[u64]) -> RecoveryResult {
+        for &served in retained {
+            if served < epoch && served >= self.cut.epoch {
+                self.touch(served);
+            }
+        }
+        let tracked: Vec<u64> = {
+            let mut epochs: std::collections::BTreeSet<u64> = self
+                .epochs
+                .keys()
+                .chain(self.recorded.keys())
+                .copied()
+                .filter(|&e| e >= self.cut.epoch && e < epoch)
+                .collect();
+            epochs.extend(
+                retained
+                    .iter()
+                    .copied()
+                    .filter(|&e| e >= self.cut.epoch && e < epoch),
+            );
+            epochs.into_iter().collect()
+        };
+        // Apply the cross-epoch check for epochs that had no surviving batch.
+        if self.global_stop.is_none() {
+            for &earlier in &tracked {
+                let Some(&next) = self.recorded.get(&earlier) else {
+                    continue;
+                };
+                let expected = self
+                    .epochs
+                    .get(&earlier)
+                    .map_or_else(|| self.start(earlier), |progress| progress.expected);
+                if expected < next && tracked.iter().any(|&later| later > earlier) {
+                    self.global_stop = Some(BatchVersion {
+                        epoch: earlier,
+                        sequence: expected,
+                    });
+                    break;
+                }
+            }
+        }
+        let stop = self.global_stop;
+        let mut recovered = Vec::with_capacity(tracked.len());
+        let mut next_by_epoch = BTreeMap::new();
+        for &tracked_epoch in &tracked {
+            let progress = self.epochs.get(&tracked_epoch);
+            let observed =
+                progress.map_or_else(|| self.start(tracked_epoch), |progress| progress.expected);
+            let last_persisted_cut = self.recorded.get(&tracked_epoch).copied();
+            let (recovered_end, reason) = if stop.is_some_and(|stop| tracked_epoch > stop.epoch) {
+                (self.start(tracked_epoch), RecoveryReason::OlderEpoch)
+            } else {
+                let next = last_persisted_cut.map_or(observed, |previous| previous.min(observed));
+                let gap = progress.is_some_and(|progress| progress.gap)
+                    || last_persisted_cut.is_some_and(|previous| next < previous);
+                (
+                    next,
+                    if gap {
+                        RecoveryReason::Gap
+                    } else {
+                        RecoveryReason::None
+                    },
+                )
+            };
+            let recovered_below_last =
+                last_persisted_cut.is_some_and(|previous| recovered_end < previous);
+            next_by_epoch.insert(tracked_epoch, recovered_end);
+            recovered.push(RecoveredCut {
+                epoch: tracked_epoch,
+                recovered_end,
+                last_persisted_cut,
+                recovered_below_last,
+                reason,
             });
         }
-        let record = (self.existed || tracked).then(|| CutRecord {
+        // Existing entries stay; epochs > the global stop are lowered to their
+        // start, and every tracked epoch gets its observed (never raised) end.
+        let mut entries: BTreeMap<u64, u64> = self
+            .truncations
+            .iter()
+            .map(|cut| (cut.epoch, cut.next))
+            .collect();
+        if let Some(stop) = stop {
+            for (&cut_epoch, next) in &mut entries {
+                if cut_epoch > stop.epoch {
+                    *next = 0;
+                }
+            }
+        }
+        for (&tracked_epoch, &next) in &next_by_epoch {
+            if let Some(existing) = entries.get_mut(&tracked_epoch) {
+                *existing = (*existing).min(next);
+            } else {
+                entries.insert(tracked_epoch, next);
+            }
+        }
+        let truncations: Vec<EpochCut> = entries
+            .into_iter()
+            .map(|(epoch, next)| EpochCut { epoch, next })
+            .collect();
+        let record = (truncations != self.truncations).then(|| CutRecord {
             format: FORMAT,
             database: self.database,
-            live: tracked.then_some(EpochCut { epoch, next: 0 }),
-            owners: if tracked {
-                fenced
-                    .iter()
-                    .map(|owner| OwnerMark {
-                        partition: owner.partition,
-                        incarnation: owner.incarnation,
-                        synced_next: 0,
-                    })
-                    .collect()
-            } else {
-                Vec::new()
-            },
-            truncations: self.truncations,
+            truncations: truncations.clone(),
         });
-        (record, decided)
+        let last_served = retained
+            .iter()
+            .copied()
+            .filter(|&served| served < epoch)
+            .max();
+        let recovered_state_cut = match stop {
+            Some(stop) => stop,
+            None => last_served.map_or_else(
+                || BatchVersion {
+                    epoch: 0,
+                    sequence: 0,
+                },
+                |served| BatchVersion {
+                    epoch: served,
+                    sequence: next_by_epoch.get(&served).copied().unwrap_or(0),
+                },
+            ),
+        };
+        RecoveryResult {
+            record,
+            recovered,
+            recovered_state_cut,
+        }
     }
 }
 
@@ -642,6 +772,9 @@ struct Shared {
     /// Test hook: one count per completed owner-poller park, in endpoint order.
     #[cfg(test)]
     park_samples: Box<[AtomicU64]>,
+    /// Test hook: one count per entered owner-poller park, in endpoint order.
+    #[cfg(test)]
+    park_entries: Box<[AtomicU64]>,
     /// Test hook: how many nudge requests `wait_through` issued per owner.
     #[cfg(test)]
     owner_nudges: Box<[AtomicU64]>,
@@ -690,8 +823,8 @@ pub struct DurableCutStats {
     /// False when this epoch is not tracked (a Synchronous owner).
     pub enabled: bool,
     pub epoch: u64,
-    /// Every batch of `epoch` below this sequence is synced or aborted, and the
-    /// record on disk says so.
+    /// In-memory exclusive cut: every batch of `epoch` below this sequence is
+    /// synced or aborted. The open-time record holds truncations only.
     pub persisted_next: u64,
     pub reports: u64,
     pub nudges: u64,
@@ -711,7 +844,6 @@ enum Message {
         owner: usize,
         synced_next: u64,
         appended_end: u64,
-        incarnation: [u8; 16],
     },
     Stop,
 }
@@ -744,18 +876,13 @@ pub(super) struct PollTarget {
 }
 
 impl DurableCut {
-    /// Start the pollers and the actor of `epoch`. `record` is the record that
-    /// open persisted; the actor rewrites only its `live` cut.
-    // Eight arguments, each a distinct input of the open step; `publisher`
-    // serves only `wait_through`'s cold-waiter registration and is `None`
-    // when the cut starts without a publisher (tests).
+    /// Start the pollers and the actor of `epoch`. The cut is in memory; open
+    /// persists the truncations record only when its entries change.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn start(
-        path: PathBuf,
         epoch: u64,
         config: DurableCutConfig,
         fragment_bytes: u64,
-        record: CutRecord,
         targets: Vec<PollTarget>,
         cuts: CutSources,
         publisher: Option<Arc<PublisherShared>>,
@@ -800,6 +927,8 @@ impl DurableCut {
             #[cfg(test)]
             park_samples: (0..owners).map(|_| AtomicU64::new(0)).collect(),
             #[cfg(test)]
+            park_entries: (0..owners).map(|_| AtomicU64::new(0)).collect(),
+            #[cfg(test)]
             owner_nudges: (0..owners).map(|_| AtomicU64::new(0)).collect(),
         });
         let (messages, inbox) = mpsc::sync_channel(owners + 8);
@@ -812,8 +941,6 @@ impl DurableCut {
                     &inbox,
                     &actor_shared,
                     Tracker::new(owners, &config, fragment_bytes),
-                    record,
-                    &path,
                     (wait / 4).max(Duration::from_millis(1)),
                     &cuts,
                 );
@@ -881,9 +1008,9 @@ impl DurableCut {
         self.shared.published.fetch_max(next, Ordering::Release);
     }
 
-    /// Active, bounded wait for the persisted cut to cover `next`: every batch
-    /// of this epoch below it is synced on its owner (or aborted) and the record
-    /// names it. Used by relocation before it re-points the index at a copy: an
+    /// Active, bounded wait for the in-memory cut to cover `next`: every batch
+    /// of this epoch below it is synced on its owner (or aborted). Used by
+    /// relocation before it re-points the index at a copy: an
     /// index entry must never name a position that is not durable-proven.
     ///
     /// The wait first raises every owner's immediate-nudge flag so each poller
@@ -894,9 +1021,8 @@ impl DurableCut {
     /// request could have consumed it before the copy was receipted).
     ///
     /// The actor advances the table's durable cut (`CutSet::set_durable`)
-    /// after the record is persisted and before it publishes `consistent` and
-    /// wakes this wait, so a caller that observes the wait returned also
-    /// observes the advanced table cut.
+    /// before it publishes `consistent` and wakes this wait, so a caller that
+    /// observes the wait returned also observes the advanced table cut.
     ///
     /// # Errors
     /// [`LocalDbError::durable_cut_failed`] when an owner reported a terminal
@@ -928,7 +1054,7 @@ impl DurableCut {
             if let Some(reason) = shared.failure.lock().clone() {
                 return Err(LocalDbError::durable_cut_failed(reason));
             }
-            // Acquire pairs with the actor's Release store of the persisted cut.
+            // Acquire pairs with the actor's Release store of the in-memory cut.
             if shared.consistent.load(Ordering::Acquire) >= next {
                 Shared::bump(&shared.counters.certifications);
                 return Ok(());
@@ -982,7 +1108,7 @@ impl DurableCut {
         receiver
     }
 
-    /// Test hook: how many times the poller of `owner` has entered its idle
+    /// Test hook: how many times the poller of `owner` completed its idle
     /// park. Relaxed: the caller polls it until it moves, and the park is what
     /// it waits for, not the value.
     #[cfg(test)]
@@ -991,6 +1117,15 @@ impl DurableCut {
             .park_samples
             .get(owner)
             .map_or(0, |samples| samples.load(Ordering::Relaxed))
+    }
+
+    /// Test hook: how many times the poller of `owner` entered its idle park.
+    #[cfg(test)]
+    pub(super) fn park_entries(&self, owner: usize) -> u64 {
+        self.shared
+            .park_entries
+            .get(owner)
+            .map_or(0, |entries| entries.load(Ordering::Relaxed))
     }
 
     /// Test hook: how many nudge requests `wait_through` issued to `owner`.
@@ -1107,8 +1242,11 @@ fn poll_owner(
         let idle = state.receipted.load(Ordering::Acquire) <= state.synced.load(Ordering::Acquire);
         if idle && !state.nudge.load(Ordering::Acquire) {
             #[cfg(test)]
+            Shared::bump(&shared.park_entries[owner]);
+            let stopped = shared.park(control, idle_wait);
+            #[cfg(test)]
             Shared::bump(&shared.park_samples[owner]);
-            if shared.park(control, idle_wait) {
+            if stopped {
                 return;
             }
             continue;
@@ -1188,7 +1326,6 @@ fn poll_owner(
                 owner,
                 synced_next,
                 appended_end: report.appended_end,
-                incarnation: report.incarnation,
             })
             .is_err()
         {
@@ -1208,8 +1345,6 @@ fn run_actor(
     inbox: &mpsc::Receiver<Message>,
     shared: &Shared,
     mut tracker: Tracker,
-    mut record: CutRecord,
-    path: &Path,
     tick: Duration,
     cuts: &CutSources,
 ) {
@@ -1232,19 +1367,8 @@ fn run_actor(
                     owner,
                     synced_next,
                     appended_end,
-                    incarnation,
                 }) => {
                     tracker.report(owner, synced_next, appended_end);
-                    // Persisted with the next cut. Pollers run in endpoint
-                    // order, which is the order of the marks.
-                    if let Some(mark) = record.owners.get_mut(owner) {
-                        if mark.incarnation != incarnation {
-                            // Another owner incarnation inside the epoch: the owner
-                            // may have lost unsynced appends, so it is never continuous.
-                            mark.incarnation = [0; 16];
-                        }
-                        mark.synced_next = mark.synced_next.max(synced_next);
-                    }
                 }
                 Some(Message::Stop) => stopping = true,
                 None => {}
@@ -1279,52 +1403,30 @@ fn run_actor(
             shared.wake_poller(owner);
         }
         if target > persisted {
-            record.live = Some(EpochCut {
+            persisted = target;
+            shared
+                .counters
+                .persisted_next
+                .store(persisted, Ordering::Relaxed);
+            // The index loader's durable front (A25): every batch below it is
+            // owner-synced. Cold path, one monotone advance per cut advance.
+            cuts.set_durable(BatchVersion {
                 epoch: shared.epoch,
-                next: target,
+                sequence: persisted,
             });
-            match record.persist(path) {
-                Ok(()) => {
-                    persisted = target;
-                    shared
-                        .counters
-                        .persisted_next
-                        .store(persisted, Ordering::Relaxed);
-                    // The index loader's durable front (A25), fed only from the
-                    // persisted prefix and never from the tracker's live target:
-                    // a native-tier persist still in flight must not let a
-                    // snapshot name a batch the record does not carry. The
-                    // record is already on disk and names `persisted`, so a
-                    // caller woken below also observes this front advanced.
-                    // Cold path, one monotone advance per persist.
-                    cuts.set_durable(BatchVersion {
-                        epoch: shared.epoch,
-                        sequence: persisted,
-                    });
-                    // Version B's frontier for the index loader, published only
-                    // once the record names it: a crash-cut that truncates the
-                    // record must also lower this cut, or the index would flush
-                    // at a `replay_from` recovery no longer covers. Every batch
-                    // below it is owner-synced; a batch replayed from a record
-                    // that lags by a later persist is re-applied idempotently by
-                    // version. Monotone, and Release pairs with `cut`'s Acquire.
-                    shared.consistent.store(persisted, Ordering::Release);
-                    // Wake `wait_through` callers: the store above happens before
-                    // the lock is taken, so a waiter that checked the cut under
-                    // the lock either saw it or is parked when this notify runs.
-                    drop(shared.advanced.lock());
-                    shared.advanced_cv.notify_all();
-                    Shared::bump(&shared.counters.persists);
-                    #[cfg(test)]
-                    if let Some(events) = shared.persisted_events.lock().as_ref() {
-                        let _ = events.try_send(persisted);
-                    }
-                }
-                Err(_) => {
-                    // The record lags; recovery stays conservative. Retried at
-                    // the next evaluation.
-                    Shared::bump(&shared.counters.persist_failures);
-                }
+            // Consistent prefix for `wait_through`. Every batch below it is
+            // owner-synced and published; monotone, and Release pairs with the
+            // Acquire load in `wait_through`.
+            shared.consistent.store(persisted, Ordering::Release);
+            // Wake `wait_through` callers: the store above happens before the
+            // lock is taken, so a waiter that checked the cut under the lock
+            // either saw it or is parked when this notify runs.
+            drop(shared.advanced.lock());
+            shared.advanced_cv.notify_all();
+            Shared::bump(&shared.counters.persists);
+            #[cfg(test)]
+            if let Some(events) = shared.persisted_events.lock().as_ref() {
+                let _ = events.try_send(persisted);
             }
         }
         if stopping {

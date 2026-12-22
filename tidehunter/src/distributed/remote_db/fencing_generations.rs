@@ -198,6 +198,17 @@ pub(super) fn retained_below(manifest: &AuthorityManifest, current: u64) -> Vec<
         .collect()
 }
 
+/// Generations below `current` that may have served, ascending. A `Reserved`
+/// or `Aborted` reservation never served and gets no recovery entry.
+pub(super) fn served_below(manifest: &AuthorityManifest, current: u64) -> Vec<u64> {
+    manifest
+        .generations
+        .iter()
+        .filter(|entry| entry.generation < current && entry.state == GenerationState::Served)
+        .map(|entry| entry.generation)
+        .collect()
+}
+
 /// Pre-reservation owner check: no owner can have accepted a generation this
 /// authority never allocated.
 pub(super) fn check_owner_status(
@@ -325,7 +336,7 @@ pub(super) fn maintain(
             .collect()
     };
     for generation in candidates {
-        if !coordinator_eligible(core, record.as_ref(), generation) {
+        if !coordinator_eligible(core, generation) {
             continue;
         }
         if !owners_ready(core, generation)? {
@@ -362,14 +373,14 @@ pub(super) fn maintain(
 }
 
 /// Coordinator-side proof that no durable or selectable state needs bytes,
-/// positions or proofs of `generation`: the Version B cut does not name it,
-/// the durable control region covers every one of its streams (per stream
-/// `replay_from`, the native watermark term), no relocation callback start
-/// leaves a suffix to scan, and no incomplete replay position remains. The
-/// owner proves its own side (no unretired file, no pin) in
+/// positions or proofs of `generation`: the serving generation cannot be
+/// trimmed, the durable control region covers every one of its streams (per
+/// stream `replay_from`, the native watermark term), no relocation callback
+/// start leaves a suffix to scan, and no incomplete replay position remains.
+/// The owner proves its own side (no unretired file, no pin) in
 /// `check_trim_generation`.
-fn coordinator_eligible(core: &WriteCore, record: Option<&CutRecord>, generation: u64) -> bool {
-    if record.is_some_and(|record| record.live_generation() == Some(generation)) {
+fn coordinator_eligible(core: &WriteCore, generation: u64) -> bool {
+    if generation == core.epoch {
         return false;
     }
     let fronts = core.table.stored_fronts();
@@ -485,7 +496,7 @@ fn finish_trim(
         }
     }
     if let Some(record) = record.as_mut()
-        && record.forget_retired_generation(generation)?
+        && record.forget_retired_generation(generation)
     {
         durable_cut::persist_open_record(&core.path, record)?;
     }

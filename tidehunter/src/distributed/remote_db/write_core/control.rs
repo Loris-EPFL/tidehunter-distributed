@@ -280,6 +280,13 @@ impl WriteCore {
             .map_or(0, |cut| cut.park_samples(owner))
     }
 
+    #[cfg(test)]
+    pub(in crate::distributed::remote_db) fn durable_cut_park_entries(&self, owner: usize) -> u64 {
+        self.durable_cut
+            .get()
+            .map_or(0, |cut| cut.park_entries(owner))
+    }
+
     pub(in crate::distributed::remote_db) fn durable_cut_stats(
         &self,
     ) -> super::super::DurableCutStats {

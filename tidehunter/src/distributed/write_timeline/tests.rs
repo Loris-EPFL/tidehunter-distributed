@@ -326,3 +326,44 @@ fn expired_finish_retains_collected_owner_page_as_incomplete() {
     assert_eq!(export.owner_records[0].envelope_id, 7);
     assert_eq!(export.owner_captured_connections, 0);
 }
+
+#[test]
+fn leased_tail_histogram_derives_quantiles_and_aggregates_counts() {
+    let mut histogram = LeasedTailHistogram::default();
+    for elapsed in [100, 1_000, 2_000, 10_000_000] {
+        histogram.record(elapsed);
+    }
+    histogram.overtaken = 1;
+    histogram.pre_arm_frames_skipped = 2;
+    histogram.collected_before_front_pass = 1;
+    let mut combined = LeasedTailHistogram::default();
+    combined.add(&histogram);
+    combined.finalize();
+    assert_eq!(combined.count, 4);
+    assert_eq!(combined.sum_ns, 10_003_100);
+    assert_eq!(combined.max_ns, 10_000_000);
+    assert_eq!(combined.p50_ns, 1_250);
+    assert_eq!(combined.p99_ns, 10_000_000);
+    assert_eq!(combined.p999_ns, 10_000_000);
+    assert_eq!(combined.overtaken, 1);
+    assert_eq!(combined.pre_arm_frames_skipped, 2);
+    assert_eq!(combined.collected_before_front_pass, 1);
+    assert_eq!(combined.buckets.iter().sum::<u64>(), 4);
+    assert_eq!(
+        serde_json::to_value(&combined).unwrap().get("buckets"),
+        None,
+        "raw buckets stay internal"
+    );
+}
+
+#[test]
+fn unarmed_timeline_export_has_no_leased_tail_histogram() {
+    let timeline = WriteTimeline::default();
+    timeline.arm(1, 1).unwrap();
+    let export = timeline.finish().unwrap();
+    assert!(export.leased_tail.is_none());
+    assert_eq!(
+        serde_json::to_value(&export).unwrap().get("leased_tail"),
+        None
+    );
+}

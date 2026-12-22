@@ -244,6 +244,10 @@ impl<L: Loader> Loader for ReplayLoader<'_, L> {
         self.inner.index_scan_reader(position)
     }
 
+    fn validate_index_reader(&self, reader: &WalRandomRead) -> Result<(), L::Error> {
+        self.inner.validate_index_reader(reader)
+    }
+
     fn flush_supported(&self) -> bool {
         self.inner.flush_supported()
     }
