@@ -567,6 +567,20 @@ impl<'a> ActiveCall<'a> {
         release
     }
 
+    /// End a call whose enter failed. With nothing in flight the ring is
+    /// dropped here; submitted operations go to the reaper, which waits for
+    /// their completions only. The failure belongs to this read.
+    fn fail_after_enter(mut self, error: &io::Error) -> LocalDbError {
+        let kind = error.kind();
+        let message = format!("live read ring enter: {error}");
+        if self.ring_mut().abandon_unsubmitted() {
+            let _ = self.finish();
+        } else {
+            self.quarantine();
+        }
+        LocalDbError::with_kind(kind, message)
+    }
+
     /// Move the ring, file-slot references and admission reservation to the
     /// reaper. The terminal CQE releases them later.
     fn quarantine(&mut self) {
@@ -1381,12 +1395,20 @@ impl DirectReads {
                         }
                     }
                     self.state.note_read_timeout(node);
+                    if let Some(error) = call.ring().submit_failure() {
+                        return Err(call.fail_after_enter(&error));
+                    }
                     if call.ring().outstanding() > 0 {
                         call.quarantine();
                     } else {
                         let _ = call.finish();
                     }
                     return Err(deadline_error("remote read I/O deadline expired"));
+                }
+                // `progress` flushes queued entries and keeps a failure of
+                // that enter on the ring.
+                if let Some(error) = call.ring().submit_failure() {
+                    return Err(call.fail_after_enter(&error));
                 }
                 let pending = call.ring().outstanding();
                 if pending == 0 {
@@ -1435,6 +1457,9 @@ impl DirectReads {
                 }
                 let waited = call.ring_mut().submit_and_wait_reads(pending, remaining);
                 if let Err(other) = waited {
+                    if let Some(error) = call.ring().submit_failure() {
+                        return Err(call.fail_after_enter(&error));
+                    }
                     let outstanding = call.ring().outstanding();
                     let local = self.ring_error(&other);
                     if outstanding > 0 {
@@ -1458,6 +1483,9 @@ impl DirectReads {
                 }
             }
             if let Some(error) = progress_error {
+                if let Some(failure) = call.ring().submit_failure() {
+                    return Err(call.fail_after_enter(&failure));
+                }
                 let outstanding = call.ring().outstanding();
                 let local = self.ring_error(&error);
                 if outstanding > 0 {

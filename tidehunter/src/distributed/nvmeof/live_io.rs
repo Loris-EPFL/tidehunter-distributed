@@ -435,6 +435,8 @@ pub struct LiveIo {
     closed: bool,
     shutdown_at: Option<Instant>,
     fatal_at: Option<Instant>,
+    /// Kind and text of the first failed enter.
+    submit_failure: Option<(io::ErrorKind, String)>,
     stats: LiveIoStats,
     used_bytes: usize,
     /// Instant at which the latest enter that consumed at least one SQE
@@ -617,6 +619,7 @@ impl LiveIo {
             closed: false,
             shutdown_at: None,
             fatal_at: None,
+            submit_failure: None,
             stats: LiveIoStats {
                 ring_iopoll: features.iopoll,
                 ring_ext_arg: features.ext_arg,
@@ -1132,6 +1135,29 @@ impl LiveIo {
     /// Whether this queue is closed or has recorded a submission failure.
     pub(crate) fn fatal(&self) -> bool {
         self.closed || self.fatal_at.is_some()
+    }
+
+    /// The error of the enter that closed this queue, if one did.
+    pub(crate) fn submit_failure(&self) -> Option<io::Error> {
+        self.submit_failure
+            .as_ref()
+            .map(|(kind, message)| io::Error::new(*kind, message.clone()))
+    }
+
+    /// Forget the operations whose entries the kernel never took, so that the
+    /// queue can be dropped without waiting for them. Returns false, and keeps
+    /// every operation, when one of them is in flight: its buffer stays until
+    /// its completion. Only for a queue without SQPOLL, where the kernel reads
+    /// entries in an enter of the owning thread alone, and the caller never
+    /// enters this queue again.
+    pub(crate) fn abandon_unsubmitted(&mut self) -> bool {
+        if self.ring.queued() < self.operations.len() {
+            return false;
+        }
+        self.operations.clear();
+        self.requests.clear();
+        self.closed = true;
+        true
     }
 
     /// Whether any CQE awaits harvest. A progress call is then non-blocking work.
@@ -1982,6 +2008,8 @@ impl LiveIo {
     fn mark_submission_error(&mut self, error: &io::Error) {
         self.stats.errors += 1;
         self.fatal_at.get_or_insert_with(Instant::now);
+        self.submit_failure
+            .get_or_insert_with(|| (error.kind(), error.to_string()));
         for request in self.requests.values_mut() {
             if request.error.is_none() {
                 request.error = Some(if request.write {

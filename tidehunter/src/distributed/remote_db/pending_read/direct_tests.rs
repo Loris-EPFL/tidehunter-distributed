@@ -705,6 +705,25 @@ fn direct_control_resolve_errors_fail_only_that_read() {
 }
 
 #[test]
+fn a_failed_enter_fails_the_read_and_drops_the_ring() {
+    // One ring: the next read needs the slot of the failed one.
+    let case = Case::build(2, 1, WAIT);
+    case.reads.direct.arm_next_enter_result_for_test(libc::EIO);
+    let error = read_first(&case).expect_err("the refused enter fails the read");
+    assert!(
+        error.to_string().contains("live read ring enter"),
+        "the error names the enter: {error}"
+    );
+    // The kernel took no entry, so nothing waits and the slot is free at once.
+    assert_next_reads_serve(&case);
+    assert_eq!(
+        case.reads.direct_rings_created_for_test(),
+        2,
+        "the failed ring was dropped and a new one built"
+    );
+}
+
+#[test]
 fn direct_resolve_replaces_a_broken_control_session() {
     let case = Case::new(1);
     case.reads.direct.break_control_session_for_test(0);
