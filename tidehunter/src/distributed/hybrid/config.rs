@@ -302,12 +302,15 @@ impl HybridIndexConfig {
         self.batch_codec.is_some() || self.compressed_batch_cache_bytes.is_some()
     }
 
-    /// The one-line warning the coordinator logs once at open, or `None`.
+    /// The one-line refusal for a distributed open that requests batch
+    /// compression, or `None`.
     pub(crate) fn unsupported_report(&self, database: &str) -> Option<String> {
         self.batch_compression_requested().then(|| {
             format!(
                 "unsupported: WAL batch compression requested for {database}; \
-                 the leased value route carries whole owner frames"
+                 the leased value route carries whole owner frames; \
+                 requested setting(s): index.batch_codec and/or \
+                 index.compressed_batch_cache_bytes; keep this database on the local disk"
             )
         })
     }
