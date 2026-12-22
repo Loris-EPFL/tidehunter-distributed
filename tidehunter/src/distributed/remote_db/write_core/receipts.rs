@@ -30,6 +30,10 @@ use super::shard_count;
 use parking_lot::Mutex;
 use std::collections::{HashMap, VecDeque, hash_map::RandomState};
 use std::hash::BuildHasher;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+const RING_ENTRY_BYTES: usize = std::mem::size_of::<RecentReceipt>();
+const INDEX_ENTRY_BYTES: usize = std::mem::size_of::<([u8; 16], RecentReceipt)>();
 
 /// The last published receipts, oldest first, with an operation index.
 pub(in crate::distributed::remote_db) struct ReceiptWindow {
@@ -56,6 +60,10 @@ type ReceiptShard = Mutex<HashMap<[u8; 16], RecentReceipt>>;
 pub(in crate::distributed::remote_db) struct ReceiptIndex {
     shards: Box<[ReceiptShard]>,
     hash: RandomState,
+    /// Bytes of the window's ring and of every shard table, kept up to date by
+    /// each capacity change so that no reader takes a lock. `Relaxed`:
+    /// diagnostic only, no data is published through it.
+    resident: AtomicUsize,
 }
 
 impl ReceiptIndex {
@@ -70,6 +78,17 @@ impl ReceiptIndex {
         Self {
             shards: (0..shards).map(|_| Mutex::new(HashMap::new())).collect(),
             hash: RandomState::new(),
+            resident: AtomicUsize::new(0),
+        }
+    }
+
+    /// Records one container's size change. The caller serializes the changes
+    /// of that container, so its share of the total never goes below zero.
+    fn account(&self, before: usize, after: usize) {
+        if after > before {
+            self.resident.fetch_add(after - before, Ordering::Relaxed);
+        } else if before > after {
+            self.resident.fetch_sub(before - after, Ordering::Relaxed);
         }
     }
 
@@ -82,11 +101,22 @@ impl ReceiptIndex {
         self.shard(operation).lock().get(operation).copied()
     }
 
+    /// Bytes held by the ring and the index, for the resident-memory report.
+    /// Lock free.
+    pub(in crate::distributed::remote_db) fn resident_bytes(&self) -> usize {
+        self.resident.load(Ordering::Relaxed)
+    }
+
     /// Insert and return the receipt this operation previously answered with.
     fn insert(&self, receipt: RecentReceipt) -> Option<RecentReceipt> {
-        self.shard(&receipt.id.operation)
-            .lock()
-            .insert(receipt.id.operation, receipt)
+        let mut shard = self.shard(&receipt.id.operation).lock();
+        let before = shard.capacity();
+        let previous = shard.insert(receipt.id.operation, receipt);
+        self.account(
+            before * INDEX_ENTRY_BYTES,
+            shard.capacity() * INDEX_ENTRY_BYTES,
+        );
+        previous
     }
 
     /// Remove `receipt` if it is still this operation's answer. A newer receipt
@@ -97,7 +127,12 @@ impl ReceiptIndex {
             .get(&receipt.id.operation)
             .is_some_and(|entry| entry.version == receipt.version)
         {
+            let before = shard.capacity();
             shard.remove(&receipt.id.operation);
+            self.account(
+                before * INDEX_ENTRY_BYTES,
+                shard.capacity() * INDEX_ENTRY_BYTES,
+            );
         }
     }
 
@@ -108,14 +143,22 @@ impl ReceiptIndex {
     #[cfg(test)]
     fn clear(&self) {
         for shard in &self.shards {
-            shard.lock().clear();
+            let mut shard = shard.lock();
+            let before = shard.capacity();
+            shard.clear();
+            self.account(
+                before * INDEX_ENTRY_BYTES,
+                shard.capacity() * INDEX_ENTRY_BYTES,
+            );
         }
     }
 
-    fn resident_bytes(&self) -> usize {
+    /// The shard walk that `resident` replaces, for the counter's test.
+    #[cfg(test)]
+    fn walked_bytes(&self) -> usize {
         self.shards
             .iter()
-            .map(|shard| shard.lock().capacity() * std::mem::size_of::<([u8; 16], RecentReceipt)>())
+            .map(|shard| shard.lock().capacity() * INDEX_ENTRY_BYTES)
             .sum()
     }
 
@@ -136,10 +179,13 @@ impl ReceiptWindow {
 
     pub(in crate::distributed::remote_db) fn with_capacity(capacity: usize) -> Self {
         let cap = capacity.min(WAL_REPLAY_WINDOW_BATCHES);
+        let order = VecDeque::with_capacity(cap);
+        let index = ReceiptIndex::new(crate::parallelism::available());
+        index.account(0, order.capacity() * RING_ENTRY_BYTES);
         Self {
             cap,
-            order: VecDeque::with_capacity(cap),
-            index: std::sync::Arc::new(ReceiptIndex::new(crate::parallelism::available())),
+            order,
+            index: std::sync::Arc::new(index),
         }
     }
 
@@ -183,12 +229,17 @@ impl ReceiptWindow {
             // Re-applied operation id: only the newer version may answer a retry.
             self.order.retain(|entry| entry.version != previous.version);
         }
+        let before = self.order.capacity();
         self.order.push_back(receipt);
         while self.order.len() > self.cap {
             if let Some(previous) = self.order.pop_front() {
                 self.index.remove(&previous);
             }
         }
+        self.index.account(
+            before * RING_ENTRY_BYTES,
+            self.order.capacity() * RING_ENTRY_BYTES,
+        );
     }
 
     /// Install the window a persisted snapshot carried. Entries keep their
@@ -209,8 +260,9 @@ impl ReceiptWindow {
     }
 
     /// Bytes held by the ring and the index, for the resident-memory report.
+    #[cfg(test)]
     pub(in crate::distributed::remote_db) fn resident_bytes(&self) -> usize {
-        self.order.capacity() * std::mem::size_of::<RecentReceipt>() + self.index.resident_bytes()
+        self.index.resident_bytes()
     }
 
     /// Upper bound of [`Self::resident_bytes`].
@@ -225,8 +277,7 @@ impl ReceiptWindow {
     pub(in crate::distributed::remote_db) fn resident_bound() -> usize {
         let cap = WAL_REPLAY_WINDOW_BATCHES;
         let shards = shard_count(crate::parallelism::available());
-        2 * cap * std::mem::size_of::<RecentReceipt>()
-            + (2 * cap + shards) * std::mem::size_of::<([u8; 16], RecentReceipt)>()
+        2 * cap * RING_ENTRY_BYTES + (2 * cap + shards) * INDEX_ENTRY_BYTES
     }
 }
 

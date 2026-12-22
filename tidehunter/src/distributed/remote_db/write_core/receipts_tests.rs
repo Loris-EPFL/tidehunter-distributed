@@ -91,6 +91,25 @@ fn replace_rebuilds_the_index_and_honours_the_cap() {
     assert_eq!(window.iter().count(), 4);
 }
 
+/// The byte count is kept on push; it must equal what a walk of the ring and
+/// of every shard finds, across growth, eviction and re-application.
+#[test]
+fn the_byte_count_follows_every_capacity_change() {
+    let mut window = ReceiptWindow::with_capacity(512);
+    for index in 0..2048u64 {
+        let mut receipt = receipt(0, index);
+        // Every third push re-applies an operation still in the window.
+        let operation = if index % 3 == 2 { index - 1 } else { index };
+        receipt.id.operation[..8].copy_from_slice(&operation.to_be_bytes());
+        window.push(receipt);
+        let walked = window.order.capacity() * RING_ENTRY_BYTES + window.index.walked_bytes();
+        assert_eq!(window.resident_bytes(), walked, "after push {index}");
+    }
+    window.replace([receipt(1, 9000)]);
+    let walked = window.order.capacity() * RING_ENTRY_BYTES + window.index.walked_bytes();
+    assert_eq!(window.resident_bytes(), walked, "after replace");
+}
+
 #[test]
 fn resident_bound_covers_the_fixed_window() {
     let mut window = ReceiptWindow::new();

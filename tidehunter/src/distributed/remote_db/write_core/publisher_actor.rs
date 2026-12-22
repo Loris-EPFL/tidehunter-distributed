@@ -230,9 +230,9 @@ pub(in crate::distributed::remote_db) struct PublisherShared {
     /// The cold fencing snapshot harvesters admit against. The tracker swaps
     /// it on fence/trim changes; harvesters load it lock-free.
     epochs: ArcSwap<FencingSnapshot>,
-    /// `PublisherState.recent` resident bytes, published so the metadata
-    /// observation never asks the actor.
-    resident_bytes: AtomicUsize,
+    /// The retry window's probe index. Its byte count is read without the
+    /// window lock.
+    receipts: Arc<ReceiptIndex>,
     counters: Option<Arc<LiveNvmeCounters>>,
     /// Set by the owner before it sends `Stop`: the actor exits at its next
     /// loop turn even if the stop message is lost to a full inbox, so the join
@@ -440,7 +440,7 @@ fn park_on_predecessor(
 
 impl PublisherShared {
     pub(in crate::distributed::remote_db) fn resident_bytes(&self) -> usize {
-        self.resident_bytes.load(Ordering::Relaxed)
+        self.receipts.resident_bytes()
     }
 
     /// Wakes the tracker for a cold consumer outside `PublisherHandle`
@@ -678,14 +678,14 @@ impl PublisherHandle {
             retained_epochs: state.retained_epochs.clone(),
             positions: state.positions.clone(),
         }));
-        let resident_bytes = recent.resident_bytes();
+        let receipts = recent.probe();
         let shared = Arc::new(PublisherShared {
             floor,
             range,
             state: Mutex::new(state),
             recent: Mutex::new(recent),
             epochs,
-            resident_bytes: AtomicUsize::new(resident_bytes),
+            receipts,
             counters,
             shut: AtomicBool::new(false),
             fail_requested: AtomicBool::new(false),
@@ -742,7 +742,7 @@ impl PublisherHandle {
 
     /// The retry window's probe index.
     pub(in crate::distributed::remote_db) fn receipt_probe(&self) -> Arc<ReceiptIndex> {
-        self.shared.recent.lock().probe()
+        Arc::clone(&self.shared.receipts)
     }
 
     /// Publishes one harvested frame on the calling thread (parallel mode):
@@ -1901,16 +1901,12 @@ impl PublisherActor {
                     core.finish_failure();
                 }
                 // Evidence: tracker lag (the sequencer window above the
-                // cursor) and the retry window's resident bytes.
+                // cursor).
                 if let Some(counters) = &self.shared.counters {
                     counters.record_tracker_lag(
                         core.sequencer.next().saturating_sub(state.published_next),
                     );
                 }
-                self.shared.resident_bytes.store(
-                    self.shared.recent.lock().resident_bytes(),
-                    Ordering::Relaxed,
-                );
             }
             // The Capture replies deferred in the drain loop are answered here,
             // after this turn's tracker pass, so a checkpoint records the cut
