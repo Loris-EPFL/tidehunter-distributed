@@ -1,4 +1,5 @@
 use super::*;
+use crate::distributed::test_bounds::PROGRESS_CAP;
 
 #[test]
 fn leased_round_byte_cap_and_oversized_frame_bound_validation_work() {
@@ -51,7 +52,7 @@ fn leased_validation_keeps_abandoned_reservation_recovery_exclusive() {
     let token = extent.token;
     let auth = authority(&config);
     let adopt = std::thread::spawn(move || adopter.adopt_live_extent(auth, token, 4096, false));
-    entered.recv_timeout(Duration::from_secs(5)).unwrap();
+    entered.recv_timeout(PROGRESS_CAP).unwrap();
     assert!(
         PartitionLog::recover_live_sealed(&temp.path().join("stream"), &config, metrics(), || Ok(
             ()
@@ -87,12 +88,12 @@ fn leased_read_waits_for_validated_prefix_publication() {
     let token = extent.token;
     let auth = authority(&config);
     let adopt = std::thread::spawn(move || adopter.adopt_live_extent(auth, token, end, false));
-    entered.recv_timeout(Duration::from_secs(5)).unwrap();
+    entered.recv_timeout(PROGRESS_CAP).unwrap();
     // Each snapshot confirms its caller reached self-adoption before publish.
     let (read_snapshot, resume_read) = log.pause_live(LivePausePoint::ScanSnapshot);
     let reader = log.clone();
     let read = std::thread::spawn(move || reader.read_record(&reference.unwrap()));
-    read_snapshot.recv_timeout(Duration::from_secs(5)).unwrap();
+    read_snapshot.recv_timeout(PROGRESS_CAP).unwrap();
     resume_read.send(()).unwrap();
     resume.send(()).unwrap();
     assert_eq!(adopt.join().unwrap().unwrap().0.receipt_count, 2);
@@ -257,7 +258,7 @@ fn cold_grant_bypasses_close_and_metadata_gate_without_promoting_a_prefix() {
                 true,
             )
         });
-        entered.recv_timeout(Duration::from_secs(5)).unwrap();
+        entered.recv_timeout(PROGRESS_CAP).unwrap();
         let before = cold_frontiers(&log);
         assert!(before.1 < reference.batch_address.offset + u64::from(reference.batch_address.len));
         // Holding both unrelated gates proves the cold read does not join
@@ -443,7 +444,7 @@ fn cold_grant_failure_cuts_discard_authority_and_pins() {
             let (entered, resume) = log.pause_live(point);
             let reader = log.clone();
             let read = std::thread::spawn(move || reader.resolve_live_record(&reference));
-            entered.recv_timeout(Duration::from_secs(5)).unwrap();
+            entered.recv_timeout(PROGRESS_CAP).unwrap();
             if sealing {
                 log.state.lock().lifecycle = Lifecycle::Sealing;
             } else {
@@ -473,7 +474,7 @@ fn cold_grant_rechecks_promotion_and_retains_pin_through_retirement() {
     let (entered, resume) = log.pause_live(LivePausePoint::ColdReadBeforePin);
     let reader = log.clone();
     let read = std::thread::spawn(move || reader.resolve_live_record(&reference));
-    entered.recv_timeout(Duration::from_secs(5)).unwrap();
+    entered.recv_timeout(PROGRESS_CAP).unwrap();
     log.adopt_live_extent(
         authority(&config),
         first.token,
@@ -518,7 +519,7 @@ fn cold_grant_reloads_normal_authority_after_healthy_extent_close() {
         let (entered, resume) = log.pause_live(point);
         let reader = log.clone();
         let read = std::thread::spawn(move || reader.resolve_live_record(&reference));
-        entered.recv_timeout(Duration::from_secs(5)).unwrap();
+        entered.recv_timeout(PROGRESS_CAP).unwrap();
         log.adopt_live_extent(
             authority(&config),
             extent.token,
@@ -560,7 +561,7 @@ fn cold_grant_rejects_completed_seal_instead_of_reloading_authority() {
         let (entered, resume) = log.pause_live(point);
         let reader = log.clone();
         let read = std::thread::spawn(move || reader.resolve_live_record(&reference));
-        entered.recv_timeout(Duration::from_secs(5)).unwrap();
+        entered.recv_timeout(PROGRESS_CAP).unwrap();
         log.seal_live_epoch(authority(&config), || Ok(())).unwrap();
         resume.send(()).unwrap();
         assert!(matches!(read.join().unwrap(), Err(StorageError::Sealed)));

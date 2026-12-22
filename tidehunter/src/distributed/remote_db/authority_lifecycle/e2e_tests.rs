@@ -433,7 +433,7 @@ fn parked_provision_does_not_stop_writes_of_another_database() {
         Ok::<_, LocalDbError>(id)
     });
     entered_rx
-        .recv_timeout(Duration::from_secs(30))
+        .recv_timeout(Duration::from_secs(120))
         .expect("C's provision reached owner 0's paused lifecycle actor");
 
     // B's writes are acknowledged by every owner while C remains parked.

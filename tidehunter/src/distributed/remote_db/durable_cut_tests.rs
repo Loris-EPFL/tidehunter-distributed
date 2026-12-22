@@ -152,6 +152,9 @@ fn a_slow_owner_defers_the_drop_snapshot_without_failing_the_database() {
             config.durable_cut = quiet();
             config.storage.fragment_bytes = 64 * 1024;
             config.storage.wal_file_bytes = 1024 * 1024;
+            // The deferred pass below waits this whole bound for the parked
+            // owner sync.
+            config.timeout = Duration::from_secs(10);
         },
         |_| {},
     );
@@ -1705,7 +1708,7 @@ fn stored_snapshot_never_names_owner_bytes_unsynced_at_flush() {
 }
 
 fn wait_frames_written(db: &RemoteDatabase, owner: usize, before: u64, frames: u64) -> bool {
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    let deadline = std::time::Instant::now() + PROGRESS_CAP;
     loop {
         if db.core.clients[owner]
             .client
@@ -1756,7 +1759,7 @@ fn confirmed_frame_above_a_missing_held_frame_is_not_recovered() {
         .unwrap();
     db.submit(fixture.operation(1, 3), vec![put(20, 3)])
         .unwrap();
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    let deadline = std::time::Instant::now() + PROGRESS_CAP;
     while value(&mut db, 11) != Some(2) || value(&mut db, 20) != Some(3) {
         assert!(
             std::time::Instant::now() < deadline,

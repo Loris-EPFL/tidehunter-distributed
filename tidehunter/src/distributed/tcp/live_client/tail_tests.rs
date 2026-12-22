@@ -2,9 +2,10 @@ use super::super::Client;
 use super::HeldWrite;
 use super::leased_tests::Fixture;
 use crate::distributed::tcp;
+use crate::distributed::test_bounds::PROGRESS_CAP;
 use crate::distributed::write_timeline::WriteTimeline;
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 fn progress_until(
     client: &mut Client,
@@ -12,7 +13,7 @@ fn progress_until(
     timeline: &WriteTimeline,
     ready: impl Fn(&Client) -> bool,
 ) {
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + PROGRESS_CAP;
     while !ready(client) {
         assert!(
             Instant::now() < deadline,

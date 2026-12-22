@@ -649,7 +649,9 @@ fn position_recheck_rejects_a_direct_lifecycle_change_during_data_sync() {
     let (entered, release) = log.pause_live(LivePausePoint::PositionBeforeRoot);
     let owner = log.clone();
     let proof = std::thread::spawn(move || owner.persist_wal_through(through));
-    entered.recv_timeout(Duration::from_secs(5)).unwrap();
+    entered
+        .recv_timeout(crate::distributed::test_bounds::PROGRESS_CAP)
+        .unwrap();
     // A storage caller outside the node scheduler deliberately breaks the
     // lifecycle exclusion. The proof must fail, not silently install its cut.
     let sealed = log.seal_epoch(authority(&config));

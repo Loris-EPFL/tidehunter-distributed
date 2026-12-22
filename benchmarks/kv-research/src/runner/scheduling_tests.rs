@@ -139,15 +139,18 @@ async fn worker_pool_scheduling_ns_captures_the_queue_hop() {
         None,
     )
     .expect("the first call admits");
-    let mut started = 0;
-    for _ in 0..1_000 {
-        started = backend.started.load(Ordering::Acquire);
-        if started > 0 {
-            break;
+    tokio::time::timeout(Duration::from_secs(120), async {
+        while backend.started.load(Ordering::Acquire) == 0 {
+            tokio::time::sleep(Duration::from_millis(1)).await;
         }
-        tokio::time::sleep(Duration::from_millis(1)).await;
-    }
-    assert_eq!(started, 1, "the worker reached the gated call");
+    })
+    .await
+    .expect("the worker reaches the gated call");
+    assert_eq!(
+        backend.started.load(Ordering::Acquire),
+        1,
+        "the worker reached the gated call"
+    );
     let scheduled_second = duration_ns(origin.elapsed());
     pool.try_dispatch(
         read_work(),

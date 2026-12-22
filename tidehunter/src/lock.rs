@@ -9,6 +9,35 @@ use std::time::Duration;
 
 static OPEN_DBS: OnceLock<Mutex<HashSet<PathBuf>>> = OnceLock::new();
 
+#[cfg(all(test, feature = "experimental-distributed"))]
+static ACQUIRE_WAIT_PROBE: Mutex<Option<(PathBuf, std::sync::mpsc::SyncSender<()>)>> =
+    Mutex::new(None);
+
+#[cfg(all(test, feature = "experimental-distributed"))]
+pub(crate) fn watch_acquire_wait_for_test(
+    path: &Path,
+    entered: std::sync::mpsc::SyncSender<()>,
+) -> io::Result<()> {
+    let canonical = path.canonicalize()?;
+    *ACQUIRE_WAIT_PROBE.lock() = Some((canonical, entered));
+    Ok(())
+}
+
+#[cfg(all(test, feature = "experimental-distributed"))]
+fn notify_acquire_wait(canonical: &Path) {
+    let notify = {
+        let mut probe = ACQUIRE_WAIT_PROBE.lock();
+        if probe.as_ref().is_some_and(|(path, _)| path == canonical) {
+            probe.take().map(|(_, entered)| entered)
+        } else {
+            None
+        }
+    };
+    if let Some(entered) = notify {
+        let _ = entered.try_send(());
+    }
+}
+
 fn open_dbs() -> &'static Mutex<HashSet<PathBuf>> {
     OPEN_DBS.get_or_init(|| Mutex::new(HashSet::new()))
 }
@@ -71,6 +100,8 @@ impl DbLock {
                     break;
                 }
             }
+            #[cfg(all(test, feature = "experimental-distributed"))]
+            notify_acquire_wait(&canonical);
             let now = std::time::Instant::now();
             if now >= deadline {
                 return Err(io::Error::new(

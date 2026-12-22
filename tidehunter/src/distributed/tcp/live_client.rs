@@ -1564,6 +1564,16 @@ pub(super) struct LeasedWriter {
             std::sync::mpsc::Receiver<()>,
         )>,
     >,
+    /// Test rendezvous after the probe's entry lease check and before its
+    /// request budget is chosen, so a test can set the lease window without a
+    /// setup race.
+    #[cfg(test)]
+    probe_entry_gate: std::sync::Mutex<
+        Option<(
+            std::sync::mpsc::SyncSender<()>,
+            std::sync::mpsc::Receiver<()>,
+        )>,
+    >,
     /// Extents a resume probed, in probe order.
     #[cfg(test)]
     resume_targets: Vec<PendingTarget>,
@@ -5734,6 +5744,18 @@ impl super::Client {
         release: std::sync::mpsc::Receiver<()>,
     ) {
         if let Ok(mut gate) = self.live_leased.probe_gate.lock() {
+            *gate = Some((entered, release));
+        }
+    }
+    /// Announce the first resume probe after its entry lease check, then wait
+    /// on `release` before the probe budget is chosen. A test sets the lease
+    /// window here without racing the setup.
+    pub(crate) fn leased_test_pause_after_probe_entry(
+        &mut self,
+        entered: std::sync::mpsc::SyncSender<()>,
+        release: std::sync::mpsc::Receiver<()>,
+    ) {
+        if let Ok(mut gate) = self.live_leased.probe_entry_gate.lock() {
             *gate = Some((entered, release));
         }
     }

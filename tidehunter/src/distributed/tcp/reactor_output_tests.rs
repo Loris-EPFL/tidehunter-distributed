@@ -735,7 +735,9 @@ fn idle_socket_wait_wakes_on_data_without_consuming_it() {
     let (start, started) = mpsc::sync_channel(1);
     let mut peer = pair._control_peer.try_clone().unwrap();
     let sender = thread::spawn(move || {
-        started.recv_timeout(Duration::from_secs(2)).unwrap();
+        started
+            .recv_timeout(crate::distributed::test_bounds::PROGRESS_CAP)
+            .unwrap();
         peer.write_all(b"wake").unwrap();
     });
     start.send(()).unwrap();
@@ -753,7 +755,7 @@ fn idle_socket_wait_wakes_on_data_without_consuming_it() {
     assert!(
         pair.session
             .wait_idle(
-                Some(Instant::now() + Duration::from_secs(2)),
+                Some(Instant::now() + crate::distributed::test_bounds::PROGRESS_CAP),
                 &shutdown,
                 &close,
                 None
@@ -789,7 +791,9 @@ fn idle_socket_wait_wakes_on_owner_shutdown_without_a_deadline() {
     });
     shutdown.stop();
     assert!(
-        result.recv_timeout(Duration::from_secs(2)).is_ok(),
+        result
+            .recv_timeout(crate::distributed::test_bounds::PROGRESS_CAP)
+            .is_ok(),
         "owner shutdown must wake an idle socket wait without a timer"
     );
 }

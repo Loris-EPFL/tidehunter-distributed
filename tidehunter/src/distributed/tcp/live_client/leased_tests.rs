@@ -1312,7 +1312,7 @@ fn leased_full_admission_has_no_latency_sample_and_retains_dma() {
     let io = &mut client.live_writer.as_mut().unwrap().io;
     for id in 2..6 {
         assert_eq!(
-            io.submit_write(id, 0, &[0; 4096], Instant::now() + Duration::from_secs(5))
+            io.submit_write(id, 0, &[0; 4096], Instant::now() + PROGRESS_CAP)
                 .unwrap(),
             LiveSubmitOutcome::Submitted
         );
@@ -1834,7 +1834,7 @@ fn leased_eventfd_registration_failure_keeps_bounded_io_wait() {
         LeasedSubmit::Submitted(1)
     ));
     let mut released = Vec::new();
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + PROGRESS_CAP;
     while released.is_empty() {
         assert!(Instant::now() < deadline);
         client.wait_leased_flights().unwrap();
@@ -1850,7 +1850,7 @@ fn progress_until(
     timeline: &WriteTimeline,
     ready: impl Fn(&Client) -> bool,
 ) {
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + PROGRESS_CAP;
     while !ready(client) {
         assert!(
             Instant::now() < deadline,

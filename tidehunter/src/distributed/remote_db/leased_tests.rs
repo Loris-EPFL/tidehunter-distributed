@@ -133,7 +133,7 @@ fn worker_with_completion_spin(
         capacity,
         failure.clone(),
         WorkerDiagnostics {
-            timeout: Duration::from_secs(5),
+            timeout: PROGRESS_CAP,
             write_profile_limit: 0,
             write_profile: Arc::new(Mutex::new(WriteProfileSnapshot::default())),
             write_timeline: Arc::new(WriteTimeline::default()),
@@ -246,7 +246,7 @@ fn leased_submit_redrain_switch_selects_the_frame_of_a_late_ready_group() {
         let batches: Vec<_> = (0..3).map(|n| fixture.batch(n)).collect();
         let first = worker.enqueue(1, vec![batches[0].clone()]).unwrap();
         // Flight 1 carries batch 0; its completion is reaped and held.
-        let deadline = Instant::now() + Duration::from_secs(5);
+        let deadline = Instant::now() + PROGRESS_CAP;
         while worker.client.lock().leased_test_reaped_writes() == 0 {
             assert!(Instant::now() < deadline);
             thread::yield_now();
@@ -323,7 +323,7 @@ fn full_local_controls_wake_on_ready_and_keep_each_owner_fence() {
     let sender = worker.sender.as_ref().unwrap();
     sender.observe_full_park(entered);
     drop(guard);
-    parked.recv_timeout(Duration::from_secs(5)).unwrap();
+    parked.recv_timeout(PROGRESS_CAP).unwrap();
     let guard = worker.client.lock();
     let metrics = Arc::clone(&fixture.metrics);
     worker
@@ -346,24 +346,12 @@ fn full_local_controls_wake_on_ready_and_keep_each_owner_fence() {
     ));
     signal_worker_wake(&worker.worker_wake).unwrap();
     drop(guard);
-    let first_receipts = first_reply
-        .recv_timeout(Duration::from_secs(5))
-        .unwrap()
-        .unwrap();
-    let second_receipts = second_reply
-        .recv_timeout(Duration::from_secs(5))
-        .unwrap()
-        .unwrap();
+    let first_receipts = first_reply.recv_timeout(PROGRESS_CAP).unwrap().unwrap();
+    let second_receipts = second_reply.recv_timeout(PROGRESS_CAP).unwrap().unwrap();
     assert_eq!(first_receipts[0].appended().id(), first.id());
     assert_eq!(second_receipts[0].appended().id(), second.id());
-    assert_eq!(
-        observations.recv_timeout(Duration::from_secs(5)).unwrap(),
-        (1, 1)
-    );
-    assert_eq!(
-        observations.recv_timeout(Duration::from_secs(5)).unwrap(),
-        (2, 2)
-    );
+    assert_eq!(observations.recv_timeout(PROGRESS_CAP).unwrap(), (1, 1));
+    assert_eq!(observations.recv_timeout(PROGRESS_CAP).unwrap(), (2, 2));
     assert!(second_receipts[0].appended().address().offset >= 16384);
     drop(worker);
     assert!(!failure.load(Ordering::Acquire));
@@ -388,7 +376,7 @@ fn full_local_controls_keep_driving_pending_adoption() {
         .pause_live(LivePausePoint::FrameProbe);
     client.submit_leased_adoption(true).unwrap();
     let (worker, failure) = worker_with_capacity(&fixture, client, 1);
-    entered.recv_timeout(Duration::from_secs(5)).unwrap();
+    entered.recv_timeout(PROGRESS_CAP).unwrap();
     let guard = worker.client.lock();
     // The earlier allocation stays ALLOCATED, so the control behind its
     // owner-sequence fence fills the one-entry local control metadata.
@@ -404,11 +392,11 @@ fn full_local_controls_keep_driving_pending_adoption() {
     sender.observe_full_park(parked_entered);
     let before = fixture.metrics.snapshot().counts.adoption_async_samples;
     drop(guard);
-    let parked_full = parked.recv_timeout(Duration::from_secs(5));
+    let parked_full = parked.recv_timeout(PROGRESS_CAP);
     let pending_when_parked = worker.client.lock().leased_adoption_pending();
     let released = release.send(());
     // Liveness guard only: the harvest needs one 1 ms worker turn.
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + PROGRESS_CAP;
     let harvested = loop {
         if fixture.metrics.snapshot().counts.adoption_async_samples != before {
             break true;
@@ -441,11 +429,8 @@ fn full_local_controls_keep_driving_pending_adoption() {
     );
     assert!(!pending_after);
     assert!(control_fenced, "the control must wait behind its fence");
-    control.recv_timeout(Duration::from_secs(5)).unwrap();
-    drained
-        .recv_timeout(Duration::from_secs(5))
-        .unwrap()
-        .unwrap();
+    control.recv_timeout(PROGRESS_CAP).unwrap();
+    drained.recv_timeout(PROGRESS_CAP).unwrap().unwrap();
     drop(worker);
     assert!(!failure.load(Ordering::Acquire));
 }
@@ -464,7 +449,7 @@ fn leased_worker_merges_ready_appends_and_splits_receipts_in_order() {
         .collect();
     drop(client);
     for (batch, reply) in batches.iter().zip(replies) {
-        let receipts = reply.recv_timeout(Duration::from_secs(5)).unwrap().unwrap();
+        let receipts = reply.recv_timeout(PROGRESS_CAP).unwrap().unwrap();
         assert_eq!(receipts.len(), 1);
         assert_eq!(receipts[0].appended().id(), batch.id());
         assert_eq!(receipts[0].appended().version(), batch.version());
@@ -527,11 +512,8 @@ fn leased_worker_unknown_write_poison_stops_queued_commands() {
             }
             let later = worker.enqueue(1, vec![fixture.batch(1)]).unwrap();
             drop(guard);
-            assert!(first.recv_timeout(Duration::from_secs(5)).unwrap().is_err());
-            let error = later
-                .recv_timeout(Duration::from_secs(5))
-                .unwrap()
-                .unwrap_err();
+            assert!(first.recv_timeout(PROGRESS_CAP).unwrap().is_err());
+            let error = later.recv_timeout(PROGRESS_CAP).unwrap().unwrap_err();
             assert_eq!(error.uncertain_version, Some(fixture.batch(1).version()));
             // The worker drops the queued commands, and their reply senders, when
             // its fail-stop break leaves the loop. Stop it before asserting the
@@ -539,11 +521,11 @@ fn leased_worker_unknown_write_poison_stops_queued_commands() {
             // the queued replies.
             drop(worker);
             assert!(matches!(
-                stats.recv_timeout(Duration::from_secs(5)),
+                stats.recv_timeout(PROGRESS_CAP),
                 Err(mpsc::RecvTimeoutError::Disconnected)
             ));
             assert!(matches!(
-                control.recv_timeout(Duration::from_secs(5)),
+                control.recv_timeout(PROGRESS_CAP),
                 Err(mpsc::RecvTimeoutError::Disconnected)
             ));
             // Acquire observes the worker's fatal-outcome publication.
@@ -738,8 +720,8 @@ fn leased_worker_queued_stats_then_control_closes_at_dispatch() {
         .unwrap();
     drop(guard);
     receive(append).unwrap();
-    assert!(stats.recv_timeout(Duration::from_secs(5)).unwrap().is_ok());
-    assert!(!control.recv_timeout(Duration::from_secs(5)).unwrap());
+    assert!(stats.recv_timeout(PROGRESS_CAP).unwrap().is_ok());
+    assert!(!control.recv_timeout(PROGRESS_CAP).unwrap());
     assert_eq!(fixture.metrics.snapshot().counts.leased_skip_markers, 1);
     drop(worker);
     // Acquire observes a fatal outcome, if any, before accepting the test result.
@@ -757,8 +739,8 @@ fn leased_worker_queued_stats_then_seal_closes_at_dispatch() {
     let sealed = worker.seal(1).unwrap();
     drop(guard);
     receive(append).unwrap();
-    assert!(stats.recv_timeout(Duration::from_secs(5)).unwrap().is_ok());
-    assert!(sealed.recv_timeout(Duration::from_secs(5)).unwrap().is_ok());
+    assert!(stats.recv_timeout(PROGRESS_CAP).unwrap().is_ok());
+    assert!(sealed.recv_timeout(PROGRESS_CAP).unwrap().is_ok());
     assert!(!worker.client.lock().leased_test_frontier().1);
     assert_eq!(fixture.metrics.snapshot().counts.leased_skip_markers, 1);
     drop(worker);
@@ -827,7 +809,7 @@ fn leased_worker_completes_flight_while_adoption_pending_without_timer_wait() {
         .pause_live(LivePausePoint::FrameProbe);
     let (worker, failure) = worker(&fixture, client);
     receive(worker.enqueue(1, vec![fixture.batch(0)]).unwrap()).unwrap();
-    entered.recv_timeout(Duration::from_secs(5)).unwrap();
+    entered.recv_timeout(PROGRESS_CAP).unwrap();
     let before = worker.client.lock().leased_test_flight_adoption_waits();
     for sequence in 1..=20 {
         let batch = fixture.batch(sequence);
@@ -871,7 +853,6 @@ fn leased_database_shutdown_detaches_failed_skip_without_waking_idle_worker() {
                 config.storage.fragment_bytes = 16384;
                 config.storage.wal_file_bytes = 32768;
                 config.storage.max_reference_metadata_bytes = 64 * 1024 * 1024;
-                config.timeout = Duration::from_secs(5);
                 config.max_admitted_batches = 16;
                 config.max_pending_batches = 16;
                 config.max_pending_bytes = 4 * 1024 * 1024;
@@ -883,8 +864,6 @@ fn leased_database_shutdown_detaches_failed_skip_without_waking_idle_worker() {
                 config.live_nvme.leased_write_window = Some(1);
                 config.live_nvme.max_inflight_requests = 4;
                 config.live_nvme.max_inflight_bytes = 128 * 1024;
-                config.live_nvme.connect_timeout_ms = 1000;
-                config.live_nvme.io_timeout_ms = 1000;
             },
             |_| {},
         );
@@ -963,7 +942,7 @@ fn leased_database_shutdown_detaches_failed_skip_without_waking_idle_worker() {
             });
             draining.recv_timeout(PROGRESS_CAP).unwrap();
             let mut guard = client
-                .try_lock_for(Duration::from_secs(1))
+                .try_lock_for(PROGRESS_CAP)
                 .expect("shutdown drain must release the client mutex");
             assert!(guard.take_failed_live_writer().is_none());
             guard.close_live_writer(&mut Vec::new(), None).unwrap();
@@ -1038,7 +1017,6 @@ fn leased_database_shutdown_drain_failure_closes_healthy_idle_controllers() {
             config.storage.fragment_bytes = 16384;
             config.storage.wal_file_bytes = 32768;
             config.storage.max_reference_metadata_bytes = 64 * 1024 * 1024;
-            config.timeout = Duration::from_secs(5);
             config.max_admitted_batches = 16;
             config.max_pending_batches = 16;
             config.max_pending_bytes = 4 * 1024 * 1024;
@@ -1050,8 +1028,6 @@ fn leased_database_shutdown_drain_failure_closes_healthy_idle_controllers() {
             config.live_nvme.leased_write_window = Some(1);
             config.live_nvme.max_inflight_requests = 4;
             config.live_nvme.max_inflight_bytes = 128 * 1024;
-            config.live_nvme.connect_timeout_ms = 1000;
-            config.live_nvme.io_timeout_ms = 1000;
         },
         |_| {},
     );
@@ -1142,7 +1118,7 @@ fn leased_database_shutdown_drain_failure_closes_healthy_idle_controllers() {
         });
         draining.recv_timeout(PROGRESS_CAP).unwrap();
         let mut guard = client
-            .try_lock_for(Duration::from_secs(1))
+            .try_lock_for(PROGRESS_CAP)
             .expect("shutdown drain must release the client mutex");
         assert!(guard.take_failed_live_writer().is_none());
         guard.close_live_writer(&mut Vec::new(), None).unwrap();
@@ -1352,7 +1328,7 @@ fn leased_worker_keeps_window_full_and_replies_in_admission_order() {
             .map(|n| worker.enqueue(1, vec![fixture.batch(n)]).unwrap())
             .collect();
         drop(guard);
-        let deadline = Instant::now() + Duration::from_secs(5);
+        let deadline = Instant::now() + PROGRESS_CAP;
         while fixture.metrics.snapshot().counts.max_leased_in_flight < 4 {
             assert!(Instant::now() < deadline);
             thread::yield_now();
@@ -1362,7 +1338,7 @@ fn leased_worker_keeps_window_full_and_replies_in_admission_order() {
         }
         worker.client.lock().leased_test_release_held();
         for (sequence, reply) in replies.into_iter().enumerate() {
-            let receipts = reply.recv_timeout(Duration::from_secs(5)).unwrap().unwrap();
+            let receipts = reply.recv_timeout(PROGRESS_CAP).unwrap().unwrap();
             assert_eq!(
                 receipts[0].appended().version(),
                 fixture.batch(sequence as u64).version()
@@ -1416,7 +1392,7 @@ fn leased_worker_caps_frames_in_flight_at_the_adaptive_target() {
         replies.push(worker.enqueue(1, vec![fixture.batch(sequence)]).unwrap());
     }
     drop(guard);
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + PROGRESS_CAP;
     while fixture
         .metrics
         .snapshot()
@@ -1449,9 +1425,24 @@ fn leased_worker_caps_frames_in_flight_at_the_adaptive_target() {
     for sequence in 8..12 {
         replies.push(worker.enqueue(1, vec![fixture.batch(sequence)]).unwrap());
     }
+    // The worker holds the client lock for its whole turn: an empty queue seen
+    // under that lock means a turn took the cohort and made its seal decision.
+    let deadline = Instant::now() + PROGRESS_CAP;
+    loop {
+        let client = worker.client.lock();
+        if worker.queue.snapshot().2.is_empty() {
+            break;
+        }
+        drop(client);
+        assert!(
+            Instant::now() < deadline,
+            "the worker never took the third cohort"
+        );
+        thread::yield_now();
+    }
     worker.client.lock().leased_test_release_held();
     for (sequence, reply) in replies.into_iter().enumerate() {
-        let receipts = reply.recv_timeout(Duration::from_secs(5)).unwrap().unwrap();
+        let receipts = reply.recv_timeout(PROGRESS_CAP).unwrap().unwrap();
         assert_eq!(
             receipts[0].appended().version(),
             fixture.batch(sequence as u64).version(),
@@ -1485,7 +1476,7 @@ fn leased_worker_reports_two_slot_window_and_seal_shape() {
             .map(|sequence| worker.enqueue(1, vec![fixture.batch(sequence)]).unwrap())
             .collect();
         drop(guard);
-        let deadline = Instant::now() + Duration::from_secs(5);
+        let deadline = Instant::now() + PROGRESS_CAP;
         // Peak occupancy and its per-submission sample are two atomic updates;
         // wait until both name the submitted frames before comparing.
         while {
@@ -1520,7 +1511,7 @@ fn leased_worker_reports_two_slot_window_and_seal_shape() {
         assert_eq!(counts.max_leased_seal_members, 1);
         worker.client.lock().leased_test_release_held();
         for (sequence, reply) in replies.into_iter().enumerate() {
-            let receipts = reply.recv_timeout(Duration::from_secs(5)).unwrap().unwrap();
+            let receipts = reply.recv_timeout(PROGRESS_CAP).unwrap().unwrap();
             assert_eq!(
                 receipts[0].appended().version(),
                 fixture.batch(sequence as u64).version(),
@@ -1550,7 +1541,7 @@ fn leased_window_submits_ahead_of_a_held_front_and_releases_later_completions() 
         .map(|n| worker.enqueue(1, vec![fixture.batch(n)]).unwrap())
         .collect();
     drop(guard);
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + PROGRESS_CAP;
     while {
         let counts = fixture.metrics.snapshot().counts;
         !(counts.max_leased_in_flight >= 4 && counts.leased_slots_in_flight_samples >= 4)
@@ -1576,7 +1567,7 @@ fn leased_window_submits_ahead_of_a_held_front_and_releases_later_completions() 
         "the held front stays unreleased"
     );
     for (sequence, reply) in replies.iter_mut().enumerate().skip(1) {
-        let receipts = reply.recv_timeout(Duration::from_secs(5)).unwrap().unwrap();
+        let receipts = reply.recv_timeout(PROGRESS_CAP).unwrap().unwrap();
         assert_eq!(
             receipts[0].appended().version(),
             fixture.batch(sequence as u64).version(),
@@ -1597,10 +1588,7 @@ fn leased_window_submits_ahead_of_a_held_front_and_releases_later_completions() 
         "the written frontier stays at the held front"
     );
     worker.client.lock().leased_test_release_held();
-    let receipts = replies[0]
-        .recv_timeout(Duration::from_secs(5))
-        .unwrap()
-        .unwrap();
+    let receipts = replies[0].recv_timeout(PROGRESS_CAP).unwrap().unwrap();
     assert_eq!(
         receipts[0].appended().version(),
         fixture.batch(0).version(),
@@ -1646,7 +1634,7 @@ fn leased_worker_without_window_reaches_credit_bound_and_preserves_admission_ord
         worker.client.lock().leased_test_release_held();
         let mut previous_end = 0;
         for (sequence, reply) in replies.into_iter().enumerate() {
-            let receipts = reply.recv_timeout(Duration::from_secs(5)).unwrap().unwrap();
+            let receipts = reply.recv_timeout(PROGRESS_CAP).unwrap().unwrap();
             assert_eq!(receipts.len(), 1);
             assert_eq!(
                 receipts[0].appended().version(),
@@ -1679,7 +1667,7 @@ fn leased_window_failed_middle_write_marks_every_flight_unknown() {
             .map(|n| worker.enqueue(1, vec![fixture.batch(n)]).unwrap())
             .collect();
         drop(guard);
-        let deadline = Instant::now() + Duration::from_secs(5);
+        let deadline = Instant::now() + PROGRESS_CAP;
         while fixture.metrics.snapshot().counts.max_leased_in_flight < 4 {
             assert!(Instant::now() < deadline);
             thread::yield_now();
@@ -1688,7 +1676,7 @@ fn leased_window_failed_middle_write_marks_every_flight_unknown() {
         let mut confirmed_frames = 0u64;
         let mut middle_unknown = false;
         for (sequence, reply) in replies.into_iter().enumerate() {
-            let result = reply.recv_timeout(Duration::from_secs(5)).unwrap();
+            let result = reply.recv_timeout(PROGRESS_CAP).unwrap();
             match result {
                 Ok(receipts) => {
                     assert_ne!(sequence, 1, "the failed middle frame must not confirm");

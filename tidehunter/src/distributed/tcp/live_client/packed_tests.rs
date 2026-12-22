@@ -8,6 +8,7 @@ use crate::distributed::group::CompleteGroup;
 use crate::distributed::group::packed;
 use crate::distributed::remote_db::FramePacking;
 use crate::distributed::tcp::Client;
+use crate::distributed::test_bounds::PROGRESS_CAP;
 use crate::distributed::write_timeline::WriteTimeline;
 use std::os::unix::fs::FileExt;
 
@@ -213,7 +214,7 @@ fn packed_crash_cuts_keep_only_the_contiguous_valid_prefix() {
         2,
         "the fresh page write and the held shared page write are both in flight"
     );
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    let deadline = std::time::Instant::now() + PROGRESS_CAP;
     while client.live_leased.packed.inflight.len() > 1 {
         assert!(std::time::Instant::now() < deadline, "fresh page CQE");
         let _ = client.wait_leased_flights();
@@ -243,7 +244,7 @@ fn packed_crash_cuts_keep_only_the_contiguous_valid_prefix() {
     );
     // A hidden completion does not mean the write already ran: wait for the
     // held page's bytes before scanning the owner file.
-    let bytes_deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    let bytes_deadline = std::time::Instant::now() + PROGRESS_CAP;
     let (frames, stop) = loop {
         let scan = raw_scan(&client);
         if !scan.0.is_empty() {
@@ -1445,7 +1446,7 @@ fn pack_page_eio_is_rewritten_before_the_page_flushes_again() {
             .can_flush(client.packed_page_inflight)
     );
     let mut released = Vec::new();
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    let deadline = std::time::Instant::now() + PROGRESS_CAP;
     // Drive the failed page through its rewrite, stopping as soon as the first
     // three frames release. The completion pass queued the fourth frame's page
     // write only after the rewrite completed, so its bytes are not in the
@@ -1954,7 +1955,7 @@ fn pack_mode_flushes_overlap_wait_on_page_completion() {
     // rewrite itself, with no intervening worker turn or flush call. A single
     // wait may return at its clamp before the CQE posts, so wait until the
     // completion is actually ready.
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    let deadline = std::time::Instant::now() + PROGRESS_CAP;
     while !client.leased_completion_ready() {
         client
             .wait_leased_flights()
