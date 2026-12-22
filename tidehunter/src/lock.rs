@@ -9,11 +9,11 @@ use std::time::Duration;
 
 static OPEN_DBS: OnceLock<Mutex<HashSet<PathBuf>>> = OnceLock::new();
 
-#[cfg(test)]
+#[cfg(all(test, feature = "experimental-distributed"))]
 static ACQUIRE_WAIT_PROBE: Mutex<Option<(PathBuf, std::sync::mpsc::SyncSender<()>)>> =
     Mutex::new(None);
 
-#[cfg(test)]
+#[cfg(all(test, feature = "experimental-distributed"))]
 pub(crate) fn watch_acquire_wait_for_test(
     path: &Path,
     entered: std::sync::mpsc::SyncSender<()>,
@@ -23,7 +23,7 @@ pub(crate) fn watch_acquire_wait_for_test(
     Ok(())
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "experimental-distributed"))]
 fn notify_acquire_wait(canonical: &Path) {
     let notify = {
         let mut probe = ACQUIRE_WAIT_PROBE.lock();
@@ -100,7 +100,7 @@ impl DbLock {
                     break;
                 }
             }
-            #[cfg(test)]
+            #[cfg(all(test, feature = "experimental-distributed"))]
             notify_acquire_wait(&canonical);
             let now = std::time::Instant::now();
             if now >= deadline {
