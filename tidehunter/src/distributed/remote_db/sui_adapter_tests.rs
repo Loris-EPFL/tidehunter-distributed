@@ -1405,6 +1405,53 @@ fn iterator_refill_uses_the_value_read_cache() {
 }
 
 #[test]
+fn iterator_counters_publish_only_at_walk_end() {
+    use crate::distributed::sui::Db;
+    let mut fixture = Fixture::new();
+    fixture.config.read_cache_bytes = 0;
+    let path = fixture.temp.path().join("authority");
+    let db = Db::open_remote_local_fixture(&path, fixture.shape.clone(), fixture.config.clone())
+        .expect("open the fixture database");
+    let ks = db.ks("root");
+    db.insert(ks, 1u32.to_be_bytes().to_vec(), vec![7u8; 16])
+        .expect("insert the scan row");
+    let before = iterator_timing(&db);
+    let scanned_before = db
+        .scan_records
+        .load(std::sync::atomic::Ordering::Relaxed);
+    let mut iterator = db.iterator(ks);
+    assert!(iterator.next().expect("a scan row").is_ok());
+    let during = iterator_timing(&db);
+    assert_eq!(
+        during["iterator_next_calls"], before["iterator_next_calls"],
+        "the per-step counter stays local while the walk is open"
+    );
+    assert_eq!(
+        during["iterator_walked_entries"], before["iterator_walked_entries"],
+        "the walked-entry counter stays local while the walk is open"
+    );
+    assert_eq!(
+        db.scan_records
+            .load(std::sync::atomic::Ordering::Relaxed),
+        scanned_before,
+        "the scan-record counter stays local while the walk is open"
+    );
+    drop(iterator);
+    let after = iterator_timing(&db);
+    assert!(
+        after["iterator_next_calls"] > before["iterator_next_calls"],
+        "the walk publishes its counters once when it ends"
+    );
+    assert_eq!(
+        db.scan_records
+            .load(std::sync::atomic::Ordering::Relaxed),
+        scanned_before + 1,
+        "the walk publishes its returned-row count when it ends"
+    );
+    let _ = db.wait_for_background_threads_to_finish();
+}
+
+#[test]
 fn remote_traced_commit_is_visible_to_capture() {
     let root = tempdir::TempDir::new("sui-traced-capture").unwrap();
     let output = std::process::Command::new(std::env::current_exe().unwrap())
