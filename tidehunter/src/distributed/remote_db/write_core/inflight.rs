@@ -14,10 +14,11 @@
 //! index order before the key shards and the owner order; nothing takes them
 //! while holding those.
 
+use super::operation_hash::OperationState;
 use super::shard_count;
 use crate::distributed::types::BatchVersion;
 use parking_lot::{Mutex, MutexGuard};
-use std::collections::{HashMap, hash_map::RandomState};
+use std::collections::HashMap;
 use std::hash::BuildHasher;
 #[cfg(test)]
 use std::ops::DerefMut;
@@ -29,27 +30,27 @@ pub(super) struct InFlightEntry {
     pub(super) seq: u64,
 }
 
-type Entries = HashMap<[u8; 16], InFlightEntry>;
+type Entries = HashMap<[u8; 16], InFlightEntry, OperationState>;
 
 pub(super) struct InFlight {
     shards: Box<[Mutex<Entries>]>,
-    hash: RandomState,
+    hash: OperationState,
 }
 
 /// Every shard of one submit window, locked in ascending index order.
 pub(super) struct LockedInFlight<'a> {
     shards: Vec<(usize, MutexGuard<'a, Entries>)>,
-    hash: &'a RandomState,
+    hash: &'a OperationState,
     mask: usize,
 }
 
 impl InFlight {
-    pub(super) fn new(parallelism: usize, hash: RandomState) -> Self {
+    pub(super) fn new(parallelism: usize) -> Self {
         Self {
             shards: (0..shard_count(parallelism))
-                .map(|_| Mutex::new(Entries::new()))
+                .map(|_| Mutex::new(Entries::with_hasher(OperationState::new())))
                 .collect(),
-            hash,
+            hash: OperationState::new(),
         }
     }
 

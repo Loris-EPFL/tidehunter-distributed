@@ -7,8 +7,8 @@
 //!
 //! * An uncontended acquisition adds one relaxed `fetch_add` on a counter that
 //!   shares the lock's cache line, nothing else.
-//! * Wait time is measured only on the slow path (`try_lock` failed).
-//! * Every hold is timed.
+//! * Wait and hold time are measured only for an acquisition that found the
+//!   lock busy (`try_lock` failed), so an uncontended one reads no clock.
 //!
 //! No wrapper here ever holds two locks. Callers that need several shards lock
 //! them in ascending shard index and document why.
@@ -22,7 +22,7 @@ use std::time::{Duration, Instant};
 mod tests;
 
 /// Cumulative lock activity of one shard. `hold_ns` covers the `hold_samples`
-/// timed holds.
+/// timed holds: those of contended acquisitions.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct ShardLockStats {
     pub acquisitions: u64,
@@ -89,7 +89,8 @@ pub(crate) struct ShardMutex<T> {
 pub(crate) struct ShardMutexGuard<'a, T> {
     guard: MutexGuard<'a, T>,
     counters: &'a LockCounters,
-    held_since: Instant,
+    /// Set only when the acquisition found the lock busy.
+    held_since: Option<Instant>,
 }
 
 impl<T> ShardMutex<T> {
@@ -102,21 +103,25 @@ impl<T> ShardMutex<T> {
 
     pub(crate) fn lock(&self) -> ShardMutexGuard<'_, T> {
         self.counters.enter();
-        let guard = self.lock.try_lock().unwrap_or_else(|| {
-            let waiting = Instant::now();
-            // Release publishes the queued wait; a test reader pairs it with an
-            // Acquire load, while the statistics below stay Relaxed because no
-            // data is published through them.
-            #[cfg(test)]
-            self.counters.blocked.fetch_add(1, Ordering::Release);
-            let guard = self.lock.lock();
-            self.counters.waited(waiting);
-            guard
-        });
+        if let Some(guard) = self.lock.try_lock() {
+            return ShardMutexGuard {
+                guard,
+                counters: &self.counters,
+                held_since: None,
+            };
+        }
+        let waiting = Instant::now();
+        // Release publishes the queued wait; a test reader pairs it with an
+        // Acquire load, while the statistics below stay Relaxed because no
+        // data is published through them.
+        #[cfg(test)]
+        self.counters.blocked.fetch_add(1, Ordering::Release);
+        let guard = self.lock.lock();
+        self.counters.waited(waiting);
         ShardMutexGuard {
             guard,
             counters: &self.counters,
-            held_since: Instant::now(),
+            held_since: Some(Instant::now()),
         }
     }
 
@@ -148,7 +153,9 @@ impl<T> DerefMut for ShardMutexGuard<'_, T> {
 
 impl<T> Drop for ShardMutexGuard<'_, T> {
     fn drop(&mut self) {
-        self.counters.held(self.held_since);
+        if let Some(since) = self.held_since {
+            self.counters.held(since);
+        }
     }
 }
 
