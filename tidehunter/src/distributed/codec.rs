@@ -28,7 +28,9 @@ use crate::crc::IntoBytesFixed;
 use crate::db::{MAX_KEY_LEN, WalEntry};
 use crate::key_shape::{KeyIndexing, KeyShape, KeySpace};
 use bytes::{BufMut, BytesMut};
+use crc32fast::Hasher;
 use minibytes::Bytes;
+use smallvec::SmallVec;
 use std::fmt;
 
 const MAGIC: &[u8; 8] = b"THBATCH3";
@@ -158,6 +160,35 @@ pub struct CompleteBatch {
     // All constructors own encoded bytes before validation. `new` additionally
     // needs to detach caller mutation owners before retaining a queued job.
     canonical_owned: bool,
+    /// CRC-32 of each point member's native entry, as construction hashed it.
+    /// Empty for a decoded or `DropCells` batch.
+    member_crcs: MemberCrcs,
+    /// CRC-32 of `encoded`, so that sealing a frame does not hash it again.
+    /// `None` for a decoded or `DropCells` batch.
+    encoded_crc: Option<u32>,
+}
+
+type MemberCrcs = SmallVec<[u32; 4]>;
+
+/// Combining a known CRC-32 costs about 35 ns for each set bit of the length
+/// (`crc32fast` 1.5 `Hasher::combine`), hashing about 0.09 ns per byte
+/// (PCLMULQDQ). Measured on a cloud check machine, combining wins from about
+/// 400 bytes per set bit; shorter and unfavourable lengths are hashed again.
+const COMBINE_BYTES_PER_SET_BIT: usize = 512;
+
+/// Whether combining the CRC-32 of `len` bytes costs less than hashing them.
+pub(crate) fn combine_is_cheaper(len: usize) -> bool {
+    len >= COMBINE_BYTES_PER_SET_BIT * len.count_ones() as usize
+}
+
+/// Appends `bytes` to `crc`, from their own CRC-32 `known` when that is cheaper.
+pub(crate) fn append_bytes(crc: &mut Hasher, bytes: &[u8], known: Option<u32>) {
+    match known {
+        Some(known) if combine_is_cheaper(bytes.len()) => {
+            crc.combine(&Hasher::new_with_initial_len(known, bytes.len() as u64));
+        }
+        _ => crc.update(bytes),
+    }
 }
 
 // Conservative charge for minibytes' separately allocated Arc<Vec<u8>> owner.
@@ -353,6 +384,8 @@ impl CompleteBatch {
                 descriptors: BatchDescriptors::DropCells(descriptor),
                 encoded: encoded.freeze().into(),
                 canonical_owned: false,
+                member_crcs: MemberCrcs::new(),
+                encoded_crc: None,
             });
         }
         let mut descriptors = Vec::with_capacity(mutations.len());
@@ -367,16 +400,51 @@ impl CompleteBatch {
                     .ok_or(CodecError::DropCellsNotSingleton)?,
             );
         }
-        for descriptor in &mut descriptors {
-            let checksum =
-                member_checksum(id, version, descriptor, native_member(&encoded, descriptor));
+        // Each entry is hashed here once. The member checksum, the batch digest
+        // and the index payload CRC reuse that value.
+        let member_crcs: MemberCrcs = descriptors
+            .iter()
+            .map(|descriptor| crc32fast::hash(native_member(&encoded, descriptor)))
+            .collect();
+        for (descriptor, &native_crc) in descriptors.iter_mut().zip(&member_crcs) {
+            let checksum = member_checksum(
+                id,
+                version,
+                descriptor,
+                native_member(&encoded, descriptor),
+                Some(native_crc),
+            );
             descriptor.checksum = checksum;
             let offset = descriptor.offset as usize;
             encoded[offset + 4..offset + MEMBER_HEADER_LEN]
                 .copy_from_slice(&checksum.0.to_be_bytes());
         }
-        let digest = record_digest(&encoded);
+        // The body after the batch header is each member header and its entry.
+        let body = &encoded[HEADER_LEN..];
+        let body_crc = combine_is_cheaper(body.len()).then(|| {
+            let mut crc = Hasher::new();
+            for (descriptor, &native_crc) in descriptors.iter().zip(&member_crcs) {
+                let start = descriptor.offset as usize;
+                crc.update(&encoded[start..start + MEMBER_HEADER_LEN]);
+                append_bytes(
+                    &mut crc,
+                    native_member(&encoded, descriptor),
+                    Some(native_crc),
+                );
+            }
+            crc.finalize()
+        });
+        debug_assert!(
+            body_crc.is_none_or(|crc| crc == crc32fast::hash(body)),
+            "members do not tile the batch body"
+        );
+        let mut digest_crc = digest_prefix(&encoded);
+        append_bytes(&mut digest_crc, body, body_crc);
+        let digest = digest_from(digest_crc.finalize());
         encoded[DIGEST_OFFSET..HEADER_LEN].copy_from_slice(&digest.0);
+        let mut encoded_crc = Hasher::new();
+        encoded_crc.update(&encoded[..HEADER_LEN]);
+        append_bytes(&mut encoded_crc, &encoded[HEADER_LEN..], body_crc);
         Ok(Self {
             id,
             version,
@@ -385,7 +453,20 @@ impl CompleteBatch {
             descriptors: BatchDescriptors::Points(descriptors),
             encoded: encoded.freeze().into(),
             canonical_owned: false,
+            member_crcs,
+            encoded_crc: Some(encoded_crc.finalize()),
         })
+    }
+
+    /// CRC-32 of the whole encoding, when this batch was constructed here.
+    pub(crate) fn encoded_crc(&self) -> Option<u32> {
+        self.encoded_crc
+    }
+
+    /// CRC-32 of point member `operation_index`'s native entry, when this batch
+    /// was constructed here.
+    pub(crate) fn member_crc(&self, operation_index: u32) -> Option<u32> {
+        self.member_crcs.get(operation_index as usize).copied()
     }
 
     /// Fallible, bounded parser for arbitrary disk/network backing. Detaches
@@ -505,6 +586,8 @@ impl CompleteBatch {
                 descriptors: BatchDescriptors::DropCells(descriptor),
                 encoded,
                 canonical_owned: true,
+                member_crcs: MemberCrcs::new(),
+                encoded_crc: None,
             });
         }
         let mut mutations = Vec::with_capacity(count);
@@ -527,9 +610,8 @@ impl CompleteBatch {
             return Err(CodecError::TrailingBytes);
         }
         for descriptor in &descriptors {
-            if descriptor.checksum
-                != member_checksum(id, version, descriptor, native_member(&encoded, descriptor))
-            {
+            let native = native_member(&encoded, descriptor);
+            if descriptor.checksum != member_checksum(id, version, descriptor, native, None) {
                 return Err(CodecError::ChecksumMismatch);
             }
         }
@@ -541,6 +623,8 @@ impl CompleteBatch {
             descriptors: BatchDescriptors::Points(descriptors),
             encoded,
             canonical_owned: true,
+            member_crcs: MemberCrcs::new(),
+            encoded_crc: None,
         })
     }
 
@@ -830,6 +914,7 @@ fn decode_record_mutation(
             reference.batch_version,
             &reference.descriptor,
             native,
+            None,
         )
     {
         return Err(CodecError::ChecksumMismatch);
@@ -861,8 +946,9 @@ fn member_checksum(
     version: BatchVersion,
     descriptor: &RecordDescriptor,
     native: &[u8],
+    native_crc: Option<u32>,
 ) -> MemberChecksum {
-    let mut crc = crc32fast::Hasher::new();
+    let mut crc = Hasher::new();
     crc.update(MEMBER_CHECKSUM_DOMAIN);
     crc.update(&id.database);
     crc.update(&id.operation);
@@ -879,7 +965,7 @@ fn member_checksum(
     crc.update(&descriptor.key_len.to_be_bytes());
     crc.update(&descriptor.value_offset.to_be_bytes());
     crc.update(&descriptor.value_len.to_be_bytes());
-    crc.update(native);
+    append_bytes(&mut crc, native, native_crc);
     MemberChecksum(crc.finalize())
 }
 
@@ -888,12 +974,22 @@ fn member_checksum(
 /// and address generation that every comparison of this value also checks; the
 /// remaining 28 bytes of the field stay zero.
 fn record_digest(encoded: &[u8]) -> PayloadDigest {
-    let mut crc = crc32fast::Hasher::new();
+    let mut crc = digest_prefix(encoded);
+    crc.update(&encoded[HEADER_LEN..]);
+    digest_from(crc.finalize())
+}
+
+/// The digest's domain and the batch header before the digest field.
+fn digest_prefix(encoded: &[u8]) -> Hasher {
+    let mut crc = Hasher::new();
     crc.update(b"tidehunter-complete-batch-v3\0");
     crc.update(&encoded[..DIGEST_OFFSET]);
-    crc.update(&encoded[HEADER_LEN..]);
+    crc
+}
+
+fn digest_from(crc: u32) -> PayloadDigest {
     let mut digest = [0; 32];
-    digest[..4].copy_from_slice(&crc.finalize().to_be_bytes());
+    digest[..4].copy_from_slice(&crc.to_be_bytes());
     PayloadDigest(digest)
 }
 

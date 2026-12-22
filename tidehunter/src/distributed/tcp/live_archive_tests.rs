@@ -16,7 +16,6 @@ fn config(write_geometry: LiveQueueGeometry) -> LiveClientConfig {
         io_timeout_ms: 1000,
         lease_ahead: true,
         polled_writes: false,
-        inline_reads: true,
         queue_geometry: write_geometry,
         archive_io_queues: None,
         archive_queue_size: None,
@@ -463,87 +462,5 @@ fn w1a_budget_usage_is_5440_mr_and_80_qp() {
     assert_eq!(
         reduced[0].geometry.io_queues, 3,
         "one MR below the total reduces four archive queues to three"
-    );
-}
-
-#[test]
-fn lane_queue_is_balanced_round_robin() {
-    let current: Vec<usize> = (0..8).map(|lane| lane_queue(lane, 4)).collect();
-    let mut counts = [0usize; 4];
-    for queue in current {
-        counts[queue] += 1;
-    }
-    assert_eq!(
-        counts,
-        [2, 2, 2, 2],
-        "eight lanes over four current queues give two lanes per queue"
-    );
-    let archive: Vec<usize> = (0..8).map(|lane| lane_queue(lane, 8)).collect();
-    assert_eq!(
-        archive,
-        (0..8).collect::<Vec<_>>(),
-        "eight lanes over eight archive queues map one lane to each queue"
-    );
-    let reduced: Vec<usize> = (0..8).map(|lane| lane_queue(lane, 3)).collect();
-    let mut counts = [0usize; 3];
-    for queue in reduced {
-        counts[queue] += 1;
-    }
-    assert_eq!(
-        counts,
-        [3, 3, 2],
-        "a reduced archive queue count keeps lanes per queue within one"
-    );
-}
-
-#[test]
-fn lane_pin_cpus_uses_whichever_controller_lease_exists() {
-    let current: Vec<Vec<usize>> = (0..4).map(|queue| vec![queue]).collect();
-    assert_eq!(
-        lane_pin_cpus(8, None, Some(&current)),
-        (0..8).map(|lane| Some(lane % 4)).collect::<Vec<_>>(),
-        "no archive shards maps lanes to the current queues alone"
-    );
-    let archive: Vec<Vec<usize>> = (0..8).map(|queue| vec![queue]).collect();
-    assert_eq!(
-        lane_pin_cpus(8, Some(&archive), Some(&current)),
-        (0..8).map(Some).collect::<Vec<_>>(),
-        "eight archive queues map one lane to each archive queue"
-    );
-    assert_eq!(
-        lane_pin_cpus(8, Some(&archive), None),
-        (0..8).map(Some).collect::<Vec<_>>(),
-        "an archive-only lease maps lanes to the archive queues"
-    );
-    assert_eq!(
-        lane_pin_cpus(8, None, None),
-        vec![None; 8],
-        "no cached lease leaves every lane unpinned"
-    );
-}
-
-#[test]
-fn lane_cpu_prefers_the_balanced_current_queue() {
-    let archive: Vec<Vec<usize>> = (0..8).map(|queue| vec![queue]).collect();
-    let current: Vec<Vec<usize>> = (0..4).map(|queue| vec![queue, queue + 4]).collect();
-    for lane in 0..8 {
-        let cpu = lane_cpu(lane, &archive, &current).expect("lane has a CPU");
-        assert_eq!(
-            cpu, lane,
-            "lane {lane} picks the CPU of archive queue {lane}"
-        );
-        assert_eq!(
-            current.iter().position(|cpus| cpus.contains(&cpu)),
-            Some(lane % 4),
-            "lane {lane} CPU maps to current queue {}",
-            lane % 4
-        );
-    }
-    let disjoint_archive = vec![vec![0], vec![1]];
-    let disjoint_current = vec![vec![2], vec![3]];
-    assert_eq!(
-        lane_cpu(0, &disjoint_archive, &disjoint_current),
-        Some(0),
-        "a lane with no shared CPU falls back to the first archive queue CPU"
     );
 }

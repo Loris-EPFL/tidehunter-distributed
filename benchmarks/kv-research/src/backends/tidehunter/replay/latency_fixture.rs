@@ -265,8 +265,6 @@ fn remote_config(
         "pipelined_writes": true,
         "read_cache_bytes": 0,
         "read_memory_allowance_bytes": 128 * 1024 * 1024,
-        "read_lanes": 2,
-        "pin_read_lanes": false,
         "max_pending_reads": 64,
         "max_pending_read_bytes": 16 * 1024 * 1024,
         "write_profile_limit": 0,
@@ -278,7 +276,6 @@ fn remote_config(
             "connect_timeout_ms": 10_000,
             "io_timeout_ms": 60_000,
             "leased_write_window": 1,
-            "inline_reads": true,
             "lease_ahead": true,
             "polled_writes": false
         }

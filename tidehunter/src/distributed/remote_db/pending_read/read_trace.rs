@@ -8,6 +8,7 @@ use std::sync::{
 use std::time::Instant;
 
 const MAX_CALLS: usize = 65_536;
+#[cfg(test)]
 const MAX_CHILDREN: usize = 256;
 const MAX_EVENTS: usize = 512;
 // Conservative serialized-size charging also bounds retained allocations.
@@ -185,6 +186,7 @@ impl ReadTraceCallGuard {
             }
         });
     }
+    #[cfg(test)]
     pub(super) fn child(&self, owner: usize, members: Vec<usize>) -> Option<ReadTraceChild> {
         let mut index = None;
         self.trace.update(self.generation, |s| {
@@ -247,6 +249,7 @@ pub(crate) struct ReadTraceChild {
     origin: Instant,
 }
 impl ReadTraceChild {
+    #[cfg(test)]
     pub(super) fn classify_members(&self, positions: impl Iterator<Item = usize>) {
         self.trace.update(self.generation, |s| {
             if let Some(group) = s
@@ -263,6 +266,7 @@ impl ReadTraceChild {
             }
         });
     }
+    #[cfg(test)]
     pub(super) fn lane(&self, lane: usize, flight_slot: usize) {
         self.trace.update(self.generation, |s| {
             if let Some(group) = s

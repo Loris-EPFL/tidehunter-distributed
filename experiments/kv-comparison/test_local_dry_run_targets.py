@@ -178,15 +178,6 @@ class TargetsContractTests(unittest.TestCase):
                 targets._kernel_live_worker(self.root, self.root / 'missing-binary',
                                             'rdma', 120, 0)
         self.assertEqual(set(self.root.iterdir()), before)
-    def test_kernel_qualification_requires_prepared_durability(self):
-        for tier, wrong_tier in (('native', 'synchronous'), ('synchronous', 'native')):
-            with self.subTest(tier=tier):
-                targets._admit_kernel_durability({'live_nvme': {'leased_durability': tier}}, tier)
-                for remote in ({}, {'live_nvme': {'leased_durability': wrong_tier}}):
-                    with self.assertRaisesRegex(targets.TargetError, 'durability differs'):
-                        targets._admit_kernel_durability(remote, tier)
-
-
 
 
 class OwnedControllerTeardownTests(unittest.TestCase):
@@ -542,7 +533,7 @@ class KernelGeometryAdmissionTests(unittest.TestCase):
 
     def test_configured_geometry_is_the_one_the_client_connects_with(self):
         self.assertEqual(targets._kernel_live_prepare_input(
-            "g", "e", "tcp", "a", 1, 1, "t")["live_nvmeof"]["queue_geometry"], targets.KERNEL_QUEUE_GEOMETRY)
+            "g", "e", "tcp", "a", 1, 1)["live_nvmeof"]["queue_geometry"], targets.KERNEL_QUEUE_GEOMETRY)
         self.assertEqual(targets.KERNEL_QUEUE_GEOMETRY, self.GEOMETRY)
 
     def test_both_lifecycles_are_admitted_with_their_records(self):
