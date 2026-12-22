@@ -13,13 +13,6 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
-/// Lags of waiting a relocation copy's durability is allowed; see
-/// [`WriteCore::await_copies_durable`].
-const COPY_DURABLE_LAG_MULTIPLE: u32 = 8;
-/// Hard cap of the wait: it runs while a relocation cell latch is held, so a
-/// large `lag_ms` must not turn it into an hours-long stall.
-const COPY_DURABLE_WAIT_CAP: Duration = Duration::from_secs(120);
-
 /// A `wait_through` timeout is retryable: it defers a cadence snapshot and is
 /// returned to an explicit `flush_index` caller without fail-stop. Terminal
 /// owner failures set `cut_failed` and are not matched here.
@@ -115,6 +108,45 @@ impl WriteCore {
                 }
                 Err(error) => return Err(error),
             }
+        }
+    }
+
+    /// The store that covers one relocation stripe: the ordinary store, or the
+    /// forced one when that does not cover `q`. A store that captured a range
+    /// drop which is not yet durable waits for it without a bound, as native's
+    /// value WAL sync does, and runs again. Setting `cancel` ends the pass.
+    pub(in crate::distributed::remote_db) fn relocation_store(
+        &self,
+        q: BatchVersion,
+        cancel: &AtomicBool,
+    ) -> Result<StoredSnapshot, LocalDbError> {
+        loop {
+            let (older, durable_ends) = self.region_streams()?;
+            let first = self.table.snapshot_with(&older, &durable_ends)?;
+            let store = if first.deferred_sync.is_none() && !(first.stored && first.cut >= q) {
+                self.snapshot_table_for_relocation(q)?
+            } else {
+                first
+            };
+            // Without a durable cut every applied write is durable already.
+            let Some(floor) = store.deferred_sync.filter(|_| self.durable_cut.get().is_some())
+            else {
+                return Ok(store);
+            };
+            if floor.epoch != self.epoch {
+                return Err(LocalDbError::new(format!(
+                    "snapshot target {floor:?} is outside epoch {}",
+                    self.epoch
+                )));
+            }
+            // Only a drop made during the store raises the floor again. The
+            // wait returns without reading `cancel` when the cut already covers
+            // the floor, so the loop reads it here.
+            if cancel.load(Ordering::Relaxed) {
+                return Err(LocalDbError::new("relocation store cancelled"));
+            }
+            // The floor is an exclusive cut.
+            self.await_durable_below(floor.sequence, cancel)?;
         }
     }
 
@@ -266,60 +298,48 @@ impl WriteCore {
     /// (no durable cut) acknowledged at fsync: nothing to wait for.
     ///
     /// The wait is active, not passive: it asks every owner to sync now
-    /// ([`DurableCut::wait_through`]), because an idle native tier would
+    /// ([`DurableCut::wait_through_unless`]), because an idle native tier would
     /// otherwise sync only when the cut lag reached `lag_ms`/`lag_bytes`. It
-    /// targets the copy's own version, so later writes cannot extend it.
+    /// targets the copy's own version, so later writes cannot extend it. It
+    /// has no time bound: as native's value WAL sync, a slow owner delays the
+    /// run and a failed one fails it.
     ///
     /// # Errors
-    /// [`LocalDbError::copies_not_durable`] when the cut did not cover the copy
-    /// within the bound. The caller applies nothing; the copies stay unreferenced
-    /// and the next pass retries. Setting `cancel` and calling
-    /// [`DurableCut::wake_waiters`] ends the wait at once with an error.
+    /// [`LocalDbError::durable_cut_failed`] when an owner failed, or the
+    /// database's failure once it failed by another path. Setting `cancel` and
+    /// calling [`DurableCut::wake_waiters`] ends the wait at once with an
+    /// error.
     pub(in crate::distributed::remote_db) fn await_copies_durable(
         &self,
         last: BatchVersion,
         cancel: &AtomicBool,
     ) -> Result<(), LocalDbError> {
-        let Some(cut) = self.durable_cut.get() else {
-            return Ok(());
-        };
         let next = (last.epoch == self.epoch)
             .then(|| last.sequence.checked_add(1))
             .flatten()
             .ok_or_else(|| LocalDbError::new("relocation copy version is outside this epoch"))?;
+        self.await_durable_below(next, cancel)
+    }
+
+    /// [`Self::await_copies_durable`] for every version of this epoch below
+    /// sequence `next`.
+    fn await_durable_below(&self, next: u64, cancel: &AtomicBool) -> Result<(), LocalDbError> {
+        let Some(cut) = self.durable_cut.get() else {
+            return Ok(());
+        };
         let lag = Duration::from_millis(self.config.durable_cut.lag_ms);
-        // The cut reaches a nudged owner's sync through three stages the wake
-        // now bounds: the poller is woken from its idle park at once, its
-        // parked progress poll is a quarter lag capped at the progress maximum,
-        // and the actor evaluates on every report. The owner's own sync is
-        // bounded by the request timeout. The lag multiple keeps the configured
-        // scale, so a deployment whose lag is short retries faster.
-        let timeout = lag
-            .saturating_mul(COPY_DURABLE_LAG_MULTIPLE)
-            .saturating_add(self.config.timeout)
-            .min(COPY_DURABLE_WAIT_CAP);
-        #[cfg(test)]
-        let timeout = self
-            .test_hooks
-            .lock()
-            .copy_durable_timeout
-            .unwrap_or(timeout);
         // A nudge whose poll raced the first request is retried within the
-        // progress maximum, never a whole lag: `wait_through` only raises a
-        // flag, so the retry is free of owner traffic.
+        // progress maximum, never a whole lag: the wait only raises a flag, so
+        // the retry is free of owner traffic.
         let renudge = lag.min(DURABLE_PROGRESS_MAX_WAIT);
-        // A timeout is a retryable deferral; an owner that reported a terminal
-        // persistence failure is fail-stop, so the pass must poison instead of
-        // counting a deferral.
-        cut.wait_through_unless(next, timeout, renudge, cancel)
-            .map_err(|error| {
-                // Relaxed: only selects the error; the wait already ended.
-                if error.is_durable_cut_failed() || cancel.load(Ordering::Relaxed) {
-                    error
-                } else {
-                    LocalDbError::copies_not_durable(next, error)
-                }
-            })
+        cut.wait_through_unless(next, renudge, || {
+            // Relaxed: the canceller sets the flag and then takes the wait
+            // lock, held by the reader until it parks, to notify.
+            if cancel.load(Ordering::Relaxed) {
+                return Err(LocalDbError::new("durable cut wait cancelled"));
+            }
+            self.ensure_healthy()
+        })
     }
 
     /// Test hook: how many times the poller of `owner` has entered its idle
@@ -578,7 +598,7 @@ impl WriteCore {
             result = if interrupted {
                 Err(LocalDbError::new("injected shutdown snapshot interruption"))
             } else {
-                self.snapshot_table().map(|_| ())
+                self.snapshot_table().map(|_| self.retire_left_files())
             };
         }
         self.stats

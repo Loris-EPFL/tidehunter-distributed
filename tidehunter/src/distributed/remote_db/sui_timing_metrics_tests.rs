@@ -54,7 +54,7 @@ fn fallible_scrape_exports_every_infallible_counter() {
     // The counters the fallible path must carry too, including the retirement
     // gauge the visitor forwards to its own sink.
     for name in [
-        "relocation_copy_deferrals",
+        "relocation_files_left",
         "older_rows_without_end",
         "retained_streams",
         "retained_stream_pressure",

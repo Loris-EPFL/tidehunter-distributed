@@ -298,8 +298,6 @@ pub(in crate::distributed::remote_db) struct TestHooks {
     /// held resolution times that caller out on an observed event instead of
     /// after a real delay.
     pub expire_next_write_deadline: bool,
-    /// Replaces the configuration-derived bound of `await_copies_durable`.
-    pub copy_durable_timeout: Option<std::time::Duration>,
     /// Sends the keyspace and first reduced key, then parks before re-point.
     pub relocation_copy_pause: Option<RelocationCopyPause>,
     /// Parks the shutdown snapshot: sends on the first, waits on the second.
@@ -368,10 +366,11 @@ pub(in crate::distributed::remote_db) struct WriteCore {
     pub(crate) r1_events: super::super::r1_events::R1EventSlot,
     pub stats: CoreCounters,
     pub read_resolve_ns: AtomicU64,
-    /// Relocation passes that applied nothing because the durable cut did not
-    /// cover their copies in time. Diagnostic only (a persistent value means an
-    /// owner cannot sync): relaxed, nothing is ordered against it.
-    pub(crate) copy_deferrals: AtomicU64,
+    /// Files below an adopted start that the last retirement left; while it is
+    /// not zero, the snapshot cadence, close and open retire again. Starts at
+    /// one: an earlier run may have left files. Relaxed: a count, the
+    /// `retirement` lock orders the retirements.
+    pub(crate) retirement_left: AtomicU64,
     /// True while a relocation pass runs. The snapshot cadence thread reads it
     /// to turn off the byte trigger (native `Db::relocation_running`): the
     /// pass's own copies advance the owner tails. The flag only selects the
@@ -482,7 +481,7 @@ impl WriteCore {
             stats: CoreCounters::new(open.recovery),
             admission,
             read_resolve_ns: AtomicU64::new(0),
-            copy_deferrals: AtomicU64::new(0),
+            retirement_left: AtomicU64::new(1),
             relocation_running: AtomicBool::new(false),
             retirement_missing_rows: AtomicU64::new(0),
             retirement_busy_replies: AtomicU64::new(0),

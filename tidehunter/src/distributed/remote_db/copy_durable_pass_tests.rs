@@ -11,6 +11,7 @@ use super::pipeline_tests::Fixture;
 use super::*;
 use crate::Decision;
 use crate::distributed::codec::BatchLimits;
+use crate::distributed::hybrid::{SnapshotConfig, spawn_snapshot_thread};
 use crate::distributed::group::GroupLimits;
 use crate::distributed::sui::Db;
 use crate::distributed::types::PhysicalValueAddress;
@@ -34,7 +35,7 @@ pub(super) const VALUE: usize = 8 * KIB as usize;
 const WRITES: u64 = 300;
 /// Quiet but reactive: the owner poller serves a nudge on its long poll, whose
 /// wait is a quarter of the lag capped at 5 s, so the copy wait's own request
-/// is served well inside [`COPY_WAIT`]. The cut's lag timer ALSO nudges once a
+/// is served without the lag timer. The cut's lag timer ALSO nudges once a
 /// lag passes with an unsynced receipt; this bound is the maximum accepted lag,
 /// so no test depends on a handshake finishing before that timer. Only
 /// `a_native_tier_pass_syncs_its_copies_before_it_re_points` asserts that the
@@ -45,13 +46,6 @@ const QUIET_LAG_MS: u64 = 3_600_000;
 /// observed progress (a parked persist, a counter or a joined pass), so this is
 /// a hang guard, not a latency premise (TST-9).
 pub(super) const WAIT: Duration = Duration::from_secs(120);
-
-/// The pass's own wait for its copies to become durable in the tests that
-/// inject a failure of that sync. It only ends the wait (the cut never
-/// advances after the injected failure), so it must outlast the hook handshake
-/// of the test and the poller's nudge pickup. Every such test installs it as
-/// `copy_durable_timeout`, so the wait never depends on the configured cut lag.
-pub(super) const COPY_WAIT: Duration = Duration::from_secs(30);
 
 /// A cut above every version of every epoch: the index holds only published
 /// batches, so a lookup at it answers "what is indexed now".
@@ -305,8 +299,21 @@ fn a_native_tier_pass_syncs_its_copies_before_it_re_points() {
         stats.persisted_next > SURVIVORS,
         "the cut covers the copies the index now names: {stats:?}"
     );
-    assert_eq!(db.remote_for_test().relocation_copy_deferrals(), 0);
     db.wait_for_background_threads_to_finish().unwrap();
+}
+
+/// Waits until a durable wait asked an owner to sync: from then on the pass is
+/// in that wait or past it.
+fn await_targeted_sync(db: &Db, before: u64) {
+    let core = db.remote_for_test().write_core();
+    let deadline = Instant::now() + WAIT;
+    while core.durable_cut_stats().targeted_syncs == before {
+        assert!(
+            Instant::now() < deadline,
+            "no durable wait asked an owner to sync"
+        );
+        std::thread::yield_now();
+    }
 }
 
 /// A nudge wakes an idle poller at once. [`fill`] certifies the data set, so the
@@ -356,9 +363,8 @@ fn a_nudge_wakes_an_idle_poller_out_of_its_lag_park() {
         last.sequence >= before.persisted_next,
         "premise: the durable cut still lies below the write: last {last:?}, {before:?}",
     );
-    core.test_hooks.lock().copy_durable_timeout = Some(COPY_WAIT);
     core.await_copies_durable(last, &AtomicBool::new(false))
-        .expect("the nudge wakes the parked poller within the copy wait");
+        .expect("the nudge wakes the parked poller");
     let stats = core.durable_cut_stats();
     assert!(
         stats.persisted_next > last.sequence,
@@ -378,14 +384,18 @@ fn a_nudge_wakes_an_idle_poller_out_of_its_lag_park() {
     db.wait_for_background_threads_to_finish().unwrap();
 }
 
-/// A parked owner sync: the wait gives up with the typed cause, the pass
-/// applies, stores and retires nothing, and the deferral is counted. After the
-/// owner syncs, the next pass completes.
+/// A parked owner sync: the pass waits, without a time bound, and re-points
+/// nothing while its copies are not durable. A cancel ends the wait and the
+/// pass applies, stores and retires nothing. After the owner syncs, the next
+/// pass completes.
 ///
 /// The live root is caught up first, so a root-only barrier cannot take the hold
 /// before the copies are appended. At the park the test asserts that the copies
 /// advanced the appended end and are still unsynced, so the park is on a persist
 /// of them.
+///
+/// Negative control (mutation run `m01`): remove the copy wait and the pass
+/// re-points the copies while their sync is parked.
 #[test]
 fn a_pass_whose_copies_cannot_be_synced_applies_nothing_and_the_next_pass_completes() {
     let fixture = fixture_with_batch_bytes(shape(), 128 * KIB as usize);
@@ -400,7 +410,6 @@ fn a_pass_whose_copies_cannot_be_synced_applies_nothing_and_the_next_pass_comple
     let before = copied_offset(&db);
     let all_before = offsets(&db, ks);
     let core = db.remote_for_test().write_core();
-    core.test_hooks.lock().copy_durable_timeout = Some(COPY_WAIT);
     let epoch = core.epoch;
     let log = fixture.nodes[0].log_for_test(epoch);
     let frontier = log.frontier().unwrap();
@@ -419,9 +428,7 @@ fn a_pass_whose_copies_cannot_be_synced_applies_nothing_and_the_next_pass_comple
     // or a lease namespace sync that runs first must not take the pause.
     let (entered, resume) = log.pause_persist_covering(pre_pass_appended.saturating_add(1));
     let cancel = AtomicBool::new(false);
-    // The pass must reach the parked persist before its own wait ends. The
-    // deferral then comes from that parked sync, not from a timeout that ran
-    // before any persist was parked.
+    let targeted_syncs = core.durable_cut_stats().targeted_syncs;
     std::thread::scope(|scope| {
         let relocation = scope.spawn(|| db.remote_for_test().background_relocation_pass(&cancel));
         entered
@@ -435,25 +442,28 @@ fn a_pass_whose_copies_cannot_be_synced_applies_nothing_and_the_next_pass_comple
             frontier.synced() < frontier.appended(),
             "premise: the copies are not synced yet, so the park is on a persist of them"
         );
+        await_targeted_sync(&db, targeted_syncs);
         assert!(
             !relocation.is_finished(),
-            "premise: the pass is still waiting at the parked sync"
+            "the pass waits at the parked sync"
         );
+        assert_eq!(
+            offsets(&db, ks),
+            all_before,
+            "no re-point before the copies are durable"
+        );
+        cancel.store(true, Ordering::Relaxed);
+        db.remote_for_test().wake_relocation_waits();
         relocation.join().unwrap();
     });
-    assert_eq!(
-        db.remote_for_test().relocation_copy_deferrals(),
-        1,
-        "the production pass counts its deferral and does not fail the database"
-    );
     assert_eq!(
         offsets(&db, ks),
         all_before,
         "nothing was re-pointed or dropped"
     );
-    core.ensure_healthy().expect("a deferral is not a failure");
+    core.ensure_healthy()
+        .expect("a cancelled pass is not a failure");
     resume.send(()).unwrap();
-    core.test_hooks.lock().copy_durable_timeout = Some(WAIT);
     let receipt = pass(&db);
     assert!(
         !receipt.deferred && receipt.copied_survivors > 0,
@@ -464,20 +474,16 @@ fn a_pass_whose_copies_cannot_be_synced_applies_nothing_and_the_next_pass_comple
         before,
         "the completed pass re-pointed the copied key"
     );
-    assert_eq!(
-        db.remote_for_test().relocation_copy_deferrals(),
-        1,
-        "the completed pass defers nothing"
-    );
     db.wait_for_background_threads_to_finish().unwrap();
 }
 
-/// A failed durable-progress poll must defer the relocation pass without
-/// applying its copied positions. This proves the poll-failure path only: the
+/// A failed durable-progress poll does not end the pass's wait and applies no
+/// copied position; the retried poll completes the pass. This proves the
+/// poll-failure path only: the
 /// injected failure fires at the top of the owner's progress nudge, before it
 /// looks at what is persisted, so it may hit an owner whose copies are already
 /// synced. An owner fsync failure of the copies is the claim of
-/// `an_owner_sync_failure_of_the_copies_defers_the_pass_without_re_pointing`.
+/// `a_failed_owner_persist_of_the_copies_never_re_points_the_index`.
 ///
 /// Every ordering is forced by hooks, not by time: the persist that would
 /// sync the copies is parked for the whole sequence, so no background round
@@ -487,16 +493,13 @@ fn a_pass_whose_copies_cannot_be_synced_applies_nothing_and_the_next_pass_comple
 /// one (the poller's retry), so no later nudge can cover the copies. The test
 /// then requires proof that the failure fired
 /// (`live_progress_failure_consumed` and exactly one more failed poll counted
-/// by the durable cut) before it accepts the deferral. The pass's own
-/// deadline only ends the wait; it is 30 s so that it never ends before the
-/// first park is reached.
+/// by the durable cut) while the pass still waits.
 ///
-/// Negative controls (mutation runs): map the wait error to a database
-/// failure (`m02`: `is_copies_not_durable` ignored in
-/// `background_relocation_pass`) and `ensure_healthy` fails; omit
-/// `fail_next_live_progress` and the consumed assertion fails.
+/// Negative controls (mutation runs): end the wait on a failed poll and the
+/// `is_finished` assertion fails; omit `fail_next_live_progress` and the
+/// consumed assertion fails.
 #[test]
-fn a_failed_progress_poll_defers_the_pass_without_re_pointing() {
+fn a_failed_progress_poll_does_not_end_the_durable_wait() {
     let fixture = fixture_with(shape());
     let db = open(&fixture);
     let ks = fill(&db);
@@ -508,7 +511,6 @@ fn a_failed_progress_poll_defers_the_pass_without_re_pointing() {
     };
     let before = copied_offset(&db);
     let core = db.remote_for_test().write_core();
-    core.test_hooks.lock().copy_durable_timeout = Some(COPY_WAIT);
     let log = fixture.nodes[0].log_for_test(core.epoch);
     let frontier = log.frontier().unwrap();
     let pre_pass_appended = await_owner_synced(&log);
@@ -532,14 +534,14 @@ fn a_failed_progress_poll_defers_the_pass_without_re_pointing() {
     // semantics a raised demand (the relocation scan's deferral, the lag
     // timer, or the nudge itself) runs a serving round whose Appended persist
     // covers the copies. The covering pause freezes exactly that persist, so
-    // the copies stay unsynced and the pass's wait can only end in the
-    // deferral the failed poll produces. A shorter persist (a root catch-up
-    // or a lease namespace sync) leaves the pause armed for the covering one.
+    // the copies stay unsynced while the failed poll runs. A shorter persist
+    // (a root catch-up or a lease namespace sync) leaves the pause armed for
+    // the covering one.
     let (_cover_entered, cover_resume) =
         log.pause_persist_covering(pre_pass_appended.saturating_add(1));
     let cancel = AtomicBool::new(false);
     let poll_failures_before = core.durable_cut_stats().poll_failures;
-    let retry_parked = std::thread::scope(|scope| {
+    std::thread::scope(|scope| {
         let relocation = scope.spawn(|| db.remote_for_test().background_relocation_pass(&cancel));
         entered
             .recv_timeout(WAIT)
@@ -553,10 +555,7 @@ fn a_failed_progress_poll_defers_the_pass_without_re_pointing() {
             "premise: the copies are not synced yet, so this poll is the one that covers them"
         );
         // The parked progress persist cannot advance durability, so the pass
-        // must still wait for its copies when the failure is armed. The retry
-        // park below is only the rendezvous of the completing pass: the
-        // deferred pass may already have returned when it arrives, because it
-        // observes the failure as soon as the released persist fails.
+        // must still wait for its copies when the failure is armed.
         assert!(
             !relocation.is_finished(),
             "premise: the pass is still waiting when the failed poll is armed"
@@ -570,30 +569,34 @@ fn a_failed_progress_poll_defers_the_pass_without_re_pointing() {
             .0
             .recv_timeout(WAIT)
             .expect("the poller retried after the failed progress persist");
+        assert_eq!(
+            core.durable_cut_stats().poll_failures,
+            poll_failures_before + 1,
+            "the durable cut counted the failed poll"
+        );
+        assert!(
+            !relocation.is_finished(),
+            "a failed poll does not end the wait"
+        );
+        assert_eq!(copied_offset(&db), before, "no re-point over a failed sync");
+        // The injected failure is single-shot: the retried poll and the
+        // released covering persist make the copies durable.
+        retry.1.send(()).unwrap();
+        // A pause that never fired keeps its resume pending: the first
+        // covering persist takes it and runs through without blocking.
+        cover_resume.send(()).unwrap();
         relocation.join().unwrap();
-        retry.1
     });
-    // Release the covering pause: the parked round now syncs the copies, and
-    // the completing pass below waits on a synced owner. A pause that never
-    // fired keeps its resume pending: the first covering persist takes it and
-    // runs through without blocking.
-    cover_resume.send(()).unwrap();
-    assert_eq!(
-        core.durable_cut_stats().poll_failures,
-        poll_failures_before + 1,
-        "the durable cut counted the failed poll"
-    );
     assert!(
         log.live_progress_failure_consumed(),
         "premise: the injected owner progress failure was consumed"
     );
     report("after the pass");
-    assert_eq!(
-        db.remote_for_test().relocation_copy_deferrals(),
-        1,
-        "the failed owner sync is a counted deferral"
+    assert_ne!(
+        copied_offset(&db),
+        before,
+        "the completed pass re-pointed the copied key"
     );
-    assert_eq!(copied_offset(&db), before, "no re-point over a failed sync");
     for sequence in (0..SURVIVORS).chain(PAD_BASE..PAD_BASE + PADDING) {
         let value = db
             .get(ks, &key(sequence))
@@ -602,26 +605,11 @@ fn a_failed_progress_poll_defers_the_pass_without_re_pointing() {
         assert_eq!(
             value.as_ref(),
             fill_value(sequence).as_slice(),
-            "key {sequence}: a deferred pass preserves the value"
+            "key {sequence}: the pass preserves the value"
         );
     }
     core.ensure_healthy()
-        .expect("a deferral is not a database failure");
-    // The injected failure is single-shot and does not poison the owner: a
-    // subsequent pass must sync and re-point the surviving values.
-    retry_parked.send(()).unwrap();
-    core.test_hooks.lock().copy_durable_timeout = Some(WAIT);
-    let receipt = pass(&db);
-    assert!(
-        !receipt.deferred && receipt.copied_survivors > 0,
-        "{receipt:?}"
-    );
-    assert_ne!(
-        copied_offset(&db),
-        before,
-        "the completed pass re-pointed the copied key"
-    );
-    assert_eq!(db.remote_for_test().relocation_copy_deferrals(), 1);
+        .expect("a failed poll is not a database failure");
     db.wait_for_background_threads_to_finish().unwrap();
 }
 
@@ -644,11 +632,10 @@ fn a_failed_progress_poll_defers_the_pass_without_re_pointing() {
 /// inside `persist_scope_inner`, after it took the persistence lock and before
 /// the injected failure is checked, so nothing syncs the copies until the test
 /// releases the hold.
-/// Only the index is read at the hold. The pass's own wait bound (30 s) only
-/// ends the wait; the release follows the hold in microseconds and the pass
-/// ends at that bound, so the failure is consumed before the pass returns.
-/// The test lasts about that bound by design: the wait never wakes on a
-/// persist failure.
+/// Only the index is read at the hold. The failed persist fails the owner's
+/// frontier, the owner answers the next progress poll as stopped, and the cut
+/// failure ends the pass's wait, so the failure is consumed before the pass
+/// returns.
 ///
 /// An unfiltered keyspace makes the copy set one whole WAL file of live
 /// entries, so the fixture splits it into consecutive batches; the persist that
@@ -667,7 +654,6 @@ fn a_failed_owner_persist_of_the_copies_never_re_points_the_index() {
     let before = offsets(&db, ks);
     let core = db.remote_for_test().write_core();
     let data_set_cut = core.table.current();
-    core.test_hooks.lock().copy_durable_timeout = Some(COPY_WAIT);
     let log = fixture.nodes[0].log_for_test(core.epoch);
     let frontier = log.frontier().unwrap();
     let pre_pass_appended = await_owner_synced(&log);
@@ -717,18 +703,13 @@ fn a_failed_owner_persist_of_the_copies_never_re_points_the_index() {
             frontier.synced() < frontier.appended(),
             "premise: the copies are not synced yet"
         );
-        // The pass is blocked in its copy wait: it has not returned and it has
-        // counted no deferral. The index has not moved, so every key still
-        // names its old position and none was dropped. The failure below is
-        // fail-stop by design (the owner poisons its writer).
+        // The pass is blocked in its copy wait: it has not returned. The index
+        // has not moved, so every key still names its old position and none was
+        // dropped. The failure below is fail-stop by design (the owner poisons
+        // its writer).
         assert!(
             !relocation.is_finished(),
             "premise: the pass is still waiting for its copies at the hold"
-        );
-        assert_eq!(
-            db.remote_for_test().relocation_copy_deferrals(),
-            0,
-            "premise: no deferral before the release"
         );
         assert_eq!(
             offsets(&db, ks),
@@ -752,39 +733,15 @@ fn a_failed_owner_persist_of_the_copies_never_re_points_the_index() {
         before,
         "no re-point and no drop over a failed owner persist"
     );
-    // The failed appended persist poisons the owner's writer and fails its
-    // frontier. The pass's copy wait reports an owner poll failure as a
-    // bounded deferral by design (the sibling progress test owns that class),
-    // so the pass alone never reports it; the poison surfaces on the next
-    // pass's write to that owner, which must fail-stop. Retry the pass until
-    // the coordinator records it: observed progress, bounded by WAIT, not a
-    // latency premise. (Before the read-lane pin release stopped taking the
-    // owner-wide flush barrier, that release happened to observe the poison
-    // first; a bookkeeping request must not be the mechanism.)
-    let deadline = Instant::now() + WAIT;
-    while core.ensure_healthy().is_ok() {
-        assert!(
-            Instant::now() < deadline,
-            "the owner's writer poison never reached the coordinator"
-        );
-        db.remote_for_test()
-            .background_relocation_pass(&AtomicBool::new(false));
-    }
     assert!(
         core.ensure_healthy().is_err(),
         "a failed persist of the copies is fail-stop, never a silent skip"
     );
-    // The pass must not have ended as the retryable deferral. Its first
-    // failure is one of the owner-terminal classes: the cut's failed class
-    // (the pass was in its copy wait), the owner's Poisoned verdict, or the
-    // leased adoption's failed durability frontier (a write worker observed
-    // the poisoned owner first). Which thread records first is a race; all
-    // are fail-stop.
-    assert_eq!(
-        db.remote_for_test().relocation_copy_deferrals(),
-        0,
-        "a failed owner persist is fail-stop, never a counted deferral"
-    );
+    // Its first failure is one of the owner-terminal classes: the cut's failed
+    // class (the pass was in its copy wait), the owner's Poisoned verdict, or
+    // the leased adoption's failed durability frontier (a write worker
+    // observed the poisoned owner first). Which thread records first is a
+    // race; all are fail-stop.
     let failure = core
         .first_failure
         .get()
@@ -793,17 +750,12 @@ fn a_failed_owner_persist_of_the_copies_never_re_points_the_index() {
         failure.contains("durable cut failed")
             || failure.contains("Poisoned")
             || failure.contains("durability frontier failed"),
-        "the pass ended on an owner-terminal class, not on the copy wait's bound: {failure}"
-    );
-    assert_eq!(
-        offsets(&db, ks),
-        before,
-        "no re-point and no drop after the fail-stop was recorded"
+        "the pass ended on an owner-terminal class: {failure}"
     );
     // The injected failure is fail-stop: the owner poisons its writer and the
     // coordinator records the uncertain version, so no read is claimed here.
-    // The sibling test at the parked-sync path owns the healthy-deferral and
-    // next-pass claims; the crash test owns loss after a deferred pass.
+    // The sibling test at the parked-sync path owns the cancel and next-pass
+    // claims; the crash test owns loss after a cancelled pass.
 }
 
 /// A database that fail-stopped on an owner persist failure must shut down
@@ -828,7 +780,6 @@ fn shutdown_after_a_failed_owner_persist_returns_without_the_owner_deadline() {
             .unwrap_or_else(|| panic!("key {sequence} unreadable before the pass"));
     }
     let core = db.remote_for_test().write_core();
-    core.test_hooks.lock().copy_durable_timeout = Some(COPY_WAIT);
     let log = fixture.nodes[0].log_for_test(core.epoch);
     let frontier = log.frontier().unwrap();
     let pre_pass_appended = await_owner_synced(&log);
@@ -1086,11 +1037,10 @@ fn assert_front_within_root(db: &Db, fixture: &Fixture, label: &str) {
 /// them at the head after the certified data set, and the parked persist is the
 /// only path that could sync them.
 /// The premise `root_synced < copy_end` is asserted before the loss. At the
-/// park the test asserts that the pass still waits. After the join it asserts
-/// that the copy wait asked an owner to sync (a `targeted_syncs` delta: only
-/// relocation copies bump it, and the wait bumps it as it starts to sample)
-/// and counts the pass's deferral. The byte checks run before the deferral and
-/// old-file assertions, so a run without the wait fails on lost values first.
+/// park the test waits until a durable wait asked an owner to sync, asserts
+/// that the pass still waits, and then cancels it. The byte checks run before
+/// the old-file assertion, so a run without the wait fails on lost values
+/// first.
 ///
 /// Releasing the persist BEFORE zeroing is not a crash: the released persist
 /// installs a root over the copies and the zeroing then wipes bytes that root
@@ -1101,7 +1051,7 @@ fn assert_front_within_root(db: &Db, fixture: &Fixture, label: &str) {
 /// call in `flush_relocated`: the pass applies, stores and retires under the
 /// parked sync, and a key reads `None` or errors after the restart.
 #[test]
-fn a_native_tier_crash_after_a_deferred_pass_loses_no_value() {
+fn a_native_tier_crash_after_a_cancelled_pass_loses_no_value() {
     let mut fixture = fixture_with_batch_bytes(shape(), 128 * KIB as usize);
     let db = open(&fixture);
     fill(&db);
@@ -1111,7 +1061,6 @@ fn a_native_tier_crash_after_a_deferred_pass_loses_no_value() {
         .expect("store a region over the data set");
     assert_front_within_root(&db, &fixture, "after the data set");
     let core = db.remote_for_test().write_core();
-    core.test_hooks.lock().copy_durable_timeout = Some(COPY_WAIT);
     let epoch = core.epoch;
     let log = fixture.nodes[0].log_for_test(epoch);
     let _synced_end = await_owner_synced(&log);
@@ -1134,33 +1083,23 @@ fn a_native_tier_crash_after_a_deferred_pass_loses_no_value() {
     let (entered, resume) = log.pause_persist_covering(synced.saturating_add(1));
     drop(log);
     let cancel = AtomicBool::new(false);
-    let targeted_syncs_before = core.durable_cut_stats().targeted_syncs;
-    // The pass must reach the parked persist before its own wait ends, and the
-    // image must be taken while that sync is still parked and the pass has
-    // deferred (no re-points). A timeout that ran before any persist parked
-    // would leave the crash point unproven.
+    let targeted_syncs = core.durable_cut_stats().targeted_syncs;
+    // The image must be taken while that sync is still parked and after the
+    // pass ended without a re-point.
     std::thread::scope(|scope| {
         let relocation = scope.spawn(|| db.remote_for_test().background_relocation_pass(&cancel));
         entered
             .recv_timeout(WAIT)
             .expect("the copy wait nudged the owner into its sync");
+        await_targeted_sync(&db, targeted_syncs);
         assert!(
             !relocation.is_finished(),
             "premise: the pass is still waiting at the parked sync"
         );
+        cancel.store(true, Ordering::Relaxed);
+        db.remote_for_test().wake_relocation_waits();
         relocation.join().unwrap();
     });
-    let deferrals = db.remote_for_test().relocation_copy_deferrals();
-    // Not at the park: the lag timer, the syncer or an already-set nudge flag
-    // can park the persist before the copy wait is bumped (`wait_through` swaps
-    // the flag first and bumps the counter second). After the join the wait has
-    // run to its bound, so a deferral proves the copy wait asked for a sync.
-    let targeted_syncs = core.durable_cut_stats().targeted_syncs - targeted_syncs_before;
-    assert!(
-        targeted_syncs > 0,
-        "premise: the copy wait asked an owner to sync before it deferred"
-    );
-    eprintln!("after the pass: targeted syncs {targeted_syncs}, deferrals {deferrals}");
     assert_front_within_root(&db, &fixture, "at the crash point");
 
     // The crash point: the owner's AND the coordinator's files with the sync
@@ -1226,12 +1165,11 @@ fn a_native_tier_crash_after_a_deferred_pass_loses_no_value() {
         );
     }
     db.wait_for_background_threads_to_finish().unwrap();
-    assert_eq!(deferrals, 1, "the pass deferred under the parked sync");
     assert!(
         owner_image
             .join(format!("epoch_{epoch:016x}/wal_{:016x}", 0))
             .exists(),
-        "the old file is still there after a deferral"
+        "the old file is still there after a cancelled pass"
     );
 }
 
@@ -1746,8 +1684,6 @@ fn parked_pass_setup() -> ParkedPass {
     let (release, resume) = std::sync::mpsc::sync_channel(1);
     let mut hooks = db.remote_for_test().write_core().test_hooks.lock();
     hooks.relocation_copy_pause = Some((entered, resume));
-    // Longer than every bound of the tests below: only an event may end it.
-    hooks.copy_durable_timeout = Some(WAIT);
     drop(hooks);
     ParkedPass {
         fixture,
@@ -1778,11 +1714,10 @@ fn stick_owner_1(
     pause
 }
 
-/// Closing the database ends the pass's wait for a stuck owner at once, so the
-/// close does not wait out the durable bound.
+/// Closing the database ends the pass's wait for a stuck owner at once.
 ///
-/// Negative control: without the wake at shutdown, the relocation worker joins
-/// only after the bound, and the close does not reach its snapshot in time.
+/// Negative control: without the cancel check in the wait, the relocation
+/// worker never joins and the close does not reach its snapshot.
 #[test]
 fn closing_the_database_ends_a_stuck_durable_wait_at_once() {
     let ParkedPass {
@@ -1815,10 +1750,10 @@ fn closing_the_database_ends_a_stuck_durable_wait_at_once() {
     closing.join().expect("close thread").expect("close");
 }
 
-/// A stuck owner defers the pass without failing the database, and nothing is
-/// adopted: the old file stays. A later pass retires it.
+/// The pass waits for a stuck owner, adopting nothing, and completes and
+/// retires the old file once the owner syncs.
 #[test]
-fn a_stuck_owner_defers_the_pass_without_poisoning() {
+fn a_pass_waits_for_a_stuck_owner_and_completes_after_it() {
     let ParkedPass {
         fixture,
         db,
@@ -1827,48 +1762,37 @@ fn a_stuck_owner_defers_the_pass_without_poisoning() {
         release,
     } = parked_pass_setup();
     let cancel = AtomicBool::new(false);
-    let (stuck, unstick) = std::thread::scope(|scope| {
+    std::thread::scope(|scope| {
         let release = release;
         let relocation = scope.spawn(|| db.remote_for_test().background_relocation_pass(&cancel));
         paused.recv_timeout(WAIT).expect("the pass parked");
-        let pause = stick_owner_1(&fixture, &db, epoch);
-        db.remote_for_test()
-            .write_core()
-            .test_hooks
-            .lock()
-            .copy_durable_timeout = Some(Duration::from_secs(5));
+        let (stuck, unstick) = stick_owner_1(&fixture, &db, epoch);
         release.send(()).expect("resume the pass");
+        stuck
+            .recv_timeout(WAIT)
+            .expect("the pass's wait nudged owner 1 into its sync");
+        assert!(!relocation.is_finished(), "the pass waits for owner 1");
+        assert!(
+            owner_wal_exists(&fixture, 0, epoch, 0),
+            "no start was adopted, so the old file stays"
+        );
+        unstick.send(()).expect("release owner 1");
         relocation.join().expect("relocation thread");
-        pause
     });
-    assert_eq!(db.remote_for_test().relocation_copy_deferrals(), 1);
     db.remote_for_test()
         .write_core()
         .ensure_healthy()
-        .expect("a deferral is not a failure");
-    assert!(
-        owner_wal_exists(&fixture, 0, epoch, 0),
-        "no start was adopted, so the old file stays"
-    );
-    drop(stuck);
-    unstick.send(()).expect("release owner 1");
-    db.remote_for_test()
-        .write_core()
-        .test_hooks
-        .lock()
-        .copy_durable_timeout = Some(WAIT);
-    let receipt = pass(&db);
-    assert!(!receipt.deferred, "{receipt:?}");
+        .expect("a wait is not a failure");
     assert!(
         !owner_wal_exists(&fixture, 0, epoch, 0),
-        "the later pass retires the old file"
+        "the pass retires the old file after the wait"
     );
     db.wait_for_background_threads_to_finish().unwrap();
 }
 
 /// Consecutive passes complete without failure: the first pass waits for its
 /// copies and completes, an ordinary write proceeds between the passes, and
-/// the second pass returns without a deferral. The second pass may find no
+/// the second pass returns without deferring. The second pass may find no
 /// reclaimable target; the test proves that neither pass fails or livelocks,
 /// not that the second one waits.
 #[test]
@@ -1887,7 +1811,6 @@ fn consecutive_passes_complete_without_failure() {
     batch.commit().expect("ordinary writes proceed");
     let second = pass(&db);
     assert!(!second.deferred, "{second:?}");
-    assert_eq!(db.remote_for_test().relocation_copy_deferrals(), 0);
     db.wait_for_background_threads_to_finish().unwrap();
 }
 
@@ -2031,24 +1954,30 @@ fn a_busy_sealed_retirement_reply_is_counted_but_completion_is_not() {
             "no pass reached the owner retirement in three attempts"
         );
         let blocked = pass(&db);
-        assert_eq!(
-            blocked.deferred,
-            remote.retirement_busy_replies() > before,
-            "Busy retirement leaves the pass deferred: {blocked:?}"
-        );
+        assert!(!blocked.deferred, "Busy does not defer a pass: {blocked:?}");
+        if remote.retirement_busy_replies() > before {
+            assert!(
+                blocked.files_left > 0,
+                "the pinned file is left: {blocked:?}"
+            );
+        }
         blocked_passes += 1;
     }
-    assert_eq!(remote.retirement_busy_replies(), before + 1);
     let (events, dropped) = victim_log.take_busy_events();
     assert_eq!(dropped, 0, "no Busy causes were lost");
+    let pinned = crate::distributed::storage::BusyEvent {
+        epoch: old_epoch,
+        file: victim_file,
+        cause: crate::distributed::storage::BusyCause::RecordPin,
+    };
+    assert!(
+        !events.is_empty() && events.iter().all(|event| *event == pinned),
+        "every counted Busy came from the held record pin on this victim: {events:?}"
+    );
     assert_eq!(
-        events,
-        vec![crate::distributed::storage::BusyEvent {
-            epoch: old_epoch,
-            file: victim_file,
-            cause: crate::distributed::storage::BusyCause::RecordPin,
-        }],
-        "the counted Busy came from the held record pin on this victim"
+        remote.retirement_busy_replies() - before,
+        u64::try_from(events.len()).unwrap(),
+        "{events:?}"
     );
     assert!(victim.exists(), "the pinned file was not retired");
     client
@@ -2059,6 +1988,7 @@ fn a_busy_sealed_retirement_reply_is_counted_but_completion_is_not() {
     let completed = pass(&db);
     assert!(!completed.deferred, "{completed:?}");
     assert!(!victim.exists(), "the unpinned file was retired");
+    assert_eq!(completed.files_left, 0, "{completed:?}");
     assert_eq!(address.segment_generation, old_epoch);
     let value = db.get(ks, &key(1000)).unwrap().unwrap();
     assert_eq!(value.as_ref(), marked_value(NEW_MARK, 1000).as_slice());
@@ -2698,99 +2628,147 @@ fn a_striped_pass_reclaims_in_stripes_and_preserves_every_key() {
     assert_stripe_keys(&db, "after reopen");
 }
 
-/// The extra copies of one stripe are bounded only while the files below the
-/// adopted start are gone. A pinned owner file answers retirement `Busy`, so
-/// the pass must stop after the first stripe instead of copying the next one.
+/// Pins serving files of owner 0 for `session`; every one must be pinnable.
+fn pin_files(fixture: &Fixture, generation: u64, session: u64, files: &[u64]) {
+    for &file in files {
+        let mut token = [0x5a; 16];
+        token[0] = u8::try_from(file).expect("a small file index");
+        assert!(
+            fixture.nodes[0].pin_file_for_test(token, generation, session, file),
+            "premise: file {file} is pinnable"
+        );
+    }
+}
+
+/// Like native's gc, a file that retirement cannot delete does not stop the
+/// run: every stripe copies, re-points and adopts its start, and the report
+/// counts the files left. The snapshot thread's check takes them later, also
+/// on an idle database.
+///
+/// Negative control: remove the retry from the snapshot thread's check and the
+/// refusals stop after its start.
 #[test]
-fn a_pass_stops_before_the_next_stripe_while_a_retired_file_remains() {
+fn a_pinned_file_does_not_stop_the_run_and_the_snapshot_thread_retires_it() {
     let fixture = stripe_fixture(2 * FILE);
     let db = open(&fixture);
     let ks = fill_stripes(&db);
     assert_multiple_stripes(&db, ks);
-    let generation = db.remote_for_test().write_core().epoch;
+    let core = db.remote_for_test().write_core();
+    let generation = core.epoch;
+    let partition = core.config.endpoints[0].partition;
     let session = u64::MAX - 7;
-    let live = fixture.nodes[0]
-        .log_for_test(generation)
-        .live_serving_files_for_test();
-    let pinned: Vec<u64> = live
-        .iter()
-        .copied()
-        .filter(|&file| file < 2)
-        .filter(|&file| {
-            let mut token = [0x5a; 16];
-            token[0] = u8::try_from(file).unwrap_or(0x5a);
-            fixture.nodes[0].pin_file_for_test(token, generation, session, file)
-        })
-        .collect();
-    assert!(
-        !pinned.is_empty(),
-        "premise: a file below the first stripe end is pinnable: {live:?}"
-    );
+    // File 0 lies in the first stripe, file 2 in a later one.
+    pin_files(&fixture, generation, session, &[0, 2]);
     let receipt = pass(&db);
-    assert!(
-        receipt.deferred,
-        "retirement incomplete leaves the pass deferred: {receipt:?}"
-    );
+    assert!(!receipt.deferred, "{receipt:?}");
+    assert!(receipt.files_left >= 2, "{receipt:?}");
     let stripes = db
         .remote_for_test()
         .hybrid_table()
         .metrics()
         .relocation_stripes
         .get();
-    assert_eq!(
-        stripes, 1,
-        "a remaining file below the adopted start must end the pass before the next stripe"
-    );
-    assert_stripe_keys(&db, "after the stopped pass");
-    for &file in &pinned {
+    assert!(stripes >= 2, "a left file stopped the stripes: {stripes}");
+    for file in [0, 2] {
         assert!(
             owner_wal_exists(&fixture, 0, generation, file),
-            "pinned file {file} must remain after the stopped pass"
+            "pinned file {file} stays"
         );
     }
-    // A second pass while the pin is held must retire before copying and copy
-    // nothing, or every pass would add one more stripe of copies.
-    let before_pass = fixture.nodes[0]
-        .log_for_test(generation)
-        .frontier()
-        .expect("owner frontier")
-        .appended();
-    let blocked = pass(&db);
-    assert_eq!(
-        blocked.gate,
-        super::relocation::RelocationGate::NoWork,
-        "a pass whose pre-copy retirement is incomplete must do nothing: {blocked:?}"
-    );
-    assert_eq!(blocked.copied_survivors, 0, "{blocked:?}");
-    assert_eq!(
-        db.remote_for_test()
-            .hybrid_table()
-            .metrics()
-            .relocation_stripes
-            .get(),
-        1,
-        "the pinned pass must not copy a second stripe"
-    );
-    assert_eq!(
-        fixture.nodes[0]
-            .log_for_test(generation)
-            .frontier()
-            .expect("owner frontier")
-            .appended(),
-        before_pass,
-        "the pinned pass appended no copies"
-    );
-    fixture.nodes[0].release_session_pins(session);
-    let receipt = pass(&db);
-    assert!(!receipt.deferred, "{receipt:?}");
-    assert_stripe_keys(&db, "after the resumed pass");
     assert!(
-        !owner_wal_exists(&fixture, 0, generation, 0),
-        "the resumed pass retires file 0 once its pin is released"
+        !owner_wal_exists(&fixture, 0, generation, 1),
+        "a file without a pin retires beside pinned ones"
     );
+    assert_stripe_keys(&db, "while the files are pinned");
+
+    // A second snapshot thread with a short check and no due region store:
+    // only its retry retires on this idle database. The wait for more
+    // refusals than one retirement makes proves that its checks retry.
+    let busy = db.remote_for_test().retirement_busy_replies();
+    let database = db.remote_for_test().database_for_test();
+    let thread = spawn_snapshot_thread(
+        Arc::downgrade(&database),
+        SnapshotConfig {
+            written_bytes: u64::MAX,
+            interval: Duration::from_secs(3600),
+            poll: Duration::from_millis(1),
+            polls_per_check: 1,
+        },
+    )
+    .expect("spawn the snapshot thread");
+    let deadline = Instant::now() + WAIT;
+    while db.remote_for_test().retirement_busy_replies() < busy + 7 {
+        assert!(
+            Instant::now() < deadline,
+            "the snapshot thread did not retry the retirement"
+        );
+        std::thread::yield_now();
+    }
+    fixture.nodes[0].release_session_pins(session);
+    while db.remote_for_test().relocation_files_left() > 0 {
+        assert!(Instant::now() < deadline, "files are still left");
+        std::thread::yield_now();
+    }
+    let adopted = core
+        .with_publisher(move |state| state.callback_starts.get(&(partition, generation)).copied())
+        .expect("read the adopted start")
+        .expect("the run adopted a start");
+    assert!(adopted > 2 * FILE, "premise: file 2 lies below {adopted}");
+    for file in 0..adopted / FILE {
+        assert!(
+            !owner_wal_exists(&fixture, 0, generation, file),
+            "file {file} below the adopted start {adopted} still uses disk"
+        );
+    }
+    drop(database);
     drop(db);
+    thread.join().expect("join the snapshot thread");
     let db = open(&fixture);
     assert_stripe_keys(&db, "after reopen");
+}
+
+/// Close and open retire the files a run left. The open case closes without
+/// the shutdown store, so only the next open can retire.
+#[test]
+fn close_and_open_retire_a_left_file() {
+    for at_open in [false, true] {
+        let fixture = stripe_fixture(2 * FILE);
+        let db = open(&fixture);
+        fill_stripes(&db);
+        let generation = db.remote_for_test().write_core().epoch;
+        let session = u64::MAX - 8;
+        pin_files(&fixture, generation, session, &[0]);
+        let receipt = pass(&db);
+        assert!(receipt.files_left > 0, "{receipt:?}");
+        assert!(owner_wal_exists(&fixture, 0, generation, 0));
+        db.remote_for_test()
+            .write_core()
+            .test_hooks
+            .lock()
+            .skip_shutdown_checkpoint = at_open;
+        if at_open {
+            drop(db);
+            assert!(
+                owner_wal_exists(&fixture, 0, generation, 0),
+                "premise: the close without a store retired nothing"
+            );
+            fixture.nodes[0].release_session_pins(session);
+        } else {
+            fixture.nodes[0].release_session_pins(session);
+            db.wait_for_background_threads_to_finish().expect("close");
+            assert!(
+                !owner_wal_exists(&fixture, 0, generation, 0),
+                "close retires the left file"
+            );
+        }
+        let db = open(&fixture);
+        let deadline = Instant::now() + WAIT;
+        while owner_wal_exists(&fixture, 0, generation, 0) {
+            assert!(Instant::now() < deadline, "open did not retire the file");
+            std::thread::yield_now();
+        }
+        assert_stripe_keys(&db, "after reopen");
+    }
 }
 
 fn fill_deleted_stripes(db: &Arc<Db>) {
@@ -2851,15 +2829,15 @@ fn reopened_sealed_fixture() -> (Fixture, Arc<Db>, u64, u64) {
     (fixture, db, generation, last_file)
 }
 
-/// A final stripe that adopts the clean tail of an older sealed stream must
-/// retire its files on reopen even when no target remains. The serving
+/// A final stripe that adopts the clean tail of an older sealed stream and
+/// crashes before it retires: the next open retires its files. The serving
 /// generation is empty (the old keys were deleted), so only the adopted start
 /// proves the old files dead.
 ///
-/// Negative control (base): the early `targets.is_empty()` return skips
-/// retirement because no stream has a positive target, and the old file stays.
+/// Negative control: remove the retirement at the snapshot thread's start and
+/// the old file stays.
 #[test]
-fn a_crashed_final_sealed_stripe_retires_on_reopen_without_a_target() {
+fn a_crashed_final_sealed_stripe_retires_on_reopen() {
     let (fixture, db, generation, last_file) = reopened_sealed_fixture();
     let partition = db.remote_for_test().write_core().config.endpoints[0].partition;
     let error = {
@@ -2895,16 +2873,14 @@ fn a_crashed_final_sealed_stripe_retires_on_reopen_without_a_target() {
         .skip_shutdown_checkpoint = true;
     drop(db);
     let db = open(&fixture);
-    assert!(
-        owner_wal_exists(&fixture, 0, generation, last_file),
-        "the sealed file is still present before the next pass"
-    );
-    let receipt = pass(&db);
-    assert_eq!(receipt.gate, super::relocation::RelocationGate::NoWork);
-    assert!(
-        !owner_wal_exists(&fixture, 0, generation, last_file),
-        "a pass with no target must retire the adopted sealed file"
-    );
+    let deadline = Instant::now() + WAIT;
+    while owner_wal_exists(&fixture, 0, generation, last_file) {
+        assert!(
+            Instant::now() < deadline,
+            "open did not retire the adopted sealed file"
+        );
+        std::thread::yield_now();
+    }
     let ks = db.ks("a");
     for sequence in 0..STRIPE_KEYS {
         assert!(
@@ -2916,48 +2892,28 @@ fn a_crashed_final_sealed_stripe_retires_on_reopen_without_a_target() {
     }
 }
 
-/// A pin on the final file leaves retirement incomplete and reports the pass
-/// deferred; another pass while the pin is held retries retirement and copies
-/// nothing; releasing the pin finishes retirement on the next pass.
+/// A pin on the final file of a sealed stream leaves it: the pass completes and
+/// counts it, a pass without a target keeps counting it, and after the release
+/// the next pass retires it.
 #[test]
-fn a_pinned_final_sealed_file_retires_after_release_without_copying() {
+fn a_pinned_final_sealed_file_is_left_and_retires_after_release() {
     let (fixture, db, generation, final_file) = reopened_sealed_fixture();
     let session = u64::MAX - 9;
-    let mut token = [0x5b; 16];
-    token[0] = u8::try_from(final_file).unwrap_or(0x5b);
-    assert!(
-        fixture.nodes[0].pin_file_for_test(token, generation, session, final_file),
-        "premise: the final file is pinnable"
-    );
+    pin_files(&fixture, generation, session, &[final_file]);
     let receipt = pass(&db);
-    assert!(
-        receipt.deferred,
-        "a pinned final file leaves retirement incomplete: {receipt:?}"
-    );
+    assert!(!receipt.deferred, "{receipt:?}");
+    assert!(receipt.files_left > 0, "{receipt:?}");
     assert!(
         owner_wal_exists(&fixture, 0, generation, final_file),
         "the pinned final file stays after the first pass"
     );
-    let serving = db.remote_for_test().write_core().epoch;
-    let before_pass = fixture.nodes[0]
-        .log_for_test(serving)
-        .frontier()
-        .map_or(0, |frontier| frontier.appended());
     let blocked = pass(&db);
     assert_eq!(
         blocked.gate,
         super::relocation::RelocationGate::NoWork,
-        "a pass whose pre-copy retirement is incomplete does nothing: {blocked:?}"
+        "{blocked:?}"
     );
-    assert_eq!(blocked.copied_survivors, 0, "{blocked:?}");
-    assert_eq!(
-        fixture.nodes[0]
-            .log_for_test(serving)
-            .frontier()
-            .map_or(0, |frontier| frontier.appended()),
-        before_pass,
-        "the pinned pass appended no copies"
-    );
+    assert!(blocked.files_left > 0, "{blocked:?}");
     assert!(
         owner_wal_exists(&fixture, 0, generation, final_file),
         "the pinned final file stays while the pin is held"
@@ -2965,17 +2921,10 @@ fn a_pinned_final_sealed_file_retires_after_release_without_copying() {
     fixture.nodes[0].release_session_pins(session);
     let done = pass(&db);
     assert_eq!(done.gate, super::relocation::RelocationGate::NoWork);
+    assert_eq!(done.files_left, 0, "{done:?}");
     assert!(
         !owner_wal_exists(&fixture, 0, generation, final_file),
         "releasing the pin lets the next pass retire the final file"
-    );
-    assert_eq!(
-        fixture.nodes[0]
-            .log_for_test(serving)
-            .frontier()
-            .map_or(0, |frontier| frontier.appended()),
-        before_pass,
-        "the post-release pass retires without copying"
     );
 }
 

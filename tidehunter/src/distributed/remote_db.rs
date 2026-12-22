@@ -1664,6 +1664,14 @@ impl RemoteDatabase {
         self.core.snapshot_table()
     }
 
+    /// Retries the files a retirement left (the cadence thread's call). A
+    /// closed or failed database retires nothing.
+    pub(crate) fn retire_left_files(&self) {
+        if self.ensure_healthy().is_ok() {
+            self.core.retire_left_files();
+        }
+    }
+
     /// A failed snapshot pass is fail-stop, as native's `expect` on its pass
     /// is: the exact cause becomes the engine's first recorded failure.
     pub(crate) fn record_snapshot_failure(&self, error: &LocalDbError) {
