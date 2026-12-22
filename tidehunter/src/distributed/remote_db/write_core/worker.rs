@@ -1029,11 +1029,11 @@ impl ClientWorker {
                                         reply.send(client.stats().map_err(LocalDbError::component));
                                 }
                                 Command::OwnerTimelineArm(limit, reply) => {
-                                    let _ = reply.send(
-                                        client
-                                            .owner_timeline_arm(limit)
-                                            .map_err(LocalDbError::component),
-                                    );
+                                    let result = client
+                                        .owner_timeline_arm(limit)
+                                        .map(|()| client.leased_tail_arm(limit))
+                                        .map_err(LocalDbError::component);
+                                    let _ = reply.send(result);
                                 }
                                 Command::Seal(epoch, reply) => {
                                     let _ = reply

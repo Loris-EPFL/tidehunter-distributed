@@ -528,8 +528,8 @@ fn a_latch_below_the_stored_cut_does_not_lower_a_clean_cell() {
     // only when that value is not below the cell's own, so a held latch cannot
     // lower the cut: the cadence pass is an unmoved cut (no store, no deferral)
     // and a forced pass is a forced re-cover at the stored cut, not an error.
-    // The typed `CutBelowStored` error needs a dirty cell below the stored cut
-    // at the snapshot step of a FORCED pass, which the forced flush rules out.
+    // A dirty cell below the stored cut with a concurrent latch is handled by
+    // the forced pass's after-head deferral, never a fatal error.
     let fixture = Fixture::eager("hybrid-snapshot-low-latch");
     fixture.put(3);
     fixture.advance(4);
@@ -1345,8 +1345,9 @@ fn reopened_value_byte_seed_does_not_trigger_the_cadence() {
     );
 }
 
-/// Native `db.rs:571-615`: while relocation runs, the byte trigger is off and
-/// only the timed root runs, because the pass's own copies advance the tails.
+/// Native `relocation/mod.rs:78-93` and `db.rs:801-824`: while relocation
+/// runs, the byte trigger is off and only the timed root runs, because the
+/// pass's own copies advance the tails.
 #[test]
 fn relocation_turns_off_only_the_byte_trigger() {
     assert!(

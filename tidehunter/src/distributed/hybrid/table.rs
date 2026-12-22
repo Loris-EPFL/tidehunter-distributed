@@ -187,6 +187,9 @@ pub(crate) struct TableInner {
     /// The exclusive published floor stored with the region. Replay adds value
     /// bytes only for batches at or above it; `NONE` without a region.
     opened_published_floor: BatchVersion,
+    /// The `stored_head` of the loaded region (`{0, 0}` without one), retained
+    /// for the open-time stored-index check after recovery.
+    opened_stored_head: BatchVersion,
     /// Whether the open found a stored control region (native: a snapshot to
     /// load), and how long reading and validating it took. Recovery
     /// diagnostics only (`RecoveryStats::checkpoint_loaded/_load_ns`).
@@ -455,7 +458,7 @@ impl HybridTable {
         let (senders, receivers): (Vec<_>, Vec<_>) = (0..config.num_flusher_threads)
             .map(|_| mpsc::channel())
             .unzip();
-        let table = LargeTable::from_unloaded(
+        let mut table = LargeTable::from_unloaded(
             &shape,
             snapshot,
             native_config,
@@ -464,6 +467,7 @@ impl HybridTable {
             SharedLastProcessed::default(),
             loader.as_ref(),
         );
+        table.attach_background_health(health.clone());
         let opened_fronts = region
             .as_ref()
             .map(|region| region.streams.clone())
@@ -477,6 +481,11 @@ impl HybridTable {
             .as_ref()
             .map_or(<BatchVersion as IndexCut>::NONE, |region| {
                 region.published_floor
+            });
+        let opened_stored_head = region
+            .as_ref()
+            .map_or(<BatchVersion as IndexCut>::NONE, |region| {
+                region.stored_head
             });
         let stored_cell_bytes = region
             .as_ref()
@@ -501,6 +510,7 @@ impl HybridTable {
             opened_fronts,
             opened_cut,
             opened_published_floor,
+            opened_stored_head,
             region_loaded: region.is_some(),
             region_load_ns,
             pass: Mutex::new(()),
@@ -1053,6 +1063,11 @@ impl TableInner {
         self.opened_published_floor
     }
 
+    /// The `stored_head` of the region loaded at open (`{0, 0}` without one).
+    pub(crate) fn opened_stored_head(&self) -> BatchVersion {
+        self.opened_stored_head
+    }
+
     /// A stored control region was loaded at open.
     pub(crate) fn region_loaded(&self) -> bool {
         self.region_loaded
@@ -1489,6 +1504,9 @@ impl TableInner {
                 Ok(((), changed))
             })
             .map_err(|error| match error {
+                CellUpdateError::Background(error) => {
+                    LocalDbError::new(format!("relocation apply: {error:?}"))
+                }
                 CellUpdateError::Loader(error) => error,
             })?;
         Ok(())
@@ -1789,8 +1807,9 @@ impl TableInner {
             sequence: version.sequence.saturating_add(1),
         });
         let context = self.contexts.ks_context(ks);
-        self.table.drop_cells_in_range_hybrid(context, &from, &to);
-        Ok(())
+        self.table
+            .drop_cells_in_range_hybrid(context, &from, &to)
+            .map_err(|error| LocalDbError::new(format!("drop cells in range: {error:?}")))
     }
 
     /// The exclusive version through which a stored region must be durable
@@ -1914,6 +1933,10 @@ impl Loader for TableInner {
 
     fn index_scan_reader(&self, position: WalPosition) -> Result<WalRandomRead, LocalDbError> {
         self.loader.index_scan_reader(position)
+    }
+
+    fn validate_index_reader(&self, reader: &WalRandomRead) -> Result<(), LocalDbError> {
+        self.loader.validate_index_reader(reader)
     }
 
     fn flush_supported(&self) -> bool {

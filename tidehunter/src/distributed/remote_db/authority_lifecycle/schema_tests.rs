@@ -387,8 +387,10 @@ fn client_crash_and_reopen_with_appended_table_keeps_confirmed_write() {
     db.write_batch(fixture.operation(0, 1), vec![put(0, 1, 1)])
         .expect("write the flushed prefix");
     db.core.flush_durable().expect("flush the prefix");
-    db.write_batch(fixture.operation(0, 2), vec![put(0, 2, 2)])
+    let tail = db
+        .write_batch(fixture.operation(0, 2), vec![put(0, 3, 3)])
         .expect("write the confirmed tail");
+    assert_eq!(tail.sequence, 1);
     db.core.test_hooks.lock().skip_shutdown_checkpoint = true;
     db.shutdown()
         .expect("crash without a coordinator checkpoint");
@@ -402,10 +404,11 @@ fn client_crash_and_reopen_with_appended_table_keeps_confirmed_write() {
     )
     .expect("reopen with the appended table");
     assert_eq!(read_remote(&mut db, 0, 1), Some(1));
+    assert_eq!(read_remote(&mut db, 0, 2), None);
     assert_eq!(
-        read_remote(&mut db, 0, 2),
-        Some(2),
-        "confirmed writes above the durable cut must survive the appended table reopen"
+        read_remote(&mut db, 0, 3),
+        Some(3),
+        "a confirmed batch above the aborted version must survive the appended table reopen"
     );
     db.write_batch(fixture.operation(0, 4), vec![put(1, 7, 9)])
         .expect("write the appended table");

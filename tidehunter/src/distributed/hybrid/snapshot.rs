@@ -82,10 +82,11 @@ impl SnapshotConfig {
 
 /// Whether one cadence check runs a snapshot pass.
 ///
-/// Native `db.rs:571-615`: while a WAL-based relocation run is active, the
-/// byte trigger is off because the run's own copies advance the WAL position
-/// and would otherwise store a region every `snapshot_written_bytes`; only
-/// the timed hourly root runs meanwhile. The flag only selects the cadence.
+/// Native `relocation/mod.rs:78-93` and `db.rs:801-824`: while a WAL-based
+/// relocation run is active, the byte trigger is off because the run's own
+/// copies advance the WAL position and would otherwise store a region every
+/// `snapshot_written_bytes`; only the timed hourly root runs meanwhile. The
+/// flag only selects the cadence.
 pub(crate) fn snapshot_pass_due(
     timed: bool,
     relocating: bool,
@@ -132,7 +133,7 @@ pub(crate) fn spawn_snapshot_thread(
                 let timed = last_root.elapsed() >= config.interval;
                 // Native keeps the timed root on under relocation and turns
                 // off the byte trigger while the pass's own copies advance the
-                // tails (`db.rs:571-615`).
+                // tails (`relocation/mod.rs:78-93`, `db.rs:801-824`).
                 if !snapshot_pass_due(
                     timed,
                     db.relocation_running(),
@@ -144,7 +145,7 @@ pub(crate) fn spawn_snapshot_thread(
                 }
                 // Native sets its position to the `replay_from` that
                 // `rebuild_control_region` returns after every pass
-                // (`db.rs:605-609`), which is where value-WAL replay resumes,
+                // (`db.rs:819-824`), which is where value-WAL replay resumes,
                 // not the pass start: a lagging cell holds that baseline back
                 // so the replay tail stays within `snapshot_written_bytes`. A
                 // pass that stores nothing returns the stored region's
@@ -302,8 +303,9 @@ pub(crate) fn rebuild_control_region(
     let snapshot = large_table.relocate_and_snapshot(loader, &relocate_files);
     // Read the DropCells floor after the snapshot captured every cell under its
     // row lock. A clear the capture saw released that row lock after raising
-    // the floor (Release), so this Acquire read cannot miss it.
-    let stored_head = head.max(table.drop_cells_floor());
+    // the floor (Release), so this Acquire read cannot miss it. Never lower
+    // the stored head of the previous region.
+    let stored_head = head.max(table.drop_cells_floor()).max(region.stored_head());
 
     // Sparse GC: a file is reclaimable iff no position in the snapshot names it
     // and it sits below both safety bounds — a file written during this pass
@@ -485,6 +487,7 @@ pub(crate) fn rebuild_control_region(
         table.locations().stored(),
         byte_counter,
         published_floor,
+        stored_head,
     );
     // Fail closed: a region over the stream or cell bound is never written
     // (and never truncated), so the previous region stays authoritative.

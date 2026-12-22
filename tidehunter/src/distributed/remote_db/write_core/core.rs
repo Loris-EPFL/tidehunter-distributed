@@ -12,10 +12,10 @@ use super::super::{
 use super::dependencies::DependencyRegistry;
 use super::floor::{FloorWait, PublishedFloor};
 use super::inflight::InFlight;
-use super::publisher_actor::{ColdWaiterGuard, PublisherHandle};
+use super::publisher_actor::{ChargeToken, ColdWaiterGuard, PublisherHandle};
 use super::range::RangeGate;
 use super::receipts::{ReceiptIndex, ReceiptWindow};
-use super::sequencer::{Resolution, Sequencer};
+use super::sequencer::{Resolution, Sequencer, TerminalTag};
 use crate::distributed::hybrid::table::HybridTable;
 use crate::key_shape::KeyShape;
 use parking_lot::{Mutex, RwLock};
@@ -140,7 +140,7 @@ impl CoreCounters {
     }
 
     pub(in crate::distributed::remote_db) fn recovery(&self) -> RecoveryStats {
-        self.recovery
+        self.recovery.clone()
     }
 
     /// The stored `LocalDbStats` fields; the caller adds the read-side timers.
@@ -239,6 +239,9 @@ pub(in crate::distributed::remote_db) struct TestHooks {
     /// afterwards.
     pub actor_pause: Option<(mpsc::SyncSender<()>, mpsc::Receiver<()>)>,
     pub before_release: Option<(mpsc::SyncSender<()>, mpsc::Receiver<()>)>,
+    /// Test-only pause after a caller observes its handoff and before it
+    /// consumes or claims the slot.
+    pub before_handoff_claim: Option<(mpsc::SyncSender<()>, mpsc::Receiver<()>)>,
     pub fail_publication: Option<u64>,
     /// Test-only: panic while publishing this sequence, after its claim.
     pub panic_publication: Option<u64>,
@@ -855,7 +858,17 @@ impl WriteCore {
                     "a fail-stop outcome must carry the uncertain version",
                 );
             }
+            let terminal = if resolution == Resolution::Published {
+                TerminalTag::Published
+            } else {
+                TerminalTag::Unknown
+            };
+            let charge = data.capture_terminal(terminal);
             slot.done.notify_all();
+            drop(data);
+            if let Some(charge) = charge {
+                drop(ChargeToken::new(self, charge));
+            }
         }
         // Every floor shard is gated and notified, so a caller that registered
         // in the failure window cannot park: it re-checks its health under the

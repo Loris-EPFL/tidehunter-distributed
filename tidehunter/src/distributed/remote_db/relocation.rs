@@ -27,8 +27,8 @@
 //!    rule `round_down_to_file(min(terminal, lo + budget))` with the per-owner
 //!    `relocation_max_reclaim_pct` budget. Each owner has its own WAL and disk,
 //!    so its budget is `pct` percent of that owner's span, with at least one
-//!    whole file; across N owners the aggregate can exceed `pct` by up to
-//!    N - 1 whole files. Without one complete file before a target the pass is
+//!    whole file; across N owners the aggregate can exceed `pct` by at most
+//!    N whole files. Without one complete file before a target the pass is
 //!    `NoWork`: no copy, no start, no snapshot. It still runs retirement when
 //!    a stream has a non-zero whole-file target or an adopted start, as native
 //!    re-runs its gc against a target that did not advance.
@@ -83,9 +83,10 @@ const PAGE_BATCHES: u16 = 256;
 const BEHIND_POLL: Duration = Duration::from_millis(2);
 
 /// Keeps the snapshot thread's byte trigger off while one relocation pass
-/// runs, as native `PeriodicSnapshotPause` (`db.rs:571-615`): the pass's own
-/// copies advance the owner tails and would otherwise store a region every
-/// `snapshot_written_bytes`. Only the timed root runs meanwhile.
+/// runs, as native `PeriodicSnapshotPause` (`relocation/mod.rs:78-93` and
+/// `db.rs:801-824`): the pass's own copies advance the owner tails and would
+/// otherwise store a region every `snapshot_written_bytes`. Only the timed
+/// root runs meanwhile.
 struct RelocationRunning<'a>(&'a AtomicBool);
 
 impl<'a> RelocationRunning<'a> {

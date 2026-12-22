@@ -774,6 +774,116 @@ fn wait_metrics_reconcile_concurrent_tcp_puts_beyond_timeline_limit() {
 }
 
 #[test]
+fn confirmed_frame_behind_held_frame_reads_through_public_api_in_both_extents() {
+    for (fragment_bytes, rolls_over) in [(64 * 1024u64, false), (4096, true)] {
+        let shape = KeyShape::new_single(4, 1, crate::key_shape::KeyType::uniform(1));
+        let fixture = Fixture::new_with_config(128, shape, 2, |config| {
+            config.storage.fragment_bytes = fragment_bytes;
+            config.storage.wal_file_bytes = fragment_bytes * 2;
+            config.read_cache_bytes = 0;
+            config.frame_packing = Some(crate::distributed::remote_db::FramePacking::Off);
+        });
+        let db = ConcurrentRemoteDatabase::new(fixture.open()).unwrap();
+        let before = {
+            let mut client = db.core_for_test().clients[0].client.lock();
+            client.leased_test_hold_completions(&[1]);
+            let reaped = client.leased_test_reaped_writes();
+            let initial_start = client.leased_test_extent_ends().expect("a leased extent").0;
+            (reaped, initial_start)
+        };
+        db.database
+            .submit(fixture.operation(0, 1), vec![put(10, 1)])
+            .unwrap();
+        let deadline = Instant::now() + WAIT;
+        while db.core_for_test().clients[0]
+            .client
+            .lock()
+            .leased_test_reaped_writes()
+            < before.0 + 1
+        {
+            assert!(
+                Instant::now() < deadline,
+                "the held frame did not reach the owner WAL"
+            );
+            std::thread::yield_now();
+        }
+        // B may be in the same extent or, with the 4 KiB extent, in the
+        // preleased successor. Both are confirmed while A stays held.
+        db.write_batch(fixture.operation(0, 2), vec![put(11, 2)])
+            .unwrap();
+        let (current_start, _cursor, written, adopted) = db.core_for_test().clients[0]
+            .client
+            .lock()
+            .leased_test_extent_ends()
+            .expect("a leased extent");
+        assert_eq!(
+            adopted, current_start,
+            "the owner must not have adopted the confirmed extent yet"
+        );
+        assert_eq!(
+            written, current_start,
+            "the held front keeps the client written frontier at the extent start"
+        );
+        assert_eq!(
+            current_start > before.1,
+            rolls_over,
+            "fragment={fragment_bytes}: the second write must roll over exactly when the extent is full"
+        );
+        let read = std::thread::scope(|scope| {
+            scope
+                .spawn(|| {
+                    db.get(KeySpace(0), &11u32.to_be_bytes())
+                        .unwrap()
+                        .map(|value| value.to_vec())
+                })
+                .join()
+                .expect("the public reader thread does not panic")
+        });
+        assert_eq!(
+            read,
+            Some(vec![2; 32]),
+            "fragment={fragment_bytes}: a confirmed frame behind the held frame must read at once"
+        );
+        assert_eq!(
+            db.get(KeySpace(0), &10u32.to_be_bytes()).unwrap(),
+            None,
+            "the held frame is not confirmed and stays unreadable"
+        );
+        db.core_for_test().clients[0]
+            .client
+            .lock()
+            .leased_test_release_held();
+        let deadline = Instant::now() + WAIT;
+        while db.get(KeySpace(0), &10u32.to_be_bytes()).unwrap().is_none() {
+            assert!(
+                Instant::now() < deadline,
+                "the released frame did not become readable"
+            );
+            std::thread::yield_now();
+        }
+        db.shutdown().unwrap();
+    }
+}
+
+#[test]
+fn armed_write_timeline_exports_the_leased_tail_histogram() {
+    let fixture = Fixture::new();
+    let db = ConcurrentRemoteDatabase::new(fixture.open()).unwrap();
+    db.arm_write_timeline(64, 1).unwrap();
+    db.write_batch(fixture.operation(0, 1), vec![put(1, 1)])
+        .unwrap();
+    let export = db.finish_write_timeline().unwrap();
+    let tail = export
+        .leased_tail
+        .expect("an armed timeline exports its tail histogram");
+    assert!(tail.count >= 1, "the released frame is recorded");
+    assert_eq!(tail.buckets.iter().sum::<u64>(), tail.count);
+    assert_eq!(tail.pre_arm_frames_skipped, 0);
+    assert_eq!(tail.collected_before_front_pass, 0);
+    db.shutdown().unwrap();
+}
+
+#[test]
 fn timeline_preserves_validation_error_without_inventing_batch() {
     let fixture = Fixture::new();
     let db = ConcurrentRemoteDatabase::new(fixture.open()).unwrap();
