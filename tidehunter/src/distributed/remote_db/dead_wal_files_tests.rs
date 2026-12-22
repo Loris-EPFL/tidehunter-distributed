@@ -573,7 +573,8 @@ fn dead_sealed_serving_file_is_unlinked_while_writes_continue() {
         stop_marker(&db);
         let mut written = INITIAL_WRITES;
         let mut retired_while_writing = None;
-        for _ in 0..ROUNDS {
+        let deadline = Instant::now() + Duration::from_secs(120);
+        while retired_while_writing.is_none() {
             // The writer appends into the open (later) file while the pass
             // pages, proves and unlinks dead sealed files.
             let retired_before = fixture.node().file_maintenance_stats().retired_files;
@@ -584,15 +585,19 @@ fn dead_sealed_serving_file_is_unlinked_while_writes_continue() {
             });
             written += ROUND_WRITES;
             let retired = fixture.node().file_maintenance_stats().retired_files;
-            if retired > retired_before && retired_while_writing.is_none() {
+            if retired > retired_before {
                 retired_while_writing = fixture.wal_files(generation).last().copied();
             }
+            assert!(
+                Instant::now() < deadline,
+                "no dead sealed file was retired while writes continued (wrote {written})"
+            );
         }
         // Keep writing past the file that was open at the first retirement.
         churn(&db, written, 2 * ROUND_WRITES);
         written += 2 * ROUND_WRITES;
         let highest_at_retirement =
-            retired_while_writing.unwrap_or_else(|| panic!("no dead sealed file was retired"));
+            retired_while_writing.expect("the progress loop ended on a retirement");
         let files = fixture.wal_files(generation);
         assert!(!files.contains(&0), "file 0 still present: {files:?}");
         // Writes went on into files after the one open at the retirement.
@@ -953,8 +958,8 @@ fn coordinator_pass_crash_cuts_match_the_no_gc_control() {
             .node()
             .source_log_for_test(generation, generation)
             .arm_crash_cut(cut);
-        let mut fired = false;
-        for _ in 0..ROUNDS {
+        let deadline = Instant::now() + Duration::from_secs(120);
+        loop {
             churn(&db, written, ROUND_WRITES);
             written += ROUND_WRITES;
             match retire(&db) {
@@ -969,12 +974,14 @@ fn coordinator_pass_crash_cuts_match_the_no_gc_control() {
                         "{cut:?}: {error:?}"
                     );
                     assert!(db.ensure_healthy().is_ok(), "{cut:?}");
-                    fired = true;
                     break;
                 }
             }
+            assert!(
+                Instant::now() < deadline,
+                "{cut:?}: no retirement reached the boundary"
+            );
         }
-        assert!(fired, "{cut:?}: no retirement reached the boundary");
         let db = fixture.crash(db);
         let files = fixture.wal_files(generation);
         let state = logical_state(&db);
