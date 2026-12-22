@@ -20,7 +20,7 @@ use crate::distributed::tcp::{LiveClientConfig, ServeShutdown, TcpLimits, Transp
 use crate::key_shape::{KeyShapeBuilder, KeySpaceConfig, KeyType};
 use crate::{Decision, RelocationObservation, RelocationTestError};
 use std::net::TcpListener;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 const KIB: u64 = 1024;
 const FILE: u64 = 1024 * KIB;
@@ -407,6 +407,41 @@ fn visible(db: &Db, keyspace: KeySpace, writes: u64) -> Vec<(u64, u8)> {
         .flat_map(|sequence| (0..2).map(move |member| (sequence, member)))
         .filter(|&(sequence, member)| exists(db, keyspace, sequence, member))
         .collect()
+}
+
+/// A filter read that fails on a deadline or a refused request defers the
+/// pass. A short read stops the database, as in single-node.
+#[test]
+fn a_filter_read_error_defers_or_stops_the_pass_by_kind() {
+    let policy = Policy::new();
+    let fixture = Fixture::new(1, shape(&policy, &["a"]));
+    let db = fixture.open();
+    let a = db.ks("a");
+    for sequence in 0..8 {
+        write(&db, sequence, &[a]);
+    }
+    db.flush().unwrap();
+    let remote = db.remote_for_test();
+    let cancel = AtomicBool::new(false);
+    for kind in [
+        std::io::ErrorKind::TimedOut,
+        std::io::ErrorKind::NotConnected,
+        std::io::ErrorKind::Other,
+    ] {
+        remote.value_reader().set_read_fault_for_test(Some(kind));
+        remote.background_relocation_pass(&cancel);
+        remote
+            .ensure_healthy()
+            .unwrap_or_else(|error| panic!("{kind:?} only defers the pass: {error}"));
+    }
+    remote
+        .value_reader()
+        .set_read_fault_for_test(Some(std::io::ErrorKind::UnexpectedEof));
+    remote.background_relocation_pass(&cancel);
+    assert!(
+        remote.ensure_healthy().is_err(),
+        "a short filter read stops the database"
+    );
 }
 
 /// Callbacks follow the global logical order across owners, and the first

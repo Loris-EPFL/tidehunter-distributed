@@ -754,9 +754,10 @@ fn a_filtered_keyspace_batch_stays_index_first() {
 
 /// A failed batched fetch re-reads every slot through the scalar path, so a
 /// retired member or another read error fails only its own key. A deadline
-/// fails the whole batch: the re-reads would wait it out once per slot.
+/// fails the keys of its page as they are: the re-reads would wait it out once
+/// per slot. Keys answered without that page keep their values.
 #[test]
-fn a_failed_batch_page_falls_back_per_slot_and_a_deadline_fails_the_call() {
+fn a_failed_batch_page_falls_back_per_slot_and_a_deadline_fails_its_keys() {
     let slot_fixture = fixture("remote-cache-batch-fallback", cached_shape(16));
     let ks = KeySpace(0);
     let db = open(&slot_fixture);
@@ -784,15 +785,21 @@ fn a_failed_batch_page_falls_back_per_slot_and_a_deadline_fails_the_call() {
         );
     }
 
-    // (b) A deadline fails every slot. Cells 3 and 4 are still cold: (a) read
-    // only cells 1 and 2.
-    let keys = [key(3), key(4)];
+    // (b) A deadline fails the slots of the page. Cells 3 and 4 are still
+    // cold: (a) read only cells 1 and 2, which are resident now.
+    let keys = [key(3), key(4), key(1)];
     reader.set_read_many_fault_for_test(Some(io::ErrorKind::TimedOut));
     let values = db.multi_get(ks, &keys);
     reader.set_read_many_fault_for_test(None);
-    for (slot, value) in values.iter().enumerate() {
+    for (slot, value) in values.iter().take(2).enumerate() {
         assert!(value.is_err(), "a page deadline fails slot {slot}");
     }
+    assert_eq!(
+        values[2].as_ref().unwrap().as_deref(),
+        Some([1; 8].as_slice()),
+        "a resident value needs no page and keeps its answer"
+    );
+    let keys = [key(3), key(4)];
 
     // (c) Any other read error falls back too. (b) fetched nothing, so cells 3
     // and 4 are still cold.
@@ -818,8 +825,13 @@ fn a_failed_batch_page_falls_back_per_slot_and_a_deadline_fails_the_call() {
     cut_db
         .reader
         .set_read_many_fault_for_test(Some(io::ErrorKind::TimedOut));
-    let outcome = cut_db.get_many_at_cut(ks, &[key(1), key(2)], cut, None, false);
-    assert!(outcome.is_err(), "a page deadline fails the cut batch");
+    let outcome = cut_db
+        .get_many_at_cut(ks, &[key(1), key(2)], cut, None, false)
+        .expect("a page deadline leaves the call answered");
+    assert!(
+        outcome.iter().all(Result::is_err),
+        "a page deadline fails the keys of its page"
+    );
     cut_db
         .reader
         .set_read_many_fault_for_test(Some(io::ErrorKind::NotFound));

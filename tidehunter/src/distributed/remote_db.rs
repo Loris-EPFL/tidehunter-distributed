@@ -3072,7 +3072,8 @@ impl RemoteDatabase {
 
     /// Both batch reads. A failed owner page is re-read through the scalar path
     /// per slot, which re-resolves each key exactly once and reports the error
-    /// only on the slot whose member failed, matching native `multi_get`.
+    /// only on the slot whose member failed, matching native `multi_get`. A
+    /// page deadline fails the keys of that page alone.
     fn get_many_with<K: AsRef<[u8]>>(
         &self,
         ks: KeySpace,
@@ -3208,9 +3209,16 @@ impl RemoteDatabase {
             // member fails only its own key, like native `multi_get`. The
             // scalar read also re-resolves a retired member exactly once and
             // verifies the full key for a reduced index. A deadline is not a
-            // member error: the re-reads would wait it out once per slot.
-            let fetched: Result<(), LocalDbError> = match fetched {
-                Err(error) if error.kind() != std::io::ErrorKind::TimedOut => {
+            // member error: the re-reads would wait it out once per slot, so it
+            // fails the keys of this page as it is.
+            match fetched {
+                Ok(()) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::TimedOut => {
+                    for &slot in &slots {
+                        results[slot] = Err(LocalDbError::with_kind(error.kind(), error.message()));
+                    }
+                }
+                Err(_) => {
                     for (slot, (_, position)) in slots.iter().copied().zip(&rows) {
                         results[slot] = self.read_value(
                             ks,
@@ -3220,16 +3228,13 @@ impl RemoteDatabase {
                             refill,
                         );
                     }
-                    Ok(())
                 }
-                other => other,
-            };
+            }
             if let Some(started) = fetch_started {
                 self.core
                     .value_read_ns
                     .fetch_add(elapsed(started), std::sync::atomic::Ordering::Relaxed);
             }
-            fetched?;
         }
         self.ensure_healthy()?;
         Ok(results)

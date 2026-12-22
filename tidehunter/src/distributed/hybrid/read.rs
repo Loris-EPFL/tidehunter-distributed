@@ -176,6 +176,9 @@ pub(crate) struct ValueReader {
     /// other kind. Relaxed: a knob set by the test thread between operations.
     #[cfg(test)]
     read_many_fault: AtomicU8,
+    /// Test-only failure of every single fetch.
+    #[cfg(test)]
+    read_fault: std::sync::Mutex<Option<io::ErrorKind>>,
 }
 
 impl ValueReader {
@@ -207,7 +210,15 @@ impl ValueReader {
             decode_failures: AtomicU64::new(0),
             #[cfg(test)]
             read_many_fault: AtomicU8::new(0),
+            #[cfg(test)]
+            read_fault: std::sync::Mutex::new(None),
         }
+    }
+
+    /// Arm or clear a test-only failure of every single fetch.
+    #[cfg(all(test, feature = "test_methods"))]
+    pub(crate) fn set_read_fault_for_test(&self, kind: Option<io::ErrorKind>) {
+        *self.read_fault.lock().expect("read fault lock") = kind;
     }
 
     /// Arm or clear a test-only failure of every [`Self::read_many`] call.
@@ -422,6 +433,10 @@ impl ValueReader {
 
     /// Fetch one member frame on the calling thread's private ring.
     fn fetch(&self, position: VersionPosition, extra_bytes: usize) -> Result<Bytes, LocalDbError> {
+        #[cfg(test)]
+        if let Some(kind) = *self.read_fault.lock().expect("read fault lock") {
+            return Err(LocalDbError::with_kind(kind, "test: injected read failure"));
+        }
         let (node, address) = self.resolve(position)?;
         let deadline = Instant::now() + self.read_timeout;
         let mut frames =

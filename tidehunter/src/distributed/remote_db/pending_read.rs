@@ -122,20 +122,6 @@ pub(crate) fn member_read_is_retired(error: &LocalDbError) -> bool {
     error.kind() == std::io::ErrorKind::NotFound
 }
 
-/// Whether an owner refusal poisons the authority. Deadlines, the one
-/// retryable retired-member error and an allowed controller loss do not.
-pub(super) fn read_error_poisons(error: &LocalDbError, allow_controller_loss: bool) -> bool {
-    let kind = error.kind();
-    if kind == std::io::ErrorKind::TimedOut || member_read_is_retired(error) {
-        return false;
-    }
-    let controller_loss = matches!(
-        kind,
-        std::io::ErrorKind::ConnectionAborted | std::io::ErrorKind::ConnectionReset
-    );
-    !(allow_controller_loss && controller_loss)
-}
-
 /// Map a transport error to a database error without losing its kind.
 pub(crate) fn transport_error(error: crate::distributed::tcp::TcpError) -> LocalDbError {
     LocalDbError::with_kind(error.kind(), error.to_string())

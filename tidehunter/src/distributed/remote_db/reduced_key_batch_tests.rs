@@ -215,7 +215,7 @@ fn a_reduced_multi_get_fetches_each_owner_once_for_unloaded_cells() {
 
 /// The page cannot say which slot held a failed member, so every slot re-reads
 /// through the scalar reduced read, which re-resolves a retired member once and
-/// checks the full key. A deadline fails the whole page.
+/// checks the full key. A deadline fails every key of the page.
 #[test]
 fn a_reduced_multi_get_repairs_a_retired_member_and_fails_on_a_deadline() {
     let fixture = fixture("reduced-batch-retired", reduced_shape(16));

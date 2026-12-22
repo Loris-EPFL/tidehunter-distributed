@@ -75,6 +75,7 @@ use crate::distributed::hybrid::position::VersionPosition;
 use crate::distributed::storage::RelocationBatch;
 use crate::wal::position::IndexCut;
 use std::collections::{BTreeMap, BTreeSet};
+use std::io;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 /// Batches requested per owner page; one page per stream is the merge state.
@@ -360,7 +361,7 @@ impl ConcurrentRemoteDatabase {
                 return;
             }
             // Relaxed: the flag only selects the outcome; no data is handed off.
-            if !cancel.load(Ordering::Relaxed) {
+            if !error.defers_relocation() && !cancel.load(Ordering::Relaxed) {
                 self.poison(&error);
             }
         }
@@ -451,8 +452,19 @@ impl ConcurrentRemoteDatabase {
                 let Some(filter) = descriptor.relocation_filter() else {
                     continue;
                 };
-                let (key, value) =
-                    self.relocation_member(descriptor, &put.reduced_key, put.position)?;
+                // As in single-node, a device or checksum error stops the
+                // database. A deadline or a refused request only defers the
+                // pass.
+                let (key, value) = self
+                    .relocation_member(descriptor, &put.reduced_key, put.position)
+                    .map_err(|error| {
+                        let device = io::Error::from_raw_os_error(libc::EIO).kind();
+                        match error.kind() {
+                            io::ErrorKind::InvalidData | io::ErrorKind::UnexpectedEof => error,
+                            kind if kind == device => error,
+                            _ => error.defer_relocation(),
+                        }
+                    })?;
                 let decision = match filter(&key, &value) {
                     crate::Decision::Keep => CallbackDecision::Keep,
                     crate::Decision::Remove => CallbackDecision::Remove,
