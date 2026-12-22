@@ -286,7 +286,7 @@ fn expired_deadline_after_reserve_returns_deadline_without_spawning_worker() {
     assert_eq!(ticks.get(), 2, "the deadline is rechecked after reserve");
     assert_eq!(error.kind(), io::ErrorKind::TimedOut);
     assert!(
-        !connect_worker_uncertain(&error),
+        connect_worker_uncertain(&error).is_none(),
         "an expired post-reserve connect is a deadline, not worker uncertainty: {error}"
     );
     assert!(

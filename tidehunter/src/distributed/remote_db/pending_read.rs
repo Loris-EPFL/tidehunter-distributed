@@ -11,6 +11,7 @@ use super::*;
 use crate::distributed::nvmeof::live_pool::LiveControllerPool;
 use crate::distributed::tcp::live_read::{OWNER_PIN_CAPACITY, OwnerPins};
 use crate::distributed::types::PhysicalValueAddress;
+use crate::lock_metrics::ShardedCounter;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use tidehunter_sync_core::read::RingPool;
 
@@ -119,20 +120,6 @@ fn member_charge(position: &PhysicalValueAddress) -> Result<usize, LocalDbError>
 /// True when a member read failed because the owner no longer names its address.
 pub(crate) fn member_read_is_retired(error: &LocalDbError) -> bool {
     error.kind() == std::io::ErrorKind::NotFound
-}
-
-/// Whether an owner refusal poisons the authority. Deadlines, the one
-/// retryable retired-member error and an allowed controller loss do not.
-pub(super) fn read_error_poisons(error: &LocalDbError, allow_controller_loss: bool) -> bool {
-    let kind = error.kind();
-    if kind == std::io::ErrorKind::TimedOut || member_read_is_retired(error) {
-        return false;
-    }
-    let controller_loss = matches!(
-        kind,
-        std::io::ErrorKind::ConnectionAborted | std::io::ErrorKind::ConnectionReset
-    );
-    !(allow_controller_loss && controller_loss)
 }
 
 /// Map a transport error to a database error without losing its kind.
@@ -283,7 +270,7 @@ struct State {
     #[cfg(test)]
     admission_wait_pause: Mutex<Option<AdmissionWaitPause>>,
     /// Remote member requests started, one per direct read call.
-    live_read_submissions: AtomicU64,
+    live_read_submissions: ShardedCounter,
     diagnostics: ReadDiagnostics,
     owner_diagnostics: Box<[(u32, ReadDiagnostics)]>,
     trace: Arc<ReadTrace>,
@@ -371,6 +358,33 @@ impl ReadService {
         self.state.diagnostics.timing()
     }
 
+    /// Count a relocation pass deferred by a filter read.
+    pub(crate) fn note_relocation_deferral(&self) {
+        self.state
+            .diagnostics
+            .relocation_deferrals
+            .fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Arm one completion result override on the ring of the next read.
+    #[cfg(test)]
+    pub(crate) fn arm_next_completion_result_for_test(&self, result: i32) {
+        self.direct.arm_next_completion_result_for_test(result);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn read_errors_for_test(&self) -> u64 {
+        self.state.diagnostics.read_errors.load(Ordering::Relaxed)
+    }
+
+    #[cfg(all(test, feature = "test_methods"))]
+    pub(crate) fn relocation_deferrals_for_test(&self) -> u64 {
+        self.state
+            .diagnostics
+            .relocation_deferrals
+            .load(Ordering::Relaxed)
+    }
+
     #[allow(
         clippy::expect_used,
         reason = "the client list is sized to two clients per owner before this loop"
@@ -394,7 +408,7 @@ impl ReadService {
             direct_pool: Mutex::new(None),
             #[cfg(test)]
             admission_wait_pause: Mutex::new(None),
-            live_read_submissions: AtomicU64::new(0),
+            live_read_submissions: ShardedCounter::new(),
             diagnostics: ReadDiagnostics::default(),
             owner_diagnostics: config
                 .endpoints
@@ -512,6 +526,23 @@ impl ReadService {
     #[cfg(test)]
     pub(super) fn direct_rings_created_for_test(&self) -> usize {
         self.direct.rings_created_for_test()
+    }
+
+    #[cfg(test)]
+    pub(super) fn direct_checked_out_rings_for_test(&self) -> usize {
+        self.direct.checked_out_rings_for_test()
+    }
+
+    #[cfg(test)]
+    pub(super) fn direct_stop_polls_for_test(&self) -> usize {
+        self.direct.stop_polls_for_test()
+    }
+
+    #[cfg(test)]
+    pub(super) fn direct_pause_next_read_entry(
+        &self,
+    ) -> (mpsc::Receiver<()>, mpsc::SyncSender<()>) {
+        self.direct.pause_next_read_entry()
     }
 
     /// Hold one admitted credit for an admission-wait test.

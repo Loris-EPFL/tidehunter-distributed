@@ -306,6 +306,10 @@ pub enum PollingPolicy {
     Busy,
 }
 
+/// The owner's refusal of a request whose authority epoch is no longer the
+/// active one: another coordinator fenced it.
+pub(crate) const STALE_AUTHORITY: &str = "stale or sealed request authority";
+
 /// Budget for the bounded initial-fence metadata chain: 11 synchronous fsyncs
 /// (Preparing manifest 2, epoch directory 1, WAL file/directory 2, registration 2,
 /// WAL root 2, Active manifest 2) at 3 s each, plus 1.5 s for the initial mmap.
@@ -2072,11 +2076,25 @@ pub struct Client {
     late_namespace_wait: Option<std::sync::Arc<dyn Fn(Instant) -> io::Result<()> + Send + Sync>>,
 }
 impl Client {
-    /// Read counters, I/O timeout, pool and connect timeout captured once when
-    /// the owner control actor starts.
+    /// Break the control session, as a failed exchange does. A test whose
+    /// control client also wrote drops the writer, which a control client of
+    /// the read service never has.
+    #[cfg(test)]
+    pub(crate) fn break_session_for_test(&mut self) {
+        self.live_writer = None;
+        self.broken = true;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn session_broken_for_test(&self) -> bool {
+        self.broken
+    }
+
+    /// Read counters and their registry, I/O timeout, pool and connect timeout
+    /// captured once when the owner control actor starts.
     #[allow(
         clippy::type_complexity,
-        reason = "the four values are one direct read service's immutable context"
+        reason = "the five values are one direct read service's immutable context"
     )]
     pub(crate) fn read_context(
         &self,
@@ -2085,6 +2103,7 @@ impl Client {
         Option<Duration>,
         Option<Arc<super::nvmeof::live_pool::LiveControllerPool>>,
         u64,
+        Option<Arc<super::nvmeof::live_metrics::LiveNvmeMetrics>>,
     ) {
         (
             self.live_counters.clone(),
@@ -2095,6 +2114,7 @@ impl Client {
             self.live_config
                 .as_ref()
                 .map_or(0, |config| config.connect_timeout_ms),
+            self.live_metrics.clone(),
         )
     }
 

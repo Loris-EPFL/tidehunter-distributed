@@ -88,7 +88,6 @@ fn direct_control_cache_with_grant(
         active: 0,
         last_used: 0,
         broken: false,
-        lost: false,
         #[cfg(test)]
         controller_lost: None,
         lease: None,

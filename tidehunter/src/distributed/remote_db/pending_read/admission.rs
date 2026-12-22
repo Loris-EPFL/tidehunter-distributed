@@ -39,6 +39,7 @@
 //! 5. A waiter parks only while its observed generation is current.
 //! 6. A poisoned or closed authority wakes every registered waiter.
 use super::*;
+use tidehunter_sync_core::CacheLine;
 
 #[cfg(test)]
 mod test_support;
@@ -114,25 +115,6 @@ const BYTE_BITS: u32 = 64 - REQUEST_BITS;
 const BYTE_MASK: u64 = (1 << BYTE_BITS) - 1;
 pub(super) const BYTE_LIMIT: usize = BYTE_MASK as usize;
 
-/// One cache line of hot state.
-///
-/// The packed budget, the waiter count and the progress counter are each
-/// written by a different side of the park protocol. On one line, every
-/// completing read would invalidate the line a parked waiter reads, and every
-/// waiter registration would invalidate the line every producer writes. The
-/// engine does not depend on `crossbeam-utils`, so this is its two-line
-/// `CachePadded`: alignment 64 puts every wrapper on its own line.
-#[repr(align(64))]
-struct CacheLine<T>(T);
-
-impl<T> std::ops::Deref for CacheLine<T> {
-    type Target = T;
-
-    fn deref(&self) -> &T {
-        &self.0
-    }
-}
-
 /// The one global read memory and request budget, plus one byte counter per
 /// owner.
 ///
@@ -147,8 +129,10 @@ pub(super) struct Admission {
     /// read-modify-write and an uncommitted charge is never visible.
     retained: CacheLine<AtomicU64>,
     /// Packed request and byte charge held per owner, indexed by the owner's
-    /// node index. A reservation without an owner never touches these.
-    owner_usage: Box<[AtomicU64]>,
+    /// node index. A reservation without an owner never touches these. The
+    /// budget, the waiter count and the progress counter are each written by a
+    /// different side of the park protocol, so each has its own line.
+    owner_usage: Box<[CacheLine<AtomicU64>]>,
     /// Registered waiters. A producer locks `park` and wakes only when this is
     /// nonzero.
     waiters: CacheLine<AtomicUsize>,
@@ -190,7 +174,9 @@ impl Admission {
     pub(super) fn new(owners: usize) -> Self {
         Self {
             retained: CacheLine(AtomicU64::new(0)),
-            owner_usage: (0..owners.max(1)).map(|_| AtomicU64::new(0)).collect(),
+            owner_usage: (0..owners.max(1))
+                .map(|_| CacheLine(AtomicU64::new(0)))
+                .collect(),
             waiters: CacheLine(AtomicUsize::new(0)),
             generation: CacheLine(AtomicU64::new(0)),
             park: Mutex::new(()),

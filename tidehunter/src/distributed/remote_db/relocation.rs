@@ -79,6 +79,7 @@ use crate::distributed::hybrid::position::VersionPosition;
 use crate::distributed::storage::RelocationBatch;
 use crate::wal::position::IndexCut;
 use std::collections::{BTreeMap, BTreeSet};
+use std::io;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 /// Batches requested per owner page; one page per stream is the merge state.
@@ -356,6 +357,11 @@ impl ConcurrentRemoteDatabase {
     /// not a failure.
     pub(crate) fn background_relocation_pass(&self, cancel: &AtomicBool) {
         if let Err(error) = self.relocation_pass(false, cancel) {
+            if error.defers_relocation() {
+                self.value_reader().note_relocation_deferral();
+                eprintln!("relocation pass deferred by a filter read: {error}");
+                return;
+            }
             // Relaxed: the flag only selects the outcome; no data is handed off.
             if !cancel.load(Ordering::Relaxed) {
                 self.poison(&error);
@@ -452,8 +458,19 @@ impl ConcurrentRemoteDatabase {
                 let Some(filter) = descriptor.relocation_filter() else {
                     continue;
                 };
-                let (key, value) =
-                    self.relocation_member(descriptor, &put.reduced_key, put.position)?;
+                // As in single-node, a device or checksum error stops the
+                // database. A deadline or a refused request only defers the
+                // pass.
+                let (key, value) = self
+                    .relocation_member(descriptor, &put.reduced_key, put.position)
+                    .map_err(|error| {
+                        let device = io::Error::from_raw_os_error(libc::EIO).kind();
+                        match error.kind() {
+                            io::ErrorKind::InvalidData | io::ErrorKind::UnexpectedEof => error,
+                            kind if kind == device => error,
+                            _ => error.defer_relocation(),
+                        }
+                    })?;
                 let decision = match filter(&key, &value) {
                     crate::Decision::Keep => CallbackDecision::Keep,
                     crate::Decision::Remove => CallbackDecision::Remove,
@@ -1221,10 +1238,21 @@ impl ConcurrentRemoteDatabase {
         reduced_key: &[u8],
         position: crate::distributed::types::OwnerPosition,
     ) -> Result<(Bytes, Bytes), LocalDbError> {
-        let position = VersionPosition::from_owner(position, self.write_core().table.locations())?;
+        // Our own scan and location table: a position they cannot express is
+        // a defect, never a deferral.
+        let position = VersionPosition::from_owner(position, self.write_core().table.locations())
+            .map_err(|error| {
+            LocalDbError::with_kind(io::ErrorKind::InvalidData, error.message())
+        })?;
         self.value_reader()
             .read_indexed(descriptor, reduced_key, position)?
-            .ok_or_else(|| LocalDbError::new("relocation member is not a put"))
+            .ok_or_else(|| {
+                // Our own index named it: a defect, never a deferral.
+                LocalDbError::with_kind(
+                    io::ErrorKind::InvalidData,
+                    "relocation member is not a put",
+                )
+            })
     }
 }
 
