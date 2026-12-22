@@ -185,8 +185,8 @@ fn sized_batch(config: &PartitionConfig, sequence: u64, size: usize) -> Complete
     .unwrap()
 }
 
-fn parallel_adoption_fixture() -> (tempdir::TempDir, PartitionConfig, Arc<PartitionLog>) {
-    let temp = tempdir::TempDir::new("live-parallel-adoption").unwrap();
+fn adoption_fixture() -> (tempdir::TempDir, PartitionConfig, Arc<PartitionLog>) {
+    let temp = tempdir::TempDir::new("live-adoption").unwrap();
     let mut config = live_config();
     config.batch_limits.max_encoded_bytes = 2 * 1024 * 1024;
     config.group_limits.max_encoded_bytes = 4 * 1024 * 1024 - 8;

@@ -22,13 +22,13 @@ CONFIG_FIELDS = {'root', 'databases'}
 DATABASE_FIELDS = {'storage', 'endpoints', 'tls', 'timeout', 'max_admitted_batches',
                    'max_pending_batches', 'max_pending_bytes', 'pipelined_writes',
                    'write_profile_limit', 'read_cache_bytes', 'read_memory_allowance_bytes',
-                   'read_lanes', 'max_pending_reads', 'max_pending_read_bytes', 'live_nvme'}
+                   'max_pending_reads', 'max_pending_read_bytes', 'live_nvme'}
 STORAGE_FIELDS = {'partitions', 'batch_limits', 'group_limits', 'fragment_bytes',
                   'wal_file_bytes', 'max_batches_per_partition',
                   'max_reference_metadata_bytes'}
 LIVE_FIELDS = {'host_nqn', 'host_id', 'owner_identities', 'max_inflight_requests',
                'max_inflight_bytes', 'connect_timeout_ms', 'io_timeout_ms',
-               'inline_reads', 'queue_geometry'}
+               'queue_geometry'}
 LAUNCH_FIELDS = {'partition', 'host', 'tls', 'limits', 'listen', 'ready_file', 'stop_file',
                  'launch_nonce'}
 HOST_FIELDS = {'root', 'max_databases', 'live_target_pool', 'wal_member_read_policy',
