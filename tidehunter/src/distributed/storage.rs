@@ -199,6 +199,7 @@ impl PartitionConfig {
                 RESEARCH_MAX_MAPS
             },
             direct_io: false,
+            label: "wal".to_string(),
             kind: WalKind::Replay,
         }
     }

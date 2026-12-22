@@ -126,7 +126,7 @@ impl Fixture {
     fn frontier_and_cadence(&self) -> (LastProcessed, u64) {
         self.table
             .with_entry_for_test(self.context(), &self.cell(), |entry| {
-                (entry.last_processed, entry.flushed_at)
+                (entry.last_processed, entry.flushed_at())
             })
     }
 

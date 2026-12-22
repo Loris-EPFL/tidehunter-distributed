@@ -79,6 +79,15 @@ pub(crate) trait ReplaySource<P: IndexPosition> {
 }
 
 /// Counters accumulated during one replay pass for open-time diagnostics.
+impl ReplaySpillStats {
+    #[inline(always)]
+    fn record_replay_entry<const SPILL: bool>(&mut self) {
+        if SPILL {
+            self.entries_replayed += 1;
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct ReplaySpillStats {
     /// Records and tombstones the replay driver processed.
@@ -303,13 +312,19 @@ impl<L: Loader> Loader for ReplayLoader<'_, L> {
 /// replay keeps the existing order (index WAL fsync, value WAL fsync, then the
 /// control region store), so the blobs a spill wrote become referenced only
 /// after they are durable.
-pub(crate) fn replay_wal<P: IndexPosition, S: ReplaySource<P>, L: Loader<Position = P> + Sync>(
+pub(crate) fn replay_wal<
+    P: IndexPosition,
+    S: ReplaySource<P>,
+    L: Loader<Position = P> + Sync,
+    const SPILL: bool,
+>(
     large_table: &LargeTable<P>,
     key_shape: &KeyShape,
     mut source: S,
     metrics: &Metrics,
     loader: &L,
     stats: &mut ReplaySpillStats,
+    spill_cap: Option<usize>,
 ) -> Result<S::Output, ReplayError<S::Error, L::Error>> {
     let frontier = ReplayFrontier::<P>::new();
     let loader = ReplayLoader {
@@ -327,7 +342,15 @@ pub(crate) fn replay_wal<P: IndexPosition, S: ReplaySource<P>, L: Loader<Positio
     // Spills before this one; reported to the test hook only.
     #[cfg(test)]
     let mut spills: usize = 0;
-    stats.replay_buffer_budget = large_table.replay_buffer_budget();
+    let spill_budget = if SPILL {
+        let cap = spill_cap.expect("spill enabled without a cap");
+        large_table.replay_buffer_budget().min(cap)
+    } else {
+        0
+    };
+    if SPILL {
+        stats.replay_buffer_budget = spill_budget;
+    }
 
     loop {
         // Spill between frames, and only at a batch boundary: a `BatchStart`
@@ -335,10 +358,9 @@ pub(crate) fn replay_wal<P: IndexPosition, S: ReplaySource<P>, L: Loader<Positio
         // together or a later cutoff could not discard the whole group.
         // `num_entries` overshoots the budget by at most the last frame's
         // records.
-        if batch_remaining == 0 && loader.flush_supported() {
+        if SPILL && batch_remaining == 0 && loader.flush_supported() {
             let buffered = buffer.num_entries();
-            let budget = large_table.replay_buffer_budget();
-            if buffered >= budget {
+            if buffered >= spill_budget {
                 let spill_started = std::time::Instant::now();
                 large_table
                     .spill_replay_buffer(&mut buffer, &loader)
@@ -348,14 +370,14 @@ pub(crate) fn replay_wal<P: IndexPosition, S: ReplaySource<P>, L: Loader<Positio
                 stats.spills += 1;
                 stats.spill_total_ns = stats.spill_total_ns.saturating_add(spill_ns);
                 stats.spill_max_ns = stats.spill_max_ns.max(spill_ns);
-                stats.replay_buffer_budget = budget;
+                stats.replay_buffer_budget = spill_budget;
                 #[cfg(test)]
                 {
                     spills += 1;
                     hooks::after_spill(hooks::Spill {
                         ordinal: spills,
                         buffered,
-                        budget,
+                        budget: spill_budget,
                     });
                 }
             }
@@ -398,7 +420,9 @@ pub(crate) fn replay_wal<P: IndexPosition, S: ReplaySource<P>, L: Loader<Positio
         // The frame is applied (or deliberately skipped: a relocated copy, a
         // destroyed keyspace). Publishing it here means a spill between
         // frames flushes with a cut that covers everything replay has seen.
-        frontier.advance(position);
+        if SPILL {
+            frontier.advance(position);
+        }
 
         // Inside a BatchStart group: apply inline and tick down the counter.
         // The `batch_start_position` carried forward lets us drop these
@@ -407,22 +431,22 @@ pub(crate) fn replay_wal<P: IndexPosition, S: ReplaySource<P>, L: Loader<Positio
             match entry {
                 WalEntry::Record(ks, k, _v, relocated) => {
                     metrics.replayed_wal_records.inc();
-                    stats.entries_replayed += 1;
+                    stats.record_replay_entry::<SPILL>();
                     let context = large_table.ks_context(ks);
                     if !relocated && !context.destroyed() {
                         let reduced_key = context.ks_config.reduced_key_bytes(k);
                         let cell = context.ks_config.cell_id(&reduced_key);
-                        buffer.insert(ks, cell, reduced_key, position);
+                        buffer.insert::<SPILL>(ks, cell, reduced_key, position);
                     }
                 }
                 WalEntry::Remove(ks, k) => {
                     metrics.replayed_wal_records.inc();
-                    stats.entries_replayed += 1;
+                    stats.record_replay_entry::<SPILL>();
                     let context = large_table.ks_context(ks);
                     if !context.destroyed() {
                         let reduced_key = context.ks_config.reduced_key_bytes(k);
                         let cell = context.ks_config.cell_id(&reduced_key);
-                        buffer.remove(ks, cell, reduced_key, position);
+                        buffer.remove::<SPILL>(ks, cell, reduced_key, position);
                     }
                 }
                 other => panic!(
@@ -439,7 +463,7 @@ pub(crate) fn replay_wal<P: IndexPosition, S: ReplaySource<P>, L: Loader<Positio
         match entry {
             WalEntry::Record(ks, k, _v, relocated) => {
                 metrics.replayed_wal_records.inc();
-                stats.entries_replayed += 1;
+                stats.record_replay_entry::<SPILL>();
                 if relocated {
                     // Nothing needs to be done for the relocated record
                     continue;
@@ -450,21 +474,21 @@ pub(crate) fn replay_wal<P: IndexPosition, S: ReplaySource<P>, L: Loader<Positio
                 }
                 let reduced_key = context.ks_config.reduced_key_bytes(k);
                 let cell = context.ks_config.cell_id(&reduced_key);
-                buffer.insert(ks, cell, reduced_key, position);
+                buffer.insert::<SPILL>(ks, cell, reduced_key, position);
             }
             WalEntry::Index(_ks, _bytes) => {
                 unreachable!("Should not have index entries in wal");
             }
             WalEntry::Remove(ks, k) => {
                 metrics.replayed_wal_records.inc();
-                stats.entries_replayed += 1;
+                stats.record_replay_entry::<SPILL>();
                 let context = large_table.ks_context(ks);
                 if context.destroyed() {
                     continue;
                 }
                 let reduced_key = context.ks_config.reduced_key_bytes(k);
                 let cell = context.ks_config.cell_id(&reduced_key);
-                buffer.remove(ks, cell, reduced_key, position);
+                buffer.remove::<SPILL>(ks, cell, reduced_key, position);
             }
             WalEntry::BatchStart(_) => {
                 // A source reports batch boundaries as `ReplayFrame`, never as
@@ -473,7 +497,7 @@ pub(crate) fn replay_wal<P: IndexPosition, S: ReplaySource<P>, L: Loader<Positio
             }
             WalEntry::DropCells(ks, from_cell, to_cell) => {
                 metrics.replayed_wal_records.inc();
-                stats.entries_replayed += 1;
+                stats.record_replay_entry::<SPILL>();
                 let context = large_table.ks_context(ks);
                 if context.destroyed() {
                     continue;
@@ -482,7 +506,7 @@ pub(crate) fn replay_wal<P: IndexPosition, S: ReplaySource<P>, L: Loader<Positio
                 // resurrect at apply time) and `large_table` (in case the
                 // cells exist as Unloaded entries from a CR snapshot loaded
                 // at replay start).
-                buffer.drop_cells_in_range(ks, &from_cell, &to_cell);
+                buffer.drop_cells_in_range::<SPILL>(ks, &from_cell, &to_cell);
                 large_table.drop_cells_in_range(context, &from_cell, &to_cell);
             }
             entry @ WalEntry::CompressedBatch(..) => {
@@ -493,7 +517,7 @@ pub(crate) fn replay_wal<P: IndexPosition, S: ReplaySource<P>, L: Loader<Positio
                 let decompressed = decompress_wal_entry(entry).expect("matched above");
                 for inner in InnerIter::new(decompressed) {
                     metrics.replayed_wal_records.inc();
-                    stats.entries_replayed += 1;
+                    stats.record_replay_entry::<SPILL>();
                     match inner {
                         WalEntry::Record(ks, key, _value, _relocated) => {
                             let context = large_table.ks_context(ks);
@@ -502,7 +526,7 @@ pub(crate) fn replay_wal<P: IndexPosition, S: ReplaySource<P>, L: Loader<Positio
                             }
                             let reduced_key = context.ks_config.reduced_key_bytes(key);
                             let cell = context.ks_config.cell_id(&reduced_key);
-                            buffer.insert(ks, cell, reduced_key, position);
+                            buffer.insert::<SPILL>(ks, cell, reduced_key, position);
                         }
                         WalEntry::Remove(ks, key) => {
                             let context = large_table.ks_context(ks);
@@ -511,7 +535,7 @@ pub(crate) fn replay_wal<P: IndexPosition, S: ReplaySource<P>, L: Loader<Positio
                             }
                             let reduced_key = context.ks_config.reduced_key_bytes(key);
                             let cell = context.ks_config.cell_id(&reduced_key);
-                            buffer.remove(ks, cell, reduced_key, position);
+                            buffer.remove::<SPILL>(ks, cell, reduced_key, position);
                         }
                         other => panic!(
                             "Unexpected inner entry in CompressedBatch at {position:?}: {other:?}"

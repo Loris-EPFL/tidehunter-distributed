@@ -421,7 +421,7 @@ fn a_reopened_epoch_keeps_earlier_epoch_entries_through_the_l1_clean_up() {
     // Exactly what the flusher runs over an L1 blob.
     let mut blob = IndexTable::<VersionPosition>::default();
     blob.insert(vec![1u8; 4].into(), earlier_epoch);
-    blob.retain_above_position(floor);
+    blob.retain_above_position(floor, false);
     assert_eq!(blob.len(), 1, "the clean-up dropped an earlier-epoch entry");
 
     // Negative control: a floor at the new epoch's first version is above
@@ -431,7 +431,7 @@ fn a_reopened_epoch_keeps_earlier_epoch_entries_through_the_l1_clean_up() {
         sequence: 0,
     };
     assert!(earlier_epoch.below(old_default));
-    blob.retain_above_position(old_default);
+    blob.retain_above_position(old_default, false);
     assert_eq!(blob.len(), 0);
 }
 

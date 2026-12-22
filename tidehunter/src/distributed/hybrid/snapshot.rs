@@ -324,7 +324,12 @@ pub(crate) fn rebuild_control_region(
     // asynchronous, so persist those files before the region can become
     // durable; the processed frontier was captured before these syncs, so every
     // write below it has finished.
-    let index_complete_below = layout.locate_file(index_writer.last_processed().as_u64());
+    // The unlatched frontier is safe here without `wait_processed_through`:
+    // tracker.rs guarantees every position below it is already applied to the
+    // index, so no write below it is unfinished. `sync_files_through` records
+    // that completeness in `synced_below`, so later calls skip those files;
+    // this is a stronger completion bound than the latch, not a wider scan.
+    let index_complete_below = layout.locate_file(index_writer.unlatched_last_processed().as_u64());
     if let Some(max_live_file) = max_live_file {
         index_wal.sync_files_through(max_live_file, index_complete_below)?;
     }
