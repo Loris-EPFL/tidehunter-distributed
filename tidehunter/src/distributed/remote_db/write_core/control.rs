@@ -634,58 +634,50 @@ impl WriteCore {
         }
         let mut drain_failed = false;
         let shutdown_deadline = Instant::now() + self.config.timeout;
-        if self.live_pool.is_some() {
-            for worker in &self.clients {
-                let (closed, failed_writer) = {
-                    let mut client = worker.client.lock();
-                    if self.concurrent_failure.load(Ordering::Acquire) {
-                        client.record_live_write_error();
-                    }
-                    let closed =
-                        client.close_live_writer_until(&mut Vec::new(), None, shutdown_deadline);
-                    let failed_writer = if closed.is_err() {
-                        client.take_failed_live_writer()
-                    } else {
-                        None
-                    };
-                    (closed.map_err(LocalDbError::component), failed_writer)
-                };
-                // Publish poison before the potentially slow DMA retirement.
-                if let Err(error) = &closed {
-                    self.begin_failure(error);
-                }
-                // Ownership is detached under the client mutex; DMA retirement
-                // runs outside it, exactly as in the existing fail-stop path.
-                let closed = match failed_writer.map(|mut writer| writer.drain_failed()) {
-                    Some(Err(error)) => Err(match closed {
-                        Ok(()) => LocalDbError::component(error),
-                        Err(primary) => LocalDbError::new(format!(
-                            "{primary}; detached live writer drain failed: {error}"
-                        )),
-                    }),
-                    _ => closed,
-                };
-                if let Err(error) = closed {
-                    drain_failed = true;
-                    self.begin_failure(&error);
-                    let previous = std::mem::replace(&mut result, Ok(()));
-                    result = Err(match previous {
-                        Ok(()) => error,
-                        Err(primary) => LocalDbError::new(format!(
-                            "{primary}; live writer drain failed: {error}"
-                        )),
-                    });
-                }
+        // One thread per owner: a writer close waits for that owner's last
+        // adoption and syncs. Every accepted asynchronous control request must
+        // receive its reply before a session closes; otherwise the owner sees a
+        // peer close with accepted requests outstanding and must fail-stop into
+        // sealed recovery. So each thread drains its session after its writer,
+        // before the pool teardown.
+        let close_writers = self.live_pool.is_some();
+        let mut workers: Vec<_> = self.clients.iter().collect();
+        let closed = super::super::endpoint_map(&mut workers, |_, worker| {
+            let writer = if close_writers {
+                self.close_owner_writer(worker, shutdown_deadline)
+            } else {
+                Ok(())
+            };
+            let control = worker
+                .client
+                .lock()
+                .drain_pending_control(shutdown_deadline)
+                .map_err(LocalDbError::component);
+            Ok((writer, control))
+        });
+        // An error here is a close thread that did not run or panicked.
+        let closed = closed.unwrap_or_else(|error| {
+            drain_failed = true;
+            self.begin_failure(&error);
+            vec![(Err(error), Ok(()))]
+        });
+        let mut drained = Vec::with_capacity(closed.len());
+        for (writer, control) in closed {
+            if let Err(error) = writer {
+                drain_failed = true;
+                let previous = std::mem::replace(&mut result, Ok(()));
+                result = Err(match previous {
+                    Ok(()) => error,
+                    Err(primary) => LocalDbError::new(format!(
+                        "{primary}; live writer drain failed: {error}"
+                    )),
+                });
             }
+            drained.push(control);
         }
-        // Every accepted asynchronous control request must receive its reply
-        // before a session closes; otherwise the owner sees a peer close with
-        // accepted requests outstanding and must fail-stop into sealed
-        // recovery. Drain after closing writers and before pool teardown.
-        for worker in &self.clients {
-            let mut client = worker.client.lock();
-            if let Err(error) = client.drain_pending_control(shutdown_deadline) {
-                combine_error(&mut result, LocalDbError::component(error));
+        for control in drained {
+            if let Err(error) = control {
+                combine_error(&mut result, error);
             }
         }
         // A failed close or drain retains the poisoned clients' controllers in
@@ -740,6 +732,47 @@ impl WriteCore {
         self.stopped.store(true, Ordering::Release);
         self.admission.notify_lifecycle();
         result
+    }
+
+    /// Closes the live writer of one owner at shutdown, failing the database
+    /// if that fails.
+    fn close_owner_writer(
+        &self,
+        worker: &super::super::ClientWorker,
+        deadline: Instant,
+    ) -> Result<(), LocalDbError> {
+        let (closed, failed_writer) = {
+            let mut client = worker.client.lock();
+            if self.concurrent_failure.load(Ordering::Acquire) {
+                client.record_live_write_error();
+            }
+            let closed = client.close_live_writer_until(&mut Vec::new(), None, deadline);
+            let failed_writer = if closed.is_err() {
+                client.take_failed_live_writer()
+            } else {
+                None
+            };
+            (closed.map_err(LocalDbError::component), failed_writer)
+        };
+        // Publish poison before the potentially slow DMA retirement.
+        if let Err(error) = &closed {
+            self.begin_failure(error);
+        }
+        // Ownership is detached under the client mutex; DMA retirement runs
+        // outside it, exactly as in the existing fail-stop path.
+        let closed = match failed_writer.map(|mut writer| writer.drain_failed()) {
+            Some(Err(error)) => Err(match closed {
+                Ok(()) => LocalDbError::component(error),
+                Err(primary) => LocalDbError::new(format!(
+                    "{primary}; detached live writer drain failed: {error}"
+                )),
+            }),
+            _ => closed,
+        };
+        if let Err(error) = &closed {
+            self.begin_failure(error);
+        }
+        closed
     }
 }
 
