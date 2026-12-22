@@ -169,6 +169,12 @@ pub(super) struct ControlContext {
     /// Test hook: parks an admitted `OpenLiveExports` inside its handler.
     #[cfg(test)]
     pub(super) before_open_live_exports: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    /// Test hook: the next `OpenLiveExports` fails.
+    #[cfg(test)]
+    pub(super) fail_next_live_exports: AtomicBool,
+    /// Test hook: the next coordinator lease renewal is refused.
+    #[cfg(test)]
+    pub(super) refuse_next_renewal: AtomicBool,
     /// Test hook: parks an admitted `OpenLiveArchive` inside its handler.
     #[cfg(test)]
     pub(super) before_open_live_archive: Mutex<Option<Box<dyn FnOnce() + Send>>>,
@@ -2787,6 +2793,11 @@ impl ControlContext {
                     if let Some(before_export) = before_export {
                         before_export();
                     }
+                }
+                // Relaxed: a test arms this before it starts the request.
+                #[cfg(test)]
+                if self.fail_next_live_exports.swap(false, Ordering::Relaxed) {
+                    return Err(TcpError::new("injected live export failure"));
                 }
                 let mut lifecycle = self.lifecycle.lock();
                 let mut inventory = self.inventory.lock();
