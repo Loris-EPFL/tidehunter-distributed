@@ -1557,10 +1557,8 @@ impl Client {
         // later attempt then replays this image, not an older retained page.
         if self.resume_writes {
             let retained_len = frame.payload.byte_len();
-            self.live_leased.retained_bytes = self
-                .live_leased
-                .retained_bytes
-                .saturating_add(retained_len);
+            self.live_leased.retained_bytes =
+                self.live_leased.retained_bytes.saturating_add(retained_len);
             self.live_leased.retained.push_back(frame);
         }
         // Every byte up to the reservation front is on disk again, so the
