@@ -1027,13 +1027,28 @@ fn iterator_prefetch_mixes_resident_and_fetched_rows() {
     let mut model = std::collections::BTreeMap::new();
     for cell in 0..16u32 {
         let mut batch = db.write_batch();
-        for slot in 0..4u32 {
+        for slot in 0..2u32 {
             let key = cell_key(cell, slot);
             let value = vec![(cell * 4 + slot) as u8; 32];
             batch.write(ks, key.clone(), value.clone());
             model.insert(key, value);
         }
         batch.commit().expect("commit cell batch");
+        // Promotion order inside a batch is the PendingTable HashMap order, as
+        // in native. After commit returned, a read runs get_checkpoint and
+        // promotes both batch slots under the row lock before slots 2 and 3 are
+        // installed.
+        let _ = db
+            .get(ks, &cell_key(cell, 0))
+            .expect("read after commit promotes the batch slots");
+        for slot in 2..4u32 {
+            let key = cell_key(cell, slot);
+            let value = vec![(cell * 4 + slot) as u8; 32];
+            let mut single = db.write_batch();
+            single.write(ks, key.clone(), value.clone());
+            single.commit().expect("commit single resident put");
+            model.insert(key, value);
+        }
     }
     let remote = db.remote_for_test();
     remote.drain().expect("drain");
@@ -1045,7 +1060,7 @@ fn iterator_prefetch_mixes_resident_and_fetched_rows() {
         .expect("resolve resident premise");
     assert!(
         matches!(resident, Some(ResolvedValue::Resident { .. })),
-        "premise: the last two written keys of a cell are resident: {resident:?}"
+        "premise: the last two single puts of a cell are resident: {resident:?}"
     );
     let fetched = remote
         .hybrid_table()
@@ -1053,7 +1068,7 @@ fn iterator_prefetch_mixes_resident_and_fetched_rows() {
         .expect("resolve fetched premise");
     assert!(
         matches!(fetched, Some(ResolvedValue::Position(_))),
-        "premise: the first two keys of a cell are fetched: {fetched:?}"
+        "premise: the first two batch keys of a cell are fetched: {fetched:?}"
     );
     for prefetch in [1usize, 2, 4, 8, 64] {
         for bounds in [
