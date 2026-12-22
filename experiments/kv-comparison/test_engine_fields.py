@@ -60,7 +60,7 @@ _COUNTER_SUFFIX = re.compile(
     r"failures|grants)$")
 # Keys of harness-written documents that look like counter names.
 HARNESS_KEYS = frozenset((
-    "checkpoint_compressed_bytes", "compressed_bytes", "device_read_bytes",
+    "checkpoint_compressed_bytes", "compressed_bytes", "control_requests", "device_read_bytes",
     "device_read_ops", "device_recovery_read_bytes", "device_write_bytes",
     "device_write_ops", "disk_bytes", "live_max_inflight_requests",
     "owner_anon_samples", "owner_cache_residency_bytes", "owner_cache_served_bytes",
