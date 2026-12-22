@@ -134,8 +134,9 @@ lock_classes!(
     /// the existing `large_table_contention` histogram already times every
     /// contended wait, so this class adds the acquisition split only.
     HybridRows => "index_row"; 64,
-    /// The Sui adapter's database-wide `writes: RwLock<()>` gate: shared per
-    /// remote batch commit, exclusive per flush or eviction.
+    /// The Sui adapter's write gates: the per-thread shard a remote batch holds
+    /// shared, and the native backend's `writes` lock held exclusively.
+    /// Sampled holds.
     SuiWriteGate => "sui_write_gate"; 64,
     /// The write admission budget ledger, two to three acquisitions per put.
     AdmissionBudget => "admission"; 64,

@@ -179,6 +179,9 @@ pub(crate) struct ValueReader {
     /// Test-only failure of every single fetch.
     #[cfg(test)]
     read_fault: std::sync::Mutex<Option<io::ErrorKind>>,
+    /// Test-only owner that never answers, with the batches that asked it.
+    #[cfg(test)]
+    dead_owner: std::sync::Mutex<Option<(usize, usize)>>,
 }
 
 impl ValueReader {
@@ -212,6 +215,8 @@ impl ValueReader {
             read_many_fault: AtomicU8::new(0),
             #[cfg(test)]
             read_fault: std::sync::Mutex::new(None),
+            #[cfg(test)]
+            dead_owner: std::sync::Mutex::new(None),
         }
     }
 
@@ -477,6 +482,8 @@ impl ValueReader {
             let (node, address) = self.resolve(*position)?;
             groups[node].push((slot, address));
         }
+        #[cfg(test)]
+        self.injected_dead_owner(&groups)?;
         let mut batch = ReadBatch::new(
             &self.lanes,
             values,
@@ -551,6 +558,8 @@ impl ValueReader {
             let (node, address) = self.resolve(*position)?;
             groups[node].push((slot, address));
         }
+        #[cfg(test)]
+        self.injected_dead_owner(&groups)?;
         let mut batch = ReadBatch::new(
             &self.lanes,
             vec![None; rows.len()],
@@ -657,6 +666,64 @@ impl ValueReader {
             return decode_inline(desc, &tasks);
         }
         self.decode_pool.decode(desc, tasks).0
+    }
+
+    /// The owner node a batch read of `position` would ask, or `None` when
+    /// the identity cache answers it. `entries` names the reduced-key read,
+    /// which bypasses that cache.
+    pub(crate) fn owner_to_fetch(
+        &self,
+        ks: KeySpace,
+        position: VersionPosition,
+        entries: bool,
+    ) -> Option<usize> {
+        if !entries && self.cache.get(position.identity(), ks.0).is_some() {
+            return None;
+        }
+        self.resolve(position).ok().map(|(node, _)| node)
+    }
+
+    /// Count a relocation pass deferred by a filter read.
+    pub(crate) fn note_relocation_deferral(&self) {
+        self.lanes.note_relocation_deferral();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn service_for_test(&self) -> &ReadService {
+        &self.lanes
+    }
+
+    /// Fail every batched read that asks `node` as timed out on it, and count
+    /// those batches.
+    #[cfg(test)]
+    pub(crate) fn set_dead_owner_for_test(&self, node: Option<usize>) {
+        *self.dead_owner.lock().expect("dead owner lock") = node.map(|node| (node, 0));
+    }
+
+    #[cfg(test)]
+    pub(crate) fn dead_owner_batches_for_test(&self) -> usize {
+        self.dead_owner
+            .lock()
+            .expect("dead owner lock")
+            .map_or(0, |(_, batches)| batches)
+    }
+
+    #[cfg(test)]
+    fn injected_dead_owner(
+        &self,
+        groups: &[Vec<(usize, PhysicalValueAddress)>],
+    ) -> Result<(), LocalDbError> {
+        if let Some((node, batches)) = self.dead_owner.lock().expect("dead owner lock").as_mut()
+            && groups.get(*node).is_some_and(|group| !group.is_empty())
+        {
+            *batches += 1;
+            return Err(LocalDbError::with_kind(
+                io::ErrorKind::TimedOut,
+                "test-injected dead owner",
+            )
+            .with_late_owners([*node]));
+        }
+        Ok(())
     }
 
     /// Resolves a position to its owner lane and full owner address with one

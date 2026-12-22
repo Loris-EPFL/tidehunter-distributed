@@ -1,12 +1,10 @@
 use super::super::{CompleteBatch, MutationVersion, NativePublicationRouting};
-use super::Dependency;
 use super::core::PendingExtent;
 use crate::distributed::remote_db::concurrent::WriteGrant;
 use crate::distributed::storage::{DurableBatch, LocalDbError};
 use crate::distributed::types::{BatchId, BatchVersion, PayloadDigest};
 use crate::lock_metrics::{LockClass, ProbedMutex};
 use parking_lot::Condvar;
-use smallvec::SmallVec;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Instant;
 
@@ -43,16 +41,6 @@ pub(super) struct SlotPublication {
 pub(super) struct SlotData {
     pub(super) id: BatchId,
     pub(super) digest: Option<PayloadDigest>,
-    pub(super) predecessors: Vec<u64>,
-    /// Parallel publication only: sequences that parked on this generation
-    /// (same-key order). One edge per dependent, even though both the owner
-    /// thread and the tracker may reach the gate for it before the claim
-    /// arbitrates: the gate checks membership under this slot's guard. This
-    /// generation's publisher takes the list under the same guard when it
-    /// resolves, so each dependent is woken exactly once. Empty in default
-    /// mode, which tracks dependents in the publication state under the
-    /// publication lock.
-    pub(super) dependents: Vec<u64>,
     /// Parallel publication only: the extent this generation recorded at its
     /// insert, written by the harvester under the slot guard before its
     /// `Inserting -> Published` Release CAS and consumed by the tracker's
@@ -62,7 +50,6 @@ pub(super) struct SlotData {
     /// default mode, which keeps pending extents in the publication state's
     /// map.
     pub(super) pending: Option<PendingExtent>,
-    pub(super) keys: SmallVec<[Dependency; 2]>,
     pub(super) receipt: Option<DurableBatch>,
     pub(super) publication: Option<SlotPublication>,
     pub(super) last_mutation: Option<MutationVersion>,
@@ -158,9 +145,6 @@ impl Sequencer {
                                 operation: [0; 16],
                             },
                             digest: None,
-                            predecessors: Vec::new(),
-                            dependents: Vec::new(),
-                            keys: SmallVec::new(),
                             receipt: None,
                             outcome: None,
                             publication: None,
@@ -197,10 +181,7 @@ impl Sequencer {
         let mut data = slot.data.lock();
         data.id = id;
         data.digest = None;
-        data.predecessors.clear();
-        data.dependents.clear();
         data.pending = None;
-        data.keys.clear();
         data.receipt = None;
         data.outcome = None;
         data.publication = None;
@@ -264,6 +245,7 @@ impl Sequencer {
         }
     }
 
+    #[cfg(test)]
     pub(super) fn resolved(&self, sequence: u64) -> bool {
         // Acquire pairs with the publisher's resolution transition. A newer
         // generation proves this sequence resolved before returning its credit.
@@ -341,7 +323,7 @@ impl Sequencer {
 
     pub(super) fn complete_release(&self, sequence: u64) -> usize {
         // The caller touches no slot data after this SeqCst release. Resolution
-        // alone cannot reclaim: the resolver must finish the outcome and keys.
+        // alone cannot reclaim: the resolver must finish the outcome.
         self.slot(sequence)
             .state
             .fetch_or(RELEASED, Ordering::SeqCst);

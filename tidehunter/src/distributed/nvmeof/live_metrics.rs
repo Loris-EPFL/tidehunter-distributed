@@ -453,10 +453,7 @@ counter_fields!(
     // Peak over each producer's lifetime; aggregation keeps the largest peak.
     max_leased_in_flight,
     lane_inflight_request_max,
-    lane_inflight_op_max,
-    // Deepest per-slot dependent mailbox observed at a gate registration
-    // (parallel publication), peak.
-    max_parallel_dependents;
+    lane_inflight_op_max;
     hist:
     // Shape of released leased frames, one increment per frame (no allocation,
     // fixed buckets). Bucket boundaries are documented on the mapping
@@ -1011,15 +1008,6 @@ impl LiveNvmeCounters {
         self.parallel_tracker_lag.fetch_add(lag, Ordering::Relaxed);
         self.parallel_tracker_lag_samples
             .fetch_add(1, Ordering::Relaxed);
-    }
-
-    /// One dependent-mailbox depth: the per-slot dependent list a gate
-    /// registration grew (gauge peak; a delta is the largest depth in the
-    /// window, not a sum).
-    pub(crate) fn record_dependent_mailbox(&self, depth: u64) {
-        // Relaxed: a gauge peak, not an event sum.
-        self.max_parallel_dependents
-            .fetch_max(depth, Ordering::Relaxed);
     }
 
     /// The caller ack spin found the slot outcome installed: no park. The

@@ -434,6 +434,14 @@ fn a_filter_read_error_defers_or_stops_the_pass_by_kind() {
             .ensure_healthy()
             .unwrap_or_else(|error| panic!("{kind:?} only defers the pass: {error}"));
     }
+    assert_eq!(
+        remote
+            .value_reader()
+            .service_for_test()
+            .relocation_deferrals_for_test(),
+        3,
+        "each deferred pass is counted once"
+    );
     remote
         .value_reader()
         .set_read_fault_for_test(Some(std::io::ErrorKind::UnexpectedEof));

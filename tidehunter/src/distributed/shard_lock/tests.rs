@@ -28,7 +28,7 @@ fn uncontended_acquisitions_record_no_wait_and_contention_records_wait() {
     drop(lock.lock());
     let stats = lock.stats();
     assert_eq!((stats.acquisitions, stats.contended), (2, 0));
-    assert!(stats.hold_samples >= 1, "every hold is timed");
+    assert_eq!(stats.hold_samples, 0, "an uncontended hold reads no clock");
 
     let holder = lock.lock();
     let released = Arc::new(AtomicBool::new(false));
@@ -56,6 +56,7 @@ fn uncontended_acquisitions_record_no_wait_and_contention_records_wait() {
     waiter.join().unwrap();
     let stats = lock.stats();
     assert_eq!(stats.contended, 1, "one acquisition waited on the holder");
+    assert_eq!(stats.hold_samples, 1, "the contended hold is timed");
     assert_eq!(
         stats.acquisitions, 4,
         "two plain locks, the holder and the waiter"

@@ -382,9 +382,9 @@ fn cache_local_member(
         );
     Ok(())
 }
-/// Why a connect outcome remains quarantined. Only a completed connect can be
-/// cleared by a fresh recovery acquisition; an outcome whose worker may still
-/// run, or whose durable intent could not be read, stays sealed.
+/// Why a connect outcome remains quarantined. The next connect clears a
+/// completed one; an outcome whose worker may still run, or whose durable
+/// intent could not be read, stays sealed.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum QuarantineCause {
     /// The connect finished with an error and left its durable intent.
@@ -1246,13 +1246,12 @@ impl LiveControllerPool {
                     }
                 }
                 Some(Entry::Quarantined { cause, .. }) => {
-                    // A fresh recovery connect may clear only a completed
-                    // outcome. A worker that still runs can create a
-                    // controller: its intent stays sealed until it returns.
-                    // An unreadable registry stays sealed until a restart.
-                    if matches!(adoption, ControllerAdoption::Adopt { .. })
-                        || *cause != QuarantineCause::Completed
-                    {
+                    // The next connect clears a completed outcome: it adopts
+                    // the controller its intent names, or retires it. A worker
+                    // that still runs can create a controller: its intent
+                    // stays sealed until it returns. An unreadable registry
+                    // stays sealed until a restart.
+                    if *cause != QuarantineCause::Completed {
                         return Err(invalid("connection outcome remains quarantined"));
                     }
                     state.entries.remove(&key);

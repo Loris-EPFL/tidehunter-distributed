@@ -752,6 +752,94 @@ fn a_filtered_keyspace_batch_stays_index_first() {
     db.wait_for_background_threads_to_finish().unwrap();
 }
 
+/// One owner that stops answering costs one page deadline per call: its keys
+/// of later pages fail at once, while the other owner keeps serving.
+#[test]
+fn a_dead_owner_is_waited_for_once_per_multi_get() {
+    let slot_fixture = fixture("remote-cache-dead-owner", cached_shape(0));
+    let ks = KeySpace(0);
+    // Three pages of 256 keys over all cells, so both owners hold some.
+    let keys: Vec<Vec<u8>> = (0..768u32)
+        .map(|index| (index.reverse_bits()).to_be_bytes().to_vec())
+        .collect();
+    {
+        let db = open(&slot_fixture);
+        for (index, key) in keys.iter().enumerate() {
+            db.insert(ks, key.clone(), vec![(index % 251) as u8; 8])
+                .expect("write");
+        }
+        db.wait_for_background_threads_to_finish()
+            .expect("shut down before the reopen");
+    }
+    let db = open(&slot_fixture);
+    let reader = &db.remote_for_test().reader;
+    reader.set_dead_owner_for_test(Some(1));
+    let values = db.multi_get(ks, &keys);
+    assert_eq!(
+        reader.dead_owner_batches_for_test(),
+        1,
+        "later pages do not ask the dead owner"
+    );
+    reader.set_dead_owner_for_test(None);
+    assert!(
+        values[..256].iter().all(Result::is_err),
+        "the page that met the deadline fails as a whole"
+    );
+    let later = &values[256..];
+    assert!(
+        later.iter().any(Result::is_err),
+        "keys of the dead owner fail on later pages"
+    );
+    for (index, value) in later.iter().enumerate() {
+        if let Ok(value) = value {
+            assert_eq!(
+                value.as_deref(),
+                Some([((index + 256) % 251) as u8; 8].as_slice()),
+                "a key of the other owner keeps its value"
+            );
+        }
+    }
+    assert!(
+        later.iter().any(Result::is_ok),
+        "the other owner keeps serving later pages"
+    );
+    db.wait_for_background_threads_to_finish().unwrap();
+}
+
+/// A short read of a page re-reads each key, and counts one read error.
+#[test]
+fn a_short_read_in_a_multi_get_page_fails_no_other_key() {
+    let slot_fixture = fixture("remote-cache-short-page", cached_shape(0));
+    let ks = KeySpace(0);
+    {
+        let db = open(&slot_fixture);
+        for cell in 1..=4u32 {
+            db.insert(ks, key(cell), vec![cell as u8; 8])
+                .expect("write");
+        }
+        db.wait_for_background_threads_to_finish()
+            .expect("shut down before the reopen");
+    }
+    let db = open(&slot_fixture);
+    let service = db.remote_for_test().reader.service_for_test();
+    let keys = [key(1), key(2), key(3), key(4)];
+    service.arm_next_completion_result_for_test(512);
+    let values = db.multi_get(ks, &keys);
+    for (slot, cell) in [1u8, 2, 3, 4].into_iter().enumerate() {
+        assert_eq!(
+            values[slot].as_ref().unwrap().as_deref(),
+            Some([cell; 8].as_slice()),
+            "the key is read again after the short page read"
+        );
+    }
+    assert_eq!(
+        service.read_errors_for_test(),
+        1,
+        "the short read is counted"
+    );
+    db.wait_for_background_threads_to_finish().unwrap();
+}
+
 /// A failed batched fetch re-reads every slot through the scalar path, so a
 /// retired member or another read error fails only its own key. A deadline
 /// fails the keys of its page as they are: the re-reads would wait it out once

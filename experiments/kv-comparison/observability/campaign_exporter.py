@@ -39,7 +39,7 @@ COORDINATOR_INTERVAL_COUNTERS = {
     "write_background_checkpoint_suffix_batches", "write_durable_receipt_publication_blocked_ns",
     "write_durable_receipt_publication_blocked_batches", "write_append_requests",
     "write_concurrent_admitted",
-    "write_out_of_prefix_published_batches", "write_dependency_wait_batches"} | AUTHORITY_INTERVAL_COUNTERS
+    "write_out_of_prefix_published_batches"} | AUTHORITY_INTERVAL_COUNTERS
 Q0_OVERHEAD_FIELDS = ("live_frontier_installs", "durable_cut_nudges")
 
 # Live NVMe-oF measurement deltas (kv-research `runner.rs` LIVE_NVMEOF_DELTA_FIELDS). The
@@ -160,10 +160,7 @@ LIVE_NVMEOF_EXTRA_STAGES = ("read_io_inline", "grant_resolve",
 # Lifetime maxima (gauge peaks): exported as boundary snapshots, never as deltas.
 LIVE_NVMEOF_PEAKS = ("lane_inflight_request_max", "lane_inflight_op_max", "max_leased_in_flight",
                     "max_leased_seal_members",
-                    "max_leased_slots_in_flight",
-                    # Deepest per-slot dependent mailbox observed at a gate
-                    # registration (parallel publication).
-                    "max_parallel_dependents")
+                    "max_leased_slots_in_flight")
 
 
 def live_nvmeof_expected_counters():

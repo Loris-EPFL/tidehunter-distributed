@@ -358,6 +358,33 @@ impl ReadService {
         self.state.diagnostics.timing()
     }
 
+    /// Count a relocation pass deferred by a filter read.
+    pub(crate) fn note_relocation_deferral(&self) {
+        self.state
+            .diagnostics
+            .relocation_deferrals
+            .fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Arm one completion result override on the ring of the next read.
+    #[cfg(test)]
+    pub(crate) fn arm_next_completion_result_for_test(&self, result: i32) {
+        self.direct.arm_next_completion_result_for_test(result);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn read_errors_for_test(&self) -> u64 {
+        self.state.diagnostics.read_errors.load(Ordering::Relaxed)
+    }
+
+    #[cfg(all(test, feature = "test_methods"))]
+    pub(crate) fn relocation_deferrals_for_test(&self) -> u64 {
+        self.state
+            .diagnostics
+            .relocation_deferrals
+            .load(Ordering::Relaxed)
+    }
+
     #[allow(
         clippy::expect_used,
         reason = "the client list is sized to two clients per owner before this loop"

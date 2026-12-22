@@ -1138,7 +1138,7 @@ fn leased_failed_short_and_timed_out_writes_are_unknown_and_never_retried() {
 fn leased_error_completion_publishes_completed_counts_before_returning() {
     let fixture = Fixture::new(16384);
     let mut client = fixture.writer();
-    client.leased_test_hold_completions(&[]);
+    client.leased_test_open_queue();
     client
         .live_writer
         .as_mut()
@@ -1819,7 +1819,7 @@ fn control_timeline_captures_leased_requests_and_owner_phases() {
 fn leased_eventfd_registration_failure_keeps_bounded_io_wait() {
     let fixture = Fixture::new(32768);
     let mut client = fixture.writer_without_ahead();
-    client.leased_test_hold_completions(&[]);
+    client.leased_test_open_queue();
     client.set_worker_wake(-1);
     assert!(!client.live_leased.worker_wake_registered);
     assert_eq!(
@@ -1920,11 +1920,19 @@ fn sorted_ids(released: &[(u64, Vec<tcp::DurableBatch>)]) -> Vec<u64> {
 }
 
 #[test]
+#[should_panic(expected = "matched no write")]
+fn a_completion_hold_that_matches_no_write_panics() {
+    let fixture = Fixture::new(32768);
+    let mut client = fixture.writer_without_ahead();
+    let _hold = client.leased_test_hold(HeldWrite::Frame(0));
+}
+
+#[test]
 fn leased_window_releases_later_completions_before_the_held_front() {
     let fixture = Fixture::new(32768);
     let mut client = fixture.writer_without_ahead();
     client.leased_test_set_window(4);
-    client.leased_test_hold_completions(&[1]);
+    let _hold = client.leased_test_hold(HeldWrite::Frame(0));
     let timeline = WriteTimeline::default();
     timeline.arm(4, 1).unwrap();
     let mut calls = Vec::new();
@@ -2003,7 +2011,7 @@ fn leased_window_crash_recovers_only_contiguous_prefix() {
         let fixture = Fixture::new(32768);
         let mut client = fixture.writer_without_ahead();
         let timeline = WriteTimeline::default();
-        client.leased_test_hold_completions(&[2]);
+        let _hold = client.leased_test_hold(HeldWrite::Frame(1));
         client.leased_test_fail_flight(2, -libc::EIO);
         for sequence in 0..4 {
             assert!(matches!(
@@ -2081,7 +2089,7 @@ fn leased_window_extent_switch_drains_before_skip_marker() {
         let mut client = fixture.writer_without_ahead();
         let timeline = WriteTimeline::default();
         let mut released = Vec::new();
-        client.leased_test_hold_completions(&[1]);
+        let _hold = client.leased_test_hold(HeldWrite::Frame(0));
         for sequence in 0..4 {
             assert!(matches!(
                 client
@@ -2364,7 +2372,7 @@ fn leased_slot_ring_releases_completed_frames_and_pops_the_prefix() {
     let fixture = Fixture::new(32768);
     let mut client = fixture.writer_without_ahead();
     client.leased_test_set_window(4);
-    client.leased_test_hold_completions(&[1, 3]);
+    let _holds = [0, 2].map(|frame| client.leased_test_hold(HeldWrite::Frame(frame)));
     let timeline = WriteTimeline::default();
     for sequence in 0..4 {
         assert!(
@@ -2456,7 +2464,7 @@ fn leased_lone_batch_seals_at_once_and_the_window_stops_the_next() {
         let fixture = Fixture::new(32768);
         let mut client = fixture.writer_without_ahead();
         client.leased_test_set_window(window);
-        client.leased_test_hold_completions(&(1..=window as u64 + 1).collect::<Vec<_>>());
+        let _hold = client.leased_test_hold(HeldWrite::Every);
         let timeline = WriteTimeline::default();
         for sequence in 0..window as u64 {
             assert!(
@@ -2519,7 +2527,7 @@ fn leased_switch_with_slots_in_flight_releases_per_token() {
     let fixture = Fixture::new(16384);
     let mut client = fixture.writer();
     client.leased_test_set_window(4);
-    client.leased_test_hold_completions(&[1, 2, 3]);
+    let _holds = [0, 1, 2].map(|frame| client.leased_test_hold(HeldWrite::Frame(frame)));
     let timeline = WriteTimeline::default();
     // Grant the successor before the switch, as the worker's adoption step
     // does, so the switch itself is not deferred on a missing prelease.
@@ -2631,7 +2639,7 @@ fn leased_switch_defers_a_successor_on_another_binding_until_the_ring_is_empty()
     let fixture = Fixture::new(16384);
     let mut client = fixture.writer();
     client.leased_test_set_window(4);
-    client.leased_test_hold_completions(&[1, 2, 3]);
+    let _holds = [0, 1, 2].map(|frame| client.leased_test_hold(HeldWrite::Frame(frame)));
     let timeline = WriteTimeline::default();
     client.wait_closing_extent(true).unwrap();
     for sequence in 0..3 {

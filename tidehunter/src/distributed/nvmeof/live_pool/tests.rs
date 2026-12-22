@@ -1193,10 +1193,9 @@ fn a_lost_cached_lease_is_evicted_and_the_next_acquire_reconnects() {
 
 /// A verified loss raised while creating a fresh controller leaves its
 /// durable intent behind, so the failed acquisition quarantines the entry.
-/// A `Fresh` retry clears that entry and connects; an `Adopt` retry keeps the
-/// old fail-stop.
+/// The next connect, `Fresh` or `Adopt`, clears that entry and connects.
 #[test]
-fn a_fresh_acquisition_clears_a_quarantined_entry_but_adopt_fails_stop() {
+fn the_next_connect_clears_a_completed_quarantine() {
     const HOST: &str = "nqn.2026-01.test:host";
     let dir = tempdir::TempDir::new("live-pool-quarantine").unwrap();
     let registry =
@@ -1265,7 +1264,7 @@ fn a_fresh_acquisition_clears_a_quarantined_entry_but_adopt_fails_stop() {
     drop(lease);
     pool.shutdown(deadline).unwrap();
 
-    // The write path keeps its fail-stop: an Adopt retry still refuses.
+    // Reads and writes adopt: their retry clears it too.
     let dir = tempdir::TempDir::new("live-pool-quarantine-adopt").unwrap();
     let registry =
         LiveConnectionRegistry::open(&dir.path().join("registry"), RegistryMode::Adopt).unwrap();
@@ -1289,7 +1288,11 @@ fn a_fresh_acquisition_clears_a_quarantined_entry_but_adopt_fails_stop() {
         crate::distributed::nvmeof::live_namespace::controller_lost(&error),
         "the Adopt first connect keeps the lost cause: {error}"
     );
-    let error = match pool.acquire_shared(
+    let path = dir.path().join("wal");
+    std::fs::File::create(&path).unwrap().set_len(4096).unwrap();
+    pool.register_local_target(&target, LiveNamespaceAccess::ReadWrite, path)
+        .unwrap();
+    pool.acquire_shared(
         &target,
         HOST,
         [2; 16],
@@ -1298,19 +1301,8 @@ fn a_fresh_acquisition_clears_a_quarantined_entry_but_adopt_fails_stop() {
             owner_incarnation: None,
         },
         deadline,
-    ) {
-        Ok(_) => panic!("an Adopt retry must not clear a quarantined entry"),
-        Err(error) => error,
-    };
-    assert_eq!(
-        error.kind(),
-        io::ErrorKind::InvalidData,
-        "the Adopt quarantine stays a typed fail-stop: {error}"
-    );
-    assert!(
-        error.to_string().contains("quarantined"),
-        "the fail-stop names the quarantine: {error}"
-    );
+    )
+    .expect("an Adopt retry clears the completed quarantine");
 }
 
 /// A definitive fabrics rejection with no matching controller resolves the
@@ -1390,9 +1382,9 @@ fn definitive_connect_rejection_resolves_absent_and_retry_succeeds() {
 }
 
 /// A definitive connect rejection whose controller state is ambiguous keeps
-/// the durable intent and the Adopt quarantine fail-stop.
+/// the durable intent and fails that connect; the next one is not blocked.
 #[test]
-fn ambiguous_connect_rejection_stays_quarantined() {
+fn ambiguous_connect_rejection_keeps_the_intent_until_the_next_connect() {
     const HOST: &str = "nqn.2026-01.test:host";
     let dir = tempdir::TempDir::new("live-pool-ambiguous-reject").unwrap();
     let controllers = dir.path().join("controllers");
@@ -1452,6 +1444,8 @@ fn ambiguous_connect_rejection_stays_quarantined() {
         ),
         "an ambiguous rejection quarantines the entry"
     );
+    pool.inject_connect_rejected
+        .store(1, std::sync::atomic::Ordering::Relaxed);
     let error = match pool.acquire_shared(
         &target,
         HOST,
@@ -1462,11 +1456,13 @@ fn ambiguous_connect_rejection_stays_quarantined() {
         },
         deadline,
     ) {
-        Ok(_) => panic!("an Adopt retry must not clear the quarantine"),
+        Ok(_) => panic!("the injected rejection fails the retry"),
         Err(error) => error,
     };
-    assert_eq!(error.kind(), io::ErrorKind::InvalidData);
-    assert!(error.to_string().contains("quarantined"));
+    assert!(
+        !error.to_string().contains("quarantined"),
+        "a completed outcome does not block the next connect: {error}"
+    );
 }
 
 /// A connect that returns after its caller gave up ends the block: the late
@@ -1474,6 +1470,16 @@ fn ambiguous_connect_rejection_stays_quarantined() {
 /// new connect.
 #[test]
 fn a_late_connect_ends_the_quarantine_and_leaves_no_controller() {
+    late_connect_ends_the_quarantine(true);
+}
+
+/// As above for a connect that fails late.
+#[test]
+fn a_late_connect_failure_ends_the_quarantine() {
+    late_connect_ends_the_quarantine(false);
+}
+
+fn late_connect_ends_the_quarantine(late_success: bool) {
     use std::sync::atomic::{AtomicUsize, Ordering};
     const HOST: &str = "nqn.2026-01.test:host";
     let dir = tempdir::TempDir::new("live-pool-late-connect").unwrap();
@@ -1493,13 +1499,14 @@ fn a_late_connect_ends_the_quarantine_and_leaves_no_controller() {
             base
         }
     }));
+    // Reads and writes connect with `Adopt`.
     let acquire = |deadline| {
         pool.acquire_file(
             &target,
             HOST,
             [2; 16],
             LiveNamespaceAccess::ReadOnly,
-            ControllerAdoption::Fresh {
+            ControllerAdoption::Adopt {
                 owner_incarnation: None,
             },
             deadline,
@@ -1507,7 +1514,11 @@ fn a_late_connect_ends_the_quarantine_and_leaves_no_controller() {
         )
         .map(drop)
     };
-    let (entered, release) = registry.block_next_connect_worker_that_succeeds();
+    let (entered, release) = if late_success {
+        registry.block_next_connect_worker_that_succeeds()
+    } else {
+        registry.block_next_connect_worker()
+    };
     let error = acquire(deadline).expect_err("the held worker outlives its caller");
     assert_eq!(error.kind(), io::ErrorKind::TimedOut, "{error}");
     entered
@@ -1517,9 +1528,12 @@ fn a_late_connect_ends_the_quarantine_and_leaves_no_controller() {
     assert!(error.to_string().contains("quarantined"), "{error}");
     release.try_send(()).expect("let the connect return");
     let started = Instant::now();
-    while registry
-        .has_intent(&target.nqn, HOST)
-        .expect("readable registry")
+    // A late success removes its controller and intent; a late failure leaves
+    // the intent, which the next connect clears.
+    while late_success
+        && registry
+            .has_intent(&target.nqn, HOST)
+            .expect("readable registry")
     {
         assert!(
             started.elapsed() < PROGRESS_CAP,
