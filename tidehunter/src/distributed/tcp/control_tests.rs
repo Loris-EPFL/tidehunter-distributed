@@ -53,9 +53,9 @@ fn open_synchronous(config: &NodeConfig) -> Arc<StorageNode> {
 
 /// A reply is the last effect of an admitted command, so its holder must see
 /// the admission released on every completion path: a successful exclusive
-/// control, a failed exclusive control and a stream request. Final target
-/// teardown relies on this. (The owner-RPC append hand-off paths were removed
-/// with the payload route.)
+/// control and a failed exclusive control. Final target teardown relies on
+/// this. (The owner-RPC append hand-off paths were removed with the payload
+/// route.)
 #[test]
 fn reply_follows_admission_release_on_every_completion_path() {
     for tier in [DurabilityTier::Native, DurabilityTier::Synchronous] {
@@ -70,14 +70,6 @@ fn reply_follows_admission_release_on_every_completion_path() {
             (Request::Fence { epoch: 2 }, true),
             // Epoch 2 is current now, so fencing back to 1 fails in the worker.
             (Request::Fence { epoch: 1 }, false),
-            (
-                Request::CheckpointPosition {
-                    authority_epoch: 2,
-                    epoch: 2,
-                    through: 0,
-                },
-                true,
-            ),
         ];
         for (id, (request, succeeds)) in (1..).zip(requests) {
             assert!(command(&node, id, request, 4096, &completed).is_ok());
@@ -85,6 +77,40 @@ fn reply_follows_admission_release_on_every_completion_path() {
             assert_eq!(node.control.pending_requests_for_test(), 0);
         }
     }
+}
+
+/// The retired CheckpointPosition tag reaches the owner as a clear refusal,
+/// not as a position proof or a flush barrier.
+#[test]
+fn retired_checkpoint_position_request_is_refused() {
+    let temp = tempdir::TempDir::new("control-retired-position").unwrap();
+    let config = config(&temp.path().join("node"));
+    let node = StorageNode::open(config, metrics()).unwrap();
+    let (completed, completions) = mpsc::sync_channel(1);
+    assert!(
+        command(
+            &node,
+            1,
+            Request::RetiredCheckpointPosition {
+                authority_epoch: 1,
+                epoch: 1,
+                through: 0,
+            },
+            4096,
+            &completed,
+        )
+        .is_ok()
+    );
+    let error = match receive(&completions, 1).response {
+        Ok(_) => panic!("the retired request must fail"),
+        Err(error) => error,
+    };
+    assert!(
+        error
+            .to_string()
+            .contains("CheckpointPosition protocol step is retired"),
+        "{error}"
+    );
 }
 
 #[test]
@@ -379,27 +405,29 @@ fn a_live_pin_release_does_not_wait_for_active_stream_work() {
         &batch(&config, 1, 0),
     )
     .unwrap();
-    // The position proof is a stream request: it holds the append ticket for
-    // as long as it is parked here.
+    // A durable-progress poll is a stream request: it holds the append ticket
+    // for as long as it is parked here.
     let (entered, resume) = node.control.pause_next_stream_request();
-    let (proof, proof_result) = mpsc::sync_channel(1);
+    let (poll, poll_result) = mpsc::sync_channel(1);
     std::thread::scope(|scope| {
         let prover = node.clone();
         scope.spawn(move || {
             let response = live_fencing::extent_exchange(
                 &prover,
-                Request::CheckpointPosition {
+                Request::DurableProgress {
                     authority_epoch: 1,
                     epoch: 1,
-                    through: 0,
+                    after: 0,
+                    max_wait_ms: 0,
+                    sync: false,
                 },
             );
-            proof.send(response).unwrap();
+            poll.send(response).unwrap();
         });
         entered
             .recv_timeout(PROGRESS_CAP)
-            .expect("the position proof parked");
-        // The parked proof holds the append ticket. The concurrent release must
+            .expect("the stream poll parked");
+        // The parked poll holds the append ticket. The concurrent release must
         // still complete instead of queueing behind it.
         let (completed, completions) = mpsc::sync_channel(1);
         assert!(
@@ -420,9 +448,9 @@ fn a_live_pin_release_does_not_wait_for_active_stream_work() {
             "the fixture token is unknown; the exchange itself completes"
         );
         resume.send(()).unwrap();
-        proof_result
+        poll_result
             .recv_timeout(PROGRESS_CAP)
-            .expect("the parked proof completes after its release");
+            .expect("the parked poll completes after its release");
     });
 }
 
@@ -489,8 +517,9 @@ fn position_root_does_not_replace_read_barriers() {
             .unwrap();
         node.inventory.lock().fence_to(1).unwrap();
         let log = node.inventory.lock().active(1).unwrap();
-        // Seed completely written bytes without a receipt barrier. The proof
-        // must leave this adopted frontier behind even in synchronous policy.
+        // Seed completely written bytes without a receipt barrier. The
+        // position barrier must leave this adopted frontier behind even in
+        // synchronous policy.
         let first = batch(&config, 1, 0);
         let receipt = log
             .append_complete_batch(RequestAuthority { epoch: 1 }, &first)
@@ -498,26 +527,7 @@ fn position_root_does_not_replace_read_barriers() {
         node.control.shared.frontier_for(&log).unwrap();
         let cut = log.appended_frontier();
         let reference = first.record_reference(receipt.address(), 0).unwrap();
-        let (completed, completions) = mpsc::sync_channel(4);
-        assert!(
-            command(
-                &node,
-                1,
-                Request::CheckpointPosition {
-                    authority_epoch: 1,
-                    epoch: 1,
-                    through: cut
-                },
-                1,
-                &completed
-            )
-            .is_ok()
-        );
-        let Response::CheckpointPosition { durable_end, .. } =
-            receive(&completions, 1).response.unwrap()
-        else {
-            panic!("position proof")
-        };
+        let durable_end = log.persist_wal_through(cut).unwrap();
         assert!(durable_end >= cut);
         assert_eq!(log.position_frontier_for_test(), durable_end);
         assert!(log.synced_frontier() < durable_end);
@@ -1079,20 +1089,19 @@ pub(super) mod live_fencing {
         assert!(inventory.active(1).is_ok());
         drop(inventory);
         let (completed, completions) = mpsc::sync_channel(1);
-        let proof = Request::CheckpointPosition {
+        let poll = Request::DurableProgress {
             authority_epoch: 1,
             epoch: 1,
-            through: 0,
+            after: 0,
+            max_wait_ms: 0,
+            sync: false,
         };
-        assert!(command(&node, 2, proof, 4096, &completed).is_ok());
+        assert!(command(&node, 2, poll, 4096, &completed).is_ok());
         let response = receive(&completions, 2).response.unwrap();
-        assert!(matches!(
-            response,
-            Response::CheckpointPosition { epoch: 1, .. }
-        ));
+        assert!(matches!(response, Response::DurableProgress(_)));
         assert!(
             node.control_context.lifecycle.try_lock().is_none(),
-            "the position proof must complete while the export is still paused"
+            "the stream poll must complete while the export is still paused"
         );
         resume.send(()).unwrap();
         let Response::LiveLeased(_) = leasing.join().unwrap() else {
@@ -1619,10 +1628,12 @@ pub(super) mod live_fencing {
             command(
                 &node,
                 2,
-                Request::CheckpointPosition {
+                Request::DurableProgress {
                     authority_epoch: 2,
                     epoch: 2,
-                    through: 0,
+                    after: 0,
+                    max_wait_ms: 0,
+                    sync: false,
                 },
                 4096,
                 &completed,
@@ -1647,7 +1658,7 @@ pub(super) mod live_fencing {
         let lines = captured.try_iter().collect::<Vec<_>>();
         let slow = lines
             .iter()
-            .find(|line| line.contains("request=checkpoint_position"))
+            .find(|line| line.contains("request=durable_progress"))
             .unwrap_or_else(|| panic!("no slow line for the stream request: {lines:?}"));
         assert!(
             slow.contains("blocker=fence"),
@@ -3125,7 +3136,7 @@ fn protocol_rejects_the_previous_version() {
     let mut preface = std::io::Cursor::new(Vec::new());
     write_transport_mode(&mut preface, &Transport::TcpTrusted).unwrap();
     let mut preface = preface.into_inner();
-    assert_eq!(PROTOCOL, 41);
+    assert_eq!(PROTOCOL, 42);
     preface[4..6].copy_from_slice(&u16::try_from(PROTOCOL - 1).unwrap().to_be_bytes());
     assert!(read_transport_mode(&mut &preface[..], &Transport::TcpTrusted).is_err());
 }

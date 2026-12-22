@@ -9,8 +9,6 @@ use std::process::Command;
 
 #[path = "reactor_tests.rs"]
 pub(in crate::distributed::tcp) mod multiplexed;
-#[path = "position_tests.rs"]
-mod position_tests;
 #[path = "wal_replay_tests.rs"]
 mod wal_replay;
 
@@ -734,8 +732,8 @@ fn retry_safe_set_matches_the_idempotent_protocol_requests() {
             },
         ),
         (
-            "checkpoint_position",
-            Request::CheckpointPosition {
+            "retired_checkpoint_position",
+            Request::RetiredCheckpointPosition {
                 authority_epoch: 1,
                 epoch: 1,
                 through: 0,

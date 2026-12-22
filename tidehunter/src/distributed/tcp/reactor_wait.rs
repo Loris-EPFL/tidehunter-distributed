@@ -343,7 +343,6 @@ impl Client {
         if control != id
             || self.reactor.progressed
             || self.reactor.control_result.is_some()
-            || self.reactor.position.is_some()
             || !self.stream.wait_quiet()
         {
             return Ok(None);
@@ -371,10 +370,8 @@ impl Client {
         &mut self,
         wake_fd: std::os::fd::RawFd,
     ) -> Result<bool, TcpError> {
-        let deadline = match (self.reactor.control, self.reactor.position) {
-            (Some((_, left)), Some((_, right))) => left.min(right),
-            (Some((_, deadline)), None) | (None, Some((_, deadline))) => deadline,
-            (None, None) => return Ok(false),
+        let Some((_, deadline)) = self.reactor.control else {
+            return Ok(false);
         };
         if !self.stream.wait_quiet() {
             return Ok(false);

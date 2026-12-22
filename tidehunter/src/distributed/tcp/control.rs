@@ -2,9 +2,9 @@
 //!
 //! Accepted work owns its payload through completion, drains on shutdown and
 //! never runs synchronous WAL I/O on network progress. Stream requests (live
-//! extent leases and adoptions, record resolution, position proofs, durable
-//! progress polls) overlap; every other control is an exclusive barrier that
-//! first drains the ordered flush queue.
+//! extent leases and adoptions, record resolution, durable progress polls)
+//! overlap; every other control is an exclusive barrier that first drains the
+//! ordered flush queue.
 
 use super::super::durability::DurabilityConfig;
 use super::super::durability::DurabilityTier;
@@ -813,7 +813,7 @@ impl ControlOwner {
         );
     }
 
-    /// Test hook: park the next position proof in its worker, before it takes
+    /// Test hook: park the next stream request in its worker, before it takes
     /// any storage lock. It holds the append ticket, not the flusher. Returns
     /// (entered, resume).
     #[cfg(test)]
@@ -1053,20 +1053,19 @@ impl Drop for Slot<'_> {
 /// log's own state lock orders them. Everything else is an exclusive control.
 // Seal/fence are exclusive barriers: they wait for active stream operations,
 // including an unlocked close scan. Direct storage callers use `sealing`.
-// A durable-progress poll overlaps writes like a position proof: it takes no
-// append ticket and no flush barrier, and leaves its slot before it parks.
+// A durable-progress poll overlaps writes: it takes no append ticket and no
+// flush barrier, and leaves its slot before it parks.
 // A live pin release removes one inventory entry under the live-control gate
 // and moves no bytes. As an exclusive control it waited for every active
 // stream operation, so a read lane's release at the queue front blocked every
-// later progress, adoption and resolve request while a parked proof held the
-// append ticket (observed: a `DurableProgress` poll queued 65 s). It has no
-// ordering dependency on those operations, so it overlaps them; the
+// later progress, adoption and resolve request while a parked stream request
+// held the append ticket (observed: a `DurableProgress` poll queued 65 s). It
+// has no ordering dependency on those operations, so it overlaps them; the
 // live-control gate still orders it against fence, seal and retirement.
 pub(super) fn is_stream_request(request: &Request) -> bool {
     matches!(
         request,
-        Request::CheckpointPosition { .. }
-            | Request::DurableProgress { .. }
+        Request::DurableProgress { .. }
             | Request::WaitLiveArchiveRetirementStatus { .. }
             | Request::LeaseLiveExtent { .. }
             | Request::PreleaseLiveExtent { .. }
@@ -1085,8 +1084,8 @@ pub(super) fn is_export_request(request: &Request) -> bool {
 }
 
 /// File maintenance of the serving stream and read-only file inventory. They
-/// overlap stream requests like a position proof (no append ticket, no flush
-/// barrier) and never take control's exclusive slot, so writes, grants and
+/// overlap stream requests (no append ticket, no flush barrier) and never take
+/// control's exclusive slot, so writes, grants and
 /// prepared rollovers keep running while a seal or retirement syncs. Fence,
 /// seal and shutdown still wait for them as active stream work. An older
 /// sealed stream's retirement stays an exclusive lifecycle control.
@@ -1115,7 +1114,7 @@ fn is_retirement_request(request: &Request) -> bool {
 /// How a dequeued command holds the owner.
 #[derive(Clone, Copy)]
 enum WorkClass {
-    /// Appends, grants, adoptions, position proofs and record resolution.
+    /// Appends, grants, adoptions and record resolution.
     Stream,
     /// Read-only file inventory and relocation pages.
     Maintenance,
@@ -1283,7 +1282,7 @@ impl ControlDiag {
 /// overlap stream work and read-only file pages, but not a serving retirement,
 /// and that retirement waits for an export that has not started. Exclusive
 /// controls wait for all earlier stream, maintenance and export operations,
-/// including position proofs, and block later work until completion. Returns
+/// including stream requests, and block later work until completion. Returns
 /// `None` once stopped and empty.
 fn next_work(shared: &Shared) -> Option<(ControlWork, Slot<'_>, ControlDiag)> {
     let mut queue = shared.queue.lock();
@@ -1396,12 +1395,26 @@ fn run(shared: &Shared) {
             );
         }
         #[cfg(test)]
-        if matches!(&request, Request::CheckpointPosition { .. }) {
+        if is_stream_request(&request) {
             // Drop the guard before the pause: the test resumes from another thread.
             let pause = shared.before_stream_request.lock().take();
             if let Some(pause) = pause {
                 pause();
             }
+        }
+        if matches!(&request, Request::RetiredCheckpointPosition { .. }) {
+            complete(
+                shared,
+                id,
+                charge,
+                completed,
+                Err(TcpError::new("CheckpointPosition protocol step is retired")),
+                profile,
+                measured,
+                began,
+                diag,
+            );
+            continue;
         }
         if shared.context.terminal.load(Ordering::Acquire)
             && !shared.context.permits_recovery_control(&request)
@@ -1695,8 +1708,7 @@ fn run(shared: &Shared) {
         // (Status, Stats, StatsDetailed, PartitionStats, LiveTargetStats) read
         // counters or snapshots and must not join the barrier either.
         let read_owned_barrier = match &request {
-            Request::CheckpointPosition { .. }
-            | Request::ResolveLiveRecords { .. }
+            Request::ResolveLiveRecords { .. }
             | Request::OpenLiveExports { .. }
             | Request::OpenLiveArchive { .. }
             | Request::LiveArchiveMapPage { .. }
@@ -2640,7 +2652,7 @@ impl ControlContext {
         session: u64,
         request: Request,
         limits: TcpLimits,
-        profile: Option<&mut ConnectionProfile>,
+        _profile: Option<&mut ConnectionProfile>,
         _drain_log: impl FnOnce(&Arc<super::super::storage::PartitionLog>) -> Result<(), TcpError>,
     ) -> Result<Response, TcpError> {
         if let Request::ReleaseLiveEpochPin { epoch, token } = &request {
@@ -3068,55 +3080,9 @@ impl ControlContext {
             Request::ReleaseLiveEpochPin { .. } => {
                 unreachable!("release handled before health check")
             }
-            Request::CheckpointPosition {
-                authority_epoch,
-                epoch,
-                through,
-            } => {
-                let mut measured = profile;
-                // The active stream slot excludes fence/seal/retirement. Retain
-                // the validated log, not inventory, across the slow file barrier.
-                let log = self
-                    .inventory
-                    .lock()
-                    .checkpoint_log(authority_epoch, epoch)?;
-                let durable_end = match log.as_ref() {
-                    Some(log) => log
-                        .persist_wal_through_profiled(
-                            through,
-                            measured
-                                .as_deref_mut()
-                                .map(|profile| &mut profile.storage_write),
-                        )
-                        .map_err(TcpError::component)?,
-                    None => 0,
-                };
-                // Both schedulers count this as active stream work. Check that
-                // invariant before replying instead of accepting a stale handle.
-                match (
-                    log.as_ref(),
-                    self.inventory
-                        .lock()
-                        .checkpoint_log(authority_epoch, epoch)?,
-                ) {
-                    (Some(before), Some(after)) if Arc::ptr_eq(before, &after) => {}
-                    (None, None) => {}
-                    _ => {
-                        return Err(TcpError::new(
-                            "position proof authority changed during sync",
-                        ));
-                    }
-                }
-                if let Some(profile) = measured {
-                    profile.append_persist_ns = profile.storage_write.persist_total_ns;
-                }
-                Ok(Response::CheckpointPosition {
-                    database: self.partition.inventory.database,
-                    partition: self.partition.partition,
-                    epoch,
-                    durable_end,
-                })
-            }
+            Request::RetiredCheckpointPosition { .. } => Err(TcpError::new(
+                "CheckpointPosition protocol step is retired",
+            )),
             Request::FileInventoryPage {
                 authority_generation,
                 source_generation,

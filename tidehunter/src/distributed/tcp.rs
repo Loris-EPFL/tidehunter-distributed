@@ -162,7 +162,11 @@ pub use inventory::{FileMaintenanceStats, NodeInventory};
 /// version is bumped with the payload change, as 29 shipped the transport
 /// field, so a mixed fleet refuses at the preface instead of decoding a reply
 /// with one extra field.
-const PROTOCOL: u32 = 41;
+/// 42 (owner parity) retires CheckpointPosition: request tag 9 and response
+/// tag 0 stay reserved and are never reused. The protocol step has no live
+/// caller after the hybrid index; a peer that sends the retired tag gets an
+/// error and a new request kind never takes its place.
+const PROTOCOL: u32 = 42;
 pub(crate) const HARD_FRAME_LIMIT: usize = 64 * 1024 * 1024;
 /// Leave one protocol request slot available for ordered checkpoint control.
 pub(super) const APPEND_COMMAND_WINDOW: usize = reactor::SESSION_REQUESTS - 1;
@@ -305,7 +309,7 @@ pub enum PollingPolicy {
 /// may create one inline also uses it: a group reservation, a lease, live
 /// record resolution, prelease, and an adoption that leases the next extent.
 /// `StorageNode::live_inline_export_stats` counts how often each one did.
-/// Other data requests, including position proofs, do not use it.
+/// Other data requests do not use it.
 pub const LIFECYCLE_TIMEOUT: Duration = Duration::from_millis(34_500);
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -870,8 +874,12 @@ enum Request {
     OwnerTimelineArm { limit: usize },
     /// Tag 8.
     OwnerTimelineFetch { offset: usize },
-    /// Tag 9.
-    CheckpointPosition {
+    /// Tag 9. Retired CheckpointPosition request shape; the tag is never reused.
+    #[allow(
+        dead_code,
+        reason = "retired request tag 9 stays reserved for wire compatibility"
+    )]
+    RetiredCheckpointPosition {
         authority_epoch: u64,
         epoch: u64,
         through: u64,
@@ -1061,8 +1069,8 @@ enum Request {
 impl Request {
     /// Startup/recovery negotiation, durable epoch/retirement maintenance and
     /// live export creation have a different contract from data-path control
-    /// messages. A position proof must not extend its caller's data SLA. Client
-    /// and owner both derive their deadline from this method.
+    /// messages. A data-path control must not extend its caller's data SLA.
+    /// Client and owner both derive their deadline from this method.
     fn timeout(&self, data_timeout: Duration) -> Duration {
         let lifecycle = match self {
             Self::RetirementFiles { .. }
@@ -1082,7 +1090,7 @@ impl Request {
             | Self::ConnectionProfile { .. }
             | Self::OwnerTimelineArm { .. }
             | Self::OwnerTimelineFetch { .. }
-            | Self::CheckpointPosition { .. }
+            | Self::RetiredCheckpointPosition { .. }
             // A lease renewal is memory work on a lease thread: it must not
             // wait for a lifecycle-class budget, and the data timeout bounds
             // the request's own flight.
@@ -1225,8 +1233,12 @@ pub struct ControlStats {
 /// See `Request` for the wire-tag rules.
 #[derive(Serialize, Deserialize, strum::AsRefStr)]
 enum Response {
-    /// Tag 0.
-    CheckpointPosition {
+    /// Tag 0. Retired CheckpointPosition reply shape; the tag is never reused.
+    #[allow(
+        dead_code,
+        reason = "retired response tag 0 stays reserved for wire compatibility"
+    )]
+    RetiredCheckpointPosition {
         database: [u8; 16],
         partition: u32,
         epoch: u64,

@@ -542,10 +542,10 @@ Accepted weakenings against the Exact index (owner decision, 2026-11-20):
   instead. The parity row "dispatch-instant observation is not available after
   the hybrid" records it, including that the proof is code-level until the
   test runs on a compilable tree.
-- `Client::checkpoint_position` (`tcp/checkpoint.rs:26`) is a retained
-  test-observability path. It asks the owner for a synced position bound, and
-  production code sends no such request after the hybrid. The wire variant
-  `Request::CheckpointPosition` stays because the owner answers it.
+- `Client::checkpoint_position` had no live caller after the hybrid and is
+  removed. Protocol 42 retires `CheckpointPosition`: request tag 9 and response
+  tag 0 stay reserved and are never reused. A peer that sends the retired tag
+  gets an error.
 
 ## 12. File map
 

@@ -1051,16 +1051,10 @@ pub(super) struct ClientState {
         u32,
     )>,
     control_target: Option<super::super::write_timeline::ControlTimelineTarget>,
-    // One fixed-cut position proof, independent of the lease control slot.
-    // Its envelope still consumes the session's bounded request/byte credits.
-    position: Option<(u64, Instant)>,
-    position_result: Option<Response>,
-    position_target: Option<super::super::write_timeline::ControlTimelineTarget>,
-    /// Stable request-kind names of the slot occupants, so a spent deadline
-    /// error names the request that spent it. Set with each slot, cleared
+    /// Stable request-kind name of the slot occupant, so a spent deadline
+    /// error names the request that spent it. Set with the slot and cleared
     /// when the slot retires or the connection fails.
     control_request: Option<&'static str>,
-    position_request: Option<&'static str>,
     progressed: bool,
 }
 impl ClientState {
@@ -1098,11 +1092,6 @@ impl Client {
             prefix: None,
         };
         match request {
-            Request::CheckpointPosition { epoch, through, .. } => {
-                target.kind = "position";
-                target.epoch = *epoch;
-                target.through = Some(*through);
-            }
             Request::AdoptLiveExtent {
                 epoch,
                 token,
@@ -1131,27 +1120,11 @@ impl Client {
             _ => return,
         }
         timeline.control_event("submit", *owner, id, target, None);
-        if self
-            .reactor
-            .position
-            .is_some_and(|(position, _)| position == id)
-        {
-            self.reactor.position_target = Some(target);
-        } else {
-            self.reactor.control_target = Some(target);
-        }
+        self.reactor.control_target = Some(target);
     }
 
     fn trace_control_complete(&mut self, id: u64, success: bool) {
-        let target = if self
-            .reactor
-            .position
-            .is_some_and(|(position, _)| position == id)
-        {
-            self.reactor.position_target.take()
-        } else {
-            self.reactor.control_target.take()
-        };
+        let target = self.reactor.control_target.take();
         if let Some(target) = target
             && let Some((timeline, owner)) = self.reactor.control_timeline.as_ref()
         {
@@ -1177,34 +1150,22 @@ impl Client {
         if let Some((id, _)) = self.reactor.control {
             self.trace_control_complete(id, false);
         }
-        if let Some((id, _)) = self.reactor.position {
-            self.trace_control_complete(id, false);
-        }
         self.broken = true;
         self.stream.abort();
         self.reactor.control = None;
         self.reactor.control_result = None;
         self.reactor.control_profiled = false;
         self.reactor.control_request = None;
-        self.reactor.position = None;
-        self.reactor.position_result = None;
-        self.reactor.position_request = None;
     }
     pub(crate) fn has_pending_io(&self) -> bool {
-        !self.stream.output.is_empty()
-            || self.reactor.control.is_some()
-            || self.reactor.position.is_some()
+        !self.stream.output.is_empty() || self.reactor.control.is_some()
     }
     #[cfg(test)]
     pub(crate) fn checkpoint_control_pending(&self) -> bool {
         self.reactor.control.is_some()
     }
-    #[cfg(test)]
-    pub(crate) fn checkpoint_position_pending(&self) -> bool {
-        self.reactor.position.is_some()
-    }
-    /// Progress the session's control and position exchanges (the leased
-    /// writer's adoption and lease replies). A failure fails the connection.
+    /// Progress the session's control exchanges (the leased writer's adoption
+    /// and lease replies). A failure fails the connection.
     pub(crate) fn progress_session(&mut self) -> Result<(), TcpError> {
         if let Err(error) = self.progress_correlated() {
             self.fail_connection();
@@ -1246,13 +1207,6 @@ impl Client {
         {
             return Err(wait::correlated_deadline(self.reactor.control_request));
         }
-        if self
-            .reactor
-            .position
-            .is_some_and(|(_, deadline)| now >= deadline)
-        {
-            return Err(wait::correlated_deadline(self.reactor.position_request));
-        }
         let (progressed, _) = self.stream.progress(None)?;
         self.reactor.progressed = progressed;
         for _ in 0..SESSION_REQUESTS {
@@ -1279,17 +1233,6 @@ impl Client {
             }
             if self
                 .reactor
-                .position
-                .is_some_and(|(id, _)| id == envelope.id)
-            {
-                if self.reactor.position_result.is_some() {
-                    return Err(TcpError::new("duplicate position response"));
-                }
-                self.reactor.position_result = Some(envelope.body);
-                continue;
-            }
-            if self
-                .reactor
                 .control
                 .is_some_and(|(id, _)| id == envelope.id)
             {
@@ -1304,83 +1247,6 @@ impl Client {
         }
         self.reactor.progressed |= self.stream.progress_output()?;
         Ok(())
-    }
-    pub(super) fn exchange_position(&mut self, request: &Request) -> Result<Response, TcpError> {
-        if self.reactor.position.is_some() {
-            return Err(TcpError::new("position exchange already active"));
-        }
-        let deadline = Instant::now() + self.timeout;
-        let mut polling = ActivePoll::default();
-        let mut submitted = false;
-        loop {
-            if !submitted {
-                submitted = self.submit_position(request, deadline)?;
-            }
-            if let Err(error) = self.progress_correlated() {
-                self.fail_connection();
-                return Err(error);
-            }
-            if submitted && let Some(result) = self.take_position() {
-                return result;
-            }
-            polling.pause(
-                self.polling,
-                self.stream.is_fabric(),
-                self.reactor.progressed,
-            );
-        }
-    }
-
-    #[cfg(test)]
-    pub(crate) fn expire_position_for_test(&mut self) {
-        self.reactor.position.as_mut().unwrap().1 = Instant::now();
-    }
-
-    pub(super) fn submit_position(
-        &mut self,
-        request: &Request,
-        deadline: Instant,
-    ) -> Result<bool, TcpError> {
-        self.ensure_connection()?;
-        if self.reactor.position.is_some() {
-            return Ok(false);
-        }
-        let id = self
-            .reactor
-            .next_id
-            .checked_add(1)
-            .ok_or_else(|| TcpError::new("request ID space exhausted"))?;
-        let size = self.stream.queue_size(id, request, self.frame_limit)?;
-        if Instant::now() >= deadline {
-            return Err(TcpError::new(format!(
-                "position output admission deadline expired ({})",
-                request_kind_name(request)
-            )));
-        }
-        if !self.stream.can_queue(size) {
-            return Ok(false);
-        }
-        let id = self.reactor.allocate_id()?;
-        self.stream.queue(id, request, self.frame_limit)?;
-        self.reactor.position = Some((id, deadline));
-        self.reactor.position_request = Some(request_kind_name(request));
-        self.trace_control_submit(id, request);
-        Ok(true)
-    }
-
-    pub(super) fn take_position(&mut self) -> Option<Result<Response, TcpError>> {
-        let (id, _) = self.reactor.position?;
-        if self.stream.output_pending(id) {
-            return None;
-        }
-        let response = self.reactor.position_result.take()?;
-        self.trace_control_complete(id, !matches!(&response, Response::Error(_)));
-        self.reactor.position = None;
-        self.reactor.position_request = None;
-        Some(match response {
-            Response::Error(error) => Err(error.into()),
-            response => Ok(response),
-        })
     }
 
     /// Nonblocking control slot of the live route (and of reactor tests).
@@ -1678,30 +1544,18 @@ fn revalidate_client_peer(
 
 /// Hand the adoption lane to the dispatch loop.
 ///
-/// The checkpoint-before-adoption order is enforced by the **coordinator**, not
-/// here: `close_leased_extent_for_control` settles the leased route with the
-/// synchronous `adopt_leased_sync` flush before it sends the checkpoint, seal or
-/// fence operation, and `exchange_position` uses its own position slot, so a
-/// pending position exchange never queues behind an adoption request. The owner
-/// cannot rely on that order for requests that arrive from different sessions,
-/// so this lane keeps an adoption request from holding a dispatch slot ahead of
-/// a control request that has already arrived.
+/// `close_leased_extent_for_control` settles the leased route with the
+/// synchronous `adopt_leased_sync` flush before it sends a seal or fence
+/// operation. The owner cannot rely on that order for requests that arrive
+/// from different sessions, so this lane keeps an adoption request from holding
+/// a dispatch slot ahead of a control request that has already arrived.
 ///
-/// Adoption and checkpoint remain independent at the owner: a position proof
-/// syncs WAL bytes the target already wrote and names a cut bounded by the
-/// allocation frontier (or, with an open lease, by completed owner writes); it
-/// never reads the adopted frontier. Adoption publishes receipts only for
-/// validated bytes below `appended_end`; it never syncs. Recovery replays from
-/// the checkpoint position and re-adopts any suffix adoption had not reached, so
-/// neither order can lose or invent a frame. The only shared wait is the state
-/// lock: a proof captures its snapshot under it, so it waits at most one
-/// bounded publish (32 frames / 8 MiB), never a validation or a file read.
-///
-/// Controls present in this sweep dispatch first: with no control waiting,
-/// every queued adoption is offered; while a control waits, exactly one
-/// adoption is offered after the controls, so a continuous control stream
-/// cannot starve it. A full lane already stopped the read loop, so this never
-/// drops a decoded request.
+/// Adoption publishes receipts only for validated bytes below `appended_end`;
+/// it never syncs. Controls present in this sweep dispatch first: with no
+/// control waiting, every queued adoption is offered; while a control waits,
+/// exactly one adoption is offered after the controls, so a continuous control
+/// stream cannot starve it. A full lane already stopped the read loop, so this
+/// never drops a decoded request.
 fn merge_adoption_lane(
     controls: &mut VecDeque<(u64, Request)>,
     adoptions: &mut VecDeque<(u64, Request)>,
@@ -2043,8 +1897,7 @@ pub(super) fn serve_session(
                 retained_bytes += charge;
                 let trace_control = matches!(
                     &envelope.body,
-                    Request::CheckpointPosition { .. }
-                        | Request::AdoptLiveExtent { .. }
+                    Request::AdoptLiveExtent { .. }
                         | Request::PreleaseLiveExtent { .. }
                         | Request::LeaseLiveExtent { .. }
                 );

@@ -138,40 +138,6 @@ fn correlated_lifecycle_control_expires_at_its_separate_deadline_under_stall() {
 }
 
 #[test]
-fn correlated_position_proof_keeps_data_deadline_under_stall() {
-    let server = Running::new(Transport::TcpTrusted, WalMemberReadPolicy::Positional);
-    let mut client = server.client();
-    client.timeout = Duration::from_secs(5);
-    client.fence_to(1).unwrap();
-    let inventory = server.node.inventory.lock();
-    let deadline = Instant::now() + client.timeout;
-    assert!(deadline <= Instant::now() + Duration::from_secs(5));
-    assert!(
-        client
-            .submit_position(
-                &Request::CheckpointPosition {
-                    authority_epoch: 1,
-                    epoch: 1,
-                    through: 0,
-                },
-                deadline,
-            )
-            .unwrap()
-    );
-    client
-        .progress_correlated_at(deadline - Duration::from_nanos(1))
-        .unwrap();
-    let result = client.progress_correlated_at(deadline + Duration::from_nanos(1));
-    drop(inventory);
-    assert!(
-        result
-            .unwrap_err()
-            .to_string()
-            .contains("remote operation deadline expired")
-    );
-}
-
-#[test]
 fn owner_session_deadlines_extend_fence() {
     let io_timeout = Duration::from_millis(300);
     let server = Running::with_limits(
@@ -752,25 +718,3 @@ fn correlated_deadline_error_names_the_fence_request() {
     );
 }
 
-/// The position slot names its request in a spent deadline too.
-#[test]
-fn position_deadline_error_names_the_checkpoint_request() {
-    let server = Running::new(Transport::TcpTrusted, WalMemberReadPolicy::Positional);
-    let mut client = server.client();
-    client.timeout = Duration::from_secs(5);
-    let request = Request::CheckpointPosition {
-        authority_epoch: 1,
-        epoch: 1,
-        through: 0,
-    };
-    let deadline = Instant::now() + Duration::from_secs(5);
-    assert!(client.submit_position(&request, deadline).unwrap());
-    let inventory = server.node.inventory.lock();
-    let result = client.progress_correlated_at(deadline + Duration::from_nanos(1));
-    drop(inventory);
-    let error = result.unwrap_err().to_string();
-    assert!(
-        error.contains("remote operation deadline expired (checkpoint_position)"),
-        "the deadline error names the request: {error}"
-    );
-}
