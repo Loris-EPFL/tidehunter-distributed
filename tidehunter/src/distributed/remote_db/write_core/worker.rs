@@ -174,8 +174,7 @@ impl ClientWorker {
                                     Some(&write_timeline),
                                 )
                             }
-                            WorkerItem::Control(Command::Stats(_))
-                            | WorkerItem::Control(Command::ArmProfile(..))
+                            WorkerItem::Control(Command::ArmProfile(..))
                             | WorkerItem::Control(Command::OwnerTimelineArm(..))
                             | WorkerItem::Control(Command::FinishProfile(_)) => {
                                 client.wait_leased_control(released, Some(&write_timeline))
@@ -939,9 +938,6 @@ impl ClientWorker {
                                     let first = batches[0].version();
                                     let _ = reply.send(Err(LocalDbError::unknown(first, &message)));
                                 }
-                                WorkerItem::Control(Command::Stats(reply)) => {
-                                    let _ = reply.send(Err(LocalDbError::new(&message)));
-                                }
                                 WorkerItem::Control(Command::ArmProfile(_, reply))
                                 | WorkerItem::Control(Command::OwnerTimelineArm(_, reply))
                                 | WorkerItem::Control(Command::Seal(_, reply))
@@ -994,8 +990,7 @@ impl ClientWorker {
                     }
 
                     match queued.front() {
-                        Some(WorkerItem::Control(Command::Stats(_)))
-                        | Some(WorkerItem::Control(Command::OwnerTimelineArm(_, _)))
+                        Some(WorkerItem::Control(Command::OwnerTimelineArm(_, _)))
                         | Some(WorkerItem::Control(Command::Seal(_, _)))
                         | Some(WorkerItem::Control(Command::ArmProfile(_, _)))
                         | Some(WorkerItem::Control(Command::FinishProfile(_)))
@@ -1025,10 +1020,6 @@ impl ClientWorker {
                                     );
                                     allocations.drain_to(target);
                                     let _ = ack.send(Ok(()));
-                                }
-                                Command::Stats(reply) => {
-                                    let _ =
-                                        reply.send(client.stats().map_err(LocalDbError::component));
                                 }
                                 Command::OwnerTimelineArm(limit, reply) => {
                                     let result = client

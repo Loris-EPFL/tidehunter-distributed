@@ -3521,12 +3521,18 @@ impl RemoteDatabase {
     fn owner_storage_stats(
         &self,
     ) -> impl Iterator<Item = Result<(u32, PartitionStats), LocalDbError>> + '_ {
+        // Sessions of their own: a counter read never waits for the frames and
+        // adoptions in flight on the write workers.
+        let mut sessions = owner_sessions::OwnerSessions::new(&self.core);
         self.core
             .config
             .endpoints
             .iter()
-            .zip(&self.core.clients)
-            .map(|(endpoint, client)| Ok((endpoint.partition, receive(client.stats()?)?)))
+            .enumerate()
+            .map(move |(node, endpoint)| {
+                let stats = sessions.get(node)?.stats();
+                Ok((endpoint.partition, stats.map_err(LocalDbError::component)?))
+            })
     }
     pub fn shutdown(&self) -> Result<(), LocalDbError> {
         // Renewals run through the Seal; see `close_engine`.
@@ -3736,7 +3742,6 @@ impl StreamControls {
 
 enum Command {
     QueueReady,
-    Stats(Reply<PartitionStats>),
     Seal(u64, Reply<()>),
     ArmProfile(usize, Reply<()>),
     OwnerTimelineArm(usize, Reply<()>),
@@ -4096,11 +4101,6 @@ impl ClientWorker {
             }
         }
         Ok(receiver)
-    }
-    fn stats(&self) -> Result<Pending<PartitionStats>, LocalDbError> {
-        let (tx, rx) = mpsc::sync_channel(1);
-        self.send(Command::Stats(tx))?;
-        Ok(rx)
     }
     fn arm_profile(&self, limit: usize) -> Result<(), LocalDbError> {
         let (tx, rx) = mpsc::sync_channel(1);
