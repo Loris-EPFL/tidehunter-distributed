@@ -1601,9 +1601,7 @@ impl PartitionLog {
                     gap = true;
                     break;
                 }
-                return Err(StorageError::Invalid(
-                    "duplicate version in replay suffix",
-                ));
+                return Err(StorageError::Invalid("duplicate version in replay suffix"));
             }
             if let Some(batch) = decoded.group.batches().last() {
                 last_tail = Some(LiveFrontierTail {

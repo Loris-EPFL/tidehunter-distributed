@@ -9,8 +9,10 @@
 
 use super::pipeline_tests::Fixture;
 use super::*;
-use crate::key_shape::KeyType;
+use crate::distributed::tcp::HeldWrite;
 use crate::distributed::test_bounds::PROGRESS_CAP;
+use crate::key_shape::KeyType;
+use std::time::Instant;
 
 fn put(value: u8) -> Mutation {
     Mutation::Put {
@@ -540,44 +542,78 @@ fn cancelled_control_reply_drains_before_worker_shutdown() {
     reopened.shutdown().unwrap();
 }
 
-/// The coordinator forgot an operation id that its owner still holds: the
-/// late retry is a new batch, live and after every process restarts.
+/// The coordinator forgot an operation id that its first owner still holds:
+/// the late retry is a new batch, on that owner and on the second one, live
+/// and after every process restarts.
 #[test]
 fn a_retry_after_the_receipt_window_writes_again() {
-    let mut fixture = Fixture::new_with_root(
-        tempdir::TempDir::new("late-retry").unwrap(),
-        2,
-        128,
-        KeyShape::new_single(4, 1, KeyType::uniform(1)),
-        2,
-        |_| {},
-        |_| {},
-    );
-    let db = fixture.open();
-    let original = fixture.operation(0, 1);
-    let first = db.write_batch(original, vec![put_key(1, 1)]).unwrap();
-    // The other owner takes the whole receipt window, so only the first
-    // owner still knows the operation.
-    for number in 0..WAL_REPLAY_WINDOW_BATCHES as u64 {
-        db.write_batch(fixture.operation(1, 2 + number), vec![put_key(2, 2)])
-            .unwrap();
+    for (retry_owner, other_owner) in [(0, false), (1, true)] {
+        let mut fixture = Fixture::new_with_root(
+            tempdir::TempDir::new("late-retry").unwrap(),
+            2,
+            128,
+            KeyShape::new_single(4, 1, KeyType::uniform(1)),
+            2,
+            |config| config.pin_hash_owner = !other_owner,
+            |_| {},
+        );
+        let db = fixture.open();
+        let original = fixture.operation(0, 1);
+        let first = db.write_batch(original, vec![put_key(1, 1)]).unwrap();
+        // The second owner takes the whole receipt window, so only the first
+        // owner still knows the operation.
+        for number in 0..WAL_REPLAY_WINDOW_BATCHES as u64 {
+            db.write_batch(fixture.operation(1, 2 + number), vec![put_key(2, 2)])
+                .unwrap();
+        }
+        db.core.wait_settled().unwrap();
+        let retried = if other_owner {
+            // An unfinished batch on the first owner sends the retry to the
+            // second.
+            let hold = db.core.clients[0]
+                .client
+                .lock()
+                .leased_test_hold(HeldWrite::Frame(0));
+            let busy = fixture.operation(0, 10_000);
+            std::thread::scope(|scope| {
+                let slow = scope.spawn(|| db.write_batch(busy, vec![put_key(3, 3)]));
+                let deadline = Instant::now() + PROGRESS_CAP;
+                while db.core.clients[0].client.lock().leased_flights_in_flight() == 0 {
+                    assert!(Instant::now() < deadline, "no held frame in flight");
+                    std::thread::yield_now();
+                }
+                let retried = db.write_batch(original, vec![put_key(1, 3)]);
+                db.core.clients[0].client.lock().leased_test_release(hold);
+                slow.join().unwrap().unwrap();
+                retried.unwrap()
+            })
+        } else {
+            db.write_batch(original, vec![put_key(1, 3)]).unwrap()
+        };
+        assert!(
+            retried.sequence > first.sequence,
+            "the late retry answered {retried:?}, the first write was {first:?}"
+        );
+        let landed = db
+            .core
+            .durable_receipt(retried.sequence)
+            .expect("the retry has a receipt")
+            .appended()
+            .address()
+            .partition;
+        assert_eq!(landed, retry_owner, "other_owner={other_owner}");
+        db.core
+            .flush_durable()
+            .expect("the owner adopts the retried operation");
+        super::tests::fail_stop_without_checkpoint(db);
+        fixture.stop_owners();
+        fixture.restart_owners().unwrap();
+        let mut db = fixture.open();
+        assert_eq!(
+            db.get(KeySpace(0), &1u32.to_be_bytes()).unwrap().as_deref(),
+            Some(&[3u8; 32][..]),
+            "recovery keeps the newer write, other_owner={other_owner}"
+        );
+        db.shutdown().unwrap();
     }
-    let retried = db.write_batch(original, vec![put_key(1, 3)]).unwrap();
-    assert!(
-        retried.sequence > first.sequence,
-        "the late retry answered {retried:?}, the first write was {first:?}"
-    );
-    db.core
-        .flush_durable()
-        .expect("the owner adopts the retried operation");
-    super::tests::fail_stop_without_checkpoint(db);
-    fixture.stop_owners();
-    fixture.restart_owners().unwrap();
-    let mut db = fixture.open();
-    assert_eq!(
-        db.get(KeySpace(0), &1u32.to_be_bytes()).unwrap().as_deref(),
-        Some(&[3u8; 32][..]),
-        "recovery keeps the newer write of the retried operation"
-    );
-    db.shutdown().unwrap();
 }

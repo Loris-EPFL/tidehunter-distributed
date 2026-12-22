@@ -553,9 +553,9 @@ Accepted weakenings against the Exact index (owner decision, 2026-11-20):
 
 - The member CRC-32 replaces the reference digests as the value integrity check.
 - Iterators are live; there is no retained view of an older cut for a scan.
-- A retry of a batch that left the retry window applies again. If the owner that
-  takes it still holds the id in its own last 4096 batches, adoption refuses the
-  frame and the database fail-stops.
+- A retry of a batch that left the retry window applies again, as a new batch
+  under a new version, also on an owner that still holds the first one. An owner
+  keeps both receipts; a lookup by operation id names the newer.
 - After a restart, the retry window is empty until new batches fill it.
 
 ## 11. Test surfaces
