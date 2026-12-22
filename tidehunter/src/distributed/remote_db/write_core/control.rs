@@ -228,6 +228,14 @@ impl WriteCore {
             .map_or_else(super::super::DurableCutStats::default, |cut| cut.stats())
     }
 
+    /// Test hook: how many nudge requests `wait_through` issued to `owner`.
+    #[cfg(test)]
+    pub(in crate::distributed::remote_db) fn durable_cut_owner_nudges(&self, owner: usize) -> u64 {
+        self.durable_cut
+            .get()
+            .map_or(0, |cut| cut.owner_nudges(owner))
+    }
+
     pub(in crate::distributed::remote_db) fn database_stats(&self) -> LocalDbStats {
         let mut stats = self.stats.database();
         // Relaxed counters carry diagnostic time only, not publication authority.

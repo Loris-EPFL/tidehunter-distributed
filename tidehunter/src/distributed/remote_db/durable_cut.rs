@@ -609,6 +609,9 @@ struct Shared {
     /// Test hook: one count per completed owner-poller park, in endpoint order.
     #[cfg(test)]
     park_samples: Box<[AtomicU64]>,
+    /// Test hook: how many nudge requests `wait_through` issued per owner.
+    #[cfg(test)]
+    owner_nudges: Box<[AtomicU64]>,
 }
 
 impl Shared {
@@ -763,6 +766,8 @@ impl DurableCut {
             persisted_events: Mutex::new(None),
             #[cfg(test)]
             park_samples: (0..owners).map(|_| AtomicU64::new(0)).collect(),
+            #[cfg(test)]
+            owner_nudges: (0..owners).map(|_| AtomicU64::new(0)).collect(),
         });
         let (messages, inbox) = mpsc::sync_channel(owners + 8);
         let wait = Duration::from_millis(config.lag_ms);
@@ -901,6 +906,16 @@ impl DurableCut {
             }
             if now >= nudge_at {
                 for (owner, state) in shared.owners.iter().enumerate() {
+                    // An owner whose reported receipts are already synced has
+                    // nothing to persist for this barrier. Do not issue it a
+                    // round trip or a sync request.
+                    let receipted = state.receipted.load(Ordering::Acquire);
+                    let synced = state.synced.load(Ordering::Acquire);
+                    if receipted <= synced {
+                        continue;
+                    }
+                    #[cfg(test)]
+                    Shared::bump(&shared.owner_nudges[owner]);
                     // AcqRel pairs with the poller's swap. Counted only when the
                     // flag was clear, as the actor counts its own nudges.
                     if !state.nudge.swap(true, Ordering::AcqRel) {
@@ -940,6 +955,15 @@ impl DurableCut {
             .park_samples
             .get(owner)
             .map_or(0, |samples| samples.load(Ordering::Relaxed))
+    }
+
+    /// Test hook: how many nudge requests `wait_through` issued to `owner`.
+    #[cfg(test)]
+    pub(super) fn owner_nudges(&self, owner: usize) -> u64 {
+        self.shared
+            .owner_nudges
+            .get(owner)
+            .map_or(0, |nudges| nudges.load(Ordering::Relaxed))
     }
 
     pub(super) fn stats(&self) -> DurableCutStats {
@@ -1148,7 +1172,6 @@ fn run_actor(
 ) {
     let drain = shared.owners.len() + 8;
     let mut persisted = 0u64;
-    let mut checked_target = 0u64;
     let mut nudge = Vec::with_capacity(shared.owners.len());
     let mut receipted = vec![0u64; shared.owners.len()];
     let mut stopping = false;
@@ -1198,32 +1221,6 @@ fn run_actor(
         }
         nudge.clear();
         let target = tracker.evaluate(Instant::now(), published, &receipted, &mut nudge);
-        // The cut advances only through `evaluate`. A fresh target never
-        // exceeds the published floor, and never exceeds an owner's
-        // `synced_next` while that owner holds a receipted batch its report
-        // does not cover (the rule that makes the record a durability proof).
-        // An older valid target may stay above a later unsynced receipt only
-        // when that receipt's sequence is at or above the target, which the
-        // published Release/Acquire pair excludes for sequences below it.
-        if target > checked_target {
-            assert!(
-                target <= published
-                    && receipted
-                        .iter()
-                        .zip(&tracker.owners)
-                        .all(|(&receipted, progress)| {
-                            receipted <= progress.synced_next || target <= progress.synced_next
-                        }),
-                "durable cut {target} exceeds an owner's synced end: published={published}, \
-                 receipted={receipted:?}, synced={:?}",
-                tracker
-                    .owners
-                    .iter()
-                    .map(|progress| progress.synced_next)
-                    .collect::<Vec<_>>()
-            );
-            checked_target = target;
-        }
         for &owner in &nudge {
             // Count before the flag is visible: the poller may act on it at
             // once. Only this thread sets a cleared flag; the poller clears

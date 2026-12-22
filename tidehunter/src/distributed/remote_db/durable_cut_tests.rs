@@ -634,9 +634,12 @@ fn flush_waits_for_owner_sync_before_returning() {
             let _ = done.send(Event::Done);
             result
         });
-        let first = progress
-            .recv_timeout(PROGRESS_CAP)
-            .expect("flush or owner sync progress");
+        let first = progress.recv_timeout(PROGRESS_CAP).unwrap_or_else(|error| {
+            panic!(
+                "flush or owner sync progress: {error}; stats {:?}",
+                db.core.durable_cut_stats()
+            )
+        });
         assert!(
             matches!(first, Event::Entered),
             "flush returned without requesting the owner sync: {first:?}"
@@ -668,6 +671,68 @@ fn flush_waits_for_owner_sync_before_returning() {
         db.durable_cut_stats().persisted_next > version.sequence,
         "the persisted cut covers the flushed batch: {:?}",
         db.durable_cut_stats()
+    );
+    db.shutdown().unwrap();
+}
+
+/// Several owners, one lagging: the flush waits for the lagging owner's sync
+/// and does not issue a nudge to an owner whose receipts are already synced.
+#[test]
+fn flush_nudges_only_the_lagging_owner() {
+    let fixture = wide_fixture(2, quiet());
+    let db = fixture.open();
+    let epoch = db.epoch();
+    db.write_batch(fixture.operation(0, 1), vec![put(10, 1)])
+        .unwrap();
+    db.write_batch(fixture.operation(1, 1), vec![put(11, 1)])
+        .unwrap();
+    db.core.flush_durable().expect("warm up both owners");
+    let before = [
+        db.core.durable_cut_owner_nudges(0),
+        db.core.durable_cut_owner_nudges(1),
+    ];
+    let version = db
+        .write_batch(fixture.operation(0, 2), vec![put(12, 2)])
+        .unwrap();
+    let log = fixture.nodes[0].log_for_test(epoch);
+    let acknowledged_end = {
+        let address = db
+            .core
+            .durable_receipt(version.sequence)
+            .expect("the acknowledged batch has a receipt")
+            .appended()
+            .address();
+        address.offset + u64::from(address.len)
+    };
+    assert!(
+        log.durable_progress().synced_end < acknowledged_end,
+        "premise: the second owner-0 batch is acknowledged and unsynced"
+    );
+    let (entered, resume) = log.pause_persist_covering(acknowledged_end);
+    let result = std::thread::scope(|scope| {
+        let core = &db.core;
+        let flusher = scope.spawn(move || core.flush_durable());
+        entered.recv_timeout(PROGRESS_CAP).unwrap_or_else(|error| {
+            panic!(
+                "flush did not nudge the lagging owner into its pause: {error}; stats {:?}",
+                db.core.durable_cut_stats()
+            )
+        });
+        resume.send(()).expect("release the owner persist");
+        flusher.join().expect("flush thread")
+    });
+    result.expect("flush returns after the lagging owner syncs");
+    let after = [
+        db.core.durable_cut_owner_nudges(0),
+        db.core.durable_cut_owner_nudges(1),
+    ];
+    assert!(
+        after[0] > before[0],
+        "the lagging owner was nudged: before={before:?}, after={after:?}"
+    );
+    assert_eq!(
+        after[1], before[1],
+        "the already-synced owner was nudged again: before={before:?}, after={after:?}"
     );
     db.shutdown().unwrap();
 }
@@ -712,9 +777,12 @@ fn flush_times_out_with_a_wedged_owner() {
     let error = std::thread::scope(|scope| {
         let core = &db.core;
         let flusher = scope.spawn(move || core.flush_durable());
-        entered
-            .recv_timeout(PROGRESS_CAP)
-            .expect("flush nudged the owner sync into its pause");
+        entered.recv_timeout(PROGRESS_CAP).unwrap_or_else(|error| {
+            panic!(
+                "flush nudged the owner sync into its pause: {error}; stats {:?}",
+                db.core.durable_cut_stats()
+            )
+        });
         let result = flusher.join().expect("flush thread");
         resume.send(()).expect("release the owner persist");
         result
@@ -809,9 +877,12 @@ fn stored_snapshot_never_names_owner_bytes_unsynced_at_flush() {
             let _ = done.send(Event::Done);
             result
         });
-        let first = progress
-            .recv_timeout(PROGRESS_CAP)
-            .expect("flush or owner sync progress");
+        let first = progress.recv_timeout(PROGRESS_CAP).unwrap_or_else(|error| {
+            panic!(
+                "flush or owner sync progress: {error}; stats {:?}",
+                db.core.durable_cut_stats()
+            )
+        });
         match first {
             Event::Entered => {
                 assert!(
@@ -840,7 +911,12 @@ fn stored_snapshot_never_names_owner_bytes_unsynced_at_flush() {
         entered_thread.join().expect("owner sync forwarder");
         result
     });
-    result.expect("flush returns");
+    result.unwrap_or_else(|error| {
+        panic!(
+            "flush returns: {error}; stats {:?}",
+            db.core.durable_cut_stats()
+        )
+    });
     let stored = db.core.flush_index().expect("store the control region");
     assert!(
         stored.stored,
