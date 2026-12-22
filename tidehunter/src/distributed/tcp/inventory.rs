@@ -411,7 +411,7 @@ impl ReaderAuthority {
             return Err(TcpError::new("node requires restart and sealed recovery"));
         }
         if self.active_epoch != Some(epoch) {
-            return Err(TcpError::new("stale or sealed request authority"));
+            return Err(TcpError::new(super::STALE_AUTHORITY));
         }
         let mut resolved = Vec::with_capacity(members.len());
         for address in members {
@@ -1266,7 +1266,7 @@ impl NodeInventory {
             .last()
             .is_some_and(|e| e.epoch == epoch && e.state == EpochState::Active)
         {
-            return Err(TcpError::new("stale or sealed request authority"));
+            return Err(TcpError::new(super::STALE_AUTHORITY));
         }
         self.logs
             .get(&epoch)

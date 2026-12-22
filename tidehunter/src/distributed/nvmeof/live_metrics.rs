@@ -456,9 +456,7 @@ counter_fields!(
     lane_inflight_op_max,
     // Deepest per-slot dependent mailbox observed at a gate registration
     // (parallel publication), peak.
-    max_parallel_dependents,
-    // Most batches inside `insert_published` at once (Relaxed gauge peak).
-    max_native_commits_in_flight;
+    max_parallel_dependents;
     hist:
     // Shape of released leased frames, one increment per frame (no allocation,
     // fixed buckets). Bucket boundaries are documented on the mapping
@@ -1123,13 +1121,6 @@ impl LiveNvmeCounters {
         self.control_adoption_waits.fetch_add(1, Ordering::Relaxed);
         self.control_adoption_wait_ns
             .fetch_add(waited_ns, Ordering::Relaxed);
-    }
-
-    /// One batch entered the index-apply window with `count` batches in it.
-    pub(crate) fn record_native_commits_in_flight(&self, count: u64) {
-        // Relaxed: gauge peak, not an event sum or a visibility barrier.
-        self.max_native_commits_in_flight
-            .fetch_max(count, Ordering::Relaxed);
     }
 }
 
