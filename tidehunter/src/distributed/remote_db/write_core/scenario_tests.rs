@@ -1941,11 +1941,10 @@ fn claim_panic_fail_stops_without_deadlock() {
 
 #[test]
 fn stop_bound_counts_handoff_until_the_caller_consumes_it() {
-    let fixture = Fixture::new_with_config(128, shape(), 2, |config| {
-        config.timeout = Duration::from_millis(200);
-    });
+    let fixture = Fixture::new();
     let db = fixture.open();
     let core = Arc::clone(&db.core);
+    core.test_hooks.lock().stop_timeout = Some(Duration::from_millis(200));
     let expected = version(&core, 0);
     let (hook, entered, resume) = gate();
     core.test_hooks.lock().before_handoff_claim = Some(hook);
@@ -1973,11 +1972,10 @@ fn stop_bound_counts_handoff_until_the_caller_consumes_it() {
 
 #[test]
 fn stop_bound_counts_caller_through_claim_and_apply() {
-    let fixture = Fixture::new_with_config(128, shape(), 2, |config| {
-        config.timeout = Duration::from_millis(200);
-    });
+    let fixture = Fixture::new();
     let db = fixture.open();
     let core = Arc::clone(&db.core);
+    core.test_hooks.lock().stop_timeout = Some(Duration::from_millis(200));
     let expected = version(&core, 0);
     let (hook, entered, resume) = gate();
     core.test_hooks.lock().pause_after_claim = Some(hook);
@@ -2281,6 +2279,179 @@ fn a_window_above_one_owners_share_is_admitted_in_segments() {
     db.shutdown().unwrap();
 }
 
+/// Holds owner 0's next completion and starts one write on it.
+fn hold_a_write(
+    core: &Arc<WriteCore>,
+    fixture: &Fixture,
+) -> mpsc::Receiver<Result<BatchVersion, LocalDbError>> {
+    core.clients[0]
+        .client
+        .lock()
+        .leased_test_hold_next_completion();
+    let held = spawn_write(core, fixture.operation(0, 1), vec![put(1000, 1)]);
+    wait_for("the held owner frame is in flight", || {
+        core.clients[0].client.lock().leased_flights_in_flight() == 1
+    });
+    held
+}
+
+fn release_held(core: &WriteCore) {
+    core.clients[0].client.lock().leased_test_release_held();
+}
+
+/// Retries of a stalled write count against its owner's share, so they leave
+/// the request budget to the other owners.
+#[test]
+fn retries_of_a_stalled_write_do_not_block_the_other_owners() {
+    let fixture = hold_owner_fixture();
+    let mut db = fixture.open();
+    let core = Arc::clone(&db.core);
+    let held = hold_a_write(&core, &fixture);
+    let bounds = core.admission.bounds();
+    let retries: Vec<_> = (0..bounds.unfinished + 8)
+        .map(|_| spawn_write(&core, fixture.operation(0, 1), vec![put(1000, 1)]))
+        .collect();
+    wait_for("the retries fill the share and queue behind it", || {
+        core.admission.queued_waiters() == retries.len() - (bounds.share - 1)
+    });
+    core.write(fixture.operation(1, 2), vec![put(2, 2)], None)
+        .unwrap();
+    release_held(&core);
+    let written = held.recv_timeout(WAIT).unwrap().unwrap();
+    for retry in retries {
+        assert_eq!(retry.recv_timeout(WAIT).unwrap().unwrap(), written);
+    }
+    core.wait_settled().unwrap();
+    assert_eq!(value(&mut db, 2), Some(vec![2; 32]));
+    assert_eq!(core.admission.charges(), AdmissionCharges::default());
+    drop(core);
+    db.shutdown().unwrap();
+}
+
+/// Callers parked on a full owner share are woken as its versions reach their
+/// terminal state.
+#[test]
+fn callers_parked_on_a_full_owner_wake_at_terminal_releases() {
+    let fixture = hold_owner_fixture();
+    let mut db = fixture.open();
+    let core = Arc::clone(&db.core);
+    let held = hold_a_write(&core, &fixture);
+    let share = core.admission.bounds().share;
+    let writers: Vec<_> = (0..share + 7)
+        .map(|index| {
+            let operation = fixture.operation(0, 10 + index as u64);
+            spawn_write(&core, operation, vec![put(index as u32, 1)])
+        })
+        .collect();
+    wait_for("the writes above the share are parked", || {
+        core.admission.queued_waiters() == writers.len() - (share - 1)
+    });
+    release_held(&core);
+    held.recv_timeout(WAIT).unwrap().unwrap();
+    for writer in writers {
+        writer.recv_timeout(WAIT).unwrap().unwrap();
+    }
+    core.wait_settled().unwrap();
+    assert_eq!(value(&mut db, share as u32 + 6), Some(vec![1; 32]));
+    assert_eq!(core.admission.charges(), AdmissionCharges::default());
+    drop(core);
+    db.shutdown().unwrap();
+}
+
+/// With one version held, the ring takes `R - 1` versions above it; the next
+/// write parks, and resumes when the held version resolves.
+#[test]
+fn a_full_ring_parks_the_next_write_until_the_held_version_resolves() {
+    let fixture = hold_owner_fixture();
+    let db = fixture.open();
+    let core = Arc::clone(&db.core);
+    let held = hold_a_write(&core, &fixture);
+    let ring = core.admission.bounds().ring as u32;
+    for index in 0..ring - 1 {
+        core.write(
+            fixture.operation(1 + index % 4, 100 + u64::from(index)),
+            vec![put(index, 1)],
+            None,
+        )
+        .unwrap();
+    }
+    let blocked = spawn_write(&core, fixture.operation(1, 1_000_000), vec![put(ring, 1)]);
+    wait_for("the next write parks on the full ring", || {
+        core.admission.queued_waiters() == 1
+    });
+    core.ensure_healthy().unwrap();
+    release_held(&core);
+    held.recv_timeout(WAIT).unwrap().unwrap();
+    blocked.recv_timeout(WAIT).unwrap().unwrap();
+    core.wait_settled().unwrap();
+    assert_eq!(core.admission.charges(), AdmissionCharges::default());
+    drop(core);
+    db.shutdown().unwrap();
+}
+
+/// One owner takes all of `max_pending_batches`: there is no other owner to
+/// keep room for.
+#[test]
+fn one_owner_admits_every_pending_batch() {
+    let fixture = Fixture::new_with_root(
+        tempdir::TempDir::new("one-owner-share").unwrap(),
+        1,
+        128,
+        shape(),
+        2,
+        |config| {
+            config.max_pending_batches = 128;
+            config.live_nvme.leased_write_window = Some(1);
+            config.frame_packing = Some(crate::distributed::remote_db::FramePacking::Off);
+        },
+        |_| {},
+    );
+    let db = fixture.open();
+    let core = Arc::clone(&db.core);
+    core.clients[0]
+        .client
+        .lock()
+        .leased_test_hold_next_completion();
+    let writers: Vec<_> = (0..128u32)
+        .map(|key| {
+            spawn_write(
+                &core,
+                fixture.operation(0, u64::from(key)),
+                vec![put(key, 1)],
+            )
+        })
+        .collect();
+    wait_for("every write is allocated", || core.next_sequence() == 128);
+    release_held(&core);
+    for writer in writers {
+        writer.recv_timeout(WAIT).unwrap().unwrap();
+    }
+    core.wait_settled().unwrap();
+    assert_eq!(core.admission.charges(), AdmissionCharges::default());
+    drop(core);
+    db.shutdown().unwrap();
+}
+
+/// A panic between a version's allocation and its slot metadata fail-stops;
+/// close still returns.
+#[test]
+fn a_panic_inside_allocation_does_not_hang_close() {
+    let fixture = Fixture::new();
+    let db = fixture.open();
+    let core = Arc::clone(&db.core);
+    core.test_hooks.lock().panic_in_allocation = true;
+    assert!(
+        core.write(fixture.operation(0, 1), vec![put(1, 1)], None)
+            .is_err()
+    );
+    assert!(core.ensure_healthy().is_err());
+    let started = Instant::now();
+    assert!(db.shutdown().is_err());
+    assert!(started.elapsed() < WAIT, "{:?}", started.elapsed());
+    drop(core);
+    drop(db);
+}
+
 #[test]
 fn submit_dependent_without_waiting_caller_goes_to_tracker() {
     let fixture = Fixture::new();
@@ -2536,53 +2707,6 @@ fn only_a_worker_apply_counts_as_an_inline_install() {
 }
 
 #[test]
-fn dispatch_requests_do_not_redefer_the_barrier_suffix() {
-    let fixture = Fixture::new_with_config(128, shape(), 2, |config| {
-        config.max_pending_batches = 4;
-        config.fixed_window = true;
-    });
-    let mut db = fixture.open();
-    let core = Arc::clone(&db.core);
-    let (entered, resume) = core.table.pause_after_member(0);
-    let lower = spawn_write(&core, fixture.operation(0, 1), vec![put(1, 1), put(11, 1)]);
-    entered.recv_timeout(WAIT).unwrap();
-    let dropping = spawn(&core, |core| {
-        core.write_drop_cells(
-            [0xd0; 16],
-            Mutation::DropCells {
-                keyspace: KeySpace(0),
-                first_cell: CellId::Integer(0),
-                last_cell: CellId::Integer(0),
-            },
-        )
-    });
-    wait_for("the drop is durable behind the lower write", || {
-        core.sequencer.resolution(1) == Some(Resolution::Durable)
-    });
-    core.submit(fixture.operation(1, 3), vec![put(2, 2)])
-        .unwrap();
-    wait_for("the higher write is durable above the barrier", || {
-        core.sequencer.resolution(2) == Some(Resolution::Durable)
-    });
-    // More requests than the barrier holds deferred entries. The second query
-    // answers only after the pass that the first one followed.
-    for _ in 0..8 {
-        core.publisher.request_dispatch();
-        core.published_next();
-        core.published_next();
-    }
-    assert!(core.ensure_healthy().is_ok());
-    resume.send(()).unwrap();
-    lower.recv_timeout(WAIT).unwrap().unwrap();
-    dropping.recv_timeout(WAIT).unwrap().unwrap();
-    core.wait_settled().unwrap();
-    assert_eq!(value(&mut db, 1), None, "the drop cleared the lower put");
-    assert_eq!(value(&mut db, 2), Some(vec![2; 32]));
-    drop(core);
-    db.shutdown().unwrap();
-}
-
-#[test]
 fn a_worker_claim_panic_fail_stops_without_deadlock() {
     let fixture = Fixture::new();
     let db = fixture.open();
@@ -2733,11 +2857,10 @@ fn write_relocated_caller_applies_and_returns_address() {
 
 #[test]
 fn stop_bound_fails_database_and_wakes_paused_handoff() {
-    let fixture = Fixture::new_with_config(128, shape(), 2, |config| {
-        config.timeout = Duration::from_millis(200);
-    });
+    let fixture = Fixture::new();
     let db = fixture.open();
     let core = Arc::clone(&db.core);
+    core.test_hooks.lock().stop_timeout = Some(Duration::from_millis(200));
     let expected = version(&core, 0);
     let (hook, entered, resume) = gate();
     core.test_hooks.lock().before_handoff_claim = Some(hook);

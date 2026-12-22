@@ -276,6 +276,11 @@ pub(in crate::distributed::remote_db) struct TestHooks {
     pub panic_before_terminal_drop: Option<u64>,
     /// Test-only: every terminal charge returned, as `(owner, batches)`.
     pub(super) terminal_returns: Vec<(usize, usize)>,
+    /// Test-only: panic once between a sequence's allocation and its slot
+    /// metadata.
+    pub(super) panic_in_allocation: bool,
+    /// Test-only: the bound of a stop's waits, instead of `config.timeout`.
+    pub(super) stop_timeout: Option<std::time::Duration>,
     /// Test-only: outcome waits of owning callers and of retries, entered and
     /// woken.
     pub caller_parks: usize,
@@ -958,6 +963,16 @@ impl WriteCore {
     /// Total bucket capacity across every key shard.
     pub(in crate::distributed::remote_db) fn dependency_capacity(&self) -> usize {
         self.dependencies.capacity()
+    }
+
+    /// How long a stop waits for harvesters, handoffs and the publication
+    /// drain.
+    pub(super) fn stop_timeout(&self) -> std::time::Duration {
+        #[cfg(test)]
+        if let Some(timeout) = self.test_hooks.lock().stop_timeout {
+            return timeout;
+        }
+        self.config.timeout
     }
 
     /// Retained generations that are not yet PUBLISHED.

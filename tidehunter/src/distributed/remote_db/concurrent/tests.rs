@@ -8,6 +8,8 @@ use std::time::{Duration, Instant};
 
 /// Liveness guard for hook handshakes; never a latency bound.
 const WAIT: Duration = Duration::from_secs(30);
+/// Bounds a wait that only a hang can exhaust.
+const HANG_GUARD: Duration = Duration::from_secs(120);
 
 fn put(key: u32, value: u8) -> Mutation {
     Mutation::Put {
@@ -153,7 +155,7 @@ fn blocked_appends_allow_committed_reads_and_overlap_distinct_nodes() {
     // Both blocked writes are READY in their own owner queues; capture the
     // pipeline counters at that instant (the owners are still held).
     let dispatched = {
-        let deadline = Instant::now() + Duration::from_secs(3);
+        let deadline = Instant::now() + HANG_GUARD;
         loop {
             if (0..2).all(|owner| db.database.core.clients[owner].queue.snapshot().2.len() == 1) {
                 break Some(db.pipeline_stats());
@@ -172,17 +174,17 @@ fn blocked_appends_allow_committed_reads_and_overlap_distinct_nodes() {
         let cut = reader_db.published_cut();
         read_reply.send((cached, absent, cut)).unwrap();
     });
-    let completed_read = read_result.recv_timeout(Duration::from_secs(2));
+    let completed_read = read_result.recv_timeout(HANG_GUARD);
     let early_reply = received.try_recv();
     // Release even when the bounded observation failed, so assertion unwinding
     // cannot strand the real append workers behind a test-owned stream guard.
     drop(held);
     let first = received
-        .recv_timeout(Duration::from_secs(5))
+        .recv_timeout(HANG_GUARD)
         .unwrap()
         .unwrap();
     let second = received
-        .recv_timeout(Duration::from_secs(5))
+        .recv_timeout(HANG_GUARD)
         .unwrap()
         .unwrap();
     for writer in writers {
@@ -330,8 +332,8 @@ fn writer_panic_resolves_all_admitted_acknowledgements_and_fences_reads() {
                 .unwrap();
         }));
     }
-    let first = receiver.recv_timeout(Duration::from_secs(2));
-    let second = receiver.recv_timeout(Duration::from_secs(2));
+    let first = receiver.recv_timeout(HANG_GUARD);
+    let second = receiver.recv_timeout(HANG_GUARD);
     drop(held);
     for writer in writers {
         writer.join().unwrap();
@@ -702,7 +704,7 @@ fn wait_metrics_reconcile_concurrent_tcp_puts_beyond_timeline_limit() {
         }
     });
     let export = db
-        .finish_write_timeline_until(Instant::now() + Duration::from_secs(5))
+        .finish_write_timeline_until(Instant::now() + HANG_GUARD)
         .unwrap();
     let metrics = &export.write_wait_metrics;
     assert!(metrics.enabled);
@@ -903,7 +905,7 @@ fn sui_timeline_finish_deadline_does_not_wait_for_shared_gate() {
     );
     drop(guard);
     db.arm_write_timeline(1, 1).unwrap();
-    db.finish_write_timeline_until(Instant::now() + Duration::from_secs(5))
+    db.finish_write_timeline_until(Instant::now() + HANG_GUARD)
         .unwrap();
     db.wait_for_background_threads_to_finish().unwrap();
 }
@@ -1133,7 +1135,7 @@ fn sui_timing_visitors_export_authority_split_counters() {
     assert_eq!(counters["write_authority_batches"], 2);
     assert!(counters["write_authority_prepare_ns"] > 0);
     assert!(counters["write_authority_admit_ns"] > 0);
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + HANG_GUARD;
     loop {
         counters.clear();
         if db
@@ -1176,7 +1178,7 @@ fn authority_split_counters_cover_single_and_multiple_batch_windows() {
             assert!(snapshot.authority.authority_prepare_ns > 0);
             assert!(snapshot.authority.authority_admit_ns > 0);
         });
-        let deadline = Instant::now() + Duration::from_secs(5);
+        let deadline = Instant::now() + HANG_GUARD;
         loop {
             if db
                 .try_visit_write_metrics(|snapshot| {
@@ -1345,6 +1347,7 @@ fn fifo_admission(requests: usize, bytes: usize) -> Arc<Admission> {
             share: requests,
             unfinished: requests,
             ring: requests,
+            owner_bytes: bytes,
         },
         max_bytes: bytes,
         partition_batches: 1024,
@@ -1358,7 +1361,7 @@ fn fifo_admission(requests: usize, bytes: usize) -> Arc<Admission> {
 }
 
 fn await_waiters(admission: &Admission, expected: usize) {
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + HANG_GUARD;
     while admission.budget.lock().queued() != expected {
         assert!(Instant::now() < deadline, "admission waiters did not queue");
         thread::yield_now();
@@ -1374,6 +1377,7 @@ fn owner_admission(share: usize, unfinished: usize) -> Arc<Admission> {
     let mut budget = fields.budget.lock();
     budget.checkpoint.partition_batches = vec![0; 3];
     budget.checkpoint.partition_records = vec![0; 3];
+    budget.checkpoint.partition_bytes = vec![0; 3];
     budget.owner_waiters = vec![VecDeque::new(); 3];
     drop(budget);
     admission
@@ -1382,7 +1386,12 @@ fn owner_admission(share: usize, unfinished: usize) -> Arc<Admission> {
 fn owner_grant(owner: usize, batches: usize) -> WriteGrant {
     WriteGrant {
         slots: batches,
-        partitions: smallvec::smallvec![(owner, batches, batches)],
+        owner: Some(OwnerCharge {
+            owner,
+            batches,
+            records: batches,
+            bytes: 1,
+        }),
         ..WriteGrant::request(1)
     }
 }
@@ -1442,35 +1451,62 @@ fn a_waiter_stopped_by_its_share_leaves_the_queue_of_all_owners() {
 }
 
 #[test]
-fn publication_release_validates_all_dimensions_before_returning_any_credit() {
-    let admission = fifo_admission(4, 4096);
-    {
-        let mut budget = admission.budget.lock();
-        budget.slots = 3;
-        budget.checkpoint.partition_batches = vec![2, 1];
-        budget.checkpoint.partition_records = vec![5, 4];
+fn a_waiter_moved_to_its_owner_queue_keeps_its_arrival_order() {
+    let admission = owner_admission(2, 3);
+    let freed = reserve_now(&admission, owner_grant(1, 2)).unwrap();
+    let held = reserve_now(&admission, owner_grant(0, 1)).unwrap();
+    let first = queue(&admission, owner_grant(0, 1));
+    let older = queue(&admission, owner_grant(0, 1));
+    let younger = queue(&admission, owner_grant(0, 2));
+    drop(freed);
+    assert_eq!(state(&first), WAITER_GRANTED);
+    assert_eq!(state(&older), WAITER_QUEUED);
+    drop(held);
+    assert_eq!(state(&older), WAITER_GRANTED);
+    assert_eq!(state(&younger), WAITER_QUEUED);
+}
+
+#[test]
+fn an_owner_leaves_bytes_for_the_others_but_takes_one_grant_when_it_holds_none() {
+    let mut admission = owner_admission(8, 32);
+    Arc::get_mut(&mut admission).unwrap().bounds.owner_bytes = 3;
+    let grant = |owner, bytes| {
+        let mut grant = owner_grant(owner, 1);
+        grant.bytes = bytes;
+        grant.owner.as_mut().unwrap().bytes = bytes;
+        grant
+    };
+    let large = reserve_now(&admission, grant(0, 10)).expect("an owner holding none");
+    assert!(reserve_now(&admission, grant(0, 1)).is_none());
+    assert!(reserve_now(&admission, grant(1, 3)).is_some());
+    drop(large);
+    let _held = reserve_now(&admission, grant(0, 2)).unwrap();
+    assert!(reserve_now(&admission, grant(0, 2)).is_none());
+    assert!(reserve_now(&admission, grant(0, 1)).is_some());
+}
+
+#[test]
+fn release_validates_all_dimensions_before_returning_any_credit() {
+    let admission = owner_admission(4, 4);
+    let held = reserve_now(&admission, owner_grant(0, 2)).unwrap();
+    let charges = admission.charges();
+    let excess: [fn(&mut WriteGrant); 6] = [
+        |part| part.requests = 2,
+        |part| part.bytes = 2,
+        |part| part.slots = 3,
+        |part| part.owner.as_mut().unwrap().batches = 3,
+        |part| part.owner.as_mut().unwrap().records = 3,
+        |part| part.owner.as_mut().unwrap().owner = 1,
+    ];
+    for change in excess {
+        let mut part = owner_grant(0, 2);
+        change(&mut part);
+        assert!(admission.release(&part).is_err(), "{part:?}");
+        assert_eq!(admission.charges(), charges);
     }
-    for (slots, partitions) in [
-        (4, vec![(1, 2), (0, 0)]),
-        (1, vec![(1, 2)]),
-        (1, vec![(3, 2), (0, 0)]),
-        (1, vec![(1, 2), (1, 5)]),
-    ] {
-        assert!(admission.release_publication(slots, &partitions).is_err());
-        let budget = admission.budget.lock();
-        assert_eq!(budget.slots, 3);
-        assert_eq!(budget.checkpoint.partition_batches, [2, 1]);
-        assert_eq!(budget.checkpoint.partition_records, [5, 4]);
-    }
-    admission.release_publication(2, &[(2, 5), (1, 4)]).unwrap();
-    {
-        let budget = admission.budget.lock();
-        assert_eq!(budget.slots, 1);
-        assert_eq!(budget.checkpoint.partition_batches, [0, 0]);
-        assert_eq!(budget.checkpoint.partition_records, [0, 0]);
-    }
-    admission.release_publication(1, &[(0, 0), (0, 0)]).unwrap();
-    assert_eq!(admission.budget.lock().slots, 0);
+    admission.release(&owner_grant(0, 2)).unwrap();
+    assert_eq!(admission.charges(), AdmissionCharges::default());
+    std::mem::forget(held);
 }
 
 #[test]
@@ -1563,7 +1599,7 @@ fn fifo_admission_close_wakes_every_blocked_caller() {
     await_waiters(&admission, 8);
     admission.close();
     for _ in 0..8 {
-        assert!(received.recv_timeout(Duration::from_secs(5)).unwrap());
+        assert!(received.recv_timeout(HANG_GUARD).unwrap());
     }
     for thread in threads {
         thread.join().unwrap();
@@ -1606,7 +1642,7 @@ fn fifo_admission_concurrent_reserve_release_has_no_lost_wakeup() {
         .collect();
     start.wait();
     for _ in 0..8 {
-        if received.recv_timeout(Duration::from_secs(10)).is_err() {
+        if received.recv_timeout(HANG_GUARD).is_err() {
             admission.close();
             panic!("bounded admission stress lost a wakeup");
         }
@@ -1637,7 +1673,7 @@ fn fifo_admission_serves_blocked_callers_in_order() {
         threads.push(thread::spawn(move || {
             let credit = thread_admission.reserve(bytes, || Ok(())).unwrap();
             finished.send(index).unwrap();
-            released.recv_timeout(Duration::from_secs(5)).unwrap();
+            released.recv_timeout(HANG_GUARD).unwrap();
             drop(credit);
         }));
         await_waiters(&admission, index + 1);
@@ -1645,7 +1681,7 @@ fn fifo_admission_serves_blocked_callers_in_order() {
     drop(credit);
     for (index, release) in releases.into_iter().enumerate() {
         assert_eq!(
-            received.recv_timeout(Duration::from_secs(5)).unwrap(),
+            received.recv_timeout(HANG_GUARD).unwrap(),
             index
         );
         release.send(()).unwrap();
@@ -1688,7 +1724,7 @@ fn fifo_admission_failed_claim_returns_grant_and_wakes_successor() {
     await_waiters(&admission, 2);
     drop(credit);
     for _ in 0..2 {
-        assert!(received.recv_timeout(Duration::from_secs(5)).unwrap());
+        assert!(received.recv_timeout(HANG_GUARD).unwrap());
     }
     first.join().unwrap();
     second.join().unwrap();

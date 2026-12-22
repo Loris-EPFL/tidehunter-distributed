@@ -48,8 +48,9 @@ use super::core::{PendingExtent, PublisherState, WriteCore};
 use super::floor::PublishedFloor;
 use super::range::{Deferred, RangeGate, overflow_error};
 use super::receipts::{ReceiptIndex, ReceiptWindow};
-use super::sequencer::{Resolution, SlotData, SlotPublication, TerminalCharge};
+use super::sequencer::{Resolution, SlotData, SlotPublication};
 use crate::distributed::nvmeof::live_metrics::LiveNvmeCounters;
+use crate::distributed::remote_db::concurrent::WriteGrant;
 use crate::distributed::types::{BatchVersion, PhysicalValueAddress};
 use arc_swap::ArcSwap;
 use parking_lot::Mutex;
@@ -253,9 +254,9 @@ pub(in crate::distributed::remote_db) struct PublisherShared {
     /// outcome (or gave the handoff up). `drain_and_stop` waits for this and
     /// `harvesters_in_flight`, so a caller inside its insert is never missed.
     handoff_in_flight: AtomicUsize,
-    /// Set when a caller hands a dependent without a waiting caller to the
-    /// tracker. The tracker scans the active window once and clears it.
-    dispatch_needed: AtomicBool,
+    /// Dependents without a waiting caller that a caller handed to the
+    /// tracker, which publishes each once. At most one entry per dispatch.
+    dispatch: Mutex<Vec<u64>>,
     /// Published generations the tracker's cursor has not crossed yet.
     /// Harvesters increment after the Release CAS;
     /// `advance_cursor` decrements at each Published crossing. The
@@ -559,11 +560,11 @@ enum CallerWaitStep {
 /// local value and a reference to the core, so slot reuse cannot change it.
 pub(super) struct ChargeToken<'a> {
     core: &'a WriteCore,
-    charge: Option<TerminalCharge>,
+    charge: Option<WriteGrant>,
 }
 
 impl<'a> ChargeToken<'a> {
-    pub(super) fn new(core: &'a WriteCore, charge: TerminalCharge) -> Self {
+    pub(super) fn new(core: &'a WriteCore, charge: WriteGrant) -> Self {
         Self {
             core,
             charge: Some(charge),
@@ -576,27 +577,17 @@ impl Drop for ChargeToken<'_> {
         let Some(charge) = self.charge.take() else {
             return;
         };
-        let TerminalCharge {
-            partition,
-            batches,
-            records,
-        } = charge;
-        let Some(partition) = partition else {
-            return;
-        };
         #[cfg(test)]
-        self.core
-            .test_hooks
-            .lock()
-            .terminal_returns
-            .push((partition, batches));
+        if let Some(owner) = charge.owner {
+            self.core
+                .test_hooks
+                .lock()
+                .terminal_returns
+                .push((owner.owner, owner.batches));
+        }
         // The charge token is dropped outside every slot lock, so a fail-stop
         // here cannot deadlock.
-        if let Err(error) = self
-            .core
-            .admission
-            .release_partition(partition, batches, records)
-        {
+        if let Err(error) = self.core.admission.release(&charge) {
             self.core.begin_failure(&error);
             self.core.finish_failure();
         }
@@ -684,7 +675,7 @@ impl PublisherHandle {
             exited: AtomicBool::new(false),
             harvesters_in_flight: AtomicUsize::new(0),
             handoff_in_flight: AtomicUsize::new(0),
-            dispatch_needed: AtomicBool::new(false),
+            dispatch: Mutex::new(Vec::new()),
             cursor_backlog: AtomicUsize::new(0),
             cursor_wake_k: wake_k,
             park_state: AtomicUsize::new(PARK_STATE_LINGERING),
@@ -723,13 +714,6 @@ impl PublisherHandle {
         let applied = self.publish_sequence(core, sequence, &mut work, false, true)?;
         self.drain_work(core, &mut work)?;
         Ok(applied)
-    }
-
-    /// Test-only: the request a caller's dependent dispatch raises.
-    #[cfg(test)]
-    pub(super) fn request_dispatch(&self) {
-        self.shared.dispatch_needed.store(true, Ordering::Release);
-        self.wake();
     }
 
     /// The retry window's probe index.
@@ -956,12 +940,9 @@ impl PublisherHandle {
                 Ok(None)
             } else if !allow_inline {
                 // The caller's dispatch may not apply another generation.
-                // Mark the tracker so its next pass scans the active window
-                // and applies this generation (or hands it to a waiting
-                // caller) itself.
-                // Release pairs with the tracker's AcqRel swap of this flag:
-                // its later slot reads observe the caller's dispatch state.
-                self.shared.dispatch_needed.store(true, Ordering::Release);
+                // The tracker applies this generation (or hands it to a
+                // waiting caller) itself.
+                self.shared.dispatch.lock().push(sequence);
                 self.wake();
                 Ok(None)
             } else {
@@ -1279,8 +1260,12 @@ impl PublisherHandle {
         let suppress_wakes = core.test_hooks.lock().suppress_backlog_wakes;
         #[cfg(not(test))]
         let suppress_wakes = false;
+        // Above an unpublished head the cursor cannot move, so a backlog
+        // there does not wake the tracker.
+        let head_published =
+            || core.sequencer.resolution(self.shared.floor.value()) == Some(Resolution::Published);
         if !suppress_wakes
-            && (backlog >= self.shared.cursor_wake_k
+            && ((backlog >= self.shared.cursor_wake_k && head_published())
                 || self.shared.cold_waiters.load(Ordering::Acquire) > 0)
         {
             self.wake();
@@ -2039,7 +2024,7 @@ impl PublisherActor {
         // that outlives the bound is answered by the failed floor below, as
         // any unresolved caller is.
         if let Some(core) = self.core.upgrade() {
-            let deadline = Instant::now() + core.config.timeout;
+            let deadline = Instant::now() + core.stop_timeout();
             let expired = loop {
                 // Harvesters first: a harvester raises the handoff count
                 // before it releases its own, so this order never sees both
@@ -2281,23 +2266,11 @@ fn tracker_pass(
             advance_cursor(core, state, &mut credits, &shared.cursor_backlog)?;
             // A caller dispatches its resolved dependents without applying
             // them: dependents with waiting callers receive a handoff in that
-            // dispatch, and the rest are published here on the tracker. The
-            // scan is bounded by the active window and runs only after such a
-            // dispatch request, not on every tracker pass.
-            if shared.dispatch_needed.swap(false, Ordering::AcqRel) {
-                let start = core.sequencer.reuse_next();
-                // `end` before the barrier: a sequence above an armed range
-                // below `end` was allocated after the range, so the gate lock
-                // shows that range. Those sequences are the barrier's: a
-                // second publish would defer them twice and overflow it.
-                let end = core.sequencer.next();
-                let end = shared.range.sequence().map_or(end, |range| end.min(range));
-                for sequence in start..end {
-                    if core.sequencer.resolution(sequence) == Some(Resolution::Durable) {
-                        core.publisher
-                            .publish_sequence(core, sequence, &mut work, false, true)?;
-                    }
-                }
+            // dispatch, and the rest are published here on the tracker.
+            let handed = std::mem::take(&mut *shared.dispatch.lock());
+            for sequence in handed {
+                core.publisher
+                    .publish_sequence(core, sequence, &mut work, false, true)?;
             }
             // Publishing the range does not cross it: the cursor must advance
             // past the range on one more pass to release the deferred suffix,

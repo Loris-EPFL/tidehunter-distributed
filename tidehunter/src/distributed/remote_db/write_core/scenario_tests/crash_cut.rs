@@ -297,3 +297,51 @@ fn a_crash_above_a_held_owner_recovers_the_long_confirmed_suffix() {
     }
     reopened.shutdown().unwrap();
 }
+
+/// A crash that loses the held frame: recovery stops at its version, keeps
+/// every write below it and none above it, and a retry writes again.
+#[test]
+fn a_crash_that_loses_the_held_frame_recovers_the_prefix_below_it() {
+    let fixture = hold_owner_fixture();
+    let db = fixture.open();
+    let core = Arc::clone(&db.core);
+    for index in 0..3u32 {
+        core.write(fixture.operation(1 + index, 1), vec![put(index, 1)], None)
+            .unwrap();
+    }
+    // Owner 0's worker cannot take its queue while its client is locked, so
+    // the frame is never written.
+    let stalled = core.clients[0].client.lock();
+    let operation = fixture.operation(0, 2);
+    let lost = spawn_write(&core, operation, vec![put(1000, 1)]);
+    wait_for("the lost version is allocated", || {
+        core.next_sequence() == 4
+    });
+    for index in 0..20u32 {
+        core.write(
+            fixture.operation(1 + index % 4, 100 + u64::from(index)),
+            vec![put(2000 + index, 1)],
+            None,
+        )
+        .unwrap();
+    }
+    core.begin_failure(&LocalDbError::new("test: coordinator crash"));
+    core.finish_failure();
+    assert!(lost.recv_timeout(WAIT).unwrap().is_err());
+    drop(stalled);
+    assert!(db.shutdown().is_err());
+    drop(core);
+    drop(db);
+    let mut reopened = fixture.open();
+    for index in 0..3u32 {
+        assert_eq!(value(&mut reopened, index), Some(vec![1; 32]));
+    }
+    assert_eq!(value(&mut reopened, 1000), None);
+    for index in 0..20u32 {
+        assert_eq!(value(&mut reopened, 2000 + index), None);
+    }
+    reopened.submit(operation, vec![put(1000, 2)]).unwrap();
+    reopened.drain().unwrap();
+    assert_eq!(value(&mut reopened, 1000), Some(vec![2; 32]));
+    reopened.shutdown().unwrap();
+}

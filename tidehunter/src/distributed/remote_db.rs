@@ -338,6 +338,9 @@ pub struct RemoteDatabaseConfig {
     /// Resident suffix identities and ordering slots, not a lifetime write limit.
     /// Completed identities leave the bounded retry window as newer batches publish.
     pub max_admitted_batches: usize,
+    /// Unfinished batches and writes waiting for an outcome. Every owner keeps
+    /// at least one write window, so with many owners the total can be above
+    /// it; with few owners they split it.
     pub max_pending_batches: usize,
     /// Every write bound equals `max_pending_batches`, so a test fills the
     /// window with a few batches.

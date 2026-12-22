@@ -13,7 +13,7 @@ use crate::distributed::native_publication::UnboundNativePublicationRouting;
 use crate::distributed::nvmeof::live_metrics::LiveTimingStage;
 use crate::distributed::reference_directory::ReferenceDirectory;
 use crate::distributed::remote_db::RecentReceipt;
-use crate::distributed::remote_db::concurrent::{WriteCredit, WriteGrant};
+use crate::distributed::remote_db::concurrent::{OwnerCharge, WriteCredit, WriteGrant};
 use crate::distributed::types::{BatchId, BatchVersion, PayloadDigest, PhysicalValueAddress};
 use crate::distributed::write_timeline::WriteBlockStage;
 use crate::wal::position::IndexCut;
@@ -45,6 +45,8 @@ struct Planned<'a> {
     routing: Option<UnboundNativePublicationRouting<'a>>,
     owner: usize,
     bytes: usize,
+    /// Inputs of the window this plan answers: itself and its duplicates.
+    inputs: usize,
     /// Inline for the scalar write: one key, no heap allocation on admission.
     keys: SmallVec<[Dependency; 2]>,
     /// A receipt already in the retry window: the window answers with the
@@ -59,6 +61,28 @@ struct Planned<'a> {
 }
 
 impl Planned<'_> {
+    /// The admission bytes of every input this plan answers.
+    fn input_bytes(&self) -> Result<usize, LocalDbError> {
+        self.bytes
+            .checked_mul(self.inputs)
+            .ok_or_else(|| LocalDbError::new("write admission byte overflow"))
+    }
+
+    /// What this plan holds of its owner's share: its inputs count, so retries
+    /// and duplicates of a slow owner do not take the global request budget.
+    fn owner_charge(&self, share: usize) -> Result<OwnerCharge, LocalDbError> {
+        Ok(OwnerCharge {
+            owner: self.owner,
+            batches: self.inputs.min(share),
+            records: if self.is_owned() {
+                0
+            } else {
+                self.validated.mutations().len()
+            },
+            bytes: self.input_bytes()?,
+        })
+    }
+
     /// An already-owned operation id: the retry window or an in-flight
     /// generation answers it with the recorded version, so this plan allocates
     /// nothing, takes no owner order and charges no slot (`WriteGrant`).
@@ -448,6 +472,7 @@ impl WriteCore {
                     return Err(LocalDbError::new("retry changed original batch"));
                 }
                 aliases.push(plan_index);
+                plans[plan_index].inputs += 1;
                 continue;
             }
             let id = BatchId {
@@ -510,6 +535,7 @@ impl WriteCore {
                 routing: Some(routing),
                 owner,
                 bytes: credit,
+                inputs: 1,
                 keys,
                 retry: None,
                 in_flight: None,
@@ -595,54 +621,51 @@ impl WriteCore {
         Ok(queued)
     }
 
-    /// Splits the planned window, in input order, into consecutive segments
-    /// whose per-partition batch and record totals each fit one fresh
+    /// Splits the planned window, in input order, into consecutive segments of
+    /// one owner that each fit its share, its byte share and one fresh
     /// reference directory. Retry plans are counted conservatively.
     fn partition_segments(
         &self,
         plans: &[Planned<'_>],
         aliases: &[usize],
     ) -> Result<SmallVec<[Segment; 1]>, LocalDbError> {
-        let share = self.admission.bounds().share;
+        let bounds = self.admission.bounds();
         let max_batches = self.config.storage.max_batches_per_partition.min(1024);
         let max_bytes = self.config.storage.max_reference_metadata_bytes;
         let mut segments = SmallVec::<[Segment; 1]>::new();
-        // (partition, batches, records) of the open segment.
-        let mut totals = SmallVec::<[(usize, usize, usize); 4]>::new();
-        let mut start = 0;
+        // Charges of the open segment.
+        let (mut start, mut batches, mut records, mut bytes) = (0, 0usize, 0usize, 0usize);
         for (index, plan) in plans.iter().enumerate() {
-            let records = plan.validated.mutations().len();
-            let (batches, total) = totals
-                .iter()
-                .find(|entry| entry.0 == plan.owner)
-                .map_or((1, records), |entry| {
-                    (entry.1.saturating_add(1), entry.2.saturating_add(records))
-                });
-            if index > start
-                && (batches > share
-                    || ReferenceDirectory::check_fresh_total_capacity(
+            let charge = plan.owner_charge(bounds.share)?;
+            let fits = |batches: usize, records: usize, bytes: usize| {
+                batches <= bounds.share
+                    && bytes <= bounds.owner_bytes
+                    && ReferenceDirectory::check_fresh_total_capacity(
                         max_batches,
                         max_bytes,
                         batches,
-                        total,
+                        records,
                     )
-                    .is_err())
+                    .is_ok()
+            };
+            if index > start
+                && (plan.owner != plans[start].owner
+                    || !fits(
+                        batches.saturating_add(charge.batches),
+                        records.saturating_add(charge.records),
+                        bytes.saturating_add(charge.bytes),
+                    ))
             {
                 segments.push(Segment {
                     plans: start..index,
                     requests: 0,
                     bytes: 0,
                 });
-                start = index;
-                totals.clear();
+                (start, batches, records, bytes) = (index, 0, 0, 0);
             }
-            match totals.iter_mut().find(|entry| entry.0 == plan.owner) {
-                Some(entry) => {
-                    entry.1 += 1;
-                    entry.2 += records;
-                }
-                None => totals.push((plan.owner, 1, records)),
-            }
+            batches = batches.saturating_add(charge.batches);
+            records = records.saturating_add(charge.records);
+            bytes = bytes.saturating_add(charge.bytes);
         }
         segments.push(Segment {
             plans: start..plans.len(),
@@ -685,6 +708,7 @@ impl WriteCore {
         // appears between preflight and grant just turns that plan into a
         // retry, which re-returns the published version without an owner byte.
         let deadline = Instant::now() + self.config.effective_admission_timeout();
+        let share = self.admission.bounds().share;
         loop {
             self.ensure_writable()?;
             if Instant::now() >= deadline {
@@ -710,7 +734,11 @@ impl WriteCore {
                 };
                 if !plan.is_owned() {
                     grant.slots += 1;
-                    grant.add_partition(plan.owner, plan.validated.mutations().len())?;
+                }
+                // A new version charges its owner until its terminal state; a
+                // retry waiting on one charges it until the caller drops.
+                if plan.retry.is_none() {
+                    grant.add_owner(plan.owner_charge(share)?)?;
                 }
             }
             if let Some(sample) = sample {
@@ -845,7 +873,6 @@ impl WriteCore {
                                     return Ok(AllocationResult::Replan);
                                 }
                             }
-                            queued._credit.mark_allocated();
                             for plan in plans.iter_mut() {
                                 if plan.is_owned() {
                                     continue;
@@ -854,11 +881,27 @@ impl WriteCore {
                                     database: self.config.storage.database,
                                     operation: plan.operation,
                                 };
+                                let mut charge = WriteGrant {
+                                    requests: plan.inputs,
+                                    bytes: plan.input_bytes()?,
+                                    slots: 1,
+                                    owner: Some(plan.owner_charge(share)?),
+                                };
+                                queued._credit.hand_to_slot(&charge);
+                                // The ring slot returns at the prefix crossing.
+                                charge.slots = 0;
                                 let (owner_sequence, sequence) = owners
                                     .reserve(plan.owner, || self.sequencer.allocate(id))
                                     .ok_or_else(|| {
                                         LocalDbError::new("allocation lost its locked owner")
                                     })?;
+                                #[cfg(test)]
+                                assert!(
+                                    !std::mem::take(
+                                        &mut self.test_hooks.lock().panic_in_allocation
+                                    ),
+                                    "injected allocation panic"
+                                );
                                 let version = BatchVersion {
                                     epoch: self.epoch,
                                     sequence,
@@ -887,9 +930,7 @@ impl WriteCore {
                                     version,
                                     seq: sequence,
                                 });
-                                data.partition = Some(plan.owner);
-                                data.batches = 1;
-                                data.records = plan.validated.mutations().len();
+                                data.charge = charge;
                                 plan.allocation = Some(Allocation {
                                     sequence,
                                     owner_sequence,
