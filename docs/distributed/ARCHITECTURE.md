@@ -50,12 +50,23 @@ on that branch. Open it there. The index settings are the `index` field
 (`HybridIndexConfig`). Sui fills it from its native configuration
 (`RemoteDatabaseConfig::with_native_index`).
 
-Two native index rows do not apply to the coordinator. `relocation_stripe_bytes`
-sizes the stripes of the single-node relocation pass, while one hybrid pass is
-bounded by one owner WAL file end (`remote_db/relocation.rs`), so the row is
-never read. `commit_pool_size` sizes the native value-batch commit pool, while
-the hybrid's value-commit parallelism is one worker per owner, so the
-coordinator sets it to 0 in `to_native_config`.
+`relocation_stripe_bytes` sizes relocation stripes in both modes. The
+single-node run strides one WAL; the hybrid run shares one stripe, a total byte
+count rounded down to whole owner WAL files and at least one file, across its
+owner streams in `(fencing generation, partition)` order. It never compares
+offsets of different streams. Each stripe stores its covering snapshot, adopts
+its callback starts and retires its files before the next stripe copies. Copy
+batches route to an owner by batch id, so one owner can hold up to one stripe
+of relocated survivor bytes plus the unused ends of the owner WAL fragments
+those copy frames occupy (a frame that does not fit moves to the next
+fragment), before that retirement. If retirement leaves any file below an
+adopted start on an owner (Busy, a pin, an unsealed or a moved file), the pass
+ends after that stripe. A pass with any adopted start above zero runs
+retirement before its first copy and copies nothing when a file remains, so
+repeated passes do not add stripes. A crash between stripes keeps the
+completed stripes stored and retired. `commit_pool_size` sizes the native
+value-batch commit pool, while the hybrid's value-commit parallelism is one
+worker per owner, so the coordinator sets it to 0 in `to_native_config`.
 
 ## 3. Acknowledgement tiers
 
@@ -212,7 +223,9 @@ coordinator then reads each owner stream (`hybrid/replay.rs`), merges the
 streams in batch-version order and hands whole batches to the index. A batch at
 or below a stored position applies again with no change (idempotent by
 version). Replay has no length limit, as in native: the suffix is bounded only
-by the snapshot cadence (`snapshot_written_bytes`, 8 GiB in Sui).
+by the snapshot cadence (`snapshot_written_bytes`, 8 GiB in Sui). While a
+relocation pass runs, its copy bytes do not trigger the byte cadence; only the
+timed root runs, as in native.
 
 Recovery is native Tidehunter's rule: every CRC-valid frame from the
 replay-from position up to the first missing or invalid frame is recovered, so

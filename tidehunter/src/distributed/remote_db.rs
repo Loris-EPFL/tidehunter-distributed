@@ -1755,6 +1755,15 @@ impl RemoteDatabase {
     pub(crate) fn owner_stream_tail_bytes(&self) -> u64 {
         self.core.table.owner_stream_tail_bytes()
     }
+
+    /// Whether a relocation pass is running, which turns off the snapshot
+    /// thread's byte trigger (native `Db::relocation_running`). `Acquire`
+    /// pairs with the pass's `Release` store; the flag orders no data.
+    pub(crate) fn relocation_running(&self) -> bool {
+        self.core
+            .relocation_running
+            .load(std::sync::atomic::Ordering::Acquire)
+    }
     /// One native snapshot pass (the cadence thread's call).
     pub(crate) fn snapshot_index(&self) -> Result<StoredSnapshot, LocalDbError> {
         self.ensure_healthy()?;
