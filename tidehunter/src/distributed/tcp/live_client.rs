@@ -2316,6 +2316,50 @@ impl super::Client {
         Ok(())
     }
 
+    /// Drop the retained tail marker once its own write completed. A completed
+    /// write cannot be lost by a later queue break, so only its slot release or
+    /// its successful rewrite still needs bookkeeping.
+    fn drop_retained_skip_in(leased: &mut LeasedWriter, token: [u8; 16]) {
+        let mut dropped = 0usize;
+        leased.retained.retain(|frame| {
+            let drop = frame.token == token && matches!(frame.payload, RetainedBytes::Skip);
+            if drop {
+                dropped += frame.payload.byte_len();
+            }
+            !drop
+        });
+        leased.retained_bytes = leased.retained_bytes.saturating_sub(dropped);
+    }
+
+    /// Record that the owner closed a closing extent while its rewritten slots
+    /// still wait in the release deque. The closed summary proves every slot's
+    /// bytes, including the tail marker, so drop its retained entries and
+    /// settle its slots now; no later resume may rewrite a closed extent.
+    fn mark_closing_closed_at_owner(&mut self, token: [u8; 16]) {
+        let mut dropped = 0usize;
+        self.live_leased.retained.retain(|frame| {
+            let drop = frame.token == token;
+            if drop {
+                dropped += frame.payload.byte_len();
+            }
+            !drop
+        });
+        self.live_leased.retained_bytes = self.live_leased.retained_bytes.saturating_sub(dropped);
+        let cursor = self.live_leased.closing.as_ref().map(Extent::cursor);
+        for slot in self.live_leased.slots.iter_mut() {
+            if slot.token == token && cursor.is_some_and(|cursor| slot.end <= cursor) {
+                slot.completed = true;
+            }
+        }
+        if let Some(closing) = self.live_leased.closing.as_mut()
+            && closing.lease.extent.token == token
+        {
+            closing.closed_at_owner = true;
+        }
+        self.live_leased
+            .clear_pending_close(PendingTarget::Closing, token);
+    }
+
     /// Retire the current extent the owner closed. The final close of the
     /// shutdown drain targets `Current`, and a resume that re-issues its lost
     /// declaration runs the same bookkeeping as the synchronous close.
@@ -3622,20 +3666,18 @@ impl super::Client {
                 > self.resume_retain_bytes()
     }
 
-    /// Drop the retained frames the owner has adopted. Matched by grant token,
-    /// so a partial adoption of a closing extent never drops a current frame.
+    /// Drop the retained frames the owner has adopted. Adopted frames are
+    /// removed wherever they sit, so a tail marker of another extent never
+    /// blocks pruning the frames behind it; the remaining frames keep order.
     fn prune_retained(&mut self, token: [u8; 16], adopted_end: u64) {
         let mut dropped = 0usize;
-        while self
-            .live_leased
-            .retained
-            .front()
-            .is_some_and(|frame| frame.token == token && frame.end <= adopted_end)
-        {
-            if let Some(frame) = self.live_leased.retained.pop_front() {
+        self.live_leased.retained.retain(|frame| {
+            let drop = frame.token == token && frame.end <= adopted_end;
+            if drop {
                 dropped += frame.payload.byte_len();
             }
-        }
+            !drop
+        });
         self.live_leased.retained_bytes = self.live_leased.retained_bytes.saturating_sub(dropped);
     }
 
@@ -4344,6 +4386,8 @@ impl super::Client {
                 }
                 #[cfg(test)]
                 crate::failpoints::write_model::boundary("leased_receipt_released");
+            } else {
+                Self::drop_retained_skip_in(&mut self.live_leased, slot.token);
             }
         }
         // Keep the baseline while the queue still owns a terminal completion:
@@ -4996,9 +5040,7 @@ impl super::Client {
             let retained = RetainedFrame {
                 token,
                 start: marker,
-                end: marker.saturating_add(
-                    crate::distributed::group::LIVE_BLOCK_SIZE as u64,
-                ),
+                end: marker.saturating_add(crate::distributed::group::LIVE_BLOCK_SIZE as u64),
                 durable_at_completion,
                 payload: RetainedBytes::Skip,
             };
@@ -5845,11 +5887,11 @@ mod recovery_contract_tests;
 #[cfg(test)]
 mod resume_tests;
 #[cfg(test)]
-mod write_marker_tests;
-#[cfg(test)]
 mod seal_policy_tests;
 #[cfg(test)]
 mod witness_tests;
+#[cfg(test)]
+mod write_marker_tests;
 
 #[cfg(any(test, feature = "test-utils"))]
 impl super::Client {
@@ -6314,6 +6356,21 @@ impl super::Client {
     ) {
         self.live_leased.pending_close = Some(PendingClose {
             target: PendingTarget::Current,
+            epoch,
+            token,
+            through,
+            lease_next: false,
+            witness: None,
+        });
+    }
+    pub(crate) fn leased_test_mark_closing_close_in_flight(
+        &mut self,
+        epoch: u64,
+        token: [u8; 16],
+        through: u64,
+    ) {
+        self.live_leased.pending_close = Some(PendingClose {
+            target: PendingTarget::Closing,
             epoch,
             token,
             through,

@@ -1118,16 +1118,30 @@ impl Client {
     /// second and leave a hole.
     fn rewrite_retained(&mut self, deadline: Instant) -> Result<u64, TcpError> {
         let retained = std::mem::take(&mut self.live_leased.retained);
+        let mut remaining = std::collections::VecDeque::with_capacity(retained.len());
         let mut rewritten = 0u64;
         let mut result = Ok(());
-        for frame in &retained {
-            if let Err(error) = self.rewrite_frame(frame, deadline) {
+        let mut frames = retained.into_iter();
+        while let Some(frame) = frames.next() {
+            if let Err(error) = self.rewrite_frame(&frame, deadline) {
+                remaining.push_back(frame);
+                remaining.extend(frames);
                 result = Err(error);
                 break;
             }
             rewritten += 1;
+            // A marker whose completed rewrite is on disk needs no second
+            // resend; the owner validates it at close.
+            if matches!(frame.payload, RetainedBytes::Skip) {
+                self.live_leased.retained_bytes = self
+                    .live_leased
+                    .retained_bytes
+                    .saturating_sub(frame.payload.byte_len());
+            } else {
+                remaining.push_back(frame);
+            }
         }
-        self.live_leased.retained = retained;
+        self.live_leased.retained = remaining;
         result.map(|()| rewritten)
     }
 
@@ -1141,6 +1155,11 @@ impl Client {
                 "live resume retained a frame of an extent that is no longer open",
             ));
         };
+        if self.token_closed_at_owner(frame.token) {
+            return Err(TcpError::new(
+                "live resume cannot rewrite a frame of a closed extent",
+            ));
+        }
         if !self
             .live_writer
             .as_ref()
@@ -1299,6 +1318,16 @@ impl Client {
         .flatten()
         .find(|extent| extent.lease.extent.token == token)
         .map(|extent| extent.lease.clone())
+    }
+
+    fn token_closed_at_owner(&self, token: [u8; 16]) -> bool {
+        [
+            self.live_leased.current.as_ref(),
+            self.live_leased.closing.as_ref(),
+        ]
+        .into_iter()
+        .flatten()
+        .any(|extent| extent.lease.extent.token == token && extent.closed_at_owner)
     }
 
     /// Harvest the CQE of one rewritten frame before the next is submitted.
@@ -1470,11 +1499,7 @@ impl Client {
                         self.check_leased_adoption(pending, &reply)?;
                         if close {
                             if self.live_leased.slots.has_token(token) {
-                                if let Some(closing) = self.live_leased.closing.as_mut() {
-                                    closing.closed_at_owner = true;
-                                }
-                                self.live_leased
-                                    .clear_pending_close(PendingTarget::Closing, token);
+                                self.mark_closing_closed_at_owner(token);
                             } else {
                                 self.recycle_closing()?;
                             }
@@ -1680,17 +1705,11 @@ impl Client {
                 let owed = self.live_leased.closing.as_ref().map(|closing| {
                     (
                         closing.lease.extent.token,
-                        self.live_leased
-                            .slots
-                            .has_token(closing.lease.extent.token),
+                        self.live_leased.slots.has_token(closing.lease.extent.token),
                     )
                 });
                 if let Some((token, true)) = owed {
-                    if let Some(closing) = self.live_leased.closing.as_mut() {
-                        closing.closed_at_owner = true;
-                    }
-                    self.live_leased
-                        .clear_pending_close(PendingTarget::Closing, token);
+                    self.mark_closing_closed_at_owner(token);
                     Ok(())
                 } else {
                     self.recycle_closing()
