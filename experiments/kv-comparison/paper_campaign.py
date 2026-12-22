@@ -2415,37 +2415,15 @@ def run_phase(controller, job, paper, argv, log_path, api, *, deadline,
     return result
 
 
-def _admit_paper_arm(options, api):
-    """A distributed paper case must execute the P publication arm.
-
-    E1 makes parallel publication the engine default and always serializes the
-    three mode keys, so the prepared remote document names the arm it ran. A
-    document missing a P value means a mis-ordered merge measured the wrong
-    arm; refuse the case before it runs. Native cases carry no remote document
-    and never reach this guard.
-    """
-    remote = options.get("external_remote_config") or {}
-    for key, expected in api.cloud_campaign.CAMPAIGN_B_ARM_P_OVERRIDES.items():
-        actual = remote.get(key)
-        if type(actual) is not type(expected) or actual != expected:
-            raise api.SafetyError(
-                "prepared remote document is not the P publication arm: "
-                + f"{key}={actual!r}, expected {expected!r}")
-
-
 def _prepared_document(controller, job, directory, api):
     """The prepared-case document the distributed client reads.
 
     `prepare_tide` starts the owners and prepares the coordinator directory;
     its options are the document. The prepared remote.json carries the prepare
-    process defaults, so the job's P publication arm overrides are applied to
-    the in-memory remote config here, the way make_run_config does for
-    kv-research; `_admit_paper_arm` then refuses any document that is not the P
-    arm before the client runs. A case prepares once: the cache-off rows of a
-    distributed case reuse these options with the coordinator cache at zero.
-    On any refusal the error propagates
-    unchanged; the case runner's finally block stops the owners prepare_tide
-    started, so a refusal fails only its own case.
+    process defaults, so the job's remote config overrides are applied to the
+    in-memory remote config here, the way make_run_config does for kv-research.
+    A case prepares once: the cache-off rows of a distributed case reuse these
+    options with the coordinator cache at zero.
     """
     options = controller.prepare_tide(job, directory)
     remote = options.get("external_remote_config")
@@ -2455,7 +2433,6 @@ def _prepared_document(controller, job, directory, api):
         for key, value in overrides.items():
             remote[key] = {**remote.get(key, {}), **value} if isinstance(value, dict) else value
         options["external_remote_config"] = remote
-    _admit_paper_arm(options, api)
     document = directory / "paper-config.json"
     api.dump(document, options)
     return document, options

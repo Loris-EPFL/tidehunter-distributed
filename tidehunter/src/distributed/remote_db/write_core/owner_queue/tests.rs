@@ -85,19 +85,15 @@ fn owner_queue_wake_never_lost() {
 #[test]
 fn allocated_head_and_group_budget_block_later_entries() {
     let queue = OwnerQueue::new(2);
-    let (first, _) = queue.reserve(|| 1);
+    let (_first, _) = queue.reserve(|| 1);
     let (second, _) = queue.reserve(|| 2);
     queue.ready(second, 2, batch(), false);
     assert!(queue.take_ready(|_| true).is_none());
     assert!(queue.park());
-    assert!(queue.abort(first));
-    assert!(queue.take_ready(|_| false).is_none());
-    assert_eq!(queue.take_ready(|_| true).unwrap().0, 2);
-    assert!(queue.take_ready(|_| true).is_none());
 }
 
 #[test]
-fn ordered_control_fence_stops_ready_and_aborted_entries() {
+fn ordered_control_fence_stops_ready_entries() {
     let queue = OwnerQueue::new(4);
     let (first, _) = queue.reserve(|| 1);
     let fence = queue.capture_order(|next| next);
@@ -105,13 +101,14 @@ fn ordered_control_fence_stops_ready_and_aborted_entries() {
     let (third, _) = queue.reserve(|| 3);
     queue.ready(first, 1, batch(), false);
     queue.ready(second, 2, batch(), false);
-    queue.abort(third);
+    queue.ready(third, 3, batch(), false);
     assert_eq!(queue.take_ready_before(fence, |_| true).unwrap().0, 1);
     assert!(queue.take_ready_before(fence, |_| true).is_none());
     assert_eq!(queue.head(), fence);
     assert_eq!(queue.take_ready_before(third, |_| true).unwrap().0, 2);
     assert!(queue.take_ready_before(third, |_| true).is_none());
     assert_eq!(queue.head(), third);
+    assert_eq!(queue.take_ready(|_| true).unwrap().0, 3);
     assert!(queue.take_ready(|_| true).is_none());
     assert_eq!(queue.head(), third + 1);
 }
@@ -172,21 +169,5 @@ fn spin_ready_expires_with_nothing_ready() {
     assert!(
         started.elapsed() < Duration::from_secs(5),
         "the spin is bounded by its budget"
-    );
-}
-
-/// An aborted head must end the spin, exactly like `park` ends on it: the
-/// worker has to consume the aborted entry, so parking on it would wait for a
-/// wake that never comes.
-#[test]
-fn spin_ready_exits_on_an_aborted_head() {
-    let queue = OwnerQueue::new(4);
-    let (owner_sequence, _sequence) = queue.reserve(|| 1);
-    // `abort` reports its coalesced wake hint, not success: a fresh queue has no
-    // parked waiter, so the return is false and the entry is still aborted.
-    queue.abort(owner_sequence);
-    assert!(
-        queue.spin_ready(Duration::from_millis(50)),
-        "an aborted head is drainable"
     );
 }

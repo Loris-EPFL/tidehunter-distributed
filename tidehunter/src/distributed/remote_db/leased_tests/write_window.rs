@@ -208,6 +208,11 @@ fn packed_worker_seals_withheld_groups_across_a_rollover() {
     wait_until("the first page write is in flight", || {
         worker.client.lock().leased_test_packed_inflight_len() == 1
     });
+    let initial_start = worker
+        .client
+        .lock()
+        .leased_test_extent_ends()
+        .map(|(start, _, _, _)| start);
     let second = worker
         .enqueue(1, vec![fixture.big_batch(2)])
         .expect("queued");
@@ -237,11 +242,16 @@ fn packed_worker_seals_withheld_groups_across_a_rollover() {
     for reply in replies {
         assert_eq!(receive(reply).len(), 1, "every frame releases");
     }
-    let counts = fixture.metrics.snapshot().counts;
+    let final_start = worker
+        .client
+        .lock()
+        .leased_test_extent_ends()
+        .map(|(start, _, _, _)| start);
     assert!(
-        counts.leased_skip_markers >= 1,
-        "the extent rolled over at least once"
+        initial_start.is_some() && final_start != initial_start,
+        "the extent rolled over: initial={initial_start:?} final={final_start:?}"
     );
+    let counts = fixture.metrics.snapshot().counts;
     assert!(
         counts.leased_frames >= 1 && counts.leased_frames <= 6,
         "all six batches released in one or more frames"

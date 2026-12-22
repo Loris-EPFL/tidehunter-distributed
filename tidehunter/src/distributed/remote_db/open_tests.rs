@@ -131,18 +131,11 @@ fn open_write_reopen_read_on_the_synchronous_tier() {
     open_write_reopen_read(Fixture::new().synchronous());
 }
 
-/// The recovered prefix does not depend on the read-visibility mode: a
-/// `global_prefix` deployment recovers exactly what a `native` one does.
-#[test]
-fn open_write_reopen_read_under_global_prefix_visibility() {
-    open_write_reopen_read(Fixture::new().global_prefix());
-}
-
 /// Parallel publication changes when the global state advances, never what
 /// recovery keeps: a reopen replays exactly what the default mode replays.
 #[test]
 fn open_write_reopen_read_under_parallel_publication() {
-    open_write_reopen_read(Fixture::new().parallel());
+    open_write_reopen_read(Fixture::new());
 }
 
 /// The previous serving generation is still Active at the crash: no shutdown
@@ -177,20 +170,12 @@ fn a_crash_with_an_active_generation_replays_it_on_the_synchronous_tier() {
     crash_then_reopen(Fixture::new().synchronous());
 }
 
-/// A crash and reopen keep every acknowledged batch under `global_prefix` too:
-/// the visibility mode changes when a live reader can see a batch, never what
-/// recovery keeps.
-#[test]
-fn a_crash_with_an_active_generation_replays_it_under_global_prefix_visibility() {
-    crash_then_reopen(Fixture::new().global_prefix());
-}
-
 /// A crash and reopen keep every acknowledged batch under parallel publication
 /// too: the tracker advances the prefix off the acknowledgement path, and the
 /// recovered state is the same WAL replay the default mode performs.
 #[test]
 fn a_crash_with_an_active_generation_replays_it_under_parallel_publication() {
-    crash_then_reopen(Fixture::new().parallel());
+    crash_then_reopen(Fixture::new());
 }
 
 /// An older Sealed generation (a clean close) and an Aborted reservation whose

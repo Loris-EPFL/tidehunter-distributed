@@ -1,10 +1,9 @@
-//! The `visibility` key of the coordinator config document and its two modes.
+//! The `visibility` key of the coordinator config document was removed.
 //!
-//! The key is user-visible: absent means `native` (single-host parity), and
-//! `global_prefix` is the explicit earlier contract. These tests pin what a
-//! document depends on: the absent key resolves to the default and is not
-//! serialized, both names round-trip, a misspelt value fails at parse, and the
-//! selected mode reaches the live read cut.
+//! The only visibility is native: a live read resolves behind the batch fence
+//! and an acknowledgement resolves on the batch's own outcome. A document that
+//! names `visibility` fails at parse, including the old native and global_prefix
+//! values; a document without the key opens the one native path.
 
 use super::pipeline_tests::{Fixture, coordinator_config};
 use super::*;
@@ -26,16 +25,12 @@ fn document() -> RemoteDatabaseConfig {
 }
 
 #[test]
-fn an_absent_visibility_key_means_native_and_is_not_serialized() {
+fn an_absent_visibility_key_opens_and_is_not_serialized() {
     let config = document();
-    assert!(
-        config.visibility.is_native(),
-        "a document without the key must select native visibility"
-    );
     let yaml = serde_yaml::to_string(&config).expect("serialize a default config");
     assert!(
         !yaml.lines().any(|line| line.starts_with("visibility:")),
-        "a default config must not grow a visibility key:\n{yaml}"
+        "a new config must not name visibility:\n{yaml}"
     );
     let mut value = serde_yaml::to_value(&config).expect("a document value");
     let removed = value
@@ -44,73 +39,72 @@ fn an_absent_visibility_key_means_native_and_is_not_serialized() {
         .remove(serde_yaml::Value::from("visibility"));
     assert!(
         removed.is_none(),
-        "a default config must already omit the key: {removed:?}"
+        "the serialized document already omits visibility: {removed:?}"
     );
-    let parsed: RemoteDatabaseConfig = serde_yaml::from_value(value).expect("an absent key parses");
-    assert!(
-        parsed.visibility.is_native(),
-        "an absent key must select native visibility"
+    serde_yaml::from_value::<RemoteDatabaseConfig>(value).expect("an absent key parses");
+    let fixture = Fixture::new();
+    let db = fixture.open();
+    let live = db.core.table.live_cut();
+    assert_eq!(
+        (live.epoch, live.sequence),
+        (u64::MAX, u64::MAX),
+        "the one native visibility resolves live reads behind the batch fence"
     );
+    db.shutdown().unwrap();
 }
 
 #[test]
-fn both_visibility_modes_round_trip_by_name() {
-    for mode in [VisibilityMode::Native, VisibilityMode::GlobalPrefix] {
+fn both_old_visibility_values_are_refused_with_the_removal_message() {
+    for mode in ["native", "global_prefix"] {
         let mut value = serde_yaml::to_value(document()).expect("a document value");
         value
             .as_mapping_mut()
             .expect("a mapping")
-            .insert("visibility".into(), serde_yaml::Value::from(mode.as_str()));
-        let parsed: RemoteDatabaseConfig =
-            serde_yaml::from_value(value).expect("a named mode parses");
-        assert_eq!(parsed.visibility, mode, "{}", mode.as_str());
+            .insert("visibility".into(), serde_yaml::Value::from(mode));
+        let error = serde_yaml::from_value::<RemoteDatabaseConfig>(value)
+            .expect_err("a removed visibility key must fail at parse")
+            .to_string();
+        assert!(
+            error.contains("remote_db.visibility was removed from the main line")
+                && error.contains("only visibility is native")
+                && error.contains("Remove the key"),
+            "{mode}: the refusal must name the removal: {error}"
+        );
     }
 }
 
 #[test]
-fn an_unknown_visibility_mode_is_refused_at_parse() {
+fn a_json_visibility_key_is_refused_with_the_removal_message() {
+    let mut value = serde_json::to_value(document()).expect("a JSON document value");
+    value
+        .as_object_mut()
+        .expect("a JSON object")
+        .insert("visibility".into(), serde_json::json!("global_prefix"));
+    let document = serde_json::to_string(&value).expect("serialize the JSON document");
+    let error = serde_json::from_str::<RemoteDatabaseConfig>(&document)
+        .expect_err("a removed visibility key in JSON must fail at parse")
+        .to_string();
+    assert!(
+        error.contains("remote_db.visibility was removed from the main line")
+            && error.contains("only visibility is native")
+            && error.contains("Remove the key"),
+        "the JSON refusal must name the removed visibility key: {error}"
+    );
+}
+
+#[test]
+fn an_unknown_visibility_value_is_refused_at_parse() {
     let mut value = serde_yaml::to_value(document()).expect("a document value");
     value
         .as_mapping_mut()
         .expect("a mapping")
         .insert("visibility".into(), serde_yaml::Value::from("owner_prefix"));
     let error = serde_yaml::from_value::<RemoteDatabaseConfig>(value)
-        .expect_err("a removed or misspelt mode must fail");
+        .expect_err("a visibility key must fail");
     assert!(
-        error.to_string().contains("owner_prefix"),
-        "the error must name the refused value: {error}"
+        error
+            .to_string()
+            .contains("remote_db.visibility was removed"),
+        "any value of the removed key fails with its removal message: {error}"
     );
-}
-
-#[test]
-fn the_modes_have_distinct_labels_and_the_default_is_native() {
-    assert_eq!(VisibilityMode::default(), VisibilityMode::Native);
-    assert_eq!(VisibilityMode::Native.as_str(), "native");
-    assert_eq!(VisibilityMode::GlobalPrefix.as_str(), "global_prefix");
-    assert!(VisibilityMode::Native.is_default());
-    assert!(!VisibilityMode::GlobalPrefix.is_default());
-}
-
-#[test]
-fn the_selected_mode_reaches_the_live_read_cut() {
-    for mode in [VisibilityMode::Native, VisibilityMode::GlobalPrefix] {
-        let fixture = Fixture::new();
-        let mut config = fixture.config.clone();
-        config.visibility = mode;
-        let db = fixture.try_open_with(config).expect("open the fixture");
-        let core = &db.core;
-        let live = core.table.live_cut();
-        match mode {
-            VisibilityMode::Native => assert_eq!(
-                (live.epoch, live.sequence),
-                (u64::MAX, u64::MAX),
-                "native visibility reads every inserted entry behind the batch fence"
-            ),
-            VisibilityMode::GlobalPrefix => assert_eq!(
-                live,
-                core.table.current(),
-                "global_prefix reads the published watermark"
-            ),
-        }
-    }
 }
