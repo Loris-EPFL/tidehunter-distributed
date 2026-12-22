@@ -7,7 +7,6 @@ use crate::mainnet_trace::{Row, Table, Trace};
 use serde::Deserialize;
 use std::collections::{BTreeMap, BTreeSet};
 use tidehunter::distributed::codec::{BatchLimits, CompleteBatch, Mutation};
-use tidehunter::distributed::remote_db::RemoteDatabaseConfig;
 use tidehunter::distributed::types::{BatchId, BatchVersion};
 use tidehunter::key_shape::{
     KeyIndexing, KeyShape, KeyShapeBuilder, KeySpace, KeySpaceConfig, KeyType,
@@ -300,17 +299,14 @@ impl TidehunterReplayBackend {
         if self.databases.len() != 1 {
             info.configuration = serde_json::json!({"databases":self.databases.iter().map(|(id,b)| serde_json::json!({"db_id":id,"configuration":b.effective_configuration})).collect::<Vec<_>>(), "atomicity":"one complete batch per node DB; no cross-DB atomicity"});
             // Each node DB confirmed its tier from its own owner receipts; a common tier is
-            // published only when every node DB confirmed the same one. The contract modes
-            // are per-coordinator keys, so they are published by the same rule.
-            for key in ["durability_tier"] {
-                let value = &first.effective_configuration[key];
-                if self
-                    .databases
-                    .values()
-                    .all(|b| b.effective_configuration[key] == *value)
-                {
-                    info.configuration[key] = value.clone();
-                }
+            // published only when every node DB confirmed the same one.
+            let tier = &first.effective_configuration["durability_tier"];
+            if self
+                .databases
+                .values()
+                .all(|b| b.effective_configuration["durability_tier"] == *tier)
+            {
+                info.configuration["durability_tier"] = tier.clone();
             }
         }
         Ok(info)

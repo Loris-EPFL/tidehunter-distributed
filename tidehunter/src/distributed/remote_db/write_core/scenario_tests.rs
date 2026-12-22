@@ -1610,7 +1610,7 @@ fn held_lower_write_orders_drop_cells_and_later_writers() {
 #[test]
 fn publication_panic_fail_stops_and_reopen_recovers() {
     let fixture = Fixture::new();
-    let mut db = fixture.open();
+    let db = fixture.open();
     let core = Arc::clone(&db.core);
     let operation = fixture.operation(0, 1);
     let published = version(&core, 0);

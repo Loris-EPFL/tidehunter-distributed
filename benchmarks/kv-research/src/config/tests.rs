@@ -589,7 +589,10 @@ fn removed_visibility_and_recovery_keys_are_refused() {
     let mut c = config();
     c.backend.kind = "tidehunter".to_owned();
     for (key, options) in [
-        ("visibility", serde_json::json!({"visibility": "global_prefix"})),
+        (
+            "visibility",
+            serde_json::json!({"visibility": "global_prefix"}),
+        ),
         (
             "visibility",
             serde_json::json!({"external_remote_config": {"visibility": "native"}}),
@@ -605,9 +608,9 @@ fn removed_visibility_and_recovery_keys_are_refused() {
             .validate()
             .expect_err("the removed mode key must be refused");
         assert!(
-            error
-                .to_string()
-                .contains(&format!("backend.options.{key} was removed from the main line")),
+            error.to_string().contains(&format!(
+                "backend.options.{key} was removed from the main line"
+            )),
             "unexpected error: {error}"
         );
     }

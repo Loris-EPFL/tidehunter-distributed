@@ -191,7 +191,6 @@ impl DistributedTidehunter {
             .map(|owner| owner.effective_configuration())
     }
 
-
     #[cfg(test)]
     fn from_native_parts(db: Arc<SuiDb>) -> Self {
         Self::from_native_parts_with_interval(

@@ -501,7 +501,6 @@ impl RunConfig {
         }
     }
 
-
     /// The raw value of a mode key: the run option first, else the prepared
     /// external config document. A prepared config is authoritative only for
     /// keys the run does not override.

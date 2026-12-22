@@ -219,7 +219,10 @@ fn an_operation_failure_latches_and_returns_neutral_values() {
 fn removed_contract_mode_keys_are_refused() {
     assert!(reject_removed_contract_modes(&serde_json::json!({})).is_ok());
     for (key, value) in [
-        ("visibility", serde_json::json!({"visibility": "global_prefix"})),
+        (
+            "visibility",
+            serde_json::json!({"visibility": "global_prefix"}),
+        ),
         (
             "visibility",
             serde_json::json!({"external_remote_config": {"visibility": "native"}}),
@@ -230,10 +233,12 @@ fn removed_contract_mode_keys_are_refused() {
             serde_json::json!({"external_remote_config": {"recovery": "committed_witness"}}),
         ),
     ] {
-        let error = reject_removed_contract_modes(&value)
-            .expect_err("the removed key must be refused");
+        let error =
+            reject_removed_contract_modes(&value).expect_err("the removed key must be refused");
         assert!(
-            error.contains(&format!("prepared case {key} was removed from the main line")),
+            error.contains(&format!(
+                "prepared case {key} was removed from the main line"
+            )),
             "unexpected error: {error}"
         );
     }
