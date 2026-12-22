@@ -244,7 +244,21 @@ fn packed_crash_cuts_keep_only_the_contiguous_valid_prefix() {
         released.is_empty(),
         "no frame releases while its bytes are not fully covered"
     );
-    let (frames, stop) = raw_scan(&client);
+    // A hidden completion does not mean the write already ran: wait for the
+    // held page's bytes before scanning the owner file.
+    let bytes_deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    let (frames, stop) = loop {
+        let scan = raw_scan(&client);
+        if !scan.0.is_empty() {
+            break scan;
+        }
+        assert!(
+            std::time::Instant::now() < bytes_deadline,
+            "the held page write never reached the owner file"
+        );
+        let _ = client.wait_leased_flights();
+        std::thread::yield_now();
+    };
     assert_eq!(
         frames.len(),
         1,

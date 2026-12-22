@@ -1793,9 +1793,11 @@ fn paused_caller_does_not_stall_owner_progress_or_admit_invalid_chunk() {
 
 /// Room for several frames in one leased extent: frames in flight together
 /// must share an extent, and the default 4 KiB fragment holds a single frame.
+/// Block layout, so one held completion id names one frame.
 fn frame_room(config: &mut RemoteDatabaseConfig) {
     config.storage.fragment_bytes = 64 * 1024;
     config.storage.wal_file_bytes = 256 * 1024;
+    config.frame_packing = Some(crate::distributed::remote_db::FramePacking::Off);
 }
 
 /// Hold owner `owner`'s first leased frame completion, so its prefix (and,
@@ -1837,7 +1839,7 @@ fn release_frames(db: &RemoteDatabase, owner: usize) {
 #[test]
 fn same_shard_window_appends_successor_before_prefix_is_durable() {
     let shape = KeyShape::new_single(4, 1, KeyType::uniform(1));
-    let fixture = Fixture::new_with_config(128, shape, 2, frame_room).synchronous();
+    let fixture = Fixture::new_with_config(128, shape, 2, frame_room);
     let mut db = fixture.open();
     // The first frame's completion is held: its prefix is not durable.
     let reaped = hold_first_frame(&db, 0);
@@ -1862,22 +1864,41 @@ fn same_shard_window_appends_successor_before_prefix_is_durable() {
         wait_frames_written(&db, 0, reaped, 2),
         "successor must reach the owner WAL during the stall"
     );
-    assert_eq!(worker_groups(&db, 0), 2);
+    let epoch = db.epoch();
+    for sequence in [2u64, 3] {
+        settle_publication_sequence(&db, epoch, sequence);
+    }
+    assert_eq!(
+        worker_groups(&db, 0),
+        1,
+        "the later group released; only the held front group remains charged"
+    );
     wait_for_flights(&db, 0, 2);
     assert_eq!(db.core.clients[0].queue.snapshot(), (5, 5, vec![]));
-    assert_worker_bytes(&db, 0, 2, &[0, 1, 2, 3]);
+    assert_worker_bytes(&db, 0, 1, &[0, 1]);
     assert_eq!(db.core.published_next(), 0);
     assert!(
-        (0..4).all(|sequence| db.core.durable_receipt(sequence).is_none()),
-        "the later append must not make a response while its prefix is stalled"
+        (0..2).all(|sequence| db.core.durable_receipt(sequence).is_none()),
+        "the held prefix stays unconfirmed"
     );
-    assert!((0..4u32).all(|key| {
-        db.core
-            .table
-            .get(KeySpace(0), &key.to_be_bytes(), newest_cut())
-            .unwrap()
-            .is_none()
-    }));
+    for sequence in [2u64, 3] {
+        assert!(
+            db.core.durable_receipt(sequence).is_some(),
+            "later frame {sequence} confirms independently"
+        );
+    }
+    for key in 0..2u32 {
+        assert!(
+            db.core
+                .table
+                .get(KeySpace(0), &key.to_be_bytes(), newest_cut())
+                .unwrap()
+                .is_none()
+        );
+    }
+    for key in 2..4u32 {
+        assert_eq!(value(&mut db, key), Some(vec![key as u8; 32]));
+    }
 
     release_frames(&db, 0);
     assert_eq!(
@@ -1899,10 +1920,7 @@ fn same_shard_window_appends_successor_before_prefix_is_durable() {
 #[test]
 fn held_owner_frame_does_not_block_later_or_cross_owner_confirmation() {
     let shape = KeyShape::new_single(4, 1, KeyType::uniform(1));
-    let fixture = Fixture::new_with_config(128, shape, 2, |config| {
-        frame_room(config);
-        config.frame_packing = Some(crate::distributed::remote_db::FramePacking::Off);
-    });
+    let fixture = Fixture::new_with_config(128, shape, 2, frame_room);
     let mut db = fixture.open();
     let reaped = hold_first_frame(&db, 0);
     let held = db
@@ -1936,7 +1954,7 @@ fn held_owner_frame_does_not_block_later_or_cross_owner_confirmation() {
 #[test]
 fn tail_flush_dispatches_third_group_before_prior_durability() {
     let shape = KeyShape::new_single(4, 1, KeyType::uniform(1));
-    let fixture = Fixture::new_with_config(128, shape, 1, frame_room).synchronous();
+    let fixture = Fixture::new_with_config(128, shape, 1, frame_room);
     let mut db = fixture.open();
     let reaped = hold_first_frame(&db, 0);
     let operations: Vec<_> = (0..3u64)
@@ -1947,18 +1965,30 @@ fn tail_flush_dispatches_third_group_before_prior_durability() {
     db.submit(operations[1], vec![put(801, 1)]).unwrap();
     db.submit(operations[2], vec![put(802, 2)]).unwrap();
     let reached_owner = wait_frames_written(&db, 0, reaped, 3);
-    let in_flight = worker_groups(&db, 0);
+    let epoch = db.epoch();
+    for sequence in [1u64, 2] {
+        settle_publication_sequence(&db, epoch, sequence);
+    }
+    let active_groups = worker_groups(&db, 0);
+    let formed_groups = db.core.clients[0].accounting.formed_groups.lock().len();
     wait_for_flights(&db, 0, 3);
-    assert_worker_bytes(&db, 0, 3, &[0, 1, 2]);
-    let acknowledgements_held = (0..3).all(|sequence| db.core.durable_receipt(sequence).is_none());
+    assert_worker_bytes(&db, 0, 1, &[0]);
+    let held_unconfirmed = db.core.durable_receipt(0).is_none();
+    let later_confirmed =
+        db.core.durable_receipt(1).is_some() && db.core.durable_receipt(2).is_some();
     let published = db.core.published_next();
     release_frames(&db, 0);
     assert!(
         reached_owner,
         "third group must reach the owner WAL while the prefix is not durable"
     );
-    assert_eq!(in_flight, 3);
-    assert!(acknowledgements_held);
+    assert_eq!(formed_groups, 3, "three groups reached the owner");
+    assert_eq!(
+        active_groups, 1,
+        "the later groups released; only the held front remains charged"
+    );
+    assert!(held_unconfirmed, "the held frame stays unconfirmed");
+    assert!(later_confirmed, "later frames confirm independently");
     assert_eq!(published, 0);
     assert_eq!(
         complete_owner(&db, 0, &[0, 1, 2]),
@@ -1983,7 +2013,7 @@ fn tail_flush_dispatches_third_group_before_prior_durability() {
 fn tail_flush_respects_bounded_leased_frame_window() {
     const WINDOW: usize = 4;
     let shape = KeyShape::new_single(4, 1, KeyType::uniform(1));
-    let mut fixture = Fixture::new_with_config(128, shape, 1, frame_room).synchronous();
+    let mut fixture = Fixture::new_with_config(128, shape, 1, frame_room);
     fixture.config.owner_append_occupancy = WINDOW;
     fixture.config.live_nvme.leased_write_window = Some(WINDOW);
     let db = fixture.open();
@@ -2000,26 +2030,36 @@ fn tail_flush_respects_bounded_leased_frame_window() {
         .unwrap();
     }
     wait_for_flights(&db, 0, WINDOW);
-    let in_flight = worker_groups(&db, 0);
-    let (head, next, queued) = db.core.clients[0].queue.snapshot();
-    let staged = queued.len();
-    assert_eq!(head, in_flight as u64 + 1);
+    let submitted = db.core.clients[0]
+        .client
+        .lock()
+        .leased_test_write_submissions()
+        .len();
+    let (_, next, _) = db.core.clients[0].queue.snapshot();
+    assert_eq!(submitted, WINDOW, "only the leased frame window submits");
     assert_eq!(next, count as u64 + 1);
+    let epoch = db.epoch();
+    for sequence in 1..WINDOW as u64 {
+        settle_publication_sequence(&db, epoch, sequence);
+    }
     assert_eq!(
-        queued,
-        (in_flight as u64..count as u64)
-            .map(|seq| (seq + 1, seq, 1))
-            .collect::<Vec<_>>()
+        db.core.clients[0]
+            .client
+            .lock()
+            .leased_test_write_submissions()
+            .len(),
+        WINDOW,
+        "later completion releases do not widen the submitted window"
     );
-    assert_worker_bytes(
-        &db,
-        0,
-        in_flight,
-        &(0..in_flight as u64).collect::<Vec<_>>(),
+    assert_eq!(
+        db.core.clients[0].client.lock().append_flights_in_flight(),
+        WINDOW
     );
+    assert!(db.core.durable_receipt(0).is_none());
+    for sequence in 1..WINDOW as u64 {
+        assert!(db.core.durable_receipt(sequence).is_some());
+    }
     release_frames(&db, 0);
-    assert_eq!(in_flight, WINDOW);
-    assert_eq!(staged, count - WINDOW);
     let sequences: Vec<_> = (0..count as u64).collect();
     assert_eq!(
         complete_owner(&db, 0, &sequences),

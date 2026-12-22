@@ -31,10 +31,19 @@ fn lease_ahead_switch_into_a_new_wal_file_rebinds_the_writer_queue() {
             }
         }
         client.drain_leased_flights(&mut released, None).unwrap();
-        let receipts: Vec<_> = released
+        let mut receipts: Vec<_> = released
             .into_iter()
             .map(|(_, receipts)| receipts[0])
             .collect();
+        // Each frame releases on its own completion, so pair by version.
+        receipts.sort_unstable_by_key(|receipt| receipt.appended().version().sequence);
+        assert!(
+            receipts
+                .iter()
+                .map(|receipt| receipt.appended().version().sequence)
+                .eq(0..9),
+            "{tier:?}: each frame releases once"
+        );
         assert_eq!(fixture.metrics.snapshot().counts.max_leased_in_flight, 4);
         let current = client.live_leased.current.as_ref().unwrap();
         assert_eq!(current.lease.extent.segment.file_index, 1);
