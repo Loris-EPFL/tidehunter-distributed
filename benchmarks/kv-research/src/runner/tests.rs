@@ -3928,9 +3928,6 @@ fn live_interval_requires_complete_monotone_route_counters() {
         "actor_spin_hits",
         "actor_parks",
         "inline_installs",
-        "floor_wait_ns",
-        "floor_wait_samples",
-        "floor_wait_parks",
         "leased_seal_members",
         "leased_seal_samples",
         "leased_slots_in_flight",
@@ -3942,9 +3939,6 @@ fn live_interval_requires_complete_monotone_route_counters() {
         "adoption_frontier_samples",
         "control_adoption_waits",
         "control_adoption_wait_ns",
-        "wait_readable_ns",
-        "wait_readable_samples",
-        "native_ack_waits_avoided",
         // Always-on lock evidence: every class is a required delta field.
         // It is present in a boundary snapshot of this binary in every run.
         "lock_lane_driver_acquisitions",
@@ -4047,8 +4041,6 @@ fn live_interval_requires_complete_monotone_route_counters() {
         "leased_put_submit",
         "leased_put_completion",
         "leased_put_ack",
-        "leased_put_readable_own",
-        "leased_put_readable_prefix",
         "extent_switch",
         "grant_resolve",
     ] {
@@ -4083,9 +4075,6 @@ fn live_interval_requires_complete_monotone_route_counters() {
         "actor_spin_hits",
         "actor_parks",
         "inline_installs",
-        "floor_wait_ns",
-        "floor_wait_samples",
-        "floor_wait_parks",
         "leased_seal_members",
         "leased_seal_samples",
         "leased_slots_in_flight",
@@ -4097,9 +4086,6 @@ fn live_interval_requires_complete_monotone_route_counters() {
         "adoption_frontier_samples",
         "control_adoption_waits",
         "control_adoption_wait_ns",
-        "wait_readable_ns",
-        "wait_readable_samples",
-        "native_ack_waits_avoided",
         // Always-on lock evidence: every class is a required delta field.
         // It is present in a boundary snapshot of this binary in every run.
         "lock_lane_driver_acquisitions",
@@ -4196,8 +4182,6 @@ fn live_interval_requires_complete_monotone_route_counters() {
         "leased_put_submit",
         "leased_put_completion",
         "leased_put_ack",
-        "leased_put_readable_own",
-        "leased_put_readable_prefix",
         "extent_switch",
     ] {
         let mut measured = end.clone();

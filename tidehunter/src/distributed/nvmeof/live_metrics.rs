@@ -275,19 +275,9 @@ counter_fields!(
     /// local CQE harvest (the `leased_write` span of this put's frame).
     leased_put_completion_ns,
     leased_put_completion_samples,
-    /// Caller acknowledgement: the sampled put's wait for the published prefix
-    /// to cover it, after its frame completed and published.
+    /// Caller acknowledgement of the sampled put: its return after publication.
     leased_put_ack_ns,
     leased_put_ack_samples,
-    /// Sampled readable ack: wait until this put's own batch published. Zero
-    /// means the batch was already published when the wait began.
-    leased_put_readable_own_ns,
-    leased_put_readable_own_samples,
-    /// Sampled readable ack: wait after the put's own batch published for an
-    /// earlier unresolved batch (the head-of-line component). Own plus prefix
-    /// is the whole readable wait.
-    leased_put_readable_prefix_ns,
-    leased_put_readable_prefix_samples,
     extent_switch_ns,
     extent_switch_samples,
     lease_reserve_ns,
@@ -425,12 +415,6 @@ counter_fields!(
     actor_parks,
     /// Frames the owner worker published on its own thread.
     inline_installs,
-    /// Caller wait on the published floor (a covered call is not sampled).
-    floor_wait_ns,
-    floor_wait_samples,
-    /// Floor waits that parked on a shard instead of finding the watermark
-    /// already covering them.
-    floor_wait_parks,
     /// Caller ack spins that observed the slot outcome installed before
     /// parking, and spins whose budget expired so the caller parked. Both stay
     /// zero unless the ack spin budget opts in.
@@ -467,12 +451,6 @@ counter_fields!(
     /// asynchronous adoption, and that wait (closing-extent plus round).
     control_adoption_waits,
     control_adoption_wait_ns,
-    /// Acknowledged writes that waited for the published prefix to cover them.
-    wait_readable_ns,
-    wait_readable_samples,
-    /// Native visibility: acknowledged writes that skipped the published-floor
-    /// wait (the slot outcome is the acknowledgement).
-    native_ack_waits_avoided,
     /// Parallel publication: bounded claim CAS losses — a harvester found
     /// the generation already claimed or resolved and did nothing.
     parallel_claim_contentions,
@@ -554,10 +532,6 @@ pub enum LiveTimingStage {
     LeasedPutCompletion,
     /// Caller acknowledgement of the sampled put, after publication.
     LeasedPutAck,
-    /// Readable ack of one sampled put: until its own batch published.
-    LeasedPutReadableOwn,
-    /// Readable ack of one sampled put: earlier prefix after it published.
-    LeasedPutReadablePrefix,
     ExtentSwitch,
     AdoptionAsync,
     AdoptionSettle,
@@ -1014,14 +988,6 @@ impl LiveNvmeCounters {
             LiveTimingStage::LeasedPutAck => {
                 (&self.leased_put_ack_ns, &self.leased_put_ack_samples)
             }
-            LiveTimingStage::LeasedPutReadableOwn => (
-                &self.leased_put_readable_own_ns,
-                &self.leased_put_readable_own_samples,
-            ),
-            LiveTimingStage::LeasedPutReadablePrefix => (
-                &self.leased_put_readable_prefix_ns,
-                &self.leased_put_readable_prefix_samples,
-            ),
             LiveTimingStage::ExtentSwitch => (&self.extent_switch_ns, &self.extent_switch_samples),
             LiveTimingStage::AdoptionAsync => {
                 (&self.adoption_async_ns, &self.adoption_async_samples)
@@ -1100,14 +1066,6 @@ impl LiveNvmeCounters {
             .fetch_max(depth, Ordering::Relaxed);
     }
 
-    /// One caller wait on the published floor: its duration, and whether it
-    /// parked instead of finding the watermark already covering it.
-    pub(crate) fn record_floor_wait(&self, waited_ns: u64, parked: u64) {
-        // Relaxed: evidence only, not a publication barrier.
-        self.floor_wait_ns.fetch_add(waited_ns, Ordering::Relaxed);
-        self.floor_wait_samples.fetch_add(1, Ordering::Relaxed);
-        self.floor_wait_parks.fetch_add(parked, Ordering::Relaxed);
-    }
     /// The caller ack spin found the slot outcome installed: no park. The
     /// opt-in ack spin path lands with the cell that uses it; the exported
     /// counter stays zero otherwise.
@@ -1209,33 +1167,11 @@ impl LiveNvmeCounters {
             .fetch_add(waited_ns, Ordering::Relaxed);
     }
 
-    /// Test observation: acknowledgements that skipped the floor wait.
-    #[cfg(test)]
-    pub(crate) fn native_ack_wait_avoided_count(&self) -> u64 {
-        self.native_ack_waits_avoided.load(Ordering::Relaxed)
-    }
-
     /// One batch entered the index-apply window with `count` batches in it.
     pub(crate) fn record_native_commits_in_flight(&self, count: u64) {
         // Relaxed: gauge peak, not an event sum or a visibility barrier.
         self.max_native_commits_in_flight
             .fetch_max(count, Ordering::Relaxed);
-    }
-
-    /// One acknowledged write whose acknowledgement needed no published-floor
-    /// wait because `native` visibility installs the outcome after its insert.
-    pub(crate) fn record_native_ack_wait_avoided(&self) {
-        // Relaxed: evidence only, not a visibility barrier.
-        self.native_ack_waits_avoided
-            .fetch_add(1, Ordering::Relaxed);
-    }
-
-    /// One acknowledged write that waited for the published prefix to cover it.
-    pub(crate) fn record_wait_readable(&self, waited_ns: u64) {
-        // Relaxed: evidence only, not a publication barrier.
-        self.wait_readable_ns
-            .fetch_add(waited_ns, Ordering::Relaxed);
-        self.wait_readable_samples.fetch_add(1, Ordering::Relaxed);
     }
 }
 

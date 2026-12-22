@@ -216,45 +216,40 @@ fn an_operation_failure_latches_and_returns_neutral_values() {
 }
 
 #[test]
-fn contract_modes_default_native_and_honour_explicit_arms() {
+fn recovery_contract_defaults_native_and_honours_explicit_arm() {
     assert_eq!(
-        contract_modes(&serde_json::json!({})).unwrap(),
-        ("native", "native"),
+        recovery_contract(&serde_json::json!({})).unwrap(),
+        "native",
         "an absent key must keep the single-host contract"
     );
     assert_eq!(
-        contract_modes(&serde_json::json!({
-            "visibility": "global_prefix", "recovery": "committed_witness"
-        }))
-        .unwrap(),
-        ("global_prefix", "committed_witness"),
-        "explicit opt-in arms must be recorded, not refused"
+        recovery_contract(&serde_json::json!({"recovery": "committed_witness"})).unwrap(),
+        "committed_witness",
+        "an explicit opt-in arm must be recorded, not refused"
     );
     assert_eq!(
-        contract_modes(&serde_json::json!({
-            "external_remote_config": {"visibility": "global_prefix"}
+        recovery_contract(&serde_json::json!({
+            "external_remote_config": {"recovery": "committed_witness"}
         }))
         .unwrap(),
-        ("global_prefix", "native"),
+        "committed_witness",
         "the prepared document decides when the run does not override it"
     );
     assert_eq!(
-        contract_modes(&serde_json::json!({
-            "visibility": "native", "recovery": "native",
-            "external_remote_config": {"visibility": "global_prefix", "recovery": "committed_witness"}
+        recovery_contract(&serde_json::json!({
+            "recovery": "native",
+            "external_remote_config": {"recovery": "committed_witness"}
         }))
         .unwrap(),
-        ("native", "native"),
+        "native",
         "an explicit run key must win over the prepared document"
     );
     for bad in [
-        serde_json::json!({"visibility": "owner_prefix"}),
-        serde_json::json!({"visibility": 1}),
         serde_json::json!({"recovery": "witness"}),
         serde_json::json!({"recovery": true}),
     ] {
         assert!(
-            contract_modes(&bad).is_err(),
+            recovery_contract(&bad).is_err(),
             "an unknown or mistyped mode must be refused: {bad}"
         );
     }

@@ -272,54 +272,6 @@ impl FramePacking {
     }
 }
 
-/// Read visibility of the live point and batch reads.
-///
-/// Every other read consumer (snapshots, iterators at a held cut, checkpoints,
-/// relocation, `DropCells`, the durable cut and recovery) keeps the global
-/// published floor in both modes. Only the live read cut and the write
-/// acknowledgement differ.
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum VisibilityMode {
-    /// Native Tidehunter's visibility unit: a batch becomes readable when its
-    /// own index insert completes. A live read resolves at the unbounded
-    /// all-epoch cut behind the batch fence, so it sees only whole batches; a
-    /// write is acknowledged by its own slot outcome, after its insert, and
-    /// waits for no other owner or batch. Cross-key order between concurrent
-    /// batches is their insert order, as on one host.
-    #[default]
-    Native,
-    /// The global published prefix: a live read sees exactly the contiguous
-    /// published prefix, and an acknowledgement waits for that prefix to cover
-    /// its batch. This is the earlier contract, unchanged; a deployment that
-    /// needs a version prefix for live readers selects it explicitly.
-    GlobalPrefix,
-}
-
-impl VisibilityMode {
-    /// The config label, also used by documentation and reports.
-    #[must_use]
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Native => "native",
-            Self::GlobalPrefix => "global_prefix",
-        }
-    }
-
-    /// Whether this is [`Self::Native`], the value an absent key means.
-    #[must_use]
-    pub const fn is_default(&self) -> bool {
-        matches!(self, Self::Native)
-    }
-
-    /// Live reads resolve at the unbounded all-epoch cut and the
-    /// acknowledgement skips the floor wait.
-    #[must_use]
-    pub const fn is_native(self) -> bool {
-        matches!(self, Self::Native)
-    }
-}
-
 /// The seal rule an owner worker applies to leased frames.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -611,19 +563,6 @@ pub struct RemoteDatabaseConfig {
     /// adds its ledger cost to the write path.
     #[serde(default, skip_serializing_if = "RecoveryContract::is_default")]
     pub recovery: RecoveryContract,
-    /// Read visibility of live point and batch reads. Absent means `native`,
-    /// the contract of single-host Tidehunter: a write is readable once its own
-    /// batch is in the index, a batch is atomic for readers, and the
-    /// acknowledgement waits for nothing. `global_prefix` restores the earlier
-    /// contract, where a live read sees the contiguous published prefix and an
-    /// acknowledgement waits for it. Snapshots, held checkpoints, iterators at
-    /// a held cut, the durable cut and recovery always use the global floor.
-    ///
-    /// `native` uses pending entries and one `Transaction::commit` per batch,
-    /// so live reads see each batch whole or not at all. `global_prefix`
-    /// restores the earlier prefix contract.
-    #[serde(default, skip_serializing_if = "VisibilityMode::is_default")]
-    pub visibility: VisibilityMode,
     /// Physical frame layout of the leased owner-WAL stream. An explicit value
     /// wins. An absent key resolves by tier through
     /// [`Self::effective_frame_packing`]: `pack` at the native tier, whose
@@ -666,6 +605,12 @@ fn reject_removed_publication_keys(value: &serde_yaml::Value) -> Result<(), Stri
     if mapping.contains_key(serde_yaml::Value::from("publication_combine_budget_us")) {
         return Err(
             "remote_db.publication_combine_budget_us was removed: publication has no combine budget; remove the key"
+                .into(),
+        );
+    }
+    if mapping.contains_key(serde_yaml::Value::from("visibility")) {
+        return Err(
+            "remote_db.visibility was removed from the main line; the only visibility is native. Remove the key. The stronger contract is on feat/nvmeof-extras."
                 .into(),
         );
     }
@@ -739,8 +684,6 @@ struct RemoteDatabaseConfigDef {
     durable_cut: DurableCutConfig,
     #[serde(default)]
     recovery: RecoveryContract,
-    #[serde(default)]
-    visibility: VisibilityMode,
     #[serde(default)]
     frame_packing: Option<FramePacking>,
     #[serde(default)]
@@ -2495,7 +2438,6 @@ impl RemoteDatabase {
                         metrics,
                         &partitions,
                         &retained_streams,
-                        config.visibility,
                     )?;
                     table.validate_partitions(&partitions)?;
                     Ok((table, elapsed(table_started)))
@@ -3382,9 +3324,8 @@ impl RemoteDatabase {
         Ok(results)
     }
 
-    /// The live read: a scalar lookup at the live cut (the publication
-    /// watermark in `global_prefix` visibility, every inserted entry behind the
-    /// batch fence in `native`), which may fill the native per-cell LRU from the
+    /// The live read: a scalar lookup at the live cut (every inserted entry
+    /// behind the batch fence), which may fill the native per-cell LRU from the
     /// member it fetched.
     pub fn get(&mut self, ks: KeySpace, key: &[u8]) -> Result<Option<Bytes>, LocalDbError> {
         self.get_at_cut(ks, key, self.core.table.live_cut(), true)

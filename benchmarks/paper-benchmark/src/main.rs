@@ -402,10 +402,10 @@ pub fn main() {
             if let Some(effective) = storage.effective_configuration() {
                 report!(report, "Distributed effective configuration: {effective}");
             }
-            let (visibility, recovery) = storage.contract_modes();
+            let recovery = storage.recovery_contract();
             report!(
                 report,
-                "Distributed contract modes: visibility={visibility}, recovery={recovery} (native is the single-host default; global_prefix and committed_witness are opt-in)"
+                "Distributed recovery contract: recovery={recovery} (native is the single-host default; committed_witness is opt-in)"
             );
             report!(
                 report,

@@ -2302,30 +2302,27 @@ to equal it. A job record with no tier predates tiers and is native. The plot da
 backend that changes tier and exports `durability_tier` in `plot-data.csv` and `plots.json`.
 
 
-## Tidehunter contract modes (visibility and recovery)
+## Tidehunter recovery contract
 
-A Tidehunter case may also name `visibility` (`native` default, or `global_prefix`) and
-`recovery` (`native` default, or `committed_witness`). `native` is the single-host contract:
-a write is visible when its own batch is inserted, with no cross-owner prefix wait, and
-recovery replays every CRC-valid owner WAL frame (an uncertain write whose reply was lost is
-recovered). `global_prefix` makes a live read see the contiguous published prefix and makes
-the acknowledgement wait for it; `committed_witness` stops recovery at the on-device commit
-record, so an uncertain write is dropped on reopen. The modes are orthogonal to the
-acknowledgement tier and never change the crash-loss set; they are read-visibility and
-recovery bounds, not durability settings.
+A Tidehunter case may name a `recovery` contract (`native` default, or
+`committed_witness`). `native` replays every CRC-valid owner WAL frame, including an
+uncertain write whose reply was lost; `committed_witness` stops recovery at the on-device
+commit record, so an uncertain write is dropped on reopen. The contract is orthogonal to
+the acknowledgement tier and never changes the crash-loss set. Read visibility is the
+native contract only and has no case option.
 
-The planner resolves each mode from the job key, then the spec key, else `native`; a generated
-standard matrix copies the spec arm to every Tidehunter job. Reviewed focused, M3, perf, q0 and
-native-twin specs are exact case sets, so they refuse a non-default spec arm instead of
-silently rewriting the reviewed keys; an opt-in arm is a new standard spec (and review), not
-an edit to a focused selection. `cloud_campaign.make_run_config` writes both keys into the run
-config, the controller writes them into `prepare-input.json` and requires the prepared
-`remote.json`/`external-manifest.json` to state the same values, and every run records them in
-`manifest.json` (`backend_info.configuration.visibility`/`recovery` and `run.visibility`/
-`run.recovery`). An older run without the keys is native. `plot_cloud_comparison.py`
-exports `visibility` and `recovery` in `plot-data.csv` and `plots.json` (from the executed
-manifest, falling back to `native`), `focused_analysis.py` adds them to its pairing contract
-and rows, and `nvmeof_path.py` adds them to its result columns for Tidehunter rows only.
+The planner resolves `recovery` from the job key, then the spec key, else `native`; a
+generated standard matrix copies the spec arm to every Tidehunter job. Reviewed focused,
+M3, perf, q0 and native-twin specs are exact case sets, so they refuse a non-default spec
+arm instead of silently rewriting the reviewed keys. `cloud_campaign.make_run_config`
+writes an explicit non-default key into the run config, the controller writes it into
+`prepare-input.json` and requires the prepared `remote.json`/`external-manifest.json` to
+state the same value, and every run records it in `manifest.json`. An older run without
+the key is native. `plot_cloud_comparison.py` exports `recovery` (and historical
+`visibility` when an old run recorded it) in `plot-data.csv` and `plots.json`,
+`focused_analysis.py` adds `recovery` (and historical `visibility`) to its pairing
+contract and rows, and `nvmeof_path.py` adds them to its result columns for Tidehunter
+rows only.
 
 ## Compact leased A/B report
 

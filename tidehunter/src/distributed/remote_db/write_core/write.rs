@@ -192,14 +192,17 @@ impl WriteCore {
             break result;
         };
         // The slot and credit are released (`queued` dropped with the loop
-        // body): an acknowledged write is readable by its writer, so wait for
-        // the published prefix to cover it (`wait_readable`). That caller-side
-        // wait is the sampled put's acknowledgement stage; the encode, submit
-        // and completion stages come from the frame that carries this put's
-        // batch, so all of them describe the same put. The readable wait also
-        // splits the acknowledgement into own-batch and earlier-prefix parts.
+        // body). A native acknowledgement means the batch's own outcome is
+        // installed after its index insert; the sampled put's acknowledgement
+        // stage is this caller's return. The encode, submit and completion
+        // stages come from the frame that carries this put's batch, so all of
+        // them describe the same put.
         let ack_started = staged.map(|_| Instant::now());
-        let result = result.and_then(|version| self.wait_readable(version, deadline, staged));
+        let result = result.and_then(|version| {
+            self.ensure_healthy()
+                .map(|()| version)
+                .map_err(|error| LocalDbError::unknown(version, error))
+        });
         if let (Some(started), Some(counters)) = (ack_started, staged) {
             counters.record_timing(LiveTimingStage::LeasedPutAck, elapsed(started), 1);
         }
@@ -209,11 +212,7 @@ impl WriteCore {
         self.stats
             .storage_wait_ns
             .fetch_add(elapsed(started), Ordering::Relaxed);
-        result.and_then(|version| {
-            self.ensure_healthy()
-                .map(|()| version)
-                .map_err(|error| LocalDbError::unknown(version, error))
-        })
+        result
     }
 
     /// Submit one singleton `DropCells` batch and wait for its publication.

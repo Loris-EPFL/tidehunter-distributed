@@ -124,7 +124,6 @@ pub(super) fn coordinator_config(
         live_nvme: live_config(DurabilityTier::Native),
         durable_cut: Default::default(),
         recovery: Default::default(),
-        visibility: Default::default(),
         frame_packing: Default::default(),
         index: Default::default(),
     }
@@ -217,13 +216,6 @@ impl Fixture {
         group_max_batches: u32,
     ) -> Self {
         Self::new_with_config(max_batches, shape, group_max_batches, |_| {})
-    }
-
-    /// Opt one test into the earlier read visibility (`global_prefix`). Absent,
-    /// a fixture opens in the default `native` mode. Call before `open`.
-    pub(super) fn global_prefix(mut self) -> Self {
-        self.config.visibility = crate::distributed::remote_db::VisibilityMode::GlobalPrefix;
-        self
     }
 
     /// Opt out of the parallel tracker's timed linger park: zero the linger
@@ -1400,11 +1392,10 @@ fn drain_refills_a_ready_node_while_the_first_logical_group_is_stalled() {
         2
     );
     assert_eq!(db.core.published_next(), 0);
-    // Native visibility (the default): a batch is readable once its own insert
-    // completes, as native applies each write at insert time, so these durable
-    // batches behind the unresolved prefix are visible while the first logical
-    // group is still held. `global_prefix` hides them until the prefix crosses
-    // (see `write_core/scenario_tests/visibility.rs`).
+    // Native visibility: a batch is readable once its own insert completes, as
+    // native applies each write at insert time, so these durable batches behind
+    // the unresolved prefix are visible while the first logical group is still
+    // held (see `write_core/scenario_tests/visibility.rs`).
     let epoch = db.epoch();
     for sequence in 2..6u64 {
         settle_publication_sequence(&db, epoch, sequence);

@@ -12,68 +12,6 @@ fn settle(core: &WriteCore) {
     core.wait_settled().unwrap();
 }
 
-/// A hole in the global order holds the watermark: a higher batch publishes
-/// (its slot resolves) but the floor stays below the hole until the hole's
-/// receipts are handed over. The floor never regresses, and a reader that is
-/// released late sees both rows.
-#[test]
-fn the_watermark_is_a_published_prefix_never_a_resolved_set() {
-    // The watermark itself is mode independent; the live read below stops at
-    // it only under the global-prefix contract, so this pins that mode. The
-    // native live cut is covered in `visibility.rs`.
-    let fixture = Fixture::new();
-    let mut config = fixture.config.clone();
-    config.visibility = crate::distributed::remote_db::VisibilityMode::GlobalPrefix;
-    let mut db = fixture.try_open_with(config).unwrap();
-    let core = Arc::clone(&db.core);
-    // Owner 0's first write pauses before its receipts are handed to the actor:
-    // the batch is durable at its owner and unpublished here.
-    let (hook, handed, resume) = gate();
-    core.test_hooks.lock().before_publish = Some(hook);
-    let first = spawn_write(&core, fixture.operation(0, 1), vec![put(1, 1)]);
-    handed.recv_timeout(WAIT).unwrap();
-    assert_eq!(core.published_next(), 0, "the pause holds the head");
-    // Owner 1 is independent: its batch publishes beyond the hole, so its slot
-    // resolves while the floor is still below it. This is the state the old
-    // "is it published?" test could not distinguish from a contiguous prefix.
-    let second = spawn_write(&core, fixture.operation(1, 2), vec![put(2, 2)]);
-    wait_for("the second batch resolved", || {
-        core.sequencer.resolution(1) == Some(Resolution::Published)
-    });
-    assert_eq!(
-        core.published_next(),
-        0,
-        "a resolved set is not a prefix: the floor must not cross the hole"
-    );
-    assert_eq!(
-        core.published_floor(),
-        0,
-        "the mirror agrees with the state"
-    );
-    assert_eq!(
-        value(&mut db, 2),
-        None,
-        "a read below the floor sees nothing"
-    );
-    // The head's receipts are handed over: the prefix crosses both batches in
-    // one pass and both writers are released.
-    resume.send(()).unwrap();
-    assert_eq!(
-        first.recv_timeout(WAIT).unwrap().unwrap(),
-        version(&core, 0)
-    );
-    assert_eq!(
-        second.recv_timeout(WAIT).unwrap().unwrap(),
-        version(&core, 1)
-    );
-    assert_eq!(core.published_next(), 2);
-    assert_eq!(core.published_floor(), 2);
-    assert_eq!(value(&mut db, 1), Some(vec![1; 32]));
-    assert_eq!(value(&mut db, 2), Some(vec![2; 32]));
-    settle(&core);
-    db.shutdown().unwrap();
-}
-
 /// A caller whose batch already published reads the watermark and takes no
 /// lock at all: no shard gate, one load. The only lock the published path could
 /// take is the floor's shard gate, and the actor is quiescent here, so the count

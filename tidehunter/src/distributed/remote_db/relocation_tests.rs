@@ -230,7 +230,6 @@ impl Fixture {
             },
             durable_cut: Default::default(),
             recovery: Default::default(),
-            visibility: Default::default(),
             frame_packing: Default::default(),
             index: Default::default(),
         };

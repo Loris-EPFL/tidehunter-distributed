@@ -411,25 +411,6 @@ fn parallel_mixed_batch_dependents_publish_once() {
     db.shutdown().expect("the database shuts down");
 }
 
-/// `global_prefix` visibility with parallel publication: the acknowledgement
-/// waits for the tracker's floor advance, so an acked write is readable —
-/// the earlier contract, unchanged by where the prefix advances.
-#[test]
-fn parallel_global_prefix_ack_waits_the_floor() {
-    let fixture = Fixture::new().global_prefix();
-    let mut db = fixture.open();
-    db.write_batch(fixture.operation(0, 1), vec![put(41, 1)])
-        .expect("the write acknowledges");
-    assert_eq!(
-        value(&mut db, 41),
-        Some(vec![1; 32]),
-        "the acknowledged write reads back"
-    );
-    let core = Arc::clone(&db.core);
-    core.wait_settled().expect("the database settles");
-    db.shutdown().expect("the database shuts down");
-}
-
 /// The gating wake (design condition iii): with the backlog wakes suppressed
 /// the tracker sleeps and the capacity-8 ring fills; the write path's
 /// ring-occupancy pre-wake still forces tracker passes, so all twelve writes

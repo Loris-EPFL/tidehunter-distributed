@@ -315,24 +315,6 @@ fn fields(s: &LiveNvmeStats) -> Vec<(&'static str, u64, bool, &'static str)> {
             "Control request seconds waiting for a pending adoption: closing-extent wait plus adoption round",
         ),
         (
-            "wait_readable_seconds_total",
-            c.wait_readable_ns,
-            false,
-            "Acknowledged write to readable published prefix seconds",
-        ),
-        (
-            "wait_readable_samples_total",
-            c.wait_readable_samples,
-            false,
-            "Acknowledged writes that waited for the published prefix",
-        ),
-        (
-            "native_ack_waits_avoided_total",
-            c.native_ack_waits_avoided,
-            false,
-            "Acknowledged writes that skipped the published-floor wait in native visibility",
-        ),
-        (
             "publication_lag_seconds_total",
             c.publication_lag_ns,
             false,
@@ -379,24 +361,6 @@ fn fields(s: &LiveNvmeStats) -> Vec<(&'static str, u64, bool, &'static str)> {
             c.inline_installs,
             false,
             "Frames published by the owner worker on its own thread",
-        ),
-        (
-            "floor_wait_seconds_total",
-            c.floor_wait_ns,
-            false,
-            "Caller seconds waiting on the published floor",
-        ),
-        (
-            "floor_wait_samples_total",
-            c.floor_wait_samples,
-            false,
-            "Caller waits on the published floor",
-        ),
-        (
-            "floor_wait_parks_total",
-            c.floor_wait_parks,
-            false,
-            "Floor waits that parked on a shard instead of finding the watermark covering them",
         ),
         (
             "leased_ack_spin_hits_total",
@@ -667,19 +631,7 @@ fn fields(s: &LiveNvmeStats) -> Vec<(&'static str, u64, bool, &'static str)> {
         "leased_put_ack",
         leased_put_ack_ns,
         leased_put_ack_samples,
-        "Sampled leased put caller acknowledgement: wait for the published prefix to cover it, after its frame completed and published",
-    );
-    stage!(
-        "leased_put_readable_own",
-        leased_put_readable_own_ns,
-        leased_put_readable_own_samples,
-        "Sampled leased put readable ack until its own batch published; zero means it was already published when the wait began",
-    );
-    stage!(
-        "leased_put_readable_prefix",
-        leased_put_readable_prefix_ns,
-        leased_put_readable_prefix_samples,
-        "Sampled leased put readable ack after its own batch published, waiting for an earlier unresolved batch; own plus prefix is the readable wait",
+        "Sampled leased put caller acknowledgement at return after publication",
     );
     stage!(
         "extent_switch",

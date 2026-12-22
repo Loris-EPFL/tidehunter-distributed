@@ -8,7 +8,6 @@
 mod actor;
 mod crash_cut;
 mod fast_path;
-mod readable;
 mod visibility;
 
 use super::core::WriteCore;
@@ -121,115 +120,6 @@ fn assert_capacity_rejected(core: &Arc<WriteCore>, operation: [u8; 16], key: u32
     assert_eq!(core.next_sequence(), next);
     assert_eq!(core.admission.charges(), charges);
     core.ensure_healthy().unwrap();
-}
-
-#[test]
-fn aborted_floor_slot_is_crossed_and_its_dependent_publishes() {
-    // The prefix contract: the independent writer is acknowledged only when
-    // the published prefix covers it, and a live read stops at that prefix.
-    // The native counterpart (ack at its own outcome, live read beyond the
-    // floor) is in `scenario_tests/visibility.rs`.
-    let fixture = Fixture::new().global_prefix();
-    let mut db = fixture.open();
-    let core = Arc::clone(&db.core);
-    let aborted = fixture.operation(0, 1);
-    let (hook, encoding, resume) = gate();
-    {
-        let mut hooks = core.test_hooks.lock();
-        hooks.fail_prepared_operation = Some(aborted);
-        hooks.before_preparation = Some(hook);
-    }
-    // Sequence 0 is allocated (one in-flight owner, keys 1 and 2 registered),
-    // then held before encoding; its injected encoding failure aborts it.
-    let first = spawn_write(&core, aborted, vec![put(1, 1), put(2, 1)]);
-    encoding.recv_timeout(WAIT).unwrap();
-    assert_eq!(core.sequencer.resolution(0), Some(Resolution::Allocated));
-    assert_eq!(core.in_flight.len(), 1);
-    assert_eq!(core.pending_dependencies(), 2);
-    // Sequence 1 shares key 1: durable, but parked behind its predecessor.
-    let second = spawn_write(&core, fixture.operation(1, 2), vec![put(1, 2)]);
-    wait_for("dependent durable behind its predecessor", || {
-        core.publication_settled(1)
-    });
-    assert_eq!(core.sequencer.resolution(1), Some(Resolution::Durable));
-    assert_eq!(core.dependents_of(0), Some(vec![1u64]));
-    // Sequence 2 is independent and publishes beyond the unresolved floor. Its
-    // writer is acknowledged only once the published prefix covers it (Ok means
-    // readable), so the call parks in the prefix wait until the aborted head
-    // resolves. The signal comes from the wait itself, after the batch published.
-    let (waiting_hook, waiting) = mpsc::sync_channel(1);
-    core.test_hooks.lock().drain_wait_entered = Some(waiting_hook);
-    let independent = spawn_write(&core, fixture.operation(2, 3), vec![put(9, 9)]);
-    waiting.recv_timeout(WAIT).unwrap();
-    assert!(core.is_published(version(&core, 2)));
-    assert_eq!(core.published_next(), 0);
-    assert!(
-        matches!(independent.try_recv(), Err(mpsc::TryRecvError::Empty)),
-        "the write was acknowledged below an unresolved floor"
-    );
-    // Deviation (M) from native (PARITY.md, "Read visibility past an unresolved
-    // prefix"): reads resolve at the publication cut, which stops at the
-    // unresolved floor, so the batch published beyond it is invisible and its
-    // writer is not yet acknowledged.
-    assert_eq!(value(&mut db, 9), None);
-    assert_eq!(value(&mut db, 1), None);
-    // The allocated head has neither resolved nor released: no slot returns.
-    assert_eq!(core.sequencer.reuse_next(), 0);
-    assert_eq!(core.admission.charges().slots, 3);
-
-    resume.send(()).unwrap();
-    let error = first.recv_timeout(WAIT).unwrap().unwrap_err();
-    assert!(
-        error.message().contains("injected caller encoding failure"),
-        "{error}"
-    );
-    // An abort before READY has no remote effect: a definite failure.
-    assert_eq!(error.uncertain_version, None);
-    assert_eq!(
-        second.recv_timeout(WAIT).unwrap().unwrap(),
-        version(&core, 1)
-    );
-    assert_eq!(
-        independent.recv_timeout(WAIT).unwrap().unwrap(),
-        version(&core, 2)
-    );
-    // Read-your-writes: the acknowledged write is readable as soon as it returns.
-    assert_eq!(value(&mut db, 9), Some(vec![9; 32]));
-    core.wait_settled().unwrap();
-    assert_eq!(core.sequencer.resolution(0), Some(Resolution::Aborted));
-    assert_eq!(core.sequencer.resolution(1), Some(Resolution::Published));
-    assert_eq!(core.published_next(), 3);
-    assert_eq!(core.sequencer.reuse_next(), 3);
-    for sequence in 0..3 {
-        assert!(
-            core.dependents_of(sequence).is_none(),
-            "sequence {sequence} kept its released dependents"
-        );
-    }
-    // The aborted generation left no in-flight owner and no receipt.
-    assert!(core.in_flight.lookup(aborted).is_none());
-    assert_eq!(core.in_flight.len(), 0);
-    assert!(core.lookup_receipt(aborted).unwrap().is_none());
-    assert_eq!(core.pending_dependencies(), 0);
-    assert_eq!(value(&mut db, 1), Some(vec![2; 32]));
-    assert_eq!(value(&mut db, 2), None);
-    db.flush_index().unwrap();
-    assert_eq!(core.admission.charges(), AdmissionCharges::default());
-    // The aborted id left no effect: its retry is a fresh allocation.
-    assert_eq!(
-        core.write(aborted, vec![put(1, 1), put(2, 1)], None)
-            .unwrap(),
-        version(&core, 3)
-    );
-    drop(core);
-    db.shutdown().unwrap();
-    drop(db);
-    // Sealed recovery tolerates the aborted sequence gap.
-    let mut reopened = fixture.open();
-    assert_eq!(value(&mut reopened, 1), Some(vec![1; 32]));
-    assert_eq!(value(&mut reopened, 2), Some(vec![1; 32]));
-    assert_eq!(value(&mut reopened, 9), Some(vec![9; 32]));
-    reopened.shutdown().unwrap();
 }
 
 #[test]

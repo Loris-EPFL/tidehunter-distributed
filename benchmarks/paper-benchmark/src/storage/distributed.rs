@@ -27,7 +27,7 @@ use prometheus::Registry;
 use serde::Deserialize;
 use std::path::Path;
 use std::sync::{Arc, OnceLock};
-use tidehunter::distributed::remote_db::{RecoveryContract, VisibilityMode};
+use tidehunter::distributed::remote_db::RecoveryContract;
 use tidehunter::distributed::sui::Db as SuiDb;
 use tidehunter::key_shape::{KeyShape, KeySpace};
 
@@ -61,31 +61,24 @@ fn require_native_tier(options: &serde_json::Value) -> Result<(), String> {
     }
 }
 
-/// Contract modes the prepared case asks for. The explicit run key wins over
+/// Recovery contract the prepared case asks for. The explicit run key wins over
 /// the prepared `external_remote_config` document; an absent key is the
 /// engine's `native` default. Unknown values are refused here, before the
 /// open, so a misspelt arm cannot silently run as native.
-fn contract_modes(options: &serde_json::Value) -> Result<(&'static str, &'static str), String> {
-    let requested = |key: &str| {
-        options.get(key).or_else(|| {
-            options
-                .get("external_remote_config")
-                .and_then(|remote| remote.get(key))
-        })
-    };
+fn recovery_contract(options: &serde_json::Value) -> Result<&'static str, String> {
+    let requested = options.get("recovery").or_else(|| {
+        options
+            .get("external_remote_config")
+            .and_then(|remote| remote.get("recovery"))
+    });
     // Deserialize with the engine enums, so the mode names, snake_case spelling
     // and typo rejection cannot drift from the engine.
-    let visibility = match requested("visibility") {
-        Some(value) => VisibilityMode::deserialize(value)
-            .map_err(|error| format!("prepared case visibility: {error}"))?,
-        None => VisibilityMode::Native,
-    };
-    let recovery = match requested("recovery") {
+    let recovery = match requested {
         Some(value) => RecoveryContract::deserialize(value)
             .map_err(|error| format!("prepared case recovery: {error}"))?,
         None => RecoveryContract::Native,
     };
-    Ok((visibility.as_str(), recovery.as_str()))
+    Ok(recovery.as_str())
 }
 
 /// The coordinator database directory the prepared case names.
@@ -101,9 +94,9 @@ pub struct DistributedTidehunter {
     _memory_reporter: Option<MemoryGaugeReporter>,
     db: Option<Arc<SuiDb>>,
     ks: KeySpace,
-    /// Live-visibility mode and recovery contract the prepared case opened
-    /// with; the native defaults when the document omitted the keys.
-    modes: (&'static str, &'static str),
+    /// Recovery contract the prepared case opened with; the native default
+    /// when the document omitted the key.
+    recovery: &'static str,
     /// Owner frame limits the prepared document reported at open; used for
     /// the write-batch pre-check before any phase runs.
     frame_limits: Option<FrameLimits>,
@@ -135,7 +128,7 @@ impl DistributedTidehunter {
         .map_err(|error| format!("parse {}: {error}", config_path.display()))?;
         let options = case_options(&document)?;
         require_native_tier(options)?;
-        let modes = contract_modes(options)?;
+        let recovery = recovery_contract(options)?;
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
@@ -173,7 +166,7 @@ impl DistributedTidehunter {
             _memory_reporter: memory_reporter,
             db: Some(db),
             ks,
-            modes,
+            recovery,
             frame_limits: Some(frame_limits),
             write_window,
             write_window_bound,
@@ -199,9 +192,9 @@ impl DistributedTidehunter {
             .map(|owner| owner.effective_configuration())
     }
 
-    /// Live-visibility mode and recovery contract of the prepared case.
-    pub fn contract_modes(&self) -> (&'static str, &'static str) {
-        self.modes
+    /// Recovery contract of the prepared case.
+    pub fn recovery_contract(&self) -> &'static str {
+        self.recovery
     }
 
     #[cfg(test)]
@@ -225,7 +218,7 @@ impl DistributedTidehunter {
             _memory_reporter: memory_reporter,
             db: Some(db),
             ks,
-            modes: ("native", "native"),
+            recovery: "native",
             frame_limits: None,
             write_window: None,
             write_window_bound: None,

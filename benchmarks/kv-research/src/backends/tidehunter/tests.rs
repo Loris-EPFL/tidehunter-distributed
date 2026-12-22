@@ -1003,11 +1003,6 @@ fn external_preparation_records_contract_modes_and_omits_native_defaults() {
     let default_remote: RemoteDatabaseConfig =
         serde_json::from_slice(&fs::read(default_output.join("remote.json")).unwrap()).unwrap();
     assert_eq!(
-        default_remote.visibility,
-        VisibilityMode::Native,
-        "an omitted visibility key must prepare the native mode"
-    );
-    assert_eq!(
         default_remote.recovery,
         RecoveryContract::Native,
         "an omitted recovery key must prepare the native contract"
@@ -1015,12 +1010,11 @@ fn external_preparation_records_contract_modes_and_omits_native_defaults() {
     let raw: serde_json::Value =
         serde_json::from_slice(&fs::read(default_output.join("remote.json")).unwrap()).unwrap();
     assert!(
-        raw.get("visibility").is_none() && raw.get("recovery").is_none(),
-        "the native defaults must not grow keys in the prepared document: {raw}"
+        raw.get("recovery").is_none(),
+        "the native default must not grow the recovery key in the prepared document: {raw}"
     );
 
     let mut opted_in = base.clone();
-    opted_in["visibility"] = serde_json::json!("global_prefix");
     opted_in["recovery"] = serde_json::json!("committed_witness");
     fs::write(&input, serde_json::to_vec(&opted_in).unwrap()).unwrap();
     let opted_in_output = root.join("opt-in");
@@ -1028,18 +1022,13 @@ fn external_preparation_records_contract_modes_and_omits_native_defaults() {
     let remote: RemoteDatabaseConfig =
         serde_json::from_slice(&fs::read(opted_in_output.join("remote.json")).unwrap()).unwrap();
     assert_eq!(
-        remote.visibility,
-        VisibilityMode::GlobalPrefix,
-        "the requested visibility arm must reach the prepared document"
-    );
-    assert_eq!(
         remote.recovery,
         RecoveryContract::CommittedWitness,
         "the requested recovery arm must reach the prepared document"
     );
 
     let mut unknown = base;
-    unknown["visibility"] = serde_json::json!("owner_prefix");
+    unknown["recovery"] = serde_json::json!("unknown_contract");
     fs::write(&input, serde_json::to_vec(&unknown).unwrap()).unwrap();
     let rejected = root.join("rejected");
     refusal(&input, &rejected);

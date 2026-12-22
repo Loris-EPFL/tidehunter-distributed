@@ -16,7 +16,6 @@ use super::range::RangeGate;
 use super::receipts::{ReceiptIndex, ReceiptWindow};
 use super::sequencer::{Resolution, Sequencer};
 use crate::distributed::hybrid::table::HybridTable;
-use crate::distributed::nvmeof::live_metrics::LiveTimingStage;
 use crate::key_shape::KeyShape;
 use parking_lot::Mutex;
 use std::collections::{BTreeMap, HashMap, hash_map::RandomState};
@@ -185,46 +184,6 @@ impl CoreCounters {
             join_ns: self.shutdown_join_ns.load(Ordering::Relaxed),
             seal_ns: self.shutdown_seal_ns.load(Ordering::Relaxed),
         }
-    }
-}
-
-/// Gated observation of one readable wait: the interval until this caller's own
-/// batch published. The rest of the wait is an earlier unresolved prefix, the
-/// head-of-line component a stalled frame turns into a wave of slow callers.
-///
-/// The observation is one acquire load of the sequence's resolution word at
-/// entry and at each wake, so it adds no lock and no syscall to the wait, and it
-/// exists only while the leased put stage gate is armed.
-struct ReadableSplit {
-    sequence: u64,
-    started: std::time::Instant,
-    /// Wait until own publication in nanoseconds; `None` until observed.
-    own_ns: Option<u64>,
-}
-
-impl ReadableSplit {
-    fn new(sequence: u64, started: std::time::Instant) -> Self {
-        Self {
-            sequence,
-            started,
-            own_ns: None,
-        }
-    }
-
-    /// Observe the current resolution. The first observation of `Published`
-    /// fixes the own-publication interval; later wakes leave it alone.
-    fn observe(&mut self, sequencer: &Sequencer) {
-        if self.own_ns.is_none()
-            && sequencer.resolution(self.sequence) == Some(Resolution::Published)
-        {
-            self.own_ns = Some(super::super::elapsed(self.started));
-        }
-    }
-
-    /// The own-publication interval for a wait of `total`. A wait that ended
-    /// before the own batch published spent all of it on the own batch.
-    fn own_ns(&self, total: u64) -> u64 {
-        self.own_ns.unwrap_or(total)
     }
 }
 
@@ -720,70 +679,29 @@ impl WriteCore {
         next: u64,
         deadline: std::time::Instant,
     ) -> Result<(), LocalDbError> {
-        self.wait_floor_covers_observed(next, deadline, None)
-    }
-
-    /// [`Self::wait_floor_covers`] with an optional sampled observation of when
-    /// the caller's own batch published. The observation is one acquire load of
-    /// the sequencer word at entry and at each wake, so a gate that is not armed
-    /// costs nothing here.
-    fn wait_floor_covers_observed(
-        &self,
-        next: u64,
-        deadline: std::time::Instant,
-        mut own: Option<&mut ReadableSplit>,
-    ) -> Result<(), LocalDbError> {
-        // Fast path for a caller whose batch already published (the common case
-        // for an acknowledged write: the owner worker publishes, then this
-        // caller asks). The actor stored the watermark with `Release` after it
-        // advanced the index cut, so an `Acquire` load that covers `next` is
-        // exactly the readable contract and costs no lock. A caller that is not
-        // covered parks on its shard, whose under-gate re-check makes the load
-        // above unable to lose a wake-up.
-        if let Some(own) = own.as_deref_mut() {
-            own.observe(&self.sequencer);
-        }
         if self.floor.covers(next) {
             return Ok(());
         }
         // The floor advances only on a tracker pass, and the pass wakes are
-        // batched behind the cursor backlog. This readable/global_prefix wait
-        // is a cold consumer of those passes: register as a waiter
-        // (harvesters then wake the tracker on every publish until the guard
-        // drops), wake on entry, and re-wake on each short park slice, so
-        // neither a wake whose pass ran before the caller's own frame
-        // published nor a coalesced-away wake can strand the wait. Covered
-        // callers return above and never reach this.
+        // batched behind the cursor backlog. This wait is a cold consumer of
+        // those passes: register as a waiter (harvesters then wake the tracker
+        // on every publish until the guard drops), wake on entry, and re-wake
+        // on each short park slice, so neither a wake whose pass ran before the
+        // caller's own frame published nor a coalesced-away wake can strand
+        // the wait. Covered callers return above and never reach this.
         let _cold = ColdWaiterGuard::new(&self.publisher.shared);
         loop {
-            let started = std::time::Instant::now();
-            let slice_end = deadline.min(started + std::time::Duration::from_millis(50));
-            let (outcome, parked) = self.floor.wait_until(next, slice_end, || {
+            let slice_end =
+                deadline.min(std::time::Instant::now() + std::time::Duration::from_millis(50));
+            let (outcome, _) = self.floor.wait_until(next, slice_end, || {
                 self.concurrent_failure.load(Ordering::Acquire)
                     || self.reads.failed()
                     || self.stopped.load(Ordering::Acquire)
             });
-            if let Some(counters) = &self.publication_counters {
-                // Exactly this invocation's park: a park woken with the value
-                // covered is the normal case, and a shared counter would let
-                // overlapping waiters charge each other's parks twice.
-                counters.record_floor_wait(super::super::elapsed(started), u64::from(parked));
-            }
             match outcome {
                 FloorWait::Covered => return Ok(()),
-                FloorWait::Woken => {
-                    if let Some(own) = own.as_deref_mut() {
-                        own.observe(&self.sequencer);
-                    }
-                    self.ensure_healthy()?;
-                }
+                FloorWait::Woken => self.ensure_healthy()?,
                 FloorWait::TimedOut => {
-                    // The deadline can pass after the own publication but before
-                    // a prefix advance: keep the last observation so the split
-                    // still names the interval that consumed the wait.
-                    if let Some(own) = own.as_deref_mut() {
-                        own.observe(&self.sequencer);
-                    }
                     if std::time::Instant::now() < deadline {
                         // A slice ended, not the deadline: re-wake the tracker
                         // and keep waiting; the guard's registration keeps
@@ -795,79 +713,6 @@ impl WriteCore {
                 }
             }
         }
-    }
-
-    /// Returns `version` once a read can see it. Reads resolve at the published
-    /// prefix (paper 3.2; PARITY.md "Read visibility past an unresolved
-    /// prefix"), and a batch can publish beyond an unresolved earlier one, so
-    /// an acknowledged write waits here for the prefix to cover it: Ok means
-    /// readable, as in native, where the index insert precedes the return.
-    ///
-    /// The caller holds no slot, credit or lock here, and the earlier batches
-    /// resolve through the owners and the publisher, never through this caller,
-    /// so the wait has no cycle. The publisher crosses an aborted earlier slot.
-    /// When the prefix can never advance (fail-stop, fence, shutdown) or the
-    /// deadline passes, the error names `version` as uncertain: the batch is
-    /// durable at its owner and recovery replays it.
-    pub(super) fn wait_readable(
-        &self,
-        version: crate::distributed::types::BatchVersion,
-        deadline: std::time::Instant,
-        staged: Option<&crate::distributed::nvmeof::live_metrics::LiveNvmeCounters>,
-    ) -> Result<crate::distributed::types::BatchVersion, LocalDbError> {
-        if version.epoch != self.epoch {
-            return Ok(version);
-        }
-        if self.config.visibility.is_native() {
-            // `native` visibility: the slot outcome is installed by the
-            // applying thread, after the batch's index insert, so the
-            // caller's own batch is already readable and no floor wait belongs
-            // on the acknowledgement. A live read resolves at the unbounded
-            // all-epoch cut behind the batch fence, so an earlier
-            // unresolved batch on another owner delays nobody. The drain, a
-            // held checkpoint, the durable cut and recovery still wait for the
-            // global floor.
-            if let Some(counters) = &self.publication_counters {
-                counters.record_native_ack_wait_avoided();
-            }
-            return self
-                .ensure_healthy()
-                .map(|()| version)
-                .map_err(|error| LocalDbError::unknown(version, error));
-        }
-        #[cfg(test)]
-        if !self.floor.covers(version.sequence + 1) {
-            // The same signal a drain sends before it waits for the prefix.
-            // Read from the lock-free floor so the observation costs the caller
-            // no lock.
-            let entered = self.test_hooks.lock().drain_wait_entered.take();
-            if let Some(entered) = entered {
-                let _ = entered.try_send(());
-            }
-        }
-        let started = std::time::Instant::now();
-        // The handle was resolved at write entry, so the split belongs to the
-        // same sampled put as the stage timers: no second gate read and no
-        // clock when the put was not sampled.
-        let mut split = staged.map(|_| ReadableSplit::new(version.sequence, started));
-        let result =
-            self.wait_floor_covers_observed(version.sequence + 1, deadline, split.as_mut());
-        let waited = super::super::elapsed(started);
-        if let Some(counters) = &self.publication_counters {
-            counters.record_wait_readable(waited);
-        }
-        if let (Some(counters), Some(split)) = (staged, split) {
-            let own = split.own_ns(waited);
-            counters.record_timing(LiveTimingStage::LeasedPutReadableOwn, own, 1);
-            counters.record_timing(
-                LiveTimingStage::LeasedPutReadablePrefix,
-                waited.saturating_sub(own),
-                1,
-            );
-        }
-        result
-            .map(|()| version)
-            .map_err(|error| LocalDbError::unknown(version, error))
     }
 
     pub(in crate::distributed::remote_db) fn control_owner<T: Send + 'static>(

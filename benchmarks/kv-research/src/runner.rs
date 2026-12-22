@@ -48,18 +48,6 @@ pub async fn run<B: KvBackend>(
     // matched comparison, the same way a mis-applied tier would.
     // An absent receipt key is the engine's native default, exactly as an absent
     // document key is; a non-default request therefore still needs the receipt.
-    if let Some(visibility) = config.visibility()?
-        && info
-            .configuration
-            .get("visibility")
-            .and_then(serde_json::Value::as_str)
-            .unwrap_or("native")
-            != visibility.as_str()
-    {
-        return Err(invalid(
-            "backend receipt does not confirm the requested visibility",
-        ));
-    }
     if let Some(recovery) = config.recovery()?
         && info
             .configuration
@@ -863,15 +851,6 @@ pub async fn run<B: KvBackend>(
     // Contract modes the coordinator opened with, recorded even at the default.
     // `validate()` above already refused an unknown value, so this cannot fail
     // here for a reason the run should tolerate.
-    let visibility_receipt = config.visibility()?.map(|mode| {
-        serde_json::json!({
-            "system": "tidehunter",
-            "mode": mode.as_str(),
-            "native_default": mode.is_native(),
-            "confirmed_by_backend_receipt": summary.backend.configuration.get("visibility"),
-            "rule": "native: a write is visible when its own batch is inserted, no cross-owner prefix; global_prefix is opt-in",
-        })
-    });
     let recovery_receipt = config.recovery()?.map(|contract| {
         serde_json::json!({
             "system": "tidehunter",
@@ -893,7 +872,6 @@ pub async fn run<B: KvBackend>(
         "capacity_qualification": {"rule": "an offered-rate step is sustained when its completed calls are at least 99 percent of its offered calls inside the fixed window, it records no rejected arrivals, and its API p99 is at most four times the c1 API p99 of the same arm, operation and durability tier; capacity is the highest sustained step", "fields": "offered_calls, unsuccessful_calls, populations[outcome=rejected].count, distributions.<phase>.<operation>.api.<outcome>.p99_upper_bound_ns and .mean_ns, distributions.<phase>.<operation>.scheduling.<outcome>.mean_ns and .p999_upper_bound_ns", "reference": "the c1 latency cell of the same arm, operation and durability tier", "late_arrivals": "scheduling_ns is dispatched minus scheduled arrival, so a store that falls behind shows in the scheduling distribution"},
         "latency_qualification": {"rule": "a latency point qualifies only when its API p50 stays within 1.2x the same-arm c=1 pilot p50, throughput scales about linearly with concurrency, and scheduling time is about zero; a failing point is reported as waiting (saturated) and kept out of latency comparisons", "fields": "distributions.<phase>.<operation>.api.<outcome>.mean_ns and .p50_upper_bound_ns; distributions.<phase>.<operation>.scheduling.<outcome>.mean_ns", "pilot": "the c=1 cell of the same arm and durability tier"},
         "durability": summary.durability,
-        "visibility": visibility_receipt,
         "recovery": recovery_receipt,
         "read_oracle": {"mode": read_oracle_mode},
         // Dispatch topology the measured window used. The requested flag is a
@@ -1267,12 +1245,6 @@ const LIVE_NVMEOF_DELTA_FIELDS: &[&str] = &[
     "leased_put_completion_samples",
     "leased_put_ack_ns",
     "leased_put_ack_samples",
-    // The acknowledgement wait split into its own-batch and head-of-line
-    // intervals; own plus prefix is the whole readable wait inside ack.
-    "leased_put_readable_own_ns",
-    "leased_put_readable_own_samples",
-    "leased_put_readable_prefix_ns",
-    "leased_put_readable_prefix_samples",
     "extent_switch_ns",
     "extent_switch_samples",
     "lease_reserve_ns",
@@ -1307,8 +1279,8 @@ const LIVE_NVMEOF_DELTA_FIELDS: &[&str] = &[
     "resume_failed_step_data",
     "resume_failed_step_bound",
     // Publication actor: hand-off to watermark lag, its busy time, its passes,
-    // the caller's floor wait, and the leased frame shape (members per frame,
-    // window occupancy). Monotonic `fetch_add` counters in live_metrics.rs.
+    // and the leased frame shape (members per frame, window occupancy).
+    // Monotonic `fetch_add` counters in live_metrics.rs.
     "publication_lag_ns",
     "publication_lag_samples",
     "actor_busy_ns",
@@ -1319,9 +1291,6 @@ const LIVE_NVMEOF_DELTA_FIELDS: &[&str] = &[
     "actor_spin_hits",
     "actor_parks",
     "inline_installs",
-    "floor_wait_ns",
-    "floor_wait_samples",
-    "floor_wait_parks",
     "leased_seal_members",
     "leased_seal_samples",
     "leased_slots_in_flight",
@@ -1333,11 +1302,6 @@ const LIVE_NVMEOF_DELTA_FIELDS: &[&str] = &[
     "adoption_frontier_samples",
     "control_adoption_waits",
     "control_adoption_wait_ns",
-    "wait_readable_ns",
-    "wait_readable_samples",
-    // Native visibility (`RemoteDatabaseConfig::visibility`): acknowledged
-    // writes that needed no published-floor wait.
-    "native_ack_waits_avoided",
     // Always-on lock evidence (lock_metrics.rs): acquisitions, contended
     // acquisitions, their blocking wait and the sampled hold of every
     // instrumented lock class. Monotonic `fetch_add` counters, so they are
