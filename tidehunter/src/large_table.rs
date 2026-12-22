@@ -1272,8 +1272,12 @@ impl<P: IndexPosition> LargeTable<P> {
         entry.promote_pending(loader);
 
         if UNLOADED_LRU
-            && entry.state == LargeTableEntryState::Unloaded
             && last_processed >= entry.last_processed
+            && match entry.state {
+                LargeTableEntryState::Unloaded => true,
+                LargeTableEntryState::DirtyUnloaded => entry.data.get(k).is_none(),
+                _ => false,
+            }
             && let Some(value_lru) = &mut entry.value_lru
             && let Some((full_key, value)) = value_lru.get(k)
         {
@@ -1321,25 +1325,6 @@ impl<P: IndexPosition> LargeTable<P> {
         drop(row);
 
         Ok(self.lookup_disk_levels(context, index_readers, k))
-    }
-
-    /// Removes the dropped keys from the cell's value LRU after a relocation
-    /// filter removed their index rows, so a later read cannot resurrect them
-    /// from the cache.
-    #[cfg(feature = "experimental-distributed")]
-    pub(crate) fn drop_cached_values(&self, context: &KsContext, cell: &CellId, keys: &[Bytes]) {
-        if keys.is_empty() {
-            return;
-        }
-        let mutex = context.ks_config.mutex_for_cell(cell);
-        let ks_table = self.ks_rows(&context.ks_config);
-        let mut row = ks_table.lock(mutex, &context.large_table_contention);
-        let Some(entry) = row.try_entry_mut(cell) else {
-            return;
-        };
-        for key in keys {
-            entry.drop_cached_value(key);
-        }
     }
 
     fn entry_mut<'a>(&self, row: &'a mut Row<P>, cell: &CellId) -> &'a mut LargeTableEntry<P> {
@@ -1814,6 +1799,21 @@ impl<P: IndexPosition> LargeTable<P> {
         loader: &L,
         f: impl FnOnce(&mut IndexTable<P>, &IndexLevels) -> Result<(R, bool), L::Error>,
     ) -> Result<Option<R>, CellUpdateError<L::Error>> {
+        self.update_cell_index_with_cleanup(context, cell, loader, f, |_, _| {})
+    }
+
+    /// [`Self::update_cell_index`] with a cleanup step that still runs under
+    /// the same row lock after the update, so a derived cache (the value LRU)
+    /// is invalidated without releasing and reacquiring the row.
+    #[cfg(feature = "experimental-distributed")]
+    pub(crate) fn update_cell_index_with_cleanup<L: Loader<Position = P>, R>(
+        &self,
+        context: &KsContext,
+        cell: &CellId,
+        loader: &L,
+        f: impl FnOnce(&mut IndexTable<P>, &IndexLevels) -> Result<(R, bool), L::Error>,
+        cleanup: impl FnOnce(&mut LargeTableEntry<P>, &R),
+    ) -> Result<Option<R>, CellUpdateError<L::Error>> {
         let mut row = self.lock_cell_waiting_for_flush(context, cell);
         let Some(entry) = row.try_entry_mut(cell) else {
             return Ok(None);
@@ -1822,9 +1822,13 @@ impl<P: IndexPosition> LargeTable<P> {
         if entry.state.is_empty() {
             return Ok(None);
         }
-        entry
+        let result = entry
             .update_index(loader, f)
-            .map_err(CellUpdateError::Loader)
+            .map_err(CellUpdateError::Loader)?;
+        if let Some(result) = &result {
+            cleanup(entry, result);
+        }
+        Ok(result)
     }
 
     fn ks_rows(&self, ks: &KeySpaceDesc) -> &<P as IndexPosition>::Rows<Row<P>> {

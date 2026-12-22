@@ -437,7 +437,11 @@ fn an_unloaded_cell_serves_its_resident_value_from_the_lru() {
 
     match fixture.lookup(1, version(3)) {
         Some(ResolvedValue::Resident { value, .. }) => {
-            assert_eq!(value.as_ref(), b"one", "the resident value answers the read");
+            assert_eq!(
+                value.as_ref(),
+                b"one",
+                "the resident value answers the read"
+            );
         }
         Some(ResolvedValue::Position(_)) => {
             panic!("the unloaded cell must serve its resident value")
@@ -502,6 +506,45 @@ fn a_filtered_keyspace_never_serves_a_relocation_dropped_resident_value() {
     assert!(
         fixture.lookup_now(1).is_none(),
         "the lookup resolves the index first for a filtered keyspace",
+    );
+    fixture.flush_to_unloaded(version(3));
+    assert_eq!(
+        fixture.state(1),
+        "Unloaded",
+        "premise: the forced pass unloaded the filtered cell",
+    );
+    assert!(
+        fixture.lookup(1, version(3)).is_none(),
+        "the dropped resident value must not reappear when the cell unloads",
+    );
+}
+
+/// A dirty unloaded cell (a flush unloaded it, then another key became dirty)
+/// still serves an unchanged cached key whose index entry remains in the blob.
+#[test]
+fn a_dirty_unloaded_cell_serves_an_unchanged_cached_key() {
+    let fixture = Cached::new("hybrid-cache-dirty-unloaded", 16, 1);
+    fixture.publish(RecordKind::Put, 1, 2, b"one");
+    fixture.table.advance_applied(version(3));
+    fixture.flush_to_unloaded(version(3));
+    assert_eq!(fixture.state(1), "Unloaded", "premise: the cell unloaded");
+
+    fixture.publish(RecordKind::Put, 2, 4, b"two");
+    fixture.table.advance_applied(version(5));
+    assert_eq!(
+        fixture.state(1),
+        "DirtyUnloaded",
+        "premise: the second key dirties the unloaded cell",
+    );
+    assert_eq!(
+        fixture.value_now(1).as_deref(),
+        Some(&b"one"[..]),
+        "the unchanged cached key is served without an owner round trip",
+    );
+    assert_eq!(
+        fixture.lru_hits(),
+        1,
+        "the resident value answered the read"
     );
 }
 

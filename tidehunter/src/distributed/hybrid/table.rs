@@ -833,10 +833,12 @@ impl TableInner {
     ) -> Result<Option<ResolvedValue>, LocalDbError> {
         let context = self.contexts.ks_context(ks);
         let reduced = context.ks_config.reduce_key(key);
-        match self
-            .table
-            .get_checkpoint_cached(context, reduced.as_ref(), cut, self.loader.as_ref())?
-        {
+        match self.table.get_checkpoint_cached(
+            context,
+            reduced.as_ref(),
+            cut,
+            self.loader.as_ref(),
+        )? {
             GetResult::WalPosition(position) => Ok(position
                 .is_valid()
                 .then_some(ResolvedValue::Position(position))),
@@ -1391,97 +1393,106 @@ impl TableInner {
             });
             examined
         };
-        let dropped = self
-            .table
-            .update_cell_index(context, cell, loader, |index, levels| {
-                let mut changed = false;
-                if levels.is_sharded() {
-                    // Sharded cell: inspect L0/overlay first and load only the
-                    // L1 shards owning below-target keys absent from `index`,
-                    // matching native `flusher.rs` `lift_shard_entries`.
-                    let mut missing: Vec<(
-                        WalPosition,
-                        usize,
-                        &(Bytes, VersionPosition, VersionPosition),
-                    )> = Vec::new();
-                    for (idx, item) in updates.iter().enumerate() {
-                        let (key, expected, new) = item;
-                        if index.get_update_position(key).is_some() {
-                            let examined = apply_in_index(index, key, expected, new, &mut changed);
-                            debug_assert!(examined, "key present in index must be examined");
-                        } else if below_target(*expected)
-                            && let Some(shard) = levels.shard_for(key)
-                        {
-                            missing.push((shard.position, idx, item));
-                        }
-                    }
-                    // Group by shard position so each needed shard is loaded at
-                    // most once regardless of input order, holding one shard in
-                    // memory at a time; tie-break by `idx` for duplicate keys.
-                    missing.sort_unstable_by_key(|&(position, idx, _)| (position, idx));
-                    let mut cached: Option<(WalPosition, IndexTable<VersionPosition>)> = None;
-                    for (shard_pos, _, (key, expected, new)) in missing {
-                        if index.get_update_position(key).is_some() {
-                            let examined = apply_in_index(index, key, expected, new, &mut changed);
-                            debug_assert!(examined, "key present in index must be examined");
-                            continue;
-                        }
-                        if cached
-                            .as_ref()
-                            .is_none_or(|(cached_pos, _)| *cached_pos != shard_pos)
-                        {
-                            let loaded = loader.load(&context.ks_config, shard_pos)?;
-                            cached = Some((shard_pos, loaded));
-                        }
-                        match cached.as_ref().and_then(|(_, table)| table.get(key)) {
-                            Some(current)
-                                if current.same_physical(expected) && below_target(current) =>
+        self.table
+            .update_cell_index_with_cleanup(
+                context,
+                cell,
+                loader,
+                |index, levels| {
+                    let mut changed = false;
+                    if levels.is_sharded() {
+                        // Sharded cell: inspect L0/overlay first and load only the
+                        // L1 shards owning below-target keys absent from `index`,
+                        // matching native `flusher.rs` `lift_shard_entries`.
+                        let mut missing: Vec<(
+                            WalPosition,
+                            usize,
+                            &(Bytes, VersionPosition, VersionPosition),
+                        )> = Vec::new();
+                        for (idx, item) in updates.iter().enumerate() {
+                            let (key, expected, new) = item;
+                            if index.get_update_position(key).is_some() {
+                                let examined =
+                                    apply_in_index(index, key, expected, new, &mut changed);
+                                debug_assert!(examined, "key present in index must be examined");
+                            } else if below_target(*expected)
+                                && let Some(shard) = levels.shard_for(key)
                             {
-                                // Shard blobs are deepest-level L1 (no tombstones)
-                                // and `key` is absent from `index`: lift only the
-                                // re-pointed entry so untouched shard rows stay
-                                // out of live `index` and untouched shards are not
-                                // rewritten on the next promote.
-                                index.insert(key.clone(), *new);
-                                changed = true;
+                                missing.push((shard.position, idx, item));
                             }
-                            // A different shard entry (or none) means the
-                            // compare-and-set has nothing to re-point.
-                            Some(_) | None => {}
+                        }
+                        // Group by shard position so each needed shard is loaded at
+                        // most once regardless of input order, holding one shard in
+                        // memory at a time; tie-break by `idx` for duplicate keys.
+                        missing.sort_unstable_by_key(|&(position, idx, _)| (position, idx));
+                        let mut cached: Option<(WalPosition, IndexTable<VersionPosition>)> = None;
+                        for (shard_pos, _, (key, expected, new)) in missing {
+                            if index.get_update_position(key).is_some() {
+                                let examined =
+                                    apply_in_index(index, key, expected, new, &mut changed);
+                                debug_assert!(examined, "key present in index must be examined");
+                                continue;
+                            }
+                            if cached
+                                .as_ref()
+                                .is_none_or(|(cached_pos, _)| *cached_pos != shard_pos)
+                            {
+                                let loaded = loader.load(&context.ks_config, shard_pos)?;
+                                cached = Some((shard_pos, loaded));
+                            }
+                            match cached.as_ref().and_then(|(_, table)| table.get(key)) {
+                                Some(current)
+                                    if current.same_physical(expected) && below_target(current) =>
+                                {
+                                    // Shard blobs are deepest-level L1 (no tombstones)
+                                    // and `key` is absent from `index`: lift only the
+                                    // re-pointed entry so untouched shard rows stay
+                                    // out of live `index` and untouched shards are not
+                                    // rewritten on the next promote.
+                                    index.insert(key.clone(), *new);
+                                    changed = true;
+                                }
+                                // A different shard entry (or none) means the
+                                // compare-and-set has nothing to re-point.
+                                Some(_) | None => {}
+                            }
+                        }
+                    } else {
+                        // Pre-load: `apply_update` sees only the in-memory table,
+                        // so a key that lives only in L1 (the common post-promote
+                        // `[INVALID, L1]` cell) is invisible to it. Loaded only
+                        // when a below-target key is absent from `index`.
+                        if let Some(position) = levels.l1()
+                            && updates.iter().any(|(key, expected, _)| {
+                                below_target(*expected) && index.get_update_position(key).is_none()
+                            })
+                        {
+                            let mut merged = loader.load(&context.ks_config, position)?;
+                            // The live table is the fresher side: its L0 rows and
+                            // its overlay win over an L1 entry for the same key.
+                            merged.merge_dirty_no_clean(index);
+                            *index = merged;
+                        }
+                        for (key, expected, new) in updates {
+                            apply_in_index(index, key, expected, new, &mut changed);
                         }
                     }
-                } else {
-                    // Pre-load: `apply_update` sees only the in-memory table,
-                    // so a key that lives only in L1 (the common post-promote
-                    // `[INVALID, L1]` cell) is invisible to it. Loaded only
-                    // when a below-target key is absent from `index`.
-                    if let Some(position) = levels.l1()
-                        && updates.iter().any(|(key, expected, _)| {
-                            below_target(*expected) && index.get_update_position(key).is_none()
-                        })
-                    {
-                        let mut merged = loader.load(&context.ks_config, position)?;
-                        // The live table is the fresher side: its L0 rows and
-                        // its overlay win over an L1 entry for the same key.
-                        merged.merge_dirty_no_clean(index);
-                        *index = merged;
+                    let dropped = if drop_entries {
+                        drop_index_rows_and_cached_values(index, &below_target, &mut changed)
+                    } else {
+                        Vec::new()
+                    };
+                    Ok((dropped, changed))
+                },
+                |entry, dropped| {
+                    for key in dropped {
+                        entry.drop_cached_value(key);
                     }
-                    for (key, expected, new) in updates {
-                        apply_in_index(index, key, expected, new, &mut changed);
-                    }
-                }
-                let dropped = if drop_entries {
-                    drop_index_rows_and_cached_values(index, &below_target, &mut changed)
-                } else {
-                    Vec::new()
-                };
-                Ok((dropped, changed))
-            })
+                },
+            )
             .map_err(|error| match error {
                 CellUpdateError::Loader(error) => error,
-            })?
-            .unwrap_or_default();
-        self.table.drop_cached_values(context, cell, &dropped);
+            })?;
         Ok(())
     }
 
