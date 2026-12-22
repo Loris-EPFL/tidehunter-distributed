@@ -63,10 +63,10 @@ fn a_publication_failure_after_the_next_submit_reports_it_unknown() {
     let operation = |seed: u64| fixture.operation(0, seed);
     let warmup = core.write(operation(90), vec![put(90, 0)], None).unwrap();
     let base = warmup.sequence + 1;
-    {
-        let mut client = core.clients[0].client.lock();
-        client.leased_test_hold_next_completion();
-    }
+    let _hold = core.clients[0]
+        .client
+        .lock()
+        .leased_test_hold(HeldWrite::Frame(0));
     core.test_hooks.lock().fail_publication = Some(base);
     let first_operation = operation(91);
     let next_operation = operation(92);

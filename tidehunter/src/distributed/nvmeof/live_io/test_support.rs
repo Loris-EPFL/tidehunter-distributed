@@ -19,6 +19,18 @@ impl LiveIo {
         self.held_ids.clear();
     }
 
+    /// Holds request `id` in addition to the held ones.
+    pub(crate) fn hold_also(&mut self, id: u64) {
+        self.held_ids.push(id);
+    }
+
+    /// Takes back one [`Self::hold_also`] of `id`.
+    pub(crate) fn unhold(&mut self, id: u64) {
+        if let Some(index) = self.held_ids.iter().position(|&held| held == id) {
+            self.held_ids.remove(index);
+        }
+    }
+
     pub(crate) fn held_completion_count(&self) -> usize {
         self.held_completions.len()
     }

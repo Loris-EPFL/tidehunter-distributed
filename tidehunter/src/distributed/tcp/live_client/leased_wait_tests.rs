@@ -3,7 +3,7 @@
 //! `poll` reported it readable.
 
 use super::leased_tests::Fixture;
-use super::{LEASED_WAIT_CLAMP, LEASED_WAIT_SPIN_BUDGET, leased_write_span_ewma};
+use super::{HeldWrite, LEASED_WAIT_CLAMP, LEASED_WAIT_SPIN_BUDGET, leased_write_span_ewma};
 
 use crate::distributed::sys::poll_reported_readable;
 use crate::distributed::tcp::{Client, LeasedSubmit};
@@ -114,7 +114,7 @@ fn leased_wait_spin_harvests_a_posted_completion_without_park_or_drain() {
     let fixture = Fixture::new(32768);
     let wake = WakeFd::new();
     let mut client = fixture.writer();
-    client.leased_test_hold_completions(&[]);
+    client.leased_test_open_queue();
     client.set_worker_wake(wake.registration());
     assert!(
         client.live_leased.worker_wake_registered,
@@ -176,7 +176,7 @@ fn leased_wait_wake_poll_wakes_a_held_flight() {
     let fixture = Fixture::new(32768);
     let wake = WakeFd::new();
     let mut client = fixture.writer();
-    client.leased_test_hold_completions(&[1]);
+    let _hold = client.leased_test_hold(HeldWrite::Frame(0));
     client.set_worker_wake(wake.registration());
     let timeline = WriteTimeline::default();
     assert!(
@@ -305,7 +305,7 @@ fn leased_wait_kernel_completion_ends_the_authoritative_wait() {
     let fixture = Fixture::new(32768);
     let wake = WakeFd::new();
     let mut client = fixture.writer();
-    client.leased_test_hold_completions(&[]);
+    client.leased_test_open_queue();
     client.set_worker_wake(wake.registration());
     assert!(
         client.live_leased.worker_wake_registered,
@@ -423,7 +423,7 @@ fn leased_wait_ring_check_ends_the_wait_before_any_poll() {
     let fixture = Fixture::new(32768);
     let wake = WakeFd::new();
     let mut client = fixture.writer();
-    client.leased_test_hold_completions(&[]);
+    client.leased_test_open_queue();
     client.set_worker_wake(wake.registration());
     submit_until_ring_ready(&mut client, &fixture, 0);
     // The wake is silent: no producer wrote it and the kernel no longer
@@ -468,7 +468,7 @@ fn leased_wait_clamp_bounds_one_flight_call() {
     let fixture = Fixture::new(32768);
     let wake = WakeFd::new();
     let mut client = fixture.writer();
-    client.leased_test_hold_completions(&[1]);
+    let _hold = client.leased_test_hold(HeldWrite::Frame(0));
     client.set_worker_wake(wake.registration());
     let timeline = WriteTimeline::default();
     assert!(
@@ -540,7 +540,7 @@ fn leased_wait_ring_harvests_a_synced_completion_without_polls() {
     let registered = WakeFd::new();
     let inert = WakeFd::new();
     let mut client = fixture.writer();
-    client.leased_test_hold_completions(&[]);
+    client.leased_test_open_queue();
     client.set_worker_wake(registered.registration());
     // A work wait would poll `worker_wake`. Point it at the inert descriptor
     // while the ring keeps the registered one: a flight wait must still end
@@ -593,7 +593,7 @@ fn leased_wait_deadline_expiry_returns_without_a_poll() {
     let fixture = Fixture::new(32768);
     let wake = WakeFd::new();
     let mut client = fixture.writer();
-    client.leased_test_hold_completions(&[1]);
+    let _hold = client.leased_test_hold(HeldWrite::Frame(0));
     client.set_worker_wake(wake.registration());
     let timeline = WriteTimeline::default();
     assert!(
@@ -701,7 +701,7 @@ fn leased_wait_skips_the_spin_when_the_completion_is_outside_the_budget() {
     let fixture = Fixture::new(32768);
     let wake = WakeFd::new();
     let mut client = fixture.writer();
-    client.leased_test_hold_completions(&[]);
+    client.leased_test_open_queue();
     client.set_worker_wake(wake.registration());
     // Ten seconds of history: no fixture write lands inside the 4 us spin.
     client.leased_test_seed_write_span(Some(10_000_000_000));
@@ -750,7 +750,7 @@ fn leased_wait_spins_when_the_oldest_flight_is_near_its_completion() {
     let fixture = Fixture::new(32768);
     let wake = WakeFd::new();
     let mut client = fixture.writer();
-    client.leased_test_hold_completions(&[]);
+    client.leased_test_open_queue();
     client.set_worker_wake(wake.registration());
     let span = 1_000_000u64;
     client.leased_test_seed_write_span(Some(span));
@@ -803,7 +803,7 @@ fn leased_wait_submits_a_pending_sqe_before_the_spin() {
     let fixture = Fixture::new(32768);
     let wake = WakeFd::new();
     let mut client = fixture.writer();
-    client.leased_test_hold_completions(&[]);
+    client.leased_test_open_queue();
     client.set_worker_wake(wake.registration());
     // Frame 1 is entered and its CQE stays posted, unharvested.
     submit_until_ring_ready(&mut client, &fixture, 0);
@@ -845,7 +845,7 @@ fn leased_wait_first_wait_without_history_does_not_spin() {
     let fixture = Fixture::new(32768);
     let wake = WakeFd::new();
     let mut client = fixture.writer();
-    client.leased_test_hold_completions(&[]);
+    client.leased_test_open_queue();
     client.set_worker_wake(wake.registration());
     submit_until_ring_ready(&mut client, &fixture, 0);
     assert_eq!(
