@@ -114,7 +114,6 @@ impl VersionPosition {
     }
 
     /// The member frame length.
-    #[cfg(test)]
     pub(crate) fn len(&self) -> u32 {
         self.len
     }
