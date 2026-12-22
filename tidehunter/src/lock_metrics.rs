@@ -203,6 +203,11 @@ impl ShardedCounter {
         self.0[shard()].fetch_add(value, order)
     }
 
+    /// Takes back what the calling thread added with [`Self::fetch_add`].
+    pub(crate) fn fetch_sub(&self, value: u64, order: Ordering) {
+        self.0[shard()].fetch_sub(value, order);
+    }
+
     pub(crate) fn load(&self, order: Ordering) -> u64 {
         self.0
             .iter()

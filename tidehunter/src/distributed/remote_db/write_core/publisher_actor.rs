@@ -51,6 +51,7 @@ use super::receipts::{ReceiptIndex, ReceiptWindow};
 use super::sequencer::{Resolution, SlotData, SlotPublication, TerminalCharge, TerminalTag};
 use crate::distributed::nvmeof::live_metrics::LiveNvmeCounters;
 use crate::distributed::types::{BatchVersion, PhysicalValueAddress};
+use crate::lock_metrics::{CacheLine, ShardedCounter};
 use arc_swap::ArcSwap;
 use parking_lot::Mutex;
 use smallvec::SmallVec;
@@ -247,24 +248,24 @@ pub(in crate::distributed::remote_db) struct PublisherShared {
     /// Harvesters currently inside [`PublisherHandle::publish_one`],
     /// RAII-counted (inc before any claim, dec on every exit path, errors
     /// included). `drain_and_stop`'s bounded quiescence wait observes zero
-    /// before it fails the floor.
-    harvesters_in_flight: AtomicUsize,
+    /// before it fails the floor. Each harvester writes its own thread's
+    /// shard only, so a zero sum means every shard was read as zero.
+    harvesters_in_flight: ShardedCounter,
     /// Handoffs from the grant until the owning caller installed its batch's
     /// outcome (or gave the handoff up). `drain_and_stop` waits for this and
     /// `harvesters_in_flight`, so a caller inside its insert is never missed.
-    handoff_in_flight: AtomicUsize,
+    handoff_in_flight: CacheLine<AtomicUsize>,
     /// Set when a caller hands a dependent without a waiting caller to the
     /// tracker. The tracker scans the active window once and clears it.
-    dispatch_needed: AtomicBool,
-    /// Published generations the tracker's cursor has not crossed yet.
-    /// Harvesters increment after the Release CAS;
-    /// `advance_cursor` decrements at each Published crossing. The
+    dispatch_needed: CacheLine<AtomicBool>,
+    /// Published generations the tracker's cursor has crossed, written by
+    /// `advance_cursor` only. The backlog is `published_seq` minus this. The
     /// coalescing wake fires only when the backlog reaches `cursor_wake_k`,
     /// so a single harvester at low concurrency does not pay a tracker pass
     /// per frame. Advisory only — liveness comes from the write path's
     /// ring-occupancy pre-wake, the cold-consumer wakes (control messages)
     /// and the drain/Stop crossings.
-    cursor_backlog: AtomicUsize,
+    crossed: CacheLine<AtomicU64>,
     /// The backlog that wakes the tracker: capacity/4, at least 1.
     cursor_wake_k: usize,
     /// Parallel publication only: the tracker's park state
@@ -275,7 +276,7 @@ pub(in crate::distributed::remote_db) struct PublisherShared {
     /// landing after the tracker decided to park always observes
     /// PARKED_INDEFINITELY (Dekker store-then-load under one total order;
     /// Rustonomicon, happens-before).
-    park_state: AtomicUsize,
+    park_state: CacheLine<AtomicUsize>,
     /// Parallel publication only: the linger window. After a pass that left the
     /// backlog empty the tracker parks with this timeout before committing to
     /// an indefinite park, bounding floor/cut/checkpoint staleness on an idle
@@ -283,9 +284,9 @@ pub(in crate::distributed::remote_db) struct PublisherShared {
     linger: Duration,
     /// Parallel publication only: a monotonically increasing count of the
     /// batches the harvesters have published. Each harvester bumps it with
-    /// SeqCst next to its backlog increment, so it never decreases when a pass
-    /// crosses the batches.
-    published_seq: AtomicU64,
+    /// SeqCst after its `Published` transition, so it never decreases when a
+    /// pass crosses the batches.
+    published_seq: CacheLine<AtomicU64>,
     /// Parallel publication only: the `published_seq` value the tracker read
     /// just before its last pass started. The linger park wakes only while
     /// `published_seq` differs from this. A monotonic counter cannot absorb a
@@ -294,7 +295,7 @@ pub(in crate::distributed::remote_db) struct PublisherShared {
     /// the current value. Written by the tracker thread before each pass;
     /// SeqCst pairs with the harvesters' increments (Rustonomicon,
     /// happens-before).
-    seq_at_pass_start: AtomicU64,
+    seq_at_pass_start: CacheLine<AtomicU64>,
     /// Parallel publication only: the number of cold consumers currently
     /// waiting on publication state (published floor, settled charges,
     /// durable cut, checkpoint capture, shutdown drain). A harvester that
@@ -468,6 +469,17 @@ impl Drop for ExitGuard {
 /// inside [`PublisherHandle::publish_one`], so every exit path — early
 /// returns and errors included — returns the count exactly once.
 struct HarvestGuard<'a>(&'a AtomicUsize);
+
+/// RAII return of one `harvesters_in_flight` entry, on the thread that made it.
+struct HarvesterGuard<'a>(&'a ShardedCounter);
+
+impl Drop for HarvesterGuard<'_> {
+    fn drop(&mut self) {
+        // Release: pairs with the Acquire sum in `drain_and_stop`, so a zero
+        // read orders after this harvester's last slot touch and handoff.
+        self.0.fetch_sub(1, Ordering::Release);
+    }
+}
 
 impl Drop for HarvestGuard<'_> {
     fn drop(&mut self) {
@@ -685,15 +697,15 @@ impl PublisherHandle {
             shut: AtomicBool::new(false),
             fail_requested: AtomicBool::new(false),
             exited: AtomicBool::new(false),
-            harvesters_in_flight: AtomicUsize::new(0),
-            handoff_in_flight: AtomicUsize::new(0),
-            dispatch_needed: AtomicBool::new(false),
-            cursor_backlog: AtomicUsize::new(0),
+            harvesters_in_flight: ShardedCounter::new(),
+            handoff_in_flight: CacheLine(AtomicUsize::new(0)),
+            dispatch_needed: CacheLine(AtomicBool::new(false)),
+            crossed: CacheLine(AtomicU64::new(0)),
             cursor_wake_k: wake_k,
-            park_state: AtomicUsize::new(PARK_STATE_LINGERING),
+            park_state: CacheLine(AtomicUsize::new(PARK_STATE_LINGERING)),
             linger: Duration::from_micros(config.tracker_linger_us),
-            published_seq: AtomicU64::new(0),
-            seq_at_pass_start: AtomicU64::new(0),
+            published_seq: CacheLine(AtomicU64::new(0)),
+            seq_at_pass_start: CacheLine(AtomicU64::new(0)),
             cold_waiters: AtomicUsize::new(0),
             control_wake: control.clone(),
         });
@@ -715,7 +727,7 @@ impl PublisherHandle {
 
     #[cfg(test)]
     pub(super) fn harvesters_in_flight(&self) -> usize {
-        self.shared.harvesters_in_flight.load(Ordering::Acquire)
+        self.shared.harvesters_in_flight.load(Ordering::Acquire) as usize
     }
 
     /// Test-only: publishes one sequence and its chain on the calling thread,
@@ -787,7 +799,7 @@ impl PublisherHandle {
         self.shared
             .harvesters_in_flight
             .fetch_add(1, Ordering::Relaxed);
-        let _in_flight = HarvestGuard(&self.shared.harvesters_in_flight);
+        let _in_flight = HarvesterGuard(&self.shared.harvesters_in_flight);
         if self.stopped() || self.exited() || self.shared.fail_requested.load(Ordering::Acquire) {
             return PublishOutcome::Discarded;
         }
@@ -1196,7 +1208,7 @@ impl PublisherHandle {
         crate::failpoints::write_model::boundary("publication_after");
         let slot = core.sequencer.slot(sequence);
         let version = batch.version();
-        let (keys, dependents, charge, backlog) = {
+        let (keys, dependents, charge, published) = {
             let mut data = slot.data.lock();
             if core.sequencer.generation(sequence) != Some(sequence) || data.outcome.is_some() {
                 return Err(LocalDbError::new(
@@ -1248,14 +1260,13 @@ impl PublisherHandle {
                 "a published outcome is Ok or carries an uncertain version",
             );
             let charge = data.capture_terminal(TerminalTag::Published);
-            let backlog = self.shared.cursor_backlog.fetch_add(1, Ordering::SeqCst) + 1;
-            self.shared.published_seq.fetch_add(1, Ordering::SeqCst);
+            let published = self.shared.published_seq.fetch_add(1, Ordering::SeqCst) + 1;
             slot.done.notify_all();
             (
                 std::mem::take(&mut data.keys),
                 std::mem::take(&mut data.dependents),
                 charge,
-                backlog,
+                published,
             )
         };
         // Move the dependents out before cache warm: a post-publication warm
@@ -1288,7 +1299,10 @@ impl PublisherHandle {
         #[cfg(not(test))]
         let suppress_wakes = false;
         if !suppress_wakes
-            && (backlog >= self.shared.cursor_wake_k
+            // Relaxed: the backlog only picks when to wake; a stale `crossed`
+            // wakes early, a newer one means the tracker is already passing.
+            && (published.saturating_sub(self.shared.crossed.load(Ordering::Relaxed))
+                >= self.shared.cursor_wake_k as u64
                 || self.shared.cold_waiters.load(Ordering::Acquire) > 0)
         {
             self.wake();
@@ -2069,7 +2083,7 @@ impl PublisherActor {
             }
             let mut credits = 0usize;
             // Best-effort: the floor below releases any leftover waiter.
-            let _ = advance_cursor(&core, state, &mut credits, &self.shared.cursor_backlog);
+            let _ = advance_cursor(&core, state, &mut credits, &self.shared.crossed);
             let _ = core.admission.return_slots(credits);
         }
         if self.shared.fail_requested.swap(false, Ordering::AcqRel) {
@@ -2226,7 +2240,7 @@ fn advance_cursor(
     core: &WriteCore,
     state: &mut PublisherState,
     credits: &mut usize,
-    backlog: &AtomicUsize,
+    crossed: &AtomicU64,
 ) -> Result<(), LocalDbError> {
     for _ in 0..core.sequencer.capacity() {
         // Fail-stop freeze: once a failure has begun the tracker stops
@@ -2255,9 +2269,8 @@ fn advance_cursor(
                 state.upper = Some(state.upper.map_or(last, |upper| upper.max(last)));
                 apply_crossed_extent(state, sequence, last, pending)?;
                 *credits += core.sequencer.complete_resolve(sequence);
-                // The crossing retired this published generation: one fewer
-                // backlog entry.
-                backlog.fetch_sub(1, Ordering::AcqRel);
+                // Relaxed: advisory, see `PublisherShared::crossed`.
+                crossed.fetch_add(1, Ordering::Relaxed);
             }
             _ => break,
         }
@@ -2286,7 +2299,7 @@ fn tracker_pass(
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         let mut work: SmallVec<[u64; 16]> = SmallVec::new();
         for _pass in 0..3 {
-            advance_cursor(core, state, &mut credits, &shared.cursor_backlog)?;
+            advance_cursor(core, state, &mut credits, &shared.crossed)?;
             // A caller dispatches its resolved dependents without applying
             // them: dependents with waiting callers receive a handoff in that
             // dispatch, and the rest are published here on the tracker. The
