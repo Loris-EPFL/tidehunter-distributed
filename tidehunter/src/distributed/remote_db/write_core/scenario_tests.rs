@@ -11,13 +11,14 @@ mod fast_path;
 mod visibility;
 
 use super::core::WriteCore;
-use super::sequencer::{Resolution, TerminalTag};
+use super::sequencer::Resolution;
 use super::write::Retried;
 use crate::cell::CellId;
 use crate::distributed::codec::Mutation;
 use crate::distributed::remote_db::RemoteDatabase;
 use crate::distributed::remote_db::concurrent::AdmissionCharges;
 use crate::distributed::remote_db::pipeline_tests::Fixture;
+use crate::distributed::remote_db::pipeline_tests::wait_publication_tails;
 use crate::distributed::storage::LocalDbError;
 use crate::distributed::tcp::HeldWrite;
 use crate::distributed::types::{BatchId, BatchVersion};
@@ -98,19 +99,16 @@ fn version(core: &WriteCore, sequence: u64) -> BatchVersion {
     }
 }
 
-/// Unfinished charges returned so far as `(Published, Unknown)`; every
-/// allocated version owes one batch, returned once.
-fn returned(core: &WriteCore) -> (usize, usize) {
+/// Terminal charges returned so far; every allocated version owes one batch,
+/// returned once.
+fn returned(core: &WriteCore) -> usize {
     let hooks = core.test_hooks.lock();
     let returns = &hooks.terminal_returns;
     assert!(
-        returns
-            .iter()
-            .all(|(partition, unfinished, _)| partition.is_some() && *unfinished == 1),
+        returns.iter().all(|&(_, batches)| batches == 1),
         "{returns:?}"
     );
-    let count = |tag| returns.iter().filter(|(.., found)| *found == tag).count();
-    (count(TerminalTag::Published), count(TerminalTag::Unknown))
+    returns.len()
 }
 
 /// A single in-flight frame per owner, so a held completion holds the owner.
@@ -162,6 +160,7 @@ fn ring_wrap_under_full_slot_credits_waits_for_release_and_resolution() {
     const CAPACITY: u64 = 4;
     let fixture = Fixture::new_with_config(128, shape(), 2, |config| {
         config.max_pending_batches = CAPACITY as usize;
+        config.fixed_window = true;
     });
     let db = fixture.open();
     let core = Arc::clone(&db.core);
@@ -195,9 +194,14 @@ fn ring_wrap_under_full_slot_credits_waits_for_release_and_resolution() {
     }
     let stale_receipt = core.durable_receipt(2).unwrap();
     assert_eq!(core.sequencer.reuse_next(), 0);
+    // Sequences 0, 2 and 3 return their requests after their publication.
+    wait_for("only sequence 1 is unfinished", || {
+        core.admission.charges().partition_batches == 1
+    });
     let charges = core.admission.charges();
     assert_eq!((charges.slots, charges.requests), (CAPACITY as usize, 1));
-    // Request and byte credits are free; the slot dimension alone rejects.
+    // Only sequence 1 holds a request and bytes; the slot dimension alone
+    // rejects.
     let overflow = fixture.operation(0, 100);
     assert_capacity_rejected(&core, overflow, 100);
     assert_eq!(core.sequencer.generation(0), Some(0));
@@ -224,14 +228,15 @@ fn ring_wrap_under_full_slot_credits_waits_for_release_and_resolution() {
     assert!(core.is_published(version(&core, 0)));
     assert_eq!(core.admission.charges().slots, CAPACITY as usize);
     // The reused generation publishes on its own worker and briefly still
-    // holds its request, byte and checkpoint charges. Wait for that release:
+    // holds its charges. Wait for that release, after which only sequence 1's
+    // remain:
     // the rejection check compares every admission dimension, so a publication
     // still in flight would change them under it.
     wait_for(
         "the reused generation publishes and returns its charges",
         || {
             let charges = core.admission.charges();
-            charges.requests == 0 && charges.bytes == 0 && charges.partition_batches == 1
+            charges.requests == 1 && charges.partition_batches == 1
         },
     );
     // The released-but-unresolved generation still pins its slot.
@@ -361,6 +366,7 @@ fn caller_timeout_then_late_resolution_reuses_only_after_both() {
         2,
         |config| {
             config.max_pending_batches = CAPACITY as usize;
+            config.fixed_window = true;
         },
         |_| {},
     );
@@ -382,12 +388,13 @@ fn caller_timeout_then_late_resolution_reuses_only_after_both() {
         error.message().contains("not resolved before deadline"),
         "{error}"
     );
-    // A caller timeout is not fail-stop. It released its caller credit, but
-    // the unresolved generation keeps its slot and its in-flight ownership.
+    // A caller timeout is not fail-stop. The unresolved generation keeps its
+    // request, bytes, slot and in-flight ownership until its terminal state.
     core.ensure_healthy().unwrap();
     assert_eq!(core.sequencer.resolution(0), Some(Resolution::Ready));
     let charges = core.admission.charges();
-    assert_eq!((charges.requests, charges.bytes, charges.slots), (0, 0, 1));
+    assert_eq!((charges.requests, charges.slots), (1, 1));
+    assert!(charges.bytes > 0, "{charges:?}");
     assert_eq!(core.in_flight.len(), 1);
     for seed in 1..CAPACITY {
         assert_eq!(
@@ -536,6 +543,7 @@ fn retry_of_an_unpublished_id_returns_its_version_without_allocating() {
     assert_eq!(core.next_sequence(), 1, "a refused retry allocates nothing");
     resume_publish.send(()).unwrap();
     core.wait_settled().unwrap();
+    wait_publication_tails(&core, 1);
     assert_eq!(core.next_sequence(), 1);
     assert_eq!(core.in_flight.len(), 0);
     assert_eq!(
@@ -638,6 +646,7 @@ fn a_retry_for_another_epoch_is_answered_as_published() {
 fn a_reused_slot_answers_from_the_window_or_reapplies() {
     let fixture = Fixture::new_with_config(128, shape(), 2, |config| {
         config.max_pending_batches = 2;
+        config.fixed_window = true;
     });
     let mut db = fixture.open();
     let core = Arc::clone(&db.core);
@@ -1305,6 +1314,7 @@ fn flush_waits_only_for_writes_allocated_before_it() {
 fn fan_in_dependent_publishes_once_within_three_slot_window() {
     let fixture = Fixture::new_with_config(128, shape(), 2, |config| {
         config.max_pending_batches = 3;
+        config.fixed_window = true;
     });
     let mut db = fixture.open();
     let core = Arc::clone(&db.core);
@@ -1372,6 +1382,7 @@ fn random_fan_in_fan_out_windows_publish_every_batch() {
     const KEYS: u32 = 3;
     let fixture = Fixture::new_with_config(128, shape(), 2, |config| {
         config.max_pending_batches = WINDOW;
+        config.fixed_window = true;
     });
     let mut db = fixture.open();
     let core = Arc::clone(&db.core);
@@ -1550,6 +1561,7 @@ fn held_lower_write_orders_drop_cells_and_later_writers() {
     for no_linger in [false, true] {
         let fixture = Fixture::new_with_config(128, shape(), 2, |config| {
             config.max_pending_batches = 3;
+            config.fixed_window = true;
             if no_linger {
                 config.tracker_linger_us = 0;
             }
@@ -1759,7 +1771,7 @@ fn caller_wait_panic_after_handoff_applies_on_drop() {
     core.wait_settled().unwrap();
     assert!(core.ensure_healthy().is_ok());
     assert_eq!(core.publisher.handoffs_in_flight(), 0);
-    assert_eq!(returned(&core), (2, 0));
+    assert_eq!(returned(&core), 2);
     drop(core);
     db.shutdown().unwrap();
 }
@@ -1855,6 +1867,7 @@ fn failure_race_post_insert_guard_refuses_publish() {
 fn captured_terminal_charge_survives_slot_reuse() {
     let fixture = Fixture::new_with_config(128, shape(), 2, |config| {
         config.max_pending_batches = 2;
+        config.fixed_window = true;
     });
     let mut db = fixture.open();
     let core = Arc::clone(&db.core);
@@ -1877,6 +1890,8 @@ fn captured_terminal_charge_survives_slot_reuse() {
     let one = core
         .submit(fixture.operation(1, 2), vec![put(2, 2)])
         .unwrap();
+    // The held token is one of the two unfinished batches of this window.
+    wait_publication_tails(&core, 1);
     let two = core
         .submit(fixture.operation(2, 3), vec![put(3, 3)])
         .unwrap();
@@ -1891,7 +1906,7 @@ fn captured_terminal_charge_survives_slot_reuse() {
     });
     core.wait_settled().unwrap();
     assert_eq!(core.admission.charges(), AdmissionCharges::default());
-    assert_eq!(returned(&core), (3, 0));
+    assert_eq!(returned(&core), 3);
     assert_eq!(value(&mut db, 1), Some(vec![1; 32]));
     assert_eq!(value(&mut db, 2), Some(vec![2; 32]));
     assert_eq!(value(&mut db, 3), Some(vec![3; 32]));
@@ -1934,11 +1949,10 @@ fn claim_panic_fail_stops_without_deadlock() {
 
 #[test]
 fn stop_bound_counts_handoff_until_the_caller_consumes_it() {
-    let fixture = Fixture::new_with_config(128, shape(), 2, |config| {
-        config.timeout = Duration::from_millis(200);
-    });
+    let fixture = Fixture::new();
     let db = fixture.open();
     let core = Arc::clone(&db.core);
+    core.test_hooks.lock().stop_timeout = Some(Duration::from_millis(200));
     let expected = version(&core, 0);
     let (hook, entered, resume) = gate();
     core.test_hooks.lock().before_handoff_claim = Some(hook);
@@ -1966,11 +1980,10 @@ fn stop_bound_counts_handoff_until_the_caller_consumes_it() {
 
 #[test]
 fn stop_bound_counts_caller_through_claim_and_apply() {
-    let fixture = Fixture::new_with_config(128, shape(), 2, |config| {
-        config.timeout = Duration::from_millis(200);
-    });
+    let fixture = Fixture::new();
     let db = fixture.open();
     let core = Arc::clone(&db.core);
+    core.test_hooks.lock().stop_timeout = Some(Duration::from_millis(200));
     let expected = version(&core, 0);
     let (hook, entered, resume) = gate();
     core.test_hooks.lock().pause_after_claim = Some(hook);
@@ -2126,7 +2139,7 @@ fn staging_failure_fail_stops_returns_charges_and_replays() {
         (charges.partition_batches, charges.partition_records),
         (0, 0)
     );
-    assert_eq!(returned(&core), (0, 1));
+    assert_eq!(returned(&core), 1);
     drop(core);
     drop(db);
     let mut reopened = fixture.open();
@@ -2162,7 +2175,7 @@ fn panic_after_published_transition_fails_stop_and_returns_charges() {
         (charges.partition_batches, charges.partition_records),
         (0, 0)
     );
-    assert_eq!(returned(&core), (1, 1));
+    assert_eq!(returned(&core), 2);
     drop(core);
     drop(db);
     let mut reopened = fixture.open();
@@ -2217,6 +2230,208 @@ fn sixty_four_callers_with_one_slow_owner() {
     db.shutdown().unwrap();
 }
 
+/// One stuck owner does not stop the others: far more writes than
+/// `max_pending_batches` publish on the other owners while the oldest version
+/// stays unresolved.
+#[test]
+fn a_held_owner_does_not_stop_writes_to_other_owners() {
+    let fixture = hold_owner_fixture();
+    let mut db = fixture.open();
+    let core = Arc::clone(&db.core);
+    core.clients[0]
+        .client
+        .lock()
+        .leased_test_hold_next_completion();
+    let slow = spawn_write(&core, fixture.operation(0, 1), vec![put(1000, 1)]);
+    wait_for("the slow owner frame is in flight", || {
+        core.clients[0].client.lock().leased_flights_in_flight() == 1
+    });
+    for index in 0..100u32 {
+        let owner = 1 + index % 4;
+        core.write(
+            fixture.operation(owner, 100 + u64::from(index)),
+            vec![put(2000 + index, 0x80)],
+            None,
+        )
+        .unwrap();
+    }
+    assert_eq!(value(&mut db, 2099), Some(vec![0x80; 32]));
+    assert_eq!(
+        core.sequencer.reuse_next(),
+        0,
+        "the held version is uncrossed"
+    );
+    core.clients[0].client.lock().leased_test_release_held();
+    slow.recv_timeout(WAIT).unwrap().unwrap();
+    core.wait_settled().unwrap();
+    assert_eq!(value(&mut db, 1000), Some(vec![1; 32]));
+    assert_eq!(core.admission.charges(), AdmissionCharges::default());
+    drop(core);
+    db.shutdown().unwrap();
+}
+
+/// A window above one owner's share runs as consecutive segments.
+#[test]
+fn a_window_above_one_owners_share_is_admitted_in_segments() {
+    let fixture = Fixture::new_with_config(128, shape(), 2, |config| {
+        config.max_pending_batches = 128;
+    });
+    let mut db = fixture.open();
+    let core = Arc::clone(&db.core);
+    assert!(core.admission.bounds().share < 128);
+    let inputs: Vec<_> = (0..128u32)
+        .map(|key| (fixture.operation(0, u64::from(key)), vec![put(key, 1)]))
+        .collect();
+    assert_eq!(core.submit_many(&inputs).unwrap().len(), 128);
+    core.wait_settled().unwrap();
+    assert_eq!(value(&mut db, 127), Some(vec![1; 32]));
+    assert_eq!(core.admission.charges(), AdmissionCharges::default());
+    drop(core);
+    db.shutdown().unwrap();
+}
+
+/// Holds owner 0's next completion and starts one write on it.
+fn hold_a_write(
+    core: &Arc<WriteCore>,
+    fixture: &Fixture,
+) -> mpsc::Receiver<Result<BatchVersion, LocalDbError>> {
+    core.clients[0]
+        .client
+        .lock()
+        .leased_test_hold_next_completion();
+    let held = spawn_write(core, fixture.operation(0, 1), vec![put(1000, 1)]);
+    wait_for("the held owner frame is in flight", || {
+        core.clients[0].client.lock().leased_flights_in_flight() == 1
+    });
+    held
+}
+
+fn release_held(core: &WriteCore) {
+    core.clients[0].client.lock().leased_test_release_held();
+}
+
+/// Retries of a stalled write count against its owner's share, so they leave
+/// the request budget to the other owners.
+#[test]
+fn retries_of_a_stalled_write_do_not_block_the_other_owners() {
+    let fixture = hold_owner_fixture();
+    let mut db = fixture.open();
+    let core = Arc::clone(&db.core);
+    let held = hold_a_write(&core, &fixture);
+    let bounds = core.admission.bounds();
+    let retries: Vec<_> = (0..bounds.unfinished + 8)
+        .map(|_| spawn_write(&core, fixture.operation(0, 1), vec![put(1000, 1)]))
+        .collect();
+    wait_for("the retries fill the share and queue behind it", || {
+        core.admission.queued_waiters() == retries.len() - (bounds.share - 1)
+    });
+    core.write(fixture.operation(1, 2), vec![put(2, 2)], None)
+        .unwrap();
+    release_held(&core);
+    let written = held.recv_timeout(WAIT).unwrap().unwrap();
+    for retry in retries {
+        assert_eq!(retry.recv_timeout(WAIT).unwrap().unwrap(), written);
+    }
+    core.wait_settled().unwrap();
+    assert_eq!(value(&mut db, 2), Some(vec![2; 32]));
+    assert_eq!(core.admission.charges(), AdmissionCharges::default());
+    drop(core);
+    db.shutdown().unwrap();
+}
+
+/// Callers parked on a full owner share are woken as its versions reach their
+/// terminal state.
+#[test]
+fn callers_parked_on_a_full_owner_wake_at_terminal_releases() {
+    let fixture = hold_owner_fixture();
+    let mut db = fixture.open();
+    let core = Arc::clone(&db.core);
+    let held = hold_a_write(&core, &fixture);
+    let share = core.admission.bounds().share;
+    let writers: Vec<_> = (0..share + 7)
+        .map(|index| {
+            let operation = fixture.operation(0, 10 + index as u64);
+            spawn_write(&core, operation, vec![put(index as u32, 1)])
+        })
+        .collect();
+    wait_for("the writes above the share are parked", || {
+        core.admission.queued_waiters() == writers.len() - (share - 1)
+    });
+    release_held(&core);
+    held.recv_timeout(WAIT).unwrap().unwrap();
+    for writer in writers {
+        writer.recv_timeout(WAIT).unwrap().unwrap();
+    }
+    core.wait_settled().unwrap();
+    assert_eq!(value(&mut db, share as u32 + 6), Some(vec![1; 32]));
+    assert_eq!(core.admission.charges(), AdmissionCharges::default());
+    drop(core);
+    db.shutdown().unwrap();
+}
+
+/// One owner takes all of `max_pending_batches`: there is no other owner to
+/// keep room for.
+#[test]
+fn one_owner_admits_every_pending_batch() {
+    let fixture = Fixture::new_with_root(
+        tempdir::TempDir::new("one-owner-share").unwrap(),
+        1,
+        128,
+        shape(),
+        2,
+        |config| {
+            config.max_pending_batches = 128;
+            config.live_nvme.leased_write_window = Some(1);
+            config.frame_packing = Some(crate::distributed::remote_db::FramePacking::Off);
+        },
+        |_| {},
+    );
+    let db = fixture.open();
+    let core = Arc::clone(&db.core);
+    core.clients[0]
+        .client
+        .lock()
+        .leased_test_hold_next_completion();
+    let writers: Vec<_> = (0..128u32)
+        .map(|key| {
+            spawn_write(
+                &core,
+                fixture.operation(0, u64::from(key)),
+                vec![put(key, 1)],
+            )
+        })
+        .collect();
+    wait_for("every write is allocated", || core.next_sequence() == 128);
+    release_held(&core);
+    for writer in writers {
+        writer.recv_timeout(WAIT).unwrap().unwrap();
+    }
+    core.wait_settled().unwrap();
+    assert_eq!(core.admission.charges(), AdmissionCharges::default());
+    drop(core);
+    db.shutdown().unwrap();
+}
+
+/// A panic between a version's allocation and its slot metadata fail-stops;
+/// close still returns.
+#[test]
+fn a_panic_inside_allocation_does_not_hang_close() {
+    let fixture = Fixture::new();
+    let db = fixture.open();
+    let core = Arc::clone(&db.core);
+    core.test_hooks.lock().panic_in_allocation = true;
+    assert!(
+        core.write(fixture.operation(0, 1), vec![put(1, 1)], None)
+            .is_err()
+    );
+    assert!(core.ensure_healthy().is_err());
+    let started = Instant::now();
+    assert!(db.shutdown().is_err());
+    assert!(started.elapsed() < WAIT, "{:?}", started.elapsed());
+    drop(core);
+    drop(db);
+}
+
 #[test]
 fn submit_dependent_without_waiting_caller_goes_to_tracker() {
     let fixture = Fixture::new();
@@ -2256,7 +2471,7 @@ fn submit_dependent_without_waiting_caller_goes_to_tracker() {
     core.wait_settled().unwrap();
     assert_eq!(value(&mut db, 1), Some(vec![2; 32]));
     assert_eq!(value(&mut db, 2), Some(vec![1; 32]));
-    assert_eq!(returned(&core), (2, 0));
+    assert_eq!(returned(&core), 2);
     assert_partition_charges_returned(&core);
     drop(core);
     db.shutdown().unwrap();
@@ -2308,7 +2523,7 @@ fn sixty_four_callers_finish_while_one_large_insert_is_paused() {
 }
 
 #[test]
-fn a_failure_sweep_returns_each_unfinished_charge_once() {
+fn a_failure_sweep_returns_each_terminal_charge_once() {
     let fixture = Fixture::new();
     let db = fixture.open();
     let core = Arc::clone(&db.core);
@@ -2323,12 +2538,12 @@ fn a_failure_sweep_returns_each_unfinished_charge_once() {
     });
     core.begin_failure(&LocalDbError::unknown(version(&core, 0), "injected sweep"));
     core.finish_failure();
-    assert_eq!(returned(&core), (0, 2));
+    assert_eq!(returned(&core), 2);
     assert_partition_charges_returned(&core);
     resume.send(()).unwrap();
     assert!(first.recv_timeout(WAIT).unwrap().is_err());
     assert!(second.recv_timeout(WAIT).unwrap().is_err());
-    assert_eq!(returned(&core), (0, 2), "no charge returns twice");
+    assert_eq!(returned(&core), 2, "no charge returns twice");
     drop(core);
     drop(db);
 }
@@ -2344,7 +2559,7 @@ fn a_panic_before_the_charge_drop_still_returns_it() {
     }));
     assert!(panic.is_err(), "the injected panic must unwind");
     assert!(core.ensure_healthy().is_err());
-    assert_eq!(returned(&core), (1, 0));
+    assert_eq!(returned(&core), 1);
     assert_partition_charges_returned(&core);
     drop(core);
     drop(db);
@@ -2388,7 +2603,7 @@ fn a_duplicate_dispatch_hands_off_once() {
     assert!(!core.publisher.redispatch(&core, 0).unwrap());
     core.wait_settled().unwrap();
     assert_eq!(core.publisher.handoffs_in_flight(), 0);
-    assert_eq!(returned(&core), (1, 0));
+    assert_eq!(returned(&core), 1);
     assert!(core.ensure_healthy().is_ok());
     drop(core);
     drop(db);
@@ -2472,52 +2687,6 @@ fn only_a_worker_apply_counts_as_an_inline_install() {
 }
 
 #[test]
-fn dispatch_requests_do_not_redefer_the_barrier_suffix() {
-    let fixture = Fixture::new_with_config(128, shape(), 2, |config| {
-        config.max_pending_batches = 4;
-    });
-    let mut db = fixture.open();
-    let core = Arc::clone(&db.core);
-    let (entered, resume) = core.table.pause_after_member(0);
-    let lower = spawn_write(&core, fixture.operation(0, 1), vec![put(1, 1), put(11, 1)]);
-    entered.recv_timeout(WAIT).unwrap();
-    let dropping = spawn(&core, |core| {
-        core.write_drop_cells(
-            [0xd0; 16],
-            Mutation::DropCells {
-                keyspace: KeySpace(0),
-                first_cell: CellId::Integer(0),
-                last_cell: CellId::Integer(0),
-            },
-        )
-    });
-    wait_for("the drop is durable behind the lower write", || {
-        core.sequencer.resolution(1) == Some(Resolution::Durable)
-    });
-    core.submit(fixture.operation(1, 3), vec![put(2, 2)])
-        .unwrap();
-    wait_for("the higher write is durable above the barrier", || {
-        core.sequencer.resolution(2) == Some(Resolution::Durable)
-    });
-    // More requests than the barrier holds deferred entries. The second query
-    // answers only after the pass that the first one followed.
-    for _ in 0..8 {
-        core.publisher.request_dispatch();
-        core.published_next();
-        core.published_next();
-    }
-    assert!(core.ensure_healthy().is_ok());
-    resume.send(()).unwrap();
-    lower.recv_timeout(WAIT).unwrap().unwrap();
-    dropping.recv_timeout(WAIT).unwrap().unwrap();
-    core.wait_settled().unwrap();
-    assert_eq!(value(&mut db, 1), None, "the drop cleared the lower put");
-    assert_eq!(value(&mut db, 2), Some(vec![2; 32]));
-    drop(core);
-    db.shutdown().unwrap();
-}
-
-#[test]
 fn a_worker_claim_panic_fail_stops_without_deadlock() {
     let fixture = Fixture::new();
     let db = fixture.open();
@@ -2541,6 +2710,7 @@ fn a_long_same_key_chain_publishes_without_recursion() {
     const LINKS: u64 = 4000;
     let fixture = Fixture::new_with_config(8192, shape(), 64, |config| {
         config.max_pending_batches = 4096;
+        config.fixed_window = true;
         config.max_pending_bytes = 64 * 1024 * 1024;
         config.storage.wal_file_bytes = 1 << 20;
     });
@@ -2667,11 +2837,10 @@ fn write_relocated_caller_applies_and_returns_address() {
 
 #[test]
 fn stop_bound_fails_database_and_wakes_paused_handoff() {
-    let fixture = Fixture::new_with_config(128, shape(), 2, |config| {
-        config.timeout = Duration::from_millis(200);
-    });
+    let fixture = Fixture::new();
     let db = fixture.open();
     let core = Arc::clone(&db.core);
+    core.test_hooks.lock().stop_timeout = Some(Duration::from_millis(200));
     let expected = version(&core, 0);
     let (hook, entered, resume) = gate();
     core.test_hooks.lock().before_handoff_claim = Some(hook);

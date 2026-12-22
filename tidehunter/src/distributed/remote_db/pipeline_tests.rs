@@ -92,6 +92,7 @@ pub(super) fn coordinator_config(
         admission_timeout: None,
         max_admitted_batches: max_batches,
         max_pending_batches: 64,
+        fixed_window: false,
         max_pending_bytes: 1024 * 1024,
         inbox_spin_us: 0,
         ack_spin_us: 0,
@@ -878,9 +879,10 @@ fn full_groups_dispatch_before_drain_on_five_nodes_and_recover_exact_state() {
         );
     }
     assert_eq!(before.3, 0);
-    // Callers returned their request/byte credit at submit; each allocated
-    // generation keeps its slot and partition charges until published.
-    assert_eq!((before.4.requests, before.4.bytes), (0, 0));
+    // Each allocated generation keeps its request, bytes, slot and partition
+    // charges until published.
+    assert_eq!(before.4.requests, 32);
+    assert!(before.4.bytes > 0);
     assert_eq!(before.4.slots, 32);
     assert_eq!(before.4.partition_batches, 32);
     // Owner populations are 7,7,6,6,6; max_batches=2 yields exactly
@@ -975,6 +977,7 @@ fn nonempty_dependency_tables_shrink_while_a_prefix_holds_window_credit() {
     builder.add_key_space("second", 4, 1, KeyType::uniform(1));
     let mut fixture = Fixture::new_with_shape(128, builder.build());
     fixture.config.max_pending_batches = 33;
+    fixture.config.fixed_window = true;
     let mut db = fixture.open();
     let mutation = |space: u8, key: u32| Mutation::Put {
         keyspace: KeySpace(space),
@@ -1048,6 +1051,7 @@ fn nonempty_dependency_tables_shrink_while_a_prefix_holds_window_credit() {
 fn sparse_publication_retains_bounded_window_until_earlier_prefix_publishes() {
     let mut fixture = Fixture::new();
     fixture.config.max_pending_batches = 4;
+    fixture.config.fixed_window = true;
     let mut db = fixture.open();
     let blocked = Arc::clone(&db.core.clients[0].client);
     let guard = blocked.lock();
@@ -2088,6 +2092,7 @@ fn large_groups_bypass_small_tail_window_but_respect_admission_cap() {
             config.storage.fragment_bytes = 64 * 1024;
             config.storage.wal_file_bytes = 256 * 1024;
             config.max_pending_batches = 4;
+            config.fixed_window = true;
         },
     );
     let mut db = fixture.open();

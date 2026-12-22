@@ -645,7 +645,7 @@ fn packed_marker_completion_lost_during_drain_is_rewritten() {
             .live_leased
             .retained
             .iter()
-            .any(|frame| matches!(&frame.payload, RetainedBytes::Skip)),
+            .any(|frame| matches!(&frame.payload, RetainedBytes::Skip { .. })),
         "the rewritten marker stayed in the retained list"
     );
     scenario
@@ -674,7 +674,7 @@ fn completed_marker_is_dropped_before_close() {
                 .retained
                 .iter()
                 .any(|frame| frame.token == scenario.closing_token
-                    && matches!(frame.payload, RetainedBytes::Skip)),
+                    && matches!(frame.payload, RetainedBytes::Skip { .. })),
             "{packing:?}: a completed marker stayed retained"
         );
         scenario
@@ -779,7 +779,7 @@ fn second_break_after_closed_at_owner_skips_closed_extent() {
             .retained
             .iter()
             .any(|frame| frame.token == closing_token
-                && matches!(&frame.payload, RetainedBytes::Skip)),
+                && matches!(&frame.payload, RetainedBytes::Skip { .. })),
         "a closed extent still retained its marker"
     );
     let rewrites_before = scenario.client.leased_test_rewrites().len();
@@ -823,7 +823,7 @@ fn prune_retained_drops_adopted_current_frames_behind_closing_marker() {
             .retained
             .iter()
             .any(|frame| frame.token == scenario.closing_token
-                && matches!(&frame.payload, RetainedBytes::Skip)),
+                && matches!(&frame.payload, RetainedBytes::Skip { .. })),
         "the closing marker is retained before pruning"
     );
     scenario
