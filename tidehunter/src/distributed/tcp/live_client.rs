@@ -3845,8 +3845,9 @@ impl super::Client {
         use crate::distributed::nvmeof::live_metrics::LiveWriteFailure;
         use crate::distributed::write_timeline::WriteTimelineStage as Stage;
         self.ensure_leased_healthy()?;
+        // A lifecycle drain passes no timeline and says nothing about it.
         if self.live_leased.leased_tail.is_some()
-            && !timeline.is_some_and(|timeline| timeline.enabled())
+            && timeline.is_some_and(|timeline| !timeline.enabled())
         {
             self.live_leased.leased_tail = None;
         }
