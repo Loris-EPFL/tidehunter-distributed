@@ -9,7 +9,8 @@ use crate::distributed::hybrid::StoredSnapshot;
 use crate::distributed::hybrid::region::OlderStream;
 use crate::distributed::tcp::DURABLE_PROGRESS_MAX_WAIT;
 use crate::distributed::types::BatchVersion;
-use std::sync::{Arc, atomic::Ordering};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 /// Lags of waiting a relocation copy's durability is allowed; see
@@ -242,12 +243,16 @@ impl WriteCore {
     /// far.
     pub(in crate::distributed::remote_db) fn await_allocated_durable(
         &self,
+        cancel: &AtomicBool,
     ) -> Result<(), LocalDbError> {
         match self.sequencer.next().checked_sub(1) {
-            Some(sequence) => self.await_copies_durable(BatchVersion {
-                epoch: self.epoch,
-                sequence,
-            }),
+            Some(sequence) => self.await_copies_durable(
+                BatchVersion {
+                    epoch: self.epoch,
+                    sequence,
+                },
+                cancel,
+            ),
             None => Ok(()),
         }
     }
@@ -272,10 +277,12 @@ impl WriteCore {
     /// # Errors
     /// [`LocalDbError::copies_not_durable`] when the cut did not cover the copy
     /// within the bound. The caller applies nothing; the copies stay unreferenced
-    /// and the next pass retries.
+    /// and the next pass retries. Setting `cancel` and calling
+    /// [`DurableCut::wake_waiters`] ends the wait at once with an error.
     pub(in crate::distributed::remote_db) fn await_copies_durable(
         &self,
         last: BatchVersion,
+        cancel: &AtomicBool,
     ) -> Result<(), LocalDbError> {
         let Some(cut) = self.durable_cut.get() else {
             return Ok(());
@@ -308,13 +315,15 @@ impl WriteCore {
         // A timeout is a retryable deferral; an owner that reported a terminal
         // persistence failure is fail-stop, so the pass must poison instead of
         // counting a deferral.
-        cut.wait_through(next, timeout, renudge).map_err(|error| {
-            if error.is_durable_cut_failed() {
-                error
-            } else {
-                LocalDbError::copies_not_durable(next, error)
-            }
-        })
+        cut.wait_through_unless(next, timeout, renudge, cancel)
+            .map_err(|error| {
+                // Relaxed: only selects the error; the wait already ended.
+                if error.is_durable_cut_failed() || cancel.load(Ordering::Relaxed) {
+                    error
+                } else {
+                    LocalDbError::copies_not_durable(next, error)
+                }
+            })
     }
 
     /// Test hook: how many times the poller of `owner` has entered its idle

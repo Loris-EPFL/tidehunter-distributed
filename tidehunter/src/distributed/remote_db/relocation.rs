@@ -341,6 +341,13 @@ impl ConcurrentRemoteDatabase {
     /// its background health then fails every later operation; the leased
     /// pass fail-stops the authority the same way. A shutdown cancellation is
     /// not a failure.
+    /// Ends every durable wait of a relocation pass whose cancel flag is set.
+    pub(crate) fn wake_relocation_waits(&self) {
+        if let Some(cut) = self.write_core().durable_cut.get() {
+            cut.wake_waiters();
+        }
+    }
+
     pub(crate) fn background_relocation_pass(&self, cancel: &AtomicBool) {
         if let Err(error) = self.relocation_pass(false, cancel) {
             // A pass whose copies did not become durable in time applied
@@ -624,7 +631,7 @@ impl ConcurrentRemoteDatabase {
             // Wait until every version allocated so far is durable before this
             // stripe's starts are adopted, so a power loss never needs a
             // retired value back.
-            core.await_allocated_durable()?;
+            core.await_allocated_durable(cancel)?;
             copied = copied.saturating_add(stripe_copied);
             rejected = rejected.saturating_add(stripe_rejected);
             // A survivor this stripe could not verify or copy keeps its
@@ -934,6 +941,7 @@ impl ConcurrentRemoteDatabase {
                     targets,
                     rejected,
                     blocked,
+                    cancel,
                 )?;
                 bytes = 0;
             }
@@ -954,6 +962,7 @@ impl ConcurrentRemoteDatabase {
             &live,
             rejected,
             blocked,
+            cancel,
         )?;
         drop(latch);
         Ok(copied)
@@ -975,6 +984,7 @@ impl ConcurrentRemoteDatabase {
         targets: &[(u32, u64, u64)],
         rejected: &mut u64,
         blocked: &mut BTreeSet<(u32, u64)>,
+        cancel: &AtomicBool,
     ) -> Result<u64, LocalDbError> {
         if chunk.is_empty() {
             return Ok(0);
@@ -989,7 +999,8 @@ impl ConcurrentRemoteDatabase {
         // check on the index covers the copy; on the native tier the copy is
         // only in the owner's page cache until this returns. On error nothing is
         // applied: the copies stay unreferenced and the next pass retries.
-        self.write_core().await_copies_durable(last_version)?;
+        self.write_core()
+            .await_copies_durable(last_version, cancel)?;
         #[cfg(test)]
         {
             let pause = self
