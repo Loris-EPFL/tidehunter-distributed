@@ -11,10 +11,10 @@ use super::super::{
 use super::dependencies::DependencyRegistry;
 use super::floor::{FloorWait, PublishedFloor};
 use super::inflight::InFlight;
-use super::publisher_actor::{ColdWaiterGuard, PublisherHandle};
+use super::publisher_actor::{ChargeToken, ColdWaiterGuard, PublisherHandle};
 use super::range::RangeGate;
 use super::receipts::{ReceiptIndex, ReceiptWindow};
-use super::sequencer::{Resolution, Sequencer};
+use super::sequencer::{Resolution, Sequencer, TerminalTag};
 use crate::distributed::hybrid::table::HybridTable;
 use crate::key_shape::KeyShape;
 use parking_lot::Mutex;
@@ -139,7 +139,7 @@ impl CoreCounters {
     }
 
     pub(in crate::distributed::remote_db) fn recovery(&self) -> RecoveryStats {
-        self.recovery
+        self.recovery.clone()
     }
 
     /// The stored `LocalDbStats` fields; the caller adds the read-side timers.
@@ -238,6 +238,9 @@ pub(in crate::distributed::remote_db) struct TestHooks {
     /// afterwards.
     pub actor_pause: Option<(mpsc::SyncSender<()>, mpsc::Receiver<()>)>,
     pub before_release: Option<(mpsc::SyncSender<()>, mpsc::Receiver<()>)>,
+    /// Test-only pause after a caller observes its handoff and before it
+    /// consumes or claims the slot.
+    pub before_handoff_claim: Option<(mpsc::SyncSender<()>, mpsc::Receiver<()>)>,
     pub fail_publication: Option<u64>,
     /// Test-only: panic while publishing this sequence, after its claim.
     pub panic_publication: Option<u64>,
@@ -266,6 +269,10 @@ pub(in crate::distributed::remote_db) struct TestHooks {
     /// adoption, before any physical pruning: the crash boundary between the
     /// durable relocation capture and the owner-file retirement.
     pub relocation_prune_interruption: bool,
+    /// Fails a relocation pass after a completed stripe's retirement and before
+    /// the next stripe copies: the crash boundary between two completed
+    /// stripes.
+    pub relocation_stripe_interruption: bool,
 }
 
 /// Lock order for the final engine: fresh-range gate → ascending key shards →
@@ -322,6 +329,12 @@ pub(in crate::distributed::remote_db) struct WriteCore {
     /// cover their copies in time. Diagnostic only (a persistent value means an
     /// owner cannot sync): relaxed, nothing is ordered against it.
     pub(crate) copy_deferrals: AtomicU64,
+    /// True while a relocation pass runs. The snapshot cadence thread reads it
+    /// to turn off the byte trigger (native `Db::relocation_running`): the
+    /// pass's own copies advance the owner tails. The flag only selects the
+    /// cadence and orders no data; `Release` on set/clear pairs with the
+    /// thread's `Acquire` load.
+    pub(crate) relocation_running: AtomicBool,
     /// Seeded start streams that a retirement pass found with no row in the
     /// region this process stored (`dead_wal_files::take_snapshot`), summed
     /// over passes. Every store names every retained generation, so a
@@ -432,6 +445,7 @@ impl WriteCore {
             admission,
             read_resolve_ns: AtomicU64::new(0),
             copy_deferrals: AtomicU64::new(0),
+            relocation_running: AtomicBool::new(false),
             retirement_missing_rows: AtomicU64::new(0),
             retirement_busy_replies: AtomicU64::new(0),
             value_read_ns: AtomicU64::new(0),
@@ -802,7 +816,17 @@ impl WriteCore {
                     "a fail-stop outcome must carry the uncertain version",
                 );
             }
+            let terminal = if resolution == Resolution::Published {
+                TerminalTag::Published
+            } else {
+                TerminalTag::Unknown
+            };
+            let charge = data.capture_terminal(terminal);
             slot.done.notify_all();
+            drop(data);
+            if let Some(charge) = charge {
+                drop(ChargeToken::new(self, charge));
+            }
         }
         // Every floor shard is gated and notified, so a caller that registered
         // in the failure window cannot park: it re-checks its health under the

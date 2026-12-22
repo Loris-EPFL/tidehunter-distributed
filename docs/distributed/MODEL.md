@@ -34,12 +34,14 @@ The coordinator index is now the native index with version-carrying positions
 ([`ARCHITECTURE.md`](ARCHITECTURE.md) §4–5). The finite models below still check
 the batch and recovery protocol. Four terms map to the code as follows.
 
-- **Snapshot at a cut.** The code stores a control region (V4). The region names
-  one replay start per owner stream and one stored byte position per cell. It
-  never names a batch above the persisted version B durable cut.
-- **Recovery replay.** The code reads each owner stream and merges the streams in
-  batch-version order. A per-generation filter drops the unacknowledged tail of an
-  older generation. Replay has no length limit, as in native.
+- **Snapshot at a cut.** The code stores a control region (version 7). The
+  region names one replay start per owner stream, the stored cut and
+  `stored_head`. Owners sync through `stored_head` before the region stores.
+- **Recovery replay.** The code reads each owner stream and merges the streams
+  in batch-version order. It keeps the contiguous surviving prefix and stops
+  at the first missing batch across all owners and epochs; a retained epoch
+  that ends below its recorded end stops every newer epoch. Replay has no
+  length limit, as in native.
 - **Retained snapshot and protected reader.** The code keeps no retained view of
   an older cut. Iterators are live. This is an accepted weakening. The
   relocation model below remains an obligation model only.

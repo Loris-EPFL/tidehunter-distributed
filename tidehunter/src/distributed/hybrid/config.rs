@@ -71,6 +71,11 @@ pub struct HybridIndexConfig {
     /// substituting `WalBased`. Sui leaves it at the default.
     pub relocation_strategy: RelocationStrategy,
     pub relocation_max_reclaim_pct: u8,
+    /// WAL range one stripe of a relocation run covers, rounded down to whole
+    /// owner WAL files and at least one file (native
+    /// [`Config::relocation_stripe_bytes`]). The distributed pass shares one
+    /// stripe among all owner streams.
+    pub relocation_stripe_bytes: u64,
     pub relocation_batch_max_bytes: Option<usize>,
     pub index_min_occupancy_pct: u8,
     pub metrics_enabled: bool,
@@ -117,7 +122,8 @@ impl Default for HybridIndexConfig {
             sync_flush: false,
             wal_file_size: 10 * 1024 * 1024 * 1024,
             relocation_strategy: RelocationStrategy::WalBased,
-            relocation_max_reclaim_pct: 100,
+            relocation_max_reclaim_pct: 5,
+            relocation_stripe_bytes: 64 * 1024 * 1024 * 1024,
             relocation_batch_max_bytes: None,
             index_min_occupancy_pct: 15,
             metrics_enabled: true,
@@ -259,6 +265,7 @@ impl HybridIndexConfig {
             wal_file_size: self.wal_file_size,
             relocation_strategy: self.relocation_strategy,
             relocation_max_reclaim_pct: self.relocation_max_reclaim_pct,
+            relocation_stripe_bytes: self.relocation_stripe_bytes,
             relocation_batch_max_bytes: self.relocation_batch_max_bytes,
             index_min_occupancy_pct: self.index_min_occupancy_pct,
             metrics_enabled: self.metrics_enabled,
@@ -272,10 +279,6 @@ impl HybridIndexConfig {
             compressed_batch_cache_bytes: None,
             index_blob_cache_bytes: self.index_blob_cache_bytes,
             index_blob_cache_min_bytes: self.index_blob_cache_min_bytes,
-            // Native striped relocation is the single-node `Db` path; the
-            // hybrid runs its own relocation pass, so the native value is
-            // never read.
-            relocation_stripe_bytes: 64 * 1024 * 1024 * 1024,
             side_wal_min_occupancy_pct: Config::default().side_wal_min_occupancy_pct,
             wal_generations: self.wal_generations,
         }
@@ -309,6 +312,7 @@ impl HybridIndexConfig {
             wal_file_size: config.wal_file_size,
             relocation_strategy: config.relocation_strategy,
             relocation_max_reclaim_pct: config.relocation_max_reclaim_pct,
+            relocation_stripe_bytes: config.relocation_stripe_bytes,
             relocation_batch_max_bytes: config.relocation_batch_max_bytes,
             index_min_occupancy_pct: config.index_min_occupancy_pct,
             metrics_enabled: config.metrics_enabled,

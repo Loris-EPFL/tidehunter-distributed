@@ -39,6 +39,22 @@ pub(super) struct SlotPublication {
     pub(super) last_mutation: MutationVersion,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum TerminalTag {
+    Published,
+    Unknown,
+}
+
+/// Admission charge copied out of a slot under its guard when the generation
+/// reaches a terminal state. Its owner returns it after releasing the guard.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct TerminalCharge {
+    pub(super) partition: Option<usize>,
+    pub(super) batches: usize,
+    pub(super) records: usize,
+    pub(super) terminal: TerminalTag,
+}
+
 pub(super) struct SlotData {
     pub(super) id: BatchId,
     pub(super) digest: Option<PayloadDigest>,
@@ -73,6 +89,33 @@ pub(super) struct SlotData {
     /// cancelled, so no definite-error outcome exists; every install site
     /// asserts the uncertain version at the point of writing.
     pub(super) outcome: Option<Result<BatchVersion, LocalDbError>>,
+    /// Caller-apply handoff state, guarded by `slot.data`.
+    pub(super) caller_applies: bool,
+    pub(super) waiting: bool,
+    pub(super) handoff: bool,
+    /// Set when the owning caller won the claim; distinguishes its orphan
+    /// `Inserting` slot from an inline worker claim.
+    pub(super) caller_claimed: bool,
+    pub(super) terminal_done: bool,
+    /// Admission partition charge reserved for this allocated generation.
+    pub(super) partition: Option<usize>,
+    pub(super) batches: usize,
+    pub(super) records: usize,
+}
+
+impl SlotData {
+    pub(super) fn capture_terminal(&mut self, terminal: TerminalTag) -> Option<TerminalCharge> {
+        if self.terminal_done {
+            return None;
+        }
+        self.terminal_done = true;
+        Some(TerminalCharge {
+            partition: self.partition,
+            batches: self.batches,
+            records: self.records,
+            terminal,
+        })
+    }
 }
 
 impl Slot {
@@ -91,7 +134,10 @@ pub(super) struct Slot {
     /// allocated again. A caller's opt-in acknowledgement spin reads it without
     /// the data guard; the guard is still taken to read the outcome, so this is
     /// a wake-up hint and never the authority for what the outcome is.
-    outcome_ready: AtomicBool,
+    pub(super) outcome_ready: AtomicBool,
+    /// Hint set when a waiting caller receives its turn to apply. Hints are
+    /// only read without the guard; the guarded `handoff` bit is authoritative.
+    pub(super) turn_ready: AtomicBool,
     /// The generation payload and its caller-visible outcome. Two to three
     /// acquisitions per put, so its class times every hold; a section that
     /// parks on `done` takes it through `lock_parking`.
@@ -123,6 +169,7 @@ impl Sequencer {
                 .map(|_| Slot {
                     state: AtomicU64::new(0),
                     outcome_ready: AtomicBool::new(false),
+                    turn_ready: AtomicBool::new(false),
                     data: ProbedMutex::new(
                         SlotData {
                             id: BatchId {
@@ -138,6 +185,14 @@ impl Sequencer {
                             publication: None,
                             pending: None,
                             last_mutation: None,
+                            caller_applies: false,
+                            waiting: false,
+                            handoff: false,
+                            caller_claimed: false,
+                            terminal_done: false,
+                            partition: None,
+                            batches: 0,
+                            records: 0,
                         },
                         LockClass::SequencerSlot,
                     ),
@@ -171,9 +226,18 @@ impl Sequencer {
         data.outcome = None;
         data.publication = None;
         data.last_mutation = None;
+        data.caller_applies = false;
+        data.waiting = false;
+        data.handoff = false;
+        data.caller_claimed = false;
+        data.terminal_done = false;
+        data.partition = None;
+        data.batches = 0;
+        data.records = 0;
         // Release publishes the matching generation only after clearing all old
         // metadata. Admission plus AcqRel allocation orders the previous reuse.
         slot.outcome_ready.store(false, Ordering::Relaxed);
+        slot.turn_ready.store(false, Ordering::Relaxed);
         slot.state.store(
             (sequence << SHIFT) | Resolution::Allocated as u64,
             Ordering::Release,
@@ -352,6 +416,7 @@ impl Sequencer {
     /// it costs CPU otherwise, so the budget comes from configuration and is
     /// zero by default. A hit still reads the outcome under the slot guard:
     /// the flag only tells the caller that parking is unnecessary.
+    #[cfg(test)]
     pub(super) fn wait_spinning(
         &self,
         version: BatchVersion,

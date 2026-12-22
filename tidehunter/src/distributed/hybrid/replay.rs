@@ -4,8 +4,8 @@
 //! frames to the index in offset order. Independent owner WALs have no shared
 //! byte order, so this module supplies the other half of that driver: an
 //! [`OwnerPages`] reader per owner stream, a k-way merge of the streams in
-//! [`BatchVersion`] order (invariant I1), and the Version B acknowledgement
-//! filter that decides which merged batches the index may see.
+//! [`BatchVersion`] order (invariant I1), and the recovery prefix filter
+//! (`RecoveryPlan::keep`) that decides which merged batches the index may see.
 //!
 //! Three rules carry over from native unchanged:
 //!
@@ -26,12 +26,13 @@
 //!   holds from another stream. The merge therefore never yields a batch below
 //!   the cut (`ReplayOutcome::below_cut_skipped`), as native replay yields no
 //!   frame below `replay_from`.
-//! * **The acknowledgement filter is per batch, not one global cut.** Version B
-//!   records a truncation per fencing generation: an older generation's
-//!   unacknowledged tail stays in the retained owner WALs after the next open
-//!   starts a newer generation, and must be dropped while the later epoch is
-//!   replayed. Version order makes the tail sort before the newer epoch, so the
-//!   merge keeps draining rejected batches instead of stopping at the first one.
+//! * **The recovery filter rejects per epoch and globally, but the merge keeps
+//!   draining.** Recovery keeps one global version-order prefix: it stops at
+//!   the first missing batch of an epoch and rejects every later batch of that
+//!   epoch; when a retained epoch ends below its recorded end, everything newer
+//!   is rejected. Version order sort rejected batches before surviving newer
+//!   ones, so the merge continues to drain every rejected batch instead of
+//!   stopping the scan.
 
 use super::location::LocationTable;
 use super::position::VersionPosition;
@@ -933,9 +934,10 @@ impl<P: OwnerPages, K: FnMut(BatchVersion) -> bool> HybridReplaySource<P, K> {
             self.announce(index);
             self.outcome.merged += 1;
             if !(self.keep)(version) {
-                // Version B never acknowledged this batch, so the index must not
-                // see it. A later epoch's batches sort above it and may well be
-                // acknowledged, so draining continues.
+                // Recovery rejected this batch above the first missing version
+                // (or a recorded truncation), so the index must not see it.
+                // Later batches still get filtered and counted; draining
+                // continues.
                 self.outcome.discarded += 1;
                 continue;
             }

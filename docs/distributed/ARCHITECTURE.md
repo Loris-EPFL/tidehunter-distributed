@@ -50,12 +50,23 @@ on that branch. Open it there. The index settings are the `index` field
 (`HybridIndexConfig`). Sui fills it from its native configuration
 (`RemoteDatabaseConfig::with_native_index`).
 
-Two native index rows do not apply to the coordinator. `relocation_stripe_bytes`
-sizes the stripes of the single-node relocation pass, while one hybrid pass is
-bounded by one owner WAL file end (`remote_db/relocation.rs`), so the row is
-never read. `commit_pool_size` sizes the native value-batch commit pool, while
-the hybrid's value-commit parallelism is one worker per owner, so the
-coordinator sets it to 0 in `to_native_config`.
+`relocation_stripe_bytes` sizes relocation stripes in both modes. The
+single-node run strides one WAL; the hybrid run shares one stripe, a total byte
+count rounded down to whole owner WAL files and at least one file, across its
+owner streams in `(fencing generation, partition)` order. It never compares
+offsets of different streams. Each stripe stores its covering snapshot, adopts
+its callback starts and retires its files before the next stripe copies. Copy
+batches route to an owner by batch id, so one owner can hold up to one stripe
+of relocated survivor bytes plus the unused ends of the owner WAL fragments
+those copy frames occupy (a frame that does not fit moves to the next
+fragment), before that retirement. If retirement leaves any file below an
+adopted start on an owner (Busy, a pin, an unsealed or a moved file), the pass
+ends after that stripe. A pass with any adopted start above zero runs
+retirement before its first copy and copies nothing when a file remains, so
+repeated passes do not add stripes. A crash between stripes keeps the
+completed stripes stored and retired. `commit_pool_size` sizes the native
+value-batch commit pool, while the hybrid's value-commit parallelism is one
+worker per owner, so the coordinator sets it to 0 in `to_native_config`.
 
 ## 3. Acknowledgement tiers
 
@@ -201,13 +212,17 @@ advances only after the insert.
 ## 5. Recovery
 
 Recovery is native recovery over a remote value WAL. The coordinator loads the
-control region (V5; any other version fails with a named error). The region names, per owner stream, the byte offset where replay
-starts, and per cell, the byte position up to which the cell is stored. The
-coordinator then reads each owner stream (`hybrid/replay.rs`), merges the
-streams in batch-version order and hands whole batches to the index. A batch at
-or below a stored position applies again with no change (idempotent by
-version). Replay has no length limit, as in native: the suffix is bounded only
-by the snapshot cadence (`snapshot_written_bytes`, 8 GiB in Sui).
+control region (version 7; an older hybrid region or native version 3 fails
+with a named error and must be loaded again into a new directory). The region
+names, per owner stream, the byte offset where replay starts, the stored cut
+and `stored_head`. The coordinator then reads each owner stream
+(`hybrid/replay.rs`), merges the streams in batch-version order and hands
+whole batches to the index. A batch at or below a stored position applies
+again with no change (idempotent by version). Replay has no length limit, as
+in native: the suffix is bounded only by the snapshot cadence
+(`snapshot_written_bytes`, 8 GiB in Sui). While a relocation pass
+runs, its copy bytes do not trigger the byte cadence; only the timed root runs,
+as in native.
 
 Recovery is native Tidehunter's rule: every CRC-valid frame from the
 replay-from position up to the first missing or invalid frame is recovered, so
@@ -215,6 +230,13 @@ an uncertain write whose reply was lost is recovered. The `committed_witness`
 recovery contract was removed from the main line (the design record is on
 `feat/nvmeof-extras`): a config document that names `recovery` fails at parse,
 and an authority directory that holds a commit ledger is refused at open.
+Across owners and epochs recovery is a strict prefix of the coordinator
+version order: it stops at the first missing batch, keeps the exact prefix
+before it and reports the end of every recovered epoch. If a retained epoch
+ends below its recorded end, every newer epoch is rejected and recorded at its
+start in the same record. A stored index whose `stored_head` is above the
+recovered state cut is refused with a named error before serving or writing a
+record.
 
 The stored region names one row per serving stream and one row per retained
 older generation (`hybrid/region.rs` `older_replay_from`). An older row is the
@@ -224,13 +246,20 @@ that, the row keeps its stored value and the counter
 generation only after the replay-dirty cells flush. That delay is the native
 stale-cell lag (7.5 GiB in Sui).
 
-Native-tier recovery is version B: `DurablePrefix` + `Extend`
-(`remote_db/durable_cut.rs`, `durable-cut.v1` record). The cut is an exact
-prefix of the coordinator version order; `extend` keeps the unbroken run of
-surviving versions above it. Replay applies a per-fencing-generation filter: it
-drops the unacknowledged tail of an older generation and keeps draining.
-Synchronous owners are per-batch durable and are never truncated. A stored
-region names only positions that are owner-synced or aborted. Owner recovery
+Native-tier recovery is `DurablePrefix` with a strict global prefix
+(`remote_db/durable_cut.rs`, format-3 `durable-cut.v1` record holding only
+`format`, `database` and `truncations`). Recovery starts at the loaded region
+cut, keeps each epoch's contiguous surviving prefix and rejects every batch
+above the first missing batch. A previously recorded `{epoch, next}` rejects
+every batch at or above `next`. When a retained epoch ends below its recorded
+end, every newer epoch is rejected and every existing newer truncation is
+lowered to its start in one record before the new epoch activates. `finish`
+writes one entry for every served retained epoch and every epoch seen or
+stopped globally. No periodic persisted live cut exists; the serving actor
+keeps its cut in memory. Format 2 (and any other format) is refused with a
+named error and no migration. Synchronous owners are per-batch durable and are
+never truncated. A stored region names only positions that are owner-synced;
+`stored_head` proves the stored index against the recovered cut. Owner recovery
 (`storage/wal_replay.rs`) validates everything inside the persisted root. It
 adopts complete valid frames beyond the root across skip markers. It stops at
 the first invalid frame and discards the tail after it, as native WAL replay
