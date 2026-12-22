@@ -10,7 +10,7 @@ Distributed Tidehunter has one write-confirmation contract, that of native
 Tidehunter. A batch's receipt is released when its own leased write completes,
 so its bytes are in the owner's page cache; no fsync wait is part of that. The
 put returns once the batch is applied, and that also waits for earlier batches
-that share a key.
+that share a key and for an earlier pending `DropCells`.
 <!-- changes with #525: same-key order -->
 
 A config with the removed
@@ -26,7 +26,7 @@ synced end can be lost.
 |---|---|
 | Receipt label (`ReceiptDurability::as_str`) | `appended` |
 | Receipt released | when the batch's own write completed |
-| Put returns | once the batch is applied, after earlier batches with a common key |
+| Put returns | once the batch is applied, after earlier batches with a common key or an earlier pending `DropCells` |
 | Waits for fsync | no |
 | Background fsync | at a fragment boundary; no age bound by default; at once on request |
 | Explicit flush | waits for the durable cut (`remote_db/write_core/control.rs:229`) |
@@ -103,7 +103,7 @@ had.
 
 **Contract.** Recovery keeps an exact prefix of the coordinator version order:
 it stops at the first missing batch. Batches above it are dropped, even if they
-were confirmed and survived on their owner. A put does not wait for earlier
+were confirmed and survived on their owner. A put need not wait for earlier
 batches with no key in common, so a confirmed write can lie above a batch that
 never reached its owner. No live cut is persisted.
 <!-- changes with #525: same-key order -->
@@ -214,8 +214,9 @@ Each batch goes to one owner, chosen by a hash of its operation id
 over the owners without replication: owners hold no copies of each other.
 
 1. Stop the database.
-2. Restore the validator from a Sui snapshot.
-3. Reopen the database.
+2. Restore the validator from a Sui snapshot into new database directories, on
+   the coordinator and on all owners.
+3. Open that database.
 
 Never rebuild only the lost owner.
 

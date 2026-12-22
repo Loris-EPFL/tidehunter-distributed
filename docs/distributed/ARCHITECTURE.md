@@ -67,7 +67,8 @@ A write goes through these steps.
 A batch is applied after every earlier batch that shares a key with it has been
 applied (`remote_db/write_core/publisher_actor.rs:929-933`, registration at
 `remote_db/write_core/write.rs:870`). The put returns once its batch is
-applied, so it also waits for those earlier batches.
+applied, so it also waits for those earlier batches, and for an earlier pending
+`DropCells` (`remote_db/write_core/publisher_actor.rs:915-928`).
 <!-- changes with #525: same-key order -->
 
 ### Frame layout: packed page writes
@@ -192,7 +193,7 @@ dropped ends are recorded in `durable-cut.v1` (format 3), so a discarded batch
 never returns (`remote_db/durable_cut.rs:55-70`). When a retained epoch ends
 below its recorded end, every newer epoch is rejected.
 
-**What this means for confirmed writes.** A put does not wait for earlier
+**What this means for confirmed writes.** A put need not wait for earlier
 batches with no key in common (section 2). So such a write can be confirmed
 while an earlier one is not yet in any owner log. If that earlier batch is then
 lost, recovery stops there and drops the confirmed batch too.
