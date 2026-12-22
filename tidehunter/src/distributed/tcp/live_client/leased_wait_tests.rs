@@ -531,7 +531,7 @@ fn leased_wait_clamp_bounds_one_flight_call() {
 
 /// A completion that posts during the ring enter is harvested without a poll
 /// slice, even though the kernel's wake went to a descriptor the wait never
-/// reads. The frame is synced (synchronous tier), so the CQE can post after
+/// reads. The frame write can complete late, so the CQE can post after
 /// one clamp; the test repeats the bounded wait until the frame is released
 /// and asserts that no wait in the loop polled.
 #[test]

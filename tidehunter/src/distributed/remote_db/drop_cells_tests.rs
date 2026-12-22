@@ -485,88 +485,81 @@ fn dropped(n: u32) -> bool {
 }
 
 #[test]
-fn reopen_recovers_drops_in_both_tiers_and_checkpoint_orderings() {
-    for synchronous in [false, true] {
-        for ordering in [
-            CheckpointOrder::DropOnly,
-            CheckpointOrder::CheckpointThenDrop,
-            CheckpointOrder::DropThenCheckpoint,
-            CheckpointOrder::DropPutThenCheckpoint,
-        ] {
-            let case = format!("synchronous={synchronous} {ordering:?}");
-            let fixture = Fixture::new_with_shape(128, uniform_shape());
-            let fixture = if synchronous {
-                fixture.synchronous()
-            } else {
-                fixture
-            };
-            let db = fixture.open();
+fn reopen_recovers_drops_in_every_checkpoint_ordering() {
+    for ordering in [
+        CheckpointOrder::DropOnly,
+        CheckpointOrder::CheckpointThenDrop,
+        CheckpointOrder::DropThenCheckpoint,
+        CheckpointOrder::DropPutThenCheckpoint,
+    ] {
+        let case = format!("{ordering:?}");
+        let fixture = Fixture::new_with_shape(128, uniform_shape());
+        let db = fixture.open();
+        for n in 0..32 {
+            db.write_batch(
+                fixture.operation(n % 5, u64::from(n) + 1),
+                vec![put(tier_key(n), 1)],
+            )
+            .unwrap();
+        }
+        let drop_operation = [0xdc; 16];
+        let mutation = Mutation::DropCells {
+            keyspace: KeySpace(0),
+            first_cell: CellId::Integer(4),
+            last_cell: CellId::Integer(11),
+        };
+        if matches!(ordering, CheckpointOrder::CheckpointThenDrop) {
+            db.core.flush_index().unwrap();
+        }
+        let version = db
+            .core
+            .write_drop_cells(drop_operation, mutation.clone())
+            .unwrap();
+        let rewritten = tier_key(10);
+        if matches!(ordering, CheckpointOrder::DropPutThenCheckpoint) {
+            db.write_batch([0xee; 16], vec![put(rewritten, 2)]).unwrap();
+        }
+        if matches!(
+            ordering,
+            CheckpointOrder::DropThenCheckpoint | CheckpointOrder::DropPutThenCheckpoint
+        ) {
+            db.core.flush_index().unwrap();
+        }
+        fail_stop_without_checkpoint(db);
+        for reopen in 0..2 {
+            let mut db = reopen_result(&fixture).unwrap();
             for n in 0..32 {
-                db.write_batch(
-                    fixture.operation(n % 5, u64::from(n) + 1),
-                    vec![put(tier_key(n), 1)],
-                )
-                .unwrap();
+                let expected = if matches!(ordering, CheckpointOrder::DropPutThenCheckpoint)
+                    && tier_key(n) == rewritten
+                    && reopen == 0
+                {
+                    Some(vec![2; 8])
+                } else if dropped(n) {
+                    None
+                } else {
+                    Some(vec![1; 8])
+                };
+                assert_eq!(
+                    db.get(KeySpace(0), &tier_key(n).to_be_bytes())
+                        .unwrap()
+                        .map(|value| value.to_vec()),
+                    expected,
+                    "{case} reopen {reopen} key {n}"
+                );
             }
-            let drop_operation = [0xdc; 16];
-            let mutation = Mutation::DropCells {
-                keyspace: KeySpace(0),
-                first_cell: CellId::Integer(4),
-                last_cell: CellId::Integer(11),
-            };
-            if matches!(ordering, CheckpointOrder::CheckpointThenDrop) {
-                db.core.flush_index().unwrap();
-            }
-            let version = db
+            // OWNER decision (BOARD 2026-11-20, decision 2): the retry window
+            // is empty after a restart, so the retried range is a new write
+            // in the new epoch, not the original version. It drops the
+            // rewritten key again, which the next reopen shows.
+            let retried = db
                 .core
                 .write_drop_cells(drop_operation, mutation.clone())
                 .unwrap();
-            let rewritten = tier_key(10);
-            if matches!(ordering, CheckpointOrder::DropPutThenCheckpoint) {
-                db.write_batch([0xee; 16], vec![put(rewritten, 2)]).unwrap();
-            }
-            if matches!(
-                ordering,
-                CheckpointOrder::DropThenCheckpoint | CheckpointOrder::DropPutThenCheckpoint
-            ) {
-                db.core.flush_index().unwrap();
-            }
+            assert!(
+                retried.epoch > version.epoch,
+                "{case} reopen {reopen}: {retried:?} vs {version:?}"
+            );
             fail_stop_without_checkpoint(db);
-            for reopen in 0..2 {
-                let mut db = reopen_result(&fixture).unwrap();
-                for n in 0..32 {
-                    let expected = if matches!(ordering, CheckpointOrder::DropPutThenCheckpoint)
-                        && tier_key(n) == rewritten
-                        && reopen == 0
-                    {
-                        Some(vec![2; 8])
-                    } else if dropped(n) {
-                        None
-                    } else {
-                        Some(vec![1; 8])
-                    };
-                    assert_eq!(
-                        db.get(KeySpace(0), &tier_key(n).to_be_bytes())
-                            .unwrap()
-                            .map(|value| value.to_vec()),
-                        expected,
-                        "{case} reopen {reopen} key {n}"
-                    );
-                }
-                // OWNER decision (BOARD 2026-11-20, decision 2): the retry window
-                // is empty after a restart, so the retried range is a new write
-                // in the new epoch, not the original version. It drops the
-                // rewritten key again, which the next reopen shows.
-                let retried = db
-                    .core
-                    .write_drop_cells(drop_operation, mutation.clone())
-                    .unwrap();
-                assert!(
-                    retried.epoch > version.epoch,
-                    "{case} reopen {reopen}: {retried:?} vs {version:?}"
-                );
-                fail_stop_without_checkpoint(db);
-            }
         }
     }
 }

@@ -151,7 +151,6 @@ fn fixture() -> Fixture {
         },
         |_| {},
     )
-    .synchronous()
 }
 
 /// Wait until the writer submitted the frame whose completion it holds.
@@ -424,8 +423,7 @@ fn write_model_cold_live_read_returns_acknowledged_unadopted_value() {
             config.read_lanes = Some(1);
         },
         |_| {},
-    )
-    .synchronous();
+    );
     let original = fixture.open();
     let writer = original.core.clients[0].client.clone();
     let log = fixture.nodes[0].log_for_test(original.epoch());
@@ -547,8 +545,7 @@ fn write_model_first_read_on_a_fresh_lane_does_not_wait_for_the_adoption_close()
             config.read_lanes = Some(1);
         },
         |_| {},
-    )
-    .synchronous();
+    );
     let original = fixture.open();
     let log = fixture.nodes[0].log_for_test(original.epoch());
     let db = ConcurrentRemoteDatabase::new(original).unwrap();

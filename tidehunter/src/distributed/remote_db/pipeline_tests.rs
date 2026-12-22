@@ -222,12 +222,6 @@ impl Fixture {
         self
     }
 
-    /// Kept for tests that used to opt into synchronous persistence. All
-    /// owners use the native contract now; nothing changes.
-    pub(super) fn synchronous(self) -> Self {
-        self
-    }
-
     pub(super) fn new_with_config(
         max_batches: usize,
         shape: KeyShape,
@@ -2324,41 +2318,35 @@ fn busy_owner_coalesces_staged_whole_batches_and_other_owner_progresses() {
 /// publication step.
 #[test]
 fn acknowledged_writes_are_visible_to_reads() {
-    for synchronous in [false, true] {
-        let fixture = if synchronous {
-            Fixture::new().synchronous()
-        } else {
-            Fixture::new()
-        };
-        let mut db = fixture.open();
-        db.write_batch(fixture.operation(0, 0), vec![put(0, 1)])
-            .unwrap();
+    let fixture = Fixture::new();
+    let mut db = fixture.open();
+    db.write_batch(fixture.operation(0, 0), vec![put(0, 1)])
+        .unwrap();
+    assert_eq!(
+        value(&mut db, 0),
+        Some(vec![1; 32]),
+        "an acknowledged write is visible"
+    );
+    // A second acknowledged write joins the first: the publication prefix
+    // has advanced over both, and both stay readable.
+    db.write_batch(fixture.operation(1, 1), vec![put(1, 2)])
+        .unwrap();
+    for (key, byte) in [(0u32, 1u8), (1, 2)] {
         assert_eq!(
-            value(&mut db, 0),
-            Some(vec![1; 32]),
-            "an acknowledged write is visible (synchronous: {synchronous})"
+            value(&mut db, key),
+            Some(vec![byte; 32]),
+            "acknowledged row {key} is visible"
         );
-        // A second acknowledged write joins the first: the publication prefix
-        // has advanced over both, and both stay readable.
-        db.write_batch(fixture.operation(1, 1), vec![put(1, 2)])
-            .unwrap();
-        for (key, byte) in [(0u32, 1u8), (1, 2)] {
-            assert_eq!(
-                value(&mut db, key),
-                Some(vec![byte; 32]),
-                "acknowledged row {key} is visible (synchronous: {synchronous})"
-            );
-        }
-        // `drain` acknowledges an enqueued window.
-        db.submit(fixture.operation(2, 2), vec![put(2, 3)]).unwrap();
-        db.drain().unwrap();
-        assert_eq!(
-            value(&mut db, 2),
-            Some(vec![3; 32]),
-            "a drained write is visible (synchronous: {synchronous})"
-        );
-        db.shutdown().unwrap();
     }
+    // `drain` acknowledges an enqueued window.
+    db.submit(fixture.operation(2, 2), vec![put(2, 3)]).unwrap();
+    db.drain().unwrap();
+    assert_eq!(
+        value(&mut db, 2),
+        Some(vec![3; 32]),
+        "a drained write is visible"
+    );
+    db.shutdown().unwrap();
 }
 
 #[test]

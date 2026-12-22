@@ -127,18 +127,6 @@ fn open_write_reopen_read_on_the_native_tier() {
     open_write_reopen_read(Fixture::new());
 }
 
-#[test]
-fn open_write_reopen_read_on_the_synchronous_tier() {
-    open_write_reopen_read(Fixture::new().synchronous());
-}
-
-/// Parallel publication changes when the global state advances, never what
-/// recovery keeps: a reopen replays exactly what the default mode replays.
-#[test]
-fn open_write_reopen_read_under_parallel_publication() {
-    open_write_reopen_read(Fixture::new());
-}
-
 /// The previous serving generation is still Active at the crash: no shutdown
 /// snapshot, so the reopen has no stored front for it and replays it from its
 /// start. The owner seals it at the new fence; asking for its pages before
@@ -163,19 +151,6 @@ fn crash_then_reopen(fixture: Fixture) {
 
 #[test]
 fn a_crash_with_an_active_generation_replays_it_on_the_native_tier() {
-    crash_then_reopen(Fixture::new());
-}
-
-#[test]
-fn a_crash_with_an_active_generation_replays_it_on_the_synchronous_tier() {
-    crash_then_reopen(Fixture::new().synchronous());
-}
-
-/// A crash and reopen keep every acknowledged batch under parallel publication
-/// too: the tracker advances the prefix off the acknowledgement path, and the
-/// recovered state is the same WAL replay the default mode performs.
-#[test]
-fn a_crash_with_an_active_generation_replays_it_under_parallel_publication() {
     crash_then_reopen(Fixture::new());
 }
 

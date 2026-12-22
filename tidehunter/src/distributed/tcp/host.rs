@@ -578,7 +578,15 @@ impl OwnerHost {
             if entry.state == catalog::HostState::Ready {
                 if entry.legacy_synchronous() {
                     eprintln!("{}", catalog::synchronous_tier_removed(&entry.database));
-                    core.teardown_target(entry)?;
+                    // A failed teardown leaves only the old export of this
+                    // database, so the other databases still open.
+                    if let Err(error) = core.teardown_target(entry) {
+                        eprintln!(
+                            "owner host: old live target of database {} partition {} not removed: {error}",
+                            identity::database_hex(&entry.database),
+                            entry.spec.partition.partition
+                        );
+                    }
                     continue;
                 }
                 let node = core.open_database(entry)?;

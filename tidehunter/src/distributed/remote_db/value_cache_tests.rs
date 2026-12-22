@@ -294,10 +294,8 @@ fn mixed_workload(db: &Arc<Db>) -> Vec<String> {
 
 #[test]
 fn a_cached_and_an_uncached_database_answer_identically() {
-    // The synchronous tier makes every acknowledged write survive the reopen the
-    // second half of this test relies on.
-    let cached = fixture("remote-cache-on", cached_shape(16)).synchronous();
-    let uncached = fixture("remote-cache-off", cached_shape(0)).synchronous();
+    let cached = fixture("remote-cache-on", cached_shape(16));
+    let uncached = fixture("remote-cache-off", cached_shape(0));
     let cached_db = open(&cached);
     let uncached_db = open(&uncached);
     let cached_seen = mixed_workload(&cached_db);
@@ -479,7 +477,7 @@ fn a_batch_of_unloaded_cells_answers_from_the_cache() {
 /// folded into the same batch, and an absent key costs nothing.
 #[test]
 fn a_mixed_batch_fetches_each_owner_once_for_the_misses_only() {
-    let fixture = fixture("remote-cache-batch-mixed", cached_shape(16)).synchronous();
+    let fixture = fixture("remote-cache-batch-mixed", cached_shape(16));
     let ks = KeySpace(0);
     let db = open(&fixture);
     for cell in 0..4u32 {
@@ -754,7 +752,7 @@ fn a_filtered_keyspace_batch_stays_index_first() {
 /// fails the call.
 #[test]
 fn a_retired_batch_member_falls_back_and_other_kinds_fail() {
-    let slot_fixture = fixture("remote-cache-batch-fallback", cached_shape(16)).synchronous();
+    let slot_fixture = fixture("remote-cache-batch-fallback", cached_shape(16));
     let ks = KeySpace(0);
     let db = open(&slot_fixture);
     for cell in 1..=4u32 {
