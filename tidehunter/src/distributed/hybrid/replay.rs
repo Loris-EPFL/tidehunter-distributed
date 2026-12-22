@@ -532,6 +532,10 @@ pub(crate) struct ReplayOutcome {
     pub(crate) skipped_dead: u64,
     /// Encoded bytes of the batches the index received.
     pub(crate) tail_bytes: u64,
+    /// Sum of the member-frame `address.len` over the batches the index
+    /// received: the same value-byte unit as publication's counter and the
+    /// stored per-cell `flushed_at` values.
+    pub(crate) tail_value_bytes: u64,
     /// Relocated-copy batches skipped: durable owner batches that consumed an
     /// allocator version but were never published, so replaying their members
     /// would let a stale copy override a newer user write of the same key.
@@ -549,6 +553,10 @@ pub(crate) struct ReplayReport {
     /// canonical batch payload bytes, not owner WAL bytes (which include
     /// framing, padding and retired extents).
     pub(crate) tail_bytes: u64,
+    /// Sum of the member-frame `address.len` over the indexed batches: the
+    /// publication value-byte unit that the index byte counter and each cell's
+    /// stored `flushed_at` use.
+    pub(crate) tail_value_bytes: u64,
     /// Time spent inside the replay driver.
     pub(crate) tail_replay_ns: u64,
     /// Batches Version B refused; still in their owner WALs.
@@ -985,6 +993,10 @@ impl<P: OwnerPages, K: FnMut(BatchVersion) -> bool> ReplaySource<VersionPosition
                     .outcome
                     .tail_bytes
                     .saturating_add(cursor.batch.encoded().len() as u64);
+                self.outcome.tail_value_bytes = self
+                    .outcome
+                    .tail_value_bytes
+                    .saturating_add(u64::from(cursor.address.len));
                 self.current = None;
                 continue;
             }
@@ -1107,6 +1119,7 @@ pub(crate) fn replay_pages<P: OwnerPages>(
             .saturating_sub(outcome.relocated_skipped)
             .saturating_sub(outcome.below_cut_skipped),
         tail_bytes: outcome.tail_bytes,
+        tail_value_bytes: outcome.tail_value_bytes,
         tail_replay_ns,
         discarded: outcome.discarded,
         skipped_dead: outcome.skipped_dead,

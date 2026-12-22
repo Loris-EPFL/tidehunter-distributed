@@ -371,6 +371,50 @@ fn truncation_survives_every_later_crash() {
     }
 }
 
+/// A small stale-unload threshold must count the replayed suffix in the index
+/// byte counter. Without it, the replayed cells stay fresh forever and the
+/// replayed tail grows on every close/reopen even though each phase writes
+/// less than the threshold.
+#[test]
+fn replayed_bytes_accumulate_in_the_index_counter_across_reopens() {
+    const THRESHOLD: u64 = 1024;
+    const PHASE_VALUE: usize = 512;
+    let fixture = Fixture::new_with_root(
+        tempdir::TempDir::new("durable-cut-replay-counter").unwrap(),
+        1,
+        128,
+        KeyShape::new_single(4, 1, KeyType::uniform(1)),
+        2,
+        |config| {
+            config.index.snapshot_unload_threshold = THRESHOLD;
+            config.index.snapshot_written_bytes = u64::MAX;
+            config.index.unload_jitter_pct = 0;
+        },
+        |_| {},
+    )
+    .synchronous();
+    let mut replayed = Vec::new();
+    for phase in 0..4u32 {
+        let db = fixture.open();
+        if phase > 0 {
+            replayed.push(db.recovery_stats().tail_bytes);
+        }
+        let mutation = Mutation::Put {
+            keyspace: KeySpace(0),
+            key: (phase + 1).to_be_bytes().to_vec().into(),
+            value: vec![(phase % 251) as u8; PHASE_VALUE].into(),
+        };
+        db.write_batch(fixture.operation(0, u64::from(phase) + 1), vec![mutation])
+            .unwrap();
+        db.shutdown().unwrap();
+    }
+    let bound = THRESHOLD + PHASE_VALUE as u64 + 256;
+    assert!(
+        replayed.iter().all(|&bytes| bytes <= bound),
+        "the replayed tail grew past the threshold plus one phase: {replayed:?} bound={bound}"
+    );
+}
+
 #[test]
 fn synchronous_recovery_is_unchanged() {
     let fixture = fixture(2, quiet()).synchronous();
