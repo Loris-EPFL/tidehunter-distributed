@@ -91,7 +91,6 @@ NEXT_LADDER_SECONDS = 10
 NEXT_LADDER_WARMUP_SECONDS = 3
 NEXT_IN_MEMORY_KEYS_MAX = 4_194_304
 NEXT_SCALING_CONCURRENCY = (8, 36)
-NEXT_PUBLICATION_CONCURRENCY = (36,)
 NEXT_POLL_CONCURRENCY = (1,)
 NEXT_POLL_QUEUES = 2
 # The get_many lane arm: one I/O queue and four lanes, polled against
@@ -385,8 +384,6 @@ PROFILES = {
         "ladder_queue_capacity": NEXT_LADDER_QUEUE_CAPACITY,
         "ladder_ceiling_margin": NEXT_LADDER_CEILING_MARGIN,
         "scaling_concurrency": NEXT_SCALING_CONCURRENCY,
-        "publication_concurrency": NEXT_PUBLICATION_CONCURRENCY,
-        "publication_owners": (5,),
         "poll_concurrency": NEXT_POLL_CONCURRENCY,
         "scaling_mixes": ("read-uniform", "put-new"),
         "poll_mixes": ("read-uniform",),
@@ -442,13 +439,6 @@ PROFILES = {
         "ladder_put_owners": (1,),
         "scaling_mixes": (),
         "scaling_concurrency": (),
-        "publication_concurrency": (16,),
-        "publication_owners": (1,),
-        "publication_value_size": 64,
-        # diag1 measures the batch publication arm; the scalar put-new arm is
-        # redundant with it and with the Q2 put rung.
-        "publication_scalar": False,
-        "publication_batch": True,
         # The hand-off spin cells are built only when the profile sets this
         # flag, i.e. after PR #318 merges.
         "spin_arm": False,
@@ -471,7 +461,7 @@ PROFILES = {
         "in_memory_keys_max": NEXT_IN_MEMORY_KEYS_MAX,
         "closed_loop_calls": 200_000,
         "closed_loop_warmup": 32_768,
-        "omit_questions": ("q3", "q4"),
+        "omit_questions": ("q3", "q4", "q5"),
         "builder": "diag",
         "fleet_order": (("mem", 1), ("mem", 0)),
         "windows": {"default": None},
@@ -497,8 +487,6 @@ PROFILES = {
         "ladder_queue_capacity": NEXT_LADDER_QUEUE_CAPACITY,
         "ladder_ceiling_margin": NEXT_LADDER_CEILING_MARGIN,
         "scaling_concurrency": NEXT_SCALING_CONCURRENCY,
-        "publication_concurrency": NEXT_PUBLICATION_CONCURRENCY,
-        "publication_owners": (5,),
         "poll_concurrency": NEXT_POLL_CONCURRENCY,
         "scaling_mixes": ("read-uniform", "put-new"),
         "poll_mixes": ("read-uniform",),
@@ -630,20 +618,6 @@ PACK_IDENTITY = frozenset({"case_id", "selection", "group", "profile",
 # changes one switch, so every workload and dataset field is identical by
 # construction. A control is a source cell with its native twin; an arm gets no
 # twin of its own, and its control's twin is the comparison.
-PUBLICATION_ARM = "parallel_publication"
-# The full P arm the campaign measured (2.07x over D at c36): parallel
-# publication with a work-conserving seal and deferred finalize.
-PUBLICATION_ARM_OVERRIDES = dict(cloud_campaign.CAMPAIGN_B_ARM_P_OVERRIDES)
-# The exact W1 control document, and the P-only arm that flips only the
-# publication switch so seal mode and finalization cannot enter the
-# comparison (the Q5 batch cell of diag1).
-PUBLICATION_CONTROL_OVERRIDES = {"parallel_publication": False,
-                                 "publication_defer_finalize": False,
-                                 "leased_seal_mode": "work_conserving"}
-PUBLICATION_ONLY_ARM = "parallel_publication_only"
-PUBLICATION_ONLY_OVERRIDES = {"parallel_publication": True,
-                              "publication_defer_finalize": False,
-                              "leased_seal_mode": "work_conserving"}
 # The opt-in bounded spin on the two write hand-off waits (PR #318), 20 us,
 # against the poll-0 control.
 SPIN_ARM = "handoff_spin"
@@ -853,26 +827,6 @@ def _paired(jobs, sources, profile):
     """Append the native twin of every source cell."""
     for source in sources:
         _twin(jobs, source, profile)
-
-
-def _publication_arm(jobs, control, question, *,
-                     arm_switch=PUBLICATION_ARM,
-                     overrides=PUBLICATION_ARM_OVERRIDES):
-    """One publication cell that differs from its D control only in the arm."""
-    if control.get("fair_role") != "source" or control["backend"] == "native":
-        raise ValueError("a publication arm needs a distributed source control")
-    arm = {key: copy.deepcopy(value) for key, value in control.items()
-           if key not in ARM_IDENTITY}
-    arm.update(fair_role="publication_arm", fair_arm=arm_switch,
-               fair_label=control["fair_label"] + "-par",
-               fair_control_case=control["case_id"],
-               remote_config_overrides=copy.deepcopy(overrides))
-    return cloud_campaign._clone_job(
-        jobs, control["selection"], arm, control["group"],
-        case_label=f"{question}-{arm['fair_label']}",
-        profile=(f"{control['selection']}-{question}-{arm['fair_label']}-"
-                 f"{control['backend']}-r{control['repeat']}"),
-        repeat=control["repeat"])
 
 
 def _poll_arm(jobs, control, question, queues=NEXT_POLL_QUEUES,
@@ -1297,32 +1251,6 @@ def next_q1_jobs(profile):
     return jobs
 
 
-def next_publication_jobs(profile):
-    """The P publication arm against the explicit D control at c16/c36 puts."""
-    if profile.get("publication_scalar") is False:
-        return []
-    jobs = []
-    value_size = profile.get("publication_value_size", 1024)
-    keys = in_memory_keys(profile, value_size)
-    for concurrency in profile["publication_concurrency"]:
-        for owners in profile.get("publication_owners", profile["owners"]):
-            label = f"pub-put-new-s{value_size}-c{concurrency}-o{owners}"
-            shape = _scaling_shape(
-                keys, {"distribution": "uniform",
-                       "mix": cloud_campaign.mix(put=100),
-                       "put_key_policy": "new"}, concurrency)
-            shape["value_size"] = value_size
-            shape["remote_config_overrides"] = copy.deepcopy(
-                PUBLICATION_CONTROL_OVERRIDES)
-            for repeat in _repeat_range(profile):
-                control = _cell(jobs, profile, "q1", label, owners=owners,
-                                backend=distributed_backend(profile),
-                                shape=shape, repeat=repeat)
-                _paired(jobs, [control], profile)
-                _publication_arm(jobs, control, "q1")
-    return jobs
-
-
 def next_poll_jobs(profile):
     """The polled completion-queue arm at the profile's callers."""
     jobs = []
@@ -1670,47 +1598,13 @@ def diag_kernel_jobs(profile):
     return jobs
 
 
-def diag_publication_batch_jobs(profile):
-    """The Q5 batch-32 c16 publication arm: D control, P arm, native twin.
-
-    The frame-write analysis found no frame-write defect and put the client
-    share on the serial publication arm, so this is the batch shape that
-    carried the 555 us frame write at c16.
-    """
-    if not profile.get("publication_batch"):
-        return []
-    jobs = []
-    keys = in_memory_keys(profile, 1024)
-    shape = {"keys": keys, "value_size": 1024, "concurrency": 16,
-             "batch_size": 32, "distribution": "uniform",
-             "mix": cloud_campaign.mix(put_batch=100),
-             # The owner completes batches up to 32 operations by default.
-             "batch_limits": {"max_operations": 32,
-                              "max_encoded_bytes": max(3 * 1024**2,
-                                                       (1024 + 64) * 32 + 4096)},
-             "put_key_policy": "new",
-             "remote_config_overrides": copy.deepcopy(
-                 PUBLICATION_CONTROL_OVERRIDES)}
-    for repeat in _repeat_range(profile):
-        control = _cell(jobs, profile, "q5", "diag-pub-batch32-c16-o1",
-                        owners=1, backend=distributed_backend(profile),
-                        shape=shape, repeat=repeat)
-        _paired(jobs, [control], profile)
-        # Same switch id and label as the sealed diag1 matrix; only the
-        # override values differ (P-only: the parallel switch alone).
-        _publication_arm(jobs, control, "q5",
-                         overrides=PUBLICATION_ONLY_OVERRIDES)
-    return jobs
-
-
 DIAG_BUILDERS = (diag_poll_jobs, next_q2_jobs, next_memory_jobs,
-                 next_q6_jobs, next_publication_jobs,
-                 diag_publication_batch_jobs, diag_kernel_jobs)
-NEXT_BUILDERS = (next_q1_jobs, next_publication_jobs, next_poll_jobs,
+                 next_q6_jobs, diag_kernel_jobs)
+NEXT_BUILDERS = (next_q1_jobs, next_poll_jobs,
                  next_spin_ab_jobs, next_get_many_poll_jobs, next_q2_jobs,
                  next_q5_jobs, next_q6_jobs, next_memory_jobs)
 
-REDUCED_BUILDERS = (next_publication_jobs, next_poll_jobs, next_spin_ab_jobs,
+REDUCED_BUILDERS = (next_poll_jobs, next_spin_ab_jobs,
                     next_get_many_poll_jobs, next_q2_jobs, next_q5_jobs,
                     next_q6_jobs, reduced_kernel_jobs)
 DEFAULT_BUILDERS = (q1_jobs, q2_jobs, q3_jobs, q4_jobs, q5_jobs, q6_jobs,
@@ -1835,15 +1729,9 @@ def _validate_cell(profile, job):
             raise ValueError("the Q1 pack arm covers pure-read or pure-put cells only")
     if job.get("fair_role") == "pack_arm" and "frame_packing" not in job:
         raise ValueError("a pack arm must state frame_packing")
-    if job.get("fair_role") in ("publication_arm", "poll_arm", "spin_arm"):
+    if job.get("fair_role") in ("poll_arm", "spin_arm"):
         arm = job.get("fair_arm")
-        if arm == PUBLICATION_ARM:
-            if job.get("fair_question") == "q5":
-                if job.get("remote_config_overrides") != PUBLICATION_ONLY_OVERRIDES:
-                    raise ValueError("batch publication arm lacks the P-only overrides")
-            elif job.get("remote_config_overrides") != PUBLICATION_ARM_OVERRIDES:
-                raise ValueError("publication arm lacks the reviewed P overrides")
-        elif arm == SPIN_ARM:
+        if arm == SPIN_ARM:
             if job.get("remote_config_overrides") != SPIN_ARM_OVERRIDES:
                 raise ValueError("spin arm lacks the reviewed spin budgets")
             if job.get("live_poll_queues") not in (None, 0):
@@ -1946,8 +1834,7 @@ def _validate_twins(jobs, profile):
             raise ValueError("native twin names an unknown source cell")
         _admit_twin_equality(source, twin, profile)
     packs = [job for job in jobs if job.get("fair_role") == "pack_arm"]
-    arms = [job for job in jobs
-            if job.get("fair_role") in ("publication_arm", "poll_arm")]
+    arms = [job for job in jobs if job.get("fair_role") == "poll_arm"]
     if twin_sources & {job["case_id"] for job in packs + arms}:
         raise ValueError("an engine arm must not carry a native twin")
     for pack in packs:

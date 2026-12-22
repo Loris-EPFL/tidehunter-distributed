@@ -258,7 +258,10 @@ impl NodeConfig {
         if self.partition.inventory.epoch != 1 || self.partition.inventory.segment_generation != 1 {
             return Err(TcpError::new("invalid node epoch/configuration template"));
         }
-        KeyShape::from_yaml(&self.shape_yaml).map_err(TcpError::component)
+        let shape = KeyShape::from_yaml(&self.shape_yaml).map_err(TcpError::component)?;
+        crate::distributed::shape_compat::validate_shape(&shape)
+            .map_err(|error| TcpError::with_kind(error.kind(), format!("node shape: {error}")))?;
+        Ok(shape)
     }
 }
 
@@ -1456,6 +1459,37 @@ impl StorageNode {
     ) -> Result<Arc<Self>, TcpError> {
         inventory::with_live_target_fixture(configfs, || Self::open(config, metrics))
     }
+    /// Extend the database's keyspace shape in place, without opening a new
+    /// owner incarnation. The lifecycle gate excludes fencing while streams
+    /// persist their registrations, and the inventory lock releases around the
+    /// manifest install.
+    pub(crate) fn adopt_shape(&self, shape: crate::key_shape::KeyShape) -> Result<(), TcpError> {
+        let _lifecycle = self.control_context.lifecycle.lock();
+        let mut guard = self.inventory.lock();
+        inventory::NodeInventory::adopt_shape(&mut guard, shape)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn fail_next_shape_adopt_after_for_test(&self, streams: usize) {
+        self.inventory.lock().shape_adopt_fail_after = streams;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn clear_shape_adopt_fail_for_test(&self) {
+        self.inventory.lock().shape_adopt_fail_after = 0;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn fail_next_shape_adopt_install_for_test(&self) {
+        self.inventory.lock().shape_adopt_install_fail = true;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn stream_count_for_test(&self) -> usize {
+        let _lifecycle = self.control_context.lifecycle.lock();
+        self.inventory.lock().stream_count()
+    }
+
     pub fn status(&self) -> Result<NodeStatus, TcpError> {
         if self.control_context.poison_pending.load(Ordering::Acquire) {
             return Err(TcpError::new("reader authority is poison-pending"));
@@ -2534,7 +2568,10 @@ impl Client {
             );
         }
         let expected_shape = self.shape.to_yaml().map_err(TcpError::component)?;
-        if status.shape_yaml != expected_shape {
+        let owner_shape =
+            crate::distributed::shape_compat::parse_shape(&status.shape_yaml, "owner status shape")
+                .map_err(|error| TcpError::with_kind(error.kind(), error.to_string()))?;
+        if crate::distributed::shape_compat::same_compatible(&owner_shape, &self.shape).is_err() {
             return self.wrong_response(
                 request,
                 format_args!(

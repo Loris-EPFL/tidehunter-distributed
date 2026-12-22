@@ -18,9 +18,6 @@ fn scrape_aggregates_counters_and_latest_nonfixture_fence() {
     producer.record_leased_packed_page_deferrals(2, 3_000_000_000);
     producer.record_leased_packed_page_overlap_waits(1, 1_000_000_000);
     producer.record_read_lane_pin_failure();
-    producer.record_native_ack_wait_avoided();
-    producer.record_native_ack_wait_avoided();
-    producer.record_native_ack_wait_avoided();
     producer.record_leased_skip();
     producer.record_extent_lease();
     producer.record_adoption(false);
@@ -34,8 +31,6 @@ fn scrape_aggregates_counters_and_latest_nonfixture_fence() {
         (LiveTimingStage::LeasedPutSubmit, 9_000_000_000, 6),
         (LiveTimingStage::LeasedPutCompletion, 9_000_000_000, 6),
         (LiveTimingStage::LeasedPutAck, 10_000_000_000, 7),
-        (LiveTimingStage::LeasedPutReadableOwn, 11_000_000_000, 8),
-        (LiveTimingStage::LeasedPutReadablePrefix, 12_000_000_000, 9),
     ] {
         producer.record_timing(stage, ns, samples);
     }
@@ -108,10 +103,6 @@ fn scrape_aggregates_counters_and_latest_nonfixture_fence() {
         ("leased_put_completion_samples_total", 6.0),
         ("leased_put_ack_seconds_total", 10.0),
         ("leased_put_ack_samples_total", 7.0),
-        ("leased_put_readable_own_seconds_total", 11.0),
-        ("leased_put_readable_own_samples_total", 8.0),
-        ("leased_put_readable_prefix_seconds_total", 12.0),
-        ("leased_put_readable_prefix_samples_total", 9.0),
         ("leased_flushes_total", 1.0),
         ("leased_flush_seconds_total", 2.0),
         ("leased_flush_samples_total", 1.0),
@@ -137,7 +128,6 @@ fn scrape_aggregates_counters_and_latest_nonfixture_fence() {
         ("lease_namespace_sync_seconds_total", 2.0),
         ("lease_publish_seconds_total", 3.0),
         ("lease_profile_samples_total", 1.0),
-        ("native_ack_waits_avoided_total", 3.0),
         ("adopt_owner_seconds_total", 5.0),
         ("adopt_close_scan_seconds_total", 4.0),
         ("adopt_close_scan_bytes_total", 4096.0),

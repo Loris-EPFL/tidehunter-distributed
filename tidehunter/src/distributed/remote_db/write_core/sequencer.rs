@@ -21,14 +21,13 @@ pub(super) enum Resolution {
     Ready = 2,
     Durable = 3,
     Published = 4,
-    Aborted = 5,
-    Unknown = 6,
+    Unknown = 5,
     /// Parallel publication only: a harvester has claimed this durable
     /// generation (`Durable -> Inserting` bounded CAS) and is inserting its
     /// index row. Not a resolved state: the tracker cursor and `resolved()`
     /// skip it until the `Inserting -> Published` Release CAS lands. Absent
     /// from default-mode publication, which never claims.
-    Inserting = 7,
+    Inserting = 6,
 }
 
 /// Prepared before READY, with no publication state held. The owner worker receives
@@ -69,14 +68,10 @@ pub(super) struct SlotData {
     /// The caller-visible outcome, installed exactly once and read under the
     /// same `slot.data` guard.
     ///
-    /// Shape invariant (T8): an outcome is either an **abort** (a definite error
-    /// with **no** `uncertain_version`: the generation ended before READY, so it
-    /// had no effect and a retry may re-apply), a **possibly-landed failure**
-    /// with `uncertain_version` set, or `Ok`. Never a non-abort error without an
-    /// `uncertain_version`: the retry path reads that field to decide whether
-    /// re-applying is safe, and such an error re-applied would duplicate a
-    /// batch. Every install site asserts this at the point of writing; the typed
-    /// fix is a three-variant outcome enum (T8 in the S7 handoff).
+    /// Shape invariant: an outcome is either `Ok` or a **possibly-landed
+    /// failure** with `uncertain_version` set. An allocated version is never
+    /// cancelled, so no definite-error outcome exists; every install site
+    /// asserts the uncertain version at the point of writing.
     pub(super) outcome: Option<Result<BatchVersion, LocalDbError>>,
 }
 
@@ -222,9 +217,8 @@ impl Sequencer {
             2 => Some(Resolution::Ready),
             3 => Some(Resolution::Durable),
             4 => Some(Resolution::Published),
-            5 => Some(Resolution::Aborted),
-            6 => Some(Resolution::Unknown),
-            7 => Some(Resolution::Inserting),
+            5 => Some(Resolution::Unknown),
+            6 => Some(Resolution::Inserting),
             _ => None,
         }
     }
@@ -435,7 +429,7 @@ impl Sequencer {
 }
 
 fn resolved(state: u64) -> bool {
-    matches!(state & RESOLUTION, n if n == Resolution::Published as u64 || n == Resolution::Aborted as u64)
+    matches!(state & RESOLUTION, n if n == Resolution::Published as u64)
 }
 
 #[cfg(test)]

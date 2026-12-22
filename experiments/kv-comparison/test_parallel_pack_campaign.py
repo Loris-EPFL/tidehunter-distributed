@@ -161,9 +161,9 @@ class ParallelPackProfileTest(unittest.TestCase):
 
     def test_old_pack_cells_and_digests_are_unchanged(self):
         expected = {
-            parallel_pack_campaign.DIST: (4, "f25026c6179641893bd6d9bb13980829a5327797eb985ab649b0df4a355e2f8f"),
+            parallel_pack_campaign.DIST: (4, "6133c36aea72a0cb818d7b9aaf6168cee902c78d7796ddbd1f84e92fb6c4ec2c"),
             parallel_pack_campaign.NATIVE: (2, "4effc146faa84c4c1cc740a3a8589459c8cd976b4799890c0075d692aec40dbb"),
-            parallel_pack_campaign.REHEARSAL: (2, "42720d3936ace33f6c47c67fc06596b06b474fc743e89c6c19985615d8d30dca"),
+            parallel_pack_campaign.REHEARSAL: (2, "629d13facb518d7261509c2084cf4564c4c8f8891b67fc3495f130311113d5a4"),
         }
         for selection, (count, digest) in expected.items():
             cells = parallel_pack_campaign.fleet_cells(selection)
@@ -776,9 +776,9 @@ class DeviceTierProfileTest(unittest.TestCase):
 
     def test_old_selections_digests_are_unchanged(self):
         expected = {
-            parallel_pack_campaign.DIST: (4, "f25026c6179641893bd6d9bb13980829a5327797eb985ab649b0df4a355e2f8f"),
+            parallel_pack_campaign.DIST: (4, "6133c36aea72a0cb818d7b9aaf6168cee902c78d7796ddbd1f84e92fb6c4ec2c"),
             parallel_pack_campaign.NATIVE: (2, "4effc146faa84c4c1cc740a3a8589459c8cd976b4799890c0075d692aec40dbb"),
-            parallel_pack_campaign.REHEARSAL: (2, "42720d3936ace33f6c47c67fc06596b06b474fc743e89c6c19985615d8d30dca"),
+            parallel_pack_campaign.REHEARSAL: (2, "629d13facb518d7261509c2084cf4564c4c8f8891b67fc3495f130311113d5a4"),
         }
         for selection, (count, digest) in expected.items():
             cells = parallel_pack_campaign.fleet_cells(selection)

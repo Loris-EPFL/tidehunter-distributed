@@ -127,6 +127,7 @@ impl PartitionLog {
             limit,
             max_bytes,
         )?;
+        let shape = self.shape.load();
         let mut batches = Vec::with_capacity(page.groups.iter().map(|g| g.receipts.len()).sum());
         for decoded in &page.groups {
             for (batch, receipt) in decoded.group.batches().iter().zip(&decoded.receipts) {
@@ -172,9 +173,7 @@ impl PartitionLog {
                     puts.push(RelocationPut {
                         keyspace: keyspace.0,
                         position,
-                        reduced_key: Bytes::from(
-                            self.shape.ks(*keyspace).reduce_key(key).into_owned(),
-                        ),
+                        reduced_key: Bytes::from(shape.ks(*keyspace).reduce_key(key).into_owned()),
                     });
                 }
                 batches.push(RelocationBatch {
