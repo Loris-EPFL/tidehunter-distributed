@@ -211,7 +211,7 @@ fn promote_dirty_pending_stamps_the_composed_cut_with_its_pin_bytes() {
     crate::distributed::hybrid::table::set_before_flushed_at_bytes_hook(move || drop(latch));
     let promoted = table
         .large_table()
-        .promote_pending_shard(&*table, ks.as_usize(), 0);
+        .promote_dirty_pending(&*table, 0, 1);
     crate::distributed::hybrid::table::clear_before_flushed_at_bytes_hook();
     assert!(promoted.is_ok(), "promotion failed: {promoted:?}");
 
