@@ -3630,7 +3630,7 @@ impl PartitionLog {
     /// Syncer body: make everything appended durable and keep its stage timings
     /// for the waiter that triggered it. Runs on the single syncer thread. It
     /// uses the bounded live-root policy; explicit barriers catch the root up.
-    pub fn sync_for_frontier(&self) -> io::Result<()> {
+    pub fn sync_for_frontier(&self) -> io::Result<u64> {
         let mut profile = StorageWriteProfile::default();
         // The barrier demand is taken before the adoption scan: a round that
         // serves a nudge's demand must adopt after the demand was raised, so
@@ -3693,7 +3693,8 @@ impl PartitionLog {
             accumulated.persistence_capture = capture;
         }
         drop(accumulated);
-        result.map(|_| ()).map_err(io::Error::other)
+        result.map_err(io::Error::other)?;
+        Ok(self.durable_frontier.load(Ordering::Acquire))
     }
 
     /// Stage timings of background syncs since the last call.
