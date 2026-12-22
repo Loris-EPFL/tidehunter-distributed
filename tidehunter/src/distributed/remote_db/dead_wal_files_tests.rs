@@ -286,7 +286,10 @@ impl Fixture {
             },
             durable_cut: Default::default(),
             frame_packing: Default::default(),
-            index: Default::default(),
+            index: HybridIndexConfig {
+                relocation_max_reclaim_pct: 100,
+                ..HybridIndexConfig::default()
+            },
         };
         let host_config = trusted_owner_host_config(root.path().join("owner"));
         let mut fixture = Self {

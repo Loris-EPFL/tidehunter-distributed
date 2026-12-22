@@ -1536,64 +1536,80 @@ fn leased_worker_reports_two_slot_window_and_seal_shape() {
 
 /// S2 decouples submit from harvest: with K = 4 and only the front frame's
 /// completion held, the worker seals frames 2..4 while frame 1 is outstanding,
-/// and no frame is released until the front completes, because release is the
-/// contiguous prefix and never the completed set.
+/// releases frames 2..4 on their own completions, and leaves the written
+/// frontier at the held front until frame 1 completes.
 #[test]
-fn leased_window_submits_ahead_of_a_held_front_and_releases_in_prefix_order() {
-    {
-        let fixture = Fixture::new(64 * 1024);
-        let mut client = fixture.writer();
-        client.leased_test_set_window(4);
-        client.leased_test_single_batch_groups();
-        // Only frame 1 is held: frames 2..4 complete out of order, which is
-        // exactly the state the prefix release must not acknowledge past.
-        client.leased_test_hold_completions(&[1]);
-        let (worker, failure) = worker(&fixture, client);
-        let guard = worker.client.lock();
-        let replies: Vec<_> = (0..4)
-            .map(|n| worker.enqueue(1, vec![fixture.batch(n)]).unwrap())
-            .collect();
-        drop(guard);
-        let deadline = Instant::now() + Duration::from_secs(5);
-        // Peak occupancy and its per-submission sample are separate relaxed
-        // updates. Wait until both name all four frames, not only the peak.
-        while {
-            let counts = fixture.metrics.snapshot().counts;
-            !(counts.max_leased_in_flight >= 4 && counts.leased_slots_in_flight_samples >= 4)
-        } {
-            assert!(
-                Instant::now() < deadline,
-                "the window never filled behind the held front: {:?}",
-                fixture.metrics.snapshot().counts
-            );
-            thread::yield_now();
-        }
-        let held = fixture.metrics.snapshot().counts;
-        assert_eq!(held.leased_frames, 0, "a frame released past a held front");
-        assert_eq!(
-            held.leased_slots_in_flight_samples, 4,
-            "every frame was submitted once"
+fn leased_window_submits_ahead_of_a_held_front_and_releases_later_completions() {
+    let fixture = Fixture::new(64 * 1024);
+    let mut client = fixture.writer();
+    client.leased_test_set_window(4);
+    client.leased_test_single_batch_groups();
+    client.leased_test_hold_completions(&[1]);
+    let (worker, failure) = worker(&fixture, client);
+    let guard = worker.client.lock();
+    let mut replies: Vec<_> = (0..4)
+        .map(|n| worker.enqueue(1, vec![fixture.batch(n)]).unwrap())
+        .collect();
+    drop(guard);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while {
+        let counts = fixture.metrics.snapshot().counts;
+        !(counts.max_leased_in_flight >= 4 && counts.leased_slots_in_flight_samples >= 4)
+    } {
+        assert!(
+            Instant::now() < deadline,
+            "the window never filled behind the held front: {:?}",
+            fixture.metrics.snapshot().counts
         );
-        assert_eq!(
-            held.leased_slots_in_flight, 10,
-            "inflight occupancy after each submit is 1, 2, 3, 4"
-        );
-        for reply in &replies {
-            assert!(matches!(reply.try_recv(), Err(mpsc::TryRecvError::Empty)));
-        }
-        worker.client.lock().leased_test_release_held();
-        for (sequence, reply) in replies.into_iter().enumerate() {
-            let receipts = reply.recv_timeout(Duration::from_secs(5)).unwrap().unwrap();
-            assert_eq!(
-                receipts[0].appended().version(),
-                fixture.batch(sequence as u64).version(),
-                "release order differs at frame {sequence}"
-            );
-        }
-        assert_eq!(fixture.metrics.snapshot().counts.leased_frames, 4);
-        drop(worker);
-        assert!(!failure.load(Ordering::Acquire));
+        thread::yield_now();
     }
+    let held = fixture.metrics.snapshot().counts;
+    assert_eq!(
+        held.leased_slots_in_flight_samples, 4,
+        "every frame was submitted once"
+    );
+    assert_eq!(
+        held.leased_slots_in_flight, 10,
+        "inflight occupancy after each submit is 1, 2, 3, 4"
+    );
+    assert!(
+        matches!(replies[0].try_recv(), Err(mpsc::TryRecvError::Empty)),
+        "the held front stays unreleased"
+    );
+    for (sequence, reply) in replies.iter_mut().enumerate().skip(1) {
+        let receipts = reply.recv_timeout(Duration::from_secs(5)).unwrap().unwrap();
+        assert_eq!(
+            receipts[0].appended().version(),
+            fixture.batch(sequence as u64).version(),
+            "later completion {sequence} releases while the front is held"
+        );
+    }
+    assert_eq!(fixture.metrics.snapshot().counts.leased_frames, 3);
+    assert!(
+        matches!(replies[0].try_recv(), Err(mpsc::TryRecvError::Empty)),
+        "the held front is still unreleased after later completions"
+    );
+    assert!(
+        worker
+            .client
+            .lock()
+            .leased_test_extent_ends()
+            .is_some_and(|(_, _, written, _)| written == 0),
+        "the written frontier stays at the held front"
+    );
+    worker.client.lock().leased_test_release_held();
+    let receipts = replies[0]
+        .recv_timeout(Duration::from_secs(5))
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        receipts[0].appended().version(),
+        fixture.batch(0).version(),
+        "frame 1 releases after its completion"
+    );
+    assert_eq!(fixture.metrics.snapshot().counts.leased_frames, 4);
+    drop(worker);
+    assert!(!failure.load(Ordering::Acquire));
 }
 
 #[test]

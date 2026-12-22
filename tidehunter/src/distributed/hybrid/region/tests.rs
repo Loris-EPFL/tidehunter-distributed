@@ -72,6 +72,7 @@ fn region(cut: BatchVersion) -> HybridControlRegion {
         locations(),
         0,
         cut,
+        v(0, 0),
     )
 }
 
@@ -79,6 +80,24 @@ fn path() -> (tempdir::TempDir, PathBuf) {
     let dir = tempdir::TempDir::new("hybrid-region").expect("temp dir");
     let path = dir.path().join(CONTROL_REGION_FILE);
     (dir, path)
+}
+
+#[test]
+fn an_older_hybrid_region_version_is_refused_with_the_load_again_error() {
+    let (_dir, path) = path();
+    let mut bytes = super::SENTINEL.to_le_bytes().to_vec();
+    bytes.extend_from_slice(&6u32.to_le_bytes());
+    bytes.resize(super::HEADER_LEN, 0);
+    fs::write(&path, bytes).expect("write an old region header");
+    let error = HybridRegionStore::open(path, &shape()).expect_err("version 6 is refused");
+    assert!(
+        error.message().contains("has version 6")
+            && error
+                .message()
+                .contains("an older hybrid format is refused without migration")
+            && error.message().contains("load the database again"),
+        "{error}"
+    );
 }
 
 #[test]
@@ -126,7 +145,7 @@ fn native_v3_is_refused_with_a_named_error() {
     let error = HybridRegionStore::read(&path).expect_err("must refuse V3");
     let message = error.to_string();
     assert!(message.contains("version 3"), "{message}");
-    assert!(message.contains("requires version 6"), "{message}");
+    assert!(message.contains("requires version 7"), "{message}");
 }
 
 #[test]
@@ -152,13 +171,19 @@ fn the_native_v3_reader_refuses_v6() {
     let mut store = HybridRegionStore::new(path.clone());
     store.store(region(v(1, 1))).expect("store");
     let error = ControlRegion::<crate::wal::position::LastProcessed>::read(&path, &shape())
-        .expect_err("native must refuse V6");
+        .expect_err("native must refuse the hybrid version");
     let message = error.to_string();
     assert!(
         message.contains(crate::control::CONTROL_REGION_VERSION_MISMATCH),
         "{message}"
     );
-    assert!(message.contains("file has version 6"), "{message}");
+    assert!(
+        message.contains(&format!(
+            "file has version {}",
+            <BatchVersion as IndexCut>::CONTROL_REGION_VERSION
+        )),
+        "{message}"
+    );
 }
 
 #[test]
@@ -234,6 +259,7 @@ fn verify_shape_rejects_a_different_keyspace_name() {
         locations(),
         0,
         v(1, 1),
+        v(0, 0),
     );
     let mut builder = crate::key_shape::KeyShapeBuilder::new();
     builder.add_key_space("other", 8, 1, KeyType::Uniform(UniformKeyConfig::new(1)));
@@ -258,6 +284,7 @@ fn open_extends_a_region_for_newly_declared_keyspaces() {
             locations(),
             0,
             v(1, 1),
+            v(0, 0),
         ))
         .expect("store");
 
@@ -297,6 +324,7 @@ fn open_refuses_a_region_from_a_different_keyspace() {
             locations(),
             0,
             v(1, 1),
+            v(0, 0),
         ))
         .expect("store");
 
@@ -490,7 +518,7 @@ fn a_v4_region_is_refused_without_modifying_the_file() {
     let error = HybridRegionStore::read(&path).expect_err("V4 must be refused");
     let message = error.to_string();
     assert!(message.contains("version 4"), "{message}");
-    assert!(message.contains("requires version 6"), "{message}");
+    assert!(message.contains("requires version 7"), "{message}");
     assert_eq!(
         fs::read(&path).expect("the file is still there"),
         bytes,
@@ -510,8 +538,8 @@ fn a_v5_hybrid_region_is_refused_without_migration() {
     let message = error.to_string();
     assert!(message.contains("version 5"), "{message}");
     assert!(message.contains("older hybrid format"), "{message}");
-    assert!(message.contains("load the database new"), "{message}");
-    assert!(message.contains("requires version 6"), "{message}");
+    assert!(message.contains("load the database again"), "{message}");
+    assert!(message.contains("requires version 7"), "{message}");
     assert_eq!(
         fs::read(&path).expect("the file is still there"),
         bytes,
@@ -537,6 +565,7 @@ fn a_location_table_store_must_be_an_append_only_prefix() {
             locations,
             0,
             v(1, 1),
+            v(0, 0),
         )
     };
 
@@ -608,6 +637,7 @@ fn trimming_a_generation_keeps_its_location_row() {
         next_locations.clone(),
         0,
         v(2, 1),
+        v(0, 0),
     );
     store.store(next).expect("store trimmed region");
     let (_, loaded) = HybridRegionStore::open(path, &shape()).expect("open");

@@ -80,6 +80,9 @@ struct QueuedWindow<'a> {
 impl Drop for QueuedWindow<'_> {
     fn drop(&mut self) {
         for &sequence in &self.owned {
+            self.core
+                .publisher
+                .abandon_window_sequence(self.core, sequence);
             // release_sequence fail-stops the core on an accounting violation.
             let _ = self.core.release_sequence(sequence);
         }
@@ -141,8 +144,14 @@ impl WriteCore {
         // I/O, so the caller must not call the outcome unknown.
         let mut deadline;
         let result = loop {
-            let queued =
-                self.enqueue_window(&inputs, true, sample, WindowKind::Point, staged.is_some())?;
+            let queued = self.enqueue_window(
+                &inputs,
+                true,
+                true,
+                sample,
+                WindowKind::Point,
+                staged.is_some(),
+            )?;
             deadline = Instant::now() + self.outcome_timeout;
             #[cfg(test)]
             if std::mem::take(&mut self.test_hooks.lock().expire_next_write_deadline) {
@@ -160,7 +169,8 @@ impl WriteCore {
                 .ok_or_else(|| LocalDbError::new("write allocated no version"))?;
             let result = if queued.owned.contains(&version.sequence) && version.epoch == self.epoch
             {
-                self.sequencer.wait_spinning(
+                self.publisher.wait_owning_caller(
+                    self,
                     version,
                     deadline,
                     self.config.ack_spin(),
@@ -230,7 +240,8 @@ impl WriteCore {
             ));
         }
         let inputs = [(operation, vec![mutation])];
-        let queued = self.enqueue_window(&inputs, true, None, WindowKind::DropCells, false)?;
+        let queued =
+            self.enqueue_window(&inputs, true, false, None, WindowKind::DropCells, false)?;
         let version = *queued
             .versions
             .first()
@@ -270,7 +281,8 @@ impl WriteCore {
         mutations: Vec<Mutation>,
     ) -> Result<(BatchVersion, PhysicalValueAddress), LocalDbError> {
         let inputs = [(operation, mutations)];
-        let queued = self.enqueue_window(&inputs, true, None, WindowKind::Relocated, false)?;
+        let queued =
+            self.enqueue_window(&inputs, true, true, None, WindowKind::Relocated, false)?;
         let version = *queued
             .versions
             .first()
@@ -280,9 +292,13 @@ impl WriteCore {
                 "relocation copy was answered by an earlier operation id",
             ));
         }
-        let version = self
-            .sequencer
-            .wait(version, Instant::now() + self.outcome_timeout)?;
+        let version = self.publisher.wait_owning_caller(
+            self,
+            version,
+            Instant::now() + self.outcome_timeout,
+            self.config.ack_spin(),
+            self.publication_counters.as_deref(),
+        )?;
         // The slot is owned until `queued` drops, so its durable receipt is
         // still the one this batch published under.
         let address = self
@@ -304,7 +320,7 @@ impl WriteCore {
             return Ok(BatchVersion::NONE);
         }
         let inputs = [(operation, mutations)];
-        let queued = self.enqueue_window(&inputs, false, None, WindowKind::Point, false)?;
+        let queued = self.enqueue_window(&inputs, false, false, None, WindowKind::Point, false)?;
         queued
             .versions
             .first()
@@ -328,21 +344,32 @@ impl WriteCore {
         if inputs.is_empty() {
             return Ok(Vec::new());
         }
-        let mut queued = self.enqueue_window(inputs, false, None, WindowKind::Point, false)?;
+        let mut queued =
+            self.enqueue_window(inputs, false, false, None, WindowKind::Point, false)?;
         Ok(std::mem::take(&mut queued.versions).into_vec())
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn enqueue_window<'a>(
         self: &'a Arc<Self>,
         inputs: &[Input],
         block: bool,
+        caller_applies: bool,
         sample: Option<WriteTimelineSample>,
         kind: WindowKind,
         sampled: bool,
     ) -> Result<QueuedWindow<'a>, LocalDbError> {
         let first_allocated = Cell::new(None);
         match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            self.enqueue_window_inner(inputs, block, sample, kind, &first_allocated, sampled)
+            self.enqueue_window_inner(
+                inputs,
+                block,
+                caller_applies,
+                sample,
+                kind,
+                &first_allocated,
+                sampled,
+            )
         })) {
             Ok(result) => result,
             Err(_) => {
@@ -358,10 +385,12 @@ impl WriteCore {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn enqueue_window_inner<'a>(
         self: &'a Arc<Self>,
         inputs: &[Input],
         block: bool,
+        caller_applies: bool,
         sample: Option<WriteTimelineSample>,
         kind: WindowKind,
         first_allocated: &Cell<Option<BatchVersion>>,
@@ -530,6 +559,7 @@ impl WriteCore {
                 first_allocated,
                 preparation_ns.take().unwrap_or(0),
                 drop_cells,
+                caller_applies,
                 sampled,
             );
             queued = Some(match (result, prefix) {
@@ -639,6 +669,7 @@ impl WriteCore {
         first_allocated: &Cell<Option<BatchVersion>>,
         preparation_ns: u64,
         drop_cells: bool,
+        caller_applies: bool,
         sampled: bool,
     ) -> Result<QueuedWindow<'a>, LocalDbError> {
         // The absolute deadline bounds repeated contention with another fresh
@@ -850,6 +881,9 @@ impl WriteCore {
                                     version,
                                     seq: sequence,
                                 });
+                                data.partition = Some(plan.owner);
+                                data.batches = 1;
+                                data.records = plan.validated.mutations().len();
                                 plan.allocation = Some(Allocation {
                                     sequence,
                                     owner_sequence,
@@ -1046,6 +1080,10 @@ impl WriteCore {
                         data.digest = Some(batch.digest());
                         data.last_mutation = Some(publication.last_mutation);
                         data.publication = Some(publication);
+                        if queued.owned.contains(&allocation.sequence) {
+                            data.caller_applies = caller_applies;
+                            data.waiting = caller_applies;
+                        }
                         // Slot READY and its publication payload precede owner READY.
                         // CAS cannot overwrite a concurrent fail-stop UNKNOWN state.
                         self.sequencer.transition(

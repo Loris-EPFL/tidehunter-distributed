@@ -227,6 +227,21 @@ fn packed_crash_cuts_keep_only_the_contiguous_valid_prefix() {
         1,
         "the held shared page write remains in flight"
     );
+    let slots: Vec<(bool, bool)> = client
+        .live_leased
+        .slots
+        .iter()
+        .map(|slot| (slot.completed, slot.released))
+        .collect();
+    assert_eq!(
+        slots,
+        vec![(false, false), (false, false)],
+        "the later frame's head still lies in the held shared page"
+    );
+    assert!(
+        released.is_empty(),
+        "no frame releases while its bytes are not fully covered"
+    );
     let (frames, stop) = raw_scan(&client);
     assert_eq!(
         frames.len(),

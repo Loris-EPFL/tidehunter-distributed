@@ -569,6 +569,9 @@ struct Slot {
     deadline: Instant,
     submitted_at: Instant,
     completed: bool,
+    /// Receipts and caller handles were released on this slot's completion.
+    /// The ring keeps the slot until the contiguous front passes it.
+    released: bool,
     sample: Option<crate::distributed::write_timeline::LiveGroupSample>,
     /// The frame carries a sampled put, so its completion is that put's stage.
     sampled: bool,
@@ -752,10 +755,6 @@ struct Extent {
     acknowledged: LeasedPrefix,
     reserved: LeasedPrefix,
     adopted: LeasedPrefix,
-    /// Contiguous prefix of frames whose writes are durable at the tier;
-    /// receipts release only up to it. `written_end` never passes it because
-    /// release advances both together.
-    committed: LeasedPrefix,
     /// A resume closed this extent at the owner while its rewritten slots
     /// still wait in the release deque. The slots are kept against this extent
     /// until released; the owner already promoted the successor, so its frames
@@ -1276,6 +1275,43 @@ fn leased_write_span_ewma(previous: Option<u64>, sample: u64) -> u64 {
     }
 }
 
+/// Armed-only completion-to-front-pass bookkeeping for one owner client.
+/// Off is `None`; the completion map and histogram allocate only when armed.
+struct LeasedTailState {
+    armed_at: Instant,
+    completed: std::collections::HashMap<u64, Instant>,
+    histogram: crate::distributed::write_timeline::LeasedTailHistogram,
+}
+
+fn record_tail_completion(
+    tail: &mut Option<LeasedTailState>,
+    slots: &SlotRing,
+    slot_id: u64,
+    completed_at: Instant,
+    timeline_enabled: bool,
+) {
+    if !timeline_enabled {
+        return;
+    }
+    let Some(tail) = tail.as_mut() else {
+        return;
+    };
+    let Some(slot) = slots.iter().find(|slot| slot.id == slot_id) else {
+        return;
+    };
+    if slot.frame_len == 0 || slot.submitted_at < tail.armed_at {
+        return;
+    }
+    let overtaken = slots
+        .iter()
+        .take_while(|other| other.id != slot_id)
+        .any(|other| !other.completed);
+    if overtaken {
+        tail.histogram.overtaken = tail.histogram.overtaken.saturating_add(1);
+    }
+    tail.completed.insert(slot_id, completed_at);
+}
+
 /// The existing per-owner worker owns this state, with no additional lock.
 #[derive(Default)]
 pub(super) struct LeasedWriter {
@@ -1340,6 +1376,8 @@ pub(super) struct LeasedWriter {
     /// Packed frame assembly. Unused in the block layout, where `off` keeps the
     /// writer byte-identical to the earlier implementation.
     packed: PackedPages,
+    /// Armed-only tail diagnostic state; `None` whenever the timeline is off.
+    leased_tail: Option<LeasedTailState>,
     /// Packed frames whose covering page write has not been submitted yet,
     /// with the gate that deferred them (W2/W3 evidence). Bounded by the
     /// leased flight window; cleared when an extent is installed.
@@ -1870,11 +1908,6 @@ impl LeasedWriter {
                 count: 0,
                 digest: [0; 32],
             },
-            committed: LeasedPrefix {
-                end: start,
-                count: 0,
-                digest: [0; 32],
-            },
             closed_at_owner: false,
             declared_through: start,
             rollover: false,
@@ -1923,6 +1956,7 @@ impl LeasedWriter {
 
     /// The open grant `token` names, if it is still installed. At most two
     /// extents are alive, so the search is two comparisons.
+    #[cfg(test)]
     fn extent(&self, token: [u8; 16]) -> Option<&Extent> {
         [self.current.as_ref(), self.closing.as_ref()]
             .into_iter()
@@ -2032,6 +2066,53 @@ impl Extent {
 }
 
 impl super::Client {
+    /// Arm or disarm this client's tail diagnostic. Non-zero arms a fresh
+    /// per-client side table; zero drops it without reading a clock twice.
+    pub(crate) fn leased_tail_arm(&mut self, limit: usize) {
+        if limit == 0 {
+            self.live_leased.leased_tail = None;
+            return;
+        }
+        self.live_leased.leased_tail = Some(LeasedTailState {
+            armed_at: Instant::now(),
+            completed: std::collections::HashMap::new(),
+            histogram: crate::distributed::write_timeline::LeasedTailHistogram::default(),
+        });
+    }
+
+    /// Collect completed frames still in the ring at their age so far, then
+    /// disarm. Frames already popped contributed at their pop pass.
+    pub(crate) fn leased_tail_collect(
+        &mut self,
+    ) -> crate::distributed::write_timeline::LeasedTailHistogram {
+        let Some(mut tail) = self.live_leased.leased_tail.take() else {
+            return crate::distributed::write_timeline::LeasedTailHistogram::default();
+        };
+        let now = Instant::now();
+        for slot in self.live_leased.slots.iter() {
+            if slot.frame_len == 0 {
+                continue;
+            }
+            if let Some(completed_at) = tail.completed.remove(&slot.id) {
+                if slot.completed {
+                    let elapsed = now
+                        .saturating_duration_since(completed_at)
+                        .as_nanos()
+                        .min(u64::MAX as u128) as u64;
+                    tail.histogram.record(elapsed);
+                    tail.histogram.collected_before_front_pass =
+                        tail.histogram.collected_before_front_pass.saturating_add(1);
+                }
+            } else if slot.submitted_at < tail.armed_at {
+                tail.histogram.pre_arm_frames_skipped =
+                    tail.histogram.pre_arm_frames_skipped.saturating_add(1);
+            }
+        }
+        let mut histogram = tail.histogram;
+        histogram.finalize();
+        histogram
+    }
+
     /// Install the database's physical frame layout. The caller validates that
     /// `pack` is used only at the native tier; a client defaults to `off`.
     pub(crate) fn set_frame_packing(
@@ -2365,8 +2446,8 @@ impl super::Client {
         }
         let close = target == PendingTarget::Closing;
         // The owner is never asked to read a range the coordinator has not
-        // proven: `written_end` never passes the committed prefix.
-        let through = extent.written_end.min(extent.committed.end);
+        // proven: `written_end` is that contiguous proven prefix.
+        let through = extent.written_end;
         let (epoch, token) = (extent.lease.extent.segment.epoch, extent.lease.extent.token);
         let frames = if target == PendingTarget::Current {
             extent.adoption_backlog().0
@@ -2547,7 +2628,7 @@ impl super::Client {
             current.lease.extent.segment.epoch,
             current.lease.extent.token,
         );
-        let through = current.written_end.min(current.committed.end);
+        let through = current.written_end;
         let pending = PendingAdoption {
             through,
             close,
@@ -3706,6 +3787,11 @@ impl super::Client {
         use crate::distributed::nvmeof::live_metrics::LiveWriteFailure;
         use crate::distributed::write_timeline::WriteTimelineStage as Stage;
         self.ensure_leased_healthy()?;
+        if self.live_leased.leased_tail.is_some()
+            && !timeline.is_some_and(|timeline| timeline.enabled())
+        {
+            self.live_leased.leased_tail = None;
+        }
         if self.live_leased.slots.is_empty() && self.live_leased.packed.inflight.is_empty() {
             // A wake CQE can remain here: the ring poll fires on producer and
             // writes even with no frame in flight. It can make one
@@ -3890,6 +3976,9 @@ impl super::Client {
                 // the ones below this write's fill point.
                 let frontier = self.live_leased.packed.written_end;
                 self.live_leased.packed.trim_to(frontier);
+                let tail_armed = self.live_leased.leased_tail.is_some();
+                let mut newly_completed = [0u64; LEASED_SLOT_COUNT];
+                let mut newly_completed_len = 0usize;
                 for slot in self.live_leased.slots.iter_mut() {
                     // A slot with no frame bytes is a skip marker: it owes its
                     // own CQE and no page write covers it.
@@ -3898,6 +3987,10 @@ impl super::Client {
                         && PackedPages::covers(&self.live_leased.packed, slot.start, slot.end)
                     {
                         slot.completed = true;
+                        if tail_armed && newly_completed_len < LEASED_SLOT_COUNT {
+                            newly_completed[newly_completed_len] = slot.id;
+                            newly_completed_len += 1;
+                        }
                         let elapsed = completion
                             .completed_at
                             .saturating_duration_since(slot.submitted_at)
@@ -3914,6 +4007,16 @@ impl super::Client {
                             timeline.live_group_event(slot.sample, Stage::LiveIoCompleted);
                         }
                     }
+                }
+                let timeline_enabled = timeline.is_some_and(|timeline| timeline.enabled());
+                for id in newly_completed.iter().take(newly_completed_len) {
+                    record_tail_completion(
+                        &mut self.live_leased.leased_tail,
+                        &self.live_leased.slots,
+                        *id,
+                        completion.completed_at,
+                        timeline_enabled,
+                    );
                 }
                 debug_assert!(
                     self.live_leased.packed.inflight.iter().all(|write| {
@@ -3983,9 +4086,17 @@ impl super::Client {
                     counters.record_timing(LiveTimingStage::LeasedPutCompletion, elapsed, 1);
                 }
             }
+            let completed_id = slot.id;
             slot.completed = true;
             #[cfg(test)]
             crate::failpoints::write_model::boundary("leased_frame_completed");
+            record_tail_completion(
+                &mut self.live_leased.leased_tail,
+                &self.live_leased.slots,
+                completed_id,
+                completion.completed_at,
+                timeline.is_some_and(|timeline| timeline.enabled()),
+            );
         }
         // One post-harvest sample serves the trailing flight and flush probes.
         // Holding a flush past its deadline never releases a frame, because
@@ -4014,22 +4125,80 @@ impl super::Client {
         if harvested && let Some(counters) = &self.live_counters {
             record_write_timing(counters, &before, &after);
         }
-        // The contiguous durable prefix bounds every receipt release.
-        Self::advance_committed_prefix(&mut self.live_leased);
+        // Release every completed slot when its own completion lands. Native
+        // completion is already durable. The ring keeps the slot until the
+        // contiguous front passes it, so adoption and written_end stay
+        // contiguous.
+        let slots_len = self.live_leased.slots.slots.len();
+        let release_seq = self.live_leased.slots.release_seq;
+        let next_seq = self.live_leased.slots.next_seq;
+        let is_pack = self.frame_packing.is_pack();
+        let counters = self.live_counters.as_ref();
+        let slots = &mut self.live_leased.slots;
+        let released_members = &mut self.live_leased.released_members;
+        for seq in release_seq..next_seq {
+            let Ok(index) = usize::try_from(seq % slots_len as u64) else {
+                continue;
+            };
+            let Some(slot) = slots.slots.get_mut(index).and_then(Option::as_mut) else {
+                continue;
+            };
+            if slot.released || !slot.completed {
+                continue;
+            }
+            slot.released = true;
+            if slot.frame_len == 0 {
+                continue;
+            }
+            let id = slot.id;
+            if let Some(counters) = counters {
+                counters.record_leased_frame(slot.frame_len as u64, slot.receipts.len() as u64);
+                let last_block_fill = if is_pack {
+                    None
+                } else {
+                    Some((slot.encoded_len % crate::distributed::group::LIVE_BLOCK_SIZE) as u64)
+                };
+                counters.record_leased_frame_evidence(
+                    slot.encoded_len as u64,
+                    slot.payload_bytes,
+                    slot.frame_members,
+                    slot.receipts.len() as u64,
+                    last_block_fill,
+                );
+            }
+            if let Some(timeline) = timeline {
+                timeline.live_group_event(slot.sample, Stage::LiveReceiptsValidated);
+            }
+            released.push((id, std::mem::take(&mut slot.receipts)));
+            if !slot.members.is_empty() {
+                released_members.push((id, std::mem::take(&mut slot.members)));
+            }
+            #[cfg(test)]
+            crate::failpoints::write_model::boundary("leased_receipt_released");
+        }
+        let popped_at = self
+            .live_leased
+            .leased_tail
+            .as_ref()
+            .map(|_| Instant::now());
+        let mut popped_skips = Vec::new();
         loop {
             let Some(front) = self.live_leased.slots.front() else {
                 break;
             };
-            let durable = front.completed;
-            // `min(written, committed)`: a frame is released only when both the
-            // tier proved it and it lies in the contiguous durable prefix. The
-            // gate selects the extent by the slot's token, so a frame of a
-            // closing extent is gated by that extent's own prefix.
-            let committed = self
-                .live_leased
-                .extent(front.token)
-                .is_some_and(|extent| front.prefix.end <= extent.committed.end);
-            if !(durable && committed) {
+            if !front.released {
+                break;
+            }
+            let front_start = front.start;
+            let token = front.token;
+            let Some(extent) = extent_mut(
+                &mut self.live_leased.current,
+                &mut self.live_leased.closing,
+                token,
+            ) else {
+                break;
+            };
+            if extent.written_end != front_start {
                 break;
             }
             let Some(slot) = self.live_leased.slots.pop_front() else {
@@ -4041,49 +4210,29 @@ impl super::Client {
                 slot.token,
             )
             .ok_or_else(|| super::TcpError::new("released slot names no open extent"))?;
-            // Prefix order within one grant: the release walk is global
-            // reservation order, so a token's slots always arrive in offset
-            // order. A mismatch would acknowledge a range the extent never
-            // reserved.
-            debug_assert_eq!(
-                extent.written_end, slot.start,
-                "leased release is not the extent's written prefix"
-            );
+            // Prefix order within one grant: the pop loop is the only owner
+            // of written_end, and it stops at the first incomplete front.
             extent.written_end = slot.end;
             extent.acknowledged = slot.prefix;
-            if slot.frame_len != 0 {
-                if let Some(counters) = &self.live_counters {
-                    counters.record_leased_frame(slot.frame_len as u64, slot.receipts.len() as u64);
-                    // Packed frames carry no block-rounded tail, so they record
-                    // no last-block fill; their whole-page writes are counted
-                    // in the submitted `leased_page_bytes`.
-                    let last_block_fill = if self.frame_packing.is_pack() {
-                        None
-                    } else {
-                        Some((slot.encoded_len % crate::distributed::group::LIVE_BLOCK_SIZE) as u64)
-                    };
-                    counters.record_leased_frame_evidence(
-                        slot.encoded_len as u64,
-                        slot.payload_bytes,
-                        slot.frame_members,
-                        slot.receipts.len() as u64,
-                        last_block_fill,
-                    );
+            if slot.frame_len == 0 {
+                popped_skips.push(slot.token);
+            } else if let Some(popped_at) = popped_at
+                && let Some(tail) = self.live_leased.leased_tail.as_mut()
+            {
+                if let Some(completed_at) = tail.completed.remove(&slot.id) {
+                    let elapsed = popped_at
+                        .saturating_duration_since(completed_at)
+                        .as_nanos()
+                        .min(u64::MAX as u128) as u64;
+                    tail.histogram.record(elapsed);
+                } else if slot.submitted_at < tail.armed_at {
+                    tail.histogram.pre_arm_frames_skipped =
+                        tail.histogram.pre_arm_frames_skipped.saturating_add(1);
                 }
-                if let Some(timeline) = timeline {
-                    timeline.live_group_event(slot.sample, Stage::LiveReceiptsValidated);
-                }
-                released.push((slot.id, slot.receipts));
-                if !slot.members.is_empty() {
-                    self.live_leased
-                        .released_members
-                        .push((slot.id, slot.members));
-                }
-                #[cfg(test)]
-                crate::failpoints::write_model::boundary("leased_receipt_released");
-            } else {
-                Self::drop_retained_skip_in(&mut self.live_leased, slot.token);
             }
+        }
+        for token in popped_skips {
+            Self::drop_retained_skip_in(&mut self.live_leased, token);
         }
         // Keep the baseline while the queue still owns a terminal completion:
         // a late CQE harvested by the drain must publish its completed write.
@@ -4100,28 +4249,6 @@ impl super::Client {
         Ok(())
     }
 
-    /// Advance the extent's committed prefix to its contiguous durable run:
-    /// release is prefix-ordered, so a later frame never passes a frame that
-    /// is not yet durable at the tier.
-    fn advance_committed_prefix(leased: &mut LeasedWriter) {
-        let Some(token) = leased.slots.front().map(|slot| slot.token) else {
-            return;
-        };
-        let Some(front) = leased
-            .slots
-            .iter()
-            .take_while(|slot| slot.token == token && slot.completed)
-            .last()
-            .map(|slot| slot.prefix)
-        else {
-            return;
-        };
-        if let Some(extent) = extent_mut(&mut leased.current, &mut leased.closing, token)
-            && front.end > extent.committed.end
-        {
-            extent.committed = front;
-        }
-    }
 
     pub(crate) fn drain_leased_flights(
         &mut self,
@@ -4408,6 +4535,7 @@ impl super::Client {
             deadline,
             submitted_at,
             completed: false,
+            released: false,
             sample: None,
             sampled: false,
             frame_len: 0,
@@ -5042,6 +5170,7 @@ impl super::Client {
                 deadline,
                 submitted_at: now,
                 completed: false,
+                released: false,
                 sample,
                 sampled,
                 frame_len,
@@ -5175,6 +5304,7 @@ impl super::Client {
             deadline,
             submitted_at,
             completed: false,
+            released: false,
             sample,
             sampled,
             frame_len,
@@ -5253,6 +5383,8 @@ mod namespace_late_tests;
 mod resume_tests;
 #[cfg(test)]
 mod seal_policy_tests;
+#[cfg(test)]
+mod tail_tests;
 #[cfg(test)]
 mod write_marker_tests;
 

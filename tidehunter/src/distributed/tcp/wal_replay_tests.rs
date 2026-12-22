@@ -11,6 +11,17 @@ use std::time::{Duration, Instant};
 /// milliseconds, so five seconds bounds both without asserting any duration.
 const WAIT_CAP: Duration = Duration::from_secs(5);
 
+/// A test-only owner recovery deadline long enough for owner I/O on a loaded
+/// check machine, while the local spill wait below exceeds it.
+const SLOW_LOCAL_SPILL_TIMEOUT: Duration = Duration::from_secs(5);
+/// The merge thread's local spill wait, longer than
+/// `SLOW_LOCAL_SPILL_TIMEOUT` so a local hand-off must not charge the owner
+/// deadline.
+const SLOW_LOCAL_SPILL_WAIT: Duration = Duration::from_secs(6);
+/// Client timeout for the barrier test's resumed page; the default 1 s is a
+/// loaded-machine bound, not the barrier property under test.
+const BARRIER_CLIENT_TIMEOUT_MS: u64 = 5_000;
+
 // Partitions of the replay-page fixtures. The owner event capture is
 // process-global and keyed by envelope id, and envelope ids restart per
 // session, so each page test owns a partition and the event watch filters by
@@ -316,6 +327,7 @@ const BARRIER_CAP: Duration = Duration::from_millis(500);
 #[test]
 fn replay_page_barrier_names_the_flush_barrier_timeout() {
     let mut source = PageSource::new(PARTITION_BARRIER);
+    source.live_config.connect_timeout_ms = BARRIER_CLIENT_TIMEOUT_MS;
     // Both readers connect before the flusher is held. The Status handshake no
     // longer joins the flush barrier; the page request below is the control
     // that waits at the held barrier.
@@ -978,8 +990,8 @@ fn replay_completes_when_a_producer_waits_on_a_slow_local_spill() {
         if spill.ordinal == 1 {
             // The merge thread is in a spill while the producer waits on the
             // rendezvous channel. That wait is local, so it must not expire the
-            // shared owner deadline.
-            std::thread::sleep(Duration::from_millis(1000));
+            // shared owner deadline; it deliberately outlasts the timeout.
+            std::thread::sleep(SLOW_LOCAL_SPILL_WAIT);
         }
     });
     let mut transport = ReplayTransport {
@@ -988,7 +1000,7 @@ fn replay_completes_when_a_producer_waits_on_a_slow_local_spill() {
         page_limit: 1,
         authority_epoch: 2,
         fragment_bytes: source.fixture.config.partition.fragment_bytes,
-        recovery_timeout: Duration::from_millis(100),
+        recovery_timeout: SLOW_LOCAL_SPILL_TIMEOUT,
     };
     let report = replay_into(&table, &mut transport, |_| true, &fronts, &live_streams)
         .expect("a local spill wait must not expire the owner replay deadline");
