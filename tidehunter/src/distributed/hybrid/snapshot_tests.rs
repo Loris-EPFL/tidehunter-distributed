@@ -297,6 +297,31 @@ fn a_drop_cells_clear_defers_the_store_until_its_floor_is_durable() {
 }
 
 #[test]
+fn a_forced_store_defers_when_a_checkpoint_latch_holds_head_below_promotion() {
+    let fixture = Fixture::eager("hybrid-snapshot-forced-head-defer");
+    fixture.put(4);
+    fixture.advance(5);
+    let first =
+        rebuild_control_region(&fixture.table, false, None, &[]).expect("initial cadence pass");
+    assert!(first.stored, "the initial cut must store a region");
+    assert_eq!(fixture.table.stored_cut(), version(5));
+
+    fixture.cuts.set_published(version(8));
+    fixture.cuts.set_applied(version(8));
+    fixture.cuts.set_durable(version(8));
+    let latch = fixture.cuts.pin_cut(version(6));
+    let deferred = rebuild_control_region(&fixture.table, true, Some(version(8)), &[])
+        .expect("a lower held latch must defer the forced pass, not fail it");
+    assert!(
+        !deferred.stored,
+        "the forced pass cannot store past the held head: {deferred:?}"
+    );
+    assert_eq!(deferred.cut, version(5));
+    assert_eq!(deferred.promotion_cut, version(8));
+    drop(latch);
+}
+
+#[test]
 fn a_forced_store_defers_a_captured_drop_floor_and_keeps_the_old_region() {
     let mut fixture = Fixture::eager("hybrid-snapshot-drop-cells-forced");
     fixture.put(4);
@@ -678,14 +703,12 @@ fn a_forced_store_re_covers_the_same_cut_and_flushes_every_dirty_cell() {
     assert_eq!(advanced.cut, version(5));
     assert_eq!(advanced.promotion_cut, version(5));
 
-    // A frontier above the stored head is refused before any work.
-    let error = rebuild_control_region(&fixture.table, true, Some(version(9)), &[])
-        .expect_err("a clamp above the head must fail");
-    assert!(
-        error
-            .to_string()
-            .contains("forced promotion cut above the stored target")
-    );
+    // A frontier above the stored head defers before any work.
+    let deferred = rebuild_control_region(&fixture.table, true, Some(version(9)), &[])
+        .expect("a clamp above the head defers");
+    assert!(!deferred.stored && !deferred.forced, "{deferred:?}");
+    assert_eq!(deferred.promotion_cut, version(9));
+    assert_eq!(fixture.table.stored_cut(), version(5));
     // A forced pass without a frontier is a caller bug, refused the same way.
     let error = rebuild_control_region(&fixture.table, true, None, &[])
         .expect_err("a forced store needs a frontier");
@@ -728,6 +751,9 @@ fn a_none_latch_between_the_head_read_and_flush_defers_a_forced_store() {
         rebuild_control_region(&fixture.table, true, Some(version(3)), &[]).expect("baseline");
     assert!(baseline.stored);
     let stored = fixture.table.stored_cut();
+    // A dirty re-pointed cell below the stored cut: the after-head latch can
+    // make the forced cut fall below stored, which must defer instead of error.
+    fixture.put_key(2, 9, 300);
     fixture.put(4);
     fixture.advance(5);
     let (entered, resume) = fixture.table.pause_next_pass();
