@@ -47,7 +47,12 @@ pub(super) fn open(
     (dir, table, cuts)
 }
 
-fn keys_for_mutex(table: &HybridTable, ks: KeySpace, mutex: usize, count: usize) -> Vec<[u8; 4]> {
+pub(super) fn keys_for_mutex(
+    table: &HybridTable,
+    ks: KeySpace,
+    mutex: usize,
+    count: usize,
+) -> Vec<[u8; 4]> {
     let ksd = table.shape().ks(ks);
     let (first, _) = ksd.cell_range(&crate::cell::CellId::Integer(mutex));
     let base = u32::from_be_bytes([first[0], first[1], first[2], first[3]]);

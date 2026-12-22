@@ -177,7 +177,9 @@ every member in its cell's `PendingTable` under one `LargeTable` row lock per
 `Transaction::commit`; a single-mutation batch calls `LargeTable::insert` or
 `remove` directly. A live read promotes committed pending entries under the
 cell's row lock, so it sees the batch whole or not at all; an uncommitted entry
-stays invisible. Parallel harvesters publish batches concurrently, and only
+stays invisible. A batch becomes visible as a whole per lookup; a multi-key read
+or a scan over several cells can see a commit between two of its steps, as in
+single-node. Parallel harvesters publish batches concurrently, and only
 groups on the same mutex shard contend on a row lock. Lock order is row locks
 only (the promotion queue lock is never held with a row lock); flush, promotion,
 relocation and replay take row locks without any insert gate, so no cycle can
