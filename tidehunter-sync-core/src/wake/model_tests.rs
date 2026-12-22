@@ -1,0 +1,102 @@
+//! Shuttle model of the owner worker's wait.
+//!
+//! The model is the engine's wait reduced to its producers: a READY queue entry
+//! (the parked flag handshake, then `unpark`), a control sender (send, then
+//! `unpark`) and a close (drop the sender, then `unpark`). The worker first
+//! makes an unrelated park that can consume a producer's token.
+//!
+//! Invariant: the worker sees the entry, the control and the close; a lost wake
+//! shows as a deadlock. `shuttle` executes every atomic operation as `SeqCst`,
+//! so the model proves that no interleaving loses a wake, not the memory
+//! orderings.
+
+use super::check_park_check;
+use shuttle::sync::Arc;
+use shuttle::sync::atomic::{AtomicBool, Ordering};
+use shuttle::sync::mpsc::{self, Receiver, TryRecvError};
+use shuttle::thread;
+
+const ITERATIONS: usize = 20_000;
+
+/// One control, or `None` when the channel is empty.
+fn control(receiver: &Receiver<()>) -> Option<Result<(), TryRecvError>> {
+    match receiver.try_recv() {
+        Err(TryRecvError::Empty) => None,
+        other => Some(other),
+    }
+}
+
+type Wait = fn(&Receiver<()>) -> Option<Result<(), TryRecvError>>;
+
+fn check_then_park(receiver: &Receiver<()>) -> Option<Result<(), TryRecvError>> {
+    check_park_check(|| control(receiver), thread::park)
+}
+
+/// The injected bug: park without looking at the channel first.
+fn park_only(receiver: &Receiver<()>) -> Option<Result<(), TryRecvError>> {
+    thread::park();
+    control(receiver)
+}
+
+fn model(wait: Wait) {
+    let parked = Arc::new(AtomicBool::new(false));
+    let entry = Arc::new(AtomicBool::new(false));
+    let (sender, receiver) = mpsc::sync_channel(1);
+    let worker = thread::current();
+
+    let ready = {
+        let (parked, entry, worker) = (Arc::clone(&parked), Arc::clone(&entry), worker.clone());
+        thread::spawn(move || {
+            entry.store(true, Ordering::SeqCst);
+            if parked.swap(false, Ordering::SeqCst) {
+                worker.unpark();
+            }
+        })
+    };
+    let controls = thread::spawn(move || {
+        sender.send(()).expect("the worker holds the receiver");
+        worker.unpark();
+        drop(sender);
+        worker.unpark();
+    });
+
+    // An earlier, unrelated park: it returns once any producer unparked.
+    thread::park();
+    let (mut seen_entry, mut seen_control, mut closed) = (false, false, false);
+    while !(seen_entry && closed) {
+        parked.store(true, Ordering::SeqCst);
+        seen_entry = entry.load(Ordering::SeqCst);
+        if !seen_entry {
+            if closed {
+                thread::park();
+            } else {
+                match wait(&receiver) {
+                    Some(Ok(())) => seen_control = true,
+                    Some(Err(TryRecvError::Disconnected)) => closed = true,
+                    Some(Err(TryRecvError::Empty)) | None => {}
+                }
+            }
+        } else if !closed {
+            match control(&receiver) {
+                Some(Ok(())) => seen_control = true,
+                Some(Err(TryRecvError::Disconnected)) => closed = true,
+                Some(Err(TryRecvError::Empty)) | None => thread::yield_now(),
+            }
+        }
+        parked.store(false, Ordering::SeqCst);
+    }
+    assert!(seen_control, "the control arrived before the close");
+    ready.join().expect("ready producer");
+    controls.join().expect("control producer");
+}
+
+#[test]
+fn no_interleaving_loses_a_wake() {
+    shuttle::check_random(|| model(check_then_park), ITERATIONS);
+}
+
+#[test]
+#[should_panic(expected = "deadlock")]
+fn parking_without_the_check_loses_a_control() {
+    shuttle::check_random(|| model(park_only), ITERATIONS);
+}

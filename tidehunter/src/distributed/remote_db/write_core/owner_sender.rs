@@ -5,6 +5,7 @@ use std::os::fd::OwnedFd;
 use std::sync::{Arc, OnceLock, Weak, mpsc};
 use std::thread::{self, Thread};
 use std::time::{Duration, Instant};
+use tidehunter_sync_core::wake::check_park_check;
 
 pub(in crate::distributed::remote_db) struct OrderedCommand {
     pub before_owner_seq: u64,
@@ -26,13 +27,13 @@ struct Capacity {
 }
 
 /// One owner's worker receives this bounded control channel. Full controls wait
-/// without holding owner.order, up to the configured deadline; wake hints may
-/// coalesce on Full. Dropping the receiver wakes all senders as stopped.
+/// without holding owner.order, up to the configured deadline. Dropping the
+/// receiver wakes all senders as stopped.
 /// A successful send under owner.order is the control's linearization point.
 /// The capacity mutex is never held with owner.order or any write-core lock.
 /// Send lock order: owner.order → sender mutex, never the reverse. Neither is
-/// held while waiting for capacity or joining. READY data never takes this
-/// mutex; only its coalesced wake and cold controls use the sender.
+/// held while waiting for capacity or joining. A READY entry takes neither: the
+/// owner queue holds it, and its wake is `unpark_worker` and the eventfd.
 pub(in crate::distributed::remote_db) struct OwnerSender {
     sender: Mutex<Option<mpsc::SyncSender<OrderedCommand>>>,
     queue: Arc<OwnerQueue>,
@@ -76,6 +77,14 @@ impl OwnerSender {
         let _ = self.worker.set(worker);
     }
 
+    /// Wakes the worker's park, without a lock. A wake before the park is kept
+    /// as the thread's token, so it is not lost.
+    pub fn unpark_worker(&self) {
+        if let Some(worker) = self.worker.get() {
+            worker.unpark();
+        }
+    }
+
     /// The owner worker's eventfd, signaled when this sender closes so a
     /// worker parked in a readiness wait wakes without a timer.
     pub fn set_worker_wake(&self, wake: Arc<OwnedFd>) {
@@ -90,9 +99,7 @@ impl OwnerSender {
             state.closed = true;
             self.capacity.changed.notify_all();
         }
-        if let Some(worker) = self.worker.get() {
-            worker.unpark();
-        }
+        self.unpark_worker();
         if let Some(wake) = self.wake.get().and_then(Weak::upgrade) {
             let _ = super::super::signal_worker_wake(&wake);
         }
@@ -121,11 +128,9 @@ impl OwnerSender {
                     }
                 })
         });
-        // Full local control metadata stops channel receives. Consequently a
-        // READY hint can find the channel full; it must still wake this token.
-        if let Some(worker) = self.worker.get() {
-            worker.unpark();
-        }
+        // The worker parks between channel checks (`park_recv`), so every
+        // send unparks it, a refused one too.
+        self.unpark_worker();
         result
     }
 
@@ -176,8 +181,7 @@ impl Drop for OwnerSender {
 impl OwnerReceiver {
     /// The caller has completed the SeqCst owner-queue parking handshake.
     /// Local metadata is full, so stop receiving: the bounded channel fills and
-    /// control senders back off on Capacity.changed. READY independently wakes
-    /// the Thread token even when its QueueReady hint cannot enter that channel.
+    /// control senders back off on Capacity.changed. READY unparks this thread.
     /// Only for a worker with no adoption or flight progress pending.
     pub fn park_full(&self) {
         self.note_full_park();
@@ -238,20 +242,35 @@ impl OwnerReceiver {
         (bound, disconnected)
     }
 
-    pub fn recv(&self) -> Result<OrderedCommand, mpsc::RecvError> {
-        let result = self.receiver.recv();
+    /// Waits for a control, a READY entry or close, then takes at most one
+    /// control; `Empty` after a READY wake or `timeout`. The caller has done the
+    /// owner-queue parking handshake. Every producer unparks this thread after
+    /// its send or entry. The channel is checked right before the park, so a
+    /// control whose token an earlier park consumed cannot be stranded.
+    pub fn park_recv(
+        &self,
+        timeout: Option<Duration>,
+    ) -> Result<OrderedCommand, mpsc::TryRecvError> {
+        let result = check_park_check(
+            || match self.receiver.try_recv() {
+                Err(mpsc::TryRecvError::Empty) => None,
+                other => Some(other),
+            },
+            || match timeout {
+                Some(timeout) => thread::park_timeout(timeout),
+                None => thread::park(),
+            },
+        )
+        .unwrap_or(Err(mpsc::TryRecvError::Empty));
         if result.is_ok() {
             self.notify_capacity();
         }
         result
     }
 
-    /// Only the leased worker loop waits with a deadline on the control channel.
-    pub fn recv_timeout(
-        &self,
-        timeout: Duration,
-    ) -> Result<OrderedCommand, mpsc::RecvTimeoutError> {
-        let result = self.receiver.recv_timeout(timeout);
+    #[cfg(test)]
+    pub fn recv(&self) -> Result<OrderedCommand, mpsc::RecvError> {
+        let result = self.receiver.recv();
         if result.is_ok() {
             self.notify_capacity();
         }

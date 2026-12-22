@@ -1,6 +1,7 @@
 use crate::distributed::codec::CompleteBatch;
 use crate::lock_metrics::{LockClass, MutexProbe, ProbedMutex};
 use parking_lot::Mutex;
+use smallvec::SmallVec;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 

@@ -18,6 +18,7 @@ use super::operation_hash::OperationState;
 use super::shard_count;
 use crate::distributed::types::BatchVersion;
 use parking_lot::{Mutex, MutexGuard};
+use smallvec::SmallVec;
 use std::collections::HashMap;
 use std::hash::BuildHasher;
 #[cfg(test)]

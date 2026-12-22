@@ -24,7 +24,7 @@ use std::time::Instant;
 struct Scenario {
     fixture: Fixture,
     client: Client,
-    released: Vec<(u64, Vec<DurableBatch>)>,
+    released: Vec<(u64, crate::distributed::tcp::Receipts)>,
     batches: Vec<CompleteBatch>,
     closing_token: [u8; 16],
     current_token: [u8; 16],

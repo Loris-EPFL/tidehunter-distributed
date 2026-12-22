@@ -1846,7 +1846,7 @@ fn leased_eventfd_registration_failure_keeps_bounded_io_wait() {
 
 fn progress_until(
     client: &mut Client,
-    released: &mut Vec<(u64, Vec<tcp::DurableBatch>)>,
+    released: &mut Vec<(u64, crate::distributed::tcp::Receipts)>,
     timeline: &WriteTimeline,
     ready: impl Fn(&Client) -> bool,
 ) {
@@ -1881,7 +1881,8 @@ fn leased_window_deferred_attempts_do_not_consume_timeline_groups() {
         let call = timeline.begin(1).unwrap();
         timeline.operation(call, batch.id().operation);
         timeline.batch(batch.id().operation, batch.version());
-        let mut batches = vec![std::sync::Arc::new(batch)];
+        let mut batches: crate::distributed::group::FrameBatches =
+            smallvec::smallvec![std::sync::Arc::new(batch)];
         for _ in 0..3 {
             let LeasedSubmit::Deferred(returned) = client
                 .submit_leased_group(1, batches, &timeline, 2, true, false)
@@ -1913,7 +1914,7 @@ fn leased_window_deferred_attempts_do_not_consume_timeline_groups() {
 
 /// Released frame ids in id order: each frame releases when its own write
 /// completes, so their release order is not fixed.
-fn sorted_ids(released: &[(u64, Vec<tcp::DurableBatch>)]) -> Vec<u64> {
+fn sorted_ids(released: &[(u64, crate::distributed::tcp::Receipts)]) -> Vec<u64> {
     let mut ids: Vec<u64> = released.iter().map(|entry| entry.0).collect();
     ids.sort_unstable();
     ids

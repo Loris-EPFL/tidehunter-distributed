@@ -1180,21 +1180,19 @@ impl WriteCore {
                     // Enter before READY: the worker's dequeue leave cannot precede it.
                     self.write_timeline
                         .wait_enter(WriteWait::OwnerEnqueueToDequeue, 1);
-                    // One W1 wake attempt per READY handoff. It is coalesced when no
-                    // new hint was sent: the worker was not parked (it rechecks the
-                    // queue before parking) or its bounded hint channel was full.
-                    let coalesced = if self.clients[plan.owner].queue.ready(
+                    // One wake per READY handoff to a parked worker. A worker that
+                    // was not parked rechecks its queue before it parks.
+                    let woke = self.clients[plan.owner].queue.ready(
                         allocation.owner_sequence,
                         allocation.sequence,
                         batch,
                         sampled,
-                    ) {
-                        self.wake_owner(plan.owner)?
-                    } else {
-                        true
-                    };
+                    );
+                    if woke {
+                        self.wake_owner(plan.owner)?;
+                    }
                     self.write_timeline
-                        .wait_wake(WriteWait::OwnerEnqueueToDequeue, coalesced);
+                        .wait_wake(WriteWait::OwnerEnqueueToDequeue, !woke);
                 }
                 Ok::<(), LocalDbError>(())
             })();

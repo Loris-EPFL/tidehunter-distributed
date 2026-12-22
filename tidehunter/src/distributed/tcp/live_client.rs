@@ -4638,7 +4638,7 @@ impl super::Client {
             end: cursor,
             prefix,
             receipts: Receipts::new(),
-            members: Vec::new(),
+            members: LeasedMembers::new(),
             deadline,
             submitted_at,
             completed: false,

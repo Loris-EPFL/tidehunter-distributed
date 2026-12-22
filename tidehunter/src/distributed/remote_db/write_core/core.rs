@@ -557,28 +557,23 @@ impl WriteCore {
         }
     }
 
-    /// Returns whether the QueueReady hint was coalesced: `true` when the
-    /// bounded command channel was full (the worker already has pending
-    /// commands and rechecks its queue), `false` when a hint was sent.
-    pub(super) fn wake_owner(&self, owner: usize) -> Result<bool, LocalDbError> {
+    /// Wakes the owner's worker for a READY queue entry, without a channel
+    /// message or a lock: the entry is the message, published with `SeqCst`
+    /// before `OwnerQueue::ready` reads the parked flag. The wake is an unpark
+    /// for the channel wait and an eventfd write for the I/O waits; both keep a
+    /// wake that arrives before the wait.
+    pub(super) fn wake_owner(&self, owner: usize) -> Result<(), LocalDbError> {
         let handle = &self
             .owner_controls
             .get(owner)
             .ok_or_else(|| LocalDbError::new("unknown write owner"))?
             .1;
-        let sender = handle
+        handle
             .sender
             .upgrade()
-            .ok_or_else(|| LocalDbError::new("TCP worker stopped"))?;
-        let coalesced = match sender.try_send(super::super::Command::QueueReady) {
-            Ok(()) => false,
-            Err(std::sync::mpsc::TrySendError::Full(_)) => true,
-            Err(std::sync::mpsc::TrySendError::Disconnected(_)) => {
-                return Err(LocalDbError::new("TCP worker stopped"));
-            }
-        };
-        handle.wake_worker()?;
-        Ok(coalesced)
+            .ok_or_else(|| LocalDbError::new("TCP worker stopped"))?
+            .unpark_worker();
+        handle.wake_worker()
     }
 
     /// The published receipt of `operation`, when it is still in the retry

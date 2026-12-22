@@ -329,7 +329,7 @@ fn ring_wrap_under_full_slot_credits_waits_for_release_and_resolution() {
         .unwrap();
     core.on_durable(
         fixture.config.endpoints[0].partition,
-        vec![(2, stale_receipt)],
+        smallvec::smallvec![(2, stale_receipt)],
     );
     // The hand-off is asynchronous: the actor validates the receipt and
     // fail-stops on its own thread.

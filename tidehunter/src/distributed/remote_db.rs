@@ -3998,16 +3998,10 @@ impl ClientWorker {
         let sequence = batch.version().sequence;
         let (owner_sequence, _) = self.queue.reserve(|| sequence);
         if self.queue.ready(owner_sequence, sequence, batch, false) {
-            let sender = self
-                .sender
+            self.sender
                 .as_ref()
-                .ok_or_else(|| LocalDbError::new("TCP worker stopped"))?;
-            match sender.try_send(Command::QueueReady) {
-                Ok(()) | Err(mpsc::TrySendError::Full(_)) => {}
-                Err(mpsc::TrySendError::Disconnected(_)) => {
-                    return Err(LocalDbError::new("TCP worker lost queue wake"));
-                }
-            }
+                .ok_or_else(|| LocalDbError::new("TCP worker stopped"))?
+                .unpark_worker();
             signal_worker_wake(&self.worker_wake)?;
         }
         Ok(())

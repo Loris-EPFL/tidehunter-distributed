@@ -755,11 +755,11 @@ impl ClientWorker {
                                 worker_queue.unpark();
                                 continue;
                             }
-                            match receiver.recv_timeout(Duration::from_millis(1)) {
+                            match receiver.park_recv(Some(Duration::from_millis(1))) {
                                 Ok(ordered) if matches!(ordered.command, Command::QueueReady) => {}
                                 Ok(ordered) => controls.push_back(ordered),
-                                Err(mpsc::RecvTimeoutError::Timeout) => {}
-                                Err(mpsc::RecvTimeoutError::Disconnected) => disconnected = true,
+                                Err(mpsc::TryRecvError::Empty) => {}
+                                Err(mpsc::TryRecvError::Disconnected) => disconnected = true,
                             }
                             worker_queue.unpark();
                             continue;
@@ -800,11 +800,12 @@ impl ClientWorker {
                             if controls.len() == queue_capacity {
                                 receiver.park_full();
                             } else {
-                                match receiver.recv() {
+                                match receiver.park_recv(None) {
                                     Ok(ordered)
                                         if matches!(ordered.command, Command::QueueReady) => {}
                                     Ok(ordered) => controls.push_back(ordered),
-                                    Err(_) => disconnected = true,
+                                    Err(mpsc::TryRecvError::Empty) => {}
+                                    Err(mpsc::TryRecvError::Disconnected) => disconnected = true,
                                 }
                             }
                             worker_queue.unpark();
@@ -817,10 +818,11 @@ impl ClientWorker {
                         if controls.len() == queue_capacity {
                             receiver.park_full();
                         } else {
-                            match receiver.recv() {
+                            match receiver.park_recv(None) {
                                 Ok(ordered) if matches!(ordered.command, Command::QueueReady) => {}
                                 Ok(ordered) => controls.push_back(ordered),
-                                Err(_) => disconnected = true,
+                                Err(mpsc::TryRecvError::Empty) => {}
+                                Err(mpsc::TryRecvError::Disconnected) => disconnected = true,
                             }
                         }
                         worker_queue.unpark();
