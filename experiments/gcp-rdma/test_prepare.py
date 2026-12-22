@@ -99,14 +99,19 @@ class CheckoutAdmissionTest(unittest.TestCase):
                  patch.object(prepare, 'remove_build_container'):
                 prepare.container_build(root / 'engine', root / 'output', 'builder',
                                         600, 9000, False)
+                self.assertNotIn('--device-write-bps', bounded.call_args.args[0])
+                prepare.container_build(root / 'engine', root / 'output', 'builder',
+                                        600, 9000, False, desktop_limits=True)
             argv = bounded.call_args.args[0]
             for flag, value in (
                     ('--memory', '16g'),
                     ('--memory-swap', '16g'),
                     ('--cpuset-cpus', '0-4,6-12,16-20,22-28'),
                     ('--cpu-shares', '2'),
-                    ('--device-read-bps', '/dev/nvme0n1:100mb'),
-                    ('--device-write-bps', '/dev/nvme0n1:100mb')):
+                    ('--device-read-bps', '/dev/nvme0n1:20mb'),
+                    ('--device-write-bps', '/dev/nvme0n1:20mb'),
+                    ('--device-read-iops', '/dev/nvme0n1:300'),
+                    ('--device-write-iops', '/dev/nvme0n1:300')):
                 self.assertIn(flag, argv)
                 self.assertEqual(argv[argv.index(flag) + 1], value)
 

@@ -170,23 +170,6 @@ class DeploymentContract(unittest.TestCase):
                         coordinator_cache=0, shard_cache=0, write_profile_limit=limit)
                 self.assertFalse(root.exists())
 
-    def test_cache_only_reads_do_not_require_invented_rpc_samples(self):
-        databases = {'db': dict(tls={'transport': 'tcp'}, endpoints=[{}])}
-        stats = dict(read_rpcs=0, read_profile_selected=0, read_profile_completed=0,
-                     read_profile_errors=0,
-                     write_profile_expected_connections=1, write_profile_captured_connections=0,
-                     write_profile_sampled_requests=0, write_profile_available=0)
-        run.validate_profiles({'db': stats}, databases, 4096, 0)
-        with self.assertRaisesRegex(ValueError, 'zero read-RPC population'):
-            run.validate_profiles({'db': stats | {'read_profile_selected': 1}}, databases, 4096, 0)
-        databases['db']['tls']['transport'] = 'fabric-tcp'
-        rpc_stats = stats | dict(read_rpcs=1, read_profile_selected=1,
-                                 read_profile_completed=1)
-        run.validate_profiles({'db': rpc_stats}, databases, 4096, 0)
-        with self.assertRaisesRegex(ValueError, 'bounded read profile'):
-            run.validate_profiles({'db': rpc_stats | {'read_profile_completed': 0}},
-                                  databases, 4096, 0)
-
     def test_write_profiles_reject_partial_errors_and_clean_population_contamination(self):
         databases = {'db': dict(tls={'transport': 'tcp'}, endpoints=[{}] * 5)}
         stats = dict(write_profile_expected_connections=5, write_profile_captured_connections=5,
@@ -194,15 +177,15 @@ class DeploymentContract(unittest.TestCase):
                      write_profile_storage_append_calls=640, write_profile_storage_persist_calls=640,
                      write_profile_storage_file_persist_calls=640,
                      write_profile_storage_append_errors=0, write_profile_storage_persist_errors=0)
-        run.validate_profiles({'db': stats}, databases, 0, 128)
+        run.validate_profiles({'db': stats}, databases, 128)
         for change in (dict(write_profile_captured_connections=4, write_profile_available=0),
                        dict(write_profile_sampled_requests=641),
                        dict(write_profile_storage_append_errors=1),
                        dict(write_profile_storage_file_persist_calls=0)):
             with self.subTest(change=change), self.assertRaisesRegex(ValueError, 'write profile'):
-                run.validate_profiles({'db': stats | change}, databases, 0, 128)
+                run.validate_profiles({'db': stats | change}, databases, 128)
         with self.assertRaisesRegex(ValueError, 'clean population'):
-            run.validate_profiles({'db': stats}, databases, 0, 0)
+            run.validate_profiles({'db': stats}, databases, 0)
 
     def test_database_timings_survive_without_checkpoint_labels(self):
         total = 'rocksdb_write_batch_commit_latency_seconds_sum{db_name="epoch"}'
