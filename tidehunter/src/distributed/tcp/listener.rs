@@ -137,12 +137,9 @@ pub(super) fn serve_listener(
                 }
             }
             Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
-                if let Err(error) = wait_for_connection(
-                    &listener,
-                    &shutdown,
-                    &worker_exit,
-                    &worker_exited,
-                ) {
+                if let Err(error) =
+                    wait_for_connection(&listener, &shutdown, &worker_exit, &worker_exited)
+                {
                     accept_error = Some(error);
                     break;
                 }
