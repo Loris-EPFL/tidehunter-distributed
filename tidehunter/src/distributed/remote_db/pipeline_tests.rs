@@ -15,8 +15,8 @@ use crate::distributed::codec::BatchLimits;
 use crate::distributed::group::GroupLimits;
 use crate::distributed::nvmeof::NvmeofTransport;
 use crate::distributed::tcp::{
-    LiveClientConfig, LiveTargetPool, NodeConfig, OwnerHost, OwnerHostConfig, ServeShutdown,
-    StorageNode, TcpError, TcpLimits,
+    CompletionHold, HeldWrite, LiveClientConfig, LiveTargetPool, NodeConfig, OwnerHost,
+    OwnerHostConfig, ServeShutdown, StorageNode, TcpError, TcpLimits,
 };
 use crate::distributed::test_bounds::PROGRESS_CAP;
 use crate::index::index_format::IndexIterCaches;
@@ -636,8 +636,7 @@ pub(super) fn read_at_cut(
 }
 
 /// Wait until the owner worker has processed every expected receipt under
-/// writer→publisher: published, or durable and parked behind an unresolved
-/// predecessor. Workers publish on their own thread; there is no authority
+/// writer→publisher: published, handed to its caller, or held behind a range. Workers publish on their own thread; there is no authority
 /// completion route left to consume.
 fn settle_publication(db: &RemoteDatabase, expected: &[u64]) {
     // Progress wait on the owner receipts, not a timing measurement (TST-9).
@@ -728,7 +727,7 @@ fn settle(db: &RemoteDatabase) {
 
 /// Waits until the publication tail of `batches` batches is complete, counted
 /// from the open of `core`. The publisher wakes the caller and releases the
-/// batch's charge before it removes the dependency keys, records the retry
+/// batch's charge before it records the retry
 /// receipt, retires the operation id and warms the read cache, so `drain`,
 /// `wait_settled` and `wait_unpublished` do not cover those steps. The warm is
 /// the last step and counts itself.
@@ -759,6 +758,14 @@ fn wait_unpublished(db: &RemoteDatabase, batches: usize) {
                 == batches),
         "publication finalization did not complete"
     );
+}
+
+/// `OwnerQueue::snapshot` is stable only while the worker cannot drain the
+/// queue, so this holds the owner's client lock.
+fn queue_snapshot(db: &RemoteDatabase, owner: usize) -> (u64, u64, Vec<(u64, u64, usize)>) {
+    let worker = &db.core.clients[owner];
+    let _client = worker.client.lock();
+    worker.queue.snapshot()
 }
 
 fn worker_groups(db: &RemoteDatabase, owner: usize) -> usize {
@@ -962,85 +969,6 @@ fn full_groups_dispatch_before_drain_on_five_nodes_and_recover_exact_state() {
 }
 
 #[test]
-fn nonempty_dependency_tables_shrink_while_a_prefix_holds_window_credit() {
-    use crate::key_shape::KeyShapeBuilder;
-
-    let mut builder = KeyShapeBuilder::new();
-    builder.add_key_space("first", 4, 1, KeyType::uniform(1));
-    builder.add_key_space("second", 4, 1, KeyType::uniform(1));
-    let mut fixture = Fixture::new_with_shape(128, builder.build());
-    fixture.config.max_pending_batches = 33;
-    fixture.config.fixed_window = true;
-    let mut db = fixture.open();
-    let mutation = |space: u8, key: u32| Mutation::Put {
-        keyspace: KeySpace(space),
-        key: key.to_be_bytes().to_vec().into(),
-        value: vec![space + 1; 32].into(),
-    };
-
-    let first_client = Arc::clone(&db.core.clients[0].client);
-    let first_guard = first_client.lock();
-    let suffix_client = Arc::clone(&db.core.clients[1].client);
-    let suffix_guard = suffix_client.lock();
-    let sentinel = db
-        .submit(
-            fixture.operation(0, 100),
-            vec![mutation(0, 0), mutation(1, 0)],
-        )
-        .unwrap();
-    for key in 1..=32u32 {
-        db.submit(
-            fixture.operation(1, 100 + u64::from(key)),
-            vec![mutation(0, key), mutation(1, key)],
-        )
-        .unwrap();
-    }
-    // One sharded registry covers both keyspaces: 33 batches × 2 keys.
-    assert_eq!(db.core.pending_dependencies(), 66);
-    assert!(db.core.dependency_capacity() > 4 * 2);
-    assert_eq!(db.core.retained_slots(), 33);
-    assert_eq!(worker_groups(&db, 1), 0);
-    assert_eq!(worker_bytes(&db, 1), 0);
-    let (head, next, entries) = db.core.clients[1].queue.snapshot();
-    assert_eq!((head, next), (1, 33));
-    assert_eq!(
-        entries,
-        (1..=32).map(|seq| (seq, seq, 2)).collect::<Vec<_>>()
-    );
-    drop(suffix_guard);
-    let sequences: Vec<_> = (1..=32).collect();
-    assert_eq!(
-        complete_owner(&db, 1, &sequences),
-        sequences.chunks(2).map(<[u64]>::to_vec).collect::<Vec<_>>()
-    );
-    // Key cleanup follows publication; the sentinel keeps one partition charge.
-    wait_unpublished(&db, 1);
-    wait_publication_tails(&db.core, 32);
-    assert!(!db.core.is_published(sentinel));
-    assert_eq!(db.core.published_next(), 0);
-    assert_eq!(db.core.retained_slots(), 33);
-    assert_eq!(db.core.unresolved_slots(), 1);
-    assert_eq!(db.core.pending_dependencies(), 2);
-    assert!(db.core.dependency_capacity() <= 4 * db.core.pending_dependencies());
-    assert!(
-        db.submit(fixture.operation(2, 200), vec![mutation(0, 100)])
-            .is_err()
-    );
-    assert!(db.core.ensure_healthy().is_ok());
-    assert_eq!(db.core.next_sequence(), 33);
-    drop(first_guard);
-    db.drain().unwrap();
-    settle(&db);
-    wait_publication_tails(&db.core, 33);
-    assert_eq!(db.core.pending_dependencies(), 0);
-    db.submit(fixture.operation(2, 200), vec![mutation(0, 100)])
-        .unwrap();
-    db.drain().unwrap();
-    assert_eq!(value(&mut db, 100), Some(vec![1; 32]));
-    db.shutdown().unwrap();
-}
-
-#[test]
 fn sparse_publication_retains_bounded_window_until_earlier_prefix_publishes() {
     let mut fixture = Fixture::new();
     fixture.config.max_pending_batches = 4;
@@ -1106,7 +1034,6 @@ fn sparse_publication_retains_bounded_window_until_earlier_prefix_publishes() {
     assert_eq!(db.core.retained_slots(), 0);
     assert_eq!(db.core.unresolved_slots(), 0);
     wait_publication_tails(&db.core, 4);
-    assert_eq!(db.core.pending_dependencies(), 0);
     assert_eq!(value(&mut db, 2), Some(vec![3; 32]));
     db.submit(fixture.operation(2, 4), vec![put(4, 5)]).unwrap();
     db.drain().unwrap();
@@ -1114,17 +1041,16 @@ fn sparse_publication_retains_bounded_window_until_earlier_prefix_publishes() {
     db.shutdown().unwrap();
 }
 
+/// Batches that share keys publish as soon as they are durable, while an earlier
+/// one of those keys is still held on its owner; after the release every key
+/// keeps its newest write.
 #[test]
-fn conflicting_and_transitive_batches_wait_for_their_whole_predecessors() {
-    for (transitive, harvest_before_last) in
-        [(false, false), (false, true), (true, false), (true, true)]
-    {
+fn conflicting_and_transitive_batches_publish_at_once_and_keep_the_newest() {
+    for transitive in [false, true] {
         let fixture = Fixture::new();
         let mut db = fixture.open();
         let connection = Arc::clone(&db.core.clients[0].client);
         let held = connection.lock();
-        let last_connection = Arc::clone(&db.core.clients[2].client);
-        let last_guard = last_connection.lock();
         let first = db
             .submit(fixture.operation(0, 10), vec![put(0, 1)])
             .unwrap();
@@ -1141,61 +1067,33 @@ fn conflicting_and_transitive_batches_wait_for_their_whole_predecessors() {
         let third = db
             .submit(fixture.operation(2, 12), vec![put(last_key, 4)])
             .unwrap();
-        // Fill both groups so their real durable replies are available without
-        // dispatching or waiting on the blocked first owner.
-        db.submit(fixture.operation(1, 13), vec![put(10, 10)])
-            .unwrap();
-        if harvest_before_last {
-            // Force owner 1's real receipts to be processed before the next
-            // submit; its worker has consumed both READY queue entries.
-            settle_publication(&db, &[second.sequence, second.sequence + 2]);
-            assert!(db.core.clients[1].queue.snapshot().2.is_empty());
+        for sequence in [second.sequence, third.sequence] {
+            settle_publication_sequence(&db, db.epoch(), sequence);
         }
-        db.submit(fixture.operation(2, 14), vec![put(11, 11)])
-            .unwrap();
-        drop(last_guard);
-        // Wait for all four receipts without flushing the blocked first owner.
-        settle_publication(&db, &[1, 2, 3, 4]);
-        let before = (
-            db.core.is_published(first),
-            db.core.is_published(second),
-            db.core.is_published(third),
-            db.get(KeySpace(0), &0u32.to_be_bytes()),
-            db.get(KeySpace(0), &1u32.to_be_bytes()),
-            db.get(KeySpace(0), &10u32.to_be_bytes()),
-            db.get(KeySpace(0), &11u32.to_be_bytes()),
-        );
+        let newest = |db: &mut RemoteDatabase| {
+            if transitive {
+                assert_eq!(value(db, 0), Some(vec![2; 32]), "second");
+                assert_eq!(value(db, 1), Some(vec![4; 32]), "third");
+            } else {
+                assert_eq!(value(db, 0), Some(vec![4; 32]), "third");
+            }
+        };
+        assert!(!db.core.is_published(first), "the first batch is held");
+        newest(&mut db);
         drop(held);
-        assert!(!before.0 && !before.1 && !before.2);
-        assert!(before.3.unwrap().is_none());
-        assert!(before.4.unwrap().is_none());
-        // Native visibility: the two independent batches are inserted, so a
-        // live read sees them while the blocked prefix stays below them.
-        let epoch = db.epoch();
-        for sequence in [3u64, 4] {
-            settle_publication_sequence(&db, epoch, sequence);
-        }
-        assert_eq!(value(&mut db, 10), Some(vec![10; 32]));
-        assert_eq!(value(&mut db, 11), Some(vec![11; 32]));
         db.drain().unwrap();
-        assert_eq!(value(&mut db, 10), Some(vec![10; 32]));
-        assert_eq!(value(&mut db, 11), Some(vec![11; 32]));
-        assert_eq!(
-            value(&mut db, 0),
-            Some(vec![if transitive { 2 } else { 4 }; 32])
-        );
-        if transitive {
-            assert_eq!(value(&mut db, 1), Some(vec![4; 32]));
-        }
         settle(&db);
+        newest(&mut db);
         assert_eq!(db.core.retained_slots(), 0);
         assert_eq!(db.core.unresolved_slots(), 0);
         db.shutdown().unwrap();
     }
 }
 
+/// Two full keys with one reduction are one index key: the newer write applies
+/// while the older is held and stays after it, as single-node.
 #[test]
-fn distinct_keys_with_same_native_reduction_cannot_publish_out_of_order() {
+fn distinct_keys_with_same_native_reduction_keep_the_newer_write() {
     use crate::key_shape::{KeyIndexing, KeySpaceConfig};
     let shape = KeyShape::new_single_config_indexing(
         KeyIndexing::Reduction(8, 0..4),
@@ -1207,8 +1105,6 @@ fn distinct_keys_with_same_native_reduction_cannot_publish_out_of_order() {
     let mut db = fixture.open();
     let connection = Arc::clone(&db.core.clients[0].client);
     let held = connection.lock();
-    let later_connection = Arc::clone(&db.core.clients[1].client);
-    let later_guard = later_connection.lock();
     let mutation = |key: [u8; 8], value: u8| Mutation::Put {
         keyspace: KeySpace(0),
         key: key.to_vec().into(),
@@ -1216,41 +1112,24 @@ fn distinct_keys_with_same_native_reduction_cannot_publish_out_of_order() {
     };
     let first_key = [0, 0, 0, 1, 0, 0, 0, 1];
     let second_key = [0, 0, 0, 1, 0, 0, 0, 2];
-    let other_key = [0, 0, 0, 2, 0, 0, 0, 0];
     db.submit(fixture.operation(0, 20), vec![mutation(first_key, 1)])
         .unwrap();
     let second = db
         .submit(fixture.operation(1, 21), vec![mutation(second_key, 2)])
         .unwrap();
-    db.submit(fixture.operation(1, 22), vec![mutation(other_key, 3)])
-        .unwrap();
-    drop(later_guard);
+    settle_publication_sequence(&db, db.epoch(), second.sequence);
+    let read = |db: &mut RemoteDatabase, key: [u8; 8]| db.get(KeySpace(0), &key).unwrap();
     assert_eq!(
-        complete_owner(&db, 1, &[second.sequence, second.sequence + 1]),
-        vec![vec![second.sequence, second.sequence + 1]]
+        read(&mut db, second_key).unwrap().as_ref(),
+        &[2; 32],
+        "the newer write is readable while the older is held"
     );
-    let second_published = db.core.is_published(second);
-    let independent = {
-        settle_publication_sequence(&db, db.epoch(), second.sequence + 1);
-        db.get(KeySpace(0), &other_key)
-    };
     drop(held);
-    assert!(!second_published);
-    // Native visibility: the independent batch is inserted, so a live read
-    // sees it while the same-reduction dependent stays deferred.
-    assert_eq!(
-        independent.unwrap().unwrap().as_ref(),
-        &[3; 32],
-        "native: the independent batch is readable beyond the blocked prefix"
-    );
     db.drain().unwrap();
-    assert_eq!(
-        db.get(KeySpace(0), &other_key).unwrap().unwrap().as_ref(),
-        &[3; 32]
-    );
-    assert_eq!(
-        db.get(KeySpace(0), &second_key).unwrap().unwrap().as_ref(),
-        &[2; 32]
+    assert_eq!(read(&mut db, second_key).unwrap().as_ref(), &[2; 32]);
+    assert!(
+        read(&mut db, first_key).is_none(),
+        "the older write of the reduction never wins"
     );
     db.shutdown().unwrap();
 }
@@ -1407,13 +1286,13 @@ fn drain_refills_a_ready_node_while_the_first_logical_group_is_stalled() {
     });
     // The signal comes from drain's unresolved-work completion wait, not
     // thread startup. Owner 0 remains locked throughout this observation.
-    entering.recv_timeout(Duration::from_secs(5)).unwrap();
+    entering.recv_timeout(PROGRESS_CAP).unwrap();
     assert!(
         matches!(completion.try_recv(), Err(mpsc::TryRecvError::Empty)),
         "drain must not acknowledge beyond the unresolved prefix"
     );
     drop(first_guard);
-    let (mut db, result) = completion.recv_timeout(Duration::from_secs(10)).unwrap();
+    let (mut db, result) = completion.recv_timeout(PROGRESS_CAP).unwrap();
     drainer.join().unwrap();
     result.unwrap();
     assert_eq!(db.core.published_next(), 6);
@@ -1478,7 +1357,7 @@ fn lone_worker_append_keeps_durability_and_unknown_response_recovery_rules() {
     assert_eq!(db.core.published_next(), 1);
     // UNKNOWN retains publication/admission charges; the worker has consumed
     // owner generation 1 into its failed frame.
-    assert_eq!(db.core.clients[1].queue.snapshot(), (2, 2, vec![]));
+    assert_eq!(queue_snapshot(&db, 1), (2, 2, vec![]));
     let charges = db.core.admission.charges();
     assert!(charges.slots > 0);
     let hits = db.read_cache_stats().hits;
@@ -1719,7 +1598,7 @@ fn paused_caller_does_not_stall_owner_progress_or_admit_invalid_chunk() {
     let mut observer = Client::connect(
         &endpoint.address,
         &tls,
-        Duration::from_secs(5),
+        PROGRESS_CAP,
         fixture.config.partition_config(1, endpoint.partition),
         &fixture.shape,
     )
@@ -1730,9 +1609,9 @@ fn paused_caller_does_not_stall_owner_progress_or_admit_invalid_chunk() {
         let invalid = db.submit_many(&next);
         assert!(finished.send((db, retried, invalid)).is_ok());
     });
-    let entered_in_time = entering.recv_timeout(Duration::from_secs(10)).is_ok();
+    let entered_in_time = entering.recv_timeout(PROGRESS_CAP).is_ok();
     drop(guard);
-    let deadline = Instant::now() + Duration::from_secs(10);
+    let deadline = Instant::now() + PROGRESS_CAP;
     let refilled = loop {
         if observer.stats().unwrap().appended_groups == 3 {
             break true;
@@ -1744,7 +1623,7 @@ fn paused_caller_does_not_stall_owner_progress_or_admit_invalid_chunk() {
     };
     // Always release the explicit gate before checking assertions.
     resume.send(()).unwrap();
-    let (mut db, retried, result) = completion.recv_timeout(Duration::from_secs(10)).unwrap();
+    let (mut db, retried, result) = completion.recv_timeout(PROGRESS_CAP).unwrap();
     preparer.join().unwrap();
     // Six READY batches wait in the owner ring; the worker forms three pairs.
     assert_eq!(
@@ -1793,7 +1672,7 @@ fn paused_caller_does_not_stall_owner_progress_or_admit_invalid_chunk() {
 
 /// Room for several frames in one leased extent: frames in flight together
 /// must share an extent, and the default 4 KiB fragment holds a single frame.
-/// Block layout, so one held completion id names one frame.
+/// Block layout, so one frame is one write.
 fn frame_room(config: &mut RemoteDatabaseConfig) {
     config.frame_packing = Some(crate::distributed::remote_db::FramePacking::Off);
     config.storage.fragment_bytes = 64 * 1024;
@@ -1803,16 +1682,16 @@ fn frame_room(config: &mut RemoteDatabaseConfig) {
 /// Hold owner `owner`'s first leased frame completion, so its prefix (and,
 /// in frame order, every later receipt) stays unacknowledged; returns the
 /// write CQEs reaped before any test frame.
-fn hold_first_frame(db: &RemoteDatabase, owner: usize) -> u64 {
+fn hold_first_frame(db: &RemoteDatabase, owner: usize) -> (CompletionHold, u64) {
     let mut client = db.core.clients[owner].client.lock();
-    client.leased_test_hold_completions(&[1]);
-    client.leased_test_reaped_writes()
+    let hold = client.leased_test_hold(HeldWrite::Frame(0));
+    (hold, client.leased_test_reaped_writes())
 }
 
 /// Wait until `frames` more write CQEs were reaped on `owner`: those frames
 /// are in its WAL file, held completions included.
 fn wait_frames_written(db: &RemoteDatabase, owner: usize, before: u64, frames: u64) -> bool {
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + PROGRESS_CAP;
     loop {
         if db.core.clients[owner]
             .client
@@ -1842,7 +1721,7 @@ fn same_shard_window_appends_successor_before_prefix_is_durable() {
     let fixture = Fixture::new_with_config(128, shape, 2, frame_room);
     let mut db = fixture.open();
     // The first frame's completion is held: its prefix is not durable.
-    let reaped = hold_first_frame(&db, 0);
+    let (_hold, reaped) = hold_first_frame(&db, 0);
     let operations: Vec<_> = (0..4u64).map(|seed| fixture.operation(0, seed)).collect();
     let connection = Arc::clone(&db.core.clients[0].client);
     let first_guard = connection.lock();
@@ -1868,13 +1747,15 @@ fn same_shard_window_appends_successor_before_prefix_is_durable() {
     for sequence in [2u64, 3] {
         settle_publication_sequence(&db, epoch, sequence);
     }
+    // Takes the client lock, so the worker turn that published those batches
+    // has ended and dropped their group charge.
+    wait_for_flights(&db, 0, 2);
     assert_eq!(
         worker_groups(&db, 0),
         1,
         "the later group released; only the held front group remains charged"
     );
-    wait_for_flights(&db, 0, 2);
-    assert_eq!(db.core.clients[0].queue.snapshot(), (5, 5, vec![]));
+    assert_eq!(queue_snapshot(&db, 0), (5, 5, vec![]));
     assert_worker_bytes(&db, 0, 1, &[0, 1]);
     assert_eq!(db.core.published_next(), 0);
     assert!(
@@ -1922,7 +1803,7 @@ fn held_owner_frame_does_not_block_later_or_cross_owner_confirmation() {
     let shape = KeyShape::new_single(4, 1, KeyType::uniform(1));
     let fixture = Fixture::new_with_config(128, shape, 2, frame_room);
     let mut db = fixture.open();
-    let reaped = hold_first_frame(&db, 0);
+    let (_hold, reaped) = hold_first_frame(&db, 0);
     let held = db
         .submit(fixture.operation(0, 1), vec![put(10, 1)])
         .unwrap();
@@ -1933,7 +1814,7 @@ fn held_owner_frame_does_not_block_later_or_cross_owner_confirmation() {
     let other_owner = db
         .submit(fixture.operation(1, 3), vec![put(20, 3)])
         .unwrap();
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + PROGRESS_CAP;
     while value(&mut db, 11).is_none() || value(&mut db, 20).is_none() {
         assert!(
             Instant::now() < deadline,
@@ -1956,7 +1837,7 @@ fn tail_flush_dispatches_third_group_before_prior_durability() {
     let shape = KeyShape::new_single(4, 1, KeyType::uniform(1));
     let fixture = Fixture::new_with_config(128, shape, 1, frame_room);
     let mut db = fixture.open();
-    let reaped = hold_first_frame(&db, 0);
+    let (_hold, reaped) = hold_first_frame(&db, 0);
     let operations: Vec<_> = (0..3u64)
         .map(|seed| fixture.operation(0, 800 + seed))
         .collect();
@@ -1969,9 +1850,11 @@ fn tail_flush_dispatches_third_group_before_prior_durability() {
     for sequence in [1u64, 2] {
         settle_publication_sequence(&db, epoch, sequence);
     }
+    // Takes the client lock, so the worker turn that published those batches
+    // has ended and dropped their group charge.
+    wait_for_flights(&db, 0, 3);
     let active_groups = worker_groups(&db, 0);
     let formed_groups = db.core.clients[0].accounting.formed_groups.lock().len();
-    wait_for_flights(&db, 0, 3);
     assert_worker_bytes(&db, 0, 1, &[0]);
     let held_unconfirmed = db.core.durable_receipt(0).is_none();
     let later_confirmed =
@@ -2017,7 +1900,7 @@ fn tail_flush_respects_bounded_leased_frame_window() {
     fixture.config.owner_append_occupancy = WINDOW;
     fixture.config.live_nvme.leased_write_window = Some(WINDOW);
     let db = fixture.open();
-    let reaped = hold_first_frame(&db, 0);
+    let (_hold, reaped) = hold_first_frame(&db, 0);
     let count = WINDOW + 4;
     db.submit(fixture.operation(0, 900), vec![put(900, 0)])
         .unwrap();
@@ -2035,7 +1918,7 @@ fn tail_flush_respects_bounded_leased_frame_window() {
         .lock()
         .leased_test_write_submissions()
         .len();
-    let (_, next, _) = db.core.clients[0].queue.snapshot();
+    let (_, next, _) = queue_snapshot(&db, 0);
     assert_eq!(submitted, WINDOW, "only the leased frame window submits");
     assert_eq!(next, count as u64 + 1);
     let epoch = db.epoch();
@@ -2232,12 +2115,12 @@ fn busy_owner_coalesces_staged_whole_batches_and_other_owner_progresses() {
     assert_eq!(value(&mut db, 300), None);
     // Pause owner 0's worker before its first publication pass, then observe
     // pinned cuts while its groups publish: a batch is visible whole or not
-    // at all, and the key-300 chain makes visibility a prefix of 0..11.
+    // at all.
     let (entered, entering) = mpsc::sync_channel(1);
     let (resume, resuming) = mpsc::sync_channel(1);
     db.core.test_hooks.lock().before_publish = Some((entered, resuming));
     drop(held);
-    entering.recv_timeout(Duration::from_secs(10)).unwrap();
+    entering.recv_timeout(PROGRESS_CAP).unwrap();
     let visible_prefix = |db: &RemoteDatabase| {
         let (cut, pin) = db.core.table.pin_checkpoint();
         let visible: Vec<bool> = (0..11u32)
@@ -2257,7 +2140,7 @@ fn busy_owner_coalesces_staged_whole_batches_and_other_owner_progresses() {
         drop(pin);
         assert!(
             visible.windows(2).all(|pair| pair[0] || !pair[1]),
-            "same-key successors stay invisible until predecessors publish"
+            "a pinned cut is a prefix of the version order"
         );
         visible.iter().filter(|visible| **visible).count()
     };
@@ -2277,7 +2160,8 @@ fn busy_owner_coalesces_staged_whole_batches_and_other_owner_progresses() {
     // coverage; in single-writer mode the actor has already crossed them.
     db.core.wait_settled().unwrap();
     assert_eq!(visible_prefix(&db), 11);
-    assert_eq!(db.core.clients[0].queue.snapshot(), (12, 12, vec![]));
+    assert_eq!(value(&mut db, 300), Some(vec![10; 32]), "the newest write");
+    assert_eq!(queue_snapshot(&db, 0), (12, 12, vec![]));
     assert_eq!(
         db.core.clients[0].accounting.formed.load(Ordering::Relaxed),
         3

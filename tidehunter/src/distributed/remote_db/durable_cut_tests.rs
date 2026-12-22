@@ -5,6 +5,7 @@
 use super::durable_cut::RECORD;
 use super::pipeline_tests::Fixture;
 use super::*;
+use crate::distributed::tcp::HeldWrite;
 use crate::distributed::test_bounds::PROGRESS_CAP;
 use crate::key_shape::KeyType;
 
@@ -88,7 +89,7 @@ fn an_unsynced_drop_cells_clear_never_reaches_the_stored_region() {
         .write_batch(fixture.operation(0, 1), vec![put(10, 1)])
         .unwrap();
     db.core
-        .await_copies_durable(baseline)
+        .await_copies_durable(baseline, &std::sync::atomic::AtomicBool::new(false))
         .expect("sync the baseline batch");
     let log = fixture.nodes[0].log_for_test(epoch);
     let durable_end = log.durable_progress().synced_end;
@@ -160,7 +161,7 @@ fn a_slow_owner_defers_the_drop_snapshot_without_failing_the_database() {
         .write_batch(fixture.operation(0, 1), vec![put(10, 1)])
         .unwrap();
     db.core
-        .await_copies_durable(baseline)
+        .await_copies_durable(baseline, &std::sync::atomic::AtomicBool::new(false))
         .expect("sync the baseline batch");
     db.core.flush_index().expect("store the initial region");
     let ks = fixture.shape.iter_ks().next().expect("one keyspace");
@@ -1082,7 +1083,7 @@ fn reopened_byte_counter_restores_the_quiet_counter_across_four_reopens() {
             )
             .unwrap();
         db.core
-            .await_copies_durable(first)
+            .await_copies_durable(first, &std::sync::atomic::AtomicBool::new(false))
             .expect("sync the first batch");
         db.core.flush_index().expect("store the region pair");
         db.write_batch(
@@ -1437,7 +1438,6 @@ fn flush_waiting_when_the_cut_stops_returns_the_stopped_error() {
             config.durable_cut = quiet();
             config.storage.fragment_bytes = 64 * 1024;
             config.storage.wal_file_bytes = 1024 * 1024;
-            config.timeout = Duration::from_secs(20);
         },
         |_| {},
     );
@@ -1704,7 +1704,7 @@ fn stored_snapshot_never_names_owner_bytes_unsynced_at_flush() {
 }
 
 fn wait_frames_written(db: &RemoteDatabase, owner: usize, before: u64, frames: u64) -> bool {
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    let deadline = std::time::Instant::now() + PROGRESS_CAP;
     loop {
         if db.core.clients[owner]
             .client
@@ -1729,10 +1729,10 @@ fn confirmed_frame_above_a_missing_held_frame_is_not_recovered() {
     fixture.config.frame_packing = Some(FramePacking::Off);
     let mut db = fixture.open();
     let epoch = db.epoch();
-    let reaped = {
+    let (_hold, reaped) = {
         let mut client = db.core.clients[0].client.lock();
-        client.leased_test_hold_completions(&[1]);
-        client.leased_test_reaped_writes()
+        let hold = client.leased_test_hold(HeldWrite::Frame(0));
+        (hold, client.leased_test_reaped_writes())
     };
     db.submit(fixture.operation(0, 1), vec![put(10, 1)])
         .unwrap();
@@ -1755,7 +1755,7 @@ fn confirmed_frame_above_a_missing_held_frame_is_not_recovered() {
         .unwrap();
     db.submit(fixture.operation(1, 3), vec![put(20, 3)])
         .unwrap();
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    let deadline = std::time::Instant::now() + PROGRESS_CAP;
     while value(&mut db, 11) != Some(2) || value(&mut db, 20) != Some(3) {
         assert!(
             std::time::Instant::now() < deadline,

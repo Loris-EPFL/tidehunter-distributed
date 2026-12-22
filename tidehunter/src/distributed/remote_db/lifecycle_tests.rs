@@ -9,6 +9,7 @@
 
 use super::pipeline_tests::Fixture;
 use super::*;
+use crate::distributed::test_bounds::PROGRESS_CAP;
 
 fn put(value: u8) -> Mutation {
     Mutation::Put {
@@ -191,12 +192,11 @@ fn skewed_submit_window_spills_one_partition_without_lifetime_rejection() {
 fn publication_failure_fences_and_recovers_dispatched_successor_group() {
     let fixture = Fixture::new();
     let db = fixture.open();
-    // Every batch writes key 1, so each generation depends on the previous
-    // one. The predecessor on owner 1 stays held, so the owner-0 groups become
-    // durable and park before the failing publication can run. Publication
-    // runs on the owner-0 worker after its receipt: without this order, that
-    // worker can harvest the first group's reply and fail-stop before it has
-    // sent the successor group at all.
+    // The predecessor on owner 1 stays held and the first owner-0 generation
+    // is held back, so both owner-0 groups become durable before the failing
+    // publication runs. Publication runs on the owner-0 worker after its
+    // receipt: without the hold, that worker can harvest the first group's
+    // reply and fail-stop before it has sent the successor group at all.
     let predecessor_connection = std::sync::Arc::clone(&db.core.clients[1].client);
     let held_predecessor = predecessor_connection.lock();
     let mut identities = Vec::new();
@@ -213,9 +213,10 @@ fn publication_failure_fences_and_recovers_dispatched_successor_group() {
     // A native publication callback error for the first owner-0 generation:
     // its already dispatched, durable successor group outlives it. Recovery
     // must reconcile that storage outcome rather than discard it.
-    db.core.test_hooks.lock().fail_publication = Some(identities[1].2.sequence);
+    let failing = identities[1].2.sequence;
+    db.core.test_hooks.lock().hold_publication = Some(failing);
     drop(held);
-    // Liveness guard only: both owner-0 groups are durable and parked.
+    // Liveness guard only: both owner-0 groups are durable.
     let deadline = Instant::now() + Duration::from_secs(30);
     for (_, _, version) in &identities[1..] {
         while !db.core.publication_settled(version.sequence) {
@@ -225,6 +226,19 @@ fn publication_failure_fences_and_recovers_dispatched_successor_group() {
         }
     }
     drop(held_predecessor);
+    // Sequence 0 must be in its owner's log before the fail-stop: recovery
+    // keeps only a prefix of the version order.
+    while db.core.published_next() == 0 {
+        db.core.ensure_healthy().unwrap();
+        assert!(Instant::now() < deadline, "the predecessor did not publish");
+        thread::yield_now();
+    }
+    {
+        let mut hooks = db.core.test_hooks.lock();
+        hooks.fail_publication = Some(failing);
+        hooks.hold_publication = None;
+    }
+    assert!(db.core.publisher.redispatch(&db.core, failing).is_err());
     assert!(db.drain().is_err());
     assert!(db.core.ensure_healthy().is_err());
     assert!(db.ensure_healthy().is_err());
@@ -254,6 +268,60 @@ fn publication_failure_fences_and_recovers_dispatched_successor_group() {
     // Accepted weakening: all five retries above were re-applied and admitted
     // because the reopened retry window is empty.
     assert_eq!(reopened.stats().admitted_batches, 5);
+    reopened.shutdown().unwrap();
+}
+
+/// The documented loss of writing one key in any order: the newer write is
+/// confirmed while the older one has not landed, then the coordinator is lost.
+/// Recovery keeps exactly the prefix below the older write, so the newer one is
+/// dropped with everything after the hole, and a retry of either writes again.
+#[test]
+fn a_crash_before_the_older_write_lands_drops_the_confirmed_newer_one() {
+    let fixture = Fixture::new();
+    let mut db = fixture.open();
+    db.write_batch(fixture.operation(1, 39), vec![put_key(1, 9)])
+        .unwrap();
+    let connection = Arc::clone(&db.core.clients[0].client);
+    let held = connection.lock();
+    let older = fixture.operation(0, 40);
+    let newer = fixture.operation(1, 41);
+    let older_version = db.submit(older, vec![put_key(1, 1)]).unwrap();
+    let newer_version = db.write_batch(newer, vec![put_key(1, 2)]).unwrap();
+    db.write_batch(fixture.operation(2, 42), vec![put_key(3, 3)])
+        .unwrap();
+    let read = |db: &mut RemoteDatabase, key: u32| {
+        db.get(KeySpace(0), &key.to_be_bytes())
+            .unwrap()
+            .map(|value| value.to_vec())
+    };
+    assert_eq!(
+        read(&mut db, 1),
+        Some(vec![2; 32]),
+        "the newer write is confirmed"
+    );
+    assert_eq!(held.leased_flights_in_flight(), 0);
+    db.core
+        .begin_failure(&LocalDbError::new("injected coordinator loss"));
+    drop(held);
+    drop(db);
+    // A client clone keeps the live connection registry (and its lock) alive.
+    drop(connection);
+
+    let mut reopened = fixture.open();
+    assert_eq!(reopened.recovery_stats().cut_discarded_batches, 2);
+    assert_eq!(
+        read(&mut reopened, 1),
+        Some(vec![9; 32]),
+        "exactly the prefix"
+    );
+    assert_eq!(read(&mut reopened, 3), None, "above the hole");
+    for (operation, marker, lost) in [(older, 1, older_version), (newer, 2, newer_version)] {
+        let retried = reopened
+            .write_batch(operation, vec![put_key(1, marker)])
+            .unwrap();
+        assert!(retried.epoch > lost.epoch, "the retry is a new write");
+        assert_eq!(read(&mut reopened, 1), Some(vec![marker; 32]));
+    }
     reopened.shutdown().unwrap();
 }
 
@@ -373,7 +441,7 @@ fn public_diagnostic_controls_wait_for_pending_control() {
                 let _ = release.recv();
             })))
             .unwrap();
-        in_flight.recv_timeout(Duration::from_secs(5)).unwrap();
+        in_flight.recv_timeout(PROGRESS_CAP).unwrap();
         let (started, starting) = mpsc::sync_channel(1);
         let (finished, result) = mpsc::sync_channel(1);
         let owner = thread::spawn(move || {
@@ -389,7 +457,7 @@ fn public_diagnostic_controls_wait_for_pending_control() {
             };
             let _ = finished.send((db, outcome));
         });
-        starting.recv_timeout(Duration::from_secs(5)).unwrap();
+        starting.recv_timeout(PROGRESS_CAP).unwrap();
         // The parked control is in flight and the gate is closed, so the
         // worker cannot have dispatched the diagnostic control.
         assert!(
@@ -398,7 +466,7 @@ fn public_diagnostic_controls_wait_for_pending_control() {
         );
         gate.send(()).unwrap();
         let (mut db, outcome) = result
-            .recv_timeout(Duration::from_secs(5))
+            .recv_timeout(PROGRESS_CAP)
             .expect("the diagnostic control completes once the parked control returns");
         owner.join().unwrap();
         outcome.unwrap();
@@ -427,7 +495,7 @@ fn concurrent_eviction_waits_for_pending_control() {
             let _ = release.recv();
         })))
         .unwrap();
-    in_flight.recv_timeout(Duration::from_secs(5)).unwrap();
+    in_flight.recv_timeout(PROGRESS_CAP).unwrap();
     let db = ConcurrentRemoteDatabase::new(db).unwrap();
     let (started, starting) = mpsc::sync_channel(1);
     let (finished, result) = mpsc::sync_channel(1);
@@ -436,14 +504,14 @@ fn concurrent_eviction_waits_for_pending_control() {
         let outcome = db.evict_mapped_wal_for_benchmark();
         let _ = finished.send((db, outcome));
     });
-    starting.recv_timeout(Duration::from_secs(5)).unwrap();
+    starting.recv_timeout(PROGRESS_CAP).unwrap();
     assert!(
         result.try_recv().is_err(),
         "mapped-WAL eviction passed the parked owner control"
     );
     gate.send(()).unwrap();
     let (db, outcome) = result
-        .recv_timeout(Duration::from_secs(5))
+        .recv_timeout(PROGRESS_CAP)
         .expect("eviction completes once the parked control returns");
     owner.join().unwrap();
     assert_eq!(outcome.unwrap().len(), 5);

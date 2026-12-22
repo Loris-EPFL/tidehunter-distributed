@@ -295,6 +295,10 @@ struct Shared {
     // storage lock. A test holds the append ticket without blocking the flusher.
     #[cfg(test)]
     before_stream_request: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    /// Test hook: runs after a control enqueues its flush barrier and before it
+    /// waits for the barrier reply.
+    #[cfg(test)]
+    pub(super) barrier_enqueued: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     /// Test-only: owner-wide flush barriers this owner enqueued, so a test can
     /// see that a request took no flush instead of inferring it from a timing.
     #[cfg(test)]
@@ -648,6 +652,8 @@ impl ControlOwner {
             ),
             #[cfg(test)]
             before_stream_request: Mutex::new(None),
+            #[cfg(test)]
+            barrier_enqueued: Mutex::new(None),
             durability: Mutex::new(DurabilityState {
                 config: DurabilityConfig::default(),
                 started: false,
@@ -924,6 +930,27 @@ impl ControlOwner {
     /// Owner-wide flush barriers this owner enqueued so far.
     pub(super) fn flush_barriers_sent(&self) -> u64 {
         self.shared.flush_barriers_sent.load(Ordering::Relaxed)
+    }
+
+    /// Test-only: whether an admitted fence is still queued behind earlier work.
+    pub(super) fn queued_fence_for_test(&self) -> bool {
+        self.shared
+            .queue
+            .lock()
+            .work
+            .iter()
+            .any(|work| matches!(&work.request, Request::Fence { .. }))
+    }
+
+    /// Test-only: whether an admitted live-export request is still queued
+    /// behind earlier work.
+    pub(super) fn queued_live_exports_for_test(&self) -> bool {
+        self.shared
+            .queue
+            .lock()
+            .work
+            .iter()
+            .any(|work| matches!(&work.request, Request::OpenLiveExports { .. }))
     }
 }
 
@@ -1741,6 +1768,13 @@ fn run(shared: &Shared) {
                 continue;
             }
             if matches!(enqueued, BarrierEnqueue::Sent) {
+                #[cfg(test)]
+                {
+                    let hook = shared.barrier_enqueued.lock().take();
+                    if let Some(hook) = hook {
+                        hook();
+                    }
+                }
                 #[cfg(test)]
                 let timeout = Duration::from_millis(shared.barrier_cap_ms.load(Ordering::Relaxed));
                 #[cfg(not(test))]

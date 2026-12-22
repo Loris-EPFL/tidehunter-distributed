@@ -1357,7 +1357,6 @@ const LIVE_NVMEOF_PEAK_FIELDS: &[&str] = &[
     "max_leased_slots_in_flight",
     // Deepest per-slot dependent mailbox observed at a gate registration
     // (parallel publication), peak.
-    "max_parallel_dependents",
 ];
 /// Component groups this binary no longer samples. Readers admit a listed group
 /// as explicitly unavailable and still reject an absent group that is not listed,

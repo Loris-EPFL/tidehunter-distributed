@@ -21,6 +21,7 @@ use crate::distributed::remote_db::concurrent::AdmissionCharges;
 use crate::distributed::remote_db::pipeline_tests::Fixture;
 use crate::distributed::remote_db::pipeline_tests::wait_publication_tails;
 use crate::distributed::storage::LocalDbError;
+use crate::distributed::tcp::HeldWrite;
 use crate::distributed::types::{BatchId, BatchVersion};
 use crate::key_shape::{KeyShape, KeySpace, KeyType};
 use std::collections::HashSet;
@@ -997,7 +998,7 @@ fn uncertain_append_fail_stops_with_unknown_everywhere() {
 
 /// Owner 0's worker fail-stops on group A's publication while its successor
 /// group B is appended at the owner. The leased queue holds the CQEs of both
-/// frames (A = flight 1, B = flight 2: owner 0 has written nothing before)
+/// frame writes (A, then B)
 /// until both writes are reaped, so B is in the owner WAL before A can
 /// publish. B's completion is then either delivered first (its receipt still
 /// waits behind A: leased receipts release in frame order) or withheld, so
@@ -1011,8 +1012,7 @@ fn publication_failure_with_appended_successor_group_recovers_it_once() {
         let fixture = Fixture::new_with_config(128, shape(), 2, |config| {
             config.storage.fragment_bytes = 64 * 1024;
             config.storage.wal_file_bytes = 128 * 1024;
-            // This holds frame completion ids and counts reaped frame writes;
-            // packed pages add their own page-write ids.
+            // This counts reaped frame writes; packed frames share page writes.
             config.frame_packing = Some(crate::distributed::remote_db::FramePacking::Off);
         });
         let db = fixture.open();
@@ -1027,12 +1027,13 @@ fn publication_failure_with_appended_successor_group_recovers_it_once() {
             core.write(acknowledged, vec![put(2, 50)], None).unwrap(),
             version(&core, 0)
         );
-        // Sequences 1-4 all write key 1 on owner 0, so each depends on the
-        // previous one. Holding the worker until all four are READY makes
-        // the two-batch group limit form A = [1, 2] and B = [3, 4].
+        // Sequences 1-4 all write key 1 on owner 0. Holding the worker until
+        // all four are READY makes the two-batch group limit form A = [1, 2]
+        // and B = [3, 4].
         let connection = Arc::clone(&core.clients[0].client);
         let mut held = connection.lock();
-        held.leased_test_hold_completions(&[1, 2]);
+        let held_a = held.leased_test_hold(HeldWrite::Frame(0));
+        let held_b = held.leased_test_hold(HeldWrite::Frame(1));
         let reaped = held.leased_test_reaped_writes();
         let mut callers = Vec::new();
         for value in 1..=4u8 {
@@ -1054,7 +1055,13 @@ fn publication_failure_with_appended_successor_group_recovers_it_once() {
                 .collect::<Vec<_>>(),
             vec![1, 2, 3, 4]
         );
-        core.test_hooks.lock().fail_publication = Some(1);
+        {
+            // Writes of one key publish in any order: without the hold, 2-4
+            // could publish before 1 fails.
+            let mut hooks = core.test_hooks.lock();
+            hooks.fail_publication = Some(1);
+            hooks.hold_publication_above = Some(1);
+        }
         drop(held);
         // Both frames are in the owner WAL file: their writes completed (CQEs
         // reaped, held or not). The owner indexes a leased frame only at
@@ -1066,12 +1073,12 @@ fn publication_failure_with_appended_successor_group_recovers_it_once() {
         if successor_first {
             // Deliver B's completion while A stays held. Leased receipts
             // release in frame order, so B is not accepted before A.
-            connection.lock().leased_test_hold_completions(&[1]);
+            connection.lock().leased_test_release(held_b);
             assert!(core.durable_receipt(4).is_none());
-            connection.lock().leased_test_release_held();
+            connection.lock().leased_test_release(held_a);
         } else {
             // Deliver A; B stays held through the fail-stop.
-            connection.lock().leased_test_hold_completions(&[2]);
+            connection.lock().leased_test_release(held_a);
         }
 
         // Fail-stop: every caller gets an unknown outcome, never an abort.
@@ -1309,68 +1316,6 @@ fn flush_waits_only_for_writes_allocated_before_it() {
     db.shutdown().unwrap();
 }
 
-/// PR #62 P1, exact schedule. Window 3; keys A = 1, B = 2. Sequence 0 (owner
-/// 0) writes A/B, 1 (owner 1) writes A, 2 (owner 2) writes B/A, so 2 depends
-/// on 0 and 1 and parks behind 0 first. With owner 0 held, 1 and then 2 become
-/// durable and park. Owner 0's receipt then wakes both in one publication
-/// call: 2 must not move to 1 and back, so the three-slot work bound holds.
-#[test]
-fn fan_in_dependent_publishes_once_within_three_slot_window() {
-    let fixture = Fixture::new_with_config(128, shape(), 2, |config| {
-        config.max_pending_batches = 3;
-        config.fixed_window = true;
-    });
-    let mut db = fixture.open();
-    let core = Arc::clone(&db.core);
-    let held_client = Arc::clone(&core.clients[0].client);
-    let held = held_client.lock();
-    let first = core
-        .submit(fixture.operation(0, 1), vec![put(1, 1), put(2, 1)])
-        .unwrap();
-    assert_eq!(first, version(&core, 0));
-    let second = core
-        .submit(fixture.operation(1, 2), vec![put(1, 2)])
-        .unwrap();
-    assert_eq!(second, version(&core, 1));
-    wait_for("sequence 1 durable behind 0", || {
-        core.publication_settled(1)
-    });
-    let third = core
-        .submit(fixture.operation(2, 3), vec![put(2, 3), put(1, 3)])
-        .unwrap();
-    assert_eq!(third, version(&core, 2));
-    wait_for("sequence 2 durable behind 0", || {
-        core.publication_settled(2)
-    });
-    assert_eq!(core.sequencer.resolution(0), Some(Resolution::Ready));
-    assert_eq!(core.sequencer.resolution(1), Some(Resolution::Durable));
-    assert_eq!(core.sequencer.resolution(2), Some(Resolution::Durable));
-    assert_eq!(core.dependents_of(0), Some(vec![1u64, 2]));
-
-    drop(held);
-    db.drain().unwrap();
-    core.ensure_healthy().unwrap();
-    for sequence in 0..3 {
-        assert_eq!(
-            core.sequencer.resolution(sequence),
-            Some(Resolution::Published)
-        );
-    }
-    assert_eq!(core.published_next(), 3);
-    for sequence in 0..3 {
-        assert!(
-            core.dependents_of(sequence).is_none(),
-            "sequence {sequence} kept its released dependents"
-        );
-    }
-    assert_eq!(value(&mut db, 1), Some(vec![3; 32]));
-    assert_eq!(value(&mut db, 2), Some(vec![3; 32]));
-    core.wait_settled().unwrap();
-    drop(core);
-    db.flush_index().unwrap();
-    db.shutdown().unwrap();
-}
-
 /// Seeded fan-in/fan-out over small windows: each round holds a random owner
 /// subset, admits a full window of random multi-key batches on random owners,
 /// then releases the held owners in random order. Every batch publishes, the
@@ -1446,12 +1391,6 @@ fn random_fan_in_fan_out_windows_publish_every_batch() {
                 "round {round}"
             );
         }
-        for &(_, sequence) in &batches {
-            assert!(
-                core.dependents_of(sequence).is_none(),
-                "round {round} sequence {sequence} kept its released dependents"
-            );
-        }
         core.wait_settled().unwrap();
         for key in 0..KEYS {
             assert_eq!(
@@ -1499,11 +1438,11 @@ fn a_direct_read_does_not_stop_the_write_core() {
     db.shutdown().unwrap();
 }
 
-/// An insert paused after staging its group must not hold the generation's
-/// slot guard: a same-key dependent on another owner registers behind it and
-/// that owner's worker still publishes an unrelated write.
+/// A paused insert of sequence 0 does not hold back a later write of one of
+/// its keys or the worker: the newer value is readable while the older batch is
+/// uncommitted, and stays after it commits.
 #[test]
-fn paused_insert_does_not_block_same_key_gate_or_worker_turn() {
+fn paused_insert_does_not_block_a_same_key_write_or_the_worker_turn() {
     let fixture = Fixture::new();
     let mut db = fixture.open();
     let core = Arc::clone(&db.core);
@@ -1512,15 +1451,15 @@ fn paused_insert_does_not_block_same_key_gate_or_worker_turn() {
     // reaches the pause before its commit.
     let first = spawn_write(&core, fixture.operation(0, 1), vec![put(1, 1), put(2, 1)]);
     entered.recv_timeout(WAIT).unwrap();
-    // Sequence 1 on owner 1 touches key 1. It must pass the dependency gate
-    // and register behind sequence 0 while sequence 0 is still paused.
+    // Sequence 1 on owner 1 writes key 1 again. It applies and returns while
+    // sequence 0 is paused, and its value is readable; the paused batch is not.
     let second = spawn_write(&core, fixture.operation(1, 2), vec![put(1, 2)]);
-    wait_for("sequence 1 durable behind sequence 0", || {
-        core.sequencer.resolution(1) == Some(Resolution::Durable)
-    });
-    wait_for("sequence 1 registered as dependent of sequence 0", || {
-        core.dependents_of(0) == Some(vec![1u64])
-    });
+    assert_eq!(
+        second.recv_timeout(WAIT).unwrap().unwrap(),
+        version(&core, 1)
+    );
+    assert_eq!(value(&mut db, 1), Some(vec![2; 32]));
+    assert_eq!(value(&mut db, 2), None, "the paused batch is uncommitted");
     // Owner 1's worker is free: it publishes an unrelated key while sequence
     // 0's insert is still paused, and the caller reads the result back.
     let third = spawn_write(&core, fixture.operation(1, 3), vec![put(3, 3)]);
@@ -1537,20 +1476,16 @@ fn paused_insert_does_not_block_same_key_gate_or_worker_turn() {
         version(&core, 3)
     );
     assert_eq!(value(&mut db, 4), Some(vec![4; 32]));
-    assert!(
-        matches!(second.try_recv(), Err(mpsc::TryRecvError::Empty)),
-        "the same-key dependent waits for its predecessor"
-    );
     resume.send(()).unwrap();
     assert_eq!(
         first.recv_timeout(WAIT).unwrap().unwrap(),
         version(&core, 0)
     );
     assert_eq!(
-        second.recv_timeout(WAIT).unwrap().unwrap(),
-        version(&core, 1)
+        value(&mut db, 1),
+        Some(vec![2; 32]),
+        "the newer value stays"
     );
-    assert_eq!(value(&mut db, 1), Some(vec![2; 32]));
     assert_eq!(value(&mut db, 2), Some(vec![1; 32]));
     core.wait_settled().unwrap();
     drop(core);
@@ -1731,11 +1666,10 @@ fn caller_wait_panic_after_handoff_applies_on_drop() {
     let fixture = hold_owner_fixture();
     let mut db = fixture.open();
     let core = Arc::clone(&db.core);
-    core.clients[0]
+    let _hold = core.clients[0]
         .client
         .lock()
-        .leased_test_hold_next_completion();
-    core.test_hooks.lock().panic_before_handoff_claim = true;
+        .leased_test_hold(HeldWrite::Frame(0));
     let operation = fixture.operation(0, 1);
     let first = spawn(&core, move |core| {
         std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -1745,10 +1679,13 @@ fn caller_wait_panic_after_handoff_applies_on_drop() {
     wait_for("the first frame is in flight", || {
         core.clients[0].client.lock().leased_flights_in_flight() == 1
     });
+    // A newer write of the same key returns while the older is held.
     let second = spawn_write(&core, fixture.operation(1, 2), vec![put(1, 2)]);
-    wait_for("dependent registered behind first", || {
-        core.dependents_of(0) == Some(vec![1u64])
-    });
+    assert_eq!(
+        second.recv_timeout(WAIT).unwrap().unwrap(),
+        version(&core, 1)
+    );
+    core.test_hooks.lock().panic_before_handoff_claim = true;
     let (hook, claimed, resume) = gate();
     core.test_hooks.lock().pause_after_claim = Some(hook);
     core.clients[0].client.lock().leased_test_release_held();
@@ -1765,10 +1702,6 @@ fn caller_wait_panic_after_handoff_applies_on_drop() {
     assert!(
         first.recv_timeout(WAIT).unwrap().is_err(),
         "the injected wait panic must unwind"
-    );
-    assert_eq!(
-        second.recv_timeout(WAIT).unwrap().unwrap(),
-        version(&core, 1)
     );
     assert_eq!(core.sequencer.resolution(0), Some(Resolution::Published));
     assert_eq!(value(&mut db, 1), Some(vec![2; 32]));
@@ -1807,16 +1740,17 @@ fn deadline_expired_after_handoff_still_applies() {
 }
 
 #[test]
-fn post_published_panic_fails_database_and_unknowns_dependents() {
+fn post_published_panic_fails_database_and_unknowns_unapplied_writes() {
     let fixture = Fixture::new();
     let db = fixture.open();
     let core = Arc::clone(&db.core);
     let (entered, resume) = core.table.pause_after_member(0);
     let first = spawn_write(&core, fixture.operation(0, 1), vec![put(1, 1), put(2, 1)]);
     entered.recv_timeout(WAIT).unwrap();
+    core.test_hooks.lock().hold_publication = Some(1);
     let second = spawn_write(&core, fixture.operation(1, 2), vec![put(1, 2)]);
-    wait_for("dependent registered behind first", || {
-        core.dependents_of(0) == Some(vec![1u64])
+    wait_for("sequence 1 durable and held", || {
+        core.sequencer.resolution(1) == Some(Resolution::Durable)
     });
     core.test_hooks.lock().panic_after_published = Some(0);
     resume.send(()).unwrap();
@@ -2022,79 +1956,6 @@ fn stop_bound_counts_caller_through_claim_and_apply() {
 }
 
 #[test]
-fn dependent_dispatch_failure_keeps_callers_published_outcome() {
-    let fixture = Fixture::new();
-    let db = fixture.open();
-    let core = Arc::clone(&db.core);
-    let (entered, resume) = core.table.pause_after_member(0);
-    let first = spawn_write(&core, fixture.operation(0, 1), vec![put(1, 1), put(2, 1)]);
-    entered.recv_timeout(WAIT).unwrap();
-    let second = spawn_write(&core, fixture.operation(1, 2), vec![put(1, 2)]);
-    wait_for("dependent registered behind first", || {
-        core.dependents_of(0) == Some(vec![1u64])
-    });
-    core.test_hooks.lock().fail_dependent_dispatch = Some(1);
-    resume.send(()).unwrap();
-    assert_eq!(
-        first.recv_timeout(WAIT).unwrap().unwrap(),
-        version(&core, 0),
-        "the caller's installed Published outcome must win"
-    );
-    let error = second.recv_timeout(WAIT).unwrap().unwrap_err();
-    assert_eq!(error.uncertain_version, Some(version(&core, 1)), "{error}");
-    assert_eq!(core.sequencer.resolution(0), Some(Resolution::Published));
-    assert_eq!(core.sequencer.resolution(1), Some(Resolution::Unknown));
-    assert!(core.ensure_healthy().is_err());
-    let charges = core.admission.charges();
-    assert_eq!(
-        (charges.partition_batches, charges.partition_records),
-        (0, 0)
-    );
-    drop(core);
-    drop(db);
-    let mut reopened = fixture.open();
-    assert_eq!(value(&mut reopened, 2), Some(vec![1; 32]));
-    reopened.shutdown().unwrap();
-}
-
-#[test]
-fn dependent_dispatch_panic_fail_stops_with_own_published_outcome() {
-    let fixture = Fixture::new();
-    let db = fixture.open();
-    let core = Arc::clone(&db.core);
-    let (entered, resume) = core.table.pause_after_member(0);
-    let first_operation = fixture.operation(0, 1);
-    let first = spawn(&core, move |core| {
-        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            core.write(first_operation, vec![put(1, 1), put(2, 1)], None)
-        }))
-    });
-    entered.recv_timeout(WAIT).unwrap();
-    let second = spawn_write(&core, fixture.operation(1, 2), vec![put(1, 2)]);
-    wait_for("dependent registered behind first", || {
-        core.dependents_of(0) == Some(vec![1u64])
-    });
-    core.test_hooks.lock().panic_dependent_dispatch = Some(1);
-    resume.send(()).unwrap();
-    assert!(
-        first.recv_timeout(WAIT).unwrap().is_err(),
-        "the dispatch panic must unwind"
-    );
-    let error = second.recv_timeout(WAIT).unwrap().unwrap_err();
-    assert_eq!(error.uncertain_version, Some(version(&core, 1)), "{error}");
-    assert_eq!(core.sequencer.resolution(0), Some(Resolution::Published));
-    assert_eq!(core.sequencer.resolution(1), Some(Resolution::Unknown));
-    assert!(core.ensure_healthy().is_err());
-    let charges = core.admission.charges();
-    assert_eq!(
-        (charges.partition_batches, charges.partition_records),
-        (0, 0)
-    );
-    drop(core);
-    drop(db);
-}
-
-#[test]
 fn warm_failure_after_published_keeps_installed_outcome() {
     let fixture = Fixture::new();
     let db = fixture.open();
@@ -2102,9 +1963,10 @@ fn warm_failure_after_published_keeps_installed_outcome() {
     let (entered, resume) = core.table.pause_after_member(0);
     let first = spawn_write(&core, fixture.operation(0, 1), vec![put(1, 1), put(2, 1)]);
     entered.recv_timeout(WAIT).unwrap();
+    core.test_hooks.lock().hold_publication = Some(1);
     let second = spawn_write(&core, fixture.operation(1, 2), vec![put(1, 2)]);
-    wait_for("dependent registered behind first", || {
-        core.dependents_of(0) == Some(vec![1u64])
+    wait_for("sequence 1 durable and held", || {
+        core.sequencer.resolution(1) == Some(Resolution::Durable)
     });
     core.test_hooks.lock().fail_warm_published = Some(0);
     resume.send(()).unwrap();
@@ -2159,9 +2021,10 @@ fn panic_after_published_transition_fails_stop_and_returns_charges() {
     let (entered, resume) = core.table.pause_after_member(0);
     let first = spawn_write(&core, fixture.operation(0, 1), vec![put(1, 1), put(2, 1)]);
     entered.recv_timeout(WAIT).unwrap();
+    core.test_hooks.lock().hold_publication = Some(1);
     let second = spawn_write(&core, fixture.operation(1, 2), vec![put(1, 2)]);
-    wait_for("dependent registered behind first", || {
-        core.dependents_of(0) == Some(vec![1u64])
+    wait_for("sequence 1 durable and held", || {
+        core.sequencer.resolution(1) == Some(Resolution::Durable)
     });
     core.test_hooks.lock().panic_after_published_transition = Some(0);
     resume.send(()).unwrap();
@@ -2196,10 +2059,10 @@ fn sixty_four_callers_with_one_slow_owner() {
     });
     let mut db = fixture.open();
     let core = Arc::clone(&db.core);
-    core.clients[0]
+    let _hold = core.clients[0]
         .client
         .lock()
-        .leased_test_hold_next_completion();
+        .leased_test_hold(HeldWrite::Frame(0));
     let slow = spawn_write(&core, fixture.operation(0, 1), vec![put(1000, 1)]);
     wait_for("the slow owner frame is in flight", || {
         core.clients[0].client.lock().leased_flights_in_flight() == 1
@@ -2242,10 +2105,10 @@ fn a_held_owner_does_not_stop_writes_to_other_owners() {
     let fixture = hold_owner_fixture();
     let mut db = fixture.open();
     let core = Arc::clone(&db.core);
-    core.clients[0]
+    let _hold = core.clients[0]
         .client
         .lock()
-        .leased_test_hold_next_completion();
+        .leased_test_hold(HeldWrite::Frame(0));
     let slow = spawn_write(&core, fixture.operation(0, 1), vec![put(1000, 1)]);
     wait_for("the slow owner frame is in flight", || {
         core.clients[0].client.lock().leased_flights_in_flight() == 1
@@ -2321,15 +2184,17 @@ fn a_window_above_one_owners_share_is_admitted_in_segments() {
     db.shutdown().unwrap();
 }
 
-/// Holds owner 0's next completion and starts one write on it.
+/// Holds owner 0's next completion and starts one write on it. The hold checks
+/// here, once the frame is in flight, that it matched; it lasts until
+/// `release_held`.
 fn hold_a_write(
     core: &Arc<WriteCore>,
     fixture: &Fixture,
 ) -> mpsc::Receiver<Result<BatchVersion, LocalDbError>> {
-    core.clients[0]
+    let _hold = core.clients[0]
         .client
         .lock()
-        .leased_test_hold_next_completion();
+        .leased_test_hold(HeldWrite::Frame(0));
     let held = spawn_write(core, fixture.operation(0, 1), vec![put(1000, 1)]);
     wait_for("the held owner frame is in flight", || {
         core.clients[0].client.lock().leased_flights_in_flight() == 1
@@ -2419,10 +2284,10 @@ fn one_owner_admits_every_pending_batch() {
     );
     let db = fixture.open();
     let core = Arc::clone(&db.core);
-    core.clients[0]
+    let _hold = core.clients[0]
         .client
         .lock()
-        .leased_test_hold_next_completion();
+        .leased_test_hold(HeldWrite::Frame(0));
     let writers: Vec<_> = (0..128u32)
         .map(|key| {
             spawn_write(
@@ -2530,49 +2395,175 @@ fn the_second_owner_differs_from_the_first_and_spreads() {
     );
 }
 
+/// Many callers write a few hot keys, with deletes and multi-key batches, while
+/// one owner is held: every caller of the other owners returns, after the
+/// release each key reads its newest write, and so does a reopen that replays
+/// the owners' logs after a crash.
 #[test]
-fn submit_dependent_without_waiting_caller_goes_to_tracker() {
-    let fixture = Fixture::new();
+fn same_key_writes_across_owners_do_not_wait_for_a_held_owner_and_keep_the_newest() {
+    const KEYS: u32 = 3;
+    const CALLERS: u32 = 40;
+    let fixture = Fixture::new_with_config(128, shape(), 2, |config| {
+        config.max_pending_batches = 128;
+    });
     let mut db = fixture.open();
     let core = Arc::clone(&db.core);
-    // Pin the tracker at its next service turn under the publication lock.
-    let (entered, entering) = mpsc::sync_channel(1);
-    let (resume, resumed) = mpsc::sync_channel(1);
-    core.test_hooks.lock().actor_pause = Some((entered, resumed));
-    core.publisher.wake();
-    entering.recv_timeout(WAIT).unwrap();
-    let (member_entered, member_resume) = core.table.pause_after_member(0);
-    let first = spawn_write(&core, fixture.operation(0, 1), vec![put(1, 1), put(2, 1)]);
-    member_entered.recv_timeout(WAIT).unwrap();
-    let submitted = core
-        .submit(fixture.operation(1, 2), vec![put(1, 2)])
-        .unwrap();
-    assert_eq!(submitted, version(&core, 1));
-    wait_for("submit dependent durable behind first", || {
-        core.sequencer.resolution(1) == Some(Resolution::Durable)
-            && core.dependents_of(0) == Some(vec![1u64])
+    let held_client = Arc::clone(&core.clients[0].client);
+    let held = held_client.lock();
+    // Per write: its keys with the value written, `None` for a delete.
+    let mut writes: Vec<Vec<(u32, Option<u8>)>> = Vec::new();
+    for key in 0..KEYS {
+        writes.push(vec![(key, Some(200 + key as u8))]);
+    }
+    for index in 0..CALLERS {
+        let mut members = vec![(index % KEYS, (index % 7 != 3).then_some(index as u8 + 1))];
+        if index % 4 == 0 {
+            members.push(((index + 1) % KEYS, Some(index as u8 + 101)));
+        }
+        writes.push(members);
+    }
+    let spawn_members = |seed: usize, owner: u32| {
+        let mutations = writes[seed]
+            .iter()
+            .map(|&(key, marker)| match marker {
+                Some(marker) => put(key, marker),
+                None => Mutation::Delete {
+                    keyspace: KeySpace(0),
+                    key: key.to_be_bytes().to_vec().into(),
+                },
+            })
+            .collect();
+        spawn_write(&core, fixture.operation(owner, 1 + seed as u64), mutations)
+    };
+    let stuck: Vec<_> = (0..KEYS as usize)
+        .map(|seed| spawn_members(seed, 0))
+        .collect();
+    wait_for("the held owner's writes are allocated", || {
+        core.next_sequence() == u64::from(KEYS)
     });
-    member_resume.send(()).unwrap();
-    assert_eq!(
-        first.recv_timeout(WAIT).unwrap().unwrap(),
-        version(&core, 0)
+    let callers: Vec<_> = (KEYS as usize..writes.len())
+        .map(|seed| spawn_members(seed, 1 + seed as u32 % 4))
+        .collect();
+    let mut versions = vec![None; writes.len()];
+    for (offset, caller) in callers.into_iter().enumerate() {
+        let version = caller
+            .recv_timeout(WAIT)
+            .expect("a writer of a healthy owner returns while owner 0 is held")
+            .unwrap();
+        versions[KEYS as usize + offset] = Some(version.sequence);
+    }
+    assert!(
+        stuck
+            .iter()
+            .all(|writer| matches!(writer.try_recv(), Err(mpsc::TryRecvError::Empty))),
+        "the held owner's writers still wait"
     );
-    assert_eq!(
-        core.sequencer.resolution(1),
-        Some(Resolution::Durable),
-        "the caller must hand a no-waiting dependent to the tracker"
-    );
-    resume.send(()).unwrap();
-    wait_for("tracker publishes the submit dependent", || {
-        core.sequencer.resolution(1) == Some(Resolution::Published)
-    });
+    drop(held);
+    for (seed, writer) in stuck.into_iter().enumerate() {
+        versions[seed] = Some(writer.recv_timeout(WAIT).unwrap().unwrap().sequence);
+    }
+    let newest = |key: u32| {
+        writes
+            .iter()
+            .zip(&versions)
+            .filter_map(|(members, version)| {
+                let marker = members.iter().rev().find(|(member, _)| *member == key)?.1;
+                Some((version.expect("every write returned"), marker))
+            })
+            .max_by_key(|&(version, _)| version)
+            .and_then(|(_, marker)| marker.map(|marker| vec![marker; 32]))
+    };
+    let expected: Vec<_> = (0..KEYS).map(newest).collect();
     core.wait_settled().unwrap();
-    assert_eq!(value(&mut db, 1), Some(vec![2; 32]));
-    assert_eq!(value(&mut db, 2), Some(vec![1; 32]));
-    assert_eq!(returned(&core), 2);
-    assert_partition_charges_returned(&core);
+    for key in 0..KEYS {
+        assert_eq!(
+            value(&mut db, key),
+            expected[key as usize],
+            "live key {key}"
+        );
+    }
+    // A crash: the fail-stop stores nothing, so the reopen replays every log.
+    core.fail(LocalDbError::new("injected crash"));
     drop(core);
-    db.shutdown().unwrap();
+    drop(db);
+    // A client clone keeps the live connection registry (and its lock) alive.
+    drop(held_client);
+    let mut reopened = fixture.open();
+    assert_eq!(
+        reopened.recovery_stats().tail_batches,
+        writes.len() as u64,
+        "every batch is replayed"
+    );
+    for key in 0..KEYS {
+        assert_eq!(
+            value(&mut reopened, key),
+            expected[key as usize],
+            "reopened key {key}"
+        );
+    }
+    reopened.shutdown().unwrap();
+}
+
+/// A put held on its owner, a `DropCells` of its cell, then a put of the same
+/// key: the later put waits behind the range, so the drop removes the first put
+/// and the second survives, live and after a crash and reopen.
+#[test]
+fn a_drop_between_two_writes_of_one_key_removes_only_the_first() {
+    let fixture = Fixture::new_with_config(128, shape(), 2, |_| {});
+    let mut db = fixture.open();
+    let core = Arc::clone(&db.core);
+    let held_client = Arc::clone(&core.clients[0].client);
+    let held = held_client.lock();
+    let first = spawn_write(&core, fixture.operation(0, 1), vec![put(1, 1), put(11, 1)]);
+    wait_for("the first put is allocated", || core.next_sequence() == 1);
+    let operation = fixture.operation(1, 2);
+    let drop_mutation = Mutation::DropCells {
+        keyspace: KeySpace(0),
+        first_cell: CellId::Integer(0),
+        last_cell: CellId::Integer(0),
+    };
+    let dropping = spawn(&core, move |core| {
+        core.write_drop_cells(operation, drop_mutation)
+    });
+    wait_for("the drop is durable behind the held put", || {
+        core.sequencer.resolution(1) == Some(Resolution::Durable)
+    });
+    let second = spawn_write(&core, fixture.operation(2, 3), vec![put(1, 2)]);
+    wait_for("the second put is durable behind the drop", || {
+        core.sequencer.resolution(2) == Some(Resolution::Durable)
+    });
+    for writer in [&first, &dropping, &second] {
+        assert!(
+            matches!(writer.try_recv(), Err(mpsc::TryRecvError::Empty)),
+            "nothing returns ahead of the held put"
+        );
+    }
+    assert_eq!(value(&mut db, 1), None, "the second put waits for the drop");
+    drop(held);
+    for (sequence, writer) in [first, dropping, second].into_iter().enumerate() {
+        assert_eq!(
+            writer.recv_timeout(WAIT).unwrap().unwrap(),
+            version(&core, sequence as u64)
+        );
+    }
+    let check = |db: &mut RemoteDatabase, state: &str| {
+        assert_eq!(
+            value(db, 11),
+            None,
+            "{state}: the drop removed the first put"
+        );
+        assert_eq!(value(db, 1), Some(vec![2; 32]), "{state}: the second put");
+    };
+    core.wait_settled().unwrap();
+    check(&mut db, "live");
+    core.fail(LocalDbError::new("injected crash"));
+    drop(core);
+    drop(db);
+    // A client clone keeps the live connection registry (and its lock) alive.
+    drop(held_client);
+    let mut reopened = fixture.open();
+    check(&mut reopened, "reopened");
+    reopened.shutdown().unwrap();
 }
 
 #[test]
@@ -2629,10 +2620,10 @@ fn a_failure_sweep_returns_each_terminal_charge_once() {
     core.test_hooks.lock().pause_after_claim = Some(hook);
     let first = spawn_write(&core, fixture.operation(0, 1), vec![put(1, 1)]);
     entered.recv_timeout(WAIT).unwrap();
+    core.test_hooks.lock().hold_publication = Some(1);
     let second = spawn_write(&core, fixture.operation(1, 2), vec![put(1, 2)]);
-    wait_for("dependent durable behind the claimed insert", || {
-        core.dependents_of(0) == Some(vec![1u64])
-            && core.sequencer.resolution(1) == Some(Resolution::Durable)
+    wait_for("sequence 1 durable and held", || {
+        core.sequencer.resolution(1) == Some(Resolution::Durable)
     });
     core.begin_failure(&LocalDbError::unknown(version(&core, 0), "injected sweep"));
     core.finish_failure();
@@ -2712,10 +2703,10 @@ fn a_retry_waiter_wakes_twice_and_the_owner_once() {
     let fixture = hold_owner_fixture();
     let db = fixture.open();
     let core = Arc::clone(&db.core);
-    core.clients[0]
+    let _hold = core.clients[0]
         .client
         .lock()
-        .leased_test_hold_next_completion();
+        .leased_test_hold(HeldWrite::Frame(0));
     let (hook, claimed, resume) = gate();
     core.test_hooks.lock().pause_after_claim = Some(hook);
     let operation = fixture.operation(0, 1);
@@ -2798,57 +2789,6 @@ fn a_worker_claim_panic_fail_stops_without_deadlock() {
     assert!(core.ensure_healthy().is_err());
     drop(core);
     drop(db);
-}
-
-/// Every batch of one chain waits on its predecessor and no caller waits, so
-/// the thread that publishes the head publishes the whole chain. It must walk
-/// the chain iteratively: one stack level per link overflows a small stack.
-#[test]
-fn a_long_same_key_chain_publishes_without_recursion() {
-    const LINKS: u64 = 4000;
-    let fixture = Fixture::new_with_config(8192, shape(), 64, |config| {
-        config.max_pending_batches = 4096;
-        config.fixed_window = true;
-        config.max_pending_bytes = 64 * 1024 * 1024;
-        config.storage.wal_file_bytes = 1 << 20;
-    });
-    let mut db = fixture.open();
-    let core = Arc::clone(&db.core);
-    core.test_hooks.lock().hold_publication = Some(0);
-    // Five owners: one partition holds at most 1024 unpublished batches.
-    for link in 0..LINKS {
-        let owner = (link % 5) as u32;
-        core.submit(fixture.operation(owner, 1 + link), vec![put(1, link as u8)])
-            .unwrap();
-    }
-    let last = LINKS - 1;
-    // A registration stays while the head is held, so each link is checked
-    // until it first shows.
-    let checked = std::cell::Cell::new(1);
-    wait_for("every link waits on its predecessor", || {
-        while checked.get() < LINKS
-            && core.dependents_of(checked.get() - 1) == Some(vec![checked.get()])
-        {
-            checked.set(checked.get() + 1);
-        }
-        checked.get() == LINKS
-    });
-    core.test_hooks.lock().hold_publication = None;
-    let publisher = Arc::clone(&core);
-    let applied = thread::Builder::new()
-        .stack_size(256 * 1024)
-        .spawn(move || publisher.publisher.redispatch(&publisher, 0))
-        .unwrap()
-        .join()
-        .expect("the chain walk must not overflow")
-        .unwrap();
-    assert!(applied, "the head publishes on this thread");
-    assert_eq!(core.sequencer.resolution(last), Some(Resolution::Published));
-    core.wait_settled().unwrap();
-    assert!(core.ensure_healthy().is_ok());
-    assert_eq!(value(&mut db, 1), Some(vec![last as u8; 32]));
-    drop(core);
-    db.shutdown().unwrap();
 }
 
 #[test]

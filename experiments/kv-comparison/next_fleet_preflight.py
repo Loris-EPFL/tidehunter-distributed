@@ -226,6 +226,9 @@ def main(argv=None):
     parser.add_argument("--sui-receipt", nargs=4, type=Path, required=True)
     parser.add_argument("--rehearsal", type=Path, required=True)
     args = parser.parse_args(argv)
+    # Never a miss: no run has shown that these count RDMA payload on GCP.
+    print("WARN network counters: unproven on GCP; check the first cloud cell's report",
+          flush=True)
     missed = 0
     pair = None
     for name, check in CHECKS:

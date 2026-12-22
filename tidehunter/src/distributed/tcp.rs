@@ -59,6 +59,8 @@ mod listener;
 pub use super::nvmeof::LiveQueueGeometry;
 #[cfg(test)]
 pub(crate) use live_client::leased_tests;
+#[cfg(test)]
+pub(crate) use live_client::{CompletionHold, HeldWrite};
 pub use live_client::{
     DEFAULT_ARCHIVE_QUEUE_SIZE, LiveClientConfig, LiveInitiatorIdentity, MAX_ARCHIVE_QUEUE_SIZE,
 };
@@ -1764,6 +1766,18 @@ impl StorageNode {
     #[cfg(test)]
     pub(crate) fn flush_barriers_sent(&self) -> u64 {
         self.control.flush_barriers_sent()
+    }
+
+    /// Test-only: an admitted fence is queued behind earlier work.
+    #[cfg(test)]
+    pub(crate) fn queued_fence_for_test(&self) -> bool {
+        self.control.queued_fence_for_test()
+    }
+
+    /// Test-only: an admitted live-export request is queued behind earlier work.
+    #[cfg(test)]
+    pub(crate) fn queued_live_exports_for_test(&self) -> bool {
+        self.control.queued_live_exports_for_test()
     }
 
     /// Test-only: park the next serving retirement between its revoke and its

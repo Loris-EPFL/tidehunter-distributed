@@ -5,7 +5,7 @@
 //! test sleeps or assumes elapsed time, and every temp tree is unique.
 
 use super::super::leased_tests::{Fixture, owner_read};
-use super::super::{Client, TcpError};
+use super::super::{Client, HeldWrite, TcpError};
 use super::LeasedSubmit;
 use crate::distributed::test_bounds::PROGRESS_CAP;
 use crate::distributed::write_timeline::WriteTimeline;
@@ -351,7 +351,7 @@ fn data_break_rewrites_only_the_unadopted_suffix() {
 fn kept_queue_resume_leaves_the_skip_marker_owed_its_cqe() {
     let fixture = Fixture::new(64 * 1024);
     let mut client = resumed_writer(&fixture);
-    client.leased_test_hold_completions(&[]);
+    client.leased_test_open_queue();
     client.leased_test_timeout_write();
     let error = client
         .write_leased_skip()
@@ -401,14 +401,13 @@ fn data_break_settles_owner_adopted_flights_without_their_cqes() {
     let (start, _, _, adopted_end) = client.leased_test_extent_ends().expect("an open extent");
     // Two frames reach the device, and their CQEs are withheld: the queue
     // reaps them, so the owner can read the bytes, but no flight completes.
-    let mut ids = Vec::new();
+    let _holds = [0, 1].map(|frame| client.leased_test_hold(HeldWrite::Frame(frame)));
     for sequence in 4..6 {
-        ids.push(submit(&mut client, &fixture, sequence));
+        submit(&mut client, &fixture, sequence);
     }
-    client.leased_test_hold_completions(&ids);
     let settled = released.len();
     // Progress until both CQEs are reaped, which is when their bytes are on
-    // disk: each pass submits and harvests, and the held ids are withheld.
+    // disk: each pass submits and harvests, and the held writes are withheld.
     let retire_by = Instant::now() + PROGRESS_CAP;
     loop {
         client.wait_leased_flights().expect("the queue progresses");
@@ -1356,7 +1355,7 @@ fn timeout_probe_escalates_to_the_data_path_when_the_queue_stalls() {
     client.leased_test_set_retime_window(std::time::Duration::ZERO);
     // The frame reaches the device, and its CQE is reaped but never delivered:
     // the queue stalls with a frame outstanding and nothing to harvest.
-    client.leased_test_hold_next_completion();
+    let _hold = client.leased_test_hold(HeldWrite::Frame(0));
     submit(&mut client, &fixture, 0);
     let retire_by = Instant::now() + PROGRESS_CAP;
     while client.leased_test_reaped_writes() == 0 {
@@ -3673,10 +3672,27 @@ fn a_slow_owner_probe_past_the_lease_window_heals() {
     // Tear the retained tail so the owner can prove only the prefix below it and
     // the resume owes a rewrite.
     tear_retained_tail(&client, cursor);
-    // A short lease: it lapses while the probe is parked at the owner.
+    // The probe is capped by the episode ceiling, not a short live lease.
     let validity = Arc::new(LeaseValidity::fresh_for_test());
-    validity.renew_for_test(Duration::from_millis(1_500));
     client.set_lease_validity(Arc::clone(&validity));
+    validity.renew_for_test(Duration::from_millis(1_500));
+    let lease_remaining = validity
+        .admitted_until()
+        .saturating_duration_since(Instant::now());
+    let ceiling = Instant::now() + PROGRESS_CAP;
+    let probe_timeout = client
+        .within_probe_budget(ceiling, |client| Ok(client.timeout))
+        .expect("the read-only probe uses the ceiling");
+    assert!(
+        probe_timeout > lease_remaining,
+        "the probe was capped by the lease {lease_remaining:?}: {probe_timeout:?}"
+    );
+    validity.renew_for_test(Duration::from_secs(3600));
+    // Set the lease window after the probe's entry check, then park the
+    // request at the owner before the lease lapses.
+    let (probe_entered_tx, probe_entered_rx) = mpsc::sync_channel(1);
+    let (probe_release_tx, probe_release_rx) = mpsc::sync_channel(1);
+    client.leased_test_pause_after_probe_entry(probe_entered_tx, probe_release_rx);
     // The owner's adoption reply is parked until the test releases it.
     let (owner_entered, owner_entered_rx) = mpsc::sync_channel::<u8>(8);
     let (owner_release, owner_release_rx) = mpsc::channel::<()>();
@@ -3689,11 +3705,19 @@ fn a_slow_owner_probe_past_the_lease_window_heals() {
     });
     fixture.node.set_adopt_pause_for_test(Some(pause));
 
-    // The resume runs on this thread inside the submission. The helper waits
-    // until the lease has really lapsed under the parked probe, renews it so the
-    // state-changing steps pass, and then lets the owner answer.
+    // The resume runs on this thread inside the submission. The helper sets
+    // the short lease after the probe's entry check, lets the probe park at the
+    // owner, waits for the lease to lapse, renews it so the state-changing
+    // steps pass, and then lets the owner answer.
     std::thread::scope(|scope| {
         let helper = scope.spawn(move || {
+            probe_entered_rx
+                .recv_timeout(PROGRESS_CAP)
+                .expect("the probe passed its entry lease check");
+            validity.renew_for_test(Duration::from_millis(1_500));
+            probe_release_tx
+                .send(())
+                .expect("the probe waits at its entry gate");
             owner_entered_rx
                 .recv_timeout(PROGRESS_CAP)
                 .expect("the probe parks at the owner");
@@ -3705,6 +3729,9 @@ fn a_slow_owner_probe_past_the_lease_window_heals() {
                 );
                 std::thread::sleep(Duration::from_millis(2));
             }
+            // Floor: let a lease-capped request time out while the owner is
+            // still parked, then renew before any state-changing step.
+            std::thread::sleep(Duration::from_millis(100));
             validity.renew_for_test(Duration::from_secs(30));
             // Dropping the sender releases the parked owner so the probe is
             // answered; the renewal above already made the lease valid again.

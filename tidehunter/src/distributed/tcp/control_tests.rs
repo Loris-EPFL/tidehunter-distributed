@@ -554,14 +554,21 @@ fn native_tier_controls_flush_the_appended_frontier_first() {
     .unwrap();
     node.control.shared.frontier_for(&log).unwrap();
     assert!(log.synced_frontier() < log.appended_frontier());
+    let (barrier_enqueued, barrier_rx) = mpsc::sync_channel(1);
+    *node.control.shared.barrier_enqueued.lock() = Some(Box::new(move || {
+        let _ = barrier_enqueued.try_send(());
+    }));
     // A control flushes everything acknowledged before it runs; the held sync
     // therefore holds the control.
     assert!(command(&node, 2, Request::Fence { epoch: 2 }, 1, &completed).is_ok());
     entered.recv_timeout(PROGRESS_CAP).unwrap();
-    assert!(matches!(
-        completions.recv_timeout(Duration::from_millis(200)),
-        Err(mpsc::RecvTimeoutError::Timeout)
-    ));
+    barrier_rx
+        .recv_timeout(PROGRESS_CAP)
+        .expect("the fence reached the owner flush barrier");
+    assert!(
+        completions.try_recv().is_err(),
+        "the fence completed while the syncer was still parked"
+    );
     release.send(()).unwrap();
     assert!(matches!(
         receive(&completions, 2).response.unwrap(),
@@ -1344,14 +1351,12 @@ pub(super) mod live_fencing {
             assert!(matches!(fence(&node, 2).unwrap(), Response::Status(_)));
             let log = node.log_for_test(2);
             wait_prepared(&log, 1);
-            let syncs = log.stats().namespace_syncs;
             let Response::LiveLeased(leased) =
                 extent_exchange(&node, Request::LeaseLiveExtent { epoch: 2 })
             else {
                 panic!("expected lease")
             };
             assert_eq!(leased.profile.namespace_sync_ns, 0);
-            assert_eq!(log.stats().namespace_syncs, syncs);
             assert_eq!(leased.extent.segment.file_index, 0);
             assert_eq!(config.partition.wal_file_bytes, 32 * 1024);
             drop(log);
@@ -1526,17 +1531,11 @@ pub(super) mod live_fencing {
                         && matches!(work.request, Request::Fence { .. } | Request::Seal { .. })),
                     "seal {seal}: the barrier started while an export was in flight"
                 );
+                assert!(
+                    queue.runnable().is_none(),
+                    "seal {seal}: the barrier was not held at the queue front"
+                );
             }
-            // The barrier may not be served while the export holds the owner:
-            // no completion at all may arrive before the export returns. This
-            // is a negative check, so a slow machine only makes it more certain.
-            assert!(
-                matches!(
-                    completions.recv_timeout(Duration::from_millis(500)),
-                    Err(mpsc::RecvTimeoutError::Timeout)
-                ),
-                "seal {seal}: the barrier completed while an export was in flight"
-            );
             resume.send(()).unwrap();
             let Response::LiveExports(_) = receive(&completions, 1).response.unwrap() else {
                 panic!("expected exports")
@@ -1606,16 +1605,17 @@ pub(super) mod live_fencing {
             )
             .is_ok()
         );
-        // The stream request may not be served while the fence holds the
-        // owner: no completion at all may arrive before the fence returns.
-        // This is a negative check, so a slow machine only makes it certain.
-        assert!(
-            matches!(
-                completions.recv_timeout(Duration::from_millis(500)),
-                Err(mpsc::RecvTimeoutError::Timeout)
-            ),
-            "the stream request completed while the fence held the owner"
-        );
+        {
+            let queue = node.control.shared.queue.lock();
+            assert!(
+                queue.work.iter().any(|work| work.id == 2),
+                "the stream request was not queued behind the fence"
+            );
+            assert!(
+                queue.runnable().is_none(),
+                "the stream request was not held at the queue front"
+            );
+        }
         release.send(()).unwrap();
         receive(&completions, 1).response.unwrap();
         receive(&completions, 2).response.unwrap();
@@ -1694,18 +1694,11 @@ pub(super) mod live_fencing {
                 "the retirement started while an export was in flight"
             );
             assert_eq!(queue.active_retirements, 0);
+            assert!(
+                queue.runnable().is_none(),
+                "the retirement was not held at the queue front"
+            );
         }
-        // The retirement may not be served while the export holds the owner: no
-        // completion at all may arrive before the export returns. This is a
-        // negative check, so a slow machine only makes it more certain, and it
-        // is the same window the dead-WAL park test uses.
-        assert!(
-            matches!(
-                completions.recv_timeout(Duration::from_millis(500)),
-                Err(mpsc::RecvTimeoutError::Timeout)
-            ),
-            "the retirement completed while an export was in flight"
-        );
         resume.send(()).unwrap();
         let Response::LiveExports(_) = receive(&completions, 1).response.unwrap() else {
             panic!("expected exports")
@@ -5941,7 +5934,7 @@ fn archive_retirement_status_wait_released_on_fence() {
         "the fence must succeed"
     );
     let waiter = waiter_completions
-        .recv_timeout(PROGRESS_CAP)
+        .recv_timeout(Duration::from_secs(2))
         .expect("fence must release the parked waiter before its deadline");
     assert_eq!(waiter.id, 1);
     let error = match waiter.response {

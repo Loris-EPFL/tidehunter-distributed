@@ -267,10 +267,10 @@ fn a_crash_above_a_held_owner_recovers_the_long_confirmed_suffix() {
     let fixture = hold_owner_fixture();
     let db = fixture.open();
     let core = Arc::clone(&db.core);
-    core.clients[0]
+    let _hold = core.clients[0]
         .client
         .lock()
-        .leased_test_hold_next_completion();
+        .leased_test_hold(HeldWrite::Frame(0));
     let held = spawn_write(&core, fixture.operation(0, 1), vec![put(1000, 1)]);
     wait_for("the held owner frame is in flight", || {
         core.clients[0].client.lock().leased_flights_in_flight() == 1

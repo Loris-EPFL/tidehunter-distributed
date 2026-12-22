@@ -10,7 +10,7 @@ fn entry(sequence: u64) -> InFlightEntry {
 
 #[test]
 fn one_generation_owns_an_operation_until_retirement() {
-    let table = InFlight::new(2, RandomState::new());
+    let table = InFlight::new(2);
     let operation = [3; 16];
     table.with_operation(operation, |entries| {
         entries.insert(operation, entry(0));
@@ -26,7 +26,7 @@ fn one_generation_owns_an_operation_until_retirement() {
 
 #[test]
 fn locked_window_freezes_and_updates_every_operation() {
-    let table = InFlight::new(2, RandomState::new());
+    let table = InFlight::new(2);
     let operations = [[1; 16], [2; 16]];
     table.with_operations(&operations, |locked| {
         for (index, operation) in operations.iter().enumerate() {

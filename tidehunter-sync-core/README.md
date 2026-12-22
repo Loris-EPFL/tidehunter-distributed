@@ -20,6 +20,11 @@ dev-only crates reach a release binary. The arrangement and the required
 (`docs/research/RUST-CRATE-SURVEY-2026-12-02.md`, sections 4 and 6). `shuttle`
 is Apache-2.0; it is enabled only by model tests.
 
+`--features loom` selects [Loom](https://docs.rs/loom/0.7.3/loom/) types
+instead. Loom 0.7.3 (MIT, `tokio-rs/loom`) is pinned, off by default, enabled
+only by model tests, and excluded together with `shuttle` by a
+`compile_error!`; a release build with it fails to compile.
+
 ## Layout
 
 - `src/slots.rs`: `SlotCredit` (atomic free-slot bitmap, bounded wait-free
@@ -85,6 +90,28 @@ behind the feature only to record this) is therefore indistinguishable from the
 production `Release` store and no schedule exposes the difference. The models
 check the publication *order* and the protocol invariants, not the
 `Release`/`Acquire` pairing itself.
+
+## Loom models
+
+`cargo test -p tidehunter-sync-core --features loom`. Loom explores the C11
+orderings, so these models fail when an ordering that carries the proof is
+weakened. Each model has two threads and at most three preemptions, and a
+negative control that weakens one ordering to `Relaxed`:
+
+- `FingerprintTable`: the key's `Release` store and `Acquire` load publish the
+  slot's flight (`slots/loom_tests.rs`).
+- `PublishedFloor`: a waiter is woken by the crossing that covers it, and the
+  cover's `Release` store publishes what lies below it (`floor/loom_tests.rs`).
+  Loom's `Condvar::wait_timeout` never times out, so a lost wake-up is a
+  deadlock.
+- `RangeFlag`: a publication above a range applies only after the range's clear
+  (`range_flag/loom_tests.rs`).
+
+`RetireGate` and `RingPool` have no Loom model. Their proofs rest on `SeqCst`
+loads, stores and read-modify-writes, and Loom treats `SeqCst` accesses as
+`AcqRel` (only `fence(SeqCst)` is modelled: Loom README, "Unsupported
+features"), so it rejects a correct handshake. Shuttle checks their
+interleavings.
 
 ## Next models
 

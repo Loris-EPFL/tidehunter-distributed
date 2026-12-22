@@ -43,13 +43,23 @@
 //! take no lock at all.
 //!
 //! The largest resident charge is the shard budget minus fixed arrays. A sharded
-//! cache keeps at least [`MIN_SHARD_BYTES`] per shard; smaller budgets use one
-//! shard. A protected keyspace reserves one quarter of the resident allowance.
+//! cache keeps at least [`MIN_SHARD_BYTES`] per shard, so small budgets still
+//! get several locks; a record above its shard's allowance is not cached.
+//! Budgets below twice that use one shard. A protected keyspace reserves one
+//! quarter of the resident allowance.
+//!
+//! An insertion takes its shard lock once: admission, placement and the copy
+//! of a value up to [`COPY_UNDER_LOCK_BYTES`] happen in one hold. A larger
+//! value is copied outside the lock, between an admission check and the
+//! insertion, to bound the hold.
 //!
 //! # Retained memory
 //!
-//! Every fill copies the value into an exact-size allocation before it is
-//! admitted (`detach`), whatever backs the caller's `Bytes`. A value that is a
+//! Every fill the table stores is a copy of the value in an exact-size
+//! allocation (`detach`), whatever backs the caller's `Bytes`. A refused fill
+//! copies nothing, except a value above [`COPY_UNDER_LOCK_BYTES`] that the
+//! table admits and then cannot place: its copy is made before the insertion.
+//! A value that is a
 //! slice of a pooled or aligned read block (live/sealed NVMe-oF reads, up to
 //! several KiB for a 1 KiB value) therefore never pins that block, and the
 //! charged payload equals the bytes the cache really retains. There is no
@@ -122,9 +132,12 @@ const BYTE_OWNER_BYTES: usize = size_of::<Box<[u8]>>() + 2 * size_of::<usize>();
 /// Most shards one cache uses. More shards than concurrent readers add only
 /// per-shard memory (one counter block of about 8 KiB each).
 const MAX_SHARDS: usize = 64;
-/// Smallest budget of one shard when the cache has several. This is also the
-/// largest record a sharded cache can hold.
-const MIN_SHARD_BYTES: usize = 8 * 1024 * 1024;
+/// Smallest budget of one shard when the cache has several. A record must fit
+/// one shard, its metadata included.
+const MIN_SHARD_BYTES: usize = 1024 * 1024;
+/// Values up to this size are copied under the shard lock, so their insertion
+/// takes it once; a larger value would lengthen the hold too much.
+const COPY_UNDER_LOCK_BYTES: usize = 64 * 1024;
 /// Counter stripes of a disabled cache. Striping keeps concurrent misses off
 /// one cache line; there is no table behind any stripe.
 const DISABLED_STRIPES: usize = 16;
@@ -207,9 +220,12 @@ impl Entry {
 
 pub(super) struct PreparedEntry {
     key: CacheKey,
+    /// The caller's bytes until the table detaches them to store them.
     value: Bytes,
+    detached: bool,
     payload_bytes: usize,
-    fingerprint: u64,
+    /// A warm from a published put, which the placement policy can skip.
+    post_publish: bool,
 }
 
 /// Prepared entries are transient stack-owned values; boxing this enum would
@@ -219,11 +235,10 @@ pub(super) enum InsertPreparation {
     Prepared(PreparedEntry),
     Disabled,
     Oversize,
-    Admission,
 }
 
-/// A preparation bound to the shard that admitted it. Insertion must reach the
-/// same shard, because the entry's placement fingerprint is shard-local.
+/// A preparation bound to its shard. Insertion decides admission under that
+/// shard's lock, whose table holds the key's history.
 #[doc(hidden)]
 pub struct ShardedPreparation {
     shard: usize,
@@ -395,7 +410,6 @@ impl ShardCounters {
             InsertPreparation::Prepared(_) => {}
             InsertPreparation::Disabled => bump(&self.bypass_disabled),
             InsertPreparation::Oversize => bump(&self.rejected_oversize),
-            InsertPreparation::Admission => bump(&self.bypass_admission),
         }
     }
 
@@ -656,14 +670,8 @@ impl CacheTable {
         };
     }
 
-    /// `budget_bytes` is this shard's budget. `admit` runs the advisory
-    /// preflight under the shard mutex; everything else here is lock-free.
-    fn prepare_with(
-        budget_bytes: usize,
-        key: CacheKey,
-        value: &Bytes,
-        admit: impl FnOnce(usize) -> Option<u64>,
-    ) -> InsertPreparation {
+    /// The lock-free size checks against `budget_bytes`, this shard's budget.
+    fn prepare_with(budget_bytes: usize, key: CacheKey, value: &Bytes) -> InsertPreparation {
         let metadata_bytes = Self::metadata_bytes(budget_bytes);
         if metadata_bytes == 0 {
             return InsertPreparation::Disabled;
@@ -680,29 +688,43 @@ impl CacheTable {
         {
             return InsertPreparation::Oversize;
         }
-        let Some(fingerprint) = admit(payload_bytes) else {
-            return InsertPreparation::Admission;
-        };
         InsertPreparation::Prepared(PreparedEntry {
             key,
-            value: detach(value),
+            value: value.clone(),
+            detached: false,
             payload_bytes,
-            fingerprint,
+            post_publish: false,
         })
+    }
+
+    /// The admission decision: `None` refuses the entry, otherwise its
+    /// placement fingerprint.
+    fn admit(&mut self, entry: &PreparedEntry) -> Option<u64> {
+        if entry.post_publish && self.policy.skips_post_publish_warming(entry.key.keyspace) {
+            return None;
+        }
+        self.preflight(&entry.key, entry.payload_bytes)
+    }
+
+    /// Admit and place one prepared entry in one hold of the table.
+    fn insert(&mut self, entry: PreparedEntry) -> bool {
+        let Some(fingerprint) = self.admit(&entry) else {
+            bump(&self.counters.bypass_admission);
+            return false;
+        };
+        self.insert_entry(entry, fingerprint)
     }
 
     #[cfg(test)]
     fn insert_verified(&mut self, key: CacheKey, value: &Bytes) -> bool {
-        let prepared = Self::prepare_with(self.budget_bytes, key, value, |payload_bytes| {
-            self.preflight(&key, payload_bytes)
-        });
+        let prepared = Self::prepare_with(self.budget_bytes, key, value);
         self.insert_prepared(prepared)
     }
 
     #[cfg(test)]
     fn insert_prepared(&mut self, prepared: InsertPreparation) -> bool {
         match prepared {
-            InsertPreparation::Prepared(entry) => self.insert_entry(entry),
+            InsertPreparation::Prepared(entry) => self.insert(entry),
             rejected => {
                 self.counters.record_rejection(&rejected);
                 false
@@ -715,12 +737,13 @@ impl CacheTable {
         clippy::expect_used,
         reason = "the candidate set only contains occupied slots"
     )]
-    fn insert_entry(&mut self, prepared: PreparedEntry) -> bool {
+    fn insert_entry(&mut self, prepared: PreparedEntry, fingerprint: u64) -> bool {
         let PreparedEntry {
             key,
             value,
+            detached,
             payload_bytes,
-            fingerprint,
+            post_publish: _,
         } = prepared;
         let keyspace_id = usize::from(key.keyspace);
         let protected = self.policy.protected_keyspace == Some(key.keyspace);
@@ -799,7 +822,7 @@ impl CacheTable {
         let allocation = self.remove_entry(slot);
         let entry = Entry {
             key,
-            value,
+            value: if detached { value } else { detach(&value) },
             benefit: u8::from(seen >= 2),
             protected,
         };
@@ -1005,7 +1028,8 @@ impl ReadCache {
         self.shards[self.route(identity)].table.lock().get(&key)
     }
 
-    /// Prepare a fill with the value bytes the read path just verified.
+    /// Prepare a fill with the value bytes the read path just verified. Takes
+    /// no lock and copies nothing; [`Self::insert_prepared`] decides.
     ///
     /// The cache retains only the value; a tombstone or a missing member is
     /// never inserted, so `None` never needs an entry of its own.
@@ -1020,11 +1044,7 @@ impl ReadCache {
         }
         let key = CacheKey { identity, keyspace };
         let shard = self.route(identity);
-        let table = &self.shards[shard].table;
-        let preparation =
-            CacheTable::prepare_with(self.shard_budget_bytes, key, value, |payload| {
-                table.lock().preflight(&key, payload)
-            });
+        let preparation = CacheTable::prepare_with(self.shard_budget_bytes, key, value);
         ShardedPreparation { shard, preparation }
     }
 
@@ -1037,22 +1057,11 @@ impl ReadCache {
         keyspace: u8,
         value: &Bytes,
     ) -> ShardedPreparation {
-        if !self.enabled {
-            return ShardedPreparation::disabled();
+        let mut prepared = self.prepare(identity, keyspace, value);
+        if let InsertPreparation::Prepared(entry) = &mut prepared.preparation {
+            entry.post_publish = true;
         }
-        let key = CacheKey { identity, keyspace };
-        let shard = self.route(identity);
-        let table = &self.shards[shard].table;
-        let preparation =
-            CacheTable::prepare_with(self.shard_budget_bytes, key, value, |payload| {
-                let mut table = table.lock();
-                if table.policy.skips_post_publish_warming(keyspace) {
-                    None
-                } else {
-                    table.preflight(&key, payload)
-                }
-            });
-        ShardedPreparation { shard, preparation }
+        prepared
     }
 
     /// Only a prepared entry reaches a table. Every rejection is counted with
@@ -1064,7 +1073,20 @@ impl ReadCache {
         }
         let shard = &self.shards[prepared.shard & self.mask];
         match prepared.preparation {
-            InsertPreparation::Prepared(entry) => shard.table.lock().insert_entry(entry),
+            InsertPreparation::Prepared(mut entry) => {
+                if entry.value.len() > COPY_UNDER_LOCK_BYTES {
+                    // Copy a large value outside the lock, and only when the
+                    // table would admit it now; insertion decides again.
+                    let refused = shard.table.lock().admit(&entry).is_none();
+                    if refused {
+                        bump(&shard.counters.bypass_admission);
+                        return false;
+                    }
+                    entry.value = detach(&entry.value);
+                    entry.detached = true;
+                }
+                shard.table.lock().insert(entry)
+            }
             rejected => {
                 shard.counters.record_rejection(&rejected);
                 false
@@ -1141,7 +1163,8 @@ impl ReadCache {
             return;
         }
         for shard in self.shards.iter() {
-            let mut table = shard.table.lock();
+            // A walk of every slot: its hold counts even when uncontended.
+            let mut table = shard.table.lock().timed();
             for slot in 0..table.slots.len() {
                 let evict = table.slots[slot].as_ref().is_some_and(|entry| {
                     entry.key.keyspace == keyspace.0 && entry.key.identity.batch < version

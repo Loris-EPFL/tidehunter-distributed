@@ -49,6 +49,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import analyze
 import campaign
 import cloud_campaign
+import fabric_counters
 import floors
 import cloud_layout
 import ack_contract as contracts
@@ -4463,6 +4464,7 @@ def guest_operation(config, request, clients, *, local_mode=None):
                 break
         if rss_anon is None:
             raise SafetyError("owner process status has no RssAnon: " + str(pid))
+        cpu_usage = str(status.get("CPUUsageNSec"))
         meminfo = {}
         for line in Path("/proc/meminfo").read_text().splitlines():
             name, _, rest = line.partition(":")
@@ -4500,7 +4502,9 @@ def guest_operation(config, request, clients, *, local_mode=None):
             dmesg_text = command(["dmesg"], timeout=10)
         except Exception:
             dmesg_text = ""
-        return {"case_id": case_id, "host_index": index, "unit": unit, "pid": pid,
+        return {"cpu_usage_nsec": int(cpu_usage) if cpu_usage.isdigit() else None,
+                "fabric": fabric_counters.sample(),
+                "case_id": case_id, "host_index": index, "unit": unit, "pid": pid,
                 "rss_anon_bytes": rss_anon,
                 "memory_peak_bytes": int(status.get("MemoryPeak") or 0),
                 "meminfo": meminfo,
