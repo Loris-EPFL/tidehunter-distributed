@@ -51,6 +51,7 @@ use crate::metrics::TimerExt;
 use crate::wal::position::WalFileId;
 use std::collections::{BTreeMap, HashSet};
 use std::sync::Weak;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -204,13 +205,13 @@ pub(crate) struct StoredSnapshot {
 /// [`OlderStream`]); the stored region names each of them, so a generation
 /// that is no longer serving keeps the replay floor retirement and trim need.
 /// `durable_ends` holds, per owner partition, the proven durable byte end of
-/// its serving stream.
+/// its serving stream; the pass reads it when it takes the fronts.
 pub(crate) fn rebuild_control_region(
     table: &HybridTable,
     force_store: bool,
     promotion_cut: Option<BatchVersion>,
     older: &[OlderStream],
-    durable_ends: &[(u32, u64)],
+    durable_ends: &[(u32, &AtomicU64)],
 ) -> Result<StoredSnapshot, LocalDbError> {
     // One pass at a time (see `TableInner::pass`): the stored cut and the head
     // below are read under it, so no other pass can store between this pass
@@ -513,13 +514,17 @@ pub(crate) fn rebuild_control_region(
 /// take. A stream front can name an appended but unsynced batch, so replay
 /// starts no later than the owner's proven durable end. Replay then reads
 /// more, never less.
-fn bounded_fronts(mut fronts: Vec<StreamFront>, durable_ends: &[(u32, u64)]) -> Vec<StreamFront> {
+fn bounded_fronts(
+    mut fronts: Vec<StreamFront>,
+    durable_ends: &[(u32, &AtomicU64)],
+) -> Vec<StreamFront> {
     for front in &mut fronts {
-        if let Some(&(_, end)) = durable_ends
+        if let Some((_, end)) = durable_ends
             .iter()
-            .find(|&&(partition, _)| partition == front.partition)
+            .find(|(partition, _)| *partition == front.partition)
         {
-            front.replay_from = front.replay_from.min(end);
+            // Acquire pairs with the poller's Release store.
+            front.replay_from = front.replay_from.min(end.load(Ordering::Acquire));
         }
     }
     fronts
