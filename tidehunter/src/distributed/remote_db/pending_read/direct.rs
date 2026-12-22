@@ -41,6 +41,8 @@ use std::io;
 use std::os::fd::{AsRawFd, OwnedFd, RawFd};
 use std::panic::AssertUnwindSafe;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+#[cfg(test)]
+use std::sync::atomic::AtomicI32;
 use std::sync::{Arc, mpsc};
 use std::thread::{self, JoinHandle, Thread};
 use std::time::{Duration, Instant};
@@ -69,6 +71,8 @@ const MAX_RESOLVE_ROUNDS: u32 = 16;
 /// commands. The mailbox total is `max_pending_reads + CONTROL_SLACK`.
 const CONTROL_SLACK: usize = 16;
 const REQUEST_ID: u64 = 1;
+#[cfg(test)]
+const NO_TEST_OVERRIDE: i32 = i32::MIN;
 
 /// Dense lookup key of one file slot: `(generation, partition, file)`.
 type FileKey = (u64, u32, u64);
@@ -290,7 +294,9 @@ struct RingSlab {
     #[cfg(test)]
     created: std::sync::atomic::AtomicUsize,
     #[cfg(test)]
-    fail_next_read: AtomicBool,
+    next_completion: AtomicI32,
+    #[cfg(test)]
+    next_enter: AtomicI32,
 }
 
 impl RingSlab {
@@ -311,18 +317,32 @@ impl RingSlab {
             #[cfg(test)]
             created: std::sync::atomic::AtomicUsize::new(0),
             #[cfg(test)]
-            fail_next_read: AtomicBool::new(false),
+            next_completion: AtomicI32::new(NO_TEST_OVERRIDE),
+            #[cfg(test)]
+            next_enter: AtomicI32::new(NO_TEST_OVERRIDE),
         }
     }
 
     #[cfg(test)]
-    fn arm_fail_next_read(&self) {
-        self.fail_next_read.store(true, Ordering::SeqCst);
+    fn arm_completion(&self, result: i32) {
+        self.next_completion.store(result, Ordering::SeqCst);
     }
 
     #[cfg(test)]
-    fn take_fail_next_read(&self) -> bool {
-        self.fail_next_read.swap(false, Ordering::SeqCst)
+    fn take_completion(&self) -> Option<i32> {
+        let result = self.next_completion.swap(NO_TEST_OVERRIDE, Ordering::SeqCst);
+        (result != NO_TEST_OVERRIDE).then_some(result)
+    }
+
+    #[cfg(test)]
+    fn arm_enter(&self, errno: i32) {
+        self.next_enter.store(errno, Ordering::SeqCst);
+    }
+
+    #[cfg(test)]
+    fn take_enter(&self) -> Option<i32> {
+        let errno = self.next_enter.swap(NO_TEST_OVERRIDE, Ordering::SeqCst);
+        (errno != NO_TEST_OVERRIDE).then_some(errno)
     }
 
     /// Take the ring of one checked-out slot, creating it lazily on first use.
@@ -1162,9 +1182,12 @@ impl DirectReads {
             };
             let mut call = ActiveCall::new(self, ring_slot, ring, recorded);
             #[cfg(test)]
-            if self.slab.take_fail_next_read() {
-                call.ring_mut()
-                    .override_completion_result(REQUEST_ID, -libc::EBADF);
+            if let Some(result) = self.slab.take_completion() {
+                call.ring_mut().override_completion_result(REQUEST_ID, result);
+            }
+            #[cfg(test)]
+            if let Some(errno) = self.slab.take_enter() {
+                call.ring_mut().override_enter_result(errno);
             }
 
             let mut ranges = SmallVec::<[(RawFd, u64, u64, usize); 8]>::new();
@@ -1510,6 +1533,21 @@ impl DirectReads {
                         continue;
                     }
                     self.retire_files(&affected, false, deadline)?;
+                    // A short read on a live controller is a namespace or
+                    // media verdict: unknown bytes were returned for an
+                    // admitted member. The read fails and stops the authority,
+                    // matching the live-read contract; a verifyable lost
+                    // controller took the recovery branch above.
+                    if error.kind() == io::ErrorKind::UnexpectedEof {
+                        super::super::record_first_failure(
+                            &self.state.first_failure,
+                            None,
+                            None,
+                            "read_completion",
+                            &error,
+                        );
+                        self.state.poison();
+                    }
                     return Err(LocalDbError::with_kind(error.kind(), error.to_string()));
                 }
                 Err(other) => {
@@ -1524,6 +1562,18 @@ impl DirectReads {
     #[cfg(test)]
     pub(super) fn rings_created_for_test(&self) -> usize {
         self.slab.created.load(Ordering::Relaxed)
+    }
+
+    /// Arm one completion result override on the ring of the next read.
+    #[cfg(test)]
+    pub(super) fn arm_next_completion_result_for_test(&self, result: i32) {
+        self.slab.arm_completion(result);
+    }
+
+    /// Arm one `io_uring_enter` errno on the ring of the next read.
+    #[cfg(test)]
+    pub(super) fn arm_next_enter_result_for_test(&self, errno: i32) {
+        self.slab.arm_enter(errno);
     }
 
     /// Make the next read fail as a lost controller on every owner and fail
@@ -1543,7 +1593,7 @@ impl DirectReads {
                 return Err(LocalDbError::new("read control actor did not answer"));
             }
         }
-        self.slab.arm_fail_next_read();
+        self.slab.arm_completion(-libc::EBADF);
         Ok(())
     }
 

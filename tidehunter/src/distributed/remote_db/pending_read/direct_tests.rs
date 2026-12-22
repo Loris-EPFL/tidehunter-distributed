@@ -643,6 +643,429 @@ fn direct_read_refuses_after_session_loss_without_submitting() {
 }
 
 #[test]
+fn direct_short_read_on_a_live_controller_stops_the_database() {
+    let case = Case::new(1);
+    let address = case.positions[0]
+        .resolve_address(&case.locations)
+        .expect("position resolves");
+    case.reads
+        .direct
+        .as_ref()
+        .expect("direct reads are built")
+        .arm_next_completion_result_for_test(512);
+    let error = case
+        .reads
+        .read_member_before(0, &address, 0, Instant::now() + WAIT, None)
+        .expect_err("a short read on a live controller is fatal");
+    assert!(
+        error.to_string().contains("short namespace read"),
+        "the fatal verdict names the short read: {error}"
+    );
+    assert!(
+        case.reads.failed(),
+        "a short read on a live controller poisons the read authority"
+    );
+    let refused = case
+        .reads
+        .read_member_before(0, &address, 0, Instant::now() + WAIT, None)
+        .expect_err("a poisoned authority refuses later reads");
+    assert!(
+        refused.message().contains("read authority is poisoned or closed"),
+        "the later read names the poison: {}",
+        refused.message()
+    );
+}
+
+#[test]
+fn direct_short_read_on_a_lost_controller_recovers() {
+    let case = Case::new(1);
+    let address = case.positions[0]
+        .resolve_address(&case.locations)
+        .expect("position resolves");
+    let first = case
+        .reads
+        .read_member_before(0, &address, 0, Instant::now() + WAIT, None)
+        .expect("first direct read");
+    assert_eq!(first[0], case.frames[0], "first read returns the member");
+    let file = address.offset / case._fixture.config.partition.wal_file_bytes;
+    register_reconnect_target(&case.pool, &case._fixture, file);
+    let direct = case
+        .reads
+        .direct
+        .as_ref()
+        .expect("direct reads are built");
+    direct
+        .force_next_controller_loss_for_test()
+        .expect("inject lost controller");
+    direct.arm_next_completion_result_for_test(512);
+    let before = case
+        ._fixture
+        .metrics
+        .snapshot()
+        .counts
+        .read_controller_resumes;
+    let resumed = case
+        .reads
+        .read_member_before(0, &address, 0, Instant::now() + WAIT, None)
+        .expect("a short read on a lost controller recovers");
+    assert_eq!(resumed[0], case.frames[0], "resumed read returns the value");
+    assert!(
+        !case.reads.failed(),
+        "a short read of a lost controller does not poison the authority"
+    );
+    assert_eq!(
+        case._fixture
+            .metrics
+            .snapshot()
+            .counts
+            .read_controller_resumes
+            - before,
+        1,
+        "exactly one controller resume is counted"
+    );
+}
+
+#[test]
+fn direct_eio_is_retried_by_the_ring_without_poisoning() {
+    let case = Case::new(1);
+    let address = case.positions[0]
+        .resolve_address(&case.locations)
+        .expect("position resolves");
+    case.reads
+        .direct
+        .as_ref()
+        .expect("direct reads are built")
+        .arm_next_completion_result_for_test(-libc::EIO);
+    let frames = case
+        .reads
+        .read_member_before(0, &address, 0, Instant::now() + WAIT, None)
+        .expect("the ring re-reads the failed page");
+    assert_eq!(frames[0], case.frames[0], "the retried page returns the member");
+    assert!(
+        !case.reads.failed(),
+        "a retried EIO page does not poison the authority"
+    );
+    assert!(
+        case._fixture
+            .metrics
+            .snapshot()
+            .counts
+            .read_eio_retries
+            > 0,
+        "the EIO page retry is recorded"
+    );
+}
+
+#[test]
+fn direct_eagain_enter_is_retried_without_poisoning() {
+    let case = Case::new(1);
+    let address = case.positions[0]
+        .resolve_address(&case.locations)
+        .expect("position resolves");
+    case.reads
+        .direct
+        .as_ref()
+        .expect("direct reads are built")
+        .arm_next_enter_result_for_test(libc::EAGAIN);
+    let frames = case
+        .reads
+        .read_member_before(0, &address, 0, Instant::now() + WAIT, None)
+        .expect("an EAGAIN enter is retried");
+    assert_eq!(frames[0], case.frames[0], "the retried enter returns the member");
+    assert!(
+        !case.reads.failed(),
+        "an EAGAIN enter does not poison the authority"
+    );
+}
+
+#[test]
+fn direct_admission_park_is_bounded_by_the_read_deadline() {
+    let case = Case::build(1, 1, WAIT);
+    let address = case.positions[0]
+        .resolve_address(&case.locations)
+        .expect("position resolves");
+    let held = case
+        .reads
+        .state
+        .reserve(1, 1, 1, 1)
+        .expect("hold the only request credit");
+    let started = Instant::now();
+    let error = case
+        .reads
+        .read_member_before(
+            0,
+            &address,
+            0,
+            started + Duration::from_millis(50),
+            None,
+        )
+        .expect_err("a parked admission observes its read deadline");
+    assert_eq!(
+        error.kind(),
+        io::ErrorKind::TimedOut,
+        "the parked admission keeps the deadline kind: {error}"
+    );
+    assert!(
+        started.elapsed() < WAIT,
+        "the admission park is bounded by the read deadline"
+    );
+    drop(held);
+    let frames = case
+        .reads
+        .read_member_before(0, &address, 0, Instant::now() + WAIT, None)
+        .expect("the next read admits and completes");
+    assert_eq!(frames[0], case.frames[0], "the admitted read returns the member");
+    assert!(
+        !case.reads.failed(),
+        "a bounded admission park does not poison the authority"
+    );
+}
+
+#[test]
+fn direct_one_device_read_per_get_and_per_distinct_position() {
+    let case = Case::new(8);
+    for index in 0..8 {
+        let before = case
+            ._fixture
+            .metrics
+            .snapshot()
+            .counts
+            .completed_read_ops;
+        let fresh = case.new_reader(WAIT);
+        let value = fresh
+            .read(KeySpace(0), &case.key, case.positions[index])
+            .expect("the direct read succeeds")
+            .expect("the member is a put");
+        assert_eq!(
+            value, case.values[index],
+            "the read returns value {index}"
+        );
+        let after = case
+            ._fixture
+            .metrics
+            .snapshot()
+            .counts
+            .completed_read_ops;
+        assert_eq!(
+            after - before,
+            1,
+            "scalar get {index} issues one device read"
+        );
+    }
+    let fresh = case.new_reader(WAIT);
+    let rows = vec![
+        (case.key.clone(), case.positions[0]),
+        (case.key.clone(), case.positions[0]),
+    ];
+    let before = case
+        ._fixture
+        .metrics
+        .snapshot()
+        .counts
+        .completed_read_ops;
+    let values = fresh
+        .read_many(KeySpace(0), &rows)
+        .expect("the duplicate batch succeeds");
+    assert_eq!(values.len(), 2, "every requested slot returns");
+    assert!(
+        values.iter().all(|value| value.as_ref() == Some(&case.values[0])),
+        "both duplicate slots return the value"
+    );
+    let after = case
+        ._fixture
+        .metrics
+        .snapshot()
+        .counts
+        .completed_read_ops;
+    assert_eq!(
+        after - before,
+        1,
+        "duplicate positions in one call share one device read"
+    );
+    let fresh = case.new_reader(WAIT);
+    let rows = vec![(case.key.clone(), case.positions[0]); 40];
+    let before = case
+        ._fixture
+        .metrics
+        .snapshot()
+        .counts
+        .completed_read_ops;
+    let values = fresh
+        .read_many(KeySpace(0), &rows)
+        .expect("the hash-indexed duplicate batch succeeds");
+    assert_eq!(values.len(), rows.len(), "every duplicate slot returns");
+    assert!(
+        values.iter().all(|value| value.as_ref() == Some(&case.values[0])),
+        "the hash-indexed duplicates return the value"
+    );
+    let after = case
+        ._fixture
+        .metrics
+        .snapshot()
+        .counts
+        .completed_read_ops;
+    assert_eq!(
+        after - before,
+        1,
+        "forty duplicate positions share one device read"
+    );
+}
+
+#[test]
+fn direct_byte_budget_splits_a_page_and_preserves_order() {
+    let case = Case::new(2);
+    let addresses = [
+        case.positions[0]
+            .resolve_address(&case.locations)
+            .expect("first position resolves"),
+        case.positions[1]
+            .resolve_address(&case.locations)
+            .expect("second position resolves"),
+    ];
+    let wal_file_bytes = case._fixture.config.partition.wal_file_bytes;
+    let single_charge = |address: &PhysicalValueAddress| -> usize {
+        let block = 4096u64;
+        let offset = address.offset % wal_file_bytes;
+        let start = offset / block * block;
+        let end = offset + u64::from(address.len);
+        let aligned_end = (end + block - 1) / block * block;
+        let plan = usize::try_from(aligned_end - start).expect("plan length") + 4095;
+        512 + super::member_charge(address).expect("member charge") + plan
+    };
+    let limit = single_charge(&addresses[0]).max(single_charge(&addresses[1]));
+    case.reads.set_limits_for_test(Some(limit), None);
+    let fresh = case.new_reader(WAIT);
+    let rows = vec![
+        (case.key.clone(), case.positions[0]),
+        (case.key.clone(), case.positions[1]),
+    ];
+    let values = fresh
+        .read_many(KeySpace(0), &rows)
+        .expect("a page above the byte budget splits into waves");
+    assert_eq!(values.len(), 2, "both slots return");
+    assert_eq!(
+        values[0].as_ref(),
+        Some(&case.values[0]),
+        "the first slot keeps input order"
+    );
+    assert_eq!(
+        values[1].as_ref(),
+        Some(&case.values[1]),
+        "the second slot keeps input order"
+    );
+    assert!(
+        !case.reads.failed(),
+        "a byte-budget split does not poison the authority"
+    );
+}
+
+#[test]
+fn direct_reads_refuse_outstanding_pause_and_block_new_admission() {
+    let case = Case::new(1);
+    let address = case.positions[0]
+        .resolve_address(&case.locations)
+        .expect("position resolves");
+    let held = case
+        .reads
+        .state
+        .reserve(1, 1, 1, 1)
+        .expect("hold one read credit");
+    let error = case
+        .reads
+        .pause_live_for_retirement()
+        .err()
+        .expect("retirement refuses while a read credit is held");
+    assert!(
+        error.message().contains("outstanding reads"),
+        "the refusal names outstanding reads: {}",
+        error.message()
+    );
+    drop(held);
+    let pause = case
+        .reads
+        .pause_live_for_retirement()
+        .expect("an idle direct service pauses");
+    let error = case
+        .reads
+        .read_member_before(
+            0,
+            &address,
+            0,
+            Instant::now() + Duration::from_millis(50),
+            None,
+        )
+        .expect_err("a paused admission waits to its deadline");
+    assert_eq!(
+        error.kind(),
+        io::ErrorKind::TimedOut,
+        "the paused admission keeps the deadline kind: {error}"
+    );
+    drop(pause);
+    let frames = case
+        .reads
+        .read_member_before(0, &address, 0, Instant::now() + WAIT, None)
+        .expect("the resumed admission serves the read");
+    assert_eq!(frames[0], case.frames[0], "the resumed read returns the member");
+    assert!(
+        !case.reads.failed(),
+        "a clean retirement pause does not poison the authority"
+    );
+}
+
+#[test]
+fn direct_oversized_requests_fail_before_device_io() {
+    let case = Case::new(1);
+    let address = case.positions[0]
+        .resolve_address(&case.locations)
+        .expect("position resolves");
+    let before = case
+        ._fixture
+        .metrics
+        .snapshot()
+        .counts
+        .completed_read_ops;
+    let too_many = vec![(0usize, address); 257];
+    let error = case
+        .reads
+        .read_members_before(&too_many, Instant::now() + WAIT, None)
+        .expect_err("a request above the page bound fails");
+    assert!(
+        error.message().contains("page bound"),
+        "the oversized request names the page bound: {}",
+        error.message()
+    );
+    let error = case
+        .reads
+        .read_member_before(
+            0,
+            &address,
+            16 * 1024 * 1024,
+            Instant::now() + WAIT,
+            None,
+        )
+        .expect_err("a request above the byte budget fails");
+    assert!(
+        error.message().contains("byte budget"),
+        "the oversized request names the byte budget: {}",
+        error.message()
+    );
+    let after = case
+        ._fixture
+        .metrics
+        .snapshot()
+        .counts
+        .completed_read_ops;
+    assert_eq!(
+        after, before,
+        "an oversized request issues no device read"
+    );
+    assert!(
+        !case.reads.failed(),
+        "an oversized request does not poison the authority"
+    );
+}
+
+#[test]
 fn stop_waits_for_an_active_read_waiter() {
     let case = Case::build(1, 1, WAIT);
     let address = case.positions[0]
