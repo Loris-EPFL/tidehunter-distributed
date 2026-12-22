@@ -372,7 +372,10 @@ const BYTE_BUDGET: &str = "request exceeds pending read byte budget";
 const MIN_MEMBER_BYTES: usize = 3 * 256
     + 3 * std::mem::size_of::<PhysicalValueAddress>()
     + 64
-    + 3 * (std::mem::size_of::<(PhysicalValueAddress, usize)>() + 1);
+    + 3 * (std::mem::size_of::<(PhysicalValueAddress, usize)>() + 1)
+    + 4 * (std::mem::size_of::<Weak<BatchSignal>>() + std::mem::size_of::<usize>())
+    + std::mem::size_of::<BatchSignal>()
+    + 2 * std::mem::size_of::<usize>();
 
 fn member_charge(position: &PhysicalValueAddress) -> Result<usize, LocalDbError> {
     let wire = (position.len as usize)
@@ -3316,7 +3319,7 @@ impl ReadService {
     /// Smallest pending byte budget that can serve one direct member crossing
     /// a block boundary: fixed overhead, one member's metadata and the
     /// aligned read plus its 4095-byte plan slack.
-    pub(super) const MIN_FLIGHT_BYTES: usize = 512 + MIN_MEMBER_BYTES + 12_287;
+    pub(super) const MIN_FLIGHT_BYTES: usize = 512 + MIN_MEMBER_BYTES + 3 * 256 + 12_287;
 
     /// Per-owner flight slots are capped only by the global request and byte
     /// budget, never divided by the owner count: a skewed read load must use
