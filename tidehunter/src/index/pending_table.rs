@@ -220,7 +220,6 @@ impl<V: Copy> PendingTable<V> {
     pub(crate) fn is_empty(&self) -> bool {
         self.len == 0
     }
-
 }
 
 impl Transaction {

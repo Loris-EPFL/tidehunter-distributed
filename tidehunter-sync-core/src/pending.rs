@@ -64,4 +64,3 @@ impl CommitFlag {
         self.status.store(REVERTED, Ordering::SeqCst);
     }
 }
-
