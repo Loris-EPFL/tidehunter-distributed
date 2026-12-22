@@ -1025,8 +1025,10 @@ impl Db {
             take()
         }
     }
-    /// Relaxed: a sample switch. It changes only under every shard of
-    /// `commits`, whose lock orders it for every commit holding one.
+    /// Relaxed: a sample switch. It changes under every shard of `commits`,
+    /// whose lock orders it for every commit holding one; only a timeline
+    /// disarm that misses its deadline clears it without them, and a commit
+    /// then records or skips one sample.
     fn write_armed(&self) -> bool {
         self.write_armed.load(Ordering::Relaxed) != 0
     }
@@ -1167,10 +1169,16 @@ impl Db {
     /// Drain admitted remote writes and finalize finite per-connection profile
     /// samples before a local metrics snapshot is collected.
     pub fn finish_write_profile(&self) -> Result<()> {
-        if let Backend::Remote(remote) = &self.backend {
-            let _gate = self.commits.arm();
-            self.set_write_armed(WRITE_PROFILE_ARMED, false);
-            remote.db.finish_write_profile().map_err(remote_error)?;
+        match &self.backend {
+            // Waits for a durable native commit still recording its sample.
+            Backend::Native(_) => {
+                let _gate = self.write_gate();
+            }
+            Backend::Remote(remote) => {
+                let _gate = self.commits.arm();
+                self.set_write_armed(WRITE_PROFILE_ARMED, false);
+                remote.db.finish_write_profile().map_err(remote_error)?;
+            }
         }
         Ok(())
     }
@@ -1279,6 +1287,11 @@ impl Db {
             set(
                 "write_commit_calls",
                 self.operations.load(Ordering::Relaxed),
+            );
+            // The population of `write_commit_ns`.
+            set(
+                "write_commit_timed_calls",
+                remote.write_commit.calls.load(Ordering::Relaxed),
             );
             set(
                 "write_commit_errors",
@@ -1503,6 +1516,11 @@ impl Db {
             set(
                 "write_commit_calls",
                 self.operations.load(Ordering::Relaxed),
+            );
+            // The population of `write_commit_ns`.
+            set(
+                "write_commit_timed_calls",
+                remote.write_commit.calls.load(Ordering::Relaxed),
             );
             set(
                 "write_commit_errors",

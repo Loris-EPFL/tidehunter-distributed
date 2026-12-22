@@ -160,7 +160,11 @@ fn a_timeline_disarm_does_not_overlap_a_commit_in_flight() {
             .lock()
             .leased_test_release_held();
         writer.join().expect("writer thread").expect("commit");
-        assert!(disarm.is_err(), "the commit in flight holds off the disarm");
+        let refused = format!("{:?}", disarm.map(|_| ()).expect_err("the disarm waits"));
+        assert!(
+            refused.contains("gate deadline expired"),
+            "the commit in flight holds off the disarm: {refused}"
+        );
     });
     db.wait_for_background_threads_to_finish()
         .expect("shutdown");

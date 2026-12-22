@@ -1015,7 +1015,8 @@ exported before the exact-owned fleet termination attempt.
 * Adapter stages expose cumulative `<stage>_ns`, `_calls` and
   `_errors`. `write_gate_wait` and the `write_commit` time record only while a
   write profile or write timeline is armed; `write_commit_calls` counts every
-  remote commit. The stages: `write_gate_wait`, `scalar_read`, `bulk_read`, `write_commit`,
+  remote commit and `write_commit_timed_calls` the commits whose time is in
+  `write_commit_ns`. The stages: `write_gate_wait`, `scalar_read`, `bulk_read`, `write_commit`,
   `read_submit`, `read_admission_wait`, `read_detached_wait` and `read_finish`.
   The old owner-wait fields were removed with the adapter owner mutex.
   Ordinary remote writers hold their thread's shard of a gate that only a
