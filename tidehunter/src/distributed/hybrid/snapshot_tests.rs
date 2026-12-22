@@ -704,12 +704,14 @@ fn a_forced_store_re_covers_the_same_cut_and_flushes_every_dirty_cell() {
     assert_eq!(advanced.cut, version(5));
     assert_eq!(advanced.promotion_cut, version(5));
 
-    // A frontier above the stored head defers before any work.
-    let deferred = rebuild_control_region(&fixture.table, true, Some(version(9)), &[])
-        .expect("a clamp above the head defers");
-    assert!(!deferred.stored && !deferred.forced, "{deferred:?}");
-    assert_eq!(deferred.promotion_cut, version(9));
-    assert_eq!(fixture.table.stored_cut(), version(5));
+    // A frontier above the published waterline is a caller defect.
+    let error = rebuild_control_region(&fixture.table, true, Some(version(9)), &[])
+        .expect_err("a clamp above the head must fail");
+    assert!(
+        error
+            .to_string()
+            .contains("forced promotion cut above the stored target")
+    );
     // A forced pass without a frontier is a caller bug, refused the same way.
     let error = rebuild_control_region(&fixture.table, true, None, &[])
         .expect_err("a forced store needs a frontier");
