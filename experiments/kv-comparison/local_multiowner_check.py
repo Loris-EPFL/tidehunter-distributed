@@ -46,20 +46,25 @@ class MultiownerMode(LocalMode):
         return proof
 
 
-def validate_prewrite_receipts(receipts, owners):
-    """Every owner reports its prewrite counters, and all are zero.
+def validate_no_prewrite_fill(receipts, owners):
+    """With wal-prewrite on, every owner of a fresh fixture fills nothing.
 
     An owner zero-fills only a WAL file that is on disk when it creates the log.
     This run starts from an empty fixture, so there is no such file. A count
     above zero means that an owner filled a file that it made itself.
+
+    This run does not prove that old files are filled. The engine tests
+    prewrite_zeroes_and_initializes_every_extent and
+    crash_before_ready_repeats_prewrite_on_restart in wal/external_tests.rs
+    prove that, without kernel NVMe.
     """
     if set(receipts) != set(range(owners)):
         raise ValueError('wal-prewrite requires preparation evidence from every owner')
     for owner, receipt in receipts.items():
         for field in ('wal_prewrite_bytes', 'wal_prewrite_ns', 'wal_prewrite_files'):
             if type(receipt.get(field)) is not int or receipt[field] != 0:
-                raise ValueError(f'wal-prewrite owner {owner} must report {field} = 0, '
-                                 f'got {receipt.get(field)!r}')
+                raise ValueError(f'fresh fixture with wal-prewrite on must fill nothing: owner {owner} '
+                                 f'reports {field} = {receipt.get(field)!r}')
 
 
 def capture_kernel_log(path, errors):
@@ -244,7 +249,7 @@ def main():
         if args.wal_prewrite:
             evidence['wal_prewrite_owners'] = mode.prewrite_receipts
             try:
-                validate_prewrite_receipts(mode.prewrite_receipts, args.owners)
+                validate_no_prewrite_fill(mode.prewrite_receipts, args.owners)
             except ValueError as error:
                 evidence['complete'] = False
                 evidence['errors'].append(str(error))

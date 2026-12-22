@@ -11,19 +11,24 @@ import cloud_controller
 
 class OwnerPrewriteTests(unittest.TestCase):
     def test_prewrite_proof_requires_every_owner_to_fill_nothing(self):
-        from local_multiowner_check import validate_prewrite_receipts
+        from local_multiowner_check import validate_no_prewrite_fill
         valid = {owner: {"wal_prewrite_bytes": 0, "wal_prewrite_ns": 0, "wal_prewrite_files": 0}
                  for owner in range(4)}
-        validate_prewrite_receipts(valid, 4)
+        validate_no_prewrite_fill(valid, 4)
         with self.assertRaisesRegex(ValueError, "every owner"):
-            validate_prewrite_receipts({0: valid[0]}, 4)
+            validate_no_prewrite_fill({0: valid[0]}, 4)
         for field in ("wal_prewrite_bytes", "wal_prewrite_ns", "wal_prewrite_files"):
+            missing = copy.deepcopy(valid)
+            del missing[0][field]
+            with self.subTest(field=field, value="missing"), \
+                    self.assertRaisesRegex(ValueError, field):
+                validate_no_prewrite_fill(missing, 4)
             for wrong in (None, 1, -1, False):
                 invalid = copy.deepcopy(valid)
                 invalid[0][field] = wrong
                 with self.subTest(field=field, value=wrong), \
                         self.assertRaisesRegex(ValueError, field):
-                    validate_prewrite_receipts(invalid, 4)
+                    validate_no_prewrite_fill(invalid, 4)
 
     def test_local_owner_writes_explicit_prewrite_before_validation(self):
         import yaml
