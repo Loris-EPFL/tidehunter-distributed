@@ -27,67 +27,6 @@ const PARTITION_CONTROL: u32 = u32::MAX - 15;
 const PARTITION_SPILL: u32 = u32::MAX - 16;
 const PARTITION_EXPIRY: u32 = u32::MAX - 17;
 
-fn position_proof(
-    node: &StorageNode,
-    authority: u64,
-    epoch: u64,
-    through: u64,
-) -> checkpoint::CheckpointPositionProof {
-    match node
-        .handle(
-            Request::CheckpointPosition {
-                authority_epoch: authority,
-                epoch,
-                through,
-            },
-            TcpLimits::default(),
-        )
-        .unwrap()
-    {
-        Response::CheckpointPosition {
-            database,
-            partition,
-            epoch,
-            durable_end,
-        } => checkpoint::CheckpointPositionProof {
-            database,
-            partition,
-            epoch,
-            durable_end,
-        },
-        _ => panic!("expected position proof"),
-    }
-}
-
-#[test]
-fn checkpoint_position_syncs_and_advances_owner_root() {
-    let temp = tempdir::TempDir::new("tcp-wal-position").unwrap();
-    let config = config(&temp.path().join("node"));
-    let node = StorageNode::open(config.clone(), metrics()).unwrap();
-    node.inventory.lock().fence_to(1).unwrap();
-    let receipt = node
-        .inventory
-        .lock()
-        .active(1)
-        .unwrap()
-        .append_complete_batch(RequestAuthority { epoch: 1 }, &batch(&config, 1, 0))
-        .unwrap();
-    let through = receipt.address().offset + u64::from(receipt.address().len);
-    let proof = position_proof(&node, 1, 1, through);
-    assert_eq!(proof.durable_end, through);
-    assert_eq!(position_proof(&node, 1, 1, 0).durable_end, through);
-    assert!(
-        config
-            .root
-            .join("epoch_0000000000000001/partition-wal-root-v1")
-            .is_file()
-    );
-    drop(node);
-    let node = StorageNode::open(config, metrics()).unwrap();
-    node.inventory.lock().fence_to(2).unwrap();
-    assert_eq!(position_proof(&node, 2, 1, 0), proof);
-}
-
 #[test]
 fn replay_live_wal_page_reads_frames_through_namespace_fixture() {
     use crate::distributed::durability::DurabilityTier;
@@ -104,10 +43,11 @@ fn replay_live_wal_page_reads_frames_through_namespace_fixture() {
     // The position sync must not settle or close the unadopted extent.
     let before = fixture.metrics.snapshot().counts.adoption_sync_exchanges;
     assert!(
-        client
-            .checkpoint_position(1, 1, through)
+        fixture
+            .node
+            .log_for_test(1)
+            .persist_wal_through(through)
             .unwrap()
-            .durable_end
             >= through
     );
     assert_eq!(
@@ -149,8 +89,6 @@ struct PageSource {
     pool: Arc<crate::distributed::nvmeof::live_pool::LiveControllerPool>,
     live_config: LiveClientConfig,
     through: u64,
-    /// Durable frontier of the serving epoch that its position proof must cover.
-    through2: u64,
 }
 
 impl PageSource {
@@ -174,7 +112,7 @@ impl PageSource {
         // The owner serves the fixture's first listed partition, so every
         // owner event of this source carries it.
         let fixture = Fixture::new_with_partitions(DurabilityTier::Native, 16384, vec![partition]);
-        let (through, live_config, writer, through2) = {
+        let (through, live_config, writer) = {
             let mut writer = fixture.writer_without_ahead();
             let through = if separate_groups {
                 let mut through = 0;
@@ -199,15 +137,20 @@ impl PageSource {
                 let last = receipts.last().unwrap().appended().address();
                 last.offset + u64::from(last.len)
             };
-            // The position proof must not settle or close the unadopted extent.
-            writer.checkpoint_position(1, 1, through).unwrap();
+            // The position barrier must not settle or close the unadopted
+            // extent.
+            fixture
+                .node
+                .log_for_test(1)
+                .persist_wal_through(through)
+                .unwrap();
             writer.close_leased_extent(&mut Vec::new(), None).unwrap();
             writer.fence_to(2).unwrap();
             let live_config = writer
                 .live_config
                 .clone()
                 .expect("the writer is configured");
-            let receipts = writer
+            writer
                 .submit_and_drain_leased_group(
                     2,
                     vec![super::batch(&fixture.config, 2, 3)],
@@ -215,9 +158,7 @@ impl PageSource {
                     1,
                 )
                 .unwrap();
-            let last = receipts.last().unwrap().appended().address();
-            let through2 = last.offset + u64::from(last.len);
-            (through, live_config, writer, through2)
+            (through, live_config, writer)
         };
         let pool_dir = tempdir::TempDir::new("replay-page-source").unwrap();
         let registry = crate::distributed::nvmeof::live_connect::LiveConnectionRegistry::open(
@@ -235,7 +176,6 @@ impl PageSource {
             live_config,
             through,
             writer,
-            through2,
         }
     }
 
@@ -460,8 +400,15 @@ fn replay_page_completes_while_a_stream_request_is_active() {
     let mut page_reader = source.client();
     open_archive(&mut page_reader, 2);
     let (stream_entered, stream_resume) = source.fixture.node.control.pause_next_stream_request();
-    let through2 = source.through2;
-    let proof = std::thread::spawn(move || prover.checkpoint_position(2, 2, through2));
+    let poll = std::thread::spawn(move || {
+        prover.request(Request::DurableProgress {
+            authority_epoch: 2,
+            epoch: 2,
+            after: 0,
+            max_wait_ms: 0,
+            sync: false,
+        })
+    });
     assert!(
         stream_entered.recv_timeout(WAIT_CAP).is_ok(),
         "the position proof never took its append ticket"
@@ -525,14 +472,11 @@ fn replay_page_completes_while_a_stream_request_is_active() {
         "the page returned {} batches",
         page.batches.len()
     );
-    let proof = proof
-        .join()
-        .expect("the proof thread panicked")
-        .expect("the position proof completes");
     assert!(
-        proof.durable_end >= through2,
-        "the proof covers the serving epoch: {} of {through2}",
-        proof.durable_end
+        poll.join()
+            .expect("the stream poll thread panicked")
+            .is_ok(),
+        "the stream poll completes"
     );
 }
 

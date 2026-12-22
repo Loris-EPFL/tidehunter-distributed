@@ -159,15 +159,12 @@ fn a_same_key_write_does_not_become_visible_before_its_predecessor() {
 }
 
 /// A batch is atomic for a live reader. One batch writes two keys and deletes
-/// a third that has a value; the insert is paused after the first member. The
-/// delete member has no position to compare, so it is the variant a
-/// position-keyed fence would miss.
+/// a third that has a value; its shard group is staged and paused before
+/// `Transaction::commit`.
 ///
-/// `native`: the read of the deleted key observes the in-progress insert (the
-/// fence counter proves it) and does not return a value until the insert
-/// finishes; then it sees the whole batch, delete included. `global_prefix`:
-/// the read answers the pre-batch value at once, because the cut excludes the
-/// whole batch. Neither returns half a batch.
+/// Both modes answer the pre-batch value at once while the batch is staged
+/// but uncommitted; after the commit the whole batch, delete included, is
+/// visible. Neither returns half a batch.
 #[test]
 fn a_live_read_never_returns_half_of_an_inserted_batch() {
     for visibility in [VisibilityMode::Native, VisibilityMode::GlobalPrefix] {
@@ -209,41 +206,23 @@ fn a_live_read_never_returns_half_of_an_inserted_batch() {
                 let _ = sender.send(answer);
             })
         };
-        match visibility {
-            VisibilityMode::Native => {
-                // The fence counter is the reader's observed progress: it
-                // reached the insert fence, so a partial answer would have
-                // been available already.
-                wait_for("the reader observed the in-progress insert", || {
-                    table.fence_reresolve_count() > 0
-                });
-                assert!(
-                    matches!(receiver.try_recv(), Err(mpsc::TryRecvError::Empty)),
-                    "native: a live read returned a value from a half-inserted batch"
-                );
-            }
-            VisibilityMode::GlobalPrefix => {
-                assert_eq!(
-                    receiver.recv_timeout(WAIT).unwrap().unwrap(),
-                    Some(vec![9; 32]),
-                    "global_prefix: the read answers the pre-batch state"
-                );
-            }
-        }
-        resume.send(()).unwrap();
-        if matches!(visibility, VisibilityMode::Native) {
-            assert_eq!(
-                receiver.recv_timeout(WAIT).unwrap().unwrap(),
-                None,
-                "native: the read resolves once the whole batch is inserted, delete included"
-            );
-        }
+        assert_eq!(
+            receiver.recv_timeout(WAIT).unwrap().unwrap(),
+            Some(vec![9; 32]),
+            "{visibility:?}: the read answers the pre-batch state while the batch is uncommitted"
+        );
         reader.join().unwrap();
+        resume.send(()).unwrap();
         assert_eq!(
             write.recv_timeout(WAIT).unwrap().unwrap(),
             version(&core, 1)
         );
         // The batch became visible whole: the put and the delete together.
+        assert_eq!(
+            db.get(KeySpace(0), &2u32.to_be_bytes()).unwrap(),
+            None,
+            "the delete member is visible only after commit"
+        );
         assert_eq!(
             db.get(KeySpace(0), &1u32.to_be_bytes())
                 .unwrap()

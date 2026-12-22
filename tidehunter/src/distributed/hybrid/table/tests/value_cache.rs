@@ -598,10 +598,9 @@ fn a_concurrent_overwrite_never_lets_a_later_read_return_the_old_value() {
 /// seqlock fence prevents.
 ///
 /// Batch C writes key 9 at sequence 20 and is published first. A paused batch B
-/// (sequence 10, keys 1 and 2) then holds the insert fence after its first
-/// member. A live read of key 9 must park and resolve after B, returning C's
-/// resident value; it must never answer from a cut below B, which would make
-/// key 9 absent (C is above that cut).
+/// (sequence 10, keys 1 and 2) is staged but not committed. A live read of key
+/// 9 must return immediately (it never waits for an uncommitted batch) with
+/// C's resident value, and the value must not regress after B commits.
 #[test]
 fn an_unrelated_batch_insert_does_not_hide_a_newer_resident_value() {
     use std::sync::mpsc;
@@ -650,34 +649,19 @@ fn an_unrelated_batch_insert_does_not_hide_a_newer_resident_value() {
     };
     entered
         .recv_timeout(Duration::from_secs(30))
-        .expect("the insert paused after its first member");
+        .expect("the insert paused after staging its first shard group");
 
-    let (started_tx, started_rx) = mpsc::sync_channel(1);
-    let (result_tx, result_rx) = mpsc::sync_channel(1);
+    let (answer_tx, answer_rx) = mpsc::sync_channel(1);
     let reader = {
         let table = fixture.table.clone();
         thread::spawn(move || {
-            let _ = started_tx.send(());
             let answer = table.get_value(ks, &[9; 4], table.live_cut());
-            let _ = result_tx.send(answer);
+            let _ = answer_tx.send(answer);
         })
     };
-    started_rx
+    let answer = answer_rx
         .recv_timeout(Duration::from_secs(30))
-        .expect("the reader started");
-    // The reader must not answer from the in-progress batch's window.
-    assert!(
-        matches!(result_rx.try_recv(), Err(mpsc::TryRecvError::Empty)),
-        "a live read returned while an unrelated batch's insert was in progress"
-    );
-    resume.send(()).expect("the insert resumes");
-    writer
-        .join()
-        .expect("the insert thread joins")
-        .expect("publish");
-    let answer = result_rx
-        .recv_timeout(Duration::from_secs(30))
-        .expect("the read resolves after the insert")
+        .expect("the read answers without waiting for the uncommitted batch")
         .expect("lookup");
     match answer {
         Some(ResolvedValue::Resident { value, .. }) => {
@@ -695,9 +679,16 @@ fn an_unrelated_batch_insert_does_not_hide_a_newer_resident_value() {
         None => panic!("the read answered from a cut below the paused batch"),
     }
     reader.join().expect("the reader joins");
+    resume.send(()).expect("the insert resumes");
+    writer
+        .join()
+        .expect("the insert thread joins")
+        .expect("publish");
     assert_eq!(
         live(9).as_deref(),
         Some(&b"newer"[..]),
         "the value must not regress after the insert completes"
     );
+    assert_eq!(live(1).as_deref(), Some(&b"b"[..]));
+    assert_eq!(live(2).as_deref(), Some(&b"b"[..]));
 }

@@ -8,17 +8,14 @@ use crate::mainnet_replay::{execute, prepare};
 use std::collections::BTreeMap;
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
-use std::sync::{
-    Arc,
-    atomic::{AtomicBool, Ordering},
-};
+use std::sync::Arc;
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 use tidehunter::distributed::durability::DurabilityTier;
 use tidehunter::distributed::remote_db::RemoteDatabaseConfig;
 use tidehunter::distributed::sui;
 use tidehunter::distributed::tcp::{
-    LiveTargetPool, OwnerHost, OwnerHostConfig, TcpLimits, TlsFiles, Transport,
+    LiveTargetPool, OwnerHost, OwnerHostConfig, ServeShutdown, TcpLimits, TlsFiles, Transport,
 };
 use tidehunter::metrics::Metrics;
 
@@ -133,13 +130,12 @@ fn explicit_domains_and_complete_batch_limits_are_admitted_before_open() {
 }
 
 struct Owners {
-    stop: Arc<AtomicBool>,
+    stop: Arc<ServeShutdown>,
     servers: Vec<JoinHandle<()>>,
 }
 impl Drop for Owners {
     fn drop(&mut self) {
-        // Release wakes the owner reactor; join before deleting its WAL directory.
-        self.stop.store(true, Ordering::Release);
+        self.stop.stop();
         for server in self.servers.drain(..) {
             if let Err(failure) = server.join() {
                 // A panic inside this guard while the test already unwinds would
@@ -164,7 +160,7 @@ fn fixture_at(
     endpoints: &mut BTreeMap<u16, String>,
 ) -> (Arc<TidehunterReplayBackend>, Owners) {
     let mut owners = Owners {
-        stop: Arc::new(AtomicBool::new(false)),
+        stop: Arc::new(ServeShutdown::new().unwrap()),
         servers: Vec::new(),
     };
     let mut databases = BTreeMap::new();
@@ -199,7 +195,6 @@ fn fixture_at(
             trusted_coordinator_id: Some([1; 32]),
             wal_member_read_policy: Default::default(),
             wal_prewrite: false,
-            max_device_reads_per_status: 64,
             durability: Default::default(),
         };
         let configfs = base.join("configfs");
@@ -445,7 +440,7 @@ async fn stopped_real_owners_fail_replay_and_authority_health() {
     let (backend, mut owners) = fixture(&root, &trace);
     // Stop the actual owner reactors, not a wrapper health hook. Release pairs
     // with their shutdown checks; joining makes the failure deterministic.
-    owners.stop.store(true, Ordering::Release);
+    owners.stop.stop();
     for server in owners.servers.drain(..) {
         server.join().unwrap();
     }

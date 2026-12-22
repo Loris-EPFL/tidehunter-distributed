@@ -25,13 +25,13 @@ use crate::distributed::group::GroupLimits;
 use crate::distributed::nvmeof::live_metrics::LiveNvmeMetrics;
 use crate::distributed::storage::CrashCut;
 use crate::distributed::tcp::{
-    LeasedSync, LiveClientConfig, OwnerHostConfig, StorageNode, TcpLimits, Transport,
+    LeasedSync, LiveClientConfig, OwnerHostConfig, ServeShutdown, StorageNode, TcpLimits, Transport,
 };
 use crate::distributed::test_bounds::PROGRESS_CAP;
 use crate::key_shape::{KeyShapeBuilder, KeySpaceConfig, KeyType};
 use std::fs;
 use std::net::TcpListener;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::AtomicBool;
 
 const KIB: u64 = 1024;
 const KEYS: usize = 64;
@@ -47,7 +47,7 @@ const CRASH_STATE: [&str; 3] = ["owner", "owner.configfs", "authority"];
 /// One owner process: the node and its serving thread.
 struct Owner {
     node: Arc<StorageNode>,
-    stop: Arc<AtomicBool>,
+    stop: Arc<ServeShutdown>,
     server: Option<JoinHandle<()>>,
 }
 
@@ -55,8 +55,7 @@ impl Owner {
     /// Close the listener and every session: the owner receives nothing
     /// more, as after a kill. The node itself stays alive until dropped.
     fn stop_serving(&mut self) {
-        // Release pairs with the owner service's shutdown check.
-        self.stop.store(true, Ordering::Release);
+        self.stop.stop();
         if let Some(server) = self.server.take() {
             server.join().unwrap();
         }
@@ -180,7 +179,7 @@ fn stop_marker(db: &ConcurrentRemoteDatabase) {
 
 impl Drop for Owner {
     fn drop(&mut self) {
-        self.stop.store(true, Ordering::Release);
+        self.stop.stop();
         if let Some(server) = self.server.take() {
             let _ = server.join();
         }
@@ -320,7 +319,7 @@ impl Fixture {
         // std sets SO_REUSEADDR on Unix listeners: the restarted owner binds
         // the address its predecessor released.
         let listener = TcpListener::bind(&self.address).unwrap();
-        let stop = Arc::new(AtomicBool::new(false));
+        let stop = Arc::new(ServeShutdown::new().unwrap());
         let serving = Arc::clone(&host);
         let stopping = stop.clone();
         let tls = self.config.tls.clone();

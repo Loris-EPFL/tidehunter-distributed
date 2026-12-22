@@ -451,7 +451,6 @@ class ScopeTests(unittest.TestCase):
                 "trusted_coordinator_id": [125] * 32,
                 "wal_member_read_policy": "async",
                 "wal_prewrite": False,
-                "max_device_reads_per_status": 128,
                 "durability": {"max_unsynced_age_ms": None,
                                "max_pending_completions": 4096},
             },

@@ -42,16 +42,24 @@ pub type Result<T, E = DbError> = std::result::Result<T, E>;
 fn error(e: impl std::fmt::Display) -> DbError {
     DbError::Io(std::io::Error::other(e.to_string()))
 }
-/// Keep the typed class (busy, missing, invalid) of a remote open failure.
-fn remote_error(e: super::storage::LocalDbError) -> DbError {
+fn remote_error_kind(e: &super::storage::LocalDbError) -> std::io::ErrorKind {
     // A manifest of the archived Exact-index engine is caller input that this
     // engine refuses; the database stays on `archive/multi-design`.
-    let kind = if e.is_exact_era_manifest() {
+    if e.is_exact_era_manifest() {
         std::io::ErrorKind::InvalidInput
     } else {
         e.kind()
-    };
-    DbError::Io(std::io::Error::new(kind, e.to_string()))
+    }
+}
+/// Keep the typed class and the remote error payload (including an uncertain
+/// write version) on a remote failure.
+fn remote_error(e: super::storage::LocalDbError) -> DbError {
+    let kind = remote_error_kind(&e);
+    DbError::Io(std::io::Error::new(kind, e))
+}
+/// The same error for each slot when one failed page has no per-slot cause.
+fn remote_error_copy(e: &super::storage::LocalDbError) -> DbError {
+    DbError::Io(std::io::Error::new(remote_error_kind(e), e.to_string()))
 }
 
 #[cfg(test)]
@@ -655,15 +663,35 @@ fn remote_multi_get<K: AsRef<[u8]>>(
     let output: Vec<_> = match values {
         Ok(values) => values
             .into_iter()
-            .map(|value| value.map_err(error))
+            .map(|value| value.map_err(remote_error))
             .collect(),
-        Err(e) => keys.iter().map(|_| Err(error(&e))).collect(),
+        Err(e) => keys.iter().map(|_| Err(remote_error_copy(&e))).collect(),
     };
     if let Some(trace) = trace {
         trace.event("api_finished");
         trace.finish(output.iter().all(Result::is_ok));
     }
     output
+}
+
+/// Presence page of the Sui adapter without the value-cache refill of
+/// `remote_multi_get`.
+fn remote_contains_many<K: AsRef<[u8]>>(
+    remote: &Remote,
+    ks: KeySpace,
+    keys: &[K],
+) -> Vec<Result<bool>> {
+    if keys.is_empty() {
+        return Vec::new();
+    }
+    let values = remote.bulk_read.run(|| remote.db.contains_many(ks, keys));
+    match values {
+        Ok(values) => values
+            .into_iter()
+            .map(|value| value.map_err(remote_error))
+            .collect(),
+        Err(e) => keys.iter().map(|_| Err(remote_error_copy(&e))).collect(),
+    }
 }
 impl Db {
     /// Live payload counters and verified namespace evidence, not configuration
@@ -688,7 +716,7 @@ impl Db {
     /// requests and installs). `None` for the native backend.
     pub fn owner_storage_stats(&self) -> Result<Option<super::storage::PartitionStats>> {
         match &self.backend {
-            Backend::Remote(remote) => remote.db.storage_stats().map(Some).map_err(error),
+            Backend::Remote(remote) => remote.db.storage_stats().map(Some).map_err(remote_error),
             Backend::Native(_) => Ok(None),
         }
     }
@@ -711,7 +739,7 @@ impl Db {
                 .db
                 .storage_stats_by_partition()
                 .map(Some)
-                .map_err(error),
+                .map_err(remote_error),
             Backend::Native(_) => Ok(None),
         }
     }
@@ -721,7 +749,7 @@ impl Db {
     /// backend. Benchmark observation only.
     pub fn published_frontier(&self) -> Result<Option<super::types::MutationVersion>> {
         match &self.backend {
-            Backend::Remote(remote) => remote.db.published_frontier().map_err(error),
+            Backend::Remote(remote) => remote.db.published_frontier().map_err(remote_error),
             Backend::Native(_) => Ok(None),
         }
     }
@@ -737,14 +765,17 @@ impl Db {
             Backend::Remote(remote) => remote
                 .into_database()?
                 .shutdown_live_target_final()
-                .map_err(error),
+                .map_err(remote_error),
             Backend::Native(_) => Err(error("final live shutdown requires a live remote backend")),
         }
     }
 
     pub fn register_nvmeof_metrics(&self, registry: &prometheus::Registry) -> Result<()> {
         match &self.backend {
-            Backend::Remote(remote) => remote.db.register_nvmeof_metrics(registry).map_err(error),
+            Backend::Remote(remote) => remote
+                .db
+                .register_nvmeof_metrics(registry)
+                .map_err(remote_error),
             Backend::Native(_) => Err(error("NVMe-oF requires a remote backend")),
         }
     }
@@ -765,7 +796,7 @@ impl Db {
     ) -> Result<Arc<Self>> {
         let db = NativeDb::open(path, shape, config, metrics)?;
         let shape = NativeDb::load_key_shape(path)?;
-        let capture_id = kv_capture::open(path, &shape, None).map_err(error)?;
+        let capture_id = kv_capture::open(path, &shape, None).map_err(DbError::from)?;
         Ok(Self::new(Backend::Native(db), shape, capture_id))
     }
     /// Opens a coordinated remote database with metrics built from the index
@@ -857,13 +888,14 @@ impl Db {
             return Err(error(unavailable));
         }
         let mut db = open(path, &shape, config).map_err(remote_error)?;
-        let capture_id = kv_capture::open(path, &shape, Some(&db.database_id())).map_err(error)?;
+        let capture_id =
+            kv_capture::open(path, &shape, Some(&db.database_id())).map_err(DbError::from)?;
         db.configure_sui_read_cache();
         let epoch = db.epoch();
-        let db = Arc::new(ConcurrentRemoteDatabase::new(db).map_err(error)?);
+        let db = Arc::new(ConcurrentRemoteDatabase::new(db).map_err(remote_error)?);
         let profile = db.read_profile_monitor();
         let relocator =
-            relocation::RemoteRelocator::start_worker(Arc::clone(&db)).map_err(error)?;
+            relocation::RemoteRelocator::start_worker(Arc::clone(&db)).map_err(DbError::from)?;
         // The retained-generation table is at or above 75 % of its bound: ask
         // relocation for a pass now instead of waiting for Sui's cadence, so old
         // generations retire (and the next open can trim them) long before the
@@ -965,7 +997,7 @@ impl Db {
                 }
             }
             Backend::Remote(remote) => {
-                remote.db.arm_write_profile(limit).map_err(error)?;
+                remote.db.arm_write_profile(limit).map_err(remote_error)?;
             }
         }
         Ok(())
@@ -977,7 +1009,7 @@ impl Db {
             Backend::Remote(remote) => remote
                 .db
                 .arm_write_timeline(limit, sample_every)
-                .map_err(error),
+                .map_err(remote_error),
             Backend::Native(_) => Err(error("write timeline requires a remote backend")),
         }
     }
@@ -986,7 +1018,7 @@ impl Db {
     pub fn finish_write_timeline(&self) -> Result<WriteTimelineExport> {
         let _gate = self.write_gate();
         match &self.backend {
-            Backend::Remote(remote) => remote.db.finish_write_timeline().map_err(error),
+            Backend::Remote(remote) => remote.db.finish_write_timeline().map_err(remote_error),
             Backend::Native(_) => Err(error("write timeline requires a remote backend")),
         }
     }
@@ -1004,7 +1036,7 @@ impl Db {
         remote
             .db
             .finish_write_timeline_until(deadline)
-            .map_err(error)
+            .map_err(remote_error)
     }
 
     /// Set before serving; zero disables extra actor/protocol diagnostic clocks.
@@ -1043,7 +1075,7 @@ impl Db {
     pub fn finish_write_profile(&self) -> Result<()> {
         let _gate = self.write_gate();
         if let Backend::Remote(remote) = &self.backend {
-            remote.db.finish_write_profile().map_err(error)?;
+            remote.db.finish_write_profile().map_err(remote_error)?;
         }
         Ok(())
     }
@@ -1548,7 +1580,7 @@ impl Db {
     pub fn validate_cached_read(&self) -> Result<()> {
         match &self.backend {
             Backend::Native(_) => Ok(()),
-            Backend::Remote(remote) => remote.db.validate_cached_read().map_err(error),
+            Backend::Remote(remote) => remote.db.validate_cached_read().map_err(remote_error),
         }
     }
     pub fn get(&self, ks: KeySpace, key: &[u8]) -> Result<Option<Bytes>> {
@@ -1590,19 +1622,21 @@ impl Db {
                 remote
                     .scalar_read
                     .run_sampled(remote.db.read_profile_timing(), || {
-                        remote.db.traced_get(ks, key, caller_id).map_err(error)
+                        remote
+                            .db
+                            .traced_get(ks, key, caller_id)
+                            .map_err(remote_error)
                     })
             }
         }
     }
-    /// The remote scalar read, without the engine op metric: `exists` of a
-    /// keyspace whose index key is a reduction calls it and records `exists`
-    /// once instead of also recording the internal `get`.
+    /// The remote scalar read, without the engine op metric: `traced_get`
+    /// records its op metric once.
     fn remote_get(&self, remote: &Remote, ks: KeySpace, key: &[u8]) -> Result<Option<Bytes>> {
         remote
             .scalar_read
             .run_sampled(remote.db.read_profile_timing(), || {
-                remote.db.get(ks, key).map_err(error)
+                remote.db.get(ks, key).map_err(remote_error)
             })
     }
     pub fn exists(&self, ks: KeySpace, key: &[u8]) -> Result<bool> {
@@ -1625,7 +1659,7 @@ impl Db {
                     .map(|metrics| metrics.exists_timer(ks));
                 self.read_calls.fetch_add(1, Ordering::Relaxed);
                 self.read_keys.fetch_add(1, Ordering::Relaxed);
-                remote.db.contains(ks, key).map_err(error)
+                remote.db.contains(ks, key).map_err(remote_error)
             }
             Backend::Remote(remote) => {
                 let _timer = self
@@ -1634,8 +1668,11 @@ impl Db {
                     .map(|metrics| metrics.exists_timer(ks));
                 self.read_calls.fetch_add(1, Ordering::Relaxed);
                 self.read_keys.fetch_add(1, Ordering::Relaxed);
-                self.remote_get(remote, ks, key)
-                    .map(|value| value.is_some())
+                remote
+                    .scalar_read
+                    .run_sampled(remote.db.read_profile_timing(), || {
+                        remote.db.contains(ks, key).map_err(remote_error)
+                    })
             }
         }
     }
@@ -1716,14 +1753,11 @@ impl Db {
             self.read_keys
                 .fetch_add(keys.len() as u64, Ordering::Relaxed);
             let began = Instant::now();
-            let values = remote_multi_get(remote, ks, keys, None);
+            let values = remote_contains_many(remote, ks, keys);
             if let Some(metrics) = &self.engine_ops {
                 metrics.observe_exists(ks, keys.len(), began.elapsed().as_micros());
             }
-            return values
-                .into_iter()
-                .map(|value| value.map(|v| v.is_some()))
-                .collect();
+            return values;
         }
         self.read_calls.fetch_add(1, Ordering::Relaxed);
         self.read_keys
@@ -1737,7 +1771,7 @@ impl Db {
                         .engine_ops
                         .as_ref()
                         .map(|metrics| metrics.exists_timer(ks));
-                    remote.db.contains(ks, key).map_err(error)
+                    remote.db.contains(ks, key).map_err(remote_error)
                 })
                 .collect(),
         }
@@ -1837,7 +1871,7 @@ impl Db {
                 .db
                 .write_batch_traced(operation, mutations, sample)
                 .map(|_| ())
-                .map_err(error)
+                .map_err(remote_error)
         })
     }
     pub fn write_batch(self: &Arc<Self>) -> WriteBatch {
@@ -1857,7 +1891,10 @@ impl Db {
     ) -> Result<Vec<(u32, crate::read_probe::ReadEvidence)>> {
         let _guard = self.write_gate();
         match &self.backend {
-            Backend::Remote(remote) => remote.db.evict_mapped_wal_for_benchmark().map_err(error),
+            Backend::Remote(remote) => remote
+                .db
+                .evict_mapped_wal_for_benchmark()
+                .map_err(remote_error),
             Backend::Native(_) => Err(error("mapped-WAL owner eviction requires a remote backend")),
         }
     }
@@ -1871,7 +1908,7 @@ impl Db {
         let _guard = self.write_gate();
         match &self.backend {
             Backend::Native(db) => db.persist_value_wal_for_benchmark(),
-            Backend::Remote(remote) => remote.db.flush_durable().map_err(error),
+            Backend::Remote(remote) => remote.db.flush_durable().map_err(remote_error),
         }
     }
     /// Native: rebuild the control region. Remote: the same forced snapshot
@@ -1880,7 +1917,11 @@ impl Db {
     pub fn force_rebuild_control_region(&self) -> Result<()> {
         match &self.backend {
             Backend::Native(db) => db.force_rebuild_control_region().map(|_| ()),
-            Backend::Remote(remote) => remote.db.force_rebuild_index().map(|_| ()).map_err(error),
+            Backend::Remote(remote) => remote
+                .db
+                .force_rebuild_index()
+                .map(|_| ())
+                .map_err(remote_error),
         }
     }
     pub fn wait_for_background_threads_to_finish(self: Arc<Self>) -> Result<()> {
@@ -1891,7 +1932,7 @@ impl Db {
                 db.wait_for_background_threads_to_finish();
                 Ok(())
             }
-            Backend::Remote(remote) => remote.into_database()?.shutdown().map_err(error),
+            Backend::Remote(remote) => remote.into_database()?.shutdown().map_err(remote_error),
         }
     }
     pub fn iterator(self: &Arc<Self>, ks: KeySpace) -> DbIterator {
@@ -2200,23 +2241,33 @@ impl WriteBatch {
 
     /// Commit with a caller-provided measurement identity, distinct from the operation ID.
     pub fn commit_traced(self, caller_sample_id: u64) -> Result<()> {
-        let Backend::Remote(remote) = &self.db.backend else {
-            return Err(error("write timeline requires a remote backend"));
+        let call = kv_capture::Call::begin(self.db.capture_id, KeySpace(0), kv_capture::BATCH, 0);
+        let result = match &self.db.backend {
+            Backend::Remote(remote) => {
+                let sample = remote.db.write_timeline.begin(caller_sample_id);
+                let _guard = self.db.shared_write_gate();
+                if let Some(sample) = sample {
+                    remote
+                        .db
+                        .write_timeline
+                        .event(sample, WriteTimelineStage::GateAcquired);
+                }
+                let result = self.db.commit_remote(self.mutations, sample);
+                if let Some(sample) = sample {
+                    remote.db.write_timeline.complete(
+                        sample,
+                        result.as_ref().err().map(|error| format!("{error:?}")),
+                    );
+                }
+                result
+            }
+            Backend::Native(_) => Err(error("write timeline requires a remote backend")),
         };
-        let sample = remote.db.write_timeline.begin(caller_sample_id);
-        let _guard = self.db.shared_write_gate();
-        if let Some(sample) = sample {
-            remote
-                .db
-                .write_timeline
-                .event(sample, WriteTimelineStage::GateAcquired);
+        if let Some(capture) = self.capture {
+            capture.finish(result.is_ok());
         }
-        let result = self.db.commit_remote(self.mutations, sample);
-        if let Some(sample) = sample {
-            remote.db.write_timeline.complete(
-                sample,
-                result.as_ref().err().map(|error| format!("{error:?}")),
-            );
+        if let Some(call) = call {
+            call.finish(result.is_ok());
         }
         result
     }

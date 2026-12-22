@@ -469,6 +469,7 @@ pub(crate) enum LivePausePoint {
     PositionRootLocked,
     PositionAfterRoot,
     LeaseWaitingForPersistence,
+    LeasePreparingFile,
     PrepareBeforePublish,
     ColdReadBeforeSync,
     ColdReadAfterSync,
@@ -569,6 +570,9 @@ pub struct PartitionStats {
     /// Scoped cold-grant fdatasyncs of a pinned WAL inode; they never advance
     /// the durable prefix, so they can repeat until a barrier does.
     pub cold_grant_syncs: u64,
+    /// Retirement finish passes deferred because the allocator had not passed
+    /// a victim. Exported from the owner's file maintenance counters.
+    pub deferred_retirements: u64,
     /// Currently charged resident/cache/read-CQ descriptor records, not disk total.
     pub registered_records: usize,
     pub reference_metadata_bytes: usize,
@@ -1521,34 +1525,27 @@ impl PartitionLog {
         // State may have changed while waiting for persistence. Recheck authority,
         // lifecycle, token, geometry and readiness before any allocator mutation.
         let (mut range, ready) = self.validate_live_extent_grant(&state, authority, after)?;
-        // A synchronous-tier lease must never expose a fallocated fragment:
-        // every DSYNC/FUA frame that lands in one pays an extent conversion plus
-        // a metadata journal commit on the acknowledgement path. The background
-        // preparer normally filled the next fragment before publishing
-        // readiness; this is the cold fallback, and it fills exactly this
-        // fragment, never the whole file. `fragment_ready` gates every grant and
-        // only a completed, data-synced fill of that fragment raises it; the
-        // preparation also refuses any fragment below the grant watermark, so a
-        // fill can never rewrite bytes the coordinator already names. Holding
-        // persistence freezes the writer position, so the validated range
-        // cannot move while its fragment is prepared.
-        let fragment = {
-            let len = self.config().fragment_bytes;
-            range.start - range.start % len
-        };
-        let preparer = if ready {
-            None
-        } else {
-            Some(
-                state
-                    .writer
-                    .as_ref()
-                    .ok_or(StorageError::Sealed)?
-                    .external_file_preparer(),
-            )
-        };
-        if let Some(preparer) = preparer {
+        if !ready {
+            // Prepare the file and, on the synchronous tier, its lease fragment
+            // before taking `state` again: the mapper's fallocate and fragment
+            // fill must never hold the owner state lock. Holding persistence
+            // freezes the writer position, so the validated range cannot move
+            // while it is prepared.
+            let config = self.config();
+            let fragment = range.start - range.start % config.fragment_bytes;
+            let file =
+                crate::wal::position::WalFileId::from_u64(range.start / config.wal_file_bytes);
+            let preparer = state
+                .writer
+                .as_ref()
+                .ok_or(StorageError::Sealed)?
+                .external_file_preparer();
             drop(state);
+            #[cfg(test)]
+            self.pause_live_at(LivePausePoint::LeasePreparingFile);
+            preparer
+                .ensure(file)
+                .map_err(|error| StorageError::Unknown(WalError::Io(error)))?;
             preparer
                 .ensure_fragment(fragment)
                 .map_err(|error| StorageError::Unknown(WalError::Io(error)))?;
@@ -1749,6 +1746,23 @@ impl PartitionLog {
         let config = self.config();
         let start = range.start;
         let end = range.end;
+        let file = crate::wal::position::WalFileId::from_u64(start / config.wal_file_bytes);
+        let fragment = start - start % config.fragment_bytes;
+        let preparer = state
+            .writer
+            .as_ref()
+            .ok_or(StorageError::Sealed)?
+            .external_file_preparer();
+        // Never enter the mapper's file preparation while `state` is held. The
+        // lease slow path prepared the file and fragment before this lock; a
+        // refusal here is a caller invariant failure, not a reason to fallocate
+        // under `state`. The check precedes the fatal poison below, so this
+        // refusal leaves state unchanged.
+        if !preparer.is_ready(file) || !preparer.is_fragment_ready(fragment) {
+            return Err(StorageError::Invalid(
+                "live extent file or fragment is not prepared",
+            ));
+        }
         state.poison = Some(WriterPoison::Fatal);
         let reserve_started = Instant::now();
         let allocation = state
@@ -3711,7 +3725,7 @@ impl PartitionLog {
     /// Syncer body: make everything appended durable and keep its stage timings
     /// for the waiter that triggered it. Runs on the single syncer thread. It
     /// uses the bounded live-root policy; explicit barriers catch the root up.
-    pub fn sync_for_frontier(&self) -> io::Result<()> {
+    pub fn sync_for_frontier(&self) -> io::Result<u64> {
         let mut profile = StorageWriteProfile::default();
         // The barrier demand is taken before the adoption scan: a round that
         // serves a nudge's demand must adopt after the demand was raised, so
@@ -3774,7 +3788,8 @@ impl PartitionLog {
             accumulated.persistence_capture = capture;
         }
         drop(accumulated);
-        result.map(|_| ()).map_err(io::Error::other)
+        result.map_err(io::Error::other)?;
+        Ok(self.durable_frontier.load(Ordering::Acquire))
     }
 
     /// Stage timings of background syncs since the last call.

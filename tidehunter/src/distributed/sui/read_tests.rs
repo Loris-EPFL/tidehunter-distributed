@@ -61,3 +61,31 @@ fn an_empty_batch_page_is_not_a_read_call() {
     db.wait_for_background_threads_to_finish()
         .expect("the database threads stop");
 }
+
+#[test]
+fn remote_errors_keep_kind_and_uncertain_version() {
+    use crate::distributed::storage::LocalDbError;
+    use crate::distributed::types::BatchVersion;
+    let version = BatchVersion {
+        epoch: 7,
+        sequence: 11,
+    };
+    let error = remote_error(LocalDbError::unknown(version, "append reply lost"));
+    let DbError::Io(io_error) = error else {
+        panic!("a remote error is an I/O error with a typed cause");
+    };
+    assert_eq!(io_error.kind(), std::io::ErrorKind::Other);
+    let cause = io_error
+        .get_ref()
+        .and_then(|error| error.downcast_ref::<LocalDbError>())
+        .expect("the remote error payload is retained");
+    assert_eq!(cause.uncertain_version, Some(version));
+    assert!(cause.to_string().contains("append reply lost"));
+
+    let invalid = LocalDbError::with_kind(std::io::ErrorKind::InvalidInput, "bad key");
+    let error = remote_error(invalid);
+    let DbError::Io(io_error) = error else {
+        panic!("a remote input error is an I/O error");
+    };
+    assert_eq!(io_error.kind(), std::io::ErrorKind::InvalidInput);
+}

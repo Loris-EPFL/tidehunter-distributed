@@ -784,7 +784,7 @@ impl IndexCut for BatchVersion {
     };
 
     /// Hybrid control-region format (native `LastProcessed` keeps 3).
-    const CONTROL_REGION_VERSION: u32 = 5;
+    const CONTROL_REGION_VERSION: u32 = 6;
 
     fn saturating_lag(self, _later: Self) -> u64 {
         // Metrics only. Sequences restart per fencing generation, so a

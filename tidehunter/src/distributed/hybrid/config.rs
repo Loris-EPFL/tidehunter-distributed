@@ -60,6 +60,9 @@ pub struct HybridIndexConfig {
     pub unload_jitter_pct: usize,
     pub num_flusher_threads: usize,
     pub num_pending_promotion_threads: usize,
+    /// Native `Config::commit_pool_size`: threads for the per-shard groups of
+    /// one published batch (0 = apply groups sequentially on the caller).
+    pub commit_pool_size: usize,
     pub direct_io: bool,
     pub sync_flush: bool,
     pub wal_file_size: u64,
@@ -106,6 +109,7 @@ impl Default for HybridIndexConfig {
             unload_jitter_pct: 30,
             num_flusher_threads: 4,
             num_pending_promotion_threads: 4,
+            commit_pool_size: 0,
             direct_io: false,
             sync_flush: false,
             wal_file_size: 10 * 1024 * 1024 * 1024,
@@ -225,9 +229,9 @@ impl HybridIndexConfig {
 
     /// The native index [`Config`] this hybrid configuration describes.
     ///
-    /// Value-route fields are neutralized: the commit pool and batch
-    /// compression belong to the owners' leased write path, not to the
-    /// coordinator's index.
+    /// Value-route fields are neutralized (batch compression belongs to the
+    /// owners' leased write path); `commit_pool_size` keeps native's meaning
+    /// for parallel staging of one published batch's shard groups.
     pub(crate) fn to_native_config(&self) -> Config {
         Config {
             frag_size: self.frag_size,
@@ -248,7 +252,7 @@ impl HybridIndexConfig {
             index_min_occupancy_pct: self.index_min_occupancy_pct,
             metrics_enabled: self.metrics_enabled,
             memory_gauge_interval_secs: self.memory_gauge_interval_secs,
-            commit_pool_size: 0,
+            commit_pool_size: self.commit_pool_size,
             num_pending_promotion_threads: self.num_pending_promotion_threads,
             open_lock_retry_timeout: self.open_lock_retry_timeout,
             index_auto_shard_threshold: self.index_auto_shard_threshold,
@@ -279,6 +283,7 @@ impl HybridIndexConfig {
             unload_jitter_pct: config.unload_jitter_pct,
             num_flusher_threads: config.num_flusher_threads,
             num_pending_promotion_threads: config.num_pending_promotion_threads,
+            commit_pool_size: config.commit_pool_size,
             direct_io: config.direct_io,
             sync_flush: config.sync_flush,
             wal_file_size: config.wal_file_size,
@@ -302,12 +307,15 @@ impl HybridIndexConfig {
         self.batch_codec.is_some() || self.compressed_batch_cache_bytes.is_some()
     }
 
-    /// The one-line warning the coordinator logs once at open, or `None`.
+    /// The one-line refusal for a distributed open that requests batch
+    /// compression, or `None`.
     pub(crate) fn unsupported_report(&self, database: &str) -> Option<String> {
         self.batch_compression_requested().then(|| {
             format!(
                 "unsupported: WAL batch compression requested for {database}; \
-                 the leased value route carries whole owner frames"
+                 the leased value route carries whole owner frames; \
+                 requested setting(s): index.batch_codec and/or \
+                 index.compressed_batch_cache_bytes; keep this database on the local disk"
             )
         })
     }

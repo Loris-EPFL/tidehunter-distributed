@@ -1340,15 +1340,8 @@ const LIVE_NVMEOF_DELTA_FIELDS: &[&str] = &[
     "control_adoption_wait_ns",
     "wait_readable_ns",
     "wait_readable_samples",
-    // Native visibility (`RemoteDatabaseConfig::visibility`): live point
-    // resolutions that had to resolve again behind the batch fence, the batch
-    // member-loop hold and the live reads' park on the insert gate, and
-    // acknowledged writes that needed no published-floor wait.
-    "native_fence_reresolves",
-    "native_insert_hold_ns",
-    "native_insert_hold_samples",
-    "native_insert_park_ns",
-    "native_insert_park_samples",
+    // Native visibility (`RemoteDatabaseConfig::visibility`): acknowledged
+    // writes that needed no published-floor wait.
     "native_ack_waits_avoided",
     // Always-on lock evidence (lock_metrics.rs): acquisitions, contended
     // acquisitions, their blocking wait and the sampled hold of every
@@ -1448,6 +1441,8 @@ const LIVE_NVMEOF_PEAK_FIELDS: &[&str] = &[
     // Deepest per-slot dependent mailbox observed at a gate registration
     // (parallel publication), peak.
     "max_parallel_dependents",
+    // Most batches inside `insert_published` at once, peak.
+    "max_native_commits_in_flight",
 ];
 /// Component groups this binary no longer samples. Readers admit a listed group
 /// as explicitly unavailable and still reject an absent group that is not listed,

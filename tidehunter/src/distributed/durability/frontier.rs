@@ -951,12 +951,16 @@ impl Frontier {
         }
     }
 
-    /// Publish a completed fsync of `capture`.
-    pub(super) fn finish_sync(&self, capture: &Capture) {
+    /// Publish a completed fsync of `capture`, which actually covered
+    /// `synced_end`. A live barrier round adopts leased frames after selecting
+    /// `capture`, so the persisted end can be above the captured end; publish
+    /// the actual durable end so the synced frontier does not lag adoption.
+    pub(super) fn finish_sync(&self, capture: &Capture, synced_end: u64) {
         let mut st = self.state.lock();
-        let bytes = capture.end - st.synced_end;
-        let batches = capture.batches - st.synced_batches;
-        st.synced_end = capture.end;
+        let end = synced_end.max(capture.end);
+        let bytes = end.saturating_sub(st.synced_end);
+        let batches = capture.batches.saturating_sub(st.synced_batches);
+        st.synced_end = end;
         st.synced_batches = capture.batches;
         let c = &mut st.counters;
         c.fsync_calls += 1;
@@ -965,10 +969,10 @@ impl Frontier {
         c.max_batches_per_fsync = c.max_batches_per_fsync.max(batches);
         // Positions appended during the fsync are older than "now"; the capture instant
         // is an upper bound of their age.
-        st.unsynced_since = (st.appended_end > capture.end).then_some(capture.taken);
+        st.unsynced_since = (st.appended_end > end).then_some(capture.taken);
         // Release: pairs with the Acquire in `synced()`. The fsync returned before this
         // store, so a reader that sees the new value sees durable data.
-        self.synced.store(capture.end, Ordering::Release);
+        self.synced.store(end, Ordering::Release);
         // Notified under the state lock, which every `wait_synced`/`wait_flush`
         // predicate is checked under: a parking_lot notify outside it can find
         // no registered waiter and be dropped.
@@ -1022,7 +1026,7 @@ impl Syncer {
     pub fn spawn(
         name: &str,
         frontier: Arc<Frontier>,
-        mut sync: impl FnMut(u64) -> io::Result<()> + Send + 'static,
+        mut sync: impl FnMut(u64) -> io::Result<u64> + Send + 'static,
     ) -> io::Result<Self> {
         {
             let mut st = frontier.state.lock();
@@ -1042,7 +1046,7 @@ impl Syncer {
                 // Terminates when `next_capture` returns None (stop or failure).
                 while let Some(capture) = worker.next_capture() {
                     match sync(capture.end) {
-                        Ok(()) => worker.finish_sync(&capture),
+                        Ok(end) => worker.finish_sync(&capture, end),
                         Err(error) => {
                             worker.fail_sync(format!("fsync through {}: {error}", capture.end));
                             return;
