@@ -586,19 +586,21 @@ impl HybridTable {
 
     /// One native snapshot pass (the cadence thread's call). `older` names every
     /// retained older generation; the stored region keeps a row for each.
+    /// `durable_ends` bounds the replay front of each owner's serving stream.
     pub(crate) fn snapshot_with(
         &self,
         older: &[OlderStream],
+        durable_ends: &[(u32, u64)],
     ) -> Result<StoredSnapshot, LocalDbError> {
         self.check_background_health()?;
-        snapshot::rebuild_control_region(self, false, None, older)
+        snapshot::rebuild_control_region(self, false, None, older, durable_ends)
     }
 
     /// [`Self::snapshot_with`] for an index-only table, which has no older
     /// generation.
     #[cfg(test)]
     pub(crate) fn snapshot(&self) -> Result<StoredSnapshot, LocalDbError> {
-        self.snapshot_with(&[])
+        self.snapshot_with(&[], &[])
     }
 
     /// A snapshot that must cover the relocation pass's scan cut `q` (A22/A23).
@@ -614,6 +616,7 @@ impl HybridTable {
         &self,
         q: BatchVersion,
         older: &[OlderStream],
+        durable_ends: &[(u32, u64)],
     ) -> Result<StoredSnapshot, LocalDbError> {
         self.check_background_health()?;
         let promotion_cut = self.last_processed();
@@ -627,7 +630,7 @@ impl HybridTable {
                 deferred_sync: None,
             });
         }
-        snapshot::rebuild_control_region(self, true, Some(promotion_cut), older)
+        snapshot::rebuild_control_region(self, true, Some(promotion_cut), older, durable_ends)
     }
 
     /// [`Self::snapshot_for_relocation_with`] for an index-only table.
@@ -636,7 +639,7 @@ impl HybridTable {
         &self,
         q: BatchVersion,
     ) -> Result<StoredSnapshot, LocalDbError> {
-        self.snapshot_for_relocation_with(q, &[])
+        self.snapshot_for_relocation_with(q, &[], &[])
     }
 }
 
