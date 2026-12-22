@@ -9,6 +9,7 @@
 use super::pipeline_tests::Fixture;
 use super::tests::{checkpoint_put, fail_stop_without_checkpoint};
 use super::*;
+use crate::distributed::tcp::StorageNode;
 use crate::distributed::test_bounds::PROGRESS_CAP;
 use std::fs;
 
@@ -598,4 +599,39 @@ fn open_asks_every_owner_for_live_exports_at_once() {
         release.send(()).unwrap();
         open.join().unwrap().shutdown().unwrap();
     });
+}
+
+/// Owner 0 fails after owner 1 was asked too. The open returns owner 0's
+/// error, and the next open succeeds over what the failed one left on owner 1.
+#[test]
+fn a_failed_first_owner_fails_the_open_and_the_next_open_recovers() {
+    for (arm, expected) in [
+        (
+            StorageNode::fail_next_live_exports_for_test as fn(&StorageNode),
+            "injected live export failure",
+        ),
+        (
+            StorageNode::refuse_next_renewal_for_test,
+            "coordinator lease renewal to partition 0 at open: injected lease refusal",
+        ),
+    ] {
+        let fixture = Fixture::new();
+        let db = fixture.open();
+        write_keys(&fixture, &db, 1);
+        db.shutdown().expect("shutdown");
+        drop(db);
+
+        arm(&fixture.nodes[0]);
+        let error = fixture
+            .try_open_with(fixture.config.clone())
+            .err()
+            .expect("owner 0 fails the open");
+        assert!(error.to_string().contains(expected), "{error}");
+
+        let mut db = fixture.open();
+        assert_reads_back(&mut db);
+        db.write_batch(fixture.operation(0, 100), vec![checkpoint_put(KEYS, 9)])
+            .expect("write after the failed open");
+        db.shutdown().expect("shutdown");
+    }
 }
