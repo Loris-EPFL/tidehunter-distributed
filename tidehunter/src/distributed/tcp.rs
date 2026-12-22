@@ -1443,12 +1443,12 @@ impl StorageNode {
 
     #[cfg(test)]
     pub(crate) fn fail_next_shape_adopt_after_for_test(&self, streams: usize) {
-        inventory::fail_adopt_shape_after_for_test(streams);
+        self.inventory.lock().shape_adopt_fail_after = streams;
     }
 
     #[cfg(test)]
     pub(crate) fn clear_shape_adopt_fail_for_test(&self) {
-        inventory::clear_adopt_shape_fail_for_test();
+        self.inventory.lock().shape_adopt_fail_after = 0;
     }
 
     #[cfg(test)]

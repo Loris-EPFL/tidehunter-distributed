@@ -180,20 +180,6 @@ pub(super) type LifecycleSlot = Option<super::super::nvmeof::live_target::LiveTa
 /// final shutdown join it while they hold the gate.
 pub(super) type LifecycleGate = Arc<Mutex<LifecycleSlot>>;
 
-#[cfg(test)]
-static ADOPT_SHAPE_FAIL_AFTER: std::sync::atomic::AtomicUsize =
-    std::sync::atomic::AtomicUsize::new(0);
-
-#[cfg(test)]
-pub(crate) fn fail_adopt_shape_after_for_test(streams: usize) {
-    ADOPT_SHAPE_FAIL_AFTER.store(streams, std::sync::atomic::Ordering::Relaxed);
-}
-
-#[cfg(test)]
-pub(crate) fn clear_adopt_shape_fail_for_test() {
-    ADOPT_SHAPE_FAIL_AFTER.store(0, std::sync::atomic::Ordering::Relaxed);
-}
-
 /// Access to an inventory that a lifecycle step may release during I/O.
 pub(super) trait InventoryAccess: std::ops::DerefMut<Target = NodeInventory> {
     /// Run `io` without the inventory mutex, then take it again.
@@ -321,6 +307,8 @@ pub struct NodeInventory {
     incarnation: [u8; 16],
     /// Ledger revision of this incarnation, raised per `persist_manifest`; pages freeze at one.
     revision: u64,
+    #[cfg(test)]
+    pub(super) shape_adopt_fail_after: usize,
     #[cfg(test)]
     trim_crash: Option<super::generation_control::OwnerTrimCrash>,
     #[cfg(test)]
@@ -782,6 +770,8 @@ impl NodeInventory {
             incarnation: super::durable_progress::new_incarnation()?,
             revision: 0,
             #[cfg(test)]
+            shape_adopt_fail_after: 0,
+            #[cfg(test)]
             trim_crash: None,
             #[cfg(test)]
             trim_detach_pause: None,
@@ -1223,7 +1213,7 @@ impl NodeInventory {
         )?;
         let shape_yaml = shape.to_yaml().map_err(TcpError::component)?;
         #[cfg(test)]
-        let fail_after = ADOPT_SHAPE_FAIL_AFTER.load(std::sync::atomic::Ordering::Relaxed);
+        let fail_after = inventory.shape_adopt_fail_after;
         #[cfg(test)]
         let mut adopted = 0;
         for log in inventory.logs.values() {
@@ -1233,7 +1223,7 @@ impl NodeInventory {
             {
                 adopted += 1;
                 if fail_after != 0 && adopted >= fail_after {
-                    ADOPT_SHAPE_FAIL_AFTER.store(0, std::sync::atomic::Ordering::Relaxed);
+                    inventory.shape_adopt_fail_after = 0;
                     return Err(TcpError::new("injected crash between owner streams"));
                 }
             }
