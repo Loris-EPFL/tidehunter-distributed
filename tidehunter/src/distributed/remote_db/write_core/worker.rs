@@ -512,7 +512,10 @@ impl ClientWorker {
                                     since.elapsed().as_micros().min(u128::from(u64::MAX)) as u64
                                 })
                             };
+                            let frame_len =
+                                payload.saturating_add(crate::distributed::group::FRAME_HEADER_LEN);
                             let seal_now = take != 0
+                                && !client.leased_packed_seal_withheld(frame_len)
                                 && client.leased_seal_now(
                                     k_target,
                                     policy.seal.max_wait_us,
@@ -522,8 +525,11 @@ impl ClientWorker {
                             if seal_now {
                                 seal_wait_since = None;
                             } else if take != 0 && policy.seal.max_wait_us != 0 {
-                                // The ready stage waits for a free flight;
-                                // only this knob bounds that wait.
+                                // The ready stage waits for a free flight, or
+                                // for an in-flight packed page to finish before
+                                // its seal gate admits it. The page write's own
+                                // deadline bounds the latter; this knob bounds
+                                // the flight wait.
                                 seal_wait_since.get_or_insert_with(Instant::now);
                             } else if take == 0 {
                                 seal_wait_since = None;
