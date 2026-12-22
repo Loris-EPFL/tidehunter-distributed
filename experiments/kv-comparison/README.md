@@ -74,15 +74,6 @@ accepted), and `local_dry_run.py --wal-prewrite`/`--no-wal-prewrite` overrides a
 case that does not set the value. The CI kernel NVMe/TCP proof runs a gating
 `--no-wal-prewrite` pass, then a gating `--wal-prewrite` pass.
 
-For the NVMe-oF write-engine selections, `nvmeof_path.py` exports the scalar
-controls in `puts.csv` (`G35W`) and `reads.csv` (`G35R`). Each `replays.csv`
-row (`G35S`) is one case: `concurrency` is the number of read callers and `K`
-is the planned pipeline depth (1 when omitted by the older matrix).
-`commit_*` and `get_*` are separate measurement-window API populations, not
-the synthetic job's `put`/`read` mix. Both API rates and mean in-flight values
-use the replay's own elapsed time. `checkpoints_per_second` measures trace
-repetitions, not full-node Sui checkpoint processing.
-
 ## Linux page-cache owner branch
 
 On `experiment/linux-pagecache-nvme-rdma`, the coordinator value cache remains,
@@ -2290,18 +2281,6 @@ the same owner and launch; the copies are replaced. A missing, foreign or
 stale receipt fails the case.
 
 Admission requires no planned ownership tier or recovery receipt: the executed
-document must simply omit the removed keys. `plot_cloud_comparison.py`,
-`focused_analysis.py` and `nvmeof_path.py` no longer group or export removed
-mode labels.
+document must simply omit the removed keys. `plot_cloud_comparison.py`
+and `focused_analysis.py` no longer group or export removed mode labels.
 
-## Compact leased A/B report
-
-For a completed `leased_ab_compact` export and its generated comparison report:
-
-```sh
-python3 experiments/kv-comparison/leased_ab.py --export /path/to/export --report /path/to/report --output /path/to/leased-report
-```
-
-The report keeps repetitions separate and labels cache and acknowledgement contracts.
-Synchronous leased acknowledgement does not wait for owner root adoption.
-The generic comparison plot does not support this selection; use this report instead.

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Synthetic mechanism cells for campaign stage 2 (M6, M9, M13) and the
+"""Synthetic mechanism cells for campaign stage 2 (M6, M9) and the
 stage-1 fault substitutes (S1-2S, S1-3S, S1-5S/M8, S1-6S).
 
 The frozen `storage-node` binary is the `kv-research` executable, so a cell is
@@ -9,14 +9,9 @@ process; each owner is the `--experimental-storage-node` mode of the same
 binary. Nothing here opens a device, an SSH session or a cloud resource: the
 operator driver `experiments/gcp-rdma/fault_cells.py` owns the lifecycle.
 
-Two limits decide the shape of this table, and both are properties of the
-frozen binary, not of the plan:
+One limit of the frozen binary, not of the plan, decides the shape of this
+table:
 
-* `dataset.value_size` is one of 64, 256, 512, 1024, 4096, 8192, 16384, 65536,
-  so the plan's 132,462 B mainnet value cannot be written literally. M13 uses a
-  two-member `put_batch` of 65,536 B values, whose encoded frame is 131,296 B:
-  the same 132 KB class, 1,166 B below the plan's figure and 65,760 B above the
-  64 KiB `leased_flush_min_frame_bytes` threshold it is meant to cross.
 * the coordinator's native registry (`flush_pending`, `large_table_contention`,
   `flush_count`, `snapshot_written_bytes`) is created by the engine with a
   throwaway `Registry`, so a `kv-research` cell exports only the
@@ -53,14 +48,6 @@ PUT_NATIVE_HEADER_BYTES = 4
 DEVICE_READS_PER_KEY_LIMIT = 1.05
 TIERS = ('native',)
 UNIFORM = 'uniform'
-# 2 x (65,536 + KEY_BYTES(32) + 32) + 96 = 131,296 B: the plan's mainnet batch is
-# 132,462 B and the covering-flush threshold (`leased_flush_min_frame_bytes`)
-# is 65,536 B. 65,536 B is the largest legal `dataset.value_size`, so a
-# two-member batch is the closest frame the frozen binary can build.
-BATCH_132KB = 2
-VALUE_132KB = 65_536
-ENCODED_132KB = (VALUE_132KB + 32 + 32) * BATCH_132KB + 96
-FUA_THRESHOLD = 64 << 10
 # Synthetic cells reuse one namespace per unit so a restart, a second
 # coordinator or a verification pass addresses the same physical keys.
 UNIT_PREFIX = 'mechanism'
@@ -878,26 +865,6 @@ def verify(cell, output, *, observations=None):
                              dict(gone=gone, note=retirement.get('note'),
                                   retire_requests=observations.get('retire_requests'))))
 
-    if cell['family'] == 'M13':
-        frames = stats.get('leased_frames_total', 0.0)
-        covered = stats.get('leased_flush_covered_frames_total', 0.0)
-        fua = stats.get('fua_writes_total', 0.0)
-        fraction = (fua / frames) if frames else None
-        checks.append(_check('live leased frames recorded', frames > 0, frames))
-        checks.append(_check('a covering flush crossed the 64 KiB threshold',
-                             covered > 0,
-                             dict(covered_frames=covered,
-                                  threshold_bytes=FUA_THRESHOLD,
-                                  encoded_batch_bytes=ENCODED_132KB)))
-        checks.append(_check('enumerated batch is above the flush threshold',
-                             ENCODED_132KB > FUA_THRESHOLD,
-                             dict(encoded=ENCODED_132KB, threshold=FUA_THRESHOLD)))
-        checks.append(_check('most frames avoid FUA',
-                             fraction is not None and fraction < 0.5,
-                             dict(fua_writes=fua, frames=frames,
-                                  fua_fraction=fraction)))
-        checks.append(_check('no write error', errors == 0, errors))
-
     if role == 'verify':
         read = evidence(output)
         opened = read.get('open') or {}
@@ -944,9 +911,8 @@ def verify(cell, output, *, observations=None):
     return dict(cell=cell['id'], role=role, tier=cell['tier'], synthetic=True,
                 ok=all(check['ok'] for check in checks), checks=checks,
                 live={key: stats.get(key) for key in
-                      ('leased_frames_total', 'leased_flushes_total',
-                       'leased_flush_covered_frames_total', 'fua_writes_total',
-                       'completed_read_ops_total', 'errors_total')},
+                      ('leased_frames_total', 'completed_read_ops_total',
+                       'errors_total')},
                 metrics={'completed_operations': manifest.get('completed_operations'),
                          'errors_or_wrong_values': errors})
 

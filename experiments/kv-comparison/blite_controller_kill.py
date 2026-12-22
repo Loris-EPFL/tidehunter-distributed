@@ -290,7 +290,6 @@ def run_kill(owner_binary, paper_binary, work_root, args, before_dmesg):
         job = base.make_job("after_writes", args.entries, 4096,
                             args.wal_file_bytes)
         job["paper"]["measurement_seconds"] = args.measurement_seconds
-        job["read_lanes"] = args.read_lanes
         config_document, options = paper_campaign._prepared_document(
             controller, job, case_dir, api)
         coordinator = Path(options["path"])
@@ -485,7 +484,6 @@ def main():
     parser.add_argument("--small-seconds", type=int, default=1)
     parser.add_argument("--measurement-seconds", type=int, default=5)
     parser.add_argument("--callers", type=int, default=4)
-    parser.add_argument("--read-lanes", type=int, default=8)
     parser.add_argument("--wal-file-bytes", type=int, default=8 * 1024 * 1024)
     parser.add_argument("--reconnect-timeout", type=int, default=60)
     parser.add_argument("--phase-timeout", type=int, default=300)
