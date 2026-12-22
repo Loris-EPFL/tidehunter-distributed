@@ -1114,7 +1114,9 @@ impl PackedPages {
             } else {
                 low = low.min(done_start);
                 high = high.max(done_through);
-                self.done.swap_remove(index);
+                // `done` stays sorted: `flush_range` and `covers` walk it in
+                // order, so a removal must not move the last interval in front.
+                self.done.remove(index);
             }
         }
         if low <= self.written_end {

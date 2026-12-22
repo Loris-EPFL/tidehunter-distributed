@@ -541,6 +541,35 @@ fn out_of_order_completion_advances_only_the_contiguous_frontier() {
     );
 }
 
+/// A completion that merges the first of three done intervals must not move
+/// the last interval in front: `flush_range` and `covers` walk `done` in order.
+#[test]
+fn completing_the_first_of_three_intervals_keeps_done_sorted() {
+    let fixture = Fixture::single_partition(DurabilityTier::Native, 1 << 20);
+    let mut scripted = ScriptedPages::new(fixture);
+    scripted.pages.written_end = 0;
+    scripted.pages.done = vec![(4096, 5000), (8192, 9000), (12288, 13000)];
+    scripted.pages.inflight.push(scripted_write(1, 0, 4096, 4096));
+    assert!(
+        scripted.pages.complete(1).is_some(),
+        "the in-flight write completes"
+    );
+    assert_eq!(
+        scripted.pages.done,
+        vec![(8192, 9000), (12288, 13000)],
+        "the remaining intervals keep ascending order"
+    );
+    assert_eq!(scripted.pages.written_end, 5000);
+    assert!(
+        scripted.pages.covers(8192, 9000),
+        "the interval moved from the tail is still covered"
+    );
+    assert!(
+        scripted.pages.covers(12288, 13000),
+        "the last interval is still covered"
+    );
+}
+
 #[test]
 fn a_fully_written_mid_page_frontier_is_not_flushable() {
     // With nothing appended above the frontier the page prefix is already on
