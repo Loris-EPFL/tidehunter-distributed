@@ -98,10 +98,16 @@ fn recovery_json(stats: &RecoveryStats) -> Value {
         "tls_config_ns": stats.tls_config_ns,
         "cut": {
             "discarded_batches": stats.cut_discarded_batches,
-            "extended_batches": stats.cut_extended_batches,
-            "skipped_versions": stats.cut_skipped_versions,
-            "continuity_bound": stats.cut_continuity_bound,
         },
+        "recovered_epochs": stats.recovered_epochs.iter().map(|recovered| json!({
+            "epoch": recovered.epoch,
+            "recovered_end": recovered.recovered_end,
+            "last_persisted_cut": recovered.last_persisted_cut,
+            "recovered_below_last": recovered.recovered_below_last,
+            "reason": recovered.reason.as_str(),
+        })).collect::<Vec<_>>(),
+        "recovered_below_persisted_total": stats.recovered_below_persisted_total,
+        "epochs_stopped_by_older_total": stats.epochs_stopped_by_older_total,
         "semantics": "engine timing fields may nest; tail counts are batches the index received",
     })
 }

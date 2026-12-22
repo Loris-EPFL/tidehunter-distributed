@@ -257,11 +257,11 @@ fn publication_failure_fences_and_recovers_dispatched_successor_group() {
     reopened.shutdown().unwrap();
 }
 
-/// A disjoint later batch publishes and survives a crash while an earlier
-/// batch never reached the owner WAL: the published receipts replay, the
-/// missing batch is absent, and its retry takes a new epoch.
+/// A missing earlier batch stops recovery at that prefix even when later
+/// disjoint batches on another owner were acknowledged: those later batches
+/// are dropped, and retrying them after reopen takes a new epoch.
 #[test]
-fn sparse_ack_survives_crash_when_earlier_disjoint_batch_never_reached_wal() {
+fn missing_batch_drops_later_disjoint_acknowledged_batches() {
     let fixture = Fixture::new();
     let db = fixture.open();
     // Queueing is immediate now. Hold the actual owner before enqueue so the
@@ -301,31 +301,22 @@ fn sparse_ack_survives_crash_when_earlier_disjoint_batch_never_reached_wal() {
     drop((connection, suffix_connection));
 
     let mut reopened = fixture.open();
-    assert!(
-        reopened
-            .get(KeySpace(0), &1u32.to_be_bytes())
-            .unwrap()
-            .is_none()
-    );
-    assert_eq!(
-        reopened
-            .get(KeySpace(0), &2u32.to_be_bytes())
-            .unwrap()
-            .unwrap()
-            .as_ref(),
-        &[2; 32]
-    );
-    assert_eq!(
-        reopened
-            .get(KeySpace(0), &3u32.to_be_bytes())
-            .unwrap()
-            .unwrap()
-            .as_ref(),
-        &[3; 32]
-    );
+    let recovery = reopened.recovery_stats();
+    assert_eq!(recovery.cut_discarded_batches, 2);
+    for key in [1u32, 2, 3] {
+        assert!(
+            reopened
+                .get(KeySpace(0), &key.to_be_bytes())
+                .unwrap()
+                .is_none(),
+            "key {key} is above the first missing batch"
+        );
+    }
     // Accepted weakening: the reopened retry window is empty, so the retry of a
-    // published batch is re-applied under the new epoch; its value stays.
-    let retried = reopened.submit(acknowledged, vec![put_key(2, 2)]).unwrap();
+    // dropped published batch is re-applied under the new epoch.
+    let retried = reopened
+        .write_batch(acknowledged, vec![put_key(2, 2)])
+        .unwrap();
     assert!(retried.epoch > acknowledged_version.epoch);
     assert_eq!(
         reopened
@@ -335,10 +326,25 @@ fn sparse_ack_survives_crash_when_earlier_disjoint_batch_never_reached_wal() {
             .as_ref(),
         &[2; 32]
     );
+    // The dropped later batch on the other owner stays absent.
+    assert!(
+        reopened
+            .get(KeySpace(0), &3u32.to_be_bytes())
+            .unwrap()
+            .is_none()
+    );
     // An unacknowledged absent batch can be admitted in the new epoch; its
     // original sequence must not be reused as though the old write succeeded.
     let retry = reopened.write_batch(missing, vec![put_key(1, 1)]).unwrap();
     assert!(retry.epoch > missing_version.epoch);
+    assert_eq!(
+        reopened
+            .get(KeySpace(0), &1u32.to_be_bytes())
+            .unwrap()
+            .unwrap()
+            .as_ref(),
+        &[1; 32]
+    );
     reopened.shutdown().unwrap();
 }
 

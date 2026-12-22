@@ -7,6 +7,7 @@ use std::ops::Range;
 use std::os::unix::fs::FileExt;
 use std::sync::Arc;
 
+#[derive(Clone)]
 pub struct FileReader {
     file: Arc<File>,
     direct_io: bool,
