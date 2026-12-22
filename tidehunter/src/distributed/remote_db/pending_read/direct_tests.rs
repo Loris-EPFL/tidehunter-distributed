@@ -1118,6 +1118,47 @@ fn direct_oversized_requests_fail_before_device_io() {
     );
 }
 
+/// A read that is counted but holds no ring, no admission credit and no lock:
+/// only its call count keeps `stop` waiting.
+#[test]
+fn stop_waits_for_a_read_that_holds_no_ring() {
+    let case = Case::build(1, 1, WAIT);
+    let address = case.positions[0]
+        .resolve_address(&case.locations)
+        .expect("position resolves");
+    let (parked, resume) = case.reads.direct_pause_next_read_entry();
+    let reads = Arc::clone(&case.reads);
+    let reader = std::thread::spawn(move || {
+        reads.read_member_before(0, &address, 0, Instant::now() + WAIT, None)
+    });
+    parked.recv_timeout(WAIT).expect("reader parks");
+    assert_eq!(case.reads.direct_checked_out_rings_for_test(), 0);
+    let stopped = Arc::clone(&case.reads);
+    let stopper = std::thread::spawn(move || stopped.stop());
+    // Two polls of the wait loop, or a stop that returned without waiting.
+    while case.reads.direct_stop_polls_for_test() < 2 && !stopper.is_finished() {
+        std::thread::yield_now();
+    }
+    assert!(
+        !stopper.is_finished(),
+        "stop must wait for the read that holds no ring"
+    );
+    resume.send(()).expect("release the parked read");
+    let error = reader
+        .join()
+        .expect("reader thread completes")
+        .expect_err("the stopped read fails");
+    assert!(
+        error.message().contains("poisoned or closed"),
+        "the active read observes stop: {}",
+        error.message()
+    );
+    stopper
+        .join()
+        .expect("stop thread completes")
+        .expect("stop succeeds");
+}
+
 #[test]
 fn stop_waits_for_an_active_read_waiter() {
     let case = Case::build(1, 1, WAIT);
@@ -1141,6 +1182,7 @@ fn stop_waits_for_an_active_read_waiter() {
         let result = stopped.stop();
         let _ = stop_done.send(result);
     });
+    // The parked reader holds the park lock, so stop cannot pass its wake yet.
     while !case
         .reads
         .state

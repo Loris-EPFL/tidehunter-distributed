@@ -23,7 +23,10 @@
     )
 )]
 
+mod cache_line;
 mod sync;
+
+pub use cache_line::CacheLine;
 
 pub mod floor;
 pub mod pending;

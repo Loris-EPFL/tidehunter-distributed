@@ -19,8 +19,67 @@
 //! cannot be lost. The pool bound is the caller's choice; this core does not
 //! create or own rings.
 
+use crate::CacheLine;
 use crate::sync::{AtomicBool, AtomicUsize, Condvar, Mutex, MutexGuard, Ordering, PoisonError};
 use std::time::Instant;
+
+/// Calls in progress, counted in shards so that callers do not write one shared
+/// word, for a stop that must wait for every call, also one that holds no pool
+/// slot yet.
+///
+/// Protocol: a caller counts itself with [`Self::enter`] and then reads the stop
+/// flag with `SeqCst`; the stopper stores the flag with `SeqCst` and then polls
+/// [`Self::idle`]. In the single `SeqCst` order a caller that did not see the
+/// flag counted itself before the store, so every later `idle` reads its shard
+/// as nonzero until the caller leaves. A caller leaves the shard it entered.
+pub struct ActiveCalls {
+    shards: Box<[CacheLine<AtomicUsize>]>,
+}
+
+/// One counted call. Dropping it removes the count.
+pub struct ActiveCall<'a> {
+    shard: &'a AtomicUsize,
+}
+
+impl ActiveCalls {
+    /// A set of `shards` empty shards; zero is clamped to one.
+    #[must_use]
+    pub fn new(shards: usize) -> Self {
+        Self {
+            shards: (0..shards.max(1))
+                .map(|_| CacheLine(AtomicUsize::new(0)))
+                .collect(),
+        }
+    }
+
+    /// Count one call in shard `shard` modulo the number of shards.
+    #[must_use]
+    pub fn enter(&self, shard: usize) -> ActiveCall<'_> {
+        let shard = &self.shards[shard % self.shards.len()].0;
+        // SeqCst: caller half of the handshake with the stopper; see the type
+        // comment.
+        shard.fetch_add(1, Ordering::SeqCst);
+        ActiveCall { shard }
+    }
+
+    /// True when no call is counted. Meaningful to a stopper only after it has
+    /// stored its stop flag with `SeqCst`.
+    #[must_use]
+    pub fn idle(&self) -> bool {
+        // SeqCst: ordered after the stopper's flag store.
+        self.shards
+            .iter()
+            .all(|shard| shard.load(Ordering::SeqCst) == 0)
+    }
+}
+
+impl Drop for ActiveCall<'_> {
+    fn drop(&mut self) {
+        // SeqCst: the stopper's idle check must see every write of the call
+        // that left.
+        self.shard.fetch_sub(1, Ordering::SeqCst);
+    }
+}
 
 /// Result of one attempt to enter a retiring file slot.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -164,7 +223,8 @@ pub enum Checkout {
 /// The pool gate is used only when no slot is free, never on the unsaturated
 /// checkout path.
 pub struct RingPool {
-    slots: Box<[AtomicUsize]>,
+    /// One line per slot: each checkout and release writes only its own.
+    slots: Box<[CacheLine<AtomicUsize>]>,
     waiters: AtomicUsize,
     gate: Mutex<()>,
     changed: Condvar,
@@ -177,7 +237,7 @@ impl RingPool {
     pub fn new(slots: usize) -> Self {
         let slots = slots.max(1);
         Self {
-            slots: (0..slots).map(|_| AtomicUsize::new(0)).collect(),
+            slots: (0..slots).map(|_| CacheLine(AtomicUsize::new(0))).collect(),
             waiters: AtomicUsize::new(0),
             gate: Mutex::new(()),
             changed: Condvar::new(),
@@ -198,14 +258,19 @@ impl RingPool {
     /// Try one slot, starting at `hint`. One successful CAS marks it in use.
     #[must_use]
     pub fn try_checkout(&self, hint: usize) -> Option<usize> {
+        // AcqRel: publish the new owner before it reads the slot's ring, and
+        // observe the previous owner's release before reuse. A stale refusal
+        // only leads to the ordered rescan under the gate.
+        self.claim(hint, Ordering::AcqRel, Ordering::Acquire)
+    }
+
+    fn claim(&self, hint: usize, success: Ordering, failure: Ordering) -> Option<usize> {
         let count = self.slots.len();
         let start = hint % count;
         for offset in 0..count {
             let index = (start + offset) % count;
-            // AcqRel: publish the new owner before it reads the slot's ring,
-            // and observe the previous owner's release before reuse.
             if self.slots[index]
-                .compare_exchange(0, 1, Ordering::AcqRel, Ordering::Acquire)
+                .compare_exchange(0, 1, success, failure)
                 .is_ok()
             {
                 return Some(index);
@@ -275,7 +340,11 @@ impl RingPool {
             // SeqCst: register the waiter before rescanning, so a releaser
             // either observes this waiter or this waiter observes its slot.
             self.waiters.fetch_add(1, Ordering::SeqCst);
-            if let Some(slot) = self.try_checkout(hint) {
+            // SeqCst also when a slot is refused: `release` stores the slot
+            // and then reads `waiters`, both SeqCst. A release that missed
+            // this waiter is then before this load, which sees the free slot;
+            // a weaker load may read the older value and park past it.
+            if let Some(slot) = self.claim(hint, Ordering::SeqCst, Ordering::SeqCst) {
                 self.waiters.fetch_sub(1, Ordering::SeqCst);
                 if self.closed.load(Ordering::SeqCst) || stop() {
                     if let Some(state) = self.slots.get(slot) {
