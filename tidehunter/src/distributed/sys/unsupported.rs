@@ -43,11 +43,6 @@ pub(crate) fn signal_eventfd(_fd: RawFd) -> io::Result<()> {
     Err(unsupported())
 }
 
-/// No Linux wait exists here, so the wake is never polled.
-pub(crate) fn wait_readable(_fd: RawFd, _timeout: Duration) -> io::Result<bool> {
-    Err(unsupported())
-}
-
 /// No kernel io_uring exists here, so no timed wait is supported.
 pub(crate) fn timed_wait_supported() -> bool {
     false

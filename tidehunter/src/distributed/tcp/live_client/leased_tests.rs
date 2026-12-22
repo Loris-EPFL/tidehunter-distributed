@@ -1853,7 +1853,7 @@ fn leased_eventfd_registration_failure_keeps_bounded_io_wait() {
     let deadline = Instant::now() + Duration::from_secs(5);
     while released.is_empty() {
         assert!(Instant::now() < deadline);
-        client.wait_leased_flights(true).unwrap();
+        client.wait_leased_flights().unwrap();
         client.progress_leased_flights(&mut released, None).unwrap();
     }
     assert_eq!(released[0].0, 1);
@@ -1872,7 +1872,7 @@ fn progress_until(
             Instant::now() < deadline,
             "leased test progress deadline expired"
         );
-        client.wait_leased_flights(false).unwrap();
+        client.wait_leased_flights().unwrap();
         client
             .progress_leased_flights(released, Some(timeline))
             .unwrap();

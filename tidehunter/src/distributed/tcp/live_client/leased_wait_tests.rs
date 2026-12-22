@@ -144,7 +144,7 @@ fn leased_wait_spin_harvests_a_posted_completion_without_park_or_drain() {
         .submitted_at = Instant::now() - Duration::from_nanos(span);
     wake.signal();
     client
-        .wait_leased_flights(true)
+        .wait_leased_flights()
         .expect("a posted completion ends the wait");
     let counts = fixture.metrics.snapshot().counts;
     assert_eq!(
@@ -209,7 +209,7 @@ fn leased_wait_wake_poll_wakes_a_held_flight() {
     wake.signal();
     let started = Instant::now();
     client
-        .wait_leased_flights(true)
+        .wait_leased_flights()
         .expect("a wake CQE ends a flight wait");
     let waited = started.elapsed();
     let counts = fixture.metrics.snapshot().counts;
@@ -268,7 +268,7 @@ fn leased_wait_wake_poll_wakes_a_held_flight() {
     );
     let entered = submitted_writes(&client);
     client
-        .wait_leased_flights(true)
+        .wait_leased_flights()
         .expect("the new frame's wait is not an error");
     assert_eq!(
         submitted_writes(&client) - entered,
@@ -283,7 +283,7 @@ fn leased_wait_wake_poll_wakes_a_held_flight() {
             "the released frames did not both drain"
         );
         client
-            .wait_leased_flights(true)
+            .wait_leased_flights()
             .expect("the pair's wait is not an error");
         client
             .progress_leased_flights(&mut released, None)
@@ -339,7 +339,7 @@ fn leased_wait_kernel_completion_ends_the_authoritative_wait() {
                 "frame {sequence} released no reply"
             );
             client
-                .wait_leased_flights(true)
+                .wait_leased_flights()
                 .expect("the wait is not an error");
             client
                 .progress_leased_flights(&mut released, None)
@@ -361,11 +361,6 @@ fn leased_wait_kernel_completion_ends_the_authoritative_wait() {
     assert_eq!(
         counts.leased_worker_wait_polls, 0,
         "{frames} flight waits polled the work wake; the ring enter must claim every CQE"
-    );
-    assert_eq!(
-        client.leased_test_wake_pollins(),
-        0,
-        "{frames} flight waits read the work wake, which only a wait with no flight may do"
     );
     client
         .close_leased_extent(&mut Vec::new(), None)
@@ -437,7 +432,7 @@ fn leased_wait_ring_check_ends_the_wait_before_any_poll() {
     client.leased_test_skip_wait_spin(true);
     let before = fixture.metrics.snapshot().counts;
     client
-        .wait_leased_flights(true)
+        .wait_leased_flights()
         .expect("a posted completion ends the wait");
     let counts = fixture.metrics.snapshot().counts;
     assert_eq!(
@@ -501,7 +496,7 @@ fn leased_wait_clamp_bounds_one_flight_call() {
     assert_eq!(wake.take(), None, "the fixture signalled the work wake");
     let started = Instant::now();
     client
-        .wait_leased_flights(true)
+        .wait_leased_flights()
         .expect("a wait without a completion is not an error");
     let waited = started.elapsed();
     let counts = fixture.metrics.snapshot().counts;
@@ -570,7 +565,7 @@ fn leased_wait_ring_harvests_a_synced_completion_without_polls() {
             "the synced write released no frame"
         );
         client
-            .wait_leased_flights(true)
+            .wait_leased_flights()
             .expect("the authoritative wait is not an error");
         client
             .progress_leased_flights(&mut released, None)
@@ -629,7 +624,7 @@ fn leased_wait_deadline_expiry_returns_without_a_poll() {
     client.live_leased.slots.at_mut(0).unwrap().deadline =
         Instant::now() + Duration::from_millis(2);
     client
-        .wait_leased_flights(true)
+        .wait_leased_flights()
         .expect("the first window is not an error");
     let first = fixture.metrics.snapshot().counts;
     assert_eq!(
@@ -637,7 +632,7 @@ fn leased_wait_deadline_expiry_returns_without_a_poll() {
         "the first window polled the work wake instead of entering the ring"
     );
     client
-        .wait_leased_flights(true)
+        .wait_leased_flights()
         .expect("the second window is not an error");
     let second = fixture.metrics.snapshot().counts;
     assert!(
@@ -648,7 +643,7 @@ fn leased_wait_deadline_expiry_returns_without_a_poll() {
     std::thread::sleep(Duration::from_millis(3));
     let before = fixture.metrics.snapshot().counts;
     client
-        .wait_leased_flights(true)
+        .wait_leased_flights()
         .expect("a wait past its deadline is not an error");
     let after = fixture.metrics.snapshot().counts;
     assert_eq!(
@@ -721,7 +716,7 @@ fn leased_wait_skips_the_spin_when_the_completion_is_outside_the_budget() {
             "the entered frame released no reply"
         );
         client
-            .wait_leased_flights(true)
+            .wait_leased_flights()
             .expect("the wait is not an error");
         client
             .progress_leased_flights(&mut released, None)
@@ -772,7 +767,7 @@ fn leased_wait_spins_when_the_oldest_flight_is_near_its_completion() {
     wake.signal();
     let before = fixture.metrics.snapshot().counts;
     client
-        .wait_leased_flights(true)
+        .wait_leased_flights()
         .expect("a posted completion ends the wait");
     let counts = fixture.metrics.snapshot().counts;
     assert_eq!(
@@ -820,7 +815,7 @@ fn leased_wait_submits_a_pending_sqe_before_the_spin() {
     assert_eq!(entered, 1, "only frame 1 had been entered");
     let before = fixture.metrics.snapshot().counts;
     client
-        .wait_leased_flights(true)
+        .wait_leased_flights()
         .expect("a posted completion ends the wait");
     let counts = fixture.metrics.snapshot().counts;
     assert_eq!(
@@ -861,7 +856,7 @@ fn leased_wait_first_wait_without_history_does_not_spin() {
     );
     let before = fixture.metrics.snapshot().counts;
     client
-        .wait_leased_flights(true)
+        .wait_leased_flights()
         .expect("a posted completion ends the wait");
     let counts = fixture.metrics.snapshot().counts;
     assert_eq!(

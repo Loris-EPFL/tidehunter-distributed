@@ -168,10 +168,11 @@ pub use inventory::{FileMaintenanceStats, NodeInventory};
 /// error and a new request kind never takes its place.
 /// 43 exports the owner's `deferred_retirements` in the `PartitionStats`
 /// partition payload (response tag 12; payload change in place).
-/// 44 removes `durability_tier`, the adoption `witness`, and ReplayLiveWal's
-/// `through` cut from status, provision, lease and replay payloads; it adds
-/// no fields.
-const PROTOCOL: u32 = 44;
+/// 44 removes the `witness` field of AdoptLiveExtent (payload change in
+/// place; tag unchanged). This is the committed-witness removal.
+/// 45 removes `durability_tier` from status, provision, ack and lease
+/// payloads and removes the ReplayLiveWal `through` cut; it adds no fields.
+const PROTOCOL: u32 = 45;
 pub(crate) const HARD_FRAME_LIMIT: usize = 64 * 1024 * 1024;
 /// Leave one protocol request slot available for ordered checkpoint control.
 pub(super) const APPEND_COMMAND_WINDOW: usize = reactor::SESSION_REQUESTS - 1;

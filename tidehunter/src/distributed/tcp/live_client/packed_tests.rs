@@ -849,7 +849,7 @@ fn pack_page_eio_is_rewritten_before_the_page_flushes_again() {
     // rewrite inspected below.
     while released.len() < 3 {
         client
-            .wait_leased_flights(false)
+            .wait_leased_flights()
             .expect("the page write completes or its rewrite runs");
         assert!(
             std::time::Instant::now() < deadline,
@@ -1134,7 +1134,7 @@ fn pack_mode_flushes_overlap_wait_on_page_completion() {
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
     while !client.leased_completion_ready() {
         client
-            .wait_leased_flights(false)
+            .wait_leased_flights()
             .expect("the first page write completes");
         assert!(
             std::time::Instant::now() < deadline,

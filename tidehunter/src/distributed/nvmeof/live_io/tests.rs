@@ -39,10 +39,6 @@ fn the_wake_poll_ends_the_enter_and_is_not_a_frame_cqe() {
     let wake = crate::distributed::sys::eventfd().expect("a wake eventfd");
     io.register_worker_wake(wake.as_raw_fd())
         .expect("the ring watches the wake");
-    assert!(
-        io.wake_poll_active(),
-        "the ring refused the wake poll on this host"
-    );
     // A held write leaves no frame CQE in the ring, so only the wake can end
     // the enter below.
     io.hold_completions(&[1]);
@@ -93,7 +89,6 @@ fn the_wake_poll_ends_the_enter_and_is_not_a_frame_cqe() {
         "the held write did not retire after the wake"
     );
     io.clear_worker_wake();
-    assert!(!io.wake_poll_active(), "the wake poll stayed active");
     assert!(io.shutdown().unwrap().is_empty());
 }
 

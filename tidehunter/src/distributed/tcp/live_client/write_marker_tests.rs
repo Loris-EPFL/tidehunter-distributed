@@ -60,7 +60,7 @@ impl Scenario {
             );
             // Enter the ring without harvesting the marker's completion: the
             // bytes land while the slot remains owed its CQE.
-            let _ = self.client.wait_leased_flights(false);
+            let _ = self.client.wait_leased_flights();
             std::thread::yield_now();
         }
     }

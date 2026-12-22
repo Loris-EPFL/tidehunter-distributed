@@ -137,8 +137,9 @@ The `committed_witness` recovery contract, its coordinator `recovery` key, its
 commit ledgers and its wire `AdoptLiveExtent` witness field were removed from
 the main line (the design record is on `feat/nvmeof-extras`). A config document
 that still names `recovery` fails at parse with a removal message; an authority
-directory that holds a `commit-<partition>.log` ledger fails open, and native
-recovery does not read or remove that ledger. No on-disk frame format changes.
+directory that holds a `commit-<partition>.log` ledger is refused at open, and
+native recovery does not read or remove that ledger. No on-disk frame format
+changes.
 The durable cut above applies to every tracked owner stream.
 
 ### Crash-point table

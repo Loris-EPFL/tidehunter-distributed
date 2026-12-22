@@ -1887,6 +1887,9 @@ impl RemoteDatabase {
             return Err(LocalDbError::new(error));
         }
         config.validate()?;
+        // Refuse a removed committed-witness ledger before any open side
+        // effect (directory creation, drop completion or owner provisioning).
+        durable_cut::reject_commit_ledgers(path)?;
         // The request belongs to the process: a close and reopen of this
         // database keeps it. An enabled request that cannot start fails the open.
         if config.cpu_dma_latency {
@@ -1915,7 +1918,6 @@ impl RemoteDatabase {
         } = authority_lifecycle::open_authority(path, &mut config, &shape_yaml, |config| {
             new_authority_manifest(config, &shape_yaml)
         })?;
-        durable_cut::reject_commit_ledgers(&path)?;
         if manifest.storage != config.storage
             || manifest.endpoints != config.endpoints
             || manifest.shape_yaml != shape_yaml
