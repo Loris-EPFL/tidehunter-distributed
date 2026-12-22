@@ -28,7 +28,9 @@ fn preparation_triggers_coalesce_when_the_worker_is_busy() {
     let (entered, release) = log.pause_live(LivePausePoint::PrepareBeforePublish);
     let shared = &fixture.node.control.shared;
     shared.trigger_file_preparation(&log);
-    entered.recv_timeout(Duration::from_secs(5)).unwrap();
+    entered
+        .recv_timeout(crate::distributed::test_bounds::PROGRESS_CAP)
+        .unwrap();
     for _ in 0..128 {
         shared.trigger_file_preparation(&log);
     }

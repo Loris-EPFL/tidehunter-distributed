@@ -551,7 +551,7 @@ impl WriteCore {
                 .authority_batches
                 .fetch_add(inputs.len() as u64, Ordering::Relaxed);
             self.stats
-                .authority_prepare_ns
+                .routing_ns
                 .fetch_add(preparation_ns, Ordering::Relaxed);
         }
         let segments = self.partition_segments(&plans, &aliases)?;
@@ -1098,15 +1098,9 @@ impl WriteCore {
                 self.stats
                     .validation_ns
                     .fetch_add(preparation_ns + encoded_ns, Ordering::Relaxed);
-                self.stats
-                    .authority_prepare_ns
-                    .fetch_add(encoded_ns, Ordering::Relaxed);
                 self.stats.prepare_calls.fetch_add(1, Ordering::Relaxed);
                 self.stats
-                    .prepare_wall_ns
-                    .fetch_add(encoded_ns, Ordering::Relaxed);
-                self.stats
-                    .prepare_task_ns
+                    .prepare_ns
                     .fetch_add(encoded_ns, Ordering::Relaxed);
             }
             if let Err(error) = encoding {
