@@ -2,6 +2,7 @@
 use super::*;
 
 use crate::distributed::hybrid::loader::{AllocationView, allocation_capacity};
+use crate::distributed::tcp::HeldWrite;
 use crate::distributed::tcp::leased_tests::{Fixture, leased_latencies};
 use crate::distributed::test_bounds::PROGRESS_CAP;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -223,7 +224,7 @@ fn leased_submit_redrain_switch_selects_the_frame_of_a_late_ready_group() {
         let fixture = Fixture::new(64 * 1024);
         let mut client = fixture.writer();
         client.leased_test_set_window(1);
-        client.leased_test_hold_completions(&[1]);
+        let _hold = client.leased_test_hold(HeldWrite::Frame(0));
         let capacity = 16;
         let sink = write_core::test_completion::TestCompletion::new(
             capacity.max(crate::distributed::tcp::APPEND_COMMAND_WINDOW),
@@ -1344,7 +1345,7 @@ fn leased_worker_keeps_window_full_and_replies_in_admission_order() {
         let mut client = fixture.writer();
         client.leased_test_set_window(4);
         client.leased_test_single_batch_groups();
-        client.leased_test_hold_completions(&[1, 2, 3, 4]);
+        let _holds = [0, 1, 2, 3].map(|frame| client.leased_test_hold(HeldWrite::Frame(frame)));
         let (worker, failure) = worker(&fixture, client);
         let guard = worker.client.lock();
         let replies: Vec<_> = (0..8)
@@ -1383,7 +1384,7 @@ fn leased_worker_caps_frames_in_flight_at_the_adaptive_target() {
     let fixture = Fixture::new(64 * 1024);
     let mut client = fixture.writer();
     client.leased_test_set_window(4);
-    client.leased_test_hold_completions(&[1, 2]);
+    let _holds = [0, 1].map(|frame| client.leased_test_hold(HeldWrite::Frame(frame)));
     let capacity = 16;
     let sink = write_core::test_completion::TestCompletion::new(
         capacity.max(crate::distributed::tcp::APPEND_COMMAND_WINDOW),
@@ -1477,7 +1478,7 @@ fn leased_worker_reports_two_slot_window_and_seal_shape() {
         let mut client = fixture.writer();
         client.leased_test_set_window(2);
         client.leased_test_single_batch_groups();
-        client.leased_test_hold_completions(&[1, 2]);
+        let _holds = [0, 1].map(|frame| client.leased_test_hold(HeldWrite::Frame(frame)));
         let (worker, failure) = worker(&fixture, client);
         let guard = worker.client.lock();
         let replies: Vec<_> = (0..4)
@@ -1542,7 +1543,7 @@ fn leased_window_submits_ahead_of_a_held_front_and_releases_later_completions() 
     let mut client = fixture.writer();
     client.leased_test_set_window(4);
     client.leased_test_single_batch_groups();
-    client.leased_test_hold_completions(&[1]);
+    let _hold = client.leased_test_hold(HeldWrite::Frame(0));
     let (worker, failure) = worker(&fixture, client);
     let guard = worker.client.lock();
     let mut replies: Vec<_> = (0..4)
@@ -1618,7 +1619,7 @@ fn leased_worker_without_window_reaches_credit_bound_and_preserves_admission_ord
         client.leased_test_no_window(16);
         client.leased_test_single_batch_groups();
         assert_eq!(client.leased_write_window(), 16);
-        client.leased_test_hold_completions(&(1..=16).collect::<Vec<_>>());
+        let _hold = client.leased_test_hold(HeldWrite::Every);
         let (worker, failure) = worker(&fixture, client);
         let guard = worker.client.lock();
         let replies: Vec<_> = (0..16)
@@ -1670,7 +1671,7 @@ fn leased_window_failed_middle_write_marks_every_flight_unknown() {
         let mut client = fixture.writer();
         client.leased_test_set_window(4);
         client.leased_test_single_batch_groups();
-        client.leased_test_hold_completions(&[1, 2, 3, 4]);
+        let _holds = [0, 1, 2, 3].map(|frame| client.leased_test_hold(HeldWrite::Frame(frame)));
         client.leased_test_fail_flight(2, -libc::EIO);
         let (worker, failure) = worker(&fixture, client);
         let guard = worker.client.lock();

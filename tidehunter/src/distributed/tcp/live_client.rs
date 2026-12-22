@@ -6,9 +6,13 @@ use serde::{Deserialize, Serialize};
 mod leased_lanes;
 mod resume;
 mod resume_reaper;
+#[cfg(test)]
+mod test_holds;
 mod write_accounting;
 pub(crate) use resume::BreakKind;
 pub(crate) use resume_reaper::ResumeReaper;
+#[cfg(test)]
+pub(crate) use test_holds::{CompletionHold, HeldWrite};
 pub(crate) use write_accounting::LiveGroupBudget;
 #[cfg(test)]
 use write_accounting::record_write_io;
@@ -1569,6 +1573,9 @@ pub(super) struct LeasedWriter {
     /// Every completion id a write command used, in submission order.
     #[cfg(test)]
     submitted_ids: Vec<u64>,
+    /// Completion holds a test armed.
+    #[cfg(test)]
+    holds: test_holds::TestHolds,
     #[cfg(test)]
     next_write_result: Option<i32>,
     /// Report this result on the next frame write's first CQE only, even when
@@ -3520,6 +3527,14 @@ impl super::Client {
                 });
             }
         }
+        #[cfg(test)]
+        self.live_leased.holds.write_submitted(
+            &mut writer.io,
+            id,
+            offset,
+            len,
+            matches!(seal, FrameSeal::Skip),
+        );
         if writer.failed_accounting.is_none()
             && let Some(counters) = &self.live_counters
         {
@@ -5121,6 +5136,8 @@ impl super::Client {
             return Err(super::TcpError::new("frame does not fit granted extent"));
         }
         let offset = cursor % current.lease.extent.segment.bytes;
+        #[cfg(test)]
+        self.live_leased.holds.frame_sealed(offset, frame_len);
         let end = cursor
             .checked_add(frame_len as u64)
             .ok_or_else(|| super::TcpError::new("leased write offset overflow"))?;
@@ -5539,9 +5556,6 @@ impl super::Client {
     pub(crate) fn leased_test_fail_declare_once(&mut self) {
         self.live_leased.fail_declare_once = true;
     }
-    pub(crate) fn leased_test_next_flight_id(&self) -> u64 {
-        self.live_leased.next_flight_id
-    }
     pub(crate) fn leased_test_slots_len(&self) -> usize {
         self.live_leased.slots.len()
     }
@@ -5573,31 +5587,6 @@ impl super::Client {
     }
     pub(crate) fn leased_test_single_batch_groups(&mut self) {
         self.expected.group_limits.max_batches = 1;
-    }
-    /// Holds the completion of the write that carries the next frame.
-    pub(crate) fn leased_test_hold_next_completion(&mut self) {
-        let frame = self.live_leased.next_flight_id.checked_add(1).unwrap();
-        // A packed frame takes an id of its own and no I/O; the page write that
-        // carries it takes the next one.
-        let write = frame + u64::from(self.frame_packing.is_pack());
-        self.leased_test_hold_completions(&[write]);
-    }
-    /// Completions the queue reaped and holds back.
-    pub(crate) fn leased_test_held_completions(&self) -> usize {
-        self.live_writer
-            .as_ref()
-            .map_or(0, |writer| writer.io.held_completion_count())
-    }
-    pub(crate) fn leased_test_hold_completions(&mut self, ids: &[u64]) {
-        if self.live_leased.current.is_none() {
-            let leased = self.lease_live_extent(1).unwrap();
-            self.install_leased_extent(leased).unwrap();
-        }
-        self.ensure_leased_queue().unwrap();
-        self.live_writer.as_mut().unwrap().io.hold_completions(ids);
-    }
-    pub(crate) fn leased_test_release_held(&mut self) {
-        self.live_writer.as_mut().unwrap().io.release_held();
     }
     /// Write CQEs the queue has reaped, held ones included. Published
     /// counters advance only when a completion is delivered.

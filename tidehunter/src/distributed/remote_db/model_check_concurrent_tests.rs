@@ -4,6 +4,7 @@
 //! sequential oracle in the parent module. Local-file leased I/O is not a power
 //! loss simulator or a kernel NVMe-oF proof.
 use super::*;
+use crate::distributed::tcp::HeldWrite;
 use rand::seq::SliceRandom;
 
 pub(super) fn wave(
@@ -173,7 +174,7 @@ fn write_model_retry_during_flight_after_publication_and_flush_in_flight() {
     // Hold the completion of owner 0's next leased frame: the original write
     // stays in flight until the test releases it.
     let writer = original.core.clients[0].client.clone();
-    writer.lock().leased_test_hold_next_completion();
+    let _hold = writer.lock().leased_test_hold(HeldWrite::Frame(0));
     let db = ConcurrentRemoteDatabase::new(original).unwrap();
     let operation = fixture.operation(0, 42);
     let edits = vec![

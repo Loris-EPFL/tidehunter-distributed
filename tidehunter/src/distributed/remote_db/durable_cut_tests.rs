@@ -5,6 +5,7 @@
 use super::durable_cut::RECORD;
 use super::pipeline_tests::Fixture;
 use super::*;
+use crate::distributed::tcp::HeldWrite;
 use crate::distributed::test_bounds::PROGRESS_CAP;
 use crate::key_shape::KeyType;
 
@@ -1729,10 +1730,10 @@ fn confirmed_frame_above_a_missing_held_frame_is_not_recovered() {
     fixture.config.frame_packing = Some(FramePacking::Off);
     let mut db = fixture.open();
     let epoch = db.epoch();
-    let reaped = {
+    let (_hold, reaped) = {
         let mut client = db.core.clients[0].client.lock();
-        client.leased_test_hold_completions(&[1]);
-        client.leased_test_reaped_writes()
+        let hold = client.leased_test_hold(HeldWrite::Frame(0));
+        (hold, client.leased_test_reaped_writes())
     };
     db.submit(fixture.operation(0, 1), vec![put(10, 1)])
         .unwrap();

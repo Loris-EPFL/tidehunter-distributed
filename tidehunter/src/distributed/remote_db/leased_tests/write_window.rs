@@ -5,6 +5,7 @@
 
 use super::*;
 use crate::distributed::remote_db::FramePacking;
+use crate::distributed::tcp::HeldWrite;
 use std::sync::atomic::AtomicBool;
 use std::time::{Duration, Instant};
 
@@ -56,8 +57,7 @@ fn receive(reply: mpsc::Receiver<Result<Vec<DurableBatch>, LocalDbError>>) -> Ve
 fn packed_worker_withholds_and_coalesces_overlapping_small_frames() {
     let fixture = Fixture::new(64 * 1024);
     let mut client = packed_client(&fixture);
-    let page_id = client.leased_test_next_flight_id() + 2;
-    client.leased_test_hold_completions(&[page_id]);
+    let _hold = client.leased_test_hold(HeldWrite::Frame(0));
     let (worker, failure) = start_worker(&fixture, client);
 
     let first = worker.enqueue(1, vec![fixture.batch(0)]).expect("queued");
@@ -111,9 +111,7 @@ fn packed_worker_withholds_and_coalesces_overlapping_small_frames() {
 fn packed_worker_keeps_large_frames_pipelined_and_rewrites_only_the_hole() {
     let fixture = Fixture::new(64 * 1024);
     let mut client = packed_client(&fixture);
-    let first_page = client.leased_test_next_flight_id() + 2;
-    let second_page = first_page + 2;
-    client.leased_test_hold_completions(&[first_page, second_page]);
+    let _holds = [0, 1].map(|frame| client.leased_test_hold(HeldWrite::Frame(frame)));
     let (worker, failure) = start_worker(&fixture, client);
 
     let first = worker
@@ -160,9 +158,8 @@ fn packed_worker_keeps_large_frames_pipelined_and_rewrites_only_the_hole() {
 fn packed_worker_reports_withheld_groups_unknown_on_error() {
     let fixture = Fixture::new(64 * 1024);
     let mut client = packed_client(&fixture);
-    let page_id = client.leased_test_next_flight_id() + 2;
-    client.leased_test_hold_completions(&[page_id]);
-    client.leased_test_fail_flight(page_id, -libc::EIO);
+    let _hold = client.leased_test_hold(HeldWrite::Frame(0));
+    client.leased_test_fail_write(-libc::EIO);
     let (worker, failure) = start_worker(&fixture, client);
 
     let first = worker.enqueue(1, vec![fixture.batch(0)]).expect("queued");
@@ -197,9 +194,7 @@ fn packed_worker_seals_withheld_groups_across_a_rollover() {
     let fixture = Fixture::new(20 * 1024);
     let mut client = packed_client(&fixture);
     client.leased_test_no_window(8);
-    let first_page = client.leased_test_next_flight_id() + 2;
-    let second_page = first_page + 2;
-    client.leased_test_hold_completions(&[first_page, second_page]);
+    let _holds = [0, 1].map(|frame| client.leased_test_hold(HeldWrite::Frame(frame)));
     let (worker, failure) = start_worker(&fixture, client);
 
     let first = worker
@@ -267,8 +262,7 @@ fn packed_worker_seals_withheld_groups_on_drain_and_close() {
     for close in [false, true] {
         let fixture = Fixture::new(64 * 1024);
         let mut client = packed_client(&fixture);
-        let page_id = client.leased_test_next_flight_id() + 2;
-        client.leased_test_hold_completions(&[page_id]);
+        let _hold = client.leased_test_hold(HeldWrite::Frame(0));
         let (worker, failure) = start_worker(&fixture, client);
 
         let first = worker.enqueue(1, vec![fixture.batch(0)]).expect("queued");
@@ -316,9 +310,7 @@ fn block_layout_keeps_pipelining_without_withholding() {
     let mut client = fixture.writer();
     client.set_frame_packing(FramePacking::Off);
     client.leased_test_set_window(4);
-    let first_write = client.leased_test_next_flight_id() + 1;
-    let second_write = first_write + 1;
-    client.leased_test_hold_completions(&[first_write, second_write]);
+    let _holds = [0, 1].map(|frame| client.leased_test_hold(HeldWrite::Frame(frame)));
     let completion = write_core::test_completion::TestCompletion::new(
         16.max(crate::distributed::tcp::APPEND_COMMAND_WINDOW),
     );
@@ -363,8 +355,7 @@ fn explicit_window_one_still_serializes_packed_frames() {
     let fixture = Fixture::new(64 * 1024);
     let mut client = packed_client(&fixture);
     client.leased_test_set_window(1);
-    let page_id = client.leased_test_next_flight_id() + 2;
-    client.leased_test_hold_completions(&[page_id]);
+    let _hold = client.leased_test_hold(HeldWrite::Frame(0));
     let (worker, failure) = start_worker(&fixture, client);
     let first = worker
         .enqueue(1, vec![fixture.big_batch(1)])

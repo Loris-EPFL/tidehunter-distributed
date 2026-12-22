@@ -1,6 +1,6 @@
 use super::leased_lanes::LeasedLanes;
 use super::leased_tests::Fixture;
-use super::{LeasedSubmit, PackedPages, PackedPendingWrite};
+use super::{HeldWrite, LeasedSubmit, PackedPages, PackedPendingWrite};
 use crate::crc::CrcFrame;
 use crate::distributed::codec::{CompleteBatch, Mutation};
 
@@ -199,8 +199,7 @@ fn packed_crash_cuts_keep_only_the_contiguous_valid_prefix() {
     let fixture = Fixture::single_partition(1 << 20);
     let mut client = fixture.writer();
     client.set_frame_packing(FramePacking::Pack);
-    let first_page = client.live_leased.next_flight_id + 2;
-    client.leased_test_hold_completions(&[first_page]);
+    let _hold = client.leased_test_hold(HeldWrite::Frame(0));
     assert!(matches!(
         submit_packed_batch(&mut client, fixture.big_batch(1), true),
         LeasedSubmit::Submitted(_)
@@ -1634,8 +1633,7 @@ fn split_frame_is_rewritten_with_the_same_bytes() {
         .io_timeout_ms = 60_000;
     // Hold the first page write, so the large frame's pages above it go first
     // and the page it shares with the small frame follows.
-    let first_page = client.live_leased.next_flight_id + 2;
-    client.leased_test_hold_completions(&[first_page]);
+    let _hold = client.leased_test_hold(HeldWrite::Frame(0));
     for (sequence, value_len) in [(0, 40), (1, 7000)] {
         let batch = batch_with_value_len(&fixture, &shape, sequence, value_len);
         assert!(matches!(
@@ -2192,10 +2190,8 @@ fn pack_close_waits_for_an_in_flight_frame_before_writing_its_marker() {
         .as_mut()
         .expect("a configured writer")
         .io_timeout_ms = 200;
-    // Pack reserves the frame slot's flight ID first and submits the page write
-    // under the next one; hold that page write.
-    let page_write = client.live_leased.next_flight_id + 2;
-    client.leased_test_hold_completions(&[page_write]);
+    // Hold the page write that carries the frame.
+    let _hold = client.leased_test_hold(HeldWrite::Frame(0));
     assert!(
         matches!(
             submit_packed(&mut client, &fixture, 0, true),
