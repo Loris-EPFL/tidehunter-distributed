@@ -171,7 +171,7 @@ struct WalMapperThread {
     /// Whether maps this thread creates pre-fault their pages. See
     /// `Wal::populate_maps`.
     populate: bool,
-    unlinker: UnlinkWorker,
+    unlinker: Option<UnlinkWorker>,
     #[cfg(feature = "experimental-distributed")]
     external_preparation: Arc<ExternalPreparation>,
     #[cfg(feature = "experimental-distributed")]
@@ -317,12 +317,21 @@ impl WalMapper {
         #[cfg(feature = "experimental-distributed")]
         let this_files = wal.files.clone();
         let (sender, receiver) = mpsc::sync_channel(5);
-        let unlinker = UnlinkWorker::start(
+        #[cfg(feature = "experimental-distributed")]
+        let unlinker = if wal.external_preparation.is_live_owner() {
+            None
+        } else {
+            Some(UnlinkWorker::start(
+                wal.metrics.clone(),
+                wal.layout.kind.name(),
+                wal.background_health.clone(),
+            ))
+        };
+        #[cfg(not(feature = "experimental-distributed"))]
+        let unlinker = Some(UnlinkWorker::start(
             wal.metrics.clone(),
             wal.layout.kind.name(),
-            #[cfg(feature = "experimental-distributed")]
-            wal.background_health.clone(),
-        );
+        ));
         let this = WalMapperThread {
             maps,
             maps_arc: wal.maps.clone(),
@@ -584,8 +593,7 @@ impl WalMapperThread {
                             // The trailing map id is inside a victim or an
                             // earlier retired file. Start the replacement in
                             // the current file; no historical map is recreated.
-                            let maps_per_file =
-                                self.layout.wal_file_size / self.layout.frag_size;
+                            let maps_per_file = self.layout.wal_file_size / self.layout.frag_size;
                             MapId::new(current.0 * maps_per_file)
                         } else {
                             next
@@ -670,10 +678,7 @@ impl WalMapperThread {
     ) -> (DetachReply, usize) {
         let files = self.files.load_full();
         let current = files.current_file_id();
-        if ids.is_empty()
-            || ids.len() > 256
-            || ids.windows(2).any(|pair| pair[0] >= pair[1])
-        {
+        if ids.is_empty() || ids.len() > 256 || ids.windows(2).any(|pair| pair[0] >= pair[1]) {
             return (
                 Err(std::io::Error::new(
                     std::io::ErrorKind::InvalidInput,
@@ -802,7 +807,14 @@ impl WalMapperThread {
         self.files.store(Arc::new(new_files));
         drop(wal_files);
         for (path, file) in to_unlink {
-            self.unlinker.unlink(path, file);
+            if let Some(unlinker) = &self.unlinker {
+                unlinker.unlink(path, file);
+            } else {
+                drop(file);
+                if path.exists() {
+                    std::fs::remove_file(&path).expect("Failed to remove wal file");
+                }
+            }
         }
         // Every remaining map belongs to a file outside `actual`: the
         // non-writeable maps over deleted files were dropped above, and files
