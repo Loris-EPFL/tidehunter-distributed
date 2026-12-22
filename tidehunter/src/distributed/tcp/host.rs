@@ -89,12 +89,11 @@ pub struct OwnerHostConfig {
     /// trusted (no-TLS) transports, where no client CA defines the principal.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub trusted_coordinator_id: Option<[u8; 32]>,
+    /// Retained owner read policy setting; it no longer changes owner behavior.
     #[serde(default = "super::default_async_read_policy")]
     pub wal_member_read_policy: crate::distributed::storage::WalMemberReadPolicy,
     #[serde(default = "super::default_wal_prewrite")]
     pub wal_prewrite: bool,
-    #[serde(default = "super::default_device_reads")]
-    pub max_device_reads_per_status: usize,
     #[serde(default)]
     pub durability: HostDurabilityDefaults,
 }
@@ -108,8 +107,7 @@ impl OwnerHostConfig {
                 format!("max_databases must be in 1..={MAX_DATABASES}"),
             ));
         }
-        self.live_target_pool.validate(self.max_databases)?;
-        super::validate_device_read_limit(self.max_device_reads_per_status)
+        self.live_target_pool.validate(self.max_databases)
     }
 }
 
@@ -224,7 +222,6 @@ impl HostCore {
             shape_yaml: entry.spec.shape_yaml.clone(),
             wal_member_read_policy: self.config.wal_member_read_policy,
             wal_prewrite: self.config.wal_prewrite,
-            max_device_reads_per_status: self.config.max_device_reads_per_status,
             live_target: Some(live_target),
         })
     }

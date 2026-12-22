@@ -38,7 +38,6 @@ fn host_config(root: &Path, max_databases: usize) -> OwnerHostConfig {
         trusted_coordinator_id: Some(COORDINATOR),
         wal_member_read_policy: Default::default(),
         wal_prewrite: false,
-        max_device_reads_per_status: 128,
         durability: HostDurabilityDefaults::default(),
     }
 }

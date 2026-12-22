@@ -13,7 +13,6 @@ fn owner_deadline_close_names_the_expired_request_to_the_client() {
     let server = Running::with_limits(
         Transport::Tcp,
         WalMemberReadPolicy::Positional,
-        crate::distributed::tcp::default_device_reads(),
         crate::distributed::tcp::TcpLimits {
             io_timeout,
             max_frame_bytes: 2 * 1024 * 1024,

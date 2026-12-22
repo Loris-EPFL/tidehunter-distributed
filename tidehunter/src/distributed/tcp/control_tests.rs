@@ -3085,52 +3085,22 @@ fn protocol_rejects_the_previous_version() {
     assert!(read_transport_mode(&mut &preface[..], &Transport::TcpTrusted).is_err());
 }
 
-/// R3 removed the read executor; `Status.max_reads` and the
-/// `ResolveLiveRecords` count bound must not change with it. Absent keys mean
-/// async member reads with 128 device reads (Status 128); 300 device reads
-/// are capped by the wire limit (256); mapped member reads report
-/// `limits.max_reads` whatever the device bound. One resolution accepts
-/// exactly `min(max_reads, 256)` references and rejects one more.
+/// Owner read resolution uses the negotiated transport limit directly.
+/// `Status.max_reads` reports `TcpLimits::max_reads`, and one resolution
+/// accepts exactly `min(max_reads, 256)` references and rejects one more.
 #[test]
-fn max_reads_and_live_resolution_bound_are_unchanged() {
-    use crate::distributed::storage::WalMemberReadPolicy;
-    let temp = tempdir::TempDir::new("max-reads-invariance").unwrap();
-    let mut document = serde_yaml::to_value(config(&temp.path().join("base"))).unwrap();
-    let fields = document.as_mapping_mut().unwrap();
-    fields.remove("wal_member_read_policy");
-    fields.remove("max_device_reads_per_status");
-    let defaults: NodeConfig = serde_yaml::from_value(document).unwrap();
-    assert_eq!(defaults.wal_member_read_policy, WalMemberReadPolicy::Async);
-    assert_eq!(defaults.max_device_reads_per_status, 128);
+fn max_reads_and_live_resolution_follow_the_negotiated_limit() {
+    let temp = tempdir::TempDir::new("max-reads-limit").unwrap();
+    let defaults = config(&temp.path().join("base"));
     let wire = TcpLimits::default();
     assert_eq!(wire.max_reads, 256);
     let narrow = TcpLimits {
         max_reads: 64,
         ..TcpLimits::default()
     };
-    for (name, policy, device_reads, limits, expected) in [
-        (
-            "default",
-            defaults.wal_member_read_policy,
-            defaults.max_device_reads_per_status,
-            wire,
-            128,
-        ),
-        ("device-300", WalMemberReadPolicy::Async, 300, wire, 256),
-        (
-            "device-300-narrow",
-            WalMemberReadPolicy::Async,
-            300,
-            narrow,
-            64,
-        ),
-        ("mapped", WalMemberReadPolicy::Mapped, 8, wire, 256),
-        ("mapped-narrow", WalMemberReadPolicy::Mapped, 8, narrow, 64),
-    ] {
+    for (name, limits, expected) in [("wire", wire, 256), ("narrow", narrow, 64)] {
         let mut config = defaults.clone();
         config.root = temp.path().join(name);
-        config.wal_member_read_policy = policy;
-        config.max_device_reads_per_status = device_reads;
         let node = StorageNode::open(config.clone(), metrics()).unwrap();
         let Response::Status(StatusReply::Database(status)) = node
             .handle(

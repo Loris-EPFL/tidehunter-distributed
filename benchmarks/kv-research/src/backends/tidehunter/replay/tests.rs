@@ -199,7 +199,6 @@ fn fixture_at(
             trusted_coordinator_id: Some([1; 32]),
             wal_member_read_policy: Default::default(),
             wal_prewrite: false,
-            max_device_reads_per_status: 64,
             durability: Default::default(),
         };
         let configfs = base.join("configfs");

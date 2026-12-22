@@ -308,7 +308,6 @@ fn host_config(
         // default is on. The cloud and local harnesses rebind each case's
         // owner_wal_prewrite before validating the launch.
         wal_prewrite: false,
-        max_device_reads_per_status: 128,
         durability: HostDurabilityDefaults {
             max_unsynced_age_ms: durability.max_unsynced_age_ms,
             max_pending_completions: durability.max_pending_completions,

@@ -120,10 +120,6 @@ pub(super) struct ControlContext {
     pub(super) persistence_failed: Arc<AtomicBool>,
     pub(super) recoverable_live_failure: AtomicBool,
     pub(super) poison_gate: Mutex<()>,
-    pub(super) wal_member_read_policy: super::super::storage::WalMemberReadPolicy,
-    /// With async member reads, caps `NodeStatus::max_reads` and each
-    /// `ResolveLiveRecords` request (see `effective_max_reads`).
-    pub(super) max_device_reads_per_status: usize,
     /// Owner OFI transport counters, reported by `PartitionStats`. Sessions
     /// write their own cache-line shard (relaxed); a snapshot is not atomic.
     pub(super) transport: Arc<OwnerTransportCounters>,
@@ -2163,17 +2159,10 @@ impl ControlContext {
         let mut status = self.status()?;
         status.durability_tier = tier_from_code(self.durability_tier.load(Ordering::Acquire));
         status.max_frame_bytes = limits.max_frame_bytes;
-        status.max_reads = self.effective_max_reads(limits);
+        status.max_reads = limits.max_reads;
         status.recovery_page_batches = limits.recovery_page_batches;
         status.polling = limits.polling;
         Ok(status)
-    }
-    pub(super) fn effective_max_reads(&self, limits: TcpLimits) -> usize {
-        if self.wal_member_read_policy == super::super::storage::WalMemberReadPolicy::Async {
-            limits.max_reads.min(self.max_device_reads_per_status)
-        } else {
-            limits.max_reads
-        }
     }
     fn permits_recovery_control(&self, request: &Request) -> bool {
         self.recoverable_live_failure.load(Ordering::Acquire)
@@ -2907,7 +2896,7 @@ impl ControlContext {
                 // grant pins it, so a sealed file of that generation cannot be
                 // retired under the read. The permanent export is the transport,
                 // never a pin-free bypass.
-                if members.is_empty() || members.len() > self.effective_max_reads(limits).min(256) {
+                if members.is_empty() || members.len() > limits.max_reads.min(256) {
                     return Err(TcpError::new("live record count exceeds negotiated bound"));
                 }
                 let snapshot =
@@ -3266,7 +3255,7 @@ impl ControlContext {
                 // may renew. A new epoch starts with no holder and not lapsed.
                 self.coordinator_lease.activate(epoch);
                 status.max_frame_bytes = limits.max_frame_bytes;
-                status.max_reads = self.effective_max_reads(limits);
+                status.max_reads = limits.max_reads;
                 status.recovery_page_batches = limits.recovery_page_batches;
                 status.polling = limits.polling;
                 Ok(Response::Status(StatusReply::Database(status)))

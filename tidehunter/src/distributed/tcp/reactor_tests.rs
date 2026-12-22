@@ -23,7 +23,6 @@ impl Running {
         Self::with_limits(
             transport,
             policy,
-            default_device_reads(),
             TcpLimits {
                 io_timeout: Duration::from_secs(3),
                 max_frame_bytes: 2 * 1024 * 1024,
@@ -34,15 +33,13 @@ impl Running {
     pub(in crate::distributed::tcp) fn with_limits(
         transport: Transport,
         policy: WalMemberReadPolicy,
-        device_reads: usize,
         limits: TcpLimits,
     ) -> Self {
-        Self::with_config(transport, policy, device_reads, limits, |_| {})
+        Self::with_config(transport, policy, limits, |_| {})
     }
     fn with_config(
         transport: Transport,
         policy: WalMemberReadPolicy,
-        device_reads: usize,
         limits: TcpLimits,
         configure: impl FnOnce(&mut NodeConfig),
     ) -> Self {
@@ -62,7 +59,6 @@ impl Running {
         };
         let mut config = config(&temp.path().join("node"));
         config.wal_member_read_policy = policy;
-        config.max_device_reads_per_status = device_reads;
         configure(&mut config);
         let node = StorageNode::open(config.clone(), metrics()).unwrap();
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -181,7 +177,6 @@ fn owner_session_deadlines_extend_fence() {
     let server = Running::with_limits(
         Transport::TcpTrusted,
         WalMemberReadPolicy::Positional,
-        default_device_reads(),
         TcpLimits {
             io_timeout,
             ..TcpLimits::default()
@@ -307,7 +302,6 @@ fn adaptive_idle_controls_and_shutdown(transport: Transport) {
     let server = Running::with_limits(
         transport,
         WalMemberReadPolicy::Positional,
-        default_device_reads(),
         TcpLimits {
             polling: PollingPolicy::Adaptive,
             ..TcpLimits::default()
@@ -347,12 +341,7 @@ fn established_connection_survives_idle_timeout(transport: Transport) {
         max_frame_bytes: 2 * 1024 * 1024,
         ..TcpLimits::default()
     };
-    let server = Running::with_limits(
-        transport,
-        WalMemberReadPolicy::Positional,
-        default_device_reads(),
-        limits,
-    );
+    let server = Running::with_limits(transport, WalMemberReadPolicy::Positional, limits);
     // Fencing persists the fixture. Do that before opening the timed session:
     // this regression tests idle reuse, not an fsync deadline under
     // contention from other tests on the same disk.

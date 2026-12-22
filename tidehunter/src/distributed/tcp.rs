@@ -216,8 +216,8 @@ pub struct NodeConfig {
     /// not by a configured count.
     pub partition: PartitionConfig,
     pub shape_yaml: String,
-    /// Member read policy of owner WAL reads; with `Async`, also bounds each
-    /// live record resolution (see `max_device_reads_per_status`).
+    /// Retained owner read policy setting; it no longer changes owner behavior.
+    /// Live record resolution uses the negotiated `TcpLimits::max_reads`.
     #[serde(default = "default_async_read_policy")]
     pub wal_member_read_policy: super::storage::WalMemberReadPolicy,
     /// Preallocate (`fallocate`) WAL files early: the first file when the owner
@@ -229,10 +229,6 @@ pub struct NodeConfig {
     /// means on, and opting out requires `false`.
     #[serde(default = "default_wal_prewrite")]
     pub wal_prewrite: bool,
-    /// With `wal_member_read_policy: async`, caps `NodeStatus::max_reads` and
-    /// the members of one `ResolveLiveRecords` request.
-    #[serde(default = "default_device_reads")]
-    pub max_device_reads_per_status: usize,
     /// Optional live target. Once enabled, its persisted configuration is
     /// required on every restart so outstanding namespaces can be revoked.
     #[serde(default)]
@@ -243,7 +239,6 @@ impl NodeConfig {
     /// Validate static owner settings without opening files, sockets or nvmet.
     pub fn validate(&self) -> Result<(), TcpError> {
         self.validated_shape()?;
-        self.validate_reads()?;
         if let Some(target) = &self.live_target {
             super::nvmeof::live_target::validate_config(target).map_err(TcpError::component)?;
         }
@@ -257,19 +252,6 @@ impl NodeConfig {
         }
         KeyShape::from_yaml(&self.shape_yaml).map_err(TcpError::component)
     }
-
-    fn validate_reads(&self) -> Result<(), TcpError> {
-        validate_device_read_limit(self.max_device_reads_per_status)
-    }
-}
-
-fn validate_device_read_limit(limit: usize) -> Result<(), TcpError> {
-    if !(1..=4096).contains(&limit) {
-        return Err(TcpError::new(
-            "max_device_reads_per_status must be in 1..=4096",
-        ));
-    }
-    Ok(())
 }
 
 fn default_wal_prewrite() -> bool {
@@ -277,9 +259,6 @@ fn default_wal_prewrite() -> bool {
 }
 fn default_async_read_policy() -> super::storage::WalMemberReadPolicy {
     super::storage::WalMemberReadPolicy::Async
-}
-fn default_device_reads() -> usize {
-    128
 }
 /// TLS credentials and transport selection. Trusted TCP and trusted OFI require
 /// empty credential paths; mutual-TLS modes require a dedicated CA.
@@ -1347,10 +1326,7 @@ impl StorageNode {
         if let Some(error) = super::sys::route_unavailable() {
             return Err(TcpError::new(error));
         }
-        config.validate_reads()?;
         let close_wake = WakeFd::for_progress("database close wake")?;
-        let wal_member_read_policy = config.wal_member_read_policy;
-        let max_device_reads_per_status = config.max_device_reads_per_status;
         let inventory = NodeInventory::open_with_mode(config, metrics, mode)?;
         let live_nvme_selected = inventory.live_target_configured;
         let lifecycle = inventory.lifecycle.clone();
@@ -1370,8 +1346,6 @@ impl StorageNode {
             persistence_failed,
             recoverable_live_failure: AtomicBool::new(false),
             poison_gate: Mutex::new(()),
-            wal_member_read_policy,
-            max_device_reads_per_status,
             transport: Arc::default(),
             live_control_gate: Mutex::new(()),
             archive_revoker: Mutex::new(Vec::new()),

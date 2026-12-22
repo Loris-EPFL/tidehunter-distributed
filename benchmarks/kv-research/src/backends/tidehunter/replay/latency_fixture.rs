@@ -409,7 +409,6 @@ fn start_owners(
             trusted_coordinator_id: Some(TRUSTED_COORDINATOR),
             wal_member_read_policy: Default::default(),
             wal_prewrite: false,
-            max_device_reads_per_status: 64,
             durability: Default::default(),
         };
         host_config.validate()?;

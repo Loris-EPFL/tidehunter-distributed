@@ -333,7 +333,6 @@ impl FixtureSpec {
             wal_member_read_policy: Default::default(),
             // Sparse owner files: actual blocks are monitored, never prewritten.
             wal_prewrite: false,
-            max_device_reads_per_status: 64,
             durability: Default::default(),
         };
         config.validate()?;
