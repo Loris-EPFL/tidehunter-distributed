@@ -7,6 +7,7 @@ use super::RemoteDatabase;
 use super::pipeline_tests::Fixture;
 use crate::distributed::codec::Mutation;
 use crate::distributed::durability::DurableCutConfig;
+use crate::distributed::tcp::HeldWrite;
 use crate::key_shape::{KeyShape, KeySpace, KeyType};
 use minibytes::Bytes;
 use std::sync::Arc;
@@ -90,10 +91,10 @@ fn a_save_does_not_wait_for_a_frame_in_flight_and_still_replays_it() {
     db.core.flush_durable().expect("durable");
 
     // Owner 0's next frame reaches its WAL but its completion is withheld.
-    let reaped = {
+    let (_hold, reaped) = {
         let mut client = db.core.clients[0].client.lock();
-        client.leased_test_hold_next_completion();
-        client.leased_test_reaped_writes()
+        let hold = client.leased_test_hold(HeldWrite::Frame(0));
+        (hold, client.leased_test_reaped_writes())
     };
     db.submit(fixture.operation(0, 3), vec![put(3, 3)])
         .expect("submit");
