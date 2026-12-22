@@ -796,13 +796,16 @@ impl<P: IndexPosition> LargeTable<P> {
         let (mut row, cell) = self.row(context, &reduced_key);
         let entry = self.entry_mut(&mut row, &cell);
 
-        entry.promote_pending_for(&reduced_key);
+        entry.promote_pending_for(&reduced_key, loader);
         // The anchor bound (`insert_anchor_bound`, read only on the `Empty`
-        // edge inside `entry.insert`) is read before this write is in the
-        // index. For the hybrid that is sound because its publisher holds one
-        // lock across all inserts of a publish pass and advances `applied` in
-        // the same critical section, so `applied` cannot move between the bound
-        // read and the insert; moving inserts off that lock needs a re-proof.
+        // edge inside `entry.insert`) is read under this row lock, before the
+        // write is in the index. It is sound with parallel publishers because
+        // `insert_anchor_bound()` is the contiguous index-applied prefix
+        // (`cuts.applied()` for the hybrid): no unpublished lower batch can be
+        // below it, and any published lower pending write in this cell is
+        // applied by the same `promote_pending` that reads the frontier before
+        // a snapshot or flush observes it (`mark_dirty` then lowers
+        // `last_processed` with `min(last_processed, v.frontier())`).
         entry.insert(
             reduced_key,
             v,
@@ -849,7 +852,7 @@ impl<P: IndexPosition> LargeTable<P> {
         let (mut row, cell) = self.row(context, &k);
         let entry = self.entry_mut(&mut row, &cell);
 
-        entry.promote_pending_for(&k);
+        entry.promote_pending_for(&k, loader);
 
         entry.remove(
             k.clone(),
@@ -1052,13 +1055,14 @@ impl<P: IndexPosition> LargeTable<P> {
     /// key's latest value. This keeps that invariant: a superseded position
     /// fills nothing.
     #[cfg(feature = "experimental-distributed")]
-    pub(crate) fn refill_lru(
+    pub(crate) fn refill_lru<L: Loader<Position = P>>(
         &self,
         context: &KsContext,
         reduced_key: Bytes,
         position: P,
         full_key: Bytes,
         value: Bytes,
+        loader: &L,
     ) {
         if context.ks_config.value_cache_size().is_none() {
             return;
@@ -1070,7 +1074,7 @@ impl<P: IndexPosition> LargeTable<P> {
         }
         // Apply a committed batch that is still pending, exactly as the lookup
         // that produced `position` does (see `get_checkpoint`).
-        entry.promote_pending();
+        entry.promote_pending(loader);
         if entry.state == LargeTableEntryState::Unloaded
             || entry.get(reduced_key.as_ref()) != Some(position)
         {
@@ -1103,7 +1107,7 @@ impl<P: IndexPosition> LargeTable<P> {
 
         // Important: promote_pending must be called before checking LRU cache
         // to ensure pending deletes are processed and LRU is updated correctly
-        entry.promote_pending();
+        entry.promote_pending(loader);
 
         if let Some(value_lru) = &mut entry.value_lru
             && let Some((full_key, value)) = value_lru.get(k)
@@ -1237,7 +1241,7 @@ impl<P: IndexPosition> LargeTable<P> {
         // Apply pending committed ops to the overlay before reading; the offset
         // filter in `get_at` discards any that postdate the checkpoint. Mirrors
         // the ordering in `get`.
-        entry.promote_pending();
+        entry.promote_pending(loader);
 
         if entry.bloom_filter_not_found(k) {
             return Ok(context.report_lookup_result(None, LookupSource::Bloom));
@@ -1328,6 +1332,28 @@ impl<P: IndexPosition> LargeTable<P> {
                     }
                 }
             }
+        }
+        Ok(())
+    }
+
+    /// Promotes one `(keyspace, mutex)` shard for the hybrid's dirty queue.
+    /// The hybrid owns the queue and its wakeups; native promotion continues
+    /// to use [`Self::promote_dirty_pending`] unchanged.
+    #[cfg(feature = "experimental-distributed")]
+    pub(crate) fn promote_pending_shard<L: Loader<Position = P>>(
+        &self,
+        loader: &L,
+        ks_idx: usize,
+        mutex_idx: usize,
+    ) -> Result<(), L::Error> {
+        let Some(ks_table) = self.table.get(ks_idx) else {
+            return Ok(());
+        };
+        let mut row = ks_table
+            .rows
+            .lock(mutex_idx, &ks_table.context.large_table_contention);
+        for entry in row.entries.iter_mut() {
+            entry.promote_pending_and_check_flush(loader, &self.flusher)?;
         }
         Ok(())
     }
@@ -1437,7 +1463,7 @@ impl<P: IndexPosition> LargeTable<P> {
                 let mut row = mutex.lock();
                 let loader_lp = loader.last_processed();
                 for entry in row.entries.iter_mut() {
-                    entry.promote_pending();
+                    entry.promote_pending(loader);
                     if entry.data.data_btree_is_empty() {
                         continue;
                     }
@@ -1458,24 +1484,6 @@ impl<P: IndexPosition> LargeTable<P> {
         } else {
             false
         }
-    }
-
-    /// Marks the row shard that holds `key` as holding work for the
-    /// event-driven promotion thread, and returns that shard.
-    ///
-    /// Native sets the flag in its batch-commit path (`apply_pending_batch`)
-    /// and unparks the owning shard's thread from `do_write_batch`. The hybrid
-    /// publishes cell by cell through [`Self::insert`], which never fills the
-    /// pending table, so it marks the shard and wakes the thread itself; without
-    /// that, a cell that crossed the flush threshold while a flush was in flight
-    /// would wait for the next write or snapshot.
-    #[cfg(feature = "experimental-distributed")]
-    pub(crate) fn mark_pending_dirty_for(&self, context: &KsContext, key: &[u8]) -> usize {
-        let cell = context.ks_config.cell_id(key);
-        let mutex = context.ks_config.mutex_for_cell(&cell);
-        // Release/Acquire pair with `promote_dirty_pending`'s `swap(false, Acquire)`.
-        self.ks_table(&context.ks_config).pending_dirty[mutex].store(true, Ordering::Release);
-        mutex
     }
 
     fn row(&self, context: &KsContext, k: &[u8]) -> (ShardLockGuard<'_, Row<P>>, CellId) {
@@ -1554,7 +1562,7 @@ impl<P: IndexPosition> LargeTable<P> {
             None => return Ok(None), // Cell doesn't exist
         };
 
-        entry.promote_pending();
+        entry.promote_pending(loader);
 
         // As-of overlay: clone the (uncollapsed) in-memory overlay and drop its
         // post-frontier positions before any merge collapses to latest-per-key.
@@ -1610,7 +1618,7 @@ impl<P: IndexPosition> LargeTable<P> {
             None => return Ok(LevelPositions::new()), // Cell doesn't exist
         };
 
-        entry.promote_pending();
+        entry.promote_pending(loader);
 
         let before = entry.level_positions();
         entry.sync_flush(loader, relocation)?;
@@ -1668,7 +1676,7 @@ impl<P: IndexPosition> LargeTable<P> {
         let Some(entry) = row.try_entry_mut(cell) else {
             return Ok(None);
         };
-        entry.promote_pending();
+        entry.promote_pending(loader);
         if entry.state.is_empty() {
             return Ok(None);
         }
@@ -1739,7 +1747,7 @@ impl<P: IndexPosition> LargeTable<P> {
                 // Important - read last_processed_wal_position before promote_pending.
                 // See also comments in unload_if_ks_enabled.
                 let (loader_last_processed, loader_flushed_at) = loader.last_processed_with_bytes();
-                entry.promote_pending();
+                entry.promote_pending(loader);
                 // For clean entries, advance last_processed to the current WAL position so
                 // that replay_from in the snapshot reflects the actual WAL frontier rather
                 // than the stale position from when the entry was last written. Never
@@ -1919,7 +1927,7 @@ impl<P: IndexPosition> LargeTable<P> {
         let Some(entry) = row.try_entry_mut(cell) else {
             return Ok(None);
         };
-        entry.promote_pending();
+        entry.promote_pending(loader);
         if !entry.context.ks_config.unloaded_iterator_enabled() {
             entry.maybe_load(loader)?;
         }
@@ -2415,6 +2423,41 @@ impl<P: IndexPosition> LargeTable<P> {
         })
     }
 
+    /// [`Self::update_flushed_index`] for a loader whose cut needs its byte
+    /// cadence and anchor bound supplied by the loader (the hybrid).
+    #[cfg(feature = "experimental-distributed")]
+    pub(crate) fn update_flushed_index_with_loader<L: Loader<Position = P>>(
+        &self,
+        context: &KsContext,
+        cell: &CellId,
+        loader: &L,
+        original_index: Arc<IndexTable<P>>,
+        new_levels: IndexLevels,
+    ) -> LevelPositions {
+        self.with_promoted_entry_with_loader(context, cell, loader, |entry| {
+            let before = entry.level_positions();
+            entry.update_flushed_index(original_index, new_levels);
+            entry.dropped_positions(before)
+        })
+    }
+
+    /// [`Self::update_relocated_index`] for a loader whose cut needs its byte
+    /// cadence and anchor bound supplied by the loader (the hybrid).
+    #[cfg(feature = "experimental-distributed")]
+    pub(crate) fn update_relocated_index_with_loader<L: Loader<Position = P>>(
+        &self,
+        context: &KsContext,
+        cell: &CellId,
+        loader: &L,
+        new_levels: IndexLevels,
+    ) -> LevelPositions {
+        self.with_promoted_entry_with_loader(context, cell, loader, |entry| {
+            let before = entry.level_positions();
+            entry.update_relocated_position(new_levels);
+            entry.dropped_positions(before)
+        })
+    }
+
     /// Restores a cell's byte cadence (`flushed_at`). A versioned instantiation
     /// calls this at open for every persisted cell, after construction, because
     /// its per-cell value-byte counter lives in its own control-region side
@@ -2519,7 +2562,23 @@ impl<P: IndexPosition> LargeTable<P> {
         let ks_table = self.ks_rows(&context.ks_config);
         let mut row = ks_table.lock(row, &context.large_table_contention);
         let entry = self.entry_mut(&mut row, cell);
-        entry.promote_pending();
+        entry.promote_pending_native();
+        f(entry)
+    }
+
+    #[cfg(feature = "experimental-distributed")]
+    fn with_promoted_entry_with_loader<L: Loader<Position = P>, R>(
+        &self,
+        context: &KsContext,
+        cell: &CellId,
+        loader: &L,
+        f: impl FnOnce(&mut LargeTableEntry<P>) -> R,
+    ) -> R {
+        let row = context.ks_config.mutex_for_cell(cell);
+        let ks_table = self.ks_rows(&context.ks_config);
+        let mut row = ks_table.lock(row, &context.large_table_contention);
+        let entry = self.entry_mut(&mut row, cell);
+        entry.promote_pending(loader);
         f(entry)
     }
 
@@ -2547,7 +2606,7 @@ impl<P: IndexPosition> LargeTable<P> {
                     // See also comments in unload_if_ks_enabled.
                     let (loader_last_processed, loader_flushed_at) =
                         loader.last_processed_with_bytes();
-                    entry.promote_pending();
+                    entry.promote_pending(loader);
                     for pos in entry.levels.iter() {
                         let file_id = layout.locate_file(pos.offset());
                         *accumulator.entry(file_id).or_insert(0) += pos.frame_len() as u64;
@@ -2580,7 +2639,7 @@ impl<P: IndexPosition> LargeTable<P> {
                     for entry in row.entries.iter_mut() {
                         let (loader_last_processed, loader_flushed_at) =
                             loader.last_processed_with_bytes();
-                        entry.promote_pending();
+                        entry.promote_pending(loader);
                         entry.request_force_relocate(
                             &self.flusher,
                             loader_last_processed,
@@ -3172,68 +3231,116 @@ impl<P: IndexPosition> LargeTableEntry<P> {
         }
     }
 
-    fn promote_pending(&mut self) {
+    fn promote_pending<L: Loader<Position = P>>(&mut self, loader: &L) {
+        if self.pending_data.is_empty() {
+            return;
+        }
+        if P::Cut::from_byte_position(<P::Cut as IndexCut>::NONE.byte_position()).is_some() {
+            // Native path: identical to the pre-generic code (pre-sized result,
+            // per-change bound from the shared tracker, byte-position cadence).
+            let (committed, removed) = self.pending_data.take_committed();
+            if removed > 0 {
+                self.context.pending_table_len.add(-(removed as i64));
+            }
+            for committed_change in committed {
+                let frontier = committed_change.value.frontier();
+                let bound =
+                    P::Cut::from_byte_position(self.context.last_processed_wal_position().as_u64())
+                        .unwrap_or(frontier);
+                self.apply_committed_change(committed_change, |cut| cut.byte_position(), bound);
+            }
+            return;
+        }
+        // Version cut (hybrid): capture the loader's contiguous applied bound
+        // before `take_committed`; a lower PENDING batch can commit and advance
+        // `applied` while this row lock is held. Use the lazy take so a reader
+        // meeting a large uncommitted batch does not allocate its result.
+        let anchor_bound = loader.insert_anchor_bound();
+        let (committed, removed) = self.pending_data.take_committed_lazy();
+        if removed > 0 {
+            self.context.pending_table_len.add(-(removed as i64));
+        }
+        for committed_change in committed {
+            self.apply_committed_change(
+                committed_change,
+                |cut| loader.flushed_at_bytes(cut),
+                anchor_bound,
+            );
+        }
+    }
+
+    /// Promotes pending entries for a single key.
+    fn promote_pending_for<L: Loader<Position = P>>(&mut self, key: &Bytes, loader: &L) {
+        if P::Cut::from_byte_position(<P::Cut as IndexCut>::NONE.byte_position()).is_some() {
+            let (committed, removed) = self.pending_data.take_committed_for(key);
+            if removed > 0 {
+                self.context.pending_table_len.add(-(removed as i64));
+            }
+            for committed_change in committed {
+                let frontier = committed_change.value.frontier();
+                let bound =
+                    P::Cut::from_byte_position(self.context.last_processed_wal_position().as_u64())
+                        .unwrap_or(frontier);
+                self.apply_committed_change(committed_change, |cut| cut.byte_position(), bound);
+            }
+            return;
+        }
+        let anchor_bound = loader.insert_anchor_bound();
+        let (committed, removed) = self.pending_data.take_committed_for_lazy(key);
+        if removed > 0 {
+            self.context.pending_table_len.add(-(removed as i64));
+        }
+        for committed_change in committed {
+            self.apply_committed_change(
+                committed_change,
+                |cut| loader.flushed_at_bytes(cut),
+                anchor_bound,
+            );
+        }
+    }
+
+    /// Loader-less native promotion for the flusher-completion callbacks,
+    /// preserving their existing byte-position semantics.
+    fn promote_pending_native(&mut self) {
         let (committed, removed) = self.pending_data.take_committed();
         if removed > 0 {
             self.context.pending_table_len.add(-(removed as i64));
         }
-        self.apply_committed_changes(committed);
-    }
-
-    /// Promotes pending entries for a single key.
-    fn promote_pending_for(&mut self, key: &Bytes) {
-        let (committed, removed) = self.pending_data.take_committed_for(key);
-        if removed > 0 {
-            self.context.pending_table_len.add(-(removed as i64));
-        }
-        self.apply_committed_changes(committed);
-    }
-
-    fn apply_committed_changes(&mut self, committed: Vec<CommittedChange<P>>) {
         for committed_change in committed {
-            // todo perf - report_loaded_keys_count and make_mut calls can be done once
-            // Committed batch ops get the same stale-update ordering as direct writes.
-            if committed_change.is_modified {
-                let (full_key, lru_value) =
-                    split_lru_update(&committed_change.key, committed_change.lru_update);
-                // The pending (transaction) table has no loader to ask, so the
-                // cadence value is the stored cut's own byte position: for the
-                // native position this is exactly what the live insert stores
-                // (upstream's `last_processed`), and it follows the cut down
-                // when the batch bound lowers it. The anchor bound is the
-                // tracker's externally observed frontier, read here under the
-                // row lock: a batch drops its guards at commit, so the
-                // frontier can pass these ops before they are applied, and
-                // anchoring at the write alone would sit the cell above a
-                // lower op of the same batch. A version-carrying engine never
-                // fills the pending table (it commits through
-                // `LargeTable::insert`/`remove` with its loader), and its cut
-                // has no byte position, so the bound falls back to the write's
-                // own frontier there.
-                let frontier = committed_change.value.frontier();
-                let bound =
-                    P::Cut::from_byte_position(self.context.last_processed_wal_position().as_u64())
-                        .unwrap_or(frontier);
-                self.insert(
-                    committed_change.key,
-                    committed_change.value,
-                    full_key,
-                    lru_value.as_ref(),
-                    |cut| cut.byte_position(),
-                    || bound,
-                );
-            } else {
-                let frontier = committed_change.value.frontier();
-                let bound =
-                    P::Cut::from_byte_position(self.context.last_processed_wal_position().as_u64())
-                        .unwrap_or(frontier);
-                self.remove(
-                    committed_change.key,
-                    committed_change.value,
-                    |cut| cut.byte_position(),
-                    || bound,
-                );
-            }
+            let frontier = committed_change.value.frontier();
+            let bound =
+                P::Cut::from_byte_position(self.context.last_processed_wal_position().as_u64())
+                    .unwrap_or(frontier);
+            self.apply_committed_change(committed_change, |cut| cut.byte_position(), bound);
+        }
+    }
+
+    fn apply_committed_change(
+        &mut self,
+        committed_change: CommittedChange<P>,
+        flushed_at: impl Fn(P::Cut) -> u64,
+        anchor_bound: P::Cut,
+    ) {
+        // todo perf - report_loaded_keys_count and make_mut calls can be done once
+        // Committed batch ops get the same stale-update ordering as direct writes.
+        if committed_change.is_modified {
+            let (full_key, lru_value) =
+                split_lru_update(&committed_change.key, committed_change.lru_update);
+            self.insert(
+                committed_change.key,
+                committed_change.value,
+                full_key,
+                lru_value.as_ref(),
+                flushed_at,
+                || anchor_bound,
+            );
+        } else {
+            self.remove(
+                committed_change.key,
+                committed_change.value,
+                flushed_at,
+                || anchor_bound,
+            );
         }
     }
 
@@ -3244,7 +3351,7 @@ impl<P: IndexPosition> LargeTableEntry<P> {
         loader: &L,
         flusher: &IndexFlusher<P>,
     ) -> Result<usize, L::Error> {
-        self.promote_pending();
+        self.promote_pending(loader);
         let remaining_pending = self.pending_data.len();
         let should_flush = loader.flush_supported() && self.state.is_dirty() && {
             let dirty_count = self.data.dirty_count();
@@ -3677,7 +3784,7 @@ impl<P: IndexPosition> LargeTableEntry<P> {
         let (last_processed, flushed_at) = loader.last_processed_with_bytes();
         // Important: promote pending should be called after last_processed read from loader
         // See also comments in unload_if_ks_enabled.
-        self.promote_pending();
+        self.promote_pending(loader);
         let flush_kind = match self.flush_kind(HashSet::new(), last_processed) {
             Some(kind) => kind,
             None => {
@@ -3751,7 +3858,7 @@ impl<P: IndexPosition> LargeTableEntry<P> {
                 // more after acquiring Loader::last_processed.
                 // This ensures that all batch writes committed
                 // before last_processed are propagated to the index.
-                self.promote_pending();
+                self.promote_pending(loader);
                 let flush_kind = self
                     .flush_kind(HashSet::new(), loader_last_processed)
                     .expect("unload_if_ks_enabled is called in clean state");

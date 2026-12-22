@@ -1,8 +1,7 @@
 use crate::WalPosition;
 use minibytes::Bytes;
 use std::collections::HashMap;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use tidehunter_sync_core::pending::{CommitFlag, CommitState};
 
 /// PendingTable stores key-value pairs that can be committed at once via Transaction.
 ///
@@ -33,7 +32,7 @@ const SHRINK_MIN_CAPACITY: usize = 1024;
 
 #[derive(Default)]
 pub struct Transaction {
-    status: TransactionStatus,
+    status: CommitFlag,
     committed: bool,
 }
 
@@ -53,18 +52,9 @@ struct PendingUpdateInner<V> {
     lru_update: Option<(Bytes, Bytes)>,
 }
 
-#[derive(Default, Clone)]
-struct TransactionStatus {
-    status: Arc<AtomicUsize>,
-}
-
-const TRANSACTION_STATUS_PENDING: usize = 0;
-const TRANSACTION_STATUS_COMMITTED: usize = 1;
-const TRANSACTION_STATUS_REVERTED: usize = 2;
-
 #[derive(Clone)]
 struct PendingUpdate<V> {
-    transaction_status: TransactionStatus,
+    transaction_status: CommitFlag,
     is_modified: bool,
     inner: PendingUpdateInner<V>,
 }
@@ -115,10 +105,32 @@ impl<V: Copy> PendingTable<V> {
     }
 
     pub fn take_committed_for(&mut self, key: &Bytes) -> (Vec<CommittedChange<V>>, usize) {
+        self.take_committed_for_with(key, true)
+    }
+
+    /// Hybrid variant: does not pre-size the result vector, so a reader
+    /// meeting a large uncommitted batch allocates nothing. Native keeps the
+    /// pre-sized [`Self::take_committed_for`] unchanged.
+    pub(crate) fn take_committed_for_lazy(
+        &mut self,
+        key: &Bytes,
+    ) -> (Vec<CommittedChange<V>>, usize) {
+        self.take_committed_for_with(key, false)
+    }
+
+    fn take_committed_for_with(
+        &mut self,
+        key: &Bytes,
+        preallocate: bool,
+    ) -> (Vec<CommittedChange<V>>, usize) {
         let Some(updates) = self.data.get_mut(key) else {
             return (vec![], 0);
         };
-        let mut committed = Vec::with_capacity(updates.len());
+        let mut committed = if preallocate {
+            Vec::with_capacity(updates.len())
+        } else {
+            Vec::new()
+        };
         let removed = Self::do_take_committed(key, updates, &mut committed);
         self.len = self.len.checked_sub(removed).expect("len overflow");
         if updates.is_empty() {
@@ -129,7 +141,20 @@ impl<V: Copy> PendingTable<V> {
     }
 
     pub fn take_committed(&mut self) -> (Vec<CommittedChange<V>>, usize) {
-        let mut committed = Vec::with_capacity(self.len);
+        self.take_committed_with(true)
+    }
+
+    /// Hybrid variant: see [`Self::take_committed_for_lazy`].
+    pub(crate) fn take_committed_lazy(&mut self) -> (Vec<CommittedChange<V>>, usize) {
+        self.take_committed_with(false)
+    }
+
+    fn take_committed_with(&mut self, preallocate: bool) -> (Vec<CommittedChange<V>>, usize) {
+        let mut committed = if preallocate {
+            Vec::with_capacity(self.len)
+        } else {
+            Vec::new()
+        };
         let mut total_removed = 0;
         self.data.retain(|key, updates| {
             let removed = Self::do_take_committed(key, updates, &mut committed);
@@ -169,23 +194,18 @@ impl<V: Copy> PendingTable<V> {
     ) -> usize {
         let mut removed = 0;
         updates.retain(|update| {
-            let status = update.transaction_status.status.load(Ordering::SeqCst);
-            if status == TRANSACTION_STATUS_PENDING {
-                return true;
-            }
-            if status == TRANSACTION_STATUS_COMMITTED {
-                let committed_change = CommittedChange {
-                    key: key.clone(),
-                    is_modified: update.is_modified,
-                    value: update.inner.update,
-                    lru_update: update.inner.lru_update.clone(),
-                };
-                committed.push(committed_change);
-            } else {
-                assert_eq!(
-                    status, TRANSACTION_STATUS_REVERTED,
-                    "Expected reverted transaction"
-                );
+            match update.transaction_status.state() {
+                CommitState::Pending => return true,
+                CommitState::Committed => {
+                    let committed_change = CommittedChange {
+                        key: key.clone(),
+                        is_modified: update.is_modified,
+                        value: update.inner.update,
+                        lru_update: update.inner.lru_update.clone(),
+                    };
+                    committed.push(committed_change);
+                }
+                CommitState::Reverted => {}
             }
             removed += 1;
             false
@@ -196,13 +216,16 @@ impl<V: Copy> PendingTable<V> {
     pub(crate) fn len(&self) -> usize {
         self.len
     }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
 }
 
 impl Transaction {
     pub fn commit(mut self) {
-        self.status
-            .status
-            .store(TRANSACTION_STATUS_COMMITTED, Ordering::SeqCst);
+        self.status.commit();
         self.committed = true;
     }
 }
@@ -210,16 +233,14 @@ impl Transaction {
 impl Drop for Transaction {
     fn drop(&mut self) {
         if !self.committed {
-            self.status
-                .status
-                .store(TRANSACTION_STATUS_REVERTED, Ordering::SeqCst);
+            self.status.revert();
         }
     }
 }
 
 impl<V> PendingUpdate<V> {
     fn new(
-        transaction_status: TransactionStatus,
+        transaction_status: CommitFlag,
         is_modified: bool,
         position: V,
         lru_update: Option<(Bytes, Bytes)>,
@@ -243,6 +264,7 @@ mod tests {
     use rand::prelude::SliceRandom;
     use rand::{Rng, thread_rng};
     use std::collections::{BTreeMap, HashSet};
+    use std::sync::Arc;
     use std::sync::mpsc;
     use std::thread;
 

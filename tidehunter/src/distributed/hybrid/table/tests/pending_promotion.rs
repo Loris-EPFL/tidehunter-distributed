@@ -119,18 +119,21 @@ fn promote_dirty_pending_stamps_the_composed_cut_with_its_pin_bytes() {
     // Install both failpoints under one write lock before publishing: a parked
     // worker holds the failpoint RwLock read guard until released, so the test
     // must never take the write lock again. The completion hook is armed only
-    // after the insert-triggered flush completes.
+    // after the batch is promoted and its flush is requested.
     let (park_latch, park_guard) = Latch::new();
     let (completion_latch, completion_guard) = Latch::new();
     let completions = Arc::new(AtomicUsize::new(0));
+    let parked = Arc::new(AtomicUsize::new(0));
     let completion_armed = Arc::new(AtomicBool::new(false));
     {
         let mut fp = table.large_table().fp.0.write();
+        let parked = Arc::clone(&parked);
         fp.fp_promote_dirty_pending = FailPoint::from_fn(move || {
             if std::thread::current()
                 .name()
                 .is_some_and(|name| name.starts_with("pending-promotion-"))
             {
+                let _: usize = parked.fetch_add(1, Ordering::SeqCst);
                 park_latch.latch();
             }
         });
@@ -152,9 +155,26 @@ fn promote_dirty_pending_stamps_the_composed_cut_with_its_pin_bytes() {
     let latch = cuts.pin_cut(version(2));
     cuts.add_bytes(500);
 
-    // Six keys cross max_dirty_keys = 4. The insert-triggered flush (through
-    // HybridLoader) sets the first pending flush and then completes.
+    // Seed the cell so promotion does not read its cadence on the Empty edge;
+    // the latch-drop hook must only observe a default two-read frontier/stamp
+    // query during the flush request.
     let value = Bytes::from_static(b"v");
+    let seed_key = [0u8, 0, 0, 99];
+    table
+        .insert_published(
+            &[PublishedMutation {
+                keyspace: ks,
+                key: &seed_key,
+                kind: RecordKind::Put,
+                position: position(2, 50),
+                value: Some(&value),
+            }],
+            64,
+        )
+        .expect("seed the cell");
+
+    // Six keys cross max_dirty_keys = 4. The grouped batch stages them as
+    // pending entries; promoting the touched shard requests the flush.
     let keys: Vec<[u8; 4]> = (0..6u8).map(|slot| [0, 0, 0, slot]).collect();
     let mutations: Vec<PublishedMutation<'_>> = keys
         .iter()
@@ -174,28 +194,24 @@ fn promote_dirty_pending_stamps_the_composed_cut_with_its_pin_bytes() {
         1_000,
         "the live byte counter must differ from the pin bytes for the race to show",
     );
-
     let deadline = Instant::now() + DEADLINE;
-    loop {
-        let pending = table.large_table().pending_flush_for_test(context, &cell);
-        let committed = table.large_table().last_processed_for_test(context, &cell);
-        if pending.is_none() && committed == Some(version(2)) {
-            break;
-        }
+    while parked.load(Ordering::SeqCst) == 0 {
         assert!(
             Instant::now() < deadline,
-            "the insert-triggered flush did not complete: pending={pending:?} committed={committed:?}",
+            "the promotion thread must park at its failpoint before the manual promotion",
         );
         std::thread::yield_now();
     }
 
-    // The second flush is requested by promote_dirty_pending(TableInner). Arm
-    // the pre-installed completion hook so its flusher parks before completion
-    // and the request-time pending stamp is observable, and drop the latch
-    // inside the default two-read fallback.
+    // Promote through `TableInner` as the loader. Arm the pre-installed
+    // completion hook so the flusher parks before completion and the
+    // request-time pending stamp is observable, and drop the latch inside the
+    // default two-read fallback.
     completion_armed.store(true, Ordering::Release);
     crate::distributed::hybrid::table::set_before_flushed_at_bytes_hook(move || drop(latch));
-    let promoted = table.large_table().promote_dirty_pending(&*table, 0, 1);
+    let promoted = table
+        .large_table()
+        .promote_pending_shard(&*table, ks.as_usize(), 0);
     crate::distributed::hybrid::table::clear_before_flushed_at_bytes_hook();
     assert!(promoted.is_ok(), "promotion failed: {promoted:?}");
 
