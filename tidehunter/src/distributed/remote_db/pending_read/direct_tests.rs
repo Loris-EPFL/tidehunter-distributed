@@ -1247,7 +1247,10 @@ fn a_failed_construction_leaves_no_control_actor() {
 }
 
 /// Read position `index` on the calling thread of a new thread.
-fn spawn_read(case: &Case, index: usize) -> std::thread::JoinHandle<Result<Vec<Bytes>, LocalDbError>> {
+fn spawn_read(
+    case: &Case,
+    index: usize,
+) -> std::thread::JoinHandle<Result<Vec<Bytes>, LocalDbError>> {
     let address = case.positions[index]
         .resolve_address(&case.locations)
         .expect("position resolves");
@@ -1329,7 +1332,10 @@ fn a_file_retired_under_a_read_in_flight_serves_that_read_and_later_ones() {
         .join()
         .expect("reader thread completes")
         .expect("the file opens again");
-    assert_eq!(later[0], case.frames[1], "the later read returns its member");
+    assert_eq!(
+        later[0], case.frames[1],
+        "the later read returns its member"
+    );
     assert_next_reads_serve(&case);
     case.reads.stop().expect("nothing is left in flight");
 }
