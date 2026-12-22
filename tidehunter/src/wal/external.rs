@@ -73,6 +73,11 @@ impl ExternalPreparation {
         }
     }
 
+    /// Whether this stream is a live owner with no native deletion path.
+    pub(super) fn is_live_owner(&self) -> bool {
+        self.live_owner
+    }
+
     /// The log's durability tier is fixed with its frontier. Only a synchronous
     /// owner needs the fragment fill on the acknowledgement path.
     pub(super) fn set_materialize_sync(&self, synchronous: bool) {
