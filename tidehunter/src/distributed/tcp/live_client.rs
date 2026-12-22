@@ -1872,6 +1872,7 @@ impl LeasedWriter {
 
     /// The open grant `token` names, if it is still installed. At most two
     /// extents are alive, so the search is two comparisons.
+    #[cfg(test)]
     fn extent(&self, token: [u8; 16]) -> Option<&Extent> {
         [self.current.as_ref(), self.closing.as_ref()]
             .into_iter()
