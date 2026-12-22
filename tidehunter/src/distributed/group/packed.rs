@@ -105,8 +105,6 @@ pub(crate) enum ScanStop {
     Zero,
     /// The next frame failed the shape rule.
     Invalid,
-    /// The next frame would cross the committed-prefix witness.
-    Witness,
     /// The caller's frame cap for this scan was reached.
     Limit,
 }
@@ -127,8 +125,8 @@ impl Default for ScanStop {
 }
 
 /// Parse packed frames from `start` while the shape rule accepts them and the
-/// declared frontier and witness allow them. `read` must fill the requested
-/// slice at the requested absolute offset.
+/// declared frontier allows them. `read` must fill the requested slice at the
+/// requested absolute offset.
 ///
 /// The scan reads four bytes per frame, not a page: the caller's `through`
 /// bounds the read, so a frame that is not fully declared is never read.
@@ -141,7 +139,6 @@ pub(crate) fn scan<R>(
     end: u64,
     max_frame: u64,
     max_frames: usize,
-    witness: Option<u64>,
 ) -> io::Result<PackedScan>
 where
     R: FnMut(u64, &mut [u8]) -> io::Result<()>,
@@ -162,10 +159,6 @@ where
             scan.stop = ScanStop::Limit;
             break;
         }
-        if witness.is_some_and(|witness| cursor >= witness) {
-            scan.stop = ScanStop::Witness;
-            break;
-        }
         read(cursor, &mut header)?;
         let payload = u32::from_be_bytes(header) as u64;
         if payload == 0 {
@@ -181,10 +174,6 @@ where
             break;
         }
         let frame_end = cursor + len;
-        if witness.is_some_and(|witness| frame_end > witness) {
-            scan.stop = ScanStop::Witness;
-            break;
-        }
         scan.frames.push(PlacedFrame {
             start: cursor,
             // Shape validation proved `len` fits the 32-bit frame header.

@@ -1128,10 +1128,9 @@ fn published_put(
 fn disk_after_a_store_at_cut_3(
     puts: &[(u64, [u8; 4], u32, u64)],
 ) -> (tempdir::TempDir, super::loader::CutSources) {
-    use crate::distributed::durability::DurabilityTier;
     let shape = Arc::new(shape());
     let dir = tempdir::TempDir::new("hybrid-replay-below-cut").expect("scratch directory");
-    let cuts = super::loader::CutSources::new(1, DurabilityTier::Native);
+    let cuts = super::loader::CutSources::new(1);
     let table = HybridTable::open(
         dir.path(),
         shape.clone(),
@@ -1303,11 +1302,10 @@ fn a_range_clear_below_the_cut_is_skipped_and_resurrects_no_key() {
     // empty. Stream 0's floor re-reads the put (v1); stream 1's front is past
     // the clear, so the clear is not re-read. Applied, the put would bring K
     // back. Skipped, the cell stays empty, which the region already says.
-    use crate::distributed::durability::DurabilityTier;
     let shape = Arc::new(shape());
     let keyspace = shape.iter_ks().next().expect("one keyspace").id();
     let dir = tempdir::TempDir::new("hybrid-replay-drop-below-cut").expect("scratch directory");
-    let cuts = super::loader::CutSources::new(1, DurabilityTier::Native);
+    let cuts = super::loader::CutSources::new(1);
     {
         let table = HybridTable::open(
             dir.path(),
@@ -1362,14 +1360,13 @@ fn spill_shape() -> KeyShape {
 
 #[test]
 fn replay_spills_within_the_dirty_budget_and_reaches_the_same_index() {
-    use crate::distributed::durability::DurabilityTier;
     use crate::wal_replay::hooks;
     use std::cell::RefCell;
     use std::rc::Rc;
 
     let shape = Arc::new(spill_shape());
     let dir = tempdir::TempDir::new("hybrid-replay-spill").expect("scratch directory");
-    let cuts = super::loader::CutSources::new(1, DurabilityTier::Native);
+    let cuts = super::loader::CutSources::new(1);
     let table = HybridTable::open(
         dir.path(),
         shape.clone(),

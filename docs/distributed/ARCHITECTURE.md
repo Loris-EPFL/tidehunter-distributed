@@ -68,29 +68,18 @@ completed stripes stored and retired. `commit_pool_size` sizes the native
 value-batch commit pool, while the hybrid's value-commit parallelism is one
 worker per owner, so the coordinator sets it to 0 in `to_native_config`.
 
-## 3. Acknowledgement tiers
+## 3. Acknowledgement contract
 
-Two tiers (`durability/{mod,native,synchronous}.rs`, `DURABILITY_TIERS.md`):
-
-| | `native` (default) | `synchronous` |
-|---|---|---|
-| Ack when | owner **appended** frontier covers the batch | owner **synced** frontier covers the batch |
-| Waits for fsync | no | yes (group commit) |
-
-Sui maps `TH_SYNC_WRITES` to the tier. In the Sui fork
-(`crates/typed-store/src/tidehunter_util.rs`, Sui tree `d2c2245f`; these anchors
-are in the Sui repository, not the engine tree), the adapter parses it once in
-`open` (`:91`) before any backend opens and passes it into `open_backend` (`:95`).
-
-`check_leased_durability` (`:363-375`, called from `engine_config` at
-`:346`) requires: unset or `false` → `live_nvme.leased_durability = native`;
-`true` → `synchronous`. A mismatch panics:
-`TH_SYNC_WRITES={sync_writes} requires leased_durability={required} for namespace {namespace}`.
-No silent override in either direction. The engine rechecks each owner at
-provision (`remote_db/authority_lifecycle.rs:200` installs
-`live.leased_durability`) and at every leased grant
-(`tcp/live_client.rs:1005-1010`, "leased durability mismatch: requested …,
-owner …"). `set_native_durable` is native-only.
+Distributed Tidehunter has one acknowledgement contract: native Tidehunter
+(`durability/{mod,native}.rs`, `DURABILITY_TIERS.md`). An owner acknowledges a
+batch when its contiguous **appended** frontier covers the batch (page cache).
+No fsync wait is part of acknowledgement; background fsync follows the native
+cadence and explicit flush is a separate barrier. The `synchronous` tier was
+removed. A config with `durability.tier`, or with `live_nvme.leased_durability`
+set to anything but `native`, is refused at parse with a removal message. The
+distributed backend refuses the Sui setting `TH_SYNC_WRITES=true`:
+`set_native_durable(true)` panics with a named message. `false`, the default, is
+accepted.
 
 ## 4. Read path
 
@@ -113,17 +102,13 @@ dropped cell clears it.
 Every read is cut-checked: it samples a cut (the live cut is the publication
 watermark in `global_prefix` visibility and the unbounded inserted set in
 `native` visibility, see below) and the index answers the position as of that
-cut. The LRU is
-consulted only when the key's as-of position is also its latest, so a read never
-returns a value a later cut has not published yet. The one path native has and
-the hybrid deliberately drops is native `Db::get`'s LRU-before-index lookup
-(`LargeTable::get`). It would serve the resident value of a cell whose index a
-flush unloaded, but it also serves a value whose batch sparse publication
-installed above the published prefix, so one read could return a batch before a
-lower version became visible and the total-order read contract would not hold.
-Consequently a read of a clean unloaded cell fetches the member from its owner
-even though the coordinator's LRU still holds the value: that owner round trip
-is the price of the ordering guarantee. A Sui batch read resolves every key at
+cut. A loaded cell's LRU is consulted only when the key's as-of position is
+also its latest, so a read never returns a value a later cut has not published
+yet. A clean `Unloaded` cell serves its resident value when the cut covers the
+cell's flushed prefix (its frontier is at or below the cut): this is native
+`Db::get`'s LRU-before-index answer for a cell a flush unloaded, with the same
+position guard for a cut below the flushed prefix. A
+Sui batch read resolves every key at
 one sampled cut with the same lookup, serves a resident value inline, and
 fetches all misses in one batched owner read per owner while one concurrent wave
 of members fits the pending-read byte credit (`max_pending_read_bytes` minus the
@@ -136,9 +121,8 @@ takes the same batched read: the batch returns each member's own key, a slot
 whose member names another full key with the same reduction answers absent, and
 the page still costs one owner read per owner under the same byte-credit
 condition. A keyspace with a relocation
-filter keeps the same cut-checked lookup: a filtered relocation marks dropped
-keys `Removed` while deliberately leaving their resident value, and only the
-index-first lookup answers not-found for them. A latched read consults the LRU
+filter drops the resident values of filtered keys with their index rows. A
+latched read consults the LRU
 only when the key is unchanged since its cut, and never refills it (native
 `DbCheckpoint::get`). A live iterator consults it as native `Db::next_entry`
 does; a latched iterator does not. Otherwise the value
@@ -262,8 +246,8 @@ lowered to its start in one record before the new epoch activates. `finish`
 writes one entry for every served retained epoch and every epoch seen or
 stopped globally. No periodic persisted live cut exists; the serving actor
 keeps its cut in memory. Format 2 (and any other format) is refused with a
-named error and no migration. Synchronous owners are per-batch durable and are
-never truncated. A stored region names only positions that are owner-synced;
+named error and no migration. Every current owner acknowledges at the native
+tier and is tracked. A stored region names only positions that are owner-synced;
 `stored_head` proves the stored index against the recovered cut. Owner recovery
 (`storage/wal_replay.rs`) validates everything inside the persisted root. It
 adopts complete valid frames beyond the root across skip markers. It stops at

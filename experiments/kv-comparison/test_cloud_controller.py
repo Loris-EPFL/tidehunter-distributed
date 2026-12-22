@@ -1849,14 +1849,14 @@ class OwnerCountTests(unittest.TestCase):
                      patch.object(controller, "live_target_for_owner", return_value={}), \
                      patch.object(controller, "upload_object"), \
                      patch.object(controller, "confirm_owner_durability",
-                                  side_effect=lambda proof, tier, index, nonce: {"partition": index}):
+                                  side_effect=lambda proof, index, nonce: {"partition": index}):
                     options = runtime.prepare_tide(job, directory)
                 self.assertEqual(options, {
                     "path": str(directory / "database"), "evidence": str(directory / "read-evidence"),
                     "owners": count, "key_count": 1048576, "max_batches_per_partition": 16384,
                     "coordinator_read_cache_bytes": 0,
                     "external_remote_config": {"tls": {}, "live_nvme": {},
-                        "storage": {"fragment_bytes": 4194304, "wal_file_bytes": 1073741824}}, "durability_tier": "native",
+                        "storage": {"fragment_bytes": 4194304, "wal_file_bytes": 1073741824}},
                     "transport": {"kind": "tcp"},
                     "external_owner_durability_receipts": [
                         str((directory / "owner-durability" / f"node-{i}.durability.json").absolute())
@@ -3780,13 +3780,13 @@ class OwnerDurabilityReceiptTests(unittest.TestCase):
         self.ready = Path(self.directory.name) / "ready"
         self.launch = {
             "ready_file": str(self.ready), "listen": "10.0.0.3:9400", "launch_nonce": "nonce-3",
-            "durability": {"tier": "synchronous"},
+            "durability": {"max_unsynced_age_ms": None, "max_pending_completions": 8},
             "node": {"partition": {"partition": 3, "inventory": {"database": list(range(16))}}}}
 
     def receipt(self, **changes):
         value = {"partition": 3, "database": list(range(16)), "address": "10.0.0.3:9400",
                  "launch_nonce": "nonce-3", "pid": 10, "boot_id": "boot", "started_unix_ns": 100,
-                 "durability": {"tier": "synchronous", "sync": {}, "max_pending_completions": 8}}
+                 "durability": {"max_unsynced_age_ms": None, "max_pending_completions": 8}}
         return {**value, **changes}
 
     def publish(self, value):
@@ -3799,7 +3799,7 @@ class OwnerDurabilityReceiptTests(unittest.TestCase):
         foreign = (
             self.receipt(partition=2), self.receipt(database=[0] * 16),
             self.receipt(address="10.0.0.9:9400"), self.receipt(launch_nonce="old"),
-            self.receipt(durability={"tier": "native", "sync": {}, "max_pending_completions": 8}),
+            self.receipt(durability={"max_unsynced_age_ms": 1, "max_pending_completions": 8}),
             {k: v for k, v in self.receipt().items() if k != "boot_id"},
             {**self.receipt(), "extra": 1}, {}, {"durability": {}})
         for value in foreign:
@@ -3809,26 +3809,21 @@ class OwnerDurabilityReceiptTests(unittest.TestCase):
         self.publish(self.receipt())
         self.assertEqual(controller.owner_durability_receipt(self.launch), self.receipt())
 
-    def test_a_launch_without_a_tier_means_native_but_a_receipt_must_state_it(self):
+    def test_a_launch_without_durability_accepts_the_two_field_receipt(self):
         launch = {k: v for k, v in self.launch.items() if k != "durability"}
-        self.publish(self.receipt(durability={"tier": "native", "sync": {}, "max_pending_completions": 8}))
-        self.assertEqual(controller.owner_durability_receipt(launch)["durability"]["tier"], "native")
         self.publish(self.receipt())
-        with self.assertRaises(controller.SafetyError):
-            controller.owner_durability_receipt(launch)
+        self.assertEqual(controller.owner_durability_receipt(launch), self.receipt())
 
-    def test_the_start_proof_must_confirm_tier_partition_and_launch_nonce(self):
+    def test_the_start_proof_must_confirm_partition_and_launch_nonce(self):
         proof = {"durability_receipt": self.receipt()}
         self.assertEqual(
-            controller.confirm_owner_durability(proof, "synchronous", 3, "nonce-3"), self.receipt())
+            controller.confirm_owner_durability(proof, 3, "nonce-3"), self.receipt())
         bad = ({}, {"durability_receipt": "synchronous"}, {"durability_receipt": {}},
                {"durability_receipt": self.receipt(launch_nonce="x")},
                {"durability_receipt": self.receipt(partition=0)})
         for value in bad:
             with self.assertRaises(controller.SafetyError):
-                controller.confirm_owner_durability(value, "synchronous", 3, "nonce-3")
-        with self.assertRaises(controller.SafetyError):
-            controller.confirm_owner_durability(proof, "native", 3, "nonce-3")
+                controller.confirm_owner_durability(value, 3, "nonce-3")
 
     def test_a_restarted_owner_needs_its_own_later_receipt(self):
         previous = self.receipt()
@@ -3853,10 +3848,10 @@ class OwnerDurabilityReceiptTests(unittest.TestCase):
         stale = [fresh[0], {"durability_receipt": self.receipt(partition=1)}]
         shell = controller.Controller.__new__(controller.Controller)
         with self.assertRaises(controller.SafetyError):
-            shell.refresh_owner_receipts(options, stale, "synchronous")
+            shell.refresh_owner_receipts(options, stale)
         # A rejected refresh leaves every copy untouched.
         self.assertEqual(json.loads(Path(paths[0]).read_text())["pid"], 10)
-        shell.refresh_owner_receipts(options, fresh, "synchronous")
+        shell.refresh_owner_receipts(options, fresh)
         self.assertEqual([json.loads(Path(path).read_text())["pid"] for path in paths], [11, 11])
 
     def test_publish_leaves_no_temporary_file_and_never_overwrites_a_pending_one(self):
@@ -3868,28 +3863,11 @@ class OwnerDurabilityReceiptTests(unittest.TestCase):
         with self.assertRaises(FileExistsError):
             controller.publish_synced(target, b"{}\n")
 
-    def test_a_job_planned_before_tiers_is_native_and_needs_no_synchronous_proof(self):
-        self.assertEqual(controller.cloud_campaign.durability_tier({"backend": "tidehunter_nvme_tcp"}), "native")
-        self.assertIsNone(controller.cloud_campaign.durability_tier({"backend": "native"}))
-
-    def test_admission_never_infers_an_executed_tier_from_the_plan(self):
+    def test_admission_needs_no_removed_tier_or_receipt(self):
         admit = controller.cloud_campaign.admit_durability_tier
         manifest = Path(self.directory.name) / "manifest.json"
         manifest.write_text(json.dumps({"durability": {"confirmed_by_backend_receipt": "synchronous"}}))
-        planned = {"backend": "tidehunter_nvme_tcp", "durability_tier": "synchronous"}
-        admit(planned, {"durability_tier": "synchronous"}, manifest)
-        # Missing executed option is native, so a synchronous plan is refused.
-        with self.assertRaisesRegex(ValueError, "differs from the planned"):
-            admit(planned, {}, manifest)
-        # Option present but no owner confirmation (or the wrong one) is refused too.
-        for evidence in ({}, {"durability": {}}, {"durability": {"confirmed_by_backend_receipt": "native"}}):
-            manifest.write_text(json.dumps(evidence))
-            with self.assertRaisesRegex(ValueError, "did not confirm"):
-                admit(planned, {"durability_tier": "synchronous"}, manifest)
-        # Historical artifact: no tier in the job, none executed, no manifest evidence required.
-        admit({"backend": "tidehunter_nvme_tcp"}, {}, Path(self.directory.name) / "absent.json")
-        with self.assertRaises(ValueError):
-            admit({"backend": "tidehunter_nvme_tcp"}, {"durability_tier": "synchronous"}, manifest)
+        admit({"backend": "tidehunter_nvme_tcp"}, {}, manifest)
         admit({"backend": "native"}, {}, manifest)
 
 

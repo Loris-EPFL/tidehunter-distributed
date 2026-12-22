@@ -3,18 +3,12 @@
 //! These messages are not authorization or durability proofs. The owner must
 //! validate them under the partition lock before allocating any bytes.
 //!
-//! Leased writes acknowledge page-cache completion in the native tier; an owner
-//! kernel or power failure can lose its unsynced suffix. Synchronous leased
-//! writes acknowledge a successful Data/FUA completion on the final WAL inode,
-//! after the lease made its preallocation, name and inventory witness durable.
-//! Neither completion implies that the owner's frontier root has caught up.
-//! Adoption publishes only APPENDED authority and requests no per-frame sync
-//! in either tier. A synchronous owner read beyond the durable prefix syncs the
-//! WAL on demand. Extent close requests the fragment-boundary sync; the live
-//! root is installed there and at explicit barriers (flush, seal, fence,
-//! retirement, shutdown).
-//! Synchronous cold record grants require a covering owner barrier on the pinned
-//! inode; its scoped proof never advances the adopted or durable prefix.
+//! Leased writes acknowledge page-cache completion; an owner kernel or power
+//! failure can lose its unsynced suffix. A completion does not imply that the
+//! owner's frontier root has caught up. Adoption publishes only APPENDED
+//! authority and requests no per-frame sync. Extent close requests the
+//! fragment-boundary sync; the live root is installed there and at explicit
+//! barriers (flush, seal, fence, retirement, shutdown).
 //! Checkpoint proofs still require the contiguous owner barrier. Recovery scans
 //! the complete valid prefix beyond the root: it cannot
 //! distinguish corruption of acknowledged data there from a torn tail. A live

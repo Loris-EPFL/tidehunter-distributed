@@ -11995,11 +11995,6 @@
       "at_start": 8,
       "scope": "lifetime maximum, not a measurement-window maximum"
     },
-    "max_publication_queue_depth": {
-      "at_start": null,
-      "at_end": 0,
-      "scope": "producer_lifetime"
-    },
     "max_leased_seal_members": {
       "at_start": null,
       "at_end": 0,

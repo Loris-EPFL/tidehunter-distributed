@@ -1,5 +1,5 @@
-//! Bounded live namespace data plane. Data-sync writes request RWF_DSYNC; plain
-//! write CQEs do not prove persistence. Receipts and publication belong to the
+//! Bounded live namespace data plane. Plain write CQEs do not prove persistence;
+//! explicit flushes are the barrier. Receipts and publication belong to the
 //! caller. Cancellation and deadlines report only after all operations retire.
 use super::live_namespace::{LiveNamespace, LiveNamespaceAccess};
 use crate::distributed::sys::{Ring, Sqe};
@@ -66,12 +66,6 @@ pub enum LiveSubmitOutcome {
     Full,
 }
 
-/// Persistence requested on the write itself, not a separate queue barrier.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum LiveWriteSync {
-    None,
-    Data,
-}
 #[derive(Debug)]
 pub enum LiveIoResult {
     Written,
@@ -127,9 +121,6 @@ pub struct LiveIoStats {
     /// Member bytes delivered as slices of the I/O block instead of a copy.
     #[serde(default)]
     pub copy_bytes_avoided: u64,
-    /// Writes submitted with RWF_DSYNC (FUA on a block namespace).
-    #[serde(default)]
-    pub data_sync_writes: u64,
     /// Read members served in addition to the first member of each SQE.
     #[serde(default)]
     pub merged_members: u64,
@@ -362,9 +353,6 @@ struct Retry {
     target: FileTarget,
     offset: u64,
     len: u32,
-    /// The original write's `RWF_DSYNC`: a rewrite must keep the tier. A read
-    /// never uses it.
-    data_sync: bool,
     /// Bytes of the range already retried; `None` until the first `EIO`.
     paged: Option<u32>,
 }
@@ -493,8 +481,6 @@ pub struct LiveIo {
     failed_write_requests: Vec<(u64, i32)>,
     /// Per submitted write, whether it carried FUA. Test only: the resume must
     /// resend a frame with the sync mode its original submission recorded.
-    #[cfg(test)]
-    submitted_data_sync: Vec<bool>,
     /// Errno of the latest completed namespace write when that write failed.
     /// A resume classifies a break from it, so it is recorded in production.
     last_write_errno: Option<i32>,
@@ -684,8 +670,6 @@ impl LiveIo {
             next_enter_result: None,
             #[cfg(test)]
             submitted_writes: Vec::new(),
-            #[cfg(test)]
-            submitted_data_sync: Vec::new(),
             #[cfg(test)]
             retried_writes: Vec::new(),
             #[cfg(test)]
@@ -1645,7 +1629,6 @@ impl LiveIo {
         id: u64,
         offset: u64,
         data: &[u8],
-        sync: LiveWriteSync,
         deadline: Instant,
     ) -> Result<LiveSubmitOutcome, LiveIoError> {
         let namespace = self.own_namespace()?;
@@ -1669,7 +1652,7 @@ impl LiveIo {
                     len: size,
                 }],
             }],
-            Some((WriteData::Borrowed(data), sync)),
+            Some(WriteData::Borrowed(data)),
             deadline,
             None,
         )
@@ -1684,12 +1667,11 @@ impl LiveIo {
         buffer: Buffer,
         id: u64,
         offset: u64,
-        sync: LiveWriteSync,
         deadline: Instant,
     ) -> Result<LiveSubmitOutcome, LiveIoError> {
         let len = buffer.len;
         let mut owned = Some(buffer);
-        let result = self.submit_owned_write(id, offset, len, sync, deadline, &mut owned);
+        let result = self.submit_owned_write(id, offset, len, deadline, &mut owned);
         if let Some(buffer) = owned.take() {
             self.write_pool.release(buffer);
         }
@@ -1701,7 +1683,6 @@ impl LiveIo {
         id: u64,
         offset: u64,
         len: usize,
-        sync: LiveWriteSync,
         deadline: Instant,
         buffer: &mut Option<Buffer>,
     ) -> Result<LiveSubmitOutcome, LiveIoError> {
@@ -1726,39 +1707,10 @@ impl LiveIo {
                     len: size,
                 }],
             }],
-            Some((WriteData::Owned(buffer), sync)),
+            Some(WriteData::Owned(buffer)),
             deadline,
             None,
         )
-    }
-    /// Flush all writes completed before admission on this namespace. A flush
-    /// owns one slot and no DMA buffer until its terminal CQE; an uncertain
-    /// completion has the same unknown-outcome class as a data-sync write.
-    pub(crate) fn submit_flush(&mut self, id: u64, deadline: Instant) -> Result<u64, LiveIoError> {
-        if self.own_namespace()?.access != LiveNamespaceAccess::ReadWrite {
-            return Err(LiveIoError::Invalid("namespace is read only"));
-        }
-        // Only flush admission passes a zero-length operation to `submit`.
-        match self.submit(
-            id,
-            smallvec::smallvec![PlannedRead {
-                file_index: 0,
-                direct_fd: None,
-                offset: 0,
-                len: 0,
-                members: SmallVec::new(),
-            }],
-            Some((WriteData::Borrowed(&[]), LiveWriteSync::None)),
-            deadline,
-            None,
-        )? {
-            LiveSubmitOutcome::Submitted => {
-                // Submit before the worker waits on its CQE eventfd.
-                let _ = self.flush_submissions();
-                Ok(id)
-            }
-            LiveSubmitOutcome::Full => Err(LiveIoError::Full),
-        }
     }
     pub fn submit_reads(
         &mut self,
@@ -1783,7 +1735,7 @@ impl LiveIo {
         &mut self,
         id: u64,
         ranges: SmallVec<[PlannedRead; 1]>,
-        mut data: Option<(WriteData<'_>, LiveWriteSync)>,
+        mut data: Option<WriteData<'_>>,
         deadline: Instant,
         trace: Option<&crate::distributed::remote_db::ReadTraceChild>,
     ) -> Result<LiveSubmitOutcome, LiveIoError> {
@@ -1824,7 +1776,7 @@ impl LiveIo {
         let read_bytes: u64 = ranges.iter().map(|read| read.len as u64).sum();
         let operations = ranges.len();
         let flush = data.is_some() && read_bytes == 0;
-        let owned = matches!(data, Some((WriteData::Owned(_), _)));
+        let owned = matches!(data, Some(WriteData::Owned(_)));
         // Scalar reads and writes keep all transient SQE metadata inline.
         let mut entries = SmallVec::<[(Sqe, u64); 1]>::with_capacity(ranges.len());
         let mut prepared = SmallVec::<[(u64, Operation); 1]>::with_capacity(ranges.len());
@@ -1871,7 +1823,7 @@ impl LiveIo {
                 })
             } else {
                 match data.as_mut() {
-                    Some((WriteData::Owned(buffer), _)) => buffer
+                    Some(WriteData::Owned(buffer)) => buffer
                         .take()
                         .ok_or(LiveIoError::Invalid("write buffer missing")),
                     _ => self.buffer(len),
@@ -1886,7 +1838,7 @@ impl LiveIo {
                     return Err(error);
                 }
             };
-            if let Some((WriteData::Borrowed(data), _)) = &data {
+            if let Some(WriteData::Borrowed(data)) = &data {
                 buffer.slice_mut().copy_from_slice(data);
             }
             let token = self.next_token + index as u64;
@@ -1901,7 +1853,6 @@ impl LiveIo {
                     buf: buffer.ptr(),
                     len: len as u32,
                     offset,
-                    data_sync: matches!(data, Some((_, LiveWriteSync::Data))),
                     fixed_file: target.fixed_file,
                 }
             } else {
@@ -1917,8 +1868,6 @@ impl LiveIo {
             #[cfg(test)]
             if data.is_some() && !flush {
                 self.submitted_writes.push((offset, len));
-                self.submitted_data_sync
-                    .push(matches!(data, Some((_, LiveWriteSync::Data))));
             }
             prepared.push((
                 token,
@@ -1934,7 +1883,6 @@ impl LiveIo {
                         target,
                         offset,
                         len: len as u32,
-                        data_sync: matches!(data, Some((_, LiveWriteSync::Data))),
                         paged: None,
                     }),
                     #[cfg(test)]
@@ -2015,9 +1963,6 @@ impl LiveIo {
             self.stats.write_requests += 1;
             self.stats.write_operations += operations as u64;
             self.stats.requested_write_bytes += read_bytes;
-            if matches!(data, Some((_, LiveWriteSync::Data))) {
-                self.stats.data_sync_writes += operations as u64;
-            }
         } else {
             self.stats.read_requests += 1;
             self.stats.read_operations += operations as u64;
@@ -2374,7 +2319,6 @@ impl LiveIo {
                         buf: buffer.slice()[at..].as_ptr(),
                         len: page,
                         offset,
-                        data_sync: retry.data_sync,
                         fixed_file: retry.target.fixed_file,
                     }
                 } else {

@@ -12,7 +12,7 @@ use std::net::{SocketAddr, TcpListener};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
-use tidehunter::distributed::durability::{DurabilityConfig, DurabilityTier};
+use tidehunter::distributed::durability::DurabilityConfig;
 use tidehunter::distributed::nvmeof::NvmeofTransport;
 use tidehunter::distributed::remote_db::{RemoteDatabaseConfig, RemoteEndpoint};
 use tidehunter::distributed::storage::LocalInventoryConfig;
@@ -334,11 +334,10 @@ fn publish_synced(path: &Path, bytes: &[u8]) -> io::Result<()> {
 }
 
 /// Durability fields of a receipt, all required: unlike the launch config, a receipt that omits
-/// the tier (or the sync age, even when it is `null`) must never be read as the native default.
+/// the sync age (even when it is `null`) must never be read as the native default.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ReceiptDurability {
-    pub tier: DurabilityTier,
     #[serde(deserialize_with = "present_option")]
     pub max_unsynced_age_ms: Option<u64>,
     pub max_pending_completions: usize,
@@ -355,7 +354,6 @@ fn present_option<'de, D: serde::Deserializer<'de>>(
 impl ReceiptDurability {
     fn of(config: DurabilityConfig) -> Self {
         Self {
-            tier: config.tier,
             max_unsynced_age_ms: config.max_unsynced_age_ms,
             max_pending_completions: config.max_pending_completions,
         }
@@ -613,7 +611,6 @@ pub fn maybe_run_storage_node() -> Result<bool> {
         };
     let host =
         OwnerHost::open_with_r1_events(config.host.clone(), metrics, config.r1_events.clone())?;
-    println!("durability_tier={}", config.durability.tier);
     let listener = TcpListener::bind(config.listen)?;
     let address = listener.local_addr()?;
     // The receipt names this exact process and launch and lands before the ready file.

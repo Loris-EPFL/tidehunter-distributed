@@ -1116,6 +1116,7 @@ def _controller_config(runtime, *, package_root=None):
     # and a write outcome missed its deadline at 470M of 1.56B entries. A fair
     # family states its own cap, so one fleet size covers the 24 GiB point.
     fleet_memory_mib = runtime['spec'].get('fleet_memory_mib', 16384)
+    client_memory_mib = runtime['spec'].get('client_memory_mib', fleet_memory_mib)
     server_memory_mib = (MACHINE_RAM_MIB[runtime['machine_type']] - REPLAY_HOST_RESERVE_MIB
                          if str(runtime['spec'].get('selection', '')).startswith('campaign_b_w4_paper')
                          else fleet_memory_mib)
@@ -1123,7 +1124,7 @@ def _controller_config(runtime, *, package_root=None):
              'qualification_only': False, 'data_root': RUN_DATA_ROOT + '/' + runtime['run_id'],
              'region': region, 'instance_type': runtime['machine_type'], 'coordinator': host(raw_hosts[0]), 'nodes': nodes,
              'server_cpus': cpus, 'client_cpus': cpus, 'server_memory_mib': server_memory_mib,
-             'client_memory_mib': fleet_memory_mib}
+             'client_memory_mib': client_memory_mib}
     if 'valkey_rdma' in runtime['spec']['backends']:
         fleet['valkey_rdma_package'] = True
     if runtime['spec'].get('native_twin') is not None:

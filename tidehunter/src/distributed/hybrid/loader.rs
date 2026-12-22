@@ -9,7 +9,7 @@
 //! same fact with three independent cut fronts (plan invariant I2):
 //!
 //! * [`CutFront`] — the Version B durable cut: every batch below it is owner
-//!   synced (or aborted).
+//!   synced.
 //! * [`AppliedFront`] — the contiguous index-applied cut, advanced only after
 //!   every member of the batch below it has been inserted into `LargeTable`.
 //! * [`PublishedFront`] — the publication watermark (`current`).
@@ -33,7 +33,6 @@ use super::position::VersionPosition;
 use super::region::StreamFront;
 use crate::context::{KsContext, ReadType, WalEntryKind};
 use crate::db::WalEntry;
-use crate::distributed::durability::DurabilityTier;
 use crate::distributed::storage::LocalDbError;
 use crate::distributed::types::BatchVersion;
 use crate::index::index_format::IndexFormat;
@@ -186,7 +185,11 @@ impl TaggedReader {
                 inner: TaggedInner::File(file.skip(offset)),
                 validated: self.validated,
             }),
-            TaggedInner::CachedFill(fill) => WalRandomRead::Mapped(fill.read(offset..fill.len())),
+            // A skipped fill is plain bytes, so the tag is checked here.
+            inner @ TaggedInner::CachedFill(_) => {
+                let reader = Self { inner, ..self };
+                WalRandomRead::Mapped(reader.read(offset..reader.len()))
+            }
         }
     }
 }
@@ -352,7 +355,7 @@ macro_rules! cut_front {
 }
 
 cut_front! {
-    /// Version B durable cut: every batch below it is owner synced or aborted.
+    /// Version B durable cut: every batch below it is owner synced.
     CutFront
 }
 cut_front! {
@@ -520,14 +523,13 @@ pub(crate) struct CutSources {
     published: Arc<PublishedFront>,
     latches: Arc<CutLatches>,
     bytes: Arc<ValueBytes>,
-    tier: DurabilityTier,
     epoch: u64,
 }
 
 impl CutSources {
     /// A fresh serving epoch. All cuts start at `(epoch, 0)`, below every real
     /// batch of the epoch.
-    pub(crate) fn new(epoch: u64, tier: DurabilityTier) -> Self {
+    pub(crate) fn new(epoch: u64) -> Self {
         debug_assert!(epoch != 0, "epoch 0 is the reserved NONE cut");
         let start = BatchVersion { epoch, sequence: 0 };
         Self {
@@ -536,7 +538,6 @@ impl CutSources {
             published: Arc::new(PublishedFront::new(start)),
             latches: CutLatches::new(),
             bytes: Arc::new(ValueBytes::new(0)),
-            tier,
             epoch,
         }
     }
@@ -629,10 +630,6 @@ impl CutSources {
 
     pub(crate) fn bytes(&self) -> u64 {
         self.bytes.get()
-    }
-
-    pub(crate) fn tier(&self) -> DurabilityTier {
-        self.tier
     }
 }
 

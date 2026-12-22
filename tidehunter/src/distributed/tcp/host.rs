@@ -35,7 +35,7 @@ use crate::lock::DbLock;
 use crate::metrics::Metrics;
 use parking_lot::{Condvar, Mutex, RwLock};
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs::{self, File};
 use std::io::{self, Read};
 use std::net::TcpListener;
@@ -54,13 +54,55 @@ fn default_max_databases() -> usize {
     DEFAULT_MAX_DATABASES
 }
 
-/// Durability settings shared by every database of the host. The tier is
-/// not here: each database's tier is fixed by its provision request.
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+fn reject_removed_host_durability_tier<'de, D>(deserializer: D) -> Result<(), D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let _ = <serde::de::IgnoredAny as Deserialize>::deserialize(deserializer)?;
+    Err(serde::de::Error::custom(
+        "host.durability.tier was removed from the main line; the only durability is native. Remove the key. Synchronous durability is on feat/nvmeof-extras.",
+    ))
+}
+
+#[derive(serde::Deserialize)]
 #[serde(default, deny_unknown_fields)]
+struct HostDurabilityDefaultsInput {
+    max_unsynced_age_ms: Option<u64>,
+    max_pending_completions: usize,
+    #[serde(deserialize_with = "reject_removed_host_durability_tier")]
+    tier: (),
+}
+
+impl Default for HostDurabilityDefaultsInput {
+    fn default() -> Self {
+        let native = HostDurabilityDefaults::default();
+        Self {
+            max_unsynced_age_ms: native.max_unsynced_age_ms,
+            max_pending_completions: native.max_pending_completions,
+            tier: (),
+        }
+    }
+}
+
+/// Durability settings shared by every database of the host. One native
+/// contract applies to every database.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
 pub struct HostDurabilityDefaults {
     pub max_unsynced_age_ms: Option<u64>,
     pub max_pending_completions: usize,
+}
+
+impl<'de> Deserialize<'de> for HostDurabilityDefaults {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let input = HostDurabilityDefaultsInput::deserialize(deserializer)?;
+        Ok(Self {
+            max_unsynced_age_ms: input.max_unsynced_age_ms,
+            max_pending_completions: input.max_pending_completions,
+        })
+    }
 }
 
 impl Default for HostDurabilityDefaults {
@@ -143,8 +185,8 @@ pub(crate) enum HostStep {
 pub(crate) type StepHook = Arc<dyn Fn(HostStep) -> Result<(), TcpError> + Send + Sync>;
 
 /// Test harnesses: runs on every database the host opens (provision setup
-/// and restart recovery), after its provisioned tier is applied and before
-/// it is routed. Per-database test settings and owner fault injection only.
+/// and restart recovery), after its durability configuration is applied and
+/// before it is routed. Per-database test settings and owner fault injection only.
 #[cfg(any(test, feature = "test-utils"))]
 pub type DatabaseOpenHook = Arc<dyn Fn(&Arc<StorageNode>) -> Result<(), TcpError> + Send + Sync>;
 
@@ -157,6 +199,9 @@ pub(super) struct HostCore {
     /// Routed (Ready and open) databases. Short lock: copy or replace one
     /// handle; never held across I/O or a wait.
     routes: RwLock<BTreeMap<[u8; 16], Arc<StorageNode>>>,
+    /// Ready catalogue entries stamped with the removed synchronous tier.
+    /// They are not routed; a session bound to one gets the named refusal.
+    legacy_synchronous: RwLock<BTreeSet<[u8; 16]>>,
     /// Bound database sessions by database. Lock order: `routes` before
     /// `session_counts`; the actor drops the `routes` guard before waiting.
     session_counts: Mutex<HashMap<[u8; 16], usize>>,
@@ -187,6 +232,19 @@ impl Drop for HostSessionLease {
 impl HostCore {
     pub(super) fn route(&self, database: &[u8; 16]) -> Option<Arc<StorageNode>> {
         self.routes.read().get(database).cloned()
+    }
+
+    /// Named refusal for a session whose first request names a legacy
+    /// synchronous catalogue entry that is not routed.
+    pub(super) fn legacy_synchronous_error(&self, database: &[u8; 16]) -> Option<TcpError> {
+        self.legacy_synchronous
+            .read()
+            .contains(database)
+            .then(|| catalog::synchronous_tier_removed(database))
+    }
+
+    pub(super) fn forget_legacy_synchronous(&self, database: &[u8; 16]) {
+        self.legacy_synchronous.write().remove(database);
     }
 
     /// Clone the routed database and count the session under one route read
@@ -286,8 +344,11 @@ impl HostCore {
         })
     }
 
-    /// Open one catalogue entry's database and apply its provisioned tier.
+    /// Open one catalogue entry's database under the one native contract.
     fn open_database(&self, entry: &catalog::HostEntry) -> Result<Arc<StorageNode>, TcpError> {
+        if entry.legacy_synchronous() {
+            return Err(catalog::synchronous_tier_removed(&entry.database));
+        }
         let config = self.database_config(entry)?;
         config.validate()?;
         let mode = match entry.state {
@@ -309,7 +370,6 @@ impl HostCore {
         #[cfg(not(any(test, feature = "test-utils")))]
         let node = open()?;
         node.set_durability(DurabilityConfig {
-            tier: entry.spec.live_target.durability_tier,
             max_unsynced_age_ms: self.config.durability.max_unsynced_age_ms,
             max_pending_completions: self.config.durability.max_pending_completions,
         })?;
@@ -321,6 +381,74 @@ impl HostCore {
             hook(&node)?;
         }
         Ok(node)
+    }
+
+    /// Reconcile and tear down a database's live target without opening the
+    /// database. A skipped legacy entry uses this so no old export stays.
+    pub(super) fn teardown_target(&self, entry: &catalog::HostEntry) -> Result<(), TcpError> {
+        let root = catalog::database_root(&self.root, &entry.database);
+        let hex = identity::database_hex(&entry.database);
+        if !fs::symlink_metadata(&root).is_ok_and(|metadata| metadata.file_type().is_dir()) {
+            return Err(TcpError::with_kind(
+                io::ErrorKind::InvalidData,
+                format!("database {hex} root vanished before target cleanup"),
+            ));
+        }
+        let _lock = DbLock::acquire(&root, Duration::ZERO)?;
+        {
+            use crate::distributed::nvmeof::live_target::LiveTargetManager;
+            let fixture = self.fixture_configfs();
+            if let Some((config, identity)) = super::inventory::read_live_target_marker(&root)? {
+                return LiveTargetManager::teardown(config, Some(identity), fixture).map_err(
+                    |error| {
+                        TcpError::with_kind(
+                            error.kind(),
+                            format!(
+                                "database {hex} partition {} target cleanup in {}: {error}",
+                                entry.spec.partition.partition,
+                                root.display()
+                            ),
+                        )
+                    },
+                );
+            }
+            let state_dir = root.join(catalog::LIVE_TARGET_DIR);
+            if fs::symlink_metadata(state_dir.join(LiveTargetManager::identity_name())).is_ok() {
+                let config = self.database_config(entry)?.live_target.ok_or_else(|| {
+                    TcpError::with_kind(
+                        io::ErrorKind::InvalidData,
+                        format!("database {hex} has a target journal but no live target"),
+                    )
+                })?;
+                return LiveTargetManager::teardown(config, None, fixture).map_err(|error| {
+                    TcpError::with_kind(
+                        error.kind(),
+                        format!(
+                            "database {hex} target cleanup in {}: {error}",
+                            root.display()
+                        ),
+                    )
+                });
+            }
+        }
+        for child in fs::read_dir(&root)? {
+            let child = child?;
+            let is_epoch = child
+                .file_name()
+                .to_str()
+                .is_some_and(|name| name.starts_with("epoch_"));
+            if is_epoch
+                && child.file_type()?.is_dir()
+                && crate::distributed::storage::PartitionLog::is_live_path(&child.path())
+                    .map_err(TcpError::component)?
+            {
+                return Err(TcpError::with_kind(
+                    io::ErrorKind::InvalidData,
+                    format!("database {hex}: live WAL target identity marker is missing"),
+                ));
+            }
+        }
+        Ok(())
     }
 
     /// Ordinary-file target fixture of test harnesses; target teardown only.
@@ -423,12 +551,19 @@ impl OwnerHost {
         let lock = DbLock::acquire(&config.root, Duration::ZERO)?;
         let root = config.root.clone();
         let catalog = recover_catalog(&root, &config)?;
+        let legacy_synchronous = catalog
+            .entries
+            .iter()
+            .filter(|entry| entry.legacy_synchronous())
+            .map(|entry| entry.database)
+            .collect();
         let core = Arc::new(HostCore {
             root,
             config,
             metrics,
             r1_events,
             routes: RwLock::new(BTreeMap::new()),
+            legacy_synchronous: RwLock::new(legacy_synchronous),
             session_counts: Mutex::new(HashMap::new()),
             sessions_done: Condvar::new(),
             serving: OnceLock::new(),
@@ -441,6 +576,11 @@ impl OwnerHost {
         });
         for entry in &catalog.entries {
             if entry.state == catalog::HostState::Ready {
+                if entry.legacy_synchronous() {
+                    eprintln!("{}", catalog::synchronous_tier_removed(&entry.database));
+                    core.teardown_target(entry)?;
+                    continue;
+                }
                 let node = core.open_database(entry)?;
                 core.routes.write().insert(entry.database, node);
             }

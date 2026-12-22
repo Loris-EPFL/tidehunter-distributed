@@ -11,12 +11,12 @@
 //!   distances (`snapshot_unload_threshold`, `snapshot_written_bytes`) exactly
 //!   as native, taken from the monotone published-byte counter (I2b);
 //! * the **value WAL fsync** becomes a release-mode proof that the region head
-//!   is at or below the persisted Version B durable cut. Native syncs because
-//!   its `last_processed` is an in-process frontier with no durable record; the
-//!   hybrid has one, and it is fsynced before this region, so every position
-//!   the stored region names is already owner-synced or aborted. A head above
-//!   the cut is a Version B defect: the pass stores nothing and reports
-//!   `Invalid`, which is the fail-closed behaviour native's `expect` provides.
+//!   is at or below the Version B durable cut. Native syncs because its
+//!   `last_processed` is an in-process frontier with no durable record; the
+//!   hybrid's cut covers only owner-synced batches, so every position the
+//!   stored region names is already owner-synced. A head above the cut is a
+//!   Version B defect: the pass stores nothing and reports `Invalid`, which is
+//!   the fail-closed behaviour native's `expect` provides.
 //!
 //! Ordering that must not be rearranged:
 //!

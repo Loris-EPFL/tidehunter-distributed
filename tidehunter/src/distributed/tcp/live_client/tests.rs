@@ -60,14 +60,7 @@ fn local_file_reuses_write_queue_with_per_group_stats() {
         let frame = vec![index as u8 + 1; 4096];
         let deadline = Instant::now() + Duration::from_secs(10);
         assert_eq!(
-            io.submit_write(
-                1,
-                index * 4096,
-                &frame,
-                crate::distributed::nvmeof::live_io::LiveWriteSync::None,
-                deadline,
-            )
-            .unwrap(),
+            io.submit_write(1, index * 4096, &frame, deadline).unwrap(),
             LiveSubmitOutcome::Submitted
         );
         loop {
@@ -104,13 +97,10 @@ fn rejects_invalid_initiator_identity_and_queue_limits() {
         host_id: [1; 16],
         owner_identities: Default::default(),
         leased_write_window: Some(4),
-        leased_sync: Default::default(),
-        leased_flush_min_frame_bytes: 0,
         max_inflight_requests: 32,
         max_inflight_bytes: 4096,
         connect_timeout_ms: 1000,
         io_timeout_ms: 1000,
-        leased_durability: crate::distributed::durability::DurabilityTier::Native,
         inline_reads: true,
         queue_geometry: Default::default(),
         archive_io_queues: None,
@@ -120,38 +110,29 @@ fn rejects_invalid_initiator_identity_and_queue_limits() {
     assert!(config.validate().is_ok());
     let mut old = serde_json::to_value(&config).unwrap();
     old.as_object_mut().unwrap().remove("queue_geometry");
+    let mut native = serde_json::to_value(&config).unwrap();
+    native["leased_durability"] = serde_json::json!("native");
+    assert!(serde_json::from_value::<LiveClientConfig>(native).is_ok());
+    for (key, value) in [
+        ("leased_durability", "synchronous"),
+        ("leased_sync", "native"),
+        ("leased_flush_min_frame_bytes", "native"),
+    ] {
+        let mut removed = serde_json::to_value(&config).unwrap();
+        removed[key] = serde_json::json!(value);
+        let error = serde_json::from_value::<LiveClientConfig>(removed)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("was removed"), "{key}: {error}");
+    }
     let mut removed = serde_json::to_value(&config).unwrap();
     removed["export_mode"] = serde_json::json!("per_owner");
     assert!(serde_json::from_value::<LiveClientConfig>(removed).is_err());
     old.as_object_mut().unwrap().remove("leased_write_window");
-    old.as_object_mut().unwrap().remove("leased_sync");
-    old.as_object_mut()
-        .unwrap()
-        .remove("leased_flush_min_frame_bytes");
     assert!(!old.as_object().unwrap().contains_key("owner_identities"));
     let restored: LiveClientConfig = serde_json::from_value(old).unwrap();
     assert_eq!(restored.queue_geometry, LiveQueueGeometry::default());
     assert_eq!(restored.leased_write_window, None);
-    assert_eq!(restored.leased_sync, LeasedSync::GroupFlush);
-    assert_eq!(restored.leased_flush_min_frame_bytes, 65536);
-    config.leased_flush_min_frame_bytes = 8192;
-    let restored: LiveClientConfig =
-        serde_json::from_value(serde_json::to_value(&config).unwrap()).unwrap();
-    assert_eq!(restored.leased_flush_min_frame_bytes, 8192);
-    assert_eq!(
-        config.for_owner(1).unwrap().leased_flush_min_frame_bytes,
-        8192
-    );
-    for (mode, name) in [
-        (LeasedSync::PerFrameFua, "per_frame_fua"),
-        (LeasedSync::GroupFlush, "group_flush"),
-    ] {
-        assert_eq!(serde_json::to_value(mode).unwrap(), name);
-        assert_eq!(
-            serde_json::from_value::<LeasedSync>(serde_json::json!(name)).unwrap(),
-            mode
-        );
-    }
     assert!(restored.owner_identities.is_empty());
     config.leased_write_window = None;
     assert!(config.validate().is_ok());
@@ -166,8 +147,6 @@ fn rejects_invalid_initiator_identity_and_queue_limits() {
     assert!(config.validate().is_ok());
     let mut polled = config.clone();
     polled.polled_writes = true;
-    polled.leased_durability = crate::distributed::durability::DurabilityTier::Synchronous;
-    polled.leased_sync = LeasedSync::GroupFlush;
     assert!(polled.validate().is_ok());
     config.inline_reads = false;
     assert_eq!(
@@ -222,13 +201,10 @@ fn archive_geometry_knobs_parse_default_and_validate() {
         host_id: [1; 16],
         owner_identities: Default::default(),
         leased_write_window: None,
-        leased_sync: Default::default(),
-        leased_flush_min_frame_bytes: 0,
         max_inflight_requests: 32,
         max_inflight_bytes: 4096,
         connect_timeout_ms: 1000,
         io_timeout_ms: 1000,
-        leased_durability: crate::distributed::durability::DurabilityTier::Native,
         inline_reads: true,
         queue_geometry: Default::default(),
         archive_io_queues: None,

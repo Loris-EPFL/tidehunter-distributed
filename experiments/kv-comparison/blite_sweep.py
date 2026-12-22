@@ -423,7 +423,6 @@ def run_arm(arm, owner_binary, paper_binary, work_root, args):
                             args.wal_file_bytes)
         result["value_size"] = job["paper"]["value_size"]
         job["paper"]["measurement_seconds"] = args.measurement_seconds
-        job["read_lanes"] = args.read_lanes
         config_document, options = paper_campaign._prepared_document(
             controller, job, case_dir, api)
         coordinator = Path(options["path"])
@@ -598,7 +597,6 @@ def main():
     parser.add_argument("--small-seconds", type=int, default=1)
     parser.add_argument("--measurement-seconds", type=int, default=1)
     parser.add_argument("--callers", default=DEFAULT_CALLERS)
-    parser.add_argument("--read-lanes", type=int, default=8)
     parser.add_argument("--wal-file-bytes", type=int, default=8 * 1024 * 1024)
     parser.add_argument("--only", choices=("base", "head"), default=None)
     parser.add_argument("--expect-archive", action="store_true",

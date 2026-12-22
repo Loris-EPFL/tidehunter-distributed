@@ -8,9 +8,9 @@
 //! refused write leaves nothing resident, and a cached database answers exactly
 //! like an uncached one through a mixed workload and a reopen.
 //!
-//! Every read is resolved at a sampled cut, so the LRU answers only while the
-//! key is unchanged since that cut and its cell is loaded; the resident value of
-//! an unloaded cell is never served (see `docs/distributed/ARCHITECTURE.md`).
+//! Every read is resolved at a sampled cut: the LRU answers a loaded cell only
+//! while the key is unchanged since that cut, and an unloaded cell while the
+//! cut covers its flushed prefix (see `docs/distributed/ARCHITECTURE.md`).
 //!
 //! The scalar cases use the exclusive [`RemoteDatabase`], whose value reader
 //! counts identity-cache misses: a miss is exactly a read that fetches from an
@@ -325,15 +325,11 @@ fn a_cached_and_an_uncached_database_answer_identically() {
     );
 }
 
-/// The unloaded-cell gap, deliberately kept: after a flush folds the dirty
-/// overlay into a blob and unloads the cell, the coordinator's per-cell LRU
-/// still holds the published value, but the cut-checked lookup cannot consult
-/// it, so the scalar read fetches the member from its owner. Serving the LRU
-/// here would require native `Db::get` semantics, which also see a batch that
-/// sparse publication installed above the published prefix (see
-/// `docs/distributed/ARCHITECTURE.md`).
+/// After a flush folds the dirty overlay into a blob and unloads the cell, a
+/// cut covering the flushed prefix serves the resident value from the LRU with
+/// no owner round trip, as native `Db::get` does.
 #[test]
-fn an_unloaded_cell_reads_from_its_owner() {
+fn an_unloaded_cell_serves_its_resident_value() {
     let fixture = Fixture::new_with_root(
         tempdir::TempDir::new("remote-cache-unloaded").expect("scratch directory"),
         2,
@@ -373,24 +369,23 @@ fn an_unloaded_cell_reads_from_its_owner() {
     assert_eq!(
         db.get(ks, &key(1)).unwrap().as_deref(),
         Some(&[1u8; 8][..]),
-        "the read answers the value the unloaded cell's member holds",
+        "the read answers the resident value the unloaded cell still holds",
     );
     assert_eq!(
         owner_fetches(&db),
-        before + 1,
-        "the cut-checked read of an unloaded cell fetches its member",
+        before,
+        "the unloaded cell's resident value needs no owner fetch",
     );
     assert!(db.exists(ks, &key(1)).unwrap(), "the key is present",);
     assert_eq!(
         owner_fetches(&db),
-        before + 1,
+        before,
         "exists is answered by the index alone, with no owner fetch",
     );
 }
 
-/// The same shape with a relocation filter: a filter drop marks a key
-/// `Removed` while deliberately leaving its resident value, so only the
-/// index-first cut-checked lookup answers not-found for it.
+/// The same shape with a relocation filter: a filter drop removes the key and
+/// its resident value too, so a read cannot resurrect it after unload.
 fn filtered_shape(cache: usize) -> KeyShape {
     KeyShape::new_single_config(
         4,
@@ -402,12 +397,10 @@ fn filtered_shape(cache: usize) -> KeyShape {
     )
 }
 
-/// A batch whose keys all live in unloaded cells: the cut-checked lookup names
-/// each member position, so the batch fetches every miss in one batched owner
-/// read per owner. The derivative position cache is cleared first so no slot can
-/// answer from it.
+/// A batch whose keys all live in unloaded cells answers every slot from the
+/// resident value cache and touches no owner.
 #[test]
-fn a_batch_of_unloaded_cells_fetches_each_owner_once() {
+fn a_batch_of_unloaded_cells_answers_from_the_cache() {
     let fixture = Fixture::new_with_root(
         tempdir::TempDir::new("remote-cache-batch-unloaded").expect("scratch directory"),
         2,
@@ -448,19 +441,16 @@ fn a_batch_of_unloaded_cells_fetches_each_owner_once() {
     remote.cache.clear();
     let cut = remote.published_cut().unwrap();
     let keys = [key(1), key(2)];
-    let owners: BTreeSet<u32> = keys
-        .iter()
-        .map(|key| match table.get_value(ks, key, cut) {
-            Ok(Some(ResolvedValue::Position(position))) => {
-                table
-                    .locations()
-                    .resolve(position.location_id())
-                    .expect("the position names a location")
-                    .partition
-            }
-            other => panic!("premise: key {key:?} has an owner position, got {other:?}"),
-        })
-        .collect();
+    for key in &keys {
+        match table.get_value(ks, key, cut) {
+            Ok(Some(ResolvedValue::Resident { value, .. })) => assert_eq!(
+                value.len(),
+                8,
+                "premise: the unloaded cell's resident value is the written value"
+            ),
+            other => panic!("premise: key {key:?} has a resident value, got {other:?}"),
+        }
+    }
     let submissions = remote.live_read_submission_count();
     let fetches = remote.reader.cache_misses();
     let values = db.multi_get(ks, &keys);
@@ -468,18 +458,18 @@ fn a_batch_of_unloaded_cells_fetches_each_owner_once() {
         assert_eq!(
             values[slot].as_ref().unwrap().as_deref(),
             Some([cell; 8].as_slice()),
-            "the value of the unloaded cell is fetched from its member",
+            "the unloaded cell's resident value is served",
         );
     }
     assert_eq!(
         remote.reader.cache_misses() - fetches,
-        keys.len() as u64,
-        "every unloaded cell needed one owner fetch",
+        0,
+        "the resident unloaded cells needed no owner fetch",
     );
     assert_eq!(
         remote.live_read_submission_count() - submissions,
-        owners.len() as u64,
-        "the misses went out as one batched read per owner",
+        0,
+        "no batched owner read was submitted",
     );
     db.wait_for_background_threads_to_finish().unwrap();
 }
@@ -682,8 +672,8 @@ fn a_concurrent_overwrite_and_remove_never_rewinds_a_batch_slot() {
     db.wait_for_background_threads_to_finish().unwrap();
 }
 
-/// A relocation-filtered keyspace keeps the index-first cut-checked batch: a
-/// filter drop hides the key even though its value is still resident.
+/// A relocation-filtered keyspace hides a dropped key: the filter drop removes
+/// the dropped key's resident value too.
 #[test]
 fn a_filtered_keyspace_batch_stays_index_first() {
     let fixture = fixture("remote-cache-batch-filtered", filtered_shape(16));
@@ -748,7 +738,7 @@ fn a_filtered_keyspace_batch_stays_index_first() {
             .as_ref()
             .unwrap()
             .is_none(),
-        "a filtered drop answers not-found before the resident value",
+        "a filtered drop answers not-found without serving a stale resident value",
     );
     assert_eq!(
         db.remote_for_test().live_read_submission_count(),

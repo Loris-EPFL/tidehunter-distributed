@@ -108,7 +108,7 @@ class FakeBuild:
 
             parser = argparse.ArgumentParser()
             for name in ('--build', '--fixture', '--output', '--external-config',
-                         '--external-resources', '--external-stage-dir', '--durability-tier'):
+                         '--external-resources', '--external-stage-dir'):
                 parser.add_argument(name)
             parser.add_argument('--owners', type=int)
             parser.add_argument('--deadline', type=int)
@@ -321,7 +321,7 @@ class LauncherHandshake(unittest.TestCase):
             build_root=self.build.root, fixture=self.fixture,
             output=base / 'run', guest_root=self.root / 'guest',
             stage_dir=base / 'stages', config_dir=base / 'external-config',
-            resources=base / 'resources.json', tier='native', owners=2,
+            resources=base / 'resources.json', owners=2,
             deadline=900, transport='efa', live_transport='rdma', schema=self.schema,
             cleanup_root=self.root / 'nvmet')
         values.update(overrides)
@@ -384,7 +384,7 @@ class LauncherHandshake(unittest.TestCase):
         self.assertIn('--external-config', text)
         self.assertIn('--external-resources', text)
         self.assertIn('--external-stage-dir', text)
-        self.assertIn('--durability-tier native', text)
+        self.assertNotIn('--durability-tier', text)
 
     def test_the_prepared_launch_listens_on_the_control_port_and_exports_the_fabric(self):
         launcher = self.launcher()
@@ -441,13 +441,8 @@ class LauncherHandshake(unittest.TestCase):
         self.assertEqual(read_cache, {0})
         self.assertEqual(manifest['shard_cache_bytes'], 0)
 
-    def test_profiling_and_resident_reads_reach_both_owners_and_the_runner(self):
-        policy = self.root / 'resident-reads.json'
-        policy.write_text(json.dumps(dict(
-            source_bytes=0, source_regions=0, destination_bytes=0,
-            destination_slots=0, max_read_bytes=0, max_handles=0,
-            require_device_read=False)))
-        launcher = self.launcher(write_profile_limit=5, resident_reads=policy)
+    def test_profiling_reaches_both_owners_and_the_runner(self):
+        launcher = self.launcher(write_profile_limit=5)
         hosts = manual_sui.plan('coordinator', ['10.0.0.2', '10.0.0.3'])
         launcher.run(hosts)
         prepare = next(command for command in launcher.local_commands
@@ -458,8 +453,6 @@ class LauncherHandshake(unittest.TestCase):
             text = ' '.join(command)
             self.assertEqual(text.count('--write-profile-limit'), 1)
             self.assertIn('--write-profile-limit 5', text)
-            self.assertEqual(text.count('--resident-reads'), 1)
-            self.assertIn(f'--resident-reads {policy.resolve()}', text)
         config = json.loads((launcher.config_dir / 'config.json').read_text())
         manifest = json.loads((launcher.config_dir / 'external-manifest.json').read_text())
         self.assertEqual({row['write_profile_limit'] for row in config['databases'].values()}, {5})
@@ -518,8 +511,6 @@ class ControllerLossCells(unittest.TestCase):
     def test_cell_ids_follow_the_plan_and_refuse_a_mismatch(self):
         self.assertEqual(manual_sui.controller_loss_cell_id(
             'stage1', 'mid-frame', 'native'), 'S1-4-mid-frame-native')
-        self.assertEqual(manual_sui.controller_loss_cell_id(
-            'stage2', 'during-flush', 'synchronous'), 'M7-during-flush-synchronous')
         self.assertEqual(manual_sui.controller_loss_cell_id(
             'stage2', 'after-adoption', 'native', 'M7-after-adoption-native'),
             'M7-after-adoption-native')
@@ -751,7 +742,7 @@ class ControllerLossInjection(unittest.TestCase):
             build_root=self.build.root, fixture=self.fixture,
             output=Path(output or self.root / 'run'), guest_root=self.root / 'guest',
             stage_dir=self.root / 'stages', config_dir=self.root / 'external-config',
-            resources=self.root / 'resources.json', tier='native', owners=2,
+            resources=self.root / 'resources.json', owners=2,
             deadline=900, transport='efa', live_transport='rdma', schema=self.schema,
             controller_loss=gate, cleanup_root=self.root / 'nvmet')
         values.update(overrides)
@@ -927,27 +918,9 @@ class ControllerLossInjection(unittest.TestCase):
         self.assertFalse(any(row['counters'].get('completed_write_ops_total')
                              for row in evidence['samples']))
 
-    def test_a_synchronous_flush_point_that_never_fires_is_not_reached(self):
-        remote = MailboxDouble(self.root, self.root / 'guest')
-        ledger = manual_sui.ledger_module.Ledger(self.root / 'ledger.json')
-        gate = self.gate(remote, point='during-flush', gate_timeout=0.2,
-                         metrics=lambda url: 'tidehunter_nvmeof_live_leased_flushes_total 0\n',
-                         latest=lambda address: 3)
-        receipt = self.launcher(remote, gate, ledger=ledger, tier='synchronous',
-                                cell_id='S1-4-during-flush-synchronous',
-                                allow_local_ledger=True).run(
-            manual_sui.plan('coordinator', ['10.0.0.2', '10.0.0.3']))
-        self.assertTrue(receipt['not_reached'])
-        self.assertFalse(receipt['complete'])
-        self.assertIn('no flush in replay', receipt['reason'])
-        self.assertEqual(ledger.status('stage1', 'S1-4-during-flush-synchronous'),
-                         'not_reached')
-        self.assertFalse([row for row in remote.requests if 'fault_inject.py' in row['command']])
-
     def test_the_native_flush_point_is_refused_at_admission(self):
         with self.assertRaisesRegex(ValueError, 'during-flush is unreachable at the native tier'):
             manual_sui.controller_loss_admission('during-flush', 'native')
-        manual_sui.controller_loss_admission('during-flush', 'synchronous')
         manual_sui.controller_loss_admission('mid-frame', 'native')
         remote = MailboxDouble(self.root, self.root / 'guest')
         gate = self.gate(remote, point='during-flush')
@@ -1031,7 +1004,7 @@ class ReviewedCellRows(unittest.TestCase):
     """The reviewed table drives the launcher refusal (F8, F25)."""
 
     def args(self, **overrides):
-        values = dict(stage='stage1', durability_tier='native', fragment_mib=1024,
+        values = dict(stage='stage1', fragment_mib=1024,
                       coordinator_cache_mib=0, hold_seconds=0)
         values.update(overrides)
         return SimpleNamespace(**values)
@@ -1039,10 +1012,6 @@ class ReviewedCellRows(unittest.TestCase):
     def test_a_reviewed_row_admits_its_own_geometry(self):
         manual_sui.cell_row_checks(manual_sui.ledger_module.cell('S1-1-native'),
                                    self.args())
-        manual_sui.cell_row_checks(
-            manual_sui.ledger_module.cell('M3-synchronous'),
-            self.args(stage='stage2', durability_tier='synchronous',
-                      fragment_mib=64))
         manual_sui.cell_row_checks(manual_sui.ledger_module.cell('M5-hold'),
                                    self.args(stage='stage2', hold_seconds=1800))
 
@@ -1051,8 +1020,7 @@ class ReviewedCellRows(unittest.TestCase):
                 ('S1-1-native', dict(fragment_mib=8), '1024'),
                 ('S1-1-native', dict(coordinator_cache_mib=8), 'coordinator-cache-mib'),
                 ('M3-native', dict(stage='stage2', fragment_mib=1024), '64'),
-                ('M5-hold', dict(stage='stage2', hold_seconds=0), 'hold-seconds'),
-                ('S1-1-native', dict(durability_tier='synchronous'), 'native cell')):
+                ('M5-hold', dict(stage='stage2', hold_seconds=0), 'hold-seconds')):
             with self.subTest(cell=cell_id, knob=needle):
                 with self.assertRaisesRegex(SystemExit, needle):
                     manual_sui.cell_row_checks(
@@ -1293,7 +1261,7 @@ class FailureEvidence(unittest.TestCase):
             remote=host_exec.GcloudSsh('us-central1-a'), build_root=build.root,
             fixture=fixture, output=self.root / 'run', guest_root=self.root / 'guest',
             stage_dir=self.root / 'stages', config_dir=self.root / 'external-config',
-            resources=self.root / 'resources.json', tier='native', owners=2,
+            resources=self.root / 'resources.json', owners=2,
             deadline=900, transport='efa', live_transport='rdma', schema=schema,
             cleanup_root=self.root / 'nvmet',
             ledger=ledger, cell_id='S1-1-native', store=store,
@@ -1329,7 +1297,7 @@ class FailureEvidence(unittest.TestCase):
             remote=host_exec.GcloudSsh('us-central1-a'), build_root=build.root,
             fixture=fixture, output=self.root / 'run', guest_root=self.root / 'guest',
             stage_dir=self.root / 'stages', config_dir=self.root / 'external-config',
-            resources=self.root / 'resources.json', tier='native', owners=2,
+            resources=self.root / 'resources.json', owners=2,
             deadline=900, transport='efa', live_transport='rdma', schema=schema,
             cleanup_root=self.root / 'nvmet')
         launcher.config_dir.mkdir(parents=True)
@@ -1338,63 +1306,6 @@ class FailureEvidence(unittest.TestCase):
         self.assertNotIn('external/host-0.tar.gz', names)
         self.assertEqual(launcher.failure_skipped[0]['reason'],
                          'rebuildable owner archive')
-
-
-class NotReachedIsTerminal(unittest.TestCase):
-    """A second unreached point is invalid, and a required cell exits non-zero."""
-
-    def test_the_second_not_reached_attempt_is_terminal_and_never_reruns(self):
-        tmp = tempfile.TemporaryDirectory()
-        self.addCleanup(tmp.cleanup)
-        root = Path(tmp.name)
-        build = FakeBuild(root / 'build')
-        fixture = build.fixture(root)
-        schema = build.schema(root)
-        ledger = manual_sui.ledger_module.Ledger(root / 'ledger.json')
-        saved = manual_sui.proc_sampler.SAMPLE_SECONDS
-        manual_sui.proc_sampler.SAMPLE_SECONDS = 0.2
-        self.addCleanup(setattr, manual_sui.proc_sampler, 'SAMPLE_SECONDS', saved)
-        def gate(remote, output):
-            state = dict(watermark=0)
-            def latest(address):
-                state['watermark'] += 1
-                return state['watermark']
-            return manual_sui.ControllerLoss(
-                point='during-flush', host='coordinator', address='10.0.0.2',
-                service=4420, service_max=4435, transport='rdma',
-                metrics_url='http://127.0.0.1:9000/metrics',
-                rpc_address='127.0.0.1:9000', output=output, gate_timeout=0.2,
-                probe_seconds=0.2, at_checkpoints=1, now=time.monotonic, latest=latest,
-                metrics=lambda url: 'tidehunter_nvmeof_live_leased_flushes_total 0\n',
-                not_reached=True)
-        def launcher(directory, remote):
-            return manual_sui.SuiLauncher(
-                remote=remote, build_root=build.root, fixture=fixture,
-                output=root / directory, guest_root=root / 'guest',
-                stage_dir=root / (directory + '-stages'),
-                config_dir=root / (directory + '-config'),
-                resources=root / (directory + '-resources.json'),
-                tier='synchronous', owners=2, deadline=900, transport='efa',
-                live_transport='rdma', schema=schema,
-                cleanup_root=root / 'nvmet',
-                controller_loss=gate(remote, root / directory), ledger=ledger,
-                cell_id='S1-4-during-flush-synchronous',
-                allow_local_ledger=True)
-        hosts = manual_sui.plan('coordinator', ['10.0.0.2', '10.0.0.3'])
-        first = launcher('run1', MailboxDouble(root, root / 'guest')).run(hosts)
-        self.assertEqual(first['status'], 'not_reached')
-        self.assertFalse(first['terminal'])
-        self.assertEqual(ledger.status('stage1', 'S1-4-during-flush-synchronous'),
-                         'not_reached')
-        second = launcher('run2', MailboxDouble(root, root / 'guest')).run(hosts)
-        self.assertTrue(second['terminal'])
-        self.assertEqual(ledger.status('stage1', 'S1-4-during-flush-synchronous'),
-                         'invalid')
-        remote = MailboxDouble(root, root / 'guest')
-        third = launcher('run3', remote).run(hosts)
-        self.assertTrue(third['skipped'])
-        self.assertEqual(third['status'], 'invalid')
-        self.assertFalse(remote.requests)
 
 
 class OwnerCloseGate(unittest.TestCase):

@@ -1092,13 +1092,10 @@ fn live_frame_can_fill_one_fragment() {
         host_id: [1; 16],
         owner_identities: Default::default(),
         leased_write_window: Some(4),
-        leased_sync: Default::default(),
-        leased_flush_min_frame_bytes: 0,
         max_inflight_requests: 8,
         max_inflight_bytes: 64 * 1024,
         connect_timeout_ms: 1000,
         io_timeout_ms: 1000,
-        leased_durability: super::super::durability::DurabilityTier::Native,
         inline_reads: true,
         queue_geometry: Default::default(),
         archive_io_queues: None,
@@ -1375,6 +1372,43 @@ fn legacy_manifest_modes_fail_open_before_any_mutation() {
         &[7; 32]
     );
     db.shutdown().unwrap();
+}
+
+#[test]
+fn ready_authority_with_a_legacy_synchronous_entry_fails_open_before_fencing() {
+    let fixture = Fixture::new();
+    let db = fixture.open();
+    let fenced = fixture.nodes[0].status().unwrap().highest_fenced_generation;
+    db.shutdown().unwrap();
+    drop(db);
+    let root = fixture.temp.path().join("authority");
+    let mut manifest: serde_yaml::Value = read_metadata(&root.join(MANIFEST)).unwrap();
+    let targets = manifest
+        .get_mut("owner_control")
+        .and_then(serde_yaml::Value::as_mapping_mut)
+        .and_then(|control| control.get_mut("live_targets"))
+        .and_then(serde_yaml::Value::as_mapping_mut)
+        .expect("owner control live targets");
+    let (_, target) = targets.iter_mut().next().expect("one live target");
+    target
+        .as_mapping_mut()
+        .expect("live target mapping")
+        .insert("durability_tier".into(), "synchronous".into());
+    install_metadata(&root, MANIFEST, &encode_metadata(&manifest).unwrap()).unwrap();
+    let before = fs::read(root.join(MANIFEST)).unwrap();
+    let error = reopen_result(&fixture).err().unwrap();
+    assert!(
+        error
+            .to_string()
+            .contains("durability_tier=synchronous; the synchronous tier was removed"),
+        "{error}"
+    );
+    assert_eq!(fs::read(root.join(MANIFEST)).unwrap(), before);
+    assert_eq!(
+        fixture.nodes[0].status().unwrap().highest_fenced_generation,
+        fenced,
+        "the refused open did not fence the owner"
+    );
 }
 
 #[test]

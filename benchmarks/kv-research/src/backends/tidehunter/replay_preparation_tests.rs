@@ -88,7 +88,7 @@ fn preparation_outputs_are_deterministic_apart_from_initiator_identities() {
         for (file, hash) in [
             (
                 "durability.json",
-                "389117a6498def40a97d89ca4fa7ed4a116597a762532440e391ebddc3d1dd2b155fd923f57db426aa1de4becd585f59767614b7d7bddb4ee58376453035487a",
+                "f5119bf73c5e41002d54a3167d39d195eabd373300a170afd2c051e1b06af437ffaf7b057b908a182879e67fee7732ff5afac5dff68ff83221c32a54a4120e79",
             ),
             (
                 "owner_transports.json",
@@ -230,7 +230,7 @@ fn external_live_replay_preparation_preserves_three_table_domains_and_atomic_out
         value["live_nvmeof"] = serde_json::json!({
             "addresses":["127.0.0.1"],"transport":"tcp","service":4420+2*id,"port_id":1000+2*id,
             "max_inflight_requests":16,"max_inflight_bytes":8388608,"connect_timeout_ms":10000,"io_timeout_ms":30000,
-            "leased_write_window":1,"leased_sync":"per_frame_fua",
+            "leased_write_window":1,
             "inline_reads":true
         });
         let input = root.join(format!("input-{id}.json"));
@@ -300,7 +300,6 @@ fn external_live_replay_preparation_preserves_three_table_domains_and_atomic_out
         }
         assert_eq!(members, [519, 3, 45][usize::from(id)]);
         let live = &remote.live_nvme;
-        assert_eq!(live.leased_durability, DurabilityTier::Native);
         assert!(initiators.insert(live.host_id));
         assert_eq!(host.live_target_pool.public_service_base, 4420 + 2 * id);
         assert_eq!(

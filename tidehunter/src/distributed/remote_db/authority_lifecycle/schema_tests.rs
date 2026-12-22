@@ -563,6 +563,47 @@ fn failed_shape_adopt_manifest_install_retries() {
 }
 
 #[test]
+fn legacy_synchronous_authority_refuses_before_shape_extension_persists() {
+    let initial = shape(&[("alpha", fixed(), 1)]);
+    let fixture = fixture(initial.clone());
+    let db = open(&fixture, initial);
+    write(&db, db.ks("alpha"), 1, 11);
+    close(db);
+
+    let root = authority_path(&fixture);
+    let mut manifest: serde_yaml::Value =
+        crate::distributed::storage::read_metadata(&root.join(MANIFEST)).unwrap();
+    let targets = manifest
+        .get_mut("owner_control")
+        .and_then(serde_yaml::Value::as_mapping_mut)
+        .and_then(|control| control.get_mut("live_targets"))
+        .and_then(serde_yaml::Value::as_mapping_mut)
+        .expect("owner control live targets");
+    let (_, target) = targets.iter_mut().next().expect("one live target");
+    target
+        .as_mapping_mut()
+        .expect("live target mapping")
+        .insert("durability_tier".into(), "synchronous".into());
+    crate::distributed::storage::install_metadata(
+        &root,
+        MANIFEST,
+        &crate::distributed::storage::encode_metadata(&manifest).unwrap(),
+    )
+    .unwrap();
+    let before = std::fs::read(root.join(MANIFEST)).unwrap();
+    let extended = shape(&[("alpha", fixed(), 1), ("gamma", fixed(), 1)]);
+    let error = Db::open_remote_local_fixture(&root, extended, fixture.config.clone())
+        .err()
+        .expect("legacy synchronous authority must be refused");
+    assert!(
+        format!("{error:?}")
+            .contains("durability_tier=synchronous; the synchronous tier was removed"),
+        "{error:?}"
+    );
+    assert_eq!(std::fs::read(root.join(MANIFEST)).unwrap(), before);
+}
+
+#[test]
 fn reopen_recovers_after_a_control_region_crash() {
     let initial = shape(&[("alpha", fixed(), 1)]);
     let fixture = fixture(initial.clone());

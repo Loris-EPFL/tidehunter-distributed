@@ -13,10 +13,10 @@
 use super::pipeline_tests::{open_live_fixture_host, trusted_owner_host_config};
 use super::*;
 use crate::distributed::codec::BatchLimits;
-use crate::distributed::durability::DurabilityTier;
+
 use crate::distributed::group::GroupLimits;
 use crate::distributed::sui::Db;
-use crate::distributed::tcp::{LeasedSync, LiveClientConfig, ServeShutdown, TcpLimits, Transport};
+use crate::distributed::tcp::{LiveClientConfig, ServeShutdown, TcpLimits, Transport};
 use crate::key_shape::{KeyShapeBuilder, KeySpaceConfig, KeyType};
 use crate::{Decision, RelocationObservation, RelocationTestError};
 use std::net::TcpListener;
@@ -214,13 +214,10 @@ impl Fixture {
                 host_id: [5; 16],
                 owner_identities: Default::default(),
                 leased_write_window: Some(4),
-                leased_sync: LeasedSync::PerFrameFua,
-                leased_flush_min_frame_bytes: 0,
                 max_inflight_requests: 32,
                 max_inflight_bytes: 4 * 1024 * KIB as usize,
                 connect_timeout_ms: 10000,
                 io_timeout_ms: 30000,
-                leased_durability: DurabilityTier::Native,
                 inline_reads: true,
                 queue_geometry: Default::default(),
                 archive_io_queues: None,

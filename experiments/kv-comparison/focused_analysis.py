@@ -49,11 +49,17 @@ def device_metrics(samples, case, operation):
     return result
 
 
+def _job_durability(job):
+    if job.get('native_durability') is not None:
+        return job['native_durability']
+    if job.get('durability_tier') is not None:
+        return job['durability_tier']
+    return 'native' if str(job.get('backend', '')).startswith('tidehunter') else None
+
+
 def device_contract(job):
     return {'route': route(job), 'size_bytes': job.get('value_size'),
-            'concurrency': job.get('concurrency'), 'durability': job.get('durability_tier'),
-            'visibility': job.get('visibility', 'native'),
-            'recovery': job.get('recovery', 'native'),
+            'concurrency': job.get('concurrency'), 'durability': _job_durability(job),
             'coordinator_cache_bytes': job.get('coordinator_cache_bytes'),
             'cache_state': job.get('sealed_dataset', {}).get('page_cache_policy', 'normal'),
             'tier': job.get('sealed_dataset', {}).get('tier'),
@@ -316,7 +322,7 @@ def latency(pop, kind, stat):
 
 def base(case):
     j = case['job']
-    return {'case_ids': [case['case_id']], 'case_id': case['case_id'], 'status': case.get('status'), 'route': route(j), 'repeat': j.get('repeat'), 'size_bytes': j.get('value_size'), 'concurrency': j.get('concurrency'), 'tier': j.get('sealed_dataset', {}).get('tier'), 'cache_state': j.get('sealed_dataset', {}).get('target_cache'), 'page_cache_policy': j.get('sealed_dataset', {}).get('page_cache_policy'), 'coordinator_cache_bytes': j.get('coordinator_cache_bytes'), 'durability': j.get('durability_tier'), 'visibility': j.get('visibility', 'native'), 'recovery': j.get('recovery', 'native')}
+    return {'case_ids': [case['case_id']], 'case_id': case['case_id'], 'status': case.get('status'), 'route': route(j), 'repeat': j.get('repeat'), 'size_bytes': j.get('value_size'), 'concurrency': j.get('concurrency'), 'tier': j.get('sealed_dataset', {}).get('tier'), 'cache_state': j.get('sealed_dataset', {}).get('target_cache'), 'page_cache_policy': j.get('sealed_dataset', {}).get('page_cache_policy'), 'coordinator_cache_bytes': j.get('coordinator_cache_bytes'), 'durability': _job_durability(j)}
 
 
 def floor_base(case):
@@ -433,9 +439,7 @@ def stages_contract(job):
     operation = next((name for name, weight in job.get('mix', {}).items() if weight), None)
     return {'route': stages_route(job), 'case_kind': job.get('case_kind'),
             'group': job.get('group'), 'shape': operation, 'size_bytes': job.get('value_size'),
-            'concurrency': job.get('concurrency'), 'durability': job.get('durability_tier'),
-            'visibility': job.get('visibility', 'native'),
-            'recovery': job.get('recovery', 'native'),
+            'concurrency': job.get('concurrency'), 'durability': _job_durability(job),
             'native_durability': job.get('native_durability') if job.get('backend') == 'native' else None,
             'key_policy': job.get('put_key_policy', 'overwrite'),
             'cache_state': job.get('media', {}).get('expected', 'memory' if operation == 'read' else None),

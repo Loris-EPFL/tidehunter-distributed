@@ -477,22 +477,11 @@ Both software-fabric modes reject non-loopback hosts and external guest roots;
 they validate correctness, not EFA hardware or RDMA speed.
 The runtime must find the same libfabric ABI used for the build.
 
-`TH_SYNC_WRITES=true` requests a real durable barrier for each native write/batch;
-remote whole-batch publication follows durable shard acknowledgments.
-`run.py --durability-tier native|synchronous` (default `synchronous`) selects it:
-`native` writes `TH_SYNC_WRITES=false` and is Sui's production tier, because Sui
-runs with db sync disabled; in external mode a stated
-`live_nvme.leased_durability` must name the same tier or the run is refused
-before replay. `--visibility native|global_prefix` (default `native`) and
-`--recovery native|committed_witness` (default `native`) select the coordinator
-contract. `native` is the single-host contract: a write is visible when its own
-batch is inserted (no cross-owner prefix), and recovery replays every CRC-valid
-owner WAL frame, including an uncertain write whose reply was lost.
-`global_prefix`/`committed_witness` are opt-in arms. Only a non-default arm
-writes the key into the prepared coordinator document, so a native run is
-byte-identical to one prepared before the keys existed; both modes are always
-recorded in `external-manifest.json`, `results.json` and the launcher receipt,
-and an external `config.json`/manifest that states another mode is refused.
+The main line has one durability and recovery contract: native page-cache
+acknowledgement and native CRC-prefix recovery, matching Sui's production
+settings. The removed `durability_tier`, `leased_durability`, `TH_SYNC_WRITES`,
+`recovery`, `visibility` and publication-mode options are not written or
+accepted in generated documents.
 The runner sets the campaign knobs explicitly and refuses an
 inherited `TH_*` variable it does not manage; every effective value is recorded
 in `results.json:knobs` and `results.json:environment`:
@@ -596,7 +585,7 @@ The remote node receives a JSON envelope with an absolute `root` and a
 structure from the native-exported `shape.json`; no hand-written partial
 configuration is needed. Every database also carries the required `live_nvme`
 section: the coordinator initiator identity, one identity per partition, bounded
-in-flight bytes, queue geometry and `leased_durability`. `storage` carries the
+in-flight bytes and queue geometry. `storage` carries the
 geometry only; the provisioned database identity is never written into a remote
 document. Each owner launch uses the current `OwnerHost` shape (`host`,
 `live_target_pool`, `durability`, `launch_nonce`), not the pre-NVMe-oF `node`
@@ -1220,10 +1209,9 @@ name, so a bucket lifecycle rule on `raw/` expires samples after 90 days.
 `campaign_manifest.ledger_key` names the one ledger.
 
 Give each runner knob once, to the launcher. `manual_sui.py` forwards
-`--owners`, `--durability-tier`, `--fragment-mib`, `--coordinator-cache-mib`,
-`--shard-cache-mib`, `--write-profile-limit` and `--resident-reads` (and, only
-for an opt-in arm, `--visibility`/`--recovery`) to both `prepare_external.py`
-and `run.py`; do not repeat them after `--`.
+`--owners`, `--fragment-mib`, `--coordinator-cache-mib`,
+`--shard-cache-mib`, `--write-profile-limit` and `--resident-reads` to both
+`prepare_external.py` and `run.py`; do not repeat them after `--`.
 `--` carries only `run.py` arguments such as `--driver-concurrency`,
 `--disk-sample-seconds`, `--checkpoints`, `--index-blob-cache-mib`,
 `--lifecycle-checks` and `--tail-checkpoints`.

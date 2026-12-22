@@ -216,6 +216,16 @@ fn an_operation_failure_latches_and_returns_neutral_values() {
 }
 
 #[test]
+fn removed_durability_tier_is_refused_with_the_removal_reason() {
+    let error = require_native_tier(&serde_json::json!({"durability_tier": "synchronous"}))
+        .expect_err("the removed tier must be refused");
+    assert!(
+        error.contains("durability tier 'synchronous' was removed from the main line"),
+        "{error}"
+    );
+}
+
+#[test]
 fn removed_contract_mode_keys_are_refused() {
     assert!(reject_removed_contract_modes(&serde_json::json!({})).is_ok());
     for (key, value) in [

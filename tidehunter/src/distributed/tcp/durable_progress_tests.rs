@@ -1,7 +1,7 @@
 use super::super::tests::{batch, certificates, config, metrics};
 use super::*;
+use crate::distributed::durability::DurabilityConfig;
 use crate::distributed::durability::frontier::FrontierError;
-use crate::distributed::durability::{DurabilityConfig, DurabilityTier};
 use crate::distributed::storage::LivePausePoint;
 use std::collections::HashMap;
 
@@ -84,7 +84,7 @@ fn native_node(temp: &tempdir::TempDir) -> (NodeConfig, Arc<StorageNode>) {
     let config = config(&temp.path().join("node"));
     let node = StorageNode::open(config.clone(), metrics()).unwrap();
     node.set_durable_progress_cap_for_test(LONG_CAP);
-    assert_eq!(node.durability().tier, DurabilityTier::Native);
+    assert_eq!(node.durability(), DurabilityConfig::default());
     node.inventory.lock().fence_to(1).unwrap();
     (config, node)
 }
@@ -188,8 +188,7 @@ fn idle_owner_reports_at_once_without_fixing_its_tier() {
     // A nudge with nothing to sync answers at once and starts no frontier.
     submit(&node, 2, poll(1, 1, 0, WAIT_MS, true), &completed);
     assert!(report(receive(&completions, 2)).idle);
-    node.set_durability(DurabilityConfig::with_tier(DurabilityTier::Synchronous))
-        .unwrap();
+    node.set_durability(DurabilityConfig::default()).unwrap();
 }
 
 #[test]
@@ -271,29 +270,24 @@ fn hub_answers_polls_beyond_its_waiter_bound_at_once() {
 }
 
 #[test]
-fn status_and_fence_report_the_owner_durability_tier() {
-    for tier in [DurabilityTier::Native, DurabilityTier::Synchronous] {
-        let temp = tempdir::TempDir::new("progress-tier").unwrap();
-        let config = config(&temp.path().join("node"));
-        let node = StorageNode::open(config, metrics()).unwrap();
-        node.set_durability(DurabilityConfig::with_tier(tier))
-            .unwrap();
-        let (completed, completions) = mpsc::sync_channel(2);
-        let status = Request::Status {
-            protocol: PROTOCOL,
-            database: Some(node.database()),
+fn status_and_fence_report_the_owner_state() {
+    let temp = tempdir::TempDir::new("progress-tier").unwrap();
+    let config = config(&temp.path().join("node"));
+    let node = StorageNode::open(config, metrics()).unwrap();
+    node.set_durability(DurabilityConfig::default()).unwrap();
+    let (completed, completions) = mpsc::sync_channel(2);
+    let status = Request::Status {
+        protocol: PROTOCOL,
+        database: Some(node.database()),
+    };
+    submit(&node, 1, status, &completed);
+    submit(&node, 2, Request::Fence { epoch: 1 }, &completed);
+    for id in 1..=2 {
+        let Ok(Response::Status(StatusReply::Database(status))) = receive(&completions, id) else {
+            panic!("expected a status reply")
         };
-        submit(&node, 1, status, &completed);
-        submit(&node, 2, Request::Fence { epoch: 1 }, &completed);
-        for id in 1..=2 {
-            let Ok(Response::Status(StatusReply::Database(status))) = receive(&completions, id)
-            else {
-                panic!("expected a status reply")
-            };
-            assert_eq!(status.durability_tier, tier);
-            assert_eq!(status.incarnation, node.inventory.lock().incarnation());
-            assert!(status.recovery_clean);
-        }
+        assert_eq!(status.incarnation, node.inventory.lock().incarnation());
+        assert!(status.recovery_clean);
     }
 }
 
@@ -399,7 +393,6 @@ fn client_polls_over_a_dedicated_connection() {
     let mut writer =
         Client::connect(&endpoint, &tls, timeout, config.partition.clone(), &shape).unwrap();
     let status = writer.fence_to(1).unwrap();
-    assert_eq!(status.durability_tier, DurabilityTier::Native);
     append(&node, &config, 0);
     // The nudge syncs the appended batch itself: it raises the barrier demand,
     // the serving round publishes it, and the reply covers the append.
@@ -432,7 +425,7 @@ fn client_polls_over_a_dedicated_connection() {
 #[test]
 fn leased_owner_reports_the_adopted_and_synced_prefix() {
     use crate::distributed::write_timeline::WriteTimeline;
-    let fixture = live_client::leased_tests::Fixture::new(DurabilityTier::Native, 16384);
+    let fixture = live_client::leased_tests::Fixture::new(16384);
     let mut writer = fixture.writer_without_ahead();
     for sequence in 0..2 {
         writer
@@ -601,13 +594,13 @@ fn parked_nudge_on_an_ended_syncer_answers_with_the_stopped_class() {
     let (config, node) = native_node(&temp);
     let log = node.stream_log_for_test(1);
     let frontier = log.frontier().unwrap().clone();
-    // End the syncer: the stop drains and the thread exits. A `wait_synced` on
+    // End the syncer: the stop drains and the thread exits. A `wait_flush` on
     // an unreachable target is the handshake: it returns Stopped exactly when
     // the syncer ended.
     frontier.stop();
     let unreachable = frontier.appended() + 1;
     assert_eq!(
-        frontier.wait_synced(unreachable, None),
+        frontier.wait_flush(unreachable, None),
         Err(FrontierError::Stopped),
         "the syncer must end before the test parks its poll"
     );
@@ -651,9 +644,7 @@ fn barrier_wake_waits_for_the_served_round_not_the_report() {
     let log = node.log_for_test(1);
     // No syncer is spawned: the demand can only be served by the test itself,
     // so the assertions below are deterministic.
-    let frontier = log
-        .attach_frontier(&DurabilityConfig::with_tier(DurabilityTier::Native))
-        .unwrap();
+    let frontier = log.attach_frontier(&DurabilityConfig::default()).unwrap();
     let (_, epoch) = frontier.request_barrier_sync().unwrap();
     let (completed, _completions) = mpsc::sync_channel(1);
     let waiter = Waiter {

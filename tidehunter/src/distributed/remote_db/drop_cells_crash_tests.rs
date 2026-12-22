@@ -87,7 +87,7 @@ fn plan() -> Vec<Vec<Edit>> {
 
 fn fixture(directory: &Path, case: &DropCase) -> Fixture {
     let temp = tempdir::TempDir::new_in(directory, "cluster").unwrap();
-    let fixture = Fixture::new_with_root(
+    Fixture::new_with_root(
         temp,
         case.owners,
         128,
@@ -99,12 +99,7 @@ fn fixture(directory: &Path, case: &DropCase) -> Fixture {
             leased::configure(config, case.leased);
         },
         |_| {},
-    );
-    if case.leased.synchronous {
-        fixture.synchronous()
-    } else {
-        fixture
-    }
+    )
 }
 
 fn drop_range(db: &ConcurrentRemoteDatabase, operation: [u8; 16]) -> BatchVersion {
@@ -219,9 +214,8 @@ fn recover_stage(directory: &Path) {
     .unwrap();
     assert_eq!(db.database_id(), restart.database);
     let recovery = db.recovery_stats();
-    assert_eq!(
+    assert!(
         !recovery.recovered_epochs.is_empty(),
-        !case.leased.synchronous,
         "durable-prefix recovery selection {case:?}"
     );
     let report = RecoveryReport::from_recovery(db.epoch(), &recovery);
@@ -465,20 +459,15 @@ fn leased_case(profile: LeasedCase, order: DropOrder, boundary: &str) -> DropCas
     }
 }
 
-/// Leased write-model boundaries without the GroupFlush probe cuts, which
-/// need the probe's frame schedule.
 fn leased_boundaries(profile: LeasedCase) -> Vec<&'static str> {
     leased::boundaries(&Case::new(0, 2, false, profile))
-        .into_iter()
-        .filter(|boundary| !boundary.contains("flush"))
-        .collect()
 }
 
-/// The full table: every leased boundary in both tiers and both orderings.
+/// The full table: every leased boundary in both windows and both orderings.
 #[test]
 #[ignore = "full drop crash table; run in the 1,000-schedule sweep window"]
 fn drop_cells_crash_table() {
-    for profile in [leased::profile(0), leased::profile(4)] {
+    for profile in [leased::profile(0), leased::profile(1)] {
         for order in [DropOrder::DropThenCheckpoint, DropOrder::CheckpointThenDrop] {
             let case = leased_case(profile, order, "");
             run(&case);
@@ -496,7 +485,7 @@ fn drop_cells_crash_table() {
 /// descriptor range frame, and recovery replays it in both tiers.
 #[test]
 fn drop_cells_leased_crash_cuts() {
-    for profile in [leased::profile(0), leased::profile(4)] {
+    for profile in [leased::profile(0), leased::profile(1)] {
         for (order, boundary) in [
             (DropOrder::DropThenCheckpoint, ""),
             (DropOrder::CheckpointThenDrop, ""),

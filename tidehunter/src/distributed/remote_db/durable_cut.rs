@@ -755,7 +755,7 @@ struct Shared {
     /// actor after it advanced the applied cut.
     published: AtomicU64,
     /// Version B's consistent prefix (exclusive): every batch of `epoch` below
-    /// it is synced on its owner or aborted. Written by the actor after it read
+    /// it is synced on its owner. Written by the actor after it read
     /// the published floor and every owner's receipted end, so it never exceeds
     /// the floor; monotone. Read by the index loader as the durable term of its
     /// flush frontier (plan I2). Zero means "no batch covered yet".
@@ -843,11 +843,11 @@ impl Shared {
 /// Diagnostic snapshot of the durable cut. Counters are weakly consistent.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct DurableCutStats {
-    /// False when this epoch is not tracked (a Synchronous owner).
+    /// False when no durable-cut service is attached.
     pub enabled: bool,
     pub epoch: u64,
     /// In-memory exclusive cut: every batch of `epoch` below this sequence is
-    /// synced or aborted. The open-time record holds truncations only.
+    /// synced. The open-time record holds truncations only.
     pub persisted_next: u64,
     pub reports: u64,
     pub nudges: u64,
@@ -1032,7 +1032,7 @@ impl DurableCut {
     }
 
     /// Active, bounded wait for the in-memory cut to cover `next`: every batch
-    /// of this epoch below it is synced on its owner (or aborted). Used by
+    /// of this epoch below it is synced on its owner. Used by
     /// relocation before it re-points the index at a copy: an
     /// index entry must never name a position that is not durable-proven.
     ///

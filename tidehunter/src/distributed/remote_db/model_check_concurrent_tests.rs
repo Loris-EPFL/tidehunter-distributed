@@ -39,7 +39,7 @@ pub(super) fn wave(
     });
 }
 
-/// `profile` selects the leased write policy and owner tier (`leased::profile`).
+/// `profile` selects the leased write policy (`leased::profile`).
 fn case(seed: u64, owners: usize, hot: bool, profile: usize) -> Case {
     Case {
         concurrent: true,
@@ -48,14 +48,13 @@ fn case(seed: u64, owners: usize, hot: bool, profile: usize) -> Case {
     }
 }
 
-/// Bounded default controls: profile 0 is the Native tier, profile 4 the
-/// Synchronous tier with its default GroupFlush policy.
+/// Bounded default controls: profile 0 is default framing, profile 1 window one.
 #[test]
 fn write_model_concurrent_bounded() {
     for (owners, hot, profile, boundary) in [
-        (1, false, 4, ""),
-        (16, true, 0, ""),
-        (2, true, 4, "publication_before"),
+        (1, false, 0, ""),
+        (16, true, 1, ""),
+        (2, true, 0, "publication_before"),
         // The Exact-era checkpoint root boundary no longer exists: the hybrid
         // snapshot emits no model boundary. Snapshot-install crash coverage
         // lives in `hybrid/snapshot.rs` (`SnapshotBoundary::{AfterFlush,
@@ -92,13 +91,9 @@ fn write_model_concurrent_leased_thousand_schedules() {
     assert!(owner_filter <= 16, "TH_MODEL_OWNERS must be 0..=16");
     let hot_filter = selection("TH_MODEL_HOT", 2);
     let native_filter = selection("TH_MODEL_NATIVE", 2);
-    let profile_filter = selection("TH_MODEL_LEASED", 8);
+    let profile_filter = selection("TH_MODEL_LEASED", 2);
     let seed = env_number("TH_MODEL_SEED", 0xc011);
     let schedules = schedule_range();
-    assert!(
-        profile_filter == 8 || native_filter == 2 || u64::from(profile_filter < 4) == native_filter,
-        "TH_MODEL_NATIVE conflicts with TH_MODEL_LEASED"
-    );
     for owners in 1..=16 {
         if owner_filter != 0 && owner_filter != owners as u64 {
             continue;
@@ -107,11 +102,11 @@ fn write_model_concurrent_leased_thousand_schedules() {
             if hot_filter != 2 && hot_filter != u64::from(hot) {
                 continue;
             }
-            for profile in 0..8 {
-                if profile_filter != 8 && profile_filter != profile as u64 {
-                    continue;
-                }
-                if native_filter != 2 && native_filter != u64::from(profile < 4) {
+            if native_filter == 0 {
+                continue;
+            }
+            for profile in 0..2 {
+                if profile_filter != 2 && profile_filter != profile as u64 {
                     continue;
                 }
                 for schedule in schedules.clone() {
@@ -131,9 +126,9 @@ fn write_model_concurrent_leased_thousand_schedules() {
 }
 
 #[test]
-#[ignore = "exhaustive leased crash cuts in Native, GroupFlush and FUA"]
+#[ignore = "exhaustive leased crash cuts in both native write windows"]
 fn write_model_concurrent_every_leased_boundary() {
-    for profile in [0, 4, 6] {
+    for profile in [0, 1] {
         let case = case(0xc011 + profile as u64, 2, profile == 0, profile);
         for boundary in leased::boundaries(&case) {
             run_case(&Case {
@@ -421,7 +416,7 @@ fn write_model_cold_live_read_returns_acknowledged_unadopted_value() {
         |config| {
             config.storage.batch_limits.max_operations = 57;
             config.timeout = Duration::from_secs(5);
-            leased::configure(config, leased::profile(4));
+            leased::configure(config, leased::profile(0));
             // Publication can cache an acknowledged frame before owner adoption.
             // This test must read that frame through the live lane instead.
             config.read_cache_bytes = 0;
@@ -544,7 +539,7 @@ fn write_model_first_read_on_a_fresh_lane_does_not_wait_for_the_adoption_close()
         |config| {
             config.storage.batch_limits.max_operations = 57;
             config.timeout = Duration::from_secs(5);
-            leased::configure(config, leased::profile(4));
+            leased::configure(config, leased::profile(0));
             // Publication can cache an acknowledged frame before owner adoption.
             // This test must read that frame through the live lane instead.
             config.read_cache_bytes = 0;

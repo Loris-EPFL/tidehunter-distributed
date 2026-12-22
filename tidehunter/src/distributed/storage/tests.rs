@@ -346,32 +346,23 @@ fn live_root_end(path: &Path) -> u64 {
         .end
 }
 
-fn live_log_for(
-    path: &Path,
-    config: &PartitionConfig,
-    tier: crate::distributed::durability::DurabilityTier,
-) -> PartitionLog {
+fn live_log_for(path: &Path, config: &PartitionConfig) -> PartitionLog {
     let log = PartitionLog::create_live(path, config.clone(), &shape(), metrics()).unwrap();
-    log.attach_frontier(&crate::distributed::durability::DurabilityConfig::with_tier(tier))
+    log.attach_frontier(&crate::distributed::durability::DurabilityConfig::default())
         .unwrap();
     log
 }
-
-const TIERS: [crate::distributed::durability::DurabilityTier; 2] = [
-    crate::distributed::durability::DurabilityTier::Native,
-    crate::distributed::durability::DurabilityTier::Synchronous,
-];
 
 /// The syncer syncs the WAL but defers the root inside a fragment (WAL-replay
 /// history, the only history). A crash recovers every synced frame by
 /// scanning past the root.
 #[test]
 fn syncer_defers_live_root_and_recovers_by_scan() {
-    for tier in TIERS {
+    {
         let temp = tempdir::TempDir::new("live-root-deferred").unwrap();
         let config = live_multi_frame_config();
         let path = temp.path().join("stream");
-        let log = live_log_for(&path, &config, tier);
+        let log = live_log_for(&path, &config);
         let first = append_live_fixture(&log, &config, 0);
         log.sync_for_frontier().unwrap();
         let second = append_live_fixture(&log, &config, 1);
@@ -425,12 +416,12 @@ fn live_synced_end_includes_the_durable_frontier() {
 /// synced frame whichever root (old or new) survived.
 #[test]
 fn live_root_catch_up_crash_cuts_recover_every_synced_frame() {
-    for tier in TIERS {
+    {
         for phase in 0..=3 {
             let temp = tempdir::TempDir::new("live-root-catch-up").unwrap();
             let config = live_multi_frame_config();
             let path = temp.path().join("stream");
-            let log = live_log_for(&path, &config, tier);
+            let log = live_log_for(&path, &config);
             let first = append_live_fixture(&log, &config, 0);
             let second = append_live_fixture(&log, &config, 1);
             log.sync_for_frontier().unwrap();
@@ -457,19 +448,13 @@ fn live_root_catch_up_crash_cuts_recover_every_synced_frame() {
     }
 }
 
-/// A fragment crossing installs the root even under the bounded policy, and
-/// only that install reports durable progress.
 #[test]
 fn syncer_installs_live_root_on_fragment_crossing() {
     let temp = tempdir::TempDir::new("live-root-crossing").unwrap();
     let mut config = live_multi_frame_config();
     config.fragment_bytes = 8192;
     let path = temp.path().join("stream");
-    let log = live_log_for(
-        &path,
-        &config,
-        crate::distributed::durability::DurabilityTier::Synchronous,
-    );
+    let log = live_log_for(&path, &config);
     append_live_fixture(&log, &config, 0);
     log.sync_for_frontier().unwrap();
     assert_eq!(log.stats().live_frontier_installs, 0);
@@ -494,8 +479,8 @@ fn syncer_installs_live_root_on_fragment_crossing() {
 /// recoverable.
 #[test]
 fn recovered_live_log_serves_recovery_barriers_after_abrupt_crash() {
-    use crate::distributed::durability::{DurabilityConfig, DurabilityTier};
-    for tier in [DurabilityTier::Native, DurabilityTier::Synchronous] {
+    use crate::distributed::durability::DurabilityConfig;
+    {
         {
             let temp = tempdir::TempDir::new("live-abrupt-recovery").unwrap();
             let mut config = live_config();
@@ -504,8 +489,7 @@ fn recovered_live_log_serves_recovery_barriers_after_abrupt_crash() {
             let path = temp.path().join("stream");
             let log =
                 PartitionLog::create_live(&path, config.clone(), &shape(), metrics()).unwrap();
-            log.attach_frontier(&DurabilityConfig::with_tier(tier))
-                .unwrap();
+            log.attach_frontier(&DurabilityConfig::default()).unwrap();
             let appended = append_live_fixture(&log, &config, 0);
             log.sync_for_frontier().unwrap();
             // Abrupt: no flush, fence or shutdown barrier runs before the drop.
@@ -555,11 +539,11 @@ fn recovered_live_log_serves_recovery_barriers_after_abrupt_crash() {
 /// frame beyond it (a torn tail), keeping every valid frame before it.
 #[test]
 fn lagging_live_root_recovery_stops_at_first_invalid_frame() {
-    for tier in TIERS {
+    {
         let temp = tempdir::TempDir::new("live-root-lagging").unwrap();
         let config = live_multi_frame_config();
         let path = temp.path().join("stream");
-        let log = live_log_for(&path, &config, tier);
+        let log = live_log_for(&path, &config);
         let first = append_live_fixture(&log, &config, 0);
         let second = append_live_fixture(&log, &config, 1);
         let third = append_live_fixture(&log, &config, 2);
@@ -610,12 +594,12 @@ fn tear_live_frame(path: &Path, config: &PartitionConfig, receipt: AppendedBatch
 /// are never dropped silently. Each run stops abruptly, without a barrier.
 #[test]
 fn durable_progress_covers_only_the_rooted_prefix_and_recovery_enforces_it() {
-    for tier in TIERS {
+    {
         for nudge in [false, true] {
             let temp = tempdir::TempDir::new("live-root-progress").unwrap();
             let config = live_multi_frame_config();
             let path = temp.path().join("stream");
-            let log = live_log_for(&path, &config, tier);
+            let log = live_log_for(&path, &config);
             let first = append_live_fixture(&log, &config, 0);
             let second = append_live_fixture(&log, &config, 1);
             let third = append_live_fixture(&log, &config, 2);
@@ -677,11 +661,11 @@ fn durable_progress_covers_only_the_rooted_prefix_and_recovery_enforces_it() {
 /// A stream that is not live leaves the nudge to its syncer.
 #[test]
 fn progress_nudge_roots_the_appended_prefix_once() {
-    for tier in TIERS {
+    {
         let temp = tempdir::TempDir::new("live-progress-nudge").unwrap();
         let config = live_multi_frame_config();
         let path = temp.path().join("stream");
-        let log = live_log_for(&path, &config, tier);
+        let log = live_log_for(&path, &config);
         append_live_fixture(&log, &config, 0);
         log.sync_for_frontier().unwrap();
         assert!(log.persist_live_progress().unwrap());
@@ -750,11 +734,7 @@ fn queued_barrier_demand_during_a_stop_does_not_spin_the_syncer() {
         PartitionLog::create(&temp.path().join("stream"), config, &shape(), metrics()).unwrap(),
     );
     let frontier = log
-        .attach_frontier(
-            &crate::distributed::durability::DurabilityConfig::with_tier(
-                crate::distributed::durability::DurabilityTier::Native,
-            ),
-        )
+        .attach_frontier(&crate::distributed::durability::DurabilityConfig::default())
         .unwrap();
     let worker = Arc::clone(&log);
     let syncer = Syncer::spawn("stop-spin-syncer", Arc::clone(&frontier), move |_| {
@@ -772,10 +752,10 @@ fn queued_barrier_demand_during_a_stop_does_not_spin_the_syncer() {
         .expect("the syncer reached its hold");
     frontier.stop();
     release.send(()).unwrap();
-    // The syncer must end: `wait_synced` on an unreachable target returns
+    // The syncer must end: a flush wait on an unreachable target returns
     // Stopped exactly when the syncer exited. A spinning syncer keeps the wait
     // parked until the deadline, so the assertion fails instead of hanging.
-    let outcome = frontier.wait_synced(
+    let outcome = frontier.wait_flush(
         frontier.appended() + 1,
         Some(Instant::now() + Duration::from_secs(5)),
     );
@@ -796,49 +776,40 @@ fn queued_barrier_demand_during_a_stop_does_not_spin_the_syncer() {
 }
 
 /// Adoption requests no per-frame sync. An owner read of the newest batch
-/// returns it in both tiers: Synchronous persists the WAL on demand first
-/// (one fdatasync, no root install); Native serves the page-cache copy without
-/// a sync. Either way a crash after the read recovers the batch.
+/// serves the page-cache copy without a WAL sync or root install. A crash after
+/// the read recovers the batch.
 #[test]
-fn owner_read_of_newest_batch_persists_on_demand_only_in_synchronous_tier() {
-    for tier in TIERS {
-        let temp = tempdir::TempDir::new("live-read-on-demand").unwrap();
-        let config = live_multi_frame_config();
-        let path = temp.path().join("stream");
-        let log = live_log_for(&path, &config, tier);
-        let newest = append_live_fixture(&log, &config, 0);
-        let reference = log.record_reference(newest, 0).unwrap();
-        let before = log.stats();
-        // The owner serving boundary (`validate_durable_record_reference`, used
-        // by the owner read handler, read workers and record grants) obtains its
-        // own covering barrier before any byte leaves the owner.
-        log.validate_durable_record_reference(&reference).unwrap();
-        assert_eq!(
-            log.read_record(&reference).unwrap(),
-            batch(&config, 0).mutations()[0],
-            "{tier}"
-        );
-        let after = log.stats();
-        let synchronous = tier == crate::distributed::durability::DurabilityTier::Synchronous;
-        assert_eq!(
-            after.wal_file_syncs - before.wal_file_syncs,
-            u64::from(synchronous),
-            "{tier}"
-        );
-        assert_eq!(after.live_frontier_installs, before.live_frontier_installs);
-        assert_eq!(
-            after.read_persist_requests - before.read_persist_requests,
-            u64::from(synchronous),
-            "{tier}"
-        );
-        if synchronous {
-            log.validate_durable_receipt(DurableBatch(newest)).unwrap();
-        }
-        drop(log);
-        let recovered =
-            PartitionLog::recover_live_sealed(&path, &config, metrics(), || Ok(())).unwrap();
-        assert_eq!(recovered.lookup(newest.id()).unwrap(), Some(newest));
-    }
+fn owner_read_of_newest_batch_does_not_persist_on_demand() {
+    let temp = tempdir::TempDir::new("live-read-on-demand").unwrap();
+    let config = live_multi_frame_config();
+    let path = temp.path().join("stream");
+    let log = live_log_for(&path, &config);
+    let newest = append_live_fixture(&log, &config, 0);
+    let reference = log.record_reference(newest, 0).unwrap();
+    let before = log.stats();
+    // The owner serving boundary (`validate_durable_record_reference`, used by
+    // the owner read handler, read workers and record grants) obtains its own
+    // covering barrier before any byte leaves the owner.
+    log.validate_durable_record_reference(&reference).unwrap();
+    assert_eq!(
+        log.read_record(&reference).unwrap(),
+        batch(&config, 0).mutations()[0],
+        "the newest batch stays readable from its page-cache copy"
+    );
+    let after = log.stats();
+    assert_eq!(
+        after.wal_file_syncs, before.wal_file_syncs,
+        "a native read issues no WAL sync"
+    );
+    assert_eq!(after.live_frontier_installs, before.live_frontier_installs);
+    assert_eq!(
+        after.read_persist_requests, before.read_persist_requests,
+        "a native read requests no persistence barrier"
+    );
+    drop(log);
+    let recovered =
+        PartitionLog::recover_live_sealed(&path, &config, metrics(), || Ok(())).unwrap();
+    assert_eq!(recovered.lookup(newest.id()).unwrap(), Some(newest));
 }
 
 #[test]
@@ -2426,7 +2397,6 @@ fn single_host_create_runs_no_live_materialization() {
         None,
         "a static stream has no live file to prepare"
     );
-    log.prepare_live_fragments();
     assert_eq!(
         log.live_file_preparation_stats().live_file_prewrite_bytes,
         0,

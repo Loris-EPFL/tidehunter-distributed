@@ -121,9 +121,9 @@ class NegativeSpecs(unittest.TestCase):
 
 
 class ReadAllowanceBudget(unittest.TestCase):
-    """The prepared layout budgets the engine's whole read-lane charge."""
+    """The prepared layout budgets the engine's direct-read memory charge."""
 
-    def test_the_two_owner_layout_covers_its_lane_charge(self):
+    def test_the_two_owner_layout_covers_its_read_charge(self):
         deployment, _specs = kernel.campaign_modules()
         name = kernel.LAYOUT_NAMESPACES[0]
         with tempfile.TemporaryDirectory() as tmp:
@@ -137,20 +137,33 @@ class ReadAllowanceBudget(unittest.TestCase):
                     owners=kernel.LAYOUT_OWNERS, port=kernel.LAYOUT_PORT,
                     transport="tcp", coordinator_cache=0, live_transport="tcp")
         document = config["databases"][name]
-        live = document["live_nvme"]
-        rings = 2 if live["queue_geometry"]["poll_queues"] else 1
-        charge = (document["read_lanes"] * len(document["endpoints"])
-                  * read_allowance.LIVE_READ_CACHE_CAPACITY * rings
-                  * live["max_inflight_bytes"]
-                  + document["read_cache_bytes"] + document["max_pending_read_bytes"])
+        self.assertNotIn("read_lanes", document)
+        self.assertNotIn("inline_reads", document["live_nvme"])
+        owner_metadata = (
+            read_allowance.READ_GRANTS_PER_OWNER * read_allowance.READ_GRANT_METADATA_BYTES
+            + read_allowance.OWNER_LIVE_PIN_CAPACITY * read_allowance.READ_PIN_METADATA_BYTES
+        )
+        charge = (
+            document["max_pending_reads"] * read_allowance.DIRECT_READ_RING_BYTES
+            + len(document["endpoints"]) * owner_metadata
+            + document["read_cache_bytes"]
+            + document["max_pending_read_bytes"]
+        )
         self.assertGreaterEqual(document["read_memory_allowance_bytes"], charge)
 
-    def test_the_helper_budgets_the_prepared_ring_size(self):
+    def test_the_helper_budgets_the_direct_ring_pool(self):
         allowance = read_allowance.coordinator_read_allowance_bytes(
-            owners=2, read_lanes=2, coordinator_cpus=4, requests=32,
-            poll_queues=0, cache_bytes=0, ring_bytes=16793600)
-        self.assertEqual(allowance, 2 * 2 * read_allowance.LIVE_READ_CACHE_CAPACITY
-                         * 16793600 + read_allowance.READ_PENDING_BYTES)
+            owners=2, cache_bytes=0, max_pending_reads=32,
+            read_grants_per_owner=8, pending_read_bytes=1024)
+        expected = (
+            32 * read_allowance.DIRECT_READ_RING_BYTES
+            + 2 * (8 * read_allowance.READ_GRANT_METADATA_BYTES
+                   + read_allowance.OWNER_LIVE_PIN_CAPACITY
+                   * read_allowance.READ_PIN_METADATA_BYTES)
+            + 1024
+        )
+        self.assertEqual(allowance, max(read_allowance.MIN_COORDINATOR_READ_ALLOWANCE_BYTES,
+                                        expected))
 
 
 class RestartReopen(unittest.TestCase):

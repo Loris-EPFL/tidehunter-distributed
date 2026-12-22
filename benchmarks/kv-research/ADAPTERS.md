@@ -411,12 +411,11 @@ tail recovery. Its final receipts require actual namespace-drain and
 target-specific shutdown evidence. TCP qualification does not establish
 physical RDMA performance or power-loss durability.
 
-Qualification input requires `durability_tier` (`native` or `synchronous`).
-The guest gate runs each selected target in both tiers, with separate receipts
-and fresh owner launches. Admission checks the proof against the independently
-collected owner process identity and effective durability receipt; a requested
-tier alone is not evidence. `local_file` records its tier but does not qualify
-an owner process or physical transport.
+Qualification input has no `durability_tier` key; the only contract is native.
+The guest gate runs each selected target with a fresh owner launch. Admission
+checks the proof against the independently collected owner process identity
+and effective durability receipt; a requested tier alone is not evidence.
+`local_file` does not qualify an owner process or physical transport.
 
 Live Prometheus collection is registered for live mode even without a sealed
 reader. `tidehunter_nvmeof_live_*` and the typed quiescent boundary artifact
@@ -480,24 +479,16 @@ selector accepts `fabric.slots` (omitted means the engine default). The effectiv
 configuration receipt carries `transport_config` (the full
 serialized selector) and `transport_security`, so every transport knob of a run is recorded.
 
-**Durability tier and comparison rule.** Distributed Tidehunter has two acknowledgement tiers,
-selected by `backend.options.durability_tier` (default `native`; any other value is rejected
-at config validation):
-
-| Tier | Acknowledgement | Matched cohort (same run set only) |
-|---|---|---|
-| `native` | WAL page-cache write and publication; fsync in the background; explicit flush for stronger durability | native `durability=page_cache` only |
-| `synchronous` | covering WAL barrier completed | native `durability=value_wal_barrier` or `durability=value_wal_group_barrier`, and Valkey `appendfsync always` |
-
-Never mix tiers in one comparison: a `native` Tidehunter result is not compared with Valkey
-`appendfsync always`, and a `synchronous` result is not compared with native `page_cache`.
-The runner records the requested tier and its cohort in `summary.json` (`durability`) and
-`manifest.json` (`durability` and `run.durability`, plus `backend_info.configuration`). The run fails
-at startup unless the adapter's receipt (`configuration.durability_tier`) confirms the requested
-tier, so a tier the engine did not apply cannot be reported. The tier is constant per run and is
-therefore a file-level field, not a `samples.csv` column. Native and Valkey runs report their
-fixed contract (`page_cache`, `value_wal_barrier`, `value_wal_group_barrier`, `appendfsync_always`) through the same
-`durability` object.
+**Durability contract and comparison rule.** Distributed Tidehunter has one acknowledgement
+contract: native Tidehunter. `backend.options.durability_tier` defaults to `native`; any other
+value is rejected at config validation with the removal message. The acknowledgement is a WAL
+page-cache write and publication, with background fsync and explicit flush for stronger
+durability; its matched cohort is native `durability=page_cache` only. Never mix it with Valkey
+`appendfsync always`, which is a different contract. The runner records the requested tier and
+its cohort in `summary.json` (`durability`) and `manifest.json` (`durability` and `run.durability`,
+plus `backend_info.configuration`). Native and other backends report their fixed contract
+(`page_cache`, `value_wal_barrier`, `value_wal_group_barrier`, `appendfsync_always`) through the
+same `durability` object.
 
 **Contract modes (visibility and recovery).** Two coordinator settings select the contract of a
 distributed Tidehunter run; both default to the native single-host contract and are recorded even

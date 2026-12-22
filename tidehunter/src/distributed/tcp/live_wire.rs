@@ -158,8 +158,6 @@ pub struct ArchiveShardDeleted {
 pub struct LiveLeased {
     pub extent: LiveWriteExtent,
     pub binding: LiveTargetBinding,
-    /// Authoritative, immutable policy of the stream whose frontier is started.
-    pub tier: crate::distributed::durability::DurabilityTier,
     pub profile: LeaseProfile,
 }
 

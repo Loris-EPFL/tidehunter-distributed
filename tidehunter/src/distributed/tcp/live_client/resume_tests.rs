@@ -7,7 +7,6 @@
 use super::super::leased_tests::{Fixture, owner_read};
 use super::super::{Client, TcpError};
 use super::LeasedSubmit;
-use crate::distributed::durability::DurabilityTier;
 use crate::distributed::write_timeline::WriteTimeline;
 use std::os::unix::fs::FileExt;
 use std::sync::Arc;
@@ -136,6 +135,24 @@ fn counters(fixture: &Fixture) -> crate::distributed::nvmeof::live_metrics::Live
     fixture.metrics.snapshot().counts
 }
 
+/// Frames release on their own completion, so pair each released receipt with
+/// its batch by version: the sequences are `0..released.len()`, each once.
+fn assert_released_read_back(
+    fixture: &Fixture,
+    released: &[(u64, Vec<crate::distributed::tcp::DurableBatch>)],
+) {
+    let mut receipts: Vec<_> = released.iter().map(|(_, receipts)| receipts[0]).collect();
+    receipts.sort_unstable_by_key(|receipt| receipt.appended().version().sequence);
+    for (sequence, receipt) in (0u64..).zip(&receipts) {
+        assert_eq!(
+            receipt.appended().version().sequence,
+            sequence,
+            "each frame releases once"
+        );
+        assert_reads_back(fixture, &fixture.batch(sequence), receipt);
+    }
+}
+
 fn assert_reads_back(
     fixture: &Fixture,
     batch: &crate::distributed::tcp::CompleteBatch,
@@ -157,7 +174,7 @@ fn assert_reads_back(
 /// back.
 #[test]
 fn session_reset_mid_flight_resumes_without_a_rewrite() {
-    let fixture = Fixture::new(DurabilityTier::Native, 64 * 1024);
+    let fixture = Fixture::new(64 * 1024);
     let mut client = resumed_writer(&fixture);
     let mut released = Vec::new();
     for sequence in 0..4 {
@@ -184,9 +201,7 @@ fn session_reset_mid_flight_resumes_without_a_rewrite() {
         "a session break rewrites nothing"
     );
     assert_eq!(counts.resume_refused, 0, "the resume was not refused");
-    for (sequence, (_, receipts)) in released.iter().enumerate() {
-        assert_reads_back(&fixture, &fixture.batch(sequence as u64), &receipts[0]);
-    }
+    assert_released_read_back(&fixture, &released);
 }
 
 /// A lost data queue rewrites exactly the frames the owner could not adopt, at
@@ -198,7 +213,7 @@ fn session_reset_mid_flight_resumes_without_a_rewrite() {
 /// the resume must heal the rest.
 #[test]
 fn data_break_rewrites_only_the_unadopted_suffix() {
-    let fixture = Fixture::new(DurabilityTier::Native, 64 * 1024);
+    let fixture = Fixture::new(64 * 1024);
     let mut client = resumed_writer(&fixture);
     let mut released = Vec::new();
     // Four frames are submitted, released and adopted by the owner.
@@ -325,9 +340,7 @@ fn data_break_rewrites_only_the_unadopted_suffix() {
         clean,
         "the rewrite is byte-identical at identical offsets"
     );
-    for (sequence, (_, receipts)) in released.iter().enumerate() {
-        assert_reads_back(&fixture, &fixture.batch(sequence as u64), &receipts[0]);
-    }
+    assert_released_read_back(&fixture, &released);
 }
 
 /// A Session resume on a kept queue must not settle the zero-length skip
@@ -335,7 +348,7 @@ fn data_break_rewrites_only_the_unadopted_suffix() {
 /// flight whose CQE died with the detached queue.
 #[test]
 fn kept_queue_resume_leaves_the_skip_marker_owed_its_cqe() {
-    let fixture = Fixture::new(DurabilityTier::Native, 64 * 1024);
+    let fixture = Fixture::new(64 * 1024);
     let mut client = resumed_writer(&fixture);
     client.leased_test_hold_completions(&[]);
     client.leased_test_timeout_write();
@@ -372,7 +385,7 @@ fn kept_queue_resume_leaves_the_skip_marker_owed_its_cqe() {
 /// still waits for its own durability gate.
 #[test]
 fn data_break_settles_owner_adopted_flights_without_their_cqes() {
-    let fixture = Fixture::new(DurabilityTier::Native, 64 * 1024);
+    let fixture = Fixture::new(64 * 1024);
     let mut client = resumed_writer(&fixture);
     let mut released = Vec::new();
     for sequence in 0..4 {
@@ -476,9 +489,7 @@ fn data_break_settles_owner_adopted_flights_without_their_cqes() {
         clean,
         "settling an adopted window changes no byte"
     );
-    for (sequence, (_, receipts)) in released.iter().enumerate() {
-        assert_reads_back(&fixture, &fixture.batch(sequence as u64), &receipts[0]);
-    }
+    assert_released_read_back(&fixture, &released);
 }
 
 /// The episode budget bounds every step, not only the reconnect: a spent
@@ -487,7 +498,7 @@ fn data_break_settles_owner_adopted_flights_without_their_cqes() {
 #[test]
 fn resume_budget_bounds_every_step_and_is_restored() {
     use std::time::Duration;
-    let fixture = Fixture::new(DurabilityTier::Native, 64 * 1024);
+    let fixture = Fixture::new(64 * 1024);
     let mut client = resumed_writer(&fixture);
     let session_timeout = client.timeout;
     let connect_timeout = client
@@ -562,7 +573,7 @@ fn resume_budget_bounds_every_step_and_is_restored() {
 /// directly, so no wall-clock wait and no owner state are involved.
 #[test]
 fn spent_budget_skips_the_retry_and_keeps_the_first_cause() {
-    let fixture = Fixture::new(DurabilityTier::Native, 64 * 1024);
+    let fixture = Fixture::new(64 * 1024);
     let mut client = resumed_writer(&fixture);
     let spent = Instant::now() - std::time::Duration::from_millis(1);
     let error = client
@@ -594,7 +605,7 @@ fn spent_budget_skips_the_retry_and_keeps_the_first_cause() {
 /// attempt; the retry rewrites the retained frame and heals the extent.
 #[test]
 fn a_fast_first_attempt_with_budget_left_retries_once() {
-    let fixture = Fixture::new(DurabilityTier::Native, 64 * 1024);
+    let fixture = Fixture::new(64 * 1024);
     let mut client = resumed_writer(&fixture);
     let mut released = Vec::new();
     submit(&mut client, &fixture, 0);
@@ -651,9 +662,7 @@ fn a_fast_first_attempt_with_budget_left_retries_once() {
         clean,
         "the retry writes the retained bytes byte-identically"
     );
-    for (sequence, (_, receipts)) in released.iter().enumerate() {
-        assert_reads_back(&fixture, &fixture.batch(sequence as u64), &receipts[0]);
-    }
+    assert_released_read_back(&fixture, &released);
 }
 
 /// When both attempts run and fail differently, the record names each cause
@@ -663,7 +672,7 @@ fn a_fast_first_attempt_with_budget_left_retries_once() {
 #[test]
 fn a_second_attempt_error_is_joined_to_the_first() {
     use crate::distributed::remote_db::coordinator_lease::LeaseValidity;
-    let fixture = Fixture::new(DurabilityTier::Native, 64 * 1024);
+    let fixture = Fixture::new(64 * 1024);
     let mut client = resumed_writer(&fixture);
     let mut released = Vec::new();
     submit(&mut client, &fixture, 0);
@@ -733,7 +742,7 @@ fn a_second_attempt_error_is_joined_to_the_first() {
 #[test]
 fn a_failed_resume_after_a_transient_break_names_the_original_break() {
     use crate::distributed::remote_db::coordinator_lease::LeaseValidity;
-    let fixture = Fixture::new(DurabilityTier::Native, 64 * 1024);
+    let fixture = Fixture::new(64 * 1024);
     let mut client = resumed_writer(&fixture);
     let mut released = Vec::new();
     submit(&mut client, &fixture, 0);
@@ -784,7 +793,7 @@ fn a_failed_resume_after_a_transient_break_names_the_original_break() {
 /// so the resume refuses and the database fail-stops.
 #[test]
 fn new_incarnation_is_refused() {
-    let fixture = Fixture::new(DurabilityTier::Native, 64 * 1024);
+    let fixture = Fixture::new(64 * 1024);
     let mut client = resumed_writer(&fixture);
     let mut released = Vec::new();
     submit(&mut client, &fixture, 0);
@@ -832,7 +841,7 @@ fn new_incarnation_is_refused() {
 /// refuses with the Phase 2 lapse message and rewrites nothing.
 #[test]
 fn lapsed_lease_is_refused() {
-    let fixture = Fixture::new(DurabilityTier::Native, 64 * 1024);
+    let fixture = Fixture::new(64 * 1024);
     let mut client = resumed_writer(&fixture);
     client.set_lease_validity(Arc::new(
         crate::distributed::remote_db::coordinator_lease::LeaseValidity::expired_for_test(),
@@ -864,7 +873,7 @@ fn lapsed_lease_is_refused() {
 /// adoption releases the budget again.
 #[test]
 fn retention_backpressure_defers_instead_of_growing() {
-    let fixture = Fixture::new(DurabilityTier::Native, 64 * 1024);
+    let fixture = Fixture::new(64 * 1024);
     let mut client = resumed_writer(&fixture);
     let mut released = Vec::new();
     submit(&mut client, &fixture, 0);
@@ -918,7 +927,7 @@ fn retention_backpressure_defers_instead_of_growing() {
 /// resume episode is spent on a lease that is already withdrawn.
 #[test]
 fn lapsed_lease_refuses_before_a_resume_episode() {
-    let fixture = Fixture::new(DurabilityTier::Native, 64 * 1024);
+    let fixture = Fixture::new(64 * 1024);
     let mut client = resumed_writer(&fixture);
     client.set_lease_validity(Arc::new(
         crate::distributed::remote_db::coordinator_lease::LeaseValidity::expired_for_test(),
@@ -949,7 +958,7 @@ fn lapsed_lease_refuses_before_a_resume_episode() {
 /// when a later frame of the same extent is still retained.
 #[test]
 fn retention_is_pruned_by_the_owner_frontier() {
-    let fixture = Fixture::new(DurabilityTier::Native, 64 * 1024);
+    let fixture = Fixture::new(64 * 1024);
     let mut client = resumed_writer(&fixture);
     let mut released = Vec::new();
     for sequence in 0..2 {
@@ -979,59 +988,6 @@ fn retention_is_pruned_by_the_owner_frontier() {
     );
 }
 
-/// A writer whose frames are not per-frame FUA, so the group flush is the
-/// acknowledgement point for every frame after the first.
-///
-/// The `native` tier is always durable at completion (its checkpoint is the
-/// owner's page cache), so only the `synchronous` tier can leave a frame
-/// waiting for the covering flush.
-fn flush_writer(fixture: &Fixture) -> Client {
-    let mut client = resumed_writer(fixture);
-    client.leased_test_group_flush();
-    client
-        .live_config
-        .as_mut()
-        .expect("a configured writer")
-        .leased_flush_min_frame_bytes = 0;
-    client
-}
-
-/// An fsync data error is the filesystem's verdict, not a lost link: the flush
-/// CQE carries `EIO`, the resume never runs, and the writer fail-stops.
-#[test]
-fn failed_flush_eio_is_not_resumed() {
-    let fixture = Fixture::new(DurabilityTier::Synchronous, 64 * 1024);
-    let mut client = flush_writer(&fixture);
-    let mut released = Vec::new();
-    submit(&mut client, &fixture, 0);
-    submit(&mut client, &fixture, 1);
-    client.leased_test_fail_flush(-libc::EIO);
-    let error = client
-        .drain_leased_flights(&mut released, None)
-        .expect_err("a failed fsync is sticky");
-    assert_eq!(
-        error.kind(),
-        std::io::ErrorKind::Other,
-        "a media error is not a transient break: {error}"
-    );
-    assert!(
-        error.to_string().contains("errno 5"),
-        "the refusal names the flush errno: {error}"
-    );
-    assert!(
-        client.live_write_failed,
-        "the writer fail-stops after a failed flush"
-    );
-    let counts = counters(&fixture);
-    assert_eq!(
-        counts.resume_attempts, 0,
-        "a flush data error is never retried"
-    );
-    assert_eq!(counts.resume_rewrites, 0, "nothing was rewritten");
-}
-
-/// A pool of its own, so a resume test can observe the controller it evicts and
-/// the fresh one the layout caches again.
 fn controller_pool() -> (
     tempdir::TempDir,
     Arc<crate::distributed::nvmeof::live_pool::LiveControllerPool>,
@@ -1052,7 +1008,7 @@ fn controller_pool() -> (
 /// stays byte-identical and the caller never sees an error.
 #[test]
 fn eio_from_a_deleting_controller_resumes_with_identical_bytes() {
-    let fixture = Fixture::new(DurabilityTier::Native, 64 * 1024);
+    let fixture = Fixture::new(64 * 1024);
     let mut client = resumed_writer(&fixture);
     let mut released = Vec::new();
     submit(&mut client, &fixture, 0);
@@ -1113,16 +1069,14 @@ fn eio_from_a_deleting_controller_resumes_with_identical_bytes() {
         "the written prefix is byte-identical after the rewrite"
     );
     assert_eq!(released.len(), 3, "every frame was released once");
-    for (sequence, (_, receipts)) in released.iter().enumerate() {
-        assert_reads_back(&fixture, &fixture.batch(sequence as u64), &receipts[0]);
-    }
+    assert_released_read_back(&fixture, &released);
 }
 
 /// The same `EIO`, but the pinned controller is still live: it is the device's
 /// media verdict, so the writer fail-stops and nothing is retried.
 #[test]
 fn eio_with_a_live_controller_fail_stops() {
-    let fixture = Fixture::new(DurabilityTier::Native, 64 * 1024);
+    let fixture = Fixture::new(64 * 1024);
     let mut client = resumed_writer(&fixture);
     let mut released = Vec::new();
     submit(&mut client, &fixture, 0);
@@ -1155,7 +1109,7 @@ fn eio_with_a_live_controller_fail_stops() {
 /// exactly `EIO`/`EBADF`/`ENOSPC`.
 #[test]
 fn eremoteio_fail_stops_even_when_the_controller_is_gone() {
-    let fixture = Fixture::new(DurabilityTier::Native, 64 * 1024);
+    let fixture = Fixture::new(64 * 1024);
     let mut client = resumed_writer(&fixture);
     let mut released = Vec::new();
     submit(&mut client, &fixture, 0);
@@ -1189,7 +1143,7 @@ fn eremoteio_fail_stops_even_when_the_controller_is_gone() {
 /// is a data break, so W1 resumes and the caller never sees the error.
 #[test]
 fn enospc_from_a_deleting_controller_resumes() {
-    let fixture = Fixture::new(DurabilityTier::Native, 64 * 1024);
+    let fixture = Fixture::new(64 * 1024);
     let mut client = resumed_writer(&fixture);
     let mut released = Vec::new();
     submit(&mut client, &fixture, 0);
@@ -1215,16 +1169,14 @@ fn enospc_from_a_deleting_controller_resumes() {
     );
     assert_eq!(counts.resume_refused, 0, "the resume was not refused");
     assert_eq!(released.len(), 2, "both frames were released once");
-    for (sequence, (_, receipts)) in released.iter().enumerate() {
-        assert_reads_back(&fixture, &fixture.batch(sequence as u64), &receipts[0]);
-    }
+    assert_released_read_back(&fixture, &released);
 }
 
 /// The same `-ENOSPC` with a live controller is the filesystem's verdict: the
 /// writer fail-stops and nothing is retried.
 #[test]
 fn enospc_with_a_live_controller_fail_stops() {
-    let fixture = Fixture::new(DurabilityTier::Native, 64 * 1024);
+    let fixture = Fixture::new(64 * 1024);
     let mut client = resumed_writer(&fixture);
     let mut released = Vec::new();
     submit(&mut client, &fixture, 0);
@@ -1257,7 +1209,7 @@ fn enospc_with_a_live_controller_fail_stops() {
 /// the kernel already stopped.
 #[test]
 fn data_break_evicts_the_cached_controller_before_the_reopen() {
-    let fixture = Fixture::new(DurabilityTier::Native, 64 * 1024);
+    let fixture = Fixture::new(64 * 1024);
     let mut client = resumed_writer(&fixture);
     let (_pool_directory, pool) = controller_pool();
     client.set_live_pool(pool.clone());
@@ -1319,7 +1271,7 @@ fn data_break_evicts_the_cached_controller_before_the_reopen() {
 #[test]
 fn eio_resume_fails_stop_when_the_lease_lapses_mid_episode() {
     use crate::distributed::remote_db::coordinator_lease::LeaseValidity;
-    let fixture = Fixture::new(DurabilityTier::Native, 64 * 1024);
+    let fixture = Fixture::new(64 * 1024);
     let mut client = resumed_writer(&fixture);
     let (_pool_directory, pool) = controller_pool();
     client.set_live_pool(pool.clone());
@@ -1388,66 +1340,12 @@ fn eio_resume_fails_stop_when_the_lease_lapses_mid_episode() {
     );
 }
 
-/// A session break while a group flush is in flight keeps the queue, so
-/// `flushed_through_seq` is not reset and the flush CQE is still harvested.
-#[test]
-fn pending_flush_survives_a_session_break() {
-    let fixture = Fixture::new(DurabilityTier::Synchronous, 64 * 1024);
-    let mut client = flush_writer(&fixture);
-    let mut released = Vec::new();
-    submit(&mut client, &fixture, 0);
-    submit(&mut client, &fixture, 1);
-    let retire_by = Instant::now() + std::time::Duration::from_secs(30);
-    while client.leased_test_flush_state().1.is_none() {
-        assert!(
-            Instant::now() < retire_by,
-            "the group flush was never submitted"
-        );
-        client.wait_leased_flights().expect("the queue progresses");
-        client
-            .progress_leased_flights(&mut released, None)
-            .expect("the completions are harvested");
-    }
-    let (flushed, flush_id) = client.leased_test_flush_state();
-    assert_eq!(
-        flushed, 0,
-        "no frame is proven flushed before the flush CQE"
-    );
-    client.fail_connection_for_test();
-    client
-        .progress_session()
-        .expect("the session break resumes on the same incarnation");
-    let (after, id) = client.leased_test_flush_state();
-    assert_eq!(
-        after, 0,
-        "a kept queue keeps its flush coverage across a session break"
-    );
-    assert_eq!(id, flush_id, "the same flush is still awaited");
-    let counts = counters(&fixture);
-    assert_eq!(counts.resume_attempts, 1, "one resume episode");
-    assert_eq!(
-        counts.resume_rewrites, 0,
-        "a session break rewrites nothing"
-    );
-    client
-        .drain_leased_flights(&mut released, None)
-        .expect("the pending flush CQE still releases its frame");
-    assert!(
-        client.leased_test_flush_state().0 > 0,
-        "the kept flush completed and covered the frame"
-    );
-    assert_eq!(released.len(), 2, "both frames were released once");
-    for (sequence, (_, receipts)) in released.iter().enumerate() {
-        assert_reads_back(&fixture, &fixture.batch(sequence as u64), &receipts[0]);
-    }
-}
-
 /// A deadline that expires after a probe completed no frame is not probed a
 /// second time: the queue is detached and the retained suffix rewritten
 /// (design 7.3). The new queue proves the detach, because it reaped nothing.
 #[test]
 fn timeout_probe_escalates_to_the_data_path_when_the_queue_stalls() {
-    let fixture = Fixture::new(DurabilityTier::Native, 64 * 1024);
+    let fixture = Fixture::new(64 * 1024);
     let mut client = resumed_writer(&fixture);
     // Both expiries this test reports are deadlines it sets: the flight's own
     // below, and the probe's retimed window here. The window is therefore
@@ -1507,88 +1405,11 @@ fn timeout_probe_escalates_to_the_data_path_when_the_queue_stalls() {
     assert_reads_back(&fixture, &fixture.batch(0), &released[0].1[0]);
 }
 
-/// A rewritten synchronous frame carries the FUA its original submission
-/// recorded, so a resent receipt still implies the barrier (design 8).
-#[test]
-fn fua_frame_stays_fua_on_resend() {
-    let fixture = Fixture::new(DurabilityTier::Synchronous, 64 * 1024);
-    let mut client = resumed_writer(&fixture);
-    // The fixture requests per-frame FUA, so a synchronous frame's
-    // acknowledgement point is its own barrier rather than a group flush.
-    let mut released = Vec::new();
-    for sequence in 0..2 {
-        submit(&mut client, &fixture, sequence);
-    }
-    client
-        .drain_leased_flights(&mut released, None)
-        .expect("the two FUA frames complete");
-    client
-        .settle_leased_extent(&mut released, None)
-        .expect("the owner adopts the FUA prefix");
-    assert_eq!(
-        client.leased_test_write_syncs(),
-        vec![true, true],
-        "both original submissions carried FUA"
-    );
-    let (_, cursor, _, adopted_end) = client.leased_test_extent_ends().expect("an open extent");
-    assert_eq!(adopted_end, cursor, "the FUA prefix is written and adopted");
-    for sequence in 2..4 {
-        submit(&mut client, &fixture, sequence);
-    }
-    client
-        .drain_leased_flights(&mut released, None)
-        .expect("the two later FUA frames complete");
-    assert_eq!(
-        client.leased_test_retained().0,
-        2,
-        "the two unadopted frames are retained for a resend"
-    );
-    let (_, cursor, _, _) = client.leased_test_extent_ends().expect("an open extent");
-    let extent = current_snapshot(&client);
-    // Only what sits above the owner's frontier is owed a resend, so the tear
-    // and the expected counts follow that frontier.
-    let frontier = owner_frontier(&mut client, &extent);
-    let owed_bytes = usize::try_from(cursor - frontier).expect("bounded extent");
-    assert!(
-        owed_bytes.is_multiple_of(4096),
-        "a resend tail is whole aligned frames"
-    );
-    let owed = owed_bytes / 4096;
-    assert!(
-        owed >= 1,
-        "the tear needs a frame above the owner's frontier, saw {frontier}..{cursor}"
-    );
-    // Tearing the first owed frame keeps the owner's frontier below it, so the
-    // resume must resend every owed frame instead of declaring them adopted.
-    let torn = owned_bytes(&client, frontier, cursor);
-    write_bytes(&client, frontier, &vec![0u8; torn.len()]);
-    client.leased_test_fail_submit(libc::ENODEV);
-    submit(&mut client, &fixture, 4);
-    client
-        .drain_leased_flights(&mut released, None)
-        .expect("the resumed submission completes");
-    assert_eq!(
-        client.leased_test_write_syncs(),
-        vec![true; owed + 1],
-        "the resends and the retried frame all carry FUA"
-    );
-    let counts = counters(&fixture);
-    assert_eq!(counts.resume_rewrites, 1, "one rewrite episode");
-    assert_eq!(
-        counts.resume_frames, owed as u64,
-        "every owed frame was resent"
-    );
-    assert_eq!(released.len(), 5, "every frame was released once");
-    for (sequence, (_, receipts)) in released.iter().enumerate() {
-        assert_reads_back(&fixture, &fixture.batch(sequence as u64), &receipts[0]);
-    }
-}
-
 /// An owner that refuses adoption because its own scan hit a torn frame is
 /// terminal for this epoch: the resume refuses once and never retries.
 #[test]
 fn poisoned_owner_is_refused_without_retry() {
-    let fixture = Fixture::new(DurabilityTier::Native, 64 * 1024);
+    let fixture = Fixture::new(64 * 1024);
     let mut client = resumed_writer(&fixture);
     let mut released = Vec::new();
     for sequence in 0..2 {
@@ -1663,7 +1484,7 @@ fn poisoned_owner_is_refused_without_retry() {
 /// refuses and fail-stops.
 #[test]
 fn second_break_exhausts_the_budget() {
-    let fixture = Fixture::new(DurabilityTier::Native, 64 * 1024);
+    let fixture = Fixture::new(64 * 1024);
     let mut client = resumed_writer(&fixture);
     for expected in 1..=2 {
         client.fail_connection_for_test();
@@ -1710,7 +1531,7 @@ fn second_break_exhausts_the_budget() {
 /// the close itself is the only work left, and it adopts the whole prefix.
 #[test]
 fn close_resumes_a_session_break_while_it_holds_the_writer() {
-    let fixture = Fixture::new(DurabilityTier::Native, 64 * 1024);
+    let fixture = Fixture::new(64 * 1024);
     let mut client = resumed_writer(&fixture);
     let mut released = Vec::new();
     submit(&mut client, &fixture, 0);
@@ -1754,7 +1575,7 @@ fn close_resumes_a_session_break_while_it_holds_the_writer() {
 /// steps, after the episode was admitted while the writer was still held.
 #[test]
 fn close_resume_with_a_lapsed_lease_reports_the_lapse() {
-    let fixture = Fixture::new(DurabilityTier::Native, 64 * 1024);
+    let fixture = Fixture::new(64 * 1024);
     let mut client = resumed_writer(&fixture);
     let mut released = Vec::new();
     submit(&mut client, &fixture, 0);
@@ -1794,7 +1615,7 @@ fn close_resume_with_a_lapsed_lease_reports_the_lapse() {
 /// recorded declaration and retires the extent it names.
 #[test]
 fn final_close_with_a_lost_reply_is_reconciled() {
-    let fixture = Fixture::new(DurabilityTier::Native, 64 * 1024);
+    let fixture = Fixture::new(64 * 1024);
     let mut client = resumed_writer(&fixture);
     let mut released = Vec::new();
     submit(&mut client, &fixture, 0);
@@ -1877,7 +1698,7 @@ fn final_close_with_a_lost_reply_is_reconciled() {
 /// a foreign close.
 #[test]
 fn closed_current_this_coordinator_did_not_close_stays_a_mismatch() {
-    let fixture = Fixture::new(DurabilityTier::Native, 64 * 1024);
+    let fixture = Fixture::new(64 * 1024);
     let mut client = resumed_writer(&fixture);
     let mut released = Vec::new();
     submit(&mut client, &fixture, 0);
@@ -1936,7 +1757,7 @@ fn closed_current_this_coordinator_did_not_close_stays_a_mismatch() {
 fn current_close_in_progress_is_reissued_then_reconciled() {
     use crate::distributed::storage::LivePausePoint;
     use crate::distributed::test_bounds::PROGRESS_CAP;
-    let fixture = Fixture::new(DurabilityTier::Native, 64 * 1024);
+    let fixture = Fixture::new(64 * 1024);
     let mut client = resumed_writer(&fixture);
     let mut released = Vec::new();
     submit(&mut client, &fixture, 0);
@@ -2039,7 +1860,7 @@ fn current_close_in_progress_is_reissued_then_reconciled() {
 /// leaving it installed would abandon an open extent.
 #[test]
 fn resumed_shutdown_close_closes_the_harvested_successor() {
-    let fixture = Fixture::new(DurabilityTier::Native, 64 * 1024);
+    let fixture = Fixture::new(64 * 1024);
     let mut client = resumed_writer(&fixture);
     let mut released = Vec::new();
     submit(&mut client, &fixture, 0);
@@ -2076,7 +1897,7 @@ fn resumed_shutdown_close_closes_the_harvested_successor() {
 /// must lease a new extent instead of failing with 'live extent already open'.
 #[test]
 fn resumed_control_close_closes_the_harvested_successor_and_admits() {
-    let fixture = Fixture::new(DurabilityTier::Native, 64 * 1024);
+    let fixture = Fixture::new(64 * 1024);
     let mut client = resumed_writer(&fixture);
     let mut released = Vec::new();
     submit(&mut client, &fixture, 0);
@@ -2114,7 +1935,7 @@ fn resumed_control_close_closes_the_harvested_successor_and_admits() {
 /// recovered and closed instead of abandoned.
 #[test]
 fn closing_resume_reharvests_a_dropped_prelease() {
-    let fixture = Fixture::new(DurabilityTier::Native, 64 * 1024);
+    let fixture = Fixture::new(64 * 1024);
     let mut client = resumed_writer(&fixture);
     let mut released = Vec::new();
     submit(&mut client, &fixture, 0);
@@ -2156,7 +1977,7 @@ fn closing_resume_reharvests_a_dropped_prelease() {
 /// refusal names the closing state, the absent writer and the break that asked.
 #[test]
 fn resume_after_a_finished_close_is_refused() {
-    let fixture = Fixture::new(DurabilityTier::Native, 64 * 1024);
+    let fixture = Fixture::new(64 * 1024);
     let mut client = resumed_writer(&fixture);
     let mut released = Vec::new();
     submit(&mut client, &fixture, 0);
@@ -2199,7 +2020,7 @@ fn resume_after_a_finished_close_is_refused() {
 /// later detach can replace it.
 #[test]
 fn reaper_full_is_refused_without_a_retry() {
-    let fixture = Fixture::new(DurabilityTier::Native, 64 * 1024);
+    let fixture = Fixture::new(64 * 1024);
     let mut client = resumed_writer(&fixture);
     // A rendezvous channel never accepts a send without a waiting receiver, so
     // every `try_send` reports a full reaper.
@@ -2329,41 +2150,26 @@ fn rollover_with_current_frames(
     (closing_snapshot(client), current_snapshot(client))
 }
 
-/// A frame in a preleased successor is acknowledged before the owner promotes
-/// that successor; on the synchronous tier the strict batch boundary answers
-/// `NeedsPersistence` until the closing extent's close runs, while the live
-/// read resolves the pinned successor directly (synchronizing its file). The
-/// deterministic form of `write_survives_one_owner_connection_break`'s
-/// rollover window: the new extent's first frame is already acknowledged and
-/// the owner still has the old extent open.
-#[test]
-fn owner_read_serves_a_preleased_rollover_frame_on_the_synchronous_tier() {
-    let fixture = Fixture::new(DurabilityTier::Synchronous, 16384);
-    let mut client = resumed_writer(&fixture);
-    let mut released = Vec::new();
-    let (closing, current) = rollover_with_current_frames(&fixture, &mut client, &mut released, 0);
-    assert_eq!(closing.cursor, closing.end, "the closing extent is full");
-    assert_eq!(
-        current.start, closing.end,
-        "the acknowledged frame is in the preleased successor"
-    );
-    let (_, receipts) = released.last().expect("the successor's frame receipt");
-    let receipt = receipts
-        .first()
-        .expect("one receipt for the successor frame");
-    assert_reads_back(&fixture, &fixture.batch(8), receipt);
-}
-
 /// A break while one extent is closing resumes the closing extent first, then
 /// the current one: the closing grant is probed and closed before the extent
 /// that replaced it, every resend is byte-identical at its recorded offset, and
 /// both extents reach the frontier their cursor proves.
 #[test]
 fn closing_extent_is_resumed_then_current() {
-    let fixture = Fixture::new(DurabilityTier::Native, 16384);
+    use crate::distributed::storage::LivePausePoint;
+    use crate::distributed::test_bounds::PROGRESS_CAP;
+    let fixture = Fixture::new(16384);
     let mut client = resumed_writer(&fixture);
     let mut released = Vec::new();
+    let log = fixture.node.log_for_test(1);
+    // Closing the first extent requests a sync; the owner syncer's
+    // opportunistic scan of the closing extent must not adopt it between the
+    // frontier probe and the tear below. Park that round before it reads.
+    let (scan_entered, release_scan) = log.pause_live(LivePausePoint::ScanSnapshot);
     let (closing, current) = rollover_with_current_frames(&fixture, &mut client, &mut released, 2);
+    scan_entered
+        .recv_timeout(PROGRESS_CAP)
+        .expect("the owner syncer parks before its opportunistic scan");
     assert_eq!(
         current.start, closing.end,
         "the new extent starts where the closing one ends"
@@ -2423,6 +2229,17 @@ fn closing_extent_is_resumed_then_current() {
         current.segment_bytes,
         &vec![0u8; owed_current_bytes],
     );
+    release_scan
+        .send(())
+        .expect("release the parked owner scan");
+    let deadline = Instant::now() + PROGRESS_CAP;
+    while log.durable_progress().synced_end < closing.start {
+        assert!(
+            Instant::now() < deadline,
+            "the owner syncer round did not finish after the tear"
+        );
+        std::thread::yield_now();
+    }
     client.leased_test_fail_submit(libc::ENODEV);
     submit(&mut client, &fixture, 11);
     client
@@ -2532,9 +2349,7 @@ fn closing_extent_is_resumed_then_current() {
         );
     }
     assert_eq!(released.len(), 12, "every frame was released once");
-    for (sequence, (_, receipts)) in released.iter().enumerate() {
-        assert_reads_back(&fixture, &fixture.batch(sequence as u64), &receipts[0]);
-    }
+    assert_released_read_back(&fixture, &released);
 }
 
 /// The same resume when the owner applied the closing extent's close and its
@@ -2543,7 +2358,7 @@ fn closing_extent_is_resumed_then_current() {
 /// frames.
 #[test]
 fn closing_extent_with_a_lost_close_reply_is_resumed_then_current() {
-    let fixture = Fixture::new(DurabilityTier::Native, 16384);
+    let fixture = Fixture::new(16384);
     let mut client = resumed_writer(&fixture);
     let mut released = Vec::new();
     let (closing, current) = rollover_with_current_frames(&fixture, &mut client, &mut released, 2);
@@ -2679,9 +2494,7 @@ fn closing_extent_with_a_lost_close_reply_is_resumed_then_current() {
         );
     }
     assert_eq!(released.len(), 12, "every frame was released once");
-    for (sequence, (_, receipts)) in released.iter().enumerate() {
-        assert_reads_back(&fixture, &fixture.batch(sequence as u64), &receipts[0]);
-    }
+    assert_released_read_back(&fixture, &released);
 }
 
 /// The owner answers a no-op probe of the extent it preleased for the switch,
@@ -2689,7 +2502,7 @@ fn closing_extent_with_a_lost_close_reply_is_resumed_then_current() {
 /// stays refused: only the open extent's scan may adopt frames.
 #[test]
 fn probe_of_a_preleased_extent_past_its_start_is_refused() {
-    let fixture = Fixture::new(DurabilityTier::Native, 16384);
+    let fixture = Fixture::new(16384);
     let mut client = resumed_writer(&fixture);
     let mut released = Vec::new();
     let (closing, current) = rollover_with_current_frames(&fixture, &mut client, &mut released, 1);
@@ -2726,7 +2539,7 @@ fn probe_of_a_preleased_extent_past_its_start_is_refused() {
 /// drop frames that still owe a resend, so the resume fails the database.
 #[test]
 fn closed_reply_with_a_different_adopted_end_fail_stops() {
-    let fixture = Fixture::new(DurabilityTier::Native, 16384);
+    let fixture = Fixture::new(16384);
     let mut client = resumed_writer(&fixture);
     let mut released = Vec::new();
     let (closing, _current) = rollover_with_current_frames(&fixture, &mut client, &mut released, 2);
@@ -2773,7 +2586,7 @@ fn closed_reply_with_a_different_adopted_end_fail_stops() {
 /// every resend id of several breaks must be new and appear exactly once.
 #[test]
 fn rewrite_ids_do_not_reuse_group_ids() {
-    let fixture = Fixture::new(DurabilityTier::Native, 64 * 1024);
+    let fixture = Fixture::new(64 * 1024);
     let mut client = resumed_writer(&fixture);
     let mut released = Vec::new();
     // Four adopted frames put four ids into the stream.
@@ -2882,7 +2695,7 @@ fn rewrite_ids_do_not_reuse_group_ids() {
 /// no gap, and every acknowledged batch reads back.
 #[test]
 fn lost_adoption_reply_is_idempotent() {
-    let fixture = Fixture::single_partition(DurabilityTier::Native, 64 * 1024);
+    let fixture = Fixture::single_partition(64 * 1024);
     let mut client = resumed_writer(&fixture);
     let mut released = Vec::new();
     for sequence in 0..4 {
@@ -2975,9 +2788,7 @@ fn lost_adoption_reply_is_idempotent() {
         );
     }
     assert_eq!(released.len(), 7, "every frame was released once");
-    for (sequence, (_, receipts)) in released.iter().enumerate() {
-        assert_reads_back(&fixture, &fixture.batch(sequence as u64), &receipts[0]);
-    }
+    assert_released_read_back(&fixture, &released);
 }
 
 /// A break whose declaration lands inside the owner's close of the previous
@@ -2989,7 +2800,7 @@ fn lost_adoption_reply_is_idempotent() {
 fn close_in_progress_at_the_owner_is_awaited_then_resumed() {
     use crate::distributed::storage::LivePausePoint;
     use crate::distributed::test_bounds::PROGRESS_CAP;
-    let fixture = Fixture::new(DurabilityTier::Native, 16384);
+    let fixture = Fixture::new(16384);
     let mut client = resumed_writer(&fixture);
     let mut released = Vec::new();
     let (closing, current) = rollover_with_current_frames(&fixture, &mut client, &mut released, 2);
@@ -3149,9 +2960,7 @@ fn close_in_progress_at_the_owner_is_awaited_then_resumed() {
         );
     }
     assert_eq!(released.len(), 12, "every frame was released once");
-    for (sequence, (_, receipts)) in released.iter().enumerate() {
-        assert_reads_back(&fixture, &fixture.batch(sequence as u64), &receipts[0]);
-    }
+    assert_released_read_back(&fixture, &released);
 }
 
 /// A lapsed lease stops a rewrite between two frames: the first resend is
@@ -3161,7 +2970,7 @@ fn close_in_progress_at_the_owner_is_awaited_then_resumed() {
 #[test]
 fn lapsed_lease_stops_the_rewrite_between_frames() {
     use crate::distributed::remote_db::coordinator_lease::LeaseValidity;
-    let fixture = Fixture::new(DurabilityTier::Native, 64 * 1024);
+    let fixture = Fixture::new(64 * 1024);
     let mut client = resumed_writer(&fixture);
     let mut released = Vec::new();
     for sequence in 0..4 {
@@ -3250,7 +3059,7 @@ fn lapsed_lease_stops_the_rewrite_between_frames() {
 /// no second extent is allocated.
 #[test]
 fn lost_prelease_reply_is_answered_with_the_same_reservation() {
-    let fixture = Fixture::new(DurabilityTier::Native, 16384);
+    let fixture = Fixture::new(16384);
     let mut client = resumed_writer(&fixture);
     let mut released = Vec::new();
     // The lease install preleases the successor. The reply is harvested and
@@ -3295,10 +3104,6 @@ fn lost_prelease_reply_is_answered_with_the_same_reservation() {
         current.lease.binding, lost.binding,
         "the repeated reply names the same binding"
     );
-    assert_eq!(
-        current.lease.tier, lost.tier,
-        "the repeated reply names the same tier"
-    );
     let counts = counters(&fixture);
     assert_eq!(counts.resume_attempts, 1, "one resume attempt");
     assert_eq!(counts.resume_refused, 0, "the repeat is not a refusal");
@@ -3314,9 +3119,7 @@ fn lost_prelease_reply_is_answered_with_the_same_reservation() {
         .settle_leased_extent(&mut released, None)
         .expect("the owner adopts the frame");
     assert_eq!(released.len(), 5, "every frame was released once");
-    for (sequence, (_, receipts)) in released.iter().enumerate() {
-        assert_reads_back(&fixture, &fixture.batch(sequence as u64), &receipts[0]);
-    }
+    assert_released_read_back(&fixture, &released);
 }
 
 /// A namespace open that reports the deleting controller is the first evidence
@@ -3325,7 +3128,7 @@ fn lost_prelease_reply_is_answered_with_the_same_reservation() {
 /// suffix rewritten byte-identically, and no fail-stop.
 #[test]
 fn a_verify_report_of_a_dead_controller_resumes_before_any_eio() {
-    let fixture = Fixture::new(DurabilityTier::Native, 64 * 1024);
+    let fixture = Fixture::new(64 * 1024);
     let mut client = resumed_writer(&fixture);
     let mut released = Vec::new();
     submit(&mut client, &fixture, 0);
@@ -3370,9 +3173,7 @@ fn a_verify_report_of_a_dead_controller_resumes_before_any_eio() {
         clean,
         "the rewritten suffix is byte-identical"
     );
-    for (sequence, (_, receipts)) in released.iter().enumerate() {
-        assert_reads_back(&fixture, &fixture.batch(sequence as u64), &receipts[0]);
-    }
+    assert_released_read_back(&fixture, &released);
 }
 
 /// A sampled group takes the extra `submit_pending_write` syscall. A controller
@@ -3380,7 +3181,7 @@ fn a_verify_report_of_a_dead_controller_resumes_before_any_eio() {
 /// tracing must not change the outcome of the same kernel error.
 #[test]
 fn a_sampled_group_resumes_a_lost_controller_on_submit() {
-    let fixture = Fixture::new(DurabilityTier::Native, 64 * 1024);
+    let fixture = Fixture::new(64 * 1024);
     let mut client = resumed_writer(&fixture);
     let mut released = Vec::new();
     submit(&mut client, &fixture, 0);
@@ -3422,7 +3223,7 @@ fn a_lost_acquire_resumes_the_write() {
     use crate::distributed::nvmeof::live_connect::{LiveConnectionRegistry, RegistryMode};
     use crate::distributed::nvmeof::live_namespace::LiveNamespaceAccess;
     use crate::distributed::nvmeof::live_pool::LiveControllerPool;
-    let fixture = Fixture::new(DurabilityTier::Native, 64 * 1024);
+    let fixture = Fixture::new(64 * 1024);
     let mut client = resumed_writer(&fixture);
     let mut released = Vec::new();
     submit(&mut client, &fixture, 0);
@@ -3502,9 +3303,7 @@ fn a_lost_acquire_resumes_the_write() {
         clean,
         "the rewritten suffix is byte-identical"
     );
-    for (sequence, (_, receipts)) in released.iter().enumerate() {
-        assert_reads_back(&fixture, &fixture.batch(sequence as u64), &receipts[0]);
-    }
+    assert_released_read_back(&fixture, &released);
     client.live_writer = None;
     client.live_pool = None;
     pool.shutdown(Instant::now() + std::time::Duration::from_secs(1))
@@ -3522,7 +3321,7 @@ fn a_definitive_acquire_rejection_resumes_the_write() {
     use crate::distributed::nvmeof::live_pool::LiveControllerPool;
     use crate::distributed::remote_db::FramePacking;
     for packing in [FramePacking::Off, FramePacking::Pack] {
-        let fixture = Fixture::new(DurabilityTier::Native, 64 * 1024);
+        let fixture = Fixture::new(64 * 1024);
         let mut client = resumed_writer(&fixture);
         client.set_frame_packing(packing);
         let mut released = Vec::new();
@@ -3616,9 +3415,7 @@ fn a_definitive_acquire_rejection_resumes_the_write() {
             clean,
             "the rewritten suffix is byte-identical"
         );
-        for (sequence, (_, receipts)) in released.iter().enumerate() {
-            assert_reads_back(&fixture, &fixture.batch(sequence as u64), &receipts[0]);
-        }
+        assert_released_read_back(&fixture, &released);
         client.live_writer = None;
         client.live_pool = None;
         pool.shutdown(Instant::now() + std::time::Duration::from_secs(1))
@@ -3634,7 +3431,7 @@ fn a_definitive_acquire_rejection_resumes_the_write() {
 fn a_lease_renewed_mid_episode_admits_a_step_the_frozen_copy_refuses() {
     use crate::distributed::remote_db::coordinator_lease::LeaseValidity;
     use std::time::Duration;
-    let fixture = Fixture::new(DurabilityTier::Native, 64 * 1024);
+    let fixture = Fixture::new(64 * 1024);
     let mut client = resumed_writer(&fixture);
     let validity = Arc::new(LeaseValidity::fresh_for_test());
     // The stamp starts expired but repairable: a real renewer would extend it,
@@ -3679,7 +3476,7 @@ fn a_lease_renewed_mid_episode_admits_a_step_the_frozen_copy_refuses() {
 fn the_resume_ceiling_still_expires_with_a_live_lease() {
     use crate::distributed::remote_db::coordinator_lease::LeaseValidity;
     use std::time::Duration;
-    let fixture = Fixture::new(DurabilityTier::Native, 64 * 1024);
+    let fixture = Fixture::new(64 * 1024);
     let mut client = resumed_writer(&fixture);
     let validity = Arc::new(LeaseValidity::fresh_for_test());
     client.set_lease_validity(Arc::clone(&validity));
@@ -3724,7 +3521,7 @@ fn the_resume_ceiling_still_expires_with_a_live_lease() {
 fn session_probe_bypasses_a_parked_flush_barrier() {
     use crate::distributed::storage::LivePausePoint;
     use std::time::Duration;
-    let fixture = Fixture::new(DurabilityTier::Native, 64 * 1024);
+    let fixture = Fixture::new(64 * 1024);
     let mut writer = fixture.writer();
     let mut status_client = fixture.client();
     // One adopted frame so the parked syncer has pending bytes to publish.
@@ -3783,10 +3580,6 @@ fn session_probe_bypasses_a_parked_flush_barrier() {
             "the probe reports the same decision flags"
         );
         assert_eq!(
-            probed.durability_tier, status.durability_tier,
-            "the probe reports the same configured write tier"
-        );
-        assert_eq!(
             (
                 probed.max_frame_bytes,
                 probed.max_reads,
@@ -3811,9 +3604,7 @@ fn session_probe_bypasses_a_parked_flush_barrier() {
 fn a_probe_first_session_keeps_certificate_revalidation() {
     use std::sync::atomic::Ordering;
     use std::time::Duration;
-    // The non-default tier proves the probe stamps the configured value, not
-    // the inventory default that `status_snapshot` leaves.
-    let fixture = Fixture::new(DurabilityTier::Synchronous, 64 * 1024);
+    let fixture = Fixture::new(64 * 1024);
     let shape = crate::key_shape::KeyShape::from_yaml(&fixture.config.shape_yaml).unwrap();
     let mut probe = Client::connect_probe(
         &fixture.endpoint,
@@ -3823,17 +3614,7 @@ fn a_probe_first_session_keeps_certificate_revalidation() {
         &shape,
     )
     .expect("the probe handshake is accepted as the first request");
-    assert_eq!(
-        probe.connected_status().durability_tier,
-        DurabilityTier::Synchronous,
-        "the probe stamps the configured write tier"
-    );
     let status_client = fixture.client();
-    assert_eq!(
-        status_client.connected_status().durability_tier,
-        DurabilityTier::Synchronous,
-        "a Status handshake reports the same tier"
-    );
     assert_eq!(
         fixture.node.revalidation_checks.load(Ordering::Relaxed),
         0,
@@ -3868,7 +3649,7 @@ fn a_slow_owner_probe_past_the_lease_window_heals() {
     use std::sync::mpsc;
     use std::time::Duration;
 
-    let fixture = Fixture::new(DurabilityTier::Native, 64 * 1024);
+    let fixture = Fixture::new(64 * 1024);
     let mut client = resumed_writer(&fixture);
     let mut released = Vec::new();
     // Four frames are submitted, released and adopted by the owner.
@@ -3951,9 +3732,7 @@ fn a_slow_owner_probe_past_the_lease_window_heals() {
         clean,
         "the rewrite is byte-identical at identical offsets"
     );
-    for (sequence, (_, receipts)) in released.iter().enumerate() {
-        assert_reads_back(&fixture, &fixture.batch(sequence as u64), &receipts[0]);
-    }
+    assert_released_read_back(&fixture, &released);
 }
 
 /// A dead owner never answers the adoption probe. The probe is capped by the
@@ -3968,7 +3747,7 @@ fn a_dead_owner_probe_fails_at_the_ceiling() {
     use std::sync::Mutex;
     use std::sync::mpsc;
 
-    let fixture = Fixture::new(DurabilityTier::Native, 64 * 1024);
+    let fixture = Fixture::new(64 * 1024);
     let mut client = resumed_writer(&fixture);
     let mut released = Vec::new();
     // One frame establishes the open extent the resume will probe.

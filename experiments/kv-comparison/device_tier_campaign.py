@@ -68,10 +68,11 @@ GIB = 1024 ** 3
 OWNER_PAGE_CACHE_BYTES = 16 * GIB
 NATIVE_PAGE_CACHE_BYTES = 80 * GIB
 COORDINATOR_READ_CACHE_BYTES = 0
-# gcp_runtime applies fleet_memory_mib to both server_memory_mib and
-# client_memory_mib. The coordinator host has no hugepage cap and holds the
-# 360 GB dataset index (about 14-17 GB resident at 1 KiB) plus page cache, so
-# it needs the whole host budget rather than the owner cap + 4 GiB.
+# gcp_runtime uses fleet_memory_mib for owner host server_memory_mib; the
+# coordinator host uses client_memory_mib. Owners have no hugepage cap and hold
+# the 360 GB dataset index slice plus page cache on their own 108 GiB budget.
+# The distributed client host uses the same 101 GiB host limit as the native
+# arm; CLIENT_FLEET_MEMORY_MIB is defined below with the native derivation.
 DIST_FLEET_MEMORY_MIB = 108 * 1024
 # Normal memory must hold the value page cache plus the measured process anon,
 # a 4 GiB kernel reserve, and the owner kswapd free floor. Measured 2026-12-15
@@ -96,6 +97,7 @@ OWNER_PROCESS_RESERVE_BYTES = 177_889_280
 OWNER_MIN_FREE_BYTES = 1 * GIB
 NATIVE_FLEET_MEMORY_MIB = (NATIVE_PAGE_CACHE_BYTES + NATIVE_PROCESS_RESERVE_BYTES
                            + 4 * GIB) // (1024 ** 2)
+CLIENT_FLEET_MEMORY_MIB = NATIVE_FLEET_MEMORY_MIB
 OWNER_NORMAL_MEMORY_BYTES = (OWNER_PAGE_CACHE_BYTES + OWNER_PROCESS_RESERVE_BYTES
                              + 4 * GIB + OWNER_MIN_FREE_BYTES)
 # Storage hosts leave the kernel readahead at the host default; every measured
@@ -358,13 +360,15 @@ def cloud_spec(selection):
                        **fleet["host_setup"]},
     }
     if fleet["key"] == "dist":
-        # The coordinator host has no hugepage cap and holds the index; owners
-        # are bounded by their host_setup hugepage reservation.
+        # Owners keep their 108 GiB host budget; the client host uses the same
+        # 101 GiB limit as the native arm.
         spec["fleet_memory_mib"] = DIST_FLEET_MEMORY_MIB
+        spec["client_memory_mib"] = CLIENT_FLEET_MEMORY_MIB
     elif fleet["key"] == "native":
         # The one-host paper client/engine cgroup equals its normal memory:
         # 80 GiB value cache + 17 GiB process reserve + 4 GiB reserve.
         spec["fleet_memory_mib"] = NATIVE_FLEET_MEMORY_MIB
+        spec["client_memory_mib"] = CLIENT_FLEET_MEMORY_MIB
     if fleet["native"]:
         spec["topology"] = cloud_campaign.NATIVE_TWIN_TOPOLOGY
         spec["native_twin"] = {

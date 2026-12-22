@@ -1,11 +1,11 @@
-//! Owner-side append frontier and group-commit syncer, shared by both durability tiers.
+//! Owner-side append frontier and group-commit syncer.
 //!
 //! One [`Frontier`] tracks one owner WAL. It mirrors the native Tidehunter tracker
 //! (paper §3.1/§5): writers finish in any order, and the *appended frontier* is the
 //! highest WAL offset below which every position is complete. One [`Syncer`] thread
 //! per owner WAL fsyncs up to the current appended frontier in a single call and then
-//! publishes the *synced frontier*. The tiers differ only in what an acknowledgement
-//! waits for (see `native.rs` and `synchronous.rs`); nothing here depends on the tier.
+//! publishes the *synced frontier*. An acknowledgement waits only for the appended
+//! frontier (see `native.rs`).
 //!
 //! Positions are WAL byte offsets. A range is `[start, end)`; frontiers are exclusive ends.
 //!
@@ -50,9 +50,8 @@ use std::time::{Duration, Instant};
 /// trigger (paper §3.1). The default policy is the same: the syncer runs when the appended
 /// frontier crosses a fragment boundary. This is a sync trigger, not a lag bound: a stalled
 /// or slow fsync cannot be interrupted, and writes accumulate meanwhile without backpressure.
-/// Waiters (Synchronous acknowledgements, explicit flush, checkpoint capture) and a
-/// queued nudge barrier demand ([`Frontier::request_barrier_sync`]) always trigger
-/// an immediate sync in addition.
+/// Waiters (explicit flush, checkpoint capture) and a queued nudge barrier demand
+/// ([`Frontier::request_barrier_sync`]) always trigger an immediate sync in addition.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct SyncPolicy {
     /// Size of the owner WAL fragment. Crossing a multiple of it triggers a sync.
@@ -172,8 +171,6 @@ pub struct FrontierStats {
     /// the frontier failed or stopped) without parking is not counted.
     pub appended_waits: u64,
     pub appended_wait_ns: u64,
-    pub synced_waits: u64,
-    pub synced_wait_ns: u64,
     /// Explicit flush requests, the subset whose wait blocked on the condition variable
     /// (same rule as above), and their blocked time.
     pub flush_requests: u64,
@@ -215,8 +212,6 @@ struct Counters {
     max_batches_per_fsync: u64,
     appended_waits: u64,
     appended_wait_ns: u64,
-    synced_waits: u64,
-    synced_wait_ns: u64,
     flush_requests: u64,
     flush_waits: u64,
     flush_wait_ns: u64,
@@ -260,8 +255,6 @@ struct State {
     #[cfg(test)]
     parked_flush_waits: u64,
     #[cfg(test)]
-    parked_synced_waits: u64,
-    #[cfg(test)]
     undue_rounds: u64,
 }
 
@@ -276,7 +269,6 @@ pub(super) struct Capture {
 #[derive(Clone, Copy, Eq, PartialEq)]
 enum WaitKind {
     Appended,
-    Synced,
     Flush,
 }
 
@@ -336,8 +328,6 @@ impl Frontier {
                 counters: Counters::default(),
                 #[cfg(test)]
                 parked_flush_waits: 0,
-                #[cfg(test)]
-                parked_synced_waits: 0,
                 #[cfg(test)]
                 undue_rounds: 0,
             }),
@@ -510,16 +500,6 @@ impl Frontier {
         self.wait(end, deadline, WaitKind::Appended)
     }
 
-    /// Wait until the synced frontier reaches `end`. The wait raises the demand, so the
-    /// syncer starts without waiting for its cadence. `end` should not exceed what will
-    /// ever be appended; otherwise the wait lasts until the deadline.
-    pub fn wait_synced(&self, end: u64, deadline: Option<Instant>) -> Result<(), FrontierError> {
-        if self.synced() >= end {
-            return Ok(());
-        }
-        self.wait(end, deadline, WaitKind::Synced)
-    }
-
     /// Ask the syncer to cover everything appended now, without waiting. Returns the
     /// position to pass to [`Frontier::wait_flush`].
     pub fn request_sync(&self) -> Result<u64, FrontierError> {
@@ -600,6 +580,31 @@ impl Frontier {
         self.state.lock().barriers_served
     }
 
+    /// Test wait for a passive syncer round: return once `synced_end >= target`
+    /// without raising a sync demand. Panics are never part of this path.
+    #[cfg(test)]
+    pub(super) fn wait_synced_passive(
+        &self,
+        target: u64,
+        deadline: Instant,
+    ) -> Result<(), FrontierError> {
+        let mut st = self.state.lock();
+        loop {
+            if st.synced_end >= target {
+                return Ok(());
+            }
+            if st.failure.is_some() {
+                return Err(FrontierError::Failed);
+            }
+            if st.syncer_exited {
+                return Err(FrontierError::Stopped);
+            }
+            if self.synced_cv.wait_until(&mut st, deadline).timed_out() && st.synced_end < target {
+                return Err(FrontierError::Timeout);
+            }
+        }
+    }
+
     /// Wait for the position returned by [`Frontier::request_sync`] to be synced and
     /// return the synced frontier. Counted as a flush wait if it blocks.
     pub fn wait_flush(&self, target: u64, deadline: Option<Instant>) -> Result<u64, FrontierError> {
@@ -627,7 +632,7 @@ impl Frontier {
         let outcome = loop {
             let reached = match kind {
                 WaitKind::Appended => st.appended_end >= target,
-                WaitKind::Synced | WaitKind::Flush => st.synced_end >= target,
+                WaitKind::Flush => st.synced_end >= target,
             };
             if reached {
                 break Ok(());
@@ -637,7 +642,7 @@ impl Frontier {
             }
             let (stopped, condvar) = match kind {
                 WaitKind::Appended => (st.stopping, &self.appended_cv),
-                WaitKind::Synced | WaitKind::Flush => (st.syncer_exited, &self.synced_cv),
+                WaitKind::Flush => (st.syncer_exited, &self.synced_cv),
             };
             if stopped {
                 break Err(FrontierError::Stopped);
@@ -653,10 +658,6 @@ impl Frontier {
                         st.parked_flush_waits += 1;
                         self.parked_cv.notify_all();
                     }
-                    WaitKind::Synced => {
-                        st.parked_synced_waits += 1;
-                        self.parked_cv.notify_all();
-                    }
                     WaitKind::Appended => {}
                 }
             }
@@ -667,7 +668,7 @@ impl Frontier {
                         // One last look: the condition may have held at the deadline.
                         let reached = match kind {
                             WaitKind::Appended => st.appended_end >= target,
-                            WaitKind::Synced | WaitKind::Flush => st.synced_end >= target,
+                            WaitKind::Flush => st.synced_end >= target,
                         };
                         break if reached {
                             Ok(())
@@ -687,10 +688,6 @@ impl Frontier {
             WaitKind::Appended => {
                 counters.appended_waits += 1;
                 counters.appended_wait_ns = counters.appended_wait_ns.saturating_add(blocked);
-            }
-            WaitKind::Synced => {
-                counters.synced_waits += 1;
-                counters.synced_wait_ns = counters.synced_wait_ns.saturating_add(blocked);
             }
             WaitKind::Flush => {
                 counters.flush_waits += 1;
@@ -712,16 +709,6 @@ impl Frontier {
     pub(super) fn wait_parked_flush_waits(&self, count: u64, deadline: Instant) {
         self.wait_test_counter("parked flush waits", count, deadline, |st| {
             st.parked_flush_waits
-        });
-    }
-
-    /// Test barrier like [`Frontier::wait_parked_flush_waits`], for synced waits (the
-    /// synchronous acknowledgement path). A test that sees the count knows the waiter is
-    /// parked, so no acknowledgement can have returned yet.
-    #[cfg(test)]
-    pub(super) fn wait_parked_synced_waits(&self, count: u64, deadline: Instant) {
-        self.wait_test_counter("parked synced waits", count, deadline, |st| {
-            st.parked_synced_waits
         });
     }
 
@@ -765,15 +752,6 @@ impl Frontier {
                 read(&st)
             );
         }
-    }
-
-    /// Test barrier: block until the synced frontier reaches `end`, without raising the
-    /// sync demand (unlike [`Frontier::wait_synced`]), so a test of the cadence policy
-    /// observes what the syncer does on its own. Panics with a message if `deadline` (a
-    /// hang guard, never a premise) passes first.
-    #[cfg(test)]
-    pub(super) fn wait_synced_passive(&self, end: u64, deadline: Instant) {
-        self.wait_test_counter("synced frontier", end, deadline, |st| st.synced_end);
     }
 
     /// Test barrier: block until `count` writers counted a full-buffer wait. The count is
@@ -879,8 +857,6 @@ impl Frontier {
             max_batches_per_fsync: c.max_batches_per_fsync,
             appended_waits: c.appended_waits,
             appended_wait_ns: c.appended_wait_ns,
-            synced_waits: c.synced_waits,
-            synced_wait_ns: c.synced_wait_ns,
             flush_requests: c.flush_requests,
             flush_waits: c.flush_waits,
             flush_wait_ns: c.flush_wait_ns,

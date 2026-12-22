@@ -11,7 +11,7 @@ mod fast_path;
 mod visibility;
 
 use super::core::WriteCore;
-use super::sequencer::Resolution;
+use super::sequencer::{Resolution, TerminalTag};
 use super::write::Retried;
 use crate::cell::CellId;
 use crate::distributed::codec::Mutation;
@@ -95,6 +95,39 @@ fn version(core: &WriteCore, sequence: u64) -> BatchVersion {
         epoch: core.epoch,
         sequence,
     }
+}
+
+/// Unfinished charges returned so far as `(Published, Unknown)`; every
+/// allocated version owes one batch, returned once.
+fn returned(core: &WriteCore) -> (usize, usize) {
+    let hooks = core.test_hooks.lock();
+    let returns = &hooks.terminal_returns;
+    assert!(
+        returns
+            .iter()
+            .all(|(partition, unfinished, _)| partition.is_some() && *unfinished == 1),
+        "{returns:?}"
+    );
+    let count = |tag| returns.iter().filter(|(.., found)| *found == tag).count();
+    (count(TerminalTag::Published), count(TerminalTag::Unknown))
+}
+
+/// A single in-flight frame per owner, so a held completion holds the owner.
+fn hold_owner_fixture() -> Fixture {
+    Fixture::new_with_config(128, shape(), 2, |config| {
+        config.live_nvme.leased_write_window = Some(1);
+        config.frame_packing = Some(crate::distributed::remote_db::FramePacking::Off);
+    })
+}
+
+/// No charge of a terminal generation is left.
+fn assert_partition_charges_returned(core: &WriteCore) {
+    let charges = core.admission.charges();
+    assert_eq!(
+        (charges.partition_batches, charges.partition_records),
+        (0, 0),
+        "{charges:?}"
+    );
 }
 
 fn shape() -> KeyShape {
@@ -1501,6 +1534,14 @@ fn paused_insert_does_not_block_same_key_gate_or_worker_turn() {
         version(&core, 2)
     );
     assert_eq!(value(&mut db, 3), Some(vec![3; 32]));
+    // A second unrelated put on the same owner completes while the large
+    // batch is paused in its insert.
+    let same_owner = spawn_write(&core, fixture.operation(0, 4), vec![put(4, 4)]);
+    assert_eq!(
+        same_owner.recv_timeout(WAIT).unwrap().unwrap(),
+        version(&core, 3)
+    );
+    assert_eq!(value(&mut db, 4), Some(vec![4; 32]));
     assert!(
         matches!(second.try_recv(), Err(mpsc::TryRecvError::Empty)),
         "the same-key dependent waits for its predecessor"
@@ -1687,4 +1728,978 @@ fn caller_publication_panic_fail_stops_and_reopen_recovers() {
     let mut reopened = fixture.open();
     assert_eq!(value(&mut reopened, 1), Some(vec![1; 32]));
     reopened.shutdown().unwrap();
+}
+
+#[test]
+fn caller_wait_panic_after_handoff_applies_on_drop() {
+    let fixture = hold_owner_fixture();
+    let mut db = fixture.open();
+    let core = Arc::clone(&db.core);
+    core.clients[0]
+        .client
+        .lock()
+        .leased_test_hold_next_completion();
+    core.test_hooks.lock().panic_before_handoff_claim = true;
+    let operation = fixture.operation(0, 1);
+    let first = spawn(&core, move |core| {
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            core.write(operation, vec![put(1, 1)], None)
+        }))
+    });
+    wait_for("the first frame is in flight", || {
+        core.clients[0].client.lock().leased_flights_in_flight() == 1
+    });
+    let second = spawn_write(&core, fixture.operation(1, 2), vec![put(1, 2)]);
+    wait_for("dependent registered behind first", || {
+        core.dependents_of(0) == Some(vec![1u64])
+    });
+    let (hook, claimed, resume) = gate();
+    core.test_hooks.lock().pause_after_claim = Some(hook);
+    core.clients[0].client.lock().leased_test_release_held();
+    claimed.recv_timeout(WAIT).unwrap();
+    wait_for("the worker turn ends", || {
+        core.publisher.harvesters_in_flight() == 0
+    });
+    assert_eq!(
+        core.publisher.handoffs_in_flight(),
+        1,
+        "the abandoned handoff stays counted until its insert ends"
+    );
+    resume.send(()).unwrap();
+    assert!(
+        first.recv_timeout(WAIT).unwrap().is_err(),
+        "the injected wait panic must unwind"
+    );
+    assert_eq!(
+        second.recv_timeout(WAIT).unwrap().unwrap(),
+        version(&core, 1)
+    );
+    assert_eq!(core.sequencer.resolution(0), Some(Resolution::Published));
+    assert_eq!(value(&mut db, 1), Some(vec![2; 32]));
+    core.wait_settled().unwrap();
+    assert!(core.ensure_healthy().is_ok());
+    assert_eq!(core.publisher.handoffs_in_flight(), 0);
+    assert_eq!(returned(&core), (2, 0));
+    drop(core);
+    db.shutdown().unwrap();
+}
+
+#[test]
+fn deadline_expired_after_handoff_still_applies() {
+    let fixture = Fixture::new();
+    let db = fixture.open();
+    let core = Arc::clone(&db.core);
+    let (hook, entered, resume) = gate();
+    {
+        let mut hooks = core.test_hooks.lock();
+        hooks.expire_next_write_deadline = true;
+        hooks.before_wait = Some(hook);
+    }
+    let writer = spawn_write(&core, fixture.operation(0, 1), vec![put(1, 1)]);
+    entered.recv_timeout(WAIT).unwrap();
+    wait_for("handoff visible before the expired wait", || {
+        core.sequencer.slot(0).data.lock().handoff
+    });
+    resume.send(()).unwrap();
+    assert_eq!(
+        writer.recv_timeout(WAIT).unwrap().unwrap(),
+        version(&core, 0)
+    );
+    core.wait_settled().unwrap();
+    drop(core);
+    db.shutdown().unwrap();
+}
+
+#[test]
+fn post_published_panic_fails_database_and_unknowns_dependents() {
+    let fixture = Fixture::new();
+    let db = fixture.open();
+    let core = Arc::clone(&db.core);
+    let (entered, resume) = core.table.pause_after_member(0);
+    let first = spawn_write(&core, fixture.operation(0, 1), vec![put(1, 1), put(2, 1)]);
+    entered.recv_timeout(WAIT).unwrap();
+    let second = spawn_write(&core, fixture.operation(1, 2), vec![put(1, 2)]);
+    wait_for("dependent registered behind first", || {
+        core.dependents_of(0) == Some(vec![1u64])
+    });
+    core.test_hooks.lock().panic_after_published = Some(0);
+    resume.send(()).unwrap();
+    assert!(
+        first.recv_timeout(WAIT).is_err(),
+        "the applying caller must unwind"
+    );
+    let error = second.recv_timeout(WAIT).unwrap().unwrap_err();
+    assert_eq!(error.uncertain_version, Some(version(&core, 1)), "{error}");
+    assert_eq!(core.sequencer.resolution(1), Some(Resolution::Unknown));
+    assert!(core.ensure_healthy().is_err());
+    assert!(core.shutdown().is_err());
+    drop(core);
+    drop(db);
+}
+
+#[test]
+fn failure_race_post_insert_guard_refuses_publish() {
+    let fixture = Fixture::new();
+    let db = fixture.open();
+    let core = Arc::clone(&db.core);
+    let expected = version(&core, 0);
+    let (hook, entered, resume) = gate();
+    core.test_hooks.lock().pause_before_published_check = Some(hook);
+    let writer = spawn_write(&core, fixture.operation(0, 1), vec![put(1, 1)]);
+    entered.recv_timeout(WAIT).unwrap();
+    core.begin_failure(&LocalDbError::unknown(expected, "injected publish race"));
+    assert_eq!(
+        core.sequencer.resolution(0),
+        Some(Resolution::Inserting),
+        "the failure begins while the caller holds the post-insert guard"
+    );
+    resume.send(()).unwrap();
+    let error = writer.recv_timeout(WAIT).unwrap().unwrap_err();
+    assert_eq!(error.uncertain_version, Some(expected), "{error}");
+    wait_for("caller failure settles Unknown", || {
+        core.sequencer.resolution(0) == Some(Resolution::Unknown)
+    });
+    assert!(core.pending_encoded_len(0).is_none());
+    let charges = core.admission.charges();
+    assert_eq!(
+        (charges.partition_batches, charges.partition_records),
+        (0, 0)
+    );
+    assert!(core.ensure_healthy().is_err());
+    assert!(core.shutdown().is_err());
+    drop(core);
+    drop(db);
+}
+
+#[test]
+fn captured_terminal_charge_survives_slot_reuse() {
+    let fixture = Fixture::new_with_config(128, shape(), 2, |config| {
+        config.max_pending_batches = 2;
+    });
+    let mut db = fixture.open();
+    let core = Arc::clone(&db.core);
+    let (hook, entered, resume) = gate();
+    core.test_hooks.lock().before_terminal_drop = Some(hook);
+    assert_eq!(
+        core.submit(fixture.operation(0, 1), vec![put(1, 1)])
+            .unwrap(),
+        version(&core, 0)
+    );
+    entered.recv_timeout(WAIT).unwrap();
+    let held = core.admission.charges();
+    assert_eq!(
+        (held.partition_batches, held.partition_records),
+        (1, 1),
+        "the terminal token still holds the old partition charge"
+    );
+    core.wait_published_before(1).unwrap();
+    wait_for("sequence 0 retires", || core.sequencer.reuse_next() >= 1);
+    let one = core
+        .submit(fixture.operation(1, 2), vec![put(2, 2)])
+        .unwrap();
+    let two = core
+        .submit(fixture.operation(2, 3), vec![put(3, 3)])
+        .unwrap();
+    assert_eq!((one.sequence, two.sequence), (1, 2));
+    wait_for("slot 0 is reused by sequence 2", || {
+        core.sequencer.generation(0) == Some(2)
+    });
+    resume.send(()).unwrap();
+    wait_for("later sequences publish", || {
+        core.sequencer.resolution(1) == Some(Resolution::Published)
+            && core.sequencer.resolution(2) == Some(Resolution::Published)
+    });
+    core.wait_settled().unwrap();
+    assert_eq!(core.admission.charges(), AdmissionCharges::default());
+    assert_eq!(returned(&core), (3, 0));
+    assert_eq!(value(&mut db, 1), Some(vec![1; 32]));
+    assert_eq!(value(&mut db, 2), Some(vec![2; 32]));
+    assert_eq!(value(&mut db, 3), Some(vec![3; 32]));
+    drop(core);
+    db.shutdown().unwrap();
+}
+
+#[test]
+fn claim_panic_fail_stops_without_deadlock() {
+    let fixture = Fixture::new();
+    let db = fixture.open();
+    let core = Arc::clone(&db.core);
+    let operation = fixture.operation(0, 1);
+    core.test_hooks.lock().panic_after_claim = Some(0);
+    let writer = spawn(&core, move |core| {
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            core.write(operation, vec![put(1, 1)], None)
+        }))
+    });
+    let panic = writer
+        .recv_timeout(WAIT)
+        .expect("the claim-scope panic must unwind without deadlock");
+    assert!(panic.is_err(), "the injected claim panic must unwind");
+    assert_eq!(core.sequencer.resolution(0), Some(Resolution::Unknown));
+    assert!(core.ensure_healthy().is_err());
+    assert_eq!(core.publisher.handoffs_in_flight(), 0);
+    assert_eq!(core.publisher.harvesters_in_flight(), 0);
+    let charges = core.admission.charges();
+    assert_eq!(
+        (charges.partition_batches, charges.partition_records),
+        (0, 0)
+    );
+    assert_eq!((charges.requests, charges.bytes), (0, 0));
+    drop(core);
+    drop(db);
+    let mut reopened = fixture.open();
+    assert_eq!(value(&mut reopened, 1), Some(vec![1; 32]));
+    reopened.shutdown().unwrap();
+}
+
+#[test]
+fn stop_bound_counts_handoff_until_the_caller_consumes_it() {
+    let fixture = Fixture::new_with_config(128, shape(), 2, |config| {
+        config.timeout = Duration::from_millis(200);
+    });
+    let db = fixture.open();
+    let core = Arc::clone(&db.core);
+    let expected = version(&core, 0);
+    let (hook, entered, resume) = gate();
+    core.test_hooks.lock().before_handoff_claim = Some(hook);
+    let writer = spawn_write(&core, fixture.operation(0, 1), vec![put(1, 1)]);
+    entered.recv_timeout(WAIT).unwrap();
+    assert_eq!(core.publisher.handoffs_in_flight(), 1);
+    let stopper = spawn(&core, |core| {
+        core.publisher.stop_and_join();
+    });
+    stopper.recv_timeout(WAIT).unwrap();
+    assert!(core.ensure_healthy().is_err());
+    assert_eq!(core.sequencer.resolution(0), Some(Resolution::Unknown));
+    resume.send(()).unwrap();
+    let error = writer.recv_timeout(WAIT).unwrap().unwrap_err();
+    assert_eq!(error.uncertain_version, Some(expected), "{error}");
+    assert_eq!(core.publisher.handoffs_in_flight(), 0);
+    let charges = core.admission.charges();
+    assert_eq!(
+        (charges.partition_batches, charges.partition_records),
+        (0, 0)
+    );
+    drop(core);
+    drop(db);
+}
+
+#[test]
+fn stop_bound_counts_caller_through_claim_and_apply() {
+    let fixture = Fixture::new_with_config(128, shape(), 2, |config| {
+        config.timeout = Duration::from_millis(200);
+    });
+    let db = fixture.open();
+    let core = Arc::clone(&db.core);
+    let expected = version(&core, 0);
+    let (hook, entered, resume) = gate();
+    core.test_hooks.lock().pause_after_claim = Some(hook);
+    let writer = spawn_write(&core, fixture.operation(0, 1), vec![put(1, 1)]);
+    entered.recv_timeout(WAIT).unwrap();
+    assert_eq!(core.sequencer.resolution(0), Some(Resolution::Inserting));
+    wait_for("the worker turn ends", || {
+        core.publisher.harvesters_in_flight() == 0
+    });
+    assert_eq!(
+        core.publisher.handoffs_in_flight(),
+        1,
+        "the claimed insert stays counted until its outcome"
+    );
+    let stopper = spawn(&core, |core| {
+        core.publisher.stop_and_join();
+    });
+    stopper.recv_timeout(WAIT).unwrap();
+    assert!(core.ensure_healthy().is_err());
+    assert_eq!(core.sequencer.resolution(0), Some(Resolution::Unknown));
+    resume.send(()).unwrap();
+    let error = writer.recv_timeout(WAIT).unwrap().unwrap_err();
+    assert_eq!(error.uncertain_version, Some(expected), "{error}");
+    assert_eq!(core.publisher.handoffs_in_flight(), 0);
+    let charges = core.admission.charges();
+    assert_eq!(
+        (charges.partition_batches, charges.partition_records),
+        (0, 0)
+    );
+    drop(core);
+    drop(db);
+}
+
+#[test]
+fn dependent_dispatch_failure_keeps_callers_published_outcome() {
+    let fixture = Fixture::new();
+    let db = fixture.open();
+    let core = Arc::clone(&db.core);
+    let (entered, resume) = core.table.pause_after_member(0);
+    let first = spawn_write(&core, fixture.operation(0, 1), vec![put(1, 1), put(2, 1)]);
+    entered.recv_timeout(WAIT).unwrap();
+    let second = spawn_write(&core, fixture.operation(1, 2), vec![put(1, 2)]);
+    wait_for("dependent registered behind first", || {
+        core.dependents_of(0) == Some(vec![1u64])
+    });
+    core.test_hooks.lock().fail_dependent_dispatch = Some(1);
+    resume.send(()).unwrap();
+    assert_eq!(
+        first.recv_timeout(WAIT).unwrap().unwrap(),
+        version(&core, 0),
+        "the caller's installed Published outcome must win"
+    );
+    let error = second.recv_timeout(WAIT).unwrap().unwrap_err();
+    assert_eq!(error.uncertain_version, Some(version(&core, 1)), "{error}");
+    assert_eq!(core.sequencer.resolution(0), Some(Resolution::Published));
+    assert_eq!(core.sequencer.resolution(1), Some(Resolution::Unknown));
+    assert!(core.ensure_healthy().is_err());
+    let charges = core.admission.charges();
+    assert_eq!(
+        (charges.partition_batches, charges.partition_records),
+        (0, 0)
+    );
+    drop(core);
+    drop(db);
+    let mut reopened = fixture.open();
+    assert_eq!(value(&mut reopened, 2), Some(vec![1; 32]));
+    reopened.shutdown().unwrap();
+}
+
+#[test]
+fn dependent_dispatch_panic_fail_stops_with_own_published_outcome() {
+    let fixture = Fixture::new();
+    let db = fixture.open();
+    let core = Arc::clone(&db.core);
+    let (entered, resume) = core.table.pause_after_member(0);
+    let first_operation = fixture.operation(0, 1);
+    let first = spawn(&core, move |core| {
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            core.write(first_operation, vec![put(1, 1), put(2, 1)], None)
+        }))
+    });
+    entered.recv_timeout(WAIT).unwrap();
+    let second = spawn_write(&core, fixture.operation(1, 2), vec![put(1, 2)]);
+    wait_for("dependent registered behind first", || {
+        core.dependents_of(0) == Some(vec![1u64])
+    });
+    core.test_hooks.lock().panic_dependent_dispatch = Some(1);
+    resume.send(()).unwrap();
+    assert!(
+        first.recv_timeout(WAIT).unwrap().is_err(),
+        "the dispatch panic must unwind"
+    );
+    let error = second.recv_timeout(WAIT).unwrap().unwrap_err();
+    assert_eq!(error.uncertain_version, Some(version(&core, 1)), "{error}");
+    assert_eq!(core.sequencer.resolution(0), Some(Resolution::Published));
+    assert_eq!(core.sequencer.resolution(1), Some(Resolution::Unknown));
+    assert!(core.ensure_healthy().is_err());
+    let charges = core.admission.charges();
+    assert_eq!(
+        (charges.partition_batches, charges.partition_records),
+        (0, 0)
+    );
+    drop(core);
+    drop(db);
+}
+
+#[test]
+fn warm_failure_after_published_keeps_installed_outcome() {
+    let fixture = Fixture::new();
+    let db = fixture.open();
+    let core = Arc::clone(&db.core);
+    let (entered, resume) = core.table.pause_after_member(0);
+    let first = spawn_write(&core, fixture.operation(0, 1), vec![put(1, 1), put(2, 1)]);
+    entered.recv_timeout(WAIT).unwrap();
+    let second = spawn_write(&core, fixture.operation(1, 2), vec![put(1, 2)]);
+    wait_for("dependent registered behind first", || {
+        core.dependents_of(0) == Some(vec![1u64])
+    });
+    core.test_hooks.lock().fail_warm_published = Some(0);
+    resume.send(()).unwrap();
+    assert_eq!(
+        first.recv_timeout(WAIT).unwrap().unwrap(),
+        version(&core, 0)
+    );
+    let error = second.recv_timeout(WAIT).unwrap().unwrap_err();
+    assert_eq!(error.uncertain_version, Some(version(&core, 1)), "{error}");
+    assert_eq!(core.sequencer.resolution(0), Some(Resolution::Published));
+    assert_eq!(core.sequencer.resolution(1), Some(Resolution::Unknown));
+    assert!(core.ensure_healthy().is_err());
+    let charges = core.admission.charges();
+    assert_eq!(
+        (charges.partition_batches, charges.partition_records),
+        (0, 0)
+    );
+    drop(core);
+    drop(db);
+}
+
+#[test]
+fn staging_failure_fail_stops_returns_charges_and_replays() {
+    let fixture = Fixture::new();
+    let db = fixture.open();
+    let core = Arc::clone(&db.core);
+    core.table.fail_insert_at_member(0);
+    let error = core
+        .write(fixture.operation(0, 1), vec![put(1, 1), put(2, 1)], None)
+        .unwrap_err();
+    assert_eq!(error.uncertain_version, Some(version(&core, 0)), "{error}");
+    assert_eq!(core.sequencer.resolution(0), Some(Resolution::Unknown));
+    assert!(core.ensure_healthy().is_err());
+    let charges = core.admission.charges();
+    assert_eq!(
+        (charges.partition_batches, charges.partition_records),
+        (0, 0)
+    );
+    assert_eq!(returned(&core), (0, 1));
+    drop(core);
+    drop(db);
+    let mut reopened = fixture.open();
+    assert_eq!(value(&mut reopened, 2), Some(vec![1; 32]));
+    reopened.shutdown().unwrap();
+}
+
+#[test]
+fn panic_after_published_transition_fails_stop_and_returns_charges() {
+    let fixture = Fixture::new();
+    let db = fixture.open();
+    let core = Arc::clone(&db.core);
+    let (entered, resume) = core.table.pause_after_member(0);
+    let first = spawn_write(&core, fixture.operation(0, 1), vec![put(1, 1), put(2, 1)]);
+    entered.recv_timeout(WAIT).unwrap();
+    let second = spawn_write(&core, fixture.operation(1, 2), vec![put(1, 2)]);
+    wait_for("dependent registered behind first", || {
+        core.dependents_of(0) == Some(vec![1u64])
+    });
+    core.test_hooks.lock().panic_after_published_transition = Some(0);
+    resume.send(()).unwrap();
+    assert!(
+        first.recv_timeout(WAIT).is_err(),
+        "the post-transition panic must unwind"
+    );
+    let error = second.recv_timeout(WAIT).unwrap().unwrap_err();
+    assert_eq!(error.uncertain_version, Some(version(&core, 1)), "{error}");
+    assert_eq!(core.sequencer.resolution(0), Some(Resolution::Published));
+    assert_eq!(core.sequencer.resolution(1), Some(Resolution::Unknown));
+    assert!(core.ensure_healthy().is_err());
+    let charges = core.admission.charges();
+    assert_eq!(
+        (charges.partition_batches, charges.partition_records),
+        (0, 0)
+    );
+    assert_eq!(returned(&core), (1, 1));
+    drop(core);
+    drop(db);
+    let mut reopened = fixture.open();
+    assert_eq!(value(&mut reopened, 2), Some(vec![1; 32]));
+    reopened.shutdown().unwrap();
+}
+
+#[test]
+fn sixty_four_callers_with_one_slow_owner() {
+    let fixture = Fixture::new_with_config(128, shape(), 2, |config| {
+        config.max_pending_batches = 128;
+        config.live_nvme.leased_write_window = Some(1);
+        config.frame_packing = Some(crate::distributed::remote_db::FramePacking::Off);
+    });
+    let mut db = fixture.open();
+    let core = Arc::clone(&db.core);
+    core.clients[0]
+        .client
+        .lock()
+        .leased_test_hold_next_completion();
+    let slow = spawn_write(&core, fixture.operation(0, 1), vec![put(1000, 1)]);
+    wait_for("the slow owner frame is in flight", || {
+        core.clients[0].client.lock().leased_flights_in_flight() == 1
+    });
+    let mut callers = Vec::new();
+    for index in 0..63u32 {
+        let owner = 1 + index % 4;
+        callers.push(spawn_write(
+            &core,
+            fixture.operation(owner, 100 + u64::from(index)),
+            vec![put(2000 + index, 0x80)],
+        ));
+    }
+    let mut versions = HashSet::new();
+    for (index, caller) in callers.into_iter().enumerate() {
+        let written = caller
+            .recv_timeout(WAIT)
+            .expect("a healthy owner caller finishes while owner 0 is held")
+            .unwrap();
+        assert!(versions.insert(written.sequence), "unique version");
+        assert_eq!(value(&mut db, 2000 + index as u32), Some(vec![0x80; 32]));
+    }
+    assert_eq!(versions.len(), 63);
+    core.clients[0].client.lock().leased_test_release_held();
+    let slow_version = slow.recv_timeout(WAIT).unwrap().unwrap();
+    assert!(versions.insert(slow_version.sequence));
+    assert_eq!(versions.len(), 64);
+    core.wait_settled().unwrap();
+    assert_eq!(value(&mut db, 1000), Some(vec![1; 32]));
+    assert_eq!(core.admission.charges(), AdmissionCharges::default());
+    drop(core);
+    db.shutdown().unwrap();
+}
+
+#[test]
+fn submit_dependent_without_waiting_caller_goes_to_tracker() {
+    let fixture = Fixture::new();
+    let mut db = fixture.open();
+    let core = Arc::clone(&db.core);
+    // Pin the tracker at its next service turn under the publication lock.
+    let (entered, entering) = mpsc::sync_channel(1);
+    let (resume, resumed) = mpsc::sync_channel(1);
+    core.test_hooks.lock().actor_pause = Some((entered, resumed));
+    core.publisher.wake();
+    entering.recv_timeout(WAIT).unwrap();
+    let (member_entered, member_resume) = core.table.pause_after_member(0);
+    let first = spawn_write(&core, fixture.operation(0, 1), vec![put(1, 1), put(2, 1)]);
+    member_entered.recv_timeout(WAIT).unwrap();
+    let submitted = core
+        .submit(fixture.operation(1, 2), vec![put(1, 2)])
+        .unwrap();
+    assert_eq!(submitted, version(&core, 1));
+    wait_for("submit dependent durable behind first", || {
+        core.sequencer.resolution(1) == Some(Resolution::Durable)
+            && core.dependents_of(0) == Some(vec![1u64])
+    });
+    member_resume.send(()).unwrap();
+    assert_eq!(
+        first.recv_timeout(WAIT).unwrap().unwrap(),
+        version(&core, 0)
+    );
+    assert_eq!(
+        core.sequencer.resolution(1),
+        Some(Resolution::Durable),
+        "the caller must hand a no-waiting dependent to the tracker"
+    );
+    resume.send(()).unwrap();
+    wait_for("tracker publishes the submit dependent", || {
+        core.sequencer.resolution(1) == Some(Resolution::Published)
+    });
+    core.wait_settled().unwrap();
+    assert_eq!(value(&mut db, 1), Some(vec![2; 32]));
+    assert_eq!(value(&mut db, 2), Some(vec![1; 32]));
+    assert_eq!(returned(&core), (2, 0));
+    assert_partition_charges_returned(&core);
+    drop(core);
+    db.shutdown().unwrap();
+}
+
+#[test]
+fn sixty_four_callers_finish_while_one_large_insert_is_paused() {
+    let fixture = Fixture::new_with_config(128, shape(), 2, |config| {
+        config.max_pending_batches = 128;
+        config.storage.batch_limits.max_operations = 8;
+    });
+    let mut db = fixture.open();
+    let core = Arc::clone(&db.core);
+    let (entered, resume) = core.table.pause_after_member(0);
+    let large: Vec<Mutation> = (0..8).map(|index| put(1000 + index, index as u8)).collect();
+    let slow = spawn_write(&core, fixture.operation(0, 1), large);
+    entered.recv_timeout(WAIT).unwrap();
+    let mut callers = Vec::new();
+    for index in 0..63u32 {
+        callers.push(spawn_write(
+            &core,
+            fixture.operation(index % 5, 100 + u64::from(index)),
+            vec![put(2000 + index, 0x80)],
+        ));
+    }
+    let mut versions = HashSet::new();
+    for (index, caller) in callers.into_iter().enumerate() {
+        let written = caller
+            .recv_timeout(WAIT)
+            .expect("a small put finishes while the large insert is paused")
+            .unwrap();
+        assert!(versions.insert(written.sequence), "unique version");
+        assert_eq!(value(&mut db, 2000 + index as u32), Some(vec![0x80; 32]));
+    }
+    resume.send(()).unwrap();
+    let slow_version = slow.recv_timeout(WAIT).unwrap().unwrap();
+    assert!(
+        versions.insert(slow_version.sequence),
+        "unique slow version"
+    );
+    assert_eq!(versions.len(), 64);
+    for index in 0..8u32 {
+        assert_eq!(value(&mut db, 1000 + index), Some(vec![index as u8; 32]));
+    }
+    core.wait_settled().unwrap();
+    assert_eq!(core.admission.charges(), AdmissionCharges::default());
+    drop(core);
+    db.shutdown().unwrap();
+}
+
+#[test]
+fn a_failure_sweep_returns_each_unfinished_charge_once() {
+    let fixture = Fixture::new();
+    let db = fixture.open();
+    let core = Arc::clone(&db.core);
+    let (hook, entered, resume) = gate();
+    core.test_hooks.lock().pause_after_claim = Some(hook);
+    let first = spawn_write(&core, fixture.operation(0, 1), vec![put(1, 1)]);
+    entered.recv_timeout(WAIT).unwrap();
+    let second = spawn_write(&core, fixture.operation(1, 2), vec![put(1, 2)]);
+    wait_for("dependent durable behind the claimed insert", || {
+        core.dependents_of(0) == Some(vec![1u64])
+            && core.sequencer.resolution(1) == Some(Resolution::Durable)
+    });
+    core.begin_failure(&LocalDbError::unknown(version(&core, 0), "injected sweep"));
+    core.finish_failure();
+    assert_eq!(returned(&core), (0, 2));
+    assert_partition_charges_returned(&core);
+    resume.send(()).unwrap();
+    assert!(first.recv_timeout(WAIT).unwrap().is_err());
+    assert!(second.recv_timeout(WAIT).unwrap().is_err());
+    assert_eq!(returned(&core), (0, 2), "no charge returns twice");
+    drop(core);
+    drop(db);
+}
+
+#[test]
+fn a_panic_before_the_charge_drop_still_returns_it() {
+    let fixture = Fixture::new();
+    let db = fixture.open();
+    let core = Arc::clone(&db.core);
+    core.test_hooks.lock().panic_before_terminal_drop = Some(0);
+    let panic = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        core.write(fixture.operation(0, 1), vec![put(1, 1)], None)
+    }));
+    assert!(panic.is_err(), "the injected panic must unwind");
+    assert!(core.ensure_healthy().is_err());
+    assert_eq!(returned(&core), (1, 0));
+    assert_partition_charges_returned(&core);
+    drop(core);
+    drop(db);
+}
+
+#[test]
+fn abandoning_a_claimed_slot_fail_stops() {
+    let fixture = Fixture::new();
+    let db = fixture.open();
+    let core = Arc::clone(&db.core);
+    let (hook, entered, resume) = gate();
+    core.test_hooks.lock().pause_after_claim = Some(hook);
+    let writer = spawn_write(&core, fixture.operation(0, 1), vec![put(1, 1)]);
+    entered.recv_timeout(WAIT).unwrap();
+    core.publisher.abandon_window_sequence(&core, 0);
+    assert!(core.ensure_healthy().is_err());
+    assert_eq!(core.sequencer.resolution(0), Some(Resolution::Unknown));
+    resume.send(()).unwrap();
+    let error = writer.recv_timeout(WAIT).unwrap().unwrap_err();
+    assert_eq!(error.uncertain_version, Some(version(&core, 0)), "{error}");
+    drop(core);
+    drop(db);
+}
+
+#[test]
+fn a_duplicate_dispatch_hands_off_once() {
+    let fixture = Fixture::new();
+    let db = fixture.open();
+    let core = Arc::clone(&db.core);
+    let (hook, entered, resume) = gate();
+    core.test_hooks.lock().before_handoff_claim = Some(hook);
+    let writer = spawn_write(&core, fixture.operation(0, 1), vec![put(1, 1)]);
+    entered.recv_timeout(WAIT).unwrap();
+    assert!(!core.publisher.redispatch(&core, 0).unwrap());
+    assert_eq!(core.publisher.handoffs_in_flight(), 1);
+    resume.send(()).unwrap();
+    assert_eq!(
+        writer.recv_timeout(WAIT).unwrap().unwrap(),
+        version(&core, 0)
+    );
+    assert!(!core.publisher.redispatch(&core, 0).unwrap());
+    core.wait_settled().unwrap();
+    assert_eq!(core.publisher.handoffs_in_flight(), 0);
+    assert_eq!(returned(&core), (1, 0));
+    assert!(core.ensure_healthy().is_ok());
+    drop(core);
+    drop(db);
+}
+
+#[test]
+fn a_retry_waiter_wakes_twice_and_the_owner_once() {
+    let fixture = hold_owner_fixture();
+    let db = fixture.open();
+    let core = Arc::clone(&db.core);
+    core.clients[0]
+        .client
+        .lock()
+        .leased_test_hold_next_completion();
+    let (hook, claimed, resume) = gate();
+    core.test_hooks.lock().pause_after_claim = Some(hook);
+    let operation = fixture.operation(0, 1);
+    let owner = spawn_write(&core, operation, vec![put(1, 1)]);
+    wait_for("the owning caller parks", || {
+        core.test_hooks.lock().caller_parks == 1
+    });
+    let retry = spawn_write(&core, operation, vec![put(1, 1)]);
+    wait_for("the retry parks", || {
+        core.test_hooks.lock().retry_parks == 1
+    });
+    // Taking the slot lock after a park count proves that waiter released it.
+    drop(core.sequencer.slot(0).data.lock());
+    core.clients[0].client.lock().leased_test_release_held();
+    claimed.recv_timeout(WAIT).unwrap();
+    wait_for("the retry parks again after the hand-off", || {
+        core.test_hooks.lock().retry_parks == 2
+    });
+    drop(core.sequencer.slot(0).data.lock());
+    resume.send(()).unwrap();
+    for caller in [owner, retry] {
+        assert_eq!(
+            caller.recv_timeout(WAIT).unwrap().unwrap(),
+            version(&core, 0)
+        );
+    }
+    {
+        let hooks = core.test_hooks.lock();
+        assert_eq!(
+            (hooks.caller_wakes, hooks.retry_wakes),
+            (1, 2),
+            "(owner wakes, retry wakes)"
+        );
+    }
+    drop(core);
+    drop(db);
+}
+
+#[test]
+fn only_a_worker_apply_counts_as_an_inline_install() {
+    let fixture = Fixture::new();
+    let db = fixture.open();
+    let core = Arc::clone(&db.core);
+    let installs = || {
+        db.live_nvmeof_stats()
+            .expect("live metrics")
+            .counts
+            .inline_installs
+    };
+    let worker_idle = || {
+        wait_for("the worker turn ends", || {
+            core.publisher.harvesters_in_flight() == 0
+        });
+    };
+    core.write(fixture.operation(0, 1), vec![put(1, 1)], None)
+        .unwrap();
+    worker_idle();
+    assert_eq!(installs(), 0, "the caller applied, the worker did not");
+    core.submit(fixture.operation(0, 2), vec![put(2, 2)])
+        .unwrap();
+    core.wait_published_before(2).unwrap();
+    worker_idle();
+    assert_eq!(installs(), 1, "no caller waits, so the worker applied");
+    core.wait_settled().unwrap();
+    drop(core);
+    drop(db);
+}
+
+#[test]
+fn dispatch_requests_do_not_redefer_the_barrier_suffix() {
+    let fixture = Fixture::new_with_config(128, shape(), 2, |config| {
+        config.max_pending_batches = 4;
+    });
+    let mut db = fixture.open();
+    let core = Arc::clone(&db.core);
+    let (entered, resume) = core.table.pause_after_member(0);
+    let lower = spawn_write(&core, fixture.operation(0, 1), vec![put(1, 1), put(11, 1)]);
+    entered.recv_timeout(WAIT).unwrap();
+    let dropping = spawn(&core, |core| {
+        core.write_drop_cells(
+            [0xd0; 16],
+            Mutation::DropCells {
+                keyspace: KeySpace(0),
+                first_cell: CellId::Integer(0),
+                last_cell: CellId::Integer(0),
+            },
+        )
+    });
+    wait_for("the drop is durable behind the lower write", || {
+        core.sequencer.resolution(1) == Some(Resolution::Durable)
+    });
+    core.submit(fixture.operation(1, 3), vec![put(2, 2)])
+        .unwrap();
+    wait_for("the higher write is durable above the barrier", || {
+        core.sequencer.resolution(2) == Some(Resolution::Durable)
+    });
+    // More requests than the barrier holds deferred entries. The second query
+    // answers only after the pass that the first one followed.
+    for _ in 0..8 {
+        core.publisher.request_dispatch();
+        core.published_next();
+        core.published_next();
+    }
+    assert!(core.ensure_healthy().is_ok());
+    resume.send(()).unwrap();
+    lower.recv_timeout(WAIT).unwrap().unwrap();
+    dropping.recv_timeout(WAIT).unwrap().unwrap();
+    core.wait_settled().unwrap();
+    assert_eq!(value(&mut db, 1), None, "the drop cleared the lower put");
+    assert_eq!(value(&mut db, 2), Some(vec![2; 32]));
+    drop(core);
+    db.shutdown().unwrap();
+}
+
+#[test]
+fn a_worker_claim_panic_fail_stops_without_deadlock() {
+    let fixture = Fixture::new();
+    let db = fixture.open();
+    let core = Arc::clone(&db.core);
+    core.test_hooks.lock().panic_after_claim = Some(0);
+    core.submit(fixture.operation(0, 1), vec![put(1, 1)])
+        .unwrap();
+    wait_for("the worker claim panic settles Unknown", || {
+        core.sequencer.resolution(0) == Some(Resolution::Unknown)
+    });
+    assert!(core.ensure_healthy().is_err());
+    drop(core);
+    drop(db);
+}
+
+/// Every batch of one chain waits on its predecessor and no caller waits, so
+/// the thread that publishes the head publishes the whole chain. It must walk
+/// the chain iteratively: one stack level per link overflows the owner
+/// worker's default 2 MiB stack.
+#[test]
+fn a_long_same_key_chain_publishes_without_recursion() {
+    const LINKS: u64 = 4000;
+    let fixture = Fixture::new_with_config(8192, shape(), 64, |config| {
+        config.max_pending_batches = 4096;
+        config.max_pending_bytes = 64 * 1024 * 1024;
+        config.storage.wal_file_bytes = 1 << 20;
+    });
+    let mut db = fixture.open();
+    let core = Arc::clone(&db.core);
+    core.clients[1]
+        .client
+        .lock()
+        .leased_test_hold_next_completion();
+    core.submit(fixture.operation(1, 1), vec![put(1, 1)])
+        .unwrap();
+    // Four other owners: one partition holds at most 1024 unpublished batches.
+    for link in 1..LINKS {
+        let owner = [0, 2, 3, 4][link as usize % 4];
+        core.submit(fixture.operation(owner, 1 + link), vec![put(1, link as u8)])
+            .unwrap();
+    }
+    let last = LINKS - 1;
+    wait_for("the chain waits on its held head", || {
+        core.sequencer.resolution(last) == Some(Resolution::Durable)
+            && core.dependents_of(last - 1) == Some(vec![last])
+    });
+    core.clients[1].client.lock().leased_test_release_held();
+    wait_for("the whole chain publishes", || {
+        core.sequencer.resolution(last) == Some(Resolution::Published)
+    });
+    core.wait_settled().unwrap();
+    assert!(core.ensure_healthy().is_ok());
+    assert_eq!(value(&mut db, 1), Some(vec![last as u8; 32]));
+    drop(core);
+    db.shutdown().unwrap();
+}
+
+#[test]
+fn oversized_batch_is_refused_before_allocation_and_leaves_no_hole() {
+    let fixture = Fixture::new_with_config(128, shape(), 2, |config| {
+        config.storage.batch_limits.max_encoded_bytes = 1024;
+    });
+    let mut db = fixture.open();
+    let core = Arc::clone(&db.core);
+    let oversized = Mutation::Put {
+        keyspace: KeySpace(0),
+        key: 1u32.to_be_bytes().to_vec().into(),
+        value: vec![7; 4096].into(),
+    };
+    let error = core
+        .write(fixture.operation(0, 1), vec![oversized], None)
+        .unwrap_err();
+    assert!(error.message().contains("TooLarge"), "{error}");
+    assert_eq!(core.next_sequence(), 0);
+    assert_eq!(core.sequencer.reuse_next(), 0);
+    assert!(core.ensure_healthy().is_ok());
+    let written = core
+        .write(fixture.operation(0, 2), vec![put(2, 2)], None)
+        .unwrap();
+    assert_eq!(written, version(&core, 0));
+    core.wait_settled().unwrap();
+    assert_eq!(value(&mut db, 2), Some(vec![2; 32]));
+    drop(core);
+    drop(db);
+    let mut reopened = fixture.open();
+    assert_eq!(value(&mut reopened, 2), Some(vec![2; 32]));
+    assert!(reopened.core.ensure_healthy().is_ok());
+    reopened.shutdown().unwrap();
+}
+
+#[test]
+fn submit_many_split_segments_all_apply_without_timeout() {
+    let fixture = Fixture::new_with_config(128, shape(), 2, |config| {
+        config.storage.max_batches_per_partition = 1;
+    });
+    let mut db = fixture.open();
+    let core = Arc::clone(&db.core);
+    let inputs = vec![
+        (fixture.operation(0, 1), vec![put(1, 1)]),
+        (fixture.operation(0, 2), vec![put(2, 2)]),
+    ];
+    let versions = core.submit_many(&inputs).unwrap();
+    assert_eq!(versions, vec![version(&core, 0), version(&core, 1)]);
+    core.drain().unwrap();
+    for sequence in [0, 1] {
+        assert!(
+            !core.sequencer.slot(sequence).data.lock().caller_applies,
+            "no caller waits for sequence {sequence}"
+        );
+    }
+    assert_eq!(value(&mut db, 1), Some(vec![1; 32]));
+    assert_eq!(value(&mut db, 2), Some(vec![2; 32]));
+    core.wait_settled().unwrap();
+    assert_eq!(core.admission.charges(), AdmissionCharges::default());
+    drop(core);
+    db.shutdown().unwrap();
+}
+
+#[test]
+fn write_relocated_caller_applies_and_returns_address() {
+    let fixture = Fixture::new();
+    let mut db = fixture.open();
+    let core = Arc::clone(&db.core);
+    let (written, address) = core
+        .write_relocated(fixture.operation(0, 1), vec![put(1, 1)])
+        .unwrap();
+    assert_eq!(written, version(&core, 0));
+    assert_eq!(core.sequencer.resolution(0), Some(Resolution::Published));
+    assert!(address.len > 0, "relocation returned its owner address");
+    assert_eq!(
+        value(&mut db, 1),
+        None,
+        "a relocated copy inserts no index entry"
+    );
+    core.wait_settled().unwrap();
+    drop(core);
+    db.shutdown().unwrap();
+}
+
+#[test]
+fn stop_bound_fails_database_and_wakes_paused_handoff() {
+    let fixture = Fixture::new_with_config(128, shape(), 2, |config| {
+        config.timeout = Duration::from_millis(200);
+    });
+    let db = fixture.open();
+    let core = Arc::clone(&db.core);
+    let expected = version(&core, 0);
+    let (hook, entered, resume) = gate();
+    core.test_hooks.lock().before_handoff_claim = Some(hook);
+    let writer = spawn_write(&core, fixture.operation(0, 1), vec![put(1, 1)]);
+    entered.recv_timeout(WAIT).unwrap();
+    let shutdown = spawn(&core, |core| core.shutdown());
+    assert!(
+        shutdown.recv_timeout(WAIT).unwrap().is_err(),
+        "the stop bound must fail the database"
+    );
+    assert_eq!(core.publisher.handoffs_in_flight(), 1);
+    resume.send(()).unwrap();
+    let error = writer.recv_timeout(WAIT).unwrap().unwrap_err();
+    assert_eq!(error.uncertain_version, Some(expected), "{error}");
+    assert_eq!(core.publisher.handoffs_in_flight(), 0);
+    assert_eq!(core.sequencer.resolution(0), Some(Resolution::Unknown));
+    drop(core);
+    drop(db);
 }

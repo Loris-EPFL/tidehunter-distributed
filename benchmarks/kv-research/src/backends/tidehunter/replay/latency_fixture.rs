@@ -34,6 +34,7 @@ use super::{TidehunterBackend, shape};
 use crate::backend::{BackendResult, KvBackend, native_error};
 use crate::backends::replay::ReplayBackend;
 use crate::backends::tidehunter::open_record::{OpenKind, OpenRecord};
+use crate::config::DurabilityTier;
 use serde::Deserialize;
 use serde_json::json;
 use std::collections::BTreeMap;
@@ -43,7 +44,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
-use tidehunter::distributed::durability::{DurabilityTier, DurableCutConfig};
+use tidehunter::distributed::durability::DurableCutConfig;
 use tidehunter::distributed::nvmeof::NvmeofTransport;
 use tidehunter::distributed::remote_db::RemoteDatabaseConfig;
 use tidehunter::distributed::sui;
@@ -236,7 +237,6 @@ fn tls() -> TlsFiles {
 /// the pinned replay batch limits (one 519-member complete batch is one frame).
 fn remote_config(
     db: u8,
-    tier: DurabilityTier,
     addresses: &[String],
     durable_cut: Option<DurableCutConfig>,
 ) -> BackendResult<RemoteDatabaseConfig> {
@@ -277,13 +277,7 @@ fn remote_config(
             "max_inflight_bytes": 4 * 1024 * 1024,
             "connect_timeout_ms": 10_000,
             "io_timeout_ms": 60_000,
-            "leased_durability": match tier {
-                DurabilityTier::Native => "native",
-                DurabilityTier::Synchronous => "synchronous",
-            },
             "leased_write_window": 1,
-            "leased_sync": "per_frame_fua",
-            "leased_flush_min_frame_bytes": 0,
             "inline_reads": true,
             "lease_ahead": true,
             "polled_writes": false
@@ -327,7 +321,6 @@ fn replay_config(
                     "owners": driver.owners,
                     "external_remote_config": remote_config(
                         *id,
-                        driver.tier,
                         &owner_addresses,
                         driver.durable_cut,
                     )?
@@ -455,7 +448,7 @@ pub async fn run(driver_path: &Path, output: &Path) -> BackendResult<()> {
     let mut databases = BTreeMap::new();
     for id in &driver.node_databases {
         let (owner_set, addresses, hosts) = start_owners(&root, *id, driver.owners)?;
-        let configuration = remote_config(*id, driver.tier, &addresses, driver.durable_cut)?;
+        let configuration = remote_config(*id, &addresses, driver.durable_cut)?;
         let base = root.join(format!("db-{id}"));
         let coordinator = base.join("coordinator");
         fs::create_dir_all(&coordinator)?;
@@ -503,7 +496,6 @@ pub async fn run(driver_path: &Path, output: &Path) -> BackendResult<()> {
                     .collect(),
                 owners: driver.owners,
                 backend_name: "tidehunter_leased_fixture",
-                durability_tier: driver.tier,
                 evidence_path: base.clone(),
                 effective_configuration: json!({
                     "backend": "tidehunter_leased_fixture",

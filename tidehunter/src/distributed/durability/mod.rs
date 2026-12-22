@@ -1,151 +1,82 @@
-//! Write-durability tiers of the distributed engine.
+//! Durability of the distributed engine: one contract, the contract of native
+//! Tidehunter. [`frontier`] holds the only frontier tracker and the only
+//! syncer; [`native`] holds the acknowledgement condition, the failure rules
+//! and the explicit flush.
 //!
-//! Two tiers, one mechanism. [`frontier`] holds the only frontier tracker and the only
-//! syncer. [`native`] and [`synchronous`] hold the acknowledgement conditions. The default
-//! tier is [`DurabilityTier::Native`], the contract of native Tidehunter. The contracts, the
-//! failure matrix, and the matched benchmark cohorts are in
-//! `docs/distributed/DURABILITY_TIERS.md`.
-//!
-//! No wire or disk format depends on this module. [`ReceiptDurability`] is an in-memory
-//! label.
+//! No wire or disk format depends on this module. [`ReceiptDurability`] is an
+//! in-memory label with one value.
 
 pub mod frontier;
 pub mod native;
-pub mod synchronous;
 
 #[cfg(test)]
 mod tests;
 
-use frontier::{Frontier, FrontierConfig, FrontierError, SyncPolicy};
-use std::str::FromStr;
-use std::time::Instant;
-
-/// Write-acknowledgement tier. Comparisons never mix tiers.
-#[derive(
-    Clone, Copy, Debug, Default, Eq, Hash, PartialEq, serde::Deserialize, serde::Serialize,
-)]
-#[serde(rename_all = "snake_case")]
-pub enum DurabilityTier {
-    /// Acknowledge when the batch and all earlier batches are appended (page cache).
-    /// Background fsync; explicit flush. Same contract as native Tidehunter.
-    #[default]
-    Native,
-    /// Acknowledge when the covering fsync is complete.
-    Synchronous,
-}
-
-impl DurabilityTier {
-    /// Stable label for configuration, receipts, and reports.
-    #[must_use]
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Native => "native",
-            Self::Synchronous => "synchronous",
-        }
-    }
-
-    /// The matched benchmark cohort. Comparison across cohorts is invalid.
-    #[must_use]
-    pub const fn comparison_cohort(self) -> &'static str {
-        match self {
-            Self::Native => "native_pagecache",
-            Self::Synchronous => "value_wal_barrier_and_valkey_appendfsync_always",
-        }
-    }
-
-    /// What a receipt of this tier proves about the acknowledged batch.
-    #[must_use]
-    pub const fn receipt_durability(self) -> ReceiptDurability {
-        match self {
-            Self::Native => ReceiptDurability::Appended,
-            Self::Synchronous => ReceiptDurability::Synced,
-        }
-    }
-
-    /// Whether the owner may reply as soon as the batch is appended.
-    #[must_use]
-    pub const fn ack_after_append(self) -> bool {
-        match self {
-            Self::Native => native::ack_after_append(),
-            Self::Synchronous => synchronous::ack_after_append(),
-        }
-    }
-
-    /// Wait for this tier's acknowledgement condition on a batch ending at `end`.
-    pub fn acknowledge(
-        self,
-        frontier: &Frontier,
-        end: u64,
-        deadline: Option<Instant>,
-    ) -> Result<ReceiptDurability, FrontierError> {
-        match self {
-            Self::Native => native::acknowledge(frontier, end, deadline),
-            Self::Synchronous => synchronous::acknowledge(frontier, end, deadline),
-        }
-    }
-}
-
-impl std::fmt::Display for DurabilityTier {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(self.as_str())
-    }
-}
-
-/// The rejected tier name.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct UnknownTier(pub String);
-
-impl std::fmt::Display for UnknownTier {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(
-            f,
-            "unknown durability tier {:?}; expected \"native\" or \"synchronous\"",
-            self.0
-        )
-    }
-}
-
-impl std::error::Error for UnknownTier {}
-
-impl FromStr for DurabilityTier {
-    type Err = UnknownTier;
-
-    fn from_str(name: &str) -> Result<Self, UnknownTier> {
-        match name {
-            "native" => Ok(Self::Native),
-            "synchronous" => Ok(Self::Synchronous),
-            other => Err(UnknownTier(other.to_owned())),
-        }
-    }
-}
+use frontier::{FrontierConfig, SyncPolicy};
 
 /// What a receipt says about the acknowledged batch. In-memory label only.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub enum ReceiptDurability {
     /// In the owner page cache, with every earlier batch. Survives an owner process crash.
     Appended,
-    /// Covered by a completed fsync. Survives an owner kernel crash.
-    Synced,
 }
 
 impl ReceiptDurability {
     #[must_use]
     pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Appended => "appended",
-            Self::Synced => "synced",
+        "appended"
+    }
+}
+
+fn reject_removed_durability_tier<'de, D>(deserializer: D) -> Result<(), D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let _ = <serde::de::IgnoredAny as serde::Deserialize>::deserialize(deserializer)?;
+    Err(serde::de::Error::custom(
+        "durability.tier was removed from the main line; the only durability is native. Remove the key. Synchronous durability is on feat/nvmeof-extras.",
+    ))
+}
+
+/// Wire-compatible input for a removed durability tier key.
+#[derive(serde::Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct DurabilityConfigInput {
+    max_unsynced_age_ms: Option<u64>,
+    max_pending_completions: usize,
+    #[serde(deserialize_with = "reject_removed_durability_tier")]
+    tier: (),
+}
+
+impl Default for DurabilityConfigInput {
+    fn default() -> Self {
+        Self {
+            max_unsynced_age_ms: None,
+            max_pending_completions: FrontierConfig::DEFAULT_MAX_PENDING,
+            tier: (),
         }
     }
 }
 
+impl<'de> serde::Deserialize<'de> for DurabilityConfig {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let input = DurabilityConfigInput::deserialize(deserializer)?;
+        Ok(Self {
+            max_unsynced_age_ms: input.max_unsynced_age_ms,
+            max_pending_completions: input.max_pending_completions,
+        })
+    }
+}
+
 /// Engine configuration of the durability layer. Every field has the native default.
-#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Deserialize, serde::Serialize)]
-#[serde(default, deny_unknown_fields)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize)]
 pub struct DurabilityConfig {
-    pub tier: DurabilityTier,
     /// Opt-in: also sync once the oldest unsynced byte is this old (milliseconds). `None`
     /// (default) is native Tidehunter: sync only when a WAL fragment is finalized, or on
-    /// demand (flush, Synchronous acknowledgement, checkpoint capture).
+    /// demand (explicit flush, checkpoint capture).
     pub max_unsynced_age_ms: Option<u64>,
     /// Capacity of each owner's out-of-order completion buffer.
     pub max_pending_completions: usize,
@@ -154,7 +85,6 @@ pub struct DurabilityConfig {
 impl Default for DurabilityConfig {
     fn default() -> Self {
         Self {
-            tier: DurabilityTier::Native,
             max_unsynced_age_ms: None,
             max_pending_completions: FrontierConfig::DEFAULT_MAX_PENDING,
         }
@@ -162,14 +92,6 @@ impl Default for DurabilityConfig {
 }
 
 impl DurabilityConfig {
-    #[must_use]
-    pub fn with_tier(tier: DurabilityTier) -> Self {
-        Self {
-            tier,
-            ..Self::default()
-        }
-    }
-
     /// Frontier parameters for one owner WAL whose durable end is `start` and whose
     /// fragment size is `fragment_bytes` (the owner storage configuration).
     #[must_use]
@@ -185,11 +107,10 @@ impl DurabilityConfig {
     }
 }
 
-/// Coordinator configuration of the durable cut. Native-tier recovery keeps an
+/// Coordinator configuration of the durable cut. Native recovery keeps an
 /// exact prefix of the coordinator's version order, as a single native WAL
 /// does after a power loss: recovery extends the persisted cut over the
 /// unbroken run of surviving versions and stops at the first missing one.
-/// Synchronous acknowledgements are per-batch durable and never truncated.
 /// The defaults nudge at 1000 ms, or once one owner fragment per owner was
 /// appended above the cut (see [`DurableCutConfig::lag_bytes`]).
 #[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Deserialize, serde::Serialize)]

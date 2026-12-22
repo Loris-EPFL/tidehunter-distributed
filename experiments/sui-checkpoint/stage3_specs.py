@@ -36,10 +36,6 @@ every family uses `MEASUREMENT_OPERATIONS`, the pre-calibration default. The
 counts enter every spec, so a spec written from a different calibration is
 refused instead of silently replaced.
 
-The phase-A probe (`probe_case`) is a separate arm-B synchronous write cell. It
-is not one of the 72 campaign cells; it is run once before the grid so the
-watch sees the real per-write barrier rate on the store host.
-
 Usage: `stage3_specs.py --root DIR [--rehearsal | --external TIER=DIR ...]
 [--native-root DIR] [--calibration FILE] [--validate BINARY]`.
 """
@@ -55,7 +51,7 @@ KEYS = 65536
 SEED = 1775
 BATCH = 26
 SIZES = (256, 8192)
-TIERS = ('native', 'synchronous')
+TIERS = ('native',)
 CALLERS = (2, 4, 8, 16)
 OWNERS = 2
 MEASUREMENT_OPERATIONS = 200_000
@@ -94,8 +90,6 @@ PILOT_OPERATIONS = 200_000
 CALIBRATION_VALUE_SIZE = 8_192
 # The binary's own wait at a measurement marker; below the engine's 300 s limit.
 GATE_SECONDS = 240
-PROBE_CASE = 'S3-P1-armB-c8-synchronous-probe'
-PROBE_OPERATIONS = 5_000
 # The engine's own cell deadline, the shutdown it allows itself and the driver's
 # allowance for the copy-back, upload and owner stop after it.
 DEADLINE_SECONDS = 600
@@ -326,9 +320,6 @@ def load_external(directory, *, tier, database=None):
             f'external preparation control transport must be mTLS TCP: {directory}')
     if manifest.get('live_transport') != LIVE_TRANSPORT:
         raise ValueError(f'external preparation must use the {LIVE_TRANSPORT} data path')
-    if manifest.get('durability_tier') != tier:
-        raise ValueError(f'external preparation tier {manifest.get("durability_tier")!r} '
-                         f'is not {tier!r}: {directory}')
     databases = config.get('databases') or {}
     name = database if database is not None else next(iter(databases), None)
     if name not in databases:
@@ -345,8 +336,6 @@ def load_external(directory, *, tier, database=None):
         raise ValueError('external database must name one distinct endpoint per owner partition')
     if document.get('tls', {}).get('transport') != CONTROL_TRANSPORT:
         raise ValueError('external database must use the mTLS TCP control transport')
-    if document.get('live_nvme', {}).get('leased_durability') != tier:
-        raise ValueError('external database durability tier differs from its preparation')
     if document.get('read_cache_bytes') != 0:
         raise ValueError('external database must be prepared with the coordinator read cache off')
     hosts = manifest.get('hosts') or []
@@ -438,13 +427,6 @@ def cells():
     return rows
 
 
-def probe_case():
-    """The phase-A arm-B synchronous write probe: one full preload, 5,000 calls."""
-    return dict(case_id=PROBE_CASE, arm='B', mix='write', size=8192,
-                distribution='uniform', tier='synchronous', concurrency=8,
-                batch=None, cache=GRID_CACHE_ENTRIES, reference=False, probe=True)
-
-
 def store_root(case, root, native_root=None):
     """The absolute root of the host that runs the cell's store."""
     if native_root is not None and case['arm'] == 'B':
@@ -459,14 +441,13 @@ def backend(case, root, *, native_root=None, external=None):
         return dict(kind='native', options=dict(
             path=str(directory / 'native'),
             value_cache_size=case['cache'],
-            durability='value_wal_barrier' if case['tier'] == 'synchronous'
-            else 'page_cache'))
+            durability='page_cache'))
     if external is None:
         return dict(kind='tidehunter', options=dict(
             transport=dict(kind='tcp-trusted'),
             path=str(directory / 'coordinator'),
             evidence=str(directory / 'evidence'),
-            owners=OWNERS, key_count=KEYS, durability_tier=case['tier'],
+            owners=OWNERS, key_count=KEYS,
             value_cache_size=case['cache'],
             local_geometry=dict(fragment_bytes=4 << 20, wal_file_bytes=64 << 20),
             index=dict(frag_size=8 << 20, wal_file_size=32 << 20)))
@@ -475,7 +456,7 @@ def backend(case, root, *, native_root=None, external=None):
         transport=dict(CONTROL_TRANSPORT),
         path=str(directory / 'coordinator'),
         evidence=str(directory / 'evidence'),
-        owners=OWNERS, key_count=KEYS, durability_tier=case['tier'],
+        owners=OWNERS, key_count=KEYS,
         value_cache_size=case['cache'],
         coordinator_read_cache_bytes=0,
         external_remote_config=prepared['document'],
@@ -569,18 +550,6 @@ def write(root, measurement_operations=MEASUREMENT_OPERATIONS, *, counts=None,
     return written
 
 
-def write_probe(root, *, native_root=None, external=None):
-    """Write the phase-A probe spec; it carries no calibrated count."""
-    root = Path(root)
-    if not root.is_absolute():
-        raise ValueError(f'the campaign root must be absolute: {root}')
-    case = probe_case()
-    return write_one(
-        root / 'stage3' / 'probe' / 'spec' / f'{case["case_id"]}.json',
-        run_config(case, root, native_root=native_root, external=external,
-                   measurement_operations=PROBE_OPERATIONS))
-
-
 def external_items(values):
     """Parse repeated `TIER=DIR` values into `[(tier, Path)]`."""
     items = []
@@ -613,15 +582,13 @@ def main():
     if args.rehearsal and args.external:
         raise SystemExit('--rehearsal runs the local fixture and takes no --external')
     if not args.rehearsal and not args.external:
-        raise SystemExit('the cluster set needs --external TIER=DIR for both tiers; '
+        raise SystemExit('the cluster set needs --external TIER=DIR; '
                          'pass --rehearsal for the labelled single-host fixture')
     external = (external_map(external_items(args.external), database=args.external_database)
                 if args.external else None)
     counts = read_calibration(args.calibration) if args.calibration else None
     paths = write(args.root, args.measurement_operations, counts=counts,
                   native_root=args.native_root, external=external)
-    probe = (None if args.rehearsal else
-             write_probe(args.root, native_root=args.native_root, external=external))
     if args.validate:
         import subprocess
         for path in paths:
@@ -629,7 +596,6 @@ def main():
                             '--validate-config', '--output', str(args.root / 'stage3' / 'admission')],
                            check=True, stdout=subprocess.DEVNULL, timeout=60)
     print(json.dumps(dict(cells=len(paths), sizes=list(SIZES),
-                          probe=str(probe) if probe else None,
                           measurement_operations=counts or args.measurement_operations,
                           mode='rehearsal' if external is None else 'cluster')))
 
