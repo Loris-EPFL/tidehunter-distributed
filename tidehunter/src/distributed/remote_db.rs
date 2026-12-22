@@ -3645,14 +3645,22 @@ impl StreamControls {
         Self { handles }
     }
 
-    /// Drains every owner stream to `target` and waits for each acknowledgement.
-    /// Owners are drained one after the other: a store is cold and the slowest
-    /// owner bounds it either way.
+    /// Drains every owner stream to `target`: asks all owners, then waits for
+    /// each acknowledgement, so a store waits for the slowest owner and not for
+    /// the sum of all of them.
     pub(crate) fn drain_to(&self, target: BatchVersion) -> Result<(), LocalDbError> {
+        let failed = |partition: u32, error: LocalDbError| {
+            LocalDbError::new(format!("drain owner {partition} to {target:?}: {error}"))
+        };
+        let mut pending = Vec::with_capacity(self.handles.len());
         for (partition, handle) in &self.handles {
-            handle.drain_to(target).map_err(|error| {
-                LocalDbError::new(format!("drain owner {partition} to {target:?}: {error}"))
-            })?;
+            let ack = handle
+                .drain_to(target)
+                .map_err(|error| failed(*partition, error))?;
+            pending.push((*partition, ack));
+        }
+        for (partition, ack) in pending {
+            receive(ack).map_err(|error| failed(partition, error))?;
         }
         Ok(())
     }
@@ -3708,17 +3716,18 @@ impl ControlHandle {
         signal_worker_wake(&fd)
     }
 
-    /// Freezes this owner worker's allocation view at `target` and waits for its
-    /// acknowledgement. A worker that already failed drops the acknowledgement,
-    /// which surfaces as an error instead of covering a queue that never drained.
-    fn drain_to(&self, target: BatchVersion) -> Result<(), LocalDbError> {
+    /// Asks this owner worker to freeze its allocation view at `target` and
+    /// returns the acknowledgement to wait on. A worker that already failed
+    /// drops it, which surfaces as an error instead of covering a queue that
+    /// never drained.
+    fn drain_to(&self, target: BatchVersion) -> Result<Pending<()>, LocalDbError> {
         let (reply, pending) = mpsc::sync_channel(1);
         self.sender
             .upgrade()
             .ok_or_else(|| LocalDbError::new("TCP worker stopped"))?
             .send(Command::DrainTo(target, reply))?;
         self.wake_worker()?;
-        receive(pending)
+        Ok(pending)
     }
 
     fn owner_timeline_arm(&self, limit: usize) -> Result<(), LocalDbError> {
@@ -4151,6 +4160,9 @@ mod value_cache_tests;
 
 #[cfg(test)]
 mod empty_value_tests;
+
+#[cfg(test)]
+mod save_drain_tests;
 
 #[cfg(test)]
 mod reduced_key_batch_tests;
