@@ -60,9 +60,12 @@ fn batch_visibility() {
             for _ in 0..3 {
                 {
                     let mut updates = lock(&staged);
+                    let state = updates
+                        .first()
+                        .map_or(CommitState::Pending, |(flag, _, _)| flag.state());
                     let mut keep = Vec::new();
                     for (flag, key, value) in updates.drain(..) {
-                        match flag.state() {
+                        match state {
                             CommitState::Pending => keep.push((flag, key, value)),
                             CommitState::Committed => {
                                 lock(&cell).visible[key] = value == 11 || value == 12;
