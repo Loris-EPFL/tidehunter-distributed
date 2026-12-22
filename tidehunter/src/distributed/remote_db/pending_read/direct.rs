@@ -900,9 +900,22 @@ impl DirectReads {
                         reconnect_retries += 1;
                         continue;
                     }
+                    let local = transport_error(error);
                     // The owner, the controller pool or the session refused:
-                    // only this read fails, and the next one asks again.
-                    return Err(transport_error(error));
+                    // only this read fails, and the next one asks again. A
+                    // superseded epoch is not a read error: another coordinator
+                    // fenced this one, which must stop serving, caches included.
+                    if local.message() == crate::distributed::tcp::STALE_AUTHORITY {
+                        super::super::record_first_failure(
+                            &self.state.first_failure,
+                            None,
+                            None,
+                            "read_control",
+                            &local,
+                        );
+                        self.state.poison();
+                    }
+                    return Err(local);
                 }
                 Err(mpsc::RecvTimeoutError::Timeout) => {
                     return Err(deadline_error("remote read deadline expired"));

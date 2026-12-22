@@ -304,6 +304,10 @@ pub enum PollingPolicy {
     Busy,
 }
 
+/// The owner's refusal of a request whose authority epoch is no longer the
+/// active one: another coordinator fenced it.
+pub(crate) const STALE_AUTHORITY: &str = "stale or sealed request authority";
+
 /// Budget for the bounded initial-fence metadata chain: 11 synchronous fsyncs
 /// (Preparing manifest 2, epoch directory 1, WAL file/directory 2, registration 2,
 /// WAL root 2, Active manifest 2) at 3 s each, plus 1.5 s for the initial mmap.
