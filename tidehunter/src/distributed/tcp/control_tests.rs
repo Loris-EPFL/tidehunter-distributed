@@ -71,6 +71,77 @@ fn reply_follows_admission_release_on_every_completion_path() {
     }
 }
 
+fn live_poll() -> Request {
+    Request::DurableProgress {
+        authority_epoch: 1,
+        epoch: 1,
+        after: 0,
+        max_wait_ms: 0,
+        sync: false,
+    }
+}
+
+/// An exclusive control leaves two stream requests runnable. The worker that
+/// dequeues the first wakes another for the second, so the second completes
+/// while the first is still paused.
+#[test]
+fn a_dequeue_wakes_a_worker_for_the_next_runnable_request() {
+    let temp = tempdir::TempDir::new("control-chain-wake").unwrap();
+    let (_, node) = live_fencing::open_live(temp.path());
+    let status = Request::Status {
+        protocol: PROTOCOL,
+        database: Some(node.database()),
+    };
+    let (completed, completions) = mpsc::sync_channel(4);
+    let (first_entered, release_first) = node.control.pause_next_stream_request();
+    assert!(command(&node, 1, live_poll(), 4096, &completed).is_ok());
+    first_entered.recv_timeout(PROGRESS_CAP).unwrap();
+    // The status waits for the paused request; two stream requests wait behind it.
+    assert!(command(&node, 2, status, 4096, &completed).is_ok());
+    assert!(command(&node, 3, live_poll(), 4096, &completed).is_ok());
+    assert!(command(&node, 4, live_poll(), 4096, &completed).is_ok());
+    let (third_entered, release_third) = node.control.pause_next_stream_request();
+    release_first.send(()).unwrap();
+    receive(&completions, 1);
+    receive(&completions, 2);
+    third_entered.recv_timeout(PROGRESS_CAP).unwrap();
+    receive(&completions, 4);
+    release_third.send(()).unwrap();
+    receive(&completions, 3);
+    live_fencing::shutdown(&node, 1);
+}
+
+/// Bursts of stream and exclusive requests. Each burst ends with no further
+/// submit, so a lost wake would leave its last requests in the queue.
+#[test]
+fn every_burst_of_mixed_requests_completes_without_a_further_submit() {
+    const BURST: u64 = 8;
+    let temp = tempdir::TempDir::new("control-wake-bursts").unwrap();
+    let (_, node) = live_fencing::open_live(temp.path());
+    let database = node.database();
+    let (completed, completions) = mpsc::sync_channel(BURST as usize);
+    for burst in 0..500 {
+        for slot in 0..BURST {
+            let request = if (burst + slot) % 3 == 0 {
+                Request::Status {
+                    protocol: PROTOCOL,
+                    database: Some(database),
+                }
+            } else {
+                live_poll()
+            };
+            assert!(command(&node, slot + 1, request, 4096, &completed).is_ok());
+        }
+        for _ in 0..BURST {
+            let completion = completions
+                .recv_timeout(PROGRESS_CAP)
+                .unwrap_or_else(|error| panic!("burst {burst}: {error}"));
+            completion.response.unwrap();
+        }
+    }
+    live_fencing::shutdown(&node, 1);
+}
+
 /// The retired CheckpointPosition tag reaches the owner as a clear refusal,
 /// not as a position proof or a flush barrier.
 #[test]
