@@ -26,6 +26,8 @@ fn a_zero_length_value_is_answered_from_the_index_without_an_owner_read() {
         .expect("write");
     db.drain().expect("drain");
     db.core.wait_settled().expect("settled");
+    let published = db.stats().published_batches;
+    super::pipeline_tests::wait_publication_tails(&db.core, published);
     db.clear_read_cache();
 
     let before = db.reader.cache_misses();

@@ -116,9 +116,10 @@ pub(crate) struct OwnerPins {
     /// Dedicated control session whose pins the cached entries belong to.
     /// Zero while that session is being replaced or after it was lost.
     active_session: AtomicU64,
-    /// A dedicated control session broke while lane namespace slots were
-    /// attached: its owner pins are gone, so the read authority must stop.
-    session_lost: AtomicBool,
+    /// Dedicated sessions that broke while namespace slots held their pins.
+    /// A slot attached before the last one has no owner pin any more: its
+    /// holder retires it and opens the file again.
+    lost_sessions: AtomicU64,
     /// Tokens whose release has not yet succeeded. Their owner reservations
     /// stay counted in `count` until release succeeds or their session dies.
     unreleased: Mutex<UnreleasedQueue>,
@@ -156,7 +157,7 @@ impl OwnerPins {
             dedicated: client.is_some(),
             control: Mutex::new(client),
             active_session: AtomicU64::new(active_session),
-            session_lost: AtomicBool::new(false),
+            lost_sessions: AtomicU64::new(0),
             unreleased: Mutex::new(UnreleasedQueue {
                 pins: Vec::new(),
                 active: 0,
@@ -174,24 +175,45 @@ impl OwnerPins {
         self.count.load(Ordering::Acquire)
     }
 
-    pub(crate) fn session_lost(&self) -> bool {
-        self.session_lost.load(Ordering::Acquire)
+    /// Number of sessions that broke under attached slots. Acquire pairs with
+    /// the Release increment. A reader that misses a newer count uses a slot
+    /// as a read in flight does.
+    pub(crate) fn lost_sessions(&self) -> u64 {
+        self.lost_sessions.load(Ordering::Acquire)
+    }
+
+    /// Replace the dedicated pin-control session if it broke. A no-op without
+    /// one.
+    pub(crate) fn ensure_session(&self, deadline: Instant) -> Result<(), TcpError> {
+        if !self.dedicated {
+            return Ok(());
+        }
+        let mut control = self
+            .control
+            .lock()
+            .map_err(|_| TcpError::new("owner pin control client poisoned"))?;
+        let client = control
+            .as_mut()
+            .ok_or_else(|| TcpError::new("owner pin control client missing"))?;
+        self.ensure_dedicated_session_locked(client, deadline)
     }
 
     #[cfg(test)]
-    pub(crate) fn mark_session_lost_for_test(&self) {
-        self.session_lost.store(true, Ordering::Release);
+    pub(crate) fn break_session_for_test(&self) {
+        if let Ok(mut control) = self.control.lock()
+            && let Some(client) = control.as_mut()
+        {
+            client.break_session_for_test();
+        }
     }
 
-    pub(crate) fn session_lost_error(&self) -> TcpError {
-        TcpError::new("owner pin control session lost with attached namespace slots")
-    }
-
-    /// Replaces a broken dedicated pin-control session. Without any attached
-    /// pin reference, cached entries belong only to the closed session and can
-    /// be discarded safely. With an attached slot, the owner already released
-    /// that slot's pin when the old session closed; fail stop instead of
-    /// serving reads against a released pin.
+    /// Replaces a broken dedicated pin-control session. The owner dropped the
+    /// old session's pins with it, and no late answer of that session can
+    /// reach the new connection. Unreferenced entries go. Referenced ones keep
+    /// their references for the slots that hold them, which retire after the
+    /// `lost_sessions` change; a new pin of the same file takes them over.
+    /// Reads already in flight finish: a file is revoked, drained and
+    /// tombstoned before it is unlinked, and they read their own descriptor.
     fn ensure_dedicated_session_locked(
         &self,
         client: &mut Client,
@@ -200,29 +222,27 @@ impl OwnerPins {
         if !client.broken {
             return Ok(());
         }
-        self.active_session.store(0, Ordering::Release);
-        let mut has_references = false;
-        for shard in self.shards.iter() {
-            if let Ok(entries) = shard.lock()
-                && entries.values().any(|entry| entry.refs > 0)
-            {
-                has_references = true;
-                break;
-            }
-        }
-        if has_references {
-            self.session_lost.store(true, Ordering::Release);
-            return Err(self.session_lost_error());
-        }
+        // Zero on a failed replacement too, so that no entry is served and a
+        // later call tries again. Only the first pass counts the loss.
+        let first = self.active_session.swap(0, Ordering::AcqRel) != 0;
         let mut removed = 0usize;
+        let mut referenced = false;
         for shard in self.shards.iter() {
             if let Ok(mut entries) = shard.lock() {
-                removed += entries.len();
-                entries.clear();
+                entries.retain(|_, entry| {
+                    let keep = entry.refs > 0;
+                    referenced |= keep;
+                    removed += usize::from(!keep);
+                    keep
+                });
             }
         }
         if removed > 0 {
             self.count.fetch_sub(removed, Ordering::AcqRel);
+        }
+        if first && referenced {
+            // Release: pairs with `lost_sessions`.
+            self.lost_sessions.fetch_add(1, Ordering::Release);
         }
         client.replace_read_session(deadline)?;
         let session = client.read_session();
@@ -281,7 +301,7 @@ impl OwnerPins {
         let entry = shard.get_mut(&key)?;
         if self.dedicated {
             let active_session = self.active_session.load(Ordering::Acquire);
-            if self.session_lost() || active_session == 0 || entry.session != active_session {
+            if active_session == 0 || entry.session != active_session {
                 return None;
             }
         }
@@ -368,9 +388,6 @@ impl OwnerPins {
         address: crate::distributed::types::PhysicalValueAddress,
         deadline: Instant,
     ) -> Result<PinAcquire, TcpError> {
-        if self.session_lost() {
-            return Err(self.session_lost_error());
-        }
         let key = (authority, partition, generation, file);
         if let Some((location, lease)) = self.acquire_existing(key) {
             return Ok(PinAcquire::Ready { location, lease });
@@ -382,9 +399,6 @@ impl OwnerPins {
         // Best-effort retry of earlier failed releases; a stale queued failure
         // does not hide a valid hit or block room that is still reserved.
         let _ = self.flush_unreleased_until(lane_client, deadline);
-        if self.session_lost() {
-            return Err(self.session_lost_error());
-        }
         if let Some((location, lease)) = self.acquire_existing(key) {
             return Ok(PinAcquire::Ready { location, lease });
         }
@@ -477,7 +491,7 @@ impl OwnerPins {
             self.request_release();
             return Ok(PinAcquire::Wait);
         }
-        let entry = PinEntry {
+        let mut entry = PinEntry {
             token,
             session,
             location: location.clone(),
@@ -489,6 +503,12 @@ impl OwnerPins {
                 .shard(key)
                 .lock()
                 .map_err(|_| TcpError::new("owner pin shard poisoned"))?;
+            // An entry of a lost session keeps the references of slots that
+            // are still retiring; this pin takes them and its reservation.
+            if let Some(stale) = shard.get(&key) {
+                entry.refs += stale.refs;
+                self.count.fetch_sub(1, Ordering::AcqRel);
+            }
             shard.insert(key, entry);
         }
         Ok(PinAcquire::Ready {

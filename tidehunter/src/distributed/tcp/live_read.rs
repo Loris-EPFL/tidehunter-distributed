@@ -500,6 +500,8 @@ pub(crate) struct LiveReadCache {
     archive_lookup: HashMap<(u64, u64), ArchiveSlot>,
     wal_file_bytes: u64,
     owner_pins: Arc<OwnerPins>,
+    /// `OwnerPins::lost_sessions` that the attached slots are current with.
+    lost_pins: u64,
     read_counters: Option<Arc<LiveNvmeCounters>>,
     connect_timeout_ms: u64,
     authority: Arc<std::sync::atomic::AtomicU64>,
@@ -547,6 +549,7 @@ impl LiveReadCache {
             archive_lookup: HashMap::new(),
             wal_file_bytes: 0,
             owner_pins: Arc::new(OwnerPins::new_without_client(OWNER_PIN_CAPACITY)),
+            lost_pins: 0,
             read_counters: None,
             connect_timeout_ms: 0,
             authority: Arc::new(std::sync::atomic::AtomicU64::new(0)),
@@ -650,9 +653,35 @@ impl LiveReadCache {
         self.owner_pins.release_unreferenced(client)
     }
 
-    fn fail_grant(&mut self, _client: &Client, index: usize, _error: &impl std::fmt::Display) {
-        let grant = &mut self.grants[index];
-        grant.broken = true;
+    fn fail_grant(&mut self, index: usize) {
+        self.grants[index].broken = true;
+    }
+
+    /// Retire every slot attached under a pin session that was lost: the
+    /// owner released its pin, so the next read pins and opens it again.
+    fn retire_after_lost_pins(&mut self, client: &mut Client) {
+        let lost = self.owner_pins.lost_sessions();
+        if lost == self.lost_pins {
+            return;
+        }
+        self.lost_pins = lost;
+        let mut ids = Vec::with_capacity(self.grants.len());
+        for grant in &mut self.grants {
+            grant.broken = true;
+            ids.push(grant.id);
+        }
+        for id in ids {
+            self.retire_direct_grant_slots(id);
+        }
+        self.retire_broken(client);
+        if self.finish_pending_retire() {
+            let _ = self.release_pins(client);
+        }
+    }
+
+    /// `OwnerPins::lost_sessions` that the attached slots are current with.
+    pub(crate) fn lost_pins(&self) -> u64 {
+        self.lost_pins
     }
 
     fn retire_broken(&mut self, client: &mut Client) {
@@ -1207,7 +1236,7 @@ impl LiveReadCache {
                             let grant = &mut self.grants[index];
                             grant.broken = true;
                         } else if error.kind() != std::io::ErrorKind::TimedOut {
-                            self.fail_grant(client, index, &error);
+                            self.fail_grant(index);
                         }
                         let _ = self.release_pending(client);
                         return Err(error);
@@ -1391,6 +1420,8 @@ impl LiveReadCache {
         // it is replaced; do that before the first one of this resolve.
         client.replace_read_session(deadline)?;
         self.sync_client_session(client);
+        self.owner_pins.ensure_session(deadline)?;
+        self.retire_after_lost_pins(client);
         #[cfg(test)]
         if let Some(kind) = self.next_resolve_fault.take() {
             return Err(TcpError::with_kind(
@@ -1417,13 +1448,13 @@ impl LiveReadCache {
         }
     }
 
-    /// Retire the direct file slots of the grants behind a failed read, so
-    /// that the next read opens them again: a dead descriptor or controller is
-    /// not reused. Nothing records the failure. With `lost`, evict the lost
-    /// controller first, so that the next grant reconnects. The caller has
-    /// already released its active references for these files; a slot with a
-    /// concurrent reader stays in `pending_retire` until its last release
-    /// notifies the control actor.
+    /// Retire what a failed read used, so that the next read opens it again.
+    /// Nothing records the failure. A device error on a live controller
+    /// retires the failed files alone and drops their cached handles. With
+    /// `lost`, the controller is evicted and every grant on it is retired, so
+    /// that the next grant reconnects. The caller has already released its
+    /// active references; a slot with a concurrent reader stays in
+    /// `pending_retire` until its last release notifies the control actor.
     pub(crate) fn retire_failed_files(
         &mut self,
         client: &mut Client,
@@ -1431,6 +1462,15 @@ impl LiveReadCache {
         lost: bool,
     ) -> Result<(), TcpError> {
         self.sync_client_session(client);
+        if !lost {
+            for file_slot in files {
+                self.retire_file_slot(file_slot);
+            }
+            if self.finish_pending_retire() {
+                let _ = self.release_pins(client);
+            }
+            return Ok(());
+        }
         let mut target_grant_ids = Vec::<u64>::new();
         let mut target_leases = Vec::<Arc<LiveControllerLease>>::new();
         for file_slot in files {
@@ -1451,55 +1491,46 @@ impl LiveReadCache {
                 target_leases.push(lease);
             }
         }
-        if lost {
-            for lease in &target_leases {
-                if let Some(pool) = client.live_pool.as_ref() {
-                    let teardown = super::controller_teardown_deadline(self.connect_timeout_ms);
-                    if let Err(error) = pool.evict_lost(&lease.binding().nqn, teardown) {
-                        return Err(TcpError::with_kind(
-                            error.kind(),
-                            format!("live read cannot evict the lost controller: {error}"),
-                        ));
-                    }
-                }
-            }
-            if !target_leases.is_empty()
-                && let Some(counters) = self.read_counters.as_ref()
-            {
-                counters.record_read_controller_resume();
-            }
-            let mut ids = Vec::new();
-            for grant in &mut self.grants {
-                let shares_lease = grant.lease.as_ref().is_some_and(|lease| {
-                    target_leases
-                        .iter()
-                        .any(|target| Arc::ptr_eq(lease, target))
-                });
-                if shares_lease || target_grant_ids.contains(&grant.id) {
-                    grant.broken = true;
-                    ids.push(grant.id);
-                }
-            }
-            for ((grant_id, _), slot) in &self.files {
-                if ids.contains(grant_id)
-                    || slot.lease().is_some_and(|lease| {
-                        target_leases
-                            .iter()
-                            .any(|target| Arc::ptr_eq(lease, target))
-                    })
-                {
-                    slot.mark_controller_lost();
-                }
-            }
-            target_grant_ids = ids;
-        } else {
-            for grant in &mut self.grants {
-                if target_grant_ids.contains(&grant.id) {
-                    grant.broken = true;
+        for lease in &target_leases {
+            if let Some(pool) = client.live_pool.as_ref() {
+                let teardown = super::controller_teardown_deadline(self.connect_timeout_ms);
+                if let Err(error) = pool.evict_lost(&lease.binding().nqn, teardown) {
+                    return Err(TcpError::with_kind(
+                        error.kind(),
+                        format!("live read cannot evict the lost controller: {error}"),
+                    ));
                 }
             }
         }
-        for grant_id in target_grant_ids {
+        if !target_leases.is_empty()
+            && let Some(counters) = self.read_counters.as_ref()
+        {
+            counters.record_read_controller_resume();
+        }
+        let mut ids = Vec::new();
+        for grant in &mut self.grants {
+            let shares_lease = grant.lease.as_ref().is_some_and(|lease| {
+                target_leases
+                    .iter()
+                    .any(|target| Arc::ptr_eq(lease, target))
+            });
+            if shares_lease || target_grant_ids.contains(&grant.id) {
+                grant.broken = true;
+                ids.push(grant.id);
+            }
+        }
+        for ((grant_id, _), slot) in &self.files {
+            if ids.contains(grant_id)
+                || slot.lease().is_some_and(|lease| {
+                    target_leases
+                        .iter()
+                        .any(|target| Arc::ptr_eq(lease, target))
+                })
+            {
+                slot.mark_controller_lost();
+            }
+        }
+        for grant_id in ids {
             self.retire_direct_grant_slots(grant_id);
         }
         self.retire_broken(client);
@@ -1507,6 +1538,29 @@ impl LiveReadCache {
             let _ = self.release_pins(client);
         }
         Ok(())
+    }
+
+    /// Retire one attached slot and forget its open namespace handle, so that
+    /// the next read of the file opens a new one.
+    fn retire_file_slot(&mut self, failed: &Arc<FileSlot>) {
+        let Some(key) = self
+            .files
+            .iter()
+            .find_map(|(key, slot)| Arc::ptr_eq(slot, failed).then_some(*key))
+        else {
+            return;
+        };
+        let Some(file_slot) = self.files.remove(&key) else {
+            return;
+        };
+        if let Some(lease) = file_slot.lease() {
+            lease.forget_namespace(&file_slot.namespace);
+        }
+        if file_slot.begin_retire() {
+            self.owner_pins.detach(file_slot.pin_key());
+        } else {
+            self.pending_retire.push(file_slot);
+        }
     }
 
     /// Start retirement of every direct file slot of one grant and wake a
@@ -1781,7 +1835,7 @@ impl LiveReadCache {
                     let grant = &mut self.grants[index];
                     grant.broken = true;
                 } else if error.kind() != std::io::ErrorKind::TimedOut {
-                    self.fail_grant(client, index, &error);
+                    self.fail_grant(index);
                 }
                 let _ = self.release_pending(client);
                 return Err(error);

@@ -54,6 +54,9 @@ pub struct LocalDbError {
     /// poisoned, so the cut can never cover the wait. Distinct from a timeout,
     /// which is a retryable deferral.
     cut_failed: bool,
+    /// Set only by [`LocalDbError::defer_relocation`]: a relocation filter
+    /// read failed on a deadline or a refused request.
+    defers_relocation: bool,
 }
 
 impl LocalDbError {
@@ -69,7 +72,20 @@ impl LocalDbError {
             copies_not_durable: false,
             exact_era_manifest: false,
             cut_failed: false,
+            defers_relocation: false,
         }
+    }
+
+    /// Mark a relocation filter read that failed without a device or checksum
+    /// error: the pass is deferred, the database keeps serving.
+    pub(crate) fn defer_relocation(mut self) -> Self {
+        self.defers_relocation = true;
+        self
+    }
+
+    /// True after [`Self::defer_relocation`].
+    pub(crate) fn defers_relocation(&self) -> bool {
+        self.defers_relocation
     }
     pub(crate) fn kind(&self) -> io::ErrorKind {
         self.kind
@@ -144,6 +160,7 @@ impl LocalDbError {
             copies_not_durable: false,
             exact_era_manifest: false,
             cut_failed: false,
+            defers_relocation: false,
         }
     }
 

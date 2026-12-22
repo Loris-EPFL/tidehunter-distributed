@@ -93,6 +93,9 @@ pub(super) struct OwnerStartup {
 struct GrantSnapshot {
     authority: u64,
     session: u64,
+    /// `OwnerPins::lost_sessions` at publication: after a newer loss the
+    /// slots have no owner pin.
+    lost_pins: u64,
     map: HashMap<FileKey, Arc<FileSlot>, PositionHashBuilder>,
 }
 
@@ -837,20 +840,12 @@ impl DirectReads {
             .owners
             .get(node)
             .ok_or_else(|| LocalDbError::new("read owner index out of range"))?;
-        // One session-lost check at the start covers both the snapshot hit
-        // and the control path. A read that began before session loss may
-        // finish because retirement revokes the namespace (enable=0 drains
-        // target I/O and leaves a durable tombstone) before the root commit
-        // and unlink; the FileSlot pin does not survive session loss. Reads
-        // use the descriptor opened by FileSlot (slot.fd(), never a path or
-        // namespace ID). Each namespace gets a distinct UUID: live_storage.rs
-        // sets WAL uuid from file_index (line 180) and archive uuid from
-        // generation and file_index (line 126), written to device_uuid at
-        // live_target.rs lines 876 and 1004, so a reused ID is a new device
-        // and the old descriptor stays dead.
-        if owner.pins.session_lost() {
-            return Err(transport_error(owner.pins.session_lost_error()));
-        }
+        // A read that began before a pin session loss may finish: retirement
+        // revokes the namespace (enable=0 drains target I/O and leaves a
+        // durable tombstone) before the root commit and unlink, and the read
+        // uses the descriptor its FileSlot opened. Each namespace gets a
+        // distinct UUID, so a reused ID is a new device and the old
+        // descriptor stays dead.
         let mut reconnect_retries = 0u8;
         loop {
             if Instant::now() >= deadline {
@@ -872,6 +867,7 @@ impl DirectReads {
                 let snapshot = owner.snapshot.load();
                 if snapshot.authority == self.epoch
                     && snapshot.session == owner.session.load(Ordering::Acquire)
+                    && snapshot.lost_pins == owner.pins.lost_sessions()
                     && let Some(slot) = snapshot.lookup(self.wal_file_bytes, &position)
                 {
                     return Ok(slot);
@@ -915,6 +911,7 @@ impl DirectReads {
                         continue;
                     }
                     let local = transport_error(error);
+                    self.state.note_read_error(node);
                     // The owner, the controller pool or the session refused:
                     // only this read fails, and the next one asks again. A
                     // superseded epoch is not a read error: another coordinator
@@ -1580,9 +1577,11 @@ impl DirectReads {
                         continue;
                     }
                     // As in single-node, a device error or short read on a
-                    // live controller fails only this read. The slot is
-                    // retired so that the next read opens the namespace again;
-                    // a failed retirement does not replace the device error.
+                    // live controller fails only this read. The failed file is
+                    // retired so that the next read opens it again; a failed
+                    // retirement does not replace the device error.
+                    self.state
+                        .note_read_error(affected.first().map_or(0, |(_, node)| *node));
                     let _ = self.retire_files(&affected, false, deadline);
                     return Err(LocalDbError::with_kind(error.kind(), error.to_string()));
                 }
@@ -1670,11 +1669,21 @@ impl DirectReads {
         self.slab.arm_enter(errno);
     }
 
+    /// Break the pin session, as a timed-out pin request does, and resolve
+    /// the next read through the control actor.
     #[cfg(test)]
-    pub(super) fn mark_session_lost_for_test(&self, node: usize) {
+    pub(super) fn break_pin_session_for_test(&self, node: usize) {
         if let Some(owner) = self.owners.get(node) {
-            owner.pins.mark_session_lost_for_test();
+            owner.pins.break_session_for_test();
         }
+        self.slab.next_resolve_cold.store(true, Ordering::SeqCst);
+    }
+
+    #[cfg(test)]
+    pub(super) fn lost_pin_sessions_for_test(&self, node: usize) -> u64 {
+        self.owners
+            .get(node)
+            .map_or(0, |owner| owner.pins.lost_sessions())
     }
 
     /// Make the next read fail as a lost controller on every owner and fail
@@ -2100,6 +2109,7 @@ fn publish_snapshot(
     snapshot.store(Arc::new(GrantSnapshot {
         authority,
         session: session_value,
+        lost_pins: cache.lost_pins(),
         map,
     }));
 }

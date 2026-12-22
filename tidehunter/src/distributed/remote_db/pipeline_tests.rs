@@ -92,6 +92,7 @@ pub(super) fn coordinator_config(
         admission_timeout: None,
         max_admitted_batches: max_batches,
         max_pending_batches: 64,
+        fixed_window: false,
         max_pending_bytes: 1024 * 1024,
         inbox_spin_us: 0,
         ack_spin_us: 0,
@@ -724,9 +725,30 @@ fn settle(db: &RemoteDatabase) {
     db.core.wait_settled().unwrap();
 }
 
+/// Waits until the publication tail of `batches` batches is complete, counted
+/// from the open of `core`. The publisher wakes the caller and releases the
+/// batch's charge before it removes the dependency keys, records the retry
+/// receipt, retires the operation id and warms the read cache, so `drain`,
+/// `wait_settled` and `wait_unpublished` do not cover those steps. The warm is
+/// the last step and counts itself.
+pub(super) fn wait_publication_tails(core: &write_core::core::WriteCore, batches: u64) {
+    let deadline = Instant::now() + PROGRESS_CAP;
+    loop {
+        let finished = core.test_hooks.lock().warmed_batches;
+        if finished >= batches {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "publication tail finished for {finished} of {batches} batches"
+        );
+        thread::yield_now();
+    }
+}
+
 /// Wait until exactly `batches` admitted generations still hold their
-/// partition charge. Finalization (outcome, key cleanup) precedes that
-/// release, so every other generation has finished its publication pass.
+/// partition charge. The other generations have their outcome, but their
+/// publication tail can still run (see `wait_publication_tails`).
 fn wait_unpublished(db: &RemoteDatabase, batches: usize) {
     assert!(
         db.core
@@ -736,6 +758,14 @@ fn wait_unpublished(db: &RemoteDatabase, batches: usize) {
                 == batches),
         "publication finalization did not complete"
     );
+}
+
+/// `OwnerQueue::snapshot` is stable only while the worker cannot drain the
+/// queue, so this holds the owner's client lock.
+fn queue_snapshot(db: &RemoteDatabase, owner: usize) -> (u64, u64, Vec<(u64, u64, usize)>) {
+    let worker = &db.core.clients[owner];
+    let _client = worker.client.lock();
+    worker.queue.snapshot()
 }
 
 fn worker_groups(db: &RemoteDatabase, owner: usize) -> usize {
@@ -849,9 +879,10 @@ fn full_groups_dispatch_before_drain_on_five_nodes_and_recover_exact_state() {
         );
     }
     assert_eq!(before.3, 0);
-    // Callers returned their request/byte credit at submit; each allocated
-    // generation keeps its slot and partition charges until published.
-    assert_eq!((before.4.requests, before.4.bytes), (0, 0));
+    // Each allocated generation keeps its request, bytes, slot and partition
+    // charges until published.
+    assert_eq!(before.4.requests, 32);
+    assert!(before.4.bytes > 0);
     assert_eq!(before.4.slots, 32);
     assert_eq!(before.4.partition_batches, 32);
     // Owner populations are 7,7,6,6,6; max_batches=2 yields exactly
@@ -946,6 +977,7 @@ fn nonempty_dependency_tables_shrink_while_a_prefix_holds_window_credit() {
     builder.add_key_space("second", 4, 1, KeyType::uniform(1));
     let mut fixture = Fixture::new_with_shape(128, builder.build());
     fixture.config.max_pending_batches = 33;
+    fixture.config.fixed_window = true;
     let mut db = fixture.open();
     let mutation = |space: u8, key: u32| Mutation::Put {
         keyspace: KeySpace(space),
@@ -990,6 +1022,7 @@ fn nonempty_dependency_tables_shrink_while_a_prefix_holds_window_credit() {
     );
     // Key cleanup follows publication; the sentinel keeps one partition charge.
     wait_unpublished(&db, 1);
+    wait_publication_tails(&db.core, 32);
     assert!(!db.core.is_published(sentinel));
     assert_eq!(db.core.published_next(), 0);
     assert_eq!(db.core.retained_slots(), 33);
@@ -1005,6 +1038,7 @@ fn nonempty_dependency_tables_shrink_while_a_prefix_holds_window_credit() {
     drop(first_guard);
     db.drain().unwrap();
     settle(&db);
+    wait_publication_tails(&db.core, 33);
     assert_eq!(db.core.pending_dependencies(), 0);
     db.submit(fixture.operation(2, 200), vec![mutation(0, 100)])
         .unwrap();
@@ -1017,6 +1051,7 @@ fn nonempty_dependency_tables_shrink_while_a_prefix_holds_window_credit() {
 fn sparse_publication_retains_bounded_window_until_earlier_prefix_publishes() {
     let mut fixture = Fixture::new();
     fixture.config.max_pending_batches = 4;
+    fixture.config.fixed_window = true;
     let mut db = fixture.open();
     let blocked = Arc::clone(&db.core.clients[0].client);
     let guard = blocked.lock();
@@ -1077,6 +1112,7 @@ fn sparse_publication_retains_bounded_window_until_earlier_prefix_publishes() {
     assert_eq!((charges.bytes, charges.slots), (0, 0));
     assert_eq!(db.core.retained_slots(), 0);
     assert_eq!(db.core.unresolved_slots(), 0);
+    wait_publication_tails(&db.core, 4);
     assert_eq!(db.core.pending_dependencies(), 0);
     assert_eq!(value(&mut db, 2), Some(vec![3; 32]));
     db.submit(fixture.operation(2, 4), vec![put(4, 5)]).unwrap();
@@ -1120,7 +1156,7 @@ fn conflicting_and_transitive_batches_wait_for_their_whole_predecessors() {
             // Force owner 1's real receipts to be processed before the next
             // submit; its worker has consumed both READY queue entries.
             settle_publication(&db, &[second.sequence, second.sequence + 2]);
-            assert!(db.core.clients[1].queue.snapshot().2.is_empty());
+            assert!(queue_snapshot(&db, 1).2.is_empty());
         }
         db.submit(fixture.operation(2, 14), vec![put(11, 11)])
             .unwrap();
@@ -1299,6 +1335,8 @@ fn observed_stale_epoch_read_stops_authority_before_any_later_cache_hit() {
     // reading key 0 below caches owner 0's grant.
     db.submit(fixture.operation(1, 1), vec![put(1, 2)]).unwrap();
     db.drain().unwrap();
+    // A late warm from publication would cache key 1 again after the clear.
+    wait_publication_tails(&db.core, 2);
     db.clear_read_cache();
     assert_eq!(value(&mut db, 0), Some(vec![1; 32]));
     assert_eq!(value(&mut db, 0), Some(vec![1; 32]));
@@ -1376,13 +1414,13 @@ fn drain_refills_a_ready_node_while_the_first_logical_group_is_stalled() {
     });
     // The signal comes from drain's unresolved-work completion wait, not
     // thread startup. Owner 0 remains locked throughout this observation.
-    entering.recv_timeout(Duration::from_secs(5)).unwrap();
+    entering.recv_timeout(PROGRESS_CAP).unwrap();
     assert!(
         matches!(completion.try_recv(), Err(mpsc::TryRecvError::Empty)),
         "drain must not acknowledge beyond the unresolved prefix"
     );
     drop(first_guard);
-    let (mut db, result) = completion.recv_timeout(Duration::from_secs(10)).unwrap();
+    let (mut db, result) = completion.recv_timeout(PROGRESS_CAP).unwrap();
     drainer.join().unwrap();
     result.unwrap();
     assert_eq!(db.core.published_next(), 6);
@@ -1447,7 +1485,7 @@ fn lone_worker_append_keeps_durability_and_unknown_response_recovery_rules() {
     assert_eq!(db.core.published_next(), 1);
     // UNKNOWN retains publication/admission charges; the worker has consumed
     // owner generation 1 into its failed frame.
-    assert_eq!(db.core.clients[1].queue.snapshot(), (2, 2, vec![]));
+    assert_eq!(queue_snapshot(&db, 1), (2, 2, vec![]));
     let charges = db.core.admission.charges();
     assert!(charges.slots > 0);
     let hits = db.read_cache_stats().hits;
@@ -1688,7 +1726,7 @@ fn paused_caller_does_not_stall_owner_progress_or_admit_invalid_chunk() {
     let mut observer = Client::connect(
         &endpoint.address,
         &tls,
-        Duration::from_secs(5),
+        PROGRESS_CAP,
         fixture.config.partition_config(1, endpoint.partition),
         &fixture.shape,
     )
@@ -1699,9 +1737,9 @@ fn paused_caller_does_not_stall_owner_progress_or_admit_invalid_chunk() {
         let invalid = db.submit_many(&next);
         assert!(finished.send((db, retried, invalid)).is_ok());
     });
-    let entered_in_time = entering.recv_timeout(Duration::from_secs(10)).is_ok();
+    let entered_in_time = entering.recv_timeout(PROGRESS_CAP).is_ok();
     drop(guard);
-    let deadline = Instant::now() + Duration::from_secs(10);
+    let deadline = Instant::now() + PROGRESS_CAP;
     let refilled = loop {
         if observer.stats().unwrap().appended_groups == 3 {
             break true;
@@ -1713,7 +1751,7 @@ fn paused_caller_does_not_stall_owner_progress_or_admit_invalid_chunk() {
     };
     // Always release the explicit gate before checking assertions.
     resume.send(()).unwrap();
-    let (mut db, retried, result) = completion.recv_timeout(Duration::from_secs(10)).unwrap();
+    let (mut db, retried, result) = completion.recv_timeout(PROGRESS_CAP).unwrap();
     preparer.join().unwrap();
     // Six READY batches wait in the owner ring; the worker forms three pairs.
     assert_eq!(
@@ -1781,7 +1819,7 @@ fn hold_first_frame(db: &RemoteDatabase, owner: usize) -> u64 {
 /// Wait until `frames` more write CQEs were reaped on `owner`: those frames
 /// are in its WAL file, held completions included.
 fn wait_frames_written(db: &RemoteDatabase, owner: usize, before: u64, frames: u64) -> bool {
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + PROGRESS_CAP;
     loop {
         if db.core.clients[owner]
             .client
@@ -1837,13 +1875,15 @@ fn same_shard_window_appends_successor_before_prefix_is_durable() {
     for sequence in [2u64, 3] {
         settle_publication_sequence(&db, epoch, sequence);
     }
+    // Takes the client lock, so the worker turn that published those batches
+    // has ended and dropped their group charge.
+    wait_for_flights(&db, 0, 2);
     assert_eq!(
         worker_groups(&db, 0),
         1,
         "the later group released; only the held front group remains charged"
     );
-    wait_for_flights(&db, 0, 2);
-    assert_eq!(db.core.clients[0].queue.snapshot(), (5, 5, vec![]));
+    assert_eq!(queue_snapshot(&db, 0), (5, 5, vec![]));
     assert_worker_bytes(&db, 0, 1, &[0, 1]);
     assert_eq!(db.core.published_next(), 0);
     assert!(
@@ -1902,7 +1942,7 @@ fn held_owner_frame_does_not_block_later_or_cross_owner_confirmation() {
     let other_owner = db
         .submit(fixture.operation(1, 3), vec![put(20, 3)])
         .unwrap();
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + PROGRESS_CAP;
     while value(&mut db, 11).is_none() || value(&mut db, 20).is_none() {
         assert!(
             Instant::now() < deadline,
@@ -1938,9 +1978,11 @@ fn tail_flush_dispatches_third_group_before_prior_durability() {
     for sequence in [1u64, 2] {
         settle_publication_sequence(&db, epoch, sequence);
     }
+    // Takes the client lock, so the worker turn that published those batches
+    // has ended and dropped their group charge.
+    wait_for_flights(&db, 0, 3);
     let active_groups = worker_groups(&db, 0);
     let formed_groups = db.core.clients[0].accounting.formed_groups.lock().len();
-    wait_for_flights(&db, 0, 3);
     assert_worker_bytes(&db, 0, 1, &[0]);
     let held_unconfirmed = db.core.durable_receipt(0).is_none();
     let later_confirmed =
@@ -2004,7 +2046,7 @@ fn tail_flush_respects_bounded_leased_frame_window() {
         .lock()
         .leased_test_write_submissions()
         .len();
-    let (_, next, _) = db.core.clients[0].queue.snapshot();
+    let (_, next, _) = queue_snapshot(&db, 0);
     assert_eq!(submitted, WINDOW, "only the leased frame window submits");
     assert_eq!(next, count as u64 + 1);
     let epoch = db.epoch();
@@ -2050,6 +2092,7 @@ fn large_groups_bypass_small_tail_window_but_respect_admission_cap() {
             config.storage.fragment_bytes = 64 * 1024;
             config.storage.wal_file_bytes = 256 * 1024;
             config.max_pending_batches = 4;
+            config.fixed_window = true;
         },
     );
     let mut db = fixture.open();
@@ -2205,7 +2248,7 @@ fn busy_owner_coalesces_staged_whole_batches_and_other_owner_progresses() {
     let (resume, resuming) = mpsc::sync_channel(1);
     db.core.test_hooks.lock().before_publish = Some((entered, resuming));
     drop(held);
-    entering.recv_timeout(Duration::from_secs(10)).unwrap();
+    entering.recv_timeout(PROGRESS_CAP).unwrap();
     let visible_prefix = |db: &RemoteDatabase| {
         let (cut, pin) = db.core.table.pin_checkpoint();
         let visible: Vec<bool> = (0..11u32)
@@ -2245,7 +2288,7 @@ fn busy_owner_coalesces_staged_whole_batches_and_other_owner_progresses() {
     // coverage; in single-writer mode the actor has already crossed them.
     db.core.wait_settled().unwrap();
     assert_eq!(visible_prefix(&db), 11);
-    assert_eq!(db.core.clients[0].queue.snapshot(), (12, 12, vec![]));
+    assert_eq!(queue_snapshot(&db, 0), (12, 12, vec![]));
     assert_eq!(
         db.core.clients[0].accounting.formed.load(Ordering::Relaxed),
         3

@@ -306,6 +306,7 @@ fn pending_and_capacity_are_bounded_without_connecting() {
         target.nqn.clone(),
         Entry::Quarantined {
             cause: QuarantineCause::Completed,
+            late: None,
             identity: quarantined_identity,
         },
     );
@@ -739,6 +740,7 @@ fn quarantined_entry_counts_against_the_resource_budget() {
         quarantined_target.nqn.clone(),
         Entry::Quarantined {
             cause: QuarantineCause::Completed,
+            late: None,
             identity,
         },
     );
@@ -870,7 +872,7 @@ fn eviction_defers_a_busy_subsystem_controller_and_retires_it_idle() {
 }
 
 #[test]
-fn delete_runs_without_the_pool_lock_and_failure_keeps_an_unusable_entry() {
+fn delete_runs_without_the_pool_lock_and_a_failed_delete_is_retried() {
     let dir = tempdir::TempDir::new("live-pool-close").unwrap();
     let registry =
         LiveConnectionRegistry::open(&dir.path().join("registry"), RegistryMode::Retire).unwrap();
@@ -906,14 +908,30 @@ fn delete_runs_without_the_pool_lock_and_failure_keeps_an_unusable_entry() {
         Some(Entry::Ready { usable: false, .. })
     ));
     drop(state);
+    register_member(&pool, dir.path(), &target);
+    // The next acquisition deletes it again and connects a new one.
+    pool.get_or_connect(
+        &target,
+        "nqn.2026-01.test:host",
+        [2; 16],
+        LiveNamespaceAccess::ReadWrite,
+        deadline,
+    )
+    .unwrap();
     assert!(matches!(
-        pool.get_or_connect(&target, "nqn.2026-01.test:host", [2; 16], LiveNamespaceAccess::ReadWrite, deadline),
-        Err(e) if e.kind() == io::ErrorKind::InvalidData
+        pool.state.lock().unwrap().entries.get(&key),
+        Some(Entry::Ready { usable: true, .. })
     ));
+}
 
-    // Retry through shutdown deletes it and removes the entry.
-    pool.shutdown(deadline).unwrap();
-    assert!(pool.state.lock().unwrap().entries.is_empty());
+/// Serve `target` from a file, so that a connect needs no fabrics device.
+fn register_member(pool: &LiveControllerPool, dir: &std::path::Path, target: &LiveConnectTarget) {
+    let path = dir.join("wal");
+    std::fs::File::create(&path)
+        .and_then(|file| file.set_len(target.bytes))
+        .unwrap();
+    pool.register_local_target(target, LiveNamespaceAccess::ReadWrite, path)
+        .unwrap();
 }
 
 #[test]
@@ -924,6 +942,7 @@ fn callers_for_a_closing_target_wait_for_the_delete_to_end() {
         LiveConnectionRegistry::open(&dir.path().join("registry"), RegistryMode::Retire).unwrap();
     let pool = LiveControllerPool::new(registry, 2, 1).unwrap();
     let target = ready_idle(&pool, dir.path(), "nqn.2026-01.test:two");
+    register_member(&pool, dir.path(), &target);
     let key = target.nqn.clone();
     let deleted = AtomicBool::new(false);
     let mut state = pool.state.lock().unwrap();
@@ -952,10 +971,10 @@ fn callers_for_a_closing_target_wait_for_the_delete_to_end() {
         assert!(result.is_err());
         drop(state);
         // Closing is not reusable and not an error: the waiter returns only
-        // after the delete ended, and then sees the unusable entry.
+        // after the delete ended, deletes again and connects.
         let (result, delete_had_ended) = waiter.join().unwrap();
         assert!(delete_had_ended);
-        assert!(matches!(result, Err(e) if e.kind() == io::ErrorKind::InvalidData));
+        assert!(result.is_ok(), "{:?}", result.err());
     });
     // The delete has already ended, so this bound is only a hang guard.
     pool.shutdown(Instant::now() + PROGRESS_CAP).unwrap();
@@ -1448,6 +1467,84 @@ fn ambiguous_connect_rejection_stays_quarantined() {
     };
     assert_eq!(error.kind(), io::ErrorKind::InvalidData);
     assert!(error.to_string().contains("quarantined"));
+}
+
+/// A connect that returns after its caller gave up ends the block: the late
+/// controller and its intent are removed, and the next acquisition starts a
+/// new connect.
+#[test]
+fn a_late_connect_ends_the_quarantine_and_leaves_no_controller() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    const HOST: &str = "nqn.2026-01.test:host";
+    let dir = tempdir::TempDir::new("live-pool-late-connect").unwrap();
+    let registry =
+        LiveConnectionRegistry::open(&dir.path().join("registry"), RegistryMode::Adopt).unwrap();
+    let pool = LiveControllerPool::new(registry.clone(), 2, 1).unwrap();
+    let target = fixture_target("nqn.2026-01.test:late-connect", 1, [1; 16], 4096);
+    let base = Instant::now();
+    let deadline = base + PROGRESS_CAP;
+    let ticks = Arc::new(AtomicUsize::new(0));
+    let clock_ticks = Arc::clone(&ticks);
+    registry.set_connect_clock_for_test(Arc::new(move || {
+        // As in the worker-uncertain test: the post-spawn check is expired.
+        if clock_ticks.fetch_add(1, Ordering::SeqCst) == 2 {
+            base + PROGRESS_CAP + Duration::from_millis(1)
+        } else {
+            base
+        }
+    }));
+    let acquire = |deadline| {
+        pool.acquire_file(
+            &target,
+            HOST,
+            [2; 16],
+            LiveNamespaceAccess::ReadOnly,
+            ControllerAdoption::Fresh {
+                owner_incarnation: None,
+            },
+            deadline,
+            (0, 1, 0),
+        )
+        .map(drop)
+    };
+    let (entered, release) = registry.block_next_connect_worker_that_succeeds();
+    let error = acquire(deadline).expect_err("the held worker outlives its caller");
+    assert_eq!(error.kind(), io::ErrorKind::TimedOut, "{error}");
+    entered
+        .recv_timeout(PROGRESS_CAP)
+        .expect("the worker spawned");
+    let error = acquire(deadline).expect_err("an outstanding connect blocks the subsystem");
+    assert!(error.to_string().contains("quarantined"), "{error}");
+    release.try_send(()).expect("let the connect return");
+    let started = Instant::now();
+    while registry
+        .has_intent(&target.nqn, HOST)
+        .expect("readable registry")
+    {
+        assert!(
+            started.elapsed() < PROGRESS_CAP,
+            "the late controller and its intent are removed"
+        );
+        std::thread::yield_now();
+    }
+    // The next connect starts a worker again: hold it so that it opens no
+    // fabrics device.
+    let (entered_again, release_again) = registry.block_next_connect_worker();
+    release_again
+        .try_send(())
+        .expect("release the second worker in advance");
+    loop {
+        // The worker publishes its return just after it removes the intent.
+        let _ = acquire(deadline);
+        if entered_again.try_recv().is_ok() {
+            break;
+        }
+        assert!(
+            started.elapsed() < PROGRESS_CAP,
+            "the returned connect ends the block"
+        );
+        std::thread::yield_now();
+    }
 }
 
 /// A worker held past the caller's deadline may still create a controller.

@@ -609,27 +609,17 @@ fn two_hundred_fifty_six_callers_complete_with_bounded_lazy_rings() {
 }
 
 #[test]
-fn direct_read_refuses_after_session_loss_without_submitting() {
-    let case = Case::new(1);
-    let address = case.positions[0]
-        .resolve_address(&case.locations)
-        .expect("position resolves");
-    let before = case._fixture.metrics.snapshot().counts.completed_read_ops;
-    case.reads.direct.mark_session_lost_for_test(0);
-    let error = case
-        .reads
-        .read_member_before(0, &address, 0, Instant::now() + WAIT, None)
-        .expect_err("a lost pin session refuses the read");
+fn a_broken_pin_session_is_replaced_and_the_next_read_works() {
+    let case = Case::new(2);
+    read_first(&case).expect("the first read pins and attaches the file");
+    case.reads.direct.break_pin_session_for_test(0);
+    read_first(&case).expect("the next read replaces the session and pins again");
     assert_eq!(
-        error.kind(),
-        io::ErrorKind::Other,
-        "session loss keeps its typed error: {error}"
+        case.reads.direct.lost_pin_sessions_for_test(0),
+        1,
+        "the loss of the referenced session is counted once"
     );
-    let after = case._fixture.metrics.snapshot().counts.completed_read_ops;
-    assert_eq!(
-        after, before,
-        "no live namespace I/O is submitted after session loss"
-    );
+    assert_next_reads_serve(&case);
 }
 
 /// One read of `case`'s first position.

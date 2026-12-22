@@ -338,7 +338,15 @@ pub struct RemoteDatabaseConfig {
     /// Resident suffix identities and ordering slots, not a lifetime write limit.
     /// Completed identities leave the bounded retry window as newer batches publish.
     pub max_admitted_batches: usize,
+    /// Unfinished batches and writes waiting for an outcome. Every owner keeps
+    /// at least one write window, so with many owners the total can be above
+    /// it; with few owners they split it.
     pub max_pending_batches: usize,
+    /// Every write bound equals `max_pending_batches`, so a test fills the
+    /// window with a few batches.
+    #[cfg(test)]
+    #[serde(skip)]
+    pub(crate) fixed_window: bool,
     pub max_pending_bytes: usize,
     /// Queued and active append commands per owner; one transport slot is reserved for control.
     #[serde(default = "default_owner_append_occupancy")]
@@ -552,6 +560,9 @@ struct RemoteDatabaseConfigDef {
     admission_timeout: Option<Duration>,
     max_admitted_batches: usize,
     max_pending_batches: usize,
+    #[cfg(test)]
+    #[serde(skip)]
+    fixed_window: bool,
     max_pending_bytes: usize,
     #[serde(default = "default_owner_append_occupancy")]
     owner_append_occupancy: usize,
@@ -2449,6 +2460,7 @@ impl RemoteDatabase {
         ));
         let concurrent_failure = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let first_failure = Arc::new(std::sync::OnceLock::new());
+        let owner_window = concurrent::WriteBounds::new(&config, clients.len()).share;
         let completion = Arc::new(write_core::completion::CoreCompletion::unbound());
         // The per-stream extent queue spans one snapshot interval (A12): the
         // drain runs once per real store, so the queue must hold every extent
@@ -2456,7 +2468,7 @@ impl RemoteDatabase {
         let allocation_queue_capacity = allocation_capacity(
             table.config().snapshot_written_bytes,
             4096,
-            config.max_pending_batches,
+            config.max_pending_batches.max(owner_window),
         );
         for mut client in clients {
             let partition = config.endpoints[workers.len()].partition;
@@ -2476,7 +2488,7 @@ impl RemoteDatabase {
                     partition,
                     policy: WorkerPolicy::new(
                         config.partition_config(epoch, partition),
-                        config.max_pending_batches,
+                        owner_window,
                         config.effective_owner_append_occupancy(),
                         config.leased_submit_redrain,
                         config.leased_seal_policy(),
@@ -3060,7 +3072,8 @@ impl RemoteDatabase {
 
     /// Both batch reads. A failed owner page is re-read through the scalar path
     /// per slot, which re-resolves each key exactly once and reports the error
-    /// only on the slot whose member failed, matching native `multi_get`.
+    /// only on the slot whose member failed, matching native `multi_get`. A
+    /// page deadline fails the keys of that page alone.
     fn get_many_with<K: AsRef<[u8]>>(
         &self,
         ks: KeySpace,
@@ -3196,9 +3209,16 @@ impl RemoteDatabase {
             // member fails only its own key, like native `multi_get`. The
             // scalar read also re-resolves a retired member exactly once and
             // verifies the full key for a reduced index. A deadline is not a
-            // member error: the re-reads would wait it out once per slot.
-            let fetched: Result<(), LocalDbError> = match fetched {
-                Err(error) if error.kind() != std::io::ErrorKind::TimedOut => {
+            // member error: the re-reads would wait it out once per slot, so it
+            // fails the keys of this page as it is.
+            match fetched {
+                Ok(()) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::TimedOut => {
+                    for &slot in &slots {
+                        results[slot] = Err(LocalDbError::with_kind(error.kind(), error.message()));
+                    }
+                }
+                Err(_) => {
                     for (slot, (_, position)) in slots.iter().copied().zip(&rows) {
                         results[slot] = self.read_value(
                             ks,
@@ -3208,16 +3228,13 @@ impl RemoteDatabase {
                             refill,
                         );
                     }
-                    Ok(())
                 }
-                other => other,
-            };
+            }
             if let Some(started) = fetch_started {
                 self.core
                     .value_read_ns
                     .fetch_add(elapsed(started), std::sync::atomic::Ordering::Relaxed);
             }
-            fetched?;
         }
         self.ensure_healthy()?;
         Ok(results)

@@ -75,6 +75,7 @@ use crate::distributed::hybrid::position::VersionPosition;
 use crate::distributed::storage::RelocationBatch;
 use crate::wal::position::IndexCut;
 use std::collections::{BTreeMap, BTreeSet};
+use std::io;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 /// Batches requested per owner page; one page per stream is the merge state.
@@ -341,6 +342,13 @@ impl ConcurrentRemoteDatabase {
     /// its background health then fails every later operation; the leased
     /// pass fail-stops the authority the same way. A shutdown cancellation is
     /// not a failure.
+    /// Ends every durable wait of a relocation pass whose cancel flag is set.
+    pub(crate) fn wake_relocation_waits(&self) {
+        if let Some(cut) = self.write_core().durable_cut.get() {
+            cut.wake_waiters();
+        }
+    }
+
     pub(crate) fn background_relocation_pass(&self, cancel: &AtomicBool) {
         if let Err(error) = self.relocation_pass(false, cancel) {
             // A pass whose copies did not become durable in time applied
@@ -353,7 +361,7 @@ impl ConcurrentRemoteDatabase {
                 return;
             }
             // Relaxed: the flag only selects the outcome; no data is handed off.
-            if !cancel.load(Ordering::Relaxed) {
+            if !error.defers_relocation() && !cancel.load(Ordering::Relaxed) {
                 self.poison(&error);
             }
         }
@@ -444,8 +452,19 @@ impl ConcurrentRemoteDatabase {
                 let Some(filter) = descriptor.relocation_filter() else {
                     continue;
                 };
-                let (key, value) =
-                    self.relocation_member(descriptor, &put.reduced_key, put.position)?;
+                // As in single-node, a device or checksum error stops the
+                // database. A deadline or a refused request only defers the
+                // pass.
+                let (key, value) = self
+                    .relocation_member(descriptor, &put.reduced_key, put.position)
+                    .map_err(|error| {
+                        let device = io::Error::from_raw_os_error(libc::EIO).kind();
+                        match error.kind() {
+                            io::ErrorKind::InvalidData | io::ErrorKind::UnexpectedEof => error,
+                            kind if kind == device => error,
+                            _ => error.defer_relocation(),
+                        }
+                    })?;
                 let decision = match filter(&key, &value) {
                     crate::Decision::Keep => CallbackDecision::Keep,
                     crate::Decision::Remove => CallbackDecision::Remove,
@@ -617,6 +636,14 @@ impl ConcurrentRemoteDatabase {
                 .collect::<Result<Vec<_>, _>>()?;
             let (stripe_copied, stripe_rejected, blocked) =
                 self.relocate_cells(q, &plan, &drop_targets, cancel)?;
+            // A newer write applied during the copies can make a re-point
+            // miss, and a delete or range drop can hide a value; either way the
+            // old value in a reclaimed file stays hidden only while that write
+            // survives. Native syncs the value WAL before it deletes files.
+            // Wait until every version allocated so far is durable before this
+            // stripe's starts are adopted, so a power loss never needs a
+            // retired value back.
+            core.await_allocated_durable(cancel)?;
             copied = copied.saturating_add(stripe_copied);
             rejected = rejected.saturating_add(stripe_rejected);
             // A survivor this stripe could not verify or copy keeps its
@@ -926,6 +953,7 @@ impl ConcurrentRemoteDatabase {
                     targets,
                     rejected,
                     blocked,
+                    cancel,
                 )?;
                 bytes = 0;
             }
@@ -946,6 +974,7 @@ impl ConcurrentRemoteDatabase {
             &live,
             rejected,
             blocked,
+            cancel,
         )?;
         drop(latch);
         Ok(copied)
@@ -967,6 +996,7 @@ impl ConcurrentRemoteDatabase {
         targets: &[(u32, u64, u64)],
         rejected: &mut u64,
         blocked: &mut BTreeSet<(u32, u64)>,
+        cancel: &AtomicBool,
     ) -> Result<u64, LocalDbError> {
         if chunk.is_empty() {
             return Ok(0);
@@ -981,7 +1011,8 @@ impl ConcurrentRemoteDatabase {
         // check on the index covers the copy; on the native tier the copy is
         // only in the owner's page cache until this returns. On error nothing is
         // applied: the copies stay unreferenced and the next pass retries.
-        self.write_core().await_copies_durable(last_version)?;
+        self.write_core()
+            .await_copies_durable(last_version, cancel)?;
         #[cfg(test)]
         {
             let pause = self

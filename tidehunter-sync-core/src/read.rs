@@ -317,5 +317,5 @@ impl RingPool {
 
 #[cfg(all(test, feature = "shuttle"))]
 mod model_tests;
-#[cfg(all(test, not(feature = "shuttle")))]
+#[cfg(all(test, not(any(feature = "shuttle", feature = "loom"))))]
 mod tests;

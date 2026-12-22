@@ -628,8 +628,9 @@ fn fabric_control_violation_closes_a_live_session_without_waiting_for_rpc_deadli
         .write_all(b"forbidden post-bootstrap TCP data")
         .unwrap();
     // No pending app operation: the result must come from peer-health progress,
-    // not from a request timeout (client=2s, server=3s). Allow scheduler slack.
-    let deadline = Instant::now() + PROGRESS_CAP;
+    // not from a request timeout (client uses PROGRESS_CAP, server io_timeout=3s).
+    // Allow scheduler slack.
+    let deadline = Instant::now() + Duration::from_secs(1);
     loop {
         if client.progress_session().is_err() {
             assert!(client.status().is_err());
