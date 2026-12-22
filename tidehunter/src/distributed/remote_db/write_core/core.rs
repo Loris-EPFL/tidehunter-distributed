@@ -41,9 +41,8 @@ pub(in crate::distributed::remote_db) struct PublisherCheckpoint<'a> {
 }
 
 pub(in crate::distributed::remote_db) struct PublisherState {
-    /// The retry window: the last `WAL_REPLAY_WINDOW_BATCHES` published batches,
-    /// oldest first. Filled at publication and replaced by a persisted window at
-    /// open.
+    /// The retry window: the last `WAL_REPLAY_WINDOW_BATCHES` published batches.
+    /// Empty at open, filled at publication.
     pub recent: ReceiptWindow,
     pub positions: BTreeMap<(u32, u64), StreamPosition>,
     /// Adopted R1 callback starts; they only rise.

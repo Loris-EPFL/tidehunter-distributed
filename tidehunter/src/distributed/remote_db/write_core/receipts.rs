@@ -8,55 +8,94 @@
 //! older (owner-accepted weakening). This is deliberately not an identity
 //! table: it holds no in-flight generation, no class and no admission credit.
 //!
-//! Two structures, one truth. `order` is the ring itself and is mutated only by
-//! the publication actor, which owns it as a field of `PublisherState`
-//! (publication pushes, eviction pops, open and the checkpoint capture replace
-//! or read it). `index` answers the write hot path's probe behind one per-shard
-//! `parking_lot::Mutex`; it is never taken by the actor, so a put never waits
-//! behind index insertion or another owner's publication. The shard count is
-//! `crate::distributed::remote_db::write_core::shard_count(parallelism)`, i.e.
-//! `parallelism * 8` clamped to `[64, 4096]` and rounded up to a power of two —
-//! the mask below requires exactly that. Every mutation of `order` performs its
-//! matching `index` mutation on the same thread, before it advances the
-//! watermark, so the two never disagree; only `get` reads the index alone.
+//! Two structures. `ReceiptRing` decides what leaves the window: push `n` takes
+//! slot `n % capacity`, so the ring holds the last `capacity` pushes. Each slot
+//! has its own lock, so publishers meet on the ordinal counter only, never on a
+//! lock of the whole database. `ReceiptIndex` answers the write hot path's probe
+//! behind one per-shard `parking_lot::Mutex`, by operation hash. The shard
+//! count is `crate::distributed::remote_db::write_core::shard_count(parallelism)`,
+//! i.e. `parallelism * 8` clamped to `[64, 4096]` and rounded up to a power of
+//! two — the mask below requires exactly that.
 //!
-//! Ordering against in-flight ownership (write_core): a receipt enters `order`
-//! **before** the generation's in-flight entry is retired, so a retry that
-//! probes the in-flight table first and the window second observes one of them
-//! at every instant.
+//! Lock order: a ring slot, then one index shard at a time. A push holds its
+//! slot until the index shows its receipt and no longer shows the receipt it
+//! displaced, so a later push of the same slot finds both in place. An index
+//! shard is a **leaf**: nothing is taken while one is held.
+//!
+//! What a probe sees during a push: the index changes one whole entry at a
+//! time, so it never returns a torn or a foreign receipt. Between the slot
+//! write and the index write it misses the receipt being pushed. The retry
+//! then still finds the generation in the in-flight table, which publication
+//! retires only after the push returned. The displaced receipt can answer until
+//! the push removes it; that is the version its operation was published with.
+//!
+//! Ordering against in-flight ownership (write_core): a receipt enters the
+//! window **before** the generation's in-flight entry is retired, so a retry
+//! that probes the in-flight table first and the window second observes one of
+//! them at every instant.
 
 use super::super::{RecentReceipt, WAL_REPLAY_WINDOW_BATCHES};
 use super::shard_count;
 use parking_lot::Mutex;
-use std::collections::{HashMap, VecDeque, hash_map::RandomState};
+use std::collections::{HashMap, hash_map::RandomState};
 use std::hash::BuildHasher;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
-const RING_ENTRY_BYTES: usize = std::mem::size_of::<RecentReceipt>();
-const INDEX_ENTRY_BYTES: usize = std::mem::size_of::<([u8; 16], RecentReceipt)>();
+const INDEX_ENTRY_BYTES: usize = std::mem::size_of::<([u8; 16], Pushed)>();
 
-/// The last published receipts, oldest first, with an operation index.
+/// One receipt and the ordinal of the push that put it in the window.
+#[derive(Clone, Copy)]
+struct Pushed {
+    ordinal: u64,
+    receipt: RecentReceipt,
+}
+
+/// The last published receipts, with an operation index. A clone is another
+/// handle on the same window.
+#[derive(Clone)]
 pub(in crate::distributed::remote_db) struct ReceiptWindow {
-    /// Hard bound on `order.len()`. Production is the native-derived replay
+    ring: Arc<ReceiptRing>,
+    index: Arc<ReceiptIndex>,
+}
+
+/// The counter every push increments, on its own cache line.
+#[repr(align(64))]
+struct NextOrdinal(AtomicU64);
+
+/// The newest push that landed on one slot. Its own cache line: consecutive
+/// ordinals are pushed by different threads.
+#[repr(align(64))]
+struct RingSlot(Mutex<Option<Pushed>>);
+
+struct ReceiptRing {
+    next: NextOrdinal,
+    /// Hard bound on the window. Production is the native-derived replay
     /// window; a test may construct a shorter one to observe the documented
     /// re-apply behaviour.
-    cap: usize,
-    order: VecDeque<RecentReceipt>,
-    index: std::sync::Arc<ReceiptIndex>,
+    slots: Box<[RingSlot]>,
+    /// Test-only: the next push sends once between its slot write and its index
+    /// write, then waits for the resume.
+    #[cfg(test)]
+    pause: Mutex<
+        Option<(
+            std::sync::mpsc::SyncSender<()>,
+            std::sync::mpsc::Receiver<()>,
+        )>,
+    >,
 }
 
 /// One shard of the receipt probe: operation id to its recent receipt.
-type ReceiptShard = Mutex<HashMap<[u8; 16], RecentReceipt>>;
+type ReceiptShard = Mutex<HashMap<[u8; 16], Pushed>>;
 
-/// Sharded operation → receipt probe. Written only by the publication actor, so
-/// each shard has a single logical writer; read without it by
-/// every write admission.
+/// Sharded operation → receipt probe. Written by the publishing threads, read
+/// by every write admission.
 ///
-/// Lock tree: a receipt shard is a **leaf**. Nothing is taken while one is held
-/// (no publisher, no in-flight shard, no key shard, no owner order, no slot and
-/// no call-out), which is what keeps `publisher → receipt shard` compatible with
-/// the allocation order `in-flight shards → key shards → owner order → slot`.
-/// A future edit that calls out under a shard would create the cycle.
+/// A receipt shard is a **leaf** lock: nothing is taken while one is held (no
+/// publisher, no in-flight shard, no key shard, no owner order, no slot and no
+/// call-out), which is what keeps it compatible with the allocation order
+/// `in-flight shards → key shards → owner order → slot`. A future edit that
+/// calls out under a shard would create the cycle.
 pub(in crate::distributed::remote_db) struct ReceiptIndex {
     shards: Box<[ReceiptShard]>,
     hash: RandomState,
@@ -93,12 +132,15 @@ impl ReceiptIndex {
     }
 
     /// The receipt a retry of `operation` answers with; the write path's
-    /// lock-free probe (`WriteCore::receipts`).
+    /// probe (`WriteCore::receipts`).
     pub(in crate::distributed::remote_db) fn get(
         &self,
         operation: &[u8; 16],
     ) -> Option<RecentReceipt> {
-        self.shard(operation).lock().get(operation).copied()
+        self.shard(operation)
+            .lock()
+            .get(operation)
+            .map(|pushed| pushed.receipt)
     }
 
     /// Bytes held by the ring and the index, for the resident-memory report.
@@ -107,50 +149,43 @@ impl ReceiptIndex {
         self.resident.load(Ordering::Relaxed)
     }
 
-    /// Insert and return the receipt this operation previously answered with.
-    fn insert(&self, receipt: RecentReceipt) -> Option<RecentReceipt> {
-        let mut shard = self.shard(&receipt.id.operation).lock();
+    /// Makes `pushed` this operation's answer, unless a later push already is.
+    fn insert(&self, pushed: Pushed) {
+        let operation = pushed.receipt.id.operation;
+        let mut shard = self.shard(&operation).lock();
         let before = shard.capacity();
-        let previous = shard.insert(receipt.id.operation, receipt);
+        let entry = shard.entry(operation).or_insert(pushed);
+        if entry.ordinal < pushed.ordinal {
+            *entry = pushed;
+        }
         self.account(
             before * INDEX_ENTRY_BYTES,
             shard.capacity() * INDEX_ENTRY_BYTES,
         );
-        previous
     }
 
-    /// Remove `receipt` if it is still this operation's answer. A newer receipt
-    /// for the same id is never evicted by the older one's departure.
-    fn remove(&self, receipt: &RecentReceipt) {
-        let mut shard = self.shard(&receipt.id.operation).lock();
+    /// Removes a displaced push if its operation's entry still names it. A
+    /// newer receipt of the same id is never evicted by the older one's
+    /// departure.
+    fn remove(&self, displaced: &Pushed) {
+        let operation = &displaced.receipt.id.operation;
+        let mut shard = self.shard(operation).lock();
         if shard
-            .get(&receipt.id.operation)
-            .is_some_and(|entry| entry.version == receipt.version)
+            .get(operation)
+            .is_some_and(|entry| entry.ordinal == displaced.ordinal)
         {
             let before = shard.capacity();
-            shard.remove(&receipt.id.operation);
+            shard.remove(operation);
             self.account(
                 before * INDEX_ENTRY_BYTES,
                 shard.capacity() * INDEX_ENTRY_BYTES,
             );
         }
-    }
-
-    fn len(&self) -> usize {
-        self.shards.iter().map(|shard| shard.lock().len()).sum()
     }
 
     #[cfg(test)]
-    fn clear(&self) {
-        for shard in &self.shards {
-            let mut shard = shard.lock();
-            let before = shard.capacity();
-            shard.clear();
-            self.account(
-                before * INDEX_ENTRY_BYTES,
-                shard.capacity() * INDEX_ENTRY_BYTES,
-            );
-        }
+    fn len(&self) -> usize {
+        self.shards.iter().map(|shard| shard.lock().len()).sum()
     }
 
     /// The shard walk that `resident` replaces, for the counter's test.
@@ -167,7 +202,7 @@ impl ReceiptIndex {
         self.shards.len()
     }
 
-    fn shard(&self, operation: &[u8; 16]) -> &Mutex<HashMap<[u8; 16], RecentReceipt>> {
+    fn shard(&self, operation: &[u8; 16]) -> &ReceiptShard {
         &self.shards[self.hash.hash_one(operation) as usize & (self.shards.len() - 1)]
     }
 }
@@ -179,30 +214,48 @@ impl ReceiptWindow {
 
     pub(in crate::distributed::remote_db) fn with_capacity(capacity: usize) -> Self {
         let cap = capacity.min(WAL_REPLAY_WINDOW_BATCHES);
-        let order = VecDeque::with_capacity(cap);
+        assert!(cap > 0, "a retry window holds at least one receipt");
+        let ring = ReceiptRing {
+            next: NextOrdinal(AtomicU64::new(0)),
+            slots: (0..cap).map(|_| RingSlot(Mutex::new(None))).collect(),
+            #[cfg(test)]
+            pause: Mutex::new(None),
+        };
         let index = ReceiptIndex::new(crate::parallelism::available());
-        index.account(0, order.capacity() * RING_ENTRY_BYTES);
+        index.account(0, cap * std::mem::size_of::<RingSlot>());
         Self {
-            cap,
-            order,
-            index: std::sync::Arc::new(index),
+            ring: Arc::new(ring),
+            index: Arc::new(index),
         }
     }
 
     #[cfg(test)]
     pub(in crate::distributed::remote_db) fn len(&self) -> usize {
-        self.order.len()
+        self.index.len()
     }
 
+    /// The receipts the window answers with, oldest push first.
     #[cfg(test)]
-    pub(in crate::distributed::remote_db) fn iter(&self) -> impl Iterator<Item = &RecentReceipt> {
-        self.order.iter()
+    pub(in crate::distributed::remote_db) fn iter(&self) -> impl Iterator<Item = RecentReceipt> {
+        let mut held: Vec<Pushed> = self
+            .ring
+            .slots
+            .iter()
+            .filter_map(|slot| *slot.0.lock())
+            .filter(|pushed| {
+                self.index
+                    .get(&pushed.receipt.id.operation)
+                    .is_some_and(|answer| answer.version == pushed.receipt.version)
+            })
+            .collect();
+        held.sort_unstable_by_key(|pushed| pushed.ordinal);
+        held.into_iter().map(|pushed| pushed.receipt)
     }
 
     /// The published receipt of `operation`, when it is still in the window.
     ///
-    /// Read on the write hot path, so it touches one index shard and never the
-    /// publication actor's thread.
+    /// Read on the write hot path, so it touches one index shard and never a
+    /// ring slot.
     #[cfg(test)]
     pub(in crate::distributed::remote_db) fn get(
         &self,
@@ -211,83 +264,67 @@ impl ReceiptWindow {
         self.index.get(operation)
     }
 
-    /// A handle that answers [`Self::get`] without the publication state. The
-    /// engine keeps one next to the publication actor's state; it is the same
-    /// index, so a push from the actor is visible to every probe at once.
-    pub(in crate::distributed::remote_db) fn probe(&self) -> std::sync::Arc<ReceiptIndex> {
-        std::sync::Arc::clone(&self.index)
+    /// A handle that answers [`Self::get`]. The engine keeps one for its write
+    /// path; it is the same index, so a push is visible to every probe at once.
+    pub(in crate::distributed::remote_db) fn probe(&self) -> Arc<ReceiptIndex> {
+        Arc::clone(&self.index)
     }
 
-    /// Record one published batch. The oldest entry leaves once the window is
-    /// full; a re-applied operation id replaces its older entry in place.
-    ///
-    /// Callers hold the mutex that guards this window (`PublisherState` or the
-    /// retry-window lock under parallel publication), which serializes every
-    /// `order` mutation against `iter` and the checkpoint capture.
-    pub(in crate::distributed::remote_db) fn push(&mut self, receipt: RecentReceipt) {
-        if let Some(previous) = self.index.insert(receipt) {
-            // Re-applied operation id: only the newer version may answer a retry.
-            self.order.retain(|entry| entry.version != previous.version);
-        }
-        let before = self.order.capacity();
-        self.order.push_back(receipt);
-        while self.order.len() > self.cap {
-            if let Some(previous) = self.order.pop_front() {
-                self.index.remove(&previous);
-            }
-        }
-        self.index.account(
-            before * RING_ENTRY_BYTES,
-            self.order.capacity() * RING_ENTRY_BYTES,
-        );
+    /// Record one published batch. The oldest push leaves once the window is
+    /// full; a re-applied operation id answers with its newer version.
+    pub(in crate::distributed::remote_db) fn push(&self, receipt: RecentReceipt) {
+        // Relaxed: the ordinal only names a slot and ranks two pushes of it;
+        // the slot lock orders what lands there.
+        let ordinal = self.ring.next.0.fetch_add(1, Ordering::Relaxed);
+        self.push_at(ordinal, receipt);
     }
 
-    /// Install the window a persisted snapshot carried. Entries keep their
-    /// order; anything beyond the cap is dropped from the oldest end, exactly
-    /// as a head of publication would have done.
+    fn push_at(&self, ordinal: u64, receipt: RecentReceipt) {
+        let slots = &self.ring.slots;
+        let mut slot = slots[(ordinal % slots.len() as u64) as usize].0.lock();
+        // A push of `ordinal + capacity`, or a later one, can take the slot
+        // first. Then a whole window was published after this receipt: it is
+        // already outside the window.
+        if slot.is_some_and(|held| held.ordinal > ordinal) {
+            return;
+        }
+        let pushed = Pushed { ordinal, receipt };
+        let displaced = slot.replace(pushed);
+        #[cfg(test)]
+        self.test_pause();
+        self.index.insert(pushed);
+        if let Some(displaced) = displaced {
+            self.index.remove(&displaced);
+        }
+    }
+
     #[cfg(test)]
-    pub(in crate::distributed::remote_db) fn replace(
-        &mut self,
-        order: impl IntoIterator<Item = RecentReceipt>,
-    ) {
-        self.order.clear();
-        // The ring was cleared, so every index entry is stale: a push below
-        // would keep the old operation's entry forever otherwise.
-        self.index.clear();
-        for receipt in order {
-            self.push(receipt);
+    fn test_pause(&self) {
+        let pause = self.ring.pause.lock().take();
+        if let Some((entered, resume)) = pause {
+            let _ = entered.try_send(());
+            let _ = resume.recv();
         }
     }
 
     /// Bytes held by the ring and the index, for the resident-memory report.
-    #[cfg(test)]
+    /// Lock free.
     pub(in crate::distributed::remote_db) fn resident_bytes(&self) -> usize {
         self.index.resident_bytes()
     }
 
     /// Upper bound of [`Self::resident_bytes`].
     ///
-    /// The ring holds at most `cap` receipts and never grows past its requested
-    /// capacity. Each index shard holds at most the operation ids of the ring, so
-    /// at most `cap` live entries in total, and a std `HashMap` keeps at most
-    /// twice that many slots plus one round-up step per shard. Both containers
-    /// therefore fit in twice the element count of each, plus one slot per index
-    /// shard.
+    /// The ring is allocated once with one slot per receipt of the window. The
+    /// index holds the operations of the ring, so at most `cap` live entries in
+    /// total, and a std `HashMap` keeps at most twice that many slots plus one
+    /// round-up step per shard: it fits in twice the element count, plus one
+    /// slot per index shard.
     #[cfg(test)]
     pub(in crate::distributed::remote_db) fn resident_bound() -> usize {
         let cap = WAL_REPLAY_WINDOW_BATCHES;
         let shards = shard_count(crate::parallelism::available());
-        2 * cap * RING_ENTRY_BYTES + (2 * cap + shards) * INDEX_ENTRY_BYTES
-    }
-}
-
-impl Drop for ReceiptWindow {
-    fn drop(&mut self) {
-        debug_assert_eq!(
-            self.order.len(),
-            self.index.len(),
-            "retry window ring and index disagree",
-        );
+        cap * std::mem::size_of::<RingSlot>() + (2 * cap + shards) * INDEX_ENTRY_BYTES
     }
 }
 

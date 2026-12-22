@@ -212,9 +212,10 @@ pub(crate) enum Offered {
 /// thread.
 ///
 /// Lock order at the types: a harvester takes only leaf locks (the sequencer
-/// slot guard, the dependency shards, the retry-window short lock and the row
-/// shards). The tracker holds `state` and takes only leaf locks relative to
-/// it. No holder of `state` may take a `Client` mutex or an owner-queue/flight
+/// slot guard, the dependency shards, one retry-window slot with its index
+/// shards, and the row shards). The tracker holds `state` and takes only leaf
+/// locks relative to it. No holder of `state` may take a `Client` mutex or an
+/// owner-queue/flight
 /// lock; the tracker wakes a worker through a channel `try_send` plus `unpark`,
 /// never through the worker's `Client`.
 pub(in crate::distributed::remote_db) struct PublisherShared {
@@ -223,16 +224,12 @@ pub(in crate::distributed::remote_db) struct PublisherShared {
     /// The tracker's publication state, under one lock so one tracker pass
     /// writes it at a time.
     state: Mutex<PublisherState>,
-    /// The retry window: moved out of `PublisherState.recent` at open behind
-    /// its own short lock, so a harvester pushes and the tracker evicts without
-    /// the publication lock.
-    recent: Mutex<ReceiptWindow>,
+    /// The retry window, the same one as `PublisherState.recent`: its slots
+    /// lock one by one, so a publisher pushes without the publication lock.
+    recent: ReceiptWindow,
     /// The cold fencing snapshot harvesters admit against. The tracker swaps
     /// it on fence/trim changes; harvesters load it lock-free.
     epochs: ArcSwap<FencingSnapshot>,
-    /// The retry window's probe index. Its byte count is read without the
-    /// window lock.
-    receipts: Arc<ReceiptIndex>,
     counters: Option<Arc<LiveNvmeCounters>>,
     /// Set by the owner before it sends `Stop`: the actor exits at its next
     /// loop turn even if the stop message is lost to a full inbox, so the join
@@ -440,7 +437,7 @@ fn park_on_predecessor(
 
 impl PublisherShared {
     pub(in crate::distributed::remote_db) fn resident_bytes(&self) -> usize {
-        self.receipts.resident_bytes()
+        self.recent.resident_bytes()
     }
 
     /// Wakes the tracker for a cold consumer outside `PublisherHandle`
@@ -659,7 +656,7 @@ impl PublisherHandle {
         counters: Option<Arc<LiveNvmeCounters>>,
         floor: Arc<PublishedFloor>,
         range: Arc<RangeGate>,
-        mut state: PublisherState,
+        state: PublisherState,
     ) -> Self {
         let timeout = config.timeout;
         // The tracker wakes on backlog, not per frame: capacity/4 published
@@ -667,25 +664,20 @@ impl PublisherHandle {
         // sequencer capacity to max_pending_batches.)
         let wake_k = (config.max_pending_batches / 4).max(1);
         let (control, inbox) = mpsc::sync_channel(CONTROL_CAPACITY);
-        // The retry window lives outside the publication state behind its own
-        // short lock, so a harvester pushes and the tracker evicts without the
-        // publication lock. The move keeps the recovered window intact: ring
-        // and index travel together.
-        let recent = std::mem::replace(&mut state.recent, ReceiptWindow::new());
+        // The publishers push through this handle without the publication lock.
+        let recent = state.recent.clone();
         // The cold fencing snapshot starts from the recovered state; the
         // tracker swaps it on fence/trim changes.
         let epochs = ArcSwap::from(Arc::new(FencingSnapshot {
             retained_epochs: state.retained_epochs.clone(),
             positions: state.positions.clone(),
         }));
-        let receipts = recent.probe();
         let shared = Arc::new(PublisherShared {
             floor,
             range,
             state: Mutex::new(state),
-            recent: Mutex::new(recent),
+            recent,
             epochs,
-            receipts,
             counters,
             shut: AtomicBool::new(false),
             fail_requested: AtomicBool::new(false),
@@ -742,7 +734,7 @@ impl PublisherHandle {
 
     /// The retry window's probe index.
     pub(in crate::distributed::remote_db) fn receipt_probe(&self) -> Arc<ReceiptIndex> {
-        Arc::clone(&self.shared.receipts)
+        self.shared.recent.probe()
     }
 
     /// Publishes one harvested frame on the calling thread (parallel mode):
@@ -758,9 +750,10 @@ impl PublisherHandle {
     ///
     /// Lock order: the caller may hold its `Client` mutex and the sealer
     /// token; this takes only leaf locks — the sequencer slot guard, the
-    /// dependency shards, the retry-window short lock and the row shards — and
-    /// never the publication lock or the owner `Client`. The off-path tracker
-    /// advances the global prefix, floor and cut on its own thread.
+    /// dependency shards, one retry-window slot with its index shards and the
+    /// row shards — and never the publication lock or the owner `Client`. The
+    /// off-path tracker advances the global prefix, floor and cut on its own
+    /// thread.
     pub(in crate::distributed::remote_db) fn publish_one(
         &self,
         core: &WriteCore,
@@ -1308,7 +1301,7 @@ impl PublisherHandle {
             self.wake();
         }
         core.dependencies.remove(&keys, sequence);
-        self.shared.recent.lock().push(super::super::RecentReceipt {
+        self.shared.recent.push(super::super::RecentReceipt {
             id: batch.id(),
             version,
             digest: batch.digest(),
@@ -1834,15 +1827,7 @@ impl PublisherActor {
                     }
                     #[cfg(test)]
                     ControlMsg::Inspect { apply, reply } => {
-                        // Swap the live retry window into `state.recent` so the
-                        // inspection closure sees and may edit it, then swap
-                        // it back. The shared lock serialises harvester pushes,
-                        // and no path takes the state lock under the window
-                        // lock, so there is no cycle.
-                        let mut window = self.shared.recent.lock();
-                        std::mem::swap(&mut state.recent, &mut *window);
                         apply(&mut state);
-                        std::mem::swap(&mut state.recent, &mut *window);
                         let _ = reply.send(());
                     }
                 }
