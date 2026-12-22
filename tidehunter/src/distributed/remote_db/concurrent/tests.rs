@@ -883,6 +883,140 @@ fn hybrid_snapshot_thread_does_not_walk_the_memory_gauges() {
     );
 }
 
+/// The stored replay rows must come from the allocation view after the
+/// snapshot's owner drain, not a copy read before it: the drain is what
+/// advances each owner front past the extents the region now covers.
+#[test]
+fn snapshot_stores_the_post_drain_owner_fronts() {
+    let fixture = Fixture::new_with_root(
+        tempdir::TempDir::new("snapshot-post-drain").unwrap(),
+        1,
+        128,
+        KeyShape::new_single(4, 1, crate::key_shape::KeyType::uniform(1)),
+        2,
+        |config| config.index.snapshot_unload_threshold = 0,
+        |_| {},
+    )
+    .synchronous();
+    let db = fixture.open();
+    for seed in 1..=3u64 {
+        db.write_batch(fixture.operation(0, seed), vec![put(seed as u32, 1)])
+            .unwrap();
+    }
+    let pre_drain = db.core.table.stream_fronts()[0].replay_from;
+    let tail = db.owner_stream_tail_bytes();
+    assert!(
+        pre_drain < tail,
+        "premise: the owner queue holds extents for the drain: front={pre_drain} tail={tail}"
+    );
+    let pass = db.core.snapshot_table().expect("snapshot pass");
+    assert!(pass.stored, "the pass stores a region");
+    let serving = db.core.table.allocation().streams();
+    let stored: u64 = db
+        .core
+        .table
+        .stored_fronts()
+        .iter()
+        .take(serving)
+        .map(|row| row.replay_from)
+        .sum();
+    assert_eq!(
+        pass.replay_from, stored,
+        "the reported replay_from is the stored rows' sum"
+    );
+    assert_eq!(
+        pass.replay_from, tail,
+        "the stored row is the post-drain front (the tail once every extent is drained), not {pre_drain}"
+    );
+    db.shutdown().unwrap();
+}
+
+/// A lagging cell keeps the stored region's replay_from below the pass start.
+/// Native sets the cadence baseline to the returned replay_from, so a small
+/// write below the byte window can still trigger the next pass; measuring from
+/// the pass start leaves the replay tail to grow past `snapshot_written_bytes`.
+#[test]
+fn snapshot_cadence_baseline_is_the_stored_replay_from_when_a_cell_lags() {
+    let written_bytes = 64 * 1024;
+    let batch_value = 16 * 1024;
+    let fixture = Fixture::new_with_root(
+        tempdir::TempDir::new("snapshot-cadence-lagging-cell").unwrap(),
+        1,
+        128,
+        KeyShape::new_single(4, 1, crate::key_shape::KeyType::uniform(1)),
+        2,
+        |config| {
+            config.index.snapshot_written_bytes = written_bytes;
+            config.index.snapshot_unload_threshold = 1 << 30;
+            config.index.unload_jitter_pct = 0;
+            config.storage.batch_limits.max_encoded_bytes = 64 * 1024;
+            config.storage.group_limits.max_encoded_bytes = 128 * 1024;
+            config.storage.fragment_bytes = 2 * 1024 * 1024;
+            config.storage.wal_file_bytes = 4 * 1024 * 1024;
+            config.max_pending_bytes = 16 * 1024 * 1024;
+        },
+        |_| {},
+    )
+    .synchronous();
+    let db = Arc::new(fixture.open());
+    let metrics = db.core.table.metrics();
+    let samples = || {
+        get_histogram_sum_count(&metrics.rebuild_control_region_time_mcs)
+            .map_or(0, |(_, count)| count)
+    };
+    let large_put = |seed: u64| Mutation::Put {
+        keyspace: KeySpace(0),
+        key: (seed as u32).to_be_bytes().to_vec().into(),
+        value: vec![7u8; batch_value].into(),
+    };
+    // Establish the lagging cell and a large tail before the thread starts, so
+    // the thread's initial baseline is that tail position (native's initial
+    // `wal_writer.position()`).
+    let mut seed = 1u64;
+    for _ in 0..64 {
+        db.write_batch(fixture.operation(0, seed), vec![large_put(seed)])
+            .unwrap();
+        seed += 1;
+    }
+    let before = samples();
+    let handle = spawn_snapshot_thread(
+        Arc::downgrade(&db),
+        SnapshotConfig {
+            written_bytes,
+            interval: Duration::from_secs(3600),
+            poll: Duration::from_millis(1),
+            polls_per_check: 1,
+        },
+    )
+    .expect("spawn the hybrid snapshot thread");
+    // Five 16 KiB batches cross the 64 KiB window once, then stop, so the
+    // pass-start baseline leaves less than one window of distance.
+    for _ in 0..5 {
+        db.write_batch(fixture.operation(0, seed), vec![large_put(seed)])
+            .unwrap();
+        seed += 1;
+    }
+    let deadline = Instant::now() + WAIT;
+    while samples() == before {
+        assert!(
+            Instant::now() < deadline,
+            "the first snapshot pass did not run"
+        );
+        std::thread::yield_now();
+    }
+    let deadline = Instant::now() + WAIT;
+    while samples() < before + 2 {
+        assert!(
+            Instant::now() < deadline,
+            "the cadence did not run again after the baseline moved to the \
+             stored region's replay_from (window={written_bytes})"
+        );
+        std::thread::yield_now();
+    }
+    drop(db);
+    handle.join().expect("join the hybrid snapshot thread");
+}
+
 #[test]
 fn sui_timing_visitors_export_authority_split_counters() {
     use crate::distributed::sui::Db;

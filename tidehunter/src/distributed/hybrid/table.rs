@@ -552,6 +552,7 @@ impl HybridTable {
                 stored: false,
                 forced: false,
                 promotion_cut,
+                replay_from: snapshot::stored_serving_replay_from(self),
             });
         }
         snapshot::rebuild_control_region(self, true, Some(promotion_cut), older)
@@ -976,8 +977,15 @@ impl TableInner {
         self.cuts.bytes()
     }
 
+    #[cfg(test)]
     pub(crate) fn index_value_bytes(&self) -> u64 {
         self.cuts.bytes()
+    }
+
+    /// Summed byte tail over the serving owner streams, in the same unit as
+    /// each stored stream row's `replay_from`.
+    pub(crate) fn owner_stream_tail_bytes(&self) -> u64 {
+        self.allocation.tail_bytes()
     }
 
     pub(crate) fn loader(&self) -> &HybridLoader {

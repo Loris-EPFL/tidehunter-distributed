@@ -12,7 +12,10 @@
 
 use super::config::HybridIndexConfig;
 use super::loader::CutSources;
-use super::snapshot::{SnapshotBoundary, inject_snapshot_fault, rebuild_control_region};
+use super::region::snapshot_due;
+use super::snapshot::{
+    SnapshotBoundary, inject_snapshot_fault, rebuild_control_region, stored_serving_replay_from,
+};
 use super::table::HybridTable;
 use crate::crc::CrcFrame;
 use crate::distributed::durability::DurabilityTier;
@@ -1006,4 +1009,127 @@ fn the_native_shard_threshold_controls_the_promoted_cell_and_no_key_is_lost() {
         fixture.reopen();
         assert_every_key(&fixture, 55, "after the second reopen");
     }
+}
+
+/// The cadence baseline is the summed `replay_from` of the serving rows in the
+/// stored region, in the same owner-offset unit as the summed stream tails.
+/// A new generation has no matching stored rows and starts at 0; padded owner
+/// offsets drive the byte trigger even when value bytes are tiny.
+#[test]
+fn stored_replay_from_matches_the_serving_rows_and_starts_a_new_generation_at_zero() {
+    let fixture = Fixture::eager("hybrid-snapshot-replay-unit");
+    let allocation = fixture.table.allocation();
+    for stream in 0..2u32 {
+        allocation.publish_partition(stream, stream);
+        allocation.publish_generation(stream, 1);
+        allocation.publish_tail(stream, 10_000);
+        allocation.publish_front(stream, Some(2048));
+    }
+    fixture.put(3);
+    fixture.advance(4);
+    let pass = rebuild_control_region(&fixture.table, false, None, &[]).expect("cadence pass");
+    assert!(pass.stored, "the first store writes a region");
+    assert_eq!(
+        pass.replay_from, 4096,
+        "two serving streams replay from 2048 each"
+    );
+    let stored_sum: u64 = fixture
+        .table
+        .stored_fronts()
+        .iter()
+        .filter(|row| row.generation == 1)
+        .map(|row| row.replay_from)
+        .sum();
+    assert_eq!(
+        pass.replay_from, stored_sum,
+        "the baseline must equal the stored serving rows' replay_from sum"
+    );
+    assert_eq!(
+        fixture.table.owner_stream_tail_bytes(),
+        20_000,
+        "the current position is the same summed owner-tail unit"
+    );
+    assert!(
+        fixture.table.index_value_bytes() < 4096,
+        "the value-byte counter is a different unit: {}",
+        fixture.table.index_value_bytes()
+    );
+    assert!(
+        snapshot_due(fixture.table.owner_stream_tail_bytes(), pass.replay_from, 4096),
+        "padded owner offsets must trigger the cadence even with tiny value bytes"
+    );
+
+    let cuts = CutSources::new(2, DurabilityTier::Native);
+    let next = HybridTable::open(
+        fixture.dir.path(),
+        fixture.shape.clone(),
+        &fixture.config,
+        cuts,
+        Metrics::new(),
+        &[0, 1],
+    )
+    .expect("reopen at the next generation");
+    let allocation = next.allocation();
+    for stream in 0..2u32 {
+        allocation.publish_partition(stream, stream);
+        allocation.publish_generation(stream, 2);
+        allocation.publish_tail(stream, 100);
+        allocation.publish_front(stream, Some(50));
+    }
+    assert_eq!(
+        next.owner_stream_tail_bytes(),
+        200,
+        "the new generation's tails start near zero"
+    );
+    assert_eq!(
+        stored_serving_replay_from(&next),
+        0,
+        "an older generation's rows do not supply the new generation's replay_from"
+    );
+    assert!(
+        !snapshot_due(next.owner_stream_tail_bytes(), 0, 4096),
+        "a fresh generation with small tails does not trigger a pass"
+    );
+}
+
+/// A reopen seeds the value-byte counter at the old cell maximum, but the new
+/// generation's owner streams start at zero tails. The cadence reads the tail
+/// sum, so the seed cannot make every check run a pass.
+#[test]
+fn reopened_value_byte_seed_does_not_trigger_the_cadence() {
+    let fixture = Fixture::eager("hybrid-snapshot-reopen-seed");
+    fixture.cuts.add_bytes(1 << 20);
+    fixture.put(3);
+    fixture.advance(4);
+    let pass = rebuild_control_region(&fixture.table, false, None, &[]).expect("first store");
+    assert!(pass.stored, "the first store writes a region");
+    assert!(
+        fixture.table.index_value_bytes() > 4096,
+        "premise: the stored cell bytes seeded the value counter: {}",
+        fixture.table.index_value_bytes()
+    );
+    let cuts = CutSources::new(2, DurabilityTier::Native);
+    let next = HybridTable::open(
+        fixture.dir.path(),
+        fixture.shape.clone(),
+        &fixture.config,
+        cuts,
+        Metrics::new(),
+        &[0, 1],
+    )
+    .expect("reopen");
+    assert!(
+        next.index_value_bytes() > 4096,
+        "premise: the reopened value-byte counter still carries the seed: {}",
+        next.index_value_bytes()
+    );
+    assert_eq!(
+        next.owner_stream_tail_bytes(),
+        0,
+        "the new generation starts with empty owner tails"
+    );
+    assert!(
+        !snapshot_due(next.owner_stream_tail_bytes(), 0, 4096),
+        "the seeded value-byte counter must not drive the cadence"
+    );
 }
