@@ -151,6 +151,9 @@ fn a_slow_owner_defers_the_drop_snapshot_without_failing_the_database() {
             config.durable_cut = quiet();
             config.storage.fragment_bytes = 64 * 1024;
             config.storage.wal_file_bytes = 1024 * 1024;
+            // The deferred pass below waits this whole bound for the parked
+            // owner sync.
+            config.timeout = Duration::from_secs(10);
         },
         |_| {},
     );
