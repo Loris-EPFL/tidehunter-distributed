@@ -19,6 +19,10 @@ impl LiveIo {
         self.held_ids.clear();
     }
 
+    pub(crate) fn held_completion_count(&self) -> usize {
+        self.held_completions.len()
+    }
+
     /// The next accepted request is submitted normally, then its deadline is
     /// set to the insertion time. The kernel CQE arrives for a request already
     /// past its deadline: a terminal success or a failed CQE, observed late. No

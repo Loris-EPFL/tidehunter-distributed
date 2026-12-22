@@ -1,5 +1,6 @@
 use super::*;
 use crate::distributed::codec::Mutation;
+use crate::distributed::test_bounds::PROGRESS_CAP;
 use crate::key_shape::{KeyIndexing, KeyShapeBuilder, KeySpace, KeySpaceConfig, KeyType};
 use std::os::unix::fs::FileExt;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -748,17 +749,14 @@ fn queued_barrier_demand_during_a_stop_does_not_spin_the_syncer() {
     let (entered, release) = log.pause_live(LivePausePoint::SyncerBeforePersist);
     frontier.request_barrier_sync().unwrap();
     entered
-        .recv_timeout(Duration::from_secs(5))
+        .recv_timeout(PROGRESS_CAP)
         .expect("the syncer reached its hold");
     frontier.stop();
     release.send(()).unwrap();
     // The syncer must end: a flush wait on an unreachable target returns
     // Stopped exactly when the syncer exited. A spinning syncer keeps the wait
     // parked until the deadline, so the assertion fails instead of hanging.
-    let outcome = frontier.wait_flush(
-        frontier.appended() + 1,
-        Some(Instant::now() + Duration::from_secs(5)),
-    );
+    let outcome = frontier.wait_flush(frontier.appended() + 1, Some(Instant::now() + PROGRESS_CAP));
     // Never join: under the defect the syncer spins and a join would hang the
     // test instead of failing it. The forgotten Syncer leaks its thread; the
     // test process exit reaps it.
@@ -937,7 +935,7 @@ fn live_frontier_commit_uses_capture_not_later_completed_append() {
     let (entered, resume) = log.pause_next_persist();
     let writer_log = Arc::clone(&log);
     let writer = std::thread::spawn(move || writer_log.persist_through(first));
-    entered.recv_timeout(Duration::from_secs(5)).unwrap();
+    entered.recv_timeout(PROGRESS_CAP).unwrap();
     let later = append_live_fixture(&log, &config, 1);
     resume.send(()).unwrap();
     let durable = writer.join().unwrap().unwrap();
@@ -1275,7 +1273,7 @@ fn bulk_receipts_are_not_returned_before_the_shared_barrier() {
         let durable = thread_log.persist_many_profiled(&receipts, &mut profile);
         done.send((durable, profile))
     });
-    entered_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    entered_rx.recv_timeout(PROGRESS_CAP).unwrap();
     assert!(matches!(result.try_recv(), Err(mpsc::TryRecvError::Empty)));
     assert_eq!(log.stats().persistence_barriers, 0);
     let next = log
@@ -1534,7 +1532,7 @@ fn persistence_io_does_not_block_value_reads_or_already_durable_retries() {
     log.before_persist.arm_raw(entered, resume_rx);
     let writer_log = log.clone();
     let writer = std::thread::spawn(move || writer_log.persist_through(current));
-    entered_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    entered_rx.recv_timeout(PROGRESS_CAP).unwrap();
     let (read_done, read_rx) = mpsc::sync_channel(1);
     let reader_log = log.clone();
     let read_config = config.clone();

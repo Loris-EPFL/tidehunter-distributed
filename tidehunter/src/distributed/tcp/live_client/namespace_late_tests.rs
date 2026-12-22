@@ -19,6 +19,7 @@ use crate::distributed::nvmeof::live_connect::{
 use crate::distributed::nvmeof::live_namespace::LiveNamespaceAccess;
 use crate::distributed::nvmeof::live_pool::LiveControllerPool;
 use crate::distributed::remote_db::FramePacking;
+use crate::distributed::test_bounds::PROGRESS_CAP;
 use crate::distributed::write_timeline::WriteTimeline;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -182,7 +183,7 @@ fn a_late_namespace_on_the_write_path_waits_and_the_batch_succeeds() {
         let (lock, cv) = &*helper_state;
         let guard = lock.lock().expect("late namespace helper lock");
         let (_guard, result) = cv
-            .wait_timeout_while(guard, Duration::from_secs(5), |state| !state.waiting)
+            .wait_timeout_while(guard, PROGRESS_CAP, |state| !state.waiting)
             .expect("late namespace helper condvar");
         assert!(
             !result.timed_out(),
@@ -264,6 +265,6 @@ fn a_late_namespace_on_the_write_path_waits_and_the_batch_succeeds() {
     assert_eq!(counts.resume_refused, 0, "no resume was refused");
     client.live_writer = None;
     client.live_pool = None;
-    pool.shutdown(Instant::now() + Duration::from_secs(1))
+    pool.shutdown(Instant::now() + PROGRESS_CAP)
         .expect("pool shutdown");
 }

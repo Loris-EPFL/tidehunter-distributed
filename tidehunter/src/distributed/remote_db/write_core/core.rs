@@ -17,6 +17,7 @@ use super::receipts::{ReceiptIndex, ReceiptWindow};
 use super::sequencer::{Resolution, Sequencer, TerminalTag};
 use crate::distributed::hybrid::table::HybridTable;
 use crate::key_shape::KeyShape;
+use crate::lock_metrics::ShardedCounter;
 use parking_lot::Mutex;
 use std::collections::{BTreeMap, HashMap, hash_map::RandomState};
 use std::path::PathBuf;
@@ -81,30 +82,31 @@ impl PublisherState {
     }
 }
 
-/// The engine's runtime counters, one atomic word each.
+/// The engine's runtime counters.
 ///
 /// They are diagnostics: no ownership, payload, admission or ordering decision
 /// reads them, so every update is `Relaxed` and the put path never takes a lock
-/// for them (the earlier `Mutex<CoreStats>` made each caller's ack serialize
-/// against every other caller's). A snapshot loads the words individually and is
-/// weakly consistent, which is the contract the mutex-protected struct already
-/// had for concurrent readers.
+/// for them. The counters that every write records are sharded per thread, so
+/// writers do not share a cache line. A snapshot sums the shards and loads the
+/// counters individually, so it is weakly consistent.
 pub(in crate::distributed::remote_db) struct CoreCounters {
     // LocalDbStats
-    pub admitted_batches: AtomicU64,
-    pub published_batches: AtomicU64,
-    pub validation_ns: AtomicU64,
-    pub storage_wait_ns: AtomicU64,
+    pub admitted_batches: ShardedCounter,
+    pub published_batches: ShardedCounter,
+    pub validation_ns: ShardedCounter,
+    pub storage_wait_ns: ShardedCounter,
     // AuthorityWriteStats
-    pub authority_windows: AtomicU64,
-    pub authority_batches: AtomicU64,
-    pub authority_prepare_ns: AtomicU64,
-    pub authority_admit_ns: AtomicU64,
+    pub authority_windows: ShardedCounter,
+    pub authority_batches: ShardedCounter,
+    /// Validation and routing time of the windows. The encode time of
+    /// `prepare_ns` adds to it in `authority_prepare_ns`.
+    pub routing_ns: ShardedCounter,
+    pub authority_admit_ns: ShardedCounter,
     // PipelineStats
-    pub prepare_calls: AtomicU64,
-    pub prepare_wall_ns: AtomicU64,
-    pub prepare_task_ns: AtomicU64,
-    pub concurrent_admitted: AtomicU64,
+    pub prepare_calls: ShardedCounter,
+    /// Encode time of the segments: `prepare_wall_ns` and `prepare_task_ns`.
+    pub prepare_ns: ShardedCounter,
+    pub concurrent_admitted: ShardedCounter,
     // ShutdownStats
     pub shutdown_drain_ns: AtomicU64,
     pub shutdown_checkpoint_ns: AtomicU64,
@@ -117,18 +119,17 @@ pub(in crate::distributed::remote_db) struct CoreCounters {
 impl CoreCounters {
     fn new(recovery: RecoveryStats) -> Self {
         Self {
-            admitted_batches: AtomicU64::new(0),
-            published_batches: AtomicU64::new(0),
-            validation_ns: AtomicU64::new(0),
-            storage_wait_ns: AtomicU64::new(0),
-            authority_windows: AtomicU64::new(0),
-            authority_batches: AtomicU64::new(0),
-            authority_prepare_ns: AtomicU64::new(0),
-            authority_admit_ns: AtomicU64::new(0),
-            prepare_calls: AtomicU64::new(0),
-            prepare_wall_ns: AtomicU64::new(0),
-            prepare_task_ns: AtomicU64::new(0),
-            concurrent_admitted: AtomicU64::new(0),
+            admitted_batches: ShardedCounter::new(),
+            published_batches: ShardedCounter::new(),
+            validation_ns: ShardedCounter::new(),
+            storage_wait_ns: ShardedCounter::new(),
+            authority_windows: ShardedCounter::new(),
+            authority_batches: ShardedCounter::new(),
+            routing_ns: ShardedCounter::new(),
+            authority_admit_ns: ShardedCounter::new(),
+            prepare_calls: ShardedCounter::new(),
+            prepare_ns: ShardedCounter::new(),
+            concurrent_admitted: ShardedCounter::new(),
             shutdown_drain_ns: AtomicU64::new(0),
             shutdown_checkpoint_ns: AtomicU64::new(0),
             shutdown_join_ns: AtomicU64::new(0),
@@ -158,7 +159,8 @@ impl CoreCounters {
             storage_wait_ns: database.storage_wait_ns,
             publication_ns: database.publication_ns,
             dispatch_ns: database.dispatch_ns,
-            authority_prepare_ns: self.authority_prepare_ns.load(Ordering::Relaxed),
+            authority_prepare_ns: self.routing_ns.load(Ordering::Relaxed)
+                + self.prepare_ns.load(Ordering::Relaxed),
             authority_admit_ns: self.authority_admit_ns.load(Ordering::Relaxed),
             authority_windows: self.authority_windows.load(Ordering::Relaxed),
             authority_batches: self.authority_batches.load(Ordering::Relaxed),
@@ -167,10 +169,11 @@ impl CoreCounters {
     }
 
     pub(in crate::distributed::remote_db) fn pipeline(&self) -> super::super::PipelineStats {
+        let prepare_ns = self.prepare_ns.load(Ordering::Relaxed);
         super::super::PipelineStats {
             prepare_calls: self.prepare_calls.load(Ordering::Relaxed),
-            prepare_wall_ns: self.prepare_wall_ns.load(Ordering::Relaxed),
-            prepare_task_ns: self.prepare_task_ns.load(Ordering::Relaxed),
+            prepare_wall_ns: prepare_ns,
+            prepare_task_ns: prepare_ns,
             concurrent_admitted: self.concurrent_admitted.load(Ordering::Relaxed),
             ..super::super::PipelineStats::default()
         }

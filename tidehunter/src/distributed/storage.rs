@@ -382,7 +382,8 @@ struct OpenLiveExtent {
 // active request, bounded by the extent's frames and retry count.
 #[derive(Default)]
 struct AdoptionRound {
-    buffers: [Vec<u8>; 2],
+    /// Read buffer reused by every round of this extent.
+    buffer: Vec<u8>,
     #[cfg(test)]
     active: Arc<std::sync::atomic::AtomicUsize>,
     #[cfg(test)]
@@ -395,19 +396,6 @@ const ADOPTION_MAX_FRAME_BYTES: usize = 64 * 1024 * 1024;
 /// request.
 pub(crate) const ADOPTION_ROUND_FRAMES: usize = 32;
 const ADOPTION_ROUND_BYTES: u64 = 8 * 1024 * 1024;
-const ADOPTION_PARALLEL_BYTES: u64 = 256 * 1024;
-
-/// Return a round's read allocations once every decoded slice of them is gone.
-/// `Bytes::into_vec` is zero-copy only while the handle is the sole owner, so
-/// this must run after the prepared frames and their published groups dropped;
-/// a slot the round did not use keeps the allocation it already holds.
-fn restore_adoption_owners(round: &mut AdoptionRound, owners: [Option<Bytes>; 2]) {
-    for (slot, owner) in round.buffers.iter_mut().zip(owners) {
-        if let Some(owner) = owner {
-            *slot = owner.into_vec();
-        }
-    }
-}
 
 struct PlannedLiveFrame {
     start: u64,
@@ -612,8 +600,6 @@ pub(crate) struct LiveTestAdoption {
     pub bytes: u64,
     pub frames: u64,
     pub rounds: u64,
-    pub parallel_rounds: u64,
-    pub validate_worker_ns: u64,
     pub validate_wall_ns: u64,
     pub publish_state_ns: u64,
     /// State-lock acquisitions of the publish phase. The contiguous validated
@@ -1936,11 +1922,11 @@ impl PartitionLog {
                         open.extent.segment.bytes,
                     )
                 };
-                // Two reusable read buffers: 2 x 64 MiB maximum capacity.
-                // Each round hands one buffer per half to the decoders as the
-                // owner of its frames, so at most 32 validated groups (<= 8 MiB
-                // of frames, or one oversized frame <= 64 MiB) slice those two
-                // allocations instead of holding detached copies of them.
+                // One reusable read buffer, 64 MiB maximum capacity. The round
+                // hands it to the decoders as the owner of its frames, so at
+                // most 32 validated groups (<= 8 MiB of frames, or one
+                // oversized frame <= 64 MiB) slice that allocation instead of
+                // holding detached copies of it.
                 #[cfg(test)]
                 let wall_started = Instant::now();
                 #[cfg(test)]
@@ -1957,53 +1943,23 @@ impl PartitionLog {
                 );
                 let mut plans = self.plan_adoption_round(
                     &file,
-                    &mut round.buffers[0],
+                    &mut round.buffer,
                     cursor,
                     through,
                     end,
                     file_bytes,
                 );
-                #[cfg(test)]
-                let probe_ns = duration_ns(wall_started.elapsed());
-                let (count, bytes) = plans
-                    .iter()
-                    .flatten()
-                    .fold((0usize, 0u64), |(count, bytes), plan| {
-                        (count + 1, bytes + plan.len)
-                    });
-                let parallel = plans[1].as_ref().is_some_and(|frame| frame.probe.is_ok())
-                    && bytes >= ADOPTION_PARALLEL_BYTES;
-                let split = if parallel {
-                    let mut prefix_bytes = 0;
-                    plans[..count - 1]
-                        .iter()
-                        .position(|plan| {
-                            prefix_bytes += plan.as_ref().map_or(0, |frame| frame.len);
-                            prefix_bytes >= bytes.div_ceil(2)
-                        })
-                        .map_or(count - 1, |index| index + 1)
-                } else {
-                    count
-                };
                 let mut prepared: [Option<PreparedLiveFrame>; ADOPTION_ROUND_FRAMES] =
                     std::array::from_fn(|_| None);
                 #[cfg(test)]
                 self.pause_live_at(LivePausePoint::ValidateUnlocked);
-                let [first_buffer, second_buffer] = &mut round.buffers;
-                let (first_plans, second_plans) = plans[..count].split_at_mut(split);
-                let (first_results, second_results) = prepared[..count].split_at_mut(split);
-                // One owner per half. Every planned frame of a half is read into
-                // its own window of that allocation, then decoded as a slice of
-                // it: no frame or member payload is copied. The owner must not be
-                // refilled while decoded slices live, so it is returned here and
-                // reclaimed after publication drops those slices.
-                let validate = |plans: &mut [Option<PlannedLiveFrame>],
-                                results: &mut [Option<PreparedLiveFrame>],
-                                buffer: &mut Vec<u8>|
-                 -> (Option<Bytes>, u64) {
-                    #[cfg(test)]
-                    let started = Instant::now();
-                    let mut owned = std::mem::take(buffer);
+                // Every planned frame is read into its own window of the buffer,
+                // then decoded as a slice of it: no frame or member payload is
+                // copied. The buffer must not be refilled while decoded slices
+                // live, so it is returned here and reclaimed after publication
+                // drops those slices.
+                let frames = {
+                    let mut owned = std::mem::take(&mut round.buffer);
                     let mut filled = 0usize;
                     let mut consumed = 0usize;
                     let mut read_failed = None;
@@ -2031,7 +1987,7 @@ impl PartitionLog {
                     }
                     let frames = Bytes::from(owned);
                     let mut offset = 0usize;
-                    for (index, (plan, result)) in plans.iter_mut().zip(results).enumerate() {
+                    for (index, (plan, result)) in plans.iter_mut().zip(&mut prepared).enumerate() {
                         if index >= consumed {
                             break;
                         }
@@ -2065,31 +2021,7 @@ impl PartitionLog {
                             break;
                         }
                     }
-                    #[cfg(test)]
-                    {
-                        (Some(frames), duration_ns(started.elapsed()))
-                    }
-                    #[cfg(not(test))]
-                    {
-                        (Some(frames), 0u64)
-                    }
-                };
-                let ((first_owner, first_ns), (second_owner, second_ns)) = if parallel {
-                    std::thread::scope(|scope| {
-                        let worker =
-                            scope.spawn(|| validate(second_plans, second_results, second_buffer));
-                        let first = validate(first_plans, first_results, first_buffer);
-                        let second = match worker.join() {
-                            Ok(result) => result,
-                            Err(panic) => std::panic::resume_unwind(panic),
-                        };
-                        (first, second)
-                    })
-                } else {
-                    (
-                        validate(first_plans, first_results, first_buffer),
-                        (None, 0),
-                    )
+                    frames
                 };
                 #[cfg(test)]
                 {
@@ -2097,12 +2029,8 @@ impl PartitionLog {
                     let mut state = self.state.lock();
                     let diagnostics = &mut state.live_test_diagnostics.adoption;
                     diagnostics.rounds += 1;
-                    diagnostics.parallel_rounds += u64::from(parallel);
                     diagnostics.validate_wall_ns += duration_ns(wall_started.elapsed());
-                    diagnostics.validate_worker_ns += probe_ns + first_ns + second_ns;
                 }
-                #[cfg(not(test))]
-                let _ = (first_ns, second_ns);
                 #[cfg(test)]
                 self.pause_live_at(LivePausePoint::ValidatedBeforePublish);
                 #[cfg(feature = "test-utils")]
@@ -2149,7 +2077,7 @@ impl PartitionLog {
                     drop(state);
                     adoption_round_span.end_at(cursor_now);
                     drop(prepared);
-                    restore_adoption_owners(&mut round, [first_owner, second_owner]);
+                    round.buffer = frames.into_vec();
                     continue 'rounds;
                 }
                 let mut open = state
@@ -2194,8 +2122,8 @@ impl PartitionLog {
                     }
                 }
                 // Publication consumed every prepared frame, so no decoded slice
-                // pins the round's read allocations any more.
-                restore_adoption_owners(&mut round, [first_owner, second_owner]);
+                // pins the read buffer and taking it back copies nothing.
+                round.buffer = frames.into_vec();
                 let adopted_end = open.adoption.adopted_end;
                 state.open_live_extent = Some(open);
                 if let Some(error) = failure {

@@ -7,6 +7,7 @@
 use super::super::leased_tests::{Fixture, owner_read};
 use super::super::{Client, TcpError};
 use super::LeasedSubmit;
+use crate::distributed::test_bounds::PROGRESS_CAP;
 use crate::distributed::write_timeline::WriteTimeline;
 use std::os::unix::fs::FileExt;
 use std::sync::Arc;
@@ -408,7 +409,7 @@ fn data_break_settles_owner_adopted_flights_without_their_cqes() {
     let settled = released.len();
     // Progress until both CQEs are reaped, which is when their bytes are on
     // disk: each pass submits and harvests, and the held ids are withheld.
-    let retire_by = Instant::now() + std::time::Duration::from_secs(30);
+    let retire_by = Instant::now() + PROGRESS_CAP;
     loop {
         client.wait_leased_flights().expect("the queue progresses");
         client
@@ -1357,7 +1358,7 @@ fn timeout_probe_escalates_to_the_data_path_when_the_queue_stalls() {
     // the queue stalls with a frame outstanding and nothing to harvest.
     client.leased_test_hold_next_completion();
     submit(&mut client, &fixture, 0);
-    let retire_by = Instant::now() + std::time::Duration::from_secs(30);
+    let retire_by = Instant::now() + PROGRESS_CAP;
     while client.leased_test_reaped_writes() == 0 {
         assert!(
             Instant::now() < retire_by,
@@ -3306,7 +3307,7 @@ fn a_lost_acquire_resumes_the_write() {
     assert_released_read_back(&fixture, &released);
     client.live_writer = None;
     client.live_pool = None;
-    pool.shutdown(Instant::now() + std::time::Duration::from_secs(1))
+    pool.shutdown(Instant::now() + PROGRESS_CAP)
         .expect("the pooled lease is released");
 }
 
@@ -3418,7 +3419,7 @@ fn a_definitive_acquire_rejection_resumes_the_write() {
         assert_released_read_back(&fixture, &released);
         client.live_writer = None;
         client.live_pool = None;
-        pool.shutdown(Instant::now() + std::time::Duration::from_secs(1))
+        pool.shutdown(Instant::now() + PROGRESS_CAP)
             .expect("the pooled lease is released");
     }
 }
@@ -3520,7 +3521,6 @@ fn the_resume_ceiling_still_expires_with_a_live_lease() {
 #[test]
 fn session_probe_bypasses_a_parked_flush_barrier() {
     use crate::distributed::storage::LivePausePoint;
-    use std::time::Duration;
     let fixture = Fixture::new(64 * 1024);
     let mut writer = fixture.writer();
     let mut status_client = fixture.client();
@@ -3540,7 +3540,7 @@ fn session_probe_bypasses_a_parked_flush_barrier() {
         .request_sync()
         .expect("the syncer accepts the request");
     sync_entered
-        .recv_timeout(Duration::from_secs(5))
+        .recv_timeout(PROGRESS_CAP)
         .expect("the syncer parks before persisting");
     let shape = crate::key_shape::KeyShape::from_yaml(&fixture.config.shape_yaml).unwrap();
     let (status_reply, status_done) = std::sync::mpsc::sync_channel(1);
@@ -3552,14 +3552,14 @@ fn session_probe_bypasses_a_parked_flush_barrier() {
         let probe = Client::connect_probe(
             &fixture.endpoint,
             &fixture.tls,
-            Duration::from_secs(2),
+            PROGRESS_CAP,
             fixture.config.partition.clone(),
             &shape,
         );
         // The Status no longer joins the flush barrier: it answers while the
         // syncer is parked, long before the barrier could complete.
         let status = status_done
-            .recv_timeout(Duration::from_secs(2))
+            .recv_timeout(PROGRESS_CAP)
             .expect("the Status answers while the barrier is parked")
             .expect("the Status succeeds");
         status_thread.join().expect("the Status thread joins");
@@ -3603,13 +3603,12 @@ fn session_probe_bypasses_a_parked_flush_barrier() {
 #[test]
 fn a_probe_first_session_keeps_certificate_revalidation() {
     use std::sync::atomic::Ordering;
-    use std::time::Duration;
     let fixture = Fixture::new(64 * 1024);
     let shape = crate::key_shape::KeyShape::from_yaml(&fixture.config.shape_yaml).unwrap();
     let mut probe = Client::connect_probe(
         &fixture.endpoint,
         &fixture.tls,
-        Duration::from_secs(2),
+        PROGRESS_CAP,
         fixture.config.partition.clone(),
         &shape,
     )

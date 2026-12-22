@@ -1,10 +1,25 @@
 use super::*;
 use std::sync::{Barrier, mpsc};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
+
+/// Only stops a stuck test; never the expected wait.
+const HANG_GUARD: Duration = Duration::from_secs(120);
 
 fn barrier() -> GroupBarrier {
     GroupBarrier::new(&Registry::new()).unwrap()
+}
+
+/// Waits until `tickets` callers have entered the barrier.
+fn wait_for_tickets(barrier: &GroupBarrier, tickets: u64) {
+    let deadline = Instant::now() + HANG_GUARD;
+    while barrier.state.lock().unwrap().next_ticket != tickets {
+        assert!(
+            Instant::now() < deadline,
+            "callers did not enter the barrier"
+        );
+        thread::sleep(Duration::from_millis(1));
+    }
 }
 
 #[test]
@@ -64,12 +79,12 @@ fn failed_run_fails_waiters_and_later_calls_without_retry() {
             leader_barrier
                 .wait_covering(|| {
                     started.send(()).unwrap();
-                    released.recv_timeout(Duration::from_secs(10)).unwrap();
+                    released.recv_timeout(HANG_GUARD).unwrap();
                     Ok::<_, &str>(())
                 })
                 .unwrap();
         });
-        running.recv_timeout(Duration::from_secs(10)).unwrap();
+        running.recv_timeout(HANG_GUARD).unwrap();
         for _ in 0..7 {
             scope.spawn(|| {
                 let error = barrier
@@ -79,15 +94,7 @@ fn failed_run_fails_waiters_and_later_calls_without_retry() {
             });
         }
         // Hold the first run until all seven waiters need a later run.
-        let mut enrolled = false;
-        for _ in 0..1000 {
-            if barrier.state.lock().unwrap().next_ticket == 8 {
-                enrolled = true;
-                break;
-            }
-            thread::sleep(Duration::from_millis(1));
-        }
-        assert!(enrolled, "waiters did not enter the barrier");
+        wait_for_tickets(&barrier, 8);
         release.send(()).unwrap();
     });
     let error = barrier
@@ -108,11 +115,11 @@ fn panicking_leader_wakes_waiters_and_poisons_later_calls() {
     let leader = thread::spawn(move || {
         leader_barrier.wait_covering(|| -> Result<(), &str> {
             started.send(()).unwrap();
-            released.recv_timeout(Duration::from_secs(10)).unwrap();
+            released.recv_timeout(HANG_GUARD).unwrap();
             panic!("test leader panic");
         })
     });
-    running.recv_timeout(Duration::from_secs(10)).unwrap();
+    running.recv_timeout(HANG_GUARD).unwrap();
     let (done, completed) = mpsc::sync_channel(3);
     let mut followers = Vec::with_capacity(3);
     for _ in 0..3 {
@@ -127,19 +134,11 @@ fn panicking_leader_wakes_waiters_and_poisons_later_calls() {
             done.send(error.to_string()).unwrap();
         }));
     }
-    let mut enrolled = false;
-    for _ in 0..1000 {
-        if barrier.state.lock().unwrap().next_ticket == 4 {
-            enrolled = true;
-            break;
-        }
-        thread::sleep(Duration::from_millis(1));
-    }
-    assert!(enrolled, "followers did not enter the barrier");
+    wait_for_tickets(&barrier, 4);
     release.send(()).unwrap();
     for _ in 0..3 {
         assert_eq!(
-            completed.recv_timeout(Duration::from_secs(10)).unwrap(),
+            completed.recv_timeout(HANG_GUARD).unwrap(),
             "group barrier run panicked"
         );
     }
@@ -173,7 +172,7 @@ fn stress_has_no_lost_wakeups_and_counts_every_caller() {
         }));
     }
     for _ in 0..8 {
-        completed.recv_timeout(Duration::from_secs(10)).unwrap();
+        completed.recv_timeout(HANG_GUARD).unwrap();
     }
     for thread in threads {
         thread.join().unwrap();

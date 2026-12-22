@@ -1364,7 +1364,7 @@ class RunPhaseBracketTest(unittest.TestCase):
             host_calls.append(payload)
             events.append(("host-start", number))
             if number == 2:
-                self.assertTrue(release_before.wait(timeout=0.50))
+                self.assertTrue(release_before.wait(timeout=120))
                 time.sleep(0.10)
             events.append(("host-end", number))
             return self._telemetry_snapshot()

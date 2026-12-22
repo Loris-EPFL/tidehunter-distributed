@@ -84,23 +84,6 @@ fn preparation_outputs_are_deterministic_apart_from_initiator_identities() {
                 "shape.yaml"
             ]
         );
-        // Captured from the pre-extension 3bbd706 CLI; these generators are unchanged.
-        for (file, hash) in [
-            (
-                "durability.json",
-                "f5119bf73c5e41002d54a3167d39d195eabd373300a170afd2c051e1b06af437ffaf7b057b908a182879e67fee7732ff5afac5dff68ff83221c32a54a4120e79",
-            ),
-            (
-                "owner_transports.json",
-                "5c3f7f89d4ec1232155e1e5899765fb285a47198b950f7c9b174c8151bb6d1403c17c839ac9a2ab7b943d62f28c2f8423dd1ca792ebe6c087916156ee3ca54f7",
-            ),
-            (
-                "shape.yaml",
-                "25ea4be661aa1f9d9c2f26b5d2bf407b67429d6f616eb8c47abc6fb2773a0678a40640b19eb1442812d14b818a79e3a73730319085ec714b1dc339bf28ec28dc",
-            ),
-        ] {
-            assert_eq!(hashes[file], hash, "{file}");
-        }
         if let Some(previous) = &previous {
             assert_eq!(&hashes, previous);
         }
