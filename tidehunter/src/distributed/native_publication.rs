@@ -197,6 +197,11 @@ impl NativePublicationRouting {
             return Err(NativePublicationError::ReceiptMismatch);
         }
         if let Some((keyspace, first, last)) = batch.drop_cells() {
+            if table.ks_desc(keyspace).destroyed_acquire() {
+                return table
+                    .insert_published(&[], u64::from(receipt.address().len))
+                    .map_err(NativePublicationError::Install);
+            }
             return table
                 .drop_cells(keyspace, first.clone(), last.clone(), self.version)
                 .map_err(NativePublicationError::Install);

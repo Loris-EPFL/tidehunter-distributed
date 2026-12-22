@@ -2157,15 +2157,18 @@ impl Db {
         };
         Ok((observation, Some(receipt)))
     }
+    /// Destroy a retained keyspace. Native panics on a declared or unknown
+    /// name; the distributed backend returns typed `InvalidInput` or
+    /// `NotFound` errors instead.
     pub fn destroy_key_space(&self, name: &str) -> Result<()> {
         match &self.backend {
             Backend::Native(db) => db.destroy_key_space(name)?,
             Backend::Remote(remote) => remote.db.destroy_key_space(name).map_err(remote_error)?,
         }
-        if let Some(desc) = self
+        for desc in self
             .shape
             .iter_ks()
-            .find(|desc| desc.name() == name && !desc.destroyed())
+            .filter(|desc| desc.name() == name && !desc.destroyed())
         {
             desc.mark_destroyed();
         }

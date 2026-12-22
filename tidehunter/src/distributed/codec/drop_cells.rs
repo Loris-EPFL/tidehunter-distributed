@@ -37,7 +37,7 @@ pub(super) fn validate(
     else {
         return Err(CodecError::UnknownKeySpace(keyspace.0));
     };
-    if descriptor.destroyed() && !allow_destroyed {
+    if descriptor.destroyed_acquire() && !allow_destroyed {
         return Err(CodecError::DestroyedKeySpace(keyspace.0));
     }
     let invalid = CodecError::InvalidDropCells {

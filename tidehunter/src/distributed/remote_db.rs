@@ -1737,13 +1737,17 @@ impl RemoteDatabase {
         &self.keyspaces
     }
 
-    /// Destroy a retained keyspace: persist its tombstone in the authority
-    /// manifest, update every owner to the tombstoned canonical shape, persist
-    /// the ready lifecycle, then clear its coordinator cells. A crash before
-    /// the manifest commit leaves the old shape; a crash after it leaves the
-    /// tombstone, and reopening converges the owners before serving. An error
-    /// after the tombstone enters memory fail-stops the database: the durable
-    /// shape and this process's view must not diverge.
+    /// Destroy a retained keyspace. Native panics when the name is declared or
+    /// unknown; this backend returns typed `InvalidInput` or `NotFound` errors.
+    ///
+    /// The tombstone closes validation first (`Acquire` on the flag), then the
+    /// call waits until every sequence allocated before the close has
+    /// published before it persists the manifest tombstone, clears every
+    /// tombstone of that name and its read cache, and finally updates every
+    /// owner to the tombstoned canonical shape and `Ready`. A crash before the
+    /// manifest commit leaves the old shape. A crash after it leaves the
+    /// tombstone; reopening converges the owners before serving and ignores
+    /// old cells. A failure after the manifest commit fail-stops this process.
     pub fn destroy_key_space(&self, name: &str) -> Result<(), LocalDbError> {
         self.ensure_healthy()?;
         let _shape_guard = self.core.shape_change.lock();
@@ -1760,38 +1764,39 @@ impl RemoteDatabase {
             .core
             .shape
             .iter_ks()
-            .find(|desc| desc.name() == name && !desc.destroyed())
+            .find(|desc| desc.name() == name && !desc.destroyed_acquire())
             .map(|desc| desc.id())
         else {
-            let Some(desc) = self.core.shape.iter_ks().find(|desc| desc.name() == name) else {
+            if !self.core.shape.iter_ks().any(|desc| desc.name() == name) {
                 return Err(LocalDbError::with_kind(
                     std::io::ErrorKind::NotFound,
                     format!("Unknown key space '{name}'"),
                 ));
-            };
-            let ks = desc.id();
-            self.core.table.drop_all_cells(ks);
-            self.core.read_cache.evict_dropped(
-                ks,
-                BatchVersion {
-                    epoch: u64::MAX,
-                    sequence: u64::MAX,
-                },
-            );
+            }
+            self.clear_destroyed_cells(name);
             return Ok(());
         };
 
         let desc = self.core.shape.ks(live);
-        if desc.mark_destroyed() {
-            return Ok(());
-        }
-        let shape_yaml = match self.core.shape.to_yaml() {
-            Ok(yaml) => yaml,
-            Err(error) => {
-                desc.unmark_destroyed();
-                return Err(LocalDbError::component(error));
+        let (shape_yaml, next) = {
+            let _shape_gate = self.core.shape_gate.write();
+            if desc.mark_destroyed() {
+                self.clear_destroyed_cells(name);
+                return Ok(());
             }
+            let shape_yaml = match self.core.shape.to_yaml() {
+                Ok(yaml) => yaml,
+                Err(error) => {
+                    desc.unmark_destroyed();
+                    return Err(LocalDbError::component(error));
+                }
+            };
+            (shape_yaml, self.core.current_sequence())
         };
+        if let Err(error) = self.core.wait_published_before(next) {
+            desc.unmark_destroyed();
+            return Err(error);
+        }
         let manifest = self
             .core
             .update_manifest(|manifest| {
@@ -1800,6 +1805,9 @@ impl RemoteDatabase {
             })
             .map_err(|error| self.failed_shape_change(error))?;
         authority_lifecycle::step(authority_lifecycle::AuthorityStep::DestroyAfterManifest)
+            .map_err(|error| self.failed_shape_change(error.into()))?;
+        self.clear_destroyed_cells(name);
+        authority_lifecycle::step(authority_lifecycle::AuthorityStep::DestroyAfterClear)
             .map_err(|error| self.failed_shape_change(error.into()))?;
         authority_lifecycle::provision_owners_for_destroy(
             &self.core.config,
@@ -1814,17 +1822,27 @@ impl RemoteDatabase {
             .map_err(|error| self.failed_shape_change(error))?;
         authority_lifecycle::step(authority_lifecycle::AuthorityStep::DestroyAfterReady)
             .map_err(|error| self.failed_shape_change(error.into()))?;
-        self.core.table.drop_all_cells(live);
-        self.core.read_cache.evict_dropped(
-            live,
-            BatchVersion {
-                epoch: u64::MAX,
-                sequence: u64::MAX,
-            },
-        );
-        authority_lifecycle::step(authority_lifecycle::AuthorityStep::DestroyAfterClear)
-            .map_err(|error| self.failed_shape_change(error.into()))?;
         Ok(())
+    }
+
+    fn clear_destroyed_cells(&self, name: &str) {
+        let ids: Vec<KeySpace> = self
+            .core
+            .shape
+            .iter_ks()
+            .filter(|desc| desc.name() == name && desc.destroyed_acquire())
+            .map(|desc| desc.id())
+            .collect();
+        for ks in ids {
+            self.core.table.drop_all_cells(ks);
+            self.core.read_cache.evict_dropped(
+                ks,
+                BatchVersion {
+                    epoch: u64::MAX,
+                    sequence: u64::MAX,
+                },
+            );
+        }
     }
 
     fn failed_shape_change(&self, error: LocalDbError) -> LocalDbError {

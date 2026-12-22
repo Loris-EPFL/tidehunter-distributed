@@ -13,6 +13,8 @@ use std::collections::HashSet;
 use std::io::ErrorKind;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::mpsc;
+use std::time::{Duration, Instant};
 
 fn shape(entries: &[(&str, KeyIndexing, usize)]) -> KeyShape {
     let mut builder = KeyShapeBuilder::new();
@@ -621,6 +623,36 @@ fn destroy_retained_keyspace_drops_data_and_redeclare_gets_new_id() {
         .expect("write fresh beta");
     assert_eq!(read_remote(&mut redeclared, 2, 3), Some(33));
     redeclared.shutdown().expect("close redeclared");
+    drop(redeclared);
+
+    let second_tombstone =
+        RemoteDatabase::open_local_live_fixture(&path, &retained, fixture.config.clone())
+            .expect("open with two beta generations");
+    second_tombstone
+        .destroy_key_space("beta")
+        .expect("destroy the fresh beta generation");
+    second_tombstone
+        .shutdown()
+        .expect("close after second destroy");
+    drop(second_tombstone);
+
+    let mut third =
+        RemoteDatabase::open_local_live_fixture(&path, &initial, fixture.config.clone())
+            .expect("redeclare beta after two tombstones");
+    let beta = third.exposed_keyspaces()["beta"];
+    assert_eq!(
+        beta.as_usize(),
+        3,
+        "the third beta gets id 3 after two tombstones"
+    );
+    assert_eq!(
+        third
+            .get(beta, &3u32.to_be_bytes())
+            .expect("read third beta"),
+        None,
+        "all destroyed generations of the name are cleared"
+    );
+    third.shutdown().expect("close third beta");
 }
 
 #[test]
@@ -679,6 +711,184 @@ fn destroy_recovers_from_a_crash_at_every_step() {
         assert_eq!(read_remote(&mut again, 0, 1), Some(11), "{step:?}");
         again.shutdown().expect("close the second reopen");
     }
+}
+
+#[test]
+fn destroy_waits_for_a_pre_tombstone_write_and_filters_its_destroyed_member() {
+    let initial = shape(&[("alpha", fixed(), 1), ("beta", fixed(), 1)]);
+    let retained = shape(&[("alpha", fixed(), 1)]);
+    let fixture = fixture(initial.clone());
+    let path = authority_path(&fixture);
+    let first = RemoteDatabase::open_local_live_fixture(&path, &initial, fixture.config.clone())
+        .expect("open initial");
+    first
+        .write_batch(fixture.operation(0, 1), vec![put(0, 1, 11)])
+        .expect("write alpha");
+    first
+        .write_batch(fixture.operation(1, 2), vec![put(1, 2, 22)])
+        .expect("write beta");
+    first.shutdown().expect("close initial");
+    drop(first);
+
+    let mut db = RemoteDatabase::open_local_live_fixture(&path, &retained, fixture.config.clone())
+        .expect("open retained");
+    let core = Arc::clone(&db.core);
+    let (entered_tx, entered_rx) = mpsc::sync_channel(1);
+    let (resume_tx, resume_rx) = mpsc::sync_channel(1);
+    core.test_hooks.lock().before_publish = Some((entered_tx, resume_rx));
+    let operation = fixture.operation(0, 3);
+    let (write_tx, write_rx) = mpsc::sync_channel(1);
+    let writer = std::thread::spawn(move || {
+        let result = core.write(operation, vec![put(0, 3, 13), put(1, 3, 23)], None);
+        let _ = write_tx.send(result);
+    });
+    entered_rx
+        .recv_timeout(Duration::from_secs(120))
+        .expect("the mixed write parks before publication");
+    let (write_result, destroy_result) = std::thread::scope(|scope| {
+        let destroy = scope.spawn(|| db.destroy_key_space("beta"));
+        let deadline = Instant::now() + Duration::from_secs(120);
+        while !db
+            .core
+            .shape
+            .iter_ks()
+            .find(|desc| desc.name() == "beta")
+            .expect("beta descriptor")
+            .destroyed_acquire()
+        {
+            assert!(
+                Instant::now() < deadline,
+                "destroy must close validation before it waits for publication"
+            );
+            std::thread::yield_now();
+        }
+        resume_tx.send(()).expect("resume the parked write");
+        let write_result = write_rx
+            .recv_timeout(Duration::from_secs(120))
+            .expect("the parked write resolves");
+        let destroy_result = destroy.join().expect("destroy thread");
+        (write_result, destroy_result)
+    });
+    writer.join().expect("writer thread");
+    assert!(
+        write_result.is_ok(),
+        "the pre-tombstone write publishes: {write_result:?}"
+    );
+    assert!(
+        destroy_result.is_ok(),
+        "destroy waits for the write and succeeds: {destroy_result:?}"
+    );
+    assert_eq!(
+        read_remote(&mut db, 0, 3),
+        Some(13),
+        "the mixed batch's live alpha member publishes"
+    );
+    assert_eq!(
+        db.exposed_keyspaces().len(),
+        1,
+        "beta stays destroyed after the mixed write"
+    );
+    db.ensure_healthy().expect("the database stays healthy");
+    db.shutdown().expect("close");
+    drop(db);
+
+    let mut reopened =
+        RemoteDatabase::open_local_live_fixture(&path, &retained, fixture.config.clone())
+            .expect("reopen after the racing write");
+    assert_eq!(read_remote(&mut reopened, 0, 3), Some(13));
+    assert_eq!(reopened.exposed_keyspaces().len(), 1);
+    reopened.shutdown().expect("close reopened");
+}
+
+#[test]
+fn held_checkpoint_sees_no_destroyed_rows_and_keeps_its_pinned_alpha_value() {
+    let initial = shape(&[("alpha", fixed(), 1), ("beta", fixed(), 1)]);
+    let retained = shape(&[("alpha", fixed(), 1)]);
+    let fixture = fixture(initial.clone());
+    let db = open(&fixture, initial);
+    write(&db, db.ks("alpha"), 1, 11);
+    write(&db, db.ks("beta"), 2, 22);
+    close(db);
+
+    let db = open(&fixture, retained.clone());
+    let alpha = db.ks("alpha");
+    let checkpoint_alpha = db.checkpoint();
+    let checkpoint_beta = db.checkpoint();
+    write(&db, alpha, 1, 99);
+    db.destroy_key_space("beta").expect("destroy beta");
+    assert_eq!(read(&db, alpha, 1), Some(vec![99; 32]));
+    let destroyed_rows: Vec<_> = checkpoint_beta.iterator(KeySpace(1)).collect();
+    assert!(
+        destroyed_rows.is_empty(),
+        "a held checkpoint sees a destroyed table empty like native: {destroyed_rows:?}"
+    );
+    let mut pinned = checkpoint_alpha.iterator(alpha);
+    let (key, value) = pinned
+        .next()
+        .expect("the pinned checkpoint still has alpha")
+        .expect("read the pinned alpha row");
+    assert_eq!(key.as_ref(), 1u32.to_be_bytes(), "pinned alpha key");
+    assert_eq!(
+        value.as_ref(),
+        [11u8; 32],
+        "the pinned checkpoint keeps the value from before the overwrite"
+    );
+    drop(pinned);
+    close(db);
+
+    let db = open(&fixture, retained);
+    assert_eq!(read(&db, db.ks("alpha"), 1), Some(vec![99; 32]));
+    close(db);
+}
+
+#[test]
+fn archive_restore_with_rows_of_a_destroyed_table_keeps_retained_reads() {
+    let initial = shape(&[("alpha", fixed(), 1), ("beta", fixed(), 1)]);
+    let retained = shape(&[("alpha", fixed(), 1)]);
+    let fixture = fixture(initial.clone());
+    let path = authority_path(&fixture);
+    let first = RemoteDatabase::open_local_live_fixture(&path, &initial, fixture.config.clone())
+        .expect("open generation 1");
+    first
+        .write_batch(fixture.operation(0, 1), vec![put(0, 1, 11), put(1, 2, 22)])
+        .expect("write generation 1");
+    first.shutdown().expect("close generation 1");
+    drop(first);
+
+    let mut second =
+        RemoteDatabase::open_local_live_fixture(&path, &retained, fixture.config.clone())
+            .expect("open generation 2");
+    assert_eq!(read_remote(&mut second, 0, 1), Some(11));
+    second.destroy_key_space("beta").expect("destroy beta");
+    second.shutdown().expect("close generation 2");
+    drop(second);
+
+    let mut third =
+        RemoteDatabase::open_local_live_fixture(&path, &retained, fixture.config.clone())
+            .expect("open generation 3 with the old generation archived");
+    assert!(
+        third.live_nvmeof_stats().is_some(),
+        "the fixture uses the live archive routes"
+    );
+    assert_eq!(
+        read_remote(&mut third, 0, 1),
+        Some(11),
+        "alpha reads from the archived generation that also holds destroyed beta rows"
+    );
+    third
+        .write_batch(fixture.operation(0, 3), vec![put(0, 3, 13)])
+        .expect("write generation 3 alpha");
+    assert_eq!(read_remote(&mut third, 0, 3), Some(13));
+    third.shutdown().expect("close generation 3");
+    drop(third);
+
+    let mut fourth =
+        RemoteDatabase::open_local_live_fixture(&path, &retained, fixture.config.clone())
+            .expect("open generation 4 after archive restore");
+    assert_eq!(read_remote(&mut fourth, 0, 1), Some(11));
+    assert_eq!(read_remote(&mut fourth, 0, 3), Some(13));
+    assert_eq!(fourth.exposed_keyspaces().len(), 1);
+    fourth.shutdown().expect("close generation 4");
 }
 
 #[test]
@@ -783,6 +993,7 @@ fn destroy_mixed_unsynced_tail_is_not_replayed_and_relocation_reclaims_it() {
                 lag_ms: 3_600_000,
                 ..DurableCutConfig::default()
             };
+            config.index.relocation_max_reclaim_pct = 100;
         },
         |_| {},
     );

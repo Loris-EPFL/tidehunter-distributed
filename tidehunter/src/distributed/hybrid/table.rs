@@ -1541,6 +1541,32 @@ impl TableInner {
         value_bytes: u64,
     ) -> Result<(), LocalDbError> {
         self.check_background_health()?;
+        // A batch validated before destroy_key_space closed the keyspace can
+        // become durable later. Its destroyed members are skipped like replay
+        // skips their WAL frames, while live members of the same batch publish.
+        let any_destroyed = mutations
+            .iter()
+            .any(|mutation| self.ks_desc(mutation.keyspace).destroyed_acquire());
+        let live_storage: SmallVec<[PublishedMutation<'_>; 16]> = if any_destroyed {
+            mutations
+                .iter()
+                .filter(|mutation| !self.ks_desc(mutation.keyspace).destroyed_acquire())
+                .map(|mutation| PublishedMutation {
+                    keyspace: mutation.keyspace,
+                    key: mutation.key,
+                    kind: mutation.kind,
+                    position: mutation.position,
+                    value: mutation.value,
+                })
+                .collect()
+        } else {
+            SmallVec::new()
+        };
+        let mutations: &[PublishedMutation<'_>] = if any_destroyed {
+            &live_storage
+        } else {
+            mutations
+        };
         // Refuse a construction bug before the first member lands: a half
         // inserted batch would be visible at the applied cut.
         if let Some(missing) = mutations

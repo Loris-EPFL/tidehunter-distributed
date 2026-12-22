@@ -18,7 +18,7 @@ use super::receipts::{ReceiptIndex, ReceiptWindow};
 use super::sequencer::{Resolution, Sequencer};
 use crate::distributed::hybrid::table::HybridTable;
 use crate::key_shape::KeyShape;
-use parking_lot::Mutex;
+use parking_lot::{Mutex, RwLock};
 use std::collections::{BTreeMap, HashMap, hash_map::RandomState};
 use std::path::PathBuf;
 use std::sync::atomic::AtomicU64;
@@ -319,8 +319,14 @@ pub(in crate::distributed::remote_db) struct WriteCore {
     /// relocation pass. It carries no state: the watermark is computed from the
     /// stored terms under this lock.
     pub(crate) retirement: Mutex<()>,
-    /// Serialises destroy-key-space shape changes with each other.
+    /// Serialises destroy-key-space shape changes with each other and with
+    /// relocation passes.
     pub(crate) shape_change: Mutex<()>,
+    /// Orders the tombstone close and the sequence watermark captured with it
+    /// against allocation's destroyed-keyspace recheck. A writer holds the read
+    /// side only for its allocation transaction; destroy holds the write side
+    /// only while it marks the tombstone and snapshots the next sequence.
+    pub(crate) shape_gate: RwLock<()>,
     /// Opt-in ordered R1 evidence stream; inert until enabled.
     pub(crate) r1_events: super::super::r1_events::R1EventSlot,
     pub stats: CoreCounters,
@@ -441,6 +447,7 @@ impl WriteCore {
             range,
             retirement: Mutex::new(()),
             shape_change: Mutex::new(()),
+            shape_gate: RwLock::new(()),
             r1_events: Default::default(),
             stats: CoreCounters::new(open.recovery),
             admission,
@@ -660,6 +667,10 @@ impl WriteCore {
     ) -> Result<(), LocalDbError> {
         self.wait_published_inner(next)
             .map_err(|error| self.with_first_failure_version(error))
+    }
+
+    pub(in crate::distributed::remote_db) fn current_sequence(&self) -> u64 {
+        self.sequencer.next()
     }
 
     /// Names the first causal failure's uncertain version on `error` unless

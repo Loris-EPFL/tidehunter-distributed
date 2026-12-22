@@ -1851,6 +1851,9 @@ fn warm_published(core: &WriteCore, entry: Published) -> Result<(), LocalDbError
                 else {
                     continue;
                 };
+                if core.shape.ks(*keyspace).destroyed_acquire() {
+                    continue;
+                }
                 let descriptor = batch
                     .record_reference(address, operation)
                     .map_err(LocalDbError::component)?

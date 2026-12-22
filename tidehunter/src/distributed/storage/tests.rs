@@ -237,6 +237,63 @@ fn live_adoption_rejects_member_corruption_behind_a_valid_outer_crc() {
 }
 
 #[test]
+fn append_group_rejects_a_batch_built_before_its_keyspace_tombstone() {
+    let temp = tempdir::TempDir::new("append-before-tombstone").unwrap();
+    let config = live_config();
+    let initial = appended_shape();
+    let log = PartitionLog::create(
+        &temp.path().join("stream"),
+        config.clone(),
+        &initial,
+        metrics(),
+    )
+    .unwrap();
+    let batch = CompleteBatch::new(
+        &initial,
+        id_for(&config, 0),
+        BatchVersion {
+            epoch: config.inventory.epoch,
+            sequence: 0,
+        },
+        vec![Mutation::Put {
+            keyspace: KeySpace(1),
+            key: b"key1"[..].into(),
+            value: vec![7u8; 16].into(),
+        }],
+        config.batch_limits,
+    )
+    .unwrap();
+    let group = CompleteGroup::new(
+        &initial,
+        vec![batch],
+        config.batch_limits,
+        config.group_limits,
+    )
+    .unwrap();
+    let tombstoned = initial;
+    tombstoned.ks(KeySpace(1)).mark_destroyed();
+    log.adopt_shape(tombstoned)
+        .expect("owner adopts the tombstoned shape");
+    let error = log
+        .append_group(authority(&config), &group)
+        .expect_err("a batch built before the tombstone is refused after adoption");
+    assert!(
+        matches!(
+            error,
+            StorageError::Group(crate::distributed::group::GroupError::Batch(
+                crate::distributed::codec::CodecError::DestroyedKeySpace(1)
+            ))
+        ),
+        "the append reports the destroyed keyspace: {error:?}"
+    );
+    assert_eq!(
+        log.receipt_count(),
+        0,
+        "the refused append stores no receipt"
+    );
+}
+
+#[test]
 fn concurrent_decode_keeps_one_shape_snapshot_across_adoption() {
     use crate::distributed::nvmeof::live_storage::LiveGroupDescriptor;
     let temp = tempdir::TempDir::new("concurrent-shape-adoption").unwrap();
