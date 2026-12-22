@@ -2825,18 +2825,13 @@ def external_prepare_input(config, job, guest_root, *, storage_batches, binary_s
         raise ValueError("frame_packing must be off or pack")
     if packing != "off":
         prep["frame_packing"] = packing
-    # Coordinator contract modes travel in the prepared document, so the engine
-    # opens exactly the arm the plan names. Only an opt-in arm writes a key:
-    # absent is the native default, and an archive prepare binary predating the
-    # keys must still parse a native prepare input.
-    visibility = cloud_campaign.visibility_mode(job) or cloud_campaign.DEFAULT_VISIBILITY
+    # Coordinator recovery contract travels in the prepared document, so the
+    # engine opens exactly the arm the plan names. Only an opt-in arm writes a
+    # key: absent is the native default, and an archive prepare binary
+    # predating the key must still parse a native prepare input.
     recovery = cloud_campaign.recovery_contract(job) or cloud_campaign.DEFAULT_RECOVERY
-    if binary_seal is not None and (
-            visibility != cloud_campaign.DEFAULT_VISIBILITY
-            or recovery != cloud_campaign.DEFAULT_RECOVERY):
-        raise SafetyError("a sealed archive binary cannot carry a non-default visibility or recovery arm")
-    if visibility != cloud_campaign.DEFAULT_VISIBILITY:
-        prep["visibility"] = visibility
+    if binary_seal is not None and recovery != cloud_campaign.DEFAULT_RECOVERY:
+        raise SafetyError("a sealed archive binary cannot carry a non-default recovery arm")
     if recovery != cloud_campaign.DEFAULT_RECOVERY:
         prep["recovery"] = recovery
     if job.get("case_kind") == "mainnet_replay":
@@ -5712,8 +5707,6 @@ class Controller:
         remote = json.loads((prepared / "remote.json").read_text())
         if (remote.get("storage", {}).get("fragment_bytes"), remote.get("storage", {}).get("wal_file_bytes")) != geometry:
             raise SafetyError("prepared coordinator WAL geometry differs from the planned case")
-        if remote.get("visibility", "native") != cloud_campaign.visibility_mode(job):
-            raise SafetyError("prepared coordinator visibility differs from the planned case")
         if remote.get("recovery", "native") != cloud_campaign.recovery_contract(job):
             raise SafetyError("prepared coordinator recovery differs from the planned case")
         if remote.get("frame_packing", "off") != job.get("frame_packing", "off"):
@@ -6056,12 +6049,10 @@ class Controller:
                          "tcp" if candidate["backend"] == "tidehunter_tcp"
                          or candidate["backend"] in cloud_campaign.NVME_BACKENDS
                          else candidate["backend"])
-            visibility = (cloud_campaign.visibility_mode(candidate)
-                          or cloud_campaign.DEFAULT_VISIBILITY)
             recovery = (cloud_campaign.recovery_contract(candidate)
                         or cloud_campaign.DEFAULT_RECOVERY)
             return (source, transport, cloud_campaign.durability_tier(candidate),
-                    (visibility, recovery), candidate.get("owner_polling", "adaptive"))
+                    recovery, candidate.get("owner_polling", "adaptive"))
 
         identity = shared_identity(job)
         transport, polling = identity[1], identity[4]
@@ -6076,9 +6067,7 @@ class Controller:
             name = "-".join(identity[:3])
             # Only an opt-in arm changes the directory name; a default dataset
             # keeps the name an earlier campaign produced.
-            visibility, recovery = identity[3]
-            if visibility != cloud_campaign.DEFAULT_VISIBILITY:
-                name += "-vis-" + visibility
+            recovery = identity[3]
             if recovery != cloud_campaign.DEFAULT_RECOVERY:
                 name += "-rec-" + recovery
             if job.get("selection") == "fabric_ab_compact":

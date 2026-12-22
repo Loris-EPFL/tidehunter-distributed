@@ -6,7 +6,7 @@ use super::Dependency;
 use super::core::WriteCore;
 use super::inflight::InFlightEntry;
 use super::owner_queue::OwnerQueue;
-use super::publisher_actor::AbortedAllocation;
+use super::publisher_actor::ColdWaiterGuard;
 use super::sequencer::{Resolution, SlotPublication};
 use crate::distributed::codec::ValidatedMutations;
 use crate::distributed::native_publication::UnboundNativePublicationRouting;
@@ -129,9 +129,9 @@ impl WriteCore {
             .as_deref()
             .filter(|counters| counters.select_write_stage());
         let mut admission_started = staged.map(|_| Instant::now());
-        // One re-application is allowed: a retry whose observed generation
-        // aborted before publishing must behave as a fresh write, which is what
-        // the original caller asked for either way.
+        // One re-application is allowed: an operation whose slot was reused
+        // and whose receipt left the retry window is applied as a fresh write,
+        // which is the documented out-of-window behaviour.
         let mut reapplied = false;
         // The outcome deadline starts when the frame is submitted (the READY
         // handoff inside enqueue_window), not at call start: admission time
@@ -192,14 +192,17 @@ impl WriteCore {
             break result;
         };
         // The slot and credit are released (`queued` dropped with the loop
-        // body): an acknowledged write is readable by its writer, so wait for
-        // the published prefix to cover it (`wait_readable`). That caller-side
-        // wait is the sampled put's acknowledgement stage; the encode, submit
-        // and completion stages come from the frame that carries this put's
-        // batch, so all of them describe the same put. The readable wait also
-        // splits the acknowledgement into own-batch and earlier-prefix parts.
+        // body). A native acknowledgement means the batch's own outcome is
+        // installed after its index insert; the sampled put's acknowledgement
+        // stage is this caller's return. The encode, submit and completion
+        // stages come from the frame that carries this put's batch, so all of
+        // them describe the same put.
         let ack_started = staged.map(|_| Instant::now());
-        let result = result.and_then(|version| self.wait_readable(version, deadline, staged));
+        let result = result.and_then(|version| {
+            self.ensure_healthy()
+                .map(|()| version)
+                .map_err(|error| LocalDbError::unknown(version, error))
+        });
         if let (Some(started), Some(counters)) = (ack_started, staged) {
             counters.record_timing(LiveTimingStage::LeasedPutAck, elapsed(started), 1);
         }
@@ -209,17 +212,13 @@ impl WriteCore {
         self.stats
             .storage_wait_ns
             .fetch_add(elapsed(started), Ordering::Relaxed);
-        result.and_then(|version| {
-            self.ensure_healthy()
-                .map(|()| version)
-                .map_err(|error| LocalDbError::unknown(version, error))
-        })
+        result
     }
 
     /// Submit one singleton `DropCells` batch and wait for its publication.
-    /// The slot holds the global publication barrier from allocation until
-    /// it is published or aborted before READY; WAL admission and the shared
-    /// write gate stay open. Point windows can never carry this member.
+    /// The slot holds the global publication barrier from allocation until it
+    /// is published; WAL admission and the shared write gate stay open. Point
+    /// windows can never carry this member.
     pub(in crate::distributed::remote_db) fn write_drop_cells(
         self: &Arc<Self>,
         operation: [u8; 16],
@@ -237,6 +236,7 @@ impl WriteCore {
             .first()
             .ok_or_else(|| LocalDbError::new("write allocated no version"))?;
         let deadline = Instant::now() + self.outcome_timeout;
+        let _cold = ColdWaiterGuard::new(&self.publisher.shared);
         let result = if queued.owned.contains(&version.sequence) && version.epoch == self.epoch {
             self.sequencer.wait(version, deadline)
         } else {
@@ -680,19 +680,16 @@ impl WriteCore {
                 self.write_timeline
                     .event(sample, WriteTimelineStage::AdmissionWaitStarted);
             }
-            // Parallel publication: the admission slot budget returns only
-            // through the tracker's cursor crossings (return_slots). When
-            // the ring nears capacity, wake the tracker before the reserve
-            // can block: a writer at the gating cursor forces the pass that
-            // frees the slots instead of waiting on a sleeping tracker. Two
-            // atomic loads; it fires only in the last `cursor_wake_k` slots
-            // of the ring, never per write at low concurrency.
-            if self.config.parallel_publication {
-                let live = self.sequencer.next() - self.sequencer.reuse_next();
-                if live + self.publisher.cursor_wake_k() as u64 >= self.sequencer.capacity() as u64
-                {
-                    self.publisher.wake();
-                }
+            // The admission slot budget returns only through the tracker's
+            // cursor crossings (return_slots). When the ring nears capacity,
+            // wake the tracker before the reserve can block: a writer at the
+            // gating cursor forces the pass that frees the slots instead of
+            // waiting on a sleeping tracker. Two atomic loads; it fires only
+            // in the last `cursor_wake_k` slots of the ring, never per write
+            // at low concurrency.
+            let live = self.sequencer.next() - self.sequencer.reuse_next();
+            if live + self.publisher.cursor_wake_k() as u64 >= self.sequencer.capacity() as u64 {
+                self.publisher.wake();
             }
             let block_started = self.write_timeline.block_started();
             let credit = self
@@ -943,22 +940,6 @@ impl WriteCore {
                     panic!("injected caller allocation panic");
                 }
             }
-            // DropCells preflight: the slot waits for the contiguous lower
-            // prefix before READY, so no earlier publication can create a cell
-            // in the range. The range itself is applied by the native index at
-            // its version; nothing is enumerated here.
-            if drop_cells
-                && let Some(plan) = plans.first()
-                && let Some(allocation) = &plan.allocation
-            {
-                let sequence = allocation.sequence;
-                if let Err(error) = self.wait_drop_cells_prefix(sequence, deadline) {
-                    self.write_timeline
-                        .wait_leave(WriteWait::AdmittedToAppendEnqueue, queued.owned.len());
-                    self.abort_window(plans, &error)?;
-                    return Err(error);
-                }
-            }
             let encoding_started = Instant::now();
             let block_started = self.write_timeline.block_started();
             let encoding = (|| {
@@ -1042,8 +1023,11 @@ impl WriteCore {
             if let Err(error) = encoding {
                 self.write_timeline
                     .wait_leave(WriteWait::AdmittedToAppendEnqueue, queued.owned.len());
-                self.abort_window(plans, &error)?;
-                return Err(error);
+                self.fail(copy_error(&error));
+                return Err(match first_allocated.get() {
+                    Some(version) => LocalDbError::unknown(version, error),
+                    None => error,
+                });
             }
             let block_started = self.write_timeline.block_started();
             let enqueue = (|| {
@@ -1123,38 +1107,13 @@ impl WriteCore {
         }
     }
 
-    fn abort_window(
-        self: &Arc<Self>,
-        plans: &[Planned<'_>],
-        error: &LocalDbError,
-    ) -> Result<(), LocalDbError> {
-        // Any encoded publication of an aborted plan is dropped with the plan.
-        for plan in plans {
-            let Some(allocation) = &plan.allocation else {
-                continue;
-            };
-            self.abort_allocated(
-                self.clients[plan.owner].queue.as_ref(),
-                AbortedAllocation {
-                    sequence: allocation.sequence,
-                    owner_sequence: allocation.owner_sequence,
-                    owner: plan.owner,
-                    operation: plan.operation,
-                    records: plan.validated.mutations().len(),
-                },
-                copy_error(error),
-            )?;
-        }
-        Ok(())
-    }
-
     /// A plan whose operation is already owned — by the receipt window or by an
     /// in-flight generation — must carry the same payload as that owner. The
     /// version is never the caller's to choose: the window's receipt names it,
     /// and an in-flight generation names it through its slot.
     ///
-    /// Returns `false` when the observed in-flight owner disappeared (aborted or
-    /// its slot was reused): the plan's `in_flight` is then cleared, and the
+    /// Returns `false` when the observed in-flight owner disappeared (its slot
+    /// was reused): the plan's `in_flight` is then cleared, and the
     /// caller must re-look up and retry the segment instead of waiting on a
     /// generation that no longer owns this operation.
     fn validate_retry(&self, plan: &mut Planned<'_>) -> Result<bool, LocalDbError> {
@@ -1191,7 +1150,7 @@ impl WriteCore {
     }
 
     /// The digest of the generation that owns an in-flight operation, or `None`
-    /// when that generation was already aborted, reused or retired (the caller
+    /// when that generation was already reused or retired (the caller
     /// then re-validates from the window or allocates afresh). Waits for the
     /// generation to reach READY, so an in-flight retry is compared against the
     /// original's encoded digest instead of silently accepted.
@@ -1203,7 +1162,9 @@ impl WriteCore {
         let slot = self.sequencer.slot(entry.seq);
         let mut data = slot.data.lock_parking();
         loop {
-            self.ensure_writable()?;
+            if let Err(error) = self.ensure_writable() {
+                return Err(LocalDbError::unknown(entry.version, error));
+            }
             if self.sequencer.generation(entry.seq) != Some(entry.seq) {
                 return Ok(None);
             }
@@ -1220,7 +1181,6 @@ impl WriteCore {
                 ) => {
                     return Ok(data.digest);
                 }
-                Some(Resolution::Aborted) => return Ok(None),
                 Some(Resolution::Unknown) => {
                     return Err(LocalDbError::unknown(
                         entry.version,
@@ -1233,8 +1193,9 @@ impl WriteCore {
                     // longer knows: the ownership bookkeeping is inconsistent,
                     // so continue only after recovery.
                     let error = LocalDbError::new("retry identity lost its slot generation");
+                    drop(data);
                     self.fail(copy_error(&error));
-                    return Err(error);
+                    return Err(LocalDbError::unknown(entry.version, error));
                 }
             }
             if Instant::now() >= deadline {
@@ -1261,10 +1222,10 @@ impl WriteCore {
     ///
     /// A generation that is reused before this retry observes it has no outcome
     /// left to read, so the answer comes from what outlived it: the retry window.
-    /// `Published` means the operation's receipt names exactly this version; an
-    /// aborted original retires its in-flight ownership before the slot is
-    /// reused and publishes no receipt, so `Reapply` is the only honest answer —
-    /// never a success for a write that did not land.
+    /// `Published` means the operation's receipt names exactly this version. A
+    /// reused slot whose receipt left the window has no outcome left to read, so
+    /// `Reapply` is the only honest answer — never a success for a write that
+    /// did not land.
     pub(super) fn wait_retry(
         &self,
         operation: [u8; 16],
@@ -1272,13 +1233,16 @@ impl WriteCore {
         deadline: Instant,
     ) -> Result<Retried, LocalDbError> {
         if version.epoch != self.epoch {
-            self.ensure_healthy()?;
+            self.ensure_healthy()
+                .map_err(|error| LocalDbError::unknown(version, error))?;
             return Ok(Retried::Published(version));
         }
         let slot = self.sequencer.slot(version.sequence);
         let mut data = slot.data.lock_parking();
         loop {
-            self.ensure_healthy()?;
+            if let Err(error) = self.ensure_healthy() {
+                return Err(LocalDbError::unknown(version, error));
+            }
             if self
                 .sequencer
                 .generation(version.sequence)
@@ -1297,17 +1261,27 @@ impl WriteCore {
                     Retried::Reapply
                 });
             }
-            if let Some(result) = &data.outcome {
-                return match result {
-                    Ok(version) => Ok(Retried::Published(*version)),
-                    // An uncertain outcome is never silently re-applied: the
-                    // original may have landed. Fail-stop is already caught by
-                    // the health check above, so a definite error here is an
-                    // abort before READY, and the caller re-applies as a fresh
-                    // write (the abort had no effect).
-                    Err(error) if error.uncertain_version.is_some() => Err(copy_error(error)),
-                    Err(_) => Ok(Retried::Reapply),
-                };
+            let definite = match &data.outcome {
+                Some(Ok(version)) => return Ok(Retried::Published(*version)),
+                // An uncertain outcome is never silently re-applied: the
+                // original may have landed.
+                Some(Err(error)) if error.uncertain_version.is_some() => {
+                    return Err(copy_error(error));
+                }
+                // Allocated versions are never cancelled: a definite error
+                // outcome without an uncertain version breaks the outcome
+                // invariant and must fail-stop, not re-apply a possibly
+                // allocated version.
+                Some(Err(error)) => Some(error.message().to_owned()),
+                None => None,
+            };
+            if let Some(message) = definite {
+                drop(data);
+                let failure = LocalDbError::new(format!(
+                    "retry observed a definite failure outcome: {message}"
+                ));
+                self.fail(copy_error(&failure));
+                return Err(LocalDbError::unknown(version, failure));
             }
             if Instant::now() >= deadline {
                 return Err(LocalDbError::unknown(

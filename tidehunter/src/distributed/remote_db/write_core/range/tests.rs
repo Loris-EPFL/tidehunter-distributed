@@ -52,19 +52,6 @@ fn a_barrier_defers_only_above_itself_and_releases_in_order() {
     assert_eq!(gate.sequence(), None);
 }
 
-/// An abort releases the barrier only when the aborting allocation owns it, so a
-/// later range's deferrals are never returned to the wrong pass.
-#[test]
-fn release_if_requires_the_owning_sequence() {
-    let gate = RangeGate::new(4);
-    gate.allocate().install(3);
-    assert_eq!(gate.defer(4), Deferred::Accepted);
-    assert_eq!(gate.release_if(2), None, "another sequence owns no barrier");
-    assert_eq!(gate.sequence(), Some(3), "the owner keeps its barrier");
-    assert_eq!(gate.release_if(3), Some(vec![4]));
-    assert_eq!(gate.sequence(), None);
-}
-
 /// The defer set is bounded by the sequencer window; an overflow is an
 /// invariant violation the actor fail-stops on, never an unbounded push.
 #[test]
@@ -122,5 +109,5 @@ fn wait_cleared_returns_on_release_stop_and_deadline() {
         Some(2),
         "neither an interruption nor a timeout clears the barrier"
     );
-    assert_eq!(gate.release_if(2), Some(Vec::new()));
+    assert_eq!(gate.release(), Some(Vec::new()));
 }

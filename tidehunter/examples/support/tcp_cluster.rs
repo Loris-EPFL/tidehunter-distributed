@@ -210,9 +210,6 @@ pub fn prepare_external_case(
         max_wait_us: 0,
         leased_min_batches_per_frame: 2.0,
         leased_seal_mode: Default::default(),
-        publication_combine_budget_us: 0,
-        publication_defer_finalize: false,
-        parallel_publication: false,
         tracker_linger_us: 200,
         read_cache_bytes: 8 * 1024 * 1024,
         read_memory_allowance_bytes: 512 * 1024 * 1024,
@@ -229,7 +226,6 @@ pub fn prepare_external_case(
         resume_transient_writes: true,
         durable_cut: Default::default(),
         recovery: Default::default(),
-        visibility: Default::default(),
         frame_packing: Default::default(),
         index: Default::default(),
     };
