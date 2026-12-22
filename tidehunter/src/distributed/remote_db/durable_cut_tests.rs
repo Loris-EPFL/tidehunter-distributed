@@ -1600,3 +1600,92 @@ fn stored_snapshot_never_names_owner_bytes_unsynced_at_flush() {
     }
     db.shutdown().unwrap();
 }
+
+fn wait_frames_written(db: &RemoteDatabase, owner: usize, before: u64, frames: u64) -> bool {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        if db.core.clients[owner]
+            .client
+            .lock()
+            .leased_test_reaped_writes()
+            >= before + frames
+        {
+            return true;
+        }
+        if std::time::Instant::now() >= deadline {
+            return false;
+        }
+        std::thread::yield_now();
+    }
+}
+
+/// A confirmed frame above a held front frame must not survive a crash that
+/// loses the front frame: recovery keeps the contiguous valid prefix only.
+#[test]
+fn confirmed_frame_above_a_missing_held_frame_is_not_recovered() {
+    let mut fixture = wide_fixture(2, quiet());
+    fixture.config.frame_packing = Some(FramePacking::Off);
+    let mut db = fixture.open();
+    let epoch = db.epoch();
+    let reaped = {
+        let mut client = db.core.clients[0].client.lock();
+        client.leased_test_hold_completions(&[1]);
+        client.leased_test_reaped_writes()
+    };
+    db.submit(fixture.operation(0, 1), vec![put(10, 1)])
+        .unwrap();
+    assert!(
+        wait_frames_written(&db, 0, reaped, 1),
+        "the held front frame must reach the owner WAL"
+    );
+    let (extent_start, cursor, written, _adopted) = db.core.clients[0]
+        .client
+        .lock()
+        .leased_test_extent_ends()
+        .expect("a live extent after the held frame");
+    assert_eq!(
+        written, extent_start,
+        "the held frame is the first written frame in its extent"
+    );
+    let frame_offset = extent_start % fixture.config.storage.wal_file_bytes;
+    let frame_len = cursor - extent_start;
+    db.submit(fixture.operation(0, 2), vec![put(11, 2)])
+        .unwrap();
+    db.submit(fixture.operation(1, 3), vec![put(20, 3)])
+        .unwrap();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while value(&mut db, 11) != Some(2) || value(&mut db, 20) != Some(3) {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "later confirmed writes did not become readable"
+        );
+        std::thread::yield_now();
+    }
+    assert_eq!(
+        value(&mut db, 10),
+        None,
+        "the held front frame is not confirmed"
+    );
+    super::tests::fail_stop_without_checkpoint(db);
+    fixture.stop_owners();
+    let wal = fixture
+        .owner_database_root(0)
+        .join(format!("epoch_{epoch:016x}/wal_0000000000000000"));
+    let file = std::fs::OpenOptions::new()
+        .write(true)
+        .open(&wal)
+        .expect("open owner WAL for the crash image");
+    let zeros = vec![0u8; usize::try_from(frame_len).expect("frame fits usize")];
+    std::os::unix::fs::FileExt::write_all_at(&file, &zeros, frame_offset)
+        .expect("zero the held front frame");
+    fixture.restart_owners().unwrap();
+    let mut db = fixture.open();
+    for key in [10u32, 11, 20] {
+        assert_eq!(
+            value(&mut db, key),
+            None,
+            "key {key}: recovery must stop at the missing held frame"
+        );
+    }
+    db.shutdown().unwrap();
+}

@@ -761,6 +761,12 @@ impl ConcurrentRemoteDatabase {
             .arm(limit, sample_every)
             .map_err(LocalDbError::new)?;
         if limit == 0 {
+            for (_, client) in &self.io_clients {
+                let _ = client.control(|client| {
+                    client.leased_tail_arm(0);
+                    Ok(())
+                });
+            }
             return Ok(());
         }
         for (_, client) in &self.io_clients {
@@ -779,6 +785,26 @@ impl ConcurrentRemoteDatabase {
             }
         }
         Ok(())
+    }
+
+    fn collect_leased_tail(
+        &self,
+        deadline: Option<Instant>,
+        errors: &mut Vec<super::super::write_timeline::OwnerTimelineError>,
+    ) -> super::super::write_timeline::LeasedTailHistogram {
+        let mut total = super::super::write_timeline::LeasedTailHistogram::default();
+        for (partition, client) in &self.io_clients {
+            let result = if let Some(deadline) = deadline {
+                client.control_until(deadline, |client| Ok(client.leased_tail_collect()))
+            } else {
+                client.control(|client| Ok(client.leased_tail_collect()))
+            };
+            match result {
+                Ok(histogram) => total.add(&histogram),
+                Err(error) => errors.push(owner_timeline_error(*partition, "tail", error)),
+            }
+        }
+        total
     }
 
     pub(crate) fn finish_write_timeline(
@@ -814,6 +840,7 @@ impl ConcurrentRemoteDatabase {
                 Err(error) => errors.push(owner_timeline_error(*partition, "fetch", error)),
             }
         }
+        let mut leased_tail = self.collect_leased_tail(None, &mut errors);
         for (partition, client) in &self.io_clients {
             if let Err(error) = client.control(|client| client.owner_timeline_arm(0)) {
                 errors.push(owner_timeline_error(*partition, "disarm", error));
@@ -827,7 +854,10 @@ impl ConcurrentRemoteDatabase {
             captured,
             errors,
         );
-        self.write_timeline.finish().map_err(LocalDbError::new)
+        let mut export = self.write_timeline.finish().map_err(LocalDbError::new)?;
+        leased_tail.finalize();
+        export.leased_tail = Some(leased_tail);
+        Ok(export)
     }
     pub(crate) fn finish_write_timeline_until(
         &self,
@@ -871,6 +901,7 @@ impl ConcurrentRemoteDatabase {
             dropped = dropped.saturating_add(owner_dropped);
             incomplete = incomplete.saturating_add(owner_incomplete);
         }
+        let mut leased_tail = self.collect_leased_tail(Some(deadline), &mut errors);
         for (partition, client) in &self.io_clients {
             if let Err(error) = client.control_until(deadline, move |client| {
                 client.owner_timeline_arm_until(0, deadline)
@@ -878,7 +909,8 @@ impl ConcurrentRemoteDatabase {
                 errors.push(owner_timeline_error(*partition, "disarm", error));
             }
         }
-        self.write_timeline
+        let mut export = self
+            .write_timeline
             .finish_with_owner_until(
                 deadline,
                 super::super::write_timeline::OwnerTimelineCollection {
@@ -890,7 +922,10 @@ impl ConcurrentRemoteDatabase {
                     errors,
                 },
             )
-            .map_err(LocalDbError::new)
+            .map_err(LocalDbError::new)?;
+        leased_tail.finalize();
+        export.leased_tail = Some(leased_tail);
+        Ok(export)
     }
     /// Setup-time evidence for the existing owner-monitor connections only.
     #[cfg(feature = "experimental-fabric")]

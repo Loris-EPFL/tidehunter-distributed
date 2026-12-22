@@ -3794,27 +3794,18 @@ impl ControlHandle {
 /// One caller group of a sealed frame. The type is the one the slot ring
 /// stores; the alias keeps the worker's signatures readable.
 type LeasedMembers = crate::distributed::tcp::LeasedMembers;
-/// Releases leased receipts to their callers in frame order. Each released
-/// frame is one harvested completion: its receipts enter W3
-/// (`HarvestToDurable`) here and leave it in `WriteCore::on_durable`, which
-/// runs on this worker inside `reply.send`, so the handoff never needs a hint.
-///
-/// The frame's caller groups are consumed in the same prefix order as the
-/// frame's release.
+/// Releases leased receipts to their callers by frame id. Each released frame
+/// is one harvested completion: its receipts enter W3 (`HarvestToDurable`) here
+/// and leave it in `WriteCore::on_durable`, which runs on this worker inside
+/// `reply.send`, so the handoff never needs a hint.
 fn release_leased_replies(
     released: &mut Vec<(u64, Vec<DurableBatch>)>,
     members: Vec<(u64, LeasedMembers)>,
     write_timeline: &WriteTimeline,
 ) -> Result<(), super::tcp::TcpError> {
-    let mut members = members.into_iter().peekable();
+    let mut members: std::collections::HashMap<u64, LeasedMembers> = members.into_iter().collect();
     for (id, receipts) in released.drain(..) {
-        // Exported groups name their frame. A direct client's earlier release
-        // (a warmup before this worker) left entries for frames this walk does
-        // not own, so skip those instead of mispairing them.
-        while members.peek().is_some_and(|(exported, _)| *exported != id) {
-            members.next();
-        }
-        let Some((_, mut frame_members)) = members.next() else {
+        let Some(mut frame_members) = members.remove(&id) else {
             return Err(std::io::Error::other(
                 "leased release exported no caller groups for a frame",
             )
@@ -3839,8 +3830,8 @@ fn release_leased_replies(
             }
         }
     }
-    // Exported groups above this walk's ids are left for the shutdown drain:
-    // they belong to frames released by a direct client, not to this worker.
+    // Exported groups not in this walk belong to direct-client warmup frames or
+    // the shutdown drain, and are intentionally left untouched here.
     Ok(())
 }
 

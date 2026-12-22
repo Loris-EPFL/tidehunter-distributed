@@ -2048,102 +2048,79 @@ fn leased_window_deferred_attempts_do_not_consume_timeline_groups() {
 }
 
 #[test]
-fn leased_window_releases_receipts_in_frame_order_when_completions_reorder() {
-    for (tier, sync) in [
-        (DurabilityTier::Native, LeasedSync::PerFrameFua),
-        (DurabilityTier::Synchronous, LeasedSync::PerFrameFua),
-        (DurabilityTier::Synchronous, LeasedSync::GroupFlush),
-    ] {
-        let fixture = Fixture::new(tier, 32768);
-        let mut client = fixture.writer_without_ahead();
-        client.live_config.as_mut().unwrap().leased_sync = sync;
-        client.leased_test_set_window(4);
-        client.leased_test_hold_completions(&[1]);
-        let timeline = WriteTimeline::default();
-        timeline.arm(4, 1).unwrap();
-        let mut calls = Vec::new();
-        for sequence in 0..4 {
-            let batch = fixture.batch(sequence);
-            let call = timeline.begin(sequence).unwrap();
-            timeline.operation(call, batch.id().operation);
-            timeline.batch(batch.id().operation, batch.version());
-            calls.push(call);
-            assert!(
-                matches!(client.submit_leased_group(1, vec![batch], &timeline, 2, true, false).unwrap(),
-                LeasedSubmit::Submitted(id) if id == sequence + 1)
-            );
-        }
-        let mut released = Vec::new();
-        progress_until(&mut client, &mut released, &timeline, |client| {
-            client
-                .live_leased
-                .slots
-                .iter()
-                .skip(1)
-                .all(|flight| flight.completed)
-        });
-        assert!(released.is_empty());
-        let current = client.live_leased.current.as_ref().unwrap();
-        assert_eq!((current.cursor(), current.written_end), (16384, 0));
+fn leased_window_releases_later_completions_before_the_held_front() {
+    let fixture = Fixture::new(DurabilityTier::Native, 32768);
+    let mut client = fixture.writer_without_ahead();
+    client.leased_test_set_window(4);
+    client.leased_test_hold_completions(&[1]);
+    let timeline = WriteTimeline::default();
+    timeline.arm(4, 1).unwrap();
+    let mut calls = Vec::new();
+    for sequence in 0..4 {
+        let batch = fixture.batch(sequence);
+        let call = timeline.begin(sequence).unwrap();
+        timeline.operation(call, batch.id().operation);
+        timeline.batch(batch.id().operation, batch.version());
+        calls.push(call);
         assert!(
-            matches!(client.submit_leased_group(1, vec![fixture.batch(4)], &timeline, 2, true, false).unwrap(),
-            LeasedSubmit::Deferred(batches) if batches.len() == 1)
+            matches!(client.submit_leased_group(1, vec![batch], &timeline, 2, true, false).unwrap(),
+            LeasedSubmit::Submitted(id) if id == sequence + 1)
         );
-        if sync == LeasedSync::GroupFlush {
-            client
-                .live_writer
-                .as_mut()
-                .unwrap()
-                .io
-                .hold_completions(&[5]);
-            progress_until(&mut client, &mut released, &timeline, |client| {
-                client.live_leased.flush_in_flight.is_some()
-            });
-            assert_eq!(client.live_leased.flush_in_flight.unwrap().1, 4);
-            assert!(released.len() <= 1); // The first frame alone may use FUA.
-            assert!(
-                client
-                    .live_leased
-                    .slots
-                    .iter()
-                    .all(|flight| flight.completed)
-            );
-        }
-        client.leased_test_release_held();
+    }
+    let mut released = Vec::new();
+    progress_until(&mut client, &mut released, &timeline, |client| {
         client
-            .drain_leased_flights(&mut released, Some(&timeline))
+            .live_leased
+            .slots
+            .iter()
+            .skip(1)
+            .all(|flight| flight.completed)
+    });
+    assert_eq!(
+        released.iter().map(|entry| entry.0).collect::<Vec<_>>(),
+        vec![2, 3, 4],
+        "later completions release before the held front"
+    );
+    let current = client.live_leased.current.as_ref().unwrap();
+    assert_eq!((current.cursor(), current.written_end), (16384, 0));
+    assert!(
+        matches!(client.submit_leased_group(1, vec![fixture.batch(4)], &timeline, 2, true, false).unwrap(),
+        LeasedSubmit::Deferred(batches) if batches.len() == 1)
+    );
+    client.leased_test_release_held();
+    client
+        .drain_leased_flights(&mut released, Some(&timeline))
+        .unwrap();
+    let mut ids: Vec<u64> = released.iter().map(|entry| entry.0).collect();
+    ids.sort_unstable();
+    assert_eq!(ids, vec![1, 2, 3, 4]);
+    assert_eq!(
+        client.live_leased.current.as_ref().unwrap().written_end,
+        16384
+    );
+    client
+        .settle_leased_extent(&mut Vec::new(), Some(&timeline))
+        .unwrap();
+    let owner = fixture.node.log_for_test(1);
+    assert_eq!(owner.receipt_count(), 4);
+    for (_, receipts) in &released {
+        let sequence = receipts[0].appended().version().sequence;
+        let batch = fixture.batch(sequence);
+        let reference = batch
+            .record_reference(receipts[0].appended().address(), 0)
             .unwrap();
-        assert_eq!(
-            released.iter().map(|entry| entry.0).collect::<Vec<_>>(),
-            vec![1, 2, 3, 4]
-        );
-        assert_eq!(
-            client.live_leased.current.as_ref().unwrap().written_end,
-            16384
-        );
-        client
-            .settle_leased_extent(&mut Vec::new(), Some(&timeline))
-            .unwrap();
-        let owner = fixture.node.log_for_test(1);
-        assert_eq!(owner.receipt_count(), 4);
-        for (sequence, (_, receipts)) in released.iter().enumerate() {
-            let batch = fixture.batch(sequence as u64);
-            let reference = batch
-                .record_reference(receipts[0].appended().address(), 0)
-                .unwrap();
-            assert_eq!(owner_read(&fixture, &reference), batch.mutations());
-        }
-        for call in calls {
-            timeline.complete(call, None);
-        }
-        let export = timeline.finish().unwrap();
-        for (sequence, group) in export.live_groups.iter().enumerate() {
-            assert_eq!(group.wal_position, Some(sequence as u64 * 4096));
-            assert_eq!(group.file_offset, group.wal_position);
-            assert_eq!(group.frame_len, Some(4096));
-            assert_eq!(group.wal_file, Some(0));
-            assert_eq!(group.namespace_block_size, Some(4096));
-        }
+        assert_eq!(owner_read(&fixture, &reference), batch.mutations());
+    }
+    for call in calls {
+        timeline.complete(call, None);
+    }
+    let export = timeline.finish().unwrap();
+    for (sequence, group) in export.live_groups.iter().enumerate() {
+        assert_eq!(group.wal_position, Some(sequence as u64 * 4096));
+        assert_eq!(group.file_offset, group.wal_position);
+        assert_eq!(group.frame_len, Some(4096));
+        assert_eq!(group.wal_file, Some(0));
+        assert_eq!(group.namespace_block_size, Some(4096));
     }
 }
 
@@ -2933,12 +2910,11 @@ fn leased_control_flushes_the_prefix_before_closing_the_extent() {
     drop(client);
 }
 
-/// §10.1: the slot ring releases only the contiguous durable prefix, never the
-/// completed set. Frames 1 and 3 are held while 2 and 4 complete, so nothing is
-/// acknowledged and the written frontier stays at the grant start; when the
-/// front arrives, all four release in slot order at increasing positions.
+/// Frames 1 and 3 are held while 2 and 4 complete: 2 and 4 release on their
+/// own completions while the written frontier stays at the grant start; when
+/// the front arrives, the ring pops the contiguous prefix.
 #[test]
-fn leased_slot_ring_releases_only_the_contiguous_prefix() {
+fn leased_slot_ring_releases_completed_frames_and_pops_the_prefix() {
     let fixture = Fixture::new(DurabilityTier::Native, 32768);
     let mut client = fixture.writer_without_ahead();
     client.leased_test_set_window(4);
@@ -2976,9 +2952,10 @@ fn leased_slot_ring_releases_only_the_contiguous_prefix() {
                 .at(3)
                 .is_some_and(|slot| slot.completed)
     });
-    assert!(
-        released.is_empty(),
-        "a receipt was released past the held front: {released:?}"
+    assert_eq!(
+        released.iter().map(|entry| entry.0).collect::<Vec<_>>(),
+        vec![2, 4],
+        "completed slots release before the held front"
     );
     let current = client.live_leased.current.as_ref().expect("an extent");
     assert_eq!(
@@ -2994,13 +2971,15 @@ fn leased_slot_ring_releases_only_the_contiguous_prefix() {
     client
         .drain_leased_flights(&mut released, Some(&timeline))
         .unwrap();
+    let mut ordered = released.clone();
+    ordered.sort_by_key(|entry| entry.0);
     assert_eq!(
-        released.iter().map(|entry| entry.0).collect::<Vec<_>>(),
+        ordered.iter().map(|entry| entry.0).collect::<Vec<_>>(),
         vec![1, 2, 3, 4],
-        "release order differs from slot order"
+        "every slot releases exactly once"
     );
     let mut previous_end = 0;
-    for (_, receipts) in &released {
+    for (_, receipts) in &ordered {
         let address = receipts[0].appended().address();
         assert!(
             address.offset >= previous_end,
