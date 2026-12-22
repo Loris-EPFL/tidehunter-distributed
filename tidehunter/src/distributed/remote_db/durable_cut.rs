@@ -731,6 +731,9 @@ struct OwnerShared {
     receipted: AtomicU64,
     /// One above the reported synced sequence. Written by the poller.
     synced: AtomicU64,
+    /// Byte end of the owner's serving stream it has reported as synced.
+    /// Written by the poller before `synced`.
+    synced_end: AtomicU64,
     /// Set by the actor, consumed by the poller's next poll.
     nudge: AtomicBool,
 }
@@ -1160,6 +1163,15 @@ impl DurableCut {
             .map_or(0, |nudges| nudges.load(Ordering::Relaxed))
     }
 
+    /// The last synced byte end `owner` reported for its serving stream; zero
+    /// before the first report.
+    pub(super) fn synced_end(&self, owner: usize) -> u64 {
+        self.shared
+            .owners
+            .get(owner)
+            .map_or(0, |state| state.synced_end.load(Ordering::Acquire))
+    }
+
     pub(super) fn stats(&self) -> DurableCutStats {
         let counters = &self.shared.counters;
         let load = |counter: &AtomicU64| counter.load(Ordering::Relaxed);
@@ -1341,6 +1353,11 @@ fn poll_owner(
         let synced_next = report
             .synced
             .map_or(0, |version| version.sequence.saturating_add(1));
+        // Release, before `synced`: a reader that saw a cut built on this
+        // report also sees the end.
+        state
+            .synced_end
+            .fetch_max(report.synced_end, Ordering::Release);
         // Release: the next idle check of this thread and the actor's reads.
         state.synced.fetch_max(synced_next, Ordering::Release);
         Shared::bump(&shared.counters.reports);

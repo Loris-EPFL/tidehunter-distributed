@@ -203,11 +203,14 @@ pub(crate) struct StoredSnapshot {
 /// `older` lists every retained older generation of every owner (see
 /// [`OlderStream`]); the stored region names each of them, so a generation
 /// that is no longer serving keeps the replay floor retirement and trim need.
+/// `durable_ends` holds, per owner partition, the proven durable byte end of
+/// its serving stream.
 pub(crate) fn rebuild_control_region(
     table: &HybridTable,
     force_store: bool,
     promotion_cut: Option<BatchVersion>,
     older: &[OlderStream],
+    durable_ends: &[(u32, u64)],
 ) -> Result<StoredSnapshot, LocalDbError> {
     // One pass at a time (see `TableInner::pass`): the stored cut and the head
     // below are read under it, so no other pass can store between this pass
@@ -465,7 +468,7 @@ pub(crate) fn rebuild_control_region(
     // set), never from the previous region, so a trimmed generation drops out
     // at the next store. The cut is this store's own, computed above and
     // already drained to, so the rows and the cut are one claim.
-    let serving = table.stream_fronts();
+    let serving = bounded_fronts(table.stream_fronts(), durable_ends);
     let replay_from = serving_replay_from(&serving);
     let streams = region_rows(table, &region, cut, serving, older);
     // Record the live byte counter with the exclusive published floor. Read
@@ -503,6 +506,23 @@ pub(crate) fn rebuild_control_region(
         replay_from,
         deferred_sync: None,
     })
+}
+
+/// The serving fronts a store may name. Native syncs the value WAL before it
+/// stores the region, so no stored position names a byte a power loss can
+/// take. A stream front can name an appended but unsynced batch, so replay
+/// starts no later than the owner's proven durable end. Replay then reads
+/// more, never less.
+fn bounded_fronts(mut fronts: Vec<StreamFront>, durable_ends: &[(u32, u64)]) -> Vec<StreamFront> {
+    for front in &mut fronts {
+        if let Some(&(_, end)) = durable_ends
+            .iter()
+            .find(|&&(partition, _)| partition == front.partition)
+        {
+            front.replay_from = front.replay_from.min(end);
+        }
+    }
+    fronts
 }
 
 /// Sum of `replay_from` over the serving rows of a store.

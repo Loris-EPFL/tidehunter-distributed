@@ -114,9 +114,18 @@ pub(super) fn fixture_with_limits(
     batch_bytes: usize,
     group_bytes: usize,
 ) -> Fixture {
+    fixture_with_owners(1, shape, batch_bytes, group_bytes)
+}
+
+fn fixture_with_owners(
+    owners: usize,
+    shape: KeyShape,
+    batch_bytes: usize,
+    group_bytes: usize,
+) -> Fixture {
     Fixture::new_with_root(
         tempdir::TempDir::new("copy-durable-pass").unwrap(),
-        1,
+        owners,
         8192,
         shape,
         32,
@@ -1174,6 +1183,119 @@ fn a_native_tier_crash_after_a_deferred_pass_loses_no_value() {
             .exists(),
         "the old file is still there after a deferral"
     );
+}
+
+/// An operation identity whose batch is placed on the owner of endpoint `node`.
+fn operation_on(db: &Db, node: usize) -> [u8; 16] {
+    let core = db.remote_for_test().write_core();
+    let partition = core.config.endpoints[node].partition;
+    loop {
+        let operation: [u8; 16] = rand::random();
+        let id = crate::distributed::types::BatchId {
+            database: core.config.storage.database,
+            operation,
+        };
+        if core.inventory.partition_for_validated(id).unwrap() == partition {
+            return operation;
+        }
+    }
+}
+
+/// Writes `VALUE` bytes of `value` at `sequence` in keyspace "a" to the owner
+/// of endpoint `node`.
+fn put_on(db: &Db, node: usize, sequence: u64, value: u8) {
+    let operation = operation_on(db, node);
+    db.remote_for_test()
+        .write_batch(
+            operation,
+            vec![crate::distributed::codec::Mutation::Put {
+                keyspace: db.ks("a"),
+                key: key(sequence).into(),
+                value: vec![value; VALUE].into(),
+            }],
+        )
+        .expect("write on a chosen owner");
+}
+
+/// A power cut of the owner of endpoint `lost`: images of every owner and the
+/// coordinator are taken while the database runs, the lost owner's image drops
+/// every byte it did not make durable, and all restart from the images.
+fn crash_losing_unsynced_tail(fixture: &mut Fixture, db: Arc<Db>, lost: usize) -> Arc<Db> {
+    let epoch = db.remote_for_test().write_core().epoch;
+    let image = tempdir::TempDir::new("copy-durable-pass-power-cut").unwrap();
+    let owner_images: Vec<_> = (0..fixture.nodes.len())
+        .map(|node| {
+            let owner_image = image.path().join(format!("owner{node}"));
+            copy_dir(fixture.owner_database_root(node), &owner_image);
+            owner_image
+        })
+        .collect();
+    let coordinator_image = image.path().join("coordinator");
+    copy_dir(&fixture.authority(), &coordinator_image);
+    let log = fixture.nodes[lost].log_for_test(epoch);
+    log.self_adopt_live_extent()
+        .expect("adopt the written frames");
+    let durable = log
+        .durable_progress()
+        .synced_end
+        .max(log.position_root_for_test().2)
+        .max(log.frontier().unwrap().synced());
+    let appended = log.frontier().unwrap().appended();
+    drop(log);
+    assert!(
+        durable < appended,
+        "premise: owner {lost} holds unsynced bytes ({durable} to {appended})"
+    );
+    lose_everything_above(&owner_images[lost], epoch, durable);
+    db.wait_for_background_threads_to_finish().unwrap();
+    fixture.stop_owners();
+    for (node, owner_image) in owner_images.iter().enumerate() {
+        restore_in_place(owner_image, fixture.owner_database_root(node));
+    }
+    restore_in_place(&coordinator_image, &fixture.authority());
+    fixture.restart_owners().unwrap();
+    open(fixture)
+}
+
+/// A region stored while owner 1 holds a published, unsynced overwrite must not
+/// name a replay position above owner 1's durable end: after a power cut that
+/// drops the overwrite, the database opens and reads the durable value. Native
+/// syncs the value WAL before it stores the region.
+///
+/// Negative control (base): the stored front of owner 1 names the lost batch
+/// and the open fails with "sealed WAL ends below the required position".
+#[test]
+fn a_region_stored_over_an_unsynced_write_opens_after_a_power_cut() {
+    const KEY: u64 = 500;
+    let mut fixture = fixture_with_owners(2, shape(), 128 * KIB as usize, 256 * KIB as usize);
+    // Every store flushes every dirty cell, so no dirty cell holds the replay
+    // front back.
+    fixture.config.index.snapshot_unload_threshold = 0;
+    let db = open(&fixture);
+    put_on(&db, 1, KEY, 0xa1);
+    put_on(&db, 0, KEY + 1, 0x01);
+    db.remote_for_test()
+        .write_core()
+        .flush_durable()
+        .expect("certify the data set");
+    put_on(&db, 1, KEY, 0xb2);
+    db.remote_for_test()
+        .write_core()
+        .flush_index()
+        .expect("store a region over the unsynced overwrite");
+
+    let db = crash_losing_unsynced_tail(&mut fixture, db, 1);
+    let ks = db.ks("a");
+    assert_eq!(
+        db.get(ks, &key(KEY)).unwrap().as_deref(),
+        Some(vec![0xa1; VALUE].as_slice()),
+        "the durable value is read after the cut"
+    );
+    assert_eq!(
+        db.get(ks, &key(KEY + 1)).unwrap().as_deref(),
+        Some(vec![0x01; VALUE].as_slice())
+    );
+    db.wait_for_background_threads_to_finish().unwrap();
 }
 
 /// Consecutive passes complete without failure: the first pass waits for its

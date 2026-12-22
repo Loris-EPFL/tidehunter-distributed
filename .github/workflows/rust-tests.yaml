@@ -386,14 +386,14 @@ jobs:
     name: ${{ matrix.name }}
     runs-on: ubuntu-24.04
     # Each profile carries its own cap. The leased profiles split their test
-    # suites into four name shards: the measured longest shard is 19 minutes
+    # suites into four name shards: the measured longest shard is 38 minutes
     # against 72 minutes for the whole profile. The old 120-minute wall killed
     # both jobs with every test passing (runs 45472973711 and 45478909841,
     # attempt 1).
     timeout-minutes: ${{ matrix.timeout }}
     strategy:
       fail-fast: false
-      max-parallel: 3
+      max-parallel: 10
       matrix:
         include:
           - profile: format
@@ -549,8 +549,8 @@ jobs:
       # Software providers and deterministic fixtures are correctness checks,
       # not evidence of RDMA hardware activity or network performance.
       - name: Run selected profile
-        # The longest measured shard is 19 minutes and the rest stay under 13;
-        # the cap covers runner contention, not a slow suite.
+        # The longest measured shard is 38 minutes with a cold build cache; the
+        # cap covers runner contention, not a slow suite.
         timeout-minutes: 55
         run: >-
           python3 .github/scripts/checks.py "${{ matrix.profile }}"
