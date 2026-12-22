@@ -316,8 +316,8 @@ def wait_rpc(child, address):
 def source_environment(previous):
     # Frozen sources predate these fields and used 32 MiB asynchronous native WALs.
     # Do not reinterpret their existing files with a new fragment size.
-    return {"TH_FRAG_SIZE": str(previous.get("fragment_mib", 32) << 20),
-            "TH_SYNC_WRITES": str(previous.get("durable", False)).lower()}
+    # The pinned Sui fork defaults TH_SYNC_WRITES to false, so omit it.
+    return {"TH_FRAG_SIZE": str(previous.get("fragment_mib", 32) << 20)}
 
 
 def compare_local_store(relative, left, right):

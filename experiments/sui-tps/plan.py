@@ -322,19 +322,17 @@ def distributed_config(mode, live_dir):
     return dict(root=str(live_dir), databases=databases)
 
 
-def validator_env(mode, config_path, schema_output=None, sync_writes=False):
+def validator_env(mode, config_path, schema_output=None):
     """The exact environment of one validator process.
 
     The same binary runs both placements; only the JSON behind
-    `SUI_SHARDED_WAL_CONFIG` differs. `TH_SYNC_WRITES` is stated explicitly in
-    both modes so the native durable tier matches the owner tier.
+    `SUI_SHARDED_WAL_CONFIG` differs.
     """
     if mode not in MODES:
         raise ValueError(f'unknown mode {mode!r}')
     if config_path is None:
         raise ValueError('every validator needs its distributed config path')
     env = {'RUST_LOG': 'warn', 'RUST_BACKTRACE': '1',
-           'TH_SYNC_WRITES': 'true' if sync_writes else 'false',
            'RUST_MIN_STACK': str(8 * 1024 * 1024),
            'SUI_SHARDED_WAL_CONFIG': str(config_path)}
     if schema_output is not None:
@@ -385,18 +383,11 @@ def build_plan(mode, *, workdir, bin_dir, sui_node, sui, stress,
                in_flight_ratio=IN_FLIGHT_RATIO, workers=WORKERS,
                client_threads=CLIENT_THREADS, server_threads=SERVER_THREADS,
                transfer_accounts=TRANSFER_ACCOUNTS,
-               sync_writes=False, sui_commit=None, engine_snapshot=None,
-               machine=None, target_base=None, genesis_from=None, label=LABEL,
-               visibility='native', recovery='native'):
+               sui_commit=None, engine_snapshot=None,
+               machine=None, target_base=None, genesis_from=None, label=LABEL):
     """The whole run as one dictionary; `run.py --dry-run` prints it."""
     if mode not in MODES:
         raise ValueError(f'unknown mode {mode!r}')
-    if visibility not in ('native', 'global_prefix'):
-        raise ValueError(f'unknown visibility {visibility!r}')
-    if recovery not in ('native', 'committed_witness'):
-        raise ValueError(f'unknown recovery contract {recovery!r}')
-    if mode == 'native' and (visibility != 'native' or recovery != 'native'):
-        raise ValueError('the native mode has no remote database; a contract arm needs mode=mixed')
     if type(committee) is not int or not MIN_COMMITTEE <= committee <= MAX_COMMITTEE:
         raise ValueError(f'the committee must be {MIN_COMMITTEE}..{MAX_COMMITTEE}')
     workdir = str(workdir)
@@ -415,7 +406,7 @@ def build_plan(mode, *, workdir, bin_dir, sui_node, sui, stress,
             db_path=f'{data}/validator-{index}',
             live=live,
             ports=ports,
-            env=validator_env(mode, remote_config, sync_writes=sync_writes),
+            env=validator_env(mode, remote_config),
             remote_namespaces=remote_namespaces(mode),
             distributed_config=distributed_config(mode, live),
             remote_config=remote_config,
@@ -428,8 +419,7 @@ def build_plan(mode, *, workdir, bin_dir, sui_node, sui, stress,
         db_path=f'{data}/fullnode',
         live=f'{data}/fullnode/live',
         ports=FULLNODE_PORTS,
-        env=validator_env(mode, fullnode_config,
-                          sync_writes=sync_writes),
+        env=validator_env(mode, fullnode_config),
         remote_config=fullnode_config,
         distributed_config=distributed_config('native', f'{data}/fullnode/live'),
         rpc=f'http://127.0.0.1:{FULLNODE_PORTS["json_rpc"]}',
@@ -445,21 +435,11 @@ def build_plan(mode, *, workdir, bin_dir, sui_node, sui, stress,
                      epoch_ms=epoch_ms, dir=genesis,
                      source=(str(genesis_from) if genesis_from else None),
                      **files),
-        # The native arm opens no remote database, so it has no coordinator
-        # contract to report; only the mixed arm names one.
-        contract=dict(visibility=visibility if mode != 'native' else None,
-                      recovery=recovery if mode != 'native' else None,
-                      visibility_default='native: a write is visible when its own batch '
-                                         'is inserted; global_prefix is opt-in',
-                      recovery_default='native: recovery replays every CRC-valid owner '
-                                       'WAL frame; committed_witness is opt-in'),
         placement=dict(remote_namespaces=remote_namespaces(mode),
                        native_stores=list(NATIVE_STORES),
                        owners_per_validator=(0 if mode == 'native'
                                              else DEFAULT_OWNERS),
                        owner_processes=owner_process_count(mode, committee),
-                       owner_tier=('synchronous' if sync_writes else 'native'),
-                       sync_writes=sync_writes,
                        startup_order=('staggered: one mixed validator opens its remote '
                                       'stores before the next starts'
                                       if mode == 'mixed' else 'all validators together')),
@@ -526,8 +506,7 @@ def plan_text(plan):
     lines.append(f'  native stores  {", ".join(plan["placement"]["native_stores"])}')
     slots = plan["placement"]["owners_per_validator"]
     lines.append(f'  owners         {plan["placement"]["owner_processes"]} processes '
-                 f'({slots} slot{"s" if slots != 1 else ""} per validator, '
-                 f'tier {plan["placement"]["owner_tier"]})')
+                 f'({slots} slot{"s" if slots != 1 else ""} per validator)')
     lines.append(f'  startup        {plan["placement"]["startup_order"]}')
     for validator in plan['validators']:
         env = ' '.join(f'{key}={value}' for key, value in sorted(validator['env'].items())

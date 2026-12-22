@@ -521,22 +521,12 @@ class CaseIdentityTests(unittest.TestCase):
                      "leased_submit_ready_left_full_batches", "leased_deferred_submits"):
             self.assertIn(f'kv_live_nvmeof_events{{scope="measurement_boundary",counter="{name}"}} 1', text)
 
-    def test_readable_ack_subintervals_and_wait_polls_export(self):
+    def test_wait_polls_export(self):
         counters = dict.fromkeys(campaign.live_nvmeof_expected_counters(), 0)
-        counters.update({"leased_put_readable_own_ns": 7, "leased_put_readable_own_samples": 2,
-                         "leased_put_readable_prefix_ns": 11, "leased_put_readable_prefix_samples": 2,
-                         "leased_worker_wait_polls": 5})
+        counters.update({"leased_worker_wait_polls": 5})
         text = campaign.measurement_read_metrics(
             {"scope": "measurement_boundary", "deltas": {"available": False},
              "live_nvmeof": {"available": True, "counters": counters}}, {})
-        # Own plus prefix are the two halves of the acknowledgement wait; each
-        # keeps its own sample count and neither replaces the ack stage.
-        for stage, total, samples in (("leased_put_readable_own", 7, 2),
-                                      ("leased_put_readable_prefix", 11, 2)):
-            self.assertIn(f'kv_live_nvmeof_stage_samples{{scope="measurement_boundary",'
-                          f'stage="{stage}"}} {samples}', text)
-            self.assertIn(f'kv_live_nvmeof_stage_seconds{{scope="measurement_boundary",'
-                          f'stage="{stage}",statistic="sum"}} {total / 1e9}', text)
         self.assertIn('kv_live_nvmeof_events{scope="measurement_boundary",'
                       'counter="leased_worker_wait_polls"} 5', text)
 

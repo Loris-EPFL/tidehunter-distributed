@@ -308,7 +308,7 @@ class WriteEngineTests(unittest.TestCase):
             config = campaign.make_run_config(job, Path("/tmp/replay-case"), options, "a" * 40)
             self.assertEqual(config["backend"]["kind"], "tidehunter_tcp")
             self.assertEqual([node["db_id"] for node in config["backend"]["options"]["databases"]], [0])
-            self.assertEqual(campaign.runtime_options(config)["durability_tier"], job["durability_tier"])
+            self.assertNotIn("durability_tier", campaign.runtime_options(config))
             self.assertEqual(config["workload"]["node_databases"], [0])
             self.assertEqual(config["workload"]["repetitions"], 4096)
             self.assertEqual(config["workload"]["minimum_measurement_seconds"], 15)
@@ -448,7 +448,7 @@ class WriteEngineTests(unittest.TestCase):
                     self.assertEqual((prep["live_nvmeof"]["commissioning_service"],
                                       prep["live_nvmeof"]["commissioning_port_id"]), (4421, 1001))
                 self.assertEqual(prep["batch_limits"], {"max_operations": 519, "max_encoded_bytes": 500000})
-                self.assertEqual(prep["durability_tier"], job["durability_tier"])
+                self.assertNotIn("durability_tier", prep)
 
     def test_prepared_owner_launch_validates_for_both_arms(self):
         # Whatever the prepared launch carries (the preparer's explicit false, true, or

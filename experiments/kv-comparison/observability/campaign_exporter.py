@@ -77,7 +77,6 @@ LIVE_NVMEOF_EXTRA_FIELDS = (
     "leased_packed_page_deferrals", "leased_packed_page_deferral_ns",
     "leased_packed_page_overlap_waits", "leased_packed_page_overlap_wait_ns",
     "leased_copy_lane_jobs", "leased_copy_inline",
-    "read_lane_pin_failures", "lane_poll_unsupported_grants",
     # Read-path io_uring enter calls (submit, wait or a polled reap); the
     # monotonic syscall count that shows the merged inline submit+wait.
     "read_enters",
@@ -188,11 +187,12 @@ ARCHIVE_LIVE_NVME_FIELDS = ("reserve_exchanges", "complete_exchanges", "payload_
                             "floor_wait_parks", "wait_readable_ns", "wait_readable_samples",
                             "fua_writes", "leased_flushes", "leased_flush_ns",
                             "leased_flush_samples", "leased_flush_covered_frames",
-                            "leased_flush_bytes")
+                            "leased_flush_bytes", "read_lane_pin_failures",
+                            "lane_poll_unsupported_grants")
 ARCHIVE_LIVE_NVME_STAGES = ("owner_completion", "allocation", "persistence",
                             "wal_persistence", "wal_namespace", "frontier_file", "frontier_namespace",
                             "leased_put_readable_own", "leased_put_readable_prefix")
-ARCHIVE_LIVE_NVME_PEAKS = ("max_publication_queue_depth",)
+ARCHIVE_LIVE_NVME_PEAKS = ("max_publication_queue_depth", "max_leased_flush_covered_frames")
 ARCHIVE_LIVE_NVME_COUNTERS = set(ARCHIVE_LIVE_NVME_FIELDS) | {
     stage + suffix for stage in ARCHIVE_LIVE_NVME_STAGES for suffix in ("_ns", "_samples")}
 
@@ -1174,7 +1174,6 @@ LIVE_NVME_WRITE_COUNTERS = {
     "leased_worker_spin_hits", "leased_worker_spin_skips",
     "leased_page_bytes", "leased_pages",
     "leased_copy_lane_jobs", "leased_copy_inline",
-    "read_lane_pin_failures", "lane_poll_unsupported_grants",
     "read_enters",
     "adopt_close_scan_bytes", "extent_preleases", "extent_switch_waits",
     *LIVE_NVME_WRITE_SHARED_CLOCKS, *LIVE_NVME_WRITE_SHARED_SAMPLES,

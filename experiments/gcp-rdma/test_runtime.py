@@ -215,9 +215,9 @@ class SelectedBackendRuntimeTests(unittest.TestCase):
                         binary_sha256='c'*64, binary_blake2b512='d'*128,
                         features=[],
                         files={'source/experiments/kv-comparison/nvme_campaign_owner.py': {}})
-        for selection, expected in (
-                (device_tier_campaign.DIST, 108 * 1024),
-                (device_tier_campaign.NATIVE, 101 * 1024)):
+        for selection, server_expected, client_expected in (
+                (device_tier_campaign.DIST, 108 * 1024, 101 * 1024),
+                (device_tier_campaign.NATIVE, 101 * 1024, 101 * 1024)):
             spec = device_tier_campaign.cloud_spec(selection)
             config = dict(package_root='/package', package={'source_revision': 'b'*40},
                           source_sha256='a'*64, spec=spec, fleet=fleet(),
@@ -226,8 +226,8 @@ class SelectedBackendRuntimeTests(unittest.TestCase):
             with self.subTest(selection=selection), \
                     patch.object(Path, 'read_text', return_value=json.dumps(manifest)):
                 controller = runtime._controller_config(config)
-            self.assertEqual(controller['fleet']['client_memory_mib'], expected)
-            self.assertEqual(controller['fleet']['server_memory_mib'], expected)
+            self.assertEqual(controller['fleet']['client_memory_mib'], client_expected)
+            self.assertEqual(controller['fleet']['server_memory_mib'], server_expected)
         # Reservation math with the wide host's measured MemTotal and 2 MiB
         # hugepages: normal memory left is cache + measured process reserve +
         # 4 GiB kernel + the owner kswapd free floor.

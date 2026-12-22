@@ -161,9 +161,9 @@ class ParallelPackProfileTest(unittest.TestCase):
 
     def test_old_pack_cells_and_digests_are_unchanged(self):
         expected = {
-            parallel_pack_campaign.DIST: (4, "6133c36aea72a0cb818d7b9aaf6168cee902c78d7796ddbd1f84e92fb6c4ec2c"),
+            parallel_pack_campaign.DIST: (4, "05754f7895283d737e38d4b1a5beb6ef53034d04b9407fbfea3ee9d54f242efe"),
             parallel_pack_campaign.NATIVE: (2, "4effc146faa84c4c1cc740a3a8589459c8cd976b4799890c0075d692aec40dbb"),
-            parallel_pack_campaign.REHEARSAL: (2, "629d13facb518d7261509c2084cf4564c4c8f8891b67fc3495f130311113d5a4"),
+            parallel_pack_campaign.REHEARSAL: (2, "67abcc693e47f1f49e6ce15b112400e3ee74cda6511b0713556a4f4972861b9f"),
         }
         for selection, (count, digest) in expected.items():
             cells = parallel_pack_campaign.fleet_cells(selection)
@@ -207,7 +207,7 @@ class ParallelPackProfileTest(unittest.TestCase):
         self.assertEqual(len(pack), 3)
         self.assertEqual(len(off), 1)
         for job in pack + off:
-            self.assertEqual(job["durability_tier"], "native")
+            self.assertNotIn("durability_tier", job)
             self.assertEqual(job["fair_question"], "parallel-pack")
         one_kib = next(job for job in pack if job["value_size"] == 1024)
         shapes = [workload["name"] for workload in one_kib["paper"]["workloads"]]
@@ -578,7 +578,7 @@ class DeviceTierProfileTest(unittest.TestCase):
                 if owners:
                     self.assertEqual(cell["owner_count"], owners)
                     self.assertEqual(cell["coordinator_cache_bytes"], 0)
-                    self.assertEqual(cell["durability_tier"], "native")
+                    self.assertNotIn("durability_tier", cell)
                 else:
                     self.assertNotIn("owner_count", cell)
         dist_spec = device_tier_campaign.cloud_spec(device_tier_campaign.DIST)
@@ -596,6 +596,8 @@ class DeviceTierProfileTest(unittest.TestCase):
                          177_889_280)
         self.assertEqual(dist_spec["fleet_memory_mib"], 108 * 1024)
         self.assertEqual(native_spec["fleet_memory_mib"], 101 * 1024)
+        self.assertEqual(dist_spec["client_memory_mib"], 101 * 1024)
+        self.assertEqual(native_spec["client_memory_mib"], 101 * 1024)
         self.assertEqual(dist_spec["host_setup"]["owner_process_reserve_bytes"],
                          device_tier_campaign.OWNER_PROCESS_RESERVE_BYTES)
         self.assertEqual(native_spec["host_setup"]["twin_process_reserve_bytes"],
@@ -776,9 +778,9 @@ class DeviceTierProfileTest(unittest.TestCase):
 
     def test_old_selections_digests_are_unchanged(self):
         expected = {
-            parallel_pack_campaign.DIST: (4, "6133c36aea72a0cb818d7b9aaf6168cee902c78d7796ddbd1f84e92fb6c4ec2c"),
+            parallel_pack_campaign.DIST: (4, "05754f7895283d737e38d4b1a5beb6ef53034d04b9407fbfea3ee9d54f242efe"),
             parallel_pack_campaign.NATIVE: (2, "4effc146faa84c4c1cc740a3a8589459c8cd976b4799890c0075d692aec40dbb"),
-            parallel_pack_campaign.REHEARSAL: (2, "629d13facb518d7261509c2084cf4564c4c8f8891b67fc3495f130311113d5a4"),
+            parallel_pack_campaign.REHEARSAL: (2, "67abcc693e47f1f49e6ce15b112400e3ee74cda6511b0713556a4f4972861b9f"),
         }
         for selection, (count, digest) in expected.items():
             cells = parallel_pack_campaign.fleet_cells(selection)

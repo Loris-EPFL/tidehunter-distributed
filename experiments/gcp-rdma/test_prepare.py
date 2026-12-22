@@ -110,6 +110,14 @@ class CheckoutAdmissionTest(unittest.TestCase):
                 self.assertIn(flag, argv)
                 self.assertEqual(argv[argv.index(flag) + 1], value)
 
+    def test_standard_package_always_stages_the_full_profile_valkey_runtime(self):
+        self.assertTrue(prepare.valkey_source_required(
+            {"backends": ["tidehunter_nvme_rdma"]}, False))
+        self.assertTrue(prepare.valkey_source_required(
+            {"backends": ["valkey_rdma"]}, True))
+        self.assertFalse(prepare.valkey_source_required(
+            {"backends": ["native"]}, True))
+
     def test_admission_flag_reaches_container_packager(self):
         import os
         with tempfile.TemporaryDirectory() as directory:

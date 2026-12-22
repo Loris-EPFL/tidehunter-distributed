@@ -26,7 +26,7 @@ class CellDimensionTests(unittest.TestCase):
                              f"{index:04d}-{job['backend']}-{job['value_size']}-"
                              f"{job['profile']}-{job['cohort']}-r0-live-nvmeof")
             for name in ("tiers", "cache", "client_shards", "oracle_presence", "value_cache_size",
-                         "visibility", "recovery"):
+                         "recovery"):
                 self.assertNotIn(name, job)
 
     def test_tiers_repeat_every_cell_once_per_tier(self):
@@ -229,63 +229,31 @@ class CellDimensionTests(unittest.TestCase):
 
 
 
-class ContractModeArmTests(unittest.TestCase):
-    def test_default_spec_never_writes_the_mode_keys(self):
-        for job in campaign.make_matrix(spec()):
-            self.assertNotIn("visibility", job)
-            self.assertNotIn("recovery", job)
-            self.assertEqual(campaign.recovery_contract(job), "native")
+class RemovedModeTests(unittest.TestCase):
+    def test_removed_spec_modes_are_refused(self):
+        for key, value in (("recovery", "committed_witness"),
+                           ("recovery", "native"),
+                           ("visibility", "global_prefix")):
+            with self.subTest(key=key, value=value), self.assertRaises(ValueError):
+                campaign.make_matrix(spec(**{key: value}))
 
-    def test_a_native_run_config_keeps_the_archive_schema(self):
+    def test_run_config_omits_removed_durability_and_recovery(self):
         from pathlib import Path
         job = campaign.make_matrix(spec())[0]
         config = campaign.make_run_config(job, Path("/tmp/contract-native"), {}, "revision")
         options = config["backend"]["options"]
-        self.assertNotIn("visibility", options)
         self.assertNotIn("recovery", options)
-        self.assertIn("durability_tier", options)
+        self.assertNotIn("durability_tier", options)
+        if "databases" in options:
+            for database in options["databases"]:
+                self.assertNotIn("durability_tier", database["options"])
+                self.assertNotIn("recovery", database["options"])
 
-    def test_a_spec_arm_reaches_every_tidehunter_job_and_the_run_config(self):
-        jobs = campaign.make_matrix(spec(recovery="committed_witness"))
-        self.assertTrue(jobs)
-        for job in jobs:
-            self.assertEqual(job["recovery"], "committed_witness")
-            self.assertTrue(job["case_id"].endswith("-rec-committed_witness"),
-                "an opt-in arm must not share a case id with its native twin: " + job["case_id"])
-        from pathlib import Path
-        config = campaign.make_run_config(jobs[0], Path("/tmp/contract-arm"), {}, "revision")
-        options = config["backend"]["options"]
-        self.assertEqual(options["recovery"], "committed_witness")
-        self.assertEqual(options["durability_tier"], "native")
-
-    def test_unknown_and_reviewed_spec_arms_are_refused(self):
-        with self.assertRaisesRegex(ValueError, "invalid spec recovery"):
-            campaign.make_matrix(spec(recovery="witness"))
-        with self.assertRaisesRegex(ValueError, "no contract-mode arm"):
-            campaign.make_matrix(spec(perf_variant="basic", recovery="committed_witness"))
-
-    def test_admission_requires_the_recorded_mode_receipt(self):
-        import json
-        import tempfile
-        from pathlib import Path
-        job = campaign.make_matrix(spec(recovery="committed_witness"))[0]
-        with tempfile.TemporaryDirectory() as tmp:
-            manifest = Path(tmp) / "manifest.json"
-            run = {"recovery": {"contract": "committed_witness",
-                                "confirmed_by_backend_receipt": "committed_witness"}}
-            manifest.write_text(json.dumps({
-                "durability": {"confirmed_by_backend_receipt": "native"},
-                "run": run}))
-            options = {"durability_tier": "native",
-                       "recovery": "committed_witness"}
-            campaign.admit_durability_tier(job, options, manifest)
-            broken = dict(run)
-            broken["recovery"] = {**run["recovery"], "confirmed_by_backend_receipt": "native"}
-            manifest.write_text(json.dumps({
-                "durability": {"confirmed_by_backend_receipt": "native"},
-                "run": broken}))
-            with self.assertRaisesRegex(ValueError, "recovery"):
-                campaign.admit_durability_tier(job, options, manifest)
+    def test_removed_tier_metadata_is_ignored_by_admission(self):
+        job = campaign.make_matrix(spec())[0]
+        self.assertIsNone(campaign.admit_durability_tier(
+            job | {"durability_tier": "native"},
+            {"durability_tier": "native"}, "/nonexistent/manifest.json"))
 
 
 if __name__ == "__main__":

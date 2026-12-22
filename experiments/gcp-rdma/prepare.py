@@ -74,6 +74,15 @@ def admit_selected_features(spec, manifest):
     if not artifacts <= set(manifest.get('files', {})):
         raise ValueError('runtime omits selected leased or native Valkey artifacts')
 
+def valkey_source_required(spec, focused):
+    """The full-profile guest qualification starts Valkey for every standard package."""
+    if not focused:
+        return True
+    return ("valkey_rdma" in spec["backends"]
+            or ("valkey_tcp" in spec["backends"]
+                and spec.get("diagnostics", {}).get("valkey_profile_limit", 0) != 0))
+
+
 def admit_rocky9_abi(abi):
     for family, maximum in (('GLIBC', (2, 34)), ('GLIBCXX', (3, 4, 29))):
         for version in abi['version_requirements'][family]:
@@ -249,8 +258,7 @@ def prepare(engine, output, revision, fabric, deadline_seconds, spec_path=None, 
     spec = None
     if spec_path is not None:
         spec = json.loads(Path(spec_path).read_text())
-        if ('valkey_rdma' in spec['backends'] or
-                ('valkey_tcp' in spec['backends'] and spec.get('diagnostics', {}).get('valkey_profile_limit', 0))):
+        if valkey_source_required(spec, focused):
             if focused_valkey:
                 valkey_source = engine.parent / 'checkpoint-work/gcp-manual-qualified-b35a62e24b47faaf/valkey-source'
                 cloud_package.valkey_source_identity(valkey_source)

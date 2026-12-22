@@ -67,14 +67,14 @@ class ManifestBindings(unittest.TestCase):
         # The stage-2 rows are the cells the drivers build, not the plan's older
         # per-keyspace count, and their minutes fit the 6 h window. M8 is the
         # stage-1 S1-5S alias, not a stage-2 run.
-        self.assertEqual(sum(case['cells'] for case in cases['stage2']), 33)
-        self.assertEqual(sum(case['est_minutes'] for case in cases['stage2']), 206)
+        self.assertEqual(sum(case['cells'] for case in cases['stage2']), 24)
+        self.assertEqual(sum(case['est_minutes'] for case in cases['stage2']), 201)
         self.assertEqual({case['id']: case['cells'] for case in cases['stage2']},
-                         {'M1': 7, 'M2': 4, 'M3': 2, 'M4': 2, 'M5': 1, 'M6': 9,
-                          'M7': 5, 'M8': 0, 'M9': 2, 'M13': 1})
+                         {'M1': 6, 'M2': 3, 'M3': 1, 'M4': 1, 'M5': 1, 'M6': 9,
+                          'M7': 2, 'M8': 0, 'M9': 1})
         alias = next(case for case in cases['stage2'] if case['id'] == 'M8')
         self.assertEqual((alias['alias_of'], alias['alias_stage']), ('S1-5S', 'stage1'))
-        self.assertEqual(sum(case['cells'] for case in cases['stage1']), 34)
+        self.assertEqual(sum(case['cells'] for case in cases['stage1']), 18)
         self.assertEqual({case['id']: case['driver'] for case in cases['stage1']},
                          {'S1-0': 'manual_sui.py', 'S1-1': 'manual_sui.py',
                           'S1-2': 'fault_cells.py', 'S1-3': 'fault_cells.py',
@@ -83,7 +83,7 @@ class ManifestBindings(unittest.TestCase):
                           'S1-7': 'manual_sui.py', 'S1-8': 'manual_sui.py'})
         controller_loss = [case for case in cases['stage1'] + cases['stage2']
                            if case['id'] in ('S1-4', 'M7')]
-        self.assertEqual([case['cells'] for case in controller_loss], [5, 5])
+        self.assertEqual([case['cells'] for case in controller_loss], [2, 2])
         hold = next(case for case in cases['stage2'] if case['id'] == 'M5')
         self.assertEqual(hold['hold_minutes'], 30)
         stage3 = cases['stage3']

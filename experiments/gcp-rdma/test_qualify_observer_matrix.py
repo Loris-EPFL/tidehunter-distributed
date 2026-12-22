@@ -16,9 +16,9 @@ class ObserverMatrixQualification(unittest.TestCase):
         spec = {key: value for key, value in manual_campaign.REVIEWED_SPEC.items() if key != 'suite'}
         cls.jobs = qualification.cloud_campaign.make_matrix(spec)
 
-    def test_current_matrix_has_only_leased_nvme_and_both_durability_tiers(self):
+    def test_current_matrix_has_only_leased_nvme_at_native_tier(self):
         tide = [job for job in self.jobs if job['backend'] in qualification.cloud_campaign.NVME_BACKENDS]
-        self.assertEqual({job['durability_tier'] for job in tide}, {'synchronous', 'native'})
+        self.assertEqual({job['durability_tier'] for job in tide}, {'native'})
         self.assertEqual({job.get('nvmeof_route') for job in tide}, {'live'})
         self.assertEqual({job.get('nvmeof_target', 'kernel') for job in tide}, {'kernel'})
         receipt = qualification.qualify_jobs(self.jobs)

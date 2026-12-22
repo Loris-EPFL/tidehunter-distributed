@@ -493,7 +493,16 @@ pub fn main() {
         // Close exactly as a measured run does: the distributed owner deletes
         // its NVMe-oF controllers on close, so a probe cannot leak them, and
         // the runner sees the same close marker and BENCHMARK_END.
-        let failure = storage.failure();
+        let mut failure = storage.failure();
+        if failure.is_none() {
+            match storage.save_index_at_phase_end() {
+                Ok(Some(elapsed)) => {
+                    report!(report, "INDEX_SAVE: total_ms={}", elapsed.as_millis());
+                }
+                Ok(None) => {}
+                Err(error) => failure = Some(error),
+            }
+        }
         let result = finalize_distributed_run(&mut storage, distributed, failure, &mut report);
         report!(report, "BENCHMARK_END");
         // Release the database handle (lock and mmaps) before the clean step
@@ -728,6 +737,15 @@ pub fn main() {
             && run_failure.is_none()
         {
             run_failure = Some(error);
+        }
+    }
+    if run_failure.is_none() && stress.storage.failure().is_none() {
+        match stress.storage.save_index_at_phase_end() {
+            Ok(Some(elapsed)) => {
+                report!(report, "INDEX_SAVE: total_ms={}", elapsed.as_millis());
+            }
+            Ok(None) => {}
+            Err(error) => run_failure = Some(error),
         }
     }
     // Graceful close at a known point: the run never exits unclean after a
