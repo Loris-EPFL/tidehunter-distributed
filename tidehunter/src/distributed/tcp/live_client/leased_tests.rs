@@ -1,5 +1,5 @@
 use super::*;
-use crate::distributed::durability::{DurabilityConfig, DurabilityTier};
+use crate::distributed::durability::DurabilityConfig;
 use crate::distributed::nvmeof::{live_metrics::LiveNvmeMetrics, live_target::LiveTargetManager};
 use crate::distributed::tcp::{
     self, Client, NodeConfig, ServeShutdown, StorageNode, TlsFiles, Transport,
@@ -25,28 +25,23 @@ pub(crate) struct Fixture {
 }
 
 impl Fixture {
-    pub(crate) fn new(tier: DurabilityTier, fragment: u64) -> Self {
-        Self::new_with_partitions(tier, fragment, vec![2, 5])
+    pub(crate) fn new(fragment: u64) -> Self {
+        Self::new_with_partitions(fragment, vec![2, 5])
     }
 
-    pub(crate) fn single_partition(tier: DurabilityTier, fragment: u64) -> Self {
-        Self::new_with_partitions(tier, fragment, vec![2])
+    pub(crate) fn single_partition(fragment: u64) -> Self {
+        Self::new_with_partitions(fragment, vec![2])
     }
-    pub(crate) fn new_with_partitions(t: DurabilityTier, f: u64, parts: Vec<u32>) -> Self {
-        Self::new_with_file_extents(t, f, parts, 2)
+    pub(crate) fn new_with_partitions(f: u64, parts: Vec<u32>) -> Self {
+        Self::new_with_file_extents(f, parts, 2)
     }
 
     /// One WAL file holds one extent, so the first extent's end is a file end.
-    pub(crate) fn new_at_file_end(tier: DurabilityTier, f: u64) -> Self {
-        Self::new_with_file_extents(tier, f, vec![2, 5], 1)
+    pub(crate) fn new_at_file_end(f: u64) -> Self {
+        Self::new_with_file_extents(f, vec![2, 5], 1)
     }
 
-    fn new_with_file_extents(
-        t: DurabilityTier,
-        f: u64,
-        parts: Vec<u32>,
-        extents_per_file: u64,
-    ) -> Self {
+    fn new_with_file_extents(f: u64, parts: Vec<u32>, extents_per_file: u64) -> Self {
         let temp = tempdir::TempDir::new("leased-coordinator").unwrap();
         let mut config = tcp::tests::config(&temp.path().join("node"));
         config.partition.partition = parts[0];
@@ -61,7 +56,7 @@ impl Fixture {
         // time. A test binary runs several fixtures on one machine, so the
         // suite's progress cap bounds a dead peer without failing a loaded
         // one (TST-9); a test that asserts a deadline sets its own.
-        Self::open(t, config, temp, PROGRESS_CAP)
+        Self::open(config, temp, PROGRESS_CAP)
     }
 
     pub(crate) fn native_geometry() -> Self {
@@ -75,23 +70,12 @@ impl Fixture {
         config.partition.max_batches = 4096;
         config.partition.max_reference_metadata_bytes = 64 * 1024 * 1024;
         // Debug validation of a full 128 MiB backlog can exceed ten seconds.
-        Self::open(
-            DurabilityTier::Native,
-            config,
-            temp,
-            Duration::from_secs(60),
-        )
+        Self::open(config, temp, Duration::from_secs(60))
     }
 
-    fn open(
-        tier: DurabilityTier,
-        config: NodeConfig,
-        temp: tempdir::TempDir,
-        client_timeout: Duration,
-    ) -> Self {
+    fn open(config: NodeConfig, temp: tempdir::TempDir, client_timeout: Duration) -> Self {
         let node = StorageNode::open(config.clone(), tcp::tests::metrics()).unwrap();
-        node.set_durability(DurabilityConfig::with_tier(tier))
-            .unwrap();
+        node.set_durability(DurabilityConfig::default()).unwrap();
         let state_dir = temp.path().join("target");
         let configfs = temp.path().join("configfs");
         std::fs::create_dir(&state_dir).unwrap();
@@ -155,7 +139,7 @@ impl Fixture {
     pub(crate) fn writer(&self) -> Client {
         let mut client = self.client();
         client.fence_to(1).unwrap();
-        self.configure_writer(&mut client, self.node.durability().tier);
+        self.configure_writer(&mut client);
         client
     }
 
@@ -172,7 +156,7 @@ impl Fixture {
         client
     }
 
-    fn configure_writer(&self, client: &mut Client, tier: DurabilityTier) {
+    fn configure_writer(&self, client: &mut Client) {
         client
             .configure_live_nvme(
                 &LiveClientConfig {
@@ -182,15 +166,12 @@ impl Fixture {
                     host_id: [1; 16],
                     owner_identities: Default::default(),
                     leased_write_window: Some(4),
-                    leased_sync: LeasedSync::PerFrameFua,
-                    leased_flush_min_frame_bytes: 0,
                     max_inflight_requests: 4,
                     max_inflight_bytes: (self.config.partition.group_limits.max_encoded_bytes
                         + 4096)
                         .max(128 * 1024),
                     connect_timeout_ms: 1000,
                     io_timeout_ms: 1000,
-                    leased_durability: tier,
                     queue_geometry: Default::default(),
                     archive_io_queues: None,
                     archive_queue_size: None,
@@ -346,7 +327,7 @@ impl Drop for Fixture {
 
 #[test]
 fn configured_client_installs_its_partition_identity() {
-    let f = Fixture::single_partition(DurabilityTier::Native, 16384);
+    let f = Fixture::single_partition(16384);
     let mut client = f.writer();
     let mut config = client.live_config.clone().unwrap();
     let identity = super::LiveInitiatorIdentity {
@@ -414,13 +395,11 @@ fn polled_leased_frame_and_skip_complete_or_report_unsupported() {
         assert_eq!(io.outstanding(), 0);
         assert!(io.shutdown().unwrap().is_empty());
     };
-    for tier in [DurabilityTier::Native, DurabilityTier::Synchronous] {
-        let fixture = Fixture::new(tier, 16384);
+    {
+        let fixture = Fixture::new(16384);
         let mut client = fixture.writer_without_ahead();
         let mut config = client.live_config.clone().unwrap();
         config.polled_writes = true;
-        config.leased_sync = LeasedSync::GroupFlush;
-        config.leased_flush_min_frame_bytes = 0;
         config.queue_geometry.poll_queues = 1;
         client
             .configure_live_nvme(
@@ -468,16 +447,6 @@ fn polled_leased_frame_and_skip_complete_or_report_unsupported() {
         client.drain_leased_flights(&mut Vec::new(), None).unwrap();
         assert_eq!(client.live_writer.as_ref().unwrap().io.outstanding(), 0);
         assert_eq!(fixture.metrics.snapshot().counts.completed_write_ops, 2);
-        let counts = fixture.metrics.snapshot().counts;
-        assert_eq!(counts.leased_flushes, 0);
-        assert_eq!(
-            counts.fua_writes,
-            if tier == DurabilityTier::Synchronous {
-                2
-            } else {
-                0
-            }
-        );
         let file = std::fs::File::open(path).unwrap();
         let mut marker = [0; 8];
         std::os::unix::fs::FileExt::read_exact_at(&file, &mut marker, cursor).unwrap();
@@ -497,7 +466,7 @@ fn polled_leased_frame_and_skip_complete_or_report_unsupported() {
 #[cfg(all(target_os = "linux", feature = "test-utils"))]
 #[test]
 fn mapped_residency_probe_accepts_closed_leased_extent() {
-    let fixture = Fixture::new(DurabilityTier::Native, 16384);
+    let fixture = Fixture::new(16384);
     let mut client = fixture.writer();
     write(&mut client, &fixture.batch(0));
     let log = fixture.node.inventory.lock().active(1).unwrap();
@@ -512,9 +481,9 @@ fn mapped_residency_probe_accepts_closed_leased_extent() {
 }
 
 #[test]
-fn leased_both_tiers_acknowledge_cqe_and_match_owner_receipts() {
-    for tier in [DurabilityTier::Native, DurabilityTier::Synchronous] {
-        let fixture = Fixture::new(tier, 16384);
+fn leased_acknowledge_cqe_and_match_owner_receipts() {
+    {
+        let fixture = Fixture::new(16384);
         let mut client = fixture.writer();
         for sequence in 0..3 {
             let batch = fixture.batch(sequence);
@@ -548,14 +517,6 @@ fn leased_both_tiers_acknowledge_cqe_and_match_owner_receipts() {
             (1, 3, 3)
         );
         assert_eq!(counts.lease_exchanges, 1);
-        assert_eq!(
-            counts.fua_writes,
-            if tier == DurabilityTier::Synchronous {
-                3
-            } else {
-                0
-            }
-        );
         assert_eq!(counts.leased_write_samples, 3);
         client.close_leased_extent(&mut Vec::new(), None).unwrap();
         assert!(client.live_leased.current.is_none());
@@ -563,9 +524,9 @@ fn leased_both_tiers_acknowledge_cqe_and_match_owner_receipts() {
 }
 
 #[test]
-fn leased_coordinator_crash_recovers_all_acknowledged_frames_in_both_tiers() {
-    for tier in [DurabilityTier::Native, DurabilityTier::Synchronous] {
-        let fixture = Fixture::new(tier, 16384);
+fn leased_coordinator_crash_recovers_all_acknowledged_frames() {
+    {
+        let fixture = Fixture::new(16384);
         let mut client = fixture.writer();
         let batches: Vec<_> = (0..3).map(|n| fixture.batch(n)).collect();
         let receipts: Vec<_> = batches
@@ -595,7 +556,7 @@ fn leased_coordinator_crash_recovers_all_acknowledged_frames_in_both_tiers() {
 
 #[test]
 fn leased_duplicate_group_is_rejected_before_lease_or_submission() {
-    let fixture = Fixture::new(DurabilityTier::Native, 16384);
+    let fixture = Fixture::new(16384);
     let mut client = fixture.writer();
     let batch = fixture.batch(0);
     assert!(
@@ -615,7 +576,7 @@ fn leased_duplicate_group_is_rejected_before_lease_or_submission() {
 
 #[test]
 fn leased_group_limit_is_rejected_before_lease_or_buffer() {
-    let fixture = Fixture::new(DurabilityTier::Native, 16384);
+    let fixture = Fixture::new(16384);
     let mut client = fixture.writer();
     client.expected.group_limits.max_encoded_bytes = 32;
     assert!(
@@ -630,7 +591,7 @@ fn leased_group_limit_is_rejected_before_lease_or_buffer() {
 
 #[test]
 fn leased_async_adoption_accepts_self_adopted_later_prefix() {
-    let fixture = Fixture::new(DurabilityTier::Native, 16384);
+    let fixture = Fixture::new(16384);
     let mut client = fixture.writer_without_ahead();
     write(&mut client, &fixture.batch(0));
     // Capture the same identity used by an asynchronous exchange.
@@ -684,7 +645,7 @@ fn leased_async_adoption_accepts_self_adopted_later_prefix() {
 #[test]
 fn leased_extent_switch_writes_skip_and_continues_at_fragment_start() {
     use std::os::unix::fs::FileExt;
-    let fixture = Fixture::new(DurabilityTier::Synchronous, 16384);
+    let fixture = Fixture::new(16384);
     let mut client = fixture.writer_without_ahead();
     let first = fixture.batch(0);
     let second = fixture.big_batch(1);
@@ -731,12 +692,8 @@ fn leased_extent_switch_writes_skip_and_continues_at_fragment_start() {
         (2, 3, 1)
     );
     assert_eq!(
-        (
-            counts.adoption_sync_exchanges,
-            counts.extent_switch_samples,
-            counts.fua_writes
-        ),
-        (1, 1, 4)
+        (counts.adoption_sync_exchanges, counts.extent_switch_samples),
+        (1, 1)
     );
     for (batch, receipt) in [&first, &second, &third].into_iter().zip(receipts) {
         let reference = batch
@@ -749,7 +706,7 @@ fn leased_extent_switch_writes_skip_and_continues_at_fragment_start() {
 
 #[test]
 fn leased_refused_async_submission_records_no_timing() {
-    let fixture = Fixture::new(DurabilityTier::Native, 16384);
+    let fixture = Fixture::new(16384);
     let mut client = fixture.writer_without_ahead();
     write(&mut client, &fixture.batch(0));
     let deadline = Instant::now() + Duration::from_secs(2);
@@ -777,7 +734,7 @@ fn leased_refused_async_submission_records_no_timing() {
 
 #[test]
 fn leased_bad_digest_poison_prevents_later_write_or_control() {
-    let fixture = Fixture::new(DurabilityTier::Native, 16384);
+    let fixture = Fixture::new(16384);
     let mut client = fixture.writer();
     write(&mut client, &fixture.batch(0));
     client.live_leased.current.as_mut().unwrap().prefixes[0].digest[0] ^= 1;
@@ -802,7 +759,7 @@ fn leased_bad_digest_poison_prevents_later_write_or_control() {
 #[test]
 fn leased_adoption_rejects_shortfall_nonboundary_and_future_offsets() {
     for (through, adopted_end) in [(8192, 4096), (4096, 6144), (4096, 12288)] {
-        let fixture = Fixture::new(DurabilityTier::Native, 16384);
+        let fixture = Fixture::new(16384);
         let mut client = fixture.writer_without_ahead();
         write(&mut client, &fixture.batch(0));
         write(&mut client, &fixture.batch(1));
@@ -846,7 +803,7 @@ fn leased_adoption_rejects_shortfall_nonboundary_and_future_offsets() {
 #[test]
 fn leased_coordinator_crash_recovers_acknowledged_prefix_and_drops_torn_tail() {
     use std::os::unix::fs::FileExt;
-    let fixture = Fixture::new(DurabilityTier::Native, 16384);
+    let fixture = Fixture::new(16384);
     let mut client = fixture.writer();
     let first = fixture.batch(0);
     let receipt = write(&mut client, &first);
@@ -903,7 +860,7 @@ fn leased_coordinator_crash_recovers_acknowledged_prefix_and_drops_torn_tail() {
 
 #[test]
 fn leased_async_timing_counts_only_validated_completion() {
-    let fixture = Fixture::new(DurabilityTier::Native, 16384);
+    let fixture = Fixture::new(16384);
     let mut client = fixture.writer_without_ahead();
     write(&mut client, &fixture.batch(0));
     client.submit_leased_adoption(true).unwrap();
@@ -921,7 +878,7 @@ fn leased_async_timing_counts_only_validated_completion() {
 
 #[test]
 fn adoption_queued_behind_an_in_flight_round_records_its_wait() {
-    let fixture = Fixture::new(DurabilityTier::Native, 16384);
+    let fixture = Fixture::new(16384);
     let mut client = fixture.writer_without_ahead();
     write(&mut client, &fixture.batch(0));
     client.submit_leased_adoption(true).unwrap();
@@ -958,7 +915,7 @@ fn adoption_queued_behind_an_in_flight_round_records_its_wait() {
 
 #[test]
 fn leased_history_full_settles_before_another_submission() {
-    let fixture = Fixture::new(DurabilityTier::Native, 8 * 1024 * 1024);
+    let fixture = Fixture::new(8 * 1024 * 1024);
     let mut client = fixture.writer_without_ahead();
     assert_eq!(client.live_leased.prefix_buffers[0].capacity(), 1024);
     for sequence in 0..1024 {
@@ -1010,15 +967,22 @@ fn omitted_optional_keys_default_and_removed_write_mode_is_rejected() {
         "host_nqn": "nqn.2026-01.test:leased", "host_id": vec![1; 16],
         "max_inflight_requests": 4, "max_inflight_bytes": 65536,
         "connect_timeout_ms": 1000, "io_timeout_ms": 1000,
-        "leased_durability": "native",
     });
     let config: LiveClientConfig = serde_json::from_value(value.clone()).unwrap();
-    assert_eq!(config.leased_durability, DurabilityTier::Native);
     assert!(config.lease_ahead);
     assert!(!config.polled_writes);
-    let mut missing = value.clone();
-    missing.as_object_mut().unwrap().remove("leased_durability");
-    assert!(serde_json::from_value::<LiveClientConfig>(missing).is_err());
+    for (key, refused) in [
+        ("leased_durability", "synchronous"),
+        ("leased_sync", "native"),
+        ("leased_flush_min_frame_bytes", "native"),
+    ] {
+        let mut removed = value.clone();
+        removed[key] = serde_json::json!(refused);
+        let error = serde_json::from_value::<LiveClientConfig>(removed)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("was removed"), "{key}: {error}");
+    }
     let mut removed = value;
     removed["write_mode"] = serde_json::json!("leased");
     let error = serde_json::from_value::<LiveClientConfig>(removed)
@@ -1031,7 +995,7 @@ fn omitted_optional_keys_default_and_removed_write_mode_is_rejected() {
 fn leased_traced_failed_and_short_completions_keep_unknown_write_contract() {
     use crate::distributed::write_timeline::WriteTimelineStage as Stage;
     for result in [-libc::EIO, 2048] {
-        let fixture = Fixture::new(DurabilityTier::Native, 16384);
+        let fixture = Fixture::new(16384);
         let mut client = fixture.writer();
         client.leased_test_fail_write(result);
         let timeline = WriteTimeline::default();
@@ -1084,7 +1048,7 @@ fn leased_failed_short_and_timed_out_writes_are_unknown_and_never_retried() {
         (Some(-libc::EIO), true),
         (Some(2048), true),
     ] {
-        let fixture = Fixture::new(DurabilityTier::Native, 16384);
+        let fixture = Fixture::new(16384);
         let mut client = fixture.writer();
         if let Some(result) = result {
             client.leased_test_fail_write(result);
@@ -1172,7 +1136,7 @@ fn leased_failed_short_and_timed_out_writes_are_unknown_and_never_retried() {
 
 #[test]
 fn leased_error_completion_publishes_completed_counts_before_returning() {
-    let fixture = Fixture::new(DurabilityTier::Native, 16384);
+    let fixture = Fixture::new(16384);
     let mut client = fixture.writer();
     client.leased_test_hold_completions(&[]);
     client
@@ -1201,7 +1165,7 @@ fn leased_error_completion_publishes_completed_counts_before_returning() {
 
 #[test]
 fn leased_client_drop_publishes_late_terminal_counts_without_latency() {
-    let fixture = Fixture::new(DurabilityTier::Native, 16384);
+    let fixture = Fixture::new(16384);
     let mut client = fixture.writer();
     client.leased_test_timeout_write();
     assert!(
@@ -1221,7 +1185,7 @@ fn leased_client_drop_publishes_late_terminal_counts_without_latency() {
 #[test]
 fn leased_rejects_wrong_geometry_without_submitting_a_write() {
     for bad in 0..3 {
-        let fixture = Fixture::new(DurabilityTier::Native, 16384);
+        let fixture = Fixture::new(16384);
         let mut client = fixture.writer();
         let mut leased = client.lease_live_extent(1).unwrap();
         match bad {
@@ -1247,7 +1211,7 @@ fn leased_rejects_wrong_geometry_without_submitting_a_write() {
 
 #[test]
 fn leased_noncontiguous_next_extent_poison_stops_writes() {
-    let fixture = Fixture::new(DurabilityTier::Native, 16384);
+    let fixture = Fixture::new(16384);
     let mut client = fixture.writer_without_ahead();
     write(&mut client, &fixture.batch(0));
     client.write_leased_skip().unwrap();
@@ -1291,7 +1255,7 @@ fn leased_noncontiguous_next_extent_poison_stops_writes() {
 
 #[test]
 fn leased_checks_epoch_before_write() {
-    let fixture = Fixture::new(DurabilityTier::Native, 16384);
+    let fixture = Fixture::new(16384);
     let mut client = fixture.writer();
     assert!(
         client
@@ -1307,7 +1271,7 @@ fn polled_writes_require_a_poll_queue() {
         "host_nqn": "nqn.2026-01.test:leased", "host_id": vec![1; 16],
         "max_inflight_requests": 4, "max_inflight_bytes": 65536,
         "connect_timeout_ms": 1000, "io_timeout_ms": 1000,
-        "lease_ahead": true, "polled_writes": true, "leased_durability": "native",
+        "lease_ahead": true, "polled_writes": true,
     }))
     .unwrap();
     assert_eq!(
@@ -1322,100 +1286,8 @@ fn polled_writes_require_a_poll_queue() {
 }
 
 #[test]
-fn leased_first_and_next_tier_mismatch_fail_before_another_write() {
-    for actual in [DurabilityTier::Native, DurabilityTier::Synchronous] {
-        let requested = if actual == DurabilityTier::Native {
-            DurabilityTier::Synchronous
-        } else {
-            DurabilityTier::Native
-        };
-        let fixture = Fixture::new(actual, 16384);
-        let mut client = fixture.client();
-        client.fence_to(1).unwrap();
-        fixture.configure_writer(&mut client, requested);
-        let error = client
-            .submit_and_drain_leased_group(1, vec![fixture.batch(0)], &WriteTimeline::default(), 2)
-            .unwrap_err();
-        assert!(error.to_string().contains(&format!("{actual:?}")));
-        assert!(error.to_string().contains(&format!("{requested:?}")));
-        assert_eq!(fixture.metrics.snapshot().counts.completed_write_ops, 0);
-        assert!(client.live_write_failed);
-        assert!(client.live_writer.is_none());
-    }
-    let fixture = Fixture::new(DurabilityTier::Native, 16384);
-    let mut client = fixture.writer_without_ahead();
-    write(&mut client, &fixture.batch(0));
-    client.write_leased_skip().unwrap();
-    client.drain_leased_flights(&mut Vec::new(), None).unwrap();
-    let token = client
-        .live_leased
-        .current
-        .as_ref()
-        .unwrap()
-        .lease
-        .extent
-        .token;
-    let mut reply = client
-        .adopt_live_extent(1, token, 4096, true, true)
-        .unwrap();
-    client
-        .check_leased_adoption(
-            PendingAdoption {
-                target: PendingTarget::Current,
-                through: 4096,
-                close: true,
-                lease_next: true,
-            },
-            &reply,
-        )
-        .unwrap();
-    let mut next = reply.next.take().unwrap();
-    next.tier = DurabilityTier::Synchronous;
-    let before = fixture.metrics.snapshot().counts.completed_write_ops;
-    assert!(client.install_leased_extent(next).is_err());
-    assert!(
-        client
-            .submit_and_drain_leased_group(1, vec![fixture.batch(1)], &WriteTimeline::default(), 2)
-            .is_err()
-    );
-    assert_eq!(
-        fixture.metrics.snapshot().counts.completed_write_ops,
-        before
-    );
-}
-
-#[test]
-fn leased_policy_change_after_connect_uses_frozen_lease_tier() {
-    for before in [DurabilityTier::Native, DurabilityTier::Synchronous] {
-        let after = if before == DurabilityTier::Native {
-            DurabilityTier::Synchronous
-        } else {
-            DurabilityTier::Native
-        };
-        let fixture = Fixture::new(before, 16384);
-        let mut client = fixture.client();
-        fixture
-            .node
-            .set_durability(DurabilityConfig::with_tier(after))
-            .unwrap();
-        client.fence_to(1).unwrap();
-        fixture.configure_writer(&mut client, after);
-        write(&mut client, &fixture.batch(0));
-        assert_eq!(
-            client.live_leased.current.as_ref().unwrap().lease.tier,
-            after
-        );
-        assert_eq!(
-            fixture.metrics.snapshot().counts.fua_writes,
-            u64::from(after == DurabilityTier::Synchronous)
-        );
-        client.close_leased_extent(&mut Vec::new(), None).unwrap();
-    }
-}
-
-#[test]
 fn leased_frame_bytes_equal_the_descriptor_path() {
-    let fixture = Fixture::new(DurabilityTier::Native, 16384);
+    let fixture = Fixture::new(16384);
     let client = fixture.writer();
     let group = crate::distributed::group::CompleteGroup::new_live(
         &client.shape,
@@ -1431,8 +1303,8 @@ fn leased_frame_bytes_equal_the_descriptor_path() {
 
 #[test]
 fn leased_full_admission_has_no_latency_sample_and_retains_dma() {
-    use crate::distributed::nvmeof::live_io::{LiveSubmitOutcome, LiveWriteSync};
-    let fixture = Fixture::new(DurabilityTier::Native, 16384);
+    use crate::distributed::nvmeof::live_io::LiveSubmitOutcome;
+    let fixture = Fixture::new(16384);
     let mut client = fixture.writer();
     let leased = client.lease_live_extent(1).unwrap();
     client.install_leased_extent(leased).unwrap();
@@ -1440,14 +1312,8 @@ fn leased_full_admission_has_no_latency_sample_and_retains_dma() {
     let io = &mut client.live_writer.as_mut().unwrap().io;
     for id in 2..6 {
         assert_eq!(
-            io.submit_write(
-                id,
-                0,
-                &[0; 4096],
-                LiveWriteSync::None,
-                Instant::now() + Duration::from_secs(5)
-            )
-            .unwrap(),
+            io.submit_write(id, 0, &[0; 4096], Instant::now() + Duration::from_secs(5))
+                .unwrap(),
             LiveSubmitOutcome::Submitted
         );
     }
@@ -1469,7 +1335,7 @@ fn leased_full_admission_has_no_latency_sample_and_retains_dma() {
 #[test]
 fn leased_failed_rollover_skip_does_not_sample_any_latency_stage() {
     for result in [Some(-libc::EIO), Some(2048), None] {
-        let fixture = Fixture::new(DurabilityTier::Native, 16384);
+        let fixture = Fixture::new(16384);
         let mut client = fixture.writer();
         write(&mut client, &fixture.batch(0));
         // The worker drives the prelease before the submitting turn, so the
@@ -1510,7 +1376,7 @@ fn leased_failed_rollover_skip_does_not_sample_any_latency_stage() {
 
 #[test]
 fn leased_failed_rollover_adoption_does_not_sample_extent_switch() {
-    let fixture = Fixture::new(DurabilityTier::Native, 16384);
+    let fixture = Fixture::new(16384);
     let mut client = fixture.writer_without_ahead();
     write(&mut client, &fixture.batch(0));
     client
@@ -1549,7 +1415,7 @@ fn leased_failed_rollover_adoption_does_not_sample_extent_switch() {
 #[test]
 fn leased_switch_preserves_a_multi_block_zero_suffix() {
     use std::os::unix::fs::FileExt;
-    let fixture = Fixture::new(DurabilityTier::Synchronous, 16384);
+    let fixture = Fixture::new(16384);
     let mut client = fixture.writer_without_ahead();
     write(&mut client, &fixture.batch(0));
     let old_path = client
@@ -1600,7 +1466,7 @@ fn leased_switch_preserves_a_multi_block_zero_suffix() {
 
 #[test]
 fn leased_lower_through_retry_uses_retired_proof() {
-    let fixture = Fixture::new(DurabilityTier::Native, 16384);
+    let fixture = Fixture::new(16384);
     let mut client = fixture.writer_without_ahead();
     write(&mut client, &fixture.batch(0));
     write(&mut client, &fixture.batch(1));
@@ -1654,7 +1520,7 @@ fn leased_lower_through_retry_uses_retired_proof() {
 
 #[test]
 fn lease_ahead_switch_sends_no_synchronous_owner_request() {
-    let fixture = Fixture::new(DurabilityTier::Native, 16384);
+    let fixture = Fixture::new(16384);
     let mut client = fixture.writer();
     write(&mut client, &fixture.batch(0));
     client.wait_closing_extent(true).unwrap();
@@ -1694,7 +1560,7 @@ fn lease_ahead_switch_sends_no_synchronous_owner_request() {
 
 #[test]
 fn lease_ahead_switch_waits_when_prelease_is_late() {
-    let fixture = Fixture::new(DurabilityTier::Native, 16384);
+    let fixture = Fixture::new(16384);
     let mut client = fixture.writer();
     write(&mut client, &fixture.batch(0));
     assert!(client.live_leased.next.is_none());
@@ -1720,7 +1586,7 @@ fn lease_ahead_switch_waits_when_prelease_is_late() {
 
 #[test]
 fn lease_ahead_close_releases_unused_preleased_extent() {
-    let fixture = Fixture::new(DurabilityTier::Native, 16384);
+    let fixture = Fixture::new(16384);
     let mut client = fixture.writer();
     write(&mut client, &fixture.batch(0));
     client.wait_closing_extent(true).unwrap();
@@ -1743,7 +1609,7 @@ fn lease_ahead_close_releases_unused_preleased_extent() {
 
 #[test]
 fn lease_ahead_off_keeps_the_combined_close_and_lease() {
-    let fixture = Fixture::new(DurabilityTier::Native, 16384);
+    let fixture = Fixture::new(16384);
     let mut client = fixture.writer_without_ahead();
     write(&mut client, &fixture.batch(0));
     client
@@ -1771,7 +1637,7 @@ fn lease_ahead_off_keeps_the_combined_close_and_lease() {
 #[test]
 fn leased_rotation_exports_owner_profiles_and_timeline_stages() {
     for fail in [false, true] {
-        let fixture = Fixture::new(DurabilityTier::Native, 16384);
+        let fixture = Fixture::new(16384);
         let mut client = fixture.writer_without_ahead();
         write(&mut client, &fixture.batch(0));
         if fail {
@@ -1850,7 +1716,7 @@ fn leased_rotation_exports_owner_profiles_and_timeline_stages() {
 #[test]
 fn leased_switch_harvests_delayed_adoption_before_replacing_extent() {
     use crate::distributed::storage::LivePausePoint;
-    let fixture = Fixture::new(DurabilityTier::Native, 16384);
+    let fixture = Fixture::new(16384);
     let mut client = fixture.writer_without_ahead();
     write(&mut client, &fixture.batch(0));
     let (entered, release) = fixture
@@ -1911,7 +1777,7 @@ fn leased_switch_harvests_delayed_adoption_before_replacing_extent() {
 
 #[test]
 fn control_timeline_captures_leased_requests_and_owner_phases() {
-    let fixture = Fixture::new(DurabilityTier::Native, 128 * 1024);
+    let fixture = Fixture::new(128 * 1024);
     let mut client = fixture.writer();
     let timeline = Arc::new(WriteTimeline::default());
     client.trace_controls(timeline.clone(), 2);
@@ -1951,7 +1817,7 @@ fn control_timeline_captures_leased_requests_and_owner_phases() {
 }
 #[test]
 fn leased_eventfd_registration_failure_keeps_bounded_io_wait() {
-    let fixture = Fixture::new(DurabilityTier::Native, 32768);
+    let fixture = Fixture::new(32768);
     let mut client = fixture.writer_without_ahead();
     client.leased_test_hold_completions(&[]);
     client.set_worker_wake(-1);
@@ -1999,8 +1865,8 @@ fn progress_until(
 
 #[test]
 fn leased_window_deferred_attempts_do_not_consume_timeline_groups() {
-    for tier in [DurabilityTier::Native, DurabilityTier::Synchronous] {
-        let fixture = Fixture::new(tier, 32768);
+    {
+        let fixture = Fixture::new(32768);
         let mut client = fixture.writer_without_ahead();
         client.leased_test_set_window(1);
         let timeline = WriteTimeline::default();
@@ -2047,7 +1913,7 @@ fn leased_window_deferred_attempts_do_not_consume_timeline_groups() {
 
 #[test]
 fn leased_window_releases_later_completions_before_the_held_front() {
-    let fixture = Fixture::new(DurabilityTier::Native, 32768);
+    let fixture = Fixture::new(32768);
     let mut client = fixture.writer_without_ahead();
     client.leased_test_set_window(4);
     client.leased_test_hold_completions(&[1]);
@@ -2122,452 +1988,11 @@ fn leased_window_releases_later_completions_before_the_held_front() {
     }
 }
 
-fn group_flush_writer(fixture: &Fixture) -> Client {
-    let mut client = fixture.writer_without_ahead();
-    client.live_config.as_mut().unwrap().leased_sync = LeasedSync::GroupFlush;
-    client
-}
-
-#[test]
-fn group_flush_defaults_use_fua_for_small_frames_and_flush_large_frames() {
-    let timeline = WriteTimeline::default();
-    for value_bytes in [1024, 65536] {
-        let temp = tempdir::TempDir::new("leased-default-sync").unwrap();
-        let mut config = tcp::tests::config(&temp.path().join("node"));
-        config.partition.fragment_bytes = 256 * 1024;
-        config.partition.wal_file_bytes = 512 * 1024;
-        config.partition.batch_limits.max_encoded_bytes = 64 * 1024 + 1024;
-        config.partition.group_limits.max_encoded_bytes = 128 * 1024;
-        let fixture = Fixture::open(
-            DurabilityTier::Synchronous,
-            config,
-            temp,
-            Duration::from_secs(10),
-        );
-        let mut client = fixture.writer_without_ahead();
-        client.live_config.as_mut().unwrap().leased_sync = LeasedSync::default();
-        client
-            .live_config
-            .as_mut()
-            .unwrap()
-            .leased_flush_min_frame_bytes =
-            LiveClientConfig::default_leased_flush_min_frame_bytes();
-        let original = fixture.batch(0);
-        let batch = tcp::CompleteBatch::new(
-            &crate::key_shape::KeyShape::from_yaml(&fixture.config.shape_yaml).unwrap(),
-            original.id(),
-            original.version(),
-            vec![crate::distributed::codec::Mutation::Put {
-                keyspace: crate::key_shape::KeySpace(0),
-                key: b"key1"[..].into(),
-                value: vec![1; value_bytes].into(),
-            }],
-            fixture.config.partition.batch_limits,
-        )
-        .unwrap();
-        assert!(matches!(
-            client
-                .submit_leased_group(1, vec![batch], &timeline, 2, false, false)
-                .unwrap(),
-            LeasedSubmit::Submitted(_)
-        ));
-        assert_eq!(
-            client
-                .live_leased
-                .slots
-                .at(0)
-                .unwrap()
-                .durable_at_completion,
-            value_bytes < 65536
-        );
-        let mut released = Vec::new();
-        client.drain_leased_flights(&mut released, None).unwrap();
-        assert_eq!(released.len(), 1);
-        let counts = fixture.metrics.snapshot().counts;
-        assert_eq!(counts.fua_writes, u64::from(value_bytes < 65536));
-        assert_eq!(counts.leased_flushes, u64::from(value_bytes == 65536));
-        client.close_leased_extent(&mut Vec::new(), None).unwrap();
-    }
-}
-
-#[test]
-fn group_flush_polled_writes_use_fua_with_queued_work() {
-    let fixture = Fixture::new(DurabilityTier::Synchronous, 32768);
-    let mut client = group_flush_writer(&fixture);
-    let config = client.live_config.as_mut().unwrap();
-    config.polled_writes = true;
-    config.queue_geometry.poll_queues = 1;
-    config.leased_flush_min_frame_bytes = 0;
-    config.validate().unwrap();
-    // The local fixture's interrupt ring makes policy coverage independent
-    // of IOPOLL kernel support; the real-polled test covers the kernel route.
-    client.leased_test_hold_completions(&[1, 2]);
-    let timeline = WriteTimeline::default();
-    for sequence in 0..2 {
-        client
-            .submit_leased_group(1, vec![fixture.batch(sequence)], &timeline, 2, false, false)
-            .unwrap();
-    }
-    assert!(
-        client
-            .live_leased
-            .slots
-            .iter()
-            .all(|flight| flight.durable_at_completion)
-    );
-    client.leased_test_release_held();
-    let mut released = Vec::new();
-    client.drain_leased_flights(&mut released, None).unwrap();
-    assert_eq!(released.len(), 2);
-    let counts = fixture.metrics.snapshot().counts;
-    assert_eq!(counts.fua_writes, 2);
-    assert_eq!(counts.leased_flushes, 0);
-}
-
-#[test]
-fn group_flush_lone_frame_uses_fua_without_namespace_flush() {
-    let fixture = Fixture::new(DurabilityTier::Synchronous, 32768);
-    let mut client = group_flush_writer(&fixture);
-    let timeline = WriteTimeline::default();
-    client
-        .submit_and_drain_leased_group(1, vec![fixture.batch(0)], &timeline, 2)
-        .unwrap();
-    let counts = fixture.metrics.snapshot().counts;
-    assert_eq!(counts.fua_writes, 1);
-    assert_eq!(counts.leased_flushes, 0);
-    assert_eq!(counts.leased_frames, 1);
-}
-
-/// Synchronous leased writes: the acknowledgement of a per-frame FUA write
-/// is released only after that write's completion, and never after a
-/// failed one. The covering-flush form of the same property is
-/// `group_flush_threshold_selects_fua_or_covering_flush_with_queued_work`
-/// and `group_flush_failure_and_timeout_poison_all_unreleased_flights`.
-/// (This replaced the owner-sync check of the removed Reserved route in
-/// `higher_live_fence_joins_only_the_old_syncer_and_keeps_noop_fences_safe`.)
-#[test]
-fn synchronous_leased_ack_follows_its_fua_completion_and_never_a_failed_one() {
-    for failed in [false, true] {
-        let fixture = Fixture::new(DurabilityTier::Synchronous, 32768);
-        let mut client = fixture.writer_without_ahead();
-        assert_eq!(
-            client.live_config.as_ref().unwrap().leased_sync,
-            LeasedSync::PerFrameFua
-        );
-        let timeline = WriteTimeline::default();
-        client.leased_test_hold_completions(&[1]);
-        if failed {
-            // A device verdict other than `EIO`: `EIO` alone starts a page
-            // rewrite, and this test is about the failed-FUA release gate.
-            client
-                .live_writer
-                .as_mut()
-                .unwrap()
-                .io
-                .override_completion_result(1, -libc::EINVAL);
-        }
-        assert!(matches!(
-            client
-                .submit_leased_group(1, vec![fixture.batch(0)], &timeline, 2, false, false)
-                .unwrap(),
-            LeasedSubmit::Submitted(1)
-        ));
-        assert!(
-            client
-                .live_leased
-                .slots
-                .at(0)
-                .unwrap()
-                .durable_at_completion
-        );
-        // The write SQE itself carried the data-sync (FUA) flag; the
-        // `fua_writes` metric only records the chosen policy.
-        assert_eq!(
-            client
-                .live_writer
-                .as_ref()
-                .unwrap()
-                .io
-                .stats()
-                .data_sync_writes,
-            1,
-            "the Synchronous leased write was not submitted with FUA"
-        );
-        let mut released = Vec::new();
-        // Bounded: the FUA write's CQE is reaped but held, and no
-        // acknowledgement may be released while it is held.
-        let deadline = Instant::now() + Duration::from_secs(5);
-        while client.live_writer.as_ref().unwrap().io.outstanding() != 0 {
-            assert!(
-                Instant::now() < deadline,
-                "held FUA write CQE was not reaped within 5 s"
-            );
-            client.wait_leased_flights().unwrap();
-            client
-                .progress_leased_flights(&mut released, Some(&timeline))
-                .unwrap();
-        }
-        assert!(
-            released.is_empty(),
-            "a Synchronous acknowledgement was released while its FUA completion was held"
-        );
-        assert!(!client.live_leased.slots.at(0).unwrap().completed);
-        client.leased_test_release_held();
-        if failed {
-            assert!(client.drain_leased_flights(&mut released, None).is_err());
-            assert!(
-                released.is_empty(),
-                "an acknowledgement was released for a failed FUA write"
-            );
-            assert!(client.live_write_failed);
-        } else {
-            // Bounded: once the FUA completion is delivered, the
-            // acknowledgement must follow without a covering flush.
-            let deadline = Instant::now() + Duration::from_secs(5);
-            while released.is_empty() {
-                assert!(
-                    Instant::now() < deadline,
-                    "no acknowledgement within 5 s of the delivered FUA completion"
-                );
-                client.wait_leased_flights().unwrap();
-                client
-                    .progress_leased_flights(&mut released, Some(&timeline))
-                    .unwrap();
-            }
-            assert_eq!(released.len(), 1);
-            let counts = fixture.metrics.snapshot().counts;
-            assert_eq!(counts.fua_writes, 1);
-            assert_eq!(counts.leased_flushes, 0);
-        }
-    }
-}
-
-#[test]
-fn group_flush_window_of_one_uses_fua_with_queued_work() {
-    let fixture = Fixture::new(DurabilityTier::Synchronous, 32768);
-    let mut client = group_flush_writer(&fixture);
-    client.live_config.as_mut().unwrap().leased_write_window = Some(1);
-    let timeline = WriteTimeline::default();
-    assert!(matches!(
-        client
-            .submit_leased_group(1, vec![fixture.batch(0)], &timeline, 2, false, false)
-            .unwrap(),
-        LeasedSubmit::Submitted(1)
-    ));
-    let mut released = Vec::new();
-    client
-        .drain_leased_flights(&mut released, Some(&timeline))
-        .unwrap();
-    assert_eq!(released.len(), 1);
-    let counts = fixture.metrics.snapshot().counts;
-    assert_eq!(counts.fua_writes, 1);
-    assert_eq!(counts.leased_flushes, 0);
-}
-
-#[test]
-fn group_flush_threshold_selects_fua_or_covering_flush_with_queued_work() {
-    for (threshold, big, fua) in [
-        (4097, false, true),
-        (4096, false, false),
-        (4095, false, false),
-        (0, false, false),
-        (8193, true, true),
-        (8192, true, false),
-    ] {
-        let fixture = Fixture::new(DurabilityTier::Synchronous, 32768);
-        let mut client = group_flush_writer(&fixture);
-        client
-            .live_config
-            .as_mut()
-            .unwrap()
-            .leased_flush_min_frame_bytes = threshold;
-        let timeline = WriteTimeline::default();
-        client.leased_test_hold_completions(&[1, 2, 3]);
-        for sequence in 0..2 {
-            let batch = if big {
-                fixture.big_batch(sequence)
-            } else {
-                fixture.batch(sequence)
-            };
-            assert!(matches!(
-                client.submit_leased_group(1, vec![batch], &timeline, 2, false, false).unwrap(),
-                LeasedSubmit::Submitted(id) if id == sequence + 1
-            ));
-        }
-        assert_eq!(client.live_leased.slots.len(), 2);
-        for flight in client.live_leased.slots.iter() {
-            assert_eq!(flight.frame_len, if big { 8192 } else { 4096 });
-            assert_eq!(flight.durable_at_completion, fua);
-        }
-        let mut released = Vec::new();
-        progress_until(&mut client, &mut released, &timeline, |client| {
-            client.live_writer.as_ref().unwrap().io.outstanding() == 0
-        });
-        client
-            .live_writer
-            .as_mut()
-            .unwrap()
-            .io
-            .hold_completions(&[3]);
-        progress_until(&mut client, &mut released, &timeline, |client| {
-            client
-                .live_leased
-                .slots
-                .iter()
-                .all(|flight| flight.completed)
-        });
-        if fua {
-            assert_eq!(released.len(), 2);
-            assert!(client.live_leased.flush_in_flight.is_none());
-        } else {
-            assert!(released.is_empty());
-            assert_eq!(client.live_leased.flush_in_flight.unwrap().1, 2);
-        }
-        client.leased_test_release_held();
-        client.drain_leased_flights(&mut released, None).unwrap();
-        assert_eq!(released.len(), 2);
-        let counts = fixture.metrics.snapshot().counts;
-        assert_eq!(counts.fua_writes, if fua { 2 } else { 0 });
-        assert_eq!(counts.leased_flushes, if fua { 0 } else { 1 });
-        assert_eq!(counts.leased_flush_covered_frames, if fua { 0 } else { 2 });
-    }
-}
-
-#[test]
-fn group_flush_captures_only_the_completed_prefix_and_drain_covers_later_writes() {
-    let fixture = Fixture::new(DurabilityTier::Synchronous, 32768);
-    let mut client = group_flush_writer(&fixture);
-    let timeline = WriteTimeline::default();
-    client.leased_test_hold_completions(&[2, 3, 4, 5]);
-    for sequence in 0..3 {
-        assert!(
-            matches!(client.submit_leased_group(1, vec![fixture.batch(sequence)], &timeline, 2, false, false).unwrap(),
-            LeasedSubmit::Submitted(id) if id == sequence + 1)
-        );
-    }
-    let mut released = Vec::new();
-    progress_until(&mut client, &mut released, &timeline, |client| {
-        client.live_leased.flush_in_flight.is_some()
-    });
-    assert_eq!(client.live_leased.flush_in_flight.unwrap().1, 1);
-    assert!(released.is_empty());
-    client
-        .live_writer
-        .as_mut()
-        .unwrap()
-        .io
-        .hold_completions(&[3, 4, 5]);
-    progress_until(&mut client, &mut released, &timeline, |client| {
-        client.live_leased.slots.at(1).unwrap().completed
-    });
-    assert_eq!(client.live_leased.flush_in_flight.unwrap().1, 1);
-    assert!(released.is_empty());
-    client
-        .live_writer
-        .as_mut()
-        .unwrap()
-        .io
-        .hold_completions(&[3, 5]);
-    progress_until(&mut client, &mut released, &timeline, |client| {
-        client.live_leased.flushed_through_seq == 1
-    });
-    assert_eq!(
-        released.iter().map(|entry| entry.0).collect::<Vec<_>>(),
-        vec![1]
-    );
-    assert_eq!(client.live_leased.flush_in_flight.unwrap().1, 2);
-    client.leased_test_release_held();
-    client.drain_leased_flights(&mut released, None).unwrap();
-    assert_eq!(
-        released.iter().map(|entry| entry.0).collect::<Vec<_>>(),
-        vec![1, 2, 3]
-    );
-    assert!(client.live_leased.flushed_through_seq >= 3);
-    assert!(client.live_leased.flush_in_flight.is_none());
-    assert_eq!(client.live_writer.as_ref().unwrap().io.outstanding(), 0);
-    let counts = fixture.metrics.snapshot().counts;
-    assert_eq!(counts.leased_flushes, 3);
-    assert_eq!(counts.leased_flush_samples, 3);
-    assert_eq!(counts.leased_flush_covered_frames, 3);
-    assert_eq!(counts.fua_writes, 0);
-}
-
-#[test]
-fn group_flush_failure_and_timeout_poison_all_unreleased_flights() {
-    for timed_out in [false, true] {
-        let fixture = Fixture::new(DurabilityTier::Synchronous, 32768);
-        let mut client = group_flush_writer(&fixture);
-        let timeline = WriteTimeline::default();
-        client.leased_test_hold_completions(&[3]);
-        if !timed_out {
-            client
-                .live_writer
-                .as_mut()
-                .unwrap()
-                .io
-                .override_completion_result(3, -libc::EIO);
-        }
-        for sequence in 0..2 {
-            client
-                .submit_leased_group(1, vec![fixture.batch(sequence)], &timeline, 2, false, false)
-                .unwrap();
-        }
-        let mut released = Vec::new();
-        progress_until(&mut client, &mut released, &timeline, |client| {
-            client.live_leased.flush_in_flight.is_some()
-        });
-        assert!(released.is_empty());
-        if timed_out {
-            client.live_leased.flush_in_flight.as_mut().unwrap().2 = Instant::now();
-        } else {
-            client.leased_test_release_held();
-        }
-        assert!(client.drain_leased_flights(&mut released, None).is_err());
-        assert!(released.is_empty());
-        assert!(client.live_write_failed);
-        assert_eq!(client.live_leased.slots.len(), 2);
-        assert_eq!(client.live_leased.current.as_ref().unwrap().written_end, 0);
-        assert!(
-            client
-                .submit_leased_group(1, vec![fixture.batch(2)], &timeline, 2, true, false)
-                .is_err()
-        );
-        assert!(fixture.metrics.snapshot().counts.unknown_writes > 0);
-    }
-}
-
-#[test]
-fn group_flush_sequence_stays_monotone_across_queue_rebind() {
-    let fixture = Fixture::new(DurabilityTier::Synchronous, 32768);
-    let mut client = group_flush_writer(&fixture);
-    let timeline = WriteTimeline::default();
-    let mut released = Vec::new();
-    for sequence in 0..4 {
-        let LeasedSubmit::Submitted(id) = client
-            .submit_leased_group(1, vec![fixture.batch(sequence)], &timeline, 2, false, false)
-            .unwrap()
-        else {
-            panic!("unexpected deferral");
-        };
-        assert!(id > client.live_leased.flushed_through_seq);
-        client.drain_leased_flights(&mut released, None).unwrap();
-        assert!(client.live_leased.flushed_through_seq >= id);
-        // Force a new queue after each durable cut, like a file rebind.
-        let writer = client.live_writer.take().unwrap();
-        assert_eq!(writer.io.outstanding(), 0);
-        drop(writer);
-    }
-    assert_eq!(released.len(), 4);
-    assert_eq!(fixture.metrics.snapshot().counts.leased_flushes, 4);
-    client.close_leased_extent(&mut released, None).unwrap();
-    assert_eq!(fixture.node.log_for_test(1).receipt_count(), 4);
-}
-
 #[test]
 fn leased_window_crash_recovers_only_contiguous_prefix() {
     use std::os::unix::fs::FileExt;
-    for tier in [DurabilityTier::Native, DurabilityTier::Synchronous] {
-        let fixture = Fixture::new(tier, 32768);
+    {
+        let fixture = Fixture::new(32768);
         let mut client = fixture.writer_without_ahead();
         let timeline = WriteTimeline::default();
         client.leased_test_hold_completions(&[2]);
@@ -2643,8 +2068,8 @@ fn leased_window_crash_recovers_only_contiguous_prefix() {
 
 #[test]
 fn leased_window_extent_switch_drains_before_skip_marker() {
-    for tier in [DurabilityTier::Native, DurabilityTier::Synchronous] {
-        let fixture = Fixture::new(tier, 6 * 4096);
+    {
+        let fixture = Fixture::new(6 * 4096);
         let mut client = fixture.writer_without_ahead();
         let timeline = WriteTimeline::default();
         let mut released = Vec::new();
@@ -2736,7 +2161,7 @@ fn leased_window_extent_switch_drains_before_skip_marker() {
 
 #[test]
 fn leased_periodic_adoption_coalesces_a_prefix_and_a_lifecycle_flush_does_not_wait() {
-    let fixture = Fixture::single_partition(DurabilityTier::Native, 1024 * 1024);
+    let fixture = Fixture::single_partition(1024 * 1024);
     let mut client = fixture.writer_without_ahead();
     write(&mut client, &fixture.batch(0));
     // One frame is below both triggers: the periodic path sends no request.
@@ -2803,7 +2228,7 @@ fn leased_periodic_adoption_coalesces_a_prefix_and_a_lifecycle_flush_does_not_wa
 
 #[test]
 fn leased_control_close_flushes_the_prefix_without_waiting_for_a_coalesced_request() {
-    let fixture = Fixture::single_partition(DurabilityTier::Native, 1024 * 1024);
+    let fixture = Fixture::single_partition(1024 * 1024);
     let mut client = fixture.writer_without_ahead();
     write(&mut client, &fixture.batch(0));
     client.submit_leased_adoption(false).unwrap();
@@ -2835,7 +2260,7 @@ fn leased_control_close_flushes_the_prefix_without_waiting_for_a_coalesced_reque
 
 #[test]
 fn leased_retention_pressure_flushes_a_prefix_below_the_coalescing_trigger() {
-    let fixture = Fixture::new(DurabilityTier::Native, 16384);
+    let fixture = Fixture::new(16384);
     let mut client = fixture.writer_without_ahead();
     // Write-resume retention is what defers a submission; shrink its budget so
     // a retained 4 KiB frame blocks the next legal frame. The reduced cap makes
@@ -2895,7 +2320,7 @@ fn leased_retention_pressure_flushes_a_prefix_below_the_coalescing_trigger() {
 
 #[test]
 fn leased_control_flushes_the_prefix_before_closing_the_extent() {
-    let fixture = Fixture::new(DurabilityTier::Native, 16384);
+    let fixture = Fixture::new(16384);
     let mut client = fixture.writer_without_ahead();
     write(&mut client, &fixture.batch(0));
     // Below the coalescing trigger: no asynchronous adoption exists, so only
@@ -2928,7 +2353,7 @@ fn leased_control_flushes_the_prefix_before_closing_the_extent() {
 /// the front arrives, the ring pops the contiguous prefix.
 #[test]
 fn leased_slot_ring_releases_completed_frames_and_pops_the_prefix() {
-    let fixture = Fixture::new(DurabilityTier::Native, 32768);
+    let fixture = Fixture::new(32768);
     let mut client = fixture.writer_without_ahead();
     client.leased_test_set_window(4);
     client.leased_test_hold_completions(&[1, 3]);
@@ -3020,7 +2445,7 @@ fn leased_slot_ring_releases_completed_frames_and_pops_the_prefix() {
 #[test]
 fn leased_lone_batch_seals_at_once_and_the_window_stops_the_next() {
     for window in [1usize, 2] {
-        let fixture = Fixture::new(DurabilityTier::Native, 32768);
+        let fixture = Fixture::new(32768);
         let mut client = fixture.writer_without_ahead();
         client.leased_test_set_window(window);
         client.leased_test_hold_completions(&(1..=window as u64 + 1).collect::<Vec<_>>());
@@ -3083,7 +2508,7 @@ fn leased_lone_batch_seals_at_once_and_the_window_stops_the_next() {
 /// recycled only after its last slot and its adoption round.
 #[test]
 fn leased_switch_with_slots_in_flight_releases_per_token() {
-    let fixture = Fixture::new(DurabilityTier::Native, 16384);
+    let fixture = Fixture::new(16384);
     let mut client = fixture.writer();
     client.leased_test_set_window(4);
     client.leased_test_hold_completions(&[1, 2, 3]);
@@ -3195,7 +2620,7 @@ fn leased_switch_with_slots_in_flight_releases_per_token() {
 /// and proceeds once the release walk has emptied the ring.
 #[test]
 fn leased_switch_defers_a_successor_on_another_binding_until_the_ring_is_empty() {
-    let fixture = Fixture::new(DurabilityTier::Native, 16384);
+    let fixture = Fixture::new(16384);
     let mut client = fixture.writer();
     client.leased_test_set_window(4);
     client.leased_test_hold_completions(&[1, 2, 3]);
@@ -3281,7 +2706,7 @@ fn leased_switch_defers_a_successor_on_another_binding_until_the_ring_is_empty()
 
 #[test]
 fn an_unsealed_frame_reserves_no_wal_position_and_writes_no_byte() {
-    let fixture = Fixture::new(DurabilityTier::Native, 32768);
+    let fixture = Fixture::new(32768);
     let mut client = fixture.writer_without_ahead();
     let timeline = WriteTimeline::default();
     // One accepted single-member frame fixes the reservation front the next

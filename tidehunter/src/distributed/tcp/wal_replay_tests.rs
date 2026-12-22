@@ -1,5 +1,5 @@
 use super::*;
-use crate::distributed::durability::DurabilityTier;
+
 use crate::distributed::tcp::live_client::leased_tests::Fixture;
 use crate::distributed::write_timeline::WriteTimeline;
 use std::sync::Arc;
@@ -40,10 +40,9 @@ const PARTITION_EXPIRY: u32 = u32::MAX - 17;
 
 #[test]
 fn replay_live_wal_page_reads_frames_through_namespace_fixture() {
-    use crate::distributed::durability::DurabilityTier;
     use crate::distributed::tcp::live_client::leased_tests::Fixture;
     use crate::distributed::write_timeline::WriteTimeline;
-    let fixture = Fixture::new(DurabilityTier::Native, 16384);
+    let fixture = Fixture::new(16384);
     let mut client = fixture.writer_without_ahead();
     let batches: Vec<_> = (0..3).map(|n| fixture.batch(n)).collect();
     let receipts = client
@@ -122,7 +121,7 @@ impl PageSource {
     ) -> Self {
         // The owner serves the fixture's first listed partition, so every
         // owner event of this source carries it.
-        let fixture = Fixture::new_with_partitions(DurabilityTier::Native, 16384, vec![partition]);
+        let fixture = Fixture::new_with_partitions(16384, vec![partition]);
         let (through, live_config, writer) = {
             let mut writer = fixture.writer_without_ahead();
             let through = if separate_groups {
@@ -946,7 +945,6 @@ fn replay_page_controlled_uses_one_shared_deadline_and_cancellation() {
 
 #[test]
 fn replay_completes_when_a_producer_waits_on_a_slow_local_spill() {
-    use crate::distributed::durability::DurabilityTier;
     use crate::distributed::hybrid::config::HybridIndexConfig;
     use crate::distributed::hybrid::loader::CutSources;
     use crate::distributed::hybrid::region::StreamFront;
@@ -969,7 +967,7 @@ fn replay_completes_when_a_producer_waits_on_a_slow_local_spill() {
         KeySpaceConfig::default().with_max_dirty_keys(1),
     ));
     let dir = tempdir::TempDir::new("replay-deadline-spill").expect("scratch directory");
-    let cuts = CutSources::new(1, DurabilityTier::Native);
+    let cuts = CutSources::new(1);
     let table = HybridTable::open(
         dir.path(),
         shape,

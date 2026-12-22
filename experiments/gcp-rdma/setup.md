@@ -660,16 +660,14 @@ In `nvmeof_path_core` three cases run first: the native 1 KiB put, the 64 KiB
 cold live read that stops the run when it is not device-served, and the
 native cold `get_many`; the other ten canaries follow.
 
-Generate the exact spec, the order and the settings table offline (replace
-`SELECTION` with one of the two names). The settings table is part of the
-launch request:
+Generate the exact spec, the order and the matrix offline (replace
+`SELECTION` with one of the two names):
 
 ```sh
 python3 -c 'import json,sys; sys.path.insert(0,"experiments/gcp-rdma"); import manual_campaign as m; json.dump(m.REVIEWED_SPECS[sys.argv[2]],open(sys.argv[1],"x"),sort_keys=True,indent=2)' /absolute/path/nvmeof-path-spec.json SELECTION
 python3 experiments/gcp-rdma/risk_order.py /absolute/path/nvmeof-path-order.json --selection SELECTION --generate
 python3 experiments/gcp-rdma/risk_order.py /absolute/path/nvmeof-path-order.json --selection SELECTION
 python3 -c 'import json,sys; sys.path.insert(0,"experiments/kv-comparison"); import cloud_campaign as c; json.dump(c.make_focused_matrix(sys.argv[2]),open(sys.argv[1],"x"),sort_keys=True,separators=(",",":"))' /absolute/path/nvmeof-path-matrix.json SELECTION
-python3 experiments/kv-comparison/nvmeof_path.py --settings-only --matrix /absolute/path/nvmeof-path-matrix.json --output /absolute/path/nvmeof-path-settings
 ```
 
 Seal and approval follow the leased A/B rules above. If the many-files canary

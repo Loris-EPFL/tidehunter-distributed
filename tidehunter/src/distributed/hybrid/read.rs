@@ -38,6 +38,25 @@ use std::time::{Duration, Instant};
 /// The hybrid read does not use the checksum; it verifies the position's CRC.
 const MEMBER_HEADER_LEN: usize = 8;
 
+/// True when `position` names a native put record whose value is empty: the
+/// member frame is the 8-byte member header plus the native record header
+/// (`type`, keyspace, 2-byte key length) and `full_key`, with no value bytes.
+/// Native `Db::read_record_check_key` answers this position with `Bytes::new()`
+/// without a WAL read; a keyspace that checks the index key (a reduction) can
+/// share an index entry between full keys, so it keeps the owner read and its
+/// full-key binding. The hybrid has no compressed batch codec (`to_native_config`
+/// disables it), so the native length collision with a compressed batch cannot
+/// occur here.
+pub(crate) fn is_empty_value_position(
+    desc: &KeySpaceDesc,
+    full_key: &[u8],
+    position: VersionPosition,
+) -> bool {
+    !desc.need_check_index_key()
+        && usize::try_from(position.len()).ok()
+            == full_key.len().checked_add(MEMBER_HEADER_LEN + 1 + 1 + 2)
+}
+
 /// Rows one `read_many` call may hold as fetched frames, the same page size the
 /// exact scan builder used.
 const MAX_PAGE_RECORDS: usize = 256;

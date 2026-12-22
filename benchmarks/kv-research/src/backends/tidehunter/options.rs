@@ -1,10 +1,10 @@
 //! Option document of this backend and its admission.
 use super::backend_name;
 use crate::backend::BackendResult;
+use crate::config::DurabilityTier;
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::path::PathBuf;
-use tidehunter::distributed::durability::DurabilityTier;
 use tidehunter::distributed::remote_db::RemoteDatabaseConfig;
 use tidehunter::distributed::tcp::Transport;
 

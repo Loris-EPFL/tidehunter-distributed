@@ -119,7 +119,7 @@ class PrepareTidePlanTests(unittest.TestCase):
                  patch.object(cloud, 'admit_prepared_live_client', return_value='host-nqn'), \
                  patch.object(cloud, 'upload_object'), \
                  patch.object(cloud, 'confirm_owner_durability',
-                              side_effect=lambda proof, tier, index, nonce: {'partition': index}):
+                              side_effect=lambda proof, index, nonce: {'partition': index}):
                 runtime.prepare_tide(job, directory)
             self.assertEqual(len(validate.call_args_list), job['owner_count'])
             for call in validate.call_args_list:

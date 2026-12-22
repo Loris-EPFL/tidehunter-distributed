@@ -130,6 +130,24 @@ fn sui_adapter_pages_reverse_bounds_snapshot_and_reopen() {
 }
 
 #[test]
+#[should_panic(
+    expected = "TH_SYNC_WRITES=true: the distributed backend has only native durability"
+)]
+fn the_distributed_backend_refuses_the_sync_writes_setting_by_name() {
+    use crate::distributed::sui::Db;
+    let fixture = Fixture::new();
+    let db = Db::open_remote_local_fixture(
+        &fixture.temp.path().join("authority"),
+        fixture.shape.clone(),
+        fixture.config.clone(),
+    )
+    .unwrap();
+    // The default of the setting is accepted.
+    db.set_native_durable(false);
+    db.set_native_durable(true);
+}
+
+#[test]
 fn sui_iterator_rechecks_authority_health_before_yielding_prefetched_rows() {
     use crate::distributed::sui::Db;
     let mut fixture = Fixture::new();

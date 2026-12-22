@@ -17,7 +17,6 @@ struct Input {
     coordinator_path: PathBuf,
     namespace: [u8; 16],
     expected_route: String,
-    durability_tier: String,
     value_bytes: usize,
     /// Ask the external kernel supervisor to delete the active write
     /// controller and require a W1 resume. Off for every caller that does not
@@ -848,7 +847,6 @@ fn run_local_file(input: &Input, output: &Path) -> BackendResult<()> {
     drop(recovered);
     let proof = serde_json::json!({
         "schema_version": 1, "kind": "live_nvmeof_file_component_qualification",
-        "durability_tier": input.durability_tier,
         "scope": "local positional file protocol on the leased route; not kernel NVMe-oF, RDMA, or hardware performance",
         "frame_count": receipts.len(), "mixed_put_delete": true,
         "owner_validate_persist_retry_recovery": true
@@ -872,17 +870,10 @@ fn read_input(input_path: &Path) -> BackendResult<(Input, Vec<u8>)> {
     )?;
     Ok((serde_json::from_slice(&bytes)?, bytes))
 }
-fn validate_tier(input: &Input) -> BackendResult<()> {
-    check(
-        matches!(input.durability_tier.as_str(), "native" | "synchronous"),
-        "durability_tier must be native or synchronous",
-    )
-}
 
 pub(super) fn run_abrupt_child(input_path: &Path, ready: &Path) -> BackendResult<()> {
     use std::io::Write;
     let (input, _) = read_input(input_path)?;
-    validate_tier(&input)?;
     let remote = input
         .remote_config
         .ok_or("child requires remote configuration")?;
@@ -1763,7 +1754,6 @@ fn qualify_controller_loss(
 
 pub(super) fn run(input_path: &Path, output: &Path) -> BackendResult<()> {
     let (input, input_bytes) = read_input(input_path)?;
-    validate_tier(&input)?;
     check(
         input.coordinator_path.is_absolute() && !input.coordinator_path.exists(),
         "coordinator_path must be an absolute fresh path",
@@ -2157,7 +2147,7 @@ pub(super) fn run(input_path: &Path, output: &Path) -> BackendResult<()> {
     let scope = "verified_kernel_namespace_not_physical_media_performance";
     let proof = serde_json::json!({
         "schema_version": 2, "kind": "live_nvmeof_qualification",
-        "expected_route": input.expected_route, "durability_tier": input.durability_tier,
+        "expected_route": input.expected_route,
         "scope": scope, "start": start, "before_close": before_close,
         "member_transition": member_transition, "recovery": recovery,
         "after_miss": after_miss, "after_hit": after_hit, "after_reopen_reads": after_reopen_reads,

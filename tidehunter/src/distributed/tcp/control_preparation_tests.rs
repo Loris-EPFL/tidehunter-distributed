@@ -4,7 +4,7 @@ use super::*;
 fn preparation_triggers_coalesce_when_the_worker_is_busy() {
     use crate::distributed::storage::LivePausePoint;
     use crate::distributed::tcp::leased_tests::Fixture;
-    let fixture = Fixture::new(DurabilityTier::Native, 16 * 1024);
+    let fixture = Fixture::new(16 * 1024);
     let _client = fixture.writer_without_ahead();
     let log = fixture.node.log_for_test(1);
     // Fencing the epoch starts the first-file preparation in the background.

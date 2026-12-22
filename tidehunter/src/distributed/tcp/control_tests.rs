@@ -1,6 +1,5 @@
 use super::super::tests::{batch, config, metrics};
 use super::*;
-use crate::distributed::durability::DurabilityTier;
 use crate::distributed::storage::RetirementOutcome;
 use crate::distributed::test_bounds::PROGRESS_CAP;
 
@@ -42,13 +41,8 @@ fn receive(
     completion
 }
 
-/// The tests below assert receipts that are already durable, which is the
-/// synchronous tier's contract; the native tier is covered separately.
-fn open_synchronous(config: &NodeConfig) -> Arc<StorageNode> {
-    let node = StorageNode::open(config.clone(), metrics()).unwrap();
-    node.set_durability(DurabilityConfig::with_tier(DurabilityTier::Synchronous))
-        .unwrap();
-    node
+fn open_node(config: &NodeConfig) -> Arc<StorageNode> {
+    StorageNode::open(config.clone(), metrics()).unwrap()
 }
 
 /// A reply is the last effect of an admitted command, so its holder must see
@@ -58,12 +52,10 @@ fn open_synchronous(config: &NodeConfig) -> Arc<StorageNode> {
 /// route.)
 #[test]
 fn reply_follows_admission_release_on_every_completion_path() {
-    for tier in [DurabilityTier::Native, DurabilityTier::Synchronous] {
+    {
         let temp = tempdir::TempDir::new("control-reply-after-release").unwrap();
         let config = config(&temp.path().join("node"));
         let node = StorageNode::open(config.clone(), metrics()).unwrap();
-        node.set_durability(DurabilityConfig::with_tier(tier))
-            .unwrap();
         node.inventory.lock().fence_to(1).unwrap();
         let (completed, completions) = mpsc::sync_channel(1);
         let requests = [
@@ -118,7 +110,7 @@ fn active_commands_retain_both_queue_bounds() {
     for bytes_full in [false, true] {
         let temp = tempdir::TempDir::new("control-bounds").unwrap();
         let config = config(&temp.path().join("node"));
-        let node = open_synchronous(&config);
+        let node = open_node(&config);
         node.inventory.lock().fence_to(1).unwrap();
         // Hold the first command (an exclusive fence) at inventory acquisition,
         // so it stays admitted while the queue fills behind it.
@@ -479,7 +471,7 @@ fn native_tier_controls_flush_the_appended_frontier_first() {
     let temp = tempdir::TempDir::new("control-native-tier").unwrap();
     let config = config(&temp.path().join("node"));
     let node = StorageNode::open(config.clone(), metrics()).unwrap();
-    assert_eq!(node.durability().tier, DurabilityTier::Native);
+    assert_eq!(node.durability(), DurabilityConfig::default());
     node.inventory.lock().fence_to(1).unwrap();
     let log = node.inventory.lock().active(1).unwrap();
     let (entered, release) = log.pause_next_persist();
@@ -509,32 +501,29 @@ fn native_tier_controls_flush_the_appended_frontier_first() {
 
 #[test]
 fn durability_cannot_change_after_the_first_stream_frontier() {
-    let temp = tempdir::TempDir::new("control-tier-fixed").unwrap();
+    let temp = tempdir::TempDir::new("control-durability-fixed").unwrap();
     let config = config(&temp.path().join("node"));
-    let node = StorageNode::open(config.clone(), metrics()).unwrap();
+    let node = StorageNode::open(config, metrics()).unwrap();
     node.inventory.lock().fence_to(1).unwrap();
     let log = node.inventory.lock().active(1).unwrap();
     // The first lease (or append) attaches the stream frontier and syncer.
     node.control.shared.frontier_for(&log).unwrap();
-    assert!(
-        node.set_durability(DurabilityConfig::with_tier(DurabilityTier::Synchronous))
-            .is_err()
-    );
-    assert_eq!(node.durability().tier, DurabilityTier::Native);
+    let mut changed = DurabilityConfig::default();
+    changed.max_pending_completions += 1;
+    assert!(node.set_durability(changed).is_err());
+    assert_eq!(node.durability(), DurabilityConfig::default());
 }
 
 #[test]
 fn position_root_does_not_replace_read_barriers() {
     use crate::distributed::storage::PartitionLog;
     use crate::distributed::types::RequestAuthority;
-    for tier in [DurabilityTier::Native, DurabilityTier::Synchronous] {
+    {
         let temp = tempdir::TempDir::new("position-receipt-consumers").unwrap();
         let mut config = config(&temp.path().join("node"));
         config.partition.fragment_bytes = 128 * 1024;
         config.partition.wal_file_bytes = 256 * 1024;
         let node = StorageNode::open(config.clone(), metrics()).unwrap();
-        node.set_durability(DurabilityConfig::with_tier(tier))
-            .unwrap();
         node.inventory.lock().fence_to(1).unwrap();
         let log = node.inventory.lock().active(1).unwrap();
         // Seed completely written bytes without a receipt barrier. The
@@ -575,32 +564,8 @@ fn position_root_does_not_replace_read_barriers() {
                 .is_empty()
         );
 
-        if tier == DurabilityTier::Synchronous {
-            // The blocking owner-read boundary obtains its own covering sync.
-            let (entered, release) = log.pause_next_persist();
-            let read_log = log.clone();
-            let (ready, result) = mpsc::sync_channel(1);
-            let read = std::thread::spawn(move || {
-                ready.send(read_log.read_record(&reference)).unwrap();
-            });
-            entered.recv_timeout(Duration::from_secs(5)).unwrap();
-            let pending = result.recv_timeout(Duration::from_millis(100));
-            let still_behind = log.synced_frontier() < durable_end;
-            release.send(()).unwrap();
-            assert!(matches!(pending, Err(mpsc::RecvTimeoutError::Timeout)));
-            assert!(still_behind);
-            assert_eq!(
-                result
-                    .recv_timeout(Duration::from_secs(5))
-                    .unwrap()
-                    .unwrap(),
-                first.mutations()[0]
-            );
-            read.join().unwrap();
-        } else {
-            assert_eq!(log.read_record(&reference).unwrap(), first.mutations()[0]);
-            assert_eq!(log.stats().persistence_barriers, 0);
-        }
+        assert_eq!(log.read_record(&reference).unwrap(), first.mutations()[0]);
+        assert_eq!(log.stats().persistence_barriers, 0);
         assert_eq!(
             log.read_batch(receipt).unwrap().mutations(),
             first.mutations()
@@ -627,22 +592,19 @@ pub(super) mod live_fencing {
     // target fixture. This is not evidence of kernel namespace I/O drain.
     pub(in crate::distributed::tcp::control) fn open_live(
         root: &std::path::Path,
-        tier: DurabilityTier,
     ) -> (NodeConfig, Arc<StorageNode>) {
-        open_live_with(root, tier, config(&root.join("node")))
+        open_live_with(root, config(&root.join("node")))
     }
 
     fn open_live_with(
         root: &std::path::Path,
-        tier: DurabilityTier,
         mut config: NodeConfig,
     ) -> (NodeConfig, Arc<StorageNode>) {
         // A complete 4 KiB live group stays below the native fragment trigger.
         config.partition.fragment_bytes = 16 * 1024;
         config.partition.wal_file_bytes = 32 * 1024;
         let node = StorageNode::open(config.clone(), metrics()).unwrap();
-        node.set_durability(DurabilityConfig::with_tier(tier))
-            .unwrap();
+        node.set_durability(DurabilityConfig::default()).unwrap();
         let state_dir = root.join("target");
         let configfs = root.join("configfs");
         fs::create_dir(&state_dir).unwrap();
@@ -690,13 +652,13 @@ pub(super) mod live_fencing {
     // FIEMAP is Linux only.
     #[cfg(target_os = "linux")]
     #[test]
-    fn default_owner_grants_fallocated_files_and_materializes_the_sync_fragment() {
+    fn default_owner_grants_fallocated_files_without_fill() {
         let temp = tempdir::TempDir::new("default-owner-prewrite").unwrap();
         // An owner launch that omits the key gets the default.
         let mut value = serde_yaml::to_value(config(&temp.path().join("node"))).unwrap();
         value.as_mapping_mut().unwrap().remove("wal_prewrite");
         let default = serde_yaml::from_value(value).unwrap();
-        let (config, node) = open_live_with(temp.path(), DurabilityTier::Synchronous, default);
+        let (config, node) = open_live_with(temp.path(), default);
         assert!(config.wal_prewrite);
         // The fix: the default (knob-on) owner opens a fresh epoch fallocated,
         // with no whole-file zero fill at open.
@@ -705,46 +667,24 @@ pub(super) mod live_fencing {
             (0, 0, 0),
             "a fresh epoch opens fallocated, no whole-file zero fill"
         );
-        // The synchronous tier materializes the granted fragment before the
-        // lease exposes it. Later fragments may be filled by the background
-        // preparer, so the granted fragment is the only extent guaranteed here.
+        // Native leases expose fallocated extents without a data fill.
         let (file, _bytes) = leased_wal_file(&node);
-        crate::wal::fiemap::assert_written_extents(&file, config.partition.fragment_bytes);
-    }
-
-    /// `wal_prewrite: false` moves the zero fill off the owner open, not out
-    /// of the write path: a synchronous owner materializes the granted
-    /// fragment before the lease exposes it, and only that fragment.
-    #[cfg(target_os = "linux")]
-    #[test]
-    fn explicit_false_owner_materializes_the_granted_fragment() {
-        let temp = tempdir::TempDir::new("explicit-false-owner-prewrite").unwrap();
-        let mut explicit = config(&temp.path().join("node"));
-        explicit.wal_prewrite = false;
-        let (config, node) = open_live_with(temp.path(), DurabilityTier::Synchronous, explicit);
-        assert_eq!(
-            node.wal_prewrite_stats(),
-            (0, 0, 0),
-            "the owner open itself writes no file bytes"
-        );
-        let (file, _bytes) = leased_wal_file(&node);
-        let fragment = config.partition.fragment_bytes;
-        crate::wal::fiemap::assert_written_extents(&file, fragment);
+        let extents = crate::wal::fiemap::extents(&file, config.partition.fragment_bytes);
         assert!(
-            node.wal_prewrite_stats().0 >= fragment,
-            "the grant path filled the granted fragment, not the whole file"
+            extents.iter().all(|&(_, _, unwritten)| unwritten),
+            "the default owner's lease leaves the fragment unwritten, extents: {extents:?}"
         );
     }
 
-    /// The native tier acknowledges at the page cache: its grants must not pay
-    /// a fragment fill, unlike the synchronous tier above.
+    /// An explicit false prewrite does not change the lease fill: grants never
+    /// fill a fragment.
     #[cfg(target_os = "linux")]
     #[test]
-    fn native_tier_grants_the_fragment_unwritten() {
+    fn explicit_false_owner_grants_the_fragment_unwritten() {
         let temp = tempdir::TempDir::new("native-owner-no-fill").unwrap();
         let mut native = config(&temp.path().join("node"));
         native.wal_prewrite = false;
-        let (config, node) = open_live_with(temp.path(), DurabilityTier::Native, native);
+        let (config, node) = open_live_with(temp.path(), native);
         let (file, _bytes) = leased_wal_file(&node);
         assert_eq!(
             node.wal_prewrite_stats(),
@@ -756,53 +696,6 @@ pub(super) mod live_fencing {
             extents.iter().all(|&(_, _, unwritten)| unwritten),
             "native-tier fallocation stays unwritten, extents: {extents:?}"
         );
-    }
-
-    /// Preparation diagnostics survive fencing: the synchronous tier
-    /// materializes a lease's fragment, and retiring the stream by fence keeps
-    /// that cost in the owner receipt. A fresh epoch itself allocates without
-    /// zero fill.
-    #[test]
-    fn prewrite_shutdown_diagnostics_include_fenced_streams() {
-        let temp = tempdir::TempDir::new("prewrite-shutdown-diagnostics").unwrap();
-        let (config, node) = open_live(temp.path(), DurabilityTier::Synchronous);
-        assert_eq!(
-            node.wal_prewrite_stats(),
-            (0, 0, 0),
-            "a fresh epoch allocates without zero fill"
-        );
-        // The first lease materializes its fragment: the only prewrite work a
-        // fallocated fresh epoch pays.
-        let Response::LiveLeased(_) = extent_exchange(&node, Request::LeaseLiveExtent { epoch: 1 })
-        else {
-            panic!("expected lease")
-        };
-        let leased = node.wal_prewrite_stats();
-        assert!(
-            leased.0 >= config.partition.fragment_bytes,
-            "the first lease materialized its fragment: {leased:?}"
-        );
-        // Fencing drops the original log and recovers a new sealed handle.
-        // Costs from that original handle must remain in the owner receipt.
-        fence(&node, 2).unwrap();
-        let after_fence = node.wal_prewrite_stats();
-        assert!(
-            after_fence.0 >= leased.0,
-            "the retired stream's fill survives the fence: {after_fence:?} >= {leased:?}"
-        );
-        assert!(
-            after_fence.1 > 0,
-            "the fragment fill timed its data barrier"
-        );
-        assert!(after_fence.2 >= 1, "the fragment fill completed once");
-        fence(&node, 3).unwrap();
-        node.finish_live_target_shutdown().unwrap();
-        let final_stats = node.wal_prewrite_stats();
-        assert!(
-            final_stats.0 >= after_fence.0,
-            "shutdown keeps the fenced totals: {final_stats:?} >= {after_fence:?}"
-        );
-        assert_eq!(node.wal_prewrite_stats(), final_stats);
     }
 
     pub(in crate::distributed::tcp::control) fn wait_prepared(
@@ -826,7 +719,7 @@ pub(super) mod live_fencing {
     #[test]
     fn prepared_permanent_export_is_reused_and_identity_checked() {
         let temp = tempdir::TempDir::new("prepared-permanent").unwrap();
-        let (_, node) = open_live(temp.path(), DurabilityTier::Native);
+        let (_, node) = open_live(temp.path());
         let Response::LiveLeased(first) =
             extent_exchange(&node, Request::LeaseLiveExtent { epoch: 1 })
         else {
@@ -882,7 +775,6 @@ pub(super) mod live_fencing {
             .control_context
             .lease_live_published(
                 1,
-                DurabilityTier::Native,
                 Some(first.extent.token),
                 inventory::InlineExport::Prelease,
             )
@@ -910,12 +802,7 @@ pub(super) mod live_fencing {
         }
         let third = node
             .control_context
-            .lease_live_published(
-                1,
-                DurabilityTier::Native,
-                None,
-                inventory::InlineExport::Lease,
-            )
+            .lease_live_published(1, None, inventory::InlineExport::Lease)
             .unwrap();
         assert_eq!(third.extent.segment.file_index, 1);
         assert_eq!(third.binding, binding);
@@ -936,7 +823,7 @@ pub(super) mod live_fencing {
     fn prepared_never_granted_exports_survive_fence_and_seal() {
         for seal in [false, true] {
             let temp = tempdir::TempDir::new("prepared-retirement").unwrap();
-            let (_, node) = open_live(temp.path(), DurabilityTier::Native);
+            let (_, node) = open_live(temp.path());
             extent_exchange(&node, Request::LeaseLiveExtent { epoch: 1 });
             let log = node.inventory.lock().active(1).unwrap();
             wait_prepared(&log, 1);
@@ -1000,7 +887,7 @@ pub(super) mod live_fencing {
     #[test]
     fn final_target_shutdown_joins_a_preparer_parked_on_the_lifecycle_gate() {
         let temp = tempdir::TempDir::new("prepared-final-shutdown").unwrap();
-        let (_, node) = open_live(temp.path(), DurabilityTier::Native);
+        let (_, node) = open_live(temp.path());
         let log = node.inventory.lock().active(1).unwrap();
         log.lease_live_extent(RequestAuthority { epoch: 1 })
             .unwrap();
@@ -1025,7 +912,7 @@ pub(super) mod live_fencing {
     #[test]
     fn final_target_shutdown_drains_preparers_after_a_join_error() {
         let temp = tempdir::TempDir::new("prepared-shutdown-error").unwrap();
-        let (_, node) = open_live(temp.path(), DurabilityTier::Native);
+        let (_, node) = open_live(temp.path());
         let log = node.inventory.lock().active(1).unwrap();
         log.lease_live_extent(RequestAuthority { epoch: 1 })
             .unwrap();
@@ -1078,7 +965,7 @@ pub(super) mod live_fencing {
     #[test]
     fn foreground_work_proceeds_while_a_target_export_is_paused() {
         let temp = tempdir::TempDir::new("paused-target-export").unwrap();
-        let (_, node) = open_live(temp.path(), DurabilityTier::Native);
+        let (_, node) = open_live(temp.path());
         let (entered, paused) = mpsc::sync_channel(1);
         let (resume, resumed) = mpsc::sync_channel::<()>(1);
         let mut armed = true;
@@ -1133,7 +1020,7 @@ pub(super) mod live_fencing {
     fn preparer_retirement_joins_while_the_lifecycle_gate_is_held() {
         for seal in [false, true] {
             let temp = tempdir::TempDir::new("prepared-try-lock").unwrap();
-            let (_, node) = open_live(temp.path(), DurabilityTier::Native);
+            let (_, node) = open_live(temp.path());
             let log = node.inventory.lock().active(1).unwrap();
             log.lease_live_extent(RequestAuthority { epoch: 1 })
                 .unwrap();
@@ -1159,7 +1046,7 @@ pub(super) mod live_fencing {
     #[test]
     fn preparer_export_failure_poison_fences() {
         let temp = tempdir::TempDir::new("prepared-publication-error").unwrap();
-        let (config, node) = open_live(temp.path(), DurabilityTier::Native);
+        let (config, node) = open_live(temp.path());
         let log = node.inventory.lock().active(1).unwrap();
         log.lease_live_extent(RequestAuthority { epoch: 1 })
             .unwrap();
@@ -1194,7 +1081,7 @@ pub(super) mod live_fencing {
     #[test]
     fn permanent_export_survives_read_pin_release_and_idle_reaping() {
         let temp = tempdir::TempDir::new("permanent-pin").unwrap();
-        let (config, node) = open_live(temp.path(), DurabilityTier::Native);
+        let (config, node) = open_live(temp.path());
         let batch = batch(&config, 1, 0);
         let group = CompleteGroup::new_live(
             &append_shape(&node),
@@ -1276,7 +1163,7 @@ pub(super) mod live_fencing {
     fn open_live_exports_are_permanent_and_idempotent() {
         {
             let temp = tempdir::TempDir::new("open-live-exports").unwrap();
-            let (_, node) = open_live(temp.path(), DurabilityTier::Native);
+            let (_, node) = open_live(temp.path());
             let Response::LiveLeased(leased) =
                 extent_exchange(&node, Request::LeaseLiveExtent { epoch: 1 })
             else {
@@ -1350,7 +1237,7 @@ pub(super) mod live_fencing {
     #[test]
     fn prepared_namespace_is_not_advertised_as_a_granted_file() {
         let temp = tempdir::TempDir::new("prepared-export-info").unwrap();
-        let (_, node) = open_live(temp.path(), DurabilityTier::Native);
+        let (_, node) = open_live(temp.path());
         extent_exchange(&node, Request::LeaseLiveExtent { epoch: 1 });
         let log = node.inventory.lock().active(1).unwrap();
         wait_prepared(&log, 1);
@@ -1380,9 +1267,9 @@ pub(super) mod live_fencing {
     /// frozen, so it may still be in flight when the lease lands.
     #[test]
     fn fence_prepares_the_first_live_file_in_the_background() {
-        for tier in [DurabilityTier::Native, DurabilityTier::Synchronous] {
+        {
             let temp = tempdir::TempDir::new("fence-first-file").unwrap();
-            let (config, node) = open_live(temp.path(), tier);
+            let (config, node) = open_live(temp.path());
             assert!(matches!(fence(&node, 2).unwrap(), Response::Status(_)));
             let log = node.log_for_test(2);
             wait_prepared(&log, 1);
@@ -1418,7 +1305,7 @@ pub(super) mod live_fencing {
     #[test]
     fn fence_time_preparation_skips_a_terminal_or_poison_pending_owner() {
         let temp = tempdir::TempDir::new("fence-prepare-guard").unwrap();
-        let (_, node) = open_live(temp.path(), DurabilityTier::Native);
+        let (_, node) = open_live(temp.path());
         let context = &node.control_context;
         context.terminal.store(true, Ordering::Release);
         node.control.shared.prepare_fenced_epoch(1);
@@ -1456,9 +1343,9 @@ pub(super) mod live_fencing {
     #[test]
     fn live_exports_are_served_while_an_adoption_is_parked() {
         use crate::distributed::storage::LivePausePoint;
-        for tier in [DurabilityTier::Native, DurabilityTier::Synchronous] {
+        {
             let temp = tempdir::TempDir::new("exports-during-adoption").unwrap();
-            let (config, node) = open_live(temp.path(), tier);
+            let (config, node) = open_live(temp.path());
             let Response::LiveLeased(leased) =
                 extent_exchange(&node, Request::LeaseLiveExtent { epoch: 1 })
             else {
@@ -1534,7 +1421,7 @@ pub(super) mod live_fencing {
     fn a_fence_or_seal_waits_for_an_in_flight_live_export() {
         for seal in [false, true] {
             let temp = tempdir::TempDir::new("fence-during-export").unwrap();
-            let (_, node) = open_live(temp.path(), DurabilityTier::Native);
+            let (_, node) = open_live(temp.path());
             let (entered, parked) = mpsc::sync_channel(1);
             let (resume, released) = mpsc::sync_channel(1);
             *node.control_context.before_open_live_exports.lock() = Some(Box::new(move || {
@@ -1615,7 +1502,7 @@ pub(super) mod live_fencing {
     #[test]
     fn a_slow_stream_request_names_its_head_of_line_blocker() {
         let temp = tempdir::TempDir::new("control-slow-blocker").unwrap();
-        let (_, node) = open_live(temp.path(), DurabilityTier::Native);
+        let (_, node) = open_live(temp.path());
         // Every request is slow at this threshold: the test observes the line,
         // not the production threshold.
         node.control.set_slow_request_threshold_ms_for_test(0);
@@ -1695,7 +1582,7 @@ pub(super) mod live_fencing {
     #[test]
     fn a_serving_retirement_waits_for_an_in_flight_live_export() {
         let temp = tempdir::TempDir::new("retirement-during-export").unwrap();
-        let (_, node) = open_live(temp.path(), DurabilityTier::Native);
+        let (_, node) = open_live(temp.path());
         let (entered, parked) = mpsc::sync_channel(1);
         let (resume, released) = mpsc::sync_channel(1);
         *node.control_context.before_open_live_exports.lock() = Some(Box::new(move || {
@@ -1775,7 +1662,7 @@ pub(super) mod live_fencing {
     #[test]
     fn permanent_owner_resolves_active_record_resolution() {
         let temp = tempdir::TempDir::new("permanent-controls").unwrap();
-        let (config, node) = open_live(temp.path(), DurabilityTier::Native);
+        let (config, node) = open_live(temp.path());
         // A serving-generation member of a written frame resolves and pins;
         // a frame-less offset would be a NotFound, not a resolution.
         let leased = lease(&node, 1);
@@ -1970,7 +1857,6 @@ pub(super) mod live_fencing {
                 from,
                 limit: 1,
                 require_end: end,
-                through: None,
             },
         ) else {
             panic!("expected WAL history page")
@@ -2124,7 +2010,7 @@ pub(super) mod live_fencing {
     fn history_pages_reuse_retained_readonly_exports() {
         {
             let temp = tempdir::TempDir::new("retained-history-pages").unwrap();
-            let (config, node) = open_live(temp.path(), DurabilityTier::Native);
+            let (config, node) = open_live(temp.path());
             let end = leased_history(&node, &config, 2);
             // The fence that sealed the stream write-protects its exports and
             // keeps them for the life of their files.
@@ -2164,7 +2050,7 @@ pub(super) mod live_fencing {
     fn a_history_page_crosses_a_packed_extent_tail_into_the_successor() {
         use crate::distributed::group::LiveFrame;
         let temp = tempdir::TempDir::new("packed-history-page").unwrap();
-        let (config, node) = open_live(temp.path(), DurabilityTier::Native);
+        let (config, node) = open_live(temp.path());
         let shape = append_shape(&node);
         let mut sequence = 0u64;
         let mut end = 0;
@@ -2231,7 +2117,6 @@ pub(super) mod live_fencing {
                 from: 0,
                 limit: 16,
                 require_end: end,
-                through: None,
             },
         ) else {
             panic!("expected WAL history page")
@@ -2255,7 +2140,7 @@ pub(super) mod live_fencing {
     fn retained_history_stays_readonly_and_lifecycle_revocation_allows_retirement() {
         for lifecycle in ["seal", "retire", "final"] {
             let temp = tempdir::TempDir::new("retained-history-lifecycle").unwrap();
-            let (config, node) = open_live(temp.path(), DurabilityTier::Synchronous);
+            let (config, node) = open_live(temp.path());
             let end = leased_history(&node, &config, 1);
             let page = history_page(&node, &config, 0, end, 0);
             let segment = &page.entries[0].segment;
@@ -2364,20 +2249,20 @@ pub(super) mod live_fencing {
 
     #[test]
     fn higher_live_fence_joins_only_the_old_syncer_and_keeps_noop_fences_safe() {
-        for tier in [DurabilityTier::Native, DurabilityTier::Synchronous] {
+        {
             let temp = tempdir::TempDir::new("live-fence-syncer").unwrap();
-            let (config, node) = open_live(temp.path(), tier);
+            let (config, node) = open_live(temp.path());
             let leased = lease(&node, 1);
             let first = adopt_leased_frame(&node, &config, &leased, 0, leased.extent.start);
             let log = node.inventory.lock().active(1).unwrap();
             let old = Arc::downgrade(&log);
             let frontier = log.frontier().unwrap().clone();
-            // The removed Reserved completion replied only after an owner
-            // covering sync in the Synchronous tier. On the leased route the
-            // Synchronous proof is the coordinator's FUA/covering flush, and an
-            // owner adoption without close requests no sync in either tier, so
-            // the owner frontier stays behind until the fence below flushes it.
-            assert!(frontier.synced() < frontier.appended(), "{tier:?}");
+            // An owner adoption without close requests no sync, so the owner
+            // frontier stays behind until the fence below flushes it.
+            assert!(
+                frontier.synced() < frontier.appended(),
+                "owner adoption left the frontier behind"
+            );
             drop(log);
             for epoch in [1, 0] {
                 let response = fence(&node, epoch);
@@ -2397,15 +2282,6 @@ pub(super) mod live_fencing {
             );
             assert_eq!(frontier.synced(), frontier.appended());
             assert!(node.control.shared.syncers.lock().is_empty());
-            let other_tier = if tier == DurabilityTier::Native {
-                DurabilityTier::Synchronous
-            } else {
-                DurabilityTier::Native
-            };
-            assert!(
-                node.set_durability(DurabilityConfig::with_tier(other_tier))
-                    .is_err()
-            );
             assert_recovered(&node, &config, &[first, second]);
             let leased = lease(&node, 2);
             adopt_leased_frame(&node, &config, &leased, 0, leased.extent.start);
@@ -2417,7 +2293,7 @@ pub(super) mod live_fencing {
     #[test]
     fn recoverable_live_fence_releases_used_wal_after_an_incomplete_leased_frame() {
         let temp = tempdir::TempDir::new("live-recoverable-syncer").unwrap();
-        let (config, node) = open_live(temp.path(), DurabilityTier::Native);
+        let (config, node) = open_live(temp.path());
         let leased = lease(&node, 1);
         let receipt = adopt_leased_frame(&node, &config, &leased, 0, leased.extent.start);
         let log = node.inventory.lock().active(1).unwrap();
@@ -2487,7 +2363,7 @@ pub(super) mod live_fencing {
     #[test]
     fn live_fence_keeps_the_external_handle_guard_after_joining_the_syncer() {
         let temp = tempdir::TempDir::new("live-fence-external-handle").unwrap();
-        let (config, node) = open_live(temp.path(), DurabilityTier::Native);
+        let (config, node) = open_live(temp.path());
         let leased = lease(&node, 1);
         adopt_leased_frame(&node, &config, &leased, 0, leased.extent.start);
         let retained = node.inventory.lock().active(1).unwrap();
@@ -2503,9 +2379,9 @@ pub(super) mod live_fencing {
     }
     #[test]
     fn leased_control_publishes_writable_binding_and_never_waits_for_adoption_sync() {
-        for tier in [DurabilityTier::Native, DurabilityTier::Synchronous] {
+        {
             let temp = tempdir::TempDir::new("live-extent-control").unwrap();
-            let (config, node) = open_live(temp.path(), tier);
+            let (config, node) = open_live(temp.path());
             let (completed, completions) = mpsc::sync_channel(1);
             let request = Request::LeaseLiveExtent { epoch: 1 };
             assert!(is_stream_request(&request));
@@ -2521,7 +2397,6 @@ pub(super) mod live_fencing {
                 panic!("expected leased extent")
             };
             assert!(!leased.binding.readonly);
-            assert_eq!(leased.tier, tier);
             assert_eq!(
                 leased.extent.end - leased.extent.start,
                 config.partition.fragment_bytes
@@ -2591,8 +2466,7 @@ pub(super) mod live_fencing {
             assert_eq!(closed.adoption.adopted_end, frame.len() as u64);
             let next = closed.next.unwrap();
             assert_eq!(next.extent.start, leased.extent.end);
-            assert_eq!(next.tier, tier);
-            // Extent close requests the fragment-boundary sync in both tiers.
+            // Extent close requests the fragment-boundary sync.
             entered.recv_timeout(Duration::from_secs(5)).unwrap();
             assert_eq!(log.frontier().unwrap().stats().flush_requests, 1);
             assert_eq!(log.synced_frontier(), 0);
@@ -2604,7 +2478,7 @@ pub(super) mod live_fencing {
     #[test]
     fn leased_native_adoptions_defer_explicit_sync_until_extent_close() {
         let temp = tempdir::TempDir::new("live-native-adoption-policy").unwrap();
-        let (config, node) = open_live(temp.path(), DurabilityTier::Native);
+        let (config, node) = open_live(temp.path());
         let Response::LiveLeased(leased) =
             extent_exchange(&node, Request::LeaseLiveExtent { epoch: 1 })
         else {
@@ -2666,7 +2540,7 @@ pub(super) mod live_fencing {
         assert_eq!(log.stats().persistence_barriers, 0);
         resume.send(()).unwrap();
         frontier
-            .wait_synced(3 * 4096, Some(Instant::now() + Duration::from_secs(5)))
+            .wait_flush(3 * 4096, Some(Instant::now() + Duration::from_secs(5)))
             .unwrap();
         assert_eq!(frontier.stats().flush_requests, 1);
         assert_eq!(log.stats().persistence_barriers, 1);
@@ -2710,9 +2584,9 @@ pub(super) mod live_fencing {
     fn queued_live_fence_waits_for_unlocked_adoption_then_rejects_old_authority() {
         use crate::distributed::storage::LivePausePoint;
 
-        for tier in [DurabilityTier::Native, DurabilityTier::Synchronous] {
+        {
             let temp = tempdir::TempDir::new("live-fence-adoption-round").unwrap();
-            let (config, node) = open_live(temp.path(), tier);
+            let (config, node) = open_live(temp.path());
             let Response::LiveLeased(leased) =
                 extent_exchange(&node, Request::LeaseLiveExtent { epoch: 1 })
             else {
@@ -2828,7 +2702,7 @@ pub(super) mod live_fencing {
     #[test]
     fn leased_fence_recovers_only_after_revocation_and_never_regrants_old_generation() {
         let temp = tempdir::TempDir::new("live-extent-fence").unwrap();
-        let (config, node) = open_live(temp.path(), DurabilityTier::Synchronous);
+        let (config, node) = open_live(temp.path());
         let Response::LiveLeased(old) =
             extent_exchange(&node, Request::LeaseLiveExtent { epoch: 1 })
         else {
@@ -2868,7 +2742,7 @@ pub(super) mod live_fencing {
     #[test]
     fn leased_pregrant_persistence_does_not_hold_inventory_ownership() {
         let temp = tempdir::TempDir::new("live-lease-unlocked-inventory").unwrap();
-        let (_config, node) = open_live(temp.path(), DurabilityTier::Synchronous);
+        let (_config, node) = open_live(temp.path());
         let log = node.log_for_test(1);
         let (entered, resume) = log.pause_next_persist();
         let (completed, completions) = mpsc::sync_channel(1);
@@ -2917,51 +2791,9 @@ pub(super) mod live_fencing {
         shutdown(&node, 1);
     }
     #[test]
-    fn leased_reply_freezes_policy_after_a_prelease_tier_change() {
-        let temp = tempdir::TempDir::new("live-lease-policy").unwrap();
-        let (_config, node) = open_live(temp.path(), DurabilityTier::Native);
-        assert_eq!(node.durability().tier, DurabilityTier::Native);
-        node.set_durability(DurabilityConfig::with_tier(DurabilityTier::Synchronous))
-            .unwrap();
-        let Response::LiveLeased(leased) =
-            extent_exchange(&node, Request::LeaseLiveExtent { epoch: 1 })
-        else {
-            panic!("expected lease policy")
-        };
-        assert_eq!(leased.tier, DurabilityTier::Synchronous);
-        assert!(
-            node.set_durability(DurabilityConfig::with_tier(DurabilityTier::Native))
-                .is_err()
-        );
-        node.set_durability(DurabilityConfig::with_tier(DurabilityTier::Synchronous))
-            .unwrap();
-        let mut marker = [0; 4096];
-        marker[..8].copy_from_slice(crate::crc::CrcFrame::skip_marker().as_ref());
-        fs::OpenOptions::new()
-            .write(true)
-            .open(&leased.extent.segment.path)
-            .unwrap()
-            .write_all_at(&marker, leased.extent.start % leased.extent.segment.bytes)
-            .unwrap();
-        let Response::LiveAdopted(adopted) = extent_exchange(
-            &node,
-            Request::AdoptLiveExtent {
-                epoch: 1,
-                token: leased.extent.token,
-                through: leased.extent.start,
-                close: true,
-                lease_next: true,
-            },
-        ) else {
-            panic!("expected next lease policy")
-        };
-        assert_eq!(adopted.next.unwrap().tier, DurabilityTier::Synchronous);
-        shutdown(&node, 1);
-    }
-    #[test]
     fn leased_concurrent_requests_grant_one_extent_and_keep_its_writer_valid() {
         let temp = tempdir::TempDir::new("live-exclusive-lease").unwrap();
-        let (config, node) = open_live(temp.path(), DurabilityTier::Native);
+        let (config, node) = open_live(temp.path());
         let log = node.log_for_test(1);
         let (entered, resume) = log.pause_next_persist();
         let (completed, completions) = mpsc::sync_channel(1);
@@ -3069,7 +2901,7 @@ pub(super) mod live_fencing {
     #[test]
     fn leased_lost_reply_recovery_fences_an_unreported_written_prefix() {
         let temp = tempdir::TempDir::new("live-lost-lease-reply").unwrap();
-        let (config, node) = open_live(temp.path(), DurabilityTier::Synchronous);
+        let (config, node) = open_live(temp.path());
         let Response::LiveLeased(granted) =
             extent_exchange(&node, Request::LeaseLiveExtent { epoch: 1 })
         else {
@@ -3139,7 +2971,7 @@ fn protocol_rejects_the_previous_version() {
     let mut preface = std::io::Cursor::new(Vec::new());
     write_transport_mode(&mut preface, &Transport::TcpTrusted).unwrap();
     let mut preface = preface.into_inner();
-    assert_eq!(PROTOCOL, 44);
+    assert_eq!(PROTOCOL, 45);
     preface[4..6].copy_from_slice(&u16::try_from(PROTOCOL - 1).unwrap().to_be_bytes());
     assert!(read_transport_mode(&mut &preface[..], &Transport::TcpTrusted).is_err());
 }
@@ -3225,7 +3057,7 @@ mod lifetime_export_tests;
 #[test]
 fn release_live_epoch_pin_takes_no_owner_wide_flush_barrier() {
     let temp = tempdir::TempDir::new("release-pin-no-flush").unwrap();
-    let (_config, node) = live_fencing::open_live(temp.path(), DurabilityTier::Native);
+    let (_config, node) = live_fencing::open_live(temp.path());
     let token = [42; 16];
     let pin = crate::distributed::nvmeof::live_storage::LiveEpochPin {
         epoch: 1,
@@ -3258,7 +3090,7 @@ fn release_live_epoch_pin_takes_no_owner_wide_flush_barrier() {
 #[test]
 fn open_live_archive_is_single_barrier_and_disables_old_subsystems() {
     let temp = tempdir::TempDir::new("archive-open-barrier").unwrap();
-    let (_, node) = live_fencing::open_live(temp.path(), DurabilityTier::Native);
+    let (_, node) = live_fencing::open_live(temp.path());
     let Response::LiveLeased(leased) =
         live_fencing::extent_exchange(&node, Request::LeaseLiveExtent { epoch: 1 })
     else {
@@ -3340,7 +3172,7 @@ fn open_live_archive_is_single_barrier_and_disables_old_subsystems() {
 #[test]
 fn consecutive_archive_opens_replace_previous_archive() {
     let temp = tempdir::TempDir::new("archive-consecutive-opens").unwrap();
-    let (_, node) = live_fencing::open_live(temp.path(), DurabilityTier::Native);
+    let (_, node) = live_fencing::open_live(temp.path());
     let Response::LiveLeased(_) =
         live_fencing::extent_exchange(&node, Request::LeaseLiveExtent { epoch: 1 })
     else {
@@ -3399,7 +3231,7 @@ fn consecutive_archive_opens_replace_previous_archive() {
 #[test]
 fn ack_archive_retirement_waits_for_deferred_archive_teardown() {
     let temp = tempdir::TempDir::new("archive-retire-wait").unwrap();
-    let (_, node) = live_fencing::open_live(temp.path(), DurabilityTier::Native);
+    let (_, node) = live_fencing::open_live(temp.path());
     let (entered_tx, entered_rx) = std::sync::mpsc::sync_channel(1);
     let (release_tx, release_rx) = std::sync::mpsc::sync_channel(1);
     let handle = std::thread::spawn(move || {
@@ -3465,7 +3297,7 @@ fn staged_archive_nqns(node: &StorageNode) -> Vec<String> {
 fn seal_stages_next_archive_shard_unpublished_and_open_reuses_it() {
     use std::os::unix::fs::MetadataExt;
     let temp = tempdir::TempDir::new("archive-stage-reuse").unwrap();
-    let (_, node) = live_fencing::open_live(temp.path(), DurabilityTier::Native);
+    let (_, node) = live_fencing::open_live(temp.path());
     let Response::LiveLeased(_) =
         live_fencing::extent_exchange(&node, Request::LeaseLiveExtent { epoch: 1 })
     else {
@@ -3529,7 +3361,7 @@ fn seal_stages_next_archive_shard_unpublished_and_open_reuses_it() {
 #[test]
 fn staged_archive_epoch_mismatch_falls_back_to_full_build() {
     let temp = tempdir::TempDir::new("archive-stage-epoch").unwrap();
-    let (_, node) = live_fencing::open_live(temp.path(), DurabilityTier::Native);
+    let (_, node) = live_fencing::open_live(temp.path());
     let Response::LiveLeased(_) =
         live_fencing::extent_exchange(&node, Request::LeaseLiveExtent { epoch: 1 })
     else {
@@ -3591,7 +3423,7 @@ fn staged_archive_epoch_mismatch_falls_back_to_full_build() {
 #[test]
 fn staged_archive_set_mismatch_falls_back_to_full_build() {
     let temp = tempdir::TempDir::new("archive-stage-set").unwrap();
-    let (_, node) = live_fencing::open_live(temp.path(), DurabilityTier::Native);
+    let (_, node) = live_fencing::open_live(temp.path());
     let Response::LiveLeased(_) =
         live_fencing::extent_exchange(&node, Request::LeaseLiveExtent { epoch: 1 })
     else {
@@ -3644,7 +3476,7 @@ fn staged_archive_set_mismatch_falls_back_to_full_build() {
 #[test]
 fn staging_failure_does_not_quarantine_the_owner() {
     let temp = tempdir::TempDir::new("archive-stage-failure").unwrap();
-    let (_, node) = live_fencing::open_live(temp.path(), DurabilityTier::Native);
+    let (_, node) = live_fencing::open_live(temp.path());
     let Response::LiveLeased(_) =
         live_fencing::extent_exchange(&node, Request::LeaseLiveExtent { epoch: 1 })
     else {
@@ -3693,7 +3525,7 @@ fn staging_failure_does_not_quarantine_the_owner() {
 #[test]
 fn failed_deferred_teardown_refuses_retirement_and_retries() {
     let temp = tempdir::TempDir::new("archive-retire-fail").unwrap();
-    let (_, node) = live_fencing::open_live(temp.path(), DurabilityTier::Native);
+    let (_, node) = live_fencing::open_live(temp.path());
     let Response::LiveLeased(_) =
         live_fencing::extent_exchange(&node, Request::LeaseLiveExtent { epoch: 1 })
     else {
@@ -3783,7 +3615,7 @@ fn failed_deferred_teardown_refuses_retirement_and_retries() {
 #[test]
 fn back_to_back_archive_open_does_not_wait_for_earlier_teardown() {
     let temp = tempdir::TempDir::new("archive-open-back-to-back").unwrap();
-    let (_, node) = live_fencing::open_live(temp.path(), DurabilityTier::Native);
+    let (_, node) = live_fencing::open_live(temp.path());
     let Response::LiveLeased(_) =
         live_fencing::extent_exchange(&node, Request::LeaseLiveExtent { epoch: 1 })
     else {
@@ -3856,7 +3688,7 @@ fn back_to_back_archive_open_does_not_wait_for_earlier_teardown() {
 #[test]
 fn open_archive_waits_for_stager_and_keeps_current_shard_published() {
     let temp = tempdir::TempDir::new("archive-open-stager-race").unwrap();
-    let (_, node) = live_fencing::open_live(temp.path(), DurabilityTier::Native);
+    let (_, node) = live_fencing::open_live(temp.path());
     let Response::LiveLeased(_) =
         live_fencing::extent_exchange(&node, Request::LeaseLiveExtent { epoch: 1 })
     else {
@@ -3931,7 +3763,7 @@ fn open_archive_waits_for_stager_and_keeps_current_shard_published() {
 fn same_epoch_archive_open_retries_after_partial_sweep_failure() {
     let geometry = crate::distributed::nvmeof::LiveQueueGeometry::default();
     let setup = |temp: &tempdir::TempDir| {
-        let (_, node) = live_fencing::open_live(temp.path(), DurabilityTier::Native);
+        let (_, node) = live_fencing::open_live(temp.path());
         let Response::LiveLeased(_) =
             live_fencing::extent_exchange(&node, Request::LeaseLiveExtent { epoch: 1 })
         else {
@@ -4043,7 +3875,7 @@ fn archive_exchange_error(node: &StorageNode, request: Request) -> TcpError {
 fn fence_on_a_non_live_owner_reports_zero_controllers() {
     let temp = tempdir::TempDir::new("fence-non-live-report").unwrap();
     let config = config(&temp.path().join("node"));
-    let node = open_synchronous(&config);
+    let node = open_node(&config);
     let Response::Status(StatusReply::Database(status)) =
         live_fencing::extent_exchange(&node, Request::Fence { epoch: 1 })
     else {
@@ -4069,7 +3901,7 @@ fn fence_on_a_non_live_owner_reports_zero_controllers() {
 #[test]
 fn fence_prepare_report_carries_archive_and_budget_fields() {
     let temp = tempdir::TempDir::new("archive-fence-report").unwrap();
-    let (_, node) = live_fencing::open_live(temp.path(), DurabilityTier::Native);
+    let (_, node) = live_fencing::open_live(temp.path());
     let Response::LiveLeased(_) =
         live_fencing::extent_exchange(&node, Request::LeaseLiveExtent { epoch: 1 })
     else {
@@ -4196,7 +4028,7 @@ fn budget_refusal_keeps_its_typed_class_across_the_wire() {
 #[test]
 fn archive_open_refuses_budget_exhaustion_before_configfs() {
     let temp = tempdir::TempDir::new("archive-budget").unwrap();
-    let (_, node) = live_fencing::open_live(temp.path(), DurabilityTier::Native);
+    let (_, node) = live_fencing::open_live(temp.path());
     let Response::LiveLeased(_) =
         live_fencing::extent_exchange(&node, Request::LeaseLiveExtent { epoch: 1 })
     else {
@@ -4253,7 +4085,7 @@ fn archive_open_refuses_budget_exhaustion_before_configfs() {
 #[test]
 fn zombie_controller_cannot_write_after_fence_and_archive() {
     let temp = tempdir::TempDir::new("archive-zombie-write").unwrap();
-    let (_, node) = live_fencing::open_live(temp.path(), DurabilityTier::Native);
+    let (_, node) = live_fencing::open_live(temp.path());
     let Response::LiveLeased(leased) =
         live_fencing::extent_exchange(&node, Request::LeaseLiveExtent { epoch: 1 })
     else {
@@ -4333,7 +4165,7 @@ fn zombie_controller_cannot_write_after_fence_and_archive() {
 #[test]
 fn archive_open_refuses_a_marked_truncated_sealed_file() {
     let temp = tempdir::TempDir::new("archive-marked-truncated").unwrap();
-    let (_, node) = live_fencing::open_live(temp.path(), DurabilityTier::Native);
+    let (_, node) = live_fencing::open_live(temp.path());
     let Response::LiveLeased(leased) =
         live_fencing::extent_exchange(&node, Request::LeaseLiveExtent { epoch: 1 })
     else {
@@ -4372,7 +4204,7 @@ fn archive_open_refuses_a_marked_truncated_sealed_file() {
 fn archive_open_crash_cuts_recover_and_retry_returns_same_snapshot() {
     let steps = {
         let temp = tempdir::TempDir::new("archive-crash-count").unwrap();
-        let (config, node) = live_fencing::open_live(temp.path(), DurabilityTier::Native);
+        let (config, node) = live_fencing::open_live(temp.path());
         let Response::LiveLeased(_) =
             live_fencing::extent_exchange(&node, Request::LeaseLiveExtent { epoch: 1 })
         else {
@@ -4438,7 +4270,7 @@ fn archive_open_crash_cuts_recover_and_retry_returns_same_snapshot() {
     assert!(steps > 0, "archive open mutated no configfs object");
     for step in 0..steps {
         let temp = tempdir::TempDir::new("archive-crash").unwrap();
-        let (config, node) = live_fencing::open_live(temp.path(), DurabilityTier::Native);
+        let (config, node) = live_fencing::open_live(temp.path());
         let Response::LiveLeased(_) =
             live_fencing::extent_exchange(&node, Request::LeaseLiveExtent { epoch: 1 })
         else {
@@ -4542,7 +4374,7 @@ fn archive_open_crash_cuts_recover_and_retry_returns_same_snapshot() {
 #[test]
 fn archive_open_builds_multiple_shards_for_more_than_1024_files() {
     let temp = tempdir::TempDir::new("archive-multi-shard").unwrap();
-    let (config, node) = live_fencing::open_live(temp.path(), DurabilityTier::Native);
+    let (config, node) = live_fencing::open_live(temp.path());
     let Response::LiveLeased(_) =
         live_fencing::extent_exchange(&node, Request::LeaseLiveExtent { epoch: 1 })
     else {
@@ -4612,7 +4444,7 @@ fn archive_open_builds_multiple_shards_for_more_than_1024_files() {
 #[test]
 fn archive_retirement_installs_root_revokes_namespace_and_deletes_empty_shard() {
     let temp = tempdir::TempDir::new("archive-retirement").unwrap();
-    let (config, node) = live_fencing::open_live(temp.path(), DurabilityTier::Native);
+    let (config, node) = live_fencing::open_live(temp.path());
     let Response::LiveLeased(_) =
         live_fencing::extent_exchange(&node, Request::LeaseLiveExtent { epoch: 1 })
     else {
@@ -4783,7 +4615,7 @@ fn archive_retirement_installs_root_revokes_namespace_and_deletes_empty_shard() 
 #[test]
 fn archive_retirement_carryover_survives_coordinator_restart() {
     let temp = tempdir::TempDir::new("archive-retirement-carryover").unwrap();
-    let (config, node) = live_fencing::open_live(temp.path(), DurabilityTier::Native);
+    let (config, node) = live_fencing::open_live(temp.path());
     let Response::LiveLeased(_) =
         live_fencing::extent_exchange(&node, Request::LeaseLiveExtent { epoch: 1 })
     else {
@@ -4926,7 +4758,7 @@ fn archive_retirement_carryover_survives_coordinator_restart() {
 #[test]
 fn archive_retirement_owner_restart_completes_cleanup() {
     let temp = tempdir::TempDir::new("archive-retirement-owner-restart").unwrap();
-    let (config, node) = live_fencing::open_live(temp.path(), DurabilityTier::Native);
+    let (config, node) = live_fencing::open_live(temp.path());
     let Response::LiveLeased(_) =
         live_fencing::extent_exchange(&node, Request::LeaseLiveExtent { epoch: 1 })
     else {
@@ -5062,7 +4894,7 @@ fn archive_retirement_fixture(
     crate::distributed::tcp::live_wire::LiveArchiveReady,
 ) {
     let temp = tempdir::TempDir::new(name).unwrap();
-    let (config, node) = live_fencing::open_live(temp.path(), DurabilityTier::Native);
+    let (config, node) = live_fencing::open_live(temp.path());
     let Response::LiveLeased(_) =
         live_fencing::extent_exchange(&node, Request::LeaseLiveExtent { epoch: 1 })
     else {
@@ -5438,7 +5270,7 @@ fn archive_retirement_ack_is_idempotent_after_cleanup() {
 #[test]
 fn archive_retirement_tears_down_multiple_shards() {
     let temp = tempdir::TempDir::new("archive-retire-multi-shard").unwrap();
-    let (config, node) = live_fencing::open_live(temp.path(), DurabilityTier::Native);
+    let (config, node) = live_fencing::open_live(temp.path());
     let Response::LiveLeased(_) =
         live_fencing::extent_exchange(&node, Request::LeaseLiveExtent { epoch: 1 })
     else {
@@ -5573,7 +5405,7 @@ fn archive_retirement_tears_down_multiple_shards() {
 #[test]
 fn archive_retirement_ack_deduplicates_identities() {
     let temp = tempdir::TempDir::new("archive-retire-ack-dedup").unwrap();
-    let (config, node) = live_fencing::open_live(temp.path(), DurabilityTier::Native);
+    let (config, node) = live_fencing::open_live(temp.path());
     let Response::LiveLeased(_) =
         live_fencing::extent_exchange(&node, Request::LeaseLiveExtent { epoch: 1 })
     else {
@@ -5741,7 +5573,7 @@ fn archive_retirement_ack_refuses_never_archived_identity() {
 #[test]
 fn archive_retirement_post_restart_stale_requests_return_not_found() {
     let temp = tempdir::TempDir::new("archive-retire-post-restart-not-found").unwrap();
-    let (config, node) = live_fencing::open_live(temp.path(), DurabilityTier::Native);
+    let (config, node) = live_fencing::open_live(temp.path());
     let Response::LiveLeased(_) =
         live_fencing::extent_exchange(&node, Request::LeaseLiveExtent { epoch: 1 })
     else {
@@ -6150,19 +5982,16 @@ fn concurrent_prelease_sessions_share_one_reservation() {
     use crate::distributed::durability::DurabilityConfig;
     use crate::distributed::storage::LivePausePoint;
     let temp = tempdir::TempDir::new("concurrent-prelease").unwrap();
-    let (_, node) = live_fencing::open_live(temp.path(), DurabilityTier::Synchronous);
+    let (_, node) = live_fencing::open_live(temp.path());
     let log = node.inventory.lock().active(1).expect("the active log");
-    log.attach_frontier(&DurabilityConfig::with_tier(DurabilityTier::Synchronous))
-        .expect("the synchronous frontier activates fragment fills");
+    log.attach_frontier(&DurabilityConfig::default())
+        .expect("the native frontier activates");
+    // Start the first extent in file 0 so its successor starts in file 1.
+    log.set_live_position_for_test(16 * 1024, 0);
     drop(log);
     let first = node
         .control_context
-        .lease_live_published(
-            1,
-            DurabilityTier::Synchronous,
-            None,
-            inventory::InlineExport::Lease,
-        )
+        .lease_live_published(1, None, inventory::InlineExport::Lease)
         .expect("the open extent is granted");
     let log = node.inventory.lock().active(1).expect("the active log");
     let (entered, resume) = log.pause_live(LivePausePoint::LeaseWaitingForPersistence);
@@ -6171,23 +6000,13 @@ fn concurrent_prelease_sessions_share_one_reservation() {
         let context = &node.control_context;
         let token = first.extent.token;
         let worker = scope.spawn(move || {
-            context.lease_live_published(
-                1,
-                DurabilityTier::Synchronous,
-                Some(token),
-                inventory::InlineExport::Prelease,
-            )
+            context.lease_live_published(1, Some(token), inventory::InlineExport::Prelease)
         });
         entered
             .recv_timeout(PROGRESS_CAP)
             .expect("the first prelease waits in the cold persistence path");
         let second = context
-            .lease_live_published(
-                1,
-                DurabilityTier::Synchronous,
-                Some(token),
-                inventory::InlineExport::Prelease,
-            )
+            .lease_live_published(1, Some(token), inventory::InlineExport::Prelease)
             .expect("the concurrent prelease answers the existing reservation");
         resume.send(()).expect("release the first prelease");
         let first_reply = worker

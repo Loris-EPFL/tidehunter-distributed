@@ -981,6 +981,10 @@ def stage(repo, snapshot_dir, build_dir, fdb_prefix, output, valkey_source=None,
         target = output / "runtime/bin" / name
         shutil.copyfile(original, target)
         target.chmod(0o755)
+        # The settings check reads each arm's codegen from this receipt.
+        build_receipt_path = original.with_name(original.name + ".build.json")
+        regular(build_receipt_path)
+        shutil.copyfile(build_receipt_path, target.with_name(name + ".build.json"))
     if sui_tool_paths:
         sui_tool_engine = admit_sui_tool_engines(sui_tool_paths, source["revision"], repo)
     if not focused:

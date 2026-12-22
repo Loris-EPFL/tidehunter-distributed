@@ -130,7 +130,6 @@ fn scan_reads_a_contiguous_packed_stream_and_stops_at_zero() {
         page_padded,
         1024 * 1024,
         usize::MAX,
-        None,
     )
     .expect("scan");
     assert_eq!(
@@ -156,16 +155,7 @@ fn scan_stops_at_the_first_shape_invalid_frame_and_at_the_frontier() {
     // A zero length is not a frame: the unwritten tail terminates the scan.
     let frame_len = bytes.len();
     bytes.resize(frame_len + 64, 0);
-    let parsed = scan(
-        byte_reader(&bytes),
-        0,
-        4096,
-        4096,
-        1024 * 1024,
-        usize::MAX,
-        None,
-    )
-    .expect("scan");
+    let parsed = scan(byte_reader(&bytes), 0, 4096, 4096, 1024 * 1024, usize::MAX).expect("scan");
     assert_eq!(parsed.frames.len(), 1, "bytes={bytes:?}");
     assert_eq!(parsed.stop, ScanStop::Zero);
 
@@ -179,7 +169,6 @@ fn scan_stops_at_the_first_shape_invalid_frame_and_at_the_frontier() {
         4096,
         1024 * 1024,
         usize::MAX,
-        None,
     )
     .expect("scan");
     assert!(parsed.frames.is_empty());
@@ -189,65 +178,10 @@ fn scan_stops_at_the_first_shape_invalid_frame_and_at_the_frontier() {
     let mut two = encoded(&frame(64, 2));
     let start = two.len() as u64;
     two.extend_from_slice(&encoded(&frame(64, 3)));
-    let parsed = scan(
-        byte_reader(&two),
-        0,
-        start,
-        4096,
-        1024 * 1024,
-        usize::MAX,
-        None,
-    )
-    .expect("scan");
+    let parsed = scan(byte_reader(&two), 0, start, 4096, 1024 * 1024, usize::MAX).expect("scan");
     assert_eq!(parsed.frames.len(), 1);
     assert_eq!(parsed.accepted_end, start);
     assert_eq!(parsed.stop, ScanStop::Frontier);
-}
-
-#[test]
-fn scan_never_parses_past_the_committed_witness() {
-    let first = frame(64, 1);
-    let second = frame(64, 2);
-    let first_end = first.len() as u64;
-    let mut bytes = encoded(&first);
-    bytes.extend_from_slice(&encoded(&second));
-    bytes.resize(PACKED_PAGE_BYTES as usize, 0);
-
-    let parsed = scan(
-        byte_reader(&bytes),
-        0,
-        PACKED_PAGE_BYTES,
-        PACKED_PAGE_BYTES,
-        1024 * 1024,
-        usize::MAX,
-        Some(first_end),
-    )
-    .expect("scan");
-    assert_eq!(
-        parsed.frames,
-        vec![PlacedFrame {
-            start: 0,
-            len: first.len() as u32
-        }],
-        "a witness on the first frame's end admits exactly that frame"
-    );
-    assert_eq!(parsed.accepted_end, first_end);
-    assert_eq!(parsed.stop, ScanStop::Witness);
-
-    // A witness inside the second frame excludes the whole frame: a frame is
-    // committed as a unit.
-    let parsed = scan(
-        byte_reader(&bytes),
-        0,
-        PACKED_PAGE_BYTES,
-        PACKED_PAGE_BYTES,
-        1024 * 1024,
-        usize::MAX,
-        Some(first_end + 8),
-    )
-    .expect("scan");
-    assert_eq!(parsed.frames.len(), 1);
-    assert_eq!(parsed.stop, ScanStop::Witness);
 }
 
 /// A page written at `fill` and later rewritten at a larger fill. Every logical
@@ -287,7 +221,6 @@ fn torn_rewrite_at_every_logical_block_preserves_acknowledged_frames() {
             PACKED_PAGE_BYTES,
             1024 * 1024,
             usize::MAX,
-            None,
         )
         .expect("scan of a torn page");
         // Every acknowledged frame is present at its identical offset, with
@@ -337,36 +270,10 @@ fn crash_before_the_first_page_write_leaves_no_frame() {
         PACKED_PAGE_BYTES,
         1024 * 1024,
         usize::MAX,
-        None,
     )
     .expect("scan");
     assert!(scan.frames.is_empty(), "no write means no frame");
     assert_eq!(scan.stop, ScanStop::Zero);
-}
-
-#[test]
-fn page_write_without_a_durable_witness_excludes_its_frames() {
-    // The page holds a complete frame, but the committed prefix stops before
-    // it: recovery bounded by the witness must not adopt it.
-    let frame = frame(64, 1);
-    let mut page = encoded(&frame);
-    page.resize(PACKED_PAGE_BYTES as usize, 0);
-    let scan = scan(
-        byte_reader(&page),
-        0,
-        PACKED_PAGE_BYTES,
-        PACKED_PAGE_BYTES,
-        1024 * 1024,
-        usize::MAX,
-        Some(0),
-    )
-    .expect("scan");
-    assert!(
-        scan.frames.is_empty(),
-        "an uncommitted frame is invisible even with valid bytes"
-    );
-    assert_eq!(scan.accepted_end, 0);
-    assert_eq!(scan.stop, ScanStop::Witness);
 }
 
 #[test]
@@ -477,7 +384,6 @@ fn a_landed_page_above_an_unwritten_page_is_not_the_recovery_prefix() {
         PACKED_PAGE_BYTES * 2,
         1024 * 1024,
         usize::MAX,
-        None,
     )
     .expect("scan");
     assert_eq!(

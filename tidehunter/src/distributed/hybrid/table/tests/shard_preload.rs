@@ -31,7 +31,6 @@ fn repoint(source: VersionPosition, sequence: u64, offset: u64) -> VersionPositi
 use crate::cell::CellId;
 use crate::context::{ReadType, WalEntryKind};
 use crate::distributed::codec::RecordKind;
-use crate::distributed::durability::DurabilityTier;
 use crate::distributed::hybrid::config::HybridIndexConfig;
 use crate::distributed::hybrid::loader::CutSources;
 use crate::distributed::hybrid::position::VersionPosition;
@@ -121,7 +120,7 @@ impl ShardedFixture {
     /// no L0 blob.
     fn new(name: &str, l0_max_entries: usize) -> Self {
         let dir = tempdir::TempDir::new(name).expect("scratch directory");
-        let cuts = CutSources::new(1, DurabilityTier::Native);
+        let cuts = CutSources::new(1);
         let config = HybridIndexConfig {
             snapshot_unload_threshold: 0,
             frag_size: 4096,

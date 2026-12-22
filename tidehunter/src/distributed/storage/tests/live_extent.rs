@@ -1,6 +1,6 @@
 //! Real final-inode leased frames: prefix authority, close, and crash replay.
 use super::*;
-use crate::distributed::durability::{DurabilityConfig, DurabilityTier};
+use crate::distributed::durability::DurabilityConfig;
 use crate::distributed::nvmeof::live_storage::{
     LiveGroupDescriptor, LiveWriteExtent, extend_live_receipt_digest,
 };
@@ -236,8 +236,7 @@ fn owner_events_trace_preparation_and_position_proof_in_order() {
     owner_events::enable(65_536);
     let (temp, config, log) = fixture_in_partition(u32::MAX - 1);
     owner_events::drain_json(&temp.path().join("prior-owner-events.json")).unwrap();
-    log.attach_frontier(&DurabilityConfig::with_tier(DurabilityTier::Native))
-        .unwrap();
+    log.attach_frontier(&DurabilityConfig::default()).unwrap();
     let extent = log.lease_live_extent(authority(&config)).unwrap().0;
     let (before, dropped) = owner_events::snapshot();
     assert_eq!(dropped, 0);
@@ -280,8 +279,7 @@ fn owner_events_close_proof_and_lease_spans_on_failure() {
     owner_events::enable(65_536);
     let (temp, config, log) = fixture_in_partition(u32::MAX - 2);
     owner_events::drain_json(&temp.path().join("prior-owner-events.json")).unwrap();
-    log.attach_frontier(&DurabilityConfig::with_tier(DurabilityTier::Native))
-        .unwrap();
+    log.attach_frontier(&DurabilityConfig::default()).unwrap();
 
     let (before, dropped) = owner_events::snapshot();
     assert_eq!(dropped, 0);
@@ -786,173 +784,154 @@ fn seal_during_file_preparation_prevents_publication() {
 
 #[test]
 fn prepared_file_crash_cuts_recover_acknowledged_state_in_both_tiers() {
-    for tier in [DurabilityTier::Native, DurabilityTier::Synchronous] {
-        for cut in 0..6 {
-            let (temp, config, log) = fixture();
-            let log = Arc::new(log);
-            log.attach_frontier(&DurabilityConfig::with_tier(tier))
-                .unwrap();
-            let first = log.lease_live_extent(authority(&config)).unwrap().0;
-            let (group, frame) = encoded(&config, vec![batch(&config, 0)]);
-            write(&first, first.start, &frame);
-            log.adopt_live_extent(authority(&config), first.token, frame.len() as u64, false)
-                .unwrap();
-            if tier == DurabilityTier::Synchronous && cut != 5 {
-                log.persist_appended().unwrap();
-            }
-            let mut receipts = expected(&config, &group, 0, frame.len());
-            let mut acknowledged_end = frame.len() as u64;
-            let mut paused_sync = None;
-            match cut {
-                0 => {
-                    let preparer = log
-                        .state
-                        .lock()
-                        .writer
-                        .as_ref()
-                        .unwrap()
-                        .external_file_preparer();
-                    preparer
-                        .ensure(crate::wal::position::WalFileId::from_u64(1))
-                        .unwrap();
-                }
-                1 => {
-                    // File synced; no namespace/witness work has started.
-                    let preparer = log
-                        .state
-                        .lock()
-                        .writer
-                        .as_ref()
-                        .unwrap()
-                        .external_file_preparer();
-                    preparer
-                        .ensure(crate::wal::position::WalFileId::from_u64(1))
-                        .unwrap();
-                    log.wal
-                        .persist_frame_file(WalPosition::new(config.wal_file_bytes, 1))
-                        .unwrap();
-                }
-                2 | 3 => {
-                    // Cut after namespace sync, before or after the witness,
-                    // without publishing the prepared highwater in memory.
-                    log.fail_next_inventory_witness(cut == 3);
-                    assert!(log.prepare_next_live_file().is_err());
-                    assert_eq!(log.live_file_preparation_stats().live_files_prepared, 0);
-                }
-                4 => assert_eq!(log.prepare_next_live_file().unwrap(), Some(1)),
-                _ => {
-                    skip(&first, first.start + frame.len() as u64);
-                    log.adopt_live_extent(
-                        authority(&config),
-                        first.token,
-                        first.start + frame.len() as u64,
-                        true,
-                    )
-                    .unwrap();
-                    let current = log.lease_live_extent(authority(&config)).unwrap().0;
-                    let (group, bytes) = encoded(&config, vec![batch(&config, 1)]);
-                    write(&current, current.start, &bytes);
-                    acknowledged_end = current.start + bytes.len() as u64;
-                    skip(&current, acknowledged_end);
-                    log.adopt_live_extent(
-                        authority(&config),
-                        current.token,
-                        acknowledged_end,
-                        false,
-                    )
-                    .unwrap();
-                    receipts.extend(expected(&config, &group, current.start, bytes.len()));
-                    if tier == DurabilityTier::Synchronous {
-                        // Both direct-write acknowledgements have completed the
-                        // initiator's file sync, not the owner's receipt sync.
-                        OpenOptions::new()
-                            .write(true)
-                            .open(&current.segment.path)
-                            .unwrap()
-                            .sync_data()
-                            .unwrap();
-                    }
-                    assert_eq!(log.prepare_next_live_file().unwrap(), Some(1));
-                    let (entered, resume) = log.pause_next_persist();
-                    let owner = log.clone();
-                    let sync = std::thread::spawn(move || owner.persist_appended());
-                    entered.recv_timeout(Duration::from_secs(5)).unwrap();
-                    assert!(log.persistence.is_locked());
-                    let owner = log.clone();
-                    let auth = authority(&config);
-                    let (tx, rx) = std::sync::mpsc::sync_channel(1);
-                    let grant = std::thread::spawn(move || {
-                        tx.send(owner.prelease_live_extent(auth, current.token))
-                            .unwrap();
-                    });
-                    let granted = rx.recv_timeout(Duration::from_secs(5));
-                    if granted.is_err() {
-                        // Unblock a broken serialized implementation before failure.
-                        resume.send(()).unwrap();
-                        grant.join().unwrap();
-                        sync.join().unwrap().unwrap();
-                        panic!("prepared grant waited for receipt sync");
-                    }
-                    grant.join().unwrap();
-                    let (next, profile) = granted.unwrap().unwrap();
-                    assert_eq!(next.segment.file_index, 1);
-                    assert_eq!(next.start, config.wal_file_bytes);
-                    assert_eq!(next.end, config.wal_file_bytes + config.fragment_bytes);
-                    assert_eq!(profile.namespace_sync_ns, 0);
-                    assert_eq!(log.synced_frontier(), 0);
-                    // Preserve only a frame prefix and leave the unwritten body
-                    // zero. Force a bad CRC for this exact torn body so rejection
-                    // does not depend on the checksum of omitted bytes.
-                    let (_, bytes) = encoded(&config, vec![batch(&config, 2)]);
-                    let mut torn = vec![0; bytes.len()];
-                    torn[..128].copy_from_slice(&bytes[..128]);
-                    let crc = crc32fast::hash(&torn[8..]) ^ 1;
-                    torn[4..8].copy_from_slice(&crc.to_be_bytes());
-                    write(&next, next.start, &torn);
-                    paused_sync = Some((resume, sync));
-                }
-            }
-            let image = temp.path().join("crash-image");
-            fs::create_dir(&image).unwrap();
-            for entry in fs::read_dir(temp.path().join("stream")).unwrap() {
-                let entry = entry.unwrap();
-                if entry.file_type().unwrap().is_file() {
-                    fs::copy(entry.path(), image.join(entry.file_name())).unwrap();
-                }
-            }
-            if let Some((resume, sync)) = paused_sync {
-                resume.send(()).unwrap();
-                assert_eq!(sync.join().unwrap().unwrap(), acknowledged_end);
-            }
-            let recovered =
-                PartitionLog::recover_live_sealed(&image, &config, metrics(), || Ok(())).unwrap();
-            assert_eq!(
-                recovered.receipt_page(0, 16).unwrap(),
-                receipts,
-                "cut {cut}, tier {tier}"
-            );
-            if cut == 5 {
-                assert_eq!(recovered.appended_frontier(), acknowledged_end);
-                assert!(recovered.appended_frontier() < config.wal_file_bytes);
-                assert!(recovered.lookup(batch(&config, 2).id()).unwrap().is_none());
-                for (sequence, receipt) in receipts.iter().copied().enumerate() {
-                    assert_eq!(
-                        recovered.read_batch(receipt).unwrap().mutations(),
-                        batch(&config, sequence as u64).mutations()
-                    );
-                }
-            }
-            let mut next_config = config.clone();
-            next_config.inventory.epoch += 1;
-            let next = PartitionLog::create_live(
-                &temp.path().join("next-epoch"),
-                next_config.clone(),
-                &shape(),
-                metrics(),
-            )
+    for cut in 0..6 {
+        let (temp, config, log) = fixture();
+        let log = Arc::new(log);
+        log.attach_frontier(&DurabilityConfig::default()).unwrap();
+        let first = log.lease_live_extent(authority(&config)).unwrap().0;
+        let (group, frame) = encoded(&config, vec![batch(&config, 0)]);
+        write(&first, first.start, &frame);
+        log.adopt_live_extent(authority(&config), first.token, frame.len() as u64, false)
             .unwrap();
-            assert!(next.lease_live_extent(authority(&next_config)).is_ok());
+
+        let mut receipts = expected(&config, &group, 0, frame.len());
+        let mut acknowledged_end = frame.len() as u64;
+        let mut paused_sync = None;
+        match cut {
+            0 => {
+                let preparer = log
+                    .state
+                    .lock()
+                    .writer
+                    .as_ref()
+                    .unwrap()
+                    .external_file_preparer();
+                preparer
+                    .ensure(crate::wal::position::WalFileId::from_u64(1))
+                    .unwrap();
+            }
+            1 => {
+                // File synced; no namespace/witness work has started.
+                let preparer = log
+                    .state
+                    .lock()
+                    .writer
+                    .as_ref()
+                    .unwrap()
+                    .external_file_preparer();
+                preparer
+                    .ensure(crate::wal::position::WalFileId::from_u64(1))
+                    .unwrap();
+                log.wal
+                    .persist_frame_file(WalPosition::new(config.wal_file_bytes, 1))
+                    .unwrap();
+            }
+            2 | 3 => {
+                // Cut after namespace sync, before or after the witness,
+                // without publishing the prepared highwater in memory.
+                log.fail_next_inventory_witness(cut == 3);
+                assert!(log.prepare_next_live_file().is_err());
+                assert_eq!(log.live_file_preparation_stats().live_files_prepared, 0);
+            }
+            4 => assert_eq!(log.prepare_next_live_file().unwrap(), Some(1)),
+            _ => {
+                skip(&first, first.start + frame.len() as u64);
+                log.adopt_live_extent(
+                    authority(&config),
+                    first.token,
+                    first.start + frame.len() as u64,
+                    true,
+                )
+                .unwrap();
+                let current = log.lease_live_extent(authority(&config)).unwrap().0;
+                let (group, bytes) = encoded(&config, vec![batch(&config, 1)]);
+                write(&current, current.start, &bytes);
+                acknowledged_end = current.start + bytes.len() as u64;
+                skip(&current, acknowledged_end);
+                log.adopt_live_extent(authority(&config), current.token, acknowledged_end, false)
+                    .unwrap();
+                receipts.extend(expected(&config, &group, current.start, bytes.len()));
+
+                assert_eq!(log.prepare_next_live_file().unwrap(), Some(1));
+                let (entered, resume) = log.pause_next_persist();
+                let owner = log.clone();
+                let sync = std::thread::spawn(move || owner.persist_appended());
+                entered.recv_timeout(Duration::from_secs(5)).unwrap();
+                assert!(log.persistence.is_locked());
+                let owner = log.clone();
+                let auth = authority(&config);
+                let (tx, rx) = std::sync::mpsc::sync_channel(1);
+                let grant = std::thread::spawn(move || {
+                    tx.send(owner.prelease_live_extent(auth, current.token))
+                        .unwrap();
+                });
+                let granted = rx.recv_timeout(Duration::from_secs(5));
+                if granted.is_err() {
+                    // Unblock a broken serialized implementation before failure.
+                    resume.send(()).unwrap();
+                    grant.join().unwrap();
+                    sync.join().unwrap().unwrap();
+                    panic!("prepared grant waited for receipt sync");
+                }
+                grant.join().unwrap();
+                let (next, profile) = granted.unwrap().unwrap();
+                assert_eq!(next.segment.file_index, 1);
+                assert_eq!(next.start, config.wal_file_bytes);
+                assert_eq!(next.end, config.wal_file_bytes + config.fragment_bytes);
+                assert_eq!(profile.namespace_sync_ns, 0);
+                assert_eq!(log.synced_frontier(), 0);
+                // Preserve only a frame prefix and leave the unwritten body
+                // zero. Force a bad CRC for this exact torn body so rejection
+                // does not depend on the checksum of omitted bytes.
+                let (_, bytes) = encoded(&config, vec![batch(&config, 2)]);
+                let mut torn = vec![0; bytes.len()];
+                torn[..128].copy_from_slice(&bytes[..128]);
+                let crc = crc32fast::hash(&torn[8..]) ^ 1;
+                torn[4..8].copy_from_slice(&crc.to_be_bytes());
+                write(&next, next.start, &torn);
+                paused_sync = Some((resume, sync));
+            }
         }
+        let image = temp.path().join("crash-image");
+        fs::create_dir(&image).unwrap();
+        for entry in fs::read_dir(temp.path().join("stream")).unwrap() {
+            let entry = entry.unwrap();
+            if entry.file_type().unwrap().is_file() {
+                fs::copy(entry.path(), image.join(entry.file_name())).unwrap();
+            }
+        }
+        if let Some((resume, sync)) = paused_sync {
+            resume.send(()).unwrap();
+            assert_eq!(sync.join().unwrap().unwrap(), acknowledged_end);
+        }
+        let recovered =
+            PartitionLog::recover_live_sealed(&image, &config, metrics(), || Ok(())).unwrap();
+        assert_eq!(
+            recovered.receipt_page(0, 16).unwrap(),
+            receipts,
+            "cut {cut}"
+        );
+        if cut == 5 {
+            assert_eq!(recovered.appended_frontier(), acknowledged_end);
+            assert!(recovered.appended_frontier() < config.wal_file_bytes);
+            assert!(recovered.lookup(batch(&config, 2).id()).unwrap().is_none());
+            for (sequence, receipt) in receipts.iter().copied().enumerate() {
+                assert_eq!(
+                    recovered.read_batch(receipt).unwrap().mutations(),
+                    batch(&config, sequence as u64).mutations()
+                );
+            }
+        }
+        let mut next_config = config.clone();
+        next_config.inventory.epoch += 1;
+        let next = PartitionLog::create_live(
+            &temp.path().join("next-epoch"),
+            next_config.clone(),
+            &shape(),
+            metrics(),
+        )
+        .unwrap();
+        assert!(next.lease_live_extent(authority(&next_config)).is_ok());
     }
 }
 
@@ -1070,137 +1049,81 @@ fn live_file_preparation_namespace_failure_poison_fences_leases() {
 
 #[test]
 fn leased_two_step_adoption_matches_reserved_receipts_and_frontier_rules() {
-    for tier in [DurabilityTier::Native, DurabilityTier::Synchronous] {
-        let (_temp, config, log) = fixture();
-        log.attach_frontier(&DurabilityConfig::with_tier(tier))
-            .unwrap();
-        let (extent, lease_profile) = log.lease_live_extent(authority(&config)).unwrap();
-        assert!(lease_profile.reserve_ns > 0);
-        assert!(lease_profile.namespace_sync_ns > 0);
-        assert_eq!(lease_profile.publish_ns, 0);
-        assert!(matches!(
-            log.lease_live_extent(authority(&config)),
-            Err(StorageError::Invalid("live extent already open"))
-        ));
-        assert!(log.state.lock().poison.is_none());
-        let reserved_temp = tempdir::TempDir::new("live-reserved-parity").unwrap();
-        let reserved = PartitionLog::create_live(
-            &reserved_temp.path().join("stream"),
-            config.clone(),
-            &shape(),
-            metrics(),
-        )
-        .unwrap();
-        let mut receipts = Vec::new();
-        for n in 0..3 {
-            let (group, frame) = encoded(&config, vec![batch(&config, n)]);
-            write(&extent, extent.start + n * 4096, &frame);
-            let actual = append_live_fixture(&reserved, &config, n);
-            assert_eq!(
-                expected(&config, &group, extent.start + n * 4096, frame.len()),
-                vec![actual]
-            );
-            receipts.push(actual);
-        }
-        let (first, profile) = log
-            .adopt_live_extent(authority(&config), extent.token, 4096, false)
-            .unwrap();
-        assert_eq!(profile.frames, 1);
-        assert!(profile.adopt_ns > 0);
-        assert_eq!((profile.close_scan_ns, profile.close_scan_bytes), (0, 0));
-        assert_eq!(first.receipt_count, 1);
-        assert_eq!(
-            first.receipt_digest,
-            extend_live_receipt_digest([0; 32], receipts[0])
-        );
-        let (second, profile) = log
-            .adopt_live_extent(authority(&config), extent.token, 12288, false)
-            .unwrap();
-        assert_eq!(profile.frames, 2);
-        let digest = receipts.iter().fold([0; 32], |digest, receipt| {
-            extend_live_receipt_digest(digest, *receipt)
-        });
-        assert_eq!(second.receipt_count, 3);
-        assert_eq!(second.receipt_digest, digest);
-        assert_eq!(log.receipt_page(0, 3).unwrap(), receipts);
-        assert_eq!(
-            log.adopt_live_extent(authority(&config), extent.token, 12288, false)
-                .unwrap()
-                .0,
-            second
-        );
-        assert_eq!(
-            log.adopt_live_extent(authority(&config), extent.token, 4096, false)
-                .unwrap()
-                .0,
-            second
-        );
-        for receipt in &receipts {
-            let item = batch(&config, receipt.version().sequence);
-            let reference = item.record_reference(receipt.address(), 0).unwrap();
-            if tier == DurabilityTier::Synchronous {
-                assert!(matches!(
-                    log.read_record(&reference),
-                    Err(StorageError::NeedsPersistence)
-                ));
-            } else {
-                assert_eq!(log.read_record(&reference).unwrap(), item.mutations()[0]);
-            }
-        }
-        log.persist_appended().unwrap();
-        for receipt in receipts {
-            let item = batch(&config, receipt.version().sequence);
-            let reference = item.record_reference(receipt.address(), 0).unwrap();
-            assert_eq!(log.read_record(&reference).unwrap(), item.mutations()[0]);
-        }
-    }
-}
-
-/// The lookahead fills exactly the fragment the next grant covers, not the one
-/// after it and not the whole file: the grant that follows adds no fill bytes.
-/// The grant may still take the namespace cold path, so this is not a
-/// memory-only grant.
-#[cfg(target_os = "linux")]
-#[test]
-fn fragment_lookahead_materializes_exactly_the_next_fragment() {
     let (_temp, config, log) = fixture();
-    log.attach_frontier(&DurabilityConfig::with_tier(DurabilityTier::Synchronous))
+    log.attach_frontier(&DurabilityConfig::default()).unwrap();
+    let (extent, lease_profile) = log.lease_live_extent(authority(&config)).unwrap();
+    assert!(lease_profile.reserve_ns > 0);
+    assert!(lease_profile.namespace_sync_ns > 0);
+    assert_eq!(lease_profile.publish_ns, 0);
+    assert!(matches!(
+        log.lease_live_extent(authority(&config)),
+        Err(StorageError::Invalid("live extent already open"))
+    ));
+    assert!(log.state.lock().poison.is_none());
+    let reserved_temp = tempdir::TempDir::new("live-reserved-parity").unwrap();
+    let reserved = PartitionLog::create_live(
+        &reserved_temp.path().join("stream"),
+        config.clone(),
+        &shape(),
+        metrics(),
+    )
+    .unwrap();
+    let mut receipts = Vec::new();
+    for n in 0..3 {
+        let (group, frame) = encoded(&config, vec![batch(&config, n)]);
+        write(&extent, extent.start + n * 4096, &frame);
+        let actual = append_live_fixture(&reserved, &config, n);
+        assert_eq!(
+            expected(&config, &group, extent.start + n * 4096, frame.len()),
+            vec![actual]
+        );
+        receipts.push(actual);
+    }
+    let (first, profile) = log
+        .adopt_live_extent(authority(&config), extent.token, 4096, false)
         .unwrap();
-    let path = config
-        .layout()
-        .wal_file_name(&log.path, crate::wal::position::WalFileId::from_u64(0));
-    let file = File::open(&path).unwrap();
+    assert_eq!(profile.frames, 1);
+    assert!(profile.adopt_ns > 0);
+    assert_eq!((profile.close_scan_ns, profile.close_scan_bytes), (0, 0));
+    assert_eq!(first.receipt_count, 1);
     assert_eq!(
-        log.live_file_preparation_stats().live_file_prewrite_bytes,
-        0,
-        "allocating the owner writes no file bytes"
+        first.receipt_digest,
+        extend_live_receipt_digest([0; 32], receipts[0])
     );
-    log.prepare_live_fragments();
+    let (second, profile) = log
+        .adopt_live_extent(authority(&config), extent.token, 12288, false)
+        .unwrap();
+    assert_eq!(profile.frames, 2);
+    let digest = receipts.iter().fold([0; 32], |digest, receipt| {
+        extend_live_receipt_digest(digest, *receipt)
+    });
+    assert_eq!(second.receipt_count, 3);
+    assert_eq!(second.receipt_digest, digest);
+    assert_eq!(log.receipt_page(0, 3).unwrap(), receipts);
     assert_eq!(
-        log.live_file_preparation_stats().live_file_prewrite_bytes,
-        config.fragment_bytes,
-        "lookahead fills exactly one fragment"
-    );
-    crate::wal::fiemap::assert_written_extents(&file, config.fragment_bytes);
-    let extents = crate::wal::fiemap::extents(&file, config.wal_file_bytes);
-    assert!(
-        extents
-            .iter()
-            .filter(|&&(logical, length, _)| logical + length > config.fragment_bytes)
-            .all(|&(_, _, unwritten)| unwritten),
-        "lookahead never fills beyond the next grant's fragment, extents: {extents:?}"
-    );
-    let prepared = log.live_file_preparation_stats().live_file_prewrite_bytes;
-    let (first, _) = log.lease_live_extent(authority(&config)).unwrap();
-    assert_eq!(
-        first.start, 0,
-        "the first grant starts at the prepared fragment"
+        log.adopt_live_extent(authority(&config), extent.token, 12288, false)
+            .unwrap()
+            .0,
+        second
     );
     assert_eq!(
-        log.live_file_preparation_stats().live_file_prewrite_bytes,
-        prepared,
-        "a grant over a prepared fragment fills nothing"
+        log.adopt_live_extent(authority(&config), extent.token, 4096, false)
+            .unwrap()
+            .0,
+        second
     );
+    for receipt in &receipts {
+        let item = batch(&config, receipt.version().sequence);
+        let reference = item.record_reference(receipt.address(), 0).unwrap();
+
+        assert_eq!(log.read_record(&reference).unwrap(), item.mutations()[0]);
+    }
+    log.persist_appended().unwrap();
+    for receipt in receipts {
+        let item = batch(&config, receipt.version().sequence);
+        let reference = item.record_reference(receipt.address(), 0).unwrap();
+        assert_eq!(log.read_record(&reference).unwrap(), item.mutations()[0]);
+    }
 }
 
 /// An unprepared lease prepares its WAL file while the owner state lock is
@@ -1231,50 +1154,13 @@ fn lease_prepares_file_without_holding_state_lock() {
         .expect("the lease succeeded");
 }
 
-/// A grant whose fragment the preparer has not reached completes exactly that
-/// one fragment's fill and data barrier before it returns; the following
-/// fragment stays unwritten (the cold fallback under the lease's lock).
-#[cfg(target_os = "linux")]
-#[test]
-fn cold_grant_fills_exactly_the_granted_fragment() {
-    let (_temp, config, log) = fixture();
-    log.attach_frontier(&DurabilityConfig::with_tier(DurabilityTier::Synchronous))
-        .unwrap();
-    let path = config
-        .layout()
-        .wal_file_name(&log.path, crate::wal::position::WalFileId::from_u64(0));
-    let file = File::open(&path).unwrap();
-    assert_eq!(
-        log.live_file_preparation_stats().live_file_prewrite_bytes,
-        0,
-        "nothing prepared the file before the grant"
-    );
-    let (first, _) = log.lease_live_extent(authority(&config)).unwrap();
-    assert_eq!(first.start, 0);
-    assert_eq!(
-        log.live_file_preparation_stats().live_file_prewrite_bytes,
-        config.fragment_bytes,
-        "the cold fallback fills exactly the granted fragment"
-    );
-    crate::wal::fiemap::assert_written_extents(&file, config.fragment_bytes);
-    let extents = crate::wal::fiemap::extents(&file, config.wal_file_bytes);
-    assert!(
-        extents
-            .iter()
-            .filter(|&&(logical, length, _)| logical + length > config.fragment_bytes)
-            .all(|&(_, _, unwritten)| unwritten),
-        "the cold fallback never fills beyond its fragment, extents: {extents:?}"
-    );
-}
-
 /// The native tier acknowledges at the page cache and converts extents during
 /// writeback: a grant there must not pay a fill.
 #[cfg(target_os = "linux")]
 #[test]
 fn native_tier_grant_leaves_the_fragment_unwritten() {
     let (_temp, config, log) = fixture();
-    log.attach_frontier(&DurabilityConfig::with_tier(DurabilityTier::Native))
-        .unwrap();
+    log.attach_frontier(&DurabilityConfig::default()).unwrap();
     let path = config
         .layout()
         .wal_file_name(&log.path, crate::wal::position::WalFileId::from_u64(0));
@@ -1290,47 +1176,5 @@ fn native_tier_grant_leaves_the_fragment_unwritten() {
     assert!(
         extents.iter().all(|&(_, _, unwritten)| unwritten),
         "native-tier fallocation stays unwritten, extents: {extents:?}"
-    );
-}
-
-/// A granted fragment is never filled again: a later lookahead or rollover
-/// request for it is refused, so bytes the coordinator wrote survive.
-#[cfg(target_os = "linux")]
-#[test]
-fn a_granted_fragment_is_never_refilled() {
-    let (_temp, config, log) = fixture();
-    log.attach_frontier(&DurabilityConfig::with_tier(DurabilityTier::Synchronous))
-        .unwrap();
-    let (first, _) = log.lease_live_extent(authority(&config)).unwrap();
-    let path = config
-        .layout()
-        .wal_file_name(&log.path, crate::wal::position::WalFileId::from_u64(0));
-    let file = OpenOptions::new()
-        .read(true)
-        .write(true)
-        .open(&path)
-        .unwrap();
-    let marker = [0xA5_u8; 4096];
-    file.write_all_at(&marker, first.start + 4096).unwrap();
-    file.sync_all().unwrap();
-    let preparer = log
-        .state
-        .lock()
-        .writer
-        .as_ref()
-        .unwrap()
-        .external_file_preparer();
-    preparer.ensure_fragment(0).unwrap();
-    preparer.ensure_fragment(config.fragment_bytes).unwrap();
-    assert_eq!(
-        log.live_file_preparation_stats().live_file_prewrite_bytes,
-        2 * config.fragment_bytes,
-        "only the ungranted successor fragment was filled"
-    );
-    let mut bytes = [0; 4096];
-    file.read_exact_at(&mut bytes, first.start + 4096).unwrap();
-    assert_eq!(
-        bytes, marker,
-        "granted fragment bytes survive a late fill request"
     );
 }

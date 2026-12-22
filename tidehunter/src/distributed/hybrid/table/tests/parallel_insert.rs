@@ -4,7 +4,6 @@
 
 use super::{HybridTable, PublishedMutation, ResolvedValue, member_offset, position, version};
 use crate::distributed::codec::RecordKind;
-use crate::distributed::durability::DurabilityTier;
 use crate::distributed::hybrid::config::HybridIndexConfig;
 use crate::distributed::hybrid::loader::CutSources;
 use crate::failpoints::FailPoint;
@@ -34,7 +33,7 @@ pub(super) fn open(
     config: HybridIndexConfig,
 ) -> (TempDir, HybridTable, CutSources) {
     let dir = TempDir::new(name).expect("scratch directory");
-    let cuts = CutSources::new(1, DurabilityTier::Native);
+    let cuts = CutSources::new(1);
     let table = HybridTable::open(
         dir.path(),
         shape,
@@ -657,7 +656,7 @@ fn a_lower_uncommitted_batch_survives_a_higher_promoted_batch_snapshot_and_reope
         .expect("the lower batch publishes");
     drop(table);
 
-    let reopened_cuts = CutSources::new(2, DurabilityTier::Native);
+    let reopened_cuts = CutSources::new(2);
     let reopened = HybridTable::open(
         dir.path(),
         single_cell_shape(),

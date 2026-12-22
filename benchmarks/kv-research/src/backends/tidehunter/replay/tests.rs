@@ -11,7 +11,6 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
-use tidehunter::distributed::durability::DurabilityTier;
 use tidehunter::distributed::remote_db::RemoteDatabaseConfig;
 use tidehunter::distributed::sui;
 use tidehunter::distributed::tcp::{
@@ -59,9 +58,7 @@ fn remote_config(id: u16, address: &str) -> RemoteDatabaseConfig {
         "live_nvme":{
             "host_nqn":format!("nqn.2026-01.test:mainnet-replay-{id}"),"host_id":vec![id as u8+1;16],
             "max_inflight_requests":16,"max_inflight_bytes":4194304,"connect_timeout_ms":10000,"io_timeout_ms":30000,
-            "leased_durability":"native",
-            "leased_write_window":1,"leased_sync":"per_frame_fua","leased_flush_min_frame_bytes":0,
-            "lease_ahead":true,"polled_writes":false
+            "leased_write_window":1,"lease_ahead":true,"polled_writes":false
         }
     }))
     .unwrap()
@@ -243,7 +240,7 @@ fn fixture_at(
         databases.insert(id, TidehunterBackend {
             db:Some(db),keyspace,relocation_marker:None,
             endpoints:config.endpoints.iter().map(|e|(e.partition,e.address.clone())).collect(),owners:1,
-            backend_name:"tidehunter_tcp",durability_tier:DurabilityTier::Native,evidence_path:base.clone(),
+            backend_name:"tidehunter_tcp",evidence_path:base.clone(),
             effective_configuration:serde_json::json!({"fixture_route":"leased","database":tidehunter::distributed::tcp::host::identity::database_hex(&database),"remote":config}),
             read_evidence_written:false,owner_sample_gate:Default::default(),coordinator_interval_baseline:std::sync::Mutex::new(None),
             open_record,

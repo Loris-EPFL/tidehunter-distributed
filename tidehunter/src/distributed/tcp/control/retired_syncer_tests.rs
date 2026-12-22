@@ -3,7 +3,6 @@
 use super::super::tests::batch;
 use super::tests::live_fencing::{extent_exchange, open_live, shutdown};
 use super::*;
-use crate::distributed::durability::DurabilityTier;
 use crate::distributed::group::CompleteGroup;
 use crate::distributed::nvmeof::live_storage::LiveGroupDescriptor;
 use std::fs;
@@ -22,7 +21,7 @@ fn append_shape(node: &StorageNode) -> crate::key_shape::KeyShape {
 fn retiring_the_syncer_adopts_a_written_frame_before_the_seal_and_fence() {
     for seal in [false, true] {
         let temp = tempdir::TempDir::new("live-retired-syncer-adoption").unwrap();
-        let (config, node) = open_live(temp.path(), DurabilityTier::Native);
+        let (config, node) = open_live(temp.path());
         let Response::LiveLeased(granted) =
             extent_exchange(&node, Request::LeaseLiveExtent { epoch: 1 })
         else {

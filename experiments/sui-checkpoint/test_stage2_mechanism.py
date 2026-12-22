@@ -64,8 +64,7 @@ class CellTable(unittest.TestCase):
         identifiers = [cell['id'] for cell in cells]
         self.assertEqual(len(identifiers), len(set(identifiers)))
         self.assertTrue(all(cell['synthetic'] for cell in cells))
-        self.assertEqual({cell['tier'] for cell in cells},
-                         {'native', 'synchronous'})
+        self.assertEqual({cell['tier'] for cell in cells}, {'native'})
 
     def test_batches_and_values_are_admitted_by_the_frozen_binary(self):
         for cell in mechanism.cells():
@@ -74,15 +73,6 @@ class CellTable(unittest.TestCase):
                     self.assertGreaterEqual(run['batch'], 2)
                     self.assertLessEqual(run['batch'], 1024)
                     self.assertIn(run['value'], ALLOWED_VALUES)
-
-    def test_m13_batch_crosses_the_covering_flush_threshold(self):
-        cell = mechanism.find('M13-batch132-synchronous')
-        self.assertEqual(cell['runs'][0]['batch'] * cell['runs'][0]['value'],
-                         2 * 65_536)
-        self.assertGreater(mechanism.ENCODED_132KB,
-                           mechanism.FUA_THRESHOLD + 64 * 1024)
-        # Within 1% of the plan's 132,462 B mainnet batch and above the threshold.
-        self.assertLess(abs(mechanism.ENCODED_132KB - 132_462) / 132_462, 0.01)
 
     def test_m6_covers_every_plan_width_once(self):
         widths = {run['batch'] for cell in mechanism.cells()
@@ -195,7 +185,7 @@ class Specs(unittest.TestCase):
         self.assertEqual(spec['backend']['kind'], 'tidehunter')
         self.assertEqual(options['path'], '/owned/coordinator')
         self.assertEqual(options['evidence'], '/owned/evidence')
-        self.assertEqual(options['durability_tier'], 'native')
+        self.assertNotIn('durability_tier', options)
         self.assertEqual(options['external_owner_durability_receipts'],
                          ['r0.json', 'r1.json'])
         self.assertEqual(spec['key_namespace_hex'], mechanism.unit_namespace(cell['unit']))
@@ -206,7 +196,7 @@ class Specs(unittest.TestCase):
                          'a publication cell uses the prepared deployment as written')
 
     def test_a_snapshot_spec_forces_only_the_root_cadence(self):
-        cell = mechanism.find('S1-2S-snapshot-synchronous')
+        cell = mechanism.find('S1-2S-snapshot-native')
         base = context()
         spec = mechanism.spec(cell, cell['runs'][0], base,
                               path='/owned/coordinator', evidence='/owned/evidence')
@@ -242,12 +232,12 @@ class Specs(unittest.TestCase):
 
     def test_templates_are_written(self):
         with tempfile.TemporaryDirectory() as directory:
-            paths = mechanism.write(directory, ['M13-batch132-synchronous'])
+            paths = mechanism.write(directory, ['M6-w1-c16'])
             self.assertEqual(len(paths), 1)
             value = json.loads(paths[0].read_text())
-            self.assertEqual(value['cell']['id'], 'M13-batch132-synchronous')
-            self.assertEqual(value['template']['backend']['options']['durability_tier'],
-                             'synchronous')
+            self.assertEqual(value['cell']['id'], 'M6-w1-c16')
+            self.assertNotIn('durability_tier',
+                             value['template']['backend']['options'])
 
 
 class Verification(unittest.TestCase):
@@ -327,21 +317,6 @@ class Verification(unittest.TestCase):
         self.assertIn('measurement-read-evidence.json', device['detail']['reason'])
         self.assertFalse(record['ok'])
 
-    def test_m13_requires_a_covering_flush(self):
-        cell = mechanism.find('M13-batch132-synchronous')
-        with tempfile.TemporaryDirectory() as directory:
-            write_run(directory, live={'leased_frames_total': 1000,
-                                       'leased_flush_covered_frames_total': 40,
-                                       'fua_writes_total': 10})
-            record = mechanism.verify(cell, directory)
-        self.assertTrue(record['ok'], record)
-        with tempfile.TemporaryDirectory() as directory:
-            write_run(directory, live={'leased_frames_total': 1000,
-                                       'leased_flush_covered_frames_total': 0,
-                                       'fua_writes_total': 1000})
-            failed = mechanism.verify(cell, directory)
-        self.assertFalse(failed['ok'])
-
     def test_m9_needs_two_owner_rolls_and_a_retirement(self):
         cell = mechanism.find('M9-roll2-native')
         with tempfile.TemporaryDirectory() as directory:
@@ -414,7 +389,7 @@ class Stages(unittest.TestCase):
 
     def test_every_s1_cell_is_recorded_under_stage_one(self):
         s1 = [cell for cell in mechanism.cells() if cell['id'].startswith('S1-')]
-        self.assertEqual(len(s1), 18)
+        self.assertEqual(len(s1), 9)
         self.assertEqual({cell['stage'] for cell in s1}, {'stage1'})
         self.assertEqual({cell['stage'] for cell in mechanism.cells()
                           if cell['id'].startswith('M')},
@@ -422,14 +397,14 @@ class Stages(unittest.TestCase):
 
     def test_the_m8_aliases_are_the_s1_5s_cells(self):
         aliases = mechanism.aliases()
-        self.assertEqual(len(aliases), 8)
+        self.assertEqual(len(aliases), 4)
         self.assertEqual(set(aliases.values()),
                          {cell['id'] for cell in mechanism.cells()
                           if cell['family'] == 'S1-5'})
         for alias, cell_id in aliases.items():
             self.assertEqual(mechanism.find(cell_id)['stage'], 'stage1')
             self.assertTrue(alias.startswith('M8-'))
-        self.assertEqual(aliases['M8-stale-synchronous'], 'S1-5S-stale-synchronous')
+        self.assertEqual(aliases['M8-stale-native'], 'S1-5S-stale-native')
 
     def test_the_m8_view_carries_the_recorded_s1_5s_entry(self):
         ledger = type('Ledger', (), dict(entries={}))()

@@ -4,6 +4,7 @@ use minibytes::Bytes;
 use prometheus::Registry;
 use std::path::Path;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 use tidehunter::config::Config;
 use tidehunter::db::Db;
 use tidehunter::key_shape::{KeyShape, KeySpace};
@@ -76,6 +77,14 @@ impl Storage for Arc<TidehunterStorage> {
 
     fn read_strategy(&self) -> &'static str {
         "native_sequential_get"
+    }
+
+    fn save_index_at_phase_end(&self) -> Result<Option<Duration>, String> {
+        let started = Instant::now();
+        self.db
+            .force_rebuild_control_region()
+            .map_err(|error| format!("native phase-end index save: {error:?}"))?;
+        Ok(Some(started.elapsed()))
     }
 }
 

@@ -113,10 +113,7 @@ fn external_document() -> serde_json::Value {
             "max_inflight_bytes": 4_194_304,
             "connect_timeout_ms": 10_000,
             "io_timeout_ms": 30_000,
-            "leased_durability": "native",
             "leased_write_window": 1,
-            "leased_sync": "per_frame_fua",
-            "leased_flush_min_frame_bytes": 0,
             "lease_ahead": true,
             "polled_writes": false
         }

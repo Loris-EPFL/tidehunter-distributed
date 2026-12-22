@@ -21,7 +21,6 @@
 use super::{HybridTable, PublishedMutation, RelocationApply, member_offset, position, version};
 use crate::cell::CellId;
 use crate::distributed::codec::RecordKind;
-use crate::distributed::durability::DurabilityTier;
 use crate::distributed::hybrid::config::HybridIndexConfig;
 use crate::distributed::hybrid::loader::CutSources;
 use crate::distributed::hybrid::position::VersionPosition;
@@ -95,7 +94,7 @@ struct Differential {
 impl Differential {
     fn open(name: &str, cached: bool) -> Self {
         let dir = TempDir::new(name).expect("scratch directory");
-        let cuts = CutSources::new(1, DurabilityTier::Native);
+        let cuts = CutSources::new(1);
         let metrics = Metrics::new();
         let table = HybridTable::open(
             dir.path(),
@@ -116,7 +115,7 @@ impl Differential {
 
     fn reopen(&mut self) {
         let config = self.table.config().clone();
-        self.cuts = CutSources::new(2, DurabilityTier::Native);
+        self.cuts = CutSources::new(2);
         self.table = HybridTable::open(
             self.dir.path(),
             shape(),

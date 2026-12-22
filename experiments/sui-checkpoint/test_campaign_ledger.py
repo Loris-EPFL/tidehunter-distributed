@@ -200,19 +200,16 @@ class ReviewedCells(unittest.TestCase):
         self.assertEqual(len(ids), len(set(ids)))
         for row in rows:
             self.assertIn(row['stage'], ledger.REVIEWED_STAGES)
-            self.assertIn(row['tier'], ('native', 'synchronous'))
+            self.assertEqual(row['tier'], 'native')
             self.assertEqual(ledger.cell(row['id']), row)
         self.assertIsNone(ledger.cell('not-a-reviewed-cell'))
 
     def test_the_stage_one_lifecycle_and_cache_rows_exist_per_tier(self):
         ids = {row['id'] for row in ledger.MANUAL_SUI_CELLS}
-        for required in ('S1-0-native', 'S1-0-synchronous',
-                         'S1-1-native', 'S1-1-synchronous',
-                         'S1-7-cache0-native', 'S1-7-cache128-native',
-                         'S1-7-cache1000-native', 'S1-7-cache1000-synchronous',
-                         'S1-7-blob1024-native', 'S1-8-native', 'S1-8-synchronous',
-                         'S1-4-mid-frame-native', 'S1-4-after-adoption-synchronous',
-                         'S1-4-during-flush-synchronous'):
+        for required in ('S1-0-native', 'S1-1-native', 'S1-7-cache0-native',
+                         'S1-7-cache128-native', 'S1-7-cache1000-native',
+                         'S1-7-blob1024-native', 'S1-8-native',
+                         'S1-4-mid-frame-native', 'S1-4-after-adoption-native'):
             self.assertIn(required, ids)
         self.assertNotIn('S1-4-during-flush-native', ids,
                          'a native flush edge is unreachable')
@@ -232,7 +229,7 @@ class ReviewedCells(unittest.TestCase):
         self.assertIn('hold', hold['requires'])
 
     def test_run_arguments_round_trip(self):
-        for cell_id in ('S1-0-native', 'S1-0-synchronous'):
+        for cell_id in ('S1-0-native',):
             self.assertEqual(ledger.run_arguments(ledger.cell(cell_id)), [])
         self.assertEqual(ledger.run_arguments(ledger.cell('S1-1-native')),
                          ['--lifecycle-checks', '--tail-checkpoints', '64'])
@@ -251,7 +248,7 @@ class ReviewedCells(unittest.TestCase):
         """
         paced = [row for row in ledger.MANUAL_SUI_CELLS
                  if row['id'].startswith(('S1-4-', 'M7-'))]
-        self.assertEqual(len(paced), 10, 'five points minus the unreachable native flush')
+        self.assertEqual(len(paced), 4, 'two points x S1-4/M7 at native')
         for row in paced:
             with self.subTest(cell=row['id']):
                 self.assertEqual(ledger.run_arguments(row), ['--pacing-ms', '34'])

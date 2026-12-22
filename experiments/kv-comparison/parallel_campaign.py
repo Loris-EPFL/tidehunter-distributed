@@ -158,7 +158,6 @@ def _replay_job(fleet, depth, callers):
     else:
         job.update(
             backend=fleet["backend"], owner_count=fleet["owners"],
-            durability_tier=fair_campaign.DURABILITY_TIER,
             history_persistence="wal_replay",
             nvmeof_route="live", nvmeof_target="kernel",
             minimum_measurement_seconds=

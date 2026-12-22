@@ -829,7 +829,7 @@ pub async fn run<B: KvBackend>(
             "Measured API latency ends when response bytes are materialized; byte verification is outside the API timer. The released_ns column and manifest worker_release aggregate carry the worker-release time that includes oracle cost.".to_owned(),
             "Batch latency is one complete backend API call; logical key counts are reported separately and no per-key latency is inferred.".to_owned(),
             read_oracle_limitation.to_owned(),
-            "Synchronous adapters run on fixed dedicated workers, or on a single-flight shard's own dispatch thread when the adapter completes a call on its caller; Tokio timeouts cannot preempt blocking calls, so overruns are retained and the process supervisor supplies the hard wall-clock bound.".to_owned(),
+            "Blocking adapters run on fixed dedicated workers, or on a single-flight shard's own dispatch thread when the adapter completes a call on its caller; Tokio timeouts cannot preempt blocking calls, so overruns are retained and the process supervisor supplies the hard wall-clock bound.".to_owned(),
         ],
     };
     let mut manifest_extra = serde_json::json!({
@@ -965,7 +965,7 @@ fn durability_receipt(config: &RunConfig, info: &BackendInfo) -> serde_json::Val
     let (tier, cohort) = if info.name.starts_with("valkey") {
         (
             "appendfsync_always",
-            DurabilityTier::Synchronous.comparison_cohort(),
+            "value_wal_barrier_and_valkey_appendfsync_always",
         )
     } else {
         match info
@@ -976,11 +976,11 @@ fn durability_receipt(config: &RunConfig, info: &BackendInfo) -> serde_json::Val
             Some("page_cache") => ("page_cache", DurabilityTier::Native.comparison_cohort()),
             Some("value_wal_barrier") => (
                 "value_wal_barrier",
-                DurabilityTier::Synchronous.comparison_cohort(),
+                "value_wal_barrier_and_valkey_appendfsync_always",
             ),
             Some("value_wal_group_barrier") => (
                 "value_wal_group_barrier",
-                DurabilityTier::Synchronous.comparison_cohort(),
+                "value_wal_barrier_and_valkey_appendfsync_always",
             ),
             _ => ("unclassified", "none"),
         }
@@ -1164,11 +1164,6 @@ const LIVE_NVMEOF_DELTA_FIELDS: &[&str] = &[
     "leased_worker_wait_timeouts",
     // Poll slices one parked acknowledgement wait spent (one syscall each).
     "leased_worker_wait_polls",
-    "leased_flushes",
-    "leased_flush_ns",
-    "leased_flush_samples",
-    "leased_flush_covered_frames",
-    "leased_flush_bytes",
     // Packed layout: bytes submitted in whole-page writes to the owner
     // namespace and the page count they took (write amplification, distinct
     // from `leased_bytes`' released file bytes). Neither is the owner
@@ -1197,7 +1192,6 @@ const LIVE_NVMEOF_DELTA_FIELDS: &[&str] = &[
     "adoption_settle_ns",
     "adoption_settle_samples",
     "adoption_history_full_settles",
-    "fua_writes",
     "leased_write_ns",
     "leased_write_samples",
     // The five stages of one sampled leased put (caller admission, frame
@@ -1358,7 +1352,6 @@ const LIVE_NVMEOF_DELTA_FIELDS: &[&str] = &[
 const LIVE_NVMEOF_PEAK_FIELDS: &[&str] = &[
     "lane_inflight_request_max",
     "lane_inflight_op_max",
-    "max_leased_flush_covered_frames",
     "max_leased_in_flight",
     "max_leased_seal_members",
     "max_leased_slots_in_flight",

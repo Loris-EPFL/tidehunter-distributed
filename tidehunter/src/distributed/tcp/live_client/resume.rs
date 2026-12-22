@@ -48,7 +48,7 @@ use super::super::LiveLeased;
 use super::{
     LiveWriteQueue, PendingAdoption, PendingClose, PendingTarget, RetainedBytes, RetainedFrame,
 };
-use crate::distributed::nvmeof::live_io::{LiveIoError, LiveIoResult, LiveWriteSync};
+use crate::distributed::nvmeof::live_io::{LiveIoError, LiveIoResult};
 
 use super::super::{
     Client, TcpError, is_lost_io_errno, is_transient_break, is_transient_errno, wall_clock_ms,
@@ -1094,12 +1094,6 @@ impl Client {
         self.live_leased.worker_wake_registered = false;
         // No flight in the deque is owed a CQE by any queue any more.
         self.live_leased.queue_detached = true;
-        // No frame is proven flushed on a queue that no longer exists. Every
-        // non-FUA flight still in the deque is covered by a new flush before
-        // release, so nothing becomes releasable earlier than before.
-        self.live_leased.flush_in_flight = None;
-        self.live_leased.flush_submitted_at = None;
-        self.live_leased.flushed_through_seq = 0;
         match self.resume_reaper.as_ref() {
             // A full or stopped reaper must not make the worker wait for DMA, so
             // the queue is parked for the shutdown drain instead of dropped.
@@ -1283,13 +1277,7 @@ impl Client {
                     ));
                     break;
                 };
-                self.rewrite_packed_slice(
-                    retained[task.frame].token,
-                    task.start,
-                    slice,
-                    retained[task.frame].durable_at_completion,
-                    deadline,
-                )
+                self.rewrite_packed_slice(retained[task.frame].token, task.start, slice, deadline)
             };
             if let Err(error) = replay {
                 result = Err(error);
@@ -1328,7 +1316,6 @@ impl Client {
         token: [u8; 16],
         start: u64,
         bytes: &[u8],
-        durable_at_completion: bool,
         ceiling: Instant,
     ) -> Result<(), TcpError> {
         self.remaining_resume(ceiling)?;
@@ -1362,13 +1349,6 @@ impl Client {
                 .checked_add(Duration::from_millis(config.io_timeout_ms))
                 .unwrap_or(deadline),
         );
-        let sync = if extent.tier == crate::distributed::durability::DurabilityTier::Synchronous
-            && durable_at_completion
-        {
-            LiveWriteSync::Data
-        } else {
-            LiveWriteSync::None
-        };
         let id = self.next_live_io_id()?;
         let offset = start % extent.extent.segment.bytes;
         self.write_frame(
@@ -1376,7 +1356,6 @@ impl Client {
                 id,
                 offset,
                 len: bytes.len(),
-                sync,
                 deadline: frame_deadline,
             },
             &mut super::FrameSeal::Packed(bytes),
@@ -1433,13 +1412,6 @@ impl Client {
                 .checked_add(Duration::from_millis(config.io_timeout_ms))
                 .unwrap_or(deadline),
         );
-        let sync = if extent.tier == crate::distributed::durability::DurabilityTier::Synchronous
-            && frame.durable_at_completion
-        {
-            LiveWriteSync::Data
-        } else {
-            LiveWriteSync::None
-        };
         let (id, rewrite_len) = match &frame.payload {
             RetainedBytes::Frame(group) => {
                 let id = self.next_live_io_id()?;
@@ -1449,7 +1421,6 @@ impl Client {
                         id,
                         offset,
                         len: group.len(),
-                        sync,
                         deadline: frame_deadline,
                     },
                     &mut super::FrameSeal::Retained(group),
@@ -1466,7 +1437,6 @@ impl Client {
                         id,
                         offset,
                         len: bytes.len(),
-                        sync,
                         deadline: frame_deadline,
                     },
                     // The whole page range, including the already-written
@@ -1492,7 +1462,6 @@ impl Client {
                         id,
                         offset,
                         len: crate::distributed::group::LIVE_BLOCK_SIZE,
-                        sync,
                         deadline: frame_deadline,
                     },
                     &mut super::FrameSeal::Skip,
@@ -1549,7 +1518,6 @@ impl Client {
             token: packed.token,
             start,
             end: appended,
-            durable_at_completion: true,
             payload: RetainedBytes::Packed { start, bytes },
         };
         self.rewrite_frame(&frame, deadline)?;
@@ -1664,9 +1632,6 @@ impl Client {
             }
             for write in &mut self.live_leased.packed.inflight {
                 write.deadline = deadline;
-            }
-            if let Some((id, covers, _)) = self.live_leased.flush_in_flight {
-                self.live_leased.flush_in_flight = Some((id, covers, deadline));
             }
         }
     }

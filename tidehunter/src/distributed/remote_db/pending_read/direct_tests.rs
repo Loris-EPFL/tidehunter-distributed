@@ -2,7 +2,6 @@
 
 use super::*;
 use crate::distributed::codec::{CompleteBatch, Mutation};
-use crate::distributed::durability::DurabilityTier;
 use crate::distributed::hybrid::location::{LocationTable, StreamLocation};
 use crate::distributed::hybrid::position::VersionPosition;
 use crate::distributed::hybrid::read::ValueReader;
@@ -45,7 +44,7 @@ impl Case {
     }
 
     fn build(batches: usize, max_pending_reads: usize, read_timeout: Duration) -> Self {
-        let fixture = Fixture::single_partition(DurabilityTier::Native, 16384);
+        let fixture = Fixture::single_partition(16384);
         let mut client = fixture.writer();
         client
             .set_live_metrics(Arc::clone(&fixture.metrics))
@@ -424,7 +423,7 @@ impl MultiOwnerCase {
         let mut frames = Vec::with_capacity(owners * batches_per_owner);
         let mut config = None;
         for owner in 0..owners {
-            let fixture = Fixture::single_partition(DurabilityTier::Native, 16384);
+            let fixture = Fixture::single_partition(16384);
             let registry_dir = tempdir::TempDir::new("direct-multi-registry").expect("registry");
             let registry = LiveConnectionRegistry::open(
                 &registry_dir.path().join("registry"),

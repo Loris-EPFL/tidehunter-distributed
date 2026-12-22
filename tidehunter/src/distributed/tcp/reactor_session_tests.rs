@@ -20,9 +20,7 @@ fn owner_deadline_close_names_the_expired_request_to_the_client() {
     );
     server
         .node
-        .set_durability(crate::distributed::durability::DurabilityConfig::with_tier(
-            crate::distributed::durability::DurabilityTier::Synchronous,
-        ))
+        .set_durability(crate::distributed::durability::DurabilityConfig::default())
         .unwrap();
     let mut client = server.client();
     client.timeout = Duration::from_secs(60);
@@ -65,10 +63,9 @@ fn owner_deadline_close_names_the_expired_request_to_the_client() {
 
 #[test]
 fn session_and_node_use_the_same_stream_class_for_every_wal_request() {
-    use crate::distributed::durability::DurabilityTier;
     use crate::distributed::tcp::leased_tests::Fixture;
     for variant in 0..3 {
-        let fixture = Fixture::new(DurabilityTier::Native, 128 * 1024);
+        let fixture = Fixture::new(128 * 1024);
         let mut client = fixture.writer_without_ahead();
         let mut other = fixture.client();
         client
@@ -176,11 +173,10 @@ fn control_admission_keeps_the_existing_session_bound() {
 
 #[test]
 fn lease_triggers_file_preparation_and_fence_joins_its_worker() {
-    use crate::distributed::durability::DurabilityTier;
     use crate::distributed::storage::LivePausePoint;
     use crate::distributed::tcp::leased_tests::Fixture;
     for paused in [false, true] {
-        let fixture = Fixture::new(DurabilityTier::Native, 16 * 1024);
+        let fixture = Fixture::new(16 * 1024);
         let mut client = fixture.writer_without_ahead();
         let log = fixture.node.log_for_test(1);
         let pause = paused.then(|| log.pause_live(LivePausePoint::PrepareBeforePublish));

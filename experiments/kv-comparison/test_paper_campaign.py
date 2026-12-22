@@ -54,7 +54,7 @@ class JobBuilderTest(unittest.TestCase):
         self.assertEqual(job["backend"], "tidehunter_nvme_rdma")
         self.assertEqual(job["owner_count"], 5)
         self.assertEqual(job["nvmeof_route"], "live")
-        self.assertEqual(job["durability_tier"], "native")
+        self.assertNotIn("durability_tier", job)
         self.assertEqual(job["owner_wal_geometry"], "paper")
         self.assertEqual(job["coordinator_cache_bytes"], paper_campaign.PAPER_COORDINATOR_CACHE_BYTES)
         self.assertEqual(len(job["paper"]["cache_off_workloads"]), 2)
@@ -1640,7 +1640,6 @@ class RunPhaseBracketTest(unittest.TestCase):
                                        1.0 - 512000 / (400 * 4096))
                 self.assertEqual(result["grant_hits"], 5)
                 self.assertEqual(result["grant_misses"], 5)
-                self.assertEqual(result["write_inline_fallbacks"], 5)
                 self.assertEqual(result["submit_ns"], 5_000_000_000)
                 self.assertEqual(result["read_enters"], 5)
                 self.assertIn("before", result["read_counters"])
@@ -2058,27 +2057,13 @@ class PerPhaseReadCounterTest(unittest.TestCase):
             "leased_packed_page_deferral_ns=1200 "
             "leased_packed_page_overlap_waits=2 "
             "leased_packed_page_overlap_wait_ns=800 "
-            "read_inline_fallback_drain=4 read_inline_fallback_busy=2 "
-            "read_inline_fallback_ring=1 read_inline_fallback_grant=5 "
-            "read_inline_fallback_credit=3 read_inline_fallback_paused=1 "
-            "read_inline_fallback_coalesced=7 read_inline_fallbacks=23 "
             "leased_write_ns=5000 leased_write_samples=4\n")
         self.assertEqual(raw["leased_packed_page_deferrals"], 3)
         self.assertEqual(raw["leased_packed_page_deferral_ns"], 1200)
         self.assertEqual(raw["leased_packed_page_overlap_waits"], 2)
         self.assertEqual(raw["leased_packed_page_overlap_wait_ns"], 800)
-        self.assertEqual(raw["read_inline_fallback_drain"], 4)
-        self.assertEqual(raw["read_inline_fallback_coalesced"], 7)
-        self.assertEqual(raw["read_inline_fallbacks"], 23)
         self.assertEqual(raw["leased_write_ns"], 5000)
         self.assertEqual(raw["leased_write_samples"], 4)
-
-    def test_parse_raw_reads_inline_reap_counters(self):
-        raw = paper_campaign._parse_raw(
-            "[1] RAW phase=mixed ops=10 elapsed_ns=1000000 keys=10 "
-            "live_inline_reap_contentions=11 live_inline_reap_handoffs=3\n")
-        self.assertEqual(raw["live_inline_reap_contentions"], 11)
-        self.assertEqual(raw["live_inline_reap_handoffs"], 3)
 
     def test_coordinator_kernel_snapshot_parses_and_brackets_deltas(self):
         softirqs = (
@@ -2154,10 +2139,6 @@ class PerPhaseReadCounterTest(unittest.TestCase):
             "tidehunter_nvmeof_live_grant_hits_total 10",
             "tidehunter_nvmeof_live_grant_misses_total 4",
             "tidehunter_nvmeof_live_grant_evictions_total 2",
-            "tidehunter_nvmeof_live_inline_fallback_queue_nonempty_total 1",
-            "tidehunter_nvmeof_live_inline_fallback_actor_draining_total 2",
-            "tidehunter_nvmeof_live_inline_fallback_lock_busy_total 3",
-            "tidehunter_nvmeof_live_inline_fallback_not_frontier_total 4",
             "tidehunter_nvmeof_live_lane_inflight_samples_total 100",
             "tidehunter_nvmeof_live_submit_samples_total 500",
             "tidehunter_nvmeof_live_submit_seconds_total 1.0",
@@ -2173,7 +2154,7 @@ class PerPhaseReadCounterTest(unittest.TestCase):
                                return_value=response):
             before = paper_campaign._scrape_read_counters()
         self.assertEqual(before["grant_hits"], 10.0)
-        self.assertEqual(before["write_inline_fallback_not_frontier"], 4.0)
+        self.assertNotIn("write_inline_fallback_not_frontier", before)
         self.assertEqual(before["submit_seconds"], 1.0)
         self.assertNotIn("lane_inflight_requests_max", before)
         after = dict(before)
@@ -2182,8 +2163,7 @@ class PerPhaseReadCounterTest(unittest.TestCase):
         deltas, info = paper_campaign._read_counter_deltas(before, after)
         self.assertIsNone(info["reason"])
         self.assertEqual(deltas["grant_hits"], 5)
-        self.assertEqual(deltas["write_inline_fallbacks"], 20)
-        self.assertEqual(deltas["write_inline_fallback_queue_nonempty"], 5)
+        self.assertNotIn("write_inline_fallbacks", deltas)
         self.assertEqual(deltas["submit_ns"], 5_000_000_000)
         self.assertEqual(deltas["read_io_ns"], 5_000_000_000)
         self.assertEqual(deltas["submit_samples"], 5)
@@ -2222,16 +2202,6 @@ class PerPhaseReadCounterTest(unittest.TestCase):
             "leased_packed_page_overlap_waits": 5,
             "leased_packed_page_overlap_wait_ns": 600,
             "leased_write_ns": 9000, "leased_write_samples": 8,
-            "read_inline_fallbacks": 6,
-            "read_inline_fallback_drain": 2,
-            "read_inline_fallback_busy": 1,
-            "read_inline_fallback_ring": 1,
-            "read_inline_fallback_grant": 2,
-            "read_inline_fallback_credit": 0,
-            "read_inline_fallback_paused": 0,
-            "read_inline_fallback_coalesced": 0,
-            "live_inline_reap_contentions": 13,
-            "live_inline_reap_handoffs": 4,
             "softirq_net_rx": 70, "softirq_block": 4, "softirq_tasklet": 4,
             "rdma_interrupts": 30,
             "system_cpu_user_ns": 500_000_000,
@@ -2246,29 +2216,23 @@ class PerPhaseReadCounterTest(unittest.TestCase):
             {"case_id": "case", "backend": "tidehunter_nvme_rdma",
              "value_size": 4096})[0]
         self.assertEqual(row["grant_hits"], 9)
-        self.assertEqual(row["write_inline_fallback_queue_nonempty"], 4)
-        self.assertEqual(row["write_inline_fallbacks"], 4)
+        self.assertNotIn("write_inline_fallback_queue_nonempty", row)
+        self.assertNotIn("write_inline_fallbacks", row)
         self.assertEqual(row["lane_cpu_share"], 0.25)
         self.assertEqual(row["submit_samples"], 7)
         self.assertEqual(row["leased_packed_page_deferral_ns"], 700)
         self.assertEqual(row["leased_write_ns"], 9000)
         self.assertEqual(row["leased_write_samples"], 8)
-        self.assertEqual(row["read_inline_fallback_grant"], 2)
-        self.assertEqual(row["read_inline_fallbacks"], 6)
-        self.assertEqual(row["live_inline_reap_contentions"], 13)
-        self.assertEqual(row["live_inline_reap_handoffs"], 4)
         self.assertEqual(row["softirq_net_rx"], 70)
         self.assertEqual(row["rdma_interrupts"], 30)
         self.assertEqual(row["system_cpu_softirq_ns"], 100_000_000)
         self.assertIs(row["device_snapshot_bracket_valid"], False)
         self.assertEqual(row["device_snapshot_after_delay_seconds"], 0.2)
         for column in ("grant_hits", "grant_misses", "grant_evictions",
-                       "write_inline_fallbacks", "lane_cpu_share",
+                       "lane_cpu_share",
                        "submit_samples", "leased_packed_page_deferrals",
-                       "read_inline_fallbacks", "read_inline_fallback_grant",
                        "leased_write_ns", "leased_write_samples",
-                       "live_inline_reap_contentions",
-                       "live_inline_reap_handoffs", "softirq_net_rx",
+                       "softirq_net_rx",
                        "softirq_block", "softirq_tasklet", "rdma_interrupts",
                        "system_cpu_user_ns", "system_cpu_sys_ns",
                        "system_cpu_softirq_ns",
@@ -2428,7 +2392,6 @@ class PerPhaseReadCounterTest(unittest.TestCase):
                 "leased_packed_page_overlap_waits": 5,
                 "leased_packed_page_overlap_wait_ns": 600,
                 "leased_write_ns": 9000, "leased_write_samples": 8,
-                "read_inline_fallbacks": 6,
                 "read_inline_fallback_drain": 2,
                 "read_inline_fallback_busy": 1,
                 "read_inline_fallback_ring": 1,

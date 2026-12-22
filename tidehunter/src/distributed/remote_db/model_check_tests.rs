@@ -45,8 +45,6 @@ struct Case {
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize)]
 struct LeasedCase {
-    synchronous: bool,
-    per_frame_fua: bool,
     window_one: bool,
 }
 
@@ -65,18 +63,8 @@ impl Case {
     fn value_bytes(&self) -> usize {
         4096
     }
-    fn flush_probe(&self) -> bool {
-        self.leased.synchronous && !self.leased.per_frame_fua && !self.leased.window_one
-    }
-    fn flush_cut(&self) -> bool {
-        matches!(
-            self.boundary.as_str(),
-            "flush_submitted_to_kernel" | "leased_flush_completed"
-        )
-    }
     fn gate_acks(&self) -> usize {
         1 + self.gate_waves * if self.concurrent { 8 } else { 3 }
-            + 2 * usize::from(self.flush_cut())
     }
 }
 
@@ -189,16 +177,6 @@ impl Restart {
             })
             .collect()
     }
-}
-
-/// The owner tier of a case is the tier of its leased profile.
-fn synchronous(case: &Case) -> bool {
-    case.leased.synchronous
-}
-
-/// Version B tracks Native owners with WAL replay under the default config.
-fn durable_prefix(case: &Case) -> bool {
-    !synchronous(case)
 }
 
 fn key_bytes(key: usize) -> [u8; 4] {
@@ -384,11 +362,6 @@ fn write_child(directory: &Path, case: &Case) {
         },
         |_| {},
     );
-    let fixture = if synchronous(case) {
-        fixture.synchronous()
-    } else {
-        fixture
-    };
     let mut plan = workload(case);
     for size in [57, 22, 16, 16] {
         let operation = plan.len();
@@ -481,36 +454,10 @@ fn write_child(directory: &Path, case: &Case) {
         // batches recoverable only from the WAL tail behind the baseline image.
     }
     db.flush_durable().unwrap();
-    if case.flush_cut() {
-        // A 57-key frame leaves less than a 22-key frame in this extent.
-        // The 22-key frame switches extent; two 16-key frames then fit beside
-        // it and exceed the unchanged 65536-byte GroupFlush threshold.
-        for id in WAVES * 2..WAVES * 2 + 2 {
-            write_call(&db, &recorder, case, &operations, &plan, id);
-        }
-        db.flush_durable().unwrap();
-    }
     leased::quiesce(&clients);
     write_model::open_gate();
-    if !case.flush_cut() {
-        for id in WAVES * 2..WAVES * 2 + 2 {
-            write_call(&db, &recorder, case, &operations, &plan, id);
-        }
-    }
-    if case.flush_probe() {
-        leased::flush_probe(
-            &db,
-            &recorder,
-            case,
-            &operations,
-            &plan,
-            &clients[3 % case.owners],
-        );
-    }
-    if !case.flush_probe() {
-        for id in WAVES * 2 + 2..WAVES * 2 + 4 {
-            write_call(&db, &recorder, case, &operations, &plan, id);
-        }
+    for id in WAVES * 2..WAVES * 2 + 4 {
+        write_call(&db, &recorder, case, &operations, &plan, id);
     }
     db.flush_durable().unwrap();
     db.force_rebuild_index().unwrap();
@@ -539,9 +486,8 @@ fn recover_child(directory: &Path) {
     // the parent checks that discarded acknowledged batches form a prefix
     // suffix in global version order.
     let recovery = db.recovery_stats();
-    assert_eq!(
+    assert!(
         !recovery.recovered_epochs.is_empty(),
-        durable_prefix(&case),
         "durable-prefix recovery selection {case:?}"
     );
     fs::write(
@@ -1106,9 +1052,9 @@ fn write_model_crash_soak() {
     let iterations = env_number("TH_MODEL_ITERATIONS", 32);
     assert!((1..=10_000).contains(&iterations));
     for iteration in 0..iterations {
-        // Unfiltered, iterations rotate through all eight leased profiles.
-        let profile = env_number("TH_MODEL_LEASED", iteration % 8);
-        assert!(profile < 8, "TH_MODEL_LEASED must be 0..8");
+        // Unfiltered, iterations rotate through both native leased profiles.
+        let profile = env_number("TH_MODEL_LEASED", iteration % 2);
+        assert!(profile < 2, "TH_MODEL_LEASED must be 0..2");
         let mut case = Case::new(
             seed.wrapping_add(iteration),
             env_number("TH_MODEL_OWNERS", [1, 2, 4][iteration as usize % 3]) as usize,

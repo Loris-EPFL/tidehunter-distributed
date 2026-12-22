@@ -82,5 +82,5 @@ class ValkeyOwnerReceiptTests(unittest.TestCase):
         job = next(job for job in campaign.make_matrix(spec) if job['backend'] in campaign.NVME_BACKENDS)
         with tempfile.TemporaryDirectory() as root:
             self.write_case(root, job)
-            with self.assertRaisesRegex(ValueError, 'owner receipts did not confirm the planned durability_tier'):
+            with self.assertRaisesRegex(ValueError, 'lacks qualified physical route evidence'):
                 campaign.summarize_case(root)

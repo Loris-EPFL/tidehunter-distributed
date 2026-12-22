@@ -658,7 +658,7 @@ fn saturated_inbox_handles_every_report() {
         &shared,
         Tracker::new(OWNERS, &DurableCutConfig::default(), FRAGMENT),
         Duration::from_millis(1),
-        &CutSources::new(1, crate::distributed::durability::DurabilityTier::Native),
+        &CutSources::new(1),
     );
     assert_eq!(
         shared.counters.persisted_next.load(Ordering::Relaxed),
@@ -722,7 +722,7 @@ fn poller_stops_instead_of_reconnecting_to_a_route_that_cannot_wait() {
         DurableCutConfig::default(),
         FRAGMENT,
         vec![target],
-        CutSources::new(1, crate::distributed::durability::DurabilityTier::Native),
+        CutSources::new(1),
         None,
     )
     .unwrap();

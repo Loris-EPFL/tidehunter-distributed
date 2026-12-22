@@ -8,7 +8,7 @@ use std::sync::atomic::Ordering;
 
 use super::super::leased_tests::worker;
 use crate::distributed::codec::CompleteBatch;
-use crate::distributed::durability::DurabilityTier;
+
 use crate::distributed::storage::DurableBatch;
 use crate::distributed::tcp::leased_tests::{Fixture, owner_read};
 use crate::distributed::test_bounds::PROGRESS_CAP;
@@ -31,10 +31,10 @@ fn assert_reads_back(fixture: &Fixture, batch: &CompleteBatch, receipt: &Durable
 /// reads back in order.
 #[test]
 fn write_survives_one_owner_connection_break() {
-    for tier in [DurabilityTier::Native, DurabilityTier::Synchronous] {
+    {
         let fixtures = [
-            Fixture::single_partition(tier, 64 * 1024),
-            Fixture::single_partition(tier, 64 * 1024),
+            Fixture::single_partition(64 * 1024),
+            Fixture::single_partition(64 * 1024),
         ];
         let mut workers = Vec::with_capacity(fixtures.len());
         for fixture in &fixtures {
@@ -93,19 +93,13 @@ fn write_survives_one_owner_connection_break() {
         }
         assert_eq!(acknowledged, 100, "every acknowledged batch has a receipt");
         let counts = fixtures[1].metrics.snapshot().counts;
-        assert_eq!(
-            counts.resume_attempts, 1,
-            "the second owner resumes once, tier {tier:?}"
-        );
-        assert_eq!(
-            counts.resume_refused, 0,
-            "no resume was refused, tier {tier:?}"
-        );
+        assert_eq!(counts.resume_attempts, 1, "the second owner resumes once");
+        assert_eq!(counts.resume_refused, 0, "no resume was refused");
         for (owner, (worker, failure)) in workers.into_iter().enumerate() {
             let _ = worker;
             assert!(
                 !failure.load(Ordering::Acquire),
-                "owner {owner} fail-stopped, tier {tier:?}"
+                "owner {owner} fail-stopped"
             );
         }
     }

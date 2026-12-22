@@ -1571,7 +1571,17 @@ impl Db {
     pub fn shape_yaml(&self) -> Result<String> {
         self.shape.to_yaml().map_err(error)
     }
+    /// Make each write of the native backend wait for a value WAL sync. The
+    /// distributed backend has only native durability.
+    ///
+    /// # Panics
+    /// Panics when `enabled` is true on a distributed database: the startup
+    /// setting `TH_SYNC_WRITES` asks for a durability that does not exist.
     pub fn set_native_durable(&self, enabled: bool) {
+        assert!(
+            !enabled || matches!(self.backend, Backend::Native(_)),
+            "TH_SYNC_WRITES=true: the distributed backend has only native durability. Unset TH_SYNC_WRITES or set it to false. Synchronous durability is on feat/nvmeof-extras."
+        );
         self.durable_native.store(enabled, Ordering::Relaxed);
     }
     /// # Panics

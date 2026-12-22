@@ -62,7 +62,6 @@ fn shutdown_fixture() -> Fixture {
             config.max_pending_reads = 4;
             config.max_pending_read_bytes = 128 * 1024;
             config.live_nvme.leased_write_window = Some(1);
-            config.live_nvme.leased_flush_min_frame_bytes = 0;
             config.live_nvme.max_inflight_requests = 4;
             config.live_nvme.max_inflight_bytes = 128 * 1024;
             config.live_nvme.connect_timeout_ms = 1000;

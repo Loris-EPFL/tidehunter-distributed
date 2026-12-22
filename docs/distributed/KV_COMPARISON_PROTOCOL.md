@@ -118,7 +118,7 @@ A result need not favor this implementation. Do not omit regressions, rejected a
 
 The primary portable contract is an opaque binary key/value API: complete point GET, blind full-value PUT, DELETE, explicit missing GET and ordered GET-many. A batch call is not a transaction. Crash-recovery atomicity, concurrent visibility and serializable isolation are separate properties. Only request an atomic write-batch profile when the backend declares the required mechanism; do not replace it with non-atomic client requests.
 
-Distributed Tidehunter's live visibility defaults to the native single-host contract: a write is readable once its own batch is inserted (no cross-owner prefix wait). Recovery replays every CRC-valid owner WAL frame; the `committed_witness` recovery contract and its `recovery` key were removed from the main line. `visibility: global_prefix` is the opt-in visibility arm; report the mode next to the durability tier and never compare runs of different modes as matched.
+Distributed Tidehunter's live visibility is the native single-host contract: a write is readable once its own batch is inserted (no cross-owner prefix wait). Recovery is the native contract and replays every CRC-valid owner WAL frame. The main line has no visibility, recovery or durability-tier option.
 
 Native Tidehunter ordinary writes return after mapped WAL/index work, not an fsync. Its explicit Value-WAL synchronization mode is a separate result. Current distributed Tidehunter uses an authoritative coordinator index and RF1 native-WAL owners; a complete batch is placed on one owner. Value-WAL file/directory synchronization is not proof of replicated HA, full coordinator/index transaction recovery or serializable cross-key transactions.
 

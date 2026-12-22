@@ -765,7 +765,7 @@ impl PartitionLog {
         max_bytes: usize,
         require_end: u64,
     ) -> Result<ReplayPage, StorageError> {
-        self.replay_page_bounded(from, limit, max_bytes, require_end, None, false)
+        self.replay_page_bounded(from, limit, max_bytes, require_end, false)
     }
 
     /// Replay bounded by the committed-prefix witness, starting at the largest
@@ -797,9 +797,8 @@ impl PartitionLog {
         limit: usize,
         max_bytes: usize,
         require_end: u64,
-        through: Option<u64>,
     ) -> Result<ReplayPage, StorageError> {
-        self.replay_page_bounded(from, limit, max_bytes, require_end, through, true)
+        self.replay_page_bounded(from, limit, max_bytes, require_end, true)
     }
 
     fn replay_page_bounded(
@@ -808,7 +807,6 @@ impl PartitionLog {
         limit: usize,
         max_bytes: usize,
         require_end: u64,
-        through: Option<u64>,
         align_start: bool,
     ) -> Result<ReplayPage, StorageError> {
         let (end, retired, live, strict_end) = {
@@ -830,21 +828,6 @@ impl PartitionLog {
                 "sealed WAL ends below the required position",
             ));
         }
-        // The committed-prefix witness is the replay cut: a group ending above
-        // it is beyond what the coordinator ever acknowledged. It must be a
-        // frame boundary; a witness inside a frame is corruption, never a
-        // silent truncation.
-        let end = match through.filter(|through| *through < end) {
-            Some(through) => {
-                if !through.is_multiple_of(8) || through < from {
-                    return Err(StorageError::Invalid(
-                        "committed witness is not a replay boundary",
-                    ));
-                }
-                through
-            }
-            None => end,
-        };
         let (from, proof) = if align_start {
             (
                 self.replay_start_at_or_below(from, end, retired.as_deref())?,
@@ -1382,7 +1365,6 @@ impl PartitionLog {
             replay_decodes: AtomicU64::new(0),
             frontier: std::sync::OnceLock::new(),
             sync_profile: Mutex::new(StorageWriteProfile::default()),
-            serve_unsynced: AtomicBool::new(false),
             persistence: Mutex::new(()),
             read_admission: parking_lot::RwLock::new(true),
             serving_retirement: Mutex::new(()),

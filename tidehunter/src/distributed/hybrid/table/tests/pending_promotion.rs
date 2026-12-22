@@ -12,7 +12,6 @@
 
 use super::{HybridTable, PublishedMutation, position, version};
 use crate::distributed::codec::RecordKind;
-use crate::distributed::durability::DurabilityTier;
 use crate::distributed::hybrid::config::HybridIndexConfig;
 use crate::distributed::hybrid::loader::CutSources;
 use crate::failpoints::FailPoint;
@@ -47,7 +46,7 @@ fn config(num_threads: usize) -> HybridIndexConfig {
 
 fn open(name: &str, num_threads: usize) -> (TempDir, HybridTable, CutSources, Arc<Metrics>) {
     let dir = TempDir::new(name).expect("scratch directory");
-    let cuts = CutSources::new(1, DurabilityTier::Native);
+    let cuts = CutSources::new(1);
     let metrics = Metrics::new();
     let table = HybridTable::open(
         dir.path(),

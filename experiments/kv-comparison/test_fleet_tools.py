@@ -14,7 +14,6 @@ from unittest.mock import MagicMock, patch
 import analyze
 import cloud_campaign
 import cloud_package
-import nvmeof_path
 import cloud_controller
 import fleet_tools
 import focused_analysis
@@ -483,16 +482,6 @@ class FleetToolsTests(unittest.TestCase):
                 with patch.object(cloud_package, 'elf_identity', return_value=bad):
                     with self.assertRaises(ValueError):
                         cloud_package.admit_admission_options(dict(build_command=expected, binary=bad), command, path)
-
-    def test_multi_owner_measurement_groups_reach_analysis(self):
-        source = cloud_campaign.make_focused_matrix('nvmeof_f8')[0]
-        jobs = [dict(copy.deepcopy(source), group=group, case_id=group + '-test')
-                for group in ('G33W', 'G33R', 'G33M')]
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp); matrix = root / 'matrix.json'
-            matrix.write_text(json.dumps({'jobs': jobs}))
-            rows = nvmeof_path.generate(matrix=matrix, output=root / 'analysis', settings_only=True)
-            self.assertEqual(len(rows), 3)
 
     def test_fio_completed_archive_analysis_and_pinning_tamper(self):
         job = self.jobs('nvmeof_write_ceiling')[0]

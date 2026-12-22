@@ -149,7 +149,7 @@ class FairPreFleetAdmission(unittest.TestCase):
                             str(Path(tmp) / "cells" / job["case_id"]),
                             storage_batches=cloud_controller.planned_write_batches_per_partition(job))
                         self.assertEqual(prep["coordinator_cache_bytes"], 0)
-                        self.assertEqual(prep["durability_tier"], "native")
+                        self.assertNotIn("durability_tier", prep)
 
     def test_setup_admission_names_every_missing_field(self):
         import cloud_controller
