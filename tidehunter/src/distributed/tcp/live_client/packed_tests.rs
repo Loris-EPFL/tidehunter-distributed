@@ -1547,6 +1547,74 @@ fn pack_page_eio_is_rewritten_before_the_page_flushes_again() {
 }
 
 /// Submit one arbitrary batch into the packed writer without draining it.
+/// A retained page write is rebuilt from its frames. Every image equals, byte
+/// for byte, what the write put in the owner file: the frames up to its end,
+/// including the tail of an earlier frame in its first page, and zeros after
+/// them, where later writes added frames.
+#[test]
+fn retained_page_writes_rebuild_the_written_bytes() {
+    let fixture = Fixture::single_partition(1 << 20);
+    let shape = crate::key_shape::KeyShape::from_yaml(&fixture.config.shape_yaml).expect("shape");
+    let mut client = fixture.writer();
+    client.set_frame_packing(FramePacking::Pack);
+    client.leased_test_resume(true);
+    let mut released = Vec::new();
+    for (sequence, value_len) in [40, 5000, 100, 3000, 32, 6000, 1].into_iter().enumerate() {
+        let batch = batch_with_value_len(&fixture, &shape, sequence as u64, value_len);
+        assert!(matches!(
+            submit_packed_batch(&mut client, batch, true),
+            LeasedSubmit::Submitted(_)
+        ));
+        client
+            .drain_leased_flights(&mut released, None)
+            .expect("the page write completes");
+    }
+    assert_eq!(released.len(), 7);
+    let extent = &client
+        .live_leased
+        .current
+        .as_ref()
+        .expect("a leased extent")
+        .lease
+        .extent;
+    let file = std::fs::File::open(&extent.segment.path).expect("owner WAL file");
+    let writes: Vec<_> = client
+        .live_leased
+        .retained
+        .iter()
+        .filter_map(|frame| match &frame.payload {
+            super::RetainedBytes::Packed { start, len, frames } => {
+                Some((*start, *len, frame.end, frames))
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(writes.len(), 7, "one page write per frame");
+    assert!(
+        writes
+            .iter()
+            .any(|(start, _, _, frames)| frames[0].0 < *start),
+        "a write rewrites the tail of an earlier frame"
+    );
+    for (start, len, end, frames) in writes {
+        let mut image = vec![0xa5; len];
+        super::fill_page(start, frames, &mut image).expect("rebuild");
+        let mut written = vec![0; len];
+        file.read_exact_at(&mut written, start % extent.segment.bytes)
+            .expect("owner WAL region");
+        let frame_bytes = usize::try_from(end - start).expect("within the write");
+        assert_eq!(
+            image[..frame_bytes],
+            written[..frame_bytes],
+            "write at {start}"
+        );
+        assert!(
+            image[frame_bytes..].iter().all(|&byte| byte == 0),
+            "write at {start} has bytes past its frames"
+        );
+    }
+}
+
 fn submit_packed_batch(
     client: &mut Client,
     batch: crate::distributed::codec::CompleteBatch,

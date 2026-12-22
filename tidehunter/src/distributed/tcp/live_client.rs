@@ -16,6 +16,9 @@ use write_accounting::record_write_timing;
 
 use crate::distributed::nvmeof::live_metrics::LiveTimingStage;
 use crate::distributed::types::{BatchVersion, PhysicalValueAddress};
+use smallvec::SmallVec;
+use std::collections::VecDeque;
+use std::sync::Arc;
 use std::time::Instant;
 
 #[cfg(any(test, feature = "test-utils"))]
@@ -832,9 +835,11 @@ enum FrameSeal<'a> {
     /// path, and its bytes must be identical to the original submission, so it
     /// re-encodes deterministically instead of asking the copy lanes.
     Retained(&'a crate::distributed::group::LiveFrame),
-    /// A packed page write: the exact page-range bytes to reproduce, including
-    /// the already-written prefix of its first page. The bytes are copied
-    /// verbatim, because a rewrite must not depend on the frame alone.
+    /// A packed page write from the open page buffer, starting at `base`.
+    /// `frames` are the sealed frames of that range: a resume that runs inside
+    /// the submission may trim the buffer above `base`.
+    Page { base: u64, frames: &'a PageFrames },
+    /// Bytes a resume rebuilt from the retained frames of a page write.
     Packed(&'a [u8]),
     /// The fixed 4 KiB extent tail marker: zeros with the skip header. It has
     /// no member copies, so it is written directly on the ordering thread.
@@ -846,13 +851,13 @@ enum RetainedBytes {
     /// The block layout's frame: re-encoding is deterministic and costs no
     /// hot-path copy, and the owner's receipt digest proves the identity.
     Frame(crate::distributed::group::LiveFrame),
-    /// A packed page write: the exact bytes of the whole block range, including
-    /// the already-written prefix of its first page. A rewrite must reproduce
-    /// that prefix, so the frame alone is not enough.
+    /// A packed page write of `len` bytes at the page boundary `start`. The
+    /// frames that share its pages are kept, not the written bytes: encoding
+    /// them again reproduces the write, see [`fill_page`].
     Packed {
-        /// Page-aligned absolute start of `bytes`.
         start: u64,
-        bytes: Vec<u8>,
+        len: usize,
+        frames: PageFrames,
     },
     /// The extent's fixed 4 KiB tail marker. It carries no frame bytes but is
     /// a write like any other: a detached queue must resend it in stream order
@@ -864,10 +869,37 @@ impl RetainedBytes {
     fn byte_len(&self) -> usize {
         match self {
             Self::Frame(frame) => frame.len(),
-            Self::Packed { bytes, .. } => bytes.len(),
+            Self::Packed { len, .. } => *len,
             Self::Skip => crate::distributed::group::LIVE_BLOCK_SIZE,
         }
     }
+}
+
+/// Sealed packed frames by absolute start, shared between the open page and
+/// every retained write of their pages.
+type PageFrames = SmallVec<[(u64, Arc<crate::distributed::group::LiveFrame>); 4]>;
+
+/// The bytes of the page write at `start`: the parts of `frames` that lie in
+/// `out`, each re-encoded (encoding is deterministic), and zeros elsewhere.
+fn fill_page(start: u64, frames: &PageFrames, out: &mut [u8]) -> Result<(), super::TcpError> {
+    out.fill(0);
+    let end = start + out.len() as u64;
+    let mut scratch = Vec::new();
+    for (at, frame) in frames {
+        let from = start.max(*at);
+        let to = end.min(*at + frame.len() as u64);
+        if from >= to {
+            continue;
+        }
+        scratch.resize(frame.len(), 0);
+        frame
+            .encode_into(&mut scratch)
+            .map_err(super::TcpError::component)?;
+        // Both ranges lie within `out` and `scratch` by the clamps above.
+        out[(from - start) as usize..(to - start) as usize]
+            .copy_from_slice(&scratch[(from - at) as usize..(to - at) as usize]);
+    }
+    Ok(())
 }
 
 /// One submitted write that the owner has not adopted yet, kept so a resume can
@@ -932,6 +964,8 @@ struct PackedPages {
     /// Page-aligned absolute start of `buffer`.
     start: u64,
     buffer: Vec<u8>,
+    /// The frames that reach into `buffer`, in order, when writes are resumed.
+    frames: VecDeque<(u64, Arc<crate::distributed::group::LiveFrame>)>,
     /// Absolute end of the frame bytes appended so far.
     appended_end: u64,
     /// Absolute end of the contiguous frame-byte prefix that completed page
@@ -954,6 +988,7 @@ impl PackedPages {
         self.token = token;
         self.start = start;
         self.buffer.clear();
+        self.frames.clear();
         self.appended_end = start;
         self.written_end = start;
         self.inflight.clear();
@@ -1208,7 +1243,31 @@ impl PackedPages {
             let drop = drop.min(self.buffer.len());
             self.buffer.drain(..drop);
             self.start = keep_from;
+            while self
+                .frames
+                .front()
+                .is_some_and(|(at, frame)| *at + frame.len() as u64 <= keep_from)
+            {
+                self.frames.pop_front();
+            }
         }
+    }
+
+    /// The frames with bytes in `[base, through)`.
+    fn frames_in(&self, base: u64, through: u64) -> PageFrames {
+        self.frames
+            .iter()
+            .filter(|(at, frame)| *at < through && *at + frame.len() as u64 > base)
+            .map(|(at, frame)| (*at, Arc::clone(frame)))
+            .collect()
+    }
+
+    /// The `len` buffered bytes from `base`, or `None` once a trim dropped
+    /// them. Bytes past the appended end are not buffered.
+    fn buffered(&self, base: u64, len: usize) -> Option<&[u8]> {
+        let local = usize::try_from(base.checked_sub(self.start)?).ok()?;
+        let tail = self.buffer.get(local..)?;
+        Some(&tail[..len.min(tail.len())])
     }
 }
 
@@ -3420,6 +3479,16 @@ impl super::Client {
             FrameSeal::Retained(group) => group
                 .encode_into(&mut buffer)
                 .map_err(super::TcpError::component),
+            FrameSeal::Page { base, frames } => {
+                match self.live_leased.packed.buffered(*base, buffer.len()) {
+                    Some(page) => {
+                        buffer[..page.len()].copy_from_slice(page);
+                        buffer[page.len()..].fill(0);
+                        Ok(())
+                    }
+                    None => fill_page(*base, frames, &mut buffer),
+                }
+            }
             FrameSeal::Packed(bytes) => {
                 buffer.copy_from_slice(bytes);
                 Ok(())
@@ -4653,20 +4722,35 @@ impl super::Client {
             "a whole page range covers exactly its own bytes"
         );
         let through = appended.min(write_end);
-        // Copy only the bytes this chunk writes, not the whole buffer, which
-        // still holds every byte a later rewrite of a covered page must
-        // reproduce.
-        let local = usize::try_from(base.saturating_sub(self.live_leased.packed.start))
-            .unwrap_or(usize::MAX);
-        let copied = write_len.min(self.live_leased.packed.buffer.len().saturating_sub(local));
-        let mut write_buf = self.live_leased.packed.buffer[local..local + copied].to_vec();
-        write_buf.resize(write_len, 0);
+        let frames = if self.resume_writes {
+            self.live_leased.packed.frames_in(base, through)
+        } else {
+            PageFrames::new()
+        };
+        // A resume sends these frames again in place of the written bytes.
+        #[cfg(test)]
+        if self.resume_writes {
+            let mut rebuilt = vec![0; write_len];
+            fill_page(base, &frames, &mut rebuilt)?;
+            let page = self
+                .live_leased
+                .packed
+                .buffered(base, write_len)
+                .unwrap_or_default();
+            assert!(
+                rebuilt[..page.len()] == *page && rebuilt[page.len()..].iter().all(|&b| b == 0),
+                "the retained frames differ from the page write at {base}"
+            );
+        }
         let offset = base % segment_bytes;
         let (id, deadline, submitted_at, _) = self.submit_leased_frame(
             offset,
             write_len,
             true,
-            &mut FrameSeal::Packed(&write_buf),
+            &mut FrameSeal::Page {
+                base,
+                frames: &frames,
+            },
             false,
             None,
         )?;
@@ -4727,7 +4811,8 @@ impl super::Client {
                 end: through,
                 payload: RetainedBytes::Packed {
                     start: base,
-                    bytes: write_buf,
+                    len: write_len,
+                    frames,
                 },
             };
             self.live_leased.retained_bytes = self
@@ -5139,9 +5224,15 @@ impl super::Client {
                 &mut self.live_leased.lanes,
                 &mut assembly,
             )?;
-            // The frame's bytes are in the packed page buffer, which a resume
-            // rewrites from directly, so the lane blocks are free here.
+            // The frame's bytes are in the packed page buffer, so the lane
+            // blocks are free here.
             self.live_leased.lanes.release(&mut assembly);
+            if self.resume_writes {
+                self.live_leased
+                    .packed
+                    .frames
+                    .push_back((cursor, Arc::new(group)));
+            }
             let current = self
                 .live_leased
                 .current
