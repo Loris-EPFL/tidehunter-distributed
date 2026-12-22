@@ -1218,7 +1218,7 @@ mod tests {
         let path = dir.path().join("cr");
         let shape = tiny_shape();
 
-        // A V4 header with an empty payload: the version check must fire before
+        // A V5 header with an empty payload: the version check must fire before
         // any attempt to deserialize it as a native payload.
         let mut bytes = Vec::new();
         bytes.extend_from_slice(&CONTROL_REGION_V2_SENTINEL.to_le_bytes());

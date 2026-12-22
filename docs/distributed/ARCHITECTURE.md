@@ -484,8 +484,8 @@ or `tail_bytes`. Only batches at or above the cut reach the index.
   (`sui-core/src/authority/authority_store_tables.rs`,
   `default_mutex_count() * 2`), so it has 2,048 cells (32 in debug). At 709
   million rows, a cell of a 1,024-cell keyspace holds about 0.7 million
-  entries, about 55 MB, or about 5 % of a 1 GiB fragment. A 32 MiB debug
-  fragment holds about 419 thousand 32-byte-key entries per cell.
+  entries, about 42 MB, or about 4 % of a 1 GiB fragment. A 32 MiB debug
+  fragment holds about 559 thousand 32-byte-key entries per cell.
 - Sharding is opt-in exactly as in native, through `index_auto_shard_threshold`
   (`TH_AUTOSHARD` in Sui, default false). A set threshold splits a cell into
   shards until each shard holds at most the threshold. With no threshold, a
@@ -559,7 +559,7 @@ Accepted weakenings against the Exact index (owner decision, 2026-11-20):
 
 `tidehunter/src/distributed/`:
 
-- Coordinator index: `hybrid/` (`position.rs` 48-byte version position,
+- Coordinator index: `hybrid/` (`position.rs` 28-byte encoded version position,
   `loader.rs` cut fronts and allocation watermarks, `region.rs` control-region V4,
   `replay.rs` owner-stream merge and version B filter, `snapshot.rs` snapshot
   pass, `table.rs` the index stack, `read.rs` value reader, `config.rs`
