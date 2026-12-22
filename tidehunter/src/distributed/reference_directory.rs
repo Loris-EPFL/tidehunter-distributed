@@ -247,11 +247,16 @@ impl Authority {
         })
         .map(|position| &self.pending[position])
     }
-    fn pending_version(&self, version: BatchVersion, hash: u64, work: &mut LookupWork) -> bool {
+    fn pending_version(
+        &self,
+        version: BatchVersion,
+        hash: u64,
+        work: &mut LookupWork,
+    ) -> Option<&Arc<RegisteredBatch>> {
         PendingIndex::find(&self.index.versions, hash, &self.pending, work, |batch| {
             batch.version == version
         })
-        .is_some()
+        .map(|position| &self.pending[position])
     }
     /// Pending offsets strictly increase (checked at publication).
     fn pending_address(&self, address: PhysicalValueAddress) -> Option<&Arc<RegisteredBatch>> {
@@ -689,7 +694,9 @@ impl ReferenceDirectory {
                 return Ok(ConflictLookup::Existing(batch.receipt()));
             }
             let version_hash = authority.index.version_hash(version);
-            let version_pending = authority.pending_version(version, version_hash, work);
+            let version_pending = authority
+                .pending_version(version, version_hash, work)
+                .is_some();
             let history_id = authority.history_may_hold();
             let history_version = !version_pending && authority.history_may_hold();
             let reader = (history_id || history_version).then(|| authority.history.clone());
@@ -765,11 +772,13 @@ impl ReferenceDirectory {
 
 impl ReferenceDirectoryWriter {
     pub(crate) fn receipt_group_end(&self, receipt: AppendedBatch) -> Result<u64, StorageError> {
+        // By version: an operation id can name more than one batch.
+        let version = receipt.version();
         let reader = {
             let authority = self.directory.authority.read();
-            let hash = authority.index.id_hash(receipt.id());
+            let hash = authority.index.version_hash(version);
             if let Some(batch) = authority
-                .pending_id(receipt.id(), hash, &mut LookupWork::default())
+                .pending_version(version, hash, &mut LookupWork::default())
                 .filter(|batch| batch.receipt() == receipt)
             {
                 return Ok(batch.group_end);
@@ -777,7 +786,7 @@ impl ReferenceDirectoryWriter {
             authority.history.clone()
         };
         let record = reader
-            .lookup(receipt.id())?
+            .lookup_version(version)?
             .filter(|record| record.receipt() == receipt)
             .ok_or(StorageError::Invalid("receipt not from this log"))?;
         Ok(record.group_end)

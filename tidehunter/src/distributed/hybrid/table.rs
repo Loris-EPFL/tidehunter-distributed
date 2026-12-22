@@ -1246,14 +1246,12 @@ impl TableInner {
     /// overlay below the flush frontier, the same hazard a request-time frontier
     /// has), so the durable-copy wait of `flush_relocated` also runs under it.
     ///
-    /// **Bound on the latch hold.** That wait (`WriteCore::await_copies_durable`)
-    /// is at most `8 * durable_cut.lag_ms + config.timeout`, capped at 120 s
-    /// (`COPY_DURABLE_LAG_MULTIPLE`, `COPY_DURABLE_WAIT_CAP`), per chunk; on
-    /// expiry the pass ends with the typed `copies_not_durable` deferral and the
-    /// latch drops with it. While it is held `last_processed` cannot pass `q`,
-    /// so no snapshot store moves the stored cut beyond `q`: a stalled owner
-    /// delays index promotion and the retirement witness that follows the
-    /// stored cut by at most that bound per chunk.
+    /// **The latch hold.** That wait (`WriteCore::await_copies_durable`) has no
+    /// time bound, as native's value WAL sync: it ends when the owners made the
+    /// copies durable, when one fails, or at shutdown. While the latch is held
+    /// `last_processed` cannot pass `q`, so no snapshot store moves the stored
+    /// cut beyond `q`: a slow owner delays index promotion and the retirement
+    /// witness that follows the stored cut.
     pub(crate) fn relocation_view(
         &self,
         ks: KeySpace,
