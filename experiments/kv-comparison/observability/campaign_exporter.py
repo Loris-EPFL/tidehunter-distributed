@@ -163,9 +163,7 @@ LIVE_NVMEOF_PEAKS = ("lane_inflight_request_max", "lane_inflight_op_max", "max_l
                     "max_leased_slots_in_flight",
                     # Deepest per-slot dependent mailbox observed at a gate
                     # registration (parallel publication).
-                    "max_parallel_dependents",
-                    # Most batches inside `insert_published` at once.
-                    "max_native_commits_in_flight")
+                    "max_parallel_dependents")
 
 
 def live_nvmeof_expected_counters():
@@ -192,7 +190,8 @@ ARCHIVE_LIVE_NVME_FIELDS = ("reserve_exchanges", "complete_exchanges", "payload_
 ARCHIVE_LIVE_NVME_STAGES = ("owner_completion", "allocation", "persistence",
                             "wal_persistence", "wal_namespace", "frontier_file", "frontier_namespace",
                             "leased_put_readable_own", "leased_put_readable_prefix")
-ARCHIVE_LIVE_NVME_PEAKS = ("max_publication_queue_depth", "max_leased_flush_covered_frames")
+ARCHIVE_LIVE_NVME_PEAKS = ("max_publication_queue_depth", "max_leased_flush_covered_frames",
+                           "max_native_commits_in_flight")
 ARCHIVE_LIVE_NVME_COUNTERS = set(ARCHIVE_LIVE_NVME_FIELDS) | {
     stage + suffix for stage in ARCHIVE_LIVE_NVME_STAGES for suffix in ("_ns", "_samples")}
 

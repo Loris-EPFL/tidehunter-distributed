@@ -111,12 +111,6 @@ fn fields(s: &LiveNvmeStats) -> Vec<(&'static str, u64, bool, &'static str)> {
             "ppoll slices spent by parked acknowledgement waits, one syscall each, at most 20 per wait",
         ),
         (
-            "read_lane_pin_failures_total",
-            c.read_lane_pin_failures,
-            false,
-            "Read lane affinity failures",
-        ),
-        (
             "leased_bytes_total",
             c.leased_bytes,
             false,
@@ -767,12 +761,6 @@ fn fields(s: &LiveNvmeStats) -> Vec<(&'static str, u64, bool, &'static str)> {
             c.grant_evictions,
             false,
             "Steady-state cached subsystem grants evicted by the per-lane grant capacity",
-        ),
-        (
-            "lane_poll_unsupported_grants_total",
-            c.lane_poll_unsupported_grants,
-            false,
-            "Lane grants whose block device has queue/io_poll=0 and used the interrupt ring",
         ),
         (
             "copy_bytes_avoided_total",
