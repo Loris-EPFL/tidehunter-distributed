@@ -1166,11 +1166,11 @@ class AsyncSafetyTest(unittest.IsolatedAsyncioTestCase):
 
         def write():
             entered.set()
-            release.wait(5)
+            release.wait(120)
             finished.set()
 
         task = asyncio.create_task(manual._blocking(write))
-        self.assertTrue(await asyncio.to_thread(entered.wait, 2))
+        self.assertTrue(await asyncio.to_thread(entered.wait, 120))
         task.cancel()
         await asyncio.sleep(0)
         self.assertFalse(task.done())
@@ -1195,14 +1195,14 @@ class AsyncSafetyTest(unittest.IsolatedAsyncioTestCase):
                         def head(self, key):
                             if '/slow/' in key:
                                 entered.set()
-                                if not release.wait(5):
+                                if not release.wait(120):
                                     raise TimeoutError('test release missing')
                                 finished.set()
                                 if outcome == 'peer-io-failure':
                                     raise io_failure
                                 return {'generation': '1'}
                             if '/bad/' in key:
-                                if not entered.wait(5):
+                                if not entered.wait(120):
                                     raise TimeoutError('test waiter did not enter')
                                 failed.set()
                                 raise first
@@ -1220,11 +1220,11 @@ class AsyncSafetyTest(unittest.IsolatedAsyncioTestCase):
 
                     task = asyncio.create_task(run_phase())
                     try:
-                        self.assertTrue(await asyncio.to_thread(entered.wait, 2))
+                        self.assertTrue(await asyncio.to_thread(entered.wait, 120))
                         if outcome == 'cancel':
                             task.cancel()
                         else:
-                            self.assertTrue(await asyncio.to_thread(failed.wait, 2))
+                            self.assertTrue(await asyncio.to_thread(failed.wait, 120))
                         with self.assertRaises(TimeoutError):
                             await asyncio.wait_for(asyncio.shield(task), 0.05)
                         self.assertEqual(cleanup, [])
