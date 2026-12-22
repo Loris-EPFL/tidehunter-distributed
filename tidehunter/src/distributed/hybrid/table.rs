@@ -41,8 +41,9 @@
 //! lock-free cut cells; there is no table-wide insert gate or fence. A
 //! multi-mutation batch stages pending entries under the row locks and commits
 //! one `Transaction`; a single-mutation batch calls `LargeTable::insert` /
-//! `remove` directly. Lock order is row locks only; flush, promotion,
-//! relocation and replay take row locks without any insert gate.
+//! `remove` directly. Lock order is row locks only (plus the promotion queue
+//! lock, which is never nested with a row lock); flush, promotion, relocation
+//! and replay take row locks without any insert gate.
 
 use super::config::HybridIndexConfig;
 use super::loader::{
@@ -94,6 +95,7 @@ use std::sync::atomic::AtomicBool;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock, mpsc};
 use std::thread;
+use tidehunter_sync_core::pending::{DirtyFlag, DirtyQueue};
 
 /// The live-read cut of `native` visibility: above every real version, in
 /// every epoch. A position's epoch is its fencing generation, and the sequencer
@@ -236,6 +238,14 @@ pub(crate) struct TableInner {
     /// opener (native `Db::pending_promotion_threads`). `len()` is the shard
     /// count publication hashes against.
     pending_promotion_threads: Box<[OnceLock<thread::Thread>]>,
+    /// Per-keyspace offset of its first mutex in `pending_flags`.
+    pending_flag_offsets: Box<[usize]>,
+    /// Hybrid-owned dirty flags, one per `(keyspace, mutex)`.
+    pending_flags: Box<[DirtyFlag]>,
+    /// Hybrid-owned bounded queues of dirty `(keyspace, mutex)` pairs, one per
+    /// promotion shard. Producers push after commit and after releasing the
+    /// row lock; the promotion thread drains before taking a row lock.
+    pending_queues: Box<[DirtyQueue<(usize, usize)>]>,
     /// See [`HybridTable::set_after_pin_sample`].
     #[cfg(test)]
     after_pin_sample: Mutex<Option<Box<dyn Fn() + Send + Sync>>>,
@@ -381,6 +391,19 @@ impl HybridTable {
             cuts.clone(),
             index_blob_cache,
         ));
+        let mut pending_flag_offsets = Vec::with_capacity(shape.num_ks());
+        let mut pending_flag_count = 0usize;
+        for ks in shape.iter_ks() {
+            pending_flag_offsets.push(pending_flag_count);
+            pending_flag_count += ks.num_mutexes();
+        }
+        let pending_flags = (0..pending_flag_count)
+            .map(|_| DirtyFlag::new())
+            .collect::<Box<[_]>>();
+        let num_promotion_shards = config.num_pending_promotion_threads.max(1);
+        let pending_queues = (0..num_promotion_shards)
+            .map(|_| DirtyQueue::new(pending_flag_count))
+            .collect::<Box<[_]>>();
         let (senders, receivers): (Vec<_>, Vec<_>) = (0..config.num_flusher_threads)
             .map(|_| mpsc::channel())
             .unzip();
@@ -441,6 +464,9 @@ impl HybridTable {
             pending_promotion_threads: (0..config.num_pending_promotion_threads.max(1))
                 .map(|_| OnceLock::new())
                 .collect(),
+            pending_flag_offsets: pending_flag_offsets.into_boxed_slice(),
+            pending_flags,
+            pending_queues,
             #[cfg(test)]
             after_pin_sample: Mutex::new(None),
             #[cfg(test)]
@@ -862,6 +888,43 @@ impl TableInner {
 
     pub(crate) fn ks_desc(&self, ks: KeySpace) -> &KeySpaceDesc {
         &self.contexts.ks_context(ks).ks_config
+    }
+
+    fn mark_hybrid_dirty(&self, keyspace: KeySpace, mutex: usize) -> Option<usize> {
+        let offset = *self.pending_flag_offsets.get(keyspace.as_usize())?;
+        let flag = self.pending_flags.get(offset + mutex)?;
+        if !flag.mark() {
+            return None;
+        }
+        let shard = mutex % self.pending_queues.len();
+        self.pending_queues[shard]
+            .push((keyspace.as_usize(), mutex))
+            .then_some(shard)
+    }
+
+    /// Drains this promotion shard's hybrid queue and promotes every
+    /// `(keyspace, mutex)` whose flag is still set. The queue lock is released
+    /// before any row lock is taken.
+    fn promote_dirty_queue(&self, shard_idx: usize, num_shards: usize) -> Result<(), LocalDbError> {
+        self.table.fp.fp_promote_dirty_pending();
+        debug_assert_eq!(num_shards, self.pending_queues.len());
+        let Some(queue) = self.pending_queues.get(shard_idx) else {
+            return Ok(());
+        };
+        let mut entries = Vec::new();
+        queue.drain_into(&mut entries);
+        for (ks_idx, mutex) in entries {
+            let Some(offset) = self.pending_flag_offsets.get(ks_idx) else {
+                continue;
+            };
+            let Some(flag) = self.pending_flags.get(offset + mutex) else {
+                continue;
+            };
+            if flag.take() {
+                self.table.promote_pending_shard(self, ks_idx, mutex)?;
+            }
+        }
+        Ok(())
     }
 
     /// Cold: the snapshot pass is the only writer.
@@ -1478,13 +1541,19 @@ impl TableInner {
             }
         }
         transaction.commit();
-        let shards = self.pending_promotion_threads.len();
-        let mut wake = vec![false; shards];
-        for (_keyspace, mutex) in touched {
-            wake[mutex % shards] = true;
+        // Mark the hybrid dirty queue after commit (the row locks were
+        // already released), and wake only a shard whose queue went from
+        // empty to non-empty.
+        let mut wake: SmallVec<[usize; 8]> = SmallVec::new();
+        for (keyspace, mutex) in touched {
+            if let Some(shard) = self.mark_hybrid_dirty(keyspace, mutex)
+                && !wake.contains(&shard)
+            {
+                wake.push(shard);
+            }
         }
-        for (shard, touched) in wake.iter().enumerate() {
-            if *touched && let Some(worker) = self.pending_promotion_threads[shard].get() {
+        for shard in wake {
+            if let Some(worker) = self.pending_promotion_threads[shard].get() {
                 worker.unpark();
             }
         }
@@ -1785,11 +1854,7 @@ fn start_pending_promotion_job(
                         .pending_promotion_job_time_mcs
                         .clone()
                         .mcs_timer();
-                    if let Err(error) =
-                        table
-                            .table
-                            .promote_dirty_pending(table.as_ref(), shard_idx, num_shards)
-                    {
+                    if let Err(error) = table.promote_dirty_queue(shard_idx, num_shards) {
                         // `BackgroundHealth::record_error` speaks native `DbError`;
                         // the hybrid error carries the same kind and text.
                         let failure = DbError::Io(std::io::Error::new(
