@@ -2531,6 +2531,7 @@ impl RemoteDatabase {
         }
         recovery_stats.cut_discarded_batches = cut_plan.as_ref().map_or(0, |plan| plan.discarded);
         let mut cut_record = None;
+        let mut cut_record_changed = false;
         if let Some(plan) = cut_plan {
             let recovery_result = plan.finish(epoch, &served_retained);
             for recovered in &recovery_result.recovered {
@@ -2567,7 +2568,8 @@ impl RemoteDatabase {
                     recovered_state_cut.sequence
                 )));
             }
-            cut_record = recovery_result.record;
+            cut_record_changed = recovery_result.changed;
+            cut_record = Some(recovery_result.record);
         }
         recovery_stats.tail_replay_ns = elapsed(replay_started);
         // W1: one thread per database retires a queue a resume detached. It
@@ -2679,7 +2681,7 @@ impl RemoteDatabase {
         }
         // The truncation decided above and the tracked epoch are durable before
         // any caller can observe this epoch: a discarded batch never returns.
-        if let Some(record) = &cut_record {
+        if cut_record_changed && let Some(record) = &cut_record {
             durable_cut::persist_open_record(&path, record)?;
         }
         #[cfg(test)]

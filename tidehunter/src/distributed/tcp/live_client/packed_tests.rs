@@ -2189,15 +2189,25 @@ fn pack_continuous_appends_settle_a_rollover_and_land_in_the_next_extent() {
         .drain_leased_flights(&mut released, Some(&timeline))
         .expect("the last extent drains");
     assert_eq!(released.len(), 48, "every frame releases exactly once");
-    // Receipt order proves every frame landed in reservation order across the
-    // switch: no frame was appended behind the retired grant.
-    let offsets: Vec<u64> = released
+    // Version order proves every frame landed in reservation order across the
+    // switch: no frame was appended behind the retired grant. Confirmation
+    // releases frames independently, so sort by version before checking offsets.
+    let mut frames: Vec<(u64, u64)> = released
         .iter()
-        .map(|(_, receipts)| receipts[0].appended().address().offset)
+        .map(|(_, receipts)| {
+            let appended = receipts[0].appended();
+            (appended.version().sequence, appended.address().offset)
+        })
         .collect();
+    frames.sort_unstable_by_key(|frame| frame.0);
+    assert_eq!(
+        frames.iter().map(|frame| frame.0).collect::<Vec<_>>(),
+        (10_000..10_048).collect::<Vec<_>>(),
+        "every submitted version releases once"
+    );
     assert!(
-        offsets.windows(2).all(|pair| pair[0] < pair[1]),
-        "receipt offsets ascend across the rollover: {offsets:?}"
+        frames.windows(2).all(|pair| pair[0].1 < pair[1].1),
+        "receipt offsets ascend by version across the rollover: {frames:?}"
     );
 }
 
