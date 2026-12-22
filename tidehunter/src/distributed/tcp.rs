@@ -220,12 +220,13 @@ pub struct NodeConfig {
     /// live record resolution (see `max_device_reads_per_status`).
     #[serde(default = "default_async_read_policy")]
     pub wal_member_read_policy: super::storage::WalMemberReadPolicy,
-    /// Eagerly write and sync zeros across each whole external WAL file when the
-    /// owner creates it, instead of the default fragment fill. A synchronous
-    /// owner materializes each lease fragment before granting it even with this
-    /// off; a native owner pays no fill unless this is on. On by default and
-    /// always serialized: an absent key means on, and opting out requires
-    /// `false`.
+    /// Preallocate (`fallocate`) WAL files early: the first file when the owner
+    /// creates a stream, later files with the lookahead maps. When false, a
+    /// file is allocated when it is first prepared for a lease. No setting
+    /// writes zeros to a whole file, and a recovered stream is never written.
+    /// The synchronous tier fills each fragment before its grant; the native
+    /// tier never fills. On by default and always serialized: an absent key
+    /// means on, and opting out requires `false`.
     #[serde(default = "default_wal_prewrite")]
     pub wal_prewrite: bool,
     /// With `wal_member_read_policy: async`, caps `NodeStatus::max_reads` and

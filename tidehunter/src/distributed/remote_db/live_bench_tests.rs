@@ -1559,8 +1559,9 @@ fn overhead_case(
     repetition: usize,
     idle: Duration,
 ) -> Value {
-    // `C-buf-pre` pre-writes (zero-fills and syncs) each WAL file before grant.
-    // A `-base` suffix selects the pre-change write path in this process.
+    // `C-buf-pre` sets `wal_prewrite`, which only changes when a fresh owner
+    // stream fallocates its files; the tier decides fragment fill. A `-base`
+    // suffix selects the pre-change write path in this process.
     let base = arm.ends_with("-base");
     let arm_kind = arm.trim_end_matches("-base");
     crate::distributed::storage::BASELINE_WRITE_PATH.store(base, Ordering::Relaxed);
