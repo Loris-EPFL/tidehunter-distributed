@@ -751,7 +751,7 @@ fn flight_slots_are_not_divided_across_owners() {
         "the five owner registries stay inside the pending byte budget: {metadata}"
     );
     assert!(
-        ReadService::flight_slot_layout(1, ReadService::MIN_FLIGHT_BYTES, 5).is_err(),
+        ReadService::flight_slot_layout(1, 5 * 512, 5).is_err(),
         "five owner registries must still fail closed when the byte budget cannot hold them"
     );
 }
