@@ -466,14 +466,18 @@ pub struct RemoteDatabaseConfig {
     /// in flight, whatever `ceil(unresolved / leased_min_batches_per_frame)`
     /// would allow. Absent means the transport flight window, the §5.5 clamp;
     /// packed pages set 2. A configured value must satisfy
-    /// `target_inflight * write_frame_bytes <= resume_retain_bytes` (two write
-    /// windows, 64 MiB cap), else open fails: a resume window could not retain
-    /// the frames this cap admits.
+    /// `page_writes * max_write_bytes <= resume_retain_bytes` (two write
+    /// windows, 64 MiB cap), where `max_write_bytes` is the largest frame or,
+    /// for packed pages, the largest page write; else open fails: a resume
+    /// window could not retain the writes this cap admits.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub target_inflight: Option<usize>,
     /// Experiment knob: microseconds a ready group may wait at the in-flight
     /// bound for a free flight before it seals anyway. Absent or zero never
     /// adds a deadline, so the seal path keeps today's latency (default 0).
+    /// A packed frame whose end lies inside an in-flight page is withheld
+    /// until that page write completes; its own I/O deadline bounds that wait,
+    /// and this knob does not shorten it.
     #[serde(default, skip_serializing_if = "is_zero_u64")]
     pub max_wait_us: u64,
     /// `p_min` of the seal policy: `K_target = ceil(unresolved / p_min)` keeps
@@ -491,7 +495,10 @@ pub struct RemoteDatabaseConfig {
     /// write seals at once and the frame carries the writes already queued.
     /// It ignores `target_inflight` and `leased_min_batches_per_frame`; the
     /// flight window stays the only bound, and the resume-retain budget
-    /// already covers every frame it admits (two write windows). `adaptive`
+    /// already covers every frame it admits (two write windows). On the
+    /// packed native tier a ready frame ending inside an in-flight page write
+    /// is withheld until that page's completion or I/O deadline, so it joins
+    /// the next larger frame instead of waiting on the page overlap. `adaptive`
     /// selects the §5.5 policy: seal when the frame is full, nothing is in
     /// flight, in-flight is below the adaptive `K_target`, or the wait
     /// deadline expires. The key is always serialized, so an executed
@@ -1160,20 +1167,30 @@ impl RemoteDatabaseConfig {
                     ));
                 }
                 // Retention inequality: a resume window must retain every
-                // frame the adaptive cap admits at its largest size. A target
-                // above it would defer every submission once the retained
-                // prefix fills, so open fails instead.
-                if let Some(target) = self.target_inflight {
-                    let retained =
-                        crate::distributed::tcp::LiveClientConfig::resume_retain_bytes_for(
-                            live.max_inflight_bytes,
-                        );
-                    let admitted = write_frame.checked_mul(target);
-                    if admitted.is_none_or(|bytes| bytes > retained) {
-                        return Err(LocalDbError::new(format!(
-                            "target_inflight {target} x {write_frame} write-frame bytes exceed the {retained}-byte resume retention budget"
-                        )));
-                    }
+                // write the cap admits at its largest size. Packed pages admit
+                // page writes, not just frames, and their default cap is two.
+                let packed = self.effective_frame_packing().is_pack();
+                let page_writes = self.target_inflight.unwrap_or(if packed {
+                    PACKED_PAGE_INFLIGHT_DEFAULT
+                } else {
+                    1
+                });
+                let max_write = if packed {
+                    write_frame
+                        .checked_add(2 * 4096)
+                        .ok_or_else(|| LocalDbError::new("live packed write size overflow"))?
+                } else {
+                    write_frame
+                };
+                let retained =
+                    crate::distributed::tcp::LiveClientConfig::resume_retain_bytes_for(
+                        live.max_inflight_bytes,
+                    );
+                let admitted = max_write.checked_mul(page_writes);
+                if admitted.is_none_or(|bytes| bytes > retained) {
+                    return Err(LocalDbError::new(format!(
+                        "{page_writes} x {max_write} packed write bytes exceed the {retained}-byte resume retention budget"
+                    )));
                 }
             }
         }
