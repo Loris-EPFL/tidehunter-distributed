@@ -41,9 +41,8 @@ pub(in crate::distributed::remote_db) struct PublisherCheckpoint<'a> {
 }
 
 pub(in crate::distributed::remote_db) struct PublisherState {
-    /// The retry window: the last `WAL_REPLAY_WINDOW_BATCHES` published batches,
-    /// oldest first. Filled at publication and replaced by a persisted window at
-    /// open.
+    /// The retry window: the last `WAL_REPLAY_WINDOW_BATCHES` published batches.
+    /// Empty at open, filled at publication.
     pub recent: ReceiptWindow,
     pub positions: BTreeMap<(u32, u64), StreamPosition>,
     /// Adopted R1 callback starts; they only rise.
@@ -447,11 +446,6 @@ impl WriteCore {
             .live_metrics
             .as_ref()
             .and_then(|metrics| metrics.register().ok());
-        // The live-read fence is on the read path of the table, which exists
-        // before these counters; attach them once, before the first write.
-        if let Some(counters) = &publication_counters {
-            open.table.attach_publication_counters(Arc::clone(counters));
-        }
         // The state moves into the actor thread as soon as the core exists.
         let publisher_state = open.publisher;
         let publisher = PublisherHandle::new(
