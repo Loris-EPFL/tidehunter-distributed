@@ -1360,8 +1360,6 @@ const LIVE_NVMEOF_PEAK_FIELDS: &[&str] = &[
     // Deepest per-slot dependent mailbox observed at a gate registration
     // (parallel publication), peak.
     "max_parallel_dependents",
-    // Most batches inside `insert_published` at once, peak.
-    "max_native_commits_in_flight",
 ];
 /// Component groups this binary no longer samples. Readers admit a listed group
 /// as explicitly unavailable and still reject an absent group that is not listed,

@@ -6,7 +6,6 @@ use super::{HybridTable, PublishedMutation, ResolvedValue, member_offset, positi
 use crate::distributed::codec::RecordKind;
 use crate::distributed::hybrid::config::HybridIndexConfig;
 use crate::distributed::hybrid::loader::CutSources;
-use crate::distributed::nvmeof::live_metrics::LiveNvmeMetrics;
 use crate::failpoints::FailPoint;
 use crate::index::index_format::IndexIterCaches;
 use crate::key_shape::{KeyShape, KeyShapeBuilder, KeySpace, KeyType};
@@ -82,26 +81,6 @@ fn two_batches_on_disjoint_shards_are_both_staged_before_commit() {
     let a_keys = keys_for_mutex(&table, ks, 0, 2);
     let b_keys = keys_for_mutex(&table, ks, 1, 2);
 
-    // The overlap gauge counts only while a write profile is armed.
-    let metrics = LiveNvmeMetrics::new();
-    table.attach_publication_counters(metrics.register().expect("register counters"));
-    let peak = || metrics.snapshot().counts.max_native_commits_in_flight;
-    let value = Bytes::from_static(b"v");
-    table
-        .insert_published(
-            &[PublishedMutation {
-                keyspace: ks,
-                key: &keys_for_mutex(&table, ks, 0, 8)[7],
-                kind: RecordKind::Put,
-                position: position(1, 1),
-                value: Some(&value),
-            }],
-            64,
-        )
-        .expect("unarmed put publishes");
-    assert_eq!(peak(), 0, "no profile is armed");
-    metrics.arm_write_stages(1);
-
     let (entered_a, resume_a) = table.pause_after_member(0);
     let writer_a = {
         let table = table.clone();
@@ -149,11 +128,6 @@ fn two_batches_on_disjoint_shards_are_both_staged_before_commit() {
     entered_b
         .recv_timeout(WAIT)
         .expect("the second batch enters the index apply while the first is paused");
-    assert!(
-        peak() >= 2,
-        "both batches must be inside insert_published at once, peak={}",
-        peak(),
-    );
     for key in a_keys.iter().chain(b_keys.iter()) {
         assert_absent(&table, ks, key);
     }

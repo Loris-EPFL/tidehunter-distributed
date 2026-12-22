@@ -62,7 +62,6 @@ use crate::container::LargeTableContainer;
 use crate::context::KsContext;
 use crate::db::{CONTROL_REGION_FILE, DbError};
 use crate::distributed::hybrid::loader::KsContextVec;
-use crate::distributed::nvmeof::live_metrics::LiveNvmeCounters;
 use crate::distributed::remote_db::StreamControls;
 use crate::distributed::storage::LocalDbError;
 use crate::distributed::types::{BatchVersion, RecordKind};
@@ -213,13 +212,6 @@ pub(crate) struct TableInner {
     >,
     cuts: CutSources,
     allocation: Arc<AllocationView>,
-    /// Batches inside `insert_published` that entered while a write profile
-    /// was armed; the peak goes to `publication_counters` (Relaxed evidence).
-    native_commits_in_flight: AtomicU64,
-    /// The live NVMe-oF counters of the owning database, attached once the
-    /// write core exists. Evidence only (the commit-overlap gauge); an
-    /// unattached table (unit tests, a refused producer) counts nothing.
-    publication_counters: OnceLock<Arc<LiveNvmeCounters>>,
     health: Arc<BackgroundHealth>,
     /// Owner drain lanes, attached once the coordinator's worker control
     /// handles exist. Unset for an index-only table (unit tests), which has no
@@ -284,20 +276,6 @@ pub(crate) struct TableInner {
     /// Test-only: number of shard-group tasks executed through `commit_pool`.
     #[cfg(test)]
     commit_pool_tasks: AtomicUsize,
-}
-
-/// RAII decrement of [`TableInner::native_commits_in_flight`].
-struct InFlightCommit<'a> {
-    table: &'a TableInner,
-}
-
-impl Drop for InFlightCommit<'_> {
-    fn drop(&mut self) {
-        // Relaxed: the overlap gauge is evidence only, not a visibility edge.
-        self.table
-            .native_commits_in_flight
-            .fetch_sub(1, Ordering::Relaxed);
-    }
 }
 
 impl HybridTable {
@@ -516,8 +494,6 @@ impl HybridTable {
             pass_pause: Mutex::new(None),
             cuts,
             allocation,
-            native_commits_in_flight: AtomicU64::new(0),
-            publication_counters: OnceLock::new(),
             health,
             streams: OnceLock::new(),
             latch_deferrals: AtomicU64::new(0),
@@ -803,28 +779,6 @@ impl TableInner {
     /// becomes visible at `Transaction` commit, never member by member.
     pub(crate) fn live_cut(&self) -> BatchVersion {
         LIVE_CUT
-    }
-
-    /// Attaches the owning database's live counters for the overlap gauge.
-    /// Called once, after the write core exists; the first attachment wins.
-    pub(crate) fn attach_publication_counters(&self, counters: Arc<LiveNvmeCounters>) {
-        let _ = self.publication_counters.set(counters);
-    }
-
-    /// Counts this batch in the commit-overlap gauge while a write profile is
-    /// armed. Outside a profile a commit writes no shared counter.
-    fn begin_commit(&self) -> Option<InFlightCommit<'_>> {
-        let counters = self
-            .publication_counters
-            .get()
-            .filter(|counters| counters.write_stages_armed())?;
-        // Relaxed: the overlap gauge is evidence only, not a visibility edge.
-        let current = self
-            .native_commits_in_flight
-            .fetch_add(1, Ordering::Relaxed)
-            + 1;
-        counters.record_native_commits_in_flight(current);
-        Some(InFlightCommit { table: self })
     }
 
     /// The index lookup behind [`Self::get_value`].
@@ -1569,7 +1523,6 @@ impl TableInner {
         if mutations.is_empty() {
             return Ok(());
         }
-        let _in_flight = self.begin_commit();
         if mutations.len() == 1 {
             return self.insert_one(&mutations[0]);
         }
