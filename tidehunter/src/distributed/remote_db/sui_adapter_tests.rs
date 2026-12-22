@@ -1312,6 +1312,70 @@ fn sui_presence_checks_do_not_refill_reduced_value_cache() {
     let _ = db.wait_for_background_threads_to_finish();
 }
 
+#[test]
+fn remote_traced_commit_is_visible_to_capture() {
+    let root = tempdir::TempDir::new("sui-traced-capture").unwrap();
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "distributed::remote_db::sui_adapter_tests::capture_traced_child",
+            "--ignored",
+            "--nocapture",
+        ])
+        .env("SUI_TH_KV_CAPTURE_DIR", root.path().join("trace"))
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let events = std::fs::read_to_string(root.path().join("trace/events.tsv")).unwrap();
+    let records: Vec<Vec<&str>> = events
+        .lines()
+        .skip(1)
+        .map(|line| line.split('\t').collect())
+        .collect();
+    assert!(
+        records
+            .iter()
+            .any(|row| row[0] == "1" && row[6] == "7"),
+        "commit_traced opens a BATCH call: {events}"
+    );
+    assert!(
+        records
+            .iter()
+            .any(|row| row[0] == "2" && row[6] == "7" && row[15] == "1"),
+        "commit_traced finishes its BATCH call successfully: {events}"
+    );
+    assert!(
+        records
+            .iter()
+            .any(|row| row[0] == "5" && row[5] != "0" && row[14] == "1" && row[15] == "1"),
+        "the batch end record belongs to the BATCH call and has one member: {events}"
+    );
+}
+
+#[test]
+#[ignore = "subprocess fixture used by remote_traced_commit_is_visible_to_capture"]
+fn capture_traced_child() {
+    use crate::distributed::sui::Db;
+    let fixture = Fixture::new();
+    let db = Db::open_remote_local_fixture(
+        &fixture.temp.path().join("authority"),
+        fixture.shape.clone(),
+        fixture.config.clone(),
+    )
+    .expect("open the remote fixture database");
+    let ks = db.ks("root");
+    let mut batch = db.write_batch();
+    batch.write(ks, 1u32.to_be_bytes().to_vec(), vec![7u8; 16]);
+    batch.commit_traced(1).expect("commit the traced batch");
+    db.wait_for_background_threads_to_finish()
+        .expect("close the fixture database");
+    crate::distributed::sui::kv_capture::finish_for_test();
+}
+
 /// Flip one byte of every occurrence of `marker` inside an owner's `wal_`
 /// files, so the member frame the index names no longer matches the payload
 /// CRC the index carries.

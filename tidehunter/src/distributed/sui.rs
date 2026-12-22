@@ -2238,23 +2238,33 @@ impl WriteBatch {
 
     /// Commit with a caller-provided measurement identity, distinct from the operation ID.
     pub fn commit_traced(self, caller_sample_id: u64) -> Result<()> {
-        let Backend::Remote(remote) = &self.db.backend else {
-            return Err(error("write timeline requires a remote backend"));
+        let call = kv_capture::Call::begin(self.db.capture_id, KeySpace(0), kv_capture::BATCH, 0);
+        let result = match &self.db.backend {
+            Backend::Remote(remote) => {
+                let sample = remote.db.write_timeline.begin(caller_sample_id);
+                let _guard = self.db.shared_write_gate();
+                if let Some(sample) = sample {
+                    remote
+                        .db
+                        .write_timeline
+                        .event(sample, WriteTimelineStage::GateAcquired);
+                }
+                let result = self.db.commit_remote(self.mutations, sample);
+                if let Some(sample) = sample {
+                    remote.db.write_timeline.complete(
+                        sample,
+                        result.as_ref().err().map(|error| format!("{error:?}")),
+                    );
+                }
+                result
+            }
+            Backend::Native(_) => Err(error("write timeline requires a remote backend")),
         };
-        let sample = remote.db.write_timeline.begin(caller_sample_id);
-        let _guard = self.db.shared_write_gate();
-        if let Some(sample) = sample {
-            remote
-                .db
-                .write_timeline
-                .event(sample, WriteTimelineStage::GateAcquired);
+        if let Some(capture) = self.capture {
+            capture.finish(result.is_ok());
         }
-        let result = self.db.commit_remote(self.mutations, sample);
-        if let Some(sample) = sample {
-            remote.db.write_timeline.complete(
-                sample,
-                result.as_ref().err().map(|error| format!("{error:?}")),
-            );
+        if let Some(call) = call {
+            call.finish(result.is_ok());
         }
         result
     }
