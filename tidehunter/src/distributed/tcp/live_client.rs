@@ -973,7 +973,11 @@ struct PackedPages {
     token: [u8; 16],
     /// Page-aligned absolute start of `buffer`.
     start: u64,
+    /// `buffer[..filled]` holds the page bytes. The rest is initialized memory
+    /// of earlier frames, kept so that an append writes it once, and is never
+    /// read.
     buffer: Vec<u8>,
+    filled: usize,
     /// When writes are resumed, the frames that reach into `buffer` and are not
     /// yet adopted, in order.
     frames: VecDeque<(u64, Arc<crate::distributed::group::LiveFrame>)>,
@@ -998,7 +1002,7 @@ impl PackedPages {
     fn reset(&mut self, token: [u8; 16], start: u64) {
         self.token = token;
         self.start = start;
-        self.buffer.clear();
+        self.filled = 0;
         self.frames.clear();
         self.appended_end = start;
         self.written_end = start;
@@ -1051,7 +1055,7 @@ impl PackedPages {
         lanes: &mut leased_lanes::LeasedLanes,
         assembly: &mut leased_lanes::FrameAssembly,
     ) -> Result<(), super::TcpError> {
-        if self.buffer.is_empty() {
+        if self.filled == 0 {
             if !cursor.is_multiple_of(crate::distributed::group::packed::PACKED_PAGE_BYTES) {
                 return Err(super::TcpError::new(
                     "packed page buffer starts off a page boundary",
@@ -1064,14 +1068,17 @@ impl PackedPages {
                 "packed append moved the write frontier",
             ));
         }
-        let at = self.buffer.len();
+        let at = self.filled;
         let end = at
             .checked_add(frame.len())
             .ok_or_else(|| super::TcpError::new("packed page buffer overflow"))?;
+        // Zeroes only the growth past the high-water mark: the seal writes
+        // every byte of the frame, padding included.
         if self.buffer.len() < end {
             self.buffer.resize(end, 0);
         }
         lanes.seal(frame, assembly, &mut self.buffer[at..end])?;
+        self.filled = end;
         self.appended_end = cursor
             .checked_add(frame.len() as u64)
             .ok_or_else(|| super::TcpError::new("packed frame end overflow"))?;
@@ -1251,8 +1258,9 @@ impl PackedPages {
         let keep_from = crate::distributed::group::packed::page_floor(frontier);
         if keep_from > self.start {
             let drop = usize::try_from(keep_from - self.start).unwrap_or(usize::MAX);
-            let drop = drop.min(self.buffer.len());
-            self.buffer.drain(..drop);
+            let drop = drop.min(self.filled);
+            self.buffer.copy_within(drop..self.filled, 0);
+            self.filled -= drop;
             self.start = keep_from;
             self.drop_frames(keep_from);
         }
@@ -1292,7 +1300,7 @@ impl PackedPages {
     /// them. Bytes past the appended end are not buffered.
     fn buffered(&self, base: u64, len: usize) -> Option<&[u8]> {
         let local = usize::try_from(base.checked_sub(self.start)?).ok()?;
-        let tail = self.buffer.get(local..)?;
+        let tail = self.buffer[..self.filled].get(local..)?;
         Some(&tail[..len.min(tail.len())])
     }
 }
