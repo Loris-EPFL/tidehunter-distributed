@@ -1409,6 +1409,10 @@ impl StorageNode {
             #[cfg(test)]
             before_open_live_exports: Mutex::new(None),
             #[cfg(test)]
+            fail_next_live_exports: AtomicBool::new(false),
+            #[cfg(test)]
+            refuse_next_renewal: AtomicBool::new(false),
+            #[cfg(test)]
             before_open_live_archive: Mutex::new(None),
             #[cfg(test)]
             after_open_live_archive: Mutex::new(None),
@@ -1821,6 +1825,27 @@ impl StorageNode {
     #[cfg(test)]
     pub(crate) fn set_before_replay_live_wal_hook(&self, hook: Box<dyn FnOnce() + Send>) {
         *self.control_context.before_replay_live_wal.lock() = Some(hook);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_before_open_live_exports_hook(&self, hook: Box<dyn FnOnce() + Send>) {
+        *self.control_context.before_open_live_exports.lock() = Some(hook);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn fail_next_live_exports_for_test(&self) {
+        // Relaxed: armed before the request that reads it is sent.
+        self.control_context
+            .fail_next_live_exports
+            .store(true, Ordering::Relaxed);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn refuse_next_renewal_for_test(&self) {
+        // Relaxed: armed before the request that reads it is sent.
+        self.control_context
+            .refuse_next_renewal
+            .store(true, Ordering::Relaxed);
     }
 
     #[cfg(test)]
