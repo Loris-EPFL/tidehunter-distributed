@@ -29,6 +29,7 @@ fn layout(frag_size: u64) -> WalLayout {
 
 /// Bound one mapper round trip in tests so a missing reply fails with a
 /// deadline instead of blocking the test process.
+#[cfg(feature = "experimental-distributed")]
 fn mapper_call<T: Send + 'static>(
     what: &str,
     deadline: Duration,
