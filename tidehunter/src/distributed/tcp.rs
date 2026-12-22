@@ -2094,11 +2094,11 @@ impl Client {
         self.broken
     }
 
-    /// Read counters, I/O timeout, pool and connect timeout captured once when
-    /// the owner control actor starts.
+    /// Read counters and their registry, I/O timeout, pool and connect timeout
+    /// captured once when the owner control actor starts.
     #[allow(
         clippy::type_complexity,
-        reason = "the four values are one direct read service's immutable context"
+        reason = "the five values are one direct read service's immutable context"
     )]
     pub(crate) fn read_context(
         &self,
@@ -2107,6 +2107,7 @@ impl Client {
         Option<Duration>,
         Option<Arc<super::nvmeof::live_pool::LiveControllerPool>>,
         u64,
+        Option<Arc<super::nvmeof::live_metrics::LiveNvmeMetrics>>,
     ) {
         (
             self.live_counters.clone(),
@@ -2117,6 +2118,7 @@ impl Client {
             self.live_config
                 .as_ref()
                 .map_or(0, |config| config.connect_timeout_ms),
+            self.live_metrics.clone(),
         )
     }
 
