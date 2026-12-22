@@ -193,14 +193,9 @@ counter_fields!(
     /// zero unless the inbox spin budget opts in.
     leased_inbox_spin_hits,
     leased_inbox_spin_skips,
-    read_lane_pin_failures,
-    /// Lane grants whose opened block device has queue/io_poll=0, so the grant
-    /// used an interrupt ring instead of IOPOLL. Expected 0 on a GCP owner.
-    lane_poll_unsupported_grants,
-    /// Reads that survived a verified controller loss: the lane requeued the
+    /// Reads that survived a verified controller loss: the read requeued the
     /// members, evicted the dead lease and re-issued the same bytes on a new
-    /// controller (completion requeue, reconnect after a lost namespace open,
-    /// or an inline decline handed to the lane).
+    /// controller (completion requeue or reconnect after a lost namespace open).
     read_controller_resumes,
     leased_bytes,
     /// Exact encoded length of released leased frames before block rounding:
@@ -753,15 +748,6 @@ impl LiveNvmeCounters {
         // Relaxed: independent wait evidence, not queue-state publication.
         self.leased_worker_wait_polls
             .fetch_add(polls, Ordering::Relaxed);
-    }
-    pub(crate) fn record_read_lane_pin_failure(&self) {
-        // Relaxed: diagnostic evidence, not lane-state publication.
-        self.read_lane_pin_failures.fetch_add(1, Ordering::Relaxed);
-    }
-    pub(crate) fn record_lane_poll_unsupported_grant(&self) {
-        // Relaxed: capability evidence from one opened block device.
-        self.lane_poll_unsupported_grants
-            .fetch_add(1, Ordering::Relaxed);
     }
     /// One packed page write: `bytes` is the range submitted to the owner
     /// namespace, a whole number of exported blocks. It is not a device delta.

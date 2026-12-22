@@ -15,7 +15,7 @@
 //! TiKV Raft Engine's caller grouping motivates barrier amortization only:
 //! https://github.com/tikv/raft-engine/blob/master/src/write_barrier.rs
 
-use super::codec::{BatchLimits, CodecError, CompleteBatch};
+use super::codec::{BatchLimits, CodecError, CompleteBatch, append_bytes};
 use super::types::{BatchId, BatchVersion};
 use crate::crc::{CrcFrame, IntoBytesFixed};
 use crate::key_shape::KeyShape;
@@ -191,7 +191,7 @@ impl LiveFrame {
             let encoded = batch.encoded();
             payload[offset..offset + 4].copy_from_slice(&(encoded.len() as u32).to_be_bytes());
             payload[offset + 4..offset + 8]
-                .copy_from_slice(&crc32fast::hash(encoded).to_be_bytes());
+                .copy_from_slice(&member_block_crc(encoded, batch.encoded_crc()).to_be_bytes());
             payload[offset + FRAME_HEADER_LEN..offset + FRAME_HEADER_LEN + encoded.len()]
                 .copy_from_slice(encoded);
             end = offset + FRAME_HEADER_LEN + encoded.len();
@@ -200,10 +200,32 @@ impl LiveFrame {
             end = padded;
         }
         payload[end..].fill(0);
-        let crc = crc32fast::hash(payload);
+        let crc = self.payload_crc(payload);
         frame[..4].copy_from_slice(&((self.len - FRAME_HEADER_LEN) as u32).to_be_bytes());
         frame[4..8].copy_from_slice(&crc.to_be_bytes());
         Ok(())
+    }
+
+    /// CRC-32 of a filled payload. Headers, padding and tail are hashed; each
+    /// member's carried CRC is combined where that costs less than its bytes.
+    fn payload_crc(&self, payload: &[u8]) -> u32 {
+        let mut crc = crc32fast::Hasher::new();
+        let mut hashed = 0;
+        for (batch, offset) in self.batches.iter().zip(self.batch_offsets()) {
+            let body = offset as usize + FRAME_HEADER_LEN;
+            let end = body + batch.encoded().len();
+            crc.update(&payload[hashed..body]);
+            append_bytes(&mut crc, &payload[body..end], batch.encoded_crc());
+            hashed = end;
+        }
+        crc.update(&payload[hashed..]);
+        let crc = crc.finalize();
+        debug_assert_eq!(
+            crc,
+            crc32fast::hash(payload),
+            "carried member CRC differs from the frame bytes"
+        );
+        crc
     }
 
     /// Finish a frame whose member blocks are already in place: the group and
@@ -237,7 +259,7 @@ impl LiveFrame {
             end = offset as usize + live_member_block_len(batch);
         }
         payload[end..].fill(0);
-        let crc = crc32fast::hash(payload);
+        let crc = self.payload_crc(payload);
         frame[..4].copy_from_slice(&((self.len - FRAME_HEADER_LEN) as u32).to_be_bytes());
         frame[4..8].copy_from_slice(&crc.to_be_bytes());
         Ok(())
@@ -254,6 +276,15 @@ impl LiveFrame {
         let frame = page.get_mut(at..end).ok_or(GroupError::InvalidFormat)?;
         self.encode_into(frame)
     }
+}
+
+/// CRC-32 of one member's encoding, as its batch carries it when it can.
+pub(crate) fn member_block_crc(encoded: &[u8], carried: Option<u32>) -> u32 {
+    debug_assert!(
+        carried.is_none_or(|crc| crc == crc32fast::hash(encoded)),
+        "carried member CRC differs from its encoding"
+    );
+    carried.unwrap_or_else(|| crc32fast::hash(encoded))
 }
 
 /// Bytes one member occupies in a live frame's payload: its 8-byte header, its
@@ -323,7 +354,7 @@ impl CompleteGroup {
             // Canonical batches are nonempty and already bounded below 1 GiB;
             // avoid a per-member temporary allocation and second payload copy.
             encoded.put_u32(batch.encoded().len() as u32);
-            encoded.put_u32(crc32fast::hash(batch.encoded()));
+            encoded.put_u32(member_block_crc(batch.encoded(), batch.encoded_crc()));
             encoded.put_slice(batch.encoded());
             encoded.resize(align(encoded.len())?, 0);
         }

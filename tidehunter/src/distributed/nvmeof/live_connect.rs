@@ -64,10 +64,7 @@ pub(super) mod tests;
 
 pub use registry::LiveConnectionRegistry;
 pub(crate) use registry::RegistryMode;
-pub(crate) use sysfs::{
-    NamespaceWatch, NamespaceWatchFactory, namespace_watch_degraded_total, pin_current_thread,
-    queue_cpus,
-};
+pub(crate) use sysfs::{NamespaceWatch, NamespaceWatchFactory, namespace_watch_degraded_total};
 
 use registry::*;
 use sysfs::*;
