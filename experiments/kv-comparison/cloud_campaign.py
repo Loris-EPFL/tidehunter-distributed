@@ -4107,17 +4107,6 @@ def qualify_live_nvme_measurement(evidence, job, backend_info=None):
     """Validate deltas against raw boundaries; a requested route alone is not proof."""
     reasons = []
     data = evidence if isinstance(evidence, dict) else {}
-    f8_default = (job.get("selection") == "nvmeof_f8" and job.get("backend") in NVME_BACKENDS
-                  and "live_leased_sync" not in job and "live_leased_flush_min_frame_bytes" not in job)
-    try:
-        executed_sync, executed_minimum = executed_leased_settings(backend_info)
-        executed_configuration = (backend_info or {}).get("configuration", {})
-        executed_polled = executed_configuration.get("live_polled_writes", False)
-        if type(executed_polled) is not bool:
-            raise ValueError("invalid executed leased polled configuration")
-    except ValueError as exc:
-        return {"qualified": False, "reasons": [str(exc)] + (
-            ["F8 default arm did not run the engine default"] if f8_default else [])}
     start = data.get("start") or {}
     end = data.get("end") or {}
     start = start.get("live_nvmeof") if isinstance(start, dict) else None
@@ -4152,9 +4141,7 @@ def qualify_live_nvme_measurement(evidence, job, backend_info=None):
                     or a < 0 or b < a or b >= 2**64 - 1 or value != b - a):
                 reasons.append(f"invalid live NVMe counter {name}")
     if job.get("selection") in ("valkey_rdma_reads", *NVMEOF_PATH_SELECTIONS):
-        names = ("leased_frames", "leased_skip_markers", "fua_writes")
-        if job.get("group") == "G29R" and job.get("live_pin_read_lanes"):
-            names += ("read_lane_pin_failures",)
+        names = ("leased_frames", "leased_skip_markers")
         for name in names:
             a, b, value = start.get(name), end.get(name), counters.get(name)
             if (type(a) is not int or type(b) is not int or type(value) is not int
@@ -4164,26 +4151,6 @@ def qualify_live_nvme_measurement(evidence, job, backend_info=None):
                 job["mix"].get(name, 0) for name in ("put", "put_batch")):
             if counters["leased_frames"] <= 0:
                 reasons.append("no completed leased frames")
-            if executed_polled and any(
-                    counters.get(name, 0) != 0 for name in ("leased_flushes", "leased_flush_covered_frames")):
-                reasons.append("polled leased writes observed shared flushes")
-            if counters["fua_writes"] != 0:
-                reasons.append("native leased writes submitted FUA")
-        if (job.get("group") == "G29R" and job.get("live_pin_read_lanes")
-                and counters.get("read_lane_pin_failures") != 0):
-            reasons.append("read lane pin failures observed")
-        if (job["group"] in ("G17R", "G18R", "G18M", "G18X", "G19R", "G19X", "G20R", "G21R", "G24R", "G24Q", "G24L", "G24P", "G24S", "G24C", "G24M", "G25A", "G29R", "G29G", "G31G", "G30R", "G30S")
-                and job["backend"] == "tidehunter_nvme_rdma" and job["mix"]["read"] > 0):
-            coordinator = (data.get("deltas") or {}).get("coordinator") or {}
-            value = (coordinator.get("counters") or {}).get("read_profile_live_inline")
-            first = (data.get("start") or {}).get("coordinator") or {}
-            last = (data.get("end") or {}).get("coordinator") or {}
-            a, b = first.get("read_profile_live_inline"), last.get("read_profile_live_inline")
-            if (coordinator.get("available") is not True or type(a) is not int or type(b) is not int
-                    or type(value) is not int or a < 0 or b < a or value != b - a
-                    or (not job["live_inline_reads"] and value != 0)
-                    or (job["live_inline_reads"] and job["concurrency"] == 1 and value <= 0)):
-                reasons.append("live inline admission evidence differs")
     if counters["errors"] or counters["unknown_writes"]:
         reasons.append("live NVMe errors or unknown writes observed")
     if counters["route_evidence_dropped"] or counters["fence_evidence_dropped"]:
@@ -4279,8 +4246,6 @@ def qualify_live_nvme_measurement(evidence, job, backend_info=None):
         "value_cache_size": job.get("value_cache_size", 0),
         "coordinator_cache_bytes": job.get("coordinator_cache_bytes", 0),
     }
-    if f8_default and executed_configuration.get("live_polled_writes") is not False:
-        reasons.append("F8 default arm did not run the engine default")
     return {"qualified": not reasons, "reasons": reasons,
             "cache_served_all_reads": cache_served_all_reads, "read_sources": read_sources}
 
@@ -4379,51 +4344,10 @@ def backend_live_database(backend_info):
     return config.get("database") if isinstance(config, dict) else None
 
 
-def poll_unsupported_grants(evidence):
-    """The lane grants that could not use IOPOLL, from the live evidence.
-
-    KernelPath's #319 emits `lane_poll_unsupported_grants` in the live
-    receipts and the qualification `live_nvmeof` samples. The value is
-    searched in the end evidence and the qualification block; a missing value
-    is distinct from zero, because poll qualification must never be inferred
-    from the queue count alone.
-    """
-    name = "lane_poll_unsupported_grants"
-    found = []
-
-    def visit(node, depth=0):
-        if depth > 5:
-            return
-        if isinstance(node, dict):
-            for key in (name, name + "_total"):
-                value = node.get(key)
-                if type(value) is int:
-                    found.append(value)
-            for value in node.values():
-                visit(value, depth + 1)
-        elif isinstance(node, list):
-            for item in node:
-                visit(item, depth + 1)
-        elif isinstance(node, str):
-            for match in re.finditer(re.escape(name) + r"(?:_total)?\s+(\d+)", node):
-                found.append(int(match.group(1)))
-
-    visit(evidence)
-    # Deterministic and conservative: if any copy of the counter reports an
-    # unsupported grant, the cell is not poll-qualified.
-    return max(found) if found else None
-
-
 def qualify_live_nvme_route(evidence, job, expected, backend_info=None):
     """Bind verified initiator namespaces and target implementations to the fleet."""
     result = qualify_live_nvme_measurement(evidence, job, backend_info)
     reasons = result["reasons"]
-    if int(job.get("live_poll_queues") or 0) > 0:
-        grants = poll_unsupported_grants(evidence)
-        if grants is None:
-            reasons.append("poll qualification counter lane_poll_unsupported_grants is missing")
-        elif grants != 0:
-            reasons.append(f"lane grants could not use IOPOLL: {grants}")
     transport = "rdma" if job["backend"] == "tidehunter_nvme_rdma" else "tcp"
     if not isinstance(expected, dict) or expected.get("transport") != transport:
         reasons.append("live NVMe expected transport unavailable or mismatched")

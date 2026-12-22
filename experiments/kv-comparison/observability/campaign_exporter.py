@@ -60,7 +60,7 @@ LIVE_NVMEOF_EXTRA_FIELDS = (
     # Frame shape: exact encoded bytes before block rounding and the user
     # payload bytes of released frames (padding and amplification evidence).
     "leased_frame_encoded_bytes", "leased_payload_bytes",
-    "adoption_sync_exchanges", "fua_writes", "leased_failed_writes", "leased_short_writes",
+    "adoption_sync_exchanges", "leased_failed_writes", "leased_short_writes",
     "leased_timed_out_writes", "leased_full_writes", "failed_write_ops", "short_write_ops",
     "short_write_bytes", "adoption_history_full_settles",
     # Run 13: owner lease and adoption profiles, lease-ahead counts. The `_ns` totals use
@@ -73,13 +73,10 @@ LIVE_NVMEOF_EXTRA_FIELDS = (
     # Opt-in hand-off spins: worker inbox and caller ack, hit and skip.
     "leased_inbox_spin_hits", "leased_inbox_spin_skips",
     "leased_ack_spin_hits", "leased_ack_spin_skips",
-    "leased_flushes", "leased_flush_ns", "leased_flush_samples", "leased_flush_covered_frames",
-    "leased_flush_bytes",
     "leased_page_bytes", "leased_pages", "leased_packed_overlapped_writes",
     "leased_packed_page_deferrals", "leased_packed_page_deferral_ns",
     "leased_packed_page_overlap_waits", "leased_packed_page_overlap_wait_ns",
     "leased_copy_lane_jobs", "leased_copy_inline",
-    "read_lane_pin_failures", "lane_poll_unsupported_grants",
     # Read-path io_uring enter calls (submit, wait or a polled reap); the
     # monotonic syscall count that shows the merged inline submit+wait.
     "read_enters",
@@ -99,8 +96,7 @@ LIVE_NVMEOF_EXTRA_FIELDS = (
     # counts in live_metrics.rs.
     "publication_lag_ns", "publication_lag_samples", "actor_busy_ns",
     "actor_busy_samples", "actor_passes", "actor_spin_hits", "actor_parks",
-    "inline_installs", "floor_wait_ns", "floor_wait_samples",
-    "floor_wait_parks", "leased_seal_members", "leased_seal_samples",
+    "inline_installs", "leased_seal_members", "leased_seal_samples",
     "leased_slots_in_flight", "leased_slots_in_flight_samples",
     "adoption_queue_wait_ns",
     "adoption_queue_wait_samples", "adoption_queue_deferrals",
@@ -108,7 +104,6 @@ LIVE_NVMEOF_EXTRA_FIELDS = (
     # the number of such requests (monotonic counts in live_metrics.rs).
     "adoption_frontier_frames", "adoption_frontier_samples",
     "control_adoption_waits", "control_adoption_wait_ns",
-    "wait_readable_ns", "wait_readable_samples",
     # Read controller loss: the verified-lost read resumes (monotonic event count).
     "read_controller_resumes",
     # Always-on lock evidence (kv-research `lock_metrics.rs` delta block):
@@ -165,7 +160,7 @@ LIVE_NVMEOF_EXTRA_STAGES = ("read_io_inline", "grant_resolve",
 # Lifetime maxima (gauge peaks): exported as boundary snapshots, never as deltas.
 LIVE_NVMEOF_PEAKS = ("lane_inflight_request_max", "lane_inflight_op_max", "max_leased_in_flight",
                     "max_leased_seal_members",
-                    "max_leased_slots_in_flight", "max_leased_flush_covered_frames",
+                    "max_leased_slots_in_flight",
                     # Deepest per-slot dependent mailbox observed at a gate
                     # registration (parallel publication).
                     "max_parallel_dependents",
@@ -189,11 +184,15 @@ ARCHIVE_LIVE_NVME_FIELDS = ("reserve_exchanges", "complete_exchanges", "payload_
                             "inline_fallback_lock_busy", "inline_fallback_not_frontier",
                             "publication_combine_hits", "publication_combine_gives_up",
                             "native_ack_waits_avoided", "floor_wait_ns", "floor_wait_samples",
-                            "floor_wait_parks", "wait_readable_ns", "wait_readable_samples")
+                            "floor_wait_parks", "wait_readable_ns", "wait_readable_samples",
+                            "fua_writes", "leased_flushes", "leased_flush_ns",
+                            "leased_flush_samples", "leased_flush_covered_frames",
+                            "leased_flush_bytes", "read_lane_pin_failures",
+                            "lane_poll_unsupported_grants")
 ARCHIVE_LIVE_NVME_STAGES = ("owner_completion", "allocation", "persistence",
                             "wal_persistence", "wal_namespace", "frontier_file", "frontier_namespace",
                             "leased_put_readable_own", "leased_put_readable_prefix")
-ARCHIVE_LIVE_NVME_PEAKS = ("max_publication_queue_depth",)
+ARCHIVE_LIVE_NVME_PEAKS = ("max_publication_queue_depth", "max_leased_flush_covered_frames")
 ARCHIVE_LIVE_NVME_COUNTERS = set(ARCHIVE_LIVE_NVME_FIELDS) | {
     stage + suffix for stage in ARCHIVE_LIVE_NVME_STAGES for suffix in ("_ns", "_samples")}
 
@@ -1168,16 +1167,13 @@ LIVE_NVME_WRITE_COUNTERS = {
     "grant_hits", "grant_misses", "grant_evictions", "copy_bytes_avoided",
     "lease_exchanges", "leased_frames", "leased_bytes",
     "leased_skip_markers", "extents_leased", "adoption_async_exchanges", "adoption_sync_exchanges",
-    "fua_writes", "leased_failed_writes", "leased_short_writes", "leased_timed_out_writes",
+    "leased_failed_writes", "leased_short_writes", "leased_timed_out_writes",
     "leased_full_writes", "failed_write_ops", "short_write_ops", "short_write_bytes",
     "adoption_history_full_settles", "leased_eventfd_unavailable",
     "leased_worker_waits", "leased_worker_wait_timeouts", "leased_worker_wait_polls",
     "leased_worker_spin_hits", "leased_worker_spin_skips",
-    "leased_flushes", "leased_flush_ns", "leased_flush_samples", "leased_flush_covered_frames",
-    "leased_flush_bytes",
     "leased_page_bytes", "leased_pages",
     "leased_copy_lane_jobs", "leased_copy_inline",
-    "read_lane_pin_failures", "lane_poll_unsupported_grants",
     "read_enters",
     "adopt_close_scan_bytes", "extent_preleases", "extent_switch_waits",
     *LIVE_NVME_WRITE_SHARED_CLOCKS, *LIVE_NVME_WRITE_SHARED_SAMPLES,

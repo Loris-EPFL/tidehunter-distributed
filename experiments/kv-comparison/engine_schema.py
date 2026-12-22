@@ -67,14 +67,13 @@ PREPARE_INPUT_FIELDS = frozenset({
     "owner_transports", "live_nvmeof", "max_batches_per_partition",
     "owner_wal_geometry", "owner_wal_file_bytes", "max_admitted_batches",
     "coordinator_cache_bytes", "coordinator_read_memory_allowance_bytes",
-    "read_lanes", "read_grants_per_lane", "read_pins_per_lane",
-    "pin_read_lanes", "owner_wal_member_read", "frame_packing", "polling",
+    "read_grants_per_owner", "owner_wal_member_read", "frame_packing", "polling",
     "cpu_dma_latency",
 })
 PREPARE_LIVE_NVMEOF_FIELDS = frozenset({
     "addresses", "transport", "service", "port_id", "max_databases",
     "max_inflight_requests", "leased_write_window", "max_inflight_bytes",
-    "connect_timeout_ms", "io_timeout_ms", "inline_reads", "queue_geometry",
+    "connect_timeout_ms", "io_timeout_ms", "queue_geometry",
     "archive_io_queues", "archive_queue_size", "archive_read_io_cap",
     "lease_ahead", "polled_writes",
 })
@@ -106,7 +105,7 @@ TLS_FIELDS = frozenset({
 LIVE_CLIENT_FIELDS = frozenset({
     "host_nqn", "host_id", "owner_identities", "max_inflight_requests",
     "leased_write_window", "max_inflight_bytes", "connect_timeout_ms",
-    "io_timeout_ms", "lease_ahead", "polled_writes", "inline_reads",
+    "io_timeout_ms", "lease_ahead", "polled_writes",
     "queue_geometry", "archive_io_queues", "archive_queue_size",
     "archive_read_io_cap",
 })
