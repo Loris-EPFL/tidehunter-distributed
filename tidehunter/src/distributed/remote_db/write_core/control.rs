@@ -93,9 +93,9 @@ impl WriteCore {
             }
             // A DropCells clear captured by this pass is not yet proven on the
             // owners. Sync through its version and retry the pass once; no
-            // snapshot lock is held while waiting. A Synchronous race can see
-            // the floor before advance_applied sets its durable front; return
-            // the pass as deferred so the next check stores it.
+            // snapshot lock is held while waiting. Without an attached durable
+            // cut there is nothing to wait on: return the pass as deferred so
+            // the next check stores it.
             let Some(cut) = self.durable_cut.get() else {
                 return Ok(snapshot);
             };
@@ -135,9 +135,9 @@ impl WriteCore {
     /// with the publisher position's `durable_end`.
     ///
     /// Second, per owner partition, the proven durable byte end of its serving
-    /// stream: the end the owner reported as synced to the durable cut. Without
-    /// a durable cut an owner syncs before it acknowledges, so the published
-    /// end is durable. The end only rises, so an earlier read stays a safe
+    /// stream: the end the owner reported as synced to the durable cut, or,
+    /// without an attached cut, the durable end of the publisher position. The
+    /// end only rises, so an earlier read stays a safe
     /// bound.
     ///
     /// Read cold from one actor capture, the way `take_snapshot` reads it, and
@@ -245,10 +245,10 @@ impl WriteCore {
     /// A re-point keeps the entry's original version, so no cut check on the
     /// index ever looks at the copy's version: the invariant "an index entry
     /// never names a position that is not durable-proven" has to be enforced
-    /// here. On the native tier an owner acknowledges at its page cache, so the
-    /// copy can be lost by a crash that the old bytes survive; re-pointing first
-    /// and retiring the old file would then lose the value. A synchronous owner
-    /// (no durable cut) acknowledged at fsync: nothing to wait for.
+    /// here. An owner confirms a write at its page cache, so the copy can be
+    /// lost by a crash that the old bytes survive; re-pointing first and
+    /// retiring the old file would then lose the value. Without an attached
+    /// durable cut this returns at once; open attaches it before it returns.
     ///
     /// The wait is active, not passive: it asks every owner to sync now
     /// ([`DurableCut::wait_through`]), because an idle native tier would

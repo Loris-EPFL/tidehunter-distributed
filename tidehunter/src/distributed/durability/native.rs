@@ -1,4 +1,4 @@
-//! Native tier: the acknowledgement contract of native Tidehunter.
+//! Native tier: the durability contract of native Tidehunter.
 //!
 //! Native Tidehunter (paper §3.1/§5) completes a write after the page-cache (mmap WAL)
 //! copy and the index update, without waiting for fsync. The tracker advances the highest
@@ -8,8 +8,8 @@
 //!
 //! Distributed meaning:
 //!
-//! * **Acknowledgement condition:** the owner's *appended* frontier covers the batch. The
-//!   batch is in the owner's page cache and every earlier position is too. No fsync wait.
+//! * **Confirmation:** a write is confirmed when its own leased write completes. It waits for
+//!   no fsync and no earlier write. Only tests call [`acknowledge`] (appended frontier).
 //! * **Sync cadence:** as in native Tidehunter, the shared syncer runs when a WAL fragment
 //!   is finalized ([`SyncPolicy::fragment_bytes`]), and at once when anything waits for a
 //!   sync. There is no age bound by default; [`SyncPolicy::max_unsynced_age_ms`] is an
@@ -18,7 +18,7 @@
 //! * **Explicit flush:** [`flush`] waits until the owner's synced frontier covers
 //!   everything appended when the flush began. [`super::frontier::flush_all`] does this for
 //!   every owner in parallel.
-//! * **Not covered:** a Native acknowledgement is not kernel-crash durable. The coordinator
+//! * **Not covered:** a Native confirmation is not kernel-crash durable. The coordinator
 //!   checkpoint still references only synced batches (the recovery invariant).
 
 use super::ReceiptDurability;
