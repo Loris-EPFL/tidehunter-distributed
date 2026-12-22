@@ -103,10 +103,12 @@ fn returned(core: &WriteCore) -> (usize, usize) {
     let hooks = core.test_hooks.lock();
     let returns = &hooks.terminal_returns;
     assert!(
-        returns.iter().all(|(unfinished, _)| *unfinished == 1),
+        returns
+            .iter()
+            .all(|(partition, unfinished, _)| partition.is_some() && *unfinished == 1),
         "{returns:?}"
     );
-    let count = |tag| returns.iter().filter(|(_, found)| *found == tag).count();
+    let count = |tag| returns.iter().filter(|(.., found)| *found == tag).count();
     (count(TerminalTag::Published), count(TerminalTag::Unknown))
 }
 
@@ -1751,7 +1753,19 @@ fn caller_wait_panic_after_handoff_applies_on_drop() {
     wait_for("dependent registered behind first", || {
         core.dependents_of(0) == Some(vec![1u64])
     });
+    let (hook, claimed, resume) = gate();
+    core.test_hooks.lock().pause_after_claim = Some(hook);
     core.clients[0].client.lock().leased_test_release_held();
+    claimed.recv_timeout(WAIT).unwrap();
+    wait_for("the worker turn ends", || {
+        core.publisher.harvesters_in_flight() == 0
+    });
+    assert_eq!(
+        core.publisher.handoffs_in_flight(),
+        1,
+        "the abandoned handoff stays counted until its insert ends"
+    );
+    resume.send(()).unwrap();
     assert!(
         first.recv_timeout(WAIT).unwrap().is_err(),
         "the injected wait panic must unwind"
@@ -2524,6 +2538,64 @@ fn dispatch_requests_do_not_redefer_the_barrier_suffix() {
 }
 
 #[test]
+fn a_worker_claim_panic_fail_stops_without_deadlock() {
+    let fixture = Fixture::new();
+    let db = fixture.open();
+    let core = Arc::clone(&db.core);
+    core.test_hooks.lock().panic_after_claim = Some(0);
+    core.submit(fixture.operation(0, 1), vec![put(1, 1)])
+        .unwrap();
+    wait_for("the worker claim panic settles Unknown", || {
+        core.sequencer.resolution(0) == Some(Resolution::Unknown)
+    });
+    assert!(core.ensure_healthy().is_err());
+    drop(core);
+    drop(db);
+}
+
+/// Every batch of one chain waits on its predecessor and no caller waits, so
+/// the thread that publishes the head publishes the whole chain. It must walk
+/// the chain iteratively: one stack level per link overflows the owner
+/// worker's default 2 MiB stack.
+#[test]
+fn a_long_same_key_chain_publishes_without_recursion() {
+    const LINKS: u64 = 4000;
+    let fixture = Fixture::new_with_config(8192, shape(), 64, |config| {
+        config.max_pending_batches = 4096;
+        config.max_pending_bytes = 64 * 1024 * 1024;
+        config.storage.wal_file_bytes = 1 << 20;
+    });
+    let mut db = fixture.open();
+    let core = Arc::clone(&db.core);
+    core.clients[1]
+        .client
+        .lock()
+        .leased_test_hold_next_completion();
+    core.submit(fixture.operation(1, 1), vec![put(1, 1)])
+        .unwrap();
+    // Four other owners: one partition holds at most 1024 unpublished batches.
+    for link in 1..LINKS {
+        let owner = [0, 2, 3, 4][link as usize % 4];
+        core.submit(fixture.operation(owner, 1 + link), vec![put(1, link as u8)])
+            .unwrap();
+    }
+    let last = LINKS - 1;
+    wait_for("the chain waits on its held head", || {
+        core.sequencer.resolution(last) == Some(Resolution::Durable)
+            && core.dependents_of(last - 1) == Some(vec![last])
+    });
+    core.clients[1].client.lock().leased_test_release_held();
+    wait_for("the whole chain publishes", || {
+        core.sequencer.resolution(last) == Some(Resolution::Published)
+    });
+    core.wait_settled().unwrap();
+    assert!(core.ensure_healthy().is_ok());
+    assert_eq!(value(&mut db, 1), Some(vec![last as u8; 32]));
+    drop(core);
+    db.shutdown().unwrap();
+}
+
+#[test]
 fn oversized_batch_is_refused_before_allocation_and_leaves_no_hole() {
     let fixture = Fixture::new_with_config(128, shape(), 2, |config| {
         config.storage.batch_limits.max_encoded_bytes = 1024;
@@ -2570,6 +2642,12 @@ fn submit_many_split_segments_all_apply_without_timeout() {
     let versions = core.submit_many(&inputs).unwrap();
     assert_eq!(versions, vec![version(&core, 0), version(&core, 1)]);
     core.drain().unwrap();
+    for sequence in [0, 1] {
+        assert!(
+            !core.sequencer.slot(sequence).data.lock().caller_applies,
+            "no caller waits for sequence {sequence}"
+        );
+    }
     assert_eq!(value(&mut db, 1), Some(vec![1; 32]));
     assert_eq!(value(&mut db, 2), Some(vec![2; 32]));
     core.wait_settled().unwrap();

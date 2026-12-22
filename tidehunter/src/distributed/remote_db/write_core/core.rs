@@ -274,7 +274,7 @@ pub(in crate::distributed::remote_db) struct TestHooks {
     /// Test-only: panic with the terminal charge in its token, before drop.
     pub panic_before_terminal_drop: Option<u64>,
     /// Test-only: every unfinished charge returned, with its terminal tag.
-    pub(super) terminal_returns: Vec<(usize, super::sequencer::TerminalTag)>,
+    pub(super) terminal_returns: Vec<(Option<usize>, usize, super::sequencer::TerminalTag)>,
     /// Test-only: outcome waits of owning callers and of retries, entered and
     /// woken.
     pub caller_parks: usize,
