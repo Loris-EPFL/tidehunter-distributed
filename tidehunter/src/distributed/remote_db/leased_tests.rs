@@ -342,9 +342,13 @@ fn leased_worker_group_flush_replies_and_control_closes_the_open_extent() {
             let _ = reply.send(client.status());
         })))
         .unwrap();
+    let result = status
+        .recv_timeout(Duration::from_secs(5))
+        .expect("the control reply returns");
     assert!(
-        status.recv_timeout(Duration::from_secs(5)).unwrap().is_ok(),
-        "the control reply completes"
+        result.is_ok(),
+        "the control reply completes: {}",
+        result.as_ref().err().expect("failed control reply")
     );
     // `Command::Control` closes the leased extent at dispatch; the open-extent
     // premise above attributes this close to the control.
