@@ -1407,8 +1407,6 @@ def main():
     parser.add_argument('--shard-cache-mib', type=int, default=0)
     parser.add_argument('--local-transport', choices=('tcp', *deployment.SOFTWARE_TRANSPORTS), default='tcp',
                         help='loopback correctness provider; never hardware EFA evidence')
-    parser.add_argument('--resident-reads', type=Path,
-                        help='bounded per-database registered-read JSON policy; requires trusted-native fabric')
     parser.add_argument('--owners', type=int, default=2,
                         help='distinct RF1 owner processes/hosts per database (default 2; no five-owner assumption)')
     parser.add_argument('--fragment-mib', type=int,
@@ -1526,8 +1524,6 @@ def main():
         raise ValueError('tail checkpoint sample must be 1..1024')
     if args.external_config and args.local_transport != 'tcp':
         raise ValueError('local transport cannot override an external deployment')
-    resident = (deployment.resident_read_config(read_json(args.resident_reads.resolve(strict=True)))
-                if args.resident_reads else None)
     build_root, fixture, root = args.build.resolve(strict=True), args.fixture.resolve(strict=True), args.output.resolve()
     manifest = read_json(build_root / 'build-manifest.json')
     if manifest['protocol'] != 9 or build.digest(build_root/'sources.tar.gz') != manifest['source_archive_sha256']:
@@ -1710,9 +1706,6 @@ def main():
                 index_error = external_index_rows_error(database)
                 if index_error is not None:
                     raise ValueError(index_error)
-                if (resident is not None and
-                        deployment.resident_read_config(database['tls'].get('resident_reads')) != resident):
-                    raise ValueError('external resident-read policy differs from requested population')
             external_manifest=read_json(config_path.parent/'external-manifest.json')
             if external_manifest.get('owners') != args.owners:
                 raise ValueError('external manifest owner count differs from the requested owners')
@@ -1728,7 +1721,7 @@ def main():
                 hosts=['127.0.0.1']*args.owners, owners=args.owners,
                 port=args.port,transport=args.local_transport,coordinator_cache=result['cache']['coordinator_bytes'],
                 shard_cache=result['cache']['shard_bytes'],write_profile_limit=args.write_profile_limit,
-                resident_reads=resident, live_transport='tcp')
+                live_transport='tcp')
             for index,node in enumerate(nodes):
                 child=owned.start(f'storage-{index}',[bins/'storage-node','--experimental-storage-node',node['launch']])
                 shards.append(child)
@@ -1741,9 +1734,6 @@ def main():
                for database in config['databases'].values()):
             raise ValueError('prepared write profiling differs from requested population')
         result['deployment']=config
-        result['resident_reads_by_namespace'] = {
-            name: deployment.resident_read_config(database['tls'].get('resident_reads'))
-            for name, database in config['databases'].items()}
         remote_extra=dict(SUI_SHARDED_WAL_CONFIG=str(config_path),SUI_SHARDED_WAL_SCHEMA_OUTPUT=str(output/'remote-schema'))
         if args.external_config:
             binding = dict(config_sha256=build.digest(config_path),

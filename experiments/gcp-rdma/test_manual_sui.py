@@ -441,13 +441,8 @@ class LauncherHandshake(unittest.TestCase):
         self.assertEqual(read_cache, {0})
         self.assertEqual(manifest['shard_cache_bytes'], 0)
 
-    def test_profiling_and_resident_reads_reach_both_owners_and_the_runner(self):
-        policy = self.root / 'resident-reads.json'
-        policy.write_text(json.dumps(dict(
-            source_bytes=0, source_regions=0, destination_bytes=0,
-            destination_slots=0, max_read_bytes=0, max_handles=0,
-            require_device_read=False)))
-        launcher = self.launcher(write_profile_limit=5, resident_reads=policy)
+    def test_profiling_reaches_both_owners_and_the_runner(self):
+        launcher = self.launcher(write_profile_limit=5)
         hosts = manual_sui.plan('coordinator', ['10.0.0.2', '10.0.0.3'])
         launcher.run(hosts)
         prepare = next(command for command in launcher.local_commands
@@ -458,8 +453,6 @@ class LauncherHandshake(unittest.TestCase):
             text = ' '.join(command)
             self.assertEqual(text.count('--write-profile-limit'), 1)
             self.assertIn('--write-profile-limit 5', text)
-            self.assertEqual(text.count('--resident-reads'), 1)
-            self.assertIn(f'--resident-reads {policy.resolve()}', text)
         config = json.loads((launcher.config_dir / 'config.json').read_text())
         manifest = json.loads((launcher.config_dir / 'external-manifest.json').read_text())
         self.assertEqual({row['write_profile_limit'] for row in config['databases'].values()}, {5})

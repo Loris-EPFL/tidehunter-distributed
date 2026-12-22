@@ -9,9 +9,8 @@ import yaml
 import sys
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from resident_config import (resident_read_config, validate_destination_total,
-                             software_fabric_environment)
-from read_allowance import READ_GRANTS_PER_OWNER, coordinator_read_allowance_bytes
+from resident_config import software_fabric_environment
+from read_allowance import coordinator_read_allowance_bytes
 from portable_transport import (validate_transport, select_transports,
                                 is_trusted, is_software, is_fabric)
 
@@ -48,13 +47,6 @@ LABEL_TRANSPORTS = {
     'fabric-tcp-native': {'kind': 'ofi', 'fabric': {'backend': 'software-tcp'}, 'security': 'trusted'},
 }
 
-
-def coordinator_cpus():
-    """The coordinator host's own parallelism, the engine's lane-rule input."""
-    try:
-        return len(os.sched_getaffinity(0))
-    except AttributeError:
-        return os.cpu_count() or 1
 
 
 def canonical_transport(value):
@@ -214,7 +206,7 @@ def check_live_target_pools(pools):
 
 
 def prepare(directory, schema, db_root, *, shape_yamls, hosts, port, transport, coordinator_cache,
-            shard_cache=0, guest_root=None, write_profile_limit=0, resident_reads=None,
+            shard_cache=0, guest_root=None, write_profile_limit=0,
             owners=None, owner_transports=None, owner_wal='harness',
             live_nvme=None, live_transport=None, live_geometry=None, live_addresses=None,
             memory_gauge_interval_secs=None):
@@ -259,12 +251,6 @@ def prepare(directory, schema, db_root, *, shape_yamls, hosts, port, transport, 
         raise ValueError(
             f'the 64-port partition window holds at most '
             f'{MAX_DATABASES_PER_PARTITION} databases at a two-port stride')
-    resident = resident_read_config(resident_reads)
-    if resident['destination_slots'] and not is_trusted(transport):
-        raise ValueError('resident_reads requires an explicit trusted-native transport')
-    if resident['require_device_read'] and is_software(transport):
-        raise ValueError('software fabric cannot qualify hardware device reads')
-    validate_destination_total(resident, len(schema))
     live = live_deployment(live_nvme, live_geometry)
     live_transport = live_transport_for(transport, live_transport)
     directory.mkdir(mode=0o700)
@@ -338,8 +324,6 @@ def prepare(directory, schema, db_root, *, shape_yamls, hosts, port, transport, 
             endpoints.append(dict(partition=partition, address=address,
                                   server_name=f'node-{partition}'))
         client_tls = tls('authority', directory / 'tls', transport)
-        if resident['destination_slots']:
-            client_tls['resident_reads'] = resident
         write_frame = (storage['group_limits']['max_encoded_bytes'] + 8 + 4095) & ~4095
         recovery_bytes = 2 * (storage['batch_limits']['max_encoded_bytes'] + 8) + 3 * 4095
         live_bytes = (max(write_frame + 4095, recovery_bytes) + 4095) & ~4095
@@ -354,7 +338,6 @@ def prepare(directory, schema, db_root, *, shape_yamls, hosts, port, transport, 
             write_profile_limit=write_profile_limit,
             read_cache_bytes=coordinator_cache,
             read_memory_allowance_bytes=read_allowance,
-            read_grants_per_owner=READ_GRANTS_PER_OWNER,
             max_pending_reads=256, max_pending_read_bytes=64*MIB,
             live_nvme=dict(host_nqn=live['host_nqn'], host_id=live['host_id'],
                 owner_identities=owner_identities,

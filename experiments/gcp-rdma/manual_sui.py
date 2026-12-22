@@ -684,7 +684,7 @@ class SuiLauncher:
                  schema=None, disk_sample_seconds=10, port=OWNER_CONTROL_PORT,
                  ledger=None, cell_id='sui-replay', stage='stage1', resume=False,
                  store=None, bucket=None, prefix=None, write_profile_limit=0,
-                 resident_reads=None, allow_local_ledger=False, controller_loss=None,
+                 allow_local_ledger=False, controller_loss=None,
                  hold_seconds=0, cleanup_root=None):
         self.remote = remote
         self.build_root = Path(build_root).resolve()
@@ -726,7 +726,6 @@ class SuiLauncher:
         self.bucket = bucket
         self.prefix = prefix
         self.write_profile_limit = write_profile_limit
-        self.resident_reads = Path(resident_reads).resolve() if resident_reads else None
         self.allow_local_ledger = allow_local_ledger
         self.controller_loss = controller_loss
         self.hold_seconds = hold_seconds
@@ -789,8 +788,6 @@ class SuiLauncher:
                    '--coordinator-cache-mib', str(self.coordinator_cache_mib),
                    '--shard-cache-mib', str(self.shard_cache_mib),
                    '--write-profile-limit', str(self.write_profile_limit)]
-        if self.resident_reads is not None:
-            command += ['--resident-reads', str(self.resident_reads)]
         subprocess.run(command, check=True, timeout=600)
         self.local_commands.append(command)
         self.external = json.loads(manifest_path.read_text())
@@ -1009,8 +1006,6 @@ class SuiLauncher:
                        port=self.port,
                        hold_seconds=self.hold_seconds,
                        write_profile_limit=self.write_profile_limit,
-                       resident_reads=(build.digest(self.resident_reads)
-                                       if self.resident_reads else None),
                        controller_loss=(None if self.controller_loss is None else dict(
                            point=self.controller_loss.point,
                            host=self.controller_loss.host,
@@ -1308,8 +1303,6 @@ class SuiLauncher:
                    '--cell-id', self.cell_id]
         if self.hold_seconds:
             command += ['--hold-seconds', str(self.hold_seconds)]
-        if self.resident_reads is not None:
-            command += ['--resident-reads', str(self.resident_reads)]
         return command + list(self.extra_run)
 
 
@@ -1513,8 +1506,6 @@ def main():
     parser.add_argument('--shard-cache-mib', type=int, default=0)
     parser.add_argument('--write-profile-limit', type=int, default=0,
                         help='bounded append profiling per owning connection, 0 disables')
-    parser.add_argument('--resident-reads', type=Path,
-                        help='resident-read policy forwarded to the owners and the runner')
     parser.add_argument('--tunnel-through-iap', action='store_true',
                         help='rehearsal only: SSH to hosts with a reachable address')
     parser.add_argument('--fleet-state', type=Path,
@@ -1607,18 +1598,14 @@ def main():
     if not args.gcloud_ssh and not args.on_coordinator:
         # The replay runs on H0: run.py starts the producer, the native control
         # and the remote coordinator, and they must reach the owners.
-        files = ([('resident-reads.json', args.resident_reads)]
-                 if args.resident_reads is not None else [])
         return mailbox_exec.dispatch(
             args, coordinator=args.coordinator,
             script_relative='experiments/gcp-rdma/manual_sui.py',
             trees=[('build', args.build), ('fixture', args.fixture), ('schema', args.schema)],
-            files=files,
             data_paths=[args.guest_root],
             values={'--build': 'build', '--fixture': 'fixture', '--schema': 'schema',
                     '--output': Path('out') / args.output.name,
-                    '--ledger': 'campaign-ledger.json',
-                    '--resident-reads': 'resident-reads.json'})
+                    '--ledger': 'campaign-ledger.json'})
     if not args.bucket_prefix and not args.allow_local_ledger:
         raise SystemExit('a passed cell needs a verified evidence upload; give '
                          '--bucket-prefix, or --allow-local-ledger for a local rehearsal')
@@ -1690,7 +1677,6 @@ def main():
         ledger=resume_ledger, cell_id=cell_id, stage=args.stage,
         resume=args.resume, store=store, bucket=bucket, prefix=prefix,
         write_profile_limit=args.write_profile_limit,
-        resident_reads=args.resident_reads,
         allow_local_ledger=args.allow_local_ledger,
         controller_loss=controller_loss, hold_seconds=args.hold_seconds)
     if controller_loss is not None:
