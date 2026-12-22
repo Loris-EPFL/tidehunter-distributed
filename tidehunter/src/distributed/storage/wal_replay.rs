@@ -1101,15 +1101,15 @@ impl PartitionLog {
     /// nonzero block of the same write would be skipped as padding.
     ///
     /// The next page boundary must then be the tail the extent's close wrote
-    /// (design §15.4): the fragment end, where a full last page left no room
-    /// for a marker and the grant ends, or the skip marker with zeros through
-    /// the fragment end. A fragment-end crossing must lie at or below `bound`,
-    /// the caller's durable frontier or replay witness: a cut inside the padding
-    /// or inside the skip suffix is corruption, never a silent truncation, and no
-    /// frame above a hole is returned. A marker crossing proves that its extent
-    /// close drained every earlier frame before writing the marker, so the live
-    /// scan may pass the persisted strict prefix up to `marker_bound` when the
-    /// caller names one.
+    /// (design §15.4): the skip marker with zeros through the fragment end, or
+    /// the fragment end itself when the padding is in the last page and no
+    /// marker was written there. A fragment-end crossing must lie at or below
+    /// `bound`, the caller's durable frontier or replay witness: a cut inside the
+    /// padding or inside the skip suffix is corruption, never a silent
+    /// truncation, and no frame above a hole is returned. A marker crossing
+    /// proves that its extent close drained every earlier frame before writing
+    /// the marker, so the live scan may pass the persisted strict prefix up to
+    /// `marker_bound` when the caller names one.
     ///
     /// Returns the tail crossing, or `None` when the header is not packed tail
     /// padding. A marker crossing names the marker offset so the recovery scan
