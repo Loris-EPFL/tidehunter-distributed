@@ -939,7 +939,7 @@ fn copy_dir(from: &std::path::Path, to: &std::path::Path) {
         if entry.file_type().expect("entry type").is_dir() {
             copy_dir(&entry.path(), &target);
         } else {
-            copy_sparse(&entry.path(), &target);
+            copy_file(&entry.path(), &target);
         }
     }
 }
