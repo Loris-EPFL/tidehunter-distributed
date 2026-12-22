@@ -35,16 +35,12 @@ use std::time::Instant;
 ///
 /// The pass outcomes, without a third gate value:
 /// * `NoWork` gate: nothing to do;
-/// * `DidWork`, `deferred == false`, `stored_target: Some`: every stripe
-///   stored, its starts adopted and its files retired;
-/// * `DidWork`, `deferred == true`, `stored_target: Some`: the final stripe
-///   stored and adopted its starts, but retirement left a file below an
-///   adopted start (a pin or owner refusal). Earlier stripes may already be
-///   retired; the next pass retries retirement before copying;
+/// * `DidWork`, `deferred == false`, `stored_target: Some`: every stripe is
+///   copied, durable and re-pointed and its start adopted; `files_left` counts
+///   the files a later retirement deletes;
 /// * `DidWork`, `deferred == true`, `stored_target: None`: the final stripe
-///   may have mutated the index and persisted nothing nor retired anything
-///   (the routine outcome under a held checkpoint latch). Earlier stripes of
-///   the same pass may already be stored and retired.
+///   may have mutated the index and persisted nothing nor retired anything.
+///   Earlier stripes of the same pass may already be stored and retired.
 ///
 /// Compared between runs of the same fixture: `deferred`, `stored_target`
 /// presence, `stored_forced`, `copied_survivors`, `rejected_survivors`.
@@ -54,9 +50,11 @@ use std::time::Instant;
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct RelocationReceipt {
     /// The final stripe may have mutated the index without persisting that
-    /// mutation, or stored and adopted its starts while retirement left a file
-    /// behind. Earlier stripes of the pass may already be persisted.
+    /// mutation. Earlier stripes of the pass may already be persisted.
     pub deferred: bool,
+    /// Files below an adopted start that the last retirement left on their
+    /// owners.
+    pub files_left: u64,
     /// The scan cut `Q` the pass copied against.
     pub scan_cut: BatchVersion,
     /// The stored target that covered the pass's re-points; `None` when no

@@ -39,9 +39,11 @@
 //!    stripe ends with the covering store, the adopted callback starts and
 //!    retirement, then the next stripe runs until every stream reaches its
 //!    target. A crash between stripes keeps the completed stripes stored and
-//!    retired; the next pass resumes from the adopted starts. When retirement
-//!    leaves a file below an adopted start (a pin or owner refusal), the pass
-//!    ends `deferred` before another stripe copies.
+//!    retired; the next pass resumes from the adopted starts. Retirement
+//!    deletes what it can, as native's gc: a file it cannot delete yet (a pin,
+//!    a seal in progress, an unstable page) does not stop the stripes; every
+//!    later retirement takes it (the next stripe, the next pass, the snapshot
+//!    cadence, close and open).
 //! 5. `DidWork`: a filtered keyspace copies nothing and drops every entry
 //!    below its stream's TERMINAL unread, as native's cutoff
 //!    (`relocation/mod.rs` `relocate_stripe`, `RelocationFlush::Cutoff`) does;
@@ -52,12 +54,14 @@
 //!    dropped, I4b). A copy keeps the logical version and operation index of
 //!    the position it re-points and gets a new address and payload CRC, so the
 //!    winner never changes by version.
-//! 6. Make it durable after each stripe: one snapshot stores the re-pointed
-//!    index and the control region (per-stream `replay_from`), one manifest
-//!    replacement raises the callback starts monotonically, then retirement
-//!    runs under the advanced watermark. Bytes below both terms hold no live
-//!    value, so no `Keep` survivor is ever unreachable and no reference walk
-//!    is needed.
+//! 6. Make it durable after each stripe: the pass waits, on the durable cut and
+//!    without a bound, for its copies and every write that hid a value; one
+//!    snapshot stores the re-pointed index and the control region (per-stream
+//!    `replay_from`), one manifest replacement raises the callback starts
+//!    monotonically, then retirement runs under the advanced watermark. Bytes
+//!    below both terms hold no live value, so no `Keep` survivor is ever
+//!    unreachable and no reference walk is needed. A shutdown or a failed
+//!    owner ends the wait with an error.
 //!
 //! A `NoWork` pass copies nothing, stores nothing and moves no start; only its
 //! retirement retry can delete retired files. Offsets of different streams are
@@ -188,12 +192,14 @@ pub(crate) struct RelocationReport {
     pub promotion_cut: Option<BatchVersion>,
     /// The final stripe may have mutated the index (its copies, and its drops,
     /// since `relocation_apply` returns no drop count) and did not persist that
-    /// mutation, or it stored and adopted its starts while retirement left one
-    /// of its files behind (a pin or owner refusal). Earlier stripes of the
-    /// same pass may already have stored and retired. Together with `NoWork`
-    /// and `DidWork` without `deferred`, this receipts the pass outcomes
-    /// without a third gate value.
+    /// mutation: no store covered it. Earlier stripes of the same pass may
+    /// already have stored and retired. A shutdown or a failed owner ends a
+    /// pass with an error instead.
     pub deferred: bool,
+    /// Files below an adopted start that the last retirement could not delete
+    /// (a pin, a seal in progress, an unstable page); a later retirement takes
+    /// them. An unstable page counts as one.
+    pub files_left: u64,
 }
 
 /// Raise the adopted starts by the proposals of one pass. Every proposal names
@@ -338,10 +344,6 @@ pub(super) fn stripe_plan(spans: &[StripeSpan], range: u64) -> Vec<(u32, u64, u6
 }
 
 impl ConcurrentRemoteDatabase {
-    /// One production pass. Native panics its relocator on a pass error and
-    /// its background health then fails every later operation; the leased
-    /// pass fail-stops the authority the same way. A shutdown cancellation is
-    /// not a failure.
     /// Ends every durable wait of a relocation pass whose cancel flag is set.
     pub(crate) fn wake_relocation_waits(&self) {
         if let Some(cut) = self.write_core().durable_cut.get() {
@@ -349,17 +351,12 @@ impl ConcurrentRemoteDatabase {
         }
     }
 
+    /// One production pass. Native panics its relocator on a pass error and
+    /// its background health then fails every later operation; the leased
+    /// pass fail-stops the authority the same way. A shutdown cancellation is
+    /// not a failure.
     pub(crate) fn background_relocation_pass(&self, cancel: &AtomicBool) {
         if let Err(error) = self.relocation_pass(false, cancel) {
-            // A pass whose copies did not become durable in time applied
-            // nothing; it is retried, never a database failure. Counted, so a
-            // persistently failing owner sync is visible.
-            if error.is_copies_not_durable() {
-                self.write_core()
-                    .copy_deferrals
-                    .fetch_add(1, Ordering::Relaxed);
-                return;
-            }
             if error.defers_relocation() {
                 self.value_reader().note_relocation_deferral();
                 eprintln!("relocation pass deferred by a filter read: {error}");
@@ -383,6 +380,8 @@ impl ConcurrentRemoteDatabase {
         self.ensure_healthy()?;
         let core = self.write_core();
         let _running = RelocationRunning::new(&core.relocation_running);
+        // Relaxed: it only limits the log.
+        core.retirement_warned.store(false, Ordering::Relaxed);
         let (cut, streams, any_adopted_start) = self.freeze_relocation_scan()?;
         let file = core.config.storage.wal_file_bytes;
         let pct = core.config.index.relocation_max_reclaim_pct;
@@ -405,6 +404,8 @@ impl ConcurrentRemoteDatabase {
                     stored_forced: false,
                     promotion_cut: None,
                     deferred: false,
+                    // Relaxed: a count of the latest retirement.
+                    files_left: core.retirement_left.load(Ordering::Relaxed),
                 }
             };
         let Some(q) = cut else {
@@ -537,7 +538,7 @@ impl ConcurrentRemoteDatabase {
             // is copied, dropped or stored.
             if reports.iter().any(|stream| stream.rounded_target > 0) || any_adopted_start {
                 let _retirement = core.retirement.lock();
-                let _ = core_retire_dead_wal_files(core)?;
+                core_retire_dead_wal_files(core)?;
             }
             return Ok(empty(reports, callbacks, q));
         }
@@ -595,23 +596,8 @@ impl ConcurrentRemoteDatabase {
             .map(|span| (span.partition, span.generation))
             .collect();
         let range = stripe_range(core.config.index.relocation_stripe_bytes, file);
-        // A retained stream with an adopted start already moved old files
-        // below it, including a finished stream with no target this pass. Do
-        // not copy another stripe while that retirement is incomplete: a
-        // pinned or unsealed file below an adopted start would otherwise grow
-        // extra copies on every pass.
-        if any_adopted_start {
-            let retired = {
-                let _retirement = core.retirement.lock();
-                core_retire_dead_wal_files(core)?
-            };
-            if !retired {
-                return Ok(empty(reports, callbacks, q));
-            }
-        }
         let mut copied = 0u64;
         let mut rejected = 0u64;
-        let mut retirement_incomplete = false;
         let mut last_store: Option<(BatchVersion, bool, BatchVersion)> = None;
         loop {
             // Relaxed: a cancellation hint; shutdown joins the worker.
@@ -676,7 +662,6 @@ impl ConcurrentRemoteDatabase {
             // copied nothing still counts as mutating when it had a target to
             // drop against: deferring costs one pass and changes no state,
             // while adopting early can lose data.
-            let first = core.snapshot_table()?;
             // A real store needs its target to advance, but relocation
             // re-points *old* versions: on an idle database or under a held
             // latch the normal store is a no-op forever and nothing would
@@ -693,11 +678,7 @@ impl ConcurrentRemoteDatabase {
                 forced,
                 promotion_cut,
                 ..
-            } = if first.stored && first.cut >= q {
-                first
-            } else {
-                core.snapshot_table_for_relocation(q)?
-            };
+            } = core.relocation_store(q, cancel)?;
             // A forced store keeps the previous target and is bounded by its
             // flush frontier instead: it returns `stored = true` only when
             // `Q <= last_processed_at_capture`, so `retain_processed` kept
@@ -726,6 +707,7 @@ impl ConcurrentRemoteDatabase {
                     stored_forced: false,
                     promotion_cut: Some(promotion_cut),
                     deferred: true,
+                    files_left: core.retirement_left.load(Ordering::Relaxed),
                 });
             }
             // Starts rise monotonically; a crash before this repeats the
@@ -742,14 +724,14 @@ impl ConcurrentRemoteDatabase {
             }
             // Retirement under the advanced watermark. Like native, a held
             // checkpoint does not keep owner WAL files: the watermark is the
-            // two stored terms alone (`dead_wal_files::take_snapshot`). A
-            // file below an adopted start left on its owner (Busy, a pin, an
-            // unsealed or moved file) ends the pass before another stripe
-            // copies, so extra disk stays within one stripe.
-            let retired_all = {
+            // two stored terms alone (`dead_wal_files::take_snapshot`). Like
+            // native's gc, it deletes what it can and the run goes on: a file
+            // it cannot delete yet (a pin, a seal in progress, an unstable
+            // page) is taken by a later retirement.
+            {
                 let _retirement = core.retirement.lock();
-                core_retire_dead_wal_files(core)?
-            };
+                core_retire_dead_wal_files(core)?;
+            }
             core.table.metrics().relocation_stripes.inc();
             for &(partition, generation, end) in &plan {
                 if blocked.contains(&(partition, generation)) {
@@ -773,10 +755,6 @@ impl ConcurrentRemoteDatabase {
             if std::mem::take(&mut core.test_hooks.lock().relocation_stripe_interruption) {
                 return Err(LocalDbError::new("injected relocation stripe interruption"));
             }
-            if !retired_all {
-                retirement_incomplete = true;
-                break;
-            }
         }
         let Some((cut, forced, promotion_cut)) = last_store else {
             return Err(LocalDbError::new("relocation stripe loop made no progress"));
@@ -791,7 +769,10 @@ impl ConcurrentRemoteDatabase {
             stored_target: Some(cut),
             stored_forced: forced,
             promotion_cut: Some(promotion_cut),
-            deferred: retirement_incomplete,
+            deferred: false,
+            // Relaxed: a count of the latest retirement, of this pass or the
+            // snapshot thread.
+            files_left: core.retirement_left.load(Ordering::Relaxed),
         })
     }
 
