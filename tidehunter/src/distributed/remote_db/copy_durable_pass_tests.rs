@@ -1676,7 +1676,7 @@ struct ParkedPass {
     fixture: Fixture,
     db: Arc<Db>,
     epoch: u64,
-    paused: std::sync::mpsc::Receiver<(KeySpace, Option<bytes::Bytes>)>,
+    paused: std::sync::mpsc::Receiver<(KeySpace, Option<minibytes::Bytes>)>,
     release: std::sync::mpsc::SyncSender<()>,
 }
 
