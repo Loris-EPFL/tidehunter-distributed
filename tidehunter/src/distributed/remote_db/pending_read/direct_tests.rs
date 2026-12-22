@@ -1020,23 +1020,21 @@ fn stop_waits_for_an_active_read_waiter() {
         reads.read_member_before(0, &address, 0, Instant::now() + WAIT, None)
     });
     let _observed = parked.recv_timeout(WAIT).expect("reader parks");
+    // The parked read holds no ring: stop must find it by its call count.
+    assert_eq!(case.reads.direct_checked_out_rings_for_test(), 0);
     let stopped = Arc::clone(&case.reads);
     let (stop_done, stop_result) = std::sync::mpsc::sync_channel(1);
     let stopper = std::thread::spawn(move || {
         let result = stopped.stop();
         let _ = stop_done.send(result);
     });
-    while !case
-        .reads
-        .state
-        .stopped
-        .load(std::sync::atomic::Ordering::Acquire)
-    {
+    // Two polls of the wait loop, or a stop that returned without waiting.
+    while case.reads.direct_stop_polls_for_test() < 2 && !stopper.is_finished() {
         std::thread::yield_now();
     }
     assert!(
         stop_result.try_recv().is_err(),
-        "stop must wait for the active read waiter"
+        "stop must wait for the read that holds no ring"
     );
     resume.send(()).expect("release the parked admission wait");
     drop(held);

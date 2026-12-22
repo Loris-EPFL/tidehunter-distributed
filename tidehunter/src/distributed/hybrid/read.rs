@@ -22,6 +22,7 @@ use crate::db::decode_record_frame;
 use crate::distributed::hybrid::table::ResolvedValue;
 use crate::distributed::remote_db::pending_read::{ReadBatch, ReadService};
 use crate::distributed::remote_db::read_cache::ReadCache;
+use crate::distributed::sharded::ShardedCounter;
 use crate::distributed::storage::LocalDbError;
 use crate::distributed::types::{BatchVersion, PhysicalValueAddress};
 use crate::key_shape::{KeyShape, KeySpace, KeySpaceDesc};
@@ -168,8 +169,8 @@ pub(crate) struct ValueReader {
     /// Created on the first such page, so a point-read workload starts no
     /// threads.
     decode_pool: LazyLock<DecodePool>,
-    hits: AtomicU64,
-    misses: AtomicU64,
+    hits: ShardedCounter,
+    misses: ShardedCounter,
     decode_failures: AtomicU64,
     /// Test-only failure of every batched fetch: 0 none, 1 `NotFound`, 2 any
     /// other kind. Relaxed: a knob set by the test thread between operations.
@@ -201,8 +202,8 @@ impl ValueReader {
             locations,
             read_timeout,
             decode_pool: LazyLock::new(DecodePool::new),
-            hits: AtomicU64::new(0),
-            misses: AtomicU64::new(0),
+            hits: ShardedCounter::default(),
+            misses: ShardedCounter::default(),
             decode_failures: AtomicU64::new(0),
             #[cfg(test)]
             read_many_fault: AtomicU8::new(0),
@@ -375,10 +376,10 @@ impl ValueReader {
         Self::check_position(position)?;
         let identity = position.identity();
         if let Some(value) = self.cache.get(identity, ks.0) {
-            self.hits.fetch_add(1, Ordering::Relaxed);
+            self.hits.add(1);
             return Ok(Some(value));
         }
-        self.misses.fetch_add(1, Ordering::Relaxed);
+        self.misses.add(1);
         let frame = self.fetch(position, indexed_key.len())?;
         let value = self.decode(ks, indexed_key, position, &frame)?;
         if let Some(value) = &value {
@@ -452,11 +453,11 @@ impl ValueReader {
         for (slot, (_, position)) in rows.iter().enumerate() {
             Self::check_position(*position)?;
             if let Some(value) = self.cache.get(position.identity(), ks.0) {
-                self.hits.fetch_add(1, Ordering::Relaxed);
+                self.hits.add(1);
                 values[slot] = Some(value);
                 continue;
             }
-            self.misses.fetch_add(1, Ordering::Relaxed);
+            self.misses.add(1);
             remote[slot] = Some(*position);
             let (node, address) = self.resolve(*position)?;
             groups[node].push((slot, address));
@@ -658,11 +659,11 @@ impl ValueReader {
     }
 
     pub(crate) fn cache_hits(&self) -> u64 {
-        self.hits.load(Ordering::Relaxed)
+        self.hits.sum()
     }
 
     pub(crate) fn cache_misses(&self) -> u64 {
-        self.misses.load(Ordering::Relaxed)
+        self.misses.sum()
     }
 
     pub(crate) fn decode_failure_count(&self) -> u64 {

@@ -29,7 +29,7 @@ impl State {
             admission_paused: AtomicBool::new(false),
             direct_pool: Mutex::new(None),
             admission_wait_pause: Mutex::new(None),
-            live_read_submissions: AtomicU64::new(0),
+            live_read_submissions: crate::distributed::sharded::ShardedCounter::default(),
             diagnostics: ReadDiagnostics::default(),
             owner_diagnostics: (0..owners)
                 .map(|owner| (owner as u32, ReadDiagnostics::default()))

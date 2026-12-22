@@ -59,6 +59,6 @@ impl ConcurrentRemoteDatabase {
         self.reads
             .state
             .live_read_submissions
-            .load(Ordering::Relaxed)
+            .sum()
     }
 }

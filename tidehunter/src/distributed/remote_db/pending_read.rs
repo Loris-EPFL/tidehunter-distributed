@@ -12,6 +12,7 @@ use crate::distributed::nvmeof::live_pool::LiveControllerPool;
 use crate::distributed::tcp::live_read::{OWNER_PIN_CAPACITY, OwnerPins};
 use crate::distributed::types::PhysicalValueAddress;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use crate::distributed::sharded::ShardedCounter;
 use tidehunter_sync_core::read::RingPool;
 
 /// One member of a page: its result slot, its immutable position and its plan.
@@ -283,7 +284,7 @@ struct State {
     #[cfg(test)]
     admission_wait_pause: Mutex<Option<AdmissionWaitPause>>,
     /// Remote member requests started, one per direct read call.
-    live_read_submissions: AtomicU64,
+    live_read_submissions: ShardedCounter,
     diagnostics: ReadDiagnostics,
     owner_diagnostics: Box<[(u32, ReadDiagnostics)]>,
     trace: Arc<ReadTrace>,
@@ -394,7 +395,7 @@ impl ReadService {
             direct_pool: Mutex::new(None),
             #[cfg(test)]
             admission_wait_pause: Mutex::new(None),
-            live_read_submissions: AtomicU64::new(0),
+            live_read_submissions: ShardedCounter::default(),
             diagnostics: ReadDiagnostics::default(),
             owner_diagnostics: config
                 .endpoints
@@ -506,12 +507,22 @@ impl ReadService {
     /// Live read submissions so far.
     #[cfg(test)]
     pub(super) fn live_read_submissions_for_test(&self) -> u64 {
-        self.state.live_read_submissions.load(Ordering::Relaxed)
+        self.state.live_read_submissions.sum()
     }
 
     #[cfg(test)]
     pub(super) fn direct_rings_created_for_test(&self) -> usize {
         self.direct.rings_created_for_test()
+    }
+
+    #[cfg(test)]
+    pub(super) fn direct_checked_out_rings_for_test(&self) -> usize {
+        self.direct.checked_out_rings_for_test()
+    }
+
+    #[cfg(test)]
+    pub(super) fn direct_stop_polls_for_test(&self) -> usize {
+        self.direct.stop_polls_for_test()
     }
 
     /// Hold one admitted credit for an admission-wait test.
