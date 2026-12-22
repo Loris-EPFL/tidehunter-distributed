@@ -1722,7 +1722,7 @@ fn paused_caller_does_not_stall_owner_progress_or_admit_invalid_chunk() {
     let mut observer = Client::connect(
         &endpoint.address,
         &tls,
-        Duration::from_secs(5),
+        PROGRESS_CAP,
         fixture.config.partition_config(1, endpoint.partition),
         &fixture.shape,
     )

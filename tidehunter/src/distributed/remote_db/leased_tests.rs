@@ -132,7 +132,7 @@ fn worker_with_completion_spin(
         capacity,
         failure.clone(),
         WorkerDiagnostics {
-            timeout: Duration::from_secs(5),
+            timeout: PROGRESS_CAP,
             write_profile_limit: 0,
             write_profile: Arc::new(Mutex::new(WriteProfileSnapshot::default())),
             write_timeline: Arc::new(WriteTimeline::default()),
@@ -870,7 +870,6 @@ fn leased_database_shutdown_detaches_failed_skip_without_waking_idle_worker() {
                 config.storage.fragment_bytes = 16384;
                 config.storage.wal_file_bytes = 32768;
                 config.storage.max_reference_metadata_bytes = 64 * 1024 * 1024;
-                config.timeout = Duration::from_secs(5);
                 config.max_admitted_batches = 16;
                 config.max_pending_batches = 16;
                 config.max_pending_bytes = 4 * 1024 * 1024;
@@ -882,8 +881,6 @@ fn leased_database_shutdown_detaches_failed_skip_without_waking_idle_worker() {
                 config.live_nvme.leased_write_window = Some(1);
                 config.live_nvme.max_inflight_requests = 4;
                 config.live_nvme.max_inflight_bytes = 128 * 1024;
-                config.live_nvme.connect_timeout_ms = 1000;
-                config.live_nvme.io_timeout_ms = 1000;
             },
             |_| {},
         );
@@ -1037,7 +1034,6 @@ fn leased_database_shutdown_drain_failure_closes_healthy_idle_controllers() {
             config.storage.fragment_bytes = 16384;
             config.storage.wal_file_bytes = 32768;
             config.storage.max_reference_metadata_bytes = 64 * 1024 * 1024;
-            config.timeout = Duration::from_secs(5);
             config.max_admitted_batches = 16;
             config.max_pending_batches = 16;
             config.max_pending_bytes = 4 * 1024 * 1024;
@@ -1049,8 +1045,6 @@ fn leased_database_shutdown_drain_failure_closes_healthy_idle_controllers() {
             config.live_nvme.leased_write_window = Some(1);
             config.live_nvme.max_inflight_requests = 4;
             config.live_nvme.max_inflight_bytes = 128 * 1024;
-            config.live_nvme.connect_timeout_ms = 1000;
-            config.live_nvme.io_timeout_ms = 1000;
         },
         |_| {},
     );

@@ -407,7 +407,6 @@ fn write_model_cold_live_read_returns_acknowledged_unadopted_value() {
         1,
         |config| {
             config.storage.batch_limits.max_operations = 57;
-            config.timeout = Duration::from_secs(5);
             leased::configure(config, leased::profile(0));
             // Publication can cache an acknowledged frame before owner adoption.
             // This test must read that frame through the owner control path.
@@ -516,9 +515,6 @@ fn write_model_cold_live_read_returns_acknowledged_unadopted_value() {
 #[test]
 fn write_model_first_read_on_a_fresh_lane_does_not_wait_for_the_adoption_close() {
     use crate::distributed::storage::LivePausePoint;
-    // Waits that follow another thread's progress. The lane and write
-    // deadline under test is `config.timeout` below, not these.
-    const PROGRESS_WAIT: Duration = Duration::from_secs(60);
     let fixture = Fixture::new_with_root(
         tempdir::TempDir::new("fresh-lane-cold-read").unwrap(),
         1,
@@ -527,7 +523,6 @@ fn write_model_first_read_on_a_fresh_lane_does_not_wait_for_the_adoption_close()
         1,
         |config| {
             config.storage.batch_limits.max_operations = 57;
-            config.timeout = Duration::from_secs(5);
             leased::configure(config, leased::profile(0));
             // Publication can cache an acknowledged frame before owner adoption.
             // This test must read that frame through the owner control path.
@@ -542,7 +537,7 @@ fn write_model_first_read_on_a_fresh_lane_does_not_wait_for_the_adoption_close()
     // to finish so this test does not read the counters while the prefetch is
     // still running; a failure is named by its counter.
     let monitor = db.read_profile_monitor();
-    let prefetch_deadline = Instant::now() + PROGRESS_WAIT;
+    let prefetch_deadline = Instant::now() + PROGRESS_CAP;
     let (prefetched, failures) = loop {
         let (mut prefetched, mut failures) = (0, 0);
         monitor.visit(&mut |name, value| {
@@ -590,8 +585,8 @@ fn write_model_first_read_on_a_fresh_lane_does_not_wait_for_the_adoption_close()
                 .send(db.write_batch(operation, mutations(&second, 4096)))
                 .unwrap()
         });
-        let paused = entered.recv_timeout(PROGRESS_WAIT);
-        let acknowledged = result.recv_timeout(PROGRESS_WAIT);
+        let paused = entered.recv_timeout(PROGRESS_CAP);
+        let acknowledged = result.recv_timeout(PROGRESS_CAP);
         let observed = if acknowledged.as_ref().is_ok_and(|result| result.is_ok()) {
             let served = fixture.nodes[0].live_exports_served();
             let barriers = fixture.nodes[0].flush_barriers_sent();
