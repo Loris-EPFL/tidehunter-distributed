@@ -1,7 +1,7 @@
 //! Shuttle models of the retirement handshake and ring checkout protocol.
 //!
 //! Every model constructs its state inside the checked closure. Shuttle runs
-//! every atomic as SeqCst, so these models check the protocol's interleavings,
+//! every atomic as `SeqCst`, so these models check the protocol's interleavings,
 //! not weakened load/store pairs. The injected bug model omits the retirement
 //! check on release and must fail under `check_dfs`.
 
