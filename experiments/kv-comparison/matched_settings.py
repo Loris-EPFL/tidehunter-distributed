@@ -435,7 +435,7 @@ def _mount_fingerprint(directory):
 
 # Codegen settings a build receipt states; `features` differ between the arms.
 BUILD_RECEIPT_KEYS = ("cargo_profile", "lto", "codegen_units", "panic",
-                      "target_cpu", "rustflags")
+                      "target_cpu", "rustflags", "sui_commit", "engine_commit")
 _RUSTC_VERSION = re.compile(rb"rustc version ([0-9][0-9.a-z-]* \([0-9a-f]+ [0-9-]+\))")
 # Symbol prefixes of the allocators a Rust binary can link instead of glibc.
 _ALLOCATOR_SYMBOLS = ((b"_rjem_", "jemalloc"), (b"mi_malloc", "mimalloc"))
