@@ -2555,8 +2555,7 @@ fn a_worker_claim_panic_fail_stops_without_deadlock() {
 
 /// Every batch of one chain waits on its predecessor and no caller waits, so
 /// the thread that publishes the head publishes the whole chain. It must walk
-/// the chain iteratively: one stack level per link overflows the owner
-/// worker's default 2 MiB stack.
+/// the chain iteratively: one stack level per link overflows a small stack.
 #[test]
 fn a_long_same_key_chain_publishes_without_recursion() {
     const LINKS: u64 = 4000;
@@ -2567,27 +2566,36 @@ fn a_long_same_key_chain_publishes_without_recursion() {
     });
     let mut db = fixture.open();
     let core = Arc::clone(&db.core);
-    core.clients[1]
-        .client
-        .lock()
-        .leased_test_hold_next_completion();
-    core.submit(fixture.operation(1, 1), vec![put(1, 1)])
-        .unwrap();
-    // Four other owners: one partition holds at most 1024 unpublished batches.
-    for link in 1..LINKS {
-        let owner = [0, 2, 3, 4][link as usize % 4];
+    core.test_hooks.lock().hold_publication = Some(0);
+    // Five owners: one partition holds at most 1024 unpublished batches.
+    for link in 0..LINKS {
+        let owner = (link % 5) as u32;
         core.submit(fixture.operation(owner, 1 + link), vec![put(1, link as u8)])
             .unwrap();
     }
     let last = LINKS - 1;
-    wait_for("the chain waits on its held head", || {
-        core.sequencer.resolution(last) == Some(Resolution::Durable)
-            && core.dependents_of(last - 1) == Some(vec![last])
+    // A registration stays while the head is held, so each link is checked
+    // until it first shows.
+    let checked = std::cell::Cell::new(1);
+    wait_for("every link waits on its predecessor", || {
+        while checked.get() < LINKS
+            && core.dependents_of(checked.get() - 1) == Some(vec![checked.get()])
+        {
+            checked.set(checked.get() + 1);
+        }
+        checked.get() == LINKS
     });
-    core.clients[1].client.lock().leased_test_release_held();
-    wait_for("the whole chain publishes", || {
-        core.sequencer.resolution(last) == Some(Resolution::Published)
-    });
+    core.test_hooks.lock().hold_publication = None;
+    let publisher = Arc::clone(&core);
+    let applied = thread::Builder::new()
+        .stack_size(256 * 1024)
+        .spawn(move || publisher.publisher.redispatch(&publisher, 0))
+        .unwrap()
+        .join()
+        .expect("the chain walk must not overflow")
+        .unwrap();
+    assert!(applied, "the head publishes on this thread");
+    assert_eq!(core.sequencer.resolution(last), Some(Resolution::Published));
     core.wait_settled().unwrap();
     assert!(core.ensure_healthy().is_ok());
     assert_eq!(value(&mut db, 1), Some(vec![last as u8; 32]));
