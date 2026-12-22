@@ -63,9 +63,7 @@ fn wait_all_reaped(client: &mut Client, writes: u64) {
             "write CQEs did not retire: reaped={}, expected={writes}",
             client.leased_test_reaped_writes()
         );
-        client
-            .wait_leased_flights(false)
-            .expect("the bound queue waits");
+        client.wait_leased_flights().expect("the bound queue waits");
         client
             .progress_leased_flights(&mut released, None)
             .expect("the bound queue harvests");
@@ -89,9 +87,7 @@ fn progress_until(
             Instant::now() < deadline,
             "the bound queue did not reach the expected state"
         );
-        client
-            .wait_leased_flights(false)
-            .expect("the bound queue waits");
+        client.wait_leased_flights().expect("the bound queue waits");
         client
             .progress_leased_flights(released, None)
             .expect("the bound queue harvests");

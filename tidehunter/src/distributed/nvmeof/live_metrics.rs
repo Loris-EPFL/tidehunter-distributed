@@ -829,6 +829,7 @@ impl LiveNvmeCounters {
         self.leased_inbox_spin_skips.fetch_add(1, Ordering::Relaxed);
     }
     /// The poll slices one parked wait spent. Each slice is one `ppoll` call.
+    #[cfg(test)]
     pub(crate) fn record_leased_worker_wait_polls(&self, polls: u64) {
         // Relaxed: independent wait evidence, not queue-state publication.
         self.leased_worker_wait_polls

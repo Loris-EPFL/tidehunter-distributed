@@ -218,7 +218,7 @@ replay-from position up to the first missing or invalid frame is recovered, so
 an uncertain write whose reply was lost is recovered. The `committed_witness`
 recovery contract was removed from the main line (the design record is on
 `feat/nvmeof-extras`): a config document that names `recovery` fails at parse,
-and an authority directory that holds a commit ledger fails open.
+and an authority directory that holds a commit ledger is refused at open.
 
 The stored region names one row per serving stream and one row per retained
 older generation (`hybrid/region.rs` `older_replay_from`). An older row is the

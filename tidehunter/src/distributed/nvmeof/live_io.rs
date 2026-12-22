@@ -776,13 +776,6 @@ impl LiveIo {
         self.ring.register_eventfd(fd)
     }
 
-    /// Whether a ring poll watches the worker wake. The caller keeps the ring
-    /// wait for a wait with no completion when this is true; otherwise it
-    /// polls the descriptor itself.
-    pub(crate) fn wake_poll_active(&self) -> bool {
-        self.wake_poll_enabled
-    }
-
     /// Stop watching the worker wake; the caller releases the descriptor. The
     /// poll removal is queued so teardown does not leave the request armed.
     pub(crate) fn clear_worker_wake(&mut self) {
