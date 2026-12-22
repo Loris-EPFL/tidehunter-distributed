@@ -3811,6 +3811,13 @@ impl ControlHandle {
         &self,
         operation: impl FnOnce(&mut Client) -> Result<T, super::tcp::TcpError> + Send + 'static,
     ) -> Result<T, LocalDbError> {
+        receive(self.start_control(operation)?)
+    }
+    /// Queues the control; the caller receives its reply later.
+    fn start_control<T: Send + 'static>(
+        &self,
+        operation: impl FnOnce(&mut Client) -> Result<T, super::tcp::TcpError> + Send + 'static,
+    ) -> Result<Pending<T>, LocalDbError> {
         let (reply, pending) = mpsc::sync_channel(1);
         let command = Command::Control(Box::new(move |client| {
             let _ = reply.send(operation(client).map_err(LocalDbError::component));
@@ -3820,7 +3827,7 @@ impl ControlHandle {
             .ok_or_else(|| LocalDbError::new("TCP worker stopped"))?
             .send(command)?;
         self.wake_worker()?;
-        receive(pending)
+        Ok(pending)
     }
     fn control_until<T: Send + 'static>(
         &self,
