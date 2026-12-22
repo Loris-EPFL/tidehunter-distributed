@@ -1,13 +1,11 @@
 //! The `frame_packing` key of the coordinator config document.
 //!
-//! An absent key resolves by tier: `pack` at the native tier, which matches
-//! single-host exact-length WAL appends, and `off` at the synchronous tier,
-//! which cannot rewrite a page. An explicit value wins. `pack` is refused at
-//! the synchronous tier.
+//! An absent key resolves to `pack`, which matches single-host exact-length
+//! WAL appends. An explicit value wins.
 
 use super::pipeline_tests::coordinator_config;
 use super::*;
-use crate::distributed::durability::DurabilityTier;
+
 use std::path::PathBuf;
 
 fn document() -> RemoteDatabaseConfig {
@@ -61,20 +59,6 @@ fn an_absent_frame_packing_key_resolves_by_tier_and_is_not_serialized() {
         "an absent key must select the packed native layout"
     );
 
-    let mut synchronous = native;
-    synchronous.live_nvme.leased_durability = DurabilityTier::Synchronous;
-    assert_eq!(
-        synchronous.frame_packing, None,
-        "an absent key stays absent at the synchronous tier"
-    );
-    assert_eq!(
-        synchronous.effective_frame_packing(),
-        FramePacking::Off,
-        "the synchronous tier keeps the block layout when the key is absent"
-    );
-    synchronous
-        .validate()
-        .expect("an absent key at the synchronous tier selects off and validates");
 }
 
 #[test]
@@ -132,20 +116,3 @@ fn the_pack_layout_round_trips_by_name() {
     );
 }
 
-#[test]
-fn an_explicit_pack_at_the_synchronous_tier_is_refused() {
-    let mut config = document();
-    config.frame_packing = Some(FramePacking::Pack);
-    config.live_nvme.leased_durability = DurabilityTier::Synchronous;
-    let error = config
-        .validate()
-        .expect_err("the synchronous tier cannot rewrite an exported 4 KiB page");
-    assert!(
-        error.to_string().contains("frame_packing=pack requires"),
-        "the refusal names the constraint: {error}"
-    );
-    config.live_nvme.leased_durability = DurabilityTier::Native;
-    config
-        .validate()
-        .expect("the native tier accepts packed pages");
-}

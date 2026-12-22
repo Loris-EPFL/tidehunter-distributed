@@ -11,7 +11,7 @@
 use super::super::Client;
 use super::super::leased_tests::{Fixture, owner_read};
 use super::LeasedSubmit;
-use crate::distributed::durability::DurabilityTier;
+
 use crate::distributed::nvmeof::live_connect::{
     LiveConnectTarget, LiveConnectionRegistry, NamespaceWatch, NamespaceWatchFactory, RegistryMode,
     resolve_namespace_fixture_for_test,
@@ -126,7 +126,7 @@ impl NamespaceWatch for LateWatch {
 /// failed: the first frame is submitted only after the event and succeeds.
 #[test]
 fn a_late_namespace_on_the_write_path_waits_and_the_batch_succeeds() {
-    let fixture = Fixture::new(DurabilityTier::Native, 64 * 1024);
+    let fixture = Fixture::new(64 * 1024);
     let mut client = writer(&fixture);
     let leased = client.lease_live_extent(1).expect("lease the write extent");
     let binding = leased.binding.clone();

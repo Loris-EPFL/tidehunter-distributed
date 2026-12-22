@@ -18,7 +18,7 @@
 
 use super::leased_tests::Fixture;
 use super::leased_wait_tests::WakeFd;
-use crate::distributed::durability::DurabilityTier;
+
 use crate::distributed::tcp::LeasedSubmit;
 use crate::distributed::write_timeline::WriteTimeline;
 use std::time::{Duration, Instant};
@@ -73,7 +73,7 @@ fn leased_wait_no_wake_reaction() {
     // One 4 MiB extent holds every 4 KiB frame of both arms: an extent
     // rollover would add its control round to the sample spacing, not to the
     // wait.
-    let fixture = Fixture::new(DurabilityTier::Native, 4 * 1024 * 1024);
+    let fixture = Fixture::new(4 * 1024 * 1024);
     let wake = WakeFd::new();
     let mut client = fixture.writer();
     client.leased_test_hold_completions(&[]);

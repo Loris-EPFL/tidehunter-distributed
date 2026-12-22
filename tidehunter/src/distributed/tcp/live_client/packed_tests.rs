@@ -3,7 +3,7 @@ use super::leased_tests::Fixture;
 use super::{LeasedSubmit, PackedPages, PackedPendingWrite};
 use crate::crc::CrcFrame;
 use crate::distributed::codec::{CompleteBatch, Mutation};
-use crate::distributed::durability::DurabilityTier;
+
 use crate::distributed::group::CompleteGroup;
 use crate::distributed::group::packed;
 use crate::distributed::remote_db::FramePacking;
@@ -54,7 +54,7 @@ fn decode_payload(shape: &crate::key_shape::KeyShape, frame: &[u8]) -> CompleteG
 
 #[test]
 fn pack_mode_lays_frames_back_to_back_and_adopts_them() {
-    let fixture = Fixture::single_partition(DurabilityTier::Native, 1 << 20);
+    let fixture = Fixture::single_partition(1 << 20);
     let mut client = fixture.writer();
     client.set_frame_packing(FramePacking::Pack);
     let timeline = WriteTimeline::default();
@@ -88,19 +88,11 @@ fn pack_mode_lays_frames_back_to_back_and_adopts_them() {
             .expect("exact length")) as u64,
         "packed stream holds exactly the two frame lengths"
     );
-    let scan = packed::scan(
-        |offset, out| {
-            let local = usize::try_from(offset - start).expect("local offset");
-            out.copy_from_slice(&bytes[local..local + out.len()]);
-            Ok(())
-        },
-        start,
-        end,
-        end,
-        1024 * 1024,
-        usize::MAX,
-        None,
-    )
+    let scan = packed::scan(|offset, out| {
+        let local = usize::try_from(offset - start).expect("local offset");
+        out.copy_from_slice(&bytes[local..local + out.len()]);
+        Ok(())
+    }, start, end, end, 1024 * 1024, usize::MAX)
     .expect("scan");
     assert_eq!(scan.frames.len(), 2, "both frames parse");
     assert_eq!(scan.frames[0].start, start);
@@ -123,7 +115,7 @@ fn pack_mode_lays_frames_back_to_back_and_adopts_them() {
 
 #[test]
 fn off_mode_keeps_every_frame_block_aligned() {
-    let fixture = Fixture::single_partition(DurabilityTier::Native, 1 << 20);
+    let fixture = Fixture::single_partition(1 << 20);
     let mut client = fixture.writer();
     let timeline = WriteTimeline::default();
     client
@@ -141,7 +133,7 @@ fn off_mode_keeps_every_frame_block_aligned() {
 
 #[test]
 fn pack_mode_rejects_the_synchronous_tier() {
-    let fixture = Fixture::single_partition(DurabilityTier::Synchronous, 1 << 20);
+    let fixture = Fixture::single_partition(1 << 20);
     let mut client = fixture.writer();
     client.set_frame_packing(FramePacking::Pack);
     let timeline = WriteTimeline::default();
@@ -234,7 +226,7 @@ fn same_page_writes_never_overlap_and_fresh_pages_do() {
     // §17.2: at most one write of a given page is in flight, so two in-flight
     // page writes never rewrite one block concurrently; writes of distinct
     // pages overlap freely.
-    let fixture = Fixture::single_partition(DurabilityTier::Native, 1 << 20);
+    let fixture = Fixture::single_partition(1 << 20);
     let mut scripted = ScriptedPages::new(fixture);
     let mut sequence = 1;
     scripted.fill_to(page_end(), &mut sequence);
@@ -308,7 +300,7 @@ fn out_of_order_completion_advances_only_the_contiguous_frontier() {
     // The device may complete the fresh page before the rewrite of the page
     // below. The release gate must then stay below the hole: no frame above it
     // is released, and the rewrite of the covered page bridges it.
-    let fixture = Fixture::single_partition(DurabilityTier::Native, 1 << 20);
+    let fixture = Fixture::single_partition(1 << 20);
     let mut scripted = ScriptedPages::new(fixture);
     let mut sequence = 1;
     scripted.fill_to(page_end(), &mut sequence);
@@ -404,7 +396,7 @@ fn a_fully_written_mid_page_frontier_is_not_flushable() {
     // With nothing appended above the frontier the page prefix is already on
     // disk. A flush there would only add submitted page bytes and hold a page
     // write in flight, so the switch could never observe a settled page.
-    let fixture = Fixture::single_partition(DurabilityTier::Native, 1 << 20);
+    let fixture = Fixture::single_partition(1 << 20);
     let mut scripted = ScriptedPages::new(fixture);
     let mut sequence = 1;
     scripted.fill_to(page_end(), &mut sequence);
@@ -429,7 +421,7 @@ fn a_fully_written_mid_page_frontier_is_not_flushable() {
 fn target_inflight_one_reproduces_the_serial_page_sequence() {
     // §19.2: `target_inflight = 1` is exactly the single-page-write rule this
     // change relaxes: one write in flight, and nothing else until it completes.
-    let fixture = Fixture::single_partition(DurabilityTier::Native, 1 << 20);
+    let fixture = Fixture::single_partition(1 << 20);
     let mut scripted = ScriptedPages::new(fixture);
     let mut sequence = 1;
     scripted.fill_to(page_end(), &mut sequence);
@@ -706,7 +698,7 @@ fn submit_packed(
 /// the resume has to write the whole buffered page before retrying the flush.
 #[test]
 fn pack_resume_rewrites_buffered_pages_after_a_data_break() {
-    let fixture = Fixture::new(DurabilityTier::Native, 64 * 1024);
+    let fixture = Fixture::new(64 * 1024);
     let mut client = fixture.writer();
     client.set_frame_packing(FramePacking::Pack);
     client.leased_test_resume(true);
@@ -760,19 +752,11 @@ fn pack_resume_rewrites_buffered_pages_after_a_data_break() {
     );
     let (bytes, file_start, end) = read_extent(&client);
     let shape = crate::key_shape::KeyShape::from_yaml(&fixture.config.shape_yaml).expect("shape");
-    let parsed = packed::scan(
-        |offset, out| {
-            let local = usize::try_from(offset - file_start).expect("local offset");
-            out.copy_from_slice(&bytes[local..local + out.len()]);
-            Ok(())
-        },
-        file_start,
-        end,
-        end,
-        1024 * 1024,
-        usize::MAX,
-        None,
-    )
+    let parsed = packed::scan(|offset, out| {
+        let local = usize::try_from(offset - file_start).expect("local offset");
+        out.copy_from_slice(&bytes[local..local + out.len()]);
+        Ok(())
+    }, file_start, end, end, 1024 * 1024, usize::MAX)
     .expect("scan the resumed page");
     assert_eq!(
         parsed.frames.len(),
@@ -801,7 +785,7 @@ fn pack_resume_rewrites_buffered_pages_after_a_data_break() {
 /// of the original command, not the newer page contents.
 #[test]
 fn pack_page_eio_is_rewritten_before_the_page_flushes_again() {
-    let fixture = Fixture::new(DurabilityTier::Native, 64 * 1024);
+    let fixture = Fixture::new(64 * 1024);
     let mut client = fixture.writer();
     client.set_frame_packing(FramePacking::Pack);
     client
@@ -926,19 +910,11 @@ fn pack_page_eio_is_rewritten_before_the_page_flushes_again() {
         "the page write covered exactly the three frames"
     );
     let shape = crate::key_shape::KeyShape::from_yaml(&fixture.config.shape_yaml).expect("shape");
-    let parsed = packed::scan(
-        |offset, out| {
-            let local = usize::try_from(offset - file_start).expect("local offset");
-            out.copy_from_slice(&bytes[local..local + out.len()]);
-            Ok(())
-        },
-        file_start,
-        end,
-        end,
-        1024 * 1024,
-        usize::MAX,
-        None,
-    )
+    let parsed = packed::scan(|offset, out| {
+        let local = usize::try_from(offset - file_start).expect("local offset");
+        out.copy_from_slice(&bytes[local..local + out.len()]);
+        Ok(())
+    }, file_start, end, end, 1024 * 1024, usize::MAX)
     .expect("scan the rewritten page");
     assert_eq!(parsed.frames.len(), 3, "the three frames parse in order");
     for placed in &parsed.frames {
@@ -981,19 +957,11 @@ fn submit_packed_batch(
 fn scan_released_frames(client: &Client, fixture: &Fixture, expected: usize) {
     let (bytes, file_start, end) = read_extent(client);
     let shape = crate::key_shape::KeyShape::from_yaml(&fixture.config.shape_yaml).expect("shape");
-    let parsed = packed::scan(
-        |offset, out| {
-            let local = usize::try_from(offset - file_start).expect("local offset");
-            out.copy_from_slice(&bytes[local..local + out.len()]);
-            Ok(())
-        },
-        file_start,
-        end,
-        end,
-        1024 * 1024,
-        usize::MAX,
-        None,
-    )
+    let parsed = packed::scan(|offset, out| {
+        let local = usize::try_from(offset - file_start).expect("local offset");
+        out.copy_from_slice(&bytes[local..local + out.len()]);
+        Ok(())
+    }, file_start, end, end, 1024 * 1024, usize::MAX)
     .expect("scan the released packed prefix");
     assert_eq!(
         parsed.frames.len(),
@@ -1039,7 +1007,7 @@ fn two_frames_two_page_writes(fixture: &Fixture, client: &mut Client) -> Vec<(u6
 /// wait is not counted twice.
 #[test]
 fn pack_mode_counts_accumulation_deferral_until_the_page_flushes() {
-    let fixture = Fixture::new(DurabilityTier::Native, 64 * 1024);
+    let fixture = Fixture::new(64 * 1024);
     let mut client = fixture.writer();
     client.set_frame_packing(FramePacking::Pack);
     let before = client.live_counters().expect("live counters").counts();
@@ -1076,7 +1044,7 @@ fn pack_mode_counts_accumulation_deferral_until_the_page_flushes() {
 /// for the overlap; the rewrite that submits its bytes records the wait once.
 #[test]
 fn pack_mode_counts_overlap_wait_when_a_page_write_is_in_flight() {
-    let fixture = Fixture::new(DurabilityTier::Native, 64 * 1024);
+    let fixture = Fixture::new(64 * 1024);
     let mut client = fixture.writer();
     client.set_frame_packing(FramePacking::Pack);
     client.set_packed_page_inflight(1);
@@ -1117,7 +1085,7 @@ fn pack_mode_counts_overlap_wait_when_a_page_write_is_in_flight() {
 /// further worker turn or flush trigger.
 #[test]
 fn pack_mode_flushes_overlap_wait_on_page_completion() {
-    let fixture = Fixture::new(DurabilityTier::Native, 64 * 1024);
+    let fixture = Fixture::new(64 * 1024);
     let mut client = fixture.writer();
     client.set_frame_packing(FramePacking::Pack);
     client.set_packed_page_inflight(1);
@@ -1213,7 +1181,7 @@ fn pack_mode_overlaps_a_fresh_page_and_releases_only_when_covered() {
     // §17.2: a write of a fresh page may be in flight while an older page's
     // rewrite is. The frame that crosses from the older page into the fresh one
     // is released only when both writes landed (rule 2 of the task).
-    let fixture = Fixture::new(DurabilityTier::Native, 64 * 1024);
+    let fixture = Fixture::new(64 * 1024);
     let mut client = fixture.writer();
     client.set_frame_packing(FramePacking::Pack);
     let timeline = WriteTimeline::default();
@@ -1261,7 +1229,7 @@ fn pack_mode_overlaps_a_fresh_page_and_releases_only_when_covered() {
 fn pack_resume_rewrites_two_page_writes_in_flight() {
     // A data break with two page writes outstanding must rewrite every retained
     // byte, including the page whose rewrite had not landed (rule 5).
-    let fixture = Fixture::new(DurabilityTier::Native, 64 * 1024);
+    let fixture = Fixture::new(64 * 1024);
     let mut client = fixture.writer();
     client.set_frame_packing(FramePacking::Pack);
     client.leased_test_resume(true);
@@ -1305,7 +1273,7 @@ fn pack_resume_rewrites_two_page_writes_in_flight() {
 fn pack_extent_settle_writes_every_in_flight_page_before_adopting() {
     // Rule 5: the extent switch settles every in-flight packed write before it
     // declares the prefix, so the owner never scans a page still owed.
-    let fixture = Fixture::new(DurabilityTier::Native, 64 * 1024);
+    let fixture = Fixture::new(64 * 1024);
     let mut client = fixture.writer();
     client.set_frame_packing(FramePacking::Pack);
     let timeline = WriteTimeline::default();
@@ -1327,7 +1295,7 @@ fn pack_extent_switch_waits_until_every_page_write_completed() {
     // The switch retires the grant and rebinds the queue, so it must not run
     // while a page write still owns DMA or while appended bytes are unwritten:
     // its tail marker would sit above a hole the owner cannot scan.
-    let fixture = Fixture::new(DurabilityTier::Native, 16 * 1024);
+    let fixture = Fixture::new(16 * 1024);
     let mut client = fixture.writer();
     client.set_frame_packing(FramePacking::Pack);
     let timeline = WriteTimeline::default();
@@ -1391,7 +1359,7 @@ fn pack_close_waits_for_an_in_flight_frame_before_writing_its_marker() {
     // because the extent close drained every earlier frame before writing it.
     // Hold the only frame's completion, call the control close, and prove the
     // close waits for that flight and writes no marker.
-    let fixture = Fixture::new(DurabilityTier::Native, 64 * 1024);
+    let fixture = Fixture::new(64 * 1024);
     let mut client = fixture.writer();
     client.set_frame_packing(FramePacking::Pack);
     client
@@ -1458,7 +1426,7 @@ fn pack_rollover_refuses_a_frame_that_still_fits_until_the_switch_runs() {
     // settle predicate would move while the switch waits for it. A frame that
     // would still fit must therefore either defer or land in the next grant;
     // it must never append to the closing one.
-    let fixture = Fixture::new(DurabilityTier::Native, 16 * 1024);
+    let fixture = Fixture::new(16 * 1024);
     let mut client = fixture.writer();
     client.set_frame_packing(FramePacking::Pack);
     let timeline = WriteTimeline::default();
@@ -1542,7 +1510,7 @@ fn pack_continuous_appends_settle_a_rollover_and_land_in_the_next_extent() {
     // The worker keeps offering frames while the rollover is pending. Every
     // turn flushes and defers, and the switch runs once the page writes in
     // flight complete: no livelock, and every frame lands in order.
-    let fixture = Fixture::new(DurabilityTier::Native, 16 * 1024);
+    let fixture = Fixture::new(16 * 1024);
     let mut client = fixture.writer();
     client.set_frame_packing(FramePacking::Pack);
     let timeline = WriteTimeline::default();

@@ -1,8 +1,8 @@
 //! Local-file LiveIo exercises the production leased worker, not a kernel target.
 use super::*;
-use crate::distributed::durability::DurabilityTier;
+
 use crate::distributed::nvmeof::live_metrics::LiveNvmeMetrics;
-use crate::distributed::tcp::{LeasedSync, LiveClientConfig};
+use crate::distributed::tcp::LiveClientConfig;
 use crate::distributed::test_bounds::PROGRESS_CAP;
 use std::fs;
 
@@ -51,22 +51,11 @@ pub(super) fn configure(config: &mut RemoteDatabaseConfig, profile: LeasedCase) 
         owner_identities: Default::default(),
         max_inflight_requests: 8,
         leased_write_window: profile.window_one.then_some(1),
-        leased_sync: if profile.per_frame_fua {
-            LeasedSync::PerFrameFua
-        } else {
-            LeasedSync::default()
-        },
-        leased_flush_min_frame_bytes: LiveClientConfig::default_leased_flush_min_frame_bytes(),
         max_inflight_bytes: 4 * 1024 * 1024,
         // The fixture shares CPU and disk with every other test process: this
         // is the module's progress cap as a hang guard, not a latency premise.
         connect_timeout_ms: PROGRESS_CAP.as_millis() as u64,
         io_timeout_ms: PROGRESS_CAP.as_millis() as u64,
-        leased_durability: if profile.synchronous {
-            DurabilityTier::Synchronous
-        } else {
-            DurabilityTier::Native
-        },
         lease_ahead: true,
         polled_writes: false,
         inline_reads: false,

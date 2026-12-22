@@ -81,7 +81,6 @@ fn spec(database: [u8; 16]) -> DatabaseProvisionSpec {
         live_target: DatabaseLiveTarget {
             initiator_nqn: "nqn.2026-01.test:owner-host".into(),
             initiator_id: [1; 16],
-            durability_tier: Default::default(),
         },
     }
 }
@@ -242,6 +241,7 @@ fn catalogue_slots_and_pool_bounds() {
             slot,
             spec: spec(database(seed)),
             state: HostState::Ready,
+            legacy_tier: None,
         });
     }
     catalog.validate(4).unwrap();

@@ -54,13 +54,55 @@ fn default_max_databases() -> usize {
     DEFAULT_MAX_DATABASES
 }
 
-/// Durability settings shared by every database of the host. The tier is
-/// not here: each database's tier is fixed by its provision request.
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+fn reject_removed_host_durability_tier<'de, D>(deserializer: D) -> Result<(), D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let _ = <serde::de::IgnoredAny as Deserialize>::deserialize(deserializer)?;
+    Err(serde::de::Error::custom(
+        "host.durability.tier was removed from the main line; the only durability is native. Remove the key. Synchronous durability is on feat/nvmeof-extras.",
+    ))
+}
+
+#[derive(serde::Deserialize)]
 #[serde(default, deny_unknown_fields)]
+struct HostDurabilityDefaultsInput {
+    max_unsynced_age_ms: Option<u64>,
+    max_pending_completions: usize,
+    #[serde(deserialize_with = "reject_removed_host_durability_tier")]
+    tier: (),
+}
+
+impl Default for HostDurabilityDefaultsInput {
+    fn default() -> Self {
+        let native = HostDurabilityDefaults::default();
+        Self {
+            max_unsynced_age_ms: native.max_unsynced_age_ms,
+            max_pending_completions: native.max_pending_completions,
+            tier: (),
+        }
+    }
+}
+
+/// Durability settings shared by every database of the host. One native
+/// contract applies to every database.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
 pub struct HostDurabilityDefaults {
     pub max_unsynced_age_ms: Option<u64>,
     pub max_pending_completions: usize,
+}
+
+impl<'de> Deserialize<'de> for HostDurabilityDefaults {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let input = HostDurabilityDefaultsInput::deserialize(deserializer)?;
+        Ok(Self {
+            max_unsynced_age_ms: input.max_unsynced_age_ms,
+            max_pending_completions: input.max_pending_completions,
+        })
+    }
 }
 
 impl Default for HostDurabilityDefaults {
@@ -286,8 +328,11 @@ impl HostCore {
         })
     }
 
-    /// Open one catalogue entry's database and apply its provisioned tier.
+    /// Open one catalogue entry's database under the one native contract.
     fn open_database(&self, entry: &catalog::HostEntry) -> Result<Arc<StorageNode>, TcpError> {
+        if entry.legacy_synchronous() {
+            return Err(catalog::synchronous_tier_removed(&entry.database));
+        }
         let config = self.database_config(entry)?;
         config.validate()?;
         let mode = match entry.state {
@@ -309,7 +354,6 @@ impl HostCore {
         #[cfg(not(any(test, feature = "test-utils")))]
         let node = open()?;
         node.set_durability(DurabilityConfig {
-            tier: entry.spec.live_target.durability_tier,
             max_unsynced_age_ms: self.config.durability.max_unsynced_age_ms,
             max_pending_completions: self.config.durability.max_pending_completions,
         })?;
@@ -441,6 +485,10 @@ impl OwnerHost {
         });
         for entry in &catalog.entries {
             if entry.state == catalog::HostState::Ready {
+                if entry.legacy_synchronous() {
+                    eprintln!("{}", catalog::synchronous_tier_removed(&entry.database));
+                    continue;
+                }
                 let node = core.open_database(entry)?;
                 core.routes.write().insert(entry.database, node);
             }

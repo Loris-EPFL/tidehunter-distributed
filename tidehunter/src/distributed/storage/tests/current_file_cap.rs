@@ -1,6 +1,6 @@
 //! Current-generation file cap: 2048 files per owner per incarnation.
 use super::*;
-use crate::distributed::durability::{DurabilityConfig, DurabilityTier};
+use crate::distributed::durability::DurabilityConfig;
 use crate::distributed::nvmeof::{CurrentFileCapExhausted, MAX_CURRENT_FILES_PER_OWNER};
 use crate::wal::position::WalFileId;
 
@@ -161,7 +161,7 @@ fn preallocation_accepts_the_2048th_file_and_refuses_the_2049th() {
 #[test]
 fn cap_refusal_still_prefills_the_last_fragments_of_the_2048th_file() {
     let (_temp, _config, log) = cap_fixture();
-    let durability = DurabilityConfig::with_tier(DurabilityTier::Synchronous);
+    let durability = DurabilityConfig::default();
     log.attach_frontier(&durability).unwrap();
     let last = MAX_CURRENT_FILES_PER_OWNER - 1;
     advance_to_file(&log, last - 1);

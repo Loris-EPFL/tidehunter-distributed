@@ -120,10 +120,10 @@ fn leased_close_rejects_missing_marker_and_nonzero_suffix() {
 
 #[test]
 fn leased_self_adoption_stops_at_torn_frame_and_flush_discovers_complete_frames() {
-    for tier in [DurabilityTier::Native, DurabilityTier::Synchronous] {
+    
         let (_temp, config, log) = fixture();
         let frontier = log
-            .attach_frontier(&DurabilityConfig::with_tier(tier))
+            .attach_frontier(&DurabilityConfig::default())
             .unwrap();
         let extent = log.lease_live_extent(authority(&config)).unwrap().0;
         let (group, frame) = encoded(&config, vec![batch(&config, 0)]);
@@ -136,17 +136,12 @@ fn leased_self_adoption_stops_at_torn_frame_and_flush_discovers_complete_frames(
         assert_eq!(log.receipt_count(), 0);
         assert!(log.state.lock().poison.is_none());
         write(&extent, 0, &frame);
-        if tier == DurabilityTier::Synchronous {
-            assert!(matches!(
-                log.read_record(&reference),
-                Err(StorageError::NeedsPersistence)
-            ));
-        } else {
+        
             assert_eq!(
                 log.read_record(&reference).unwrap(),
                 batch(&config, 0).mutations()[0]
             );
-        }
+        
         assert_eq!(frontier.appended(), 4096);
         assert_eq!(log.synced_frontier(), 0);
         let (_, frame) = encoded(&config, vec![batch(&config, 1)]);
@@ -158,7 +153,7 @@ fn leased_self_adoption_stops_at_torn_frame_and_flush_discovers_complete_frames(
             log.read_record(&reference).unwrap(),
             batch(&config, 0).mutations()[0]
         );
-    }
+    
 }
 
 #[test]
@@ -609,31 +604,20 @@ fn leased_stale_opportunistic_scan_tolerates_close_and_two_rollovers() {
 
 #[test]
 fn leased_whole_batch_reads_keep_the_synchronous_owner_barrier() {
-    for tier in [DurabilityTier::Native, DurabilityTier::Synchronous] {
+    
         let (_temp, config, log) = fixture();
-        log.attach_frontier(&DurabilityConfig::with_tier(tier))
+        log.attach_frontier(&DurabilityConfig::default())
             .unwrap();
         let extent = log.lease_live_extent(authority(&config)).unwrap().0;
         let (group, frame) = encoded(&config, vec![batch(&config, 0)]);
         let receipt = expected(&config, &group, 0, frame.len())[0];
         write(&extent, 0, &frame);
-        if tier == DurabilityTier::Synchronous {
-            assert!(matches!(
-                log.read_batch(receipt),
-                Err(StorageError::NeedsPersistence)
-            ));
-            assert_eq!(log.synced_frontier(), 0);
-            assert_eq!(log.receipt_count(), 1);
-            assert!(matches!(
-                log.read_batch(receipt),
-                Err(StorageError::NeedsPersistence)
-            ));
-        } else {
+        
             assert_eq!(log.read_batch(receipt).unwrap().id(), receipt.id());
-        }
+        
         log.persist_appended().unwrap();
         assert_eq!(log.read_batch(receipt).unwrap().id(), receipt.id());
-    }
+    
 }
 
 #[test]
@@ -739,7 +723,7 @@ fn leased_concurrent_reader_and_control_match_independent_canonical_receipt_dige
     for _ in 0..8 {
         let (_temp, config, log) = fixture();
         let log = Arc::new(log);
-        log.attach_frontier(&DurabilityConfig::with_tier(DurabilityTier::Native))
+        log.attach_frontier(&DurabilityConfig::default())
             .unwrap();
         let extent = log.lease_live_extent(authority(&config)).unwrap().0;
         let mut receipts = Vec::new();
@@ -795,7 +779,7 @@ fn leased_seal_and_flush_scan_past_a_concurrent_adopter() {
     for operation in 0..2 {
         let (temp, config, log) = fixture();
         let log = Arc::new(log);
-        log.attach_frontier(&DurabilityConfig::with_tier(DurabilityTier::Native))
+        log.attach_frontier(&DurabilityConfig::default())
             .unwrap();
         let extent = log.lease_live_extent(authority(&config)).unwrap().0;
         let mut reference = None;

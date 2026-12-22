@@ -138,7 +138,7 @@ impl PartitionLog {
         address: PhysicalValueAddress,
     ) -> Result<crate::distributed::nvmeof::live_storage::LiveRecordLease, StorageError> {
         if self.live_stream
-            && let Some(lease) = self.resolve_leased_member(address, None)?
+            && let Some(lease) = self.resolve_leased_member(address)?
         {
             return Ok(lease);
         }

@@ -245,7 +245,6 @@ impl LiveWriteBuffer {
         io: &mut LiveIo,
         id: u64,
         offset: u64,
-        sync: LiveWriteSync,
         deadline: Instant,
     ) -> Result<LiveSubmitOutcome, LiveIoError> {
         if !Arc::ptr_eq(&self.pool, &io.write_pool) {
@@ -256,7 +255,7 @@ impl LiveWriteBuffer {
         let Some(buffer) = self.buffer.take() else {
             return Err(LiveIoError::Invalid("write buffer missing"));
         };
-        io.submit_write_buffer(buffer, id, offset, sync, deadline)
+        io.submit_write_buffer(buffer, id, offset, deadline)
     }
 }
 impl Drop for LiveWriteBuffer {

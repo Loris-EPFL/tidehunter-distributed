@@ -18,7 +18,6 @@ use super::snapshot::{
 };
 use super::table::HybridTable;
 use crate::crc::CrcFrame;
-use crate::distributed::durability::DurabilityTier;
 use crate::distributed::types::{BatchVersion, PhysicalValueAddress, RecordKind};
 use crate::key_shape::{KeyShape, KeyType};
 use crate::metrics::Metrics;
@@ -92,7 +91,7 @@ impl Fixture {
 
     fn with_shape(name: &str, config: HybridIndexConfig, shape: Arc<KeyShape>) -> Self {
         let dir = tempdir::TempDir::new(name).expect("scratch directory");
-        let cuts = CutSources::new(1, DurabilityTier::Native);
+        let cuts = CutSources::new(1);
         let table = Arc::new(
             HybridTable::open(
                 dir.path(),
@@ -1063,7 +1062,7 @@ fn stored_replay_from_matches_the_serving_rows_and_starts_a_new_generation_at_ze
         "padded owner offsets must trigger the cadence even with tiny value bytes"
     );
 
-    let cuts = CutSources::new(2, DurabilityTier::Native);
+    let cuts = CutSources::new(2);
     let next = HybridTable::open(
         fixture.dir.path(),
         fixture.shape.clone(),
@@ -1112,7 +1111,7 @@ fn reopened_value_byte_seed_does_not_trigger_the_cadence() {
         "premise: the stored cell bytes seeded the value counter: {}",
         fixture.table.index_value_bytes()
     );
-    let cuts = CutSources::new(2, DurabilityTier::Native);
+    let cuts = CutSources::new(2);
     let next = HybridTable::open(
         fixture.dir.path(),
         fixture.shape.clone(),

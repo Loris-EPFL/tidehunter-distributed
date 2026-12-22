@@ -62,7 +62,6 @@ use crate::cell::CellId;
 use crate::container::LargeTableContainer;
 use crate::context::KsContext;
 use crate::db::{CONTROL_REGION_FILE, DbError};
-use crate::distributed::durability::DurabilityTier;
 use crate::distributed::hybrid::loader::KsContextVec;
 use crate::distributed::nvmeof::live_metrics::LiveNvmeCounters;
 use crate::distributed::remote_db::{StreamControls, VisibilityMode};
@@ -1632,20 +1631,14 @@ impl TableInner {
     /// before it advances, so the applied cut and the publication watermark are
     /// the same prefix and are advanced together.
     ///
-    /// An untracked epoch (a Synchronous owner set) has no durable-cut record to
-    /// feed the durable front, and none is needed: a batch is acknowledged, and
-    /// so published, only after its owner synced it, so the published prefix is
-    /// already durable (A26). A tracked epoch's durable front is fed only by the
-    /// persisted durable-cut record (A25), never from here.
+    /// The durable front is fed only by the persisted durable-cut record (A25),
+    /// never from here.
     pub(crate) fn advance_applied(&self, next: BatchVersion) {
         // Published first: an `applied` value is only ever visible after the
         // `published` value that covers it (a flusher that read `applied` is
         // ordered after `published`, which the pin's sample relies on).
         self.cuts.set_published(next);
         self.cuts.set_applied(next);
-        if self.cuts.tier() == DurabilityTier::Synchronous {
-            self.cuts.set_durable(next);
-        }
     }
 
     /// Clears an index cell range (native `DropCells`). Index-only: the values

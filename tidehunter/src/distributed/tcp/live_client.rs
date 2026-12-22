@@ -42,16 +42,6 @@ fn bench_open_local_file(
     }
 }
 
-/// Synchronous leased durability mechanism. F6b gained 34–40% throughput at
-/// 64 KiB c16 with shared flushes, but lost 6–17% at 1–16 KiB without a threshold.
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum LeasedSync {
-    PerFrameFua,
-    #[default]
-    GroupFlush,
-}
-
 /// Stable identity for one storage owner when several owners share a target VM.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -74,8 +64,7 @@ pub const MAX_ARCHIVE_QUEUE_SIZE: u32 = 128;
 
 /// Bounded initiator resources. The permanent per-owner export's namespace
 /// identity is computed from the WAL file index.
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 pub struct LiveClientConfig {
     pub host_nqn: String,
     /// Stable initiator UUID; must remain the same across authority reopen.
@@ -88,18 +77,9 @@ pub struct LiveClientConfig {
     /// Receipts always release in frame order.
     #[serde(default)]
     pub leased_write_window: Option<usize>,
-    #[serde(default)]
-    pub leased_sync: LeasedSync,
-    /// GroupFlush only: frames whose physical (padded) length is smaller than this use FUA.
-    /// Defaults to 65536: F6b gained 34–40% throughput at 64 KiB c16, but lost
-    /// 6–17% at 1–16 KiB without a threshold.
-    #[serde(default = "LiveClientConfig::default_leased_flush_min_frame_bytes")]
-    pub leased_flush_min_frame_bytes: usize,
     pub max_inflight_bytes: usize,
     pub connect_timeout_ms: u64,
     pub io_timeout_ms: u64,
-    /// Every granted extent must match this tier.
-    pub leased_durability: crate::distributed::durability::DurabilityTier,
     #[serde(default = "default_inline_reads")]
     pub lease_ahead: bool,
     /// Use IOPOLL for leased writes; requires a controller poll queue.
@@ -126,6 +106,102 @@ pub struct LiveClientConfig {
     /// value must be in `1..=16`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub archive_read_io_cap: Option<u32>,
+}
+
+fn reject_removed_leased_sync<'de, D>(deserializer: D) -> Result<(), D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let _ = <serde::de::IgnoredAny as serde::Deserialize>::deserialize(deserializer)?;
+    Err(serde::de::Error::custom(
+        "live_client.leased_sync was removed from the main line; the only durability is native. Remove the key. Synchronous durability is on feat/nvmeof-extras.",
+    ))
+}
+
+fn reject_removed_leased_flush<'de, D>(deserializer: D) -> Result<(), D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let _ = <serde::de::IgnoredAny as serde::Deserialize>::deserialize(deserializer)?;
+    Err(serde::de::Error::custom(
+        "live_client.leased_flush_min_frame_bytes was removed from the main line; the only durability is native. Remove the key. Synchronous durability is on feat/nvmeof-extras.",
+    ))
+}
+
+fn reject_removed_leased_durability<'de, D>(deserializer: D) -> Result<(), D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let _ = <serde::de::IgnoredAny as serde::Deserialize>::deserialize(deserializer)?;
+    Err(serde::de::Error::custom(
+        "live_client.leased_durability was removed from the main line; the only durability is native. Remove the key. Synchronous durability is on feat/nvmeof-extras.",
+    ))
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct LiveClientConfigInput {
+    host_nqn: String,
+    host_id: [u8; 16],
+    #[serde(default)]
+    owner_identities: std::collections::BTreeMap<u32, LiveInitiatorIdentity>,
+    max_inflight_requests: usize,
+    #[serde(default)]
+    leased_write_window: Option<usize>,
+    #[serde(default, deserialize_with = "reject_removed_leased_sync")]
+    leased_sync: (),
+    #[serde(default, deserialize_with = "reject_removed_leased_flush")]
+    leased_flush_min_frame_bytes: (),
+    max_inflight_bytes: usize,
+    connect_timeout_ms: u64,
+    io_timeout_ms: u64,
+    #[serde(default, deserialize_with = "reject_removed_leased_durability")]
+    leased_durability: (),
+    #[serde(default = "default_inline_reads")]
+    lease_ahead: bool,
+    #[serde(default)]
+    polled_writes: bool,
+    #[serde(default = "default_inline_reads")]
+    inline_reads: bool,
+    #[serde(default)]
+    queue_geometry: LiveQueueGeometry,
+    #[serde(default)]
+    archive_io_queues: Option<u32>,
+    #[serde(default)]
+    archive_queue_size: Option<u32>,
+    #[serde(default)]
+    archive_read_io_cap: Option<u32>,
+}
+
+impl<'de> serde::Deserialize<'de> for LiveClientConfig {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let input = LiveClientConfigInput::deserialize(deserializer)?;
+        let _ = (
+            input.leased_sync,
+            input.leased_flush_min_frame_bytes,
+            input.leased_durability,
+        );
+        Ok(Self {
+            host_nqn: input.host_nqn,
+            host_id: input.host_id,
+            owner_identities: input.owner_identities,
+            max_inflight_requests: input.max_inflight_requests,
+            leased_write_window: input.leased_write_window,
+            max_inflight_bytes: input.max_inflight_bytes,
+            connect_timeout_ms: input.connect_timeout_ms,
+            io_timeout_ms: input.io_timeout_ms,
+            lease_ahead: input.lease_ahead,
+            polled_writes: input.polled_writes,
+            inline_reads: input.inline_reads,
+            queue_geometry: input.queue_geometry,
+            archive_io_queues: input.archive_io_queues,
+            archive_queue_size: input.archive_queue_size,
+            archive_read_io_cap: input.archive_read_io_cap,
+        })
+    }
 }
 fn default_inline_reads() -> bool {
     true
@@ -199,11 +275,6 @@ const LEASED_WAIT_CLAMP: std::time::Duration =
     std::time::Duration::from_micros(LEASED_WAIT_POLL_SLICE.as_micros() as u64 * LEASED_WAIT_POLLS);
 
 impl LiveClientConfig {
-    /// Physical frame threshold selected from the F6b large/small-frame crossover.
-    pub const fn default_leased_flush_min_frame_bytes() -> usize {
-        65536
-    }
-
     /// Bytes retained for a resume: two write windows, hard capped. The
     /// adaptive seal policy validates that its `target_inflight` frames fit.
     pub(crate) const fn resume_retain_bytes_for(max_inflight_bytes: usize) -> usize {
@@ -215,17 +286,9 @@ impl LiveClientConfig {
         }
     }
 
-    /// Acknowledgement contract of a leased write at `tier`.
-    pub const fn acknowledgement(
-        tier: crate::distributed::durability::DurabilityTier,
-    ) -> &'static str {
-        use crate::distributed::durability::DurabilityTier;
-        match tier {
-            DurabilityTier::Native => "leased extent: page-cache write",
-            DurabilityTier::Synchronous => {
-                "synchronous leased: written and covered by a FUA write or a later namespace flush before acknowledgement; owner frontier root asynchronous"
-            }
-        }
+    /// Acknowledgement contract of a leased write.
+    pub const fn acknowledgement() -> &'static str {
+        "leased extent: page-cache write"
     }
 
     fn for_owner(&self, partition: u32) -> Result<std::borrow::Cow<'_, Self>, &'static str> {
@@ -243,12 +306,9 @@ impl LiveClientConfig {
             owner_identities: Default::default(),
             max_inflight_requests: self.max_inflight_requests,
             leased_write_window: self.leased_write_window,
-            leased_sync: self.leased_sync,
-            leased_flush_min_frame_bytes: self.leased_flush_min_frame_bytes,
             max_inflight_bytes: self.max_inflight_bytes,
             connect_timeout_ms: self.connect_timeout_ms,
             io_timeout_ms: self.io_timeout_ms,
-            leased_durability: self.leased_durability,
             lease_ahead: self.lease_ahead,
             polled_writes: self.polled_writes,
             inline_reads: self.inline_reads,
@@ -514,7 +574,6 @@ struct Slot {
     deadline: Instant,
     submitted_at: Instant,
     completed: bool,
-    durable_at_completion: bool,
     sample: Option<crate::distributed::write_timeline::LiveGroupSample>,
     /// The frame carries a sampled put, so its completion is that put's stage.
     sampled: bool,
@@ -772,7 +831,6 @@ struct FrameWrite {
     id: u64,
     offset: u64,
     len: usize,
-    sync: crate::distributed::nvmeof::live_io::LiveWriteSync,
     deadline: Instant,
 }
 
@@ -834,9 +892,6 @@ struct RetainedFrame {
     token: [u8; 16],
     start: u64,
     end: u64,
-    /// The sync the original submission used, so a resent `synchronous` frame
-    /// still implies the same barrier before its receipt is released.
-    durable_at_completion: bool,
     payload: RetainedBytes,
 }
 
@@ -1223,10 +1278,6 @@ pub(super) struct LeasedWriter {
     completions: Vec<crate::distributed::nvmeof::live_io::LiveCompletion>,
     flight_bound: usize,
     next_flight_id: u64,
-    /// Capture is immutable until the flush completes; later completions need
-    /// another flush even if the device happened to persist them too.
-    flush_in_flight: Option<(u64, u64, Instant)>,
-    flush_submitted_at: Option<Instant>,
     /// EWMA of one leased write span (submission return to CQE harvest),
     /// integer nanoseconds with alpha 1/8. The pre-park spin reads it to decide
     /// whether the completion it would wait for falls inside its budget.
@@ -1238,7 +1289,6 @@ pub(super) struct LeasedWriter {
     /// there (NativeResidual report, sections 2, 3 (C10) and 5 (F2)). `None`
     /// until the first frame completes: with no history the gate never spins.
     leased_write_span_ewma_ns: Option<u64>,
-    flushed_through_seq: u64,
     worker_wake: Option<std::os::fd::RawFd>,
     worker_wake_registered: bool,
     queue_rebound: bool,
@@ -1371,13 +1421,6 @@ pub(super) struct LeasedWriter {
     fail_next_queue_open: bool,
     #[cfg(test)]
     next_submit_result: Option<i32>,
-    /// A raw CQE result that overrides the next group flush's completion.
-    #[cfg(test)]
-    next_flush_result: Option<i32>,
-    /// Force every synchronous frame onto the covering flush, so a K>1 test
-    /// does not depend on the lone-frame FUA rule or on a queue drain race.
-    #[cfg(test)]
-    force_group_flush: bool,
     #[cfg(test)]
     delay_write: bool,
     #[cfg(test)]
@@ -2045,8 +2088,6 @@ impl super::Client {
         let start = current.committed.end;
         let epoch = current.lease.extent.segment.epoch;
         let token = current.lease.extent.token;
-        let synchronous =
-            current.lease.tier == crate::distributed::durability::DurabilityTier::Synchronous;
         // Native contract (the default): no install record and no per-frame
         // ledger, so this epoch costs the write path nothing and the release
         // gate is the tier's own durability rule. Recovery keeps the owner's
@@ -2066,52 +2107,20 @@ impl super::Client {
         // Window 1 has no gap to witness: the contiguous CRC-valid prefix is
         // already an exact bound (today's contract), and writing + syncing a
         // record per frame would tax every synchronous write for nothing.
-        let contiguous = synchronous && self.leased_write_window() == 1;
         let record = CommitRecord {
-            mode: if contiguous {
-                commit::MODE_CONTIGUOUS
-            } else {
-                commit::MODE_WITNESS
-            },
+            mode: commit::MODE_WITNESS,
             epoch,
             token,
             committed_end: start,
             frame_count: 0,
             receipt_digest: [0; 32],
         };
-        if synchronous
-            && !contiguous
-            && (self.live_leased.committer.is_some() || self.live_leased.commit.is_backed())
-        {
-            // The witness path hands the ledger to the group committer at the
-            // first extent; the install record is synced there before the
-            // first frame can be submitted. A volatile (test) ledger has
-            // nothing to sync and keeps the in-memory path.
-            if self.live_leased.committer.is_none() {
-                let ledger = std::mem::take(&mut self.live_leased.commit);
-                let wake = self.live_leased.worker_wake;
-                let committer = CommitCommitter::start(ledger, wake).map_err(|error| {
-                    self.live_write_failed = true;
-                    super::TcpError::with_kind(
-                        error.kind(),
-                        format!("live commit committer failed to start: {error}"),
-                    )
-                })?;
-                self.live_leased.committer = Some(committer);
-            }
-            self.hand_off_commit(record, true)?;
-        } else {
-            let commit = &mut self.live_leased.commit;
-            let result = commit
-                .append(record)
-                .and_then(|()| if synchronous { commit.sync() } else { Ok(()) });
-            if let Err(error) = result {
-                self.live_write_failed = true;
-                return Err(super::TcpError::with_kind(
-                    error.kind(),
-                    format!("live commit ledger witness failed: {error}"),
-                ));
-            }
+        if let Err(error) = self.live_leased.commit.append(record) {
+            self.live_write_failed = true;
+            return Err(super::TcpError::with_kind(
+                error.kind(),
+                format!("live commit ledger witness failed: {error}"),
+            ));
         }
         if let Some(current) = self.live_leased.current.as_mut() {
             current.committed = LeasedPrefix {
@@ -2119,65 +2128,10 @@ impl super::Client {
                 count: 0,
                 digest: [0; 32],
             };
-            current.contiguous = contiguous;
+            current.contiguous = false;
             current.sent = start;
         }
         Ok(())
-    }
-
-    /// Hand `record` to the committer and, when `wait`, park until it is
-    /// synced (bounded by the write deadline) or the committer fails. The
-    /// worker never performs the `fdatasync` itself.
-    fn hand_off_commit(&mut self, record: CommitRecord, wait: bool) -> Result<(), super::TcpError> {
-        let timeout = self
-            .live_config
-            .as_ref()
-            .map_or(1000, |config| config.io_timeout_ms);
-        let deadline = Instant::now() + std::time::Duration::from_millis(timeout);
-        let epoch = record.epoch;
-        let end = record.committed_end;
-        let mut handed = false;
-        loop {
-            let committer = self
-                .live_leased
-                .committer
-                .as_ref()
-                .ok_or_else(|| super::TcpError::new("commit committer missing"))?;
-            if let Some(error) = committer.shared().failure() {
-                self.live_write_failed = true;
-                return Err(super::TcpError::new(format!(
-                    "live commit sync failed: {error}"
-                )));
-            }
-            if !handed {
-                match committer.try_commit(record) {
-                    Ok(()) => handed = true,
-                    Err(std::sync::mpsc::TrySendError::Full(_)) => {}
-                    Err(std::sync::mpsc::TrySendError::Disconnected(_)) => {
-                        self.live_write_failed = true;
-                        return Err(super::TcpError::new(
-                            "commit committer stopped before accepting a record",
-                        ));
-                    }
-                }
-            }
-            if !wait
-                || committer
-                    .shared()
-                    .synced(epoch)
-                    .is_some_and(|r| r.committed_end >= end)
-            {
-                return Ok(());
-            }
-            if Instant::now() >= deadline {
-                self.live_write_failed = true;
-                return Err(super::TcpError::with_kind(
-                    std::io::ErrorKind::TimedOut,
-                    "live commit sync deadline expired",
-                ));
-            }
-            std::thread::park_timeout(std::time::Duration::from_micros(200));
-        }
     }
 
     pub(crate) fn install_leased_extent(
@@ -2189,17 +2143,6 @@ impl super::Client {
             return Err(super::TcpError::new(
                 "leased extent geometry or identity differs",
             ));
-        }
-        let requested = self
-            .live_config
-            .as_ref()
-            .map(|config| config.leased_durability);
-        if requested != Some(leased.tier) {
-            self.live_write_failed = true;
-            return Err(super::TcpError::new(format!(
-                "leased durability mismatch: requested {requested:?}, owner {:?}",
-                leased.tier,
-            )));
         }
         // I9: a grant may never start below the committed prefix, because those
         // positions are proven and their bytes must not be overwritten. A
@@ -2403,13 +2346,9 @@ impl super::Client {
                 return Ok(false);
             };
             reply.and_then(|leased| {
-                let tier = self
-                    .live_config
-                    .as_ref()
-                    .map(|config| config.leased_durability);
-                if leased.extent.start != end || tier != Some(leased.tier) {
+                if leased.extent.start != end {
                     return Err(super::TcpError::new(
-                        "preleased extent identity, tier or continuity differs",
+                        "preleased extent identity or continuity differs",
                     ));
                 }
                 if let Some(counters) = &self.live_counters {
@@ -3344,8 +3283,8 @@ impl super::Client {
     /// member blocks of `assembly` are kept for the retry, so a resumed attempt
     /// seals the identical bytes into its fresh queue buffer.
     ///
-    /// Returns the flight id, the two deadlines, whether completion implies
-    /// durability, and the copy-to-frame time of the accepted attempt.
+    /// Returns the flight id, the two deadlines, and the copy-to-frame time of
+    /// the accepted attempt.
     fn submit_leased_frame(
         &mut self,
         offset: u64,
@@ -3357,8 +3296,7 @@ impl super::Client {
             &crate::distributed::write_timeline::WriteTimeline,
             crate::distributed::write_timeline::LiveGroupSample,
         )>,
-    ) -> Result<(u64, Instant, Instant, bool, u64), super::TcpError> {
-        use crate::distributed::nvmeof::live_io::LiveWriteSync;
+    ) -> Result<(u64, Instant, Instant, u64), super::TcpError> {
         self.ensure_leased_healthy()?;
         let mut attempt = 1u32;
         loop {
@@ -3390,39 +3328,11 @@ impl super::Client {
                 .next_flight_id
                 .checked_add(1)
                 .ok_or_else(|| super::TcpError::new("leased flight ID exhausted"))?;
-            let tier = self
-                .live_leased
-                .current
-                .as_ref()
-                .ok_or_else(|| super::TcpError::new("leased extent missing"))?
-                .lease
-                .tier;
-            // A window of one frame cannot share a flush; FUA avoids a serial write then flush.
-            #[cfg(test)]
-            let lone_frame_fua = self.live_leased.slots.is_empty()
-                && queue_empty
-                && !self.live_leased.force_group_flush;
-            #[cfg(not(test))]
-            let lone_frame_fua = self.live_leased.slots.is_empty() && queue_empty;
-            let durable_at_completion = tier == crate::distributed::durability::DurabilityTier::Native
-                || config.leased_sync == LeasedSync::PerFrameFua
-                // IOPOLL rings cannot submit Fsync, so polled writes keep per-frame FUA.
-                || config.polled_writes
-                || self.leased_write_window() == 1
-                || len < config.leased_flush_min_frame_bytes
-                || lone_frame_fua;
-            let sync = if tier == crate::distributed::durability::DurabilityTier::Synchronous
-                && durable_at_completion
-            {
-                LiveWriteSync::Data
-            } else {
-                LiveWriteSync::None
-            };
+            let _ = (config, queue_empty);
             let write = FrameWrite {
                 id,
                 offset,
                 len,
-                sync,
                 deadline,
             };
             match self.write_frame(write, seal, timed, trace) {
@@ -3437,12 +3347,7 @@ impl super::Client {
                     if let FrameSeal::Group { assembly, .. } = seal {
                         self.live_leased.lanes.release(assembly);
                     }
-                    if sync == LiveWriteSync::Data
-                        && let Some(counters) = &self.live_counters
-                    {
-                        counters.record_fua_write();
-                    }
-                    return Ok((id, deadline, submitted_at, durable_at_completion, encode_ns));
+                    return Ok((id, deadline, submitted_at, encode_ns));
                 }
                 Err(error) => {
                     if attempt < resume::MAX_RESUME_ATTEMPTS && self.break_kind(&error).is_some() {
@@ -3479,7 +3384,6 @@ impl super::Client {
             id,
             offset,
             len,
-            sync,
             deadline,
         } = write;
         let before = {
@@ -3585,7 +3489,7 @@ impl super::Client {
             // One CQE only: the device reports this once and the rewrite runs.
             writer.io.override_completion_result(id, result);
         }
-        let outcome = buffer.submit_write_buffer(&mut writer.io, id, offset, sync, deadline);
+        let outcome = buffer.submit_write_buffer(&mut writer.io, id, offset, deadline);
         match outcome {
             Ok(LiveSubmitOutcome::Submitted) => {}
             outcome => {
@@ -4014,59 +3918,6 @@ impl super::Client {
         }
         let mut packed_completed = false;
         for completion in self.live_leased.completions.drain(..) {
-            if let Some((id, covers_seq, _)) = self.live_leased.flush_in_flight
-                && completion.id == id
-            {
-                if !matches!(completion.result, Ok(LiveIoResult::Flushed)) {
-                    let timed_out = after.timeouts > before.timeouts;
-                    if let Some(counters) = &self.live_counters {
-                        counters.record_leased_write_failure(if timed_out {
-                            LiveWriteFailure::TimedOut
-                        } else {
-                            LiveWriteFailure::Failed
-                        });
-                        counters.record_unknown_write();
-                    }
-                    // A flush CQE reports `UnknownWrite` both for a late
-                    // deadline and for a device error, so the errno decides:
-                    // `EFBIG`/`EINVAL` are the filesystem's verdict and a retry
-                    // is never issued. `EIO` and `ENOSPC` are a vanished
-                    // controller when the probe says so (the capacity of a
-                    // namespace being torn down reaches zero), and a device
-                    // verdict otherwise. Only a deadline that recorded no error
-                    // is the probe of 7.3.
-                    return Err(match write_errno {
-                        Some(errno) => resume::classify_io_error(
-                            crate::distributed::nvmeof::live_io::LiveIoError::UnknownWrite,
-                            Some(errno),
-                            write_lost,
-                        ),
-                        None if timed_out => super::TcpError::with_kind(
-                            std::io::ErrorKind::TimedOut,
-                            "leased namespace flush deadline expired",
-                        ),
-                        None => super::TcpError::new(
-                            "leased namespace flush failed: the outcome is unknown",
-                        ),
-                    });
-                }
-                if let Some(started) = self.live_leased.flush_submitted_at.take()
-                    && let Some(counters) = &self.live_counters
-                {
-                    counters.record_leased_flush_completion(
-                        completion
-                            .completed_at
-                            .saturating_duration_since(started)
-                            .as_nanos()
-                            .min(u64::MAX as u128) as u64,
-                    );
-                }
-                self.live_leased.flushed_through_seq = covers_seq;
-                self.live_leased.flush_in_flight = None;
-                #[cfg(test)]
-                crate::failpoints::write_model::boundary("leased_flush_completed");
-                continue;
-            }
             if self
                 .live_leased
                 .packed
@@ -4237,81 +4088,6 @@ impl super::Client {
         if harvested && let Some(counters) = &self.live_counters {
             record_write_timing(counters, &before, &after);
         }
-        if self
-            .live_leased
-            .flush_in_flight
-            .is_some_and(|(_, _, deadline)| harvested_at >= deadline)
-        {
-            if let Some(counters) = &self.live_counters {
-                counters.record_leased_write_failure(LiveWriteFailure::TimedOut);
-                counters.record_unknown_write();
-            }
-            return Err(super::TcpError::with_kind(
-                std::io::ErrorKind::TimedOut,
-                "leased namespace flush deadline expired",
-            ));
-        }
-        if self.live_leased.flush_in_flight.is_none()
-            && self
-                .live_config
-                .as_ref()
-                .is_some_and(|config| config.leased_sync == LeasedSync::GroupFlush)
-        {
-            // Capture only the contiguous completed prefix. A completion after
-            // this capture is never covered, even if the physical flush sees it.
-            let mut covers_seq = self.live_leased.flushed_through_seq;
-            let mut covered_frames = 0;
-            let mut covered_bytes = 0u64;
-            for slot in self
-                .live_leased
-                .slots
-                .iter()
-                .take_while(|slot| slot.completed)
-            {
-                covers_seq = covers_seq.max(slot.id);
-                if !slot.durable_at_completion && slot.id > self.live_leased.flushed_through_seq {
-                    covered_frames += 1;
-                    covered_bytes = covered_bytes.saturating_add(slot.frame_len as u64);
-                }
-            }
-            if covered_frames != 0 {
-                let timeout_ms = self
-                    .live_config
-                    .as_ref()
-                    .ok_or_else(|| super::TcpError::new("live config missing"))?
-                    .io_timeout_ms;
-                let submitted_at = Instant::now();
-                let deadline = submitted_at + std::time::Duration::from_millis(timeout_ms);
-                let id = self
-                    .live_leased
-                    .next_flight_id
-                    .checked_add(1)
-                    .ok_or_else(|| super::TcpError::new("leased flight ID exhausted"))?;
-                let submit = writer.io.submit_flush(id, deadline);
-                let id = match submit {
-                    Ok(id) => id,
-                    Err(error) => {
-                        if let Some(counters) = &self.live_counters {
-                            counters.record_leased_write_failure(LiveWriteFailure::Failed);
-                            counters.record_unknown_write();
-                        }
-                        let errno = writer.io.last_write_errno();
-                        let lost = writer.pinned_controller_lost(&error);
-                        return Err(resume::classify_io_error(error, errno, lost));
-                    }
-                };
-                self.live_leased.next_flight_id = id;
-                #[cfg(test)]
-                if let Some(result) = self.live_leased.next_flush_result.take() {
-                    writer.io.override_completion_result(id, result);
-                }
-                self.live_leased.flush_in_flight = Some((id, covers_seq, deadline));
-                self.live_leased.flush_submitted_at = Some(submitted_at);
-                if let Some(counters) = &self.live_counters {
-                    counters.record_leased_flush(covered_frames, covered_bytes);
-                }
-            }
-        }
         // I8 before I3: the witness covers the contiguous durable prefix
         // before any receipt of that prefix is released.
         Self::commit_leased_prefix(
@@ -4323,9 +4099,7 @@ impl super::Client {
             let Some(front) = self.live_leased.slots.front() else {
                 break;
             };
-            let durable = front.completed
-                && (front.durable_at_completion
-                    || front.id <= self.live_leased.flushed_through_seq);
+            let durable = front.completed;
             // `min(written, committed)`: a frame is released only when both the
             // tier proved it and a durable commit record covers it. The gate
             // selects the extent by the slot's token, so a frame of a closing
@@ -4473,11 +4247,7 @@ impl super::Client {
         let Some(front) = leased
             .slots
             .iter()
-            .take_while(|slot| {
-                slot.token == token
-                    && slot.completed
-                    && (slot.durable_at_completion || slot.id <= leased.flushed_through_seq)
-            })
+            .take_while(|slot| slot.token == token && slot.completed)
             .last()
             .map(|slot| slot.prefix)
         else {
@@ -4508,8 +4278,6 @@ impl super::Client {
             return Ok(());
         }
         let epoch = extent.lease.extent.segment.epoch;
-        let synchronous =
-            extent.lease.tier == crate::distributed::durability::DurabilityTier::Synchronous;
         let record = CommitRecord {
             mode: commit::MODE_WITNESS,
             epoch,
@@ -4518,45 +4286,18 @@ impl super::Client {
             frame_count: front.count,
             receipt_digest: front.digest,
         };
-        if synchronous && leased.committer.is_some() {
-            // One hand-off per front: a record already in flight is not
-            // resent, and a full queue keeps the frame unreleased until the
-            // next pass (bounded by the write window).
-            if front.end > extent.sent {
-                let committer = leased
-                    .committer
-                    .as_ref()
-                    .ok_or_else(|| super::TcpError::new("commit committer missing"))?;
-                match committer.try_commit(record) {
-                    Ok(()) => extent.sent = front.end,
-                    Err(std::sync::mpsc::TrySendError::Full(_)) => {}
-                    Err(std::sync::mpsc::TrySendError::Disconnected(_)) => {
-                        *failed = true;
-                        return Err(super::TcpError::new(
-                            "commit committer stopped before accepting a record",
-                        ));
-                    }
-                }
-            }
-            // The ack is released on a later pass once the committer publishes
-            // this record; the worker never performs the fdatasync itself.
-            return Ok(());
-        }
         let commit = &mut leased.commit;
         let appended = commit.append(record);
         #[cfg(test)]
         if appended.is_ok() {
             crate::failpoints::write_model::boundary("leased_commit_written");
         }
-        // The synchronous tier's contract needs the record on the device before
-        // the ack; the native tier keeps today's page-cache contract and pays
-        // only the append.
+        // Native recovery keeps the page-cache contract and pays only the append.
         let result = appended
-            .and_then(|()| if synchronous { commit.sync() } else { Ok(()) })
             // Bound the ledger file: past the record budget it is rewritten
             // with the highest record of every epoch. The check is a counter
             // comparison on the hot path; the rewrite is cold.
-            .and_then(|()| commit.compact_if_due(synchronous));
+            .and_then(|()| commit.compact_if_due(false));
         if let Err(error) = result {
             // No witness, no acknowledgement: the write is unknown, not acked
             // (design §7.3). Poisons the stream so no later frame is released.
@@ -4653,11 +4394,6 @@ impl super::Client {
             .into_iter()
             .chain(packed_write_deadline(&self.live_leased.packed))
             .min()
-            .or_else(|| {
-                self.live_leased
-                    .flush_in_flight
-                    .map(|(_, _, deadline)| deadline)
-            })
             // A synchronous witness release waits for the committer, not for a
             // device CQE. Park on the existing wake so the committer's
             // notification ends the wait; the clamp bounds a lost wake.
@@ -4673,8 +4409,7 @@ impl super::Client {
     /// that only waits for its committer does not: no CQE is left, so that
     /// wait may poll the work wake instead of entering the ring.
     fn leased_flight_outstanding(&self) -> bool {
-        self.live_leased.flush_in_flight.is_some()
-            || !self.live_leased.packed.inflight.is_empty()
+        !self.live_leased.packed.inflight.is_empty()
             || self.live_leased.slots.iter().any(|slot| {
                 !slot.completed
                     && slot_has_flight(self.frame_packing, &self.live_leased.packed, slot)
@@ -4698,10 +4433,6 @@ impl super::Client {
             })
             .map(|slot| slot.submitted_at)
             .min();
-        let flush = self
-            .live_leased
-            .flush_in_flight
-            .and(self.live_leased.flush_submitted_at);
         let packed = self
             .live_leased
             .packed
@@ -4709,7 +4440,7 @@ impl super::Client {
             .iter()
             .map(|write| write.submitted_at)
             .min();
-        [slot, flush, packed].into_iter().flatten().min()
+        [slot, packed].into_iter().flatten().min()
     }
 
     /// Whether the pre-park spin can still see the next completion.
@@ -5003,7 +4734,7 @@ impl super::Client {
             return Ok(());
         }
         let offset = marker % current.lease.extent.segment.bytes;
-        let (id, deadline, submitted_at, durable_at_completion, _) =
+        let (id, deadline, submitted_at, _) =
             self.submit_leased_frame(offset, 4096, true, &mut FrameSeal::Skip, false, None)?;
         self.live_leased.slots.push(Slot {
             id,
@@ -5016,7 +4747,6 @@ impl super::Client {
             deadline,
             submitted_at,
             completed: false,
-            durable_at_completion,
             sample: None,
             sampled: false,
             frame_len: 0,
@@ -5041,7 +4771,6 @@ impl super::Client {
                 token,
                 start: marker,
                 end: marker.saturating_add(crate::distributed::group::LIVE_BLOCK_SIZE as u64),
-                durable_at_completion,
                 payload: RetainedBytes::Skip,
             };
             self.live_leased.retained_bytes = self
@@ -5134,7 +4863,7 @@ impl super::Client {
         let mut write_buf = self.live_leased.packed.buffer[local..local + copied].to_vec();
         write_buf.resize(write_len, 0);
         let offset = base % segment_bytes;
-        let (id, deadline, submitted_at, durable_at_completion, _) = self.submit_leased_frame(
+        let (id, deadline, submitted_at, _) = self.submit_leased_frame(
             offset,
             write_len,
             true,
@@ -5197,7 +4926,6 @@ impl super::Client {
                 token,
                 start: base,
                 end: through,
-                durable_at_completion,
                 payload: RetainedBytes::Packed {
                     start: base,
                     bytes: write_buf,
@@ -5602,18 +5330,6 @@ impl super::Client {
             // front, bytes before position (I5), and the page write is
             // deferred until the flush policy says so. The frame's slot is
             // completed by that page write.
-            let tier = self
-                .live_leased
-                .current
-                .as_ref()
-                .ok_or_else(|| super::TcpError::new("lease missing"))?
-                .lease
-                .tier;
-            if tier != crate::distributed::durability::DurabilityTier::Native {
-                return Err(super::TcpError::new(
-                    "packed frames require the native durability tier",
-                ));
-            }
             let id = self
                 .live_leased
                 .next_flight_id
@@ -5667,9 +5383,6 @@ impl super::Client {
                 deadline,
                 submitted_at: now,
                 completed: false,
-                // The native tier acknowledges from the page cache, so a
-                // completed page write is the tier's own durability proof.
-                durable_at_completion: true,
                 sample,
                 sampled,
                 frame_len,
@@ -5718,7 +5431,7 @@ impl super::Client {
             return Ok(LeasedSubmit::Submitted(id));
         }
         timeline.live_group_event(sample, Stage::LiveIoStarted);
-        let (id, deadline, submitted_at, durable_at_completion, encode_ns) = self
+        let (id, deadline, submitted_at, encode_ns) = self
             .submit_leased_frame(
                 offset,
                 frame_len,
@@ -5753,9 +5466,7 @@ impl super::Client {
                     })
                     .sum()
             },
-            durable_at_completion
-                && current.lease.tier
-                    == crate::distributed::durability::DurabilityTier::Synchronous,
+            false,
         );
         timeline.live_group_position(
             sample,
@@ -5806,7 +5517,6 @@ impl super::Client {
             deadline,
             submitted_at,
             completed: false,
-            durable_at_completion,
             sample,
             sampled,
             frame_len,
@@ -5833,7 +5543,6 @@ impl super::Client {
                 token,
                 start: cursor,
                 end,
-                durable_at_completion,
                 payload: RetainedBytes::Frame(group),
             });
         } else {
@@ -5918,9 +5627,8 @@ impl super::Client {
             self.live_leased.pending.is_some(),
         )
     }
-    /// Passive byte frontiers: CQ-complete, released, and synchronous-covered.
-    pub(crate) fn leased_test_completion_prefixes(&self) -> (u64, u64, Option<u64>) {
-        use crate::distributed::durability::DurabilityTier;
+    /// Passive byte frontiers: CQ-complete and released.
+    pub(crate) fn leased_test_completion_prefixes(&self) -> (u64, u64) {
         // Base the walk on the grant that owns the release front: while a
         // rollover's closing slots are still owed, the successor's
         // `written_end` is already at its start and not comparable with them.
@@ -5945,21 +5653,7 @@ impl super::Client {
         {
             completed = slot.end;
         }
-        let durable = self.live_config.as_ref().and_then(|config| {
-            (config.leased_durability == DurabilityTier::Synchronous).then(|| {
-                self.live_leased
-                    .slots
-                    .iter()
-                    .take_while(|slot| {
-                        slot.completed
-                            && (slot.durable_at_completion
-                                || slot.id <= self.live_leased.flushed_through_seq)
-                    })
-                    .last()
-                    .map_or(released, |slot| slot.end)
-            })
-        });
-        (completed, released, durable)
+        (completed, released)
     }
     pub(crate) fn leased_test_ahead_state(&self) -> (bool, bool) {
         (
@@ -6077,21 +5771,6 @@ impl super::Client {
         })
     }
 
-    pub(crate) fn leased_test_group_flush(&mut self) {
-        self.live_config.as_mut().unwrap().leased_sync = LeasedSync::GroupFlush;
-    }
-    /// Cover every frame with a namespace flush, whatever its physical length,
-    /// so a group-flush test does not depend on the FUA crossover.
-    pub(crate) fn leased_test_flush_threshold(&mut self, bytes: usize) {
-        self.live_config
-            .as_mut()
-            .unwrap()
-            .leased_flush_min_frame_bytes = bytes;
-    }
-    /// Force the covering flush even for a lone frame on an empty queue.
-    pub(crate) fn leased_test_force_group_flush(&mut self) {
-        self.live_leased.force_group_flush = true;
-    }
     pub(crate) fn leased_test_fail_marker_rewrite_once(&mut self) {
         self.live_leased.fail_marker_rewrite_once = true;
     }
@@ -6117,11 +5796,6 @@ impl super::Client {
     }
     pub(crate) fn leased_test_single_batch_groups(&mut self) {
         self.expected.group_limits.max_batches = 1;
-    }
-    pub(crate) fn leased_test_restore_expected_partition(&mut self) {
-        if let Some(status) = &self.connected_status {
-            self.expected = status.partition.clone();
-        }
     }
     pub(crate) fn leased_test_hold_next_completion(&mut self) {
         let id = self.live_leased.next_flight_id.checked_add(1).unwrap();
@@ -6197,24 +5871,6 @@ impl super::Client {
     /// fixture drives the `EIO` classes without a kernel target.
     pub(crate) fn leased_test_controller_lost(&mut self, lost: bool) {
         self.live_writer.as_mut().unwrap().controller_lost = Some(lost);
-    }
-    /// Override the next group flush's CQE with `result`, a raw negative errno.
-    pub(crate) fn leased_test_fail_flush(&mut self, result: i32) {
-        self.live_leased.next_flush_result = Some(result);
-    }
-    /// `(flushed through sequence, flush id in flight)`.
-    pub(crate) fn leased_test_flush_state(&self) -> (u64, Option<u64>) {
-        (
-            self.live_leased.flushed_through_seq,
-            self.live_leased.flush_in_flight.map(|(id, _, _)| id),
-        )
-    }
-    /// Whether each submitted write carried `LiveWriteSync::Data`, in order.
-    pub(crate) fn leased_test_write_syncs(&self) -> Vec<bool> {
-        self.live_writer
-            .as_ref()
-            .map(|writer| writer.io.submitted_data_sync().to_vec())
-            .unwrap_or_default()
     }
     /// Enable the write resume with no reaper: a local-file queue owns no
     /// kernel controller, so the fixture path drains it inline.
@@ -6423,7 +6079,5 @@ mod leased_rollover_tests;
 mod leased_wait_bench_tests;
 #[cfg(test)]
 mod leased_wait_tests;
-#[cfg(test)]
-mod sync_tier_tests;
 #[cfg(test)]
 mod test_support;

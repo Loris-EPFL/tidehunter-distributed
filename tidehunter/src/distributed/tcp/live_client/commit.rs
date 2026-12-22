@@ -277,13 +277,6 @@ impl CommitLedger {
             .map(|record| record.committed_end)
     }
 
-    /// Whether this ledger owns a file. A volatile ledger (a direct-`Client`
-    /// test fixture, or the worker after the synchronous witness ledger moved
-    /// to its committer) has nothing to sync, so it needs no committer.
-    pub(crate) fn is_backed(&self) -> bool {
-        self.file.is_some()
-    }
-
     /// The mode of `epoch`'s record, for tests and recovery diagnostics.
     #[cfg(test)]
     pub(crate) fn mode(&self, epoch: u64) -> Option<u8> {

@@ -61,7 +61,7 @@ pub use super::nvmeof::LiveQueueGeometry;
 #[cfg(test)]
 pub(crate) use live_client::leased_tests;
 pub use live_client::{
-    DEFAULT_ARCHIVE_QUEUE_SIZE, LeasedSync, LiveClientConfig, LiveInitiatorIdentity,
+    DEFAULT_ARCHIVE_QUEUE_SIZE, LiveClientConfig, LiveInitiatorIdentity,
     MAX_ARCHIVE_QUEUE_SIZE,
 };
 pub(crate) use live_client::{LeasedMembers, LeasedSubmit, LiveGroupBudget};
@@ -115,7 +115,7 @@ use std::io::{self, Read, Write};
 use std::net::TcpListener;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -168,7 +168,10 @@ pub use inventory::{FileMaintenanceStats, NodeInventory};
 /// error and a new request kind never takes its place.
 /// 43 exports the owner's `deferred_retirements` in the `PartitionStats`
 /// partition payload (response tag 12; payload change in place).
-const PROTOCOL: u32 = 43;
+/// 44 removes `durability_tier`, the adoption `witness`, and ReplayLiveWal's
+/// `through` cut from status, provision, lease and replay payloads; it adds
+/// no fields.
+const PROTOCOL: u32 = 44;
 pub(crate) const HARD_FRAME_LIMIT: usize = 64 * 1024 * 1024;
 /// Leave one protocol request slot available for ordered checkpoint control.
 pub(super) const APPEND_COMMAND_WINDOW: usize = reactor::SESSION_REQUESTS - 1;
@@ -230,9 +233,8 @@ pub struct NodeConfig {
     /// creates a stream, later files with the lookahead maps. When false, a
     /// file is allocated when it is first prepared for a lease. No setting
     /// writes zeros to a whole file, and a recovered stream is never written.
-    /// The synchronous tier fills each fragment before its grant; the native
-    /// tier never fills. On by default and always serialized: an absent key
-    /// means on, and opting out requires `false`.
+    /// On by default and always serialized: an absent key means on, and
+    /// opting out requires `false`.
     #[serde(default = "default_wal_prewrite")]
     pub wal_prewrite: bool,
     /// Optional live target. Once enabled, its persisted configuration is
@@ -421,8 +423,6 @@ pub struct NodeStatus {
     pub polling: PollingPolicy,
     /// The owner is configured for direct live NVMe-oF WAL access.
     pub live_nvmeof: bool,
-    /// The owner's write durability tier now; the default tier before configuration.
-    pub durability_tier: super::durability::DurabilityTier,
     /// Owner incarnation: random, created when the owner opened, never persisted.
     pub incarnation: [u8; 16],
     /// False when a WAL recovery this owner incarnation ran found a lost or damaged
@@ -939,15 +939,13 @@ enum Request {
     OpenLiveExports { authority_epoch: u64 },
     /// Tag 20.
     PreleaseLiveExtent { epoch: u64, after: [u8; 16] },
-    /// Tag 21. `through` is the committed-prefix witness of the replayed
-    /// generation: the replay returns no group that ends above it.
+    /// Tag 21.
     ReplayLiveWal {
         authority_epoch: u64,
         source_epoch: u64,
         from: u64,
         limit: usize,
         require_end: u64,
-        through: Option<u64>,
     },
     /// Tag 22. Benchmark evidence; owners built without Linux `test-utils`
     /// reply with an error.
@@ -1322,7 +1320,6 @@ enum Response {
     ProvisionDatabase {
         database: [u8; 16],
         partition: u32,
-        durability_tier: super::durability::DurabilityTier,
     },
     /// Tag 28.
     DropDatabase { database: [u8; 16], generation: u64 },
@@ -1412,9 +1409,6 @@ impl StorageNode {
             control_slow_requests: AtomicU64::new(0),
             control_queue_wait_max_ns: AtomicU64::new(0),
             deadline_closes: std::array::from_fn(|_| AtomicU64::new(0)),
-            durability_tier: AtomicU8::new(control::tier_code(
-                super::durability::DurabilityTier::Native,
-            )),
             #[cfg(test)]
             adopt_pause: Mutex::new(None),
             #[cfg(test)]

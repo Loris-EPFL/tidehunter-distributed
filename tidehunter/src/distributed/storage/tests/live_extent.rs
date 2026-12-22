@@ -1,6 +1,6 @@
 //! Real final-inode leased frames: prefix authority, close, and crash replay.
 use super::*;
-use crate::distributed::durability::{DurabilityConfig, DurabilityTier};
+use crate::distributed::durability::DurabilityConfig;
 use crate::distributed::nvmeof::live_storage::{
     LiveGroupDescriptor, LiveWriteExtent, extend_live_receipt_digest,
 };
@@ -236,7 +236,7 @@ fn owner_events_trace_preparation_and_position_proof_in_order() {
     owner_events::enable(65_536);
     let (temp, config, log) = fixture_in_partition(u32::MAX - 1);
     owner_events::drain_json(&temp.path().join("prior-owner-events.json")).unwrap();
-    log.attach_frontier(&DurabilityConfig::with_tier(DurabilityTier::Native))
+    log.attach_frontier(&DurabilityConfig::default())
         .unwrap();
     let extent = log.lease_live_extent(authority(&config)).unwrap().0;
     let (before, dropped) = owner_events::snapshot();
@@ -280,7 +280,7 @@ fn owner_events_close_proof_and_lease_spans_on_failure() {
     owner_events::enable(65_536);
     let (temp, config, log) = fixture_in_partition(u32::MAX - 2);
     owner_events::drain_json(&temp.path().join("prior-owner-events.json")).unwrap();
-    log.attach_frontier(&DurabilityConfig::with_tier(DurabilityTier::Native))
+    log.attach_frontier(&DurabilityConfig::default())
         .unwrap();
 
     let (before, dropped) = owner_events::snapshot();
@@ -786,20 +786,18 @@ fn seal_during_file_preparation_prevents_publication() {
 
 #[test]
 fn prepared_file_crash_cuts_recover_acknowledged_state_in_both_tiers() {
-    for tier in [DurabilityTier::Native, DurabilityTier::Synchronous] {
+    
         for cut in 0..6 {
             let (temp, config, log) = fixture();
             let log = Arc::new(log);
-            log.attach_frontier(&DurabilityConfig::with_tier(tier))
+            log.attach_frontier(&DurabilityConfig::default())
                 .unwrap();
             let first = log.lease_live_extent(authority(&config)).unwrap().0;
             let (group, frame) = encoded(&config, vec![batch(&config, 0)]);
             write(&first, first.start, &frame);
             log.adopt_live_extent(authority(&config), first.token, frame.len() as u64, false)
                 .unwrap();
-            if tier == DurabilityTier::Synchronous && cut != 5 {
-                log.persist_appended().unwrap();
-            }
+            
             let mut receipts = expected(&config, &group, 0, frame.len());
             let mut acknowledged_end = frame.len() as u64;
             let mut paused_sync = None;
@@ -862,16 +860,7 @@ fn prepared_file_crash_cuts_recover_acknowledged_state_in_both_tiers() {
                     )
                     .unwrap();
                     receipts.extend(expected(&config, &group, current.start, bytes.len()));
-                    if tier == DurabilityTier::Synchronous {
-                        // Both direct-write acknowledgements have completed the
-                        // initiator's file sync, not the owner's receipt sync.
-                        OpenOptions::new()
-                            .write(true)
-                            .open(&current.segment.path)
-                            .unwrap()
-                            .sync_data()
-                            .unwrap();
-                    }
+                    
                     assert_eq!(log.prepare_next_live_file().unwrap(), Some(1));
                     let (entered, resume) = log.pause_next_persist();
                     let owner = log.clone();
@@ -929,7 +918,7 @@ fn prepared_file_crash_cuts_recover_acknowledged_state_in_both_tiers() {
             assert_eq!(
                 recovered.receipt_page(0, 16).unwrap(),
                 receipts,
-                "cut {cut}, tier {tier}"
+                "cut {cut}"
             );
             if cut == 5 {
                 assert_eq!(recovered.appended_frontier(), acknowledged_end);
@@ -953,7 +942,7 @@ fn prepared_file_crash_cuts_recover_acknowledged_state_in_both_tiers() {
             .unwrap();
             assert!(next.lease_live_extent(authority(&next_config)).is_ok());
         }
-    }
+    
 }
 
 /// The first file of a fenced epoch is prepared in the background, so its
@@ -1070,9 +1059,9 @@ fn live_file_preparation_namespace_failure_poison_fences_leases() {
 
 #[test]
 fn leased_two_step_adoption_matches_reserved_receipts_and_frontier_rules() {
-    for tier in [DurabilityTier::Native, DurabilityTier::Synchronous] {
+    
         let (_temp, config, log) = fixture();
-        log.attach_frontier(&DurabilityConfig::with_tier(tier))
+        log.attach_frontier(&DurabilityConfig::default())
             .unwrap();
         let (extent, lease_profile) = log.lease_live_extent(authority(&config)).unwrap();
         assert!(lease_profile.reserve_ns > 0);
@@ -1138,14 +1127,9 @@ fn leased_two_step_adoption_matches_reserved_receipts_and_frontier_rules() {
         for receipt in &receipts {
             let item = batch(&config, receipt.version().sequence);
             let reference = item.record_reference(receipt.address(), 0).unwrap();
-            if tier == DurabilityTier::Synchronous {
-                assert!(matches!(
-                    log.read_record(&reference),
-                    Err(StorageError::NeedsPersistence)
-                ));
-            } else {
+            
                 assert_eq!(log.read_record(&reference).unwrap(), item.mutations()[0]);
-            }
+            
         }
         log.persist_appended().unwrap();
         for receipt in receipts {
@@ -1153,54 +1137,7 @@ fn leased_two_step_adoption_matches_reserved_receipts_and_frontier_rules() {
             let reference = item.record_reference(receipt.address(), 0).unwrap();
             assert_eq!(log.read_record(&reference).unwrap(), item.mutations()[0]);
         }
-    }
-}
-
-/// The lookahead fills exactly the fragment the next grant covers, not the one
-/// after it and not the whole file: the grant that follows adds no fill bytes.
-/// The grant may still take the namespace cold path, so this is not a
-/// memory-only grant.
-#[cfg(target_os = "linux")]
-#[test]
-fn fragment_lookahead_materializes_exactly_the_next_fragment() {
-    let (_temp, config, log) = fixture();
-    log.attach_frontier(&DurabilityConfig::with_tier(DurabilityTier::Synchronous))
-        .unwrap();
-    let path = config
-        .layout()
-        .wal_file_name(&log.path, crate::wal::position::WalFileId::from_u64(0));
-    let file = File::open(&path).unwrap();
-    assert_eq!(
-        log.live_file_preparation_stats().live_file_prewrite_bytes,
-        0,
-        "allocating the owner writes no file bytes"
-    );
-    log.prepare_live_fragments();
-    assert_eq!(
-        log.live_file_preparation_stats().live_file_prewrite_bytes,
-        config.fragment_bytes,
-        "lookahead fills exactly one fragment"
-    );
-    crate::wal::fiemap::assert_written_extents(&file, config.fragment_bytes);
-    let extents = crate::wal::fiemap::extents(&file, config.wal_file_bytes);
-    assert!(
-        extents
-            .iter()
-            .filter(|&&(logical, length, _)| logical + length > config.fragment_bytes)
-            .all(|&(_, _, unwritten)| unwritten),
-        "lookahead never fills beyond the next grant's fragment, extents: {extents:?}"
-    );
-    let prepared = log.live_file_preparation_stats().live_file_prewrite_bytes;
-    let (first, _) = log.lease_live_extent(authority(&config)).unwrap();
-    assert_eq!(
-        first.start, 0,
-        "the first grant starts at the prepared fragment"
-    );
-    assert_eq!(
-        log.live_file_preparation_stats().live_file_prewrite_bytes,
-        prepared,
-        "a grant over a prepared fragment fills nothing"
-    );
+    
 }
 
 /// An unprepared lease prepares its WAL file while the owner state lock is
@@ -1238,7 +1175,7 @@ fn lease_prepares_file_without_holding_state_lock() {
 #[test]
 fn cold_grant_fills_exactly_the_granted_fragment() {
     let (_temp, config, log) = fixture();
-    log.attach_frontier(&DurabilityConfig::with_tier(DurabilityTier::Synchronous))
+    log.attach_frontier(&DurabilityConfig::default())
         .unwrap();
     let path = config
         .layout()
@@ -1273,7 +1210,7 @@ fn cold_grant_fills_exactly_the_granted_fragment() {
 #[test]
 fn native_tier_grant_leaves_the_fragment_unwritten() {
     let (_temp, config, log) = fixture();
-    log.attach_frontier(&DurabilityConfig::with_tier(DurabilityTier::Native))
+    log.attach_frontier(&DurabilityConfig::default())
         .unwrap();
     let path = config
         .layout()
@@ -1293,44 +1230,3 @@ fn native_tier_grant_leaves_the_fragment_unwritten() {
     );
 }
 
-/// A granted fragment is never filled again: a later lookahead or rollover
-/// request for it is refused, so bytes the coordinator wrote survive.
-#[cfg(target_os = "linux")]
-#[test]
-fn a_granted_fragment_is_never_refilled() {
-    let (_temp, config, log) = fixture();
-    log.attach_frontier(&DurabilityConfig::with_tier(DurabilityTier::Synchronous))
-        .unwrap();
-    let (first, _) = log.lease_live_extent(authority(&config)).unwrap();
-    let path = config
-        .layout()
-        .wal_file_name(&log.path, crate::wal::position::WalFileId::from_u64(0));
-    let file = OpenOptions::new()
-        .read(true)
-        .write(true)
-        .open(&path)
-        .unwrap();
-    let marker = [0xA5_u8; 4096];
-    file.write_all_at(&marker, first.start + 4096).unwrap();
-    file.sync_all().unwrap();
-    let preparer = log
-        .state
-        .lock()
-        .writer
-        .as_ref()
-        .unwrap()
-        .external_file_preparer();
-    preparer.ensure_fragment(0).unwrap();
-    preparer.ensure_fragment(config.fragment_bytes).unwrap();
-    assert_eq!(
-        log.live_file_preparation_stats().live_file_prewrite_bytes,
-        2 * config.fragment_bytes,
-        "only the ungranted successor fragment was filled"
-    );
-    let mut bytes = [0; 4096];
-    file.read_exact_at(&mut bytes, first.start + 4096).unwrap();
-    assert_eq!(
-        bytes, marker,
-        "granted fragment bytes survive a late fill request"
-    );
-}

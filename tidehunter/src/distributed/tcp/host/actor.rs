@@ -16,7 +16,6 @@
 use super::catalog::{self, DatabaseProvisionSpec, DropPhase, HostCatalog, HostEntry, HostState};
 use super::tombstone::{self, DroppedDb};
 use super::{HostCore, HostStep, identity};
-use crate::distributed::durability::DurabilityTier;
 use crate::distributed::storage::PartitionLog;
 use crate::distributed::tcp::{LIFECYCLE_TIMEOUT, StorageNode, TcpError, TcpLimits, WakeFd};
 use crate::key_shape::KeyShape;
@@ -36,12 +35,11 @@ pub(crate) struct ProvisionRequest {
     pub spec: DatabaseProvisionSpec,
 }
 
-/// Success of a provision: the echoed identity and the database's tier.
+/// Success of a provision: the echoed database identity and partition.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) struct ProvisionAck {
     pub database: [u8; 16],
     pub partition: u32,
-    pub durability_tier: DurabilityTier,
 }
 
 pub(crate) struct DropRequest {
@@ -322,6 +320,9 @@ impl Actor {
         }
         let entry = match self.catalog.entry(&request.database).cloned() {
             Some(entry) => {
+                if entry.legacy_synchronous() {
+                    return Err(catalog::synchronous_tier_removed(&entry.database));
+                }
                 if entry.principal != principal {
                     return Err(TcpError::with_kind(
                         io::ErrorKind::PermissionDenied,
@@ -356,6 +357,7 @@ impl Actor {
                     slot,
                     spec: request.spec,
                     state: HostState::Preparing,
+                    legacy_tier: None,
                 };
                 let mut next = self.catalog.clone();
                 next.insert(entry.clone());
@@ -391,10 +393,10 @@ impl Actor {
                 identity::database_hex(&entry.database)
             ))
         })?;
+        let _ = node;
         Ok(ProvisionAck {
             database: entry.database,
             partition: entry.spec.partition.partition,
-            durability_tier: node.durability().tier,
         })
     }
 

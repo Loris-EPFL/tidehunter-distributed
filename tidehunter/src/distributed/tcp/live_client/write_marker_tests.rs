@@ -9,7 +9,7 @@ use super::super::leased_tests::{Fixture, owner_read};
 use super::super::{Client, LeasedSubmit};
 use super::RetainedBytes;
 use crate::distributed::codec::CompleteBatch;
-use crate::distributed::durability::DurabilityTier;
+
 use crate::distributed::group::LiveFrame;
 use crate::distributed::group::packed;
 use crate::distributed::remote_db::FramePacking;
@@ -312,7 +312,7 @@ fn prepare(fixture: Fixture, packing: FramePacking, second_break: bool) -> Scena
 fn lost_marker_is_rewritten_in_order_and_the_close_succeeds() {
     let packing = FramePacking::Off;
     let mut scenario = prepare(
-        Fixture::new(DurabilityTier::Native, 6 * 4096),
+        Fixture::new(6 * 4096),
         packing,
         false,
     );
@@ -374,7 +374,7 @@ fn lost_marker_is_rewritten_in_order_and_the_close_succeeds() {
 fn lost_marker_then_owner_recovery_loses_nothing_confirmed() {
     let packing = FramePacking::Off;
     let mut scenario = prepare(
-        Fixture::new(DurabilityTier::Native, 6 * 4096),
+        Fixture::new(6 * 4096),
         packing,
         false,
     );
@@ -428,7 +428,7 @@ fn lost_marker_then_owner_recovery_loses_nothing_confirmed() {
 fn second_break_while_rewriting_the_marker_recovers() {
     let packing = FramePacking::Off;
     let mut scenario = prepare(
-        Fixture::new(DurabilityTier::Native, 6 * 4096),
+        Fixture::new(6 * 4096),
         packing,
         true,
     );
@@ -475,15 +475,15 @@ fn second_break_while_rewriting_the_marker_recovers() {
 fn completed_marker_is_dropped_before_close() {
     let cases = [
         (
-            Fixture::new(DurabilityTier::Native, 6 * 4096),
+            Fixture::new(6 * 4096),
             FramePacking::Pack,
         ),
         (
-            Fixture::new_at_file_end(DurabilityTier::Native, 6 * 4096),
+            Fixture::new_at_file_end(6 * 4096),
             FramePacking::Off,
         ),
         (
-            Fixture::new_at_file_end(DurabilityTier::Native, 6 * 4096),
+            Fixture::new_at_file_end(6 * 4096),
             FramePacking::Pack,
         ),
     ];
@@ -514,9 +514,9 @@ fn completed_marker_is_dropped_before_close() {
 fn close_done_with_lost_reply_then_break_skips_closed_extent() {
     for at_file_end in [false, true] {
         let fixture = if at_file_end {
-            Fixture::new_at_file_end(DurabilityTier::Native, 6 * 4096)
+            Fixture::new_at_file_end(6 * 4096)
         } else {
-            Fixture::new(DurabilityTier::Native, 6 * 4096)
+            Fixture::new(6 * 4096)
         };
         let mut scenario = rollover_state(fixture, FramePacking::Off);
         let closing = scenario
@@ -575,7 +575,7 @@ fn close_done_with_lost_reply_then_break_skips_closed_extent() {
 #[test]
 fn second_break_after_closed_at_owner_skips_closed_extent() {
     let mut scenario = prepare(
-        Fixture::new(DurabilityTier::Native, 6 * 4096),
+        Fixture::new(6 * 4096),
         FramePacking::Off,
         false,
     );
@@ -634,7 +634,7 @@ fn second_break_after_closed_at_owner_skips_closed_extent() {
 #[test]
 fn prune_retained_drops_adopted_current_frames_behind_closing_marker() {
     let mut scenario = rollover_state(
-        Fixture::new(DurabilityTier::Native, 6 * 4096),
+        Fixture::new(6 * 4096),
         FramePacking::Off,
     );
     let current_end = scenario
@@ -684,7 +684,7 @@ fn prune_retained_drops_adopted_current_frames_behind_closing_marker() {
 #[test]
 fn prune_retained_prevents_tight_budget_deferral() {
     let mut scenario = rollover_state(
-        Fixture::new(DurabilityTier::Native, 6 * 4096),
+        Fixture::new(6 * 4096),
         FramePacking::Off,
     );
     let closing_end = scenario
@@ -725,7 +725,7 @@ fn prune_retained_prevents_tight_budget_deferral() {
 #[test]
 fn lost_marker_completion_is_rewritten_without_tearing_bytes() {
     let mut scenario = rollover_state(
-        Fixture::new(DurabilityTier::Native, 6 * 4096),
+        Fixture::new(6 * 4096),
         FramePacking::Off,
     );
     scenario.wait_marker_landed();

@@ -75,7 +75,7 @@ fn leased_crc_failure_mid_round_keeps_only_the_validated_prefix() {
 fn leased_partial_round_stops_at_a_torn_frame_and_stays_retryable() {
     let (_temp, config, log) = fixture();
     let frontier = log
-        .attach_frontier(&DurabilityConfig::with_tier(DurabilityTier::Native))
+        .attach_frontier(&DurabilityConfig::default())
         .unwrap();
     let extent = log.lease_live_extent(authority(&config)).unwrap().0;
     let (_, first) = encoded(&config, vec![batch(&config, 0)]);
@@ -150,7 +150,7 @@ fn leased_position_proof_completes_while_an_adoption_round_validates() {
     use crate::distributed::storage::LivePausePoint;
     let (_temp, config, log) = fixture();
     let log = Arc::new(log);
-    log.attach_frontier(&DurabilityConfig::with_tier(DurabilityTier::Synchronous))
+    log.attach_frontier(&DurabilityConfig::default())
         .unwrap();
     let extent = log.lease_live_extent(authority(&config)).unwrap().0;
     let (_, frame) = encoded(&config, vec![batch(&config, 0)]);

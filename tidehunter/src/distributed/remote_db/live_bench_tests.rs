@@ -2,11 +2,11 @@
 use super::pipeline_tests::{coordinator_config, newest_cut, trusted_owner_host_config};
 use super::*;
 use crate::distributed::codec::BatchLimits;
-use crate::distributed::durability::DurabilityTier;
+
 use crate::distributed::group::GroupLimits;
 use crate::distributed::nvmeof::live_metrics::{LiveNvmeCounts, LiveNvmeMetrics};
 use crate::distributed::tcp::{
-    LeasedSync, LiveClientConfig, OwnerHost, ServeShutdown, StorageNode, Transport,
+    LiveClientConfig, OwnerHost, ServeShutdown, StorageNode, Transport,
 };
 use crate::distributed::types::PhysicalValueAddress;
 use crate::key_shape::KeyType;
@@ -26,7 +26,7 @@ const MIB: usize = 1024 * 1024;
 fn metrics() -> Arc<Metrics> {
     Metrics::new_in_enabled(&prometheus::Registry::new(), false)
 }
-fn live_config(tier: DurabilityTier) -> LiveClientConfig {
+fn live_config() -> LiveClientConfig {
     LiveClientConfig {
         lease_ahead: true,
         polled_writes: false,
@@ -34,13 +34,10 @@ fn live_config(tier: DurabilityTier) -> LiveClientConfig {
         host_id: [1; 16],
         owner_identities: Default::default(),
         leased_write_window: Some(4),
-        leased_sync: LeasedSync::PerFrameFua,
-        leased_flush_min_frame_bytes: 0,
         max_inflight_requests: 32,
         max_inflight_bytes: 4 * MIB,
         connect_timeout_ms: 10000,
         io_timeout_ms: 30000,
-        leased_durability: tier,
         inline_reads: true,
         queue_geometry: Default::default(),
         archive_io_queues: None,
@@ -77,14 +74,13 @@ struct Fixture {
     root: tempdir::TempDir,
 }
 impl Fixture {
-    fn new(base: &Path, case: &str, tier: DurabilityTier) -> Self {
-        Self::with_limits(base, case, tier, 128 * MIB as u64, 256 * MIB as u64)
+    fn new(base: &Path, case: &str) -> Self {
+        Self::with_limits(base, case, 128 * MIB as u64, 256 * MIB as u64)
     }
 
     fn with_limits(
         base: &Path,
         case: &str,
-        tier: DurabilityTier,
         fragment_bytes: u64,
         wal_file_bytes: u64,
     ) -> Self {
@@ -119,7 +115,7 @@ impl Fixture {
         config.read_lanes = Some(1);
         config.max_pending_reads = 64;
         config.max_pending_read_bytes = 16 * MIB;
-        config.live_nvme = live_config(tier);
+        config.live_nvme = live_config();
         let target_root = std::env::var_os("TH_TAIL_TARGET_DIR")
             .map(|path| tempdir::TempDir::new_in(path, "tail-target").unwrap());
         let target_path = target_root
@@ -222,12 +218,12 @@ impl Drop for Fixture {
 #[test]
 fn pin_read_lanes_defaults_off_and_archive_geometry_validates() {
     let base = tempdir::TempDir::new("pin-read-lanes").unwrap();
-    let mut fixture = Fixture::new(base.path(), "config", DurabilityTier::Synchronous);
+    let mut fixture = Fixture::new(base.path(), "config");
     let mut serialized = serde_json::to_value(&fixture.config).unwrap();
     serialized.as_object_mut().unwrap().remove("pin_read_lanes");
     let legacy: RemoteDatabaseConfig = serde_json::from_value(serialized).unwrap();
     assert!(!legacy.pin_read_lanes, "pin_read_lanes defaults off");
-    fixture.config.live_nvme = live_config(DurabilityTier::Synchronous);
+    fixture.config.live_nvme = live_config();
     // The grant-cache charge needs room for the lanes this test resolves.
     fixture.config.read_memory_allowance_bytes = 4096 * MIB;
     fixture.config.pin_read_lanes = true;
@@ -267,7 +263,7 @@ fn pin_read_lanes_defaults_off_and_archive_geometry_validates() {
 #[test]
 fn leased_submit_redrain_defaults_on_and_round_trips_off() {
     let base = tempdir::TempDir::new("leased-submit-redrain").unwrap();
-    let mut fixture = Fixture::new(base.path(), "config", DurabilityTier::Synchronous);
+    let mut fixture = Fixture::new(base.path(), "config");
     // Absent means on, and on is not serialized: documents are unchanged.
     let serialized = serde_json::to_value(&fixture.config).unwrap();
     assert!(serialized.get("leased_submit_redrain").is_none());
@@ -291,7 +287,7 @@ fn leased_submit_redrain_defaults_on_and_round_trips_off() {
 fn owner_initiator_map_is_pinned_across_authority_reopen() {
     use crate::distributed::tcp::LiveInitiatorIdentity;
     let base = tempdir::TempDir::new("live-owner-identities").unwrap();
-    let mut f = Fixture::new(base.path(), "owner-map", DurabilityTier::Native);
+    let mut f = Fixture::new(base.path(), "owner-map");
     let identity = LiveInitiatorIdentity {
         host_nqn: f.config.live_nvme.host_nqn.clone(),
         host_id: [2; 16],
@@ -372,7 +368,6 @@ struct Row {
 fn row(
     case: String,
     arm: &str,
-    tier: DurabilityTier,
     (size, writers, repetition): (usize, usize, usize),
     samples: &[u64],
     elapsed: Duration,
@@ -387,7 +382,7 @@ fn row(
         case,
         operation: "put".into(),
         arm: arm.into(),
-        tier: tier.to_string(),
+        tier: "native".into(),
         cache: cache_contract(arm).into(),
         value_bytes: size,
         writers,
@@ -531,37 +526,33 @@ fn run_write(
     base: &Path,
     output: &Path,
     arm: &str,
-    tier: DurabilityTier,
     size: usize,
     writers: usize,
     rep: usize,
 ) -> Row {
-    let case = format!("{arm}-{tier}-{size}-w{writers}-r{rep}");
+    let case = format!("{arm}-native-{size}-w{writers}-r{rep}");
     println!("live_bench {case}");
     let before_case = process_snapshot();
-    let fixture = Fixture::new(base, &case, tier);
+    let fixture = Fixture::new(base, &case);
     let db = ConcurrentRemoteDatabase::new(fixture.open(arm)).unwrap();
     let value: Bytes = vec![0x5a; size].into();
-    let (_, warm_elapsed) = write_phase(&db, writers, 0, 512, &value);
+    let (_, _warm_elapsed) = write_phase(&db, writers, 0, 512, &value);
     let before = fixture.live.snapshot().counts;
     let owner = fixture.owner_stats();
     let syncer_before = fixture.owner_syncer_calls();
     let full_count = if size == 1024 { 4096 } else { 1024 };
-    let reduce = tier == DurabilityTier::Synchronous
-        && warm_elapsed.as_secs_f64() * full_count as f64 / 512.0 > 60.0;
-    let count = if reduce { full_count / 4 } else { full_count };
+    let count = full_count;
     let (samples, elapsed) = write_phase(&db, writers, 512, count, &value);
     let counters = write_counters(&fixture, before, owner, syncer_before);
     let mut result = row(
         case,
         arm,
-        tier,
         (size, writers, rep),
         &samples,
         elapsed,
         counters,
     );
-    result.reduced_sync_counts = reduce;
+    result.reduced_sync_counts = false;
     result.interference = before_case["interference"] == true;
     result.before_case = before_case;
     // Capture before teardown, which closes the extent and may write a skip marker.
@@ -575,14 +566,7 @@ fn run_write(
         let c = &result.lifetime_counters;
         assert_eq!(c["lease_exchanges"], c["extents_leased"]);
         assert_eq!(c["leased_skip_markers"], 0);
-        assert_eq!(
-            c["fua_writes"],
-            if tier == DurabilityTier::Synchronous {
-                c["leased_frames"].clone()
-            } else {
-                json!(0)
-            }
-        );
+        assert_eq!(c["fua_writes"], json!(0));
     }
     save_raw(output, &result.case, &samples);
     println!("live_bench pipeline={:?}", db.pipeline_stats());
@@ -658,10 +642,9 @@ fn configure_reads(
         .bench_install_owner_local(fixture.node(), reference);
 }
 #[test]
-fn leased_settled_dataset_matches_inline_and_worker_lanes_in_both_tiers() {
+fn leased_settled_dataset_matches_inline_and_worker_lanes() {
     let root = tempdir::TempDir::new("leased-read-routes").unwrap();
-    for tier in [DurabilityTier::Native, DurabilityTier::Synchronous] {
-        let fixture = Fixture::new(root.path(), tier.as_str(), tier);
+    let fixture = Fixture::new(root.path(), "leased-read-routes");
         let db = ConcurrentRemoteDatabase::new(fixture.open("C")).unwrap();
         let value: Bytes = vec![0x5a; 1024].into();
         for sequence in 0..8 {
@@ -725,11 +708,11 @@ fn leased_settled_dataset_matches_inline_and_worker_lanes_in_both_tiers() {
             drop(parked);
         }
         db.shutdown().unwrap();
-    }
+    
 }
 
 fn run_reads(base: &Path, output: &Path, arms: &[String], repetitions: &[usize]) -> Vec<Row> {
-    let fixture = Fixture::new(base, "reads", DurabilityTier::Native);
+    let fixture = Fixture::new(base, "reads");
     let db = ConcurrentRemoteDatabase::new(fixture.open("C")).unwrap();
     let value: Bytes = vec![0x5a; 1024].into();
     for sequence in 0..4096 {
@@ -805,7 +788,6 @@ fn run_reads(base: &Path, output: &Path, arms: &[String], repetitions: &[usize])
             let mut result = row(
                 format!("{arm}-native-1024-r{rep}"),
                 arm,
-                DurabilityTier::Native,
                 (1024, 1, rep),
                 &samples,
                 elapsed,
@@ -846,7 +828,6 @@ fn run_reads(base: &Path, output: &Path, arms: &[String], repetitions: &[usize])
         let mut result = row(
             format!("R3-native-1024-b32-r{rep}"),
             "R3",
-            DurabilityTier::Native,
             (1024, 1, rep),
             &samples,
             elapsed,
@@ -1126,11 +1107,6 @@ fn live_bench_closed_loop() {
         "C,C-buf,R1,R2,R3",
         &["C", "C-buf", "R1", "R2", "R3"],
     );
-    let tiers = selection(
-        "P11_BENCH_TIERS",
-        "native,synchronous",
-        &["native", "synchronous"],
-    );
     let sizes = selection("P11_BENCH_VALUE_BYTES", "1024,65536", &["1024", "65536"]);
     let writers = selection("P11_BENCH_WRITERS", "1,16", &["1", "16"]);
     let repetitions: Vec<usize> = std::env::var("P11_BENCH_REPETITIONS")
@@ -1149,11 +1125,8 @@ fn live_bench_closed_loop() {
     fs::create_dir_all(output.join("raw")).unwrap();
     println!("live_bench output: {}", output.display());
     let mut env = environment(&base);
-    env["selection"] = json!({ "arms": arms, "tiers": tiers, "value_bytes": sizes, "writers": writers, "repetitions": repetitions });
+    env["selection"] = json!({ "arms": arms, "value_bytes": sizes, "writers": writers, "repetitions": repetitions });
     let mut rows = Vec::with_capacity(70);
-    for tier in [DurabilityTier::Native, DurabilityTier::Synchronous]
-        .into_iter()
-        .filter(|tier| tiers.contains(&tier.to_string()))
     {
         for size in [1024, 65536]
             .into_iter()
@@ -1172,7 +1145,7 @@ fn live_bench_closed_loop() {
                         if !arms.iter().any(|selected| selected == arm) {
                             continue;
                         }
-                        rows.push(run_write(&base, &output, arm, tier, size, writers, rep));
+                        rows.push(run_write(&base, &output, arm, size, writers, rep));
                         fs::write(
                             output.join("results.json"),
                             serde_json::to_vec_pretty(&json!({"environment": env, "rows": rows}))
@@ -1184,8 +1157,7 @@ fn live_bench_closed_loop() {
             }
         }
     }
-    if tiers.iter().any(|tier| tier == "native")
-        && sizes.iter().any(|size| size == "1024")
+    if sizes.iter().any(|size| size == "1024")
         && writers.iter().any(|writers| writers == "1")
         && arms.iter().any(|arm| arm.starts_with('R'))
     {
@@ -1233,15 +1205,12 @@ fn small_put_multiowner_workstation() {
                 config.storage.fragment_bytes = 128 * MIB as u64;
                 config.storage.wal_file_bytes = 256 * MIB as u64;
                 config.storage.max_reference_metadata_bytes = 64 * MIB;
-                let mut live = live_config(DurabilityTier::Synchronous);
+                let mut live = live_config();
                 live.leased_write_window = None;
-                live.leased_sync = LeasedSync::GroupFlush;
-                live.leased_flush_min_frame_bytes = 65536;
                 config.live_nvme = live;
             },
             |_| {},
-        )
-        .synchronous();
+        );
         let original = fixture.open();
         let live = LiveNvmeMetrics::new();
         for worker in &original.core.clients {
@@ -1554,7 +1523,6 @@ fn pipeline_delta(after: PipelineStats, before: PipelineStats) -> Value {
 fn overhead_case(
     probe: &DiskProbe,
     arm: &str,
-    tier: DurabilityTier,
     writers: usize,
     calls: usize,
     repetition: usize,
@@ -1567,7 +1535,7 @@ fn overhead_case(
     let arm_kind = arm.trim_end_matches("-base");
     crate::distributed::storage::BASELINE_WRITE_PATH.store(base, Ordering::Relaxed);
     let prewrite = arm_kind == "C-buf-pre";
-    let mut fixture = super::pipeline_tests::Fixture::new_with_root(
+    let fixture = super::pipeline_tests::Fixture::new_with_root(
         tempdir::TempDir::new_in(CACHE, "write-overhead").unwrap(),
         2,
         calls + 8192,
@@ -1585,18 +1553,13 @@ fn overhead_case(
             config.storage.fragment_bytes = 128 * MIB as u64;
             config.storage.wal_file_bytes = 256 * MIB as u64;
             config.storage.max_reference_metadata_bytes = 64 * MIB;
-            let mut live = live_config(tier);
+            let mut live = live_config();
             live.leased_write_window = None;
-            live.leased_sync = LeasedSync::GroupFlush;
-            live.leased_flush_min_frame_bytes = 65536;
             live.max_inflight_bytes = 16 * MIB;
             config.live_nvme = live;
         },
         |config| config.wal_prewrite = prewrite,
     );
-    if tier == DurabilityTier::Synchronous {
-        fixture = fixture.synchronous();
-    }
     let original = fixture.open();
     let live = LiveNvmeMetrics::new();
     for worker in &original.core.clients {
@@ -1675,7 +1638,7 @@ fn overhead_case(
         }
     };
     let row = json!({
-        "arm": arm, "tier": tier.to_string(), "writers": writers, "repetition": repetition,
+        "arm": arm, "tier": "native", "writers": writers, "repetition": repetition,
         "loadavg": fs::read_to_string("/proc/loadavg").unwrap().trim(),
         "scope": "loaded laptop: rates and latencies indicative only",
         "calls": calls, "value_bytes": 512, "owners": 2,
@@ -1723,11 +1686,6 @@ fn write_overhead_attribution() {
         !cfg!(debug_assertions),
         "run this ignored measurement with --release"
     );
-    let tiers = selection(
-        "TH_OVERHEAD_TIERS",
-        "synchronous,native",
-        &["native", "synchronous"],
-    );
     let writers = selection("TH_OVERHEAD_WRITERS", "16,64,256", &["16", "64", "256"]);
     let arms = selection(
         "TH_OVERHEAD_ARMS",
@@ -1739,15 +1697,11 @@ fn write_overhead_attribution() {
             .map(|value| value.parse::<usize>().unwrap())
             .unwrap_or(default)
     };
-    let sync_calls = setting("TH_OVERHEAD_SYNC_CALLS", 8192);
     let native_calls = setting("TH_OVERHEAD_NATIVE_CALLS", 65536);
     let repetitions = setting("TH_OVERHEAD_REPETITIONS", 3);
     let idle = Duration::from_millis(setting("TH_OVERHEAD_IDLE_MS", 2000) as u64);
     assert!(
-        [sync_calls, native_calls]
-            .iter()
-            .all(|calls| (1024..=1 << 20).contains(calls))
-            && (1..=20).contains(&repetitions)
+        (1024..=1 << 20).contains(&native_calls) && (1..=20).contains(&repetitions)
     );
     let label = std::env::var("TH_OVERHEAD_LABEL").unwrap_or_else(|_| "run".into());
     let output = PathBuf::from(OUTPUT).join(format!("overhead-{label}-{}", std::process::id()));
@@ -1757,10 +1711,7 @@ fn write_overhead_attribution() {
     let environment = environment(Path::new(CACHE));
     let mut rows = Vec::new();
     for repetition in 1..=repetitions {
-        for tier in [DurabilityTier::Synchronous, DurabilityTier::Native]
-            .into_iter()
-            .filter(|tier| tiers.contains(&tier.to_string()))
-        {
+        
             let mut order: Vec<_> = writers
                 .iter()
                 .map(|n| n.parse::<usize>().unwrap())
@@ -1773,13 +1724,10 @@ fn write_overhead_attribution() {
                     rows.push(overhead_case(
                         &probe,
                         arm,
-                        tier,
                         writer_count,
-                        if tier == DurabilityTier::Synchronous {
-                            sync_calls
-                        } else {
+                        
                             native_calls
-                        },
+                        ,
                         repetition,
                         idle,
                     ));
@@ -1793,7 +1741,7 @@ fn write_overhead_attribution() {
                     .unwrap();
                 }
             }
-        }
+        
     }
     println!("write_overhead output: {}", output.display());
 }
@@ -1803,8 +1751,8 @@ fn write_overhead_attribution() {
 /// other caller, and exactly one frame carrying one batch was released.
 #[test]
 fn lone_batch_with_empty_queue_is_submitted_without_waiting() {
-    for tier in [DurabilityTier::Native, DurabilityTier::Synchronous] {
-        let mut fixture = super::pipeline_tests::Fixture::new_with_root(
+    
+        let fixture = super::pipeline_tests::Fixture::new_with_root(
             tempdir::TempDir::new("lone-batch").unwrap(),
             1,
             64,
@@ -1815,10 +1763,8 @@ fn lone_batch_with_empty_queue_is_submitted_without_waiting() {
                 config.storage.group_limits.max_encoded_bytes = 2 * MIB;
                 config.storage.fragment_bytes = 8 * MIB as u64;
                 config.storage.wal_file_bytes = 16 * MIB as u64;
-                let mut live = live_config(tier);
+                let mut live = live_config();
                 live.leased_write_window = None;
-                live.leased_sync = LeasedSync::GroupFlush;
-                live.leased_flush_min_frame_bytes = 65536;
                 live.max_inflight_bytes = 16 * MIB;
                 config.live_nvme = live;
                 config.max_pending_bytes = 64 * MIB;
@@ -1827,9 +1773,7 @@ fn lone_batch_with_empty_queue_is_submitted_without_waiting() {
             },
             |_| {},
         );
-        if tier == DurabilityTier::Synchronous {
-            fixture = fixture.synchronous();
-        }
+        
         let original = fixture.open();
         let live = LiveNvmeMetrics::new();
         for worker in &original.core.clients {
@@ -1841,21 +1785,16 @@ fn lone_batch_with_empty_queue_is_submitted_without_waiting() {
         let value: Bytes = vec![0x5a; 512].into();
         db.write_batch(operation(0), vec![put(0, &value)]).unwrap();
         let counts = live.snapshot().counts;
-        assert_eq!(counts.leased_frames, 1, "{tier}");
-        assert_eq!(counts.leased_frame_batches, 1, "{tier}");
-        assert_eq!(counts.leased_deferred_submits, 0, "{tier}");
-        assert_eq!(
-            counts.fua_writes,
-            u64::from(tier == DurabilityTier::Synchronous),
-            "{tier}"
-        );
+        assert_eq!(counts.leased_frames, 1);
+        assert_eq!(counts.leased_frame_batches, 1);
+        assert_eq!(counts.leased_deferred_submits, 0);
+        assert_eq!(counts.fua_writes, 0);
         // Immediate read of the newest batch. With no per-adoption sync, a
         // synchronous owner read of it persists on demand before serving.
         assert_eq!(
             db.get(KeySpace(0), &key(0)).unwrap(),
-            Some(value.clone()),
-            "{tier}"
+            Some(value.clone())
         );
         db.shutdown().unwrap();
-    }
+    
 }

@@ -840,8 +840,6 @@ impl NodeInventory {
             recovery_page_batches: 1024,
             polling: PollingPolicy::Adaptive,
             live_nvmeof: self.live_target_configured && !self.live_shutdown,
-            // The control owner holds the tier; it sets this field in its replies.
-            durability_tier: super::super::durability::DurabilityTier::default(),
             incarnation: self.incarnation,
             // Every log this incarnation recovered stays in `logs` (a live fence
             // replaces the old handle with its recovery, and fails unless the old

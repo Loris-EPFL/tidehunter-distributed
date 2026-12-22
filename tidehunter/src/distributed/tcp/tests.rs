@@ -506,9 +506,7 @@ fn authenticated_roundtrip(transport: Transport) {
     tls.transport = transport.clone();
     let config = config(&temp.path().join("node"));
     let node = StorageNode::open(config.clone(), metrics()).unwrap();
-    node.set_durability(crate::distributed::durability::DurabilityConfig::with_tier(
-        crate::distributed::durability::DurabilityTier::Synchronous,
-    ))
+    node.set_durability(crate::distributed::durability::DurabilityConfig::default())
     .unwrap();
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let endpoint = listener.local_addr().unwrap().to_string();

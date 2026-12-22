@@ -11,7 +11,7 @@
 
 use super::*;
 use crate::distributed::codec::BatchLimits;
-use crate::distributed::durability::DurabilityTier;
+
 use crate::distributed::group::GroupLimits;
 use crate::distributed::nvmeof::NvmeofTransport;
 use crate::distributed::tcp::{
@@ -38,24 +38,21 @@ mod tls_material;
 /// admit that host instead.
 pub(super) const LIVE_HOST_NQN: &str = "nqn.2026-01.test:pipeline";
 
-/// Default live client of the fixture: the leased route at the fixture tier,
-/// with caller-inline reads on as in production. A test that needs reads
+/// Default live client of the fixture, with caller-inline reads on as in
+/// production. A test that needs reads
 /// only through the lane worker sets `inline_reads = false` with a reason.
 /// The queue byte bound admits the default write frame and the recovery
 /// buffers of the fixture's batch limits (validated at open).
-pub(super) fn live_config(tier: DurabilityTier) -> LiveClientConfig {
+pub(super) fn live_config() -> LiveClientConfig {
     LiveClientConfig {
         host_nqn: LIVE_HOST_NQN.into(),
         host_id: [1; 16],
         owner_identities: Default::default(),
         max_inflight_requests: 8,
         leased_write_window: None,
-        leased_sync: Default::default(),
-        leased_flush_min_frame_bytes: LiveClientConfig::default_leased_flush_min_frame_bytes(),
         max_inflight_bytes: 4 * 1024 * 1024,
         connect_timeout_ms: PROGRESS_CAP.as_millis() as u64,
         io_timeout_ms: PROGRESS_CAP.as_millis() as u64,
-        leased_durability: tier,
         lease_ahead: true,
         polled_writes: false,
         inline_reads: true,
@@ -127,7 +124,7 @@ pub(super) fn coordinator_config(
         // No scheduler-starvation lapses in fixtures; lapse tests set their own.
         coordinator_lease_ms: 30_000,
         resume_transient_writes: true,
-        live_nvme: live_config(DurabilityTier::Native),
+        live_nvme: live_config(),
         durable_cut: Default::default(),
         recovery: Default::default(),
         visibility: Default::default(),
@@ -257,18 +254,9 @@ impl Fixture {
         self
     }
 
-    /// Opt one test into the synchronous tier: for tests whose assertions need
-    /// persistence to stay pending (prior durability, paused syncs) or receipts
-    /// that are already durable. Call before the first write. The leased client
-    /// requests the same tier, as a grant of another tier is refused.
-    pub(super) fn synchronous(mut self) -> Self {
-        for node in &self.nodes {
-            node.set_durability(crate::distributed::durability::DurabilityConfig::with_tier(
-                DurabilityTier::Synchronous,
-            ))
-            .unwrap();
-        }
-        self.config.live_nvme.leased_durability = DurabilityTier::Synchronous;
+    /// Kept for tests that used to opt into synchronous persistence. All
+    /// owners use the native contract now; nothing changes.
+    pub(super) fn synchronous(self) -> Self {
         self
     }
 
@@ -345,7 +333,6 @@ impl Fixture {
         limits: TcpLimits,
     ) -> Self {
         assert!((1..=16).contains(&owner_count));
-        let tier = DurabilityTier::Native;
         let certs = shared_tls::certificates(&temp.path().join("tls"), owner_count).unwrap();
         let mut config = coordinator_config(
             owner_count,
@@ -415,10 +402,6 @@ impl Fixture {
         let mut startups = Vec::new();
         for (host, (tls, listener)) in hosts.iter().zip(listeners) {
             let node = host.database(&database).unwrap();
-            node.set_durability(crate::distributed::durability::DurabilityConfig::with_tier(
-                tier,
-            ))
-            .unwrap();
             startups.push((node.config_for_test(), tls, listener));
             nodes.push(node);
         }
@@ -493,9 +476,6 @@ impl Fixture {
                     "restarted owner host lost the database",
                 )
             })?;
-            node.set_durability(crate::distributed::durability::DurabilityConfig::with_tier(
-                self.config.live_nvme.leased_durability,
-            ))?;
             let serving = host.clone();
             let tls = tls.clone();
             let listener = listener.try_clone()?;

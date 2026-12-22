@@ -97,7 +97,7 @@ fn follows(event: &Value, previous: &Value, header: &Value) {
 
 #[test]
 fn r1_events_order_a_retirement_across_a_crash_before_unlink() {
-    let mut fixture = Fixture::new(DurabilityTier::Native);
+    let mut fixture = Fixture::new();
     // Outside the frozen crash state: a crash never rewrites evidence.
     let case = fixture.root.path().join("case");
     let config = events_config(&case);
@@ -279,7 +279,7 @@ fn r1_events_order_a_retirement_across_a_crash_before_unlink() {
 /// live file without a binding (the invariant `OpenLiveExports` relies on).
 #[test]
 fn r1_events_skip_target_steps_for_a_victim_without_a_binding() {
-    let fixture = Fixture::new(DurabilityTier::Native);
+    let fixture = Fixture::new();
     let case = fixture.root.path().join("case");
     let config = events_config(&case);
     let db = fixture.open();

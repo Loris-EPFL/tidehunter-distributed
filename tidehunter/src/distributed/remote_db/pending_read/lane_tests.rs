@@ -43,7 +43,7 @@
 
 use super::*;
 use crate::distributed::codec::{CompleteBatch, Mutation};
-use crate::distributed::durability::DurabilityTier;
+
 use crate::distributed::hybrid::location::{LocationTable, StreamLocation};
 use crate::distributed::hybrid::position::VersionPosition;
 use crate::distributed::hybrid::read::ValueReader;
@@ -135,7 +135,7 @@ impl Case {
         big_value: bool,
     ) -> Self {
         assert!(lanes >= 1, "an owner has at least one read lane");
-        let fixture = Fixture::single_partition(DurabilityTier::Native, 16384);
+        let fixture = Fixture::single_partition(16384);
         let mut client = fixture.writer();
         // The pool must exist before the first submission: the write route
         // registers each leased extent's ordinary-file namespace in it, and

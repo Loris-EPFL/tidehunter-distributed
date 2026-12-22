@@ -6,7 +6,6 @@
 //! fixture: this is not evidence of kernel namespace I/O drain.
 use super::tests::live_fencing::{extent_exchange, open_live, shutdown, wait_prepared};
 use super::*;
-use crate::distributed::durability::DurabilityTier;
 use crate::distributed::tcp::inventory::InlineExport;
 use std::os::unix::fs::FileExt;
 
@@ -41,9 +40,9 @@ fn close_empty(
 
 #[test]
 fn prepared_grants_and_rollover_complete_while_maintenance_holds_the_gate() {
-    for tier in [DurabilityTier::Native, DurabilityTier::Synchronous] {
+    {
         let temp = tempdir::TempDir::new("r1-forced-pause").unwrap();
-        let (_, node) = open_live(temp.path(), tier);
+        let (_, node) = open_live(temp.path());
         // File 0 is not prepared before the first grant: the unprepared
         // residual may take the gate, as native waits for map preparation.
         let Response::LiveLeased(first) =
@@ -62,14 +61,14 @@ fn prepared_grants_and_rollover_complete_while_maintenance_holds_the_gate() {
         let worker = thread::spawn(move || {
             let context = &worker_node.control_context;
             let second = context
-                .lease_live_published(1, tier, Some(first.extent.token), InlineExport::Prelease)
+                .lease_live_published(1, Some(first.extent.token), InlineExport::Prelease)
                 .unwrap();
             assert_eq!(second.extent.segment.file_index, 0);
             close_empty(&worker_node, &first.extent);
             close_empty(&worker_node, &second.extent);
             // Rollover: the allocator crossed into the prepared file 1.
             let third = context
-                .lease_live_published(1, tier, None, InlineExport::Lease)
+                .lease_live_published(1, None, InlineExport::Lease)
                 .unwrap();
             let _ = done.send(third.extent.segment.file_index);
         });
@@ -78,18 +77,18 @@ fn prepared_grants_and_rollover_complete_while_maintenance_holds_the_gate() {
             .expect("a prepared grant, close or rollover waited for the maintenance gate");
         drop(gate);
         worker.join().unwrap();
-        assert_eq!(rolled_into, 1, "{tier:?}");
+        assert_eq!(rolled_into, 1);
         let after = node.file_maintenance_stats();
-        assert_eq!(after.prepared_gate_waits, 0, "{tier:?}: {after:?}");
+        assert_eq!(after.prepared_gate_waits, 0, "{after:?}");
         // Neither paused grant took the gate at all.
         assert_eq!(
             after.unprepared_gate_waits, before.unprepared_gate_waits,
-            "{tier:?}: {after:?}"
+            "{after:?}"
         );
         assert_eq!(
             after.ready_binding_grants,
             before.ready_binding_grants + 2,
-            "{tier:?}: {after:?}"
+            "{after:?}"
         );
         drop(log);
         shutdown(&node, 1);

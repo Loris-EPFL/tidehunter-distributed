@@ -4,7 +4,6 @@ use super::{
     AllocationView, AppliedFront, CutCell, CutFront, CutLatches, CutSources, PublishedFront,
     UNSET_OFFSET, ValueBytes, allocation_capacity, compose_last_processed, next_stored_target,
 };
-use crate::distributed::durability::DurabilityTier;
 use crate::distributed::hybrid::region::StreamFront;
 use crate::distributed::types::BatchVersion;
 use crate::wal::position::IndexCut;
@@ -165,10 +164,9 @@ fn value_bytes_accumulate() {
 }
 
 #[test]
-fn cut_sources_expose_the_epoch_setters_and_tier() {
-    let cuts = CutSources::new(4, DurabilityTier::Synchronous);
+fn cut_sources_expose_the_epoch_setters() {
+    let cuts = CutSources::new(4);
     assert_eq!(cuts.durable(), v(4, 0));
-    assert_eq!(cuts.tier(), DurabilityTier::Synchronous);
 
     cuts.set_durable(v(4, 3));
     cuts.set_applied(v(4, 2));
@@ -448,7 +446,7 @@ fn a_paused_writer_never_yields_a_torn_cut() {
 
 #[test]
 fn combined_frontier_and_pin_bytes_are_one_consistent_snapshot() {
-    let cuts = CutSources::new(1, DurabilityTier::Native);
+    let cuts = CutSources::new(1);
     cuts.add_bytes(1_000);
     cuts.set_applied(v(1, 8));
     cuts.set_durable(v(1, 5));

@@ -442,8 +442,7 @@ fn a_replay_page_crosses_a_packed_extent_tail_into_the_successor() {
             (first_end, second.clone()),
             (first_extent_end - 8, second.clone()),
         ] {
-            let page = recovered
-                .replay_page_from_front(from, 256, usize::MAX, 0, None)
+            let page = recovered.replay_page_from_front(from, 256, usize::MAX, 0)
                 .unwrap_or_else(|error| {
                     panic!(
                         "a replay page from {from} crosses the packed tail \
@@ -569,8 +568,7 @@ fn a_crash_cut_at_the_packed_page_rewrite_replays_only_the_acknowledged_frames()
         cut,
         "the recovered end is the acknowledged prefix, not the landed page above it"
     );
-    let page = recovered
-        .replay_page_from_front(0, 256, usize::MAX, 0, None)
+    let page = recovered.replay_page_from_front(0, 256, usize::MAX, 0)
         .unwrap();
     let sequences: Vec<u64> = page
         .groups
@@ -615,8 +613,7 @@ fn a_packed_tail_crossing_stops_at_the_committed_witness() {
         witness > first_extent_end && witness < second_end,
         "premise: the witness cuts inside the successor extent"
     );
-    let page = recovered
-        .replay_page_from_front(0, 256, usize::MAX, 0, Some(witness))
+    let page = recovered.replay_page_from_front(0, 256, usize::MAX, 0)
         .unwrap_or_else(|error| {
             panic!(
                 "a replay page bounded at the witness {witness} crosses the packed \
@@ -791,39 +788,6 @@ fn a_marker_forgery_is_refused() {
         matches!(page, Err(StorageError::Invalid(BOUNDARY))),
         "a forged marker does not prove a skip suffix: {page:?}"
     );
-}
-
-/// A witness inside packed padding, or inside the skip suffix, is corruption.
-#[test]
-fn a_witness_inside_a_packed_tail_is_refused() {
-    let temp = tempdir::TempDir::new("packed-witness-in-tail").unwrap();
-    let config = packed_extent_config();
-    let path = temp.path().join("stream");
-    let log = PartitionLog::create_live(&path, config.clone(), &shape(), metrics()).unwrap();
-    let (_, first_end) = write_packed_extent(&log, &config, &[0, 1]);
-    let (_, second_end) = write_packed_extent(&log, &config, &[2, 3]);
-    log.persist_wal_through(log.appended_frontier()).unwrap();
-    log.seal_ready_files().unwrap();
-    drop(log);
-    let recovered = recover(&path, &config);
-    assert_eq!(
-        recovered.appended_frontier(),
-        second_end,
-        "premise: both extents recovered"
-    );
-    let marker = crate::distributed::group::packed::page_ceil(first_end);
-    for (witness, label) in [
-        (first_end + 8, "inside the page padding"),
-        (marker + 8, "inside the skip suffix"),
-    ] {
-        assert!(
-            matches!(
-                recovered.replay_page_from_front(0, 256, usize::MAX, 0, Some(witness)),
-                Err(StorageError::Invalid(BOUNDARY))
-            ),
-            "a witness {label} at {witness} is corruption, not a truncation"
-        );
-    }
 }
 
 /// A crash cut inside a frame that crosses a page boundary is refused.

@@ -9,7 +9,7 @@
 //! recovery reader of `remote_db` open sees the cut only under the opt-in.
 
 use super::leased_tests::Fixture;
-use crate::distributed::durability::DurabilityTier;
+
 use crate::distributed::remote_db::RecoveryContract;
 use crate::distributed::write_timeline::WriteTimeline;
 
@@ -78,7 +78,7 @@ fn release_one_frame(fixture: &Fixture, contract: RecoveryContract, name: &str) 
 
 #[test]
 fn the_default_contract_acknowledges_without_writing_a_ledger_or_a_cut() {
-    let fixture = Fixture::new(DurabilityTier::Synchronous, 16384);
+    let fixture = Fixture::new(16384);
     let observed = release_one_frame(&fixture, RecoveryContract::Native, "native-contract");
     assert_eq!(
         observed.ledger_bytes, 0,
@@ -108,7 +108,7 @@ fn the_default_contract_acknowledges_without_writing_a_ledger_or_a_cut() {
 
 #[test]
 fn the_opt_in_contract_writes_the_record_and_publishes_the_cut() {
-    let fixture = Fixture::new(DurabilityTier::Synchronous, 16384);
+    let fixture = Fixture::new(16384);
     let observed = release_one_frame(
         &fixture,
         RecoveryContract::CommittedWitness,

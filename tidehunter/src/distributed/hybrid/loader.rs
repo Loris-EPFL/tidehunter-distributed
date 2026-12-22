@@ -33,7 +33,6 @@ use super::position::VersionPosition;
 use super::region::StreamFront;
 use crate::context::{KsContext, ReadType, WalEntryKind};
 use crate::db::WalEntry;
-use crate::distributed::durability::DurabilityTier;
 use crate::distributed::storage::LocalDbError;
 use crate::distributed::types::BatchVersion;
 use crate::index::index_format::IndexFormat;
@@ -440,14 +439,13 @@ pub(crate) struct CutSources {
     published: Arc<PublishedFront>,
     latches: Arc<CutLatches>,
     bytes: Arc<ValueBytes>,
-    tier: DurabilityTier,
     epoch: u64,
 }
 
 impl CutSources {
     /// A fresh serving epoch. All cuts start at `(epoch, 0)`, below every real
     /// batch of the epoch.
-    pub(crate) fn new(epoch: u64, tier: DurabilityTier) -> Self {
+    pub(crate) fn new(epoch: u64) -> Self {
         debug_assert!(epoch != 0, "epoch 0 is the reserved NONE cut");
         let start = BatchVersion { epoch, sequence: 0 };
         Self {
@@ -456,7 +454,6 @@ impl CutSources {
             published: Arc::new(PublishedFront::new(start)),
             latches: CutLatches::new(),
             bytes: Arc::new(ValueBytes::new(0)),
-            tier,
             epoch,
         }
     }
@@ -551,9 +548,6 @@ impl CutSources {
         self.bytes.get()
     }
 
-    pub(crate) fn tier(&self) -> DurabilityTier {
-        self.tier
-    }
 }
 
 /// `min(durable, applied, lowest held latch)` (plan invariant I2/I6).

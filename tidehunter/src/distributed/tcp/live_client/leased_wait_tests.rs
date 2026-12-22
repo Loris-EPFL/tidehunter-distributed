@@ -4,7 +4,7 @@
 
 use super::leased_tests::Fixture;
 use super::{LEASED_WAIT_CLAMP, LEASED_WAIT_SPIN_BUDGET, leased_write_span_ewma};
-use crate::distributed::durability::DurabilityTier;
+
 use crate::distributed::sys::poll_reported_readable;
 use crate::distributed::tcp::{Client, LeasedSubmit};
 use crate::distributed::write_timeline::WriteTimeline;
@@ -110,7 +110,7 @@ fn leased_wake_read_requires_poll_to_report_readable() {
 /// before it checks the spin on the next.
 #[test]
 fn leased_wait_spin_harvests_a_posted_completion_without_park_or_drain() {
-    let fixture = Fixture::new(DurabilityTier::Native, 32768);
+    let fixture = Fixture::new(32768);
     let wake = WakeFd::new();
     let mut client = fixture.writer();
     client.leased_test_hold_completions(&[]);
@@ -172,7 +172,7 @@ fn leased_wait_spin_harvests_a_posted_completion_without_park_or_drain() {
 /// and the frame submitted next is entered before frame 1's CQE is released.
 #[test]
 fn leased_wait_wake_poll_wakes_a_held_flight() {
-    let fixture = Fixture::new(DurabilityTier::Native, 32768);
+    let fixture = Fixture::new(32768);
     let wake = WakeFd::new();
     let mut client = fixture.writer();
     client.leased_test_hold_completions(&[1]);
@@ -302,7 +302,7 @@ fn leased_wait_wake_poll_wakes_a_held_flight() {
 /// enter, so no frame can wait for a submission that never started.
 #[test]
 fn leased_wait_kernel_completion_ends_the_authoritative_wait() {
-    let fixture = Fixture::new(DurabilityTier::Native, 32768);
+    let fixture = Fixture::new(32768);
     let wake = WakeFd::new();
     let mut client = fixture.writer();
     client.leased_test_hold_completions(&[]);
@@ -425,7 +425,7 @@ fn submit_until_ring_ready(client: &mut Client, from: &Fixture, sequence: u64) {
 /// single poll paid the whole 1 ms clamp for.
 #[test]
 fn leased_wait_ring_check_ends_the_wait_before_any_poll() {
-    let fixture = Fixture::new(DurabilityTier::Native, 32768);
+    let fixture = Fixture::new(32768);
     let wake = WakeFd::new();
     let mut client = fixture.writer();
     client.leased_test_hold_completions(&[]);
@@ -471,7 +471,7 @@ fn leased_wait_ring_check_ends_the_wait_before_any_poll() {
 /// committer's write ends it. The ring stays empty, so only the poll can.
 #[test]
 fn leased_wait_work_wait_falls_back_to_the_wake_poll() {
-    let fixture = Fixture::new(DurabilityTier::Native, 32768);
+    let fixture = Fixture::new(32768);
     let wake = WakeFd::new();
     let mut client = fixture.writer();
     // Bind the leased queue first: the wake registration and the fallback
@@ -542,7 +542,7 @@ fn leased_wait_work_wait_falls_back_to_the_wake_poll() {
 /// deadline that the caller repeats against stays in place.
 #[test]
 fn leased_wait_clamp_bounds_one_flight_call() {
-    let fixture = Fixture::new(DurabilityTier::Native, 32768);
+    let fixture = Fixture::new(32768);
     let wake = WakeFd::new();
     let mut client = fixture.writer();
     client.leased_test_hold_completions(&[1]);
@@ -613,7 +613,7 @@ fn leased_wait_clamp_bounds_one_flight_call() {
 /// and asserts that no wait in the loop polled.
 #[test]
 fn leased_wait_ring_harvests_a_synced_completion_without_polls() {
-    let fixture = Fixture::new(DurabilityTier::Synchronous, 32768);
+    let fixture = Fixture::new(32768);
     let registered = WakeFd::new();
     let inert = WakeFd::new();
     let mut client = fixture.writer();
@@ -667,7 +667,7 @@ fn leased_wait_ring_harvests_a_synced_completion_without_polls() {
 /// the deadline instead of a fresh clamp window.
 #[test]
 fn leased_wait_deadline_expiry_returns_without_a_poll() {
-    let fixture = Fixture::new(DurabilityTier::Native, 32768);
+    let fixture = Fixture::new(32768);
     let wake = WakeFd::new();
     let mut client = fixture.writer();
     client.leased_test_hold_completions(&[1]);
@@ -775,7 +775,7 @@ fn leased_write_span_ewma_moves_an_eighth_toward_the_sample() {
 /// the skip and stays off for every repeat of the wait.
 #[test]
 fn leased_wait_skips_the_spin_when_the_completion_is_outside_the_budget() {
-    let fixture = Fixture::new(DurabilityTier::Native, 32768);
+    let fixture = Fixture::new(32768);
     let wake = WakeFd::new();
     let mut client = fixture.writer();
     client.leased_test_hold_completions(&[]);
@@ -824,7 +824,7 @@ fn leased_wait_skips_the_spin_when_the_completion_is_outside_the_budget() {
 /// wait in the spin: the gate keeps the cheap win.
 #[test]
 fn leased_wait_spins_when_the_oldest_flight_is_near_its_completion() {
-    let fixture = Fixture::new(DurabilityTier::Native, 32768);
+    let fixture = Fixture::new(32768);
     let wake = WakeFd::new();
     let mut client = fixture.writer();
     client.leased_test_hold_completions(&[]);
@@ -877,7 +877,7 @@ fn leased_wait_spins_when_the_oldest_flight_is_near_its_completion() {
 /// the new frame would stay unsubmitted until the next progress pass.
 #[test]
 fn leased_wait_submits_a_pending_sqe_before_the_spin() {
-    let fixture = Fixture::new(DurabilityTier::Native, 32768);
+    let fixture = Fixture::new(32768);
     let wake = WakeFd::new();
     let mut client = fixture.writer();
     client.leased_test_hold_completions(&[]);
@@ -921,7 +921,7 @@ fn leased_wait_submits_a_pending_sqe_before_the_spin() {
 /// enters the ring instead of spinning.
 #[test]
 fn leased_wait_first_wait_without_history_does_not_spin() {
-    let fixture = Fixture::new(DurabilityTier::Native, 32768);
+    let fixture = Fixture::new(32768);
     let wake = WakeFd::new();
     let mut client = fixture.writer();
     client.leased_test_hold_completions(&[]);

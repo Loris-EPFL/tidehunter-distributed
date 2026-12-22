@@ -109,10 +109,6 @@ impl LiveIo {
         &self.submitted_writes
     }
 
-    /// Whether each submitted write carried FUA, in submission order.
-    pub(crate) fn submitted_data_sync(&self) -> &[bool] {
-        &self.submitted_data_sync
-    }
 
     /// `(offset, bytes)` of every page command a write retry submitted, in
     /// order.

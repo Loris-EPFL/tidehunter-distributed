@@ -160,7 +160,6 @@ fn unbound_routing_rejects_count_order_and_value_mismatches() {
 
 #[test]
 fn preflight_routing_binds_exact_receipt_and_refuses_a_substitute_before_touching_the_index() {
-    use crate::distributed::durability::DurabilityTier;
     use crate::distributed::hybrid::config::HybridIndexConfig;
     use crate::distributed::hybrid::loader::CutSources;
     use crate::distributed::hybrid::table::HybridTable;
@@ -181,7 +180,7 @@ fn preflight_routing_binds_exact_receipt_and_refuses_a_substitute_before_touchin
         index.path(),
         std::sync::Arc::new(KeyShape::new_single(4, 1, KeyType::uniform(1))),
         &HybridIndexConfig::default(),
-        CutSources::new(EPOCH, DurabilityTier::Native),
+        CutSources::new(EPOCH),
         Metrics::new(),
         &[0],
     )
@@ -207,7 +206,6 @@ fn preflight_routing_binds_exact_receipt_and_refuses_a_substitute_before_touchin
 #[test]
 fn publish_installs_every_member_and_no_cut_sees_half_of_the_batch() {
     use crate::crc::CrcFrame;
-    use crate::distributed::durability::DurabilityTier;
     use crate::distributed::hybrid::config::HybridIndexConfig;
     use crate::distributed::hybrid::loader::CutSources;
     use crate::distributed::hybrid::table::HybridTable;
@@ -279,7 +277,7 @@ fn publish_installs_every_member_and_no_cut_sees_half_of_the_batch() {
         index.path(),
         std::sync::Arc::new(plain.clone()),
         &HybridIndexConfig::default(),
-        CutSources::new(EPOCH, DurabilityTier::Native),
+        CutSources::new(EPOCH),
         Metrics::new(),
         &[0],
         &retained,

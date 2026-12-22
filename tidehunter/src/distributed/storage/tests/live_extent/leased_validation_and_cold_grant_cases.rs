@@ -68,7 +68,7 @@ fn leased_validation_keeps_abandoned_reservation_recovery_exclusive() {
 #[test]
 fn leased_read_waits_for_validated_prefix_publication() {
     let (_temp, config, log) = parallel_adoption_fixture();
-    log.attach_frontier(&DurabilityConfig::with_tier(DurabilityTier::Native))
+    log.attach_frontier(&DurabilityConfig::default())
         .unwrap();
     let extent = log.lease_live_extent(authority(&config)).unwrap().0;
     let mut end = 0;
@@ -271,7 +271,7 @@ fn fresh_live_files_are_ready_before_inline_and_background_grants() {
 #[test]
 fn default_live_preparation_materializes_the_granted_fragment() {
     let (_temp, config, log) = fixture();
-    log.attach_frontier(&DurabilityConfig::with_tier(DurabilityTier::Synchronous))
+    log.attach_frontier(&DurabilityConfig::default())
         .unwrap();
     assert_eq!(
         log.live_file_preparation_stats().live_file_prewrite_bytes,
@@ -293,9 +293,9 @@ fn default_live_preparation_materializes_the_granted_fragment() {
 #[test]
 fn cold_grant_bypasses_close_and_metadata_gate_without_promoting_a_prefix() {
     for next_file in [false, true] {
-        for tier in [DurabilityTier::Native, DurabilityTier::Synchronous] {
+        
             let (temp, config, log) = fixture();
-            log.attach_frontier(&DurabilityConfig::with_tier(tier))
+            log.attach_frontier(&DurabilityConfig::default())
                 .unwrap();
             let log = Arc::new(log);
             if next_file {
@@ -404,7 +404,7 @@ fn cold_grant_bypasses_close_and_metadata_gate_without_promoting_a_prefix() {
                 recovered.read_record(&reference).unwrap(),
                 batch(&config, 2).mutations()[0]
             );
-        }
+        
     }
 }
 
@@ -556,10 +556,10 @@ fn cold_grant_rechecks_promotion_and_retains_pin_through_retirement() {
 
 #[test]
 fn cold_grant_uses_existing_owner_coverage_and_native_never_syncs() {
-    for tier in [DurabilityTier::Native, DurabilityTier::Synchronous] {
+    
         for covered in [false, true] {
             let (_temp, config, log) = fixture();
-            log.attach_frontier(&DurabilityConfig::with_tier(tier))
+            log.attach_frontier(&DurabilityConfig::default())
                 .unwrap();
             let log = Arc::new(log);
             let extent = log.lease_live_extent(authority(&config)).unwrap().0;
@@ -572,19 +572,19 @@ fn cold_grant_uses_existing_owner_coverage_and_native_never_syncs() {
             assert_eq!(cold_frontiers(&log), before);
             assert_eq!(
                 log.state.lock().live_test_diagnostics.cold_read_syncs,
-                u64::from(tier == DurabilityTier::Synchronous && !covered),
+                0,
             );
             assert_eq!(log.receipt_count(), 0);
             drop(lease);
         }
-    }
+    
 }
 
 #[test]
 fn cold_grant_sync_failure_is_fail_stop_without_frontier_or_pin_publication() {
     let (_temp, config, log) = fixture();
     let log = Arc::new(log);
-    log.attach_frontier(&DurabilityConfig::with_tier(DurabilityTier::Synchronous))
+    log.attach_frontier(&DurabilityConfig::default())
         .unwrap();
     let extent = log.lease_live_extent(authority(&config)).unwrap().0;
     let (reference, _) = cold_record(&config, &extent, 0);

@@ -272,7 +272,6 @@ pub(in super::super) fn serve_host_session(
                 wait_reply(&reply, deadline, shutdown).map(|ack| Response::ProvisionDatabase {
                     database: ack.database,
                     partition: ack.partition,
-                    durability_tier: ack.durability_tier,
                 })
             }),
             Request::DropDatabase {
@@ -423,13 +422,13 @@ impl HostClient {
         self.status.as_ref()
     }
 
-    /// Provision (or confirm) one database. The echoed identity, partition
-    /// and tier are checked before the success is used.
+    /// Provision (or confirm) one database. The echoed identity and partition
+    /// are checked before the success is used.
     pub(crate) fn provision(
         &mut self,
         database: [u8; 16],
         spec: &DatabaseProvisionSpec,
-    ) -> Result<crate::distributed::durability::DurabilityTier, TcpError> {
+    ) -> Result<(), TcpError> {
         let response = self.exchange(&Request::ProvisionDatabase {
             database,
             partition: spec.partition.clone(),
@@ -440,17 +439,11 @@ impl HostClient {
             Response::ProvisionDatabase {
                 database: echoed,
                 partition,
-                durability_tier,
-            } if echoed == database
-                && partition == spec.partition.partition
-                && durability_tier == spec.live_target.durability_tier =>
-            {
-                Ok(durability_tier)
-            }
+            } if echoed == database && partition == spec.partition.partition => Ok(()),
             Response::ProvisionDatabase { .. } => Err(kind_error(
                 io::ErrorKind::InvalidData,
                 format!(
-                    "owner {} echoed a different provision identity or tier",
+                    "owner {} echoed a different provision identity",
                     self.endpoint
                 ),
             )),

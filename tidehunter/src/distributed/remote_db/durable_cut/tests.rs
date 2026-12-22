@@ -606,7 +606,7 @@ fn saturated_inbox_handles_every_report() {
         stored,
         directory.path(),
         Duration::from_millis(1),
-        &CutSources::new(1, crate::distributed::durability::DurabilityTier::Native),
+        &CutSources::new(1),
     );
     assert_eq!(
         shared.counters.persisted_next.load(Ordering::Relaxed),
@@ -696,7 +696,7 @@ fn poller_stops_instead_of_reconnecting_to_a_route_that_cannot_wait() {
         FRAGMENT,
         record(Some(EpochCut { epoch: 1, next: 0 }), Vec::new()),
         vec![target],
-        CutSources::new(1, crate::distributed::durability::DurabilityTier::Native),
+        CutSources::new(1),
         None,
     )
     .unwrap();

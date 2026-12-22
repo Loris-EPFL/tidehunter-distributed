@@ -14,7 +14,6 @@
 
 use super::{position, version};
 use crate::distributed::codec::RecordKind;
-use crate::distributed::durability::DurabilityTier;
 use crate::distributed::hybrid::config::HybridIndexConfig;
 use crate::distributed::hybrid::loader::CutSources;
 use crate::distributed::hybrid::snapshot::rebuild_control_region;
@@ -72,7 +71,7 @@ impl Cached {
     fn with_shape(name: &str, shape: Arc<KeyShape>) -> Self {
         let dir = tempdir::TempDir::new(name).expect("scratch directory");
         let metrics = Metrics::new();
-        let cuts = CutSources::new(1, DurabilityTier::Native);
+        let cuts = CutSources::new(1);
         let table = HybridTable::open(
             dir.path(),
             shape,

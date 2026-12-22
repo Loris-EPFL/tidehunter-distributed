@@ -12,7 +12,7 @@
 //! native-routed index references and bounded in-flight complete batches.
 
 use super::codec::{CompleteBatch, Mutation};
-use super::durability::{DurabilityTier, DurableCutConfig};
+use super::durability::DurableCutConfig;
 pub use super::hybrid::HybridIndexConfig;
 use super::hybrid::StoredSnapshot;
 use super::hybrid::loader::CutLatch;
@@ -237,14 +237,10 @@ pub(crate) const PACKED_PAGE_INFLIGHT_DEFAULT: usize = 2;
 /// before packed writes existed. `pack` lays frames out back to back with their
 /// exact 8-byte-aligned length and rewrites the open block page as frames
 /// arrive (design `local://ParLeased.md` §15-§17). Packing removes the 4 KiB
-/// per-frame padding at small values; the page rewrite relies on the native
-/// tier's page-cache acknowledgement rule, so `pack` is refused at the
-/// synchronous tier (§16.4 fallback (a)).
+/// per-frame padding at small values and matches single-host exact-length WAL
+/// appends.
 ///
-/// The config field is optional. An absent key resolves by tier through
-/// [`RemoteDatabaseConfig::effective_frame_packing`]: `pack` at the native
-/// tier, matching single-host exact-length WAL appends, and `off` at the
-/// synchronous tier, which cannot rewrite a page.
+/// The config field is optional; an absent key resolves to `pack`.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum FramePacking {
@@ -663,12 +659,8 @@ pub struct RemoteDatabaseConfig {
     #[serde(default, skip_serializing_if = "VisibilityMode::is_default")]
     pub visibility: VisibilityMode,
     /// Physical frame layout of the leased owner-WAL stream. An explicit value
-    /// wins. An absent key resolves by tier through
-    /// [`Self::effective_frame_packing`]: `pack` at the native tier, whose
-    /// exact-length frames match the single-host WAL append, and `off` at the
-    /// synchronous tier, whose rewrite unit is the device's 512-byte power-fail
-    /// unit rather than the exported 4 KiB block. An explicit `pack` is refused
-    /// at the synchronous tier.
+    /// wins. An absent key resolves to `pack`, whose exact-length frames match
+    /// the single-host WAL append.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub frame_packing: Option<FramePacking>,
     /// The native index configuration of the coordinator's `LargeTable`,
@@ -850,18 +842,10 @@ impl RemoteDatabaseConfig {
     }
 
     /// The leased owner-WAL frame layout this configuration opens with. An
-    /// explicit value wins. An absent key resolves to `pack` at the native
-    /// tier, whose exact-length frames match the single-host WAL append, and
-    /// to `off` at the synchronous tier, which cannot rewrite a page.
+    /// explicit value wins; an absent key resolves to `pack`.
     #[must_use]
     pub fn effective_frame_packing(&self) -> FramePacking {
-        self.frame_packing.unwrap_or_else(|| {
-            if self.live_nvme.leased_durability == DurabilityTier::Native {
-                FramePacking::Pack
-            } else {
-                FramePacking::Off
-            }
-        })
+        self.frame_packing.unwrap_or(FramePacking::Pack)
     }
 
     pub fn effective_read_lanes(&self) -> usize {
@@ -1056,13 +1040,6 @@ impl RemoteDatabaseConfig {
     pub fn validate(&self) -> Result<(), LocalDbError> {
         self.index.validate()?;
         self.durable_cut.validate().map_err(LocalDbError::new)?;
-        if self.effective_frame_packing().is_pack()
-            && self.live_nvme.leased_durability != DurabilityTier::Native
-        {
-            return Err(LocalDbError::new(
-                "frame_packing=pack requires the native durability tier: its page rewrite is safe under the native page-cache acknowledgement rule, while the synchronous tier's power-fail unit is 512 bytes and cannot rewrite an exported 4 KiB page (design §16.4 fallback (a))",
-            ));
-        }
         if !(1_000..=30_000).contains(&self.coordinator_lease_ms) {
             return Err(LocalDbError::new(format!(
                 "coordinator_lease_ms {} outside 1000..=30000",
@@ -2216,7 +2193,6 @@ impl RemoteDatabase {
                 history,
                 tails,
                 (
-                    status.durability_tier,
                     durable_cut::OwnerFence {
                         partition: config.endpoints[node].partition,
                         incarnation: status.incarnation,
@@ -2230,13 +2206,13 @@ impl RemoteDatabase {
         let mut owner_tails = Vec::new();
         let mut owners = Vec::with_capacity(fenced.len());
         let mut fence_reports = Vec::with_capacity(fenced.len());
-        for (history, tails, (tier, fence, report)) in fenced {
+        for (history, tails, (fence, report)) in fenced {
             histories.push(history);
             owner_tails.extend(tails);
-            owners.push((tier, fence));
+            owners.push(fence);
             fence_reports.push(report);
         }
-        let (tiers, owner_fences): (Vec<_>, Vec<_>) = owners.into_iter().unzip();
+        let owner_fences = owners;
         #[cfg(any(test, feature = "test-utils"))]
         if fail_after_fences.is_some() {
             return Err(LocalDbError::new(
@@ -2330,21 +2306,8 @@ impl RemoteDatabase {
         // Unavailable RF1 nodes stop recovery; max observed sequence is not a
         // substitute for complete inventory or evidence of absent records.
         recovery_stats.fencing_ns = elapsed(fencing_started);
-        // Version B tracks this epoch only when every owner acknowledges at the
-        // page cache (Native). Synchronous owners are per-batch durable and
-        // never truncated.
-        // The hybrid durable front is fed from the persisted durable-cut record
-        // (tracked, every owner Native) or from the published prefix (every owner
-        // Synchronous, where an acknowledgement implies the owner synced). A mixed
-        // set has neither a record that covers its Native owners nor an ack that
-        // proves them synced, so it is refused rather than silently weakened.
-        if tiers.windows(2).any(|pair| pair[0] != pair[1]) {
-            return Err(LocalDbError::new(
-                "owners acknowledge at different durability tiers; the hybrid index needs one \
-                 tier across owners to prove what its durable front covers",
-            ));
-        }
-        let tracked = tiers.iter().all(|tier| *tier == DurabilityTier::Native);
+        // The hybrid durable front is fed from the persisted durable-cut record.
+        let tracked = true;
         let partitions: Vec<u32> = config
             .endpoints
             .iter()
@@ -2353,14 +2316,7 @@ impl RemoteDatabase {
         // Every open is a new fencing generation whose owner streams start
         // empty, so the cut fronts start at `{epoch, 0}`: above every batch of an
         // earlier generation, below every batch of this one (A17).
-        let cuts = CutSources::new(
-            epoch,
-            if tracked {
-                DurabilityTier::Native
-            } else {
-                DurabilityTier::Synchronous
-            },
-        );
+        let cuts = CutSources::new(epoch);
         let mut retained_streams = Vec::new();
         for (node, partition) in partitions.iter().enumerate() {
             for &generation in &histories[node] {
