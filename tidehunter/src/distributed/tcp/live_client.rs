@@ -1218,6 +1218,43 @@ fn leased_write_span_ewma(previous: Option<u64>, sample: u64) -> u64 {
     }
 }
 
+/// Armed-only completion-to-front-pass bookkeeping for one owner client.
+/// Off is `None`; the completion map and histogram allocate only when armed.
+struct LeasedTailState {
+    armed_at: Instant,
+    completed: std::collections::HashMap<u64, Instant>,
+    histogram: crate::distributed::write_timeline::LeasedTailHistogram,
+}
+
+fn record_tail_completion(
+    tail: &mut Option<LeasedTailState>,
+    slots: &SlotRing,
+    slot_id: u64,
+    completed_at: Instant,
+    timeline_enabled: bool,
+) {
+    if !timeline_enabled {
+        return;
+    }
+    let Some(tail) = tail.as_mut() else {
+        return;
+    };
+    let Some(slot) = slots.iter().find(|slot| slot.id == slot_id) else {
+        return;
+    };
+    if slot.frame_len == 0 || slot.submitted_at < tail.armed_at {
+        return;
+    }
+    let overtaken = slots
+        .iter()
+        .take_while(|other| other.id != slot_id)
+        .any(|other| !other.completed);
+    if overtaken {
+        tail.histogram.overtaken = tail.histogram.overtaken.saturating_add(1);
+    }
+    tail.completed.insert(slot_id, completed_at);
+}
+
 /// The existing per-owner worker owns this state, with no additional lock.
 #[derive(Default)]
 pub(super) struct LeasedWriter {
@@ -1287,6 +1324,8 @@ pub(super) struct LeasedWriter {
     /// Packed frame assembly. Unused in the block layout, where `off` keeps the
     /// writer byte-identical to the earlier implementation.
     packed: PackedPages,
+    /// Armed-only tail diagnostic state; `None` whenever the timeline is off.
+    leased_tail: Option<LeasedTailState>,
     /// Packed frames whose covering page write has not been submitted yet,
     /// with the gate that deferred them (W2/W3 evidence). Bounded by the
     /// leased flight window; cleared when an extent is installed.
@@ -1982,6 +2021,53 @@ impl Extent {
 }
 
 impl super::Client {
+    /// Arm or disarm this client's tail diagnostic. Non-zero arms a fresh
+    /// per-client side table; zero drops it without reading a clock twice.
+    pub(crate) fn leased_tail_arm(&mut self, limit: usize) {
+        if limit == 0 {
+            self.live_leased.leased_tail = None;
+            return;
+        }
+        self.live_leased.leased_tail = Some(LeasedTailState {
+            armed_at: Instant::now(),
+            completed: std::collections::HashMap::new(),
+            histogram: crate::distributed::write_timeline::LeasedTailHistogram::default(),
+        });
+    }
+
+    /// Collect completed frames still in the ring at their age so far, then
+    /// disarm. Frames already popped contributed at their pop pass.
+    pub(crate) fn leased_tail_collect(
+        &mut self,
+    ) -> crate::distributed::write_timeline::LeasedTailHistogram {
+        let Some(mut tail) = self.live_leased.leased_tail.take() else {
+            return crate::distributed::write_timeline::LeasedTailHistogram::default();
+        };
+        let now = Instant::now();
+        for slot in self.live_leased.slots.iter() {
+            if slot.frame_len == 0 {
+                continue;
+            }
+            if let Some(completed_at) = tail.completed.remove(&slot.id) {
+                if slot.completed {
+                    let elapsed = now
+                        .saturating_duration_since(completed_at)
+                        .as_nanos()
+                        .min(u64::MAX as u128) as u64;
+                    tail.histogram.record(elapsed);
+                    tail.histogram.collected_before_front_pass =
+                        tail.histogram.collected_before_front_pass.saturating_add(1);
+                }
+            } else if slot.submitted_at < tail.armed_at {
+                tail.histogram.pre_arm_frames_skipped =
+                    tail.histogram.pre_arm_frames_skipped.saturating_add(1);
+            }
+        }
+        let mut histogram = tail.histogram;
+        histogram.finalize();
+        histogram
+    }
+
     /// Install the database's physical frame layout. The caller validates that
     /// `pack` is used only at the native tier; a client defaults to `off`.
     pub(crate) fn set_frame_packing(
@@ -3706,6 +3792,11 @@ impl super::Client {
         use crate::distributed::nvmeof::live_metrics::LiveWriteFailure;
         use crate::distributed::write_timeline::WriteTimelineStage as Stage;
         self.ensure_leased_healthy()?;
+        if self.live_leased.leased_tail.is_some()
+            && !timeline.is_some_and(|timeline| timeline.enabled())
+        {
+            self.live_leased.leased_tail = None;
+        }
         if self.live_leased.slots.is_empty() && self.live_leased.packed.inflight.is_empty() {
             // A wake CQE can remain here: the ring poll fires on producer and
             // writes even with no frame in flight. It can make one
@@ -3943,6 +4034,9 @@ impl super::Client {
                 // the ones below this write's fill point.
                 let frontier = self.live_leased.packed.written_end;
                 self.live_leased.packed.trim_to(frontier);
+                let tail_armed = self.live_leased.leased_tail.is_some();
+                let mut newly_completed = [0u64; LEASED_SLOT_COUNT];
+                let mut newly_completed_len = 0usize;
                 for slot in self.live_leased.slots.iter_mut() {
                     // A slot with no frame bytes is a skip marker: it owes its
                     // own CQE and no page write covers it.
@@ -3951,6 +4045,10 @@ impl super::Client {
                         && PackedPages::covers(&self.live_leased.packed, slot.start, slot.end)
                     {
                         slot.completed = true;
+                        if tail_armed && newly_completed_len < LEASED_SLOT_COUNT {
+                            newly_completed[newly_completed_len] = slot.id;
+                            newly_completed_len += 1;
+                        }
                         let elapsed = completion
                             .completed_at
                             .saturating_duration_since(slot.submitted_at)
@@ -3967,6 +4065,16 @@ impl super::Client {
                             timeline.live_group_event(slot.sample, Stage::LiveIoCompleted);
                         }
                     }
+                }
+                let timeline_enabled = timeline.is_some_and(|timeline| timeline.enabled());
+                for id in newly_completed.iter().take(newly_completed_len) {
+                    record_tail_completion(
+                        &mut self.live_leased.leased_tail,
+                        &self.live_leased.slots,
+                        *id,
+                        completion.completed_at,
+                        timeline_enabled,
+                    );
                 }
                 debug_assert!(
                     self.live_leased.packed.inflight.iter().all(|write| {
@@ -4036,9 +4144,17 @@ impl super::Client {
                     counters.record_timing(LiveTimingStage::LeasedPutCompletion, elapsed, 1);
                 }
             }
+            let completed_id = slot.id;
             slot.completed = true;
             #[cfg(test)]
             crate::failpoints::write_model::boundary("leased_frame_completed");
+            record_tail_completion(
+                &mut self.live_leased.leased_tail,
+                &self.live_leased.slots,
+                completed_id,
+                completion.completed_at,
+                timeline.is_some_and(|timeline| timeline.enabled()),
+            );
         }
         // One post-harvest sample serves the trailing flight and flush probes.
         // Holding a flush past its deadline never releases a frame, because
@@ -4196,6 +4312,11 @@ impl super::Client {
             #[cfg(test)]
             crate::failpoints::write_model::boundary("leased_receipt_released");
         }
+        let popped_at = self
+            .live_leased
+            .leased_tail
+            .as_ref()
+            .map(|_| Instant::now());
         let mut popped_skips = Vec::new();
         loop {
             let Some(front) = self.live_leased.slots.front() else {
@@ -4206,9 +4327,11 @@ impl super::Client {
             }
             let front_start = front.start;
             let token = front.token;
-            let Some(extent) =
-                extent_mut(&mut self.live_leased.current, &mut self.live_leased.closing, token)
-            else {
+            let Some(extent) = extent_mut(
+                &mut self.live_leased.current,
+                &mut self.live_leased.closing,
+                token,
+            ) else {
                 break;
             };
             if extent.written_end != front_start {
@@ -4229,6 +4352,19 @@ impl super::Client {
             extent.acknowledged = slot.prefix;
             if slot.frame_len == 0 {
                 popped_skips.push(slot.token);
+            } else if let Some(popped_at) = popped_at
+                && let Some(tail) = self.live_leased.leased_tail.as_mut()
+            {
+                if let Some(completed_at) = tail.completed.remove(&slot.id) {
+                    let elapsed = popped_at
+                        .saturating_duration_since(completed_at)
+                        .as_nanos()
+                        .min(u64::MAX as u128) as u64;
+                    tail.histogram.record(elapsed);
+                } else if slot.submitted_at < tail.armed_at {
+                    tail.histogram.pre_arm_frames_skipped =
+                        tail.histogram.pre_arm_frames_skipped.saturating_add(1);
+                }
             }
         }
         for token in popped_skips {
@@ -5414,6 +5550,8 @@ mod namespace_late_tests;
 mod resume_tests;
 #[cfg(test)]
 mod seal_policy_tests;
+#[cfg(test)]
+mod tail_tests;
 #[cfg(test)]
 mod write_marker_tests;
 
