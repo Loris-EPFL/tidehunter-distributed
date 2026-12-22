@@ -108,14 +108,16 @@ jobs:
           chmod +x sweep-bin/tidehunter-tests
           cd tidehunter
           bash ../.github/scripts/sweep.sh ../sweep-bin/tidehunter-tests ../logs/sweep.log "${{ matrix.test }}"
+      - name: Archive the failed case
+        if: failure() || cancelled()
+        # Upload rejects the colons in the case's NQN directory names.
+        run: tar -C /dev/shm -czf logs/case.tar.gz sweeps
       - name: Keep the seed, log and failed case of a failure
         if: failure() || cancelled()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: sweep-failure-${{ strategy.job-index }}
-          path: |
-            logs/
-            /dev/shm/sweeps/
+          path: logs/
           if-no-files-found: warn
           retention-days: 20
 
@@ -159,13 +161,15 @@ jobs:
           failed=0
           for pid in "${pids[@]}"; do wait "$pid" || failed=1; done
           exit "$failed"
+      - name: Archive the failed case
+        if: failure() || cancelled()
+        # Upload rejects the colons in the case's NQN directory names.
+        run: tar -C /dev/shm -czf logs/case.tar.gz sweeps
       - name: Keep the seed, log and failed case of a failure
         if: failure() || cancelled()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: sweep-failure-schedules-${{ matrix.start }}
-          path: |
-            logs/
-            /dev/shm/sweeps/
+          path: logs/
           if-no-files-found: warn
           retention-days: 20
