@@ -22,6 +22,8 @@ if str(HERE) in sys.path:
 sys.path.insert(0, str(HERE))
 
 import cloud_campaign
+import desktop_counter_ab
+import desktop_next_fleet_rehearsal
 import next_fleet_campaign
 import paper_campaign
 import put_profile_analyze
@@ -71,6 +73,19 @@ class RemovedModesAreAbsent(unittest.TestCase):
         assert_no_removed(self, paper_campaign.make_jobs(paper_campaign.REHEARSAL),
                           "rehearsal.jobs")
         assert_no_removed(self, paper_campaign._rehearsal_jobs(), "rehearsal-jobs")
+        jobs = desktop_next_fleet_rehearsal.rehearsal_jobs()
+        assert_no_removed(self, jobs, "desktop-rehearsal.jobs")
+        assert_no_removed(self, desktop_next_fleet_rehearsal.rehearsal_parameters(),
+                          "desktop-rehearsal.parameters")
+        for job in jobs:
+            if job["backend"] == "native":
+                continue
+            assert_no_removed(
+                self,
+                desktop_counter_ab.local_prepare_input(
+                    job, guest_root="/tmp/rehearsal-guest",
+                    address="127.0.0.1:41000", service=41000),
+                "desktop-rehearsal.prepare")
 
     def test_run_config_omits_removed_modes(self):
         spec = {
