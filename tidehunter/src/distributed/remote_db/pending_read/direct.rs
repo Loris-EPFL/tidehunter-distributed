@@ -1033,6 +1033,16 @@ impl DirectReads {
         LocalDbError::new(format!("live read ring failed: {error}"))
     }
 
+    /// The time `node` has to answer a read: its I/O timeout within the read
+    /// timeout.
+    fn owner_bound(&self, node: usize) -> Duration {
+        self.io_timeouts
+            .get(node)
+            .copied()
+            .flatten()
+            .map_or(self.timeout, |timeout| timeout.min(self.timeout))
+    }
+
     /// The owners of the reads still in flight on `ring`.
     fn late_owners(ring: &LiveIo, files: &[(Arc<FileSlot>, usize)]) -> SmallVec<[usize; 2]> {
         ring.pending_fds()
@@ -1157,12 +1167,16 @@ impl DirectReads {
             }
             let mut resolved: Vec<(Arc<FileSlot>, usize)> = Vec::with_capacity(unique.len());
             for (node, position) in &unique {
+                // Name the owner that missed the deadline, so that a multi-get
+                // does not wait for it again. An owner asked after others used
+                // most of the time is not blamed.
+                let asked = Instant::now();
                 let slot = self
                     .resolve_one(*node, *position, deadline)
                     .map_err(|error| {
-                        // Name the owner waited for, so that a multi-get does
-                        // not wait for it again.
-                        if error.kind() == io::ErrorKind::TimedOut {
+                        if error.kind() == io::ErrorKind::TimedOut
+                            && had_time(asked, deadline, self.timeout)
+                        {
                             error.with_late_owners([*node])
                         } else {
                             error
@@ -1357,6 +1371,7 @@ impl DirectReads {
             {
                 return Err(LocalDbError::new("read authority is poisoned or closed"));
             }
+            let submitted = Instant::now();
             match call
                 .ring_mut()
                 .submit_planned_direct(REQUEST_ID, plan, io_deadline, trace)
@@ -1412,7 +1427,8 @@ impl DirectReads {
                         }
                     }
                     self.state.note_read_timeout(node);
-                    let late = Self::late_owners(call.ring(), &distinct);
+                    let mut late = Self::late_owners(call.ring(), &distinct);
+                    late.retain(|node| had_time(submitted, io_deadline, self.owner_bound(*node)));
                     if call.ring().outstanding() > 0 {
                         call.quarantine();
                     } else {
@@ -1630,6 +1646,15 @@ impl DirectReads {
             )
             .expect("read control actor takes the test command");
         self.slab.next_resolve_cold.store(true, Ordering::SeqCst);
+    }
+
+    /// Stall `node`'s control actor while the guard lives.
+    #[cfg(test)]
+    pub(super) fn stall_control_for_test(
+        &self,
+        node: usize,
+    ) -> parking_lot::MutexGuard<'_, Client> {
+        self.clients[node].lock()
     }
 
     #[cfg(test)]
@@ -1873,6 +1898,12 @@ impl DirectReads {
         }
         Ok(())
     }
+}
+
+/// Whether an owner asked at `asked` with a deadline of `until` had at least
+/// half of `bound` to answer.
+fn had_time(asked: Instant, until: Instant, bound: Duration) -> bool {
+    until.saturating_duration_since(asked) >= bound / 2
 }
 
 /// Grant and retirement service of one owner control actor.

@@ -1257,7 +1257,12 @@ impl ConcurrentRemoteDatabase {
         reduced_key: &[u8],
         position: crate::distributed::types::OwnerPosition,
     ) -> Result<(Bytes, Bytes), LocalDbError> {
-        let position = VersionPosition::from_owner(position, self.write_core().table.locations())?;
+        // Our own scan and location table: a position they cannot express is
+        // a defect, never a deferral.
+        let position = VersionPosition::from_owner(position, self.write_core().table.locations())
+            .map_err(|error| {
+                LocalDbError::with_kind(io::ErrorKind::InvalidData, error.message())
+            })?;
         self.value_reader()
             .read_indexed(descriptor, reduced_key, position)?
             .ok_or_else(|| {

@@ -414,6 +414,10 @@ struct MultiOwnerCase {
 
 impl MultiOwnerCase {
     fn new(owners: usize, batches_per_owner: usize) -> Self {
+        Self::with_timeout(owners, batches_per_owner, WAIT)
+    }
+
+    fn with_timeout(owners: usize, batches_per_owner: usize, read_timeout: Duration) -> Self {
         assert!(owners >= 2, "multi-owner fixture needs at least two owners");
         let mut fixtures = Vec::with_capacity(owners);
         let mut registries = Vec::with_capacity(owners);
@@ -496,7 +500,7 @@ impl MultiOwnerCase {
                 coordinator.live_nvme = control.live_config_for_test().expect("live config");
                 coordinator.max_pending_reads = 64;
                 coordinator.max_pending_read_bytes = 32 * 1024 * 1024;
-                coordinator.timeout = WAIT;
+                coordinator.timeout = read_timeout;
                 coordinator.endpoints.clear();
                 config = Some(coordinator);
             }
@@ -533,6 +537,54 @@ impl MultiOwnerCase {
             frames,
         }
     }
+}
+
+/// The read timeout of the deadline blame tests: an owner is blamed when it
+/// had at least half of it to answer.
+const BLAME_TIMEOUT: Duration = Duration::from_secs(4);
+
+#[test]
+fn a_read_deadline_blames_only_the_owner_that_did_not_answer() {
+    let case = MultiOwnerCase::with_timeout(2, 1, BLAME_TIMEOUT);
+    let stalled = case.reads.direct.stall_control_for_test(0);
+    let error = case
+        .reads
+        .read_members_before(&case.positions, Instant::now() + BLAME_TIMEOUT, None)
+        .expect_err("the stalled owner misses the deadline");
+    assert_eq!(error.kind(), io::ErrorKind::TimedOut, "{error}");
+    assert_eq!(
+        error.late_owners(),
+        [0],
+        "the owner never asked is not blamed"
+    );
+    drop(stalled);
+}
+
+#[test]
+fn an_owner_asked_with_little_time_left_is_not_blamed() {
+    let case = MultiOwnerCase::with_timeout(2, 1, BLAME_TIMEOUT);
+    let slow = case.reads.direct.stall_control_for_test(0);
+    let stalled = case.reads.direct.stall_control_for_test(1);
+    let reads = Arc::clone(&case.reads);
+    let positions = case.positions.clone();
+    let reader = std::thread::spawn(move || {
+        reads.read_members_before(&positions, Instant::now() + BLAME_TIMEOUT, None)
+    });
+    // The first owner answers only after more than half of the deadline has
+    // passed: the passing time is the condition under test.
+    std::thread::sleep(BLAME_TIMEOUT * 5 / 8);
+    drop(slow);
+    let error = reader
+        .join()
+        .expect("reader thread completes")
+        .expect_err("the second owner gets too little time");
+    assert_eq!(error.kind(), io::ErrorKind::TimedOut, "{error}");
+    assert!(
+        error.late_owners().is_empty(),
+        "an owner without time is not blamed: {:?}",
+        error.late_owners()
+    );
+    drop(stalled);
 }
 
 #[test]
@@ -605,6 +657,29 @@ fn two_hundred_fifty_six_callers_complete_with_bounded_lazy_rings() {
     assert!(
         (1..=256).contains(&created),
         "ring creation stays bounded by max_pending_reads: {created}"
+    );
+}
+
+#[test]
+fn a_resolve_deadline_names_its_owner_only_while_time_was_left() {
+    let case = Case::new(2);
+    case.reads
+        .direct
+        .arm_resolve_error_for_test(0, io::ErrorKind::TimedOut);
+    let error = read_first(&case).expect_err("the owner does not answer");
+    assert_eq!(error.late_owners(), [0], "the owner waited for is named");
+
+    let address = case.positions[0]
+        .resolve_address(&case.locations)
+        .expect("position resolves");
+    let error = case
+        .reads
+        .read_member_before(0, &address, 0, Instant::now(), None)
+        .expect_err("the deadline is already spent");
+    assert_eq!(error.kind(), io::ErrorKind::TimedOut, "{error}");
+    assert!(
+        error.late_owners().is_empty(),
+        "a deadline spent before the resolve names no owner"
     );
 }
 
