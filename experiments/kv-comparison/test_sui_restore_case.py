@@ -191,8 +191,10 @@ class SuiRestoreSchemaAndInputTest(unittest.TestCase):
                 "sui_tool_sha256": digest, "metrics_port": 19189,
             }
             config = {"repository_root": str(source)}
-            tool, argv, env = sui._restore_command(
-                config, base_job, deploy_root, input_root, restore_root)
+            with mock.patch.dict(os.environ, {"TH_SYNC_WRITES": "true"}):
+                tool, argv, env = sui._restore_command(
+                    config, base_job, deploy_root, input_root, restore_root)
+            self.assertNotIn("TH_SYNC_WRITES", env)
             self.assertEqual(tool, binary)
             self.assertIn("--num-verify-threads", argv)
             self.assertEqual(argv[argv.index("--num-verify-threads") + 1], "16")

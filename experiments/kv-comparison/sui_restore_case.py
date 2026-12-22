@@ -1050,8 +1050,10 @@ def _restore_command(config, job, deploy_root, input_root, restore_root):
         if type(value) is not int or value <= 0:
             raise ValueError("num_parallel_ingest must be a positive integer")
         argv += ["--num-parallel-ingest", str(value)]
+    # A TH_* variable would override the pinned engine settings of an arm.
     env = {k: v for k, v in os.environ.items()
-           if not k.startswith(("SUI_SHARDED_WAL_", "SUI_FORMAL_SNAPSHOT_", "SUI_PROTOCOL_CONFIG"))}
+           if not k.startswith(("SUI_SHARDED_WAL_", "SUI_FORMAL_SNAPSHOT_", "SUI_PROTOCOL_CONFIG",
+                                "TH_"))}
     if native_restore:
         env["SUI_SHARDED_WAL_ROOT"] = str(restore_root)
     else:
