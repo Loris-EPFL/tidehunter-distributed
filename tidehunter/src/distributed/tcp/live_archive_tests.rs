@@ -467,7 +467,3 @@ fn w1a_budget_usage_is_5440_mr_and_80_qp() {
         "one MR below the total reduces four archive queues to three"
     );
 }
-
-
-
-

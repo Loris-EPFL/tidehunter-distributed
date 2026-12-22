@@ -872,8 +872,7 @@ impl RemoteDatabaseConfig {
         let rings = self.max_pending_reads;
         // Kernel ring state plus the idle block cache and return channel, both
         // bounded by READ_RING_RETAIN_BYTES per ring.
-        let ring_bytes = 32 * 1024
-            + 2 * super::nvmeof::live_io::READ_RING_RETAIN_BYTES;
+        let ring_bytes = 32 * 1024 + 2 * super::nvmeof::live_io::READ_RING_RETAIN_BYTES;
         let grant_bytes = self
             .read_grants_per_owner
             .saturating_mul(super::tcp::live_read::LIVE_READ_GRANT_METADATA_BYTES);
@@ -2202,9 +2201,7 @@ impl RemoteDatabase {
         if let Some(plan) = archive_plans.first() {
             eprintln!(
                 "live archive geometry: io_queues={} queue_size={} poll_queues={}",
-                plan.geometry.io_queues,
-                plan.geometry.queue_size,
-                plan.geometry.poll_queues,
+                plan.geometry.io_queues, plan.geometry.queue_size, plan.geometry.poll_queues,
             );
         }
         for (plan, report) in archive_plans.iter().zip(&reports) {

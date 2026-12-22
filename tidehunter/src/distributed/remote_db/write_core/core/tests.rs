@@ -77,7 +77,10 @@ fn begin_failure_fences_cached_and_completed_values_before_notifications() {
         .reads
         .read_member_before(node, &address, 0, std::time::Instant::now() + WAIT, None)
         .expect("the owner read before the failure completes");
-    assert!(!before.is_empty(), "the direct read returns the member frame");
+    assert!(
+        !before.is_empty(),
+        "the direct read returns the member frame"
+    );
     {
         // No index-writer lock exists in the hybrid: the coordinator's index
         // lives in `table`, whose flusher threads the read gates never touch.

@@ -9,7 +9,7 @@
 //! ring nor a file-slot reference.
 use super::*;
 use crate::distributed::nvmeof::live_pool::LiveControllerPool;
-use crate::distributed::tcp::live_read::{OwnerPins, OWNER_PIN_CAPACITY};
+use crate::distributed::tcp::live_read::{OWNER_PIN_CAPACITY, OwnerPins};
 use crate::distributed::types::PhysicalValueAddress;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use tidehunter_sync_core::read::RingPool;
@@ -21,14 +21,14 @@ struct PlannedMember {
 }
 
 mod admission;
-mod direct;
 mod diagnostics;
+mod direct;
 mod read_trace;
 use self::admission::Admission;
 use self::diagnostics::ReadDiagnostics;
-use read_trace::ReadTrace;
 pub(crate) use self::diagnostics::deadline_error;
 pub use diagnostics::ReadProfileMonitor;
+use read_trace::ReadTrace;
 pub use read_trace::ReadTraceSnapshot;
 pub(crate) use read_trace::{ReadTraceCallGuard, ReadTraceChild};
 
@@ -413,8 +413,7 @@ impl ReadService {
                 *state.live_pool.lock() = Some(pool);
             }
             let owner_pins = Arc::new(
-                OwnerPins::new(OWNER_PIN_CAPACITY, Some(pin_client))
-                    .map_err(transport_error)?,
+                OwnerPins::new(OWNER_PIN_CAPACITY, Some(pin_client)).map_err(transport_error)?,
             );
             let control_client = clients.next().expect("sized client list");
             recovery_stats.add_connection(control_client.connect_profile());
@@ -482,7 +481,6 @@ impl ReadService {
             self.max_bytes(),
         )
     }
-
 
     pub(super) fn ensure_idle(&self) -> Result<(), LocalDbError> {
         if self.state.retained_requests() != 0 {
@@ -627,8 +625,7 @@ impl ReadService {
         generation: u64,
         files: &super::super::tcp::live_read::WalFileOffsets,
     ) -> bool {
-        self.direct
-            .evict_retirement_grants(node, generation, files)
+        self.direct.evict_retirement_grants(node, generation, files)
     }
 
     #[cfg(test)]

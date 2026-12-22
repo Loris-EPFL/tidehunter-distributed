@@ -98,7 +98,6 @@ impl ClientLiveArchive {
     pub(crate) fn map_revision(&self) -> u64 {
         self.map_revision
     }
-
 }
 
 impl Client {

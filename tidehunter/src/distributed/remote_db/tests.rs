@@ -213,7 +213,10 @@ fn removed_read_lane_settings_fail_with_named_errors() {
         "max_inline_reads_per_lane",
         "pin_read_lanes",
     ] {
-        assert!(serialized.get(key).is_none(), "removed key {key} is written");
+        assert!(
+            serialized.get(key).is_none(),
+            "removed key {key} is written"
+        );
     }
     assert!(serialized["live_nvme"].get("inline_reads").is_none());
 }
@@ -331,8 +334,7 @@ fn read_ring_memory_charge_refuses_an_oversized_ring_pool() {
     config.read_cache_bytes = 0;
     config.max_pending_reads = 256;
     config.max_pending_read_bytes = 16 * 1024 * 1024;
-    config.read_grants_per_owner =
-        RemoteDatabaseConfig::DEFAULT_MAX_READ_GRANTS_PER_OWNER;
+    config.read_grants_per_owner = RemoteDatabaseConfig::DEFAULT_MAX_READ_GRANTS_PER_OWNER;
     let owners = config.endpoints.len();
     let ring_bytes = 32 * 1024 + 2 * crate::distributed::nvmeof::live_io::READ_RING_RETAIN_BYTES;
     let grants = config.read_grants_per_owner

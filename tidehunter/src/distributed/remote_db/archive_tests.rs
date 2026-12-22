@@ -873,5 +873,3 @@ fn archive_open_owners_overlap_at_the_first_configfs_step() {
     }
     db.shutdown().expect("shutdown");
 }
-
-

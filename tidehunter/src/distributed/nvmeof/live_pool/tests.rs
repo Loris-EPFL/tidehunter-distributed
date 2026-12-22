@@ -84,7 +84,6 @@ fn strict_and_shared_acquisitions_share_one_subsystem_controller() {
     pool.shutdown(deadline).unwrap();
 }
 
-
 /// A ready cached controller whose identity differs from the requested target
 /// is a configuration mismatch, not a transient loss: fail closed and leave the
 /// entry untouched.

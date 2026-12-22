@@ -45,7 +45,6 @@ impl LiveIo {
         }
     }
 
-
     /// Fail write request `id` with `EIO` on its first CQE and again on the
     /// first one-page command of its rewrite, so the operation fails.
     pub(crate) fn override_write_eio_exhausted(&mut self, id: u64) {
@@ -92,7 +91,6 @@ impl LiveIo {
     pub(crate) fn fail_write_completions_forever(&mut self, id: u64, result: i32) {
         self.failed_write_requests.push((id, result));
     }
-
 
     /// Safe upper bound for one member: its aligned block plus alignment slack.
     /// Summing member charges remains safe when a request merges reads. The

@@ -40,7 +40,6 @@ impl State {
     }
 }
 
-
 /// Reserve and release from many threads at once. The pair never shows more
 /// than the configured limit, every reservation is released, and an oversized
 /// single reservation is refused.
@@ -829,4 +828,3 @@ fn a_charge_wider_than_the_packed_field_is_refused() {
         "a refused charge leaves both fields untouched"
     );
 }
-

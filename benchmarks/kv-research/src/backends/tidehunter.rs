@@ -216,9 +216,7 @@ fn coordinator_read_allowance(input: &ExternalPreparationInput) -> usize {
     let ring_bytes = 32 * 1024 + 2 * READ_RING_RETAIN_BYTES;
     let owner_bytes = grants
         .saturating_mul(LIVE_READ_GRANT_METADATA_BYTES)
-        .saturating_add(
-            OWNER_LIVE_PIN_CAPACITY.saturating_mul(LIVE_READ_PIN_METADATA_BYTES),
-        );
+        .saturating_add(OWNER_LIVE_PIN_CAPACITY.saturating_mul(LIVE_READ_PIN_METADATA_BYTES));
     DEFAULT_PENDING_READS
         .saturating_mul(ring_bytes)
         .saturating_add(owners.saturating_mul(owner_bytes))

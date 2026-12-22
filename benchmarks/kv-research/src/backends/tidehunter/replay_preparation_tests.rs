@@ -146,10 +146,14 @@ fn generated_owner_connection_budget_covers_both_read_sessions() {
     prepare_external_case_file(&input, &output).unwrap();
     let launch: serde_yaml::Value =
         serde_yaml::from_slice(&fs::read(output.join("node-0/launch.yaml")).unwrap()).unwrap();
-    let expected = 2 * (RemoteDatabaseConfig::READ_CONNECTIONS_PER_OWNER
-        + RemoteDatabaseConfig::NON_READ_CONNECTIONS
-        + 1);
-    assert_eq!(launch["limits"]["max_connections"].as_u64(), Some(expected as u64));
+    let expected = 2
+        * (RemoteDatabaseConfig::READ_CONNECTIONS_PER_OWNER
+            + RemoteDatabaseConfig::NON_READ_CONNECTIONS
+            + 1);
+    assert_eq!(
+        launch["limits"]["max_connections"].as_u64(),
+        Some(expected as u64)
+    );
     let remote: serde_json::Value =
         serde_json::from_slice(&fs::read(output.join("remote.json")).unwrap()).unwrap();
     assert!(

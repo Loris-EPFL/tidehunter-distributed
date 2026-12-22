@@ -362,23 +362,23 @@ fn write_child(directory: &Path, case: &Case) {
             leased::configure(config, case.leased);
             // Charge the exact direct ring pool and metadata so the memory
             // guard is not what the model check measures.
-            let ring_bytes = 32 * 1024
-                + 2 * crate::distributed::nvmeof::live_io::READ_RING_RETAIN_BYTES;
+            let ring_bytes =
+                32 * 1024 + 2 * crate::distributed::nvmeof::live_io::READ_RING_RETAIN_BYTES;
             config.read_memory_allowance_bytes = config
                 .max_pending_reads
                 .saturating_mul(ring_bytes)
-                .saturating_add(case.owners.saturating_mul(
-                    config
-                        .read_grants_per_owner
-                        .saturating_mul(
-                            crate::distributed::tcp::live_read::LIVE_READ_GRANT_METADATA_BYTES,
-                        )
-                        .saturating_add(
-                            config.owner_live_pin_capacity().saturating_mul(
+                .saturating_add(
+                    case.owners.saturating_mul(
+                        config
+                            .read_grants_per_owner
+                            .saturating_mul(
+                                crate::distributed::tcp::live_read::LIVE_READ_GRANT_METADATA_BYTES,
+                            )
+                            .saturating_add(config.owner_live_pin_capacity().saturating_mul(
                                 crate::distributed::tcp::live_read::LIVE_READ_PIN_METADATA_BYTES,
-                            ),
-                        ),
-                ))
+                            )),
+                    ),
+                )
                 .saturating_add(config.read_cache_bytes)
                 .saturating_add(config.max_pending_read_bytes);
         },

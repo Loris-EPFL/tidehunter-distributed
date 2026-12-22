@@ -200,5 +200,3 @@ fn packed_page_wait_counters_are_row_deltas() {
         "owner write latency samples are the baseline-to-final delta"
     );
 }
-
-

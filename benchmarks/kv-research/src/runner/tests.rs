@@ -3889,7 +3889,6 @@ fn live_interval_requires_complete_monotone_route_counters() {
         "leased_packed_page_overlap_wait_ns",
         "leased_copy_lane_jobs",
         "leased_copy_inline",
-
         "read_controller_resumes",
         "leased_bytes",
         "leased_skip_markers",

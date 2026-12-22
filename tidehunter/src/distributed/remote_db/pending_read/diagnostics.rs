@@ -23,10 +23,7 @@ impl ReadDiagnostics {
             "read_profile_enabled",
             u64::from(self.limit.load(Ordering::Relaxed) != 0),
         );
-        set(
-            "read_profile_selected",
-            self.selected_count(),
-        );
+        set("read_profile_selected", self.selected_count());
         set(
             "read_profile_batch_pages",
             self.batch_pages.load(Ordering::Relaxed),

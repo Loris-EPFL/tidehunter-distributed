@@ -316,7 +316,6 @@ struct Operation {
     /// Present for a read or a data write: what a resubmission after `EIO`
     /// needs. A flush has no retry.
     retry: Option<Retry>,
-
 }
 
 /// Page size of a page-by-page retry after an `EIO`, for a read or a write.
@@ -576,7 +575,6 @@ impl LiveIo {
         });
         Ok(io)
     }
-
 
     fn create(
         namespace: Option<Arc<LiveNamespace>>,
@@ -935,7 +933,6 @@ impl LiveIo {
         Ok(NamespaceSlot(slot as u32))
     }
 
-
     /// Plan one read against an attached namespace.
     #[cfg(test)]
     pub(crate) fn plan_read_request_at(
@@ -966,7 +963,6 @@ impl LiveIo {
         let charge = self.plan_charge(&reads)?;
         Ok(ReadPlan { reads, charge })
     }
-
 
     /// Plan one read whose ranges name namespaces by plain descriptor.
     pub(crate) fn plan_read_request_direct(
@@ -1061,7 +1057,6 @@ impl LiveIo {
         self.submit_planned(id, plan, deadline, trace, true)
     }
 
-
     /// Submit a read planned against this queue's own namespace.
     pub(crate) fn submit_planned_reads_traced(
         &mut self,
@@ -1125,7 +1120,6 @@ impl LiveIo {
     pub fn namespace(&self) -> Option<&Arc<LiveNamespace>> {
         self.namespace.as_ref()
     }
-
 
     /// Descriptor that polls readable while the completion queue holds an entry.
     pub(crate) fn ring_fd(&self) -> RawFd {
@@ -1220,7 +1214,6 @@ impl LiveIo {
         self.plan_aligned(aligned, ranges.len())
     }
 
-
     /// Plan one read across namespaces named by plain descriptors. Each range
     /// is `(fd, namespace_bytes, offset, len)`. Ranges on the same descriptor
     /// may merge; different descriptors never merge.
@@ -1249,7 +1242,6 @@ impl LiveIo {
         }
         self.plan_aligned(aligned, ranges.len())
     }
-
 
     fn plan_aligned(
         &self,
@@ -1786,16 +1778,16 @@ impl LiveIo {
                     buffer,
                     write: data.is_some(),
                     owned,
-                queued: Instant::now(),
-                submitted: None,
-                retry: (!flush).then_some(Retry {
-                    target,
-                    offset,
-                    len: len as u32,
-                    data_sync: matches!(data, Some((_, LiveWriteSync::Data))),
-                    paged: None,
-                }),
-            },
+                    queued: Instant::now(),
+                    submitted: None,
+                    retry: (!flush).then_some(Retry {
+                        target,
+                        offset,
+                        len: len as u32,
+                        data_sync: matches!(data, Some((_, LiveWriteSync::Data))),
+                        paged: None,
+                    }),
+                },
             ));
         }
         // SAFETY: SQEs reference buffers moved into `operations` below and those

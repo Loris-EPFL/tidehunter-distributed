@@ -1,4 +1,5 @@
 use super::*;
+use crate::distributed::nvmeof::NvmeofTransport;
 use crate::distributed::nvmeof::live_connect::{
     LiveConnectTarget, LiveConnectionRegistry, RegistryMode,
 };
@@ -6,11 +7,10 @@ use crate::distributed::nvmeof::live_metrics::LiveNvmeMetrics;
 use crate::distributed::nvmeof::live_namespace::LiveNamespaceAccess;
 use crate::distributed::nvmeof::live_pool::LiveControllerPool;
 use crate::distributed::nvmeof::live_storage::FILES_PER_SUBSYSTEM;
-use crate::distributed::nvmeof::NvmeofTransport;
 use crate::distributed::storage::WalMemberReadPolicy;
+use crate::distributed::tcp::Transport;
 use crate::distributed::tcp::live_client::LiveClientConfig;
 use crate::distributed::tcp::tests::multiplexed::Running;
-use crate::distributed::tcp::Transport;
 
 struct DirectFixture {
     client: Client,
@@ -156,9 +156,7 @@ fn resolve_direct_reopens_a_live_file_while_a_prior_slot_retires() {
     let mut cache = LiveReadCache::for_control();
     cache.set_wal_file_bytes(8192);
     cache.set_grant_capacity(4);
-    cache
-        .pending_retire
-        .push(direct_file_slot(&fixture, key));
+    cache.pending_retire.push(direct_file_slot(&fixture, key));
     let position = PhysicalValueAddress {
         partition,
         segment_generation: 1,

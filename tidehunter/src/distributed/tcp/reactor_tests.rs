@@ -89,7 +89,6 @@ impl Running {
         )
         .unwrap()
     }
-
 }
 impl Drop for Running {
     fn drop(&mut self) {

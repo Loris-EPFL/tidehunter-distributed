@@ -688,7 +688,6 @@ impl State {
         self.admission.retained_owner_bytes(owner)
     }
 
-
     /// Current admission progress counter.
     ///
     /// `SeqCst`: this load is the waiter's half of the progress handshake

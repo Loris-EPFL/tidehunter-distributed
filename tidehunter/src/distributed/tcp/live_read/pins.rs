@@ -129,7 +129,6 @@ pub(crate) struct OwnerPins {
     /// One full-set release request per episode until an actual detach or
     /// successful release re-arms it.
     release_requested: AtomicBool,
-
 }
 
 impl OwnerPins {
@@ -168,7 +167,6 @@ impl OwnerPins {
             release_requested: AtomicBool::new(false),
         }
     }
-
 
     /// Owner-held pin reservations: cached entries plus pending releases.
     #[cfg(test)]
@@ -523,7 +521,6 @@ impl OwnerPins {
         let _ = self.flush_unreleased_until(lane_client, deadline);
     }
 
-
     /// Drop one attached-slot reference. A zero reference count makes the
     /// entry eligible, re-arms the full-set broadcast and wakes lanes on the
     /// actual release eventfd.
@@ -867,5 +864,4 @@ impl OwnerPins {
         }
         self.count.fetch_sub(removed, Ordering::AcqRel);
     }
-
 }

@@ -752,13 +752,7 @@ impl LiveReadCache {
     ) -> Result<PinReady, TcpError> {
         let key = (authority, partition, generation, file);
         match self.owner_pins.resolve(
-            client,
-            authority,
-            partition,
-            generation,
-            file,
-            address,
-            deadline,
+            client, authority, partition, generation, file, address, deadline,
         )? {
             PinAcquire::Ready { location, lease } => Ok(PinReady::Ready { location, lease }),
             PinAcquire::Wait => {
@@ -1469,8 +1463,7 @@ impl LiveReadCache {
         if lost {
             for lease in &target_leases {
                 if let Some(pool) = client.live_pool.as_ref() {
-                    let teardown =
-                        super::controller_teardown_deadline(self.connect_timeout_ms);
+                    let teardown = super::controller_teardown_deadline(self.connect_timeout_ms);
                     if let Err(error) = pool.evict_lost(&lease.binding().nqn, teardown) {
                         return Err(TcpError::with_kind(
                             error.kind(),
@@ -1499,9 +1492,11 @@ impl LiveReadCache {
             }
             for ((grant_id, _), slot) in &self.files {
                 if ids.contains(grant_id)
-                    || slot
-                        .lease()
-                        .is_some_and(|lease| target_leases.iter().any(|target| Arc::ptr_eq(lease, target)))
+                    || slot.lease().is_some_and(|lease| {
+                        target_leases
+                            .iter()
+                            .any(|target| Arc::ptr_eq(lease, target))
+                    })
                 {
                     slot.mark_controller_lost();
                 }
@@ -2320,7 +2315,6 @@ impl LiveReadCache {
             lease: Some(lease),
         })
     }
-
 }
 
 mod connect;
