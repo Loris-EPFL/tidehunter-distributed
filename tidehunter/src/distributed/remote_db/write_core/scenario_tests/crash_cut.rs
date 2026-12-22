@@ -286,7 +286,14 @@ fn a_crash_above_a_held_owner_recovers_the_long_confirmed_suffix() {
     core.begin_failure(&LocalDbError::new("test: coordinator crash"));
     core.finish_failure();
     assert!(held.recv_timeout(WAIT).unwrap().is_err());
-    core.clients[0].client.lock().leased_test_release_held();
+    // The worker may already have taken the failed writer and its held
+    // completion.
+    {
+        let mut client = core.clients[0].client.lock();
+        if client.leased_test_held_completions() > 0 {
+            client.leased_test_release_held();
+        }
+    }
     assert!(db.shutdown().is_err());
     drop(core);
     drop(db);
