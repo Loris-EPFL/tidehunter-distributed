@@ -5,6 +5,7 @@
 use super::FramePacking;
 use super::pipeline_tests::Fixture;
 use crate::distributed::sui::Db;
+use crate::distributed::tcp::HeldWrite;
 use crate::distributed::test_bounds::PROGRESS_CAP;
 use crate::key_shape::{KeyShape, KeyType};
 use std::collections::BTreeMap;
@@ -134,10 +135,10 @@ fn a_timeline_disarm_does_not_overlap_a_commit_in_flight() {
     let db = open(&fixture);
     let ks = db.ks("root");
     db.arm_write_timeline(1, 1).expect("arm");
-    let reaped = {
+    let (hold, reaped) = {
         let mut client = db.remote_for_test().write_core().clients[0].client.lock();
-        client.leased_test_hold_next_completion();
-        client.leased_test_reaped_writes()
+        let hold = client.leased_test_hold(HeldWrite::Frame(0));
+        (hold, client.leased_test_reaped_writes())
     };
     thread::scope(|scope| {
         let writer = scope.spawn(|| db.insert(ks, 1u32.to_be_bytes().to_vec(), vec![1]));
@@ -158,7 +159,7 @@ fn a_timeline_disarm_does_not_overlap_a_commit_in_flight() {
         db.remote_for_test().write_core().clients[0]
             .client
             .lock()
-            .leased_test_release_held();
+            .leased_test_release(hold);
         writer.join().expect("writer thread").expect("commit");
         let refused = format!("{:?}", disarm.map(|_| ()).expect_err("the disarm waits"));
         assert!(
