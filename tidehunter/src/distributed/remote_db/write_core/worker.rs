@@ -109,7 +109,7 @@ impl ClientWorker {
         let leased_write_window = client.leased_write_window();
         let client = Arc::new(Mutex::new(client));
         let worker_client = Arc::clone(&client);
-        let queue = Arc::new(OwnerQueue::new(policy.max_pending_batches));
+        let queue = Arc::new(OwnerQueue::new(policy.window));
         let (sender, receiver) = OwnerSender::channel(queue_capacity, Arc::clone(&queue), timeout);
         sender.set_worker_wake(Arc::clone(&worker_wake));
         let worker_queue = Arc::clone(&queue);

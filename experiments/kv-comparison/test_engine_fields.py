@@ -60,7 +60,7 @@ _COUNTER_SUFFIX = re.compile(
     r"failures|grants)$")
 # Keys of harness-written documents that look like counter names.
 HARNESS_KEYS = frozenset((
-    "checkpoint_compressed_bytes", "compressed_bytes", "device_read_bytes",
+    "checkpoint_compressed_bytes", "compressed_bytes", "control_requests", "device_read_bytes",
     "device_read_ops", "device_recovery_read_bytes", "device_write_bytes",
     "device_write_ops", "disk_bytes", "live_max_inflight_requests",
     "owner_anon_samples", "owner_cache_residency_bytes", "owner_cache_served_bytes",
@@ -146,6 +146,18 @@ class EngineFieldsTest(unittest.TestCase):
                     sorted({(section, key, line)
                             for section, key, line in configuration_reads(tree)
                             if key not in engine_fields.effective_configuration_keys(section)}), [])
+
+    def test_read_profile_names_are_written_by_the_engine(self):
+        written = engine_fields.read_profile_counters()
+        for filename in ("observability/campaign_exporter.py", "cloud_campaign.py",
+                         "cloud_controller.py", "../sui-checkpoint/run.py"):
+            tree = ast.parse((HERE / filename).read_text())
+            with self.subTest(file=filename):
+                self.assertEqual(sorted(
+                    {node.value for node in ast.walk(tree)
+                     if isinstance(node, ast.Constant) and isinstance(node.value, str)
+                     and re.fullmatch(r"read_profile_[a-z_0-9]*[a-z0-9]", node.value)}
+                    - written), [])
 
     def test_checks_read_no_counter_that_the_engine_dropped(self):
         known = engine_fields.identifiers() | HARNESS_KEYS

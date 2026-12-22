@@ -1312,7 +1312,7 @@ fn leased_full_admission_has_no_latency_sample_and_retains_dma() {
     let io = &mut client.live_writer.as_mut().unwrap().io;
     for id in 2..6 {
         assert_eq!(
-            io.submit_write(id, 0, &[0; 4096], Instant::now() + Duration::from_secs(5))
+            io.submit_write(id, 0, &[0; 4096], Instant::now() + PROGRESS_CAP)
                 .unwrap(),
             LiveSubmitOutcome::Submitted
         );
@@ -1834,7 +1834,7 @@ fn leased_eventfd_registration_failure_keeps_bounded_io_wait() {
         LeasedSubmit::Submitted(1)
     ));
     let mut released = Vec::new();
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + PROGRESS_CAP;
     while released.is_empty() {
         assert!(Instant::now() < deadline);
         client.wait_leased_flights().unwrap();
@@ -1850,7 +1850,7 @@ fn progress_until(
     timeline: &WriteTimeline,
     ready: impl Fn(&Client) -> bool,
 ) {
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + PROGRESS_CAP;
     while !ready(client) {
         assert!(
             Instant::now() < deadline,
@@ -1911,6 +1911,14 @@ fn leased_window_deferred_attempts_do_not_consume_timeline_groups() {
     }
 }
 
+/// Released frame ids in id order: each frame releases when its own write
+/// completes, so their release order is not fixed.
+fn sorted_ids(released: &[(u64, Vec<tcp::DurableBatch>)]) -> Vec<u64> {
+    let mut ids: Vec<u64> = released.iter().map(|entry| entry.0).collect();
+    ids.sort_unstable();
+    ids
+}
+
 #[test]
 fn leased_window_releases_later_completions_before_the_held_front() {
     let fixture = Fixture::new(32768);
@@ -1941,7 +1949,7 @@ fn leased_window_releases_later_completions_before_the_held_front() {
             .all(|flight| flight.completed)
     });
     assert_eq!(
-        released.iter().map(|entry| entry.0).collect::<Vec<_>>(),
+        sorted_ids(&released),
         vec![2, 3, 4],
         "later completions release before the held front"
     );
@@ -2391,7 +2399,7 @@ fn leased_slot_ring_releases_completed_frames_and_pops_the_prefix() {
                 .is_some_and(|slot| slot.completed)
     });
     assert_eq!(
-        released.iter().map(|entry| entry.0).collect::<Vec<_>>(),
+        sorted_ids(&released),
         vec![2, 4],
         "completed slots release before the held front"
     );
@@ -2495,9 +2503,9 @@ fn leased_lone_batch_seals_at_once_and_the_window_stops_the_next() {
             .drain_leased_flights(&mut released, Some(&timeline))
             .unwrap();
         assert_eq!(
-            released.iter().map(|entry| entry.0).collect::<Vec<_>>(),
+            sorted_ids(&released),
             (1..=window as u64).collect::<Vec<_>>(),
-            "window {window}: the sealed frames did not release in order"
+            "window {window}: not every sealed frame released once"
         );
     }
 }
@@ -2575,9 +2583,9 @@ fn leased_switch_with_slots_in_flight_releases_per_token() {
     client.leased_test_release_held();
     client.drain_leased_flights(&mut released, None).unwrap();
     assert_eq!(
-        released.iter().map(|entry| entry.0).collect::<Vec<_>>(),
+        sorted_ids(&released),
         vec![1, 2, 3],
-        "the closing grant's frames did not release in token order"
+        "the closing grant's frames did not all release"
     );
     assert!(
         client.live_leased.closing.is_some(),

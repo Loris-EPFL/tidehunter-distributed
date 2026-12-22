@@ -93,6 +93,8 @@ fn a_published_value_is_resident_and_costs_no_owner_read() {
         .expect("write");
     db.drain().expect("drain");
     db.core.wait_settled().expect("settled");
+    let published = db.stats().published_batches;
+    super::pipeline_tests::wait_publication_tails(&db.core, published);
 
     // Drop the derivative position cache the publication warmed, so only the
     // native per-cell LRU can answer the next reads.
@@ -146,6 +148,8 @@ fn a_reopen_refills_the_cache_from_the_owner() {
     );
     // Drop the derivative position cache so the value LRU is the only cache that
     // can answer; the read must still cost no owner contact.
+    let published = db.stats().published_batches;
+    super::pipeline_tests::wait_publication_tails(&db.core, published);
     db.clear_read_cache();
     assert_eq!(db.get(ks, &key(1)).unwrap().as_deref(), Some(&[1u8; 8][..]),);
     assert_eq!(
@@ -294,10 +298,8 @@ fn mixed_workload(db: &Arc<Db>) -> Vec<String> {
 
 #[test]
 fn a_cached_and_an_uncached_database_answer_identically() {
-    // The synchronous tier makes every acknowledged write survive the reopen the
-    // second half of this test relies on.
-    let cached = fixture("remote-cache-on", cached_shape(16)).synchronous();
-    let uncached = fixture("remote-cache-off", cached_shape(0)).synchronous();
+    let cached = fixture("remote-cache-on", cached_shape(16));
+    let uncached = fixture("remote-cache-off", cached_shape(0));
     let cached_db = open(&cached);
     let uncached_db = open(&uncached);
     let cached_seen = mixed_workload(&cached_db);
@@ -364,6 +366,8 @@ fn an_unloaded_cell_serves_its_resident_value() {
     );
 
     // Drop the derivative position cache so the read cannot answer from it.
+    let published = db.stats().published_batches;
+    super::pipeline_tests::wait_publication_tails(&db.core, published);
     db.clear_read_cache();
     let before = owner_fetches(&db);
     assert_eq!(
@@ -479,7 +483,7 @@ fn a_batch_of_unloaded_cells_answers_from_the_cache() {
 /// folded into the same batch, and an absent key costs nothing.
 #[test]
 fn a_mixed_batch_fetches_each_owner_once_for_the_misses_only() {
-    let fixture = fixture("remote-cache-batch-mixed", cached_shape(16)).synchronous();
+    let fixture = fixture("remote-cache-batch-mixed", cached_shape(16));
     let ks = KeySpace(0);
     let db = open(&fixture);
     for cell in 0..4u32 {
@@ -753,7 +757,7 @@ fn a_filtered_keyspace_batch_stays_index_first() {
 /// fails the whole batch: the re-reads would wait it out once per slot.
 #[test]
 fn a_failed_batch_page_falls_back_per_slot_and_a_deadline_fails_the_call() {
-    let slot_fixture = fixture("remote-cache-batch-fallback", cached_shape(16)).synchronous();
+    let slot_fixture = fixture("remote-cache-batch-fallback", cached_shape(16));
     let ks = KeySpace(0);
     let db = open(&slot_fixture);
     for cell in 1..=4u32 {

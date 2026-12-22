@@ -7,6 +7,7 @@ use super::{LEASED_WAIT_CLAMP, LEASED_WAIT_SPIN_BUDGET, leased_write_span_ewma};
 
 use crate::distributed::sys::poll_reported_readable;
 use crate::distributed::tcp::{Client, LeasedSubmit};
+use crate::distributed::test_bounds::PROGRESS_CAP;
 use crate::distributed::write_timeline::WriteTimeline;
 use std::os::fd::IntoRawFd;
 use std::time::{Duration, Instant};
@@ -192,7 +193,7 @@ fn leased_wait_wake_poll_wakes_a_held_flight() {
     // queue reports the write reaped, because the kernel posts the CQE after
     // the entering syscall returns.
     let mut released = Vec::new();
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + PROGRESS_CAP;
     while client.leased_test_reaped_writes() == 0 {
         assert!(
             Instant::now() < deadline,
@@ -255,8 +256,9 @@ fn leased_wait_wake_poll_wakes_a_held_flight() {
         None,
         "the wake handler did not drain the eventfd once"
     );
-    // New work is entered while frame 1 is still unreleased. Release is
-    // prefix-ordered, so observe the enter before releasing frame 1.
+    // New work is entered while frame 1 is still unreleased. A release can
+    // complete either frame first, so observe the enter before releasing
+    // frame 1 and compare the drained frames as a set.
     assert!(
         matches!(
             client
@@ -276,7 +278,7 @@ fn leased_wait_wake_poll_wakes_a_held_flight() {
         "the new frame was not submitted after the bounded wait"
     );
     client.leased_test_release_held();
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + PROGRESS_CAP;
     while released.len() < 2 {
         assert!(
             Instant::now() < deadline,
@@ -287,13 +289,11 @@ fn leased_wait_wake_poll_wakes_a_held_flight() {
             .expect("the pair's wait is not an error");
         client
             .progress_leased_flights(&mut released, None)
-            .expect("the pair drains in prefix order");
+            .expect("the pair drains");
     }
-    assert_eq!(
-        released.iter().map(|(id, _)| *id).collect::<Vec<_>>(),
-        vec![1, 2],
-        "the released prefix differs"
-    );
+    let mut ids = released.iter().map(|(id, _)| *id).collect::<Vec<_>>();
+    ids.sort_unstable();
+    assert_eq!(ids, vec![1, 2], "the released frames differ");
     client.clear_worker_wake();
 }
 
@@ -332,7 +332,7 @@ fn leased_wait_kernel_completion_ends_the_authoritative_wait() {
         );
         let entered = submitted_writes(&client);
         let mut released = Vec::new();
-        let deadline = Instant::now() + Duration::from_secs(5);
+        let deadline = Instant::now() + PROGRESS_CAP;
         while released.is_empty() {
             assert!(
                 Instant::now() < deadline,
@@ -392,7 +392,7 @@ fn await_ring_completion(client: &mut Client) {
         .io
         .wait(Duration::ZERO)
         .expect("a zero-timeout enter is not an error");
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + PROGRESS_CAP;
     while !client
         .live_writer
         .as_mut()
@@ -481,7 +481,7 @@ fn leased_wait_clamp_bounds_one_flight_call() {
         "the fixture frame was deferred"
     );
     let mut released = Vec::new();
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + PROGRESS_CAP;
     while client.leased_test_reaped_writes() == 0 {
         assert!(
             Instant::now() < deadline,
@@ -531,7 +531,7 @@ fn leased_wait_clamp_bounds_one_flight_call() {
 
 /// A completion that posts during the ring enter is harvested without a poll
 /// slice, even though the kernel's wake went to a descriptor the wait never
-/// reads. The frame is synced (synchronous tier), so the CQE can post after
+/// reads. The frame write can complete late, so the CQE can post after
 /// one clamp; the test repeats the bounded wait until the frame is released
 /// and asserts that no wait in the loop polled.
 #[test]
@@ -558,7 +558,7 @@ fn leased_wait_ring_harvests_a_synced_completion_without_polls() {
     );
     let before = fixture.metrics.snapshot().counts;
     let mut released = Vec::new();
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + PROGRESS_CAP;
     while released.is_empty() {
         assert!(
             Instant::now() < deadline,
@@ -606,7 +606,7 @@ fn leased_wait_deadline_expiry_returns_without_a_poll() {
         "the fixture frame was deferred"
     );
     let mut released = Vec::new();
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + PROGRESS_CAP;
     while client.leased_test_reaped_writes() == 0 {
         assert!(
             Instant::now() < deadline,
@@ -709,7 +709,7 @@ fn leased_wait_skips_the_spin_when_the_completion_is_outside_the_budget() {
     // The SQE is still queued, so the elapsed span is far below the estimate.
     let before = fixture.metrics.snapshot().counts;
     let mut released = Vec::new();
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + PROGRESS_CAP;
     while released.is_empty() {
         assert!(
             Instant::now() < deadline,
@@ -831,12 +831,10 @@ fn leased_wait_submits_a_pending_sqe_before_the_spin() {
     let mut released = Vec::new();
     client
         .drain_leased_flights(&mut released, None)
-        .expect("both frames drain in reservation order");
-    assert_eq!(
-        released.iter().map(|(id, _)| *id).collect::<Vec<_>>(),
-        vec![1, 2],
-        "the released prefix differs"
-    );
+        .expect("both frames drain");
+    let mut ids = released.iter().map(|(id, _)| *id).collect::<Vec<_>>();
+    ids.sort_unstable();
+    assert_eq!(ids, vec![1, 2], "the released frames differ");
     client.clear_worker_wake();
 }
 

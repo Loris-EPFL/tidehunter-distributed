@@ -11,9 +11,11 @@
 //!   visible while it waits.
 //! * `lock_<name>_wait_ns` — the blocking interval of those acquisitions only.
 //! * `lock_<name>_hold_ns` / `lock_<name>_hold_samples` — one clocked hold per
-//!   acquisition for the cold and short classes, every 64th for the four hot
-//!   ones (see [`LockClass::hold_stride`]), so the sampled mean is the reported
-//!   hold. Every contended acquisition is timed whatever its stride.
+//!   acquisition for the cold and short classes, every 64th for the classes
+//!   that every operation takes (see [`LockClass::hold_stride`]). Every
+//!   contended acquisition is timed whatever its stride, so for a sampled class
+//!   `hold_ns / hold_samples` gives contended holds more than their share: under
+//!   contention it is above the mean hold.
 //!
 //! Cost, per acquisition: one relaxed increment on the acquiring thread's
 //! shard of the class (`SHARDS` lines, so cores at the same lock never write
@@ -49,11 +51,10 @@ use std::time::{Duration, Instant};
 /// acquisitions between hold samples (`1` times every hold).
 ///
 /// The stride follows the cost of the clock, not the importance of the lock:
-/// the per-lane and per-owner read-path locks and the hybrid row shards are
-/// taken two to four times per operation on every caller, so their holds are
-/// sampled; the write
-/// admission, sequencer and owner-queue locks are taken once or twice per
-/// write, so every hold is timed.
+/// a timed hold is two clock reads and two writes of words all threads share.
+/// The per-lane and per-owner read-path locks, the hybrid row shards and the
+/// write-path locks (Sui gate, admission, sequencer slot, owner queue) are
+/// taken on every operation, so their holds are sampled.
 macro_rules! lock_classes {
     ($($(#[$attr:meta])* $variant:ident => $name:literal; $stride:literal),+ $(,)?) => {
         /// One instrumented lock, named after the structure it guards.
@@ -134,13 +135,13 @@ lock_classes!(
     HybridRows => "index_row"; 64,
     /// The Sui adapter's database-wide `writes: RwLock<()>` gate: shared per
     /// remote batch commit, exclusive per flush or eviction.
-    SuiWriteGate => "sui_write_gate"; 1,
+    SuiWriteGate => "sui_write_gate"; 64,
     /// The write admission budget ledger, two to three acquisitions per put.
-    AdmissionBudget => "admission"; 1,
-    /// The sequencer slot payload, two to three acquisitions per put.
-    SequencerSlot => "sequencer_slot"; 1,
+    AdmissionBudget => "admission"; 64,
+    /// The sequencer slot payload, about ten acquisitions per put.
+    SequencerSlot => "sequencer_slot"; 64,
     /// The per-owner `OwnerQueue::order` sequence, once per owner per window.
-    OwnerOrder => "owner_queue"; 1,
+    OwnerOrder => "owner_queue"; 64,
 );
 
 /// The five exported parts of every class.
@@ -154,15 +155,13 @@ impl LockClass {
 /// Classes the snapshot covers.
 pub(crate) const LOCK_CLASSES: usize = LockClass::ALL.len();
 
-/// Acquisition shards per class. The acquisition count is the one counter every
-/// acquisition increments, so it is written to a shard named by the acquiring
-/// thread: two cores at the same lock then never write one cache line. One
-/// shard per core is the useful bound; more only lengthens the snapshot.
+/// Shards of a [`ShardedCounter`]. One shard per core is the useful bound; more
+/// only lengthens the snapshot.
 const SHARDS: usize = 16;
 
 thread_local! {
-    /// This thread's acquisition shard, assigned once. More threads than
-    /// shards only means two threads share a line again, never a wrong count.
+    /// This thread's counter shard, assigned once. More threads than shards
+    /// only means two threads share a line again, never a wrong count.
     static SHARD: Cell<usize> = Cell::new(next_shard());
 }
 
@@ -177,13 +176,43 @@ fn shard() -> usize {
     SHARD.with(Cell::get)
 }
 
-/// One acquisition shard. A cache line of its own.
+/// A value on its own cache line, so that writes to it do not invalidate the
+/// line of its neighbours.
 #[repr(align(64))]
-struct AcquisitionShard(AtomicU64);
+pub(crate) struct CacheLine<T>(pub(crate) T);
 
-impl AcquisitionShard {
-    const fn new() -> Self {
-        Self(AtomicU64::new(0))
+impl<T> Deref for CacheLine<T> {
+    type Target = T;
+    fn deref(&self) -> &T {
+        &self.0
+    }
+}
+
+/// A counter for events that every operation records: a write goes to the
+/// calling thread's own cache line, a read sums the lines. The orderings are
+/// the caller's, per shard, as on an `AtomicU64`; the sum is not a snapshot of
+/// one instant.
+pub(crate) struct ShardedCounter([CacheLine<AtomicU64>; SHARDS]);
+
+impl ShardedCounter {
+    pub(crate) const fn new() -> Self {
+        Self([const { CacheLine(AtomicU64::new(0)) }; SHARDS])
+    }
+
+    /// Adds to the calling thread's shard and returns what that shard held.
+    pub(crate) fn fetch_add(&self, value: u64, order: Ordering) -> u64 {
+        self.0[shard()].fetch_add(value, order)
+    }
+
+    /// Takes back what the calling thread added with [`Self::fetch_add`].
+    pub(crate) fn fetch_sub(&self, value: u64, order: Ordering) {
+        self.0[shard()].fetch_sub(value, order);
+    }
+
+    pub(crate) fn load(&self, order: Ordering) -> u64 {
+        self.0
+            .iter()
+            .fold(0, |sum, shard| sum.wrapping_add(shard.load(order)))
     }
 }
 
@@ -191,7 +220,8 @@ impl AcquisitionShard {
 /// taken in the same operation never share a line.
 #[repr(align(64))]
 struct LockProbe {
-    acquisitions: [AcquisitionShard; SHARDS],
+    /// The one counter every acquisition increments, so it is sharded.
+    acquisitions: ShardedCounter,
     contended: AtomicU64,
     wait_ns: AtomicU64,
     hold_ns: AtomicU64,
@@ -201,7 +231,7 @@ struct LockProbe {
 impl LockProbe {
     const fn new() -> Self {
         Self {
-            acquisitions: [const { AcquisitionShard::new() }; SHARDS],
+            acquisitions: ShardedCounter::new(),
             contended: AtomicU64::new(0),
             wait_ns: AtomicU64::new(0),
             hold_ns: AtomicU64::new(0),
@@ -213,10 +243,7 @@ impl LockProbe {
         [
             // Relaxed: a snapshot is weakly consistent evidence, and the shards
             // are only ever added, so the sum never runs backwards.
-            self.acquisitions
-                .iter()
-                .map(|shard| shard.0.load(Ordering::Relaxed))
-                .sum(),
+            self.acquisitions.load(Ordering::Relaxed),
             self.contended.load(Ordering::Relaxed),
             self.wait_ns.load(Ordering::Relaxed),
             self.hold_ns.load(Ordering::Relaxed),
@@ -285,9 +312,7 @@ impl Drop for LockHold {
 pub(crate) fn acquisition(class: LockClass) -> u64 {
     // Relaxed: independent statistics, not a handoff. The shard is this
     // thread's own cache line, so the increment does not bounce between cores.
-    probe(class).acquisitions[shard()]
-        .0
-        .fetch_add(1, Ordering::Relaxed)
+    probe(class).acquisitions.fetch_add(1, Ordering::Relaxed)
 }
 
 /// Counts one acquisition of `class` that found the lock busy. Called before

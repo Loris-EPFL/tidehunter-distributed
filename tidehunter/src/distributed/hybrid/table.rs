@@ -62,7 +62,6 @@ use crate::container::LargeTableContainer;
 use crate::context::KsContext;
 use crate::db::{CONTROL_REGION_FILE, DbError};
 use crate::distributed::hybrid::loader::KsContextVec;
-use crate::distributed::nvmeof::live_metrics::LiveNvmeCounters;
 use crate::distributed::remote_db::StreamControls;
 use crate::distributed::storage::LocalDbError;
 use crate::distributed::types::{BatchVersion, RecordKind};
@@ -213,14 +212,6 @@ pub(crate) struct TableInner {
     >,
     cuts: CutSources,
     allocation: Arc<AllocationView>,
-    /// Batches currently inside `insert_published` (Relaxed evidence peak).
-    native_commits_in_flight: AtomicU64,
-    /// Lifetime maximum of `native_commits_in_flight` (Relaxed gauge peak).
-    max_native_commits_in_flight: AtomicU64,
-    /// The live NVMe-oF counters of the owning database, attached once the
-    /// write core exists. Evidence only (the commit-overlap gauge); an
-    /// unattached table (unit tests, a refused producer) counts nothing.
-    publication_counters: OnceLock<Arc<LiveNvmeCounters>>,
     health: Arc<BackgroundHealth>,
     /// Owner drain lanes, attached once the coordinator's worker control
     /// handles exist. Unset for an index-only table (unit tests), which has no
@@ -285,20 +276,6 @@ pub(crate) struct TableInner {
     /// Test-only: number of shard-group tasks executed through `commit_pool`.
     #[cfg(test)]
     commit_pool_tasks: AtomicUsize,
-}
-
-/// RAII decrement of [`TableInner::native_commits_in_flight`].
-struct InFlightCommit<'a> {
-    table: &'a TableInner,
-}
-
-impl Drop for InFlightCommit<'_> {
-    fn drop(&mut self) {
-        // Relaxed: the overlap gauge is evidence only, not a visibility edge.
-        self.table
-            .native_commits_in_flight
-            .fetch_sub(1, Ordering::Relaxed);
-    }
 }
 
 impl HybridTable {
@@ -517,9 +494,6 @@ impl HybridTable {
             pass_pause: Mutex::new(None),
             cuts,
             allocation,
-            native_commits_in_flight: AtomicU64::new(0),
-            max_native_commits_in_flight: AtomicU64::new(0),
-            publication_counters: OnceLock::new(),
             health,
             streams: OnceLock::new(),
             latch_deferrals: AtomicU64::new(0),
@@ -586,19 +560,21 @@ impl HybridTable {
 
     /// One native snapshot pass (the cadence thread's call). `older` names every
     /// retained older generation; the stored region keeps a row for each.
+    /// `durable_ends` bounds the replay front of each owner's serving stream.
     pub(crate) fn snapshot_with(
         &self,
         older: &[OlderStream],
+        durable_ends: &[(u32, &AtomicU64)],
     ) -> Result<StoredSnapshot, LocalDbError> {
         self.check_background_health()?;
-        snapshot::rebuild_control_region(self, false, None, older)
+        snapshot::rebuild_control_region(self, false, None, older, durable_ends)
     }
 
     /// [`Self::snapshot_with`] for an index-only table, which has no older
     /// generation.
     #[cfg(test)]
     pub(crate) fn snapshot(&self) -> Result<StoredSnapshot, LocalDbError> {
-        self.snapshot_with(&[])
+        self.snapshot_with(&[], &[])
     }
 
     /// A snapshot that must cover the relocation pass's scan cut `q` (A22/A23).
@@ -614,6 +590,7 @@ impl HybridTable {
         &self,
         q: BatchVersion,
         older: &[OlderStream],
+        durable_ends: &[(u32, &AtomicU64)],
     ) -> Result<StoredSnapshot, LocalDbError> {
         self.check_background_health()?;
         let promotion_cut = self.last_processed();
@@ -627,7 +604,7 @@ impl HybridTable {
                 deferred_sync: None,
             });
         }
-        snapshot::rebuild_control_region(self, true, Some(promotion_cut), older)
+        snapshot::rebuild_control_region(self, true, Some(promotion_cut), older, durable_ends)
     }
 
     /// [`Self::snapshot_for_relocation_with`] for an index-only table.
@@ -636,7 +613,7 @@ impl HybridTable {
         &self,
         q: BatchVersion,
     ) -> Result<StoredSnapshot, LocalDbError> {
-        self.snapshot_for_relocation_with(q, &[])
+        self.snapshot_for_relocation_with(q, &[], &[])
     }
 }
 
@@ -805,32 +782,6 @@ impl TableInner {
     /// becomes visible at `Transaction` commit, never member by member.
     pub(crate) fn live_cut(&self) -> BatchVersion {
         LIVE_CUT
-    }
-
-    /// Attaches the owning database's live counters for the overlap gauge.
-    /// Called once, after the write core exists; the first attachment wins.
-    pub(crate) fn attach_publication_counters(&self, counters: Arc<LiveNvmeCounters>) {
-        let _ = self.publication_counters.set(counters);
-    }
-
-    /// Test/evidence accessor: the lifetime maximum number of batches inside
-    /// `insert_published` at once.
-    #[cfg(test)]
-    pub(crate) fn max_concurrent_commits(&self) -> u64 {
-        self.max_native_commits_in_flight.load(Ordering::Relaxed)
-    }
-
-    fn begin_commit(&self) -> InFlightCommit<'_> {
-        let current = self
-            .native_commits_in_flight
-            .fetch_add(1, Ordering::Relaxed)
-            + 1;
-        self.max_native_commits_in_flight
-            .fetch_max(current, Ordering::Relaxed);
-        if let Some(counters) = self.publication_counters.get() {
-            counters.record_native_commits_in_flight(current);
-        }
-        InFlightCommit { table: self }
     }
 
     /// The index lookup behind [`Self::get_value`].
@@ -1575,7 +1526,6 @@ impl TableInner {
         if mutations.is_empty() {
             return Ok(());
         }
-        let _in_flight = self.begin_commit();
         if mutations.len() == 1 {
             return self.insert_one(&mutations[0]);
         }

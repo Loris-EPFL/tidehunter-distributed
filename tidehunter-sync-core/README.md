@@ -20,6 +20,11 @@ dev-only crates reach a release binary. The arrangement and the required
 (`docs/research/RUST-CRATE-SURVEY-2026-12-02.md`, sections 4 and 6). `shuttle`
 is Apache-2.0; it is enabled only by model tests.
 
+`--features loom` selects [Loom](https://docs.rs/loom/0.7.3/loom/) types
+instead. Loom 0.7.3 (MIT, `tokio-rs/loom`) is pinned, off by default, enabled
+only by model tests, and excluded together with `shuttle` by a
+`compile_error!`; a release build with it fails to compile.
+
 ## Layout
 
 - `src/slots.rs`: `SlotCredit` (atomic free-slot bitmap, bounded wait-free
@@ -37,6 +42,10 @@ is Apache-2.0; it is enabled only by model tests.
   is now a re-export, so the protocol and its orderings are unchanged.
 - `src/floor/tests.rs` and `src/floor/model_tests.rs`: the original protocol
   coverage (without the feature) and the shuttle models.
+- `src/range_flag.rs`: `RangeFlag`, which lets a publication skip the
+  fresh-range barrier mutex while no range drop is pending. The engine's
+  `write_core/range.rs` raises it before a range draws its sequence.
+- `src/range_flag/model_tests.rs`: the shuttle models.
 
 ## Models
 
@@ -62,6 +71,10 @@ is Apache-2.0; it is enabled only by model tests.
   gate, the registration race the production protocol excludes;
   `floor_unguarded_waiter_count_is_detected` deadlocks under `check_dfs` as
   designed.
+- `RangeFlag`: no sequence above an unresolved range applies before it.
+  Injected bug: `Raise::AfterDraw` raises the flag after the range drew its
+  sequence; `a_flag_raised_after_the_draw_is_detected` fails under `check_dfs`
+  as designed.
 
 `slot_core_long_random_sweep` is `#[ignore]`d; run it before changing a claim,
 release or publish ordering. The floor models are exhaustive only over their
@@ -77,6 +90,28 @@ behind the feature only to record this) is therefore indistinguishable from the
 production `Release` store and no schedule exposes the difference. The models
 check the publication *order* and the protocol invariants, not the
 `Release`/`Acquire` pairing itself.
+
+## Loom models
+
+`cargo test -p tidehunter-sync-core --features loom`. Loom explores the C11
+orderings, so these models fail when an ordering that carries the proof is
+weakened. Each model has two threads and at most three preemptions, and a
+negative control that weakens one ordering to `Relaxed`:
+
+- `FingerprintTable`: the key's `Release` store and `Acquire` load publish the
+  slot's flight (`slots/loom_tests.rs`).
+- `PublishedFloor`: a waiter is woken by the crossing that covers it, and the
+  cover's `Release` store publishes what lies below it (`floor/loom_tests.rs`).
+  Loom's `Condvar::wait_timeout` never times out, so a lost wake-up is a
+  deadlock.
+- `RangeFlag`: a publication above a range applies only after the range's clear
+  (`range_flag/loom_tests.rs`).
+
+`RetireGate` and `RingPool` have no Loom model. Their proofs rest on `SeqCst`
+loads, stores and read-modify-writes, and Loom treats `SeqCst` accesses as
+`AcqRel` (only `fence(SeqCst)` is modelled: Loom README, "Unsupported
+features"), so it rejects a correct handshake. Shuttle checks their
+interleavings.
 
 ## Next models
 

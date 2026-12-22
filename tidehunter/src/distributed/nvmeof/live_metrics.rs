@@ -441,8 +441,8 @@ counter_fields!(
     /// Parallel publication: bounded claim CAS losses — a harvester found
     /// the generation already claimed or resolved and did nothing.
     parallel_claim_contentions,
-    /// One harvested frame's `publish_one` wall time (sum and sample count;
-    /// the ratio is the mean per-frame publication cost on the harvester).
+    /// Wall time of the sampled publications, every 64th sequence (sum and
+    /// sample count; the ratio is the mean publication cost).
     parallel_publish_one_ns,
     parallel_publish_one_samples,
     /// One tracker pass's lag: the sequencer window above the cursor at the
@@ -456,9 +456,7 @@ counter_fields!(
     lane_inflight_op_max,
     // Deepest per-slot dependent mailbox observed at a gate registration
     // (parallel publication), peak.
-    max_parallel_dependents,
-    // Most batches inside `insert_published` at once (Relaxed gauge peak).
-    max_native_commits_in_flight;
+    max_parallel_dependents;
     hist:
     // Shape of released leased frames, one increment per frame (no allocation,
     // fixed buckets). Bucket boundaries are documented on the mapping
@@ -1123,13 +1121,6 @@ impl LiveNvmeCounters {
         self.control_adoption_waits.fetch_add(1, Ordering::Relaxed);
         self.control_adoption_wait_ns
             .fetch_add(waited_ns, Ordering::Relaxed);
-    }
-
-    /// One batch entered the index-apply window with `count` batches in it.
-    pub(crate) fn record_native_commits_in_flight(&self, count: u64) {
-        // Relaxed: gauge peak, not an event sum or a visibility barrier.
-        self.max_native_commits_in_flight
-            .fetch_max(count, Ordering::Relaxed);
     }
 }
 

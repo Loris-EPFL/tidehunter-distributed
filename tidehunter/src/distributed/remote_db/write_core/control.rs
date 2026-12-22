@@ -9,7 +9,8 @@ use crate::distributed::hybrid::StoredSnapshot;
 use crate::distributed::hybrid::region::OlderStream;
 use crate::distributed::tcp::DURABLE_PROGRESS_MAX_WAIT;
 use crate::distributed::types::BatchVersion;
-use std::sync::{Arc, atomic::Ordering};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 /// Lags of waiting a relocation copy's durability is allowed; see
@@ -81,7 +82,8 @@ impl WriteCore {
     ) -> Result<StoredSnapshot, LocalDbError> {
         let mut synced = false;
         loop {
-            let snapshot = self.table.snapshot_with(&self.older_streams()?)?;
+            let (older, durable_ends) = self.region_streams()?;
+            let snapshot = self.table.snapshot_with(&older, &durable_ends)?;
             let Some(target) = snapshot.deferred_sync else {
                 return Ok(snapshot);
             };
@@ -122,20 +124,35 @@ impl WriteCore {
         &self,
         q: BatchVersion,
     ) -> Result<StoredSnapshot, LocalDbError> {
+        let (older, durable_ends) = self.region_streams()?;
         self.table
-            .snapshot_for_relocation_with(q, &self.older_streams()?)
+            .snapshot_for_relocation_with(q, &older, &durable_ends)
     }
 
-    /// Every retained older `(owner partition, fencing generation)` stream: the
-    /// manifest's retained set below the serving generation, each with the
-    /// publisher position's `durable_end`.
+    /// What one store needs to know about the owner streams.
+    ///
+    /// First, every retained older `(owner partition, fencing generation)`
+    /// stream: the manifest's retained set below the serving generation, each
+    /// with the publisher position's `durable_end`.
+    ///
+    /// Second, per owner partition, the proven durable byte end of its serving
+    /// stream: the counter of the end the owner reported as synced to the
+    /// durable cut. The store reads it under its pass lock, so a later store
+    /// never names an earlier bound. Before the durable cut starts nothing of
+    /// this generation is proven durable, so the bound is zero.
     ///
     /// Read cold from one actor capture, the way `take_snapshot` reads it, and
     /// released before the pass starts (no lock is held across the store). The
     /// retained set changes only at open (`fencing_generations::maintain`) or by
     /// an offline trim, and an older stream is sealed, so the set and its ends
     /// cannot change between this read and the store that uses it.
-    pub(super) fn older_streams(&self) -> Result<Vec<OlderStream>, LocalDbError> {
+    #[allow(
+        clippy::type_complexity,
+        reason = "the two inputs of one store; a struct would only rename them"
+    )]
+    pub(super) fn region_streams(
+        &self,
+    ) -> Result<(Vec<OlderStream>, Vec<(u32, &AtomicU64)>), LocalDbError> {
         // A failed capture must fail the store, never shorten it: a region that
         // does not name a retained generation loses that stream's replay floor.
         let state = self.capture_publisher()?;
@@ -154,7 +171,19 @@ impl WriteCore {
                 });
             }
         }
-        Ok(streams)
+        static NOTHING_DURABLE: AtomicU64 = AtomicU64::new(0);
+        let cut = self.durable_cut.get();
+        let durable_ends = self
+            .config
+            .endpoints
+            .iter()
+            .enumerate()
+            .map(|(node, endpoint)| {
+                let end = cut.and_then(|cut| cut.synced_end(node));
+                (endpoint.partition, end.unwrap_or(&NOTHING_DURABLE))
+            })
+            .collect();
+        Ok((streams, durable_ends))
     }
 
     /// One consistent view of the checkpoint-visible state, taken from the
@@ -206,6 +235,24 @@ impl WriteCore {
         self.ensure_healthy()
     }
 
+    /// [`Self::await_copies_durable`] through the last version allocated so
+    /// far.
+    pub(in crate::distributed::remote_db) fn await_allocated_durable(
+        &self,
+        cancel: &AtomicBool,
+    ) -> Result<(), LocalDbError> {
+        match self.sequencer.next().checked_sub(1) {
+            Some(sequence) => self.await_copies_durable(
+                BatchVersion {
+                    epoch: self.epoch,
+                    sequence,
+                },
+                cancel,
+            ),
+            None => Ok(()),
+        }
+    }
+
     /// Blocks until the owners made every relocation copy up to `last` durable
     /// and the durable cut says so; the relocation pass calls it before it
     /// re-points the index at those copies.
@@ -226,10 +273,12 @@ impl WriteCore {
     /// # Errors
     /// [`LocalDbError::copies_not_durable`] when the cut did not cover the copy
     /// within the bound. The caller applies nothing; the copies stay unreferenced
-    /// and the next pass retries.
+    /// and the next pass retries. Setting `cancel` and calling
+    /// [`DurableCut::wake_waiters`] ends the wait at once with an error.
     pub(in crate::distributed::remote_db) fn await_copies_durable(
         &self,
         last: BatchVersion,
+        cancel: &AtomicBool,
     ) -> Result<(), LocalDbError> {
         let Some(cut) = self.durable_cut.get() else {
             return Ok(());
@@ -262,13 +311,15 @@ impl WriteCore {
         // A timeout is a retryable deferral; an owner that reported a terminal
         // persistence failure is fail-stop, so the pass must poison instead of
         // counting a deferral.
-        cut.wait_through(next, timeout, renudge).map_err(|error| {
-            if error.is_durable_cut_failed() {
-                error
-            } else {
-                LocalDbError::copies_not_durable(next, error)
-            }
-        })
+        cut.wait_through_unless(next, timeout, renudge, cancel)
+            .map_err(|error| {
+                // Relaxed: only selects the error; the wait already ended.
+                if error.is_durable_cut_failed() || cancel.load(Ordering::Relaxed) {
+                    error
+                } else {
+                    LocalDbError::copies_not_durable(next, error)
+                }
+            })
     }
 
     /// Test hook: how many times the poller of `owner` has entered its idle
@@ -467,7 +518,7 @@ impl WriteCore {
             return self.shutdown_result();
         };
         let started = Instant::now();
-        let deadline = Instant::now() + self.config.timeout;
+        let deadline = Instant::now() + self.stop_timeout();
         let mut result;
         // Retirement advances only on tracker passes (the cursor crossings
         // finalize the slots), and those wakes are batched behind the cursor

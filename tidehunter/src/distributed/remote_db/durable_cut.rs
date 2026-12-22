@@ -731,6 +731,9 @@ struct OwnerShared {
     receipted: AtomicU64,
     /// One above the reported synced sequence. Written by the poller.
     synced: AtomicU64,
+    /// Byte end of the owner's serving stream it has reported as synced.
+    /// Written by the poller before `synced`.
+    synced_end: AtomicU64,
     /// Set by the actor, consumed by the poller's next poll.
     nudge: AtomicBool,
 }
@@ -1059,6 +1062,18 @@ impl DurableCut {
         timeout: Duration,
         renudge: Duration,
     ) -> Result<(), LocalDbError> {
+        self.wait_through_unless(next, timeout, renudge, &AtomicBool::new(false))
+    }
+
+    /// [`Self::wait_through`] that also ends, with an error, once `cancel` is
+    /// set and [`Self::wake_waiters`] ran.
+    pub(super) fn wait_through_unless(
+        &self,
+        next: u64,
+        timeout: Duration,
+        renudge: Duration,
+        cancel: &AtomicBool,
+    ) -> Result<(), LocalDbError> {
         let shared = &self.shared;
         // Parallel publication: the consistent cut advances only on tracker
         // passes, and those wakes are batched behind the cursor backlog.
@@ -1081,6 +1096,11 @@ impl DurableCut {
             if shared.consistent.load(Ordering::Acquire) >= next {
                 Shared::bump(&shared.counters.certifications);
                 return Ok(());
+            }
+            // Relaxed: the canceller sets the flag and then takes `advanced`,
+            // held here until the park, to notify.
+            if cancel.load(Ordering::Relaxed) {
+                return Err(LocalDbError::new("durable cut wait cancelled"));
             }
             let now = Instant::now();
             if now >= deadline {
@@ -1123,6 +1143,12 @@ impl DurableCut {
         }
     }
 
+    /// Wakes every waiter so it re-reads its cancel flag.
+    pub(super) fn wake_waiters(&self) {
+        let _advanced = self.shared.advanced.lock();
+        self.shared.advanced_cv.notify_all();
+    }
+
     /// Test hook: receive every cut the actor persists from now on.
     #[cfg(test)]
     pub(super) fn persisted_events(&self) -> mpsc::Receiver<u64> {
@@ -1158,6 +1184,12 @@ impl DurableCut {
             .owner_nudges
             .get(owner)
             .map_or(0, |nudges| nudges.load(Ordering::Relaxed))
+    }
+
+    /// The last synced byte end `owner` reported for its serving stream; zero
+    /// before the first report. It only rises.
+    pub(super) fn synced_end(&self, owner: usize) -> Option<&AtomicU64> {
+        self.shared.owners.get(owner).map(|state| &state.synced_end)
     }
 
     pub(super) fn stats(&self) -> DurableCutStats {
@@ -1341,6 +1373,11 @@ fn poll_owner(
         let synced_next = report
             .synced
             .map_or(0, |version| version.sequence.saturating_add(1));
+        // Release, before `synced`: a reader that saw a cut built on this
+        // report also sees the end.
+        state
+            .synced_end
+            .fetch_max(report.synced_end, Ordering::Release);
         // Release: the next idle check of this thread and the actor's reads.
         state.synced.fetch_max(synced_next, Ordering::Release);
         Shared::bump(&shared.counters.reports);

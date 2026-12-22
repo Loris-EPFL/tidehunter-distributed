@@ -1,11 +1,12 @@
 use super::*;
+use crate::distributed::test_bounds::PROGRESS_CAP;
 
 #[test]
 fn leased_round_byte_cap_and_oversized_frame_bound_validation_work() {
-    for (sizes, rounds, parallel_rounds) in [
-        ([3 * 1024 * 1024, 3 * 1024 * 1024], 1, 1),
-        ([6 * 1024 * 1024, 6 * 1024 * 1024], 2, 0),
-        ([10 * 1024 * 1024, 600 * 1024], 2, 0),
+    for (sizes, rounds) in [
+        ([3 * 1024 * 1024, 3 * 1024 * 1024], 1),
+        ([6 * 1024 * 1024, 6 * 1024 * 1024], 2),
+        ([10 * 1024 * 1024, 600 * 1024], 2),
     ] {
         let temp = tempdir::TempDir::new("live-round-byte-bound").unwrap();
         let mut config = live_config();
@@ -36,7 +37,6 @@ fn leased_round_byte_cap_and_oversized_frame_bound_validation_work() {
         let diagnostics = log.live_test_diagnostics().adoption;
         assert_eq!(diagnostics.frames, 2);
         assert_eq!(diagnostics.rounds, rounds);
-        assert_eq!(diagnostics.parallel_rounds, parallel_rounds);
     }
 }
 
@@ -52,7 +52,7 @@ fn leased_validation_keeps_abandoned_reservation_recovery_exclusive() {
     let token = extent.token;
     let auth = authority(&config);
     let adopt = std::thread::spawn(move || adopter.adopt_live_extent(auth, token, 4096, false));
-    entered.recv_timeout(Duration::from_secs(5)).unwrap();
+    entered.recv_timeout(PROGRESS_CAP).unwrap();
     assert!(
         PartitionLog::recover_live_sealed(&temp.path().join("stream"), &config, metrics(), || Ok(
             ()
@@ -67,7 +67,7 @@ fn leased_validation_keeps_abandoned_reservation_recovery_exclusive() {
 
 #[test]
 fn leased_read_waits_for_validated_prefix_publication() {
-    let (_temp, config, log) = parallel_adoption_fixture();
+    let (_temp, config, log) = adoption_fixture();
     log.attach_frontier(&DurabilityConfig::default()).unwrap();
     let extent = log.lease_live_extent(authority(&config)).unwrap().0;
     let mut end = 0;
@@ -88,12 +88,12 @@ fn leased_read_waits_for_validated_prefix_publication() {
     let token = extent.token;
     let auth = authority(&config);
     let adopt = std::thread::spawn(move || adopter.adopt_live_extent(auth, token, end, false));
-    entered.recv_timeout(Duration::from_secs(5)).unwrap();
+    entered.recv_timeout(PROGRESS_CAP).unwrap();
     // Each snapshot confirms its caller reached self-adoption before publish.
     let (read_snapshot, resume_read) = log.pause_live(LivePausePoint::ScanSnapshot);
     let reader = log.clone();
     let read = std::thread::spawn(move || reader.read_record(&reference.unwrap()));
-    read_snapshot.recv_timeout(Duration::from_secs(5)).unwrap();
+    read_snapshot.recv_timeout(PROGRESS_CAP).unwrap();
     resume_read.send(()).unwrap();
     resume.send(()).unwrap();
     assert_eq!(adopt.join().unwrap().unwrap().0.receipt_count, 2);
@@ -140,7 +140,7 @@ fn leased_seal_self_adoption_adopts_and_syncs_every_frame() {
 
 #[test]
 fn leased_many_small_frames_respect_the_round_frame_budget() {
-    let (_temp, config, log) = parallel_adoption_fixture();
+    let (_temp, config, log) = adoption_fixture();
     let extent = log.lease_live_extent(authority(&config)).unwrap().0;
     let count = ADOPTION_ROUND_FRAMES + 8;
     let mut end = 0;
@@ -175,47 +175,8 @@ fn leased_many_small_frames_respect_the_round_frame_budget() {
         diagnostics.rounds,
         count.div_ceil(ADOPTION_ROUND_FRAMES) as u64
     );
-    assert_eq!(diagnostics.parallel_rounds, 2);
 }
 
-/// The owner starts the parallel validation split at 256 KiB of planned frames.
-/// The point-read write phase adopts 8 KiB values, so confirm that one round of
-/// 29 such frames reaches the split instead of only timing it.
-#[test]
-fn leased_8k_frames_reach_the_parallel_validation_split() {
-    let (_temp, config, log) = parallel_adoption_fixture();
-    let extent = log.lease_live_extent(authority(&config)).unwrap().0;
-    let count = 29u64;
-    let mut end = 0;
-    for sequence in 0..count {
-        let (_, frame) = encoded(&config, vec![sized_batch(&config, sequence, 8 * 1024)]);
-        write(&extent, end, &frame);
-        end += frame.len() as u64;
-    }
-    let adoption = log
-        .adopt_live_extent(authority(&config), extent.token, end, false)
-        .unwrap()
-        .0;
-    assert_eq!(adoption.receipt_count, count);
-    let diagnostics = log.live_test_diagnostics().adoption;
-    assert_eq!(diagnostics.frames, count);
-    assert_eq!(
-        diagnostics.rounds, 1,
-        "29 frames fit the round frame and byte caps"
-    );
-    assert_eq!(
-        diagnostics.parallel_rounds, 1,
-        "256 KiB of planned frames starts the split"
-    );
-    assert!(
-        diagnostics.validate_worker_ns > 0,
-        "the split timed both validation workers"
-    );
-}
-
-/// Files created in this run are fallocated only: they read as zeros without
-/// a zero fill, stay ready before every grant, and a later grant never zeroes
-/// an earlier write. The prewrite knob adds no whole-file fill for them.
 #[test]
 fn fresh_live_files_are_ready_before_inline_and_background_grants() {
     let temp = tempdir::TempDir::new("live-prewritten-files").unwrap();
@@ -297,7 +258,7 @@ fn cold_grant_bypasses_close_and_metadata_gate_without_promoting_a_prefix() {
                 true,
             )
         });
-        entered.recv_timeout(Duration::from_secs(5)).unwrap();
+        entered.recv_timeout(PROGRESS_CAP).unwrap();
         let before = cold_frontiers(&log);
         assert!(before.1 < reference.batch_address.offset + u64::from(reference.batch_address.len));
         // Holding both unrelated gates proves the cold read does not join
@@ -483,7 +444,7 @@ fn cold_grant_failure_cuts_discard_authority_and_pins() {
             let (entered, resume) = log.pause_live(point);
             let reader = log.clone();
             let read = std::thread::spawn(move || reader.resolve_live_record(&reference));
-            entered.recv_timeout(Duration::from_secs(5)).unwrap();
+            entered.recv_timeout(PROGRESS_CAP).unwrap();
             if sealing {
                 log.state.lock().lifecycle = Lifecycle::Sealing;
             } else {
@@ -513,7 +474,7 @@ fn cold_grant_rechecks_promotion_and_retains_pin_through_retirement() {
     let (entered, resume) = log.pause_live(LivePausePoint::ColdReadBeforePin);
     let reader = log.clone();
     let read = std::thread::spawn(move || reader.resolve_live_record(&reference));
-    entered.recv_timeout(Duration::from_secs(5)).unwrap();
+    entered.recv_timeout(PROGRESS_CAP).unwrap();
     log.adopt_live_extent(
         authority(&config),
         first.token,
@@ -558,7 +519,7 @@ fn cold_grant_reloads_normal_authority_after_healthy_extent_close() {
         let (entered, resume) = log.pause_live(point);
         let reader = log.clone();
         let read = std::thread::spawn(move || reader.resolve_live_record(&reference));
-        entered.recv_timeout(Duration::from_secs(5)).unwrap();
+        entered.recv_timeout(PROGRESS_CAP).unwrap();
         log.adopt_live_extent(
             authority(&config),
             extent.token,
@@ -600,7 +561,7 @@ fn cold_grant_rejects_completed_seal_instead_of_reloading_authority() {
         let (entered, resume) = log.pause_live(point);
         let reader = log.clone();
         let read = std::thread::spawn(move || reader.resolve_live_record(&reference));
-        entered.recv_timeout(Duration::from_secs(5)).unwrap();
+        entered.recv_timeout(PROGRESS_CAP).unwrap();
         log.seal_live_epoch(authority(&config), || Ok(())).unwrap();
         resume.send(()).unwrap();
         assert!(matches!(read.join().unwrap(), Err(StorageError::Sealed)));

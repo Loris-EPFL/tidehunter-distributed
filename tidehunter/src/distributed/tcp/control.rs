@@ -169,6 +169,12 @@ pub(super) struct ControlContext {
     /// Test hook: parks an admitted `OpenLiveExports` inside its handler.
     #[cfg(test)]
     pub(super) before_open_live_exports: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    /// Test hook: the next `OpenLiveExports` fails.
+    #[cfg(test)]
+    pub(super) fail_next_live_exports: AtomicBool,
+    /// Test hook: the next coordinator lease renewal is refused.
+    #[cfg(test)]
+    pub(super) refuse_next_renewal: AtomicBool,
     /// Test hook: parks an admitted `OpenLiveArchive` inside its handler.
     #[cfg(test)]
     pub(super) before_open_live_archive: Mutex<Option<Box<dyn FnOnce() + Send>>>,
@@ -289,6 +295,10 @@ struct Shared {
     // storage lock. A test holds the append ticket without blocking the flusher.
     #[cfg(test)]
     before_stream_request: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    /// Test hook: runs after a control enqueues its flush barrier and before it
+    /// waits for the barrier reply.
+    #[cfg(test)]
+    pub(super) barrier_enqueued: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     /// Test-only: owner-wide flush barriers this owner enqueued, so a test can
     /// see that a request took no flush instead of inferring it from a timing.
     #[cfg(test)]
@@ -642,6 +652,8 @@ impl ControlOwner {
             ),
             #[cfg(test)]
             before_stream_request: Mutex::new(None),
+            #[cfg(test)]
+            barrier_enqueued: Mutex::new(None),
             durability: Mutex::new(DurabilityState {
                 config: DurabilityConfig::default(),
                 started: false,
@@ -849,7 +861,7 @@ impl ControlOwner {
         queue.requests += 1;
         queue.bytes += work.charge;
         queue.work.push_back(work);
-        self.shared.ready.notify_one();
+        queue.wake_for_front(&self.shared.ready);
         Submit::Accepted
     }
     /// Final process teardown: prevent new controls only after the session
@@ -919,6 +931,27 @@ impl ControlOwner {
     pub(super) fn flush_barriers_sent(&self) -> u64 {
         self.shared.flush_barriers_sent.load(Ordering::Relaxed)
     }
+
+    /// Test-only: whether an admitted fence is still queued behind earlier work.
+    pub(super) fn queued_fence_for_test(&self) -> bool {
+        self.shared
+            .queue
+            .lock()
+            .work
+            .iter()
+            .any(|work| matches!(&work.request, Request::Fence { .. }))
+    }
+
+    /// Test-only: whether an admitted live-export request is still queued
+    /// behind earlier work.
+    pub(super) fn queued_live_exports_for_test(&self) -> bool {
+        self.shared
+            .queue
+            .lock()
+            .work
+            .iter()
+            .any(|work| matches!(&work.request, Request::OpenLiveExports { .. }))
+    }
 }
 
 #[cfg(test)]
@@ -982,9 +1015,16 @@ impl ControlOwner {
     }
 }
 
-/// Holds the scheduling state of one running command. Dropping it (including on
-/// unwind) releases the slot and wakes every worker, so a waiting control or the
-/// appends queued behind a control can start.
+/// Holds the scheduling state of one running command and releases it on drop
+/// (also on unwind).
+///
+/// No wake is lost: workers check the queue under its lock and park only when
+/// the front cannot run. Each change that can make a front runnable leaves one
+/// worker that will check it: `try_submit` and a dequeue wake one when the
+/// front can run ([`Queue::wake_for_front`]), and the worker that drops a
+/// `Slot` checks the queue next itself. Only a worker that
+/// cannot check (unwinding) or a stopped owner, whose parked workers must see
+/// the queue drain and exit, wakes every worker.
 struct Slot<'a> {
     shared: &'a Shared,
     class: WorkClass,
@@ -993,7 +1033,9 @@ impl Drop for Slot<'_> {
     fn drop(&mut self) {
         let mut queue = self.shared.queue.lock();
         self.class.leave(&mut queue);
-        self.shared.ready.notify_all();
+        if queue.stopped || std::thread::panicking() {
+            self.shared.ready.notify_all();
+        }
     }
 }
 
@@ -1226,34 +1268,57 @@ impl ControlDiag {
     }
 }
 
-/// Stream requests overlap; the log orders their state changes. Exports
-/// overlap stream work and read-only file pages, but not a serving retirement,
-/// and that retirement waits for an export that has not started. Exclusive
-/// controls wait for all earlier stream, maintenance and export operations,
-/// including stream requests, and block later work until completion. Returns
-/// `None` once stopped and empty.
-fn next_work(shared: &Shared) -> Option<(ControlWork, Slot<'_>, ControlDiag)> {
-    let mut queue = shared.queue.lock();
-    loop {
-        let runnable = match queue.work.front() {
-            None if queue.stopped => return None,
+impl Queue {
+    /// How the front request would run now, or `None` if it must wait or the
+    /// queue is empty. Stream requests overlap; the log orders their state
+    /// changes. Exports overlap stream work and read-only file pages, but not a
+    /// serving retirement, and that retirement waits for an export that has not
+    /// started. Exclusive controls wait for all earlier stream, maintenance and
+    /// export operations, including stream requests, and block later work until
+    /// completion.
+    fn runnable(&self) -> Option<WorkClass> {
+        match self.work.front() {
             None => None,
-            Some(_) if queue.control_active => None,
+            Some(_) if self.control_active => None,
             Some(front) if is_stream_request(&front.request) => Some(WorkClass::Stream),
             Some(front) if is_maintenance_request(&front.request) => {
                 if is_retirement_request(&front.request) {
-                    (queue.active_exports == 0).then_some(WorkClass::Retirement)
+                    (self.active_exports == 0).then_some(WorkClass::Retirement)
                 } else {
                     Some(WorkClass::Maintenance)
                 }
             }
             Some(front) if is_export_request(&front.request) => {
-                (queue.active_retirements == 0).then_some(WorkClass::Export)
+                (self.active_retirements == 0).then_some(WorkClass::Export)
             }
             Some(front) if is_sealed_replay_page(&front.request) => Some(WorkClass::Control),
-            Some(_) => (queue.active_appends == 0).then_some(WorkClass::Control),
-        };
-        let Some(class) = runnable else {
+            Some(_) => (self.active_appends == 0).then_some(WorkClass::Control),
+        }
+    }
+
+    /// Wake one worker if the front can run. Otherwise remember what gates the
+    /// FIFO, so that a slow request can name its head-of-line blocker.
+    fn wake_for_front(&mut self, ready: &Condvar) {
+        if self.runnable().is_some() {
+            ready.notify_one();
+        } else if let Some(front) = self.work.front() {
+            self.last_blocker = Some(
+                self.active_control
+                    .unwrap_or_else(|| request_kind_name(&front.request)),
+            );
+        }
+    }
+}
+
+/// Dequeue the front request once it can run (see [`Queue::runnable`]).
+/// Returns `None` once stopped and empty.
+fn next_work(shared: &Shared) -> Option<(ControlWork, Slot<'_>, ControlDiag)> {
+    let mut queue = shared.queue.lock();
+    loop {
+        if queue.stopped && queue.work.is_empty() {
+            return None;
+        }
+        let Some(class) = queue.runnable() else {
             // Diagnostic: name what gates the FIFO — the executing exclusive
             // control, or the front request every later request waits behind —
             // so a slow request can report its head-of-line blocker.
@@ -1291,6 +1356,7 @@ fn next_work(shared: &Shared) -> Option<(ControlWork, Slot<'_>, ControlDiag)> {
         }
         let diag = ControlDiag::capture(&work, depth, blocker);
         class.enter(&mut queue);
+        queue.wake_for_front(&shared.ready);
         return Some((work, Slot { shared, class }, diag));
     }
 }
@@ -1702,6 +1768,13 @@ fn run(shared: &Shared) {
                 continue;
             }
             if matches!(enqueued, BarrierEnqueue::Sent) {
+                #[cfg(test)]
+                {
+                    let hook = shared.barrier_enqueued.lock().take();
+                    if let Some(hook) = hook {
+                        hook();
+                    }
+                }
                 #[cfg(test)]
                 let timeout = Duration::from_millis(shared.barrier_cap_ms.load(Ordering::Relaxed));
                 #[cfg(not(test))]
@@ -2754,6 +2827,11 @@ impl ControlContext {
                     if let Some(before_export) = before_export {
                         before_export();
                     }
+                }
+                // Relaxed: a test arms this before it starts the request.
+                #[cfg(test)]
+                if self.fail_next_live_exports.swap(false, Ordering::Relaxed) {
+                    return Err(TcpError::new("injected live export failure"));
                 }
                 let mut lifecycle = self.lifecycle.lock();
                 let mut inventory = self.inventory.lock();

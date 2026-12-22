@@ -14,9 +14,10 @@ use super::inflight::InFlight;
 use super::publisher_actor::{ChargeToken, ColdWaiterGuard, PublisherHandle};
 use super::range::RangeGate;
 use super::receipts::{ReceiptIndex, ReceiptWindow};
-use super::sequencer::{Resolution, Sequencer, TerminalTag};
+use super::sequencer::{Resolution, Sequencer};
 use crate::distributed::hybrid::table::HybridTable;
 use crate::key_shape::KeyShape;
+use crate::lock_metrics::ShardedCounter;
 use parking_lot::Mutex;
 use std::collections::{BTreeMap, HashMap, hash_map::RandomState};
 use std::path::PathBuf;
@@ -41,9 +42,8 @@ pub(in crate::distributed::remote_db) struct PublisherCheckpoint<'a> {
 }
 
 pub(in crate::distributed::remote_db) struct PublisherState {
-    /// The retry window: the last `WAL_REPLAY_WINDOW_BATCHES` published batches,
-    /// oldest first. Filled at publication and replaced by a persisted window at
-    /// open.
+    /// The retry window: the last `WAL_REPLAY_WINDOW_BATCHES` published batches.
+    /// Empty at open, filled at publication.
     pub recent: ReceiptWindow,
     pub positions: BTreeMap<(u32, u64), StreamPosition>,
     /// Adopted R1 callback starts; they only rise.
@@ -82,30 +82,31 @@ impl PublisherState {
     }
 }
 
-/// The engine's runtime counters, one atomic word each.
+/// The engine's runtime counters.
 ///
 /// They are diagnostics: no ownership, payload, admission or ordering decision
 /// reads them, so every update is `Relaxed` and the put path never takes a lock
-/// for them (the earlier `Mutex<CoreStats>` made each caller's ack serialize
-/// against every other caller's). A snapshot loads the words individually and is
-/// weakly consistent, which is the contract the mutex-protected struct already
-/// had for concurrent readers.
+/// for them. The counters that every write records are sharded per thread, so
+/// writers do not share a cache line. A snapshot sums the shards and loads the
+/// counters individually, so it is weakly consistent.
 pub(in crate::distributed::remote_db) struct CoreCounters {
     // LocalDbStats
-    pub admitted_batches: AtomicU64,
-    pub published_batches: AtomicU64,
-    pub validation_ns: AtomicU64,
-    pub storage_wait_ns: AtomicU64,
+    pub admitted_batches: ShardedCounter,
+    pub published_batches: ShardedCounter,
+    pub validation_ns: ShardedCounter,
+    pub storage_wait_ns: ShardedCounter,
     // AuthorityWriteStats
-    pub authority_windows: AtomicU64,
-    pub authority_batches: AtomicU64,
-    pub authority_prepare_ns: AtomicU64,
-    pub authority_admit_ns: AtomicU64,
+    pub authority_windows: ShardedCounter,
+    pub authority_batches: ShardedCounter,
+    /// Validation and routing time of the windows. The encode time of
+    /// `prepare_ns` adds to it in `authority_prepare_ns`.
+    pub routing_ns: ShardedCounter,
+    pub authority_admit_ns: ShardedCounter,
     // PipelineStats
-    pub prepare_calls: AtomicU64,
-    pub prepare_wall_ns: AtomicU64,
-    pub prepare_task_ns: AtomicU64,
-    pub concurrent_admitted: AtomicU64,
+    pub prepare_calls: ShardedCounter,
+    /// Encode time of the segments: `prepare_wall_ns` and `prepare_task_ns`.
+    pub prepare_ns: ShardedCounter,
+    pub concurrent_admitted: ShardedCounter,
     // ShutdownStats
     pub shutdown_drain_ns: AtomicU64,
     pub shutdown_checkpoint_ns: AtomicU64,
@@ -118,18 +119,17 @@ pub(in crate::distributed::remote_db) struct CoreCounters {
 impl CoreCounters {
     fn new(recovery: RecoveryStats) -> Self {
         Self {
-            admitted_batches: AtomicU64::new(0),
-            published_batches: AtomicU64::new(0),
-            validation_ns: AtomicU64::new(0),
-            storage_wait_ns: AtomicU64::new(0),
-            authority_windows: AtomicU64::new(0),
-            authority_batches: AtomicU64::new(0),
-            authority_prepare_ns: AtomicU64::new(0),
-            authority_admit_ns: AtomicU64::new(0),
-            prepare_calls: AtomicU64::new(0),
-            prepare_wall_ns: AtomicU64::new(0),
-            prepare_task_ns: AtomicU64::new(0),
-            concurrent_admitted: AtomicU64::new(0),
+            admitted_batches: ShardedCounter::new(),
+            published_batches: ShardedCounter::new(),
+            validation_ns: ShardedCounter::new(),
+            storage_wait_ns: ShardedCounter::new(),
+            authority_windows: ShardedCounter::new(),
+            authority_batches: ShardedCounter::new(),
+            routing_ns: ShardedCounter::new(),
+            authority_admit_ns: ShardedCounter::new(),
+            prepare_calls: ShardedCounter::new(),
+            prepare_ns: ShardedCounter::new(),
+            concurrent_admitted: ShardedCounter::new(),
             shutdown_drain_ns: AtomicU64::new(0),
             shutdown_checkpoint_ns: AtomicU64::new(0),
             shutdown_join_ns: AtomicU64::new(0),
@@ -159,7 +159,8 @@ impl CoreCounters {
             storage_wait_ns: database.storage_wait_ns,
             publication_ns: database.publication_ns,
             dispatch_ns: database.dispatch_ns,
-            authority_prepare_ns: self.authority_prepare_ns.load(Ordering::Relaxed),
+            authority_prepare_ns: self.routing_ns.load(Ordering::Relaxed)
+                + self.prepare_ns.load(Ordering::Relaxed),
             authority_admit_ns: self.authority_admit_ns.load(Ordering::Relaxed),
             authority_windows: self.authority_windows.load(Ordering::Relaxed),
             authority_batches: self.authority_batches.load(Ordering::Relaxed),
@@ -168,10 +169,11 @@ impl CoreCounters {
     }
 
     pub(in crate::distributed::remote_db) fn pipeline(&self) -> super::super::PipelineStats {
+        let prepare_ns = self.prepare_ns.load(Ordering::Relaxed);
         super::super::PipelineStats {
             prepare_calls: self.prepare_calls.load(Ordering::Relaxed),
-            prepare_wall_ns: self.prepare_wall_ns.load(Ordering::Relaxed),
-            prepare_task_ns: self.prepare_task_ns.load(Ordering::Relaxed),
+            prepare_wall_ns: prepare_ns,
+            prepare_task_ns: prepare_ns,
             concurrent_admitted: self.concurrent_admitted.load(Ordering::Relaxed),
             ..super::super::PipelineStats::default()
         }
@@ -275,8 +277,13 @@ pub(in crate::distributed::remote_db) struct TestHooks {
     pub panic_after_published_transition: Option<u64>,
     /// Test-only: panic with the terminal charge in its token, before drop.
     pub panic_before_terminal_drop: Option<u64>,
-    /// Test-only: every unfinished charge returned, with its terminal tag.
-    pub(super) terminal_returns: Vec<(Option<usize>, usize, super::sequencer::TerminalTag)>,
+    /// Test-only: every terminal charge returned, as `(owner, batches)`.
+    pub(super) terminal_returns: Vec<(usize, usize)>,
+    /// Test-only: panic once between a sequence's allocation and its slot
+    /// metadata.
+    pub(super) panic_in_allocation: bool,
+    /// Test-only: the bound of a stop's waits, instead of `config.timeout`.
+    pub(super) stop_timeout: Option<std::time::Duration>,
     /// Test-only: outcome waits of owning callers and of retries, entered and
     /// woken.
     pub caller_parks: usize,
@@ -312,6 +319,8 @@ pub(in crate::distributed::remote_db) struct TestHooks {
     /// the next stripe copies: the crash boundary between two completed
     /// stripes.
     pub relocation_stripe_interruption: bool,
+    /// Makes retirement treat every serving-stream inventory page as unstable.
+    pub retirement_unstable_inventory: bool,
 }
 
 /// Lock order for the final engine: fresh-range gate → ascending key shards →
@@ -431,8 +440,9 @@ impl WriteCore {
         let floor = Arc::new(PublishedFloor::new(published_next));
         // The deferred suffix is one entry per admitted sequence above the
         // range, so the sequencer window bounds it.
-        let range = Arc::new(RangeGate::new(open.config.max_pending_batches));
-        let capacity = open.config.max_pending_batches;
+        let bounds = admission.bounds();
+        let range = Arc::new(RangeGate::new(bounds.unfinished));
+        let capacity = bounds.ring;
         let owner_controls = open
             .clients
             .iter()
@@ -445,11 +455,6 @@ impl WriteCore {
             .live_metrics
             .as_ref()
             .and_then(|metrics| metrics.register().ok());
-        // The live-read fence is on the read path of the table, which exists
-        // before these counters; attach them once, before the first write.
-        if let Some(counters) = &publication_counters {
-            open.table.attach_publication_counters(Arc::clone(counters));
-        }
         // The state moves into the actor thread as soon as the core exists.
         let publisher_state = open.publisher;
         let publisher = PublisherHandle::new(
@@ -651,6 +656,16 @@ impl WriteCore {
         )
     }
 
+    /// How long a stop waits for harvesters, handoffs and the publication
+    /// drain.
+    pub(super) fn stop_timeout(&self) -> std::time::Duration {
+        #[cfg(test)]
+        if let Some(timeout) = self.test_hooks.lock().stop_timeout {
+            return timeout;
+        }
+        self.config.timeout
+    }
+
     pub(super) fn release_sequence(&self, sequence: u64) -> Result<(), LocalDbError> {
         let slots = self.sequencer.complete_release(sequence);
         self.admission.return_slots(slots).inspect_err(|error| {
@@ -690,7 +705,9 @@ impl WriteCore {
     /// outcome before any drain could return. Workers do that after dropping
     /// writer → publisher, so after the published prefix covers `next` this
     /// also waits, per slot, until each generation below `next` has its
-    /// outcome (installed after its read-cache fill) or has been reused.
+    /// outcome or has been reused. The outcome is installed before the
+    /// publication tail (dependency removal, retry receipt, cache warm), which
+    /// this does not wait for.
     fn wait_published_inner(&self, next: u64) -> Result<(), LocalDbError> {
         self.ensure_healthy()?;
         let deadline = std::time::Instant::now() + self.config.timeout;
@@ -855,12 +872,7 @@ impl WriteCore {
                     "a fail-stop outcome must carry the uncertain version",
                 );
             }
-            let terminal = if resolution == Resolution::Published {
-                TerminalTag::Published
-            } else {
-                TerminalTag::Unknown
-            };
-            let charge = data.capture_terminal(terminal);
+            let charge = data.capture_terminal();
             slot.done.notify_all();
             drop(data);
             if let Some(charge) = charge {

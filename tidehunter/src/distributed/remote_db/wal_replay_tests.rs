@@ -118,8 +118,7 @@ fn wal_replay_checkpointed_dataset_owner_restart_reads_all_keys() {
             config.storage.fragment_bytes = 64 * 1024;
             config.storage.wal_file_bytes = 1024 * 1024;
         },
-    )
-    .synchronous();
+    );
     fixture.config.read_cache_bytes = 0;
     let db = fixture.open();
     let epoch = db.epoch();

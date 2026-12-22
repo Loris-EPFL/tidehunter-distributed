@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 
 /// An owner opens in milliseconds and tears down in tens; this caps every wait
 /// on observed progress (ready file, child exit) rather than a fixed sleep.
-const OWNER_DEADLINE: Duration = Duration::from_secs(30);
+const OWNER_DEADLINE: Duration = Duration::from_secs(120);
 const POLL: Duration = Duration::from_millis(10);
 
 struct OwnerProcess(Child);

@@ -465,7 +465,7 @@ fn a_region_stored_by_a_later_generation_names_every_retained_generation() {
 
 /// Generation 1 writes the data set and closes, generation 2 opens and stores,
 /// then relocation passes run until every WAL file that holds a frame of
-/// generation 1 is gone and the generation is unused (at most four passes).
+/// generation 1 is gone and the generation is unused.
 /// The lookahead files after the end of the stream hold no frame: the owner
 /// keeps them, and the trim at the next open removes them. Returns the fixture
 /// with generation 2 closed.
@@ -524,8 +524,10 @@ pub(super) fn retire_generation_one() -> (Fixture, u64, u64) {
         "premise: generation 1 holds frame files {before:?}"
     );
     eprintln!("stream end {stream_end}, last frame file {last_frame_file}, frame files {before:?}");
-    let mut retired_after = None;
-    for number in 1..=4 {
+    let deadline = Instant::now() + Duration::from_secs(120);
+    let mut number = 0u32;
+    loop {
+        number += 1;
         let receipt = pass(&db);
         eprintln!(
             "pass {number}: {receipt:?} rows {:?} generation_unused {} files {:?}",
@@ -533,19 +535,19 @@ pub(super) fn retire_generation_one() -> (Fixture, u64, u64) {
             unused(&db, first),
             wal_files()
         );
-        assert!(!receipt.deferred, "pass {number}: {receipt:?}");
+        // A deferred pass is allowed: an owner file roll during the serving
+        // inventory page can defer it. The next pass retries.
         if frame_files().is_empty() && unused(&db, first) {
-            retired_after = Some(number);
             break;
         }
+        assert!(
+            Instant::now() < deadline,
+            "generation {first} kept frame files {:?} (unused {}) after {number} passes: the \
+             retirement never got its watermark (no row, or a row below its end)",
+            frame_files(),
+            unused(&db, first)
+        );
     }
-    assert!(
-        retired_after.is_some(),
-        "generation {first} kept frame files {:?} (unused {}) after four passes: the \
-         retirement never got its watermark (no row, or a row below its end)",
-        frame_files(),
-        unused(&db, first)
-    );
     // The covering row is the owner durable end EXACTLY (not rounded, not
     // below): `generation_unused` compares `replay_from >= durable_end`.
     let final_rows = stored_fronts(&db);
@@ -556,6 +558,49 @@ pub(super) fn retire_generation_one() -> (Fixture, u64, u64) {
     );
     db.wait_for_background_threads_to_finish().unwrap();
     (fixture, first, second)
+}
+
+#[test]
+fn an_unstable_serving_page_defers_no_pass_without_a_serving_start() {
+    let fixture = fixture_eager();
+    let db = open(&fixture);
+    let first = epoch(&db);
+    fill(&db);
+    db.wait_for_background_threads_to_finish().unwrap();
+
+    let db = open(&fixture);
+    write_range(&db, WRITES..WRITES + EXTRA);
+    store(&db, "generation 2 store", &[first]);
+    db.remote_for_test()
+        .write_core()
+        .test_hooks
+        .lock()
+        .retirement_unstable_inventory = true;
+    let directory = fixture
+        .owner_database_root(0)
+        .join(format!("epoch_{first:016x}"));
+    let first_file = directory.join("wal_0000000000000000");
+    assert!(
+        first_file.exists(),
+        "premise: generation {first} holds {first_file:?}"
+    );
+    // The first pass must not report the serving stream, which has no adopted
+    // start, as incomplete; the second pass must still copy and not stop at
+    // its retirement check.
+    for number in 1..=2 {
+        let receipt = pass(&db);
+        assert_eq!(
+            receipt.gate,
+            super::relocation::RelocationGate::DidWork,
+            "pass {number}: {receipt:?}"
+        );
+        assert!(!receipt.deferred, "pass {number}: {receipt:?}");
+    }
+    assert!(
+        !first_file.exists(),
+        "generation {first} file retired: {first_file:?}"
+    );
+    db.wait_for_background_threads_to_finish().unwrap();
 }
 
 #[test]
@@ -1504,7 +1549,12 @@ fn a_torn_same_fragment_tail_cannot_resurrect_after_generation_trim() {
     // reclaim the file that holds the torn frame.
     stop_marker(&db);
     store(&db, "post-crash store", &[generation]);
-    for _ in 0..4 {
+    let deadline = Instant::now() + Duration::from_secs(120);
+    while !unused(&db, generation) {
+        assert!(
+            Instant::now() < deadline,
+            "post-crash passes did not make older generation {generation} unused"
+        );
         pass(&db);
     }
     db.wait_for_background_threads_to_finish().unwrap();

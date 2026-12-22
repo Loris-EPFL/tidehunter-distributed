@@ -2,7 +2,8 @@ name: Rust Tests
 
 on:
   push:
-    branches: ["main", "feat/nvmeof-only"]
+    # Every merge to the default branch tests the merge commit.
+    branches: [w4/e2a-measurement]
   pull_request:
     types: [opened, synchronize, reopened, ready_for_review]
   workflow_dispatch:
@@ -24,7 +25,8 @@ env:
   CARGO_TERM_COLOR: always
   CARGO_BUILD_JOBS: "2"
   RUST_BACKTRACE: "1"
-  RUST_TEST_THREADS: "1"
+  # Two cases at a time: the checks.py default on the four-core runner.
+  RUST_TEST_THREADS: "2"
   # Keep panic diagnostics visible if a detached worker aborts libtest.
   RUST_TEST_NOCAPTURE: "1"
 
@@ -104,7 +106,7 @@ jobs:
     name: Mainnet replay
     needs: mainnet-fixture
     runs-on: ubuntu-24.04
-    # Bound cold native compilation, correctness, informational replay and upload.
+    # Bound cold native compilation, correctness and upload.
     timeout-minutes: 15
     env:
       CARGO_TARGET_DIR: ${{ github.workspace }}/target/mainnet-replay
@@ -154,21 +156,6 @@ jobs:
           python3 -B .github/scripts/mainnet_replay_ci.py correctness \
             --binary "$CARGO_TARGET_DIR/release/kv-research" \
             --output "$RUNNER_TEMP/mainnet-replay/correctness"
-
-      - name: Informational finite replay (not sustained/30 s, not decision data)
-        continue-on-error: true
-        # 120-second case deadline + 10-second grace; 180-second supervisor also
-        # bounds cold admission/preload. No performance value gates correctness.
-        timeout-minutes: 4
-        # R=512/native_default keeps production table shapes and geometry checks.
-        # Measured admission: 1,702,560,768 B disk (1.586 GiB) and 473,329,664 B
-        # RAM (0.441 GiB), within ~14-GB disk/16-GB RAM runner resources.
-        # Disk model: empirical 2x key/value payload + six open WAL fragments;
-        # not a universal amplification bound. Runtime checks actual free space.
-        run: |
-          python3 -B .github/scripts/mainnet_replay_ci.py benchmark \
-            --binary "$CARGO_TARGET_DIR/release/kv-research" \
-            --output "$RUNNER_TEMP/mainnet-replay/benchmark"
 
       - name: Retain replay summaries and diagnostics
         if: always()
@@ -223,9 +210,9 @@ jobs:
       - name: Build shared kernel TCP proof binary
         timeout-minutes: 10
         run: cargo +1.90 build --locked --offline -p kv-research --bin kv-research
-      - name: Gate single-owner recovery and write+read controller-loss resume in both durability tiers
+      - name: Gate single-owner recovery and write+read controller-loss resume
         # CI uses 8 MiB WAL members with 4 MiB fragments, crossing both boundaries.
-        # Cloud qualification keeps its 1 GiB members. Each tier loses its write
+        # Cloud qualification keeps its 1 GiB members. The run loses its write
         # controller and then its read controller; the read cells must resume on
         # a new controller and must never poison the authority the writer shares.
         timeout-minutes: 7
@@ -336,7 +323,7 @@ jobs:
           {
             echo "### Kernel NVMe/TCP recovery proofs"
             echo "Kernel: $(uname -r)"
-            echo "Single-owner abrupt-crash recovery (gating): both history modes, both tiers."
+            echo "Single-owner abrupt-crash recovery (gating)."
             echo "Single-owner controller loss (gating): the active write controller is deleted and the next write must resume through a new controller."
             if [ -f "$RUNNER_TEMP/kernel-nvme-tcp$KERNEL_TCP_STATE/single-owner/summary.json" ]; then
               echo '```json'
@@ -385,14 +372,15 @@ jobs:
     name: ${{ matrix.name }}
     runs-on: ubuntu-24.04
     # Each profile carries its own cap. The leased profiles split their test
-    # suites into four name shards: the measured longest shard is 19 minutes
-    # against 72 minutes for the whole profile. The old 120-minute wall killed
-    # both jobs with every test passing (runs 45472973711 and 45478909841,
-    # attempt 1).
+    # suites into name shards: the distributed profile into four (the longest
+    # measured 38 minutes against 72 for the whole profile), the fabric profile,
+    # which runs only what its features add and the transport tests, into two.
+    # The old 120-minute wall killed both jobs with every test passing (runs
+    # 45472973711 and 45478909841, attempt 1).
     timeout-minutes: ${{ matrix.timeout }}
     strategy:
       fail-fast: false
-      max-parallel: 3
+      max-parallel: 10
       matrix:
         include:
           - profile: format
@@ -441,25 +429,13 @@ jobs:
             name: Leased OFI Tests shard 0
             setup: fabric
             shard: 0
-            shards: 4
+            shards: 2
             timeout: 75
           - profile: fabric
             name: Leased OFI Tests shard 1
             setup: fabric
             shard: 1
-            shards: 4
-            timeout: 75
-          - profile: fabric
-            name: Leased OFI Tests shard 2
-            setup: fabric
-            shard: 2
-            shards: 4
-            timeout: 75
-          - profile: fabric
-            name: Leased OFI Tests shard 3
-            setup: fabric
-            shard: 3
-            shards: 4
+            shards: 2
             timeout: 75
           - profile: software-fabric
             name: Software OFI Tests
@@ -548,8 +524,8 @@ jobs:
       # Software providers and deterministic fixtures are correctness checks,
       # not evidence of RDMA hardware activity or network performance.
       - name: Run selected profile
-        # The longest measured shard is 19 minutes and the rest stay under 13;
-        # the cap covers runner contention, not a slow suite.
+        # The longest measured shard is 38 minutes with a cold build cache; the
+        # cap covers runner contention, not a slow suite.
         timeout-minutes: 55
         run: >-
           python3 .github/scripts/checks.py "${{ matrix.profile }}"

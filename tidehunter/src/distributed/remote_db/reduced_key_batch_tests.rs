@@ -78,8 +78,8 @@ fn positions_of(
 }
 
 /// Publish every write, advance the durable cut the fixture's records lag, and
-/// flush: every dirty cell becomes Unloaded, and the value LRU of an unloaded
-/// cell is never served, so a read resolves a member position.
+/// flush: every dirty cell becomes Unloaded. A read then resolves a member
+/// position, unless the keyspace has a value cache that still holds the key.
 fn unload_all(db: &Arc<Db>) {
     let remote = db.remote_for_test();
     let core = remote.write_core();
@@ -148,7 +148,8 @@ fn a_reduced_multi_get_fetches_each_owner_once_for_unloaded_cells() {
         tempdir::TempDir::new("reduced-batch-unloaded").expect("scratch directory"),
         2,
         128,
-        reduced_shape(16),
+        // No native value cache: every slot is an owner miss.
+        reduced_shape(0),
         2,
         // Every dirty cell is stale: the forced pass flushes and unloads.
         |config| config.index.snapshot_unload_threshold = 0,
@@ -256,18 +257,24 @@ fn a_reduced_multi_get_repairs_a_retired_member_and_fails_on_a_deadline() {
     db.wait_for_background_threads_to_finish().unwrap();
 }
 
-/// Two full keys with one reduction share an index entry. Both slots resolve
-/// that one member position, and only the slot whose key the member itself names
-/// may answer with the value; a batch that trusts the index entry answers the
-/// other key too, which is the bug this test kills. Every read runs with the
-/// cells unloaded, so the value LRU cannot answer either slot.
+/// Two full keys with one reduction share an index entry. Only the slot whose key
+/// the value itself names may answer with it; a batch that trusts the index
+/// entry answers the other key too, which is the bug this test kills. Every read
+/// runs with the cells unloaded: without a value cache both slots resolve the one
+/// member position, with one they resolve its resident entry.
 #[test]
 fn a_reduced_multi_get_binds_a_shared_reduction_to_the_members_own_key() {
+    for cache in [0, 16] {
+        assert_a_shared_reduction_binds_the_own_key(cache);
+    }
+}
+
+fn assert_a_shared_reduction_binds_the_own_key(cache: usize) {
     let fixture = Fixture::new_with_root(
         tempdir::TempDir::new("reduced-batch-collision").expect("scratch directory"),
         2,
         128,
-        reduced_shape(16),
+        reduced_shape(cache),
         2,
         |config| config.index.snapshot_unload_threshold = 0,
         |_| {},
@@ -286,18 +293,21 @@ fn a_reduced_multi_get_binds_a_shared_reduction_to_the_members_own_key() {
     db.insert(ks, second.clone(), vec![0x22; 8])
         .expect("write the second key");
     unload_all(&db);
-    let cut = db.remote_for_test().published_cut().expect("published cut");
     let keys = [first.clone(), second.clone()];
-    let positions = positions_of(db.remote_for_test().hybrid_table(), ks, &keys, cut);
-    assert!(
-        positions[0].same_physical(&positions[1]),
-        "premise: both full keys name the one member of their shared index entry",
-    );
+    if cache == 0 {
+        let cut = db.remote_for_test().published_cut().expect("published cut");
+        let positions = positions_of(db.remote_for_test().hybrid_table(), ks, &keys, cut);
+        assert!(
+            positions[0].same_physical(&positions[1]),
+            "premise: both full keys name the one member of their shared index entry",
+        );
+    }
 
     let queries = [first.clone(), second.clone(), second.clone(), first.clone()];
+    let submissions = db.remote_for_test().live_read_submission_count();
     let values = db.multi_get(ks, &queries);
     let expected: [Option<Vec<u8>>; 4] = [None, Some(vec![0x22; 8]), Some(vec![0x22; 8]), None];
-    for (slot, expected) in expected.iter().enumerate() {
+    for (slot, (query, expected)) in queries.iter().zip(&expected).enumerate() {
         assert_eq!(
             values[slot]
                 .as_ref()
@@ -306,19 +316,48 @@ fn a_reduced_multi_get_binds_a_shared_reduction_to_the_members_own_key() {
             expected.as_deref(),
             "slot {slot} of the shared reduction",
         );
+        assert_eq!(
+            db.get(ks, query).expect("scalar read").as_deref(),
+            expected.as_deref(),
+            "the scalar read of slot {slot}",
+        );
+        assert_eq!(
+            db.exists(ks, query).expect("presence read"),
+            expected.is_some(),
+            "the presence of slot {slot}",
+        );
     }
+    if cache > 0 {
+        assert_eq!(
+            db.remote_for_test().live_read_submission_count(),
+            submissions,
+            "the resident entry of the unloaded cell answers without an owner read",
+        );
+    }
+    let rows: Vec<(Vec<u8>, Vec<u8>)> = db
+        .iterator(ks)
+        .map(|row| row.expect("iterator row"))
+        .map(|(key, value)| (key.to_vec(), value.to_vec()))
+        .collect();
+    assert_eq!(
+        rows,
+        [(second.clone(), vec![0x22; 8])],
+        "the iterator yields the one member of the shared entry under its own key",
+    );
 
     // Writing the first key again moves the entry to its member; the second key
     // becomes the absent one, and the scalar read still agrees with the batch.
     db.insert(ks, first.clone(), vec![0x33; 8])
         .expect("rewrite the first key");
     unload_all(&db);
-    let cut = db.remote_for_test().published_cut().expect("published cut");
-    let positions = positions_of(db.remote_for_test().hybrid_table(), ks, &keys, cut);
-    assert!(
-        positions[0].same_physical(&positions[1]),
-        "premise: both full keys still name one member position",
-    );
+    if cache == 0 {
+        let cut = db.remote_for_test().published_cut().expect("published cut");
+        let positions = positions_of(db.remote_for_test().hybrid_table(), ks, &keys, cut);
+        assert!(
+            positions[0].same_physical(&positions[1]),
+            "premise: both full keys still name one member position",
+        );
+    }
     let values = db.multi_get(ks, &keys);
     let expected: [Option<Vec<u8>>; 2] = [Some(vec![0x33; 8]), None];
     for (slot, key) in keys.iter().enumerate() {

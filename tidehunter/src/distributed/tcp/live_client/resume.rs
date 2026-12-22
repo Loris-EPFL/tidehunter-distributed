@@ -846,6 +846,17 @@ impl Client {
             return Err(error);
         }
         self.live_leased.probe_bound_lease = false;
+        #[cfg(test)]
+        if let Some((entered, release)) = self
+            .live_leased
+            .probe_entry_gate
+            .lock()
+            .ok()
+            .and_then(|mut gate| gate.take())
+        {
+            let _ = entered.send(());
+            let _ = release.recv();
+        }
         let remaining = ceiling.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
             return Err(TcpError::with_kind(
@@ -1194,6 +1205,27 @@ impl Client {
     /// pages it supersedes. Sequential order keeps a torn frame at the tail: a
     /// first failure below a valid second frame leaves a hole recovery stops at.
     fn rewrite_retained(&mut self, deadline: Instant) -> Result<u64, TcpError> {
+        // The bytes of each retained page write, rebuilt from its frames
+        // before the retained set moves out; empty for other writes.
+        let mut scratch = Vec::new();
+        let images = self
+            .live_leased
+            .retained
+            .iter()
+            .map(|frame| match &frame.payload {
+                RetainedBytes::Packed {
+                    start,
+                    len,
+                    prefix,
+                    frames,
+                } => {
+                    let mut page = vec![0; *len];
+                    super::fill_page(*start, prefix, frames, &mut page, &mut scratch)?;
+                    Ok(page)
+                }
+                _ => Ok(Vec::new()),
+            })
+            .collect::<Result<Vec<_>, TcpError>>()?;
         let retained: Vec<RetainedFrame> = std::mem::take(&mut self.live_leased.retained).into();
         let open = {
             let packed = &self.live_leased.packed;
@@ -1229,12 +1261,14 @@ impl Client {
                 if frame.token != *token {
                     continue;
                 }
-                if let RetainedBytes::Packed { start, bytes } = &frame.payload {
-                    sources.push((
-                        Some(index),
-                        *start,
-                        start.saturating_add(bytes.len() as u64),
-                    ));
+                match &frame.payload {
+                    RetainedBytes::Packed { start, len, .. } => {
+                        sources.push((Some(index), *start, start.saturating_add(*len as u64)));
+                    }
+                    // The marker block supersedes older snapshots of its page;
+                    // it is written whole above.
+                    RetainedBytes::Skip { .. } => sources.push((None, frame.start, frame.end)),
+                    RetainedBytes::Frame(_) => {}
                 }
             }
             if let Some((open_token, start, end)) = open
@@ -1266,12 +1300,8 @@ impl Client {
             let replay = if task.whole {
                 self.rewrite_frame(&retained[task.frame], deadline)
             } else {
-                let RetainedBytes::Packed { bytes, .. } = &retained[task.frame].payload else {
-                    result = Err(TcpError::new("packed replay task names a whole frame"));
-                    break;
-                };
                 let end = task.offset.saturating_add(task.len);
-                let Some(slice) = bytes.get(task.offset..end) else {
+                let Some(slice) = images[task.frame].get(task.offset..end) else {
                     result = Err(TcpError::new(
                         "packed replay slice outside the retained page",
                     ));
@@ -1283,14 +1313,17 @@ impl Client {
                 result = Err(error);
                 break;
             }
-            if task.whole && matches!(retained[task.frame].payload, RetainedBytes::Skip) {
+            if task.whole
+                && matches!(&retained[task.frame].payload, RetainedBytes::Skip { lead } if lead.is_empty())
+            {
                 drop_marker[task.frame] = true;
             }
             rewritten += 1;
         }
-        // A marker whose completed rewrite is on disk needs no second resend;
-        // the owner validates it at close. Keep every other frame for the next
-        // resume or adoption prune, including frames after a failed task.
+        // A marker block of its own needs no second resend once its rewrite is
+        // on disk; the owner validates it at close. Keep every other frame for
+        // the next resume or adoption prune, including frames after a failed
+        // task.
         let mut dropped = 0usize;
         let kept: Vec<RetainedFrame> = retained
             .into_iter()
@@ -1429,25 +1462,34 @@ impl Client {
                 )?;
                 (id, group.len())
             }
-            RetainedBytes::Packed { start, bytes } => {
+            RetainedBytes::Packed {
+                start,
+                len,
+                prefix,
+                frames,
+            } => {
                 let id = self.next_live_io_id()?;
                 let offset = start % extent.extent.segment.bytes;
                 self.write_frame(
                     super::FrameWrite {
                         id,
                         offset,
-                        len: bytes.len(),
+                        len: *len,
                         deadline: frame_deadline,
                     },
                     // The whole page range, including the already-written
                     // prefix of its first page: a rewrite is byte-identical.
-                    &mut super::FrameSeal::Packed(bytes),
+                    &mut super::FrameSeal::Page {
+                        base: *start,
+                        prefix,
+                        frames,
+                    },
                     false,
                     None,
                 )?;
-                (id, bytes.len())
+                (id, *len)
             }
-            RetainedBytes::Skip => {
+            RetainedBytes::Skip { lead } => {
                 #[cfg(test)]
                 if std::mem::take(&mut self.live_leased.fail_marker_rewrite_once) {
                     return Err(TcpError::with_kind(
@@ -1464,7 +1506,7 @@ impl Client {
                         len: crate::distributed::group::LIVE_BLOCK_SIZE,
                         deadline: frame_deadline,
                     },
-                    &mut super::FrameSeal::Skip,
+                    &mut super::FrameSeal::Skip { lead },
                     false,
                     None,
                 )?;
@@ -1489,7 +1531,7 @@ impl Client {
             validity.lapse_for_test();
         }
         self.harvest_rewrite(id, frame_deadline)?;
-        if matches!(frame.payload, RetainedBytes::Skip) {
+        if matches!(frame.payload, RetainedBytes::Skip { .. }) {
             for slot in self.live_leased.slots.iter_mut() {
                 if slot.token == frame.token && slot.frame_len == 0 {
                     slot.completed = true;
@@ -1501,7 +1543,7 @@ impl Client {
 
     /// Rewrite the packed page bytes appended after the last flush. They have
     /// no retained entry yet, and a data break lost the queue that would have
-    /// carried them; the open page buffer is their only copy.
+    /// carried them; the open page's frames are their only copy.
     fn rewrite_unflushed_packed(&mut self, deadline: Instant) -> Result<(), TcpError> {
         let packed = &self.live_leased.packed;
         if packed.appended_end() <= packed.written_end {
@@ -1512,13 +1554,17 @@ impl Client {
         let write_end = crate::distributed::group::packed::page_ceil(appended);
         let write_len = usize::try_from(write_end - start)
             .map_err(|_| TcpError::new("packed resume page length overflow"))?;
-        let mut bytes = packed.buffer.clone();
-        bytes.resize(write_len, 0);
+        let (prefix, frames) = packed.retained(start, appended);
         let frame = RetainedFrame {
             token: packed.token,
             start,
             end: appended,
-            payload: RetainedBytes::Packed { start, bytes },
+            payload: RetainedBytes::Packed {
+                start,
+                len: write_len,
+                prefix,
+                frames,
+            },
         };
         self.rewrite_frame(&frame, deadline)?;
         // Keep the rewritten open page as the newest retained snapshot. A
