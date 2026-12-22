@@ -2456,6 +2456,10 @@ fn warm_published(core: &WriteCore, entry: Published) -> Result<(), LocalDbError
             }
         }
     }
+    #[cfg(test)]
+    {
+        core.test_hooks.lock().warmed_batches += 1;
+    }
     Ok(())
 }
 

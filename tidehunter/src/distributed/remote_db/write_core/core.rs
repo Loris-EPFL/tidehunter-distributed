@@ -233,6 +233,8 @@ pub(in crate::distributed::remote_db) struct TestHooks {
     pub panic_after_concurrent_admissions: Option<u64>,
     pub skip_shutdown_checkpoint: bool,
     pub before_publish: Option<(mpsc::SyncSender<()>, mpsc::Receiver<()>)>,
+    /// Published batches whose read-cache warm, or `DropCells` eviction, is done.
+    pub warmed_batches: u64,
     /// Parks the publication actor at the top of its service loop: it sends
     /// once, then waits for the resume. Taken once, so the actor runs free
     /// afterwards.
