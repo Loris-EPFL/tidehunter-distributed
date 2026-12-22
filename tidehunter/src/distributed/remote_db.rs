@@ -18,7 +18,7 @@ use super::hybrid::StoredSnapshot;
 use super::hybrid::loader::CutLatch;
 use super::hybrid::loader::{CutSources, allocation_capacity};
 use super::hybrid::position::VersionPosition;
-use super::hybrid::read::ValueReader;
+use super::hybrid::read::{ValueReader, is_empty_value_position};
 use super::hybrid::region::StreamFront;
 use super::hybrid::replay::{ReplayTransport, replay_into};
 use super::hybrid::table::{HybridTable, ResolvedValue};
@@ -2922,6 +2922,19 @@ impl RemoteDatabase {
             }
         };
         let refill = refill && descriptor.value_cache_size().is_some();
+        if is_empty_value_position(descriptor, key, position) {
+            let value = Bytes::new();
+            if refill {
+                table.refill_value(
+                    ks,
+                    reduced.into_owned().into(),
+                    position,
+                    Bytes::copy_from_slice(key),
+                    value.clone(),
+                );
+            }
+            return Ok(Some(value));
+        }
         let at = reduced.as_ref();
         let reader = &self.reader;
         let resolve = || table.get_value(ks, key, cut);
@@ -3128,6 +3141,20 @@ impl RemoteDatabase {
                             .then_some(value)));
                     }
                     Ok(Some(ResolvedValue::Position(position))) => {
+                        if is_empty_value_position(descriptor, key, position) {
+                            let value = Bytes::new();
+                            if refill && descriptor.value_cache_size().is_some() {
+                                table.refill_value(
+                                    ks,
+                                    Bytes::copy_from_slice(descriptor.reduce_key(key).as_ref()),
+                                    position,
+                                    Bytes::copy_from_slice(key),
+                                    value.clone(),
+                                );
+                            }
+                            results.push(Ok(Some(value)));
+                            continue;
+                        }
                         if rows.is_empty() {
                             rows.reserve(page.len());
                             slots.reserve(page.len());
@@ -4138,6 +4165,9 @@ mod stream_bound_tests;
 
 #[cfg(test)]
 mod value_cache_tests;
+
+#[cfg(test)]
+mod empty_value_tests;
 
 #[cfg(test)]
 mod reduced_key_batch_tests;
