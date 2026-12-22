@@ -1405,6 +1405,61 @@ fn iterator_refill_uses_the_value_read_cache() {
 }
 
 #[test]
+fn remote_open_refuses_requested_batch_compression() {
+    use crate::compressed_batch::BatchCodec;
+    use crate::config::Config;
+    use crate::db::DbError;
+    use crate::distributed::sui::Db;
+    use crate::key_shape::KeyType;
+    let shape = KeyShape::new_single(4, 1, KeyType::uniform(1));
+    let fixture = Fixture::new_with_config(128, shape.clone(), 2, |config| {
+        config.index.batch_codec = Some(BatchCodec::Lz4);
+        config.index.compressed_batch_cache_bytes = Some(4096);
+    });
+    let path = fixture.temp.path().join("authority");
+    let error = Db::open_remote_local_fixture(&path, fixture.shape.clone(), fixture.config.clone())
+        .err()
+        .expect("batch compression is refused on the distributed route");
+    let DbError::Io(io) = error else {
+        panic!("the compression refusal is a typed input error");
+    };
+    assert_eq!(io.kind(), std::io::ErrorKind::InvalidInput);
+    let message = io.to_string();
+    assert!(
+        message.contains(&path.display().to_string()),
+        "the error names the database: {message}"
+    );
+    assert!(
+        message.contains("index.batch_codec")
+            && message.contains("index.compressed_batch_cache_bytes"),
+        "the error names the requested settings: {message}"
+    );
+    assert!(
+        message.contains("local disk"),
+        "the error states that the database can stay on local disk: {message}"
+    );
+
+    let native_dir = tempdir::TempDir::new("sui-native-compression").unwrap();
+    let mut native_config = Config::small();
+    native_config.batch_codec = Some(BatchCodec::Lz4);
+    native_config.compressed_batch_cache_bytes = Some(4096);
+    let native = Db::open_native(
+        native_dir.path(),
+        shape,
+        Arc::new(native_config),
+        crate::metrics::Metrics::new_in_enabled(&prometheus::Registry::new(), false),
+    )
+    .expect("native open keeps the compression setting");
+    let ks = native.ks("root");
+    let mut batch = native.write_batch();
+    batch.write(ks, 1u32.to_be_bytes().to_vec(), vec![7u8; 16]);
+    batch.commit().expect("native compressed batch commit");
+    native
+        .wait_for_background_threads_to_finish()
+        .expect("close the native database");
+}
+
+#[test]
 fn iterator_counters_publish_only_at_walk_end() {
     use crate::distributed::sui::Db;
     let mut fixture = Fixture::new();

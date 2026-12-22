@@ -1959,10 +1959,24 @@ impl RemoteDatabase {
         if config.cpu_dma_latency {
             super::pm_qos::hold_process_request()?;
         }
-        // Reported once per open and never an error: native batch compression has
-        // no meaning on the leased route, which carries whole owner frames.
+        // The leased value route carries whole owner frames, not native
+        // compressed batches. A request must not silently write raw data.
         if let Some(report) = config.index.unsupported_report(&path.display().to_string()) {
-            eprintln!("{report}");
+            let setting = match (
+                config.index.batch_codec.is_some(),
+                config.index.compressed_batch_cache_bytes.is_some(),
+            ) {
+                (true, true) => "index.batch_codec and index.compressed_batch_cache_bytes",
+                (true, false) => "index.batch_codec",
+                (false, true) => "index.compressed_batch_cache_bytes",
+                (false, false) => "index.batch_codec",
+            };
+            return Err(LocalDbError::with_kind(
+                std::io::ErrorKind::InvalidInput,
+                format!(
+                    "{report}; requested setting: {setting}; keep this database on the local disk"
+                ),
+            ));
         }
         let shape_yaml = shape.to_yaml().map_err(LocalDbError::component)?;
         // Preserve callback closures; YAML describes the shape, not its policy.
