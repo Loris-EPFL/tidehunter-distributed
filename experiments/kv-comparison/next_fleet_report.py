@@ -94,7 +94,8 @@ CLAIMS = {
     "read-c4": ("throughput", "p50"), "read-c8": ("throughput", "p50"),
     "read-c16": ("throughput", "p50", "p99"), "write-c8": _RATE, "write-c16": _RATE,
     "mix50-c8": _RATE, "mix50-c16": _RATE, "write-batch-k16-c16": _RATE,
-    "read-batch-k16-c16": _RATE, "restore": ("restore_s",),
+    "read-batch-k16-c16": _RATE, "sweep-read-c64": _RATE, "sweep-read-c256": _RATE,
+    "sweep-write-c64": _RATE, "restore": ("restore_s",),
 }
 NOISE_METRICS = ("throughput", "p50", "p99", "p999", "restore_s", "ingest_s", "verify_s")
 # Minutes measured on 21 December, for the hours and cost of the repeat list.
@@ -238,6 +239,12 @@ def check_settings(rounds, rehearsal):
                 profile = "desktop_sui_rehearsal" if size is None else "desktop_rehearsal"
             else:
                 profile = matched_settings.profile_for_window(dist_selection)
+            if size is not None:
+                try:
+                    matched_settings.compare_arm_jobs(native["job"], dist["job"])
+                except matched_settings.MatchedSettingsError as error:
+                    raise ReportError(f"round {name} {CELL_NAMES[(dist_selection, size)]}: "
+                                      f"{error}") from error
             both = sorted(_phase_evidence(dist) & _phase_evidence(native))
             _require(both, f"round {name}: no settings evidence for {dist_selection} {size}")
             for relative in both:
@@ -558,7 +565,7 @@ def judge(data, skipped, rounds, expected, history, rehearsal):
                 verdicts[key] = ("", "")
                 continue
             if skips:
-                verdicts[key] = ("none", "no comparison (not run: "
+                verdicts[key] = ("none", "not comparable (not run: "
                                  + " and ".join(sorted(skips)) + ")")
                 continue
             a, b = _runs(arms.get("distributed")), _runs(arms.get("single node"))
@@ -571,6 +578,13 @@ def judge(data, skipped, rounds, expected, history, rehearsal):
                                  else "distributed not higher")
                 continue
             text = f"distributed/single = {math.exp(log):.3g}"
+            if claimed(metric, workload):
+                text += "; " + ", ".join(
+                    f"{arm} [{number(min(values))} to {number(max(values))}]"
+                    for arm, values in (("distributed", a), ("single node", b)))
+            if metric == "p999":
+                verdicts[key] = ("none", f"shown only: {text}")
+                continue
             noise = noise_of(history, metric, workload)
             if noise is None:
                 verdicts[key] = ("none", text + " (no noise history)")
@@ -733,6 +747,29 @@ def rows_of(table, data, skipped, rounds, verdicts, ran):
     return header, body
 
 
+def within_cell(data, rounds, history):
+    """Round 1: how far a read differs from its repeat in the same cell, beside the
+    noise of the past runs, as percentages."""
+    body = []
+    for metric in ("throughput", "p50", "p99"):
+        for (cell, workload), arms in data.get(metric, {}).items():
+            if not workload.endswith("-again"):
+                continue
+            first = data[metric].get((cell, workload.removesuffix("-again")), {})
+            row = [cell, workload.removesuffix("-again"), metric]
+            for arm, short in (("distributed", "dist"), ("single node", "single")):
+                pair = [values[0] for values in (first.get(arm), arms.get(arm))
+                        if rounds and values and values[0]]
+                row.append(f"{abs(_log_ratio(*pair)):.0%}" if len(pair) == 2 else NOT_MEASURED)
+                found = history["noise"].get(f"{short}|read|{metric}")
+                row.append(f"{found['p80']:.0%}" + ("" if found["same_engine"] else
+                                                    " (upper bound)") if found else "")
+            body.append(row)
+    return markdown_table(["value", "workload", "metric", "distributed, same cell",
+                           "distributed, past runs", "single node, same cell",
+                           "single node, past runs"], body)
+
+
 def markdown_table(header, body):
     lines = ["| " + " | ".join(header) + " |", "|" + "---|" * len(header)]
     lines += ["| " + " | ".join(row) + " |" for row in body]
@@ -853,7 +890,12 @@ def build(rounds_spec, out, *, manifest=None, rehearsal=False, tool_receipts=(),
         verdicts = judge(data, skipped, list(rounds), expected, history, rehearsal)
         remaining = repeat_plan(data, verdicts, expected) if rounds else {}
         facts["repeats"] = repeat_text(remaining) if rounds else "*Filled after round 1.*"
+        facts["within_cell"] = within_cell(data, list(rounds), history)
         write_report(out, skeleton, data, skipped, list(rounds), verdicts, ran, facts)
+    if rounds:
+        (Path(out) / "repeat.json").write_text(json.dumps({"cells": [
+            {"selection": selection, "value_size": size, "phases": cell["phases"]}
+            for (selection, size), cell in remaining.items()]}, indent=1) + "\n")
     return remaining
 
 

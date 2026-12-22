@@ -27,9 +27,18 @@ class ReportTest(unittest.TestCase):
         cls.manifest = json.loads((cls.evidence / "manifest.json").read_text())
         cls.receipts = [json.loads(path.read_text())
                         for path in cls.evidence.glob("*.build.json")]
+        # The fixture ran the four rows of its time: its cells are its own jobs.
+        jobs = {}
+        for path in (cls.evidence / "round").glob("*/receipt.json"):
+            job = json.loads(path.read_text())["job"]
+            size = None if job["selection"] in report.RESTORE else job["value_size"]
+            jobs[(job["selection"], size)] = job
+        cls.definitions = mock.patch.object(report, "definitions", lambda rehearsal: jobs)
+        cls.definitions.start()
 
     @classmethod
     def tearDownClass(cls):
+        cls.definitions.stop()
         cls.temp.cleanup()
 
     def setUp(self):
@@ -71,6 +80,12 @@ class ReportTest(unittest.TestCase):
         self.assertEqual(round(row["distributed"][0]), 46485)
         self.assertIn("| clear: distributed/single = 0.116 (1 run) |",
                       self.line(text, "Throughput", "4 KiB", "read-c1"))
+        # A claimed metric names both ranges; p99.9 is shown and claims nothing.
+        self.assertRegex(self.line(text, "Latency p50", "4 KiB", "read-c1"),
+                         r"clear: distributed/single = \S+; distributed \[\d.* to .*\], "
+                         r"single node \[\d.* to .*\] \(1 run\)")
+        self.assertIn("| shown only: distributed/single = ",
+                      self.line(text, "Latency p99.9", "4 KiB", "read-c1"))
         self.assertIn("20 phase pairs compared", text)
         self.assertIn("95321acc1a62bc087ed6767b25b798729d06c904", text)
         self.assertEqual(round(values[("restore_s", "restore", "restore")]["distributed"][0]), 214)
@@ -101,8 +116,8 @@ class ReportTest(unittest.TestCase):
         plan = report.build({"r1": [first]}, out, manifest=self.manifest, rehearsal=True,
                             tool_receipts=self.receipts)
         text = (out / "report.md").read_text()
-        self.assertIn("| close: distributed/single = 0.99 (within twice the noise of ",
-                      self.line(text, "Throughput", "4 KiB", "mix50-c8"))
+        self.assertRegex(self.line(text, "Throughput", "4 KiB", "mix50-c8"),
+                         r"close: distributed/single = 0.99; .* \(within twice the noise of ")
         cell = plan[(report.campaign.W1A, 4096)]
         # A check row is never repeated, and no write after the row is needed.
         self.assertEqual((cell["rows"], cell["phases"]), (["mix50-c8"], ["mix50-c8"]))
@@ -182,12 +197,17 @@ class ReportTest(unittest.TestCase):
         self.edit(path, lambda result: result.update(skipped_workloads=[
             {"name": "write-batch-k4-c16", "reason": "201 s reopen exceeds 200 s"}]))
         text, _ = self.build({"r1": rounds})
-        self.assertIn("no comparison (not run: distributed)",
+        self.assertIn("not comparable (not run: distributed)",
                       self.line(text, "Throughput", "4 KiB", "write-batch-k4-c16"))
         self.assertIn("| 4 KiB | write-batch-k4-c16 | r1: 201 s reopen exceeds 200 s | ran |", text)
 
     def test_unmatched_settings_or_other_binaries_are_refused(self):
         rounds = self.round("r1")
+        lone = self.round("r3")
+        self.edit(self.cell(lone, READ_CELL) / "receipt.json",
+                  lambda value: value["job"]["paper"].update(measurement_seconds=61))
+        with self.assertRaisesRegex(report.ReportError, "measurement_seconds"):
+            self.build({"r3": lone})
         path = self.cell(rounds, READ_CELL) / "workloads/read-c1/effective-settings.json"
         self.edit(path, lambda value: value["workload"].update(write_threads=5))
         with self.assertRaisesRegex(report.ReportError, "read-c1"):

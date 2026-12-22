@@ -67,7 +67,7 @@ def _package_fixture(directory, revision):
 
 
 class EmitNextFleetSixTest(unittest.TestCase):
-    def _emit(self, directory, *, preflight=None, round_number=1):
+    def _emit(self, directory, *, preflight=None, round_number=1, repeat=None):
         revision = "b" * 40
         package, engine = _package_fixture(directory, revision)
         repo = Path(directory) / "repo"
@@ -85,7 +85,7 @@ class EmitNextFleetSixTest(unittest.TestCase):
              mock.patch.object(manual_campaign, "offline_preflight",
                                side_effect=preflight):
             result = emitter.emit(repo, package, launch, output, 893.777,
-                                  round_number=round_number)
+                                  round_number=round_number, repeat=repeat)
         return launch, result
 
     def test_emits_pair_ordered_draft_gos_with_shared_spend_and_receipt_order(self):
@@ -176,6 +176,22 @@ class EmitNextFleetSixTest(unittest.TestCase):
                               [campaign.W3B, campaign.W1B]])
             self.assertEqual(pairs[0]["units"], ["next-w2n-r2", "next-w2-r2"])
             self.assertEqual(pairs[0]["receipt_pinning"]["from_round"], 1)
+
+    def test_a_repeat_round_emits_only_the_listed_windows_and_rows(self):
+        repeat = {"cells": [
+            {"selection": selection, "value_size": 4096, "phases": ["write-c1", "write-c8"]}
+            for selection in (campaign.W1A, campaign.W3A)]}
+        with tempfile.TemporaryDirectory() as tmp:
+            launch, result = self._emit(tmp, round_number=2, repeat=repeat)
+            specs = [json.loads(Path(path).read_text())["arguments"]["spec"]
+                     for path in result["go"]]
+            self.assertEqual([spec["selection"] for spec in specs],
+                             [campaign.W1A, campaign.W3A])
+            self.assertEqual([spec["job_count"] for spec in specs], [1, 1])
+            [pair] = json.loads((launch / "launch-pairs.json").read_text())["pairs"]
+            # The single node launches first and pins the receipt round 1 minted.
+            self.assertEqual(pair["launch_order"], [campaign.W3A, campaign.W1A])
+            self.assertEqual(pair["receipt_pinning"]["from_round"], 1)
 
     def test_rejected_when_readmitted_engine_identity_differs_from_the_package(self):
         with tempfile.TemporaryDirectory() as tmp:

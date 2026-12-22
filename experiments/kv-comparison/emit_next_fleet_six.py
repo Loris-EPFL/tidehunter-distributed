@@ -105,9 +105,34 @@ def _validate_package(repo, package, campaign):
         source, receipt, engine
 
 
+def repeat_rows(campaign, repeat):
+    """`{selection: drops}` of the report's repeat list (`repeat.json`)."""
+    wanted = {}
+    for cell in repeat["cells"]:
+        wanted.setdefault(cell["selection"], {})[cell["value_size"]] = cell["phases"]
+    rows = {}
+    for selection, sizes in wanted.items():
+        if selection in (campaign.W2, campaign.W2N):
+            rows[selection] = ()
+            continue
+        cells = {cell["value_size"]: [row["name"] for row in cell["paper"]["workloads"]]
+                 for cell in campaign.fleet_cells(selection)}
+        for size, phases in sizes.items():
+            unknown = sorted(set(phases) - set(cells.get(size, ())))
+            if unknown:
+                raise ValueError(f"{selection} {size}: unknown rows to repeat {unknown}")
+        rows[selection] = tuple(sorted(
+            f"{size}:{name}" for size, names in cells.items() for name in names
+            if name not in sizes.get(size, ())))
+    if not rows:
+        raise ValueError("the repeat list is empty")
+    return rows
+
+
 def emit(repo, package, launch, output_root, spent_usd, *, run_preflight=True,
-         round_number=1):
-    """Emit one round: the full six windows, on fresh fleets.
+         round_number=1, repeat=None):
+    """Emit one round on fresh fleets: the six windows, or with `repeat` (the
+    report's `repeat.json`, rounds 2 and 3) only its cells and rows.
 
     Each round has its own launch and output directories and unit names. In an
     even round the single-node window of each pair launches first; its image
@@ -128,6 +153,8 @@ def emit(repo, package, launch, output_root, spent_usd, *, run_preflight=True,
     spent_usd = float(spent_usd)
     if round_number not in (1, 2, 3):
         raise ValueError("a campaign has rounds 1 to 3")
+    if repeat is not None and round_number == 1:
+        raise ValueError("a repeat list runs in round 2 or 3")
     if launch.exists():
         raise SystemExit(f"launch directory already exists: {launch}")
     qualified_package, source, receipt, engine = _validate_package(
@@ -141,15 +168,23 @@ def emit(repo, package, launch, output_root, spent_usd, *, run_preflight=True,
             engine.get("embedded_revision") != engine_revision:
         raise ValueError("embedded short revision differs from embedded commit")
 
-    document = campaign.plan(spent_cents=0)
+    rows = None if repeat is None else repeat_rows(campaign, repeat)
+    selections = tuple(sel for sel in campaign.SELECTIONS if rows is None or sel in rows)
+    document = campaign.plan(spent_cents=0, rows=rows)
     windows = {row["fleet"]: row for row in document["windows"]}
-    if set(windows) != set(campaign.SELECTIONS):
+    if set(windows) != set(selections):
         raise ValueError("next-fleet plan is missing a reviewed window")
     if not all(row["launchable"] for row in windows.values()):
-        raise ValueError("all six next-fleet windows must be launchable")
+        raise ValueError("all next-fleet windows must be launchable")
     pin_map, minted_by = _pinning(campaign)
-    pairs = _pairs(campaign)
-    for selection in campaign.SELECTIONS:
+    pin_map = {sel: src for sel, src in pin_map.items() if sel in selections}
+    pairs = [{**pair, "selections": tuple(s for s, u in zip(pair["selections"], pair["units"])
+                                          if s in selections),
+              "units": tuple(u for s, u in zip(pair["selections"], pair["units"])
+                             if s in selections)}
+             for pair in _pairs(campaign)]
+    pairs = [pair for pair in pairs if pair["selections"]]
+    for selection in selections:
         spec_source = windows[selection]["spec"].get("image_receipt_from")
         expected = pin_map.get(selection)
         if spec_source != expected:
@@ -326,9 +361,10 @@ def emit(repo, package, launch, output_root, spent_usd, *, run_preflight=True,
                               if entry["selection"] in minted_by],
                     "pins": {entry["selection"]: pin_map[entry["selection"]]
                              for entry in entries if entry["selection"] in pin_map},
-                    # A window that launches before its source pins the receipt
-                    # that source minted in round 1.
-                    **({"from_round": 1} if round_number % 2 == 0 else {}),
+                    # A window that launches before its source, or without it,
+                    # pins the receipt that source minted in round 1.
+                    **({"from_round": 1} if round_number % 2 == 0
+                       or set(pin_map.values()) - set(selections) else {}),
                 },
             })
         receipt_pinning_order = []
@@ -435,13 +471,16 @@ def main():
     parser.add_argument("--output-root", required=True, type=Path)
     parser.add_argument("--spent-usd", required=True, type=float)
     parser.add_argument("--round", type=int, default=1, choices=(1, 2, 3),
-                        help="campaign round; each is a full set with its own directories")
+                        help="campaign round, with its own directories")
+    parser.add_argument("--repeat", type=Path,
+                        help="the report's repeat.json: run only its cells and rows")
     parser.add_argument("--skip-preflight", action="store_true",
                         help="emit and validate locally without running offline_preflight")
     args = parser.parse_args()
     result = emit(args.repo, args.package, args.launch, args.output_root,
                   args.spent_usd, run_preflight=not args.skip_preflight,
-                  round_number=args.round)
+                  round_number=args.round,
+                  repeat=None if args.repeat is None else json.loads(args.repeat.read_text()))
     print(json.dumps(result, sort_keys=True))
 
 
