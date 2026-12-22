@@ -61,6 +61,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Weak, mpsc};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
+use tidehunter_sync_core::CacheLine;
 
 /// Control requests the actor keeps queued. A full inbox means the actor is
 /// behind a burst; the producer waits with its own deadline instead of growing

@@ -7,6 +7,7 @@ use crate::lock_metrics::{LockClass, ProbedMutex};
 use parking_lot::Condvar;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Instant;
+use tidehunter_sync_core::CacheLine;
 
 const SHIFT: u32 = 5;
 const RESOLUTION: u64 = 7;

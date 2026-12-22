@@ -50,7 +50,8 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock, mpsc};
 use std::thread::{self, JoinHandle, Thread};
 use std::time::{Duration, Instant};
-use tidehunter_sync_core::read::{ActiveCalls, CacheLine, Checkout, RingPool};
+use tidehunter_sync_core::CacheLine;
+use tidehunter_sync_core::read::{ActiveCalls, Checkout, RingPool};
 
 /// One page is at most 256 members and merges only shrink it.
 const READ_RING_ENTRIES: usize = 256;
