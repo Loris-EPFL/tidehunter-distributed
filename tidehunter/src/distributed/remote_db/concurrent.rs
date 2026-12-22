@@ -264,6 +264,7 @@ impl Admission {
 
     /// Return every batch/record/slot dimension in one transaction, after all
     /// publisher, slot and dependency guards have been dropped.
+    #[cfg(test)]
     pub(super) fn release_publication(
         &self,
         slots: usize,
@@ -290,6 +291,35 @@ impl Admission {
             budget.checkpoint.partition_batches[partition] -= batches;
             budget.checkpoint.partition_records[partition] -= records;
         }
+        let granted = self.grant_waiters(&mut budget);
+        drop(budget);
+        wake_granted(granted);
+        Ok(())
+    }
+
+    /// Return one generation's partition charge after its slot guard is
+    /// released. The charge came from the slot under that guard, so it cannot
+    /// refer to a reused generation.
+    pub(super) fn release_partition(
+        &self,
+        partition: usize,
+        batches: usize,
+        records: usize,
+    ) -> Result<(), LocalDbError> {
+        if batches == 0 && records == 0 {
+            return Ok(());
+        }
+        let mut budget = self.budget.lock();
+        if partition >= budget.checkpoint.partition_batches.len()
+            || batches > budget.checkpoint.partition_batches[partition]
+            || records > budget.checkpoint.partition_records[partition]
+        {
+            return Err(LocalDbError::new(
+                "publication partition release exceeds admission charge",
+            ));
+        }
+        budget.checkpoint.partition_batches[partition] -= batches;
+        budget.checkpoint.partition_records[partition] -= records;
         let granted = self.grant_waiters(&mut budget);
         drop(budget);
         wake_granted(granted);
