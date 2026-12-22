@@ -17,6 +17,7 @@ use super::catalog::{self, DatabaseProvisionSpec, DropPhase, HostCatalog, HostEn
 use super::tombstone::{self, DroppedDb};
 use super::{HostCore, HostStep, identity};
 use crate::distributed::durability::DurabilityTier;
+use crate::distributed::shape_compat;
 use crate::distributed::storage::PartitionLog;
 use crate::distributed::tcp::{LIFECYCLE_TIMEOUT, StorageNode, TcpError, TcpLimits};
 use crate::key_shape::KeyShape;
@@ -251,7 +252,9 @@ impl Actor {
                 "ProvisionDatabase {hex}: partition must bind this database at template generation 1"
             )));
         }
-        KeyShape::from_yaml(&request.spec.shape_yaml)
+        let shape = KeyShape::from_yaml(&request.spec.shape_yaml)
+            .map_err(|error| invalid_input(format!("ProvisionDatabase {hex}: shape: {error}")))?;
+        shape_compat::validate_shape(&shape)
             .map_err(|error| invalid_input(format!("ProvisionDatabase {hex}: shape: {error}")))?;
         request.spec.live_target.validate()?;
         // Fits the actual host transport, not a dedicated node.
@@ -284,13 +287,70 @@ impl Actor {
                         format!("ProvisionDatabase {hex}: principal differs"),
                     ));
                 }
-                if entry.spec != request.spec {
+                let stored_shape =
+                    KeyShape::from_yaml(&entry.spec.shape_yaml).map_err(|error| {
+                        corrupt(format!("ProvisionDatabase {hex}: stored shape: {error}"))
+                    })?;
+                let requested_shape =
+                    KeyShape::from_yaml(&request.spec.shape_yaml).map_err(|error| {
+                        invalid_input(format!("ProvisionDatabase {hex}: shape: {error}"))
+                    })?;
+                if entry.spec.partition != request.spec.partition
+                    || entry.spec.live_target != request.spec.live_target
+                {
                     return Err(invalid_input(format!(
                         "ProvisionDatabase {hex}: provision spec differs"
                     )));
                 }
+                let extends = shape_compat::prefix_extension(&stored_shape, &requested_shape)
+                    .map_err(|error| {
+                        invalid_input(format!(
+                            "ProvisionDatabase {hex}: provision spec differs: {error}"
+                        ))
+                    })?;
+                if extends {
+                    let mut next = self.catalog.clone();
+                    next.entry_mut(&request.database)
+                        .ok_or_else(|| {
+                            corrupt(format!("ProvisionDatabase {hex}: catalogue entry vanished"))
+                        })?
+                        .spec = request.spec.clone();
+                    self.persist(next)?;
+                }
+                let entry = if extends {
+                    self.catalog
+                        .entry(&request.database)
+                        .cloned()
+                        .ok_or_else(|| {
+                            corrupt(format!("ProvisionDatabase {hex}: catalogue entry vanished"))
+                        })?
+                } else {
+                    entry
+                };
                 match entry.state {
-                    HostState::Ready => return self.ack(&entry),
+                    HostState::Ready => {
+                        let route = self.core.route(&request.database);
+                        let route_matches = route.as_ref().is_some_and(|node| {
+                            node.status().ok().is_some_and(|status| {
+                                shape_compat::parse_shape(&status.shape_yaml, "owner shape")
+                                    .ok()
+                                    .is_some_and(|shape| {
+                                        shape_compat::same_compatible(&shape, &requested_shape)
+                                            .is_ok()
+                                    })
+                            })
+                        });
+                        if route.is_none() || !route_matches {
+                            if route.is_some() {
+                                self.close(&request.database)?;
+                            }
+                            let node = self.core.open_database(&entry)?;
+                            let (limits, _) = self.core.serving()?;
+                            node.validate_limits(limits)?;
+                            self.core.routes.write().insert(request.database, node);
+                        }
+                        return self.ack(&entry);
+                    }
                     HostState::Dropping { .. } => {
                         return Err(invalid_input(format!("database {hex} is dropping")));
                     }

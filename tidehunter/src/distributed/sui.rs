@@ -23,6 +23,7 @@ use crate::lock_metrics::{self, LockClass};
 use crate::metrics::{MetricHistogram, MetricIntCounter, Metrics, TimerExt};
 use crate::minibytes::Bytes;
 use parking_lot::RwLock;
+use std::collections::HashMap;
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -497,6 +498,8 @@ pub(crate) fn visit_write_connection_profile(
 pub struct Db {
     backend: Backend,
     shape: KeyShape,
+    /// Declared keyspaces resolved by name against the canonical registry.
+    exposed: Option<HashMap<String, KeySpace>>,
     capture_id: u64,
     /// Engine `db_op` and `write_batch_times` handles of the remote backend;
     /// `None` on native, whose `Db` records them itself.
@@ -766,7 +769,7 @@ impl Db {
         let db = NativeDb::open(path, shape, config, metrics)?;
         let shape = NativeDb::load_key_shape(path)?;
         let capture_id = kv_capture::open(path, &shape, None).map_err(error)?;
-        Ok(Self::new(Backend::Native(db), shape, capture_id))
+        Ok(Self::new(Backend::Native(db), shape, capture_id, None))
     }
     /// Opens a coordinated remote database with metrics built from the index
     /// configuration, as native `Db::open` is given them by its caller: the
@@ -857,6 +860,8 @@ impl Db {
             return Err(error(unavailable));
         }
         let mut db = open(path, &shape, config).map_err(remote_error)?;
+        let shape = db.key_shape().clone();
+        let exposed = db.exposed_keyspaces().clone();
         let capture_id = kv_capture::open(path, &shape, Some(&db.database_id())).map_err(error)?;
         db.configure_sui_read_cache();
         let epoch = db.epoch();
@@ -892,9 +897,15 @@ impl Db {
             }),
             shape,
             capture_id,
+            Some(exposed),
         ))
     }
-    fn new(backend: Backend, shape: KeyShape, capture_id: u64) -> Arc<Self> {
+    fn new(
+        backend: Backend,
+        shape: KeyShape,
+        capture_id: u64,
+        exposed: Option<HashMap<String, KeySpace>>,
+    ) -> Arc<Self> {
         let engine_ops = match &backend {
             Backend::Native(_) => None,
             Backend::Remote(remote) => Some(EngineOpMetrics::new(
@@ -905,6 +916,7 @@ impl Db {
         Arc::new(Self {
             backend,
             shape,
+            exposed,
             capture_id,
             engine_ops,
             writes: RwLock::new(()),
@@ -1539,10 +1551,9 @@ impl Db {
         match &self.backend {
             Backend::Native(db) => db.try_ks(name),
             Backend::Remote(_) => self
-                .shape
-                .iter_ks()
-                .find(|ks| !ks.destroyed() && ks.name() == name)
-                .map(|ks| ks.id()),
+                .exposed
+                .as_ref()
+                .and_then(|keyspaces| keyspaces.get(name).copied()),
         }
     }
     pub fn validate_cached_read(&self) -> Result<()> {

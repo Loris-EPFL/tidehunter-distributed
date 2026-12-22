@@ -31,6 +31,7 @@ use super::super::generation_control::{
     TrimReadiness, page_capacity,
 };
 use super::*;
+use crate::distributed::shape_compat;
 
 /// Owner inventory record format. 2 replaces `max_epochs` with the monotone
 /// high-water and the pending trim intent (number assigned at merge).
@@ -79,7 +80,6 @@ pub(super) fn validate_manifest(
     let hw = manifest.highest_fenced_generation;
     if manifest.format != FORMAT
         || &manifest.partition != partition
-        || manifest.shape_yaml != shape_yaml
         || manifest.epochs.iter().any(|e| e.epoch == 0 || e.epoch > hw)
         || manifest.epochs.windows(2).any(|w| w[0].epoch >= w[1].epoch)
         || manifest.epochs.iter().enumerate().any(|(index, e)| {
@@ -92,6 +92,16 @@ pub(super) fn validate_manifest(
     {
         return Err(TcpError::new("node inventory/configuration differs"));
     }
+    let stored = shape_compat::parse_shape(&manifest.shape_yaml, "owner manifest shape")
+        .map_err(|error| TcpError::with_kind(error.kind(), error.to_string()))?;
+    let requested = shape_compat::parse_shape(shape_yaml, "requested owner shape")
+        .map_err(|error| TcpError::with_kind(error.kind(), error.to_string()))?;
+    shape_compat::prefix_extension(&stored, &requested).map_err(|error| {
+        TcpError::with_kind(
+            error.kind(),
+            format!("node inventory/configuration differs: {error}"),
+        )
+    })?;
     Ok(())
 }
 

@@ -531,6 +531,9 @@ impl NodeInventory {
             Err(error) => return Err(error.into()),
         };
         generations::validate_manifest(&manifest, &config.partition, &config.shape_yaml)?;
+        if manifest.shape_yaml != config.shape_yaml {
+            manifest.shape_yaml = config.shape_yaml.clone();
+        }
         // Hold the node lock before revoking capabilities: another process
         // must never revoke a currently running owner's namespaces.
         let mut live_target = {
@@ -664,6 +667,9 @@ impl NodeInventory {
                     directory(&path)?;
                     let expected = partition_at(&config.partition, epoch.epoch);
                     let active = epoch.state == EpochState::Active;
+                    crate::distributed::storage::update_registration_shape(
+                        &path, &expected, &shape,
+                    )?;
                     let log = if PartitionLog::is_live_path(&path).map_err(TcpError::component)? {
                         let target = live_target.as_mut().ok_or_else(|| {
                             TcpError::new(
@@ -684,7 +690,8 @@ impl NodeInventory {
                         PartitionLog::recover_sealed(&path, &expected, metrics.clone())
                     };
                     let log = log.map_err(TcpError::component)?;
-                    if log.key_shape().to_yaml().map_err(TcpError::component)? != config.shape_yaml
+                    if crate::distributed::shape_compat::same_compatible(log.key_shape(), &shape)
+                        .is_err()
                     {
                         return Err(TcpError::new("node stream schema differs"));
                     }

@@ -2508,7 +2508,10 @@ impl Client {
             );
         }
         let expected_shape = self.shape.to_yaml().map_err(TcpError::component)?;
-        if status.shape_yaml != expected_shape {
+        let owner_shape =
+            crate::distributed::shape_compat::parse_shape(&status.shape_yaml, "owner status shape")
+                .map_err(|error| TcpError::with_kind(error.kind(), error.to_string()))?;
+        if crate::distributed::shape_compat::same_compatible(&owner_shape, &self.shape).is_err() {
             return self.wrong_response(
                 request,
                 format_args!(
