@@ -673,6 +673,26 @@ fn remote_multi_get<K: AsRef<[u8]>>(
     }
     output
 }
+
+/// Presence page of the Sui adapter without the value-cache refill of
+/// `remote_multi_get`.
+fn remote_contains_many<K: AsRef<[u8]>>(
+    remote: &Remote,
+    ks: KeySpace,
+    keys: &[K],
+) -> Vec<Result<bool>> {
+    if keys.is_empty() {
+        return Vec::new();
+    }
+    let values = remote.bulk_read.run(|| remote.db.contains_many(ks, keys));
+    match values {
+        Ok(values) => values
+            .into_iter()
+            .map(|value| value.map_err(remote_error))
+            .collect(),
+        Err(e) => keys.iter().map(|_| Err(remote_error_copy(&e))).collect(),
+    }
+}
 impl Db {
     /// Live payload counters and verified namespace evidence, not configuration
     /// intent. Returns `None` when this database does not use live NVMe-oF.
@@ -1607,9 +1627,8 @@ impl Db {
             }
         }
     }
-    /// The remote scalar read, without the engine op metric: `exists` of a
-    /// keyspace whose index key is a reduction calls it and records `exists`
-    /// once instead of also recording the internal `get`.
+    /// The remote scalar read, without the engine op metric: `traced_get`
+    /// records its op metric once.
     fn remote_get(&self, remote: &Remote, ks: KeySpace, key: &[u8]) -> Result<Option<Bytes>> {
         remote
             .scalar_read
@@ -1646,8 +1665,11 @@ impl Db {
                     .map(|metrics| metrics.exists_timer(ks));
                 self.read_calls.fetch_add(1, Ordering::Relaxed);
                 self.read_keys.fetch_add(1, Ordering::Relaxed);
-                self.remote_get(remote, ks, key)
-                    .map(|value| value.is_some())
+                remote
+                    .scalar_read
+                    .run_sampled(remote.db.read_profile_timing(), || {
+                        remote.db.contains(ks, key).map_err(remote_error)
+                    })
             }
         }
     }
@@ -1728,14 +1750,11 @@ impl Db {
             self.read_keys
                 .fetch_add(keys.len() as u64, Ordering::Relaxed);
             let began = Instant::now();
-            let values = remote_multi_get(remote, ks, keys, None);
+            let values = remote_contains_many(remote, ks, keys);
             if let Some(metrics) = &self.engine_ops {
                 metrics.observe_exists(ks, keys.len(), began.elapsed().as_micros());
             }
-            return values
-                .into_iter()
-                .map(|value| value.map(|v| v.is_some()))
-                .collect();
+            return values;
         }
         self.read_calls.fetch_add(1, Ordering::Relaxed);
         self.read_keys

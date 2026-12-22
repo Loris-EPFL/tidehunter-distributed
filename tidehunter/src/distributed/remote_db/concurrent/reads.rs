@@ -23,6 +23,26 @@ impl ConcurrentRemoteDatabase {
         self.database.exists_at_cut(ks, key, self.table.live_cut())
     }
 
+    /// Presence for several keys at the live cut, without filling the native
+    /// per-cell value LRU. The reduced-key full-member check is the same as
+    /// `get_many_live`, with `refill` clear.
+    ///
+    /// # Errors
+    /// Returns an observed authority failure or a failed owner page.
+    pub(crate) fn contains_many<K: AsRef<[u8]>>(
+        &self,
+        ks: KeySpace,
+        keys: &[K],
+    ) -> Result<Vec<Result<bool, LocalDbError>>, LocalDbError> {
+        let values =
+            self.database
+                .get_many_at_cut(ks, keys, self.table.live_cut(), None, false)?;
+        Ok(values
+            .into_iter()
+            .map(|value| value.map(|value| value.is_some()))
+            .collect())
+    }
+
     /// One key: an index lookup at the live cut (the publication watermark in
     /// `global_prefix` visibility, every inserted entry behind the batch fence
     /// in `native`), then either the native per-cell LRU's resident value or

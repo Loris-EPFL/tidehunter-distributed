@@ -1201,6 +1201,117 @@ fn iterator_prefetch_prefix_reduction_keeps_equal_prefix_candidates() {
     let _ = db.wait_for_background_threads_to_finish();
 }
 
+#[test]
+fn sui_presence_checks_do_not_refill_reduced_value_cache() {
+    use crate::distributed::hybrid::table::ResolvedValue;
+    use crate::distributed::sui::Db;
+    use crate::key_shape::{KeyIndexing, KeySpaceConfig, KeyType};
+    let shape = KeyShape::new_single_config_indexing(
+        KeyIndexing::key_reduction(8, 0..4),
+        1,
+        KeyType::uniform(1),
+        KeySpaceConfig::new().with_value_cache_size(8),
+    );
+    let mut fixture = Fixture::new_with_shape(128, shape);
+    fixture.config.read_cache_bytes = 0;
+    let path = fixture.temp.path().join("authority");
+    let keys: Vec<Vec<u8>> = (0u32..3)
+        .map(|index| {
+            let mut key = vec![0u8; 8];
+            key[..4].copy_from_slice(&index.to_be_bytes());
+            key
+        })
+        .collect();
+    {
+        let db = Db::open_remote_local_fixture(&path, fixture.shape.clone(), fixture.config.clone())
+            .expect("open the fixture database");
+        let ks = db.ks("root");
+        let mut batch = db.write_batch();
+        for (index, key) in keys.iter().enumerate() {
+            batch.write(ks, key.clone(), vec![index as u8; 32]);
+        }
+        batch.commit().expect("commit the fixture batch");
+        db.wait_for_background_threads_to_finish()
+            .expect("close the fixture database");
+    }
+
+    let db = Db::open_remote_local_fixture(&path, fixture.shape.clone(), fixture.config.clone())
+        .expect("reopen the fixture database");
+    let ks = db.ks("root");
+    let remote = db.remote_for_test();
+    let cut = remote.hybrid_table().live_cut();
+    assert!(
+        matches!(
+            remote
+                .hybrid_table()
+                .get_value(ks, &keys[0], cut)
+                .expect("resolve the first key"),
+            Some(ResolvedValue::Position(_))
+        ),
+        "premise: the reopened keyspace starts outside the value LRU"
+    );
+    let before = remote.live_read_submission_count();
+    assert!(db.exists(ks, &keys[0]).expect("exists the first key"));
+    assert!(
+        remote.live_read_submission_count() > before,
+        "premise: reduced-key exists reads the member to verify its full key"
+    );
+    assert!(
+        matches!(
+            remote
+                .hybrid_table()
+                .get_value(ks, &keys[0], cut)
+                .expect("resolve after exists"),
+            Some(ResolvedValue::Position(_))
+        ),
+        "exists must not seed the value LRU"
+    );
+    let after_exists = remote.live_read_submission_count();
+    assert_eq!(
+        db.get(ks, &keys[0])
+            .expect("get the first key")
+            .as_deref(),
+        Some(&[0u8; 32][..])
+    );
+    assert!(
+        remote.live_read_submission_count() > after_exists,
+        "a get after exists must read the owner because exists did not refill the LRU"
+    );
+
+    let before_multi = remote.live_read_submission_count();
+    let present = db.multi_exists(ks, &keys[1..].to_vec());
+    assert!(
+        present.iter().all(|found| *found.as_ref().expect("multi_exists result")),
+        "both reduced keys are present: {present:?}"
+    );
+    assert!(
+        remote.live_read_submission_count() > before_multi,
+        "premise: reduced-key multi_exists reads members to verify full keys"
+    );
+    assert!(
+        matches!(
+            remote
+                .hybrid_table()
+                .get_value(ks, &keys[1], cut)
+                .expect("resolve after multi_exists"),
+            Some(ResolvedValue::Position(_))
+        ),
+        "multi_exists must not seed the value LRU"
+    );
+    let after_multi = remote.live_read_submission_count();
+    assert_eq!(
+        db.get(ks, &keys[1])
+            .expect("get the second key")
+            .as_deref(),
+        Some(&[1u8; 32][..])
+    );
+    assert!(
+        remote.live_read_submission_count() > after_multi,
+        "a get after multi_exists must read the owner because multi_exists did not refill the LRU"
+    );
+    let _ = db.wait_for_background_threads_to_finish();
+}
+
 /// Flip one byte of every occurrence of `marker` inside an owner's `wal_`
 /// files, so the member frame the index names no longer matches the payload
 /// CRC the index carries.
