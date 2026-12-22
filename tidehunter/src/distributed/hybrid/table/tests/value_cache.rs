@@ -17,10 +17,10 @@ use crate::distributed::codec::RecordKind;
 use crate::distributed::hybrid::config::HybridIndexConfig;
 use crate::distributed::hybrid::loader::CutSources;
 use crate::distributed::hybrid::snapshot::rebuild_control_region;
-use crate::distributed::test_bounds::PROGRESS_CAP;
 use crate::distributed::hybrid::table::{
     HybridTable, PublishedMutation, RelocationApply, ResolvedValue,
 };
+use crate::distributed::test_bounds::PROGRESS_CAP;
 use crate::distributed::types::BatchVersion;
 use crate::key_shape::{KeyShape, KeySpace, KeySpaceConfig, KeyType};
 use crate::metrics::Metrics;
@@ -571,7 +571,10 @@ fn a_live_read_never_returns_a_value_older_than_a_returned_put() {
                 if returned == LAST {
                     break;
                 }
-                assert!(Instant::now() < deadline, "the writer stopped at {returned}");
+                assert!(
+                    Instant::now() < deadline,
+                    "the writer stopped at {returned}"
+                );
             }
         });
         scope.spawn(move || {
@@ -591,7 +594,10 @@ fn a_live_read_never_returns_a_value_older_than_a_returned_put() {
                 if returned == LAST {
                     break;
                 }
-                assert!(Instant::now() < deadline, "the writer stopped at {returned}");
+                assert!(
+                    Instant::now() < deadline,
+                    "the writer stopped at {returned}"
+                );
             }
         });
     });
