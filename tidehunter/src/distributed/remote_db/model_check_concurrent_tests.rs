@@ -157,7 +157,7 @@ fn fixture() -> Fixture {
 /// Wait until the frame write completed and its completion is held back: a
 /// submitted write alone does not show that the hold matches its flight.
 fn wait_held_completion(client: &Arc<Mutex<Client>>) -> Result<(), &'static str> {
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + PROGRESS_CAP;
     while client.lock().leased_test_held_completions() == 0 {
         if Instant::now() >= deadline {
             return Err("the leased write completion was never held back");
