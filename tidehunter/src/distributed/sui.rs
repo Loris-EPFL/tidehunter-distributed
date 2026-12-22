@@ -893,7 +893,8 @@ impl Db {
         let mut db = open(path, &shape, config).map_err(remote_error)?;
         let shape = db.key_shape().clone();
         let exposed = db.exposed_keyspaces().clone();
-        let capture_id = kv_capture::open(path, &shape, Some(&db.database_id())).map_err(DbError::from)?;
+        let capture_id =
+            kv_capture::open(path, &shape, Some(&db.database_id())).map_err(DbError::from)?;
         db.configure_sui_read_cache();
         let epoch = db.epoch();
         let db = Arc::new(ConcurrentRemoteDatabase::new(db).map_err(remote_error)?);
