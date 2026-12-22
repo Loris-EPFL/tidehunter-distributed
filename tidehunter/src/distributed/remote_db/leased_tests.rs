@@ -345,24 +345,12 @@ fn full_local_controls_wake_on_ready_and_keep_each_owner_fence() {
     ));
     signal_worker_wake(&worker.worker_wake).unwrap();
     drop(guard);
-    let first_receipts = first_reply
-        .recv_timeout(PROGRESS_CAP)
-        .unwrap()
-        .unwrap();
-    let second_receipts = second_reply
-        .recv_timeout(PROGRESS_CAP)
-        .unwrap()
-        .unwrap();
+    let first_receipts = first_reply.recv_timeout(PROGRESS_CAP).unwrap().unwrap();
+    let second_receipts = second_reply.recv_timeout(PROGRESS_CAP).unwrap().unwrap();
     assert_eq!(first_receipts[0].appended().id(), first.id());
     assert_eq!(second_receipts[0].appended().id(), second.id());
-    assert_eq!(
-        observations.recv_timeout(PROGRESS_CAP).unwrap(),
-        (1, 1)
-    );
-    assert_eq!(
-        observations.recv_timeout(PROGRESS_CAP).unwrap(),
-        (2, 2)
-    );
+    assert_eq!(observations.recv_timeout(PROGRESS_CAP).unwrap(), (1, 1));
+    assert_eq!(observations.recv_timeout(PROGRESS_CAP).unwrap(), (2, 2));
     assert!(second_receipts[0].appended().address().offset >= 16384);
     drop(worker);
     assert!(!failure.load(Ordering::Acquire));
@@ -441,10 +429,7 @@ fn full_local_controls_keep_driving_pending_adoption() {
     assert!(!pending_after);
     assert!(control_fenced, "the control must wait behind its fence");
     control.recv_timeout(PROGRESS_CAP).unwrap();
-    drained
-        .recv_timeout(PROGRESS_CAP)
-        .unwrap()
-        .unwrap();
+    drained.recv_timeout(PROGRESS_CAP).unwrap().unwrap();
     drop(worker);
     assert!(!failure.load(Ordering::Acquire));
 }
@@ -527,10 +512,7 @@ fn leased_worker_unknown_write_poison_stops_queued_commands() {
             let later = worker.enqueue(1, vec![fixture.batch(1)]).unwrap();
             drop(guard);
             assert!(first.recv_timeout(PROGRESS_CAP).unwrap().is_err());
-            let error = later
-                .recv_timeout(PROGRESS_CAP)
-                .unwrap()
-                .unwrap_err();
+            let error = later.recv_timeout(PROGRESS_CAP).unwrap().unwrap_err();
             assert_eq!(error.uncertain_version, Some(fixture.batch(1).version()));
             // The worker drops the queued commands, and their reply senders, when
             // its fail-stop break leaves the loop. Stop it before asserting the
@@ -1605,10 +1587,7 @@ fn leased_window_submits_ahead_of_a_held_front_and_releases_later_completions() 
         "the written frontier stays at the held front"
     );
     worker.client.lock().leased_test_release_held();
-    let receipts = replies[0]
-        .recv_timeout(PROGRESS_CAP)
-        .unwrap()
-        .unwrap();
+    let receipts = replies[0].recv_timeout(PROGRESS_CAP).unwrap().unwrap();
     assert_eq!(
         receipts[0].appended().version(),
         fixture.batch(0).version(),
