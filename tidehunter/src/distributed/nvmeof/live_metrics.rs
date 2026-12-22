@@ -423,31 +423,8 @@ counter_fields!(
     /// Pre-park spins that found nothing and fell back to the blocking control
     /// receive.
     actor_parks,
-    /// Frames the owner worker published inline instead of handing them to
-    /// the actor.
+    /// Frames the owner worker published on its own thread.
     inline_installs,
-    /// Receipt messages an inline pass drained from the inboxes in addition
-    /// to its own frame message (the combined inline pass).
-    inline_drained_messages,
-    /// Flat-combining retries that took the publication lock and ran the
-    /// combined drain, and retries that found the lock still held at their
-    /// budget and left the burst to the actor.
-    publication_combine_hits,
-    publication_combine_gives_up,
-    /// Inline attempts refused because a receipt was already queued.
-    inline_fallback_queue_nonempty,
-    /// Inline attempts refused because the actor held the publication lock for
-    /// its service turn.
-    inline_fallback_actor_draining,
-    /// Inline attempts refused because another inline pass held the
-    /// publication lock.
-    inline_fallback_lock_busy,
-    /// Inline attempts refused because the frame was not at the publication
-    /// frontier (a hole or an unreceived earlier frame).
-    inline_fallback_not_frontier,
-    /// Deepest per-owner receipt inbox backlog observed at a hand-off (gauge
-    /// peak; a delta is the largest depth in the window, not a sum).
-    max_publication_queue_depth,
     /// Caller wait on the published floor (a covered call is not sampled).
     floor_wait_ns,
     floor_wait_samples,
@@ -607,26 +584,6 @@ pub(crate) enum OwnerDrainStop {
     Limit,
     /// Transport byte credit or owner append occupancy is exhausted.
     Credit,
-}
-
-/// Why the owner worker's inline publication attempt fell back to the actor.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum InlineFallback {
-    /// A receipt was already queued. The combined inline pass drains the
-    /// inbox instead of falling back, so the current path no longer records
-    /// this reason; the variant and its exported counter remain for artifacts
-    /// recorded before the change.
-    #[allow(dead_code)]
-    QueueNonempty,
-    /// The actor held the publication lock for its service turn.
-    ActorDraining,
-    /// Another inline pass held the publication lock.
-    LockBusy,
-    /// The frame was not at the publication frontier. The combined inline
-    /// pass publishes beyond the frontier as the actor's pass does, so the
-    /// current path no longer records this reason; kept as above.
-    #[allow(dead_code)]
-    NotFrontier,
 }
 
 impl LiveNvmeCounters {
@@ -1107,21 +1064,6 @@ impl LiveNvmeCounters {
         self.write_stages.take()
     }
 
-    /// One publication pass: its wall time and one pass counted.
-    pub(crate) fn record_actor_busy(&self, busy_ns: u64) {
-        // Relaxed: evidence only, nothing orders against it.
-        self.actor_busy_ns.fetch_add(busy_ns, Ordering::Relaxed);
-        self.actor_busy_samples.fetch_add(1, Ordering::Relaxed);
-        self.actor_passes.fetch_add(1, Ordering::Relaxed);
-    }
-
-    /// One receipt message's hand-off to watermark interval.
-    pub(crate) fn record_publication_lag(&self, lag_ns: u64) {
-        // Relaxed: evidence only.
-        self.publication_lag_ns.fetch_add(lag_ns, Ordering::Relaxed);
-        self.publication_lag_samples.fetch_add(1, Ordering::Relaxed);
-    }
-
     /// One parallel-publication bounded claim the CAS lost: another
     /// publisher already claimed or resolved the generation.
     pub(crate) fn record_claim_contention(&self) {
@@ -1155,13 +1097,6 @@ impl LiveNvmeCounters {
     pub(crate) fn record_dependent_mailbox(&self, depth: u64) {
         // Relaxed: a gauge peak, not an event sum.
         self.max_parallel_dependents
-            .fetch_max(depth, Ordering::Relaxed);
-    }
-
-    /// The per-owner receipt backlog at a hand-off: a gauge peak.
-    pub(crate) fn record_publication_queue_depth(&self, depth: u64) {
-        // Relaxed: a gauge peak, not an event sum.
-        self.max_publication_queue_depth
             .fetch_max(depth, Ordering::Relaxed);
     }
 
@@ -1205,70 +1140,6 @@ impl LiveNvmeCounters {
     pub(crate) fn record_inline_install(&self) {
         // Relaxed: evidence only.
         self.inline_installs.fetch_add(1, Ordering::Relaxed);
-    }
-
-    /// Receipt messages an inline pass drained from the inboxes in addition
-    /// to its own frame message.
-    pub(crate) fn record_inline_drained(&self, messages: u64) {
-        // Relaxed: evidence only, not a publication barrier.
-        self.inline_drained_messages
-            .fetch_add(messages, Ordering::Relaxed);
-    }
-
-    /// One flat-combining retry that took the publication lock and ran the
-    /// combined drain.
-    pub(crate) fn record_combine_hit(&self) {
-        // Relaxed: evidence only.
-        self.publication_combine_hits
-            .fetch_add(1, Ordering::Relaxed);
-    }
-
-    /// One flat-combining retry that found the publication lock held at its
-    /// budget and left the burst to the actor.
-    pub(crate) fn record_combine_give_up(&self) {
-        // Relaxed: evidence only.
-        self.publication_combine_gives_up
-            .fetch_add(1, Ordering::Relaxed);
-    }
-
-    /// One inline publication attempt refused, by the check that refused it.
-    pub(crate) fn record_inline_fallback(&self, reason: InlineFallback) {
-        let counter = match reason {
-            InlineFallback::QueueNonempty => &self.inline_fallback_queue_nonempty,
-            InlineFallback::ActorDraining => &self.inline_fallback_actor_draining,
-            InlineFallback::LockBusy => &self.inline_fallback_lock_busy,
-            InlineFallback::NotFrontier => &self.inline_fallback_not_frontier,
-        };
-        // Relaxed: evidence only.
-        counter.fetch_add(1, Ordering::Relaxed);
-    }
-
-    /// Test observation: frames the inline fast path published.
-    #[cfg(test)]
-    pub(crate) fn inline_install_count(&self) -> u64 {
-        // Relaxed: the counter is evidence, not a barrier.
-        self.inline_installs.load(Ordering::Relaxed)
-    }
-
-    /// Test observation: receipt messages the inline fast path drained.
-    #[cfg(test)]
-    pub(crate) fn inline_drained_count(&self) -> u64 {
-        // Relaxed: the counter is evidence, not a barrier.
-        self.inline_drained_messages.load(Ordering::Relaxed)
-    }
-
-    /// Test observation: flat-combining retries that published the burst.
-    #[cfg(test)]
-    pub(crate) fn combine_hit_count(&self) -> u64 {
-        // Relaxed: the counter is evidence, not a barrier.
-        self.publication_combine_hits.load(Ordering::Relaxed)
-    }
-
-    /// Test observation: flat-combining retries that gave up at their budget.
-    #[cfg(test)]
-    pub(crate) fn combine_give_up_count(&self) -> u64 {
-        // Relaxed: the counter is evidence, not a barrier.
-        self.publication_combine_gives_up.load(Ordering::Relaxed)
     }
 
     /// One sealed leased frame: its member count (the mutation values it

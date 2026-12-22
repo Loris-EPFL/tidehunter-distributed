@@ -1,9 +1,9 @@
-//! Parallel publication (`config.parallel_publication`): the thread that
-//! harvests a frame publishes its own batches, and the actor is an off-path
-//! tracker that scans resolved slot states and advances the global prefix,
-//! floor, durable cut and retry window. These tests drive the real write path
-//! through the pipeline fixture in parallel mode; the ordering claims come
-//! from hook handshakes and counter predicates, never from elapsed time.
+//! Publication: the thread that harvests a frame publishes its own batches,
+//! and the actor is an off-path tracker that scans resolved slot states and
+//! advances the global prefix, floor, durable cut and retry window. These
+//! tests drive the real write path through the pipeline fixture; the ordering
+//! claims come from hook handshakes and counter predicates, never from elapsed
+//! time.
 
 use super::*;
 use crate::distributed::codec::Mutation;
@@ -37,7 +37,7 @@ fn value(db: &mut RemoteDatabase, key: u32) -> Option<Vec<u8>> {
 /// returned), every value reads back, and the tracker's evidence sampled.
 #[test]
 fn parallel_writes_publish_settle_and_drain() {
-    let fixture = Fixture::new().parallel();
+    let fixture = Fixture::new();
     let mut db = fixture.open();
     let core = Arc::clone(&db.core);
     let writes = 8usize;
@@ -83,7 +83,7 @@ fn parallel_writes_publish_settle_and_drain() {
 #[test]
 fn parallel_pinned_tracker_gates_slot_reuse() {
     let capacity = 8usize;
-    let fixture = Fixture::new_with_capacity(capacity).parallel();
+    let fixture = Fixture::new_with_capacity(capacity);
     let mut db = fixture.open();
     let core = Arc::clone(&db.core);
     // Pin the tracker at the top of its next service turn, under the
@@ -137,7 +137,7 @@ fn parallel_pinned_tracker_gates_slot_reuse() {
 /// back. The claim CAS gives each sequence exactly one publisher.
 #[test]
 fn parallel_concurrent_harvesters_across_owners() {
-    let fixture = Fixture::new().parallel();
+    let fixture = Fixture::new();
     let mut db = fixture.open();
     let core = Arc::clone(&db.core);
     let owners = 5usize;
@@ -181,7 +181,7 @@ fn parallel_concurrent_harvesters_across_owners() {
 /// the visible one, and both writes acknowledge.
 #[test]
 fn parallel_same_key_chain_orders_writes() {
-    let fixture = Fixture::new().parallel();
+    let fixture = Fixture::new();
     let mut db = fixture.open();
     let core = Arc::clone(&db.core);
     db.write_batch(fixture.operation(0, 1), vec![put(11, 1)])
@@ -246,7 +246,7 @@ fn parallel_same_key_chain_orders_writes() {
 /// and the database is unhealthy. No caller hangs.
 #[test]
 fn parallel_fail_stop_mid_insert_answers_the_write() {
-    let fixture = Fixture::new().parallel();
+    let fixture = Fixture::new();
     let db = fixture.open();
     let core = Arc::clone(&db.core);
     let next = core.next_sequence();
@@ -266,7 +266,7 @@ fn parallel_fail_stop_mid_insert_answers_the_write() {
 /// crossing is also where parallel mode finalizes it).
 #[test]
 fn parallel_abort_crossing_advances_the_prefix() {
-    let fixture = Fixture::new().parallel();
+    let fixture = Fixture::new();
     let db = fixture.open();
     let core = Arc::clone(&db.core);
     let operation = [9; 16];
@@ -337,7 +337,7 @@ fn parallel_abort_crossing_advances_the_prefix() {
 /// floor — the database shuts down without hanging.
 #[test]
 fn parallel_shutdown_drains_after_acked_writes() {
-    let fixture = Fixture::new().parallel();
+    let fixture = Fixture::new();
     let db = fixture.open();
     for seed in 0..4usize {
         db.write_batch(
@@ -357,7 +357,7 @@ fn parallel_shutdown_drains_after_acked_writes() {
 /// settles and every key reads back.
 #[test]
 fn parallel_mixed_batch_dependents_publish_once() {
-    let fixture = Fixture::new().parallel();
+    let fixture = Fixture::new();
     let mut db = fixture.open();
     let core = Arc::clone(&db.core);
     let (a_sender, a) = mpsc::sync_channel(1);
@@ -416,7 +416,7 @@ fn parallel_mixed_batch_dependents_publish_once() {
 /// the earlier contract, unchanged by where the prefix advances.
 #[test]
 fn parallel_global_prefix_ack_waits_the_floor() {
-    let fixture = Fixture::new().parallel().global_prefix();
+    let fixture = Fixture::new().global_prefix();
     let mut db = fixture.open();
     db.write_batch(fixture.operation(0, 1), vec![put(41, 1)])
         .expect("the write acknowledges");
@@ -440,7 +440,7 @@ fn parallel_global_prefix_ack_waits_the_floor() {
 fn parallel_gating_wake_prevents_slot_reuse_deadlock() {
     // Zero the linger window: the timed park would otherwise also drive tracker
     // passes and mask the ring-occupancy pre-wake this test isolates.
-    let fixture = Fixture::new_with_capacity(8).parallel().no_linger();
+    let fixture = Fixture::new_with_capacity(8).no_linger();
     let mut db = fixture.open();
     let core = Arc::clone(&db.core);
     core.test_hooks.lock().suppress_backlog_wakes = true;
@@ -487,7 +487,7 @@ fn parallel_gating_wake_prevents_slot_reuse_deadlock() {
 /// parked, the harvester's CAS wake), not the batch wake.
 #[test]
 fn parallel_lone_write_advances_floor_without_waiter() {
-    let fixture = Fixture::new_with_capacity(8).parallel();
+    let fixture = Fixture::new_with_capacity(8);
     let db = fixture.open();
     let core = Arc::clone(&db.core);
     core.write(fixture.operation(0, 1), vec![put(1, 1)], None)
@@ -515,7 +515,7 @@ fn parallel_lone_write_advances_floor_without_waiter() {
 /// tracker parks.
 #[test]
 fn parallel_idle_db_with_hole_does_no_periodic_wakes() {
-    let fixture = Fixture::new_with_capacity(8).parallel();
+    let fixture = Fixture::new_with_capacity(8);
     let db = fixture.open();
     let core = Arc::clone(&db.core);
     // Park the first batch's owner worker at its publication hand-off, so
@@ -631,7 +631,7 @@ fn a_recycled_slot_proves_its_previous_generation_resolved() {
 /// case for the bound.
 #[test]
 fn a_dependent_batch_over_a_queued_window_publishes_within_the_stall_bound() {
-    let fixture = Fixture::new_with_capacity(8).parallel();
+    let fixture = Fixture::new_with_capacity(8);
     let mut db = fixture.open();
     let core = Arc::clone(&db.core);
     let mut queued = Vec::new();

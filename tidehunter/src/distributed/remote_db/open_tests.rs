@@ -142,7 +142,7 @@ fn open_write_reopen_read_under_global_prefix_visibility() {
 /// recovery keeps: a reopen replays exactly what the default mode replays.
 #[test]
 fn open_write_reopen_read_under_parallel_publication() {
-    open_write_reopen_read(Fixture::new().parallel());
+    open_write_reopen_read(Fixture::new());
 }
 
 /// The previous serving generation is still Active at the crash: no shutdown
@@ -190,7 +190,7 @@ fn a_crash_with_an_active_generation_replays_it_under_global_prefix_visibility()
 /// recovered state is the same WAL replay the default mode performs.
 #[test]
 fn a_crash_with_an_active_generation_replays_it_under_parallel_publication() {
-    crash_then_reopen(Fixture::new().parallel());
+    crash_then_reopen(Fixture::new());
 }
 
 /// An older Sealed generation (a clean close) and an Aborted reservation whose

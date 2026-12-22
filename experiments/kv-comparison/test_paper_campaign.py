@@ -454,34 +454,7 @@ class PaperArmGuardTest(unittest.TestCase):
         api.SafetyError = ValueError
         return api
 
-    def test_guard_accepts_the_p_document(self):
-        options = {"external_remote_config": dict(cloud_campaign.CAMPAIGN_B_ARM_P_OVERRIDES)}
-        paper_campaign._admit_paper_arm(options, self._api())
-
-    def test_guard_refuses_a_wrong_or_missing_arm(self):
-        for bad in ({"external_remote_config": {"parallel_publication": False,
-                                                "leased_seal_mode": "adaptive",
-                                                "publication_defer_finalize": False}},
-                    {"external_remote_config": {"parallel_publication": True}},
-                    {}):
-            with self.subTest(bad=bad), self.assertRaises(ValueError):
-                paper_campaign._admit_paper_arm(bad, self._api())
-
-    def test_prepared_document_refuses_a_d_arm_document_without_stopping_owners(self):
-        # A D-arm document must refuse the case. The owners prepare_tide started
-        # are stopped by the case runner's finally, not here, so a cleanup
-        # failure cannot mask the refusal.
-        controller = mock.MagicMock()
-        controller.prepare_tide.return_value = {
-            "external_remote_config": {"parallel_publication": False,
-                                       "leased_seal_mode": "adaptive",
-                                       "publication_defer_finalize": False},
-            "path": "/prepared-db"}
-        with self.assertRaises(ValueError):
-            paper_campaign._prepared_document(controller, {}, Path("/case"), self._api())
-        controller.stop_tide.assert_not_called()
-
-    def test_prepared_document_returns_the_document_for_the_p_arm(self):
+    def test_prepared_document_returns_the_document(self):
         controller = mock.MagicMock()
         controller.prepare_tide.return_value = {
             "external_remote_config": dict(cloud_campaign.CAMPAIGN_B_ARM_P_OVERRIDES),
@@ -491,22 +464,18 @@ class PaperArmGuardTest(unittest.TestCase):
         controller.stop_tide.assert_not_called()
         self.assertEqual(options["path"], "/prepared-db")
 
-    def test_prepared_document_applies_the_job_p_arm_overrides(self):
+    def test_prepared_document_applies_the_job_overrides(self):
         # The prepared remote.json carries prepare-process defaults. The job's
-        # P overrides are applied to the client-facing document before the guard.
+        # overrides are applied to the client-facing document.
         controller = mock.MagicMock()
         controller.prepare_tide.return_value = {
-            "external_remote_config": {"parallel_publication": False,
-                                       "leased_seal_mode": "adaptive",
-                                       "publication_defer_finalize": False},
+            "external_remote_config": {"leased_seal_mode": "adaptive"},
             "path": "/prepared-db"}
         job = {"remote_config_overrides": dict(cloud_campaign.CAMPAIGN_B_ARM_P_OVERRIDES)}
         _, options = paper_campaign._prepared_document(
             controller, job, Path("/case"), self._api())
         remote = options["external_remote_config"]
-        self.assertIs(remote["parallel_publication"], True)
         self.assertEqual(remote["leased_seal_mode"], "work_conserving")
-        self.assertIs(remote["publication_defer_finalize"], True)
 
     def test_run_case_refused_case_propagates_the_case_error_not_the_cleanup_error(self):
         # A refused paper case started the owners. Its cleanup can fail (an owner

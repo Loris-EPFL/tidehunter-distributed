@@ -8,7 +8,6 @@
 mod actor;
 mod crash_cut;
 mod fast_path;
-mod inline;
 mod readable;
 mod visibility;
 
@@ -201,10 +200,12 @@ fn aborted_floor_slot_is_crossed_and_its_dependent_publishes() {
     assert_eq!(core.sequencer.resolution(1), Some(Resolution::Published));
     assert_eq!(core.published_next(), 3);
     assert_eq!(core.sequencer.reuse_next(), 3);
-    assert!(
-        core.with_publisher(|state| state.dependents.is_empty())
-            .unwrap()
-    );
+    for sequence in 0..3 {
+        assert!(
+            core.dependents_of(sequence).is_none(),
+            "sequence {sequence} kept its released dependents"
+        );
+    }
     // The aborted generation left no in-flight owner and no receipt.
     assert!(core.in_flight.lookup(aborted).is_none());
     assert_eq!(core.in_flight.len(), 0);
@@ -1408,10 +1409,12 @@ fn fan_in_dependent_publishes_once_within_three_slot_window() {
         );
     }
     assert_eq!(core.published_next(), 3);
-    assert!(
-        core.with_publisher(|state| state.dependents.is_empty())
-            .unwrap()
-    );
+    for sequence in 0..3 {
+        assert!(
+            core.dependents_of(sequence).is_none(),
+            "sequence {sequence} kept its released dependents"
+        );
+    }
     assert_eq!(value(&mut db, 1), Some(vec![3; 32]));
     assert_eq!(value(&mut db, 2), Some(vec![3; 32]));
     core.wait_settled().unwrap();
@@ -1494,11 +1497,12 @@ fn random_fan_in_fan_out_windows_publish_every_batch() {
                 "round {round}"
             );
         }
-        assert!(
-            core.with_publisher(|state| state.dependents.is_empty())
-                .unwrap(),
-            "round {round}"
-        );
+        for &(_, sequence) in &batches {
+            assert!(
+                core.dependents_of(sequence).is_none(),
+                "round {round} sequence {sequence} kept its released dependents"
+            );
+        }
         core.wait_settled().unwrap();
         for key in 0..KEYS {
             assert_eq!(
@@ -1572,7 +1576,7 @@ fn a_short_read_of_a_lost_controller_does_not_stop_the_write_core() {
 /// that owner's worker still publishes an unrelated write.
 #[test]
 fn paused_insert_does_not_block_same_key_gate_or_worker_turn() {
-    let fixture = Fixture::new().parallel();
+    let fixture = Fixture::new();
     let mut db = fixture.open();
     let core = Arc::clone(&db.core);
     let (entered, resume) = core.table.pause_after_member(0);

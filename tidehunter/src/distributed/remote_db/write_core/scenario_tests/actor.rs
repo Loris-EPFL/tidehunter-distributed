@@ -6,8 +6,6 @@
 //! a named failure.
 
 use super::*;
-use crate::distributed::remote_db::pipeline_tests::test_parallel_publication;
-use crate::distributed::remote_db::write_core::publisher_actor::Offered;
 
 /// Waits until the sample that `take_snapshot` would store covers every stream.
 fn settle(core: &WriteCore) {
@@ -23,10 +21,6 @@ fn the_watermark_is_a_published_prefix_never_a_resolved_set() {
     // The watermark itself is mode independent; the live read below stops at
     // it only under the global-prefix contract, so this pins that mode. The
     // native live cut is covered in `visibility.rs`.
-    // Single-writer publication counter observation: shared.published() is populated only by the single-writer pass; the hole/prefix contract is covered by the dedicated parallel tests; default mode only.
-    if test_parallel_publication() {
-        return;
-    }
     let fixture = Fixture::new();
     let mut config = fixture.config.clone();
     config.visibility = crate::distributed::remote_db::VisibilityMode::GlobalPrefix;
@@ -55,11 +49,6 @@ fn the_watermark_is_a_published_prefix_never_a_resolved_set() {
         core.published_floor(),
         0,
         "the mirror agrees with the state"
-    );
-    assert_eq!(
-        core.publisher.shared.published(),
-        1,
-        "only the independent batch published below the hole"
     );
     assert_eq!(
         value(&mut db, 2),
@@ -120,99 +109,6 @@ fn a_covered_caller_takes_no_lock_on_the_publish_path() {
         deps,
         "a covered caller touched the dependency registry"
     );
-    db.shutdown().unwrap();
-}
-
-/// The actor's bounded inbox pushes back on its producers *before* the
-/// hand-off: with the actor parked, the owner worker can reserve no more
-/// receipt-message slots, so it seals no further frame. Nothing durable waits
-/// behind publication (no receipt is retained), and every write completes once
-/// the actor resumes.
-#[test]
-fn a_full_actor_inbox_backpressures_the_worker_before_the_hand_off() {
-    // Single-writer actor-inbox backpressure mechanism: parallel publication performs no inbox hand-off; default mode only.
-    if test_parallel_publication() {
-        return;
-    }
-    let fixture = Fixture::new_with_config(128, shape(), 2, |config| {
-        // One frame in flight, so each harvested frame hands over its messages
-        // before the next one is sealed and the inbox fills at a known count.
-        config.live_nvme.leased_write_window = Some(1);
-    });
-    let db = fixture.open();
-    let core = Arc::clone(&db.core);
-    let (hook, parked, resume) = gate();
-    core.test_hooks.lock().actor_pause = Some(hook);
-    // The fixture admits 64 batches (its sequencer ring) and a group carries at
-    // most two batches, so the frames that reach the parked actor hand over at
-    // least the inbox capacity in messages.
-    let offers = 64usize;
-    let writers: Vec<_> = (0..offers)
-        .map(|seed| {
-            spawn_write(
-                &core,
-                fixture.operation(0, 100 + seed as u64),
-                vec![put(1000 + seed as u32, 1)],
-            )
-        })
-        .collect();
-    // The actor checks the hook on the turn its first wake starts, before it
-    // consumes anything; the writers exist first because a parked actor has
-    // nothing to wake it except their hand-offs.
-    parked.recv_timeout(WAIT).unwrap();
-    // The inbox holds `RECEIPT_INBOX` messages; the next frame cannot reserve
-    // a slot, so the worker seals nothing more and no hand-off is refused.
-    let capacity = crate::distributed::tcp::APPEND_COMMAND_WINDOW + 1;
-    wait_for("the inbox filled", || {
-        core.publisher.shared.queue_depth() == capacity
-    });
-    assert_eq!(
-        core.publisher.receipt_room(0),
-        0,
-        "the permit room must be exhausted when the inbox is full"
-    );
-    assert_eq!(
-        core.publisher.shared.retained(),
-        0,
-        "a reserved hand-off was refused"
-    );
-    assert_eq!(
-        core.publisher.shared.published(),
-        0,
-        "nothing published while the actor was parked, so no write was acknowledged"
-    );
-    // The actor is parked, so it cannot answer a control request: read the
-    // watermark directly instead of asking it.
-    assert_eq!(core.floor.value(), 0);
-    resume.send(()).unwrap();
-    for (index, writer) in writers.into_iter().enumerate() {
-        writer.recv_timeout(WAIT).unwrap().unwrap_or_else(|error| {
-            panic!("write {index} failed after the actor resumed: {error}")
-        });
-    }
-    assert_eq!(
-        core.published_next(),
-        offers as u64,
-        "every accepted and retained receipt published"
-    );
-    assert_eq!(
-        core.publisher.shared.published(),
-        offers as u64,
-        "the actor counted one published batch per accepted receipt"
-    );
-    assert_eq!(core.published_floor(), core.published_next());
-    // Every room-gate park handed off each harvested frame first: a permit
-    // left behind with no frame in flight is a receipt that can never reach
-    // the inbox, so the gate would wait for room its own release returns.
-    assert_eq!(
-        core.clients[0]
-            .accounting
-            .room_gate_stale_permits
-            .load(Ordering::Relaxed),
-        0,
-        "a room-gate park held a stale publication permit"
-    );
-    settle(&core);
     db.shutdown().unwrap();
 }
 
@@ -454,28 +350,4 @@ fn a_position_advances_only_when_the_prefix_crosses_its_batch() {
     assert_eq!(value(&mut reopened, 1), Some(vec![1; 32]));
     assert_eq!(value(&mut reopened, 2), Some(vec![2; 32]));
     reopened.shutdown().unwrap();
-}
-
-/// The hand-off itself never blocks: a stopped actor turns an offer into
-/// `Discarded` (the failure path already installed every outcome) instead of
-/// blocking the worker that holds its `Client` mutex.
-#[test]
-fn a_stopped_actor_never_blocks_the_hand_off() {
-    let fixture = Fixture::new();
-    let db = fixture.open();
-    let core = Arc::clone(&db.core);
-    core.publisher.stop_and_join();
-    assert!(core.publisher.stopped());
-    assert!(
-        matches!(core.publisher.offer(0, Vec::new()), Offered::Discarded),
-        "an offer to a stopped actor is discarded, not queued"
-    );
-    // A second stop is a no-op (idempotent join). Shutdown then finds the
-    // actor gone: it reports that instead of storing a region it could not
-    // capture.
-    core.publisher.stop_and_join();
-    assert!(
-        db.shutdown().is_err(),
-        "a shutdown without a publication actor must fail its checkpoint"
-    );
 }

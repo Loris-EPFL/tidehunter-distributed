@@ -1146,10 +1146,6 @@ async fn open_with_shape_and_index(
     // the limit. The index assignment mirrors the lifecycle timeout above.
     effective_configuration["client"]["leased_seal_mode"] =
         serde_json::json!(remote_config.leased_seal_mode.as_str());
-    effective_configuration["client"]["publication_combine_budget_us"] =
-        serde_json::json!(remote_config.publication_combine_budget_us);
-    effective_configuration["client"]["publication_defer_finalize"] =
-        serde_json::json!(remote_config.publication_defer_finalize);
     // The caller outcome deadline the engine fixed at open: one live frame
     // timeout plus a margin when that is longer than the configured timeout.
     effective_configuration["client"]["outcome_timeout_ms"] =

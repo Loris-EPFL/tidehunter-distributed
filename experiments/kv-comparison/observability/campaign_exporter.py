@@ -99,9 +99,7 @@ LIVE_NVMEOF_EXTRA_FIELDS = (
     # the readable wait. All are monotonic sums or counts in live_metrics.rs.
     "publication_lag_ns", "publication_lag_samples", "actor_busy_ns",
     "actor_busy_samples", "actor_passes", "actor_spin_hits", "actor_parks",
-    "inline_installs", "inline_drained_messages", "inline_fallback_queue_nonempty",
-    "inline_fallback_actor_draining", "inline_fallback_lock_busy",
-    "inline_fallback_not_frontier", "floor_wait_ns", "floor_wait_samples",
+    "inline_installs", "floor_wait_ns", "floor_wait_samples",
     "floor_wait_parks", "leased_seal_members", "leased_seal_samples",
     "leased_slots_in_flight", "leased_slots_in_flight_samples",
     "adoption_queue_wait_ns",
@@ -142,10 +140,8 @@ LIVE_NVMEOF_EXTRA_FIELDS = (
     "write_eio_retries", "write_eio_exhausted",
     "resume_failed_step_session", "resume_failed_step_probe", "resume_failed_step_declare",
     "resume_failed_step_reopen", "resume_failed_step_data", "resume_failed_step_bound",
-    # Parallel publication tracker and flat-combining evidence: the
-    # harvester's per-frame publication cost, the tracker pass lag, bounded
-    # claim CAS losses, and the combine hits and give-ups.
-    "publication_combine_hits", "publication_combine_gives_up",
+    # Parallel publication tracker evidence: the harvester's per-frame
+    # publication cost, the tracker pass lag and bounded claim CAS losses.
     "parallel_claim_contentions",
     "parallel_publish_one_ns", "parallel_publish_one_samples",
     "parallel_tracker_lag", "parallel_tracker_lag_samples")
@@ -176,7 +172,7 @@ LIVE_NVMEOF_EXTRA_STAGES = ("read_io_inline", "grant_resolve",
                             "extent_switch", "adoption_async", "adoption_settle")
 # Lifetime maxima (gauge peaks): exported as boundary snapshots, never as deltas.
 LIVE_NVMEOF_PEAKS = ("lane_inflight_request_max", "lane_inflight_op_max", "max_leased_in_flight",
-                    "max_publication_queue_depth", "max_leased_seal_members",
+                    "max_leased_seal_members",
                     "max_leased_slots_in_flight", "max_leased_flush_covered_frames",
                     # Deepest per-slot dependent mailbox observed at a gate
                     # registration (parallel publication).
@@ -196,9 +192,13 @@ def live_nvmeof_expected_counters():
 ARCHIVE_LIVE_NVME_FIELDS = ("reserve_exchanges", "complete_exchanges", "payload_rpc_requests",
                             "native_fence_reresolves", "native_insert_hold_ns",
                             "native_insert_hold_samples", "native_insert_park_ns",
-                            "native_insert_park_samples")
+                            "native_insert_park_samples", "inline_drained_messages",
+                            "inline_fallback_queue_nonempty", "inline_fallback_actor_draining",
+                            "inline_fallback_lock_busy", "inline_fallback_not_frontier",
+                            "publication_combine_hits", "publication_combine_gives_up")
 ARCHIVE_LIVE_NVME_STAGES = ("owner_completion", "allocation", "persistence",
                             "wal_persistence", "wal_namespace", "frontier_file", "frontier_namespace")
+ARCHIVE_LIVE_NVME_PEAKS = ("max_publication_queue_depth",)
 ARCHIVE_LIVE_NVME_COUNTERS = set(ARCHIVE_LIVE_NVME_FIELDS) | {
     stage + suffix for stage in ARCHIVE_LIVE_NVME_STAGES for suffix in ("_ns", "_samples")}
 
@@ -760,7 +760,7 @@ def client_pool_metrics(evidence, labels):
 def live_nvmeof_peak_metrics(evidence, labels):
     if evidence is None:
         return ""
-    if not isinstance(evidence, dict) or set(evidence) - set(LIVE_NVMEOF_PEAKS):
+    if not isinstance(evidence, dict) or set(evidence) - set(LIVE_NVMEOF_PEAKS) - set(ARCHIVE_LIVE_NVME_PEAKS):
         raise ValueError("invalid live NVMe-oF peaks")
     result = ""
     for field, row in evidence.items():

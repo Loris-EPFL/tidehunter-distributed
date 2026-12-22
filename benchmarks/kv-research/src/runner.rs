@@ -1314,16 +1314,11 @@ const LIVE_NVMEOF_DELTA_FIELDS: &[&str] = &[
     "actor_busy_ns",
     "actor_busy_samples",
     "actor_passes",
-    // Pre-park spin hits and park fallbacks, the inline fast path's installs
-    // and inbox drains, and the reason each attempt fell back to the actor.
+    // Pre-park spin hits and park fallbacks, and the inline fast path's
+    // installs.
     "actor_spin_hits",
     "actor_parks",
     "inline_installs",
-    "inline_drained_messages",
-    "inline_fallback_queue_nonempty",
-    "inline_fallback_actor_draining",
-    "inline_fallback_lock_busy",
-    "inline_fallback_not_frontier",
     "floor_wait_ns",
     "floor_wait_samples",
     "floor_wait_parks",
@@ -1417,12 +1412,9 @@ const LIVE_NVMEOF_DELTA_FIELDS: &[&str] = &[
     "lock_owner_queue_wait_ns",
     "lock_owner_queue_hold_ns",
     "lock_owner_queue_hold_samples",
-    // Parallel publication tracker and flat-combining evidence: the
-    // per-publication cost on both the harvester and the tracker pass (one
-    // sample per published sequence), the tracker pass lag, bounded claim CAS
-    // losses, and the combine hits and give-ups.
-    "publication_combine_hits",
-    "publication_combine_gives_up",
+    // Parallel publication tracker evidence: the per-publication cost on both
+    // the harvester and the tracker pass (one sample per published sequence),
+    // the tracker pass lag and bounded claim CAS losses.
     "parallel_claim_contentions",
     "parallel_publish_one_ns",
     "parallel_publish_one_samples",
@@ -1435,7 +1427,6 @@ const LIVE_NVMEOF_PEAK_FIELDS: &[&str] = &[
     "lane_inflight_op_max",
     "max_leased_flush_covered_frames",
     "max_leased_in_flight",
-    "max_publication_queue_depth",
     "max_leased_seal_members",
     "max_leased_slots_in_flight",
     // Deepest per-slot dependent mailbox observed at a gate registration

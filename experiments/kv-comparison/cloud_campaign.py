@@ -70,13 +70,7 @@ CAMPAIGN_B_SELECTIONS = ("campaign_b_w1", "campaign_b_w2", "campaign_b_twin",
                          "campaign_b_w3", "campaign_b_w3_rehearsal",
                          "campaign_b_w4_k", "campaign_b_w4_k_rehearsal",
                          "campaign_b_w4_k_twin", "campaign_b_w4_k_twin_k3")
-CAMPAIGN_B_ARM_P_OVERRIDES = {"parallel_publication": True, "leased_seal_mode": "work_conserving",
-                              "publication_defer_finalize": True}
-# The D arm is now explicit: the engine defaults to the P arm values
-# (parallel publication, work-conserving seal, deferred finalize), so a D cell
-# must name the earlier single-writer behaviour in its executed document.
-CAMPAIGN_B_ARM_D_OVERRIDES = {"parallel_publication": False, "leased_seal_mode": "adaptive",
-                              "publication_defer_finalize": False}
+CAMPAIGN_B_ARM_P_OVERRIDES = {"leased_seal_mode": "work_conserving"}
 CAMPAIGN_B_REHEARSAL_SELECTION = "campaign_b_twin_rehearsal"
 PAPER_SELECTIONS = ("campaign_b_w4_paper_native", "campaign_b_w4_paper_dist",
                     "campaign_b_w4_paper_rehearsal")
@@ -1766,8 +1760,8 @@ FOCUSED_COUNTS["campaign_b_w2"] = 6
 FOCUSED_COUNTS["campaign_b_twin"] = 4
 FOCUSED_COUNTS["campaign_b_w3"] = 103
 FOCUSED_COUNTS["campaign_b_w3_rehearsal"] = 33
-FOCUSED_COUNTS["campaign_b_w4_k"] = 26
-FOCUSED_COUNTS["campaign_b_w4_k_rehearsal"] = 21
+FOCUSED_COUNTS["campaign_b_w4_k"] = 24
+FOCUSED_COUNTS["campaign_b_w4_k_rehearsal"] = 20
 FOCUSED_COUNTS["campaign_b_w4_k_twin"] = 12
 FOCUSED_COUNTS["campaign_b_w4_k_twin_k3"] = 6
 FOCUSED_COUNTS["nvmeof_f7_highmem32"] = 8
@@ -2721,13 +2715,6 @@ def admit_publication_arm(job, executed_remote):
             actual = executed_remote.get(key)
             if type(actual) is not type(value) or actual != value:
                 raise mismatch
-    elif isinstance(executed_remote, dict):
-        # Arm D keeps the single-writer publication: the executed document must
-        # not turn it on. A native case carries no remote document at all.
-        parallel = executed_remote.get("parallel_publication")
-        if parallel is not None and (type(parallel) is not bool or parallel):
-            raise mismatch
-
 
 
 @functools.cache

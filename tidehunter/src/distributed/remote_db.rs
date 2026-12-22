@@ -41,7 +41,8 @@ use minibytes::Bytes;
 use parking_lot::{Mutex, RwLock};
 use serde::{Deserialize, Serialize};
 use smallvec::SmallVec;
-use std::collections::{BTreeMap, HashMap, VecDeque};
+pub(crate) use std::collections::VecDeque;
+use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
 #[cfg(test)]
 use std::path::PathBuf;
@@ -418,8 +419,7 @@ impl LeasedSealPolicy {
 
 /// Unknown keys fail at parse: a key of a removed mode (for example
 /// `history_persistence` or `checkpoint_mode`) is never silently ignored.
-#[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Clone, Debug, Serialize)]
 pub struct RemoteDatabaseConfig {
     /// Storage geometry. The database identity is provisioned at first open
     /// and stored in the authority; it never appears in documents.
@@ -498,18 +498,6 @@ pub struct RemoteDatabaseConfig {
     /// document names the mode it ran.
     #[serde(default)]
     pub leased_seal_mode: LeasedSealMode,
-    /// Flat-combining retry budget for publication, in microseconds. After
-    /// a hand-off enqueues a frame's receipts, the writer retries the
-    /// publication lock for this long; on acquisition it publishes every
-    /// queued receipt in one pass, so a burst pays one pass instead of the
-    /// actor's next turn. Zero (the default) keeps today's behaviour: the
-    /// actor services the hand-off and the writer does not spin; the
-    /// receipt still waits for the actor's next turn. A nonzero budget
-    /// spins for the writer's own publication, but the spin occupies the
-    /// owner worker, so a write arriving during it can wait up to the
-    /// budget for its next turn (its seal). Zero is the non-waiting option.
-    #[serde(default, skip_serializing_if = "is_zero_u64")]
-    pub publication_combine_budget_us: u64,
     /// Opt-in bounded spin before the owner worker blocks on its inbox, in
     /// microseconds. The worker has just found its queue empty; instead of
     /// paying a park and the producer's unpark, it re-reads the queue head for
@@ -528,31 +516,6 @@ pub struct RemoteDatabaseConfig {
     /// CPU for latency only at low caller counts.
     #[serde(default, skip_serializing_if = "is_zero_u64")]
     pub ack_spin_us: u64,
-    /// Defer the finalize work that does not order publication: the
-    /// read-cache warm moves to a bounded queue drained outside the
-    /// publication lock, and the caller notify, dependency cleanup and
-    /// FINALIZED move to a tail the publishing thread runs immediately
-    /// after releasing the lock. The index insert, the Durable→Published
-    /// transition, the prefix advance and the outcome install keep their
-    /// order under the lock. True is the default. False keeps the single
-    /// critical section, the A/B control of the earlier default. The key
-    /// is always serialized, so an executed document names the mode it ran.
-    #[serde(default = "default_publication_defer_finalize")]
-    pub publication_defer_finalize: bool,
-    /// Parallel publication: the thread that harvests a frame publishes its
-    /// own batches (bounded claim CAS on the sequencer slot), and the
-    /// publication actor becomes an off-path tracker that scans resolved slot
-    /// states and advances the global prefix, floor, cut and retry window.
-    /// This removes the single publication lock from the write acknowledgement
-    /// path. True is the default, and absent means true. False keeps the
-    /// single-writer publication: the actor and the inline fast path run the
-    /// one pass under the one lock; the A/B control of the earlier default.
-    /// Fixed at open; independent of the durability tier and the
-    /// read-visibility contract, and compatible with `global_prefix`. The
-    /// key is always serialized, so an executed document names the mode it
-    /// ran.
-    #[serde(default = "default_parallel_publication")]
-    pub parallel_publication: bool,
     /// Parallel tracker linger window, in microseconds. After a tracker pass
     /// that left the cursor backlog empty, the off-path tracker parks with this
     /// timeout instead of blocking immediately, so a lone write on an idle
@@ -657,9 +620,8 @@ pub struct RemoteDatabaseConfig {
     /// a held cut, the durable cut and recovery always use the global floor.
     ///
     /// `native` uses pending entries and one `Transaction::commit` per batch,
-    /// so live reads see each batch whole or not at all with parallel
-    /// publication enabled or disabled. `global_prefix` restores the earlier
-    /// prefix contract.
+    /// so live reads see each batch whole or not at all. `global_prefix`
+    /// restores the earlier prefix contract.
     #[serde(default, skip_serializing_if = "VisibilityMode::is_default")]
     pub visibility: VisibilityMode,
     /// Physical frame layout of the leased owner-WAL stream. An explicit value
@@ -681,6 +643,118 @@ pub struct RemoteDatabaseConfig {
     pub index: HybridIndexConfig,
 }
 
+/// The named removal of the serial publication mode and its two companion
+/// settings. A present key fails at parse, before the unknown-field pass can
+/// turn it into a generic error; a new document never writes any of them.
+fn reject_removed_publication_keys(value: &serde_yaml::Value) -> Result<(), String> {
+    let serde_yaml::Value::Mapping(mapping) = value else {
+        return Ok(());
+    };
+    if let Some(value) = mapping.get(serde_yaml::Value::from("parallel_publication")) {
+        return Err(match value.as_bool() {
+            Some(false) => "remote_db.parallel_publication=false was removed: serial publication is gone and the parallel harvester path is the only publication; remove the key".into(),
+            Some(true) => "remote_db.parallel_publication=true is redundant: parallel publication is the only path; remove the key".into(),
+            None => "remote_db.parallel_publication was removed: parallel publication is the only path; remove the key".into(),
+        });
+    }
+    if mapping.contains_key(serde_yaml::Value::from("publication_defer_finalize")) {
+        return Err(
+            "remote_db.publication_defer_finalize was removed: publication finalizes inline; remove the key"
+                .into(),
+        );
+    }
+    if mapping.contains_key(serde_yaml::Value::from("publication_combine_budget_us")) {
+        return Err(
+            "remote_db.publication_combine_budget_us was removed: publication has no combine budget; remove the key"
+                .into(),
+        );
+    }
+    Ok(())
+}
+
+/// Mirror of [`RemoteDatabaseConfig`] for the serde remote derive. It exists
+/// only so deserialization can check the removed keys on the raw value before
+/// the unknown-field pass; the compiler requires every field to stay in step.
+#[derive(Deserialize)]
+#[serde(remote = "RemoteDatabaseConfig", deny_unknown_fields)]
+struct RemoteDatabaseConfigDef {
+    #[serde(with = "authority_lifecycle::storage_geometry")]
+    storage: LocalInventoryConfig,
+    endpoints: Vec<RemoteEndpoint>,
+    tls: TlsFiles,
+    timeout: Duration,
+    #[serde(default)]
+    admission_timeout: Option<Duration>,
+    max_admitted_batches: usize,
+    max_pending_batches: usize,
+    max_pending_bytes: usize,
+    #[serde(default = "default_owner_append_occupancy")]
+    owner_append_occupancy: usize,
+    #[serde(default = "default_pipeline")]
+    pipelined_writes: bool,
+    #[serde(default = "default_leased_submit_redrain")]
+    leased_submit_redrain: bool,
+    #[serde(default)]
+    target_inflight: Option<usize>,
+    #[serde(default)]
+    max_wait_us: u64,
+    #[serde(default = "default_leased_min_batches_per_frame")]
+    leased_min_batches_per_frame: f64,
+    #[serde(default)]
+    leased_seal_mode: LeasedSealMode,
+    #[serde(default)]
+    inbox_spin_us: u64,
+    #[serde(default)]
+    ack_spin_us: u64,
+    #[serde(default = "default_tracker_linger_us")]
+    tracker_linger_us: u64,
+    #[serde(default = "default_read_cache_bytes")]
+    read_cache_bytes: usize,
+    #[serde(default = "default_read_memory_allowance_bytes")]
+    read_memory_allowance_bytes: usize,
+    #[serde(default)]
+    read_lanes: Option<usize>,
+    #[serde(default = "default_read_grants_per_lane")]
+    read_grants_per_lane: usize,
+    #[serde(default = "default_read_pins_per_lane")]
+    read_pins_per_lane: usize,
+    #[serde(default = "default_max_inline_reads_per_lane")]
+    max_inline_reads_per_lane: usize,
+    #[serde(default = "default_pin_read_lanes")]
+    pin_read_lanes: bool,
+    #[serde(default)]
+    cpu_dma_latency: bool,
+    #[serde(default = "default_max_pending_reads")]
+    max_pending_reads: usize,
+    #[serde(default = "default_max_pending_read_bytes")]
+    max_pending_read_bytes: usize,
+    #[serde(default = "default_write_profile_limit")]
+    write_profile_limit: usize,
+    #[serde(default = "coordinator_lease::default_ms")]
+    coordinator_lease_ms: u32,
+    #[serde(default = "default_resume_transient_writes")]
+    resume_transient_writes: bool,
+    live_nvme: super::tcp::LiveClientConfig,
+    #[serde(default)]
+    durable_cut: DurableCutConfig,
+    #[serde(default)]
+    recovery: RecoveryContract,
+    #[serde(default)]
+    visibility: VisibilityMode,
+    #[serde(default)]
+    frame_packing: Option<FramePacking>,
+    #[serde(default)]
+    index: HybridIndexConfig,
+}
+
+impl<'de> Deserialize<'de> for RemoteDatabaseConfig {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let value = serde_yaml::Value::deserialize(deserializer)?;
+        reject_removed_publication_keys(&value).map_err(serde::de::Error::custom)?;
+        RemoteDatabaseConfigDef::deserialize(value).map_err(serde::de::Error::custom)
+    }
+}
+
 fn default_resume_transient_writes() -> bool {
     true
 }
@@ -698,12 +772,6 @@ fn default_pipeline() -> bool {
     true
 }
 fn default_leased_submit_redrain() -> bool {
-    true
-}
-fn default_publication_defer_finalize() -> bool {
-    true
-}
-fn default_parallel_publication() -> bool {
     true
 }
 fn default_leased_min_batches_per_frame() -> f64 {
@@ -2800,8 +2868,6 @@ impl RemoteDatabase {
                 callback_starts,
                 published_next: 0,
                 upper: None,
-                dependents: HashMap::new(),
-                pending_extents: std::collections::BTreeMap::new(),
                 latest: None,
                 live_latest: None,
                 manifest,
@@ -3705,18 +3771,6 @@ struct ControlHandle {
     worker_wake: std::sync::Weak<std::os::fd::OwnedFd>,
 }
 impl ControlHandle {
-    /// The owner worker's thread token, bound when its thread started.
-    fn worker_thread(&self) -> Option<std::thread::Thread> {
-        self.sender
-            .upgrade()
-            .and_then(|sender| sender.worker_thread())
-    }
-
-    /// The owner worker wake eventfd, if the worker still owns it.
-    fn worker_wake_handle(&self) -> std::sync::Weak<std::os::fd::OwnedFd> {
-        self.worker_wake.clone()
-    }
-
     fn wake_worker(&self) -> Result<(), LocalDbError> {
         let fd = self
             .worker_wake
@@ -3787,23 +3841,16 @@ impl ControlHandle {
 /// One caller group of a sealed frame. The type is the one the slot ring
 /// stores; the alias keeps the worker's signatures readable.
 type LeasedMembers = crate::distributed::tcp::LeasedMembers;
-/// A submitted frame's reserved slots in its owner's publication inbox, keyed
-/// by frame id and kept in submission order beside `LeasedMembers`.
-type LeasedPermits = VecDeque<(u64, write_core::completion::PublicationPermit)>;
-
 /// Releases leased receipts to their callers in frame order. Each released
 /// frame is one harvested completion: its receipts enter W3
 /// (`HarvestToDurable`) here and leave it in `WriteCore::on_durable`, which
 /// runs on this worker inside `reply.send`, so the handoff never needs a hint.
 ///
-/// The frame's publication permit and its caller groups are consumed in the
-/// same prefix order, so a permit authorises exactly the frame at the release
-/// frontier. The hand-off is therefore never refused: the inbox bound was
-/// applied before the seal.
+/// The frame's caller groups are consumed in the same prefix order as the
+/// frame's release.
 fn release_leased_replies(
     released: &mut Vec<(u64, Vec<DurableBatch>)>,
     members: Vec<(u64, LeasedMembers)>,
-    permits: &mut LeasedPermits,
     write_timeline: &WriteTimeline,
 ) -> Result<(), super::tcp::TcpError> {
     let mut members = members.into_iter().peekable();
@@ -3826,27 +3873,16 @@ fn release_leased_replies(
             )
             .into());
         }
-        let Some((permit_id, mut permit)) = permits.pop_front() else {
-            return Err(
-                std::io::Error::other("leased publication permit release order differs").into(),
-            );
-        };
-        if permit_id != id {
-            return Err(std::io::Error::other(
-                "leased publication permit belongs to another frame",
-            )
-            .into());
-        }
         write_timeline.wait_enter(WriteWait::HarvestToDurable, receipts.len());
         write_timeline.wait_wake(WriteWait::HarvestToDurable, true);
         if frame_members.len() == 1 {
             if let Some((_, _, reply)) = frame_members.pop() {
-                hand_off(reply, receipts, &mut permit)?;
+                hand_off(reply, receipts)?;
             }
         } else {
             let mut receipts = receipts.into_iter();
             for (_, len, reply) in frame_members {
-                hand_off(reply, receipts.by_ref().take(len).collect(), &mut permit)?;
+                hand_off(reply, receipts.by_ref().take(len).collect())?;
             }
         }
     }
@@ -3855,33 +3891,16 @@ fn release_leased_replies(
     Ok(())
 }
 
-/// Hands one group's receipts to publication. The frame reserved one inbox
-/// slot per member message before it was sealed, so this hand-off cannot be
-/// refused; a refusal means the permit accounting and the channel disagree,
-/// and the stream fail-stops instead of retaining receipts for a frame that is
-/// already durable.
+/// Hands one group's receipts to publication.
 fn hand_off(
     reply: GroupCompletion,
     receipts: Vec<DurableBatch>,
-    permit: &mut write_core::completion::PublicationPermit,
 ) -> Result<(), super::tcp::TcpError> {
-    if !permit.consume() {
-        return Err(
-            std::io::Error::other("publication permit exhausted before the hand-off").into(),
-        );
-    }
     match reply.send(Ok(receipts)) {
         Ok(
             write_core::publisher_actor::Offered::Accepted
             | write_core::publisher_actor::Offered::Discarded,
         ) => Ok(()),
-        Ok(write_core::publisher_actor::Offered::Retained(receipts)) => {
-            Err(std::io::Error::other(format!(
-                "publication inbox refused a reserved hand-off of {} receipts",
-                receipts.len()
-            ))
-            .into())
-        }
         Err(error) => Err(std::io::Error::other(error.message()).into()),
     }
 }
@@ -3893,7 +3912,6 @@ fn hand_off(
 fn settle_leased_for_control(
     client: &mut Client,
     released: &mut Vec<(u64, Vec<DurableBatch>)>,
-    permits: &mut LeasedPermits,
     write_timeline: &WriteTimeline,
 ) -> Result<(), super::tcp::TcpError> {
     if !client.live_nvme_configured() {
@@ -3901,7 +3919,7 @@ fn settle_leased_for_control(
     }
     client.wait_leased_control(released, Some(write_timeline))?;
     let members = client.take_released_members();
-    release_leased_replies(released, members, permits, write_timeline)
+    release_leased_replies(released, members, write_timeline)
 }
 
 /// The first unresolved leased version of one owner: the oldest frame in

@@ -105,13 +105,7 @@ pub(super) fn coordinator_config(
         target_inflight: None,
         max_wait_us: 0,
         leased_min_batches_per_frame: 2.0,
-        // The fixture keeps the earlier publication default (single-writer,
-        // adaptive seal, no deferred finalize) as the A/B control; the engine
-        // default is now parallel publication. `.parallel()` opts in.
         leased_seal_mode: LeasedSealMode::Adaptive,
-        publication_combine_budget_us: 0,
-        publication_defer_finalize: false,
-        parallel_publication: false,
         tracker_linger_us: 200,
         read_cache_bytes: 64 * 1024,
         read_memory_allowance_bytes: 512 * 1024 * 1024,
@@ -134,14 +128,6 @@ pub(super) fn coordinator_config(
         frame_packing: Default::default(),
         index: Default::default(),
     }
-}
-
-/// Test-only switch: when `TH_TEST_PARALLEL_PUBLICATION` is set in the
-/// environment, every fixture-built coordinator config turns parallel
-/// publication on. The production default is untouched, and this function
-/// is compiled only under `cfg(test)` with the rest of the module.
-pub(super) fn test_parallel_publication() -> bool {
-    std::env::var_os("TH_TEST_PARALLEL_PUBLICATION").is_some()
 }
 
 /// Owner host whose databases use the ordinary-file live target fixture; the
@@ -237,15 +223,6 @@ impl Fixture {
     /// a fixture opens in the default `native` mode. Call before `open`.
     pub(super) fn global_prefix(mut self) -> Self {
         self.config.visibility = crate::distributed::remote_db::VisibilityMode::GlobalPrefix;
-        self
-    }
-
-    /// Opt one test into parallel publication: harvesters publish their own
-    /// frames on their threads and the actor is an off-path tracker. Call
-    /// before `open`. Absent, the fixture keeps the single-writer A/B
-    /// control; the engine default is now parallel publication.
-    pub(super) fn parallel(mut self) -> Self {
-        self.config.parallel_publication = true;
         self
     }
 
@@ -362,9 +339,6 @@ impl Fixture {
             },
         );
         configure(&mut config);
-        if test_parallel_publication() {
-            config.parallel_publication = true;
-        }
         let shutdown = Arc::new(AtomicBool::new(false));
         let mut hosts = Vec::new();
         let mut host_configs = Vec::new();

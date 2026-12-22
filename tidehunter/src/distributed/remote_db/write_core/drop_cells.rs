@@ -19,22 +19,17 @@ impl WriteCore {
     /// Holds only the range gate, which its condvar releases while parked; point
     /// admission never waits here.
     ///
-    /// Parallel publication: the barrier is released only on a tracker pass (a
-    /// cursor crossing finalizes the range's prefix), and those wakes are
-    /// batched behind the cursor backlog. This wait is a cold consumer of those
-    /// passes: register as a waiter so a harvester publishing during the wait
-    /// wakes the tracker, and re-wake on each short park slice, so neither a
-    /// wake whose pass ran before the barrier was installed nor a coalesced-away
-    /// wake can strand it. A no-op registration and an unsliced park in default
-    /// mode.
+    /// The barrier is released only on a tracker pass (a cursor crossing
+    /// finalizes the range's prefix), and those wakes are batched behind the
+    /// cursor backlog. This wait is a cold consumer of those passes: register
+    /// as a waiter so a harvester publishing during the wait wakes the tracker,
+    /// and re-wake on each short park slice, so neither a wake whose pass ran
+    /// before the barrier was installed nor a coalesced-away wake can strand
+    /// it.
     pub(super) fn wait_range_barrier(&self, deadline: Instant) -> Result<(), LocalDbError> {
         let _cold = ColdWaiterGuard::new(&self.publisher.shared);
         loop {
-            let slice_end = if self.config.parallel_publication {
-                deadline.min(Instant::now() + Duration::from_millis(50))
-            } else {
-                deadline
-            };
+            let slice_end = deadline.min(Instant::now() + Duration::from_millis(50));
             match self.range.wait_cleared(slice_end, || {
                 self.concurrent_failure
                     .load(std::sync::atomic::Ordering::Acquire)
@@ -48,7 +43,7 @@ impl WriteCore {
                     ));
                 }
                 RangeWait::TimedOut => {
-                    if !self.config.parallel_publication || Instant::now() >= deadline {
+                    if Instant::now() >= deadline {
                         return Err(LocalDbError::new(
                             "DropCells deadline expired while an earlier range held the publication barrier",
                         ));
@@ -68,11 +63,11 @@ impl WriteCore {
     /// the range between the prefix and the drop. A failure here precedes the
     /// first WAL byte and aborts the slot without effect.
     ///
-    /// Parallel publication: the floor advances only on a tracker pass, and
-    /// those wakes are batched behind the cursor backlog. This wait is a cold
-    /// consumer of those passes: register as a waiter and re-wake on each
-    /// short park slice, so the crossing that advances the floor to `sequence`
-    /// can never be stranded by a coalesced-away wake.
+    /// The floor advances only on a tracker pass, and those wakes are batched
+    /// behind the cursor backlog. This wait is a cold consumer of those passes:
+    /// register as a waiter and re-wake on each short park slice, so the
+    /// crossing that advances the floor to `sequence` can never be stranded by
+    /// a coalesced-away wake.
     pub(super) fn wait_drop_cells_prefix(
         &self,
         sequence: u64,
@@ -96,24 +91,17 @@ impl WriteCore {
                 ));
             }
             // A crossing, a failure notification and the deadline all re-enter
-            // the checks at the top of the loop; none needs its own branch. In
-            // parallel mode each park is a short slice that re-wakes the
-            // tracker, so the crossing that advances the floor to `sequence`
-            // cannot be missed.
-            let slice_end = if self.config.parallel_publication {
-                deadline.min(now + Duration::from_millis(50))
-            } else {
-                deadline
-            };
+            // the checks at the top of the loop; none needs its own branch.
+            // Each park is a short slice that re-wakes the tracker, so the
+            // crossing that advances the floor to `sequence` cannot be missed.
+            let slice_end = deadline.min(now + Duration::from_millis(50));
             let _ = self.floor.wait_until(sequence, slice_end, || {
                 self.concurrent_failure
                     .load(std::sync::atomic::Ordering::Acquire)
                     || self.reads.failed()
                     || self.stopped.load(std::sync::atomic::Ordering::Acquire)
             });
-            if self.config.parallel_publication {
-                self.publisher.wake();
-            }
+            self.publisher.wake();
         }
     }
 }

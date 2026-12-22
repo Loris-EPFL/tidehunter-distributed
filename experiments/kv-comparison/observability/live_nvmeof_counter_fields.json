@@ -55,11 +55,6 @@
         "grant_misses",
         "grant_resolve_ns",
         "grant_resolve_samples",
-        "inline_drained_messages",
-        "inline_fallback_actor_draining",
-        "inline_fallback_lock_busy",
-        "inline_fallback_not_frontier",
-        "inline_fallback_queue_nonempty",
         "inline_installs",
         "lane_inflight_op_sum",
         "lane_inflight_request_sum",
@@ -216,8 +211,6 @@
         "parallel_publish_one_samples",
         "parallel_tracker_lag",
         "parallel_tracker_lag_samples",
-        "publication_combine_gives_up",
-        "publication_combine_hits",
         "publication_lag_ns",
         "publication_lag_samples",
         "publication_ns",
@@ -267,7 +260,6 @@
         "max_leased_seal_members",
         "max_leased_slots_in_flight",
         "max_native_commits_in_flight",
-        "max_parallel_dependents",
-        "max_publication_queue_depth"
+        "max_parallel_dependents"
     ]
 }
