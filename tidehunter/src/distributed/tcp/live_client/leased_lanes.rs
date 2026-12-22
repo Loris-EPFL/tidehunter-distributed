@@ -34,7 +34,7 @@
 //! device only through the submission that follows. An assembly dropped before
 //! its seal therefore leaves no byte at any WAL position (design I5).
 
-use crate::distributed::group::{LiveFrame, live_member_block_len};
+use crate::distributed::group::{LiveFrame, live_member_block_len, member_block_crc};
 use crate::distributed::tcp::TcpError;
 use std::sync::mpsc::{Receiver, SyncSender, TrySendError};
 #[cfg(test)]
@@ -88,6 +88,7 @@ struct LaneJob {
     /// encoding and its zero padding.
     block: Vec<u8>,
     encoded: minibytes::Bytes,
+    encoded_crc: Option<u32>,
 }
 
 /// One filled block on its way back to the ordering thread.
@@ -287,6 +288,7 @@ impl LeasedLanes {
                 member: index as u16,
                 block,
                 encoded: batch.encoded().clone(),
+                encoded_crc: batch.encoded_crc(),
             };
             match self.lanes[lane].jobs.try_send(job) {
                 Ok(()) => {
@@ -294,7 +296,8 @@ impl LeasedLanes {
                     assembly.lane_jobs += 1;
                 }
                 Err(TrySendError::Full(job)) | Err(TrySendError::Disconnected(job)) => {
-                    assembly.blocks[index] = Some(fill_block(job.block, &job.encoded));
+                    assembly.blocks[index] =
+                        Some(fill_block(job.block, &job.encoded, job.encoded_crc));
                     assembly.inline_jobs += 1;
                 }
             }
@@ -466,10 +469,10 @@ impl Drop for LeasedLanes {
 
 /// Fill one member block: its 4-byte length, its CRC and its encoding, then
 /// zero its padding. Runs on a lane, or inline when the lane could not take it.
-fn fill_block(mut block: Vec<u8>, encoded: &[u8]) -> Vec<u8> {
+fn fill_block(mut block: Vec<u8>, encoded: &[u8], carried_crc: Option<u32>) -> Vec<u8> {
     let (header, body) = block.split_at_mut(crate::distributed::group::FRAME_HEADER_LEN);
     header[..4].copy_from_slice(&(encoded.len() as u32).to_be_bytes());
-    header[4..].copy_from_slice(&crc32fast::hash(encoded).to_be_bytes());
+    header[4..].copy_from_slice(&member_block_crc(encoded, carried_crc).to_be_bytes());
     body[..encoded.len()].copy_from_slice(encoded);
     body[encoded.len()..].fill(0);
     block
@@ -485,7 +488,7 @@ impl LeasedLanes {
 
 fn lane_loop(jobs: Receiver<LaneJob>, ready: SyncSender<LaneDone>) {
     while let Ok(job) = jobs.recv() {
-        let block = fill_block(job.block, &job.encoded);
+        let block = fill_block(job.block, &job.encoded, job.encoded_crc);
         if ready
             .send(LaneDone {
                 stage: job.stage,
