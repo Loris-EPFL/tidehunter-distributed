@@ -65,6 +65,89 @@ fn value(db: &mut RemoteDatabase, key: u32) -> Option<u8> {
         .map(|value| value[0])
 }
 
+/// Simulates an owner power loss that keeps only bytes below `synced`: zeroes
+/// the rest of the epoch's first WAL file, like dropped dirty pages of a
+/// preallocated file.
+fn lose_wal_bytes_above(fixture: &Fixture, owner: usize, epoch: u64, synced: u64) {
+    let wal = fixture
+        .owner_database_root(owner)
+        .join(format!("epoch_{epoch:016x}/wal_0000000000000000"));
+    let file = std::fs::OpenOptions::new()
+        .write(true)
+        .open(&wal)
+        .expect("open owner WAL for the crash image");
+    let len = file.metadata().expect("owner WAL metadata").len();
+    let start = synced;
+    assert!(
+        start <= len,
+        "synced offset {start} exceeds the WAL file length {len}"
+    );
+    let zeros = vec![0u8; usize::try_from(len - start).expect("WAL tail fits usize")];
+    std::os::unix::fs::FileExt::write_all_at(&file, &zeros, start).expect("zero unsynced WAL tail");
+}
+
+/// An unsynced DropCells clear must not reach a stored region. The owner
+/// persist fails while the snapshot tries to sync the drop floor; the owner
+/// then loses the drop bytes. On the defective path the snapshot stores the
+/// cleared cells before the sync and the reopen loses a key whose batch is
+/// still in the surviving prefix.
+#[test]
+fn an_unsynced_drop_cells_clear_never_reaches_the_stored_region() {
+    let mut fixture = wide_fixture(1, quiet());
+    let db = fixture.open();
+    let epoch = db.epoch();
+    let baseline = db
+        .write_batch(fixture.operation(0, 1), vec![put(10, 1)])
+        .unwrap();
+    db.core
+        .await_copies_durable(baseline)
+        .expect("sync the baseline batch");
+    let log = fixture.nodes[0].log_for_test(epoch);
+    let durable_end = log.durable_progress().synced_end;
+    let ks = fixture.shape.iter_ks().next().expect("one keyspace");
+    let cell = ks.cell_id(&10u32.to_be_bytes());
+    let dropped = db
+        .core
+        .write_drop_cells(
+            fixture.operation(0, 2),
+            Mutation::DropCells {
+                keyspace: ks.id(),
+                first_cell: cell.clone(),
+                last_cell: cell,
+            },
+        )
+        .unwrap();
+    let drop_end = {
+        let address = db
+            .core
+            .durable_receipt(dropped.sequence)
+            .expect("the drop has a receipt")
+            .appended()
+            .address();
+        address.offset + u64::from(address.len)
+    };
+    assert!(
+        drop_end > durable_end,
+        "premise: the drop frame is above the synced end"
+    );
+    log.fail_next_persist();
+    // The pass must defer and sync through the drop floor. The injected owner
+    // failure turns that sync into an error and leaves the previous region
+    // untouched; the defective path stores the cleared cells here.
+    let _ = db.core.snapshot_table();
+    crash(db);
+    fixture.stop_owners();
+    lose_wal_bytes_above(&fixture, 0, epoch, durable_end);
+    fixture.restart_owners().unwrap();
+    let mut db = fixture.open();
+    assert_eq!(
+        value(&mut db, 10),
+        Some(1),
+        "a lost unsynced drop must not remove a surviving key"
+    );
+    db.shutdown().unwrap();
+}
+
 /// Shutdown without the checkpoint: the tail stays in the owner WALs.
 fn crash(db: RemoteDatabase) {
     db.core.test_hooks.lock().skip_shutdown_checkpoint = true;

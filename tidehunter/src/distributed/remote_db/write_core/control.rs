@@ -55,7 +55,29 @@ impl WriteCore {
     pub(in crate::distributed::remote_db) fn snapshot_table(
         &self,
     ) -> Result<StoredSnapshot, LocalDbError> {
-        self.table.snapshot_with(&self.older_streams()?)
+        loop {
+            let snapshot = self.table.snapshot_with(&self.older_streams()?)?;
+            let Some(target) = snapshot.deferred_sync else {
+                return Ok(snapshot);
+            };
+            // A DropCells clear captured by this pass is not yet proven on the
+            // owners. Sync through its version and retry the pass; no snapshot
+            // lock is held while waiting.
+            let Some(cut) = self.durable_cut.get() else {
+                return Err(LocalDbError::new(format!(
+                    "snapshot requires a durable cut through {target:?}, but the tier has no durable cut"
+                )));
+            };
+            if target.epoch != self.epoch {
+                return Err(LocalDbError::new(format!(
+                    "snapshot target {target:?} is outside epoch {}",
+                    self.epoch
+                )));
+            }
+            let lag = Duration::from_millis(self.config.durable_cut.lag_ms);
+            let renudge = lag.min(DURABLE_PROGRESS_MAX_WAIT);
+            cut.wait_through(target.sequence, self.config.timeout, renudge)?;
+        }
     }
 
     /// A snapshot that covers a relocation scan cut; see

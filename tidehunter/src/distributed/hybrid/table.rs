@@ -47,7 +47,7 @@
 
 use super::config::HybridIndexConfig;
 use super::loader::{
-    AllocationView, BLOB_TAG_LEN, CutLatch, CutSources, HybridLoader, next_stored_target,
+    AllocationView, BLOB_TAG_LEN, CutFront, CutLatch, CutSources, HybridLoader, next_stored_target,
     validate_blob_tag,
 };
 use super::location::LocationTable;
@@ -229,6 +229,11 @@ pub(crate) struct TableInner {
     /// flush frontier below the stored head (S5c2). Diagnostic; a relaxed
     /// counter is enough, nothing orders against it.
     latch_deferrals: AtomicU64,
+    /// Monotone `DropCells` floor: one above the highest dropped version, a
+    /// whole `BatchVersion` published through the cut cell. Raised before the
+    /// first cell clear and read after all cells are captured, so a stored
+    /// region cannot omit a clear that the durable cut does not cover.
+    drop_cells_floor: CutFront,
     /// Older-generation rows written without a known durable end (carried, not
     /// advanced). The coordinator seeds a position for every retained
     /// generation, so a non-zero value is a broken invariant that stays
@@ -460,6 +465,7 @@ impl HybridTable {
             health,
             streams: OnceLock::new(),
             latch_deferrals: AtomicU64::new(0),
+            drop_cells_floor: CutFront::new(<BatchVersion as IndexCut>::NONE),
             older_rows_without_end: AtomicU64::new(0),
             pending_promotion_threads: (0..config.num_pending_promotion_threads.max(1))
                 .map(|_| OnceLock::new())
@@ -559,6 +565,7 @@ impl HybridTable {
                 stored: false,
                 forced: false,
                 promotion_cut,
+                deferred_sync: None,
             });
         }
         snapshot::rebuild_control_region(self, true, Some(promotion_cut), older)
@@ -663,11 +670,7 @@ impl TableInner {
     }
 
     #[cfg(test)]
-    fn after_staged_group(
-        &self,
-        group: usize,
-        range: (usize, usize),
-    ) -> Result<(), LocalDbError> {
+    fn after_staged_group(&self, group: usize, range: (usize, usize)) -> Result<(), LocalDbError> {
         let fail_at = self.fail_insert_member.load(Ordering::Relaxed);
         if fail_at >= range.0 as u64 && fail_at < range.1 as u64 {
             self.fail_insert_member.store(u64::MAX, Ordering::Relaxed);
@@ -1624,12 +1627,31 @@ impl TableInner {
         ks: KeySpace,
         from: CellId,
         to: CellId,
-        _version: BatchVersion,
+        version: BatchVersion,
     ) -> Result<(), LocalDbError> {
         self.check_background_health()?;
+        // Publish the whole floor version before the first cell clear. A
+        // snapshot captures every cell under the same row locks and reads the
+        // floor after the capture, so a clear it sees always has its floor in
+        // view; the cut cell publishes epoch and sequence as one value.
+        self.drop_cells_floor.advance(BatchVersion {
+            epoch: version.epoch,
+            sequence: version.sequence.saturating_add(1),
+        });
         let context = self.contexts.ks_context(ks);
         self.table.drop_cells_in_range_hybrid(context, &from, &to);
         Ok(())
+    }
+
+    /// The exclusive version through which a stored region must be durable
+    /// after any `DropCells` clear already applied to the index.
+    pub(crate) fn drop_cells_floor(&self) -> BatchVersion {
+        self.drop_cells_floor.get()
+    }
+
+    /// The coordinator's durable cut, fed by the persisted durable-cut record.
+    pub(crate) fn durable_cut(&self) -> BatchVersion {
+        self.cuts.durable()
     }
 
     /// Native `Db::check_background_health`: once a flusher (or any worker the

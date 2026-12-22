@@ -155,6 +155,10 @@ pub(crate) struct StoredSnapshot {
     /// assert its scan cut is covered instead of trusting the caller's bound
     /// (Amendment 24).
     pub(crate) promotion_cut: BatchVersion,
+    /// A `DropCells` clear included in the captured cells requires this
+    /// version to be durable before the region may be stored. The pass stored
+    /// nothing; the caller syncs owners through this version and retries.
+    pub(crate) deferred_sync: Option<BatchVersion>,
 }
 
 /// The snapshot's frontier fell below the stored region cut during a forced
@@ -274,6 +278,10 @@ pub(crate) fn rebuild_control_region(
         .mcs_timer();
     let _snapshot_timer = table.metrics().snapshot_lock_time_mcs.clone().mcs_timer();
     let snapshot = large_table.relocate_and_snapshot(loader, &relocate_files);
+    // Read the DropCells floor after the snapshot captured every cell under its
+    // row lock. A clear the capture saw released that row lock after raising
+    // the floor (Release), so this Acquire read cannot miss it.
+    let stored_head = head.max(table.drop_cells_floor());
 
     // Sparse GC: a file is reclaimable iff no position in the snapshot names it
     // and it sits below both safety bounds — a file written during this pass
@@ -386,6 +394,20 @@ pub(crate) fn rebuild_control_region(
             stored: false,
             forced: false,
             promotion_cut: stored,
+            deferred_sync: None,
+        });
+    }
+    // A DropCells clear included in the captured cells must be durable on the
+    // owners before the region can store it. Defer without storing or unlinking
+    // so the caller can sync through `stored_head` and retry outside every
+    // snapshot lock.
+    if stored_head > table.durable_cut() {
+        return Ok(StoredSnapshot {
+            cut: stored,
+            stored: false,
+            forced: false,
+            promotion_cut: if force_store { flush_frontier } else { stored },
+            deferred_sync: Some(stored_head),
         });
     }
     // A forced pass whose cut did move is an ordinary store: the re-pointed
@@ -400,7 +422,7 @@ pub(crate) fn rebuild_control_region(
     // above `cut`, so that is the frontier proved, not the cut. A frontier above
     // the durable cut is a Version B defect and must fail closed, before the
     // store, so no region ever names an unproven position.
-    loader.ensure_durable_target(flush_frontier)?;
+    loader.ensure_durable_target(flush_frontier.max(stored_head))?;
     #[cfg(test)]
     if let Some(error) = injected(SnapshotBoundary::AfterDurableTarget) {
         return Err(error);
@@ -445,6 +467,7 @@ pub(crate) fn rebuild_control_region(
         stored: true,
         forced: forced_same_cut,
         promotion_cut: stored_promotion,
+        deferred_sync: None,
     })
 }
 

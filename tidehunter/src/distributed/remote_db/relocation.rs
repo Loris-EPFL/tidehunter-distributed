@@ -501,6 +501,7 @@ impl ConcurrentRemoteDatabase {
             stored,
             forced,
             promotion_cut,
+            deferred_sync: _,
         } = if first.stored && first.cut >= q {
             first
         } else {
