@@ -85,6 +85,27 @@ def read_keys(tree):
             yield key, node.lineno
 
 
+def _key(node):
+    """The constant key of `x[key]` or `x.get(key, ...)`, and `x`."""
+    if isinstance(node, ast.Subscript) and isinstance(node.slice, ast.Constant):
+        return node.slice.value, node.value
+    if (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
+            and node.func.attr == "get" and node.args
+            and isinstance(node.args[0], ast.Constant)):
+        return node.args[0].value, node.func.value
+    return None, None
+
+
+def configuration_reads(tree):
+    """`(section, key, line)` read from a recorded effective configuration."""
+    for node in ast.walk(tree):
+        key, base = _key(node)
+        section = None if base is None else _key(base)[0]
+        if (section in ("client", "coordinator") and isinstance(key, str)
+                and "configuration" in ast.unparse(base)):
+            yield section, key, node.lineno
+
+
 class EngineFieldsTest(unittest.TestCase):
     def test_settings_tables_cover_every_engine_field(self):
         for table, relative, name in SETTINGS_TABLES:
@@ -116,6 +137,15 @@ class EngineFieldsTest(unittest.TestCase):
         published = engine_fields.live_metric_names()
         self.assertEqual(
             sorted(set(paper_campaign.READ_COUNTER_METRICS.values()) - published), [])
+
+    def test_checks_read_only_recorded_configuration_keys(self):
+        for filename in ("cloud_campaign.py", "cloud_controller.py", "paper_campaign.py"):
+            tree = ast.parse((HERE / filename).read_text())
+            with self.subTest(file=filename):
+                self.assertEqual(
+                    sorted({(section, key, line)
+                            for section, key, line in configuration_reads(tree)
+                            if key not in engine_fields.effective_configuration_keys(section)}), [])
 
     def test_checks_read_no_counter_that_the_engine_dropped(self):
         known = engine_fields.identifiers() | HARNESS_KEYS

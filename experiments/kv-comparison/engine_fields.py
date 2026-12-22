@@ -215,6 +215,19 @@ def identifiers():
     return frozenset(names | _lock_counters())
 
 
+def effective_configuration_keys(section):
+    """Keys the kv-research adapter records in `effective_configuration[section]`."""
+    text = source(KV + "/backends/tidehunter.rs")
+    start = text.index("let mut effective_configuration")
+    match = re.compile(rf'"{section}": \{{').search(text, start)
+    if match is None:
+        raise EngineSourceError(f"the adapter records no {section} configuration")
+    keys = set(re.findall(r'"([a-z_0-9]+)":', _balanced(text, match.end() - 1)))
+    keys |= set(re.findall(
+        rf'effective_configuration\["{section}"\]\["([a-z_0-9]+)"\]', text))
+    return frozenset(keys)
+
+
 def raw_line_keys():
     """Keys of the paper client's `RAW` result line."""
     text = source(PAPER + "/batch.rs")
