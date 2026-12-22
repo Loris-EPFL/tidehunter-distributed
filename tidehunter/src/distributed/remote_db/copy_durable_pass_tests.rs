@@ -898,6 +898,32 @@ fn shutdown_after_a_failed_owner_persist_returns_without_the_owner_deadline() {
     );
 }
 
+/// Copies `from` over `to`, keeping the inode of an existing `to`, and writes
+/// only the nonzero chunks: owner and coordinator files are preallocated and
+/// sparse, and a dense copy of them fills the test disk.
+fn copy_sparse(from: &std::path::Path, to: &std::path::Path) {
+    use std::os::unix::fs::FileExt;
+    const CHUNK: usize = 64 * KIB as usize;
+    let source = std::fs::File::open(from).expect("open the copied file");
+    let len = source.metadata().expect("stat the copied file").len();
+    let target = std::fs::File::create(to).expect("create the file copy");
+    target.set_len(len).expect("size the file copy");
+    let mut chunk = vec![0; CHUNK];
+    let mut offset = 0;
+    while offset < len {
+        let take = CHUNK.min(usize::try_from(len - offset).unwrap_or(CHUNK));
+        source
+            .read_exact_at(&mut chunk[..take], offset)
+            .expect("read the copied file");
+        if chunk[..take].iter().any(|&byte| byte != 0) {
+            target
+                .write_all_at(&chunk[..take], offset)
+                .expect("write the file copy");
+        }
+        offset += take as u64;
+    }
+}
+
 /// Copies a directory tree: the owner's files frozen at one instant.
 fn copy_dir(from: &std::path::Path, to: &std::path::Path) {
     std::fs::create_dir_all(to).expect("create crash image directory");
@@ -907,7 +933,7 @@ fn copy_dir(from: &std::path::Path, to: &std::path::Path) {
         if entry.file_type().expect("entry type").is_dir() {
             copy_dir(&entry.path(), &target);
         } else {
-            std::fs::copy(entry.path(), &target).expect("copy owner file");
+            copy_sparse(&entry.path(), &target);
         }
     }
 }
@@ -936,8 +962,8 @@ fn restore_in_place(image: &std::path::Path, live: &std::path::Path) {
             std::fs::create_dir_all(&target).expect("create image directory");
             restore_in_place(&entry.path(), &target);
         } else {
-            // `fs::copy` onto an existing path truncates and rewrites that inode.
-            std::fs::copy(entry.path(), &target).expect("restore image file");
+            // Onto an existing path this truncates and rewrites that inode.
+            copy_sparse(&entry.path(), &target);
         }
     }
 }
