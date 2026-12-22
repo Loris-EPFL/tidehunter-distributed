@@ -1527,11 +1527,12 @@ fn paused_insert_does_not_block_same_key_gate_or_worker_turn() {
 #[test]
 fn held_lower_write_orders_drop_cells_and_later_writers() {
     for no_linger in [false, true] {
-        let fixture = if no_linger {
-            Fixture::new().no_linger()
-        } else {
-            Fixture::new()
-        };
+        let fixture = Fixture::new_with_config(128, shape(), 2, |config| {
+            config.max_pending_batches = 3;
+            if no_linger {
+                config.tracker_linger_us = 0;
+            }
+        });
         let mut db = fixture.open();
         let core = Arc::clone(&db.core);
         let (entered, resume) = core.table.pause_after_member(0);
@@ -1554,6 +1555,15 @@ fn held_lower_write_orders_drop_cells_and_later_writers() {
             "the later write is durable behind the range barrier",
             || core.sequencer.resolution(2) == Some(Resolution::Durable),
         );
+        assert_eq!(
+            core.retained_slots(),
+            3,
+            "the held prefix fills three slots"
+        );
+        let blocked = spawn_write(&core, fixture.operation(3, 3), vec![put(3, 3)]);
+        wait_for("a fourth write parks in admission on the full ring", || {
+            core.admission.queued_waiters() == 1
+        });
         assert!(
             matches!(lower.try_recv(), Err(mpsc::TryRecvError::Empty)),
             "no_linger={no_linger}: the lower write stays held at its insert"
@@ -1579,6 +1589,11 @@ fn held_lower_write_orders_drop_cells_and_later_writers() {
             later.recv_timeout(WAIT).unwrap().unwrap(),
             version(&core, 2)
         );
+        assert_eq!(
+            blocked.recv_timeout(WAIT).unwrap().unwrap(),
+            version(&core, 3),
+            "the full-ring writer retires through the range barrier"
+        );
         assert_eq!(value(&mut db, 1), None, "the drop cleared the lower put");
         assert_eq!(value(&mut db, 11), None, "the drop cleared both cells");
         assert_eq!(
@@ -1590,4 +1605,29 @@ fn held_lower_write_orders_drop_cells_and_later_writers() {
         drop(core);
         db.shutdown().unwrap();
     }
+}
+
+#[test]
+fn publication_panic_fail_stops_and_reopen_recovers() {
+    let fixture = Fixture::new();
+    let mut db = fixture.open();
+    let core = Arc::clone(&db.core);
+    let operation = fixture.operation(0, 1);
+    let published = version(&core, 0);
+    core.test_hooks.lock().panic_publication = Some(0);
+    let error = core.write(operation, vec![put(1, 1)], None).unwrap_err();
+    assert_eq!(error.uncertain_version, Some(published), "{error}");
+    assert_eq!(
+        core.sequencer.resolution(0),
+        Some(Resolution::Unknown),
+        "a panicking publisher must leave the claimed slot Unknown"
+    );
+    assert!(core.concurrent_failure.load(Ordering::Acquire));
+    assert!(core.ensure_healthy().is_err());
+    assert!(core.shutdown().is_err());
+    drop(core);
+    drop(db);
+    let mut reopened = fixture.open();
+    assert_eq!(value(&mut reopened, 1), Some(vec![1; 32]));
+    reopened.shutdown().unwrap();
 }

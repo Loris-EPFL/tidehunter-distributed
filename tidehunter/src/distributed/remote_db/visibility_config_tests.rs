@@ -74,6 +74,25 @@ fn both_old_visibility_values_are_refused_with_the_removal_message() {
 }
 
 #[test]
+fn a_json_visibility_key_is_refused_with_the_removal_message() {
+    let mut value = serde_json::to_value(document()).expect("a JSON document value");
+    value
+        .as_object_mut()
+        .expect("a JSON object")
+        .insert("visibility".into(), serde_json::json!("global_prefix"));
+    let document = serde_json::to_string(&value).expect("serialize the JSON document");
+    let error = serde_json::from_str::<RemoteDatabaseConfig>(&document)
+        .expect_err("a removed visibility key in JSON must fail at parse")
+        .to_string();
+    assert!(
+        error.contains("remote_db.visibility was removed from the main line")
+            && error.contains("only visibility is native")
+            && error.contains("Remove the key"),
+        "the JSON refusal must name the removed visibility key: {error}"
+    );
+}
+
+#[test]
 fn an_unknown_visibility_value_is_refused_at_parse() {
     let mut value = serde_yaml::to_value(document()).expect("a document value");
     value

@@ -239,6 +239,8 @@ pub(in crate::distributed::remote_db) struct TestHooks {
     pub actor_pause: Option<(mpsc::SyncSender<()>, mpsc::Receiver<()>)>,
     pub before_release: Option<(mpsc::SyncSender<()>, mpsc::Receiver<()>)>,
     pub fail_publication: Option<u64>,
+    /// Test-only: panic while publishing this sequence, after its claim.
+    pub panic_publication: Option<u64>,
     /// Parallel publication: suppress the backlog wakes in `publish_sequence`
     /// so the tracker sleeps. The write path's ring-occupancy pre-wake and
     /// the cold-consumer wakes still fire — this proves slot reuse never
