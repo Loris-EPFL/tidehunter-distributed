@@ -385,7 +385,7 @@ class CloudMatrixTests(unittest.TestCase):
         return path
 
     def test_five_owner_worst_case_read_evidence_is_admitted(self):
-        # 5 owners x MAX_AUTO_READ_LANES 16 x LIVE_READ_CACHE_CAPACITY 8 grants.
+        # 5 owners x 16 readers x 8 grants.
         routes = [self._read_evidence_route(owner, lane, grant, boundary)
                   for boundary in ("start", "end")
                   for owner in range(5) for lane in range(16) for grant in range(8)]

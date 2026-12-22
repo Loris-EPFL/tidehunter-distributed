@@ -42,12 +42,7 @@ class FocusedMatrixTests(unittest.TestCase):
             self.assertEqual(len(arms), 2)
             for job in arms:
                 allowance = campaign.coordinator_read_allowance_bytes(
-                    owners=job["owner_count"], read_lanes=job.get("read_lanes"),
-                    coordinator_cpus=None,
-                    requests=job.get("live_max_inflight_requests",
-                                     campaign.DEFAULT_LIVE_MAX_INFLIGHT_REQUESTS),
-                    poll_queues=job.get("live_poll_queues", 0),
-                    cache_bytes=job["coordinator_cache_bytes"])
+                    owners=job["owner_count"], cache_bytes=job["coordinator_cache_bytes"])
                 self.assertGreaterEqual(
                     allowance, job["coordinator_cache_bytes"] + campaign.READ_PENDING_BYTES)
                 # The reviewed 16 GiB coordinator host keeps three quarters free.

@@ -27,11 +27,8 @@ import q0_campaign
 from q0_campaign import SELECTION as Q0_SELECTION
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from read_allowance import (DEFAULT_MAX_INLINE_READS_PER_LANE,
-                            LIVE_READ_CACHE_CAPACITY, MAX_AUTO_READ_LANES,
-                            MAX_COORDINATOR_READ_ALLOWANCE_BYTES, READ_PENDING_BYTES,
-                            coordinator_read_allowance_bytes, live_inflight_bytes,
-                            resolved_read_lanes)
+from read_allowance import (MAX_COORDINATOR_READ_ALLOWANCE_BYTES, READ_PENDING_BYTES,
+                            coordinator_read_allowance_bytes, live_inflight_bytes)
 from portable_transport import runtime_backend, transport_for_case, validate_transport, protocol_key, select_backends
 from nvmeof import spdk_measurement
 
@@ -119,8 +116,7 @@ TOOL_SELECTIONS = ("nvmeof_f9_tools",)
 # The engine caps one live-NVMe boundary snapshot at MAX_ROUTES = MAX_FENCES = 1024
 # (tidehunter/src/distributed/nvmeof/live_metrics.rs), so start plus end hold at most
 # 2048 route entries. That is the harness's worst live-read geometry too: the 16 logical
-# owners of LOGICAL_OWNER_COUNTS times MAX_AUTO_READ_LANES 16 times
-# LIVE_READ_CACHE_CAPACITY 8 grants = 2048 entries. The failed 441,461-byte cell held
+# owners of LOGICAL_OWNER_COUNTS times 128 cached grants each. The failed 441,461-byte cell held
 # 213 route entries, 2,073 bytes of file per entry; 2048 entries need 4.05 MiB. A fixed
 # 8 MiB limit gives a 1.97x margin and stays below the 16 MiB monitor and 32 MiB
 # controller JSON read bounds.
@@ -543,8 +539,7 @@ PERF_VARIANT = "perf-v1"
 PERF_BASE = {
     "profile": "point-read", "value_size": 8192, "keys": 65536, "concurrency": 16,
     "warmup_operations": 65536, "measurement_operations": 131072,
-    "read_cache_bytes": 0, "value_cache_size": 0, "read_lanes": 2,
-    "pin_read_lanes": False, "io_queues": 4, "poll_queues": 0, "queue_capacity": 128,
+    "read_cache_bytes": 0, "value_cache_size": 0, "io_queues": 4, "poll_queues": 0, "queue_capacity": 128,
 }
 PERF_PROFILE_MIX = {
     "point-read": mix(read=100), "point-write": mix(put=100),
@@ -648,12 +643,7 @@ def admit_live_inflight(jobs):
                 f"below the engine recovery/write requirement {required} "
                 f"(remote_db.rs:483-508)")
     return jobs
-# The admitted GCP machine types and their vCPU counts. A planner resolves
-# automatic read lanes from the coordinator host of the reviewed layout, never
-# from the machine that prepares the plan.
-MACHINE_VCPUS = {'z4m-highmem-16': 16, 'z4m-highmem-32': 32, 'h4d-highmem-192-lssd': 192}
 PERF_COORDINATOR_MACHINE = 'z4m-highmem-16'
-PERF_COORDINATOR_VCPUS = MACHINE_VCPUS[PERF_COORDINATOR_MACHINE]
 
 
 def _perf_cell(cell_id, family, **changes):
@@ -668,7 +658,7 @@ PERF_OFFERED_SECONDS = 8
 
 # Item 2: batched calls against the point base at the same caller count.
 # Item 3: open-loop read and write offered rates up to the knee.
-# Item 5: lane, pin and queue geometry, one variable at a time.
+# Item 5: queue geometry, one variable at a time.
 # Every cell keeps the coordinator read cache and the value LRU disabled: the
 # owner decision is zero for both, so no cell varies them.
 PERF_CELLS_V1 = (
@@ -701,10 +691,6 @@ PERF_CELLS_V1 = (
                concurrency=128, queue_capacity=512),
     _perf_cell("offered-read-800k", "offered", offered_ops_per_second=800_000, measurement_operations=800_000 * PERF_OFFERED_SECONDS,
                concurrency=128, queue_capacity=512),
-    _perf_cell("offered-read-400k-lanes4", "offered", offered_ops_per_second=400_000, measurement_operations=400_000 * PERF_OFFERED_SECONDS,
-               concurrency=128, queue_capacity=512, read_lanes=4),
-    _perf_cell("offered-read-400k-lanes8", "offered", offered_ops_per_second=400_000, measurement_operations=400_000 * PERF_OFFERED_SECONDS,
-               concurrency=128, queue_capacity=512, read_lanes=8),
     # The harness owner WAL is 1 GiB, so the write sweep uses 1 KiB values over
     # two seconds: 200k calls/s x 2 s x 1 KiB fits with the dataset. The point
     # write base stays at 8 KiB.
@@ -718,23 +704,10 @@ PERF_CELLS_V1 = (
                warmup_operations=1024, measurement_operations=200_000 * 2,
                offered_ops_per_second=200_000, concurrency=128, queue_capacity=512),
     _perf_cell("closed-read-c32", "offered", concurrency=32),
-    _perf_cell("lanes4", "io", read_lanes=4),
-    _perf_cell("lanes8", "io", read_lanes=8),
-    # The auto arm leaves the cell's `read_lanes` unset. The planner resolves
-    # the reviewed coordinator's automatic count (16 vCPU / 2 = 8 per owner)
-    # so the allowance, the prepared document and the case evidence agree.
-    _perf_cell("lanesauto", "io", read_lanes=None),
-    _perf_cell("lanes16", "io", read_lanes=16),
-    # A pin requires read_lanes <= io_queues; the automatic count is 8 here, so
-    # the pin arms state the count they pin.
-    _perf_cell("pin-lanes2", "io", read_lanes=2, pin_read_lanes=True),
-    _perf_cell("pin-lanes4", "io", read_lanes=4, pin_read_lanes=True),
     _perf_cell("io-queues-8", "io", io_queues=8),
     _perf_cell("io-queues-16", "io", io_queues=16),
     _perf_cell("poll-1", "io", poll_queues=1),
     _perf_cell("poll-2", "io", poll_queues=2),
-    _perf_cell("poll-2-pin", "io", poll_queues=2, read_lanes=2, pin_read_lanes=True),
-    _perf_cell("poll-2-lanes4", "io", poll_queues=2, read_lanes=4),
 )
 PERF_CELL_COUNT = len(PERF_CELLS_V1)
 
@@ -747,15 +720,10 @@ def _perf_knobs(cell):
     return {
         "read_cache_bytes": cell["read_cache_bytes"],
         "value_cache_size": cell["value_cache_size"],
-        "read_lanes": cell["read_lanes"],
-        "pin_read_lanes": cell["pin_read_lanes"],
         "queue_geometry": {"io_queues": cell["io_queues"], "queue_size": 128,
                            "poll_queues": cell["poll_queues"]},
         "read_memory_allowance_bytes": coordinator_read_allowance_bytes(
-            owners=PERF_OWNER_COUNT, read_lanes=cell["read_lanes"],
-            coordinator_cpus=PERF_COORDINATOR_VCPUS,
-            requests=DEFAULT_LIVE_MAX_INFLIGHT_REQUESTS, poll_queues=cell["poll_queues"],
-            cache_bytes=cell["read_cache_bytes"]),
+            owners=PERF_OWNER_COUNT, cache_bytes=cell["read_cache_bytes"]),
     }
 
 
@@ -794,21 +762,10 @@ def _validate_perf_variant(spec, cells):
             raise ValueError("perf cells share the 65,536-key dataset")
         if profile in ("point-read", "read-many") and cell["concurrency"] not in (4, 16, 32, 128):
             raise ValueError("perf read cells use 4, 16, 32 or 128 callers")
-        lanes = cell["read_lanes"]
-        # Absent lanes are the engine's automatic count; the explicit arms stay
-        # inside the reviewed set. A zero cache and value LRU are fixed.
+        # A zero cache and value LRU are fixed.
         if (cell["read_cache_bytes"] != 0 or cell["value_cache_size"] != 0
-                or (lanes is not None and lanes not in (2, 4, 8, 16))
                 or cell["io_queues"] not in (4, 8, 16) or cell["poll_queues"] not in (0, 1, 2)):
             raise ValueError("perf cell geometry outside the reviewed bounds")
-        # The engine admits a coordinator only when the read cache plus the
-        # 64 MiB in-flight window fits the allowance. A wider lane arm keeps
-        # that same window, so every arm is checked against its allowance.
-        allowance = _perf_knobs(cell)["read_memory_allowance_bytes"]
-        if cell["read_cache_bytes"] + 64 * MIB > allowance:
-            raise ValueError("perf read allowance does not cover the cache and in-flight window")
-        if (cell["pin_read_lanes"] and lanes is not None and lanes > cell["io_queues"]):
-            raise ValueError("pinned perf lanes must not exceed the I/O queue count")
         if cell["offered_ops_per_second"] is not None and (
                 cell["offered_ops_per_second"] not in (50_000, 100_000, 200_000, 400_000, 800_000)
                 or cell["queue_capacity"] < cell["concurrency"]):
@@ -818,8 +775,6 @@ def _validate_perf_variant(spec, cells):
                 or (cell["offered_ops_per_second"] is not None
                     and cell["measurement_operations"] > cell["offered_ops_per_second"] * 8)):
             raise ValueError("perf cell call counts outside the reviewed window")
-    if max(_perf_knobs(cell)["read_memory_allowance_bytes"] for cell in cells) > 12 * GIB:
-        raise ValueError("a perf read allowance exceeds the 16 GiB coordinator cap")
 
 
 def perf_matrix(spec):
@@ -845,8 +800,6 @@ def perf_matrix(spec):
             "coordinator_read_memory_allowance_bytes": knobs["read_memory_allowance_bytes"],
             "drop_os_caches": False,
             "nvmeof_route": "live", "durability_tier": "native",
-            "read_lanes": cell["read_lanes"],
-            "live_pin_read_lanes": cell["pin_read_lanes"],
             "live_io_queues": cell["io_queues"], "live_io_queue_size": 128,
             "live_poll_queues": cell["poll_queues"],
             "value_cache_size": cell["value_cache_size"],
@@ -872,21 +825,10 @@ def perf_matrix(spec):
 
 
 def perf_planned_knobs(job):
-    """The knob rows a perf job must carry into the generated RunConfig.
-
-    `read_lanes` stays as the cell states it, so an automatic arm keeps
-    resolving on the coordinator. `read_lanes_resolved` is the count the
-    reviewed layout yields, and it sizes the allowance and the evidence.
-    """
+    """The knob rows a perf job must carry into the generated RunConfig."""
     return {
         "read_cache_bytes": job["coordinator_cache_bytes"],
         "value_cache_size": job["value_cache_size"],
-        "read_lanes": job["read_lanes"],
-        "read_lanes_resolved": resolved_read_lanes(
-            job["read_lanes"], PERF_COORDINATOR_VCPUS, job.get("owner_count", PERF_OWNER_COUNT)),
-        # Engine default; the prepared document pins it only if a cell sets it.
-        "max_inline_reads_per_lane": DEFAULT_MAX_INLINE_READS_PER_LANE,
-        "pin_read_lanes": job["live_pin_read_lanes"],
         "queue_geometry": {"io_queues": job["live_io_queues"], "queue_size": job["live_io_queue_size"],
                            "poll_queues": job["live_poll_queues"]},
         "read_memory_allowance_bytes": job["coordinator_read_memory_allowance_bytes"],
