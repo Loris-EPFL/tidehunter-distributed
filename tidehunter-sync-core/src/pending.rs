@@ -99,7 +99,17 @@ impl DirtyFlag {
     pub fn mark(&self) -> bool {
         // Release: publishes the producer's committed staging before the
         // promotion thread's Acquire take.
-        !self.dirty.swap(true, Ordering::Release)
+        self.mark_with(Ordering::Release)
+    }
+
+    /// Model-only weakened mark: the negative control of the Loom model.
+    #[cfg(all(test, feature = "loom"))]
+    fn mark_relaxed(&self) -> bool {
+        self.mark_with(Ordering::Relaxed)
+    }
+
+    fn mark_with(&self, order: Ordering) -> bool {
+        !self.dirty.swap(true, order)
     }
 
     /// Clears the flag; returns `true` when it was set and the shard must be
@@ -174,5 +184,7 @@ impl<T> DirtyQueue<T> {
     }
 }
 
+#[cfg(all(test, feature = "loom"))]
+mod loom_tests;
 #[cfg(all(test, feature = "shuttle"))]
 mod model_tests;
