@@ -1669,6 +1669,8 @@ pub struct WriteProfileSnapshot {
 
 pub struct RemoteDatabase {
     core: Arc<write_core::core::WriteCore>,
+    /// Handles exposed by the declared shape after canonical reconciliation.
+    keyspaces: HashMap<String, KeySpace>,
     /// The value path over the owners' read lanes; shared with the concurrent
     /// facade so a read is one fetch, one CRC check and one native decode.
     reader: Arc<ValueReader>,
@@ -1683,6 +1685,14 @@ pub struct RemoteDatabase {
 }
 
 impl RemoteDatabase {
+    pub(crate) fn key_shape(&self) -> &KeyShape {
+        &self.core.shape
+    }
+
+    pub(crate) fn exposed_keyspaces(&self) -> &HashMap<String, KeySpace> {
+        &self.keyspaces
+    }
+
     pub fn live_nvmeof_stats(&self) -> Option<super::nvmeof::live_metrics::LiveNvmeStats> {
         self.core
             .live_metrics
@@ -1942,9 +1952,6 @@ impl RemoteDatabase {
                 report,
             ));
         }
-        let shape_yaml = shape.to_yaml().map_err(LocalDbError::component)?;
-        // Preserve callback closures; YAML describes the shape, not its policy.
-        let shape = shape.clone();
         // Namespace locks, native lock, pending-drop recovery and, for a new
         // path, identity provisioning on every owner. The resolved config
         // carries the provisioned database identity from here on.
@@ -1954,12 +1961,19 @@ impl RemoteDatabase {
             path,
             mut manifest,
             namespace: _namespace,
-        } = authority_lifecycle::open_authority(path, &mut config, &shape_yaml, |config| {
-            new_authority_manifest(config, &shape_yaml)
+            shape,
+            exposed: keyspaces,
+        } = authority_lifecycle::open_authority(path, &mut config, shape, |config, shape_yaml| {
+            new_authority_manifest(config, shape_yaml)
+        })?;
+        let manifest_shape =
+            super::shape_compat::parse_shape(&manifest.shape_yaml, "authority manifest shape")
+                .map_err(|error| LocalDbError::with_kind(error.kind(), error.to_string()))?;
+        super::shape_compat::same_compatible(&manifest_shape, &shape).map_err(|error| {
+            LocalDbError::with_kind(error.kind(), format!("authority shape: {error}"))
         })?;
         if manifest.storage != config.storage
             || manifest.endpoints != config.endpoints
-            || manifest.shape_yaml != shape_yaml
             || manifest
                 .live_nvme_identity
                 .as_ref()
@@ -2768,6 +2782,7 @@ impl RemoteDatabase {
         }
         let database = Self {
             core,
+            keyspaces,
             reader,
             lease,
             resume_reaper,
