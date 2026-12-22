@@ -17,6 +17,7 @@ use crate::distributed::codec::RecordKind;
 use crate::distributed::hybrid::config::HybridIndexConfig;
 use crate::distributed::hybrid::loader::CutSources;
 use crate::distributed::hybrid::snapshot::rebuild_control_region;
+use crate::distributed::test_bounds::PROGRESS_CAP;
 use crate::distributed::hybrid::table::{
     HybridTable, PublishedMutation, RelocationApply, ResolvedValue,
 };
@@ -27,6 +28,7 @@ use crate::relocation::Decision;
 use minibytes::{Bytes, BytesOwner};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Instant;
 
 /// One keyspace `root` of 4-byte keys over `cells` uniform cells, with a native
 /// per-cell value cache of `cache` entries (`0` is native's "no cache").
@@ -541,6 +543,8 @@ fn a_live_read_never_returns_a_value_older_than_a_returned_put() {
     fixture.table.advance_applied(version(3));
     let ks = fixture.ks();
     let visible = AtomicU64::new(2);
+    // A writer that panics stops `visible`; the loops must still end.
+    let deadline = Instant::now() + PROGRESS_CAP;
     std::thread::scope(|scope| {
         let (fixture, visible) = (&fixture, &visible);
         scope.spawn(move || {
@@ -567,6 +571,7 @@ fn a_live_read_never_returns_a_value_older_than_a_returned_put() {
                 if returned == LAST {
                     break;
                 }
+                assert!(Instant::now() < deadline, "the writer stopped at {returned}");
             }
         });
         scope.spawn(move || {
@@ -586,6 +591,7 @@ fn a_live_read_never_returns_a_value_older_than_a_returned_put() {
                 if returned == LAST {
                     break;
                 }
+                assert!(Instant::now() < deadline, "the writer stopped at {returned}");
             }
         });
     });
