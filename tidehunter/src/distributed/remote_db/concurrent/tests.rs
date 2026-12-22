@@ -179,14 +179,8 @@ fn blocked_appends_allow_committed_reads_and_overlap_distinct_nodes() {
     // Release even when the bounded observation failed, so assertion unwinding
     // cannot strand the real append workers behind a test-owned stream guard.
     drop(held);
-    let first = received
-        .recv_timeout(HANG_GUARD)
-        .unwrap()
-        .unwrap();
-    let second = received
-        .recv_timeout(HANG_GUARD)
-        .unwrap()
-        .unwrap();
+    let first = received.recv_timeout(HANG_GUARD).unwrap().unwrap();
+    let second = received.recv_timeout(HANG_GUARD).unwrap().unwrap();
     for writer in writers {
         writer.join().unwrap();
     }
@@ -1200,7 +1194,9 @@ fn authority_split_counters_cover_single_and_multiple_batch_windows() {
 
 #[test]
 fn submit_many_window_keeps_admission_order() {
-    let fixture = scalar_window_fixture();
+    let mut fixture = scalar_window_fixture();
+    // One owner's share holds the whole window of one owner.
+    fixture.config.max_pending_batches = 80;
     let original = fixture.open();
     let window: Vec<_> = (0..16)
         .map(|index| {
@@ -1680,10 +1676,7 @@ fn fifo_admission_serves_blocked_callers_in_order() {
     }
     drop(credit);
     for (index, release) in releases.into_iter().enumerate() {
-        assert_eq!(
-            received.recv_timeout(HANG_GUARD).unwrap(),
-            index
-        );
+        assert_eq!(received.recv_timeout(HANG_GUARD).unwrap(), index);
         release.send(()).unwrap();
     }
     for thread in threads {

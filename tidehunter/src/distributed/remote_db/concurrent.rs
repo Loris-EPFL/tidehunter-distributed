@@ -1463,14 +1463,13 @@ impl ConcurrentRemoteDatabase {
     ) -> Option<[PerKeyspaceReadCacheStats; KEYSPACE_COUNTER_COUNT]> {
         Some(self.cache.per_keyspace_stats())
     }
-    /// Explicit flush: snapshot the next sequence, wait until every earlier
-    /// allocation is published (or fail-stop), then run each owner's control
-    /// barrier, which flushes every log's frontier before replying. Owners run
-    /// in parallel, bounded by available parallelism. A `Synchronous` owner has
-    /// nothing unsynced, so the barrier costs one round trip.
+    /// Explicit flush: wait until every batch allocated before the call is
+    /// published, synced on its owner and covered by the durable cut. It waits
+    /// on the cut; it runs no owner control barrier.
     ///
     /// # Errors
-    /// Returns the first owner failure; owners that already flushed stay flushed.
+    /// A failed database or owner returns an error; a wedged owner returns
+    /// `TimedOut` after `config.timeout`.
     pub fn flush_durable(&self) -> Result<(), LocalDbError> {
         self.database.core.flush_durable()
     }
