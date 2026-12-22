@@ -480,7 +480,7 @@ impl ConcurrentRemoteDatabase {
             // Nothing is copied, dropped or stored.
             if reports.iter().any(|stream| stream.rounded_target > 0) {
                 let _retirement = core.retirement.lock();
-                core_retire_dead_wal_files(core)?;
+                let _ = core_retire_dead_wal_files(core)?;
             }
             return Ok(empty(reports, callbacks, q));
         }
@@ -538,6 +538,19 @@ impl ConcurrentRemoteDatabase {
             .map(|span| (span.partition, span.generation))
             .collect();
         let range = stripe_range(core.config.index.relocation_stripe_bytes, file);
+        // A stream with an adopted start already moved old files below it. Do
+        // not copy another stripe while that retirement is incomplete: a
+        // pinned or unsealed file below an adopted start would otherwise grow
+        // extra copies past one stripe on every pass.
+        if spans.iter().any(|span| span.start > 0) {
+            let retired = {
+                let _retirement = core.retirement.lock();
+                core_retire_dead_wal_files(core)?
+            };
+            if !retired {
+                return Ok(empty(reports, callbacks, q));
+            }
+        }
         let mut copied = 0u64;
         let mut rejected = 0u64;
         let mut last_store: Option<(BatchVersion, bool, BatchVersion)> = None;
@@ -661,11 +674,14 @@ impl ConcurrentRemoteDatabase {
             }
             // Retirement under the advanced watermark. Like native, a held
             // checkpoint does not keep owner WAL files: the watermark is the
-            // two stored terms alone (`dead_wal_files::take_snapshot`).
-            {
+            // two stored terms alone (`dead_wal_files::take_snapshot`). A
+            // file below an adopted start left on its owner (Busy, a pin, an
+            // unsealed or moved file) ends the pass before another stripe
+            // copies, so extra disk stays within one stripe.
+            let retired_all = {
                 let _retirement = core.retirement.lock();
-                core_retire_dead_wal_files(core)?;
-            }
+                core_retire_dead_wal_files(core)?
+            };
             core.table.metrics().relocation_stripes.inc();
             for &(partition, generation, end) in &plan {
                 if blocked.contains(&(partition, generation)) {
@@ -683,6 +699,15 @@ impl ConcurrentRemoteDatabase {
                 pending_cutoff.remove(&(partition, generation));
             }
             spans.retain(|span| span.start < span.target);
+            // Test hook: the crash boundary after a completed stripe's store,
+            // adoption and retirement, before the next stripe copies.
+            #[cfg(test)]
+            if std::mem::take(&mut core.test_hooks.lock().relocation_stripe_interruption) {
+                return Err(LocalDbError::new("injected relocation stripe interruption"));
+            }
+            if !retired_all {
+                break;
+            }
         }
         let Some((cut, forced, promotion_cut)) = last_store else {
             return Err(LocalDbError::new("relocation stripe loop made no progress"));

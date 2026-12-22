@@ -1580,9 +1580,15 @@ fn an_owner_restart_after_the_last_data_file_retired_still_opens_and_serves_ever
 const STRIPE_VALUE: usize = 64 * KIB as usize;
 /// Live keys of the stripe fixtures, spanning about five owner WAL files.
 const STRIPE_KEYS: u64 = 64;
+/// Keys rewritten after the initial fill, so the old value is in a first and
+/// in a later stripe while the latest value lies at the tail.
+const STRIPE_OVERWRITTEN: [u64; 2] = [1, 40];
+/// Keys deleted after the initial fill, so the old value is in a first and in
+/// a later stripe and the tombstone lies at the tail.
+const STRIPE_DELETED: [u64; 2] = [5, 45];
 
-fn stripe_value(sequence: u64) -> Vec<u8> {
-    let mut value = vec![(sequence % 251) as u8; STRIPE_VALUE];
+fn stripe_value(sequence: u64, tag: u8) -> Vec<u8> {
+    let mut value = vec![tag; STRIPE_VALUE];
     value[..8].copy_from_slice(&sequence.to_be_bytes());
     value
 }
@@ -1621,15 +1627,42 @@ fn stripe_fixture(stripe_bytes: u64) -> Fixture {
     )
 }
 
-/// Writes `STRIPE_KEYS` live keys to the unfiltered keyspace, then the stop
-/// marker that gives them a target.
+/// Writes `STRIPE_KEYS` live keys to the unfiltered keyspace, overwrites and
+/// deletes some of them (originals in the first and in a later stripe), then
+/// writes the stop marker that gives the data a target.
 fn fill_stripes(db: &Arc<Db>) -> KeySpace {
     let ks = db.ks("a");
     for sequence in 0..STRIPE_KEYS {
         let mut batch = db.write_batch();
-        batch.write(ks, key(sequence), stripe_value(sequence));
+        batch.write(ks, key(sequence), stripe_value(sequence, 1));
         batch.commit().expect("write stripe key");
     }
+    for (index, &sequence) in STRIPE_OVERWRITTEN.iter().enumerate() {
+        let original = indexed_address(db, ks, &key(sequence)).offset;
+        assert_eq!(
+            original / FILE >= 2,
+            index == 1,
+            "premise: key {sequence} original lies in the expected stripe range"
+        );
+    }
+    for (index, &sequence) in STRIPE_DELETED.iter().enumerate() {
+        let original = indexed_address(db, ks, &key(sequence)).offset;
+        assert_eq!(
+            original / FILE >= 2,
+            index == 1,
+            "premise: deleted key {sequence} original lies in the expected stripe range"
+        );
+    }
+    for &sequence in &STRIPE_OVERWRITTEN {
+        let mut batch = db.write_batch();
+        batch.write(ks, key(sequence), stripe_value(sequence, 2));
+        batch.commit().expect("overwrite stripe key");
+    }
+    let mut deletes = db.write_batch();
+    for &sequence in &STRIPE_DELETED {
+        deletes.delete(ks, key(sequence));
+    }
+    deletes.commit().expect("delete stripe keys");
     stop_marker(db);
     db.remote_for_test()
         .write_core()
@@ -1649,14 +1682,34 @@ fn owner_wal_exists(fixture: &Fixture, owner: usize, generation: u64, index: u64
 fn assert_stripe_keys(db: &Db, label: &str) {
     let ks = db.ks("a");
     for sequence in 0..STRIPE_KEYS {
-        let value = db
+        let read = db
             .get(ks, &key(sequence))
-            .unwrap_or_else(|error| panic!("{label}: read {sequence}: {error:?}"))
-            .unwrap_or_else(|| panic!("{label}: key {sequence} lost"));
+            .unwrap_or_else(|error| panic!("{label}: read {sequence}: {error:?}"));
+        let present = db
+            .exists(ks, &key(sequence))
+            .unwrap_or_else(|error| panic!("{label}: exists {sequence}: {error:?}"));
+        if STRIPE_DELETED.contains(&sequence) {
+            assert!(
+                read.is_none() && !present,
+                "{label}: deleted key {sequence} resurrected (get={}, exists={present})",
+                read.is_some()
+            );
+            continue;
+        }
+        let value = read.unwrap_or_else(|| panic!("{label}: key {sequence} lost"));
+        let tag = if STRIPE_OVERWRITTEN.contains(&sequence) {
+            2
+        } else {
+            1
+        };
         assert_eq!(
             value.as_ref(),
-            stripe_value(sequence).as_slice(),
+            stripe_value(sequence, tag).as_slice(),
             "{label}: key {sequence} has the wrong bytes"
+        );
+        assert!(
+            present,
+            "{label}: live key {sequence} is missing from exists"
         );
     }
 }
@@ -1707,6 +1760,11 @@ fn a_striped_pass_holds_at_most_one_stripe_of_copies() {
         appended {copied} bytes, stripe {} bytes",
         2 * FILE
     );
+    db.remote_for_test()
+        .write_core()
+        .test_hooks
+        .lock()
+        .skip_shutdown_checkpoint = true;
     drop(db);
     let db = open(&fixture);
     assert_stripe_keys(&db, "after the interrupted first stripe");
@@ -1718,54 +1776,82 @@ fn a_striped_pass_holds_at_most_one_stripe_of_copies() {
     assert_stripe_keys(&db, "after reopen");
 }
 
-/// A crash between stripes keeps the first stripe's stored capture and every
-/// key, and the next pass resumes from the adopted stripe end.
+/// A crash between stripes at either boundary keeps the completed work and
+/// every key: after the store but before retirement, and after the retirement
+/// of the first stripe. The next pass resumes from the adopted stripe end.
 ///
 /// Negative control (base): the single-pass capture adopts the whole target
 /// before the first injected boundary.
 #[test]
 fn a_crash_between_stripes_keeps_progress_and_every_key() {
-    let fixture = stripe_fixture(2 * FILE);
-    let db = open(&fixture);
-    let ks = fill_stripes(&db);
-    assert_multiple_stripes(&db, ks);
-    let (partition, generation) = {
-        let core = db.remote_for_test().write_core();
-        core.test_hooks.lock().relocation_prune_interruption = true;
-        let cancel = AtomicBool::new(false);
-        let error = db
+    for after_retirement in [false, true] {
+        let cut = if after_retirement {
+            "after retirement"
+        } else {
+            "before retirement"
+        };
+        let fixture = stripe_fixture(2 * FILE);
+        let db = open(&fixture);
+        let ks = fill_stripes(&db);
+        assert_multiple_stripes(&db, ks);
+        let (partition, generation) = {
+            let core = db.remote_for_test().write_core();
+            {
+                let mut hooks = core.test_hooks.lock();
+                if after_retirement {
+                    hooks.relocation_stripe_interruption = true;
+                } else {
+                    hooks.relocation_prune_interruption = true;
+                }
+            }
+            let cancel = AtomicBool::new(false);
+            let error = db
+                .remote_for_test()
+                .relocation_pass(false, &cancel)
+                .expect_err("the injected stripe boundary interrupts the pass");
+            let expected = if after_retirement {
+                "stripe interruption"
+            } else {
+                "prune interruption"
+            };
+            assert!(
+                error.to_string().contains(expected),
+                "{cut}: the pass stopped at the stripe boundary: {error}"
+            );
+            (core.config.endpoints[0].partition, core.epoch)
+        };
+        let adopted = db
             .remote_for_test()
-            .relocation_pass(false, &cancel)
-            .expect_err("the injected stripe boundary interrupts the pass");
-        assert!(
-            error.to_string().contains("prune interruption"),
-            "premise: the pass stopped at the stripe boundary: {error}"
+            .write_core()
+            .with_publisher(move |state| {
+                state.callback_starts.get(&(partition, generation)).copied()
+            })
+            .expect("read callback starts");
+        assert_eq!(
+            adopted,
+            Some(2 * FILE),
+            "{cut}: the first stripe adopts only its own end, not the whole target"
         );
-        (core.config.endpoints[0].partition, core.epoch)
-    };
-    let adopted = db
-        .remote_for_test()
-        .write_core()
-        .with_publisher(move |state| state.callback_starts.get(&(partition, generation)).copied())
-        .expect("read callback starts");
-    assert_eq!(
-        adopted,
-        Some(2 * FILE),
-        "the first stripe adopts only its own end, not the whole target"
-    );
-    assert!(
-        owner_wal_exists(&fixture, 0, generation, 0),
-        "the interrupted stripe did not retire file 0 before the crash"
-    );
-    drop(db);
-    let db = open(&fixture);
-    assert_stripe_keys(&db, "after the crash between stripes");
-    let receipt = pass(&db);
-    assert!(!receipt.deferred, "{receipt:?}");
-    assert_stripe_keys(&db, "after the next pass");
-    drop(db);
-    let db = open(&fixture);
-    assert_stripe_keys(&db, "after reopen");
+        assert_eq!(
+            owner_wal_exists(&fixture, 0, generation, 0),
+            !after_retirement,
+            "{cut}: file 0 is retired only after the completed stripe's retirement"
+        );
+        db.remote_for_test()
+            .write_core()
+            .test_hooks
+            .lock()
+            .skip_shutdown_checkpoint = true;
+        drop(db);
+        let db = open(&fixture);
+        assert_stripe_keys(&db, &format!("after the crash {cut}"));
+        let receipt = pass(&db);
+        assert!(!receipt.deferred, "{cut}: {receipt:?}");
+        assert_stripe_keys(&db, &format!("after the next pass {cut}"));
+        drop(db);
+        let db = open(&fixture);
+        assert_stripe_keys(&db, &format!("after reopen {cut}"));
+    }
 }
 
 /// A full multi-stripe pass reclaims the target in more than one stripe, keeps
@@ -1794,6 +1880,98 @@ fn a_striped_pass_reclaims_in_stripes_and_preserves_every_key() {
     assert!(
         !owner_wal_exists(&fixture, 0, generation, 0),
         "the first stripe's file was not reclaimed"
+    );
+    drop(db);
+    let db = open(&fixture);
+    assert_stripe_keys(&db, "after reopen");
+}
+
+/// The extra copies of one stripe are bounded only while the files below the
+/// adopted start are gone. A pinned owner file answers retirement `Busy`, so
+/// the pass must stop after the first stripe instead of copying the next one.
+#[test]
+fn a_pass_stops_before_the_next_stripe_while_a_retired_file_remains() {
+    let fixture = stripe_fixture(2 * FILE);
+    let db = open(&fixture);
+    let ks = fill_stripes(&db);
+    assert_multiple_stripes(&db, ks);
+    let generation = db.remote_for_test().write_core().epoch;
+    let session = u64::MAX - 7;
+    let live = fixture.nodes[0]
+        .log_for_test(generation)
+        .live_serving_files_for_test();
+    let pinned: Vec<u64> = live
+        .iter()
+        .copied()
+        .filter(|&file| file < 2)
+        .filter(|&file| {
+            let mut token = [0x5a; 16];
+            token[0] = u8::try_from(file).unwrap_or(0x5a);
+            fixture.nodes[0].pin_file_for_test(token, generation, session, file)
+        })
+        .collect();
+    assert!(
+        !pinned.is_empty(),
+        "premise: a file below the first stripe end is pinnable: {live:?}"
+    );
+    let receipt = pass(&db);
+    assert!(!receipt.deferred, "{receipt:?}");
+    let stripes = db
+        .remote_for_test()
+        .hybrid_table()
+        .metrics()
+        .relocation_stripes
+        .get();
+    assert_eq!(
+        stripes, 1,
+        "a remaining file below the adopted start must end the pass before the next stripe"
+    );
+    assert_stripe_keys(&db, "after the stopped pass");
+    for &file in &pinned {
+        assert!(
+            owner_wal_exists(&fixture, 0, generation, file),
+            "pinned file {file} must remain after the stopped pass"
+        );
+    }
+    // A second pass while the pin is held must retire before copying and copy
+    // nothing, or every pass would add one more stripe of copies.
+    let before_pass = fixture.nodes[0]
+        .log_for_test(generation)
+        .frontier()
+        .expect("owner frontier")
+        .appended();
+    let blocked = pass(&db);
+    assert_eq!(
+        blocked.gate,
+        crate::RelocationGate::NoWork,
+        "a pass whose pre-copy retirement is incomplete must do nothing: {blocked:?}"
+    );
+    assert_eq!(blocked.copied_survivors, 0, "{blocked:?}");
+    assert_eq!(
+        db.remote_for_test()
+            .hybrid_table()
+            .metrics()
+            .relocation_stripes
+            .get(),
+        1,
+        "the pinned pass must not copy a second stripe"
+    );
+    assert_eq!(
+        fixture.nodes[0]
+            .log_for_test(generation)
+            .frontier()
+            .expect("owner frontier")
+            .appended(),
+        before_pass,
+        "the pinned pass appended no copies"
+    );
+    fixture.nodes[0].release_session_pins(session);
+    let receipt = pass(&db);
+    assert!(!receipt.deferred, "{receipt:?}");
+    assert_stripe_keys(&db, "after the resumed pass");
+    assert!(
+        !owner_wal_exists(&fixture, 0, generation, 0),
+        "the resumed pass retires file 0 once its pin is released"
     );
     drop(db);
     let db = open(&fixture);
@@ -1849,7 +2027,7 @@ fn a_held_checkpoint_during_a_stripe_defers_after_the_first_stripe() {
     assert!(report.deferred, "{report:?}");
     assert_eq!(report.stored_target, None, "{report:?}");
     assert!(
-        report.copied_survivors > 0 && report.copied_survivors < STRIPE_KEYS,
+        report.copied_survivors > 0 && report.copied_survivors <= FILE / STRIPE_VALUE as u64,
         "only the first stripe's survivors were copied: {report:?}"
     );
     let generation = db.remote_for_test().write_core().epoch;

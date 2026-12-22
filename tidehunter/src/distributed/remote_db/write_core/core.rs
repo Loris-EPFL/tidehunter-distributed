@@ -320,6 +320,10 @@ pub(in crate::distributed::remote_db) struct TestHooks {
     /// adoption, before any physical pruning: the crash boundary between the
     /// durable relocation capture and the owner-file retirement.
     pub relocation_prune_interruption: bool,
+    /// Fails a relocation pass after a completed stripe's retirement and before
+    /// the next stripe copies: the crash boundary between two completed
+    /// stripes.
+    pub relocation_stripe_interruption: bool,
 }
 
 /// Lock order for the final engine: fresh-range gate → ascending key shards →
