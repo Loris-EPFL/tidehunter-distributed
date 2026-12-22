@@ -10,6 +10,10 @@ pub(super) struct ReadDiagnostics {
     pub(super) batch_pages: AtomicU64,
     pub(super) read_timeouts: AtomicU64,
     pub(super) read_retries: AtomicU64,
+    /// Reads failed by a device error, a short read or a control error.
+    pub(super) read_errors: AtomicU64,
+    /// Relocation passes deferred by a filter read.
+    pub(super) relocation_deferrals: AtomicU64,
     pub(super) live_exports_prefetched: AtomicU64,
     pub(super) live_exports_prefetch_failures: AtomicU64,
     pub(super) admission_wakes: AtomicU64,
@@ -35,6 +39,14 @@ impl ReadDiagnostics {
         set(
             "read_profile_read_retries",
             self.read_retries.load(Ordering::Relaxed),
+        );
+        set(
+            "read_profile_read_errors",
+            self.read_errors.load(Ordering::Relaxed),
+        );
+        set(
+            "read_profile_relocation_deferrals",
+            self.relocation_deferrals.load(Ordering::Relaxed),
         );
         set(
             "read_profile_live_exports_prefetched",
@@ -73,6 +85,14 @@ pub(crate) fn deadline_error(message: &'static str) -> LocalDbError {
 }
 
 impl State {
+    /// One caller-visible read error, per service and per owner partition.
+    pub(super) fn note_read_error(&self, node: usize) {
+        self.diagnostics.read_errors.fetch_add(1, Ordering::Relaxed);
+        if let Some((_, owner)) = self.owner_diagnostics.get(node) {
+            owner.read_errors.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
     /// One caller-visible read timeout, per service and per owner partition.
     pub(super) fn note_read_timeout(&self, node: usize) {
         self.diagnostics
@@ -104,7 +124,12 @@ impl ReadProfileMonitor {
     pub fn visit_partitions(&self, set: &mut impl FnMut(u32, &'static str, u64)) {
         for (partition, diagnostics) in &self.state.owner_diagnostics {
             diagnostics.visit(&mut |name, value| {
-                if name == "read_profile_read_timeouts" || name == "read_profile_read_retries" {
+                if matches!(
+                    name,
+                    "read_profile_read_timeouts"
+                        | "read_profile_read_retries"
+                        | "read_profile_read_errors"
+                ) {
                     set(*partition, name, value);
                 }
             });

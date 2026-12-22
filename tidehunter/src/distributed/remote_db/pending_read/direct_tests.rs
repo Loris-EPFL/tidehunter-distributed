@@ -414,6 +414,10 @@ struct MultiOwnerCase {
 
 impl MultiOwnerCase {
     fn new(owners: usize, batches_per_owner: usize) -> Self {
+        Self::with_timeout(owners, batches_per_owner, WAIT)
+    }
+
+    fn with_timeout(owners: usize, batches_per_owner: usize, read_timeout: Duration) -> Self {
         assert!(owners >= 2, "multi-owner fixture needs at least two owners");
         let mut fixtures = Vec::with_capacity(owners);
         let mut registries = Vec::with_capacity(owners);
@@ -496,7 +500,7 @@ impl MultiOwnerCase {
                 coordinator.live_nvme = control.live_config_for_test().expect("live config");
                 coordinator.max_pending_reads = 64;
                 coordinator.max_pending_read_bytes = 32 * 1024 * 1024;
-                coordinator.timeout = WAIT;
+                coordinator.timeout = read_timeout;
                 coordinator.endpoints.clear();
                 config = Some(coordinator);
             }
@@ -533,6 +537,54 @@ impl MultiOwnerCase {
             frames,
         }
     }
+}
+
+/// The read timeout of the deadline blame tests: an owner is blamed when it
+/// had at least half of it to answer.
+const BLAME_TIMEOUT: Duration = Duration::from_secs(4);
+
+#[test]
+fn a_read_deadline_blames_only_the_owner_that_did_not_answer() {
+    let case = MultiOwnerCase::with_timeout(2, 1, BLAME_TIMEOUT);
+    let stalled = case.reads.direct.stall_control_for_test(0);
+    let error = case
+        .reads
+        .read_members_before(&case.positions, Instant::now() + BLAME_TIMEOUT, None)
+        .expect_err("the stalled owner misses the deadline");
+    assert_eq!(error.kind(), io::ErrorKind::TimedOut, "{error}");
+    assert_eq!(
+        error.late_owners(),
+        [0],
+        "the owner never asked is not blamed"
+    );
+    drop(stalled);
+}
+
+#[test]
+fn an_owner_asked_with_little_time_left_is_not_blamed() {
+    let case = MultiOwnerCase::with_timeout(2, 1, BLAME_TIMEOUT);
+    let slow = case.reads.direct.stall_control_for_test(0);
+    let stalled = case.reads.direct.stall_control_for_test(1);
+    let reads = Arc::clone(&case.reads);
+    let positions = case.positions.clone();
+    let reader = std::thread::spawn(move || {
+        reads.read_members_before(&positions, Instant::now() + BLAME_TIMEOUT, None)
+    });
+    // The first owner answers only after more than half of the deadline has
+    // passed: the passing time is the condition under test.
+    std::thread::sleep(BLAME_TIMEOUT * 5 / 8);
+    drop(slow);
+    let error = reader
+        .join()
+        .expect("reader thread completes")
+        .expect_err("the second owner gets too little time");
+    assert_eq!(error.kind(), io::ErrorKind::TimedOut, "{error}");
+    assert!(
+        error.late_owners().is_empty(),
+        "an owner without time is not blamed: {:?}",
+        error.late_owners()
+    );
+    drop(stalled);
 }
 
 #[test]
@@ -609,62 +661,125 @@ fn two_hundred_fifty_six_callers_complete_with_bounded_lazy_rings() {
 }
 
 #[test]
-fn direct_read_refuses_after_session_loss_without_submitting() {
-    let case = Case::new(1);
+fn a_resolve_deadline_names_its_owner_only_while_time_was_left() {
+    let case = Case::new(2);
+    case.reads
+        .direct
+        .arm_resolve_error_for_test(0, io::ErrorKind::TimedOut);
+    let error = read_first(&case).expect_err("the owner does not answer");
+    assert_eq!(error.late_owners(), [0], "the owner waited for is named");
+
     let address = case.positions[0]
         .resolve_address(&case.locations)
         .expect("position resolves");
-    let before = case._fixture.metrics.snapshot().counts.completed_read_ops;
-    case.reads.direct.mark_session_lost_for_test(0);
     let error = case
         .reads
-        .read_member_before(0, &address, 0, Instant::now() + WAIT, None)
-        .expect_err("a lost pin session refuses the read");
-    assert_eq!(
-        error.kind(),
-        io::ErrorKind::Other,
-        "session loss keeps its typed error: {error}"
-    );
-    let after = case._fixture.metrics.snapshot().counts.completed_read_ops;
-    assert_eq!(
-        after, before,
-        "no live namespace I/O is submitted after session loss"
+        .read_member_before(0, &address, 0, Instant::now(), None)
+        .expect_err("the deadline is already spent");
+    assert_eq!(error.kind(), io::ErrorKind::TimedOut, "{error}");
+    assert!(
+        error.late_owners().is_empty(),
+        "a deadline spent before the resolve names no owner"
     );
 }
 
 #[test]
-fn direct_short_read_on_a_live_controller_stops_the_database() {
-    let case = Case::new(1);
+fn a_broken_pin_session_is_replaced_and_the_next_read_works() {
+    let case = Case::new(2);
+    read_first(&case).expect("the first read pins and attaches the file");
+    case.reads.direct.break_pin_session_for_test(0);
+    read_first(&case).expect("the next read replaces the session and pins again");
+    assert_eq!(
+        case.reads.direct.lost_pin_sessions_for_test(0),
+        1,
+        "the loss of the referenced session is counted once"
+    );
+    assert_next_reads_serve(&case);
+}
+
+/// One read of `case`'s first position.
+fn read_first(case: &Case) -> Result<Vec<Bytes>, LocalDbError> {
     let address = case.positions[0]
         .resolve_address(&case.locations)
         .expect("position resolves");
     case.reads
-        .direct
-        .as_ref()
-        .arm_next_completion_result_for_test(512);
-    let error = case
-        .reads
         .read_member_before(0, &address, 0, Instant::now() + WAIT, None)
-        .expect_err("a short read on a live controller is fatal");
+}
+
+/// After a failed read the authority still serves every member of the same
+/// subsystem: the failed one, and a second one.
+fn assert_next_reads_serve(case: &Case) {
+    assert!(
+        !case.reads.failed(),
+        "a failed read does not poison the authority"
+    );
+    for (position, expected) in case.positions.iter().zip(&case.frames).rev() {
+        let address = position
+            .resolve_address(&case.locations)
+            .expect("position resolves");
+        let frames = case
+            .reads
+            .read_member_before(0, &address, 0, Instant::now() + WAIT, None)
+            .expect("the next read tries the device again");
+        assert_eq!(&frames[0], expected, "the next read returns the member");
+    }
+}
+
+#[test]
+fn direct_short_read_on_a_live_controller_fails_only_that_read() {
+    let case = Case::new(2);
+    case.reads.direct.arm_next_completion_result_for_test(512);
+    let error = read_first(&case).expect_err("the short read fails");
+    assert_eq!(error.kind(), std::io::ErrorKind::UnexpectedEof, "{error}");
     assert!(
         error.to_string().contains("short namespace read"),
-        "the fatal verdict names the short read: {error}"
+        "the error names the short read: {error}"
+    );
+    assert_next_reads_serve(&case);
+}
+
+#[test]
+fn direct_exhausted_eio_fails_only_that_read() {
+    let case = Case::new(2);
+    case.reads.direct.arm_next_read_eio_exhausted_for_test();
+    let error = read_first(&case).expect_err("the exhausted EIO fails the read");
+    assert!(
+        error.to_string().contains("os error 5"),
+        "the error names the device error: {error}"
     );
     assert!(
-        case.reads.failed(),
-        "a short read on a live controller poisons the read authority"
+        case._fixture.metrics.snapshot().counts.read_eio_exhausted > 0,
+        "the EIO retry was exhausted"
     );
-    let refused = case
-        .reads
-        .read_member_before(0, &address, 0, Instant::now() + WAIT, None)
-        .expect_err("a poisoned authority refuses later reads");
+    assert_next_reads_serve(&case);
+}
+
+#[test]
+fn direct_control_resolve_errors_fail_only_that_read() {
+    let case = Case::new(2);
+    for kind in [
+        std::io::ErrorKind::Other,
+        std::io::ErrorKind::NotConnected,
+        std::io::ErrorKind::OutOfMemory,
+    ] {
+        case.reads.direct.arm_resolve_error_for_test(0, kind);
+        let error = read_first(&case).expect_err("the refused resolve fails the read");
+        assert_eq!(error.kind(), kind, "{error}");
+        assert_next_reads_serve(&case);
+    }
+}
+
+#[test]
+fn direct_resolve_replaces_a_broken_control_session() {
+    let case = Case::new(1);
+    case.reads.direct.break_control_session_for_test(0);
+    let frames = read_first(&case).expect("the resolve replaces the session and reads");
+    assert_eq!(frames[0], case.frames[0], "the read returns the member");
     assert!(
-        refused
-            .message()
-            .contains("read authority is poisoned or closed"),
-        "the later read names the poison: {}",
-        refused.message()
+        !case.reads.direct.control_session_broken_for_test(0),
+        "the broken control session was replaced"
     );
+    assert!(!case.reads.failed(), "a broken session does not poison");
 }
 
 #[test]

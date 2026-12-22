@@ -93,6 +93,9 @@ pub(super) struct OwnerStartup {
 struct GrantSnapshot {
     authority: u64,
     session: u64,
+    /// `OwnerPins::lost_sessions` at publication: after a newer loss the
+    /// slots have no owner pin.
+    lost_pins: u64,
     map: HashMap<FileKey, Arc<FileSlot>, PositionHashBuilder>,
 }
 
@@ -130,7 +133,7 @@ enum ControlCommand {
         files: WalFileOffsets,
         reply: mpsc::SyncSender<EvictReply>,
     },
-    RetireFailure {
+    RetireFailed {
         files: Vec<Arc<FileSlot>>,
         lost: bool,
         reply: mpsc::SyncSender<FailureReply>,
@@ -143,6 +146,8 @@ enum ControlCommand {
     },
     #[cfg(test)]
     ForceControllerLost { reply: mpsc::SyncSender<()> },
+    #[cfg(test)]
+    FailNextResolve { kind: io::ErrorKind },
 }
 
 struct MailboxState {
@@ -297,6 +302,10 @@ struct RingSlab {
     next_completion: AtomicI32,
     #[cfg(test)]
     next_enter: AtomicI32,
+    #[cfg(test)]
+    next_eio_exhausted: AtomicBool,
+    #[cfg(test)]
+    next_resolve_cold: AtomicBool,
 }
 
 impl RingSlab {
@@ -320,6 +329,10 @@ impl RingSlab {
             next_completion: AtomicI32::new(NO_TEST_OVERRIDE),
             #[cfg(test)]
             next_enter: AtomicI32::new(NO_TEST_OVERRIDE),
+            #[cfg(test)]
+            next_eio_exhausted: AtomicBool::new(false),
+            #[cfg(test)]
+            next_resolve_cold: AtomicBool::new(false),
         }
     }
 
@@ -813,20 +826,12 @@ impl DirectReads {
             .owners
             .get(node)
             .ok_or_else(|| LocalDbError::new("read owner index out of range"))?;
-        // One session-lost check at the start covers both the snapshot hit
-        // and the control path. A read that began before session loss may
-        // finish because retirement revokes the namespace (enable=0 drains
-        // target I/O and leaves a durable tombstone) before the root commit
-        // and unlink; the FileSlot pin does not survive session loss. Reads
-        // use the descriptor opened by FileSlot (slot.fd(), never a path or
-        // namespace ID). Each namespace gets a distinct UUID: live_storage.rs
-        // sets WAL uuid from file_index (line 180) and archive uuid from
-        // generation and file_index (line 126), written to device_uuid at
-        // live_target.rs lines 876 and 1004, so a reused ID is a new device
-        // and the old descriptor stays dead.
-        if owner.pins.session_lost() {
-            return Err(transport_error(owner.pins.session_lost_error()));
-        }
+        // A read that began before a pin session loss may finish: retirement
+        // revokes the namespace (enable=0 drains target I/O and leaves a
+        // durable tombstone) before the root commit and unlink, and the read
+        // uses the descriptor its FileSlot opened. Each namespace gets a
+        // distinct UUID, so a reused ID is a new device and the old
+        // descriptor stays dead.
         let mut reconnect_retries = 0u8;
         loop {
             if Instant::now() >= deadline {
@@ -840,10 +845,15 @@ impl DirectReads {
             if self.state.serving_generation.load(Ordering::Acquire) != self.epoch {
                 return Err(LocalDbError::new("read authority changed"));
             }
-            {
+            #[cfg(test)]
+            let cold = self.slab.next_resolve_cold.swap(false, Ordering::SeqCst);
+            #[cfg(not(test))]
+            let cold = false;
+            if !cold {
                 let snapshot = owner.snapshot.load();
                 if snapshot.authority == self.epoch
                     && snapshot.session == owner.session.load(Ordering::Acquire)
+                    && snapshot.lost_pins == owner.pins.lost_sessions()
                     && let Some(slot) = snapshot.lookup(self.wal_file_bytes, &position)
                 {
                     return Ok(slot);
@@ -887,12 +897,12 @@ impl DirectReads {
                         continue;
                     }
                     let local = transport_error(error);
-                    // A racing stop makes the actor refuse with Other; keep a
-                    // clean shutdown clean as long as failed/stopped is set.
-                    if !self.state.failed.load(Ordering::Acquire)
-                        && !self.state.stopped.load(Ordering::SeqCst)
-                        && super::read_error_poisons(&local, true)
-                    {
+                    self.state.note_read_error(node);
+                    // The owner, the controller pool or the session refused:
+                    // only this read fails, and the next one asks again. A
+                    // superseded epoch is not a read error: another coordinator
+                    // fenced this one, which must stop serving, caches included.
+                    if local.message() == crate::distributed::tcp::STALE_AUTHORITY {
                         super::super::record_first_failure(
                             &self.state.first_failure,
                             None,
@@ -929,8 +939,9 @@ impl DirectReads {
         Ok(())
     }
 
-    /// Send a retirement/failure notice to every owner whose files take part.
-    /// The actor processes owner state under its own client lock.
+    /// Tell every owner of the files of a failed read to retire them; with
+    /// `lost`, only the files on a lost controller. The actor processes owner
+    /// state under its own client lock.
     fn retire_files(
         &self,
         resolved: &[(Arc<FileSlot>, usize)],
@@ -961,7 +972,7 @@ impl DirectReads {
                 continue;
             };
             let (reply, responses) = mpsc::sync_channel(1);
-            let command = ControlCommand::RetireFailure { files, lost, reply };
+            let command = ControlCommand::RetireFailed { files, lost, reply };
             match owner.send(command, deadline) {
                 Ok(()) => {}
                 Err(ControlSendError::TimedOut) => {
@@ -1001,7 +1012,8 @@ impl DirectReads {
         LocalDbError::new(message)
     }
 
-    fn ring_error(&self, error: &LiveIoError) -> LocalDbError {
+    fn ring_error(&self, error: &LiveIoError, node: usize) -> LocalDbError {
+        self.state.note_read_error(node);
         // A syscall/transport error fails only this read; only a ring,
         // protocol or accounting defect stops the authority.
         if let LiveIoError::Io(io_error) = error {
@@ -1019,6 +1031,24 @@ impl DirectReads {
         );
         self.state.poison();
         LocalDbError::new(format!("live read ring failed: {error}"))
+    }
+
+    /// The time `node` has to answer a read: its I/O timeout within the read
+    /// timeout.
+    fn owner_bound(&self, node: usize) -> Duration {
+        self.io_timeouts
+            .get(node)
+            .copied()
+            .flatten()
+            .map_or(self.timeout, |timeout| timeout.min(self.timeout))
+    }
+
+    /// The owners of the reads still in flight on `ring`.
+    fn late_owners(ring: &LiveIo, files: &[(Arc<FileSlot>, usize)]) -> SmallVec<[usize; 2]> {
+        ring.pending_fds()
+            .filter_map(|fd| files.iter().find(|(slot, _)| slot.fd() == fd))
+            .map(|(_, node)| *node)
+            .collect()
     }
 
     /// Check whether a failed direct read lost its controller, with the same
@@ -1137,7 +1167,22 @@ impl DirectReads {
             }
             let mut resolved: Vec<(Arc<FileSlot>, usize)> = Vec::with_capacity(unique.len());
             for (node, position) in &unique {
-                resolved.push((self.resolve_one(*node, *position, deadline)?, *node));
+                // Name the owner that missed the deadline, so that a multi-get
+                // does not wait for it again. An owner asked after others used
+                // most of the time is not blamed.
+                let asked = Instant::now();
+                let slot = self
+                    .resolve_one(*node, *position, deadline)
+                    .map_err(|error| {
+                        if error.kind() == io::ErrorKind::TimedOut
+                            && had_time(asked, deadline, self.timeout)
+                        {
+                            error.with_late_owners([*node])
+                        } else {
+                            error
+                        }
+                    })?;
+                resolved.push((slot, *node));
             }
             // One active reference per distinct file slot, not per member.
             let mut distinct: SmallVec<[(Arc<FileSlot>, usize); 4]> = SmallVec::new();
@@ -1189,6 +1234,10 @@ impl DirectReads {
             #[cfg(test)]
             if let Some(errno) = self.slab.take_enter() {
                 call.ring_mut().override_enter_result(errno);
+            }
+            #[cfg(test)]
+            if self.slab.next_eio_exhausted.swap(false, Ordering::SeqCst) {
+                call.ring_mut().override_read_eio_exhausted(REQUEST_ID);
             }
 
             let mut ranges = SmallVec::<[(RawFd, u64, u64, usize); 8]>::new();
@@ -1322,6 +1371,7 @@ impl DirectReads {
             {
                 return Err(LocalDbError::new("read authority is poisoned or closed"));
             }
+            let submitted = Instant::now();
             match call
                 .ring_mut()
                 .submit_planned_direct(REQUEST_ID, plan, io_deadline, trace)
@@ -1347,7 +1397,8 @@ impl DirectReads {
                 }
                 Err(other) => {
                     let outstanding = call.ring().outstanding();
-                    let error = self.ring_error(&other);
+                    let error =
+                        self.ring_error(&other, resolved.first().map_or(0, |(_, node)| *node));
                     if outstanding > 0 {
                         call.quarantine();
                     } else {
@@ -1376,12 +1427,16 @@ impl DirectReads {
                         }
                     }
                     self.state.note_read_timeout(node);
+                    let mut late = Self::late_owners(call.ring(), &distinct);
+                    late.retain(|node| had_time(submitted, io_deadline, self.owner_bound(*node)));
                     if call.ring().outstanding() > 0 {
                         call.quarantine();
                     } else {
                         let _ = call.finish();
                     }
-                    return Err(deadline_error("remote read I/O deadline expired"));
+                    return Err(
+                        deadline_error("remote read I/O deadline expired").with_late_owners(late)
+                    );
                 }
                 let pending = call.ring().outstanding();
                 if pending == 0 {
@@ -1431,7 +1486,7 @@ impl DirectReads {
                 let waited = call.ring_mut().submit_and_wait_reads(pending, remaining);
                 if let Err(other) = waited {
                     let outstanding = call.ring().outstanding();
-                    let local = self.ring_error(&other);
+                    let local = self.ring_error(&other, node);
                     if outstanding > 0 {
                         call.quarantine();
                     } else {
@@ -1454,7 +1509,7 @@ impl DirectReads {
             }
             if let Some(error) = progress_error {
                 let outstanding = call.ring().outstanding();
-                let local = self.ring_error(&error);
+                let local = self.ring_error(&error, resolved.first().map_or(0, |(_, node)| *node));
                 if outstanding > 0 {
                     call.quarantine();
                 } else {
@@ -1533,26 +1588,17 @@ impl DirectReads {
                         controller_losses += 1;
                         continue;
                     }
-                    self.retire_files(&affected, false, deadline)?;
-                    // A short read on a live controller is a namespace or
-                    // media verdict: unknown bytes were returned for an
-                    // admitted member. The read fails and stops the authority,
-                    // matching the live-read contract; a verifyable lost
-                    // controller took the recovery branch above.
-                    if error.kind() == io::ErrorKind::UnexpectedEof {
-                        super::super::record_first_failure(
-                            &self.state.first_failure,
-                            None,
-                            None,
-                            "read_completion",
-                            &error,
-                        );
-                        self.state.poison();
-                    }
+                    // As in single-node, a device error or short read on a
+                    // live controller fails only this read. The failed file is
+                    // retired so that the next read opens it again; a failed
+                    // retirement does not replace the device error.
+                    self.state
+                        .note_read_error(affected.first().map_or(0, |(_, node)| *node));
+                    let _ = self.retire_files(&affected, false, deadline);
                     return Err(LocalDbError::with_kind(error.kind(), error.to_string()));
                 }
                 Err(other) => {
-                    let error = self.ring_error(&other);
+                    let error = self.ring_error(&other, node);
                     let _ = call.finish();
                     return Err(error);
                 }
@@ -1589,6 +1635,44 @@ impl DirectReads {
         client.live_archive(epoch).cloned()
     }
 
+    /// Make the next resolve skip the snapshot and get `kind` from the owner
+    /// control actor.
+    #[cfg(test)]
+    pub(super) fn arm_resolve_error_for_test(&self, node: usize, kind: io::ErrorKind) {
+        self.owners[node]
+            .send(
+                ControlCommand::FailNextResolve { kind },
+                Instant::now() + Duration::from_secs(10),
+            )
+            .expect("read control actor takes the test command");
+        self.slab.next_resolve_cold.store(true, Ordering::SeqCst);
+    }
+
+    /// Stall `node`'s control actor while the guard lives.
+    #[cfg(test)]
+    pub(super) fn stall_control_for_test(
+        &self,
+        node: usize,
+    ) -> parking_lot::MutexGuard<'_, Client> {
+        self.clients[node].lock()
+    }
+
+    #[cfg(test)]
+    pub(super) fn break_control_session_for_test(&self, node: usize) {
+        self.clients[node].lock().break_session_for_test();
+        self.slab.next_resolve_cold.store(true, Ordering::SeqCst);
+    }
+
+    #[cfg(test)]
+    pub(super) fn control_session_broken_for_test(&self, node: usize) -> bool {
+        self.clients[node].lock().session_broken_for_test()
+    }
+
+    #[cfg(test)]
+    pub(super) fn arm_next_read_eio_exhausted_for_test(&self) {
+        self.slab.next_eio_exhausted.store(true, Ordering::SeqCst);
+    }
+
     #[cfg(test)]
     pub(super) fn rings_created_for_test(&self) -> usize {
         self.slab.created.load(Ordering::Relaxed)
@@ -1606,11 +1690,21 @@ impl DirectReads {
         self.slab.arm_enter(errno);
     }
 
+    /// Break the pin session, as a timed-out pin request does, and resolve
+    /// the next read through the control actor.
     #[cfg(test)]
-    pub(super) fn mark_session_lost_for_test(&self, node: usize) {
+    pub(super) fn break_pin_session_for_test(&self, node: usize) {
         if let Some(owner) = self.owners.get(node) {
-            owner.pins.mark_session_lost_for_test();
+            owner.pins.break_session_for_test();
         }
+        self.slab.next_resolve_cold.store(true, Ordering::SeqCst);
+    }
+
+    #[cfg(test)]
+    pub(super) fn lost_pin_sessions_for_test(&self, node: usize) -> u64 {
+        self.owners
+            .get(node)
+            .map_or(0, |owner| owner.pins.lost_sessions())
     }
 
     /// Make the next read fail as a lost controller on every owner and fail
@@ -1806,6 +1900,12 @@ impl DirectReads {
     }
 }
 
+/// Whether an owner asked at `asked` with a deadline of `until` had at least
+/// half of `bound` to answer.
+fn had_time(asked: Instant, until: Instant, bound: Duration) -> bool {
+    until.saturating_duration_since(asked) >= bound / 2
+}
+
 /// Grant and retirement service of one owner control actor.
 #[allow(
     clippy::too_many_arguments,
@@ -1934,9 +2034,9 @@ fn run_owner_control(
                 drop(client_guard);
                 let _ = reply.try_send(result);
             }
-            ControlCommand::RetireFailure { files, lost, reply } => {
+            ControlCommand::RetireFailed { files, lost, reply } => {
                 let mut client_guard = client.lock();
-                let result = cache.retire_direct_failure(&mut client_guard, &files, lost);
+                let result = cache.retire_failed_files(&mut client_guard, &files, lost);
                 publish_snapshot(
                     &cache,
                     &client_guard,
@@ -1978,6 +2078,8 @@ fn run_owner_control(
                 mailbox.close();
                 break;
             }
+            #[cfg(test)]
+            ControlCommand::FailNextResolve { kind } => cache.fail_next_resolve_for_test(kind),
             #[cfg(test)]
             ControlCommand::ForceControllerLost { reply } => {
                 let client_guard = client.lock();
@@ -2034,6 +2136,7 @@ fn publish_snapshot(
     snapshot.store(Arc::new(GrantSnapshot {
         authority,
         session: session_value,
+        lost_pins: cache.lost_pins(),
         map,
     }));
 }
