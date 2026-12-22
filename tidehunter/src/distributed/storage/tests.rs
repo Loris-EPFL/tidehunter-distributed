@@ -1,7 +1,9 @@
 use super::*;
 use crate::distributed::codec::Mutation;
-use crate::key_shape::{KeySpace, KeyType};
+use crate::key_shape::{KeyIndexing, KeyShapeBuilder, KeySpace, KeySpaceConfig, KeyType};
 use std::os::unix::fs::FileExt;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc;
 
 fn shape() -> KeyShape {
     KeyShape::new_single(4, 1, KeyType::uniform(1))
@@ -73,6 +75,25 @@ fn batch(config: &PartitionConfig, n: u64) -> CompleteBatch {
 
 fn metrics() -> Arc<Metrics> {
     Metrics::new_in_enabled(&prometheus::Registry::new(), false)
+}
+
+fn appended_shape() -> KeyShape {
+    let mut builder = KeyShapeBuilder::new();
+    builder.add_key_space_config_indexing(
+        "root",
+        KeyIndexing::fixed(4),
+        1,
+        KeyType::uniform(1),
+        KeySpaceConfig::new(),
+    );
+    builder.add_key_space_config_indexing(
+        "gamma",
+        KeyIndexing::fixed(4),
+        1,
+        KeyType::uniform(1),
+        KeySpaceConfig::new(),
+    );
+    builder.build()
 }
 
 fn live_config() -> PartitionConfig {
@@ -213,6 +234,59 @@ fn live_adoption_rejects_member_corruption_behind_a_valid_outer_crc() {
         0,
         "no receipt may publish for a corrupted frame"
     );
+}
+
+#[test]
+fn concurrent_decode_keeps_one_shape_snapshot_across_adoption() {
+    use crate::distributed::nvmeof::live_storage::LiveGroupDescriptor;
+    let temp = tempdir::TempDir::new("concurrent-shape-adoption").unwrap();
+    let config = live_config();
+    let initial = shape();
+    let log = Arc::new(
+        PartitionLog::create_live(
+            &temp.path().join("stream"),
+            config.clone(),
+            &initial,
+            metrics(),
+        )
+        .unwrap(),
+    );
+    let group = CompleteGroup::new_live(
+        &initial,
+        vec![batch(&config, 0)],
+        config.batch_limits,
+        config.group_limits,
+    )
+    .unwrap();
+    let (_, frame_bytes) = LiveGroupDescriptor::from_group(&group).unwrap();
+    let frame = Bytes::from(frame_bytes);
+    let stop = Arc::new(AtomicBool::new(false));
+    let (started_tx, started_rx) = mpsc::channel();
+    let worker = Arc::clone(&log);
+    let stop_worker = Arc::clone(&stop);
+    let frame_worker = frame.clone();
+    let decoder = std::thread::spawn(move || {
+        let mut decoded = 0;
+        loop {
+            let decoded_group = worker
+                .decode_live_frame(&frame_worker)
+                .expect("a whole old-shape frame decodes during adoption");
+            assert_eq!(decoded_group.group.batches().len(), 1);
+            decoded += 1;
+            if decoded == 1 {
+                started_tx.send(()).unwrap();
+            }
+            if stop_worker.load(Ordering::Acquire) {
+                return decoded;
+            }
+        }
+    });
+    started_rx.recv().expect("decoder decodes a frame");
+    log.adopt_shape(appended_shape())
+        .expect("adopt the appended shape");
+    stop.store(true, Ordering::Release);
+    let decoded = decoder.join().expect("decoder stops");
+    assert!(decoded > 0, "the decoder must decode at least one frame");
 }
 
 /// The adoption decoder slices every member out of the frame it was handed, so

@@ -129,9 +129,9 @@ def host_setup():
 
 
 def _arm_overrides(arm):
-    if arm == "P":
-        return copy.deepcopy(cloud_campaign.CAMPAIGN_B_ARM_P_OVERRIDES)
-    return copy.deepcopy(cloud_campaign.CAMPAIGN_B_ARM_D_OVERRIDES)
+    if arm != "P":
+        raise ValueError("W4-K has only the P arm")
+    return copy.deepcopy(cloud_campaign.CAMPAIGN_B_ARM_P_OVERRIDES)
 
 
 def ceiling_operations(shape, seconds):
@@ -169,7 +169,7 @@ def _cell(jobs, source, selection, group, label, arm, kind, seconds, **overrides
 
 
 def _w4k_jobs():
-    """The 26 W4-K cells in execution order."""
+    """The 24 W4-K cells in execution order."""
     source = cloud_campaign._campaign_b_source()
     jobs = []
     read = "live_read"
@@ -193,13 +193,11 @@ def _w4k_jobs():
     _cell(jobs, source, SELECTION, GROUP, "mixed-scalar-many", "P", "mixed",
           60, case_kind=read, mix=cloud_campaign.mix(read=50, get_many=50),
           value_size=1024, keys=1_048_576, batch_size=64, concurrency=8)
-    # K1: the write scaling and the publication arms.
-    for arm, label in (("D", "put64-c8-d"), ("P", "put64-c8-p")):
-        _cell(jobs, source, SELECTION, GROUP, label, arm, "put", 60,
-              value_size=64, keys=16_777_216, concurrency=8)
-    for arm, label in (("D", "put64-c36-d"), ("P", "put64-c36-p")):
-        _cell(jobs, source, SELECTION, GROUP, label, arm, "put", 60,
-              value_size=64, keys=16_777_216, concurrency=36)
+    # K1: the write scaling.
+    _cell(jobs, source, SELECTION, GROUP, "put64-c8-p", "P", "put", 60,
+          value_size=64, keys=16_777_216, concurrency=8)
+    _cell(jobs, source, SELECTION, GROUP, "put64-c36-p", "P", "put", 60,
+          value_size=64, keys=16_777_216, concurrency=36)
     _cell(jobs, source, SELECTION, GROUP, "put1k-c36-p", "P", "put", 60,
           value_size=1024, keys=W4K_W1_1K_KEYS, concurrency=36)
     # K3: the cache decomposition with the E8 owner sampler. A cache-off cell
@@ -328,7 +326,6 @@ def _w4k_rehearsal_jobs():
         ("CB4K-many64-4k-lanes8-r0", "many64-lanes8"),
         ("CB4K-many64-4k-ioq4-r0", "many64-ioq4"),
         ("CB4K-mixed-scalar-many-r0", "mixed-scalar-many"),
-        ("CB4K-put64-c8-d-r0", "put64-d"),
         ("CB4K-put64-c8-p-r0", "put64-p"),
         ("CB4K-put128-c8-r0", "put128"),
         ("CB4K-read1k-c8-cold-on-r0", "read-cold-on"),
@@ -355,8 +352,6 @@ def _twin_job(job):
     # K5 owner scaling is the c16 cohort; the source template stamps
     # owner_count on every cell, so owner_count cannot separate it.
     if job.get("concurrency") == 16:
-        return None
-    if job.get("arm") == "D":  # the publication arms do not exist natively
         return None
     if job.get("read_lanes", 4) != 4 or job.get("live_io_queues", 1) != 1:
         return None  # the lane and queue A/B cells have no native meaning
@@ -410,10 +405,10 @@ def matrix(selection):
     """The exact W4-K job list of one selection, in execution order."""
     if selection == SELECTION:
         jobs = _w4k_jobs()
-        expected = 26
+        expected = 24
     elif selection == REHEARSAL_SELECTION:
         jobs = _w4k_rehearsal_jobs()
-        expected = 21
+        expected = 20
     elif selection == TWIN_SELECTION:
         jobs = _w4k_twin_jobs(False)
         expected = 12

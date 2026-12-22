@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::path::PathBuf;
 use tidehunter::distributed::durability::DurabilityTier;
-use tidehunter::distributed::remote_db::{RemoteDatabaseConfig, VisibilityMode};
+use tidehunter::distributed::remote_db::RemoteDatabaseConfig;
 use tidehunter::distributed::tcp::Transport;
 
 #[derive(Debug, Deserialize)]
@@ -37,10 +37,6 @@ pub(super) struct Options {
     /// Owner acknowledgement tier. Applied inside each owner process and confirmed back by it.
     #[serde(default)]
     pub(super) durability_tier: DurabilityTier,
-    /// Coordinator live-visibility mode. Explicit here it overrides the prepared
-    /// document; absent keeps that document's mode (itself `native` when omitted).
-    #[serde(default)]
-    pub(super) visibility: Option<VisibilityMode>,
     /// Local ordinary-file fixture only: coordinator durable-cut tuning.
     /// External configurations must carry their own `durable_cut`.
     #[serde(default)]

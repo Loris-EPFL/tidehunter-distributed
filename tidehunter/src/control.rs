@@ -1161,9 +1161,9 @@ mod tests {
     /// reader refuses a foreign version *before* parsing, without pulling the
     /// distributed crate into native tests.
     #[derive(Copy, Clone, Eq, PartialEq, Ord, PartialOrd, Debug, Serialize, Deserialize)]
-    struct VersionFourCut(u64);
+    struct VersionFiveCut(u64);
 
-    impl IndexCut for VersionFourCut {
+    impl IndexCut for VersionFiveCut {
         const NONE: Self = Self(0);
         const CONTROL_REGION_VERSION: u32 = 5;
 
@@ -1195,14 +1195,14 @@ mod tests {
     /// I9, one direction: a batch-version instantiation must refuse a native
     /// V3 file instead of reading the `u64` frontier as a batch version.
     #[test]
-    fn version_four_instantiation_refuses_v3_region() {
+    fn version_five_instantiation_refuses_v3_region() {
         let dir = tempdir::TempDir::new("cr_refuse_v3").unwrap();
         let path = dir.path().join("cr");
         let shape = tiny_shape();
         write_v3_region(&path, &shape);
 
-        let err = ControlRegion::<VersionFourCut>::read(&path, &shape)
-            .expect_err("a V4 instantiation must refuse a V3 file");
+        let err = ControlRegion::<VersionFiveCut>::read(&path, &shape)
+            .expect_err("a V5 instantiation must refuse a V3 file");
         assert_eq!(err.kind(), ErrorKind::InvalidData);
         assert!(
             err.to_string().contains(CONTROL_REGION_VERSION_MISMATCH),
@@ -1213,16 +1213,16 @@ mod tests {
 
     /// I9, other direction: the native instantiation must refuse a V5 file.
     #[test]
-    fn native_instantiation_refuses_v4_region() {
-        let dir = tempdir::TempDir::new("cr_refuse_v4").unwrap();
+    fn native_instantiation_refuses_v5_region() {
+        let dir = tempdir::TempDir::new("cr_refuse_v5").unwrap();
         let path = dir.path().join("cr");
         let shape = tiny_shape();
 
-        // A V4 header with an empty payload: the version check must fire before
+        // A V5 header with an empty payload: the version check must fire before
         // any attempt to deserialize it as a native payload.
         let mut bytes = Vec::new();
         bytes.extend_from_slice(&CONTROL_REGION_V2_SENTINEL.to_le_bytes());
-        bytes.extend_from_slice(&VersionFourCut::CONTROL_REGION_VERSION.to_le_bytes());
+        bytes.extend_from_slice(&VersionFiveCut::CONTROL_REGION_VERSION.to_le_bytes());
         std::fs::write(&path, &bytes).unwrap();
 
         let err = ControlRegion::<LastProcessed>::read(&path, &shape)

@@ -433,14 +433,6 @@ pub(super) fn reject_commit_ledgers(authority: &Path) -> Result<(), LocalDbError
     )))
 }
 
-/// Test hook: edit the persisted owner marks (for example, to model an owner restart).
-#[cfg(test)]
-pub(super) fn rewrite_marks_for_test(path: &Path, edit: impl FnOnce(&mut [OwnerMark])) {
-    let mut record: CutRecord = read_metadata(&path.join(RECORD)).unwrap();
-    edit(&mut record.owners);
-    record.persist(path).unwrap();
-}
-
 /// Test hook: persisted truncation entries (zero when no record exists).
 #[cfg(test)]
 pub(super) fn truncation_count_for_test(path: &Path) -> usize {

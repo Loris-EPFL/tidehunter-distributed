@@ -103,21 +103,8 @@ impl RangeGate {
     /// Releases the barrier and takes the deferred suffix, in the order the
     /// actor saw it.
     pub(super) fn release(&self) -> Option<Vec<u64>> {
-        self.clear(|_| true)
-    }
-
-    /// Releases the barrier only when the aborting allocation owns it: a
-    /// `DropCells` slot aborted before READY has no WAL effect.
-    pub(super) fn release_if(&self, sequence: u64) -> Option<Vec<u64>> {
-        self.clear(|installed| installed == sequence)
-    }
-
-    fn clear(&self, owned: impl FnOnce(u64) -> bool) -> Option<Vec<u64>> {
         let mut state = self.state.lock();
-        let installed = state.sequence?;
-        if !owned(installed) {
-            return None;
-        }
+        state.sequence?;
         state.sequence = None;
         // Release: metrics only; the notify below is the real signal.
         self.installed.store(false, Ordering::Release);
