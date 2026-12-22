@@ -174,6 +174,7 @@ fn detach_replaces_maps_past_a_removed_victim_file() {
         "replacement maps belong to the current file: {:?}",
         maps.maps.keys().collect::<Vec<_>>()
     );
+    drop(preparer);
     drop(writer);
 }
 
@@ -197,5 +198,6 @@ fn detach_defers_a_passed_current_file() {
         wal.files.load().get_checked(WalFileId(0)).is_some(),
         "a deferred detach keeps the current file"
     );
+    drop(preparer);
     drop(writer);
 }
