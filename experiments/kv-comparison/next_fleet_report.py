@@ -587,9 +587,10 @@ def judge(data, skipped, rounds, expected, history, rehearsal):
                 status, why = "clear", f"{runs} run{'s' if repeated else ''}"
                 ratios[key] = log
             verdicts[key] = (status, f"{status}: {text} ({why})")
+            # Counters contradict the whole row, so every metric of it is marked.
+            defect = _defect(data, cell, workload, size, batches.get(workload, 1))
             unexpected = []
             if claimed(metric, workload):
-                defect = _defect(data, cell, workload, size, batches.get(workload, 1))
                 again = f"{workload}-again" if not workload.endswith("-again") \
                     else workload.removesuffix("-again")
                 for arm, values in (("distributed", a), ("single node", b)):
@@ -597,9 +598,10 @@ def judge(data, skipped, rounds, expected, history, rehearsal):
                     if other and abs(_log_ratio(statistics.median(values),
                                                 statistics.median(other)) or 0) > 2 * noise:
                         defect = defect or f"{arm} differs from {again} in the same cell"
-                if defect:
-                    verdicts[key] = ("suspicious", f"suspicious: {text} ({defect})")
-                    continue
+            if defect:
+                verdicts[key] = ("suspicious", f"suspicious: {text} ({defect})")
+                continue
+            if claimed(metric, workload):
                 if not rehearsal:
                     for arm, short, values in (("distributed", "dist", a),
                                                ("single node", "single", b)):

@@ -9,6 +9,7 @@ import shutil
 import tarfile
 import tempfile
 import unittest
+from unittest import mock
 
 import next_fleet_report as report
 
@@ -103,16 +104,16 @@ class ReportTest(unittest.TestCase):
         self.assertIn("| close: distributed/single = 0.99 (within twice the noise of ",
                       self.line(text, "Throughput", "4 KiB", "mix50-c8"))
         cell = plan[(report.campaign.W1A, 4096)]
-        self.assertIn("mix50-c8", cell["rows"])
         # A check row is never repeated, and no write after the row is needed.
-        self.assertNotIn("read-c16-post", cell["rows"])
-        workloads = report.definitions(True)[(report.campaign.W1A, 4096)]["paper"]["workloads"]
-        last = max(i for i, row in enumerate(workloads) if row["name"] in cell["rows"])
-        self.assertEqual(cell["phases"], [
-            row["name"] for i, row in enumerate(workloads)
-            if row["name"] in cell["rows"] or (i < last and row["kind"] != "read")])
+        self.assertEqual((cell["rows"], cell["phases"]), (["mix50-c8"], ["mix50-c8"]))
         self.assertIn((report.campaign.W3A, 4096), plan)
         self.assertIn("| total |", text)
+        # A claim read after the writes brings every one of them, and no read.
+        with mock.patch.dict(report.CLAIMS, {"read-c16-post": ("throughput",)}):
+            plan = report.build({"r1": [first]}, out, manifest=self.manifest, rehearsal=True,
+                                tool_receipts=self.receipts)
+        self.assertEqual(plan[(report.campaign.W1A, 4096)]["phases"],
+                         ["mix50-c8", "write-batch-k4-c16", "read-c16-post"])
 
     def test_a_later_round_holds_exactly_the_repeat_list(self):
         first = self.round("r1")
@@ -153,7 +154,8 @@ class ReportTest(unittest.TestCase):
         for prefix in (READ_CELL, READ_CELL.replace("NXW1", "NXW3").replace("w1", "w3")):
             self.edit(self.cell(rounds, prefix) / "paper_result.json", counters)
         text, _ = self.build({"r1": rounds})
-        self.assertIn("suspicious:", self.line(text, "Latency p50", "4 KiB", "read-c1"))
+        for title in ("Throughput", "Latency p50"):
+            self.assertIn("suspicious:", self.line(text, title, "4 KiB", "read-c1"))
         self.assertIn("B read over the fabric per operation", text)
 
     def test_cells_must_be_exactly_the_campaigns(self):
