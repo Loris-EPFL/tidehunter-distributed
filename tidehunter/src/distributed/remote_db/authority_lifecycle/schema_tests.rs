@@ -631,6 +631,8 @@ fn destroy_recovers_from_a_crash_at_every_step() {
         AuthorityStep::DestroyAfterManifest,
         AuthorityStep::DestroyBeforeOwner(0),
         AuthorityStep::DestroyAfterOwner(0),
+        AuthorityStep::DestroyBeforeOwner(1),
+        AuthorityStep::DestroyAfterOwner(1),
         AuthorityStep::DestroyAfterReady,
         AuthorityStep::DestroyAfterClear,
     ];
