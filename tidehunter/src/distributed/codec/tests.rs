@@ -40,6 +40,40 @@ fn batch(mutations: Vec<Mutation>) -> CompleteBatch {
     CompleteBatch::new(&shape(), identity(), version(), mutations, limits()).unwrap()
 }
 
+/// Construction combines each entry's CRC instead of hashing it again; a
+/// decode hashes every byte, so it rejects a wrong combination.
+#[test]
+fn combined_checksums_pass_a_full_rehash_at_every_length() {
+    let limits = BatchLimits {
+        max_operations: 16,
+        max_encoded_bytes: 1 << 20,
+    };
+    for len in [0, 1, 500, 511, 512, 1023, 1024, 2047, 4095, 4096, 65_536] {
+        let mutations: Vec<_> = (0..3u8)
+            .map(|seed| Mutation::Put {
+                keyspace: KeySpace(0),
+                key: b"key1"[..].into(),
+                value: vec![seed.wrapping_add(len as u8); len].into(),
+            })
+            .collect();
+        let built = CompleteBatch::new(&shape(), identity(), version(), mutations, limits).unwrap();
+        let decoded =
+            CompleteBatch::decode(&shape(), built.encoded().clone(), limits).expect("verifies");
+        assert_eq!(decoded.digest(), built.digest(), "len {len}");
+        for (index, descriptor) in built.record_descriptors().iter().enumerate() {
+            let entry = descriptor.offset as usize + 8
+                ..descriptor.offset as usize + descriptor.len as usize;
+            let index = index as u32;
+            assert_eq!(
+                built.member_crc(index),
+                Some(crc32fast::hash(&built.encoded()[entry])),
+                "len {len} member {index}"
+            );
+            assert_eq!(decoded.member_crc(index), None);
+        }
+    }
+}
+
 #[test]
 fn validated_borrowed_layout_preserves_canonical_identity_and_untrusted_checks() {
     let mutations = vec![

@@ -240,7 +240,6 @@
         "max_leased_in_flight",
         "max_leased_seal_members",
         "max_leased_slots_in_flight",
-        "max_native_commits_in_flight",
         "max_parallel_dependents"
     ]
 }

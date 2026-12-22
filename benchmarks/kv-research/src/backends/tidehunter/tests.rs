@@ -434,13 +434,14 @@ fn external_coordinator_allowance_derives_the_grant_cache_and_keeps_a_declared_v
     prepare_external_case_file(&input, &derived_output).unwrap();
     let derived: serde_json::Value =
         serde_json::from_slice(&fs::read(derived_output.join("remote.json")).unwrap()).unwrap();
-    // Five owners, automatic lanes budget the 16-lane cap, 8 MiB rings: the
-    // grant cache, the cache and the pending window.
-    let per_lane = 8_u64 * 8 * 1024 * 1024;
-    let expected = 5 * 16 * per_lane + 1024 * 1024 * 1024 + 64 * 1024 * 1024;
+    // 256 rings of 160 KiB, then 32 grants and 960 pins of metadata for each
+    // of the five owners, the cache and the pending window.
+    let rings = 256_u64 * 160 * 1024;
+    let owners = 5 * (32 * 8448 + 960 * 128);
+    let expected = rings + owners + 1024 * 1024 * 1024 + 64 * 1024 * 1024;
     assert_eq!(
         derived["read_memory_allowance_bytes"], expected,
-        "the derived allowance covers the grant-cache charge"
+        "the derived allowance covers the rings and the owner metadata"
     );
     // A declared allowance that cannot hold the cache and the pending window
     // is refused before any file is written.
