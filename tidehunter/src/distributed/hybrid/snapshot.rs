@@ -80,6 +80,22 @@ impl SnapshotConfig {
     }
 }
 
+/// Whether one cadence check runs a snapshot pass.
+///
+/// Native `db.rs:571-615`: while a WAL-based relocation run is active, the
+/// byte trigger is off because the run's own copies advance the WAL position
+/// and would otherwise store a region every `snapshot_written_bytes`; only
+/// the timed hourly root runs meanwhile. The flag only selects the cadence.
+pub(crate) fn snapshot_pass_due(
+    timed: bool,
+    relocating: bool,
+    current: u64,
+    stored: u64,
+    snapshot_written_bytes: u64,
+) -> bool {
+    timed || (!relocating && snapshot_due(current, stored, snapshot_written_bytes))
+}
+
 /// Runs the pass until the database is dropped or a pass fails.
 ///
 /// A failed pass is fail-stop: the exact cause becomes the engine's first
@@ -111,7 +127,16 @@ pub(crate) fn spawn_snapshot_thread(
                 };
                 let current = db.owner_stream_tail_bytes();
                 let timed = last_root.elapsed() >= config.interval;
-                if !timed && !snapshot_due(current, stored, config.written_bytes) {
+                // Native keeps the timed root on under relocation and turns
+                // off the byte trigger while the pass's own copies advance the
+                // tails (`db.rs:571-615`).
+                if !snapshot_pass_due(
+                    timed,
+                    db.relocation_running(),
+                    current,
+                    stored,
+                    config.written_bytes,
+                ) {
                     continue;
                 }
                 // Native sets its position to the `replay_from` that

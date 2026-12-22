@@ -68,6 +68,28 @@ const PAGE_BATCHES: u16 = 256;
 /// Pause between polls of an owner whose adoption is behind the required end.
 const BEHIND_POLL: Duration = Duration::from_millis(2);
 
+/// Keeps the snapshot thread's byte trigger off while one relocation pass
+/// runs, as native `PeriodicSnapshotPause` (`db.rs:571-615`): the pass's own
+/// copies advance the owner tails and would otherwise store a region every
+/// `snapshot_written_bytes`. Only the timed root runs meanwhile.
+struct RelocationRunning<'a>(&'a AtomicBool);
+
+impl<'a> RelocationRunning<'a> {
+    fn new(flag: &'a AtomicBool) -> Self {
+        // Release pairs with the snapshot thread's Acquire load; the flag
+        // only selects the cadence and orders no data.
+        flag.store(true, Ordering::Release);
+        Self(flag)
+    }
+}
+
+impl Drop for RelocationRunning<'_> {
+    fn drop(&mut self) {
+        // Release pairs with the snapshot thread's Acquire load.
+        self.0.store(false, Ordering::Release);
+    }
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum RelocationGate {
     /// Nothing to do: no target, or no whole file before one.
@@ -283,6 +305,7 @@ impl ConcurrentRemoteDatabase {
     ) -> Result<RelocationReport, LocalDbError> {
         self.ensure_healthy()?;
         let core = self.write_core();
+        let _running = RelocationRunning::new(&core.relocation_running);
         let (cut, streams) = self.freeze_relocation_scan()?;
         let file = core.config.storage.wal_file_bytes;
         let pct = core.config.index.relocation_max_reclaim_pct;

@@ -376,6 +376,12 @@ pub(in crate::distributed::remote_db) struct WriteCore {
     /// cover their copies in time. Diagnostic only (a persistent value means an
     /// owner cannot sync): relaxed, nothing is ordered against it.
     pub(crate) copy_deferrals: AtomicU64,
+    /// True while a relocation pass runs. The snapshot cadence thread reads it
+    /// to turn off the byte trigger (native `Db::relocation_running`): the
+    /// pass's own copies advance the owner tails. The flag only selects the
+    /// cadence and orders no data; `Release` on set/clear pairs with the
+    /// thread's `Acquire` load.
+    pub(crate) relocation_running: AtomicBool,
     /// Seeded start streams that a retirement pass found with no row in the
     /// region this process stored (`dead_wal_files::take_snapshot`), summed
     /// over passes. Every store names every retained generation, so a
@@ -489,6 +495,7 @@ impl WriteCore {
             admission,
             read_resolve_ns: AtomicU64::new(0),
             copy_deferrals: AtomicU64::new(0),
+            relocation_running: AtomicBool::new(false),
             retirement_missing_rows: AtomicU64::new(0),
             retirement_busy_replies: AtomicU64::new(0),
             value_read_ns: AtomicU64::new(0),

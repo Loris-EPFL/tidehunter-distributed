@@ -14,7 +14,8 @@ use super::config::HybridIndexConfig;
 use super::loader::CutSources;
 use super::region::snapshot_due;
 use super::snapshot::{
-    SnapshotBoundary, inject_snapshot_fault, rebuild_control_region, stored_serving_replay_from,
+    SnapshotBoundary, inject_snapshot_fault, rebuild_control_region, snapshot_pass_due,
+    stored_serving_replay_from,
 };
 use super::table::HybridTable;
 use crate::crc::CrcFrame;
@@ -1135,5 +1136,27 @@ fn reopened_value_byte_seed_does_not_trigger_the_cadence() {
     assert!(
         !snapshot_due(next.owner_stream_tail_bytes(), 0, 4096),
         "the seeded value-byte counter must not drive the cadence"
+    );
+}
+
+/// Native `db.rs:571-615`: while relocation runs, the byte trigger is off and
+/// only the timed root runs, because the pass's own copies advance the tails.
+#[test]
+fn relocation_turns_off_only_the_byte_trigger() {
+    assert!(
+        !snapshot_pass_due(false, true, 10_000, 0, 4096),
+        "a relocating pass must not run the byte-triggered snapshot"
+    );
+    assert!(
+        snapshot_pass_due(true, true, 0, 0, 4096),
+        "the timed root still runs while relocation is active"
+    );
+    assert!(
+        snapshot_pass_due(false, false, 8192, 0, 4096),
+        "without relocation the byte trigger runs past the window"
+    );
+    assert!(
+        !snapshot_pass_due(false, false, 4096, 0, 4096),
+        "the window is exclusive, as native's comparison"
     );
 }

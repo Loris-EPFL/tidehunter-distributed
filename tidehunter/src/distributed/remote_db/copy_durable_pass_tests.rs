@@ -15,7 +15,7 @@ use crate::distributed::group::GroupLimits;
 use crate::distributed::sui::Db;
 use crate::distributed::types::PhysicalValueAddress;
 use crate::key_shape::{KeyShapeBuilder, KeySpaceConfig, KeyType};
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 // This module carries its own copy of the fixture surface `test_support`
 // offers: that module is compiled only with `feature = "test_methods"`, and
@@ -1570,4 +1570,52 @@ fn an_owner_restart_after_the_last_data_file_retired_still_opens_and_serves_ever
         }
         db.wait_for_background_threads_to_finish().unwrap();
     }
+}
+
+/// The relocation pass marks the core active before it copies and clears it
+/// before it returns, so the snapshot thread's byte trigger is off for the
+/// whole pass. Observed at the copy pause, then after the joined pass.
+#[test]
+fn a_relocation_pass_turns_off_the_snapshot_byte_trigger_until_it_returns() {
+    let fixture = fixture();
+    let db = open(&fixture);
+    let _ks = fill(&db);
+    let core = db.remote_for_test().write_core();
+    assert!(
+        !core.relocation_running.load(Ordering::Acquire),
+        "premise: the database is not relocating"
+    );
+    let (entered, paused) = std::sync::mpsc::sync_channel(1);
+    let (release, resume) = std::sync::mpsc::sync_channel(1);
+    core.test_hooks.lock().relocation_copy_pause = Some((entered, resume));
+    let cancel = AtomicBool::new(false);
+    std::thread::scope(|scope| {
+        let release = release;
+        let pass = scope.spawn(|| db.remote_for_test().relocation_pass(false, &cancel));
+        let (_keyspace, first) = paused
+            .recv_timeout(WAIT)
+            .expect("the pass parked between its copy and re-point");
+        assert!(first.is_some(), "premise: the parked chunk names a key");
+        assert!(
+            db.remote_for_test()
+                .write_core()
+                .relocation_running
+                .load(Ordering::Acquire),
+            "the pass must mark relocation active before its copies"
+        );
+        release.send(()).expect("resume the pass");
+        let report = pass
+            .join()
+            .expect("relocation thread")
+            .expect("relocation report");
+        assert!(!report.deferred, "{report:?}");
+    });
+    assert!(
+        !db.remote_for_test()
+            .write_core()
+            .relocation_running
+            .load(Ordering::Acquire),
+        "the pass must clear the flag before it returns"
+    );
+    db.wait_for_background_threads_to_finish().unwrap();
 }

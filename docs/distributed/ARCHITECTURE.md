@@ -205,7 +205,9 @@ coordinator then reads each owner stream (`hybrid/replay.rs`), merges the
 streams in batch-version order and hands whole batches to the index. A batch at
 or below a stored position applies again with no change (idempotent by
 version). Replay has no length limit, as in native: the suffix is bounded only
-by the snapshot cadence (`snapshot_written_bytes`, 8 GiB in Sui).
+by the snapshot cadence (`snapshot_written_bytes`, 8 GiB in Sui). While a
+relocation pass runs, its copy bytes do not trigger the byte cadence; only the
+timed root runs, as in native.
 
 `RemoteDatabaseConfig::recovery` (`RecoveryContract`, serde `snake_case`)
 selects how far that owner-stream replay may go. `native` is the default and
