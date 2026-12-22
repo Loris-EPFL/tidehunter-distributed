@@ -82,6 +82,9 @@ pub(super) fn decode_kind_from_len(encoded: u32) -> (u32, IndexEntryKind) {
 
 /// Parse a `(key_slice, tagged position)` from the var-len entries section at
 /// `byte_offset`. Layout: `[key_len: u16][key][position: P::LENGTH]`.
+/// The position decoder handles the tombstone sentinel offset (`u64::MAX`) in
+/// `P::read_flat_tagged_at`, which for native `WalPosition` is the same
+/// decode as upstream `flat::decode_entry`.
 fn var_flat_parse_entry<P: IndexPosition>(
     entries_section: &[u8],
     byte_offset: usize,
@@ -144,19 +147,33 @@ pub(super) fn flat_lower_bound<P: IndexPosition>(
     target: &[u8],
 ) -> usize {
     let count = flat_count::<P>(flat, key_size);
-    if let Some(key_size) = key_size {
-        // Fixed-size rows: compare only the key bytes. The caller decodes the
-        // position once at the hit, so the binary search does not decode a
-        // position at every probe.
-        let stride = key_size + P::LENGTH;
+    if P::KEY_ONLY_FLAT_SEARCH {
+        if let Some(key_size) = key_size {
+            // Fixed-size rows: compare only the key bytes. The caller decodes
+            // the position once at the hit, so the binary search does not
+            // decode a position at every probe.
+            let stride = key_size + P::LENGTH;
+            return crate::index::versioned_overlay::lower_bound_by(count, |mid| {
+                let start = mid * stride;
+                &flat[start..start + key_size] < target
+            });
+        }
         return crate::index::versioned_overlay::lower_bound_by(count, |mid| {
-            let start = mid * stride;
-            &flat[start..start + key_size] < target
+            flat_entry_at::<P>(flat, key_size, mid).0 < target
         });
     }
-    crate::index::versioned_overlay::lower_bound_by(count, |mid| {
-        flat_entry_at::<P>(flat, key_size, mid).0 < target
-    })
+    let mut lo = 0usize;
+    let mut hi = count;
+    while lo < hi {
+        let mid = (lo + hi) / 2;
+        let (mid_key, _) = flat_entry_at::<P>(flat, key_size, mid);
+        if mid_key < target {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    lo
 }
 
 /// Upper bound: the smallest index `i` such that `flat[i].key > target`.
@@ -167,16 +184,30 @@ pub(super) fn flat_upper_bound<P: IndexPosition>(
     target: &[u8],
 ) -> usize {
     let count = flat_count::<P>(flat, key_size);
-    if let Some(key_size) = key_size {
-        let stride = key_size + P::LENGTH;
+    if P::KEY_ONLY_FLAT_SEARCH {
+        if let Some(key_size) = key_size {
+            let stride = key_size + P::LENGTH;
+            return crate::index::versioned_overlay::lower_bound_by(count, |mid| {
+                let start = mid * stride;
+                &flat[start..start + key_size] <= target
+            });
+        }
         return crate::index::versioned_overlay::lower_bound_by(count, |mid| {
-            let start = mid * stride;
-            &flat[start..start + key_size] <= target
+            flat_entry_at::<P>(flat, key_size, mid).0 <= target
         });
     }
-    crate::index::versioned_overlay::lower_bound_by(count, |mid| {
-        flat_entry_at::<P>(flat, key_size, mid).0 <= target
-    })
+    let mut lo = 0usize;
+    let mut hi = count;
+    while lo < hi {
+        let mid = (lo + hi) / 2;
+        let (mid_key, _) = flat_entry_at::<P>(flat, key_size, mid);
+        if mid_key <= target {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    lo
 }
 
 /// Build a flat buffer from a sorted list of `(key, tagged position)` pairs.

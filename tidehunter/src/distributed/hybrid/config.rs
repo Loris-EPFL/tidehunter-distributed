@@ -91,6 +91,9 @@ pub struct HybridIndexConfig {
     /// Admission floor of the index blob cache, as native
     /// [`Config::index_blob_cache_min_bytes`].
     pub index_blob_cache_min_bytes: usize,
+    /// The distributed index uses only the main WAL. A configured value
+    /// other than 1 is refused by [`Self::validate`].
+    pub wal_generations: u8,
 }
 
 impl Default for HybridIndexConfig {
@@ -121,6 +124,7 @@ impl Default for HybridIndexConfig {
             compressed_batch_cache_bytes: None,
             index_blob_cache_bytes: None,
             index_blob_cache_min_bytes: 64 * 1024 * 1024,
+            wal_generations: 1,
         }
     }
 }
@@ -139,6 +143,13 @@ impl HybridIndexConfig {
     /// error so a bad Sui configuration fails with a named message instead of
     /// a panic inside a background thread.
     pub(crate) fn validate(&self) -> Result<(), LocalDbError> {
+        if self.wal_generations != 1 {
+            return Err(LocalDbError::new(format!(
+                "distributed index requires wal_generations = 1 (promotion and side WALs are off), \
+                 given {}",
+                self.wal_generations
+            )));
+        }
         let invalid = |message: String| -> Result<(), LocalDbError> {
             Err(LocalDbError::with_kind(
                 io::ErrorKind::InvalidInput,
@@ -260,6 +271,8 @@ impl HybridIndexConfig {
             // hybrid runs its own relocation pass, so the native value is
             // never read.
             relocation_stripe_bytes: 64 * 1024 * 1024 * 1024,
+            side_wal_min_occupancy_pct: Config::default().side_wal_min_occupancy_pct,
+            wal_generations: self.wal_generations,
         }
     }
 
@@ -268,6 +281,12 @@ impl HybridIndexConfig {
     /// `tidehunter_util::thdb_config`'s result and hands it to
     /// `RemoteDatabaseConfig::index`, so no native value is re-derived.
     pub fn from_native(config: &Config) -> Self {
+        assert_eq!(
+            config.wal_generations, 1,
+            "distributed index requires wal_generations = 1 (promotion and side WALs are off), \
+             given {}",
+            config.wal_generations
+        );
         Self {
             frag_size: config.frag_size,
             max_maps: config.max_maps,
@@ -294,6 +313,7 @@ impl HybridIndexConfig {
             compressed_batch_cache_bytes: config.compressed_batch_cache_bytes,
             index_blob_cache_bytes: config.index_blob_cache_bytes,
             index_blob_cache_min_bytes: config.index_blob_cache_min_bytes,
+            wal_generations: config.wal_generations,
         }
     }
 

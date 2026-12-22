@@ -10,9 +10,10 @@ use crate::compressed_batch::{
 };
 use crate::config::Config;
 use crate::context::{DbOpKind, KsContext, ReadType, WalEntryKind};
-use crate::control::{ControlRegion, ControlRegionStore, RelocateFiles};
+use crate::control::{ControlRegion, ControlRegionStore, RelocateFiles, SideWalState};
 use crate::crc::IntoBytesFixed;
 use crate::flusher::{FlusherHost, IndexFlusher, RelocationFlush};
+use crate::gen_watermark;
 use crate::index::index_format::{IndexFormat, IndexIterCaches};
 use crate::index::index_table::IndexTable;
 use crate::index::levels::IndexLevels;
@@ -27,17 +28,18 @@ use crate::metrics::{Metrics, TimerExt};
 use crate::position_cache::{CacheOutcome, PositionCache};
 use crate::relocation::updates::RelocationUpdates;
 use crate::relocation::{RelocationCommand, RelocationDriver, RelocationStrategy, Relocator};
-use crate::state_snapshot;
+use crate::state_snapshot::{self, PendingSnapshot};
 #[cfg(feature = "experimental-distributed")]
 pub use crate::wal::ValueWalPersistenceProfile;
-use crate::wal::layout::WalKind;
+use crate::wal::layout::{WalKind, WalLayout};
 use crate::wal::position::{IndexCut, LastProcessed, WalFileId, WalPosition};
 use crate::wal::tracker::{SharedLastProcessed, WalGuard};
-use crate::wal::{PreparedWalWrite, Wal, WalError, WalRandomRead, WalWriter};
+use crate::wal::{MIN_MAX_MAPS, PreparedWalWrite, Wal, WalError, WalRandomRead, WalWriter};
 use bytes::{Buf, BufMut, BytesMut};
 use minibytes::Bytes;
 use parking_lot::Mutex;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
+use std::fs::File;
 use std::io;
 use std::io::Write;
 use std::iter;
@@ -75,7 +77,20 @@ pub struct Db {
     pub(crate) indexes: Arc<Wal>,
     pub(crate) wal_writer: WalWriter,
     pub(crate) index_writer: WalWriter,
+    /// Side WALs for non-G0 generations. Indexed by `generation - 1`. Empty
+    /// when `config.wal_generations <= 1`. Each side WAL lives in its own
+    /// subdirectory (`gen<N>`) and is not replayed into the index — it is the
+    /// destination of relocation promotions.
+    pub(crate) generation_wals: Vec<Arc<Wal>>,
+    pub(crate) generation_writers: Vec<WalWriter>,
+    /// Directory of each side WAL (indexed by `generation - 1`); holds the
+    /// generation's `durable` watermark file next to its WAL files.
+    generation_paths: Vec<PathBuf>,
+    /// The reclaimed files of each side WAL (indexed by `generation - 1`).
+    generation_reclaimed: Vec<Mutex<ReclaimedFiles>>,
     pub(crate) control_region_store: Mutex<ControlRegionStore>,
+    /// What a control-region store syncs; taken under `control_region_store`.
+    store_sync: Mutex<StoreSync>,
     pub(crate) config: Arc<Config>,
     metrics: Arc<Metrics>,
     pub(crate) key_shape: KeyShape,
@@ -108,6 +123,81 @@ pub struct Db {
 
 pub type DbResult<T> = Result<T, DbError>;
 
+/// Side-WAL handles for non-G0 generations, all indexed by `generation - 1`.
+#[derive(Default)]
+struct GenerationWals {
+    wals: Vec<Arc<Wal>>,
+    writers: Vec<WalWriter>,
+    paths: Vec<PathBuf>,
+    reclaimed: Vec<Mutex<ReclaimedFiles>>,
+    /// The durable watermark each side WAL opened at.
+    watermarks: Vec<u64>,
+}
+
+/// Where a control-region store starts syncing each WAL, and the side-WAL
+/// watermarks last saved (see `Db::rebuild_control_region_from`).
+///
+/// A store syncs a WAL from its tracker's `last_processed` at the previous
+/// store, without the cap a checkpoint's latch puts on it
+/// (`unlatched_last_processed`): every frame below it was written by then,
+/// and that store synced it. Frames at or above it may have been in
+/// flight, so the next store syncs the files from there on. 0 until the
+/// first store, which syncs every file: a frame written before the open
+/// may still be only in the page cache.
+///
+/// A WAL sync or watermark save that fails during a store, or the WAL sync
+/// of a state snapshot, sets `failed`, and every later store and snapshot
+/// of this `Db` then fails before it syncs anything.
+/// After a failed fsync Linux may drop the dirty pages and report the next
+/// fsync of the same file as a success, so a retry could store a control
+/// region pointing at bytes that never reached the disk, and the relocation
+/// GC and side-WAL reclamation that follow a store would delete the only
+/// durable copies. Reopening the `Db` replays from the last stored control
+/// region instead.
+struct StoreSync {
+    main_from: u64,
+    index_from: u64,
+    side_from: Vec<u64>,
+    saved_watermarks: Vec<u64>,
+    failed: bool,
+    /// Makes the next WAL sync of a store fail, for tests.
+    #[cfg(test)]
+    fail_next_sync: bool,
+}
+
+impl StoreSync {
+    /// The error a store or snapshot returns once `failed` is set.
+    fn failed_error() -> DbError {
+        DbError::Io(io::Error::other(
+            "an earlier WAL sync or side-WAL watermark save failed; reopen the database",
+        ))
+    }
+
+    /// Fails when a test made the next WAL sync of a store or snapshot fail.
+    fn injected_failure(&mut self) -> DbResult<()> {
+        #[cfg(test)]
+        if std::mem::take(&mut self.fail_next_sync) {
+            return Err(DbError::Io(io::Error::other("injected WAL sync failure")));
+        }
+        Ok(())
+    }
+}
+
+/// The files of one side WAL that reclamation has emptied: every record
+/// still live in them was copied to the side WAL's tail and re-pointed
+/// (see `RelocationDriver::reclaim_side_wal_files`).
+#[derive(Default)]
+struct ReclaimedFiles {
+    /// Every file marked as reclaimed. A control region store records the
+    /// set as it is when the store begins; a file is marked only once no
+    /// cell points into it, so a snapshot taken afterwards cannot either.
+    marked: BTreeSet<WalFileId>,
+    /// The marked files a stored control region lists. Nothing on disk
+    /// points into them any more: they may be deleted, and a position in
+    /// one of them reads as a reclaimed record.
+    stored: BTreeSet<WalFileId>,
+}
+
 pub const MAX_KEY_LEN: usize = u16::MAX as usize;
 pub const CONTROL_REGION_FILE: &str = "cr";
 
@@ -122,7 +212,8 @@ impl Db {
         config: Arc<Config>,
         metrics: Arc<Metrics>,
     ) -> DbResult<Arc<Self>> {
-        Self::open_inner(path, key_shape, config, metrics, false)
+        let lock = DbLock::acquire(path, config.open_lock_retry_timeout)?;
+        Self::open_locked(path, lock, key_shape, config, metrics)
     }
 
     /// Open a benchmark database only when its persisted WAL geometry matches.
@@ -134,23 +225,39 @@ impl Db {
         config: Arc<Config>,
         metrics: Arc<Metrics>,
     ) -> DbResult<Arc<Self>> {
-        Self::open_inner(path, key_shape, config, metrics, true)
-    }
-
-    fn open_inner(
-        path: &Path,
-        key_shape: KeyShape,
-        config: Arc<Config>,
-        metrics: Arc<Metrics>,
-        check_benchmark_geometry: bool,
-    ) -> DbResult<Arc<Self>> {
         config.validate();
         let path = path.canonicalize()?;
         let lock = DbLock::acquire(&path, config.open_lock_retry_timeout)?;
-        if check_benchmark_geometry {
-            Self::check_benchmark_wal_geometry(&path, &config)?;
-        }
+        Self::check_benchmark_wal_geometry(&path, &config)?;
+        Self::open_locked(&path, lock, key_shape, config, metrics)
+    }
+
+    /// [`Self::open`] with the database's lock already held: a state-snapshot
+    /// restore keeps it from before it rewinds the database until the
+    /// database is open.
+    pub(crate) fn open_locked(
+        path: &Path,
+        lock: DbLock,
+        key_shape: KeyShape,
+        config: Arc<Config>,
+        metrics: Arc<Metrics>,
+    ) -> DbResult<Arc<Self>> {
+        config.validate();
+        let path = path.canonicalize()?;
+        state_snapshot::check_no_interrupted_restore(&path)?;
         let (key_shape, keyspaces, registry_dirty) = Self::reconcile_key_shape(&path, key_shape)?;
+        // Validate the *reconciled* shape: a keyspace retained from the
+        // persisted registry (dropped from the declared shape) carries its
+        // registry config — including promote_during_relocation — and must
+        // pass the same checks as declared keyspaces.
+        Self::validate_key_shape_against_config(&key_shape, &config);
+        // Read before any file is created or opened for writing, so that a
+        // configuration the stored control region rejects leaves the
+        // directory as it was.
+        let (control_region_store, control_region) =
+            Self::read_or_create_control_region(path.join(CONTROL_REGION_FILE), &key_shape)?;
+        Self::validate_wal_generations(control_region.side_wals(), &config);
+        Self::validate_promoted_key_spaces(control_region.side_wals(), &key_shape);
         Self::maybe_create_config_file(&path, &config)?;
         #[cfg(feature = "experimental-distributed")]
         let background_health: Arc<BackgroundHealth> = Arc::default();
@@ -172,8 +279,13 @@ impl Db {
         )?;
         #[cfg(not(feature = "experimental-distributed"))]
         let indexes = Wal::open(&path, config.wal_layout(WalKind::Index), metrics.clone())?;
-        let (control_region_store, control_region) =
-            Self::read_or_create_control_region(path.join(CONTROL_REGION_FILE), &key_shape)?;
+        let GenerationWals {
+            wals: generation_wals,
+            writers: generation_writers,
+            paths: generation_paths,
+            reclaimed: generation_reclaimed,
+            watermarks: generation_watermarks,
+        } = Self::open_generation_wals(&path, &config, &metrics, control_region.side_wals())?;
         if registry_dirty {
             // Persisted only after the control region verified the canonical
             // shape, so a bad declaration never overwrites the registry.
@@ -203,6 +315,14 @@ impl Db {
             last_processed.clone(),
             indexes.as_ref(),
         );
+        // The key spaces whose stored levels may hold generation-flagged
+        // positions, which replay must not shadow (see
+        // `LargeTableEntry::apply_replay_buffer`).
+        if let Some(side_wals) = control_region.side_wals() {
+            for ks in side_wals.promoted_keyspaces() {
+                large_table.ks_context(*ks).mark_promoted();
+            }
+        }
         let last_index_position = control_region.last_index_wal_position();
         // Restore the mapped window over the fragments holding live index
         // blobs; see `WalIterator::premap_live_fragments` for why. Created
@@ -234,6 +354,15 @@ impl Db {
             &mut replay_stats,
         )
         .map_err(crate::wal_replay::ReplayError::into_db_error)?;
+        // The writer resumes at the end of the replayed prefix. A cell
+        // frontier above that position was stored when the WAL reached
+        // further than it does now (frames lost to a power failure after
+        // the store, a CRC failure inside the replay range, a control region
+        // restored next to an older WAL), and the offsets in between are
+        // about to be handed out again.
+        let writer_start = wal_writer.position();
+        let lowered_frontiers =
+            large_table.lower_last_processed_to(LastProcessed::new(writer_start));
         let control_region_store = Mutex::new(control_region_store);
 
         let commit_pool = if config.commit_pool_size > 0 {
@@ -280,7 +409,20 @@ impl Db {
             index_writer,
             wal,
             indexes,
+            generation_wals,
+            generation_writers,
+            generation_paths,
+            generation_reclaimed,
             control_region_store,
+            store_sync: Mutex::new(StoreSync {
+                main_from: 0,
+                index_from: 0,
+                side_from: vec![0; generation_watermarks.len()],
+                saved_watermarks: generation_watermarks,
+                failed: false,
+                #[cfg(test)]
+                fail_next_sync: false,
+            }),
             config,
             metrics: metrics.clone(),
             key_shape,
@@ -326,6 +468,20 @@ impl Db {
         let _flat_handle = Self::start_flat_promotion_job(Arc::downgrade(&this));
 
         // Worker wrappers publish failures even though these handles are detached.
+
+        if lowered_frontiers > 0 {
+            // The control region on disk still carries those frontiers, and
+            // a restart replays against it: a record written below one of
+            // them from here on would count as covered by levels that never
+            // held it (see `LargeTableEntry::apply_replay_buffer`). Store a
+            // control region with the lowered frontiers before `open`
+            // returns, so no write is acknowledged against the stale one.
+            eprintln!(
+                "tidehunter: the control region of {} is ahead of the WAL: {lowered_frontiers} cell frontier(s) were above the WAL end at {writer_start}; storing a control region before accepting writes",
+                this.path.display()
+            );
+            this.rebuild_control_region()?;
+        }
 
         Ok(this)
     }
@@ -424,7 +580,7 @@ impl Db {
         let shape_file_path = Self::shape_v2_file_path(path);
         let temp_file = shape_file_path.with_extension("yaml.tmp");
         {
-            let mut file = std::fs::File::create(&temp_file)?;
+            let mut file = File::create(&temp_file)?;
             file.write_all(yaml.as_bytes())?;
             file.sync_all()?;
         }
@@ -511,7 +667,18 @@ impl Db {
         Ok(())
     }
 
-    /// Load config from database directory
+    /// Load config from database directory.
+    ///
+    /// `config.yaml` is written once, when the database is created, while
+    /// `wal_generations` can be raised later. Once records are promoted the
+    /// value the control region was stored with is one the database is known
+    /// to open with (see `validate_wal_generations`), which the file's may
+    /// not be, so that value replaces the file's. Before that, a key space
+    /// the stored registry has promoting opens only with a side WAL (see
+    /// `validate_key_shape_against_config`), so the value is raised to 2.
+    /// A control region whose head cannot be read leaves the file's value.
+    /// Such a key space also opens only with WAL-based relocation, so an
+    /// index-based strategy from the file is replaced too.
     #[doc(hidden)] // Used by tools/tideconsole for loading database config
     pub fn load_config(path: &Path) -> DbResult<Config> {
         let config_file_path = Self::config_file_path(path);
@@ -523,12 +690,34 @@ impl Db {
         }
 
         let yaml = std::fs::read_to_string(&config_file_path)?;
-        serde_yaml::from_str(&yaml).map_err(|e| {
+        let mut config: Config = serde_yaml::from_str(&yaml).map_err(|e| {
             DbError::Io(io::Error::new(
                 io::ErrorKind::InvalidData,
                 format!("Failed to deserialize config: {e}"),
             ))
-        })
+        })?;
+        if let Ok(Some(wal_generations)) =
+            ControlRegion::stored_wal_generations(&path.join(CONTROL_REGION_FILE))
+        {
+            config.wal_generations = wal_generations;
+        }
+        let registry_promotes = || {
+            Self::load_key_shape(path).is_ok_and(|key_shape| {
+                key_shape
+                    .iter_ks()
+                    .any(|ks| !ks.destroyed() && ks.promote_during_relocation())
+            })
+        };
+        if registry_promotes() {
+            config.wal_generations = config.wal_generations.max(2);
+            if matches!(
+                config.relocation_strategy,
+                RelocationStrategy::IndexBased(_)
+            ) {
+                config.relocation_strategy = RelocationStrategy::WalBased;
+            }
+        }
+        Ok(config)
     }
 
     /// Cold snapshot of the logical index-memory gauges for this native Db,
@@ -701,6 +890,293 @@ impl Db {
         }
         result
     }
+
+    /// Checks `Config::wal_generations` against the side-WAL state of the
+    /// stored control region.
+    ///
+    /// A control region with that state holds generation-flagged positions,
+    /// encoded for the `wal_generations` it was stored with: the flag bit
+    /// routes a position to a side WAL and `Config::generation_bits` more
+    /// bits select which one. The configured value may differ from the
+    /// stored one only while every side WAL that holds records stays
+    /// configured and its positions decode unchanged (see
+    /// `SideWalState::check_wal_generations`); the next control region is
+    /// stored with the configured value. A control region without the state
+    /// points into no side WAL and opens with any value.
+    fn validate_wal_generations(side_wals: Option<&SideWalState>, config: &Config) {
+        let Some(side_wals) = side_wals else {
+            return;
+        };
+        if let Err(reason) = side_wals.check_wal_generations(config.wal_generations) {
+            panic!(
+                "Config::wal_generations is {} but the database holds promoted records \
+                 stored with wal_generations = {}: {reason}",
+                config.wal_generations,
+                side_wals.wal_generations(),
+            );
+        }
+    }
+
+    /// Checks the declared key spaces against the ones the stored control
+    /// region records as holding promoted records.
+    ///
+    /// Every relocation filter path prunes by main-WAL position: the
+    /// WAL-based pass cuts a filtered key space's index below its terminal
+    /// position, and the index-based pass only visits entries below its
+    /// limit. A promoted record sits at a generation-flagged position,
+    /// above any such bound, so the filter would never be asked about it and
+    /// the record would stay readable for good.
+    /// `validate_key_shape_against_config` rejects a key space that sets
+    /// `promote_during_relocation` together with a filter; this rejects a
+    /// filter added once records are promoted.
+    fn validate_promoted_key_spaces(side_wals: Option<&SideWalState>, key_shape: &KeyShape) {
+        let Some(side_wals) = side_wals else {
+            return;
+        };
+        for ks in side_wals.promoted_keyspaces() {
+            let ks = key_shape.ks(*ks);
+            if ks.destroyed() {
+                continue;
+            }
+            assert!(
+                ks.relocation_filter().is_none(),
+                "keyspace {:?} holds records promoted to a side WAL and declares a relocation \
+                 filter; a relocation filter cannot prune promoted records",
+                ks.name(),
+            );
+        }
+    }
+
+    /// Cross-validate per-keyspace settings against global `Config`. Called
+    /// from `Db::open` to catch misconfigurations that the keyspace builder
+    /// can't see (because `Config` is global, not per-keyspace).
+    fn validate_key_shape_against_config(key_shape: &KeyShape, config: &Config) {
+        for ks in key_shape.iter_ks() {
+            // A destroyed key space stays in the registry for good, with the
+            // config it had; it holds no data, is never relocated, and no
+            // declaration can change its settings any more.
+            if ks.destroyed() || !ks.promote_during_relocation() {
+                continue;
+            }
+            assert!(
+                config.wal_generations >= 2,
+                "keyspace {:?} sets promote_during_relocation but Config::wal_generations \
+                 is {} (must be >= 2)",
+                ks.name(),
+                config.wal_generations,
+            );
+            // The WAL-based relocation pass routes filtered keyspaces to the
+            // clear-below-terminal path and never writes relocated batches —
+            // the promote flag would be silently inert, the exact fallback
+            // it exists to prevent.
+            assert!(
+                ks.relocation_filter().is_none(),
+                "keyspace {:?} sets promote_during_relocation together with a relocation \
+                 filter; promotion is not supported for filtered keyspaces",
+                ks.name(),
+            );
+            // Only the WAL-based pass promotes (see
+            // `relocation_target_generation`), so with the index-based
+            // strategy configured the flag would be as inert as with a
+            // filter. An index-based pass started through
+            // `start_relocation_with_strategy` on a database configured for
+            // the WAL-based strategy is fine: its copies go to the main WAL.
+            assert!(
+                !matches!(
+                    config.relocation_strategy,
+                    RelocationStrategy::IndexBased(_)
+                ),
+                "keyspace {:?} sets promote_during_relocation but \
+                 Config::relocation_strategy is IndexBased; promotion requires the \
+                 WAL-based strategy",
+                ks.name(),
+            );
+        }
+    }
+
+    /// Opens side WALs for non-G0 generations. Each generation lives in
+    /// `<path>/gen<N>/` and is independent of the main replay/index WALs.
+    /// Returns vectors indexed by `generation - 1`.
+    ///
+    /// The writer's resume position is recovered by walking the side WAL
+    /// from the generation's persisted durable watermark (see
+    /// `crate::gen_watermark`) until it hits EndOfWal/CRC. Starting at the
+    /// watermark — not offset 0 — is what keeps control-region-referenced
+    /// frames safe: a write that was in flight at a crash can leave a torn
+    /// frame *below* referenced frames, and a scan that stopped there would
+    /// zero the fragment tail and re-use the offsets. It also bounds the
+    /// open-time scan to the tail written since the last control-region
+    /// store.
+    ///
+    /// Every stored generation-flagged position decodes under
+    /// `config.wal_generations` as it was encoded: the caller has checked
+    /// the value against the control region (see `validate_wal_generations`).
+    ///
+    /// A side WAL's files are freed one by one, once reclamation has copied
+    /// their live records to the tail (`RelocationDriver::
+    /// reclaim_side_wal_files`); the control region lists the files freed
+    /// so far, which is what this open is checked against.
+    ///
+    /// `side_wals` is the side-WAL state of the stored control region. A
+    /// generation directory that cannot be the one that control region
+    /// points into fails the open before anything in it is created or
+    /// written (see `side_wal_watermark`).
+    fn open_generation_wals(
+        path: &Path,
+        config: &Config,
+        metrics: &Arc<Metrics>,
+        side_wals: Option<&SideWalState>,
+    ) -> DbResult<GenerationWals> {
+        let n = config.wal_generations as usize;
+        assert!(n >= 1, "wal_generations must be >= 1");
+        if n == 1 {
+            return Ok(GenerationWals::default());
+        }
+        let mut wals = Vec::with_capacity(n - 1);
+        let mut writers = Vec::with_capacity(n - 1);
+        let mut paths = Vec::with_capacity(n - 1);
+        let mut reclaimed = Vec::with_capacity(n - 1);
+        let mut watermarks = Vec::with_capacity(n - 1);
+        for g in 1..n {
+            let gen_path = path.join(format!("gen{g:04}"));
+            let mut layout = config.wal_layout(WalKind::Replay);
+            // Side WALs share the main WAL's on-disk format (`kind` stays
+            // `Replay` for file naming) but publish their own metric series
+            // and thread names — otherwise every generation would write to
+            // the main WAL's gauges, flapping them between unrelated
+            // address spaces.
+            layout.label = format!("gen{g:04}");
+            // Only relocation writes to a side WAL, in bursts, and reads of
+            // the cold records it holds are whole-frame reads that go
+            // through `pread` unless the fragment's map was pre-faulted. The
+            // fragments the writer has finished are not worth keeping
+            // mapped, so a side WAL maps only the writer's fragment and its
+            // lookahead.
+            layout.max_maps = MIN_MAX_MAPS;
+            let stored_watermark = side_wals.map_or(0, |side_wals| side_wals.watermark(g as u8));
+            let stored_reclaimed: BTreeSet<WalFileId> = side_wals
+                .map(|side_wals| side_wals.reclaimed_files(g as u8).iter().copied().collect())
+                .unwrap_or_default();
+            let durable =
+                Self::side_wal_watermark(&gen_path, &layout, stored_watermark, &stored_reclaimed)?;
+            if !gen_path.exists() {
+                std::fs::create_dir(&gen_path)?;
+            }
+            // A reclaimed file that is still on disk was about to be deleted
+            // when the process stopped. The control region points at nothing
+            // in it.
+            for file_id in &stored_reclaimed {
+                let file = layout.wal_file_name(&gen_path, *file_id);
+                if file.exists() {
+                    std::fs::remove_file(&file)?;
+                }
+            }
+            // A store saves the watermark at the start of a file the mapper
+            // has not created yet when the allocator has entered that file
+            // (see `Wal::within_created_files`); a crash before the mapper
+            // creates it leaves the watermark at the start of a file that
+            // does not exist. Nothing was written there and every file below
+            // is present, so the missing file is the empty one the writer was
+            // waiting for: create it for the tail scan to start in.
+            let watermark_file = layout.wal_file_name(&gen_path, layout.locate_file(durable));
+            if !watermark_file.exists() {
+                let _: File = Wal::open_file(&watermark_file, &layout)?;
+            }
+            let wal = Wal::open(&gen_path, layout, metrics.clone())?;
+            // Walk from the durable watermark to find the writer tail. A new
+            // (empty) side WAL has watermark 0 and stops immediately at
+            // EndOfWal, converting into a writer at offset 0.
+            let mut iter = wal.wal_iterator_for_writer(durable)?;
+            loop {
+                match iter.next() {
+                    Ok(_) => continue,
+                    Err(WalError::EndOfWal | WalError::Crc(_)) => break,
+                    Err(e) => return Err(e.into()),
+                }
+            }
+            let writer = iter.into_writer(None);
+            wals.push(wal);
+            writers.push(writer);
+            paths.push(gen_path);
+            watermarks.push(durable);
+            reclaimed.push(Mutex::new(ReclaimedFiles {
+                marked: stored_reclaimed.clone(),
+                stored: stored_reclaimed,
+            }));
+        }
+        Ok(GenerationWals {
+            wals,
+            writers,
+            paths,
+            reclaimed,
+            watermarks,
+        })
+    }
+
+    /// Reads the durable watermark of the side WAL in `gen_path` and checks
+    /// that the directory can be the one a control region stored at side-WAL
+    /// watermark `stored_watermark` points into (0 when it points into no
+    /// side WAL).
+    ///
+    /// A side WAL is not replayed: every record below its watermark is
+    /// reachable only through the control region, and stays in its file
+    /// until reclamation empties that file, which the control region then
+    /// lists in `reclaimed`. A directory that was left out of a copy,
+    /// restored from an older one or lost some of its other files would
+    /// otherwise open as a shorter or empty side WAL: its promoted keys
+    /// would read as reclaimed and the writer would hand out offsets the
+    /// control region still points to.
+    fn side_wal_watermark(
+        gen_path: &Path,
+        layout: &WalLayout,
+        stored_watermark: u64,
+        reclaimed: &BTreeSet<WalFileId>,
+    ) -> DbResult<u64> {
+        let missing = |what: String| {
+            DbError::Io(io::Error::new(
+                io::ErrorKind::NotFound,
+                format!(
+                    "side WAL {}: {what}; the directory was not copied or restored together \
+                     with the control region",
+                    gen_path.display()
+                ),
+            ))
+        };
+        if !gen_path.exists() {
+            if stored_watermark > 0 {
+                return Err(missing(format!(
+                    "the directory does not exist, but the control region points into it \
+                     (stored at watermark {stored_watermark})"
+                )));
+            }
+            return Ok(0);
+        }
+        let durable = gen_watermark::read(gen_path)?;
+        if durable < stored_watermark {
+            return Err(missing(format!(
+                "its durable watermark is {durable}, below the watermark \
+                 {stored_watermark} the control region was stored at"
+            )));
+        }
+        // Every file holding an offset below the watermark was written and,
+        // unless reclaimed, is still needed, the one the watermark is in
+        // included. A store never saves a watermark inside a file that does
+        // not exist yet, only at its start, where the file may be missing.
+        for file_id in layout.files_holding_offsets_below(durable) {
+            if reclaimed.contains(&file_id) {
+                continue;
+            }
+            let file = layout.wal_file_name(gen_path, file_id);
+            if !file.exists() {
+                return Err(missing(format!(
+                    "file {} is missing below the durable watermark {durable}",
+                    file.display()
+                )));
+            }
+        }
+        Ok(durable)
+    }
+
     pub fn insert(&self, ks: KeySpace, k: impl Into<Bytes>, v: impl Into<Bytes>) -> DbResult<()> {
         let context = self.ks_context(ks);
         let _timer = context.db_op_timer(DbOpKind::Insert);
@@ -739,6 +1215,7 @@ impl Db {
         let context = self.ks_context(ks);
         let _timer = context.db_op_timer(DbOpKind::Get);
         let reduced_key = context.ks_config.reduce_key(k);
+        let deletions = self.value_wal_deletions();
         match self.large_table.get(context, reduced_key.as_ref(), self)? {
             GetResult::Value(full_key, value) => {
                 if context.ks_config.need_check_index_key() && full_key.as_ref() != k {
@@ -747,7 +1224,9 @@ impl Db {
                 Ok(Some(value))
             }
             GetResult::WalPosition(w) => {
-                let value = self.read_record_check_key(context, k, w)?;
+                let value = self.read_looked_up_value(context, k, deletions, w, || {
+                    self.large_table.get(context, reduced_key.as_ref(), self)
+                })?;
                 let Some(value) = value else {
                     return Ok(None);
                 };
@@ -788,6 +1267,7 @@ impl Db {
         let context = self.ks_context(ks);
         let _timer = context.db_op_timer(DbOpKind::Exists);
         let reduced_key = context.ks_config.reduce_key(k);
+        let deletions = self.value_wal_deletions();
         match self.large_table.get(context, reduced_key.as_ref(), self)? {
             GetResult::Value(full_key, _) => {
                 Ok(!context.ks_config.need_check_index_key() || full_key.as_ref() == k)
@@ -796,9 +1276,15 @@ impl Db {
                 if context.ks_config.need_check_index_key() {
                     // With key reduction an index hit may be a different key that
                     // reduces to the same index key, so read the record to compare.
-                    Ok(self.read_record_check_key(context, k, w)?.is_some())
+                    Ok(self
+                        .read_looked_up_value(context, k, deletions, w, || {
+                            self.large_table.get(context, reduced_key.as_ref(), self)
+                        })?
+                        .is_some())
                 } else {
-                    Ok(true)
+                    self.looked_up_position_reachable(deletions, w, || {
+                        self.large_table.get(context, reduced_key.as_ref(), self)
+                    })
                 }
             }
             GetResult::NotFound => Ok(false),
@@ -1142,48 +1628,139 @@ impl Db {
         Ok(())
     }
 
+    /// Writes the copies a relocation pass made of a cell's surviving
+    /// records, to the WAL generation the batch was created for, and
+    /// re-points the cell's index at them.
     pub(crate) fn write_relocated_batch(&self, batch: RelocatedWriteBatch) -> DbResult<()> {
-        if batch.is_empty() {
-            return Ok(());
+        self.write_relocated_batches([batch])
+    }
+
+    /// [`Self::write_relocated_batch`] for several batches of one cell and
+    /// one frontier, e.g. the copies a pass keeps in the main WAL and those it
+    /// promotes: each batch's copies go to its own WAL generation, and one
+    /// relocation flush re-points the cell at all of them.
+    pub(crate) fn write_relocated_batches(
+        &self,
+        batches: impl IntoIterator<Item = RelocatedWriteBatch>,
+    ) -> DbResult<()> {
+        let mut target: Option<(KeySpace, CellId)> = None;
+        let mut updates: Option<RelocationUpdates> = None;
+        let mut wrote_main_wal_copies = false;
+        for batch in batches {
+            if batch.is_empty() {
+                continue;
+            }
+            let RelocatedWriteBatch {
+                prepared_writes,
+                keys,
+                ks,
+                cell_id,
+                last_processed,
+                size_bytes,
+                target_generation,
+                sources,
+            } = batch;
+            match &target {
+                None => target = Some((ks, cell_id)),
+                Some(target) => assert!(
+                    *target == (ks, cell_id),
+                    "relocated batches written together must be of one cell"
+                ),
+            }
+            let context = self.ks_context(ks);
+            if target_generation != 0 {
+                // Before the first copy is written, let alone indexed: a
+                // control region that can point at a copy then records the
+                // key space as promoted (see `rebuild_control_region_from`).
+                context.mark_promoted();
+            }
+
+            let written_bytes = match sources {
+                None => &self.metrics.relocation_written_bytes,
+                Some(_) => &self.metrics.side_wal_compacted_bytes,
+            };
+            written_bytes.inc_by(size_bytes as u64);
+            let positions =
+                self.write_relocated_batch_into_wal(&prepared_writes, target_generation)?;
+            wrote_main_wal_copies |= target_generation == 0;
+            let updates = updates
+                .get_or_insert_with(|| RelocationUpdates::new(LastProcessed::new(last_processed)));
+            assert_eq!(
+                updates.last_processed(),
+                LastProcessed::new(last_processed),
+                "relocated batches written together must share their frontier"
+            );
+            let mut sources = sources.map(Vec::into_iter);
+            for (pos, key) in positions.into_iter().zip(keys.into_iter()) {
+                let reduced_key = context.ks_config.reduced_key_bytes(key);
+                match &mut sources {
+                    None => updates.add(reduced_key, pos),
+                    Some(sources) => {
+                        let source = sources.next().expect("one source position per copy");
+                        updates.add_exact(reduced_key, source, pos)
+                    }
+                }
+            }
         }
-
-        let RelocatedWriteBatch {
-            prepared_writes,
-            keys,
-            ks,
-            cell_id,
-            last_processed,
-            size_bytes,
-        } = batch;
-        let context = self.ks_context(ks);
-
-        self.metrics
-            .relocation_written_bytes
-            .inc_by(size_bytes as u64);
-        let positions = self.write_relocated_batch_into_wal(&prepared_writes)?;
-        // Index the copies only once every frame below them is applied. The
-        // next control region rebuild persists the blob written below, and a
-        // frame still being written when the process crashes is torn: replay
-        // stops at it, so a copy above it is unreachable and, since replay
-        // skips relocated frames, never re-derived, while GC has already
-        // reclaimed the original. With every frame below the copies applied,
-        // a crash can only cut the WAL above them. The wait covers at least
-        // every write allocated before the copies; their own guards are
-        // already dropped, so it cannot wait on itself.
-        self.wal_writer.wait_processed();
-        let mut updates = RelocationUpdates::new(LastProcessed::new(last_processed));
-        for (pos, key) in positions.into_iter().zip(keys.into_iter()) {
-            let reduced_key = context.ks_config.reduced_key_bytes(key);
-            updates.add(reduced_key, pos);
+        let (Some((ks, cell_id)), Some(updates)) = (target, updates) else {
+            return Ok(());
+        };
+        if wrote_main_wal_copies {
+            // Index the copies only once every frame below them is applied.
+            // The next control region rebuild persists the blob written
+            // below, and a frame still being written when the process
+            // crashes is torn: replay stops at it, so a copy above it is
+            // unreachable and, since replay skips relocated frames, never
+            // re-derived, while GC has already reclaimed the original. With
+            // every frame below the copies applied, a crash can only cut the
+            // WAL above them. The wait covers at least every write allocated
+            // before the copies; their own guards are already dropped, so it
+            // cannot wait on itself.
+            //
+            // Copies promoted to a side WAL need no such wait: a side WAL is
+            // not replayed, and a control region store syncs the side-WAL
+            // files written since the previous one before it persists a
+            // position into them.
+            self.wal_writer.wait_processed();
         }
         let dropped = self.large_table.sync_flush_for_relocation(
-            context,
+            self.ks_context(ks),
             &cell_id,
             self,
             RelocationFlush::Updates(updates),
         )?;
         self.retire_index_blobs(&dropped);
         Ok(())
+    }
+
+    /// The WAL generation a relocation pass running `strategy` writes the
+    /// surviving records of `ks` to: G1 on a WAL-based pass, for a keyspace
+    /// that opted in via `KeySpaceConfig::with_promote_during_relocation`
+    /// in a database configured for at least two generations; G0 otherwise.
+    /// First-cut policy: single-hop G0 → G1 promotion; multi-hop tiering
+    /// comes later.
+    ///
+    /// Only the WAL-based pass promotes: side-WAL files are reclaimed only
+    /// at the end of a WAL-based pass, which counts the live bytes of each
+    /// of them while it reads every cell, so on a database relocating with
+    /// the index-based strategy a side WAL would only grow. Deciding here,
+    /// by the strategy of the running pass, covers every way a pass is
+    /// started.
+    ///
+    /// Which of the key space's records go there is the pass's decision
+    /// (see `KeySpaceConfig::with_promote_after_passes`); the rest are
+    /// copied to G0.
+    pub(crate) fn relocation_target_generation(
+        &self,
+        ks: KeySpace,
+        strategy: RelocationStrategy,
+    ) -> u8 {
+        let promotes =
+            self.key_shape.ks(ks).promote_during_relocation() && self.config.wal_generations >= 2;
+        match strategy {
+            RelocationStrategy::WalBased if promotes => 1,
+            RelocationStrategy::WalBased | RelocationStrategy::IndexBased(_) => 0,
+        }
     }
 
     /// Per-record batch write (default path): one `BatchStart(N)` marker
@@ -1225,23 +1802,50 @@ impl Db {
         Ok((vec![guard], positions))
     }
 
-    /// Appends the relocated copies and returns their positions. The guards
+    /// Appends the relocated copies to the WAL of `target_generation` and
+    /// returns their positions, generation-encoded for a side WAL. The guards
     /// are dropped at once: a copy is not an acknowledged write of its own,
     /// its original stays readable until relocation reclaims the WAL under
     /// it (at the end of the stripe, or of an index-based run), and
     /// [`Self::write_relocated_batch`] waits for the tracker's frontier to
-    /// pass the copies before it indexes them.
+    /// pass G0 copies before it indexes them.
     fn write_relocated_batch_into_wal(
         &self,
         prepared_writes: &[PreparedWalWrite],
+        target_generation: u8,
     ) -> DbResult<Vec<WalPosition>> {
+        if target_generation == 0 {
+            return prepared_writes
+                .iter()
+                .map(|write| {
+                    self.wal_writer
+                        .write(write)
+                        .map_err(DbError::from)
+                        .map(|g| *g.wal_position())
+                })
+                .collect();
+        }
+        let idx = (target_generation as usize)
+            .checked_sub(1)
+            .expect("target_generation >= 1");
+        let writer = self.generation_writers.get(idx).unwrap_or_else(|| {
+            panic!(
+                "generation {target_generation} not configured (wal_generations = {})",
+                self.config.wal_generations
+            )
+        });
+        let generation_bits = self.config.generation_bits();
         prepared_writes
             .iter()
             .map(|write| {
-                self.wal_writer
-                    .write(write)
-                    .map_err(DbError::from)
-                    .map(|g| *g.wal_position())
+                let guard = writer.write(write).map_err(DbError::from)?;
+                let raw = *guard.wal_position();
+                Ok(WalPosition::for_generation(
+                    target_generation,
+                    raw.offset(),
+                    raw.frame_len_u32(),
+                    generation_bits,
+                ))
             })
             .collect()
     }
@@ -1320,6 +1924,7 @@ impl Db {
         let context = self.ks_context(ks);
         let _timer = context.db_op_timer(DbOpKind::NextEntry);
         loop {
+            let deletions = self.value_wal_deletions();
             let Some(result) = self.large_table.next_entry(
                 context,
                 cell,
@@ -1336,7 +1941,14 @@ impl Db {
             let (key, value) = match result.value {
                 GetResult::Value(ref full_key, ref v) => (full_key.clone(), v.clone()),
                 GetResult::WalPosition(w) => {
-                    match self.read_record_for_indexed_key(context, w, result.key.as_ref())? {
+                    let record = self.read_looked_up_record(
+                        context,
+                        result.key.as_ref(),
+                        deletions,
+                        w,
+                        || self.large_table.get(context, result.key.as_ref(), self),
+                    )?;
+                    match record {
                         Some((k, v)) => {
                             self.large_table.update_lru(
                                 context,
@@ -1424,6 +2036,137 @@ impl Db {
         }
     }
 
+    /// How many times files of the main WAL and the side WALs were deleted,
+    /// summed: it changes when any of them deletes a file. A reader loads it
+    /// before an index lookup and passes it to [`Self::read_looked_up_value`]
+    /// or [`Self::read_looked_up_record`].
+    pub(crate) fn value_wal_deletions(&self) -> u64 {
+        self.generation_wals
+            .iter()
+            .fold(self.wal.deletions(), |sum, wal| sum + wal.deletions())
+    }
+
+    /// Whether the record at `position`, which an index lookup returned, can
+    /// no longer be read because its WAL file was deleted.
+    fn position_unreachable(&self, position: WalPosition) -> bool {
+        if position.offset() == WalPosition::INVALID.offset() {
+            return false;
+        }
+        let (wal, target_position) = self.value_wal_for(position);
+        !wal.is_reachable(target_position)
+    }
+
+    /// Whether a read that found nothing at `position` should look its key
+    /// up again: a WAL file was deleted since `deletions_before` was loaded,
+    /// before the lookup that returned `position`, and `position` is in a
+    /// deleted file. Relocation, garbage collection and side-WAL reclamation
+    /// re-point the index at a copy before they delete a file, so a new
+    /// lookup finds the copy. An entry whose file was gone before the lookup
+    /// is stale, and looking it up again would return it again.
+    pub(crate) fn should_look_up_again(
+        &self,
+        deletions_before: &mut u64,
+        position: WalPosition,
+    ) -> bool {
+        let deletions = self.value_wal_deletions();
+        if deletions == *deletions_before || !self.position_unreachable(position) {
+            return false;
+        }
+        *deletions_before = deletions;
+        true
+    }
+
+    /// Whether the record at `position`, which `lookup`, an index lookup,
+    /// returned, can still be read, without reading it: [`Self::exists`]
+    /// for a key space whose index holds full keys. A position in a deleted
+    /// WAL file is a stale entry, which `get` reads as a missing key, unless
+    /// the file was deleted after `deletions_before` was loaded: the key may
+    /// then have been copied and re-pointed, so `lookup` runs again, as in
+    /// [`Self::read_looked_up_value`].
+    fn looked_up_position_reachable(
+        &self,
+        mut deletions_before: u64,
+        mut position: WalPosition,
+        mut lookup: impl FnMut() -> DbResult<GetResult>,
+    ) -> DbResult<bool> {
+        loop {
+            if !self.position_unreachable(position) {
+                return Ok(true);
+            }
+            if !self.should_look_up_again(&mut deletions_before, position) {
+                return Ok(false);
+            }
+            match lookup()? {
+                GetResult::WalPosition(next) if next != position => position = next,
+                GetResult::Value(..) => return Ok(true),
+                GetResult::WalPosition(_) | GetResult::NotFound => return Ok(false),
+            }
+        }
+    }
+
+    /// Reads the value of `k` at `position`, which `lookup`, an index lookup
+    /// of `k`, returned; `deletions_before` is [`Self::value_wal_deletions`]
+    /// loaded before that lookup. The lookup drops the row lock before the
+    /// read, so the file holding `position` can be deleted in between, the
+    /// record copied and re-pointed first: when the read finds the record
+    /// gone that way, `lookup` runs again and the position it returns is
+    /// read, until it returns one already read.
+    pub(crate) fn read_looked_up_value(
+        &self,
+        context: &KsContext,
+        k: &[u8],
+        mut deletions_before: u64,
+        mut position: WalPosition,
+        mut lookup: impl FnMut() -> DbResult<GetResult>,
+    ) -> DbResult<Option<Bytes>> {
+        self.large_table.fp.fp_get_before_value_read();
+        loop {
+            if let Some(value) = self.read_record_check_key(context, k, position)? {
+                return Ok(Some(value));
+            }
+            if !self.should_look_up_again(&mut deletions_before, position) {
+                return Ok(None);
+            }
+            match lookup()? {
+                GetResult::WalPosition(next) if next != position => position = next,
+                GetResult::Value(full_key, value) => {
+                    let matches =
+                        !context.ks_config.need_check_index_key() || full_key.as_ref() == k;
+                    return Ok(matches.then_some(value));
+                }
+                GetResult::WalPosition(_) | GetResult::NotFound => return Ok(None),
+            }
+        }
+    }
+
+    /// Iterator counterpart of [`Self::read_looked_up_value`]: reads the
+    /// record `indexed_key` points at, looking the key up again when its
+    /// file was deleted after `lookup` returned `position`.
+    pub(crate) fn read_looked_up_record(
+        &self,
+        context: &KsContext,
+        indexed_key: &[u8],
+        mut deletions_before: u64,
+        mut position: WalPosition,
+        mut lookup: impl FnMut() -> DbResult<GetResult>,
+    ) -> DbResult<Option<(Bytes, Bytes)>> {
+        loop {
+            if let Some(record) =
+                self.read_record_for_indexed_key(context, position, indexed_key)?
+            {
+                return Ok(Some(record));
+            }
+            if !self.should_look_up_again(&mut deletions_before, position) {
+                return Ok(None);
+            }
+            match lookup()? {
+                GetResult::WalPosition(next) if next != position => position = next,
+                GetResult::Value(full_key, value) => return Ok(Some((full_key, value))),
+                GetResult::WalPosition(_) | GetResult::NotFound => return Ok(None),
+            }
+        }
+    }
+
     pub(crate) fn read_record_check_key(
         &self,
         context: &KsContext,
@@ -1445,7 +2188,7 @@ impl Db {
         }
         match self.resolve_record_frame(context, position)? {
             None => Ok(None),
-            Some(RecordFrame::Record(wal_key, v)) => {
+            Some(RecordFrame::Record(wal_key, v, _relocated)) => {
                 if wal_key.as_ref() != k {
                     Ok(None)
                 } else {
@@ -1454,6 +2197,77 @@ impl Db {
             }
             Some(RecordFrame::Batch(body)) => Ok(find_record(&body, context.ks_config.id(), k)),
         }
+    }
+
+    /// Decodes a possibly generation-encoded `WalPosition` and returns the
+    /// `Wal` it lives in plus the in-generation position to read at. G0
+    /// positions are returned unchanged; non-G0 positions are routed to the
+    /// matching side WAL with the gen bits stripped from the offset.
+    ///
+    /// Panics on the tombstone sentinel offset, whatever length it is paired
+    /// with: no record lives there, and with its flag bit set it would decode
+    /// as a side-WAL position. `read_value_entry` answers such a position
+    /// itself.
+    fn value_wal_for(&self, position: WalPosition) -> (&Wal, WalPosition) {
+        assert_ne!(
+            position.offset(),
+            WalPosition::INVALID.offset(),
+            "value_wal_for called on the tombstone sentinel offset ({position:?})"
+        );
+        let generation_bits = self.config.generation_bits();
+        let (generation, raw_offset) =
+            WalPosition::decode_offset(position.offset(), generation_bits);
+        if generation == 0 {
+            return (self.wal.as_ref(), position);
+        }
+        let idx = (generation as usize)
+            .checked_sub(1)
+            .expect("generation >= 1");
+        let wal = self.generation_wals.get(idx).unwrap_or_else(|| {
+            panic!(
+                "generation {generation} is not configured (wal_generations = {})",
+                self.config.wal_generations
+            )
+        });
+        (
+            wal.as_ref(),
+            WalPosition::new(raw_offset, position.frame_len_u32()),
+        )
+    }
+
+    /// Reads the WAL entry at a (possibly generation-encoded) position from
+    /// the WAL of its generation.
+    ///
+    /// `None` means the file that held the entry was reclaimed: a main-WAL
+    /// file by garbage collection, a side-WAL file once reclamation had
+    /// copied its live records elsewhere. A position in a side-WAL file that
+    /// is missing without having been reclaimed is an error: the record must
+    /// not read as deleted. A position at the tombstone sentinel offset holds
+    /// no record (see `IndexWalPosition::into_wal_position`) and is `None`
+    /// too.
+    fn read_value_entry(&self, position: WalPosition) -> DbResult<Option<WalEntry>> {
+        if position.offset() == WalPosition::INVALID.offset() {
+            return Ok(None);
+        }
+        let (wal, target_position) = self.value_wal_for(position);
+        let entry = self.read_report_entry(wal, target_position)?;
+        if entry.is_none()
+            && let Some((idx, file_id, _)) = self.side_wal_location(position)
+            && !self.generation_reclaimed[idx]
+                .lock()
+                .stored
+                .contains(&file_id)
+        {
+            return Err(DbError::Io(io::Error::new(
+                io::ErrorKind::NotFound,
+                format!(
+                    "side WAL {} has no file for offset {} (position {position:?})",
+                    wal.layout().label,
+                    target_position.offset()
+                ),
+            )));
+        }
+        Ok(entry)
     }
 
     /// Read the record matching `indexed_key` at `position`. `indexed_key` is
@@ -1470,13 +2284,29 @@ impl Db {
         position: WalPosition,
         indexed_key: &[u8],
     ) -> DbResult<Option<(Bytes, Bytes)>> {
+        Ok(self
+            .read_record_for_relocation(context, position, indexed_key)?
+            .map(|(key, value, _relocated)| (key, value)))
+    }
+
+    /// [`Self::read_record_for_indexed_key`] that also says whether the
+    /// record is the copy a relocation pass made of an earlier record, i.e.
+    /// whether its value already survived a pass. A record inside a
+    /// compressed batch is always an original write.
+    pub(crate) fn read_record_for_relocation(
+        &self,
+        context: &KsContext,
+        position: WalPosition,
+        indexed_key: &[u8],
+    ) -> DbResult<Option<(Bytes, Bytes, bool)>> {
         match self.resolve_record_frame(context, position)? {
             None => Ok(None),
-            Some(RecordFrame::Record(k, v)) => Ok(Some((k, v))),
+            Some(RecordFrame::Record(k, v, relocated)) => Ok(Some((k, v, relocated))),
             Some(RecordFrame::Batch(body)) => {
                 Ok(find_record_by(&body, context.ks_config.id(), |full_key| {
                     context.ks_config.reduce_key(full_key).as_ref() == indexed_key
-                }))
+                })
+                .map(|(key, value)| (key, value, false)))
             }
         }
     }
@@ -1487,6 +2317,10 @@ impl Db {
     /// Returns `None` when the position is unreachable (its WAL file was
     /// garbage-collected); callers rely on that to treat stale index entries
     /// as gone.
+    ///
+    /// `position` may be generation-encoded: the frame is read from the WAL
+    /// of its generation (see `value_wal_for`). Compressed batches live only
+    /// in G0, so the batch cache stays keyed by the position as given.
     fn resolve_record_frame(
         &self,
         context: &KsContext,
@@ -1495,11 +2329,13 @@ impl Db {
         if let Some(body) = self.cached_batch_body(context, position) {
             return Ok(Some(RecordFrame::Batch(body)));
         }
-        let Some(entry) = self.read_report_entry(&self.wal, position)? else {
+        let Some(entry) = self.read_value_entry(position)? else {
             return Ok(None);
         };
         match entry {
-            WalEntry::Record(_, key, value, _) => Ok(Some(RecordFrame::Record(key, value))),
+            WalEntry::Record(_, key, value, relocated) => {
+                Ok(Some(RecordFrame::Record(key, value, relocated)))
+            }
             entry @ WalEntry::CompressedBatch(..) => Ok(self
                 .decompressed_batch_body(context, position, entry)?
                 .map(RecordFrame::Batch)),
@@ -1554,7 +2390,7 @@ impl Db {
         loop {
             let batch_entry = match entry.take() {
                 Some(batch_entry) => batch_entry,
-                None => match self.read_report_entry(&self.wal, position)? {
+                None => match self.read_value_entry(position)? {
                     Some(batch_entry @ WalEntry::CompressedBatch(..)) => batch_entry,
                     Some(other) => {
                         panic!("Unexpected wal entry where expected record/batch: {other:?}")
@@ -1580,6 +2416,68 @@ impl Db {
                 CacheOutcome::RetryRead => {}
             }
         }
+    }
+
+    /// Reads a record at the given (possibly generation-encoded) WAL position.
+    /// Decodes the generation tag and routes to the matching WAL — G0 reads
+    /// from the main replay WAL, G1+ reads from the corresponding side WAL.
+    ///
+    /// Returns `(key, value)` if the position holds a `WalEntry::Record`.
+    /// Panics on a `CompressedBatch` frame (callers that may encounter one
+    /// must go through `read_record_for_indexed_key` instead).
+    #[cfg(test)]
+    pub(crate) fn read_record(&self, position: WalPosition) -> DbResult<Option<(Bytes, Bytes)>> {
+        let Some(entry) = self.read_value_entry(position)? else {
+            return Ok(None);
+        };
+        if let WalEntry::Record(KeySpace(_), k, v, _relocated) = entry {
+            Ok(Some((k, v)))
+        } else {
+            panic!("Unexpected wal entry where expected record");
+        }
+    }
+
+    /// Writes a record to the WAL of the given generation and returns a
+    /// generation-encoded `WalPosition`. Generation 0 maps to the main
+    /// replay WAL; generations 1.. write to per-generation side WALs.
+    ///
+    /// This does **not** update any index or mark the key space promoted —
+    /// it only appends a frame, flagged as relocated, so a test can read the
+    /// bytes back via [`Db::read_record`].
+    #[cfg(test)]
+    pub(crate) fn write_to_generation(
+        &self,
+        generation: u8,
+        ks: KeySpace,
+        key: impl Into<Bytes>,
+        value: impl Into<Bytes>,
+    ) -> DbResult<WalPosition> {
+        let key = key.into();
+        let value = value.into();
+        let w = PreparedWalWrite::new(&WalEntry::Record(ks, key, value, true));
+        let generation_bits = self.config.generation_bits();
+        if generation == 0 {
+            // G0 writes go through the normal WAL writer; no encoding needed.
+            let guard = self.wal_writer.write(&w)?;
+            return Ok(*guard.wal_position());
+        }
+        let idx = (generation as usize)
+            .checked_sub(1)
+            .expect("generation >= 1 here");
+        let writer = self.generation_writers.get(idx).unwrap_or_else(|| {
+            panic!(
+                "generation {generation} is not configured (wal_generations = {})",
+                self.config.wal_generations
+            )
+        });
+        let guard = writer.write(&w)?;
+        let raw_pos = *guard.wal_position();
+        Ok(WalPosition::for_generation(
+            generation,
+            raw_pos.offset(),
+            raw_pos.frame_len_u32(),
+            generation_bits,
+        ))
     }
 
     fn report_read(&self, entry: &WalEntry, read_type: ReadType) {
@@ -1723,6 +2621,13 @@ impl Db {
         // pass-1 flushes (and pass-2 force-relocations) are excluded from the
         // relocation candidate set built from the accumulator.
         let pre_snapshot_index_pos = self.index_writer.position();
+        // The sparse GC below reclaims index files with no live position in
+        // the snapshot. A relocation flush in flight may have written blobs
+        // below `pre_snapshot_index_pos` that its cell does not reference yet;
+        // wait for it, so they are live in pass 1's accumulator and in the
+        // snapshot. One that starts later writes above that position.
+        self.large_table.wait_for_relocation_flushes();
+        self.large_table.fp.fp_rebuild_after_relocation_wait();
         let layout = self.indexes.layout().clone();
 
         // Pass 1: queue async flushes for dirty entries past threshold and accumulate
@@ -1750,6 +2655,15 @@ impl Db {
             .clone()
             .mcs_timer();
         let _snapshot_timer = self.metrics.snapshot_lock_time_mcs.clone().mcs_timer();
+        // Read before the snapshot walk, unlike the watermarks below: a
+        // side-WAL file is marked reclaimed only after every cell stopped
+        // pointing into it, so a walk that starts after the mark was seen
+        // finds no such cell, while a walk already under way may have.
+        let reclaimed_files: Vec<Vec<WalFileId>> = self
+            .generation_reclaimed
+            .iter()
+            .map(|reclaimed| reclaimed.lock().marked.iter().copied().collect())
+            .collect();
         let snapshot = self
             .large_table
             .relocate_and_snapshot(self, &relocate_files);
@@ -1788,8 +2702,40 @@ impl Db {
             // must keep every file the writer might traverse.
             None => Vec::new(),
         };
-        self.indexes.fsync()?;
-        self.wal.fsync()?;
+        // Everything the control region points at must be on disk before it
+        // is stored: the index blobs, the relocated copies in the main WAL
+        // (replay skips them, and GC deletes their originals right after a
+        // relocation stripe's store) and the side WALs (never replayed).
+        // Each WAL is synced in every file written since the previous store
+        // (see `StoreSync`), not only in its newest one: a relocation stripe
+        // or a promotion burst spans several files, and their background
+        // msyncs carry no completion guarantee.
+        let mut sync = self.store_sync.lock();
+        if sync.failed {
+            return Err(StoreSync::failed_error());
+        }
+        let synced = self.sync_for_store(&mut sync);
+        sync.failed = synced.is_err();
+        let watermarks = synced?;
+        drop(sync);
+        // Read after the snapshot, like the watermarks: a key space is
+        // marked before its first copy is written, and the snapshot took
+        // each cell's lock after any blob pointing at a copy was installed.
+        let promoted_keyspaces = self
+            .key_shape
+            .iter_ks()
+            .map(|ks| ks.id())
+            .filter(|ks| self.ks_context(*ks).has_promoted())
+            .collect();
+        // Once a side WAL holds bytes the snapshot may point into it: the
+        // control region then records the side-WAL state and is stored in
+        // the format version a binary without side WALs refuses to read.
+        let side_wals = SideWalState::for_store(
+            self.config.wal_generations,
+            watermarks,
+            promoted_keyspaces,
+            reclaimed_files.clone(),
+        );
         // Persist the control region BEFORE unlinking files. A crash between
         // these steps must leave the on-disk CR consistent with the files
         // still present: extra (un-deleted) files are tolerated by the next
@@ -1798,10 +2744,130 @@ impl Db {
             snapshot.data,
             snapshot.replay_from,
             &self.key_shape,
+            side_wals,
             &self.metrics,
         );
+        // The stored control region lists these files as reclaimed and
+        // points at nothing in them.
+        for (reclaimed, stored) in self.generation_reclaimed.iter().zip(reclaimed_files) {
+            reclaimed.lock().stored.extend(stored);
+        }
         self.index_writer.delete_files(to_delete)?;
         Ok(snapshot.replay_from.as_u64())
+    }
+
+    /// Where in a side WAL a generation-flagged position lies: the index of
+    /// its generation (`generation - 1`), the file, and the bytes its frame
+    /// occupies there. `None` for a main-WAL position and for the tombstone
+    /// sentinel.
+    pub(crate) fn side_wal_location(
+        &self,
+        position: WalPosition,
+    ) -> Option<(usize, WalFileId, u64)> {
+        if position == WalPosition::INVALID || !WalPosition::offset_is_flagged(position.offset()) {
+            return None;
+        }
+        let (generation, raw_offset) =
+            WalPosition::decode_offset(position.offset(), self.config.generation_bits());
+        let idx = generation as usize - 1;
+        let layout = self.generation_wals.get(idx)?.layout();
+        Some((
+            idx,
+            layout.locate_file(raw_offset),
+            layout.align(position.frame_len() as u64),
+        ))
+    }
+
+    /// Marks `files` of the side WAL at `idx` (`generation - 1`) as
+    /// reclaimed. The caller has re-pointed every index entry that pointed
+    /// into them; the files are deleted by
+    /// [`Self::delete_reclaimed_side_wal_files`] once a control region that
+    /// lists them is stored.
+    pub(crate) fn mark_side_wal_files_reclaimed(&self, idx: usize, files: &[WalFileId]) {
+        self.generation_reclaimed[idx].lock().marked.extend(files);
+    }
+
+    /// Whether `file` of the side WAL at `idx` was marked as reclaimed.
+    pub(crate) fn side_wal_file_reclaimed(&self, idx: usize, file: WalFileId) -> bool {
+        self.generation_reclaimed[idx].lock().marked.contains(&file)
+    }
+
+    /// Syncs every file of `wal` holding an offset at or above `from`, for a
+    /// control-region store (see `StoreSync`).
+    /// The WAL syncs and side-WAL watermark saves of a control-region store
+    /// (see `rebuild_control_region_from`). Returns the durable watermark of
+    /// each side WAL.
+    fn sync_for_store(&self, sync: &mut StoreSync) -> DbResult<Vec<u64>> {
+        sync.injected_failure()?;
+        let index_from = self.index_writer.unlatched_last_processed().as_u64();
+        self.sync_wal_for_store(&self.indexes, sync.index_from)?;
+        let main_from = self.wal_writer.unlatched_last_processed().as_u64();
+        self.sync_wal_for_store(&self.wal, sync.main_from)?;
+        // After each side-WAL sync, persist the generation's durable
+        // watermark — the side allocator's frontier, above every position
+        // this control region can reference. The next open resumes the tail
+        // scan from it, so a torn in-flight frame left below referenced
+        // frames by a crash can never truncate them (see
+        // `crate::gen_watermark`). Saved before `crs.store` so no control
+        // region ever references positions above the persisted watermark,
+        // and skipped when the saved one is current.
+        let mut watermarks = Vec::with_capacity(self.generation_wals.len());
+        for (idx, gen_wal) in self.generation_wals.iter().enumerate() {
+            let writer = &self.generation_writers[idx];
+            let side_from = writer.unlatched_last_processed().as_u64();
+            // Not above the start of a file the mapper has not created yet:
+            // nothing the snapshot points at is in it, and a reopen then
+            // finds every file holding an offset below the watermark.
+            let durable = gen_wal.within_created_files(writer.position());
+            self.sync_wal_for_store(gen_wal, sync.side_from[idx])?;
+            if durable != sync.saved_watermarks[idx] {
+                gen_watermark::save(&self.generation_paths[idx], durable)?;
+                sync.saved_watermarks[idx] = durable;
+            }
+            sync.side_from[idx] = side_from;
+            watermarks.push(durable);
+        }
+        sync.index_from = index_from;
+        sync.main_from = main_from;
+        Ok(watermarks)
+    }
+
+    fn sync_wal_for_store(&self, wal: &Wal, from: u64) -> DbResult<()> {
+        let synced = wal.fsync_from(from)?;
+        self.metrics
+            .control_region_synced_files
+            .with_label_values(&[wal.layout().label.as_str()])
+            .inc_by(synced);
+        Ok(())
+    }
+
+    /// Deletes the side-WAL files a stored control region lists as
+    /// reclaimed, and returns how many it deleted. A file that still has a
+    /// writeable map is skipped and deleted by a later call.
+    pub(crate) fn delete_reclaimed_side_wal_files(&self) -> DbResult<u64> {
+        let mut deleted = 0;
+        for (idx, wal) in self.generation_wals.iter().enumerate() {
+            let present: BTreeSet<WalFileId> = wal.file_ids().into_iter().collect();
+            let files: Vec<WalFileId> = self.generation_reclaimed[idx]
+                .lock()
+                .stored
+                .intersection(&present)
+                .copied()
+                .collect();
+            if files.is_empty() {
+                continue;
+            }
+            self.generation_writers[idx].delete_files(files.clone())?;
+            // Counted by id: the mapper can create a file meanwhile, and
+            // file ids are never reused.
+            let present_now: BTreeSet<WalFileId> = wal.file_ids().into_iter().collect();
+            deleted += files
+                .iter()
+                .filter(|file| !present_now.contains(file))
+                .count() as u64;
+        }
+        self.metrics.side_wal_reclaimed_files.inc_by(deleted);
+        Ok(deleted)
     }
 
     fn write_index(&self, ks: KeySpace, index: &IndexTable) -> DbResult<WalPosition> {
@@ -1952,13 +3018,61 @@ impl Db {
             .unwrap()
     }
 
-    /// Create a snapshot of the current db state
+    /// Saves a state snapshot to `snapshot_path`: the control region and the
+    /// main WAL's write position. [`Self::restore_state_snapshot`] rewinds the
+    /// main WAL to that position within its first file, so the snapshot is
+    /// refused (`ErrorKind::Unsupported`) once the main WAL has reached the
+    /// end of its first file or relocation reclaimed that file, and while a
+    /// side WAL holds records, whose files the snapshot does not save. No
+    /// control region is stored while the snapshot is taken, so the saved
+    /// one references no position at or above the saved one. Every write
+    /// that took its WAL position before the call is in the snapshot: each
+    /// frame below the saved position is written and synced before the
+    /// snapshot's files are. After a crash the writer resumes at the end of
+    /// the last intact frame, and a restore replays the main WAL up to the
+    /// saved position as the snapshot's own history. The sync takes part in
+    /// the control-region stores' failure handling (see `StoreSync`): it is
+    /// refused after a failed one and fails the later ones when it fails.
     pub fn create_state_snapshot(&self, snapshot_path: PathBuf) -> DbResult<()> {
         let guard = self.control_region_store.lock();
-        let control_region_path = guard.path().clone();
-        drop(guard);
         let wal_position = self.wal_writer.position();
-        state_snapshot::create(&wal_position, &control_region_path, snapshot_path)
+        if self.wal.min_wal_position() > 0 {
+            return Err(state_snapshot::unsupported(
+                "relocation reclaimed the first main-WAL file",
+            )
+            .into());
+        }
+        if wal_position >= self.wal.wal_file_size() {
+            return Err(state_snapshot::unsupported(
+                "the main WAL has reached the end of its first file",
+            )
+            .into());
+        }
+        if self
+            .generation_writers
+            .iter()
+            .any(|writer| writer.position() > 0)
+        {
+            return Err(state_snapshot::unsupported("a side WAL holds records").into());
+        }
+        // A writer reports its allocation to the tracker only once its map
+        // exists, so wait for the allocator position read above rather than
+        // for what the tracker has received.
+        self.wal_writer.wait_processed_through(wal_position);
+        {
+            let mut sync = self.store_sync.lock();
+            if sync.failed {
+                return Err(StoreSync::failed_error());
+            }
+            let synced = sync
+                .injected_failure()
+                .and_then(|()| Ok(self.wal.fsync_from(0)?));
+            sync.failed = synced.is_err();
+            let _: u64 = synced?;
+        }
+        let pending = PendingSnapshot::capture(guard.path(), &self.config, wal_position)?;
+        drop(guard);
+        Ok(pending.save(snapshot_path)?)
     }
 
     /// Restore the database from a snapshot
@@ -1976,6 +3090,10 @@ impl Db {
         self.start_relocation_with_strategy(self.config.relocation_strategy)
     }
 
+    /// Starts a relocation pass with `strategy`, whatever strategy the
+    /// database is configured with. Only a WAL-based pass promotes records
+    /// of a `promote_during_relocation` key space; an index-based pass
+    /// relocates them inside the main WAL.
     pub fn start_relocation_with_strategy(
         &self,
         strategy: RelocationStrategy,
@@ -1988,6 +3106,8 @@ impl Db {
         self.start_blocking_relocation_with_strategy(self.config.relocation_strategy)
     }
 
+    /// [`Self::start_relocation_with_strategy`], returning once the pass is
+    /// done.
     pub fn start_blocking_relocation_with_strategy(&self, strategy: RelocationStrategy) {
         let (sender, receiver) = mpsc::channel();
         self.relocator
@@ -2028,8 +3148,19 @@ impl Db {
             })?
     }
 
-    /// Wait for all other strong owners to release the database, then synchronously
-    /// destroy it. The WAL writer joins its tracker and mapper during destruction.
+    /// Asks the relocation run under way, or the next one, to stop; the
+    /// returned receiver gets a message once it does.
+    #[cfg(test)]
+    pub(crate) fn cancel_relocation(&self) -> mpsc::Receiver<()> {
+        let (sender, receiver) = mpsc::channel();
+        self.relocator
+            .0
+            .send(RelocationCommand::Cancel(sender))
+            .unwrap();
+        receiver
+    }
+
+    /// Wait for all background threads to finish by polling until no strong references remain.
     ///
     /// The caller is responsible to make sure there are no other live user-owned
     /// `Arc` references to the database.
@@ -2458,10 +3589,11 @@ impl FlusherHost<WalPosition> for Db {
 }
 
 /// A WAL frame resolved on the record read path: either a plain record's
-/// key and value, or the decompressed body of a `CompressedBatch` for the
-/// caller to scan. See `Db::resolve_record_frame`.
+/// key, value and whether it is a relocation copy, or the decompressed body
+/// of a `CompressedBatch` for the caller to scan. See
+/// `Db::resolve_record_frame`.
 enum RecordFrame {
-    Record(Bytes, Bytes),
+    Record(Bytes, Bytes, bool),
     Batch(Bytes),
 }
 
@@ -2740,6 +3872,219 @@ mod tests;
 #[cfg(all(test, feature = "experimental-distributed"))]
 #[path = "db_tests/test_decode_record.rs"]
 mod decode_record_tests;
+
+#[cfg(test)]
+mod generation_wal_tests {
+    use super::*;
+    use crate::key_shape::{KeyShapeBuilder, KeyType};
+    use tempdir::TempDir;
+
+    /// After a WAL sync fails during a control-region store, every later
+    /// store of the `Db` fails too and stores nothing, and a reopen replays
+    /// from the last control region stored before the failure.
+    #[test]
+    fn test_store_after_a_failed_wal_sync_fails() {
+        let dir = TempDir::new("test_store_after_failed_sync").unwrap();
+        let mut config = Config::small();
+        config.wal_generations = 2;
+        let mut builder = KeyShapeBuilder::new();
+        builder.add_key_space("test", 8, 1, KeyType::uniform(1));
+        let key_shape = builder.build();
+        let config = Arc::new(config);
+        {
+            let db = Db::open(
+                dir.path(),
+                key_shape.clone(),
+                config.clone(),
+                Metrics::new(),
+            )
+            .unwrap();
+            let ks = db.ks("test");
+            db.insert(ks, 1u64.to_be_bytes().to_vec(), vec![1u8; 100])
+                .unwrap();
+            db.force_rebuild_control_region().unwrap();
+            let stored = db.control_region_store.lock().last_position();
+            db.insert(ks, 2u64.to_be_bytes().to_vec(), vec![2u8; 100])
+                .unwrap();
+            db.store_sync.lock().fail_next_sync = true;
+            for attempt in 0..3 {
+                assert!(
+                    db.force_rebuild_control_region().is_err(),
+                    "store attempt {attempt} after the failed sync"
+                );
+                assert_eq!(db.control_region_store.lock().last_position(), stored);
+            }
+            db.wait_for_background_threads_to_finish();
+        }
+        let db = Db::open(dir.path(), key_shape, config, Metrics::new()).unwrap();
+        let ks = db.ks("test");
+        for key in [1u64, 2] {
+            assert!(
+                db.get(ks, &key.to_be_bytes()).unwrap().is_some(),
+                "key {key} after the reopen"
+            );
+        }
+        db.force_rebuild_control_region().unwrap();
+    }
+
+    /// A state snapshot takes part in the stores' failure handling: it is
+    /// refused after a store's WAL sync failed, and once its own WAL sync
+    /// failed every later store and snapshot fails too.
+    #[test]
+    fn test_state_snapshot_after_a_failed_wal_sync_fails() {
+        let dir = TempDir::new("test_snapshot_after_failed_sync").unwrap();
+        let snapshot = TempDir::new("test_snapshot_after_failed_sync_saved").unwrap();
+        let mut builder = KeyShapeBuilder::new();
+        builder.add_key_space("test", 8, 1, KeyType::uniform(1));
+        let key_shape = builder.build();
+        let config = Arc::new(Config::small());
+        for snapshot_fails in [false, true] {
+            let db = Db::open(
+                dir.path(),
+                key_shape.clone(),
+                config.clone(),
+                Metrics::new(),
+            )
+            .unwrap();
+            let ks = db.ks("test");
+            db.insert(ks, 1u64.to_be_bytes().to_vec(), vec![1u8; 100])
+                .unwrap();
+            db.force_rebuild_control_region().unwrap();
+            db.store_sync.lock().fail_next_sync = true;
+            if snapshot_fails {
+                assert!(
+                    db.create_state_snapshot(snapshot.path().to_path_buf())
+                        .is_err(),
+                    "the snapshot whose WAL sync fails"
+                );
+                assert!(
+                    db.force_rebuild_control_region().is_err(),
+                    "a store after the snapshot's failed WAL sync"
+                );
+            } else {
+                assert!(
+                    db.force_rebuild_control_region().is_err(),
+                    "the store whose WAL sync fails"
+                );
+            }
+            assert!(
+                db.create_state_snapshot(snapshot.path().to_path_buf())
+                    .is_err(),
+                "a snapshot after the failed WAL sync (snapshot_fails = {snapshot_fails})"
+            );
+            db.wait_for_background_threads_to_finish();
+        }
+    }
+
+    #[test]
+    fn test_write_read_and_restart_generation_wal() {
+        let dir = TempDir::new("test_generation_wal").unwrap();
+
+        let mut config = Config::small();
+        config.wal_generations = 2; // G0 + G1
+
+        let mut builder = KeyShapeBuilder::new();
+        builder.add_key_space("test", 4, 1, KeyType::uniform(1));
+        let key_shape = builder.build();
+
+        let key = b"k001".to_vec();
+        let value = b"hello-generation-1".to_vec();
+
+        let pos_g1 = {
+            let db = Db::open(
+                dir.path(),
+                key_shape.clone(),
+                Arc::new(config.clone()),
+                Metrics::new(),
+            )
+            .unwrap();
+
+            let pos = db
+                .write_to_generation(1, KeySpace(0), key.clone(), value.clone())
+                .unwrap();
+
+            // High generation flag bit must be set.
+            assert_ne!(pos.offset() >> 63, 0, "G1 position must have gen flag set");
+            let gen_bits = db.config.generation_bits();
+            assert_eq!(pos.generation(gen_bits), 1);
+
+            let (k, v) = db
+                .read_record(pos)
+                .unwrap()
+                .expect("just-written record must be readable");
+            assert_eq!(k.as_ref(), key.as_slice());
+            assert_eq!(v.as_ref(), value.as_slice());
+
+            db.wait_for_background_threads_to_finish();
+            pos
+        };
+
+        // Reopen with the same config and verify the record survives restart.
+        let db = Db::open(dir.path(), key_shape, Arc::new(config), Metrics::new()).unwrap();
+
+        let (k, v) = db
+            .read_record(pos_g1)
+            .unwrap()
+            .expect("record must still be readable after restart");
+        assert_eq!(k.as_ref(), key.as_slice());
+        assert_eq!(v.as_ref(), value.as_slice());
+    }
+
+    /// A position that carries the tombstone sentinel offset with a length
+    /// other than `INVALID`'s must not be routed: with a side WAL configured
+    /// the offset decodes as a G1 position, and the read of a file that is
+    /// not there would report the key as garbage-collected.
+    #[test]
+    #[should_panic(expected = "tombstone sentinel offset")]
+    fn test_value_wal_for_rejects_sentinel_offset() {
+        let dir = TempDir::new("test_value_wal_for_sentinel").unwrap();
+        let mut config = Config::small();
+        config.wal_generations = 2; // G0 + G1
+        let mut builder = KeyShapeBuilder::new();
+        builder.add_key_space("test", 4, 1, KeyType::uniform(1));
+        let db = Db::open(
+            dir.path(),
+            builder.build(),
+            Arc::new(config),
+            Metrics::new(),
+        )
+        .unwrap();
+        let sentinel_offset = WalPosition::new(WalPosition::INVALID.offset(), 0);
+        assert!(
+            sentinel_offset.is_valid(),
+            "not equal to INVALID as a whole"
+        );
+        let _: (&Wal, WalPosition) = db.value_wal_for(sentinel_offset);
+    }
+
+    /// A position at the tombstone sentinel offset, with a length other than
+    /// `INVALID`'s, reads as gone, with and without a side WAL: index blobs
+    /// written by some earlier builds store tombstones that way.
+    #[test]
+    fn test_read_of_sentinel_offset_is_none() {
+        for wal_generations in [1, 2] {
+            let dir = TempDir::new("test_read_of_sentinel_offset").unwrap();
+            let mut config = Config::small();
+            config.wal_generations = wal_generations;
+            let mut builder = KeyShapeBuilder::new();
+            builder.add_key_space("test", 4, 1, KeyType::uniform(1));
+            let db = Db::open(
+                dir.path(),
+                builder.build(),
+                Arc::new(config),
+                Metrics::new(),
+            )
+            .unwrap();
+            for len in [0, 0x3FFF_FFFF] {
+                let position = WalPosition::new(WalPosition::INVALID.offset(), len);
+                assert!(
+                    db.read_value_entry(position).unwrap().is_none(),
+                    "{position:?} with wal_generations = {wal_generations}"
+                );
+            }
+        }
+    }
+}
 
 #[cfg(test)]
 mod multi_flusher_tests {

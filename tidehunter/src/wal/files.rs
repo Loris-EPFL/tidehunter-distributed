@@ -9,6 +9,7 @@ use std::fs::File;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 #[cfg(feature = "experimental-distributed")]
 use std::sync::atomic::AtomicUsize;
 
@@ -25,6 +26,10 @@ pub(crate) struct WalFiles {
     pub(crate) created: bool,
     #[cfg(feature = "experimental-distributed")]
     pub(crate) read_pins: Option<BTreeMap<WalFileId, Arc<AtomicUsize>>>,
+    /// How many times files were removed from the map, shared by every
+    /// version of it. Bumped before the version without them is published,
+    /// so a reader that finds a file gone also sees the bump.
+    pub(crate) deletions: Arc<AtomicU64>,
 }
 
 impl WalFiles {
@@ -77,6 +82,7 @@ impl WalFiles {
             #[cfg(feature = "experimental-distributed")]
             read_pins: None,
             files,
+            deletions: Default::default(),
         })
     }
 
@@ -120,6 +126,7 @@ impl WalFiles {
             created: false,
             read_pins,
             files,
+            deletions: Default::default(),
         })
     }
 
@@ -135,7 +142,7 @@ impl WalFiles {
             .expect("WalFiles is never empty")
     }
 
-    #[inline]
+    #[cfg(test)]
     pub(crate) fn current_file(&self) -> &Arc<File> {
         self.files
             .values()
@@ -154,7 +161,9 @@ impl WalFiles {
 
     /// Returns a new `WalFiles` with the listed file ids removed, along with
     /// the `(WalFileId, Arc<File>)` pairs that were removed. Ids not present
-    /// in the map contribute no entry to the returned vec.
+    /// in the map contribute no entry to the returned vec. When any file is
+    /// removed, `deletions` is bumped here, before the caller publishes the
+    /// new map.
     pub(crate) fn without_files(
         &self,
         to_remove: &[WalFileId],
@@ -172,6 +181,9 @@ impl WalFiles {
                 removed.push((*id, file));
             }
         }
+        if !removed.is_empty() {
+            self.deletions.fetch_add(1, Ordering::SeqCst);
+        }
         (
             Self {
                 base_path: self.base_path.clone(),
@@ -179,6 +191,7 @@ impl WalFiles {
                 #[cfg(feature = "experimental-distributed")]
                 read_pins,
                 files,
+                deletions: self.deletions.clone(),
             },
             removed,
         )
@@ -205,6 +218,7 @@ impl WalFiles {
             #[cfg(feature = "experimental-distributed")]
             read_pins,
             files,
+            deletions: self.deletions.clone(),
         }
     }
 }

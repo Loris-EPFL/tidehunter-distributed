@@ -542,6 +542,13 @@ impl IndexPosition for VersionPosition {
     type Tagged = TaggedVersionPosition;
 
     const LENGTH: usize = 28;
+    /// The hybrid loader frontier can fall (a held latch caps it below an
+    /// earlier commit), so a queued flush filters with its request-time cut.
+    const REQUEST_CUT: bool = true;
+    /// The hybrid index keeps the key-only fixed flat search.
+    const KEY_ONLY_FLAT_SEARCH: bool = true;
+    const REPLAY_COVERED_FILTER: crate::wal::position::ReplayCoveredFilter =
+        crate::wal::position::ReplayCoveredFilter::NonEmpty;
 
     const INVALID: Self = Self {
         packed: u64::MAX,

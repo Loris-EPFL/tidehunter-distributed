@@ -273,7 +273,7 @@ impl<P: IndexPosition> IndexTable<P> {
     fn checked_insert(&mut self, k: Bytes, v: IndexWalPosition<P>) -> WriteOrder {
         let k = k.into_owned();
 
-        // Enforce the ordering assertion for keys promoted to flat but not yet
+        // Enforce the recency assertion for keys promoted to flat but not yet
         // in `data`. Done before `entry` so the immutable flat read doesn't
         // overlap the mutable `data` borrow the entry holds (the `contains_key`
         // probe is debug/test-only — release does a single `data` descent).
@@ -282,9 +282,11 @@ impl<P: IndexPosition> IndexTable<P> {
         // older than a write landing now. A `Clean` flat entry is disk-derived
         // (`maybe_load`, `rebase_on_as_of`) or a demoted in-memory write, and
         // a disk-derived entry's offset says nothing about ordering: a
-        // relocated copy sits at a WAL-tail offset that can exceed a write
-        // allocated before the copy, and a disk tombstone carries the
-        // `INVALID` sentinel.
+        // relocated copy sits at a WAL-tail offset (or, promoted to a side
+        // WAL, at a generation-flagged one) that can exceed a write allocated
+        // before the copy, and a disk tombstone carries the `INVALID`
+        // sentinel. The check is `newer_than`, not raw offset order, so a
+        // flagged entry never outranks the incoming main-WAL write.
         #[cfg(any(debug_assertions, feature = "test_methods"))]
         if !self.data.contains_key(&k)
             && let Some(existing) = self.flat_binary_search(&k)
@@ -292,7 +294,7 @@ impl<P: IndexPosition> IndexTable<P> {
             && !P::tagged_is_sentinel(existing)
         {
             assert!(
-                P::tagged_position(existing).precedes(P::tagged_position(v)),
+                P::tagged_position(v).newer_than(P::tagged_position(existing)),
                 "Index WAL position must be increasing (flat)"
             );
         }
@@ -382,9 +384,17 @@ impl<P: IndexPosition> IndexTable<P> {
         // (`iter_with_tombstones`), after the frontier filter has run.
         for (k, positions) in dirty.data.iter() {
             for v in positions {
+                // Contract check ("dirty is the fresher side") is only
+                // decidable when both offsets live in the main WAL: a flagged
+                // offset (relocated side-WAL copy / tombstone sentinel) is not
+                // ordered against a G0 offset by magnitude, and its true
+                // recency depends on which merge produced it — see
+                // `IndexWalPosition::newer_than`.
                 #[cfg(any(debug_assertions, feature = "test_methods"))]
                 if promote_to_clean
                     && let Some(found) = self.data_get_latest(k)
+                    && !P::tagged_position(found).is_flagged()
+                    && !P::tagged_position(*v).is_flagged()
                     && P::tagged_position(*v).precedes(P::tagged_position(found))
                 {
                     panic!(
@@ -539,13 +549,13 @@ impl<P: IndexPosition> IndexTable<P> {
                 for e in &stale {
                     // Caller contract: any same-key `self.data` position is older
                     // than the dirty.flat value shadowing it — dropping a newer
-                    // one here would lose a write. A disk tombstone winner is the
-                    // exception: it carries the sentinel instead of a write
-                    // position, so there is nothing to order it against (see
-                    // [`disk_tombstone`]); a sentinel that happens to sort below
-                    // a real position would otherwise fail a legitimate merge.
+                    // one here would lose a write. Checkable only when both
+                    // offsets live in the main WAL; flagged offsets (relocated
+                    // copies, tombstone sentinels) carry no magnitude order
+                    // against G0 — see the Equal-arm comment above.
                     debug_assert!(
-                        winner == disk_tombstone::<P>()
+                        P::tagged_position(winner).is_flagged()
+                            || P::tagged_position(*e).is_flagged()
                             || !P::tagged_position(winner).precedes(P::tagged_position(*e)),
                         "fold_dirty_flat: dropping self.data position at {:?} newer than \
                          the dirty.flat value at {:?} that shadows it",
@@ -1064,11 +1074,9 @@ impl<P: IndexPosition> IndexTable<P> {
         if self.flat.is_empty() {
             // Fast path: only data entries (one per unique key, latest position).
             for (key, value) in self.data_iter_latest() {
-                let pos = if P::tagged_is_removed(*value) {
-                    P::INVALID
-                } else {
-                    P::tagged_update_position(*value)
-                };
+                // A tombstone, also one stored at the sentinel offset, is
+                // written as `INVALID`.
+                let pos = P::tagged_into_position(*value);
                 self.write_key_val(ks, out, visitor, key, pos);
             }
             return;
@@ -1109,11 +1117,7 @@ impl<P: IndexPosition> IndexTable<P> {
                 }
             };
 
-            let pos = if P::tagged_is_removed(iwp) {
-                P::INVALID
-            } else {
-                P::tagged_update_position(iwp)
-            };
+            let pos = P::tagged_into_position(iwp);
             self.write_key_val(ks, out, visitor, &key, pos);
 
             if advance_flat {
@@ -1174,9 +1178,10 @@ impl<P: IndexPosition> IndexTable<P> {
     }
 
     /// Returns the key slice and position for the entry at `idx`. O(1) via the offset table.
+    /// A tombstone is returned as `P::INVALID`.
     pub(super) fn flat_varlen_entry_at(buffer: &[u8], idx: usize) -> (&[u8], P) {
         let (key, iwp) = flat_entry_at::<P>(buffer, None, idx);
-        (key, P::tagged_update_position(iwp))
+        (key, P::tagged_into_position(iwp))
     }
 
     /// Lower bound: smallest index `i` where `buffer[i].key >= key`.
@@ -1185,14 +1190,16 @@ impl<P: IndexPosition> IndexTable<P> {
     }
 
     /// Binary-search a variable-length flat section for `key`.
-    /// Returns the position if found, None otherwise.
+    /// Returns the position if found, None otherwise. A tombstone is
+    /// found and returned as `P::INVALID`, so it shadows the key in deeper
+    /// levels.
     pub(super) fn flat_varlen_lookup(buffer: &[u8], key: &[u8]) -> Option<P> {
         let idx = flat_lower_bound::<P>(buffer, None, key);
         if idx >= flat_count::<P>(buffer, None) {
             return None;
         }
         let (found_key, iwp) = flat_entry_at::<P>(buffer, None, idx);
-        (found_key == key).then(|| P::tagged_update_position(iwp))
+        (found_key == key).then(|| P::tagged_into_position(iwp))
     }
 
     /// Append `(key, position)` pairs as a variable-length flat section into `out`.
@@ -1483,9 +1490,52 @@ impl<P: IndexPosition> IndexTable<P> {
 
     /// Retain only entries at or above the cut. Applied to both flat and data.
     /// `retain_flat` runs first so `retain`'s internal recount sees the final flat.
-    pub fn retain_above_position(&mut self, cut: P::Cut) {
-        self.retain_flat(|_, iwp| (!P::tagged_position(iwp).below(cut)).then_some(iwp));
-        self.retain(|_, v| !P::tagged_position(*v).below(cut));
+    ///
+    /// `cut` is a main-WAL (G0) offset for native positions, always below the
+    /// generation flag bit, so `at_or_above_cut` retains every flagged entry
+    /// (relocated side-WAL copies, tombstone sentinels) by construction. That
+    /// is the intended semantics: flagged entries are durable outside the main
+    /// WAL and no G0 cutoff can obsolete them — the comparison doubles as the
+    /// generation check.
+    ///
+    /// With `keep_tombstones`, nothing below the floor is dropped: a tombstone
+    /// is kept whatever its offset, and a value below the floor turns into a
+    /// tombstone at its offset. Either can shadow an older flagged value of
+    /// the same key, in this table or in a deeper level, that the floor does
+    /// not reach: a tombstone carries the G0 offset of its Remove frame, and a
+    /// value whose frame is gone must not let the older one show. A key space
+    /// with promoted records needs that; elsewhere every value an entry below
+    /// the floor shadows is below the floor too.
+    ///
+    /// Returns whether any entry was dropped or turned into a tombstone.
+    pub fn retain_above_position(&mut self, cut: P::Cut, keep_tombstones: bool) -> bool {
+        let keep = |iwp: &IndexWalPosition<P>| {
+            P::tagged_position(*iwp).at_or_above_cut(cut)
+                || (keep_tombstones && P::tagged_is_removed(*iwp))
+        };
+        let mut changed = false;
+        self.retain_flat(|_, iwp| {
+            if keep(&iwp) {
+                return Some(iwp);
+            }
+            changed = true;
+            keep_tombstones.then(|| P::tagged_into_removed(iwp))
+        });
+        self.data.retain(|_, positions| {
+            let latest = *positions.last().expect("data positions are never empty");
+            if keep(&latest) {
+                return true;
+            }
+            changed = true;
+            if keep_tombstones {
+                *positions = smallvec![P::tagged_into_removed(latest)];
+            }
+            keep_tombstones
+        });
+        let (kb, dc) = self.recount_stats();
+        self.key_bytes = kb;
+        self.dirty_count = dc;
+        changed
     }
 
     /// Compact index by retaining keys identified by the compactor.
@@ -2164,9 +2214,11 @@ impl TaggedWalPosition {
         }
     }
 
-    /// Constructs an IndexWalPosition<P> from a WAL position read off disk.
-    /// `WalPosition::INVALID` is the on-disk marker for a tombstone; any other
-    /// position is treated as a clean entry.
+    /// Constructs a tagged position from a WAL position read off disk.
+    /// `WalPosition::INVALID` is the on-disk marker for a tombstone, and any
+    /// position at its offset (`u64::MAX`) is one too: blobs written by
+    /// builds between `de06024` and `1866101` store tombstones with other
+    /// lengths. Any other position is treated as a clean entry.
     ///
     /// For a tombstone the concrete `len` is semantically meaningless (there
     /// is no WAL frame) — `into_wal_position()` collapses the `Removed` arm
@@ -2176,7 +2228,7 @@ impl TaggedWalPosition {
     /// (see `encode_kind_in_len` — it requires `len < 2^30`; the on-disk
     /// tombstone sentinel uses `len = u32::MAX`, which would violate that).
     pub(crate) fn from_disk(w: WalPosition) -> Self {
-        if w == WalPosition::INVALID {
+        if w.offset() == WalPosition::INVALID.offset() {
             Self {
                 offset: w.offset(),
                 len: 0,
@@ -2194,13 +2246,20 @@ impl TaggedWalPosition {
 
     /// If the index position is clean or modified, return the corresponding wal position.
     /// If the index wal position is removed, returns WalPosition::INVALID.
+    ///
+    /// No record lives at the tombstone sentinel offset (`u64::MAX`), so an
+    /// entry there of any kind or length is a tombstone too and also returns
+    /// `INVALID`. Decoding already turns such entries from blobs into
+    /// Removed ones; this covers one inserted into the overlay from such a
+    /// position.
     #[inline]
     pub(crate) fn into_wal_position(self) -> WalPosition {
         match self.kind {
+            IndexEntryKind::Removed => WalPosition::INVALID,
+            _ if self.offset == WalPosition::INVALID.offset() => WalPosition::INVALID,
             IndexEntryKind::Clean | IndexEntryKind::Modified => {
                 WalPosition::new(self.offset, self.len)
             }
-            IndexEntryKind::Removed => WalPosition::INVALID,
         }
     }
 
@@ -2210,6 +2269,14 @@ impl TaggedWalPosition {
 
     pub fn is_removed(&self) -> bool {
         self.kind == IndexEntryKind::Removed
+    }
+
+    /// A tombstone at this entry's offset.
+    pub(crate) fn into_removed(self) -> Self {
+        Self {
+            kind: IndexEntryKind::Removed,
+            ..self
+        }
     }
 
     pub fn is_clean(&self) -> bool {
@@ -2305,6 +2372,22 @@ mod tests {
     use super::flat::{decode_kind_from_len, encode_kind_in_len};
     use super::*;
     use crate::key_shape::{KeyIndexing, KeyShape, KeySpace, KeyType};
+
+    /// An entry at the tombstone sentinel offset is a tombstone whatever its
+    /// kind and length, in the overlay and once cleaned.
+    #[test]
+    fn test_sentinel_offset_entry_reads_as_tombstone() {
+        for len in [0, 0x3FFF_FFFF] {
+            let legacy = WalPosition::new(WalPosition::INVALID.offset(), len);
+            let mut table = IndexTable::default();
+            table.insert(Bytes::from(vec![1u8]), legacy);
+            table.insert(Bytes::from(vec![2u8]), WalPosition::test_value(100));
+            assert_eq!(table.get(&[1]), Some(WalPosition::INVALID), "overlay");
+            table.clean_self();
+            assert_eq!(table.get(&[1]), Some(WalPosition::INVALID), "cleaned");
+            assert_eq!(table.get(&[2]), Some(WalPosition::test_value(100)));
+        }
+    }
 
     #[test]
     fn test_encode_decode_kind_in_len() {
@@ -2705,7 +2788,7 @@ mod tests {
 
         // Retain only entries with offset > 250
         let len_before = index.len();
-        index.retain_above_position(LastProcessed::new(250));
+        assert!(index.retain_above_position(LastProcessed::new(250), false));
         let len_after = index.len();
         assert_eq!(len_before - len_after, 2); // Removed 2 entries
 

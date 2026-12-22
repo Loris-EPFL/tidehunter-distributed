@@ -72,6 +72,16 @@ pub struct KeySpaceConfig {
     unloaded_iterator: bool,
     #[serde(skip)]
     relocation_filter: Option<Arc<Box<dyn RelocationFilter>>>,
+    /// When true, records surviving relocation are written to the next
+    /// generation's side WAL rather than back to G0. Keyspaces with this
+    /// flag opt in to multi-generation behavior; everything else keeps the
+    /// single-WAL relocation behavior.
+    #[serde(default)]
+    promote_during_relocation: bool,
+    /// How many relocation passes a record must survive before it is
+    /// promoted; see `KeySpaceConfig::with_promote_after_passes`.
+    #[serde(default = "KeySpaceConfig::default_promote_after_passes")]
+    promote_after_passes: u8,
 }
 
 impl Default for KeySpaceConfig {
@@ -86,6 +96,8 @@ impl Default for KeySpaceConfig {
             index_format: IndexFormatType::default(),
             unloaded_iterator: true,
             relocation_filter: None,
+            promote_during_relocation: false,
+            promote_after_passes: Self::default_promote_after_passes(),
         }
     }
 }
@@ -497,6 +509,25 @@ impl KeySpaceDesc {
         self.config.unloaded_iterator
     }
 
+    /// Whether surviving records from this keyspace should be promoted to
+    /// the next WAL generation during relocation. Opt-in per keyspace via
+    /// `KeySpaceConfig::with_promote_during_relocation`.
+    pub(crate) fn promote_during_relocation(&self) -> bool {
+        self.config.promote_during_relocation
+    }
+
+    /// `KeySpaceConfig::with_promote_after_passes`.
+    pub(crate) fn promote_after_passes(&self) -> u8 {
+        self.config.promote_after_passes
+    }
+
+    /// Whether `other` has the same promotion settings
+    /// (`promote_during_relocation`, `promote_after_passes`).
+    fn promotion_matches(&self, other: &KeySpaceDesc) -> bool {
+        self.promote_during_relocation() == other.promote_during_relocation()
+            && self.promote_after_passes() == other.promote_after_passes()
+    }
+
     #[doc(hidden)] // Used by tools/tideconsole to display keyspace names
     pub fn name(&self) -> &str {
         &self.name
@@ -706,6 +737,42 @@ impl KeySpaceConfig {
         self
     }
 
+    /// Opt this keyspace in to multi-generation WAL: records that survive
+    /// a WAL-based relocation pass are written to the next generation's side
+    /// WAL instead of back to G0. Requires `Config::wal_generations >= 2`
+    /// and the WAL-based `Config::relocation_strategy`. How many passes a
+    /// record must survive first is set by `with_promote_after_passes`.
+    pub fn with_promote_during_relocation(mut self, enabled: bool) -> Self {
+        self.promote_during_relocation = enabled;
+        self
+    }
+
+    /// With `with_promote_during_relocation`, how many WAL-based relocation
+    /// passes a record must survive before it is promoted.
+    ///
+    /// - 1 (the default): a record is promoted the first time a pass finds
+    ///   it live.
+    /// - 2: the first pass copies it within the main WAL as usual, and it is
+    ///   promoted when a later pass finds that copy still live.
+    ///
+    /// A record that dies after its promotion leaves dead bytes in the side
+    /// WAL until its file is reclaimed, so a key space whose records often
+    /// outlive one pass but not two is better served by 2. The price is one
+    /// more copy of every long-lived record. The WAL marks a record as a
+    /// relocation copy but does not count passes, so no higher value exists.
+    pub fn with_promote_after_passes(mut self, passes: u8) -> Self {
+        assert!(
+            (1..=2).contains(&passes),
+            "promote_after_passes must be 1 or 2, given {passes}"
+        );
+        self.promote_after_passes = passes;
+        self
+    }
+
+    fn default_promote_after_passes() -> u8 {
+        1
+    }
+
     fn default_unloaded_iterator() -> bool {
         true
     }
@@ -836,6 +903,10 @@ impl KeyShape {
                     // The declared config overrides the registry's, but its
                     // on-disk layout (mutexes/key type/indexing) must match.
                     desc.assert_layout_matches(reg);
+                    // A process that does not declare the key space runs it
+                    // with the registry's config, so the registry follows
+                    // the promotion settings it was last declared with.
+                    changed |= !desc.promotion_matches(reg);
                     exposed.insert(desc.name().to_string(), id);
                     ordered.push(desc.with_id(id));
                 }

@@ -154,7 +154,7 @@ impl HybridControlRegion {
         locations: Vec<StreamLocation>,
     ) -> Self {
         Self {
-            region: ControlRegion::new(snapshot, cut, key_shape),
+            region: ControlRegion::new(snapshot, cut, key_shape, None),
             streams,
             cell_bytes,
             locations,

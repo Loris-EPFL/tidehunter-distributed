@@ -285,6 +285,7 @@ fn an_incomplete_batch_at_the_tail_is_discarded_after_spills() {
         use crate::wal::WalFailPointsInner;
         db.wal_writer.fp.0.store(Arc::new(WalFailPointsInner {
             fp_multi_write_before_write_buf: crate::failpoints::FailPoint::panic_after_n_calls(2),
+            ..WalFailPointsInner::default()
         }));
         let ks = db.single_ks();
         let mut batch = db.write_batch();
