@@ -1102,6 +1102,7 @@ fn commit_pool_failure_in_a_later_group_exposes_nothing() {
             value: Some(&value),
         })
         .collect();
+    table.fail_insert_after_staged_groups(2);
     table.fail_insert_at_member(2);
     let error = table
         .insert_published(&mutations, 64)
