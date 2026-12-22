@@ -1182,10 +1182,9 @@ impl RemoteDatabaseConfig {
                 } else {
                     write_frame
                 };
-                let retained =
-                    crate::distributed::tcp::LiveClientConfig::resume_retain_bytes_for(
-                        live.max_inflight_bytes,
-                    );
+                let retained = crate::distributed::tcp::LiveClientConfig::resume_retain_bytes_for(
+                    live.max_inflight_bytes,
+                );
                 let admitted = max_write.checked_mul(page_writes);
                 if admitted.is_none_or(|bytes| bytes > retained) {
                     return Err(LocalDbError::new(format!(

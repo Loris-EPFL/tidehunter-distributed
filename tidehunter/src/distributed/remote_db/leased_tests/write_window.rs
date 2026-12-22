@@ -116,11 +116,15 @@ fn packed_worker_keeps_large_frames_pipelined_and_rewrites_only_the_hole() {
     client.leased_test_hold_completions(&[first_page, second_page]);
     let (worker, failure) = start_worker(&fixture, client);
 
-    let first = worker.enqueue(1, vec![fixture.big_batch(1)]).expect("queued");
+    let first = worker
+        .enqueue(1, vec![fixture.big_batch(1)])
+        .expect("queued");
     wait_until("the first big page write is in flight", || {
         worker.client.lock().leased_test_packed_inflight_len() == 1
     });
-    let second = worker.enqueue(1, vec![fixture.big_batch(2)]).expect("queued");
+    let second = worker
+        .enqueue(1, vec![fixture.big_batch(2)])
+        .expect("queued");
     wait_until("the second big frame pipelines a fresh page write", || {
         let client = worker.client.lock();
         client.leased_test_slots_len() == 2 && client.leased_test_packed_inflight_len() == 2
@@ -190,7 +194,7 @@ fn packed_worker_reports_withheld_groups_unknown_on_error() {
 /// succeeds.
 #[test]
 fn packed_worker_seals_withheld_groups_across_a_rollover() {
-    let fixture = Fixture::new(DurabilityTier::Native, 16 * 1024);
+    let fixture = Fixture::new(DurabilityTier::Native, 20 * 1024);
     let mut client = packed_client(&fixture);
     client.leased_test_no_window(8);
     let first_page = client.leased_test_next_flight_id() + 2;
@@ -198,21 +202,30 @@ fn packed_worker_seals_withheld_groups_across_a_rollover() {
     client.leased_test_hold_completions(&[first_page, second_page]);
     let (worker, failure) = start_worker(&fixture, client);
 
-    let first = worker.enqueue(1, vec![fixture.big_batch(1)]).expect("queued");
+    let first = worker
+        .enqueue(1, vec![fixture.big_batch(1)])
+        .expect("queued");
     wait_until("the first page write is in flight", || {
         worker.client.lock().leased_test_packed_inflight_len() == 1
     });
-    let second = worker.enqueue(1, vec![fixture.big_batch(2)]).expect("queued");
+    let second = worker
+        .enqueue(1, vec![fixture.big_batch(2)])
+        .expect("queued");
     wait_until("the second fresh page write is in flight", || {
         worker.client.lock().leased_test_packed_inflight_len() == 2
     });
     let mut replies = vec![first, second];
-    let third = worker.enqueue(1, vec![fixture.big_batch(3)]).expect("queued");
+    let third = worker
+        .enqueue(1, vec![fixture.big_batch(3)])
+        .expect("queued");
     replies.push(third);
-    wait_until("a frame is withheld behind the full page-write window", || {
-        let client = worker.client.lock();
-        client.leased_test_packed_seal_withhelds() > 0
-    });
+    wait_until(
+        "a frame is withheld behind the full page-write window",
+        || {
+            let client = worker.client.lock();
+            client.leased_test_packed_seal_withhelds() > 0
+        },
+    );
     for sequence in 4..=6u64 {
         replies.push(
             worker
@@ -344,11 +357,15 @@ fn explicit_window_one_still_serializes_packed_frames() {
     let page_id = client.leased_test_next_flight_id() + 2;
     client.leased_test_hold_completions(&[page_id]);
     let (worker, failure) = start_worker(&fixture, client);
-    let first = worker.enqueue(1, vec![fixture.big_batch(1)]).expect("queued");
+    let first = worker
+        .enqueue(1, vec![fixture.big_batch(1)])
+        .expect("queued");
     wait_until("the window-one frame is in flight", || {
         worker.client.lock().leased_test_packed_inflight_len() == 1
     });
-    let second = worker.enqueue(1, vec![fixture.big_batch(2)]).expect("queued");
+    let second = worker
+        .enqueue(1, vec![fixture.big_batch(2)])
+        .expect("queued");
     wait_until("the second frame waits at the window", || {
         worker.accounting.formed_groups.lock().len() == 2
     });

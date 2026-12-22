@@ -1200,8 +1200,7 @@ impl Client {
     /// pages it supersedes. Sequential order keeps a torn frame at the tail: a
     /// first failure below a valid second frame leaves a hole recovery stops at.
     fn rewrite_retained(&mut self, deadline: Instant) -> Result<u64, TcpError> {
-        let retained: Vec<RetainedFrame> =
-            std::mem::take(&mut self.live_leased.retained).into();
+        let retained: Vec<RetainedFrame> = std::mem::take(&mut self.live_leased.retained).into();
         let open = {
             let packed = &self.live_leased.packed;
             (packed.appended_end() > packed.written_end).then(|| {
@@ -1279,7 +1278,9 @@ impl Client {
                 };
                 let end = task.offset.saturating_add(task.len);
                 let Some(slice) = bytes.get(task.offset..end) else {
-                    result = Err(TcpError::new("packed replay slice outside the retained page"));
+                    result = Err(TcpError::new(
+                        "packed replay slice outside the retained page",
+                    ));
                     break;
                 };
                 self.rewrite_packed_slice(

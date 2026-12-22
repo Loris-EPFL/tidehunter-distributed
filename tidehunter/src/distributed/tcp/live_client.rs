@@ -1069,9 +1069,7 @@ impl PackedPages {
                 return (limit > start).then_some((start, limit));
             };
             if blocked_start > start {
-                let limit = blocked_start
-                    .min(end)
-                    .min(start.saturating_add(max_write));
+                let limit = blocked_start.min(end).min(start.saturating_add(max_write));
                 if limit > start {
                     return Some((start, limit));
                 }
@@ -3799,30 +3797,29 @@ impl super::Client {
     /// non-zero `max_wait_us` also seals at that deadline; zero never adds a
     /// timer, so the default path keeps today's latency.
     pub(crate) fn leased_packed_seal_withheld(&mut self, frame_len: usize) -> bool {
-        let withheld = if !self.frame_packing.is_pack()
-            || self.live_leased.packed.inflight.is_empty()
-        {
-            false
-        } else if self.live_leased.packed.inflight.len() >= self.packed_page_inflight {
-            true
-        } else if let Some(current) = self.live_leased.current.as_ref() {
-            let cursor = current.cursor();
-            let highest_end = self
-                .live_leased
-                .packed
-                .inflight
-                .iter()
-                .map(|write| write.end)
-                .max()
-                .unwrap_or(0);
-            let frame_end = u64::try_from(frame_len)
-                .ok()
-                .and_then(|len| cursor.checked_add(len))
-                .unwrap_or(u64::MAX);
-            frame_end <= highest_end
-        } else {
-            false
-        };
+        let withheld =
+            if !self.frame_packing.is_pack() || self.live_leased.packed.inflight.is_empty() {
+                false
+            } else if self.live_leased.packed.inflight.len() >= self.packed_page_inflight {
+                true
+            } else if let Some(current) = self.live_leased.current.as_ref() {
+                let cursor = current.cursor();
+                let highest_end = self
+                    .live_leased
+                    .packed
+                    .inflight
+                    .iter()
+                    .map(|write| write.end)
+                    .max()
+                    .unwrap_or(0);
+                let frame_end = u64::try_from(frame_len)
+                    .ok()
+                    .and_then(|len| cursor.checked_add(len))
+                    .unwrap_or(u64::MAX);
+                frame_end <= highest_end
+            } else {
+                false
+            };
         #[cfg(test)]
         if withheld {
             self.live_leased.packed_seal_withhelds =
@@ -5258,8 +5255,7 @@ impl super::Client {
             deadline,
             submitted_at,
         });
-        self.live_leased.packed.flushed_through =
-            self.live_leased.packed.submitted_frontier();
+        self.live_leased.packed.flushed_through = self.live_leased.packed.submitted_frontier();
         let mut deferrals = 0u64;
         let mut deferral_ns = 0u64;
         let mut overlaps = 0u64;
