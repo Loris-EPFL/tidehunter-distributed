@@ -450,15 +450,16 @@ fn an_unforced_store_must_cover_the_scan_cut_itself() {
 }
 
 #[test]
-fn a_forced_store_is_bounded_by_its_flush_frontier_not_its_cut() {
+fn a_forced_store_must_cover_the_scan_cut_at_both_cut_and_frontier() {
     let q = version(10);
-    // The forced cut is the previous target: it is not the gate value, so it is
-    // varied below, at and above `q` to show that only the frontier the store
-    // used matters.
-    for cut in [version(0), version(9), version(10), version(99)] {
-        assert!(!usable_after_snapshot(true, true, cut, version(9), q));
-        assert!(usable_after_snapshot(true, true, cut, version(10), q));
-        assert!(usable_after_snapshot(true, true, cut, version(11), q));
+    for cut in [version(9), version(10), version(11)] {
+        for promotion_cut in [version(9), version(10), version(11)] {
+            assert_eq!(
+                usable_after_snapshot(true, true, cut, promotion_cut, q),
+                cut >= q && promotion_cut >= q,
+                "cut {cut:?}, promotion {promotion_cut:?}, q {q:?}"
+            );
+        }
     }
 }
 

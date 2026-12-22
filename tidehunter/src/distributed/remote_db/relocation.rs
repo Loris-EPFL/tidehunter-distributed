@@ -237,13 +237,12 @@ fn cancelled() -> LocalDbError {
     LocalDbError::new("relocation pass cancelled by shutdown")
 }
 
-/// Whether a store may carry the pass's adoption and retirement. A non-forced
-/// store must itself cover the scan cut (`cut >= q`, Amendment 13a). A forced
-/// store keeps the previous target by design, so it is bounded by the flush
-/// frontier it actually used instead (`promotion_cut >= q`); its `cut` is the
-/// previous target, not the gate value, and is ignored whether it sits below,
-/// at or above `q`. A store that did not store is never usable, whatever the
-/// other fields say.
+/// Whether a store may carry the pass's adoption and retirement. Every stored
+/// region must cover the scan cut (`cut >= q`, Amendment 13a) because its rows
+/// are built at `cut`. A forced store must also have a flush frontier at or
+/// above `q` (`promotion_cut >= q`). A store that covers neither stays
+/// deferred for the next trigger instead of adopting starts or retiring files.
+/// A store that did not store is never usable, whatever the other fields say.
 pub(super) fn usable_after_snapshot(
     stored: bool,
     forced: bool,
@@ -251,7 +250,7 @@ pub(super) fn usable_after_snapshot(
     promotion_cut: BatchVersion,
     q: BatchVersion,
 ) -> bool {
-    stored && if forced { promotion_cut >= q } else { cut >= q }
+    stored && cut >= q && (!forced || promotion_cut >= q)
 }
 
 /// Whether `position` lies below the exclusive byte target of its own stream.

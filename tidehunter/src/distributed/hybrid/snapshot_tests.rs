@@ -19,6 +19,7 @@ use crate::distributed::durability::DurabilityTier;
 use crate::distributed::types::{BatchVersion, PhysicalValueAddress, RecordKind};
 use crate::key_shape::{KeyShape, KeyType};
 use crate::metrics::Metrics;
+use crate::wal::position::IndexCut;
 use minibytes::Bytes;
 use std::sync::Arc;
 
@@ -574,6 +575,71 @@ fn a_forced_store_re_covers_the_same_cut_and_flushes_every_dirty_cell() {
     let error = rebuild_control_region(&fixture.table, true, None, &[])
         .expect_err("a forced store needs a frontier");
     assert!(error.to_string().contains("requires a promotion frontier"));
+}
+
+#[test]
+fn a_none_latch_before_the_head_read_defers_a_forced_store() {
+    let fixture = Fixture::new("hybrid-snapshot-none-before-head");
+    fixture.put(2);
+    fixture.advance(3);
+    let baseline =
+        rebuild_control_region(&fixture.table, true, Some(version(3)), &[]).expect("baseline");
+    assert!(baseline.stored);
+    let stored = fixture.table.stored_cut();
+    fixture.put(4);
+    fixture.advance(5);
+    let latch = fixture.cuts.pin_cut(<BatchVersion as IndexCut>::NONE);
+    let deferred = rebuild_control_region(&fixture.table, true, Some(version(5)), &[])
+        .expect("a NONE latch defers the forced store");
+    assert!(!deferred.stored && !deferred.forced, "{deferred:?}");
+    assert_eq!(
+        fixture.table.stored_cut(),
+        stored,
+        "the previous region stays authoritative"
+    );
+    drop(latch);
+    let retry = rebuild_control_region(&fixture.table, true, Some(version(5)), &[])
+        .expect("the next pass stores");
+    assert!(retry.stored, "{retry:?}");
+    assert_eq!(retry.cut, version(5));
+}
+
+#[test]
+fn a_none_latch_between_the_head_read_and_flush_defers_a_forced_store() {
+    let fixture = Fixture::new("hybrid-snapshot-none-after-head");
+    fixture.put(2);
+    fixture.advance(3);
+    let baseline =
+        rebuild_control_region(&fixture.table, true, Some(version(3)), &[]).expect("baseline");
+    assert!(baseline.stored);
+    let stored = fixture.table.stored_cut();
+    fixture.put(4);
+    fixture.advance(5);
+    let (entered, resume) = fixture.table.pause_next_pass();
+    std::thread::scope(|scope| {
+        let pass =
+            scope.spawn(|| rebuild_control_region(&fixture.table, true, Some(version(5)), &[]));
+        entered
+            .recv_timeout(std::time::Duration::from_secs(60))
+            .expect("the pass parked after choosing its head");
+        let latch = fixture.cuts.pin_cut(<BatchVersion as IndexCut>::NONE);
+        resume.send(()).expect("resume the parked pass");
+        let deferred = pass
+            .join()
+            .expect("snapshot thread")
+            .expect("a NONE latch defers the forced store");
+        assert!(!deferred.stored && !deferred.forced, "{deferred:?}");
+        assert_eq!(
+            fixture.table.stored_cut(),
+            stored,
+            "the previous region stays authoritative"
+        );
+        drop(latch);
+    });
+    let retry = rebuild_control_region(&fixture.table, true, Some(version(5)), &[])
+        .expect("the next pass stores");
+    assert!(retry.stored, "{retry:?}");
+    assert_eq!(retry.cut, version(5));
 }
 
 #[test]
