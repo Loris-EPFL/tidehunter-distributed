@@ -106,12 +106,19 @@ negative control that weakens one ordering to `Relaxed`:
   deadlock.
 - `RangeFlag`: a publication above a range applies only after the range's clear
   (`range_flag/loom_tests.rs`).
+- `DirtyFlag`: a `take` that sees a mark sees what the producer staged before
+  it (`pending/loom_tests.rs`).
 
 `RetireGate` and `RingPool` have no Loom model. Their proofs rest on `SeqCst`
-loads, stores and read-modify-writes, and Loom treats `SeqCst` accesses as
-`AcqRel` (only `fence(SeqCst)` is modelled: Loom README, "Unsupported
-features"), so it rejects a correct handshake. Shuttle checks their
-interleavings.
+accesses, and Loom treats those as `AcqRel` (only `fence(SeqCst)` is modelled:
+Loom README, "Unsupported features"). For `RetireGate`, whose accesses are all
+`SeqCst`, Loom's failure is a false alarm. `RingPool` has a real gap in the
+C++20 model: the rescan in `checkout_until` uses a compare-exchange with an
+`Acquire` failure ordering, so a waiter may miss a slot that `release` freed
+and park until its deadline. x86-64 and `AArch64` code does not allow it. No
+model here sees it: shuttle runs every atomic as `SeqCst`.
+
+`CommitFlag` and `SlotCredit` have no Loom model yet.
 
 ## Next models
 
