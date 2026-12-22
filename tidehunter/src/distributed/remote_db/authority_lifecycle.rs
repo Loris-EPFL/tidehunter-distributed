@@ -349,11 +349,10 @@ fn acquire_authority_lock(
 pub(super) fn open_authority(
     path: &Path,
     config: &mut RemoteDatabaseConfig,
-    shape_yaml: &str,
+    declared_shape: &KeyShape,
     new_manifest: impl FnOnce(&RemoteDatabaseConfig, &str) -> AuthorityManifest,
 ) -> Result<OpenedAuthority, LocalDbError> {
-    let declared = shape_compat::parse_shape(shape_yaml, "declared shape")
-        .map_err(|error| LocalDbError::with_kind(error.kind(), error.to_string()))?;
+    let declared = declared_shape.clone();
     let namespace = NamespaceGuard::acquire(path, NamespaceMode::Open)?;
     step(AuthorityStep::OpenAfterNamespace)?;
     let lock = acquire_authority_lock(namespace.target(), &config.index)?;
@@ -389,20 +388,26 @@ pub(super) fn open_authority(
         }
         let registry = shape_compat::parse_shape(&manifest.shape_yaml, "authority manifest shape")
             .map_err(|error| LocalDbError::with_kind(error.kind(), error.to_string()))?;
-        let reconciled = shape_compat::reconcile(declared, Some(&registry)).map_err(|error| {
-            LocalDbError::with_kind(error.kind(), format!("schema reconciliation: {error}"))
-        })?;
+        let reconciled =
+            shape_compat::reconcile(declared.clone(), Some(&registry)).map_err(|error| {
+                LocalDbError::with_kind(error.kind(), format!("schema reconciliation: {error}"))
+            })?;
         let canonical_yaml = reconciled
             .shape
             .to_yaml()
             .map_err(LocalDbError::component)?;
         let mut manifest = manifest;
+        let mut provisioning = lifecycle == AuthorityLifecycle::Provisioning;
         if reconciled.appended {
+            // The extended manifest and the incomplete provisioning marker are
+            // one durable write before any owner sees the new shape.
             manifest.shape_yaml = canonical_yaml.clone();
+            manifest.lifecycle = Some(AuthorityLifecycle::Provisioning);
             persist_manifest(&path, &manifest, CoordinatorIoCategory::Open)?;
             step(AuthorityStep::ProvisionAfterManifest)?;
+            provisioning = true;
         }
-        if lifecycle == AuthorityLifecycle::Provisioning {
+        if provisioning {
             if manifest.shape_yaml != canonical_yaml {
                 manifest.shape_yaml = canonical_yaml.clone();
                 persist_manifest(&path, &manifest, CoordinatorIoCategory::Open)?;
@@ -412,11 +417,6 @@ pub(super) fn open_authority(
             manifest.lifecycle = Some(AuthorityLifecycle::Ready);
             persist_manifest(&path, &manifest, CoordinatorIoCategory::Open)?;
             step(AuthorityStep::ProvisionAfterReady)?;
-        } else {
-            // A prior open may have persisted the extended manifest and then
-            // stopped before every owner acknowledged its shape. Repeating the
-            // idempotent provision converges all owners before fencing.
-            provision_owners(config, &manifest, &canonical_yaml)?;
         }
         return Ok(OpenedAuthority {
             lock,
@@ -598,8 +598,7 @@ pub(crate) fn provision_for_test(
     config: &mut RemoteDatabaseConfig,
 ) -> Result<(), LocalDbError> {
     config.validate()?;
-    let shape_yaml = shape.to_yaml().map_err(LocalDbError::component)?;
-    open_authority(path, config, &shape_yaml, |config, shape_yaml| {
+    open_authority(path, config, shape, |config, shape_yaml| {
         super::new_authority_manifest(config, shape_yaml)
     })
     .map(drop)

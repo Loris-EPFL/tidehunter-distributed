@@ -1428,6 +1428,32 @@ impl StorageNode {
     ) -> Result<Arc<Self>, TcpError> {
         inventory::with_live_target_fixture(configfs, || Self::open(config, metrics))
     }
+    /// Extend the database's keyspace shape in place, without opening a new
+    /// owner incarnation. The lifecycle gate excludes fencing while streams
+    /// persist their registrations, and the inventory lock releases around the
+    /// manifest install.
+    pub(crate) fn adopt_shape(&self, shape: crate::key_shape::KeyShape) -> Result<(), TcpError> {
+        let _lifecycle = self.control_context.lifecycle.lock();
+        let mut guard = self.inventory.lock();
+        inventory::NodeInventory::adopt_shape(&mut guard, shape)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn fail_next_shape_adopt_after_for_test(&self, streams: usize) {
+        inventory::fail_adopt_shape_after_for_test(streams);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn clear_shape_adopt_fail_for_test(&self) {
+        inventory::clear_adopt_shape_fail_for_test();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn stream_count_for_test(&self) -> usize {
+        let _lifecycle = self.control_context.lifecycle.lock();
+        self.inventory.lock().stream_count()
+    }
+
     pub fn status(&self) -> Result<NodeStatus, TcpError> {
         if self.control_context.poison_pending.load(Ordering::Acquire) {
             return Err(TcpError::new("reader authority is poison-pending"));

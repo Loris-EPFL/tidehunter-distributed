@@ -329,25 +329,22 @@ impl Actor {
                 };
                 match entry.state {
                     HostState::Ready => {
-                        let route = self.core.route(&request.database);
-                        let route_matches = route.as_ref().is_some_and(|node| {
-                            node.status().ok().is_some_and(|status| {
-                                shape_compat::parse_shape(&status.shape_yaml, "owner shape")
-                                    .ok()
-                                    .is_some_and(|shape| {
-                                        shape_compat::same_compatible(&shape, &requested_shape)
-                                            .is_ok()
-                                    })
-                            })
-                        });
-                        if route.is_none() || !route_matches {
-                            if route.is_some() {
-                                self.close(&request.database)?;
-                            }
+                        let Some(node) = self.core.route(&request.database) else {
                             let node = self.core.open_database(&entry)?;
                             let (limits, _) = self.core.serving()?;
                             node.validate_limits(limits)?;
                             self.core.routes.write().insert(request.database, node);
+                            return self.ack(&entry);
+                        };
+                        let route_matches = node.status().ok().is_some_and(|status| {
+                            shape_compat::parse_shape(&status.shape_yaml, "owner shape")
+                                .ok()
+                                .is_some_and(|shape| {
+                                    shape_compat::same_compatible(&shape, &requested_shape).is_ok()
+                                })
+                        });
+                        if !route_matches {
+                            node.adopt_shape(requested_shape)?;
                         }
                         return self.ack(&entry);
                     }

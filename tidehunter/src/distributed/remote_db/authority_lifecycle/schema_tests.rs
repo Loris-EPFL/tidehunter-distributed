@@ -1,11 +1,17 @@
 use super::super::pipeline_tests::Fixture;
 use super::{AuthorityStep, set_step_hook};
+use crate::Decision;
 use crate::db::DbError;
+use crate::distributed::codec::Mutation;
+use crate::distributed::durability::DurableCutConfig;
 use crate::distributed::remote_db::{MANIFEST, OpenInterruption, RemoteDatabase};
 use crate::distributed::sui::Db;
-use crate::key_shape::{KeyIndexing, KeyShape, KeyShapeBuilder, KeySpaceConfig, KeyType};
+use crate::key_shape::{KeyIndexing, KeyShape, KeyShapeBuilder, KeySpace, KeySpaceConfig, KeyType};
+use crate::minibytes::Bytes;
+use std::collections::HashSet;
 use std::io::ErrorKind;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 fn shape(entries: &[(&str, KeyIndexing, usize)]) -> KeyShape {
     let mut builder = KeyShapeBuilder::new();
@@ -199,6 +205,180 @@ fn reopen_recovers_after_a_manifest_crash() {
 #[test]
 fn reopen_recovers_after_an_owner_update_crash() {
     assert_reopen_recovers_after_crash_at(AuthorityStep::ProvisionAfterOwner(0));
+}
+
+#[test]
+fn reopen_preserves_compactor_and_relocation_filter() {
+    let compactions = Arc::new(AtomicUsize::new(0));
+    let filters = Arc::new(AtomicUsize::new(0));
+    let build = |entries: &[(&str, usize)]| {
+        let mut builder = KeyShapeBuilder::new();
+        for (name, cache) in entries {
+            let compactions = Arc::clone(&compactions);
+            let filters = Arc::clone(&filters);
+            let config = KeySpaceConfig::new()
+                .with_value_cache_size(*cache)
+                .with_compactor(Box::new(move |_keys| {
+                    compactions.fetch_add(1, Ordering::Relaxed);
+                    HashSet::<Bytes>::new()
+                }))
+                .with_relocation_filter(move |_, _| {
+                    filters.fetch_add(1, Ordering::Relaxed);
+                    Decision::Keep
+                });
+            builder.add_key_space_config_indexing(*name, fixed(), 1, KeyType::uniform(1), config);
+        }
+        builder.build()
+    };
+    let fixture = fixture(build(&[("alpha", 1), ("beta", 1)]));
+    let check = |db: &Db, expected: usize| {
+        let alpha = db.try_ks("alpha").expect("alpha");
+        let desc = db.shape().ks(alpha);
+        let compactor = desc.compactor().expect("compactor survives open");
+        let keys = [Bytes::from_static(b"key")];
+        let mut iter = keys.iter();
+        let _ = compactor(&mut iter);
+        let filter = desc.relocation_filter().expect("filter survives open");
+        let _ = filter(b"key", b"value");
+        assert_eq!(compactions.load(Ordering::Relaxed), expected);
+        assert_eq!(filters.load(Ordering::Relaxed), expected);
+    };
+    let db = open(&fixture, build(&[("alpha", 1), ("beta", 1)]));
+    check(&db, 1);
+    close(db);
+    let db = open(&fixture, build(&[("beta", 2), ("alpha", 2)]));
+    check(&db, 2);
+    close(db);
+    let db = open(&fixture, build(&[("beta", 3), ("alpha", 3), ("gamma", 3)]));
+    check(&db, 3);
+    close(db);
+}
+
+fn put(keyspace: u8, key: u32, value: u8) -> Mutation {
+    Mutation::Put {
+        keyspace: KeySpace(keyspace),
+        key: key.to_be_bytes().to_vec().into(),
+        value: vec![value; 16].into(),
+    }
+}
+
+fn read_remote(db: &mut RemoteDatabase, keyspace: u8, key: u32) -> Option<u8> {
+    db.get(KeySpace(keyspace), &key.to_be_bytes())
+        .expect("get")
+        .map(|value| value[0])
+}
+
+#[test]
+fn client_crash_and_reopen_with_appended_table_keeps_confirmed_write() {
+    let initial = shape(&[("alpha", fixed(), 1)]);
+    let fixture = Fixture::new_with_root(
+        tempdir::TempDir::new("schema-client-crash").expect("temp dir"),
+        2,
+        128,
+        initial.clone(),
+        2,
+        |config| {
+            config.durable_cut = DurableCutConfig {
+                lag_ms: 3_600_000,
+                ..DurableCutConfig::default()
+            };
+        },
+        |_| {},
+    );
+    let db = RemoteDatabase::open_local_live_fixture(
+        &authority_path(&fixture),
+        &initial,
+        fixture.config.clone(),
+    )
+    .expect("open the initial database");
+    db.write_batch(fixture.operation(0, 1), vec![put(0, 1, 1)])
+        .expect("write the flushed prefix");
+    db.core.flush_durable().expect("flush the prefix");
+    let failed = fixture.operation(1, 2);
+    db.core.test_hooks.lock().fail_prepared_operation = Some(failed);
+    assert!(
+        db.write_batch(failed, vec![put(0, 2, 2)]).is_err(),
+        "the aborted version leaves a gap"
+    );
+    let tail = db
+        .write_batch(fixture.operation(0, 3), vec![put(0, 3, 3)])
+        .expect("write the confirmed tail");
+    assert_eq!(tail.sequence, 2);
+    db.core.test_hooks.lock().skip_shutdown_checkpoint = true;
+    db.shutdown()
+        .expect("crash without a coordinator checkpoint");
+
+    let extended = shape(&[("alpha", fixed(), 1), ("gamma", fixed(), 1)]);
+    let mut db = RemoteDatabase::open_local_live_fixture(
+        &authority_path(&fixture),
+        &extended,
+        fixture.config.clone(),
+    )
+    .expect("reopen with the appended table");
+    assert_eq!(read_remote(&mut db, 0, 1), Some(1));
+    assert_eq!(read_remote(&mut db, 0, 2), None);
+    assert_eq!(
+        read_remote(&mut db, 0, 3),
+        Some(3),
+        "a confirmed batch above the aborted version must survive the appended table reopen"
+    );
+    db.write_batch(fixture.operation(0, 4), vec![put(1, 7, 9)])
+        .expect("write the appended table");
+    assert_eq!(read_remote(&mut db, 1, 7), Some(9));
+    db.shutdown().expect("close");
+}
+
+#[test]
+fn owner_shape_crash_between_two_streams_converges_without_new_incarnation() {
+    let initial = shape(&[("alpha", fixed(), 1)]);
+    let fixture = fixture(initial.clone());
+    let path = authority_path(&fixture);
+    let mut first =
+        RemoteDatabase::open_local_live_fixture(&path, &initial, fixture.config.clone())
+            .expect("open");
+    let database = first.database_id();
+    first
+        .write_batch(fixture.operation(0, 1), vec![put(0, 1, 11)])
+        .expect("write");
+    first.shutdown().expect("close first generation");
+    let second = RemoteDatabase::open_local_live_fixture(&path, &initial, fixture.config.clone())
+        .expect("second open");
+    second.shutdown().expect("close second generation");
+
+    let node = fixture.hosts[0]
+        .database(&database)
+        .expect("owner route after two generations");
+    assert!(
+        node.stream_count_for_test() >= 2,
+        "the owner holds a sealed stream and the new stream"
+    );
+    let incarnation = node.status().expect("status").incarnation;
+    node.fail_next_shape_adopt_after_for_test(1);
+    let extended = shape(&[("alpha", fixed(), 1), ("gamma", fixed(), 1)]);
+    let crashed = RemoteDatabase::open_local_live_fixture(&path, &extended, fixture.config.clone());
+    node.clear_shape_adopt_fail_for_test();
+    assert!(
+        crashed.is_err(),
+        "the first owner stops between two streams"
+    );
+
+    let mut reopened =
+        RemoteDatabase::open_local_live_fixture(&path, &extended, fixture.config.clone())
+            .expect("reopen converges the two streams");
+    assert_eq!(read_remote(&mut reopened, 0, 1), Some(11));
+    reopened
+        .write_batch(fixture.operation(0, 2), vec![put(1, 2, 22)])
+        .expect("write the appended table");
+    assert_eq!(read_remote(&mut reopened, 1, 2), Some(22));
+    let node = fixture.hosts[0]
+        .database(&database)
+        .expect("owner route after convergence");
+    assert_eq!(
+        node.status().expect("status").incarnation,
+        incarnation,
+        "shape adoption keeps the owner incarnation"
+    );
+    reopened.shutdown().expect("close");
 }
 
 #[test]

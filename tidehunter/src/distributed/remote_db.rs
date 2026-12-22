@@ -1974,7 +1974,6 @@ impl RemoteDatabase {
         if let Some(report) = config.index.unsupported_report(&path.display().to_string()) {
             eprintln!("{report}");
         }
-        let shape_yaml = shape.to_yaml().map_err(LocalDbError::component)?;
         // Namespace locks, native lock, pending-drop recovery and, for a new
         // path, identity provisioning on every owner. The resolved config
         // carries the provisioned database identity from here on.
@@ -1986,12 +1985,9 @@ impl RemoteDatabase {
             namespace: _namespace,
             shape,
             exposed: keyspaces,
-        } = authority_lifecycle::open_authority(
-            path,
-            &mut config,
-            &shape_yaml,
-            |config, shape_yaml| new_authority_manifest(config, shape_yaml),
-        )?;
+        } = authority_lifecycle::open_authority(path, &mut config, shape, |config, shape_yaml| {
+            new_authority_manifest(config, shape_yaml)
+        })?;
         let manifest_shape =
             super::shape_compat::parse_shape(&manifest.shape_yaml, "authority manifest shape")
                 .map_err(|error| LocalDbError::with_kind(error.kind(), error.to_string()))?;

@@ -180,6 +180,20 @@ pub(super) type LifecycleSlot = Option<super::super::nvmeof::live_target::LiveTa
 /// final shutdown join it while they hold the gate.
 pub(super) type LifecycleGate = Arc<Mutex<LifecycleSlot>>;
 
+#[cfg(test)]
+static ADOPT_SHAPE_FAIL_AFTER: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
+#[cfg(test)]
+pub(crate) fn fail_adopt_shape_after_for_test(streams: usize) {
+    ADOPT_SHAPE_FAIL_AFTER.store(streams, std::sync::atomic::Ordering::Relaxed);
+}
+
+#[cfg(test)]
+pub(crate) fn clear_adopt_shape_fail_for_test() {
+    ADOPT_SHAPE_FAIL_AFTER.store(0, std::sync::atomic::Ordering::Relaxed);
+}
+
 /// Access to an inventory that a lifecycle step may release during I/O.
 pub(super) trait InventoryAccess: std::ops::DerefMut<Target = NodeInventory> {
     /// Run `io` without the inventory mutex, then take it again.
@@ -690,8 +704,11 @@ impl NodeInventory {
                         PartitionLog::recover_sealed(&path, &expected, metrics.clone())
                     };
                     let log = log.map_err(TcpError::component)?;
-                    if crate::distributed::shape_compat::same_compatible(log.key_shape(), &shape)
-                        .is_err()
+                    if crate::distributed::shape_compat::same_compatible(
+                        log.key_shape().as_ref(),
+                        &shape,
+                    )
+                    .is_err()
                     {
                         return Err(TcpError::new("node stream schema differs"));
                     }
@@ -1181,6 +1198,49 @@ impl NodeInventory {
                 .any(|entry| { entry.epoch == epoch && entry.state == EpochState::Sealed })
         );
         Arc::clone(self.logs.get(&epoch).expect("sealed stream missing"))
+    }
+
+    /// Extend the in-memory and durable shape of every stream without opening a
+    /// new owner incarnation. Each stream registration is committed before its
+    /// descriptor is replaced; the manifest is persisted after all streams.
+    pub(super) fn adopt_shape<H: InventoryAccess>(
+        inventory: &mut H,
+        shape: KeyShape,
+    ) -> Result<(), TcpError> {
+        let manifest_shape = crate::distributed::shape_compat::parse_shape(
+            &inventory.manifest.shape_yaml,
+            "owner manifest shape",
+        )
+        .map_err(|error| TcpError::with_kind(error.kind(), error.to_string()))?;
+        crate::distributed::shape_compat::prefix_extension(&manifest_shape, &shape).map_err(
+            |error| {
+                TcpError::with_kind(
+                    error.kind(),
+                    format!("owner manifest shape differs: {error}"),
+                )
+            },
+        )?;
+        let shape_yaml = shape.to_yaml().map_err(TcpError::component)?;
+        #[cfg(test)]
+        let fail_after = ADOPT_SHAPE_FAIL_AFTER.load(std::sync::atomic::Ordering::Relaxed);
+        for (index, log) in inventory.logs.values().enumerate() {
+            log.adopt_shape(shape.clone())
+                .map_err(TcpError::component)?;
+            #[cfg(test)]
+            if fail_after != 0 && index + 1 >= fail_after {
+                ADOPT_SHAPE_FAIL_AFTER.store(0, std::sync::atomic::Ordering::Relaxed);
+                return Err(TcpError::new("injected crash between owner streams"));
+            }
+        }
+        inventory.shape = shape;
+        inventory.config.shape_yaml = shape_yaml.clone();
+        inventory.manifest.shape_yaml = shape_yaml;
+        Self::persist_manifest(inventory)
+    }
+
+    #[cfg(test)]
+    pub(super) fn stream_count(&self) -> usize {
+        self.logs.len()
     }
 
     pub(super) fn active(&self, epoch: u64) -> Result<Arc<PartitionLog>, TcpError> {

@@ -1,5 +1,6 @@
 //! Owner positions are durable only after the WAL barrier and atomic root install.
 use super::*;
+use arc_swap::ArcSwap;
 use bincode::Options;
 
 mod recovered_suffix;
@@ -641,8 +642,9 @@ impl PartitionLog {
             return Err(StorageError::Invalid(FRAME_BOUNDARY));
         }
         let bytes = self.read_checked_frame(file, offset, frame_len)?;
+        let shape = self.shape.load();
         let group = CompleteGroup::decode(
-            &self.shape,
+            shape.as_ref(),
             bytes,
             self.config().batch_limits,
             self.config().group_limits,
@@ -734,7 +736,8 @@ impl PartitionLog {
         let bytes = self
             .read_checked_frame(file, address.offset, address.len as usize)
             .map_err(|_| invalid())?;
-        let batch = CompleteBatch::decode(&self.shape, bytes, self.config().batch_limits)
+        let shape = self.shape.load();
+        let batch = CompleteBatch::decode(shape.as_ref(), bytes, self.config().batch_limits)
             .map_err(|_| invalid())?;
         validate_batch(self.config(), &batch).map_err(|_| invalid())?;
         let receipt = receipt_for(
@@ -1438,7 +1441,7 @@ impl PartitionLog {
             fail_after_live_publish: AtomicBool::new(false),
             wal,
             registration,
-            shape,
+            shape: ArcSwap::new(Arc::new(shape)),
             path,
             _lock: lock,
             _local_authority: None,

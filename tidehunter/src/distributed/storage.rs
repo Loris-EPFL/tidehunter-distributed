@@ -22,6 +22,7 @@ use crate::lock::DbLock;
 use crate::metrics::Metrics;
 use crate::wal::{PreparedWalWrite, Wal, WalError, WalWriter};
 use crate::{WalKind, WalLayout, WalPosition};
+use arc_swap::ArcSwap;
 use minibytes::Bytes;
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
@@ -751,7 +752,7 @@ pub struct PartitionLog {
     fail_after_live_publish: AtomicBool,
     wal: Arc<Wal>,
     registration: Registration,
-    shape: KeyShape,
+    shape: ArcSwap<KeyShape>,
     path: PathBuf,
     _lock: DbLock,
     // A local database root cannot reopen while any partition/worker handle
@@ -936,7 +937,7 @@ impl PartitionLog {
             fail_after_live_publish: AtomicBool::new(false),
             wal,
             registration,
-            shape,
+            shape: ArcSwap::new(Arc::new(shape)),
             path,
             _lock: lock,
             _local_authority: None,
@@ -1135,8 +1136,34 @@ impl PartitionLog {
         self
     }
 
-    pub(crate) fn key_shape(&self) -> &KeyShape {
-        &self.shape
+    pub(crate) fn key_shape(&self) -> Arc<KeyShape> {
+        self.shape.load_full()
+    }
+
+    /// Adopt a compatible canonical shape without restarting the stream.
+    /// The registration write is the durable commit point; hot paths load the
+    /// new descriptor only after that write succeeds.
+    pub(crate) fn adopt_shape(&self, shape: KeyShape) -> Result<(), StorageError> {
+        let stored = self.shape.load_full();
+        crate::distributed::shape_compat::prefix_extension(&stored, &shape)
+            .map_err(|_| StorageError::Invalid("stream key shape differs"))?;
+        let shape_yaml = shape
+            .to_yaml()
+            .map_err(|_| StorageError::Invalid("invalid key shape"))?;
+        let stored_yaml = stored
+            .to_yaml()
+            .map_err(|_| StorageError::Invalid("invalid key shape"))?;
+        if stored_yaml != shape_yaml {
+            let registration = Registration {
+                format: 5,
+                config: self.registration.config.clone(),
+                shape_yaml,
+            };
+            let metadata = encode_metadata(&registration)?;
+            install_metadata(&self.path, REGISTRATION, &metadata).map_err(StorageError::from)?;
+        }
+        self.shape.store(Arc::new(shape));
+        Ok(())
     }
 
     /// Check local evidence for this exact immutable receipt without initiating
@@ -2671,8 +2698,9 @@ impl PartitionLog {
         {
             return Err(StorageError::IncompleteLiveFrame);
         }
+        let shape = self.shape.load();
         let group = CompleteGroup::decode_owned(
-            &self.shape,
+            shape.as_ref(),
             payload,
             self.config().batch_limits,
             self.config().group_limits,
@@ -3142,8 +3170,9 @@ impl PartitionLog {
         authority: RequestAuthority,
         batch: &CompleteBatch,
     ) -> Result<AppendedBatch, StorageError> {
+        let shape = self.shape.load();
         let group = CompleteGroup::new(
-            &self.shape,
+            shape.as_ref(),
             vec![batch.clone()],
             self.config().batch_limits,
             self.config().group_limits,
@@ -3215,7 +3244,8 @@ impl PartitionLog {
         // constructor/decoder. Recheck schema and admission limits here without
         // hashing/copying all values again under the partition's admission lock.
         // Raw network/disk bytes must still use the complete group decoder.
-        group.validate_for(&self.shape, config.batch_limits, config.group_limits)?;
+        let shape = self.shape.load();
+        group.validate_for(shape.as_ref(), config.batch_limits, config.group_limits)?;
         let mut previous = Vec::new();
         for batch in group.batches() {
             timing.stage(Some(WriteStage::AppendBasicValidation));
@@ -4099,8 +4129,9 @@ impl PartitionLog {
         } else {
             self.wal.read(position).map_err(StorageError::Wal)?.1
         };
+        let shape = self.shape.load();
         let batch = CompleteBatch::decode(
-            &self.shape,
+            shape.as_ref(),
             bytes.ok_or(StorageError::Invalid("authoritative value disappeared"))?,
             self.config().batch_limits,
         )?;
@@ -4299,8 +4330,9 @@ impl PartitionLog {
     /// Cold CRC authority is paged under the metadata budget; native file/mapping
     /// owners survive retirement. Retired addresses are never reused.
     pub fn read_record(&self, reference: &ValueRecordReference) -> Result<Mutation, StorageError> {
+        let shape = self.shape.load();
         Ok(CompleteBatch::decode_record(
-            &self.shape,
+            shape.as_ref(),
             reference,
             self.read_record_encoded(reference)?,
         )?)
@@ -4836,7 +4868,8 @@ impl PartitionLog {
         let bytes = self.read_member_range(reference, WalMemberReadPolicy::Mapped)?;
         let wal_range_ns = started.elapsed().as_nanos().min(u64::MAX as u128) as u64;
         let started = Instant::now();
-        let mutation = CompleteBatch::decode_record(&self.shape, reference, bytes)?;
+        let shape = self.shape.load();
+        let mutation = CompleteBatch::decode_record(shape.as_ref(), reference, bytes)?;
         let verification_decode_ns = started.elapsed().as_nanos().min(u64::MAX as u128) as u64;
         Ok((
             mutation,
