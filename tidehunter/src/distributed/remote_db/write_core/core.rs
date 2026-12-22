@@ -14,7 +14,7 @@ use super::inflight::InFlight;
 use super::publisher_actor::{ChargeToken, ColdWaiterGuard, PublisherHandle};
 use super::range::RangeGate;
 use super::receipts::{ReceiptIndex, ReceiptWindow};
-use super::sequencer::{Resolution, Sequencer, TerminalTag};
+use super::sequencer::{Resolution, Sequencer};
 use crate::distributed::hybrid::table::HybridTable;
 use crate::key_shape::KeyShape;
 use parking_lot::Mutex;
@@ -274,8 +274,8 @@ pub(in crate::distributed::remote_db) struct TestHooks {
     pub panic_after_published_transition: Option<u64>,
     /// Test-only: panic with the terminal charge in its token, before drop.
     pub panic_before_terminal_drop: Option<u64>,
-    /// Test-only: every unfinished charge returned, with its terminal tag.
-    pub(super) terminal_returns: Vec<(Option<usize>, usize, super::sequencer::TerminalTag)>,
+    /// Test-only: every terminal charge returned, as `(owner, batches)`.
+    pub(super) terminal_returns: Vec<(usize, usize)>,
     /// Test-only: outcome waits of owning callers and of retries, entered and
     /// woken.
     pub caller_parks: usize,
@@ -432,8 +432,9 @@ impl WriteCore {
         let floor = Arc::new(PublishedFloor::new(published_next));
         // The deferred suffix is one entry per admitted sequence above the
         // range, so the sequencer window bounds it.
-        let range = Arc::new(RangeGate::new(open.config.max_pending_batches));
-        let capacity = open.config.max_pending_batches;
+        let bounds = admission.bounds();
+        let range = Arc::new(RangeGate::new(bounds.unfinished));
+        let capacity = bounds.ring;
         let owner_controls = open
             .clients
             .iter()
@@ -851,12 +852,7 @@ impl WriteCore {
                     "a fail-stop outcome must carry the uncertain version",
                 );
             }
-            let terminal = if resolution == Resolution::Published {
-                TerminalTag::Published
-            } else {
-                TerminalTag::Unknown
-            };
-            let charge = data.capture_terminal(terminal);
+            let charge = data.capture_terminal();
             slot.done.notify_all();
             drop(data);
             if let Some(charge) = charge {

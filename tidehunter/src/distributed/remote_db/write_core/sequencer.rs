@@ -39,12 +39,6 @@ pub(super) struct SlotPublication {
     pub(super) last_mutation: MutationVersion,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(super) enum TerminalTag {
-    Published,
-    Unknown,
-}
-
 /// Admission charge copied out of a slot under its guard when the generation
 /// reaches a terminal state. Its owner returns it after releasing the guard.
 #[derive(Clone, Copy, Debug)]
@@ -52,8 +46,6 @@ pub(super) struct TerminalCharge {
     pub(super) partition: Option<usize>,
     pub(super) batches: usize,
     pub(super) records: usize,
-    pub(super) unfinished: usize,
-    pub(super) terminal: TerminalTag,
 }
 
 pub(super) struct SlotData {
@@ -102,13 +94,10 @@ pub(super) struct SlotData {
     pub(super) partition: Option<usize>,
     pub(super) batches: usize,
     pub(super) records: usize,
-    /// Unfinished-work charge in batches: set at allocation, returned only at
-    /// the terminal state, through `WriteCore::return_unfinished`.
-    pub(super) unfinished: usize,
 }
 
 impl SlotData {
-    pub(super) fn capture_terminal(&mut self, terminal: TerminalTag) -> Option<TerminalCharge> {
+    pub(super) fn capture_terminal(&mut self) -> Option<TerminalCharge> {
         if self.terminal_done {
             return None;
         }
@@ -117,8 +106,6 @@ impl SlotData {
             partition: self.partition,
             batches: self.batches,
             records: self.records,
-            unfinished: self.unfinished,
-            terminal,
         })
     }
 }
@@ -198,7 +185,6 @@ impl Sequencer {
                             partition: None,
                             batches: 0,
                             records: 0,
-                            unfinished: 0,
                         },
                         LockClass::SequencerSlot,
                     ),
@@ -240,7 +226,6 @@ impl Sequencer {
         data.partition = None;
         data.batches = 0;
         data.records = 0;
-        data.unfinished = 0;
         // Release publishes the matching generation only after clearing all old
         // metadata. Admission plus AcqRel allocation orders the previous reuse.
         slot.outcome_ready.store(false, Ordering::Relaxed);

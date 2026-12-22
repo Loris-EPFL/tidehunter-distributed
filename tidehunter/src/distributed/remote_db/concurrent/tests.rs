@@ -1341,7 +1341,11 @@ fn fifo_admission(requests: usize, bytes: usize) -> Arc<Admission> {
             crate::lock_metrics::LockClass::AdmissionBudget,
         ),
         drained: parking_lot::Condvar::new(),
-        max_requests: requests,
+        bounds: WriteBounds {
+            share: requests,
+            unfinished: requests,
+            ring: requests,
+        },
         max_bytes: bytes,
         partition_batches: 1024,
         reference_bytes: 1024 * 1024,
@@ -1355,10 +1359,86 @@ fn fifo_admission(requests: usize, bytes: usize) -> Arc<Admission> {
 
 fn await_waiters(admission: &Admission, expected: usize) {
     let deadline = Instant::now() + Duration::from_secs(5);
-    while admission.budget.lock().waiters.len() != expected {
+    while admission.budget.lock().queued() != expected {
         assert!(Instant::now() < deadline, "admission waiters did not queue");
         thread::yield_now();
     }
+}
+
+/// Three owners, each with `share` unfinished batches of `unfinished` overall.
+fn owner_admission(share: usize, unfinished: usize) -> Arc<Admission> {
+    let mut admission = fifo_admission(unfinished, 4096);
+    let fields = Arc::get_mut(&mut admission).expect("a fresh ledger has one owner");
+    fields.bounds.share = share;
+    fields.partitions = 3;
+    let mut budget = fields.budget.lock();
+    budget.checkpoint.partition_batches = vec![0; 3];
+    budget.checkpoint.partition_records = vec![0; 3];
+    budget.owner_waiters = vec![VecDeque::new(); 3];
+    drop(budget);
+    admission
+}
+
+fn owner_grant(owner: usize, batches: usize) -> WriteGrant {
+    WriteGrant {
+        slots: batches,
+        partitions: smallvec::smallvec![(owner, batches, batches)],
+        ..WriteGrant::request(1)
+    }
+}
+
+fn reserve_now(admission: &Arc<Admission>, grant: WriteGrant) -> Option<WriteCredit> {
+    admission.reserve_grant(grant, false, || Ok(())).ok()
+}
+
+fn queue<'a>(admission: &'a Admission, grant: WriteGrant) -> WaitingReservation<'a> {
+    admission.enqueue_grant(&mut admission.budget.lock(), grant)
+}
+
+fn state(waiting: &WaitingReservation<'_>) -> u8 {
+    waiting.waiter.state.load(Ordering::Acquire)
+}
+
+#[test]
+fn a_full_owner_share_does_not_stop_the_other_owners() {
+    let admission = owner_admission(2, 8);
+    let held = reserve_now(&admission, owner_grant(0, 2)).unwrap();
+    let cancelled = queue(&admission, owner_grant(0, 1));
+    let waiting = queue(&admission, owner_grant(0, 1));
+    assert!(
+        reserve_now(&admission, owner_grant(1, 1)).is_some(),
+        "another owner is admitted beside the queued waiters"
+    );
+    assert!(reserve_now(&admission, owner_grant(0, 1)).is_none());
+    drop(cancelled);
+    assert_eq!(state(&waiting), WAITER_QUEUED);
+    drop(held);
+    assert_eq!(state(&waiting), WAITER_GRANTED);
+    let blocked = queue(&admission, owner_grant(0, 2));
+    admission.close();
+    assert_eq!(state(&blocked), WAITER_CLOSED);
+}
+
+#[test]
+fn a_waiter_stopped_by_its_share_leaves_the_queue_of_all_owners() {
+    let admission = owner_admission(2, 3);
+    let released = reserve_now(&admission, owner_grant(2, 2)).unwrap();
+    let held = reserve_now(&admission, owner_grant(1, 1)).unwrap();
+    let first = queue(&admission, owner_grant(0, 1));
+    let over_share = queue(&admission, owner_grant(0, 2));
+    let behind = queue(&admission, owner_grant(1, 1));
+    drop(released);
+    assert_eq!(state(&first), WAITER_GRANTED);
+    assert_eq!(state(&over_share), WAITER_QUEUED);
+    assert_eq!(
+        state(&behind),
+        WAITER_GRANTED,
+        "a share-blocked head does not hold back the next owner"
+    );
+    drop(first);
+    drop(held);
+    drop(behind);
+    assert_eq!(state(&over_share), WAITER_GRANTED);
 }
 
 #[test]
@@ -1622,6 +1702,7 @@ fn fifo_admission_failed_claim_returns_grant_and_wakes_successor() {
 fn all_invalid_writes_release_budget_and_keep_owner_healthy() {
     let mut fixture = scalar_window_fixture();
     fixture.config.max_pending_batches = 4;
+    fixture.config.fixed_window = true;
     let original = fixture.open();
     let next = original.core.next_sequence();
     let invalid = |index| {

@@ -48,7 +48,7 @@ use super::core::{PendingExtent, PublisherState, WriteCore};
 use super::floor::PublishedFloor;
 use super::range::{Deferred, RangeGate, overflow_error};
 use super::receipts::{ReceiptIndex, ReceiptWindow};
-use super::sequencer::{Resolution, SlotData, SlotPublication, TerminalCharge, TerminalTag};
+use super::sequencer::{Resolution, SlotData, SlotPublication, TerminalCharge};
 use crate::distributed::nvmeof::live_metrics::LiveNvmeCounters;
 use crate::distributed::types::{BatchVersion, PhysicalValueAddress};
 use arc_swap::ArcSwap;
@@ -580,22 +580,23 @@ impl Drop for ChargeToken<'_> {
             partition,
             batches,
             records,
-            unfinished,
-            terminal,
         } = charge;
-        let partition_error = partition.and_then(|partition| {
-            self.core
-                .admission
-                .release_partition(partition, batches, records)
-                .err()
-        });
-        // Both parts are attempted independently: the unfinished return is
-        // the CrossOwner PR1 hook point and must run even after a partition
-        // return error.
-        self.core.return_unfinished(partition, unfinished, terminal);
+        let Some(partition) = partition else {
+            return;
+        };
+        #[cfg(test)]
+        self.core
+            .test_hooks
+            .lock()
+            .terminal_returns
+            .push((partition, batches));
         // The charge token is dropped outside every slot lock, so a fail-stop
         // here cannot deadlock.
-        if let Some(error) = partition_error {
+        if let Err(error) = self
+            .core
+            .admission
+            .release_partition(partition, batches, records)
+        {
             self.core.begin_failure(&error);
             self.core.finish_failure();
         }
@@ -659,9 +660,8 @@ impl PublisherHandle {
         state: PublisherState,
     ) -> Self {
         let timeout = config.timeout;
-        // The tracker wakes on backlog, not per frame: capacity/4 published
-        // generations uncrossed, at least one. (concurrent.rs pins the
-        // sequencer capacity to max_pending_batches.)
+        // The tracker wakes on backlog, not per frame: a quarter of
+        // `max_pending_batches` published generations uncrossed, at least one.
         let wake_k = (config.max_pending_batches / 4).max(1);
         let (control, inbox) = mpsc::sync_channel(CONTROL_CAPACITY);
         // The publishers push through this handle without the publication lock.
@@ -1239,7 +1239,7 @@ impl PublisherHandle {
                         .is_err_and(|error| error.uncertain_version.is_some())),
                 "a published outcome is Ok or carries an uncertain version",
             );
-            let charge = data.capture_terminal(TerminalTag::Published);
+            let charge = data.capture_terminal();
             let backlog = self.shared.cursor_backlog.fetch_add(1, Ordering::SeqCst) + 1;
             self.shared.published_seq.fetch_add(1, Ordering::SeqCst);
             slot.done.notify_all();
@@ -2379,24 +2379,6 @@ fn warm_published(core: &WriteCore, entry: Published) -> Result<(), LocalDbError
 }
 
 impl WriteCore {
-    /// Terminal hook for the unfinished-work charge: one call per version with
-    /// its owner and terminal tag, after `slot.data` is released. The
-    /// per-owner limits return their share here.
-    pub(super) fn return_unfinished(
-        &self,
-        partition: Option<usize>,
-        unfinished: usize,
-        terminal: TerminalTag,
-    ) {
-        #[cfg(test)]
-        self.test_hooks
-            .lock()
-            .terminal_returns
-            .push((partition, unfinished, terminal));
-        #[cfg(not(test))]
-        let _ = (partition, unfinished, terminal);
-    }
-
     /// Publishes one harvested frame on the calling owner worker.
     pub(super) fn on_durable(&self, owner: u32, receipts: Vec<(u64, DurableBatch)>) -> Offered {
         #[cfg(test)]

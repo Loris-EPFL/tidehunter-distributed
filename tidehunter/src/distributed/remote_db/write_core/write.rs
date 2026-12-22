@@ -400,7 +400,7 @@ impl WriteCore {
     ) -> Result<QueuedWindow<'a>, LocalDbError> {
         let drop_cells = kind == WindowKind::DropCells;
         self.ensure_writable()?;
-        if inputs.len() > self.config.max_pending_batches {
+        if inputs.len() > self.admission.bounds().unfinished {
             return Err(LocalDbError::new("write exceeds admission request budget"));
         }
         // A DropCells member needs the publication barrier: only the
@@ -603,6 +603,7 @@ impl WriteCore {
         plans: &[Planned<'_>],
         aliases: &[usize],
     ) -> Result<SmallVec<[Segment; 1]>, LocalDbError> {
+        let share = self.admission.bounds().share;
         let max_batches = self.config.storage.max_batches_per_partition.min(1024);
         let max_bytes = self.config.storage.max_reference_metadata_bytes;
         let mut segments = SmallVec::<[Segment; 1]>::new();
@@ -618,13 +619,14 @@ impl WriteCore {
                     (entry.1.saturating_add(1), entry.2.saturating_add(records))
                 });
             if index > start
-                && ReferenceDirectory::check_fresh_total_capacity(
-                    max_batches,
-                    max_bytes,
-                    batches,
-                    total,
-                )
-                .is_err()
+                && (batches > share
+                    || ReferenceDirectory::check_fresh_total_capacity(
+                        max_batches,
+                        max_bytes,
+                        batches,
+                        total,
+                    )
+                    .is_err())
             {
                 segments.push(Segment {
                     plans: start..index,
@@ -888,7 +890,6 @@ impl WriteCore {
                                 data.partition = Some(plan.owner);
                                 data.batches = 1;
                                 data.records = plan.validated.mutations().len();
-                                data.unfinished = 1;
                                 plan.allocation = Some(Allocation {
                                     sequence,
                                     owner_sequence,
