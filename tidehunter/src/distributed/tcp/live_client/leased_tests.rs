@@ -295,7 +295,9 @@ pub(crate) fn owner_read(
             log.read_record(reference)
                 .expect("the owner reads its record"),
         ],
-        Err(StorageError::NeedsPersistence) => {
+        Err(StorageError::NeedsPersistence)
+            if log.preleased_record_extent_contains_for_test(reference.batch_address) =>
+        {
             let lease = log.resolve_live_record(reference).unwrap_or_else(|error| {
                 panic!(
                     "the owner cannot resolve live record {}: {error}",
