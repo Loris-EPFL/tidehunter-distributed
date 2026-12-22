@@ -335,14 +335,11 @@ impl Default for TcpLimits {
     fn default() -> Self {
         Self {
             max_frame_bytes: 16 * 1024 * 1024,
-            // Two coordinator session sets (the pin client, the owner control
-            // client, and the append/control and operational connections), so
-            // a coordinator can open and reopen while old sessions drain
-            // against default limits.
-            max_connections: 2
-                * (super::remote_db::RemoteDatabaseConfig::READ_CONNECTIONS_PER_OWNER
-                    + super::remote_db::RemoteDatabaseConfig::NON_READ_CONNECTIONS
-                    + 1),
+            // One host serves several databases, and a reopen overlaps the old
+            // coordinator's sessions while they drain. Each coordinator holds
+            // `READ_CONNECTIONS_PER_OWNER + NON_READ_CONNECTIONS + 1` sessions
+            // per owner, so this admits six such session sets.
+            max_connections: 40,
             max_reads: 256,
             recovery_page_batches: 128,
             io_timeout: Duration::from_secs(10),
