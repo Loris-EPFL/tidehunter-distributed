@@ -1,20 +1,20 @@
 //! Concurrency cores of the direct read path.
 //!
 //! [`RetireGate`] is the per-file-slot retirement handshake. A reader enters
-//! the gate with a SeqCst increment and then reads `retiring` with SeqCst; the
-//! retirer stores `retiring` with SeqCst and then reads the active count with
-//! SeqCst. In the SeqCst total order, either the retirer observes the active
-//! reader or the reader observes the retirement. A reader that sees retirement
-//! releases its count and backs off before submission. The release rule uses
-//! the same SeqCst decrement-then-load pair so the last release notices a
-//! deferred retirement; with one shared release function a back-off, a normal
-//! completion and a reaper completion all complete the same handshake.
+//! the gate with a `SeqCst` increment and then reads `retiring` with `SeqCst`;
+//! the retirer stores `retiring` with `SeqCst` and then reads the active count
+//! with `SeqCst`. In the `SeqCst` total order, either the retirer observes the
+//! active reader or the reader observes the retirement. A reader that sees
+//! retirement releases its count and backs off before submission. The release
+//! rule uses the same `SeqCst` decrement-then-load pair so the last release
+//! notices a deferred retirement; with one shared release function a back-off,
+//! a normal completion and a reaper completion all complete the same handshake.
 //!
 //! [`RingPool`] is the bounded private-ring checkout. Slot states are atomic
 //! (`0` free, `1` in use). When every slot is busy, a caller registers as a
 //! waiter under the pool gate and rescans the slots before parking. A releaser
-//! stores the slot free with SeqCst and then reads the waiter count with
-//! SeqCst; if a waiter registered, it takes the gate and notifies. The gate
+//! stores the slot free with `SeqCst` and then reads the waiter count with
+//! `SeqCst`; if a waiter registered, it takes the gate and notifies. The gate
 //! serialises "register and park" against "store free and notify", so a wakeup
 //! cannot be lost. The pool bound is the caller's choice; this core does not
 //! create or own rings.
@@ -132,7 +132,7 @@ impl RetireGate {
         }
     }
 
-    /// Active references now. Evidence only; a decision uses the SeqCst pair.
+    /// Active references now. Evidence only; a decision uses the `SeqCst` pair.
     #[must_use]
     pub fn active(&self) -> usize {
         // Acquire: reads a published count for tests and diagnostics.
@@ -257,6 +257,12 @@ impl RingPool {
                 return Checkout::Stopped;
             }
             if let Some(slot) = self.try_checkout(hint) {
+                // SeqCst: a close can race the successful CAS; do not hand
+                // out a slot after close.
+                if self.closed.load(Ordering::SeqCst) || stop() {
+                    self.release(slot);
+                    return Checkout::Stopped;
+                }
                 return Checkout::Ring(slot);
             }
             let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
@@ -271,6 +277,15 @@ impl RingPool {
             self.waiters.fetch_add(1, Ordering::SeqCst);
             if let Some(slot) = self.try_checkout(hint) {
                 self.waiters.fetch_sub(1, Ordering::SeqCst);
+                if self.closed.load(Ordering::SeqCst) || stop() {
+                    if let Some(state) = self.slots.get(slot) {
+                        // The gate is held here, so store directly instead of
+                        // calling release, which would take the gate again.
+                        state.store(0, Ordering::SeqCst);
+                    }
+                    drop(guard);
+                    return Checkout::Stopped;
+                }
                 drop(guard);
                 return Checkout::Ring(slot);
             }

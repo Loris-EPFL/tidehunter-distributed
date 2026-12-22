@@ -44,6 +44,9 @@ impl Case {
     fn build(batches: usize, max_pending_reads: usize, read_timeout: Duration) -> Self {
         let fixture = Fixture::single_partition(DurabilityTier::Native, 16384);
         let mut client = fixture.writer();
+        client
+            .set_live_metrics(Arc::clone(&fixture.metrics))
+            .expect("client metrics");
         let registry_dir = tempdir::TempDir::new("direct-registry").expect("temp registry");
         let registry = LiveConnectionRegistry::open(
             &registry_dir.path().join("registry"),
@@ -107,6 +110,9 @@ impl Case {
         config.live_nvme = client.live_config_for_test().expect("live config");
 
         let mut pin_client = fixture.writer();
+        pin_client
+            .set_live_metrics(Arc::clone(&fixture.metrics))
+            .expect("pin client metrics");
         pin_client.set_live_pool(Arc::clone(&pool));
         let clients = vec![pin_client, client];
         let reads = Arc::new(
@@ -310,6 +316,219 @@ fn direct_reads_resume_after_retirement_pause() {
         .expect("read after resume")
         .expect("the member is a put");
     assert_eq!(value, case.values[0], "the resumed read returns the value");
+}
+
+#[test]
+fn direct_read_records_completed_read_metrics() {
+    let case = Case::new(1);
+    let before = case._fixture.metrics.snapshot().counts.completed_read_ops;
+    let address = case.positions[0]
+        .resolve_address(&case.locations)
+        .expect("position resolves");
+    let frames = case
+        .reads
+        .read_member_before(0, &address, 0, Instant::now() + WAIT, None)
+        .expect("direct read");
+    assert_eq!(frames.len(), 1, "one member returns");
+    assert_eq!(frames[0], case.frames[0], "the read returns the member");
+    let after = case._fixture.metrics.snapshot().counts;
+    assert!(
+        after.completed_read_ops > before,
+        "a direct read records completed read operations: before={before} after={}",
+        after.completed_read_ops
+    );
+    assert!(
+        after.completed_read_bytes > 0,
+        "a direct read records completed read bytes: {}",
+        after.completed_read_bytes
+    );
+}
+
+#[test]
+fn direct_read_resumes_after_controller_loss_single_key() {
+    let case = Case::new(1);
+    let address = case.positions[0]
+        .resolve_address(&case.locations)
+        .expect("position resolves");
+    // Populate the grant snapshot before the loss.
+    let first = case
+        .reads
+        .read_member_before(0, &address, 0, Instant::now() + WAIT, None)
+        .expect("first direct read");
+    assert_eq!(first[0], case.frames[0], "first read returns the member");
+    case.reads
+        .direct
+        .force_next_controller_loss_for_test()
+        .expect("inject lost controller");
+    let resumed = case
+        .reads
+        .read_member_before(0, &address, 0, Instant::now() + WAIT, None)
+        .expect("direct read resumes after controller loss");
+    assert_eq!(resumed[0], case.frames[0], "resumed read returns the value");
+    let counts = case._fixture.metrics.snapshot().counts;
+    assert!(
+        counts.read_controller_resumes > 0,
+        "the lost controller resume is recorded: {}",
+        counts.read_controller_resumes
+    );
+}
+
+struct MultiOwnerCase {
+    _fixtures: Vec<Fixture>,
+    _registries: Vec<tempdir::TempDir>,
+    reads: Arc<ReadService>,
+    _pools: Vec<Arc<LiveControllerPool>>,
+    positions: Vec<(usize, PhysicalValueAddress)>,
+    frames: Vec<Bytes>,
+}
+
+impl MultiOwnerCase {
+    fn new(owners: usize, batches_per_owner: usize) -> Self {
+        assert!(owners >= 2, "multi-owner fixture needs at least two owners");
+        let mut fixtures = Vec::with_capacity(owners);
+        let mut registries = Vec::with_capacity(owners);
+        let mut pools = Vec::with_capacity(owners);
+        let mut clients = Vec::with_capacity(owners * 2);
+        let mut positions = Vec::with_capacity(owners * batches_per_owner);
+        let mut frames = Vec::with_capacity(owners * batches_per_owner);
+        let mut config = None;
+        for owner in 0..owners {
+            let fixture = Fixture::single_partition(DurabilityTier::Native, 16384);
+            let registry_dir = tempdir::TempDir::new("direct-multi-registry").expect("registry");
+            let registry = LiveConnectionRegistry::open(
+                &registry_dir.path().join("registry"),
+                crate::distributed::nvmeof::live_connect::RegistryMode::Retire,
+            )
+            .expect("registry");
+            let pool = Arc::new(LiveControllerPool::new(registry, 64, 8).expect("pool"));
+            registries.push(registry_dir);
+            pools.push(Arc::clone(&pool));
+            let mut control = fixture.writer();
+            control
+                .set_live_metrics(Arc::clone(&fixture.metrics))
+                .expect("control metrics");
+            control.set_live_pool(Arc::clone(&pool));
+            let mut pin = fixture.writer();
+            pin.set_live_metrics(Arc::clone(&fixture.metrics))
+                .expect("pin metrics");
+            pin.set_live_pool(Arc::clone(&pool));
+            let partition = fixture.config.partition.partition;
+            let locations = Arc::new(
+                LocationTable::from_stored(
+                    &[StreamLocation {
+                        partition,
+                        generation: 1,
+                    }],
+                    &[partition],
+                )
+                .expect("locations"),
+            );
+            for sequence in 0..batches_per_owner {
+                let batch = fixture.batch((owner * batches_per_owner + sequence) as u64);
+                let receipts = control
+                    .submit_and_drain_leased_group(
+                        1,
+                        vec![batch.clone()],
+                        &WriteTimeline::default(),
+                        partition,
+                    )
+                    .expect("leased write");
+                let version_position = position(&batch, receipts[0].appended().address());
+                let address = version_position
+                    .resolve_address(&locations)
+                    .expect("position resolves");
+                positions.push((owner, address));
+                frames.push(member_frame(&batch, &version_position));
+            }
+            control
+                .wait_leased_control(&mut Vec::new(), None)
+                .expect("control settled");
+            if config.is_none() {
+                let mut coordinator =
+                    crate::distributed::remote_db::pipeline_tests::coordinator_config(
+                        1,
+                        128,
+                        2,
+                        fixture.tls.clone(),
+                    );
+                coordinator.storage.database = fixture.config.partition.inventory.database;
+                coordinator.storage.partitions =
+                    fixture.config.partition.inventory.partitions.clone();
+                coordinator.storage.batch_limits = fixture.config.partition.batch_limits;
+                coordinator.storage.group_limits = fixture.config.partition.group_limits;
+                coordinator.storage.fragment_bytes = fixture.config.partition.fragment_bytes;
+                coordinator.storage.wal_file_bytes = fixture.config.partition.wal_file_bytes;
+                coordinator.storage.max_batches_per_partition =
+                    fixture.config.partition.max_batches;
+                coordinator.storage.max_reference_metadata_bytes =
+                    fixture.config.partition.max_reference_metadata_bytes;
+                coordinator.tls = fixture.tls.clone();
+                coordinator.live_nvme = control.live_config_for_test().expect("live config");
+                coordinator.max_pending_reads = 64;
+                coordinator.max_pending_read_bytes = 32 * 1024 * 1024;
+                coordinator.timeout = WAIT;
+                coordinator.endpoints.clear();
+                config = Some(coordinator);
+            }
+            config
+                .as_mut()
+                .expect("config")
+                .endpoints
+                .push(RemoteEndpoint {
+                    partition,
+                    address: fixture.endpoint.clone(),
+                    server_name: fixture.tls.server_name.clone(),
+                });
+            clients.push(pin);
+            clients.push(control);
+            fixtures.push(fixture);
+        }
+        let mut config = config.expect("at least one owner config");
+        config.read_lanes = Some(1);
+        let reads = Arc::new(
+            ReadService::from_clients(
+                &config,
+                1,
+                clients,
+                &mut RecoveryStats::default(),
+                Arc::new(std::sync::OnceLock::new()),
+            )
+            .expect("read service"),
+        );
+        Self {
+            _fixtures: fixtures,
+            _registries: registries,
+            reads,
+            _pools: pools,
+            positions,
+            frames,
+        }
+    }
+}
+
+#[test]
+fn direct_read_resumes_after_controller_loss_across_owners() {
+    let case = MultiOwnerCase::new(2, 2);
+    let first = case
+        .reads
+        .read_members_before(&case.positions, Instant::now() + WAIT, None)
+        .expect("initial multi-owner read");
+    assert_eq!(first, case.frames, "initial multi-owner frames match");
+    case.reads
+        .direct
+        .force_next_controller_loss_for_test()
+        .expect("inject lost controllers");
+    let resumed = case
+        .reads
+        .read_members_before(&case.positions, Instant::now() + WAIT, None)
+        .expect("multi-owner read resumes after controller loss");
+    assert_eq!(resumed, case.frames, "resumed multi-owner frames match");
+}
+
+impl Drop for MultiOwnerCase {
+    fn drop(&mut self) {
+        self.reads.stop();
+    }
 }
 
 #[test]

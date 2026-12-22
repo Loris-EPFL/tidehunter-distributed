@@ -612,46 +612,51 @@ fn an_owner_is_admitted_up_to_its_share_under_one_budget() {
     );
 }
 
-/// The progress rule: an owner that holds nothing may take more than its share
-/// in one reservation, bounded by the global cap, so one wide page goes in one
-/// wave. The next reservation for that owner is back under the share rule.
+/// Both the owner request share and byte share are hard, even for an owner
+/// that holds nothing; a wide page must not take another owner's capacity.
 #[test]
-fn an_empty_owner_may_exceed_its_share_once() {
+fn an_owner_share_is_hard_even_when_empty() {
     const UNIT: usize = 4096;
     let state = State::for_test(2, 8);
     let max_requests = 64;
     let max_bytes = 8 * UNIT;
-    let wide = state
-        .reserve_for_owner(0, 1, 5 * UNIT, max_requests, max_bytes)
-        .expect("an empty owner may take more than its share");
-    assert_eq!(
-        state.retained_owner_bytes(0),
-        5 * UNIT,
-        "the wide page is charged to its owner"
+    assert!(
+        matches!(
+            state.reserve_for_owner(0, 1, 5 * UNIT, max_requests, max_bytes),
+            Err(ReserveRefusal::Owner)
+        ),
+        "an empty owner cannot exceed its byte share"
     );
     assert!(
         matches!(
-            state.reserve_for_owner(0, 1, UNIT, max_requests, max_bytes),
+            state.reserve_for_owner(0, 33, UNIT, max_requests, max_bytes),
             Err(ReserveRefusal::Owner)
         ),
-        "the owner is back under its share rule while it retains bytes"
+        "an empty owner cannot exceed its request share"
     );
     assert_eq!(
         state.retained_bytes(),
-        5 * UNIT,
-        "the refused reservation holds nothing"
+        0,
+        "refused reservations hold nothing"
     );
-    drop(wide);
+    assert_eq!(
+        state.retained_requests(),
+        0,
+        "refused reservations hold no request credit"
+    );
+    let held = state
+        .reserve_for_owner(0, 4, 4 * UNIT, max_requests, max_bytes)
+        .expect("the owner fits its share");
+    assert_eq!(
+        state.retained_owner_bytes(0),
+        4 * UNIT,
+        "the owner charge is published"
+    );
+    drop(held);
     assert_eq!(
         state.retained_owner_bytes(0),
         0,
-        "dropping the wide page releases its owner charge"
-    );
-    assert!(
-        state
-            .reserve_for_owner(0, 1, 5 * UNIT, max_requests, max_bytes)
-            .is_ok(),
-        "the progress rule applies again once the owner holds nothing"
+        "dropping the credit releases its owner charge"
     );
 }
 

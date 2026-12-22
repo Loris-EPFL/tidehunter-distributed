@@ -20,10 +20,15 @@ use super::{
     BYTE_BUDGET, PositionHashBuilder, ReadTraceChild, State, deadline_error, member_charge,
     transport_error,
 };
-use crate::distributed::nvmeof::live_io::{LiveIo, LiveIoError, LiveIoResult, LiveSubmitOutcome};
+use crate::distributed::nvmeof::live_io::{
+    LiveIo, LiveIoError, LiveIoResult, LiveIoStats, LiveSubmitOutcome,
+};
+use crate::distributed::nvmeof::live_metrics::LiveNvmeCounters;
 use crate::distributed::nvmeof::live_namespace::retryable_lost_read;
 use crate::distributed::storage::LocalDbError;
-use crate::distributed::tcp::live_read::{FileSlot, LiveReadCache, OwnerPins, WalFileOffsets};
+use crate::distributed::tcp::live_read::{
+    FileSlot, LiveReadCache, OwnerPins, WalFileOffsets, record_read_io_delta,
+};
 use crate::distributed::tcp::{Client, TcpError};
 use crate::distributed::types::PhysicalValueAddress;
 use arc_swap::ArcSwap;
@@ -47,6 +52,8 @@ const LIVE_BLOCK_SIZE: u32 = 4096;
 /// The existing fail-stop bound from `live_io.rs`; the reaper never frees a
 /// buffer before its terminal CQE.
 const DRAIN_TIMEOUT: Duration = Duration::from_secs(30);
+/// Consecutive polled completion checks before one short sleep.
+const POLLED_SPINS: u32 = 64;
 /// On a missed eventfd wake, a waiter rechecks the snapshot/control state
 /// after this slice instead of sleeping until its deadline.
 const OWNER_WAKE_SLICE: Duration = Duration::from_millis(5);
@@ -80,6 +87,8 @@ pub(super) struct OwnerStartup {
 /// Immutable grant snapshot published by one owner control actor.
 #[derive(Default)]
 struct GrantSnapshot {
+    authority: u64,
+    session: u64,
     map: HashMap<FileKey, Arc<FileSlot>, PositionHashBuilder>,
 }
 
@@ -96,7 +105,8 @@ impl GrantSnapshot {
         let slot = self
             .map
             .get(&(position.segment_generation, position.partition, file))?;
-        (!slot.is_retiring()).then(|| Arc::clone(slot))
+        (!slot.is_retiring() && !slot.lease().is_some_and(|lease| lease.controller_lost()))
+            .then(|| Arc::clone(slot))
     }
 }
 
@@ -128,6 +138,8 @@ enum ControlCommand {
     Shutdown {
         reply: mpsc::SyncSender<ShutdownReply>,
     },
+    #[cfg(test)]
+    ForceControllerLost { reply: mpsc::SyncSender<()> },
 }
 
 struct MailboxState {
@@ -244,6 +256,8 @@ impl WaitNotify {
 struct OwnerControl {
     mailbox: Arc<Mailbox>,
     snapshot: Arc<ArcSwap<GrantSnapshot>>,
+    session: Arc<AtomicU64>,
+    pins: Arc<OwnerPins>,
     wait: Arc<WaitNotify>,
     retire_pending: Arc<AtomicBool>,
 }
@@ -264,33 +278,59 @@ impl OwnerControl {
     }
 }
 
+struct RingSlot {
+    ring: Option<LiveIo>,
+    recorded: LiveIoStats,
+}
+
 struct RingSlab {
-    slots: Box<[Mutex<Option<LiveIo>>]>,
+    slots: Box<[Mutex<RingSlot>]>,
     pool: Arc<RingPool>,
     max_bytes: usize,
     polled: bool,
     #[cfg(test)]
     created: std::sync::atomic::AtomicUsize,
+    #[cfg(test)]
+    fail_next_read: AtomicBool,
 }
 
 impl RingSlab {
     fn new(max_rings: usize, max_bytes: usize, polled: bool) -> Self {
         let count = max_rings.max(1);
         Self {
-            slots: (0..count).map(|_| Mutex::new(None)).collect(),
+            slots: (0..count)
+                .map(|_| {
+                    Mutex::new(RingSlot {
+                        ring: None,
+                        recorded: LiveIoStats::default(),
+                    })
+                })
+                .collect(),
             pool: Arc::new(RingPool::new(count)),
             max_bytes,
             polled,
             #[cfg(test)]
             created: std::sync::atomic::AtomicUsize::new(0),
+            #[cfg(test)]
+            fail_next_read: AtomicBool::new(false),
         }
     }
 
+    #[cfg(test)]
+    fn arm_fail_next_read(&self) {
+        self.fail_next_read.store(true, Ordering::SeqCst);
+    }
+
+    #[cfg(test)]
+    fn take_fail_next_read(&self) -> bool {
+        self.fail_next_read.swap(false, Ordering::SeqCst)
+    }
+
     /// Take the ring of one checked-out slot, creating it lazily on first use.
-    fn take_ring(&self, slot: usize) -> Result<LiveIo, LocalDbError> {
+    fn take_ring(&self, slot: usize) -> Result<(LiveIo, LiveIoStats), LocalDbError> {
         let mut guard = self.slots[slot].lock();
-        if let Some(ring) = guard.take() {
-            return Ok(ring);
+        if let Some(ring) = guard.ring.take() {
+            return Ok((ring, guard.recorded));
         }
         let ring = LiveIo::new_read_ring(
             LIVE_BLOCK_SIZE,
@@ -299,14 +339,18 @@ impl RingSlab {
             self.polled,
         )
         .map_err(|error| LocalDbError::new(format!("create read ring: {error}")))?;
+        guard.recorded = LiveIoStats::default();
         #[cfg(test)]
         self.created.fetch_add(1, Ordering::Relaxed);
-        Ok(ring)
+        Ok((ring, LiveIoStats::default()))
     }
 
     /// Return an idle ring to its slot and wake one waiting caller.
-    fn put(&self, slot: usize, ring: LiveIo) {
-        *self.slots[slot].lock() = Some(ring);
+    fn put(&self, slot: usize, ring: LiveIo, recorded: LiveIoStats) {
+        let mut guard = self.slots[slot].lock();
+        guard.ring = Some(ring);
+        guard.recorded = recorded;
+        drop(guard);
         self.pool.release(slot);
     }
 
@@ -314,6 +358,9 @@ impl RingSlab {
     /// with no outstanding operations) and make the slot available for a fresh
     /// lazy ring.
     fn discard(&self, slot: usize, ring: LiveIo) {
+        let mut guard = self.slots[slot].lock();
+        guard.recorded = LiveIoStats::default();
+        drop(guard);
         drop(ring);
         self.pool.release(slot);
     }
@@ -322,6 +369,7 @@ impl RingSlab {
 struct QuarantineJob {
     slot: usize,
     ring: LiveIo,
+    recorded: LiveIoStats,
     files: SmallVec<[(Arc<FileSlot>, usize); 4]>,
     reservation: Option<Reservation>,
     drain_deadline: Instant,
@@ -334,6 +382,7 @@ struct ReaperShared {
     slab: Arc<RingSlab>,
     state: Arc<State>,
     owners: Arc<Box<[OwnerControl]>>,
+    counters: Option<Arc<LiveNvmeCounters>>,
 }
 
 impl ReaperShared {
@@ -347,24 +396,49 @@ impl ReaperShared {
 /// and admission reservation. `Drop` returns them or hands the ring to the
 /// reaper if an operation is still outstanding, covering a panic or a thread
 /// exit with leaked I/O.
+fn record_ring_stats(
+    counters: Option<&Arc<LiveNvmeCounters>>,
+    ring: &LiveIo,
+    recorded: &mut LiveIoStats,
+) {
+    let delta = ring.fold_read_stats(recorded);
+    if let Some(counters) = counters {
+        record_read_io_delta(counters, delta, false);
+    }
+}
+
 struct ActiveCall<'a> {
     direct: &'a DirectReads,
     slot: usize,
     ring: Option<LiveIo>,
+    recorded: LiveIoStats,
     files: SmallVec<[(Arc<FileSlot>, usize); 4]>,
     reservation: Option<Reservation>,
     io_deadline: Instant,
 }
 
 impl<'a> ActiveCall<'a> {
-    fn new(direct: &'a DirectReads, slot: usize, ring: LiveIo, io_deadline: Instant) -> Self {
+    fn new(
+        direct: &'a DirectReads,
+        slot: usize,
+        ring: LiveIo,
+        recorded: LiveIoStats,
+        io_deadline: Instant,
+    ) -> Self {
         Self {
             direct,
             slot,
             ring: Some(ring),
+            recorded,
             files: SmallVec::new(),
             reservation: None,
             io_deadline,
+        }
+    }
+
+    fn record_stats(&mut self) {
+        if let Some(ring) = self.ring.as_ref() {
+            record_ring_stats(self.direct.counters.as_ref(), ring, &mut self.recorded);
         }
     }
 
@@ -443,16 +517,28 @@ impl<'a> ActiveCall<'a> {
     }
 
     /// Return the ring and release every reference after a terminal CQE.
+    ///
+    /// A ring with an outstanding operation moves to the reaper with its
+    /// file-slot references and admission charge intact: the kernel may still
+    /// write those buffers and name those descriptors until the terminal CQE.
     fn finish(mut self) -> Result<(), LocalDbError> {
+        if let Some(ring) = self.ring.as_ref()
+            && ring.outstanding() != 0
+        {
+            if let Some(ring) = self.ring.take() {
+                self.quarantine_ring(ring);
+            }
+            return Ok(());
+        }
         let release = self.release_files();
         self.reservation = None;
+        self.record_stats();
         if let Some(ring) = self.ring.take() {
             if ring.fatal() {
                 self.direct.slab.discard(self.slot, ring);
-            } else if ring.outstanding() == 0 {
-                self.direct.slab.put(self.slot, ring);
             } else {
-                self.quarantine_ring(ring);
+                debug_assert_eq!(ring.outstanding(), 0);
+                self.direct.slab.put(self.slot, ring, self.recorded);
             }
         }
         release
@@ -468,19 +554,39 @@ impl<'a> ActiveCall<'a> {
     }
 
     fn quarantine_ring(&mut self, ring: LiveIo) {
+        record_ring_stats(self.direct.counters.as_ref(), &ring, &mut self.recorded);
         let job = QuarantineJob {
             slot: self.slot,
             ring,
+            recorded: self.recorded,
             files: std::mem::take(&mut self.files),
             reservation: self.reservation.take(),
-            drain_deadline: self.io_deadline + DRAIN_TIMEOUT,
+            drain_deadline: Instant::now() + DRAIN_TIMEOUT,
         };
         self.direct.reaper.push(job);
     }
 }
 
+struct ActiveRead<'a> {
+    count: &'a AtomicU64,
+}
+
+impl<'a> ActiveRead<'a> {
+    fn new(count: &'a AtomicU64) -> Self {
+        count.fetch_add(1, Ordering::AcqRel);
+        Self { count }
+    }
+}
+
+impl Drop for ActiveRead<'_> {
+    fn drop(&mut self) {
+        self.count.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
 impl Drop for ActiveCall<'_> {
     fn drop(&mut self) {
+        self.record_stats();
         if let Some(ring) = self.ring.take() {
             if ring.outstanding() > 0 {
                 self.quarantine_ring(ring);
@@ -490,7 +596,7 @@ impl Drop for ActiveCall<'_> {
                 if ring.fatal() {
                     self.direct.slab.discard(self.slot, ring);
                 } else {
-                    self.direct.slab.put(self.slot, ring);
+                    self.direct.slab.put(self.slot, ring, self.recorded);
                 }
             }
         } else {
@@ -511,6 +617,9 @@ pub(super) struct DirectReads {
     control_threads: Mutex<Vec<JoinHandle<()>>>,
     wal_file_bytes: u64,
     timeout: Duration,
+    counters: Option<Arc<LiveNvmeCounters>>,
+    epoch: u64,
+    active_reads: AtomicU64,
 }
 
 impl DirectReads {
@@ -538,8 +647,10 @@ impl DirectReads {
         let mut owners = Vec::with_capacity(owners_count);
         let mut control_threads = Vec::with_capacity(owners_count);
         let mut io_timeouts = Vec::with_capacity(owners_count);
+        let mut live_counters: Option<Arc<LiveNvmeCounters>> = None;
         for (node, OwnerStartup { client, owner_pins }) in startup.into_iter().enumerate() {
             let snapshot = Arc::new(ArcSwap::from_pointee(GrantSnapshot::default()));
+            let session = Arc::new(AtomicU64::new(0));
             let retire_pending = Arc::new(AtomicBool::new(false));
             let wait = Arc::new(WaitNotify::new());
             let mailbox = Arc::new(Mailbox::new(mailbox_capacity));
@@ -548,6 +659,9 @@ impl DirectReads {
                 let client_guard = client.lock();
                 client_guard.read_lane_context()
             };
+            if live_counters.is_none() {
+                live_counters.clone_from(&counters);
+            }
             cache
                 .set_lane_context(counters, io_timeout, pool, connect_timeout_ms)
                 .map_err(transport_error)?;
@@ -591,6 +705,8 @@ impl DirectReads {
             let owner_control = OwnerControl {
                 mailbox: Arc::clone(&mailbox),
                 snapshot: Arc::clone(&snapshot),
+                session: Arc::clone(&session),
+                pins: Arc::clone(&owner_pins),
                 wait: Arc::clone(&wait),
                 retire_pending: Arc::clone(&retire_pending),
             };
@@ -599,6 +715,7 @@ impl DirectReads {
             let authority = Arc::clone(&state.serving_generation);
             let mailbox_for_thread = Arc::clone(&mailbox);
             let wait_for_thread = Arc::clone(&wait);
+            let session_for_thread = Arc::clone(&session);
             let state_for_thread = Arc::clone(&state);
             let handle = thread::Builder::new()
                 .name(format!("wal-read-control-{node}"))
@@ -613,6 +730,7 @@ impl DirectReads {
                             epoch,
                             authority,
                             snapshot,
+                            session_for_thread,
                             retire_pending,
                             mailbox_for_thread,
                             wait_for_thread,
@@ -637,6 +755,7 @@ impl DirectReads {
             slab: Arc::clone(&slab),
             state: Arc::clone(&state),
             owners: Arc::clone(&owners),
+            counters: live_counters.clone(),
         });
         let reaper_for_thread = Arc::clone(&reaper);
         let reaper_thread = thread::Builder::new()
@@ -653,6 +772,9 @@ impl DirectReads {
             control_threads: Mutex::new(control_threads),
             wal_file_bytes,
             timeout,
+            counters: live_counters,
+            epoch,
+            active_reads: AtomicU64::new(0),
         })
     }
 
@@ -679,9 +801,18 @@ impl DirectReads {
             {
                 return Err(LocalDbError::new("read authority is poisoned or closed"));
             }
+            if owner.pins.session_lost() {
+                return Err(transport_error(owner.pins.session_lost_error()));
+            }
+            if self.state.serving_generation.load(Ordering::Acquire) != self.epoch {
+                return Err(LocalDbError::new("read authority changed"));
+            }
             {
                 let snapshot = owner.snapshot.load();
-                if let Some(slot) = snapshot.lookup(self.wal_file_bytes, &position) {
+                if snapshot.authority == self.epoch
+                    && snapshot.session == owner.session.load(Ordering::Acquire)
+                    && let Some(slot) = snapshot.lookup(self.wal_file_bytes, &position)
+                {
                     return Ok(slot);
                 }
             }
@@ -822,6 +953,14 @@ impl DirectReads {
     }
 
     fn ring_error(&self, error: &LiveIoError) -> LocalDbError {
+        // A syscall/transport error fails only this read; only a ring,
+        // protocol or accounting defect stops the authority.
+        if let LiveIoError::Io(io_error) = error {
+            return LocalDbError::with_kind(
+                io_error.kind(),
+                format!("live read ring I/O: {io_error}"),
+            );
+        }
         super::super::record_first_failure(
             &self.state.first_failure,
             None,
@@ -880,6 +1019,7 @@ impl DirectReads {
         if members.len() > READ_RING_ENTRIES {
             return Err(LocalDbError::new("read request exceeds page bound"));
         }
+        let _active = ActiveRead::new(&self.active_reads);
         // Duplicate positions inside one call read once and expand in input
         // order. Cross-caller coalescing is deliberately absent.
         let mut unique: Vec<(usize, PhysicalValueAddress)> = Vec::with_capacity(members.len());
@@ -963,8 +1103,8 @@ impl DirectReads {
             RING_HINT.with(|cell| {
                 cell.set(ring_slot);
             });
-            let ring = match self.slab.take_ring(ring_slot) {
-                Ok(ring) => ring,
+            let (ring, recorded) = match self.slab.take_ring(ring_slot) {
+                Ok(taken) => taken,
                 Err(error) => {
                     self.slab.pool.release(ring_slot);
                     return Err(error);
@@ -980,7 +1120,11 @@ impl DirectReads {
                 Some(timeout) => deadline.min(Instant::now() + timeout),
                 None => deadline,
             };
-            let mut call = ActiveCall::new(self, ring_slot, ring, io_deadline);
+            let mut call = ActiveCall::new(self, ring_slot, ring, recorded, io_deadline);
+            #[cfg(test)]
+            if self.slab.take_fail_next_read() {
+                call.ring_mut().override_read_eio_exhausted(REQUEST_ID);
+            }
 
             let mut ranges = SmallVec::<[(RawFd, u64, u64, usize); 8]>::new();
             for (index, (_, position)) in unique.iter().enumerate() {
@@ -1027,7 +1171,16 @@ impl DirectReads {
                 self.state.wait_admission(observed, Some(deadline))?;
                 continue;
             }
-            let Some(reservation) = self.state.reserve(1, charge, max_requests, max_bytes) else {
+            if self.state.failed.load(Ordering::Acquire)
+                || self.state.stopped.load(Ordering::Acquire)
+            {
+                return Err(LocalDbError::new("read authority is poisoned or closed"));
+            }
+            let owner = resolved.first().map_or(0, |(_, node)| *node);
+            let reservation =
+                self.state
+                    .reserve_for_owner(owner, 1, charge, max_requests, max_bytes);
+            let Ok(reservation) = reservation else {
                 drop(call);
                 self.state.wait_admission(observed, Some(deadline))?;
                 continue;
@@ -1053,6 +1206,11 @@ impl DirectReads {
                 Err(error) => return Err(error),
             }
 
+            if self.state.failed.load(Ordering::Acquire)
+                || self.state.stopped.load(Ordering::Acquire)
+            {
+                return Err(LocalDbError::new("read authority is poisoned or closed"));
+            }
             match call
                 .ring_mut()
                 .submit_planned_direct(REQUEST_ID, plan, io_deadline, trace)
@@ -1086,6 +1244,7 @@ impl DirectReads {
 
             let mut completion = None;
             let mut progress_error = None;
+            let mut polled_spins = 0u32;
             loop {
                 let node = resolved.first().map_or(0, |(_, node)| *node);
                 if Instant::now() >= io_deadline {
@@ -1141,7 +1300,13 @@ impl DirectReads {
                         }
                     }
                     std::hint::spin_loop();
-                    thread::yield_now();
+                    polled_spins = polled_spins.saturating_add(1);
+                    if polled_spins >= POLLED_SPINS {
+                        polled_spins = 0;
+                        thread::sleep(Duration::from_micros(50));
+                    } else {
+                        thread::yield_now();
+                    }
                     continue;
                 }
                 let remaining = io_deadline.saturating_duration_since(Instant::now());
@@ -1274,6 +1439,27 @@ impl DirectReads {
         self.slab.created.load(Ordering::Relaxed)
     }
 
+    /// Make the next read fail as a lost controller on every owner and fail
+    /// its ring completion with exhausted EIO, so the direct path must evict
+    /// the dead leases, reopen fresh grants and resume the same read.
+    #[cfg(test)]
+    pub(super) fn force_next_controller_loss_for_test(&self) -> Result<(), LocalDbError> {
+        for owner in self.owners.iter() {
+            let (reply, responses) = mpsc::sync_channel(1);
+            owner
+                .send(
+                    ControlCommand::ForceControllerLost { reply },
+                    Instant::now() + Duration::from_secs(10),
+                )
+                .map_err(|_| LocalDbError::new("read control actor stopped"))?;
+            if responses.recv_timeout(Duration::from_secs(10)).is_err() {
+                return Err(LocalDbError::new("read control actor did not answer"));
+            }
+        }
+        self.slab.arm_fail_next_read();
+        Ok(())
+    }
+
     /// Retire the victim file slots of one archive generation. Waits on the
     /// owner pin retirement wake and retries while a deferred slot drains.
     pub(super) fn evict_retirement_grants(
@@ -1353,14 +1539,51 @@ impl DirectReads {
         Ok(())
     }
 
-    /// Stop the pool, control actors and reaper. Callers have already drained
-    /// admitted reads; quarantined rings drain on the reaper first.
+    /// Stop the pool, wait for active calls, quiesce every owner, then join
+    /// the control actors and reaper. Never queue a ring or a command to an
+    /// actor that has already exited.
     pub(super) fn stop(&self) {
         self.state.stopped.store(true, Ordering::Release);
         self.slab.pool.close();
         self.state.wake_all_admission_waiters();
-        let _ = self.quiesce();
         let deadline = Instant::now() + self.timeout;
+        while self.active_reads.load(Ordering::Acquire) != 0 && Instant::now() < deadline {
+            thread::sleep(Duration::from_micros(100));
+        }
+        if self.active_reads.load(Ordering::Acquire) != 0 {
+            let message = "live read stop timed out with active callers";
+            super::super::record_first_failure(
+                &self.state.first_failure,
+                None,
+                None,
+                "live_read_stop",
+                &message,
+            );
+            self.state.poison();
+            eprintln!("live read stop: {message}");
+            std::process::abort();
+        }
+        loop {
+            match self.quiesce() {
+                Ok(()) => break,
+                Err(error) => {
+                    if Instant::now() >= deadline {
+                        let message = format!("live read quiesce failed: {error}");
+                        super::super::record_first_failure(
+                            &self.state.first_failure,
+                            None,
+                            None,
+                            "live_read_stop",
+                            &message,
+                        );
+                        self.state.poison();
+                        eprintln!("live read stop: {message}");
+                        std::process::abort();
+                    }
+                    thread::sleep(Duration::from_micros(100));
+                }
+            }
+        }
         for owner in self.owners.iter() {
             let (reply, responses) = mpsc::sync_channel(1);
             if owner
@@ -1395,6 +1618,7 @@ fn run_owner_control(
     epoch: u64,
     authority: Arc<AtomicU64>,
     snapshot: Arc<ArcSwap<GrantSnapshot>>,
+    session: Arc<AtomicU64>,
     retire_pending: Arc<AtomicBool>,
     mailbox: Arc<Mailbox>,
     wait: Arc<WaitNotify>,
@@ -1406,6 +1630,7 @@ fn run_owner_control(
             &mut cache,
             &client,
             &snapshot,
+            &session,
             &retire_pending,
             authority.load(Ordering::Acquire),
             &wait,
@@ -1486,6 +1711,7 @@ fn run_owner_control(
                     &client_guard,
                     authority.load(Ordering::Acquire),
                     &snapshot,
+                    &session,
                 );
                 wait.notify_all();
                 drop(client_guard);
@@ -1503,6 +1729,7 @@ fn run_owner_control(
                     &client_guard,
                     authority.load(Ordering::Acquire),
                     &snapshot,
+                    &session,
                 );
                 wait.notify_all();
                 drop(client_guard);
@@ -1516,6 +1743,7 @@ fn run_owner_control(
                     &client_guard,
                     authority.load(Ordering::Acquire),
                     &snapshot,
+                    &session,
                 );
                 wait.notify_all();
                 drop(client_guard);
@@ -1529,6 +1757,7 @@ fn run_owner_control(
                     &client_guard,
                     authority.load(Ordering::Acquire),
                     &snapshot,
+                    &session,
                 );
                 wait.notify_all();
                 drop(client_guard);
@@ -1542,12 +1771,28 @@ fn run_owner_control(
                     &client_guard,
                     authority.load(Ordering::Acquire),
                     &snapshot,
+                    &session,
                 );
                 wait.notify_all();
                 drop(client_guard);
                 let _ = reply.try_send(());
                 mailbox.close();
                 break;
+            }
+            #[cfg(test)]
+            ControlCommand::ForceControllerLost { reply } => {
+                let mut client_guard = client.lock();
+                cache.force_controller_lost_for_test();
+                publish_snapshot(
+                    &cache,
+                    &client_guard,
+                    authority.load(Ordering::Acquire),
+                    &snapshot,
+                    &session,
+                );
+                wait.notify_all();
+                drop(client_guard);
+                let _ = reply.try_send(());
             }
         }
     }
@@ -1557,6 +1802,7 @@ fn service_retire(
     cache: &mut LiveReadCache,
     client: &Arc<Mutex<Client>>,
     snapshot: &ArcSwap<GrantSnapshot>,
+    session: &AtomicU64,
     retire_pending: &AtomicBool,
     authority: u64,
     wait: &WaitNotify,
@@ -1567,7 +1813,7 @@ fn service_retire(
     if cache.has_pending_retire() && cache.finish_pending_retire() {
         let mut client_guard = client.lock();
         let _ = cache.release_pins(&mut client_guard);
-        publish_snapshot(cache, &client_guard, authority, snapshot);
+        publish_snapshot(cache, &client_guard, authority, snapshot, session);
         wait.notify_all();
     }
 }
@@ -1577,13 +1823,20 @@ fn publish_snapshot(
     client: &Client,
     authority: u64,
     snapshot: &ArcSwap<GrantSnapshot>,
+    session: &AtomicU64,
 ) {
-    let entries = cache.direct_snapshot(authority, client.read_session());
+    let session_value = client.read_session();
+    session.store(session_value, Ordering::Release);
+    let entries = cache.direct_snapshot(authority, session_value);
     let mut map = HashMap::with_capacity_and_hasher(entries.len(), PositionHashBuilder);
     for (key, slot) in entries {
         map.insert(key, slot);
     }
-    snapshot.store(Arc::new(GrantSnapshot { map }));
+    snapshot.store(Arc::new(GrantSnapshot {
+        authority,
+        session: session_value,
+        map,
+    }));
 }
 
 fn run_reaper(shared: &ReaperShared) {
@@ -1724,10 +1977,11 @@ fn finish_job(shared: &ReaperShared, mut job: QuarantineJob) {
         }
     }
     drop(job.reservation.take());
+    record_ring_stats(shared.counters.as_ref(), &job.ring, &mut job.recorded);
     if job.ring.fatal() {
         shared.slab.discard(job.slot, job.ring);
     } else {
-        shared.slab.put(job.slot, job.ring);
+        shared.slab.put(job.slot, job.ring, job.recorded);
     }
 }
 

@@ -146,9 +146,9 @@ pub(super) struct Admission {
     /// limits fit; the release is one `fetch_sub`, so both limits share one
     /// read-modify-write and an uncommitted charge is never visible.
     retained: CacheLine<AtomicU64>,
-    /// Byte charge held per owner, indexed by the owner's node index. A
-    /// reservation without an owner never touches these.
-    owner_bytes: Box<[AtomicUsize]>,
+    /// Packed request and byte charge held per owner, indexed by the owner's
+    /// node index. A reservation without an owner never touches these.
+    owner_usage: Box<[AtomicU64]>,
     /// Registered waiters. A producer locks `park` and wakes only when this is
     /// nonzero.
     waiters: CacheLine<AtomicUsize>,
@@ -190,7 +190,7 @@ impl Admission {
     pub(super) fn new(owners: usize) -> Self {
         Self {
             retained: CacheLine(AtomicU64::new(0)),
-            owner_bytes: (0..owners.max(1)).map(|_| AtomicUsize::new(0)).collect(),
+            owner_usage: (0..owners.max(1)).map(|_| AtomicU64::new(0)).collect(),
             waiters: CacheLine(AtomicUsize::new(0)),
             generation: CacheLine(AtomicU64::new(0)),
             park: Mutex::new(()),
@@ -246,16 +246,22 @@ impl Admission {
             return Err(ReserveRefusal::Global);
         }
         let owner_counter = match owner {
-            Some(owner) => match self.owner_bytes.get(owner) {
+            Some(owner) => match self.owner_usage.get(owner) {
                 Some(counter) => Some(counter),
                 None => return Err(ReserveRefusal::Global),
             },
             None => None,
         };
-        let share = max_bytes / self.owner_bytes.len();
+        let owners = self.owner_usage.len();
+        let share_requests = max_requests.div_ceil(owners);
+        let share_bytes = max_bytes / owners;
         if let Some(counter) = owner_counter {
             let current = counter.load(Ordering::Acquire);
-            if current != 0 && current.checked_add(bytes).is_none_or(|next| next > share) {
+            let next_requests = Self::packed_requests(current).checked_add(requests);
+            let next_bytes = Self::packed_bytes(current).checked_add(bytes);
+            if next_requests.is_none_or(|next| next > share_requests)
+                || next_bytes.is_none_or(|next| next > share_bytes)
+            {
                 return Err(ReserveRefusal::Owner);
             }
         }
@@ -273,7 +279,7 @@ impl Admission {
             }
         }
         if let Some(counter) = owner_counter {
-            match add_owner(counter, bytes, share) {
+            match add_owner(counter, requests, bytes, share_requests, share_bytes) {
                 OwnerCharge::Charged => {}
                 OwnerCharge::Refused => {
                     // The global charge was committed even though this owner's
@@ -362,10 +368,10 @@ impl Admission {
     /// Subtract a released pair and its owner attribution. False means
     /// accounting drift: one counter would have gone below zero.
     fn subtract(&self, requests: usize, bytes: usize, owner: Option<usize>) -> bool {
-        let owner_ok = match owner.and_then(|owner| self.owner_bytes.get(owner)) {
+        let owner_ok = match owner.and_then(|owner| self.owner_usage.get(owner)) {
             // Release the owner charge before the global charge it is part of,
             // so the sum of owner charges never exceeds the global charge.
-            Some(counter) => subtract(counter, bytes),
+            Some(counter) => subtract_owner(counter, requests, bytes),
             None => true,
         };
         let pair_ok = self.release_pair(requests, bytes);
@@ -374,9 +380,9 @@ impl Admission {
 
     /// Bytes charged to `owner` now. Acquire pairs with the release.
     fn retained_owner_bytes(&self, owner: usize) -> usize {
-        self.owner_bytes
-            .get(owner)
-            .map_or(0, |counter| counter.load(Ordering::Acquire))
+        self.owner_usage.get(owner).map_or(0, |counter| {
+            Self::packed_bytes(counter.load(Ordering::Acquire))
+        })
     }
 
     /// Request credits reserved now. Acquire pairs with the release.
@@ -519,14 +525,16 @@ impl Drop for Credit {
     }
 }
 
-/// Subtract `amount` from `counter`, refusing to go below zero.
-fn subtract(counter: &AtomicUsize, amount: usize) -> bool {
-    if amount == 0 {
+/// Subtract an owner's packed request and byte charge, refusing underflow.
+fn subtract_owner(counter: &AtomicU64, requests: usize, bytes: usize) -> bool {
+    if requests == 0 && bytes == 0 {
         return true;
     }
-    // AcqRel: publish the release to readers that check for idle state.
-    let previous = counter.fetch_sub(amount, Ordering::AcqRel);
-    previous >= amount
+    let previous = counter.fetch_sub(
+        ((bytes as u64) << REQUEST_BITS) | requests as u64,
+        Ordering::AcqRel,
+    );
+    (previous & REQUEST_MASK) as usize >= requests && (previous >> REQUEST_BITS) as usize >= bytes
 }
 
 /// Outcome of one owner-charge compare-and-exchange loop.
@@ -536,25 +544,37 @@ enum OwnerCharge {
     Contended,
 }
 
-/// Add `amount` to one owner's byte counter.
-///
-/// An owner that holds nothing may take up to the whole remaining global
-/// budget (the progress rule), because the global reservation already checked
-/// that budget. An owner that holds bytes is limited to its share. The
-/// bounded compare-and-exchange commits only a fitting charge, so no owner
-/// refusal depends on an uncommitted charge.
-fn add_owner(counter: &AtomicUsize, amount: usize, share: usize) -> OwnerCharge {
-    if amount == 0 {
+/// Add requests and bytes to one owner's packed share counter. Both limits
+/// are hard shares, including for an owner that currently holds nothing.
+fn add_owner(
+    counter: &AtomicU64,
+    requests: usize,
+    bytes: usize,
+    request_limit: usize,
+    byte_limit: usize,
+) -> OwnerCharge {
+    if requests == 0 && bytes == 0 {
         return OwnerCharge::Charged;
     }
-    // SeqCst: the owner counter takes part in the same admission handshake as
-    // the global pair, so a pause that reads the counters observes it.
+    let request_limit = request_limit.min(REQUEST_LIMIT);
+    let byte_limit = byte_limit.min(BYTE_LIMIT);
     let mut current = counter.load(Ordering::SeqCst);
     for _ in 0..owner_cas_attempts() {
-        let limit = if current == 0 { usize::MAX } else { share };
-        let Some(next) = current.checked_add(amount).filter(|next| *next <= limit) else {
+        let current_requests = (current & REQUEST_MASK) as usize;
+        let current_bytes = (current >> REQUEST_BITS) as usize;
+        let Some(next_requests) = current_requests
+            .checked_add(requests)
+            .filter(|next| *next <= request_limit)
+        else {
             return OwnerCharge::Refused;
         };
+        let Some(next_bytes) = current_bytes
+            .checked_add(bytes)
+            .filter(|next| *next <= byte_limit)
+        else {
+            return OwnerCharge::Refused;
+        };
+        let next = ((next_bytes as u64) << REQUEST_BITS) | next_requests as u64;
         match counter.compare_exchange_weak(current, next, Ordering::SeqCst, Ordering::SeqCst) {
             Ok(_) => return OwnerCharge::Charged,
             Err(actual) => current = actual,
@@ -656,7 +676,7 @@ impl State {
     /// rounded down. It is a fairness reservation, not a cap of its own; the
     /// global cap remains the hard limit.
     pub(super) fn owner_byte_share(&self, max_bytes: usize) -> usize {
-        max_bytes / self.admission.owner_bytes.len()
+        max_bytes / self.admission.owner_usage.len()
     }
 
     /// Current admission progress counter.

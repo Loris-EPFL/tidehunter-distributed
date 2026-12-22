@@ -1070,8 +1070,14 @@ impl LiveIo {
         let started = Instant::now();
         #[cfg(test)]
         if let Some(errno) = self.next_enter_result.take() {
-            let error = io::Error::from_raw_os_error(errno);
             self.account_submissions(pending, started);
+            if matches!(
+                errno,
+                libc::ETIME | libc::EINTR | libc::EBUSY | libc::EAGAIN | libc::EWOULDBLOCK
+            ) {
+                return Ok(false);
+            }
+            let error = io::Error::from_raw_os_error(errno);
             self.mark_submission_error(&error);
             return Err(LiveIoError::Io(error));
         }
@@ -1088,7 +1094,9 @@ impl LiveIo {
             Err(error)
                 if matches!(
                     error.raw_os_error(),
-                    Some(libc::ETIME | libc::EINTR | libc::EBUSY)
+                    Some(
+                        libc::ETIME | libc::EINTR | libc::EBUSY | libc::EAGAIN | libc::EWOULDBLOCK
+                    )
                 ) =>
             {
                 Ok(false)
@@ -1951,9 +1959,12 @@ impl LiveIo {
         // resource node (both register_files_sparse and the pre-5.19 dense
         // register_files fallback use that same fixed-file update path; verified
         // in Linux v5.14 fs/io_uring.c __io_sqe_files_update/io_rsrc_node_switch).
-        // A direct-fd SQE uses the namespace Arc in `attached`, which cannot be
-        // dropped while operations are outstanding because detach only runs after
-        // `grant_idle` proves both lane and inline op counts are zero.
+        // A direct-fd SQE names an open descriptor whose lifetime is held
+        // outside this ring: the lane path keeps its namespace Arc in
+        // `attached` and detaches only after `grant_idle`, while the direct
+        // path keeps the FileSlot active reference (and its LiveNamespace)
+        // in ActiveCall or QuarantineJob until the terminal CQE. Neither path
+        // may drop or retire the slot while this operation is outstanding.
         if !unsafe { self.ring.push(&entries) } {
             for (_, op) in prepared {
                 self.release_prepared(op);
@@ -2078,7 +2089,9 @@ impl LiveIo {
             Err(error)
                 if matches!(
                     error.raw_os_error(),
-                    Some(libc::ETIME | libc::EINTR | libc::EBUSY)
+                    Some(
+                        libc::ETIME | libc::EINTR | libc::EBUSY | libc::EAGAIN | libc::EWOULDBLOCK
+                    )
                 ) =>
             {
                 Ok(false)

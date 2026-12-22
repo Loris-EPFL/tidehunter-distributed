@@ -191,7 +191,7 @@ pub(super) fn record_read_io_stats(
 
 /// Record one pre-computed delta. Field for field what
 /// [`record_read_io_stats`] records, without a second copy of the block.
-pub(super) fn record_read_io_delta(
+pub(crate) fn record_read_io_delta(
     counters: &LiveNvmeCounters,
     delta: ReadIoDelta,
     recovery: bool,
@@ -1548,9 +1548,17 @@ impl LiveReadCache {
         cache
     }
 
-    /// The pool-capacity wake descriptor captured at lane build.
-    pub(crate) fn pool_wake_fd(&self) -> Option<RawFd> {
-        self.pool_wake.as_ref().map(PoolWakeWaiter::wake_fd)
+    /// Mark every cached grant's controller lost for the next direct read
+    /// test, without retiring the grant yet. The failed read's rescue path
+    /// must evict the lease and reopen through a fresh controller.
+    #[cfg(test)]
+    pub(crate) fn force_controller_lost_for_test(&mut self) {
+        for grant in &mut self.grants {
+            grant.controller_lost = Some(true);
+            if let Some(lease) = &grant.lease {
+                lease.force_controller_lost(true);
+            }
+        }
     }
 
     pub(crate) fn owner_pins(&self) -> &Arc<OwnerPins> {

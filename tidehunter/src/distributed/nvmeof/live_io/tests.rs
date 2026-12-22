@@ -2240,7 +2240,7 @@ fn direct_read_ring_bounds_its_retained_buffer_cache() {
     assert_eq!(&records[0][..], &vec![0x5au8; 512][..]);
     drop(completions);
     // The lent block returns through the channel on the next reclaim.
-    let _ = ring.progress().unwrap();
+    ring.reclaim();
     assert!(ring.retained_bytes() <= READ_RING_RETAIN_BYTES);
     assert_eq!(ring.pool.len(), 1, "the small block is cached");
 
@@ -2265,7 +2265,7 @@ fn direct_read_ring_bounds_its_retained_buffer_cache() {
         "a dropped large result bounds the return channel to the retain cap: {}",
         ring.pending_return_bytes()
     );
-    let _ = ring.progress().unwrap();
+    ring.reclaim();
     assert!(
         ring.retained_bytes() <= READ_RING_RETAIN_BYTES,
         "the large block is not retained"
