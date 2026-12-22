@@ -504,6 +504,7 @@ impl EntryExtra for NativeEntryExtra {
 
 /// Entry extra that stores the value-byte cadence and cache byte count
 /// separately from a cut that has no byte meaning.
+#[cfg(any(test, feature = "experimental-distributed"))]
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct CadenceEntryExtra {
     flushed_at: u64,
@@ -511,6 +512,7 @@ pub struct CadenceEntryExtra {
     value_cache_bytes: usize,
 }
 
+#[cfg(any(test, feature = "experimental-distributed"))]
 impl EntryExtra for CadenceEntryExtra {
     #[inline]
     fn flushed_at(&self) -> u64 {

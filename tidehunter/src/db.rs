@@ -651,6 +651,7 @@ impl Db {
     }
 
     /// Check the benchmark's persisted layout under the database lock.
+    #[cfg(feature = "experimental-distributed")]
     fn check_benchmark_wal_geometry(path: &Path, config: &Config) -> DbResult<()> {
         if Self::config_file_path(path).exists() {
             let stored = Self::load_config(path)?;

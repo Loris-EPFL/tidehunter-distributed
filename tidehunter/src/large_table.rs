@@ -3193,6 +3193,7 @@ impl<P: IndexPosition> LargeTableEntry<P> {
     }
 
     /// Sets the byte cadence for this cell.
+    #[cfg(feature = "experimental-distributed")]
     pub(crate) fn set_flushed_at(&mut self, bytes: u64) {
         if P::SEPARATE_CADENCE {
             self.extra.set_flushed_at(bytes);
@@ -3202,6 +3203,7 @@ impl<P: IndexPosition> LargeTableEntry<P> {
     /// The value-byte cadence this cell compares with the snapshot thresholds.
     /// Native uses the cut's own byte position, exactly as upstream compared
     /// `last_processed`; a version-carrying position uses its stored counter.
+    #[cfg(any(test, feature = "experimental-distributed"))]
     fn value_cache_bytes(&self) -> usize {
         if P::SEPARATE_CADENCE {
             self.extra.value_cache_bytes()
@@ -4555,7 +4557,7 @@ impl<P: IndexPosition> LargeTableEntry<P> {
 
     /// Test hook: overrides the cell's frontier, e.g. to model a control
     /// region stored with a frontier above a write its levels do not hold.
-    #[cfg(test)]
+    #[cfg(all(test, feature = "experimental-distributed"))]
     pub(crate) fn set_levels_for_test(&mut self, levels: IndexLevels) {
         assert!(!levels.is_empty(), "test helper needs a non-empty blob");
         self.levels = levels;
