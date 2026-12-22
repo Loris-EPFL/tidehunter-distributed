@@ -2287,15 +2287,13 @@ fn direct_read_ring_retries_an_eagain_submit() {
     let expected = vec![0x5au8; 8192];
     std::fs::write(&path, &expected).unwrap();
     let namespace =
-        LiveNamespace::open_local_file(&path, 8192, 4096, LiveNamespaceAccess::ReadShared)
-            .unwrap();
+        LiveNamespace::open_local_file(&path, 8192, 4096, LiveNamespaceAccess::ReadShared).unwrap();
     let mut ring = LiveIo::new_read_ring(4096, 4, 128 * 1024, false).unwrap();
     let deadline = Instant::now() + Duration::from_secs(10);
     let plan = ring
         .plan_read_request_direct(&[(namespace.file.as_raw_fd(), 8192, 0, 512)])
         .unwrap();
-    ring.submit_planned_direct(1, plan, deadline, None)
-        .unwrap();
+    ring.submit_planned_direct(1, plan, deadline, None).unwrap();
     ring.override_enter_result(libc::EAGAIN);
     assert!(
         !ring
