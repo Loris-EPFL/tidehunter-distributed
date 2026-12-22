@@ -760,7 +760,9 @@ impl WriteCore {
                     in_flight
                 };
                 // A retry waits on the owner its original was routed to. A
-                // segment names one owner, so only a segment of one moves.
+                // segment names one owner, so only a segment of one moves; in a
+                // longer one the retry is charged to its hash owner, which is
+                // accounting only.
                 if let (true, Some(entry)) = (single, plan.in_flight) {
                     plan.owner = entry.owner;
                 }
