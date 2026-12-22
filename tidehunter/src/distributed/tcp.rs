@@ -2033,6 +2033,20 @@ pub struct Client {
     late_namespace_wait: Option<std::sync::Arc<dyn Fn(Instant) -> io::Result<()> + Send + Sync>>,
 }
 impl Client {
+    /// Break the control session, as a failed exchange does. A test whose
+    /// control client also wrote drops the writer, which a control client of
+    /// the read service never has.
+    #[cfg(test)]
+    pub(crate) fn break_session_for_test(&mut self) {
+        self.live_writer = None;
+        self.broken = true;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn session_broken_for_test(&self) -> bool {
+        self.broken
+    }
+
     /// Read counters, I/O timeout, pool and connect timeout captured once when
     /// the owner control actor starts.
     #[allow(

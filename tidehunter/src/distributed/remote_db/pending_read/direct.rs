@@ -130,7 +130,7 @@ enum ControlCommand {
         files: WalFileOffsets,
         reply: mpsc::SyncSender<EvictReply>,
     },
-    RetireFailure {
+    RetireFailed {
         files: Vec<Arc<FileSlot>>,
         lost: bool,
         reply: mpsc::SyncSender<FailureReply>,
@@ -143,6 +143,8 @@ enum ControlCommand {
     },
     #[cfg(test)]
     ForceControllerLost { reply: mpsc::SyncSender<()> },
+    #[cfg(test)]
+    FailNextResolve { kind: io::ErrorKind },
 }
 
 struct MailboxState {
@@ -297,6 +299,10 @@ struct RingSlab {
     next_completion: AtomicI32,
     #[cfg(test)]
     next_enter: AtomicI32,
+    #[cfg(test)]
+    next_eio_exhausted: AtomicBool,
+    #[cfg(test)]
+    next_resolve_cold: AtomicBool,
 }
 
 impl RingSlab {
@@ -320,6 +326,10 @@ impl RingSlab {
             next_completion: AtomicI32::new(NO_TEST_OVERRIDE),
             #[cfg(test)]
             next_enter: AtomicI32::new(NO_TEST_OVERRIDE),
+            #[cfg(test)]
+            next_eio_exhausted: AtomicBool::new(false),
+            #[cfg(test)]
+            next_resolve_cold: AtomicBool::new(false),
         }
     }
 
@@ -840,7 +850,11 @@ impl DirectReads {
             if self.state.serving_generation.load(Ordering::Acquire) != self.epoch {
                 return Err(LocalDbError::new("read authority changed"));
             }
-            {
+            #[cfg(test)]
+            let cold = self.slab.next_resolve_cold.swap(false, Ordering::SeqCst);
+            #[cfg(not(test))]
+            let cold = false;
+            if !cold {
                 let snapshot = owner.snapshot.load();
                 if snapshot.authority == self.epoch
                     && snapshot.session == owner.session.load(Ordering::Acquire)
@@ -886,23 +900,9 @@ impl DirectReads {
                         reconnect_retries += 1;
                         continue;
                     }
-                    let local = transport_error(error);
-                    // A racing stop makes the actor refuse with Other; keep a
-                    // clean shutdown clean as long as failed/stopped is set.
-                    if !self.state.failed.load(Ordering::Acquire)
-                        && !self.state.stopped.load(Ordering::SeqCst)
-                        && super::read_error_poisons(&local, true)
-                    {
-                        super::super::record_first_failure(
-                            &self.state.first_failure,
-                            None,
-                            None,
-                            "read_control",
-                            &local,
-                        );
-                        self.state.poison();
-                    }
-                    return Err(local);
+                    // The owner, the controller pool or the session refused:
+                    // only this read fails, and the next one asks again.
+                    return Err(transport_error(error));
                 }
                 Err(mpsc::RecvTimeoutError::Timeout) => {
                     return Err(deadline_error("remote read deadline expired"));
@@ -929,8 +929,9 @@ impl DirectReads {
         Ok(())
     }
 
-    /// Send a retirement/failure notice to every owner whose files take part.
-    /// The actor processes owner state under its own client lock.
+    /// Tell every owner of the files of a failed read to retire them; with
+    /// `lost`, only the files on a lost controller. The actor processes owner
+    /// state under its own client lock.
     fn retire_files(
         &self,
         resolved: &[(Arc<FileSlot>, usize)],
@@ -961,7 +962,7 @@ impl DirectReads {
                 continue;
             };
             let (reply, responses) = mpsc::sync_channel(1);
-            let command = ControlCommand::RetireFailure { files, lost, reply };
+            let command = ControlCommand::RetireFailed { files, lost, reply };
             match owner.send(command, deadline) {
                 Ok(()) => {}
                 Err(ControlSendError::TimedOut) => {
@@ -1189,6 +1190,10 @@ impl DirectReads {
             #[cfg(test)]
             if let Some(errno) = self.slab.take_enter() {
                 call.ring_mut().override_enter_result(errno);
+            }
+            #[cfg(test)]
+            if self.slab.next_eio_exhausted.swap(false, Ordering::SeqCst) {
+                call.ring_mut().override_read_eio_exhausted(REQUEST_ID);
             }
 
             let mut ranges = SmallVec::<[(RawFd, u64, u64, usize); 8]>::new();
@@ -1533,22 +1538,11 @@ impl DirectReads {
                         controller_losses += 1;
                         continue;
                     }
-                    self.retire_files(&affected, false, deadline)?;
-                    // A short read on a live controller is a namespace or
-                    // media verdict: unknown bytes were returned for an
-                    // admitted member. The read fails and stops the authority,
-                    // matching the live-read contract; a verifyable lost
-                    // controller took the recovery branch above.
-                    if error.kind() == io::ErrorKind::UnexpectedEof {
-                        super::super::record_first_failure(
-                            &self.state.first_failure,
-                            None,
-                            None,
-                            "read_completion",
-                            &error,
-                        );
-                        self.state.poison();
-                    }
+                    // As in single-node, a device error or short read on a
+                    // live controller fails only this read. The slot is
+                    // retired so that the next read opens the namespace again;
+                    // a failed retirement does not replace the device error.
+                    let _ = self.retire_files(&affected, false, deadline);
                     return Err(LocalDbError::with_kind(error.kind(), error.to_string()));
                 }
                 Err(other) => {
@@ -1587,6 +1581,35 @@ impl DirectReads {
     ) -> Option<crate::distributed::tcp::ClientLiveArchive> {
         let client = self.clients.first()?.lock();
         client.live_archive(epoch).cloned()
+    }
+
+    /// Make the next resolve skip the snapshot and get `kind` from the owner
+    /// control actor.
+    #[cfg(test)]
+    pub(super) fn arm_resolve_error_for_test(&self, node: usize, kind: io::ErrorKind) {
+        self.owners[node]
+            .send(
+                ControlCommand::FailNextResolve { kind },
+                Instant::now() + Duration::from_secs(10),
+            )
+            .expect("read control actor takes the test command");
+        self.slab.next_resolve_cold.store(true, Ordering::SeqCst);
+    }
+
+    #[cfg(test)]
+    pub(super) fn break_control_session_for_test(&self, node: usize) {
+        self.clients[node].lock().break_session_for_test();
+        self.slab.next_resolve_cold.store(true, Ordering::SeqCst);
+    }
+
+    #[cfg(test)]
+    pub(super) fn control_session_broken_for_test(&self, node: usize) -> bool {
+        self.clients[node].lock().session_broken_for_test()
+    }
+
+    #[cfg(test)]
+    pub(super) fn arm_next_read_eio_exhausted_for_test(&self) {
+        self.slab.next_eio_exhausted.store(true, Ordering::SeqCst);
     }
 
     #[cfg(test)]
@@ -1934,9 +1957,9 @@ fn run_owner_control(
                 drop(client_guard);
                 let _ = reply.try_send(result);
             }
-            ControlCommand::RetireFailure { files, lost, reply } => {
+            ControlCommand::RetireFailed { files, lost, reply } => {
                 let mut client_guard = client.lock();
-                let result = cache.retire_direct_failure(&mut client_guard, &files, lost);
+                let result = cache.retire_failed_files(&mut client_guard, &files, lost);
                 publish_snapshot(
                     &cache,
                     &client_guard,
@@ -1978,6 +2001,8 @@ fn run_owner_control(
                 mailbox.close();
                 break;
             }
+            #[cfg(test)]
+            ControlCommand::FailNextResolve { kind } => cache.fail_next_resolve_for_test(kind),
             #[cfg(test)]
             ControlCommand::ForceControllerLost { reply } => {
                 let client_guard = client.lock();
