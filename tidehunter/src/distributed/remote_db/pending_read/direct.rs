@@ -729,12 +729,10 @@ impl DirectReads {
         timeout: Duration,
         startup: Vec<OwnerStartup>,
     ) -> Result<Self, LocalDbError> {
-        let (metrics, shared_counters) = startup
-            .first()
-            .map_or((None, None), |owner| {
-                let (counters, _, _, _, metrics) = owner.client.lock().read_context();
-                (metrics, counters)
-            });
+        let (metrics, shared_counters) = startup.first().map_or((None, None), |owner| {
+            let (counters, _, _, _, metrics) = owner.client.lock().read_context();
+            (metrics, counters)
+        });
         let slab = Arc::new(RingSlab::new(
             max_requests,
             max_bytes,
@@ -1267,12 +1265,9 @@ impl DirectReads {
             for (node, position) in &unique {
                 let slot = match &warm {
                     Some(snapshots) => {
-                        let held = snapshots
-                            .iter()
-                            .find(|(known, _)| known == node)
-                            .and_then(|(_, snapshot)| {
-                                snapshot.lookup(self.wal_file_bytes, position)
-                            });
+                        let held = snapshots.iter().find(|(known, _)| known == node).and_then(
+                            |(_, snapshot)| snapshot.lookup(self.wal_file_bytes, position),
+                        );
                         // A slot started to retire since the check above.
                         let Some(slot) = held else { break };
                         SlotRef::Snapshot(slot)
@@ -2405,11 +2400,7 @@ fn finish_job(shared: &ReaperShared, mut job: QuarantineJob) {
         }
     }
     drop(job.reservation);
-    record_ring_stats(
-        shared.slab.counters(job.slot),
-        &job.ring,
-        &mut job.recorded,
-    );
+    record_ring_stats(shared.slab.counters(job.slot), &job.ring, &mut job.recorded);
     if job.ring.fatal() {
         shared.slab.discard(job.slot, job.ring);
     } else {

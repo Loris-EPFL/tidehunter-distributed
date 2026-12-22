@@ -216,7 +216,7 @@ fn a_stop_waits_for_every_call_that_missed_the_flag() {
             })
         })
         .collect();
-    let stopper = thread::spawn(move || {
+    let stop = thread::spawn(move || {
         stopped.store(true, Ordering::SeqCst);
         while !calls.idle() {
             thread::yield_now();
@@ -226,7 +226,7 @@ fn a_stop_waits_for_every_call_that_missed_the_flag() {
     for caller in callers {
         join(caller);
     }
-    join(stopper);
+    join(stop);
 }
 
 /// Injected bug: the call reads the flag before it is counted.
@@ -249,7 +249,7 @@ fn a_call_counted_after_the_flag_check_is_detected() {
             }
         })
     };
-    let stopper = thread::spawn(move || {
+    let stop = thread::spawn(move || {
         stopped.store(true, Ordering::SeqCst);
         while !calls.idle() {
             thread::yield_now();
@@ -257,7 +257,7 @@ fn a_call_counted_after_the_flag_check_is_detected() {
         torn_down.store(true, Ordering::SeqCst);
     });
     join(caller);
-    join(stopper);
+    join(stop);
 }
 
 #[test]

@@ -250,9 +250,7 @@ impl RingPool {
     pub fn new(slots: usize) -> Self {
         let slots = slots.max(1);
         Self {
-            slots: (0..slots)
-                .map(|_| CacheLine(AtomicUsize::new(0)))
-                .collect(),
+            slots: (0..slots).map(|_| CacheLine(AtomicUsize::new(0))).collect(),
             waiters: AtomicUsize::new(0),
             gate: Mutex::new(()),
             changed: Condvar::new(),
