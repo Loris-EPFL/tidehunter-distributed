@@ -1622,7 +1622,10 @@ impl Db {
                 remote
                     .scalar_read
                     .run_sampled(remote.db.read_profile_timing(), || {
-                        remote.db.traced_get(ks, key, caller_id).map_err(remote_error)
+                        remote
+                            .db
+                            .traced_get(ks, key, caller_id)
+                            .map_err(remote_error)
                     })
             }
         }

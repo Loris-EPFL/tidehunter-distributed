@@ -34,9 +34,9 @@ impl ConcurrentRemoteDatabase {
         ks: KeySpace,
         keys: &[K],
     ) -> Result<Vec<Result<bool, LocalDbError>>, LocalDbError> {
-        let values =
-            self.database
-                .get_many_at_cut(ks, keys, self.table.live_cut(), None, false)?;
+        let values = self
+            .database
+            .get_many_at_cut(ks, keys, self.table.live_cut(), None, false)?;
         Ok(values
             .into_iter()
             .map(|value| value.map(|value| value.is_some()))

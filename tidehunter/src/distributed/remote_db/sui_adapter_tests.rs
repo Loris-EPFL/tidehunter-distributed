@@ -1223,8 +1223,9 @@ fn sui_presence_checks_do_not_refill_reduced_value_cache() {
         })
         .collect();
     {
-        let db = Db::open_remote_local_fixture(&path, fixture.shape.clone(), fixture.config.clone())
-            .expect("open the fixture database");
+        let db =
+            Db::open_remote_local_fixture(&path, fixture.shape.clone(), fixture.config.clone())
+                .expect("open the fixture database");
         let ks = db.ks("root");
         let mut batch = db.write_batch();
         for (index, key) in keys.iter().enumerate() {
@@ -1268,9 +1269,7 @@ fn sui_presence_checks_do_not_refill_reduced_value_cache() {
     );
     let after_exists = remote.live_read_submission_count();
     assert_eq!(
-        db.get(ks, &keys[0])
-            .expect("get the first key")
-            .as_deref(),
+        db.get(ks, &keys[0]).expect("get the first key").as_deref(),
         Some(&[0u8; 32][..])
     );
     assert!(
@@ -1281,7 +1280,9 @@ fn sui_presence_checks_do_not_refill_reduced_value_cache() {
     let before_multi = remote.live_read_submission_count();
     let present = db.multi_exists(ks, &keys[1..].to_vec());
     assert!(
-        present.iter().all(|found| *found.as_ref().expect("multi_exists result")),
+        present
+            .iter()
+            .all(|found| *found.as_ref().expect("multi_exists result")),
         "both reduced keys are present: {present:?}"
     );
     assert!(
@@ -1300,9 +1301,7 @@ fn sui_presence_checks_do_not_refill_reduced_value_cache() {
     );
     let after_multi = remote.live_read_submission_count();
     assert_eq!(
-        db.get(ks, &keys[1])
-            .expect("get the second key")
-            .as_deref(),
+        db.get(ks, &keys[1]).expect("get the second key").as_deref(),
         Some(&[1u8; 32][..])
     );
     assert!(
@@ -1381,9 +1380,7 @@ fn iterator_counters_publish_once_per_refill_page() {
             .expect("insert a scan row");
     }
     let before = iterator_timing(&db);
-    let scanned_before = db
-        .scan_records
-        .load(std::sync::atomic::Ordering::Relaxed);
+    let scanned_before = db.scan_records.load(std::sync::atomic::Ordering::Relaxed);
     let mut iterator = db.iterator(ks);
     assert!(iterator.next().expect("the first scan row").is_ok());
     let after_page = iterator_timing(&db);
@@ -1403,8 +1400,7 @@ fn iterator_counters_publish_once_per_refill_page() {
     );
     let scanned_after_page = scanned_before + 1;
     assert_eq!(
-        db.scan_records
-            .load(std::sync::atomic::Ordering::Relaxed),
+        db.scan_records.load(std::sync::atomic::Ordering::Relaxed),
         scanned_after_page,
         "the first returned row is published with the page"
     );
@@ -1420,8 +1416,7 @@ fn iterator_counters_publish_once_per_refill_page() {
         "a row inside the page adds no walked-entry update"
     );
     assert_eq!(
-        db.scan_records
-            .load(std::sync::atomic::Ordering::Relaxed),
+        db.scan_records.load(std::sync::atomic::Ordering::Relaxed),
         scanned_after_page,
         "a row inside the page adds no scan-record update"
     );
@@ -1432,8 +1427,7 @@ fn iterator_counters_publish_once_per_refill_page() {
         "drop publishes the remaining call counters"
     );
     assert_eq!(
-        db.scan_records
-            .load(std::sync::atomic::Ordering::Relaxed),
+        db.scan_records.load(std::sync::atomic::Ordering::Relaxed),
         scanned_after_page + 1,
         "drop publishes the remaining returned rows"
     );
@@ -1465,9 +1459,7 @@ fn remote_traced_commit_is_visible_to_capture() {
         .map(|line| line.split('\t').collect())
         .collect();
     assert!(
-        records
-            .iter()
-            .any(|row| row[0] == "1" && row[6] == "7"),
+        records.iter().any(|row| row[0] == "1" && row[6] == "7"),
         "commit_traced opens a BATCH call: {events}"
     );
     assert!(

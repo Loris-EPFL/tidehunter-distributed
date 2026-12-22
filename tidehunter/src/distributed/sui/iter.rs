@@ -175,7 +175,9 @@ impl LocalScanMetrics {
         metrics
             .index_ns
             .fetch_add(published.index_ns, Ordering::Relaxed);
-        metrics.gap_ns.fetch_add(published.gap_ns, Ordering::Relaxed);
+        metrics
+            .gap_ns
+            .fetch_add(published.gap_ns, Ordering::Relaxed);
         metrics
             .refill_pages
             .fetch_add(published.refill_pages, Ordering::Relaxed);
@@ -701,9 +703,7 @@ impl HybridIterSource {
                                     }
                                 }
                             } else {
-                                reader.read_entry_with_resolve(
-                                    ks, &key, position, resolve, latched,
-                                )
+                                reader.read_entry_with_resolve(ks, &key, position, resolve, latched)
                             };
                             #[cfg(not(test))]
                             let row = reader
@@ -806,17 +806,11 @@ impl DistributedIterSource for HybridIterSource {
         local.total_ns = local.total_ns.saturating_add(total_ns);
         local.fetch_ns = local.fetch_ns.saturating_add(fetch_ns);
         local.local_ns = local.local_ns.saturating_add(local_ns);
-        local.index_ns = local
-            .index_ns
-            .saturating_add(timing.index_ns.min(local_ns));
+        local.index_ns = local.index_ns.saturating_add(timing.index_ns.min(local_ns));
         local.gap_ns = local.gap_ns.saturating_add(gap_ns);
         local.refill_pages = local.refill_pages.saturating_add(timing.refill_pages);
-        local.walked_entries = local
-            .walked_entries
-            .saturating_add(timing.walked_entries);
-        local.fallback_pages = local
-            .fallback_pages
-            .saturating_add(timing.fallback_pages);
+        local.walked_entries = local.walked_entries.saturating_add(timing.walked_entries);
+        local.fallback_pages = local.fallback_pages.saturating_add(timing.fallback_pages);
         local.fallback_records = local
             .fallback_records
             .saturating_add(timing.fallback_records);
