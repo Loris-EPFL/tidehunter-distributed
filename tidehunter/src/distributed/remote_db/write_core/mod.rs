@@ -22,7 +22,6 @@ pub(super) mod allocation;
 pub(crate) mod completion;
 mod control;
 pub(super) mod core;
-mod dependencies;
 mod drop_cells;
 mod floor;
 pub(super) mod inflight;
@@ -47,11 +46,6 @@ pub(super) mod transport_budget;
 mod worker;
 pub(super) mod worker_group;
 pub(super) mod write;
-
-use super::DependencyKey;
-use crate::key_shape::KeySpace;
-
-type Dependency = (KeySpace, DependencyKey);
 
 fn shard_count(parallelism: usize) -> usize {
     parallelism

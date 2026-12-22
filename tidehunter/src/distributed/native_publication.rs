@@ -78,14 +78,6 @@ impl<'a> UnboundNativePublicationRouting<'a> {
         })
     }
 
-    /// The reduced keys of a point batch, in batch order, for the dependency
-    /// registry. Empty for a `DropCells` member.
-    pub(crate) fn keys(&self) -> impl Iterator<Item = (KeySpace, &[u8])> {
-        self.routes
-            .iter()
-            .map(|route| (route.keyspace, route.reduced_key.as_ref()))
-    }
-
     pub(crate) fn owned_bytes(&self, shape: &KeyShape) -> Option<usize> {
         routing_owned_bytes(&self.routes, self.routes.capacity(), shape)
     }

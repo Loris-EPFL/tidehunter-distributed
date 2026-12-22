@@ -1265,10 +1265,6 @@ impl Db {
                     "write_out_of_prefix_published_batches",
                     authority.out_of_prefix_published_batches,
                 );
-                set(
-                    "write_dependency_wait_batches",
-                    authority.dependency_wait_batches,
-                );
                 let pipeline = snapshot.pipeline;
                 set("write_append_requests", pipeline.append_requests);
                 set("write_concurrent_admitted", pipeline.concurrent_admitted);
@@ -1476,10 +1472,6 @@ impl Db {
                 set(
                     "write_out_of_prefix_published_batches",
                     authority.out_of_prefix_published_batches,
-                );
-                set(
-                    "write_dependency_wait_batches",
-                    authority.dependency_wait_batches,
                 );
                 let pipeline = snapshot.pipeline;
                 set("write_append_requests", pipeline.append_requests);

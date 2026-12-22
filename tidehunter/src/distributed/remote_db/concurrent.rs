@@ -762,7 +762,7 @@ pub struct LiveFinalShutdownEvidence {
 
 /// Shared read facade over the caller-allocated, owner-published write engine.
 /// A write acknowledgement includes the configured durability contract and
-/// atomic publication after every native-index predecessor.
+/// atomic publication of its own batch.
 pub struct ConcurrentRemoteDatabase {
     database: Arc<RemoteDatabase>,
     admission: Arc<Admission>,
