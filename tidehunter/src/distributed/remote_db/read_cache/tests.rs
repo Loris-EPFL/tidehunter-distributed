@@ -389,14 +389,12 @@ fn admission_preflight_skips_detachment_without_double_counting_cold_writes() {
     }
     let (reference, mutation) = record(100, b"new-value");
     let rejected = cache.prepare(reference.identity, reference.keyspace, &mutation);
-    assert!(matches!(rejected.preparation, InsertPreparation::Admission));
-    assert!(!cache.insert_prepared(rejected));
+    assert!(!cache.insert_prepared(rejected), "a cold write is refused");
     let accepted = cache.prepare(reference.identity, reference.keyspace, &mutation);
-    assert!(matches!(
-        accepted.preparation,
-        InsertPreparation::Prepared(_)
-    ));
-    assert!(cache.insert_prepared(accepted));
+    assert!(
+        cache.insert_prepared(accepted),
+        "its second write is admitted"
+    );
     assert_eq!(
         cache.get(reference.identity, reference.keyspace),
         Some(mutation)
@@ -834,6 +832,8 @@ fn shard_count_follows_budget_and_small_budgets_stay_single_table() {
     // The pure routing rule: no allocation of multi-gigabyte tables here.
     assert_eq!(ReadCache::shard_count_for(64 * 1024), 1);
     assert_eq!(ReadCache::shard_count_for(MIN_SHARD_BYTES), 1);
+    // The default 8 MiB budget spreads its readers over several locks.
+    assert_eq!(ReadCache::shard_count_for(8 * 1024 * 1024), 8);
     assert_eq!(ReadCache::shard_count_for(3 * MIN_SHARD_BYTES), 2);
     assert_eq!(ReadCache::shard_count_for(64 * MIN_SHARD_BYTES), MAX_SHARDS);
     assert_eq!(ReadCache::shard_count_for(1usize << 40), MAX_SHARDS);
@@ -879,4 +879,30 @@ fn block_backed_fills_never_pin_their_block_and_budget_bounds_retained_memory() 
     // Retained payload is exactly the charged exact-size copies, far below
     // `entries * BLOCK`.
     assert!(stats.retained_bytes - stats.metadata_bytes < stats.entries * 2 * 1024);
+}
+
+#[test]
+fn a_small_value_takes_its_shard_lock_once_and_a_large_one_twice() {
+    let cache = ReadCache::new(1024 * 1024);
+    assert_eq!(
+        cache.shards.len(),
+        1,
+        "premise: one shard counts every lock"
+    );
+    let locks = |cache: &ReadCache| cache.shards[0].table.stats().acquisitions;
+    for (version, len, expected) in [(1, 1024, 1), (2, COPY_UNDER_LOCK_BYTES + 1, 2)] {
+        let (reference, _) = record(version, b"value");
+        let value = Bytes::from(vec![7; len]);
+        let before = locks(&cache);
+        let prepared = cache.prepare(reference.identity, reference.keyspace, &value);
+        assert!(
+            cache.insert_prepared(prepared),
+            "{len}-byte value is admitted"
+        );
+        assert_eq!(locks(&cache) - before, expected, "locks for {len} bytes");
+        assert_eq!(
+            cache.get(reference.identity, reference.keyspace),
+            Some(value),
+        );
+    }
 }
