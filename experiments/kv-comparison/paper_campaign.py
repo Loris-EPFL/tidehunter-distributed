@@ -32,6 +32,7 @@ import urllib.request
 from pathlib import Path
 
 import cloud_campaign
+import matched_settings
 
 # The W4 paper scale: no memory cap on any host. Every host keeps its full RAM
 # and the dataset exceeds the native host's RAM instead: PAPER_HOST_RAM_BYTES
@@ -854,6 +855,7 @@ _RAW_LINE = re.compile(r"RAW phase=(\w+) ops=(\d+) elapsed_ns=(\d+)")
 _MEAN_LATENCY = re.compile(r"Mean latency\(mcs\): ([0-9.]+)")
 # `--measure-open` reports the total open time in milliseconds.
 _RECOVERY_MS = re.compile(r"RECOVERY: total_ms=(\d+)")
+_INDEX_SAVE_MS = re.compile(r"INDEX_SAVE: total_ms=(\d+)")
 # The fill-rate series is flushed to disk at this cadence, so a killed window
 # keeps every completed minute of its fill trace (H4).
 RATE_CHECKPOINT_SECONDS = 60
@@ -1447,6 +1449,53 @@ def _reopen_seconds(output):
     return (opened - stamps["BENCHMARK_START"]) / 1000.0
 
 
+def _argv_value(argv, name):
+    """The value of one long option in a client argv, or None."""
+    values = [str(item) for item in argv]
+    option = "--" + name
+    try:
+        return values[values.index(option) + 1]
+    except (ValueError, IndexError):
+        return None
+
+
+def _save_phase_settings_evidence(controller, job, argv, directory, is_dist,
+                                  environment, api):
+    """Copy the engine's resolved settings beside this phase's client log."""
+    binary = Path(str(argv[0]))
+    binary_sha256 = api.digest(binary)
+    workload = matched_settings.paper_workload(argv)
+    config = getattr(controller, "config", None) or {}
+    fleet = config.get("fleet") or {}
+    instance_type = fleet.get("instance_type")
+    memory_limit_mib = fleet.get("client_memory_mib")
+    if memory_limit_mib is None:
+        memory_limit_mib = fleet.get("server_memory_mib")
+    if is_dist:
+        config_path = _argv_value(argv, "distributed-config")
+        if not config_path:
+            raise RuntimeError("distributed phase has no --distributed-config")
+        options = json.loads(Path(config_path).read_text())
+        root = options.get("path")
+        if not isinstance(root, str):
+            raise RuntimeError("prepared document has no coordinator path")
+        source = Path(root) / "coordinator" / "effective-settings.json"
+        document = matched_settings.distributed_phase_document(
+            source, environment=environment, workload=workload,
+            binary_sha256=binary_sha256, database=job.get("case_id"),
+            instance_type=instance_type, memory_limit_mib=memory_limit_mib)
+    else:
+        database_dir = _argv_value(argv, "db-path") or _argv_value(argv, "reuse")
+        if not database_dir:
+            raise RuntimeError("native phase has no --db-path or --reuse")
+        document = matched_settings.native_phase_document(
+            database_dir, environment=environment, workload=workload,
+            binary_sha256=binary_sha256, database=job.get("case_id"),
+            instance_type=instance_type, memory_limit_mib=memory_limit_mib)
+    return matched_settings.write_phase_evidence(
+        Path(directory) / "effective-settings.json", document)
+
+
 def _client_argv(binary, paper, phase, *, db_path, config_document=None,
                  digest_dir=None, mixed=None, measure_open=False):
     """One paper client invocation. `phase` is 'fill' or a workload dict."""
@@ -1858,11 +1907,12 @@ def run_phase(controller, job, paper, argv, log_path, api, *, deadline,
         # its own scope an OOM kill fails only this phase. systemd-run --scope
         # execs the client in place, so proc.pid is the client.
         scope = f"paperclient-{os.getpid()}-{time.monotonic_ns()}"
+        client_environment = api.environment(controller.config)
         proc = subprocess.Popen(["systemd-run", "--scope", "--quiet", "--collect",
                                  "--unit=" + scope, "--", *argv],
                                 stdout=log, stderr=subprocess.STDOUT,
                                 start_new_session=True,
-                                env=api.environment(controller.config))
+                                env=client_environment)
         marker_offset = 0
         marker_tail = ""
 
@@ -2159,6 +2209,17 @@ def run_phase(controller, job, paper, argv, log_path, api, *, deadline,
     recovery = _RECOVERY_MS.search(output)
     if recovery:
         parsed["reopen_seconds"] = int(recovery.group(1)) / 1000.0
+    index_save = _INDEX_SAVE_MS.search(output)
+    if index_save:
+        parsed["phase_end_index_save_ms"] = int(index_save.group(1))
+        parsed["phase_end_index_save"] = "force_rebuild_control_region"
+    elif is_dist and clean:
+        parsed["phase_end_index_save"] = "clean_close"
+    try:
+        parsed["effective_settings"] = _save_phase_settings_evidence(
+            controller, job, argv, directory, is_dist, client_environment, api).name
+    except Exception as error:
+        parsed["effective_settings_error"] = type(error).__name__ + ": " + str(error)
     # Publish one final snapshot if the client exited before the loop observed
     # its RAW-phase line; the start marker cannot be reconstructed after exit.
     if (phase_bracket and phase_snapshots_after is None

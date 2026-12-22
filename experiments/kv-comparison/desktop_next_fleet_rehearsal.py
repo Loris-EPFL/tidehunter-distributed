@@ -9,6 +9,7 @@ shape only; no sysfs writes.
 import argparse
 import copy
 import json
+import os
 from pathlib import Path
 import shutil
 import sys
@@ -69,11 +70,21 @@ def _small_job(selection, value_size, names):
 
 
 def _run(controller, job, case_dir):
-    case_dir.mkdir(parents=True, exist_ok=True)
+    os.environ["TH_LOCAL_UNREVIEWED_CELLS"] = "1"
+    controller.root = case_dir.parent.parent
+    controller.config = {
+        "binary": str(base.OWNER_BINARY),
+        "binary_blake2b512": base._sha256(base.OWNER_BINARY),
+    }
     controller.data_path = controller.work_root
     before, _ = base._read_ahead_for(controller.data_path)
-    result = paper_campaign.run_harness_case(
-        controller, job, job["paper"], base.PAPER_BINARY, case_dir, base.Api())
+    paper_campaign.run_case(controller, job, base.Api())
+    receipt = json.loads((case_dir / "receipt.json").read_text())
+    if receipt.get("status") != "completed":
+        raise RuntimeError(
+            f"{job['case_id']}: paper case status {receipt.get('status')!r}: "
+            + str(receipt.get("error")))
+    result = json.loads((case_dir / "paper_result.json").read_text())
     rows = paper_campaign._paper_phase_rows(
         result, {"machine_type": "z4m-highmem-16", "owner_hosts": 0}, job)
     phases = [phase for phase in result["phases"]
@@ -91,7 +102,6 @@ def _run(controller, job, case_dir):
     after, _ = base._read_ahead_for(controller.data_path)
     if after != before:
         raise RuntimeError("read_ahead_kb changed")
-    base._dump(case_dir / "paper_result.json", result)
     base._dump(case_dir / "rows.json", {"rows": rows, "case_id": job["case_id"]})
     return {"case_id": job["case_id"], "workloads": expected,
             "rows": rows, "read_ahead_kb": before,
@@ -136,7 +146,7 @@ def main():
             if args.rows:
                 names = args.rows.split(",")
             job = _small_job(selection, size, names)
-            case_dir = work / "evidence" / name
+            case_dir = work / "cases" / job["case_id"]
             try:
                 record = _run(controller, job, case_dir)
                 destination = evidence / name

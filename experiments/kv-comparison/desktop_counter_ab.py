@@ -149,7 +149,9 @@ def _sha256(path):
 class Api:
     cloud_campaign = cloud_campaign
     SafetyError = cloud_controller.SafetyError
+    InfrastructureError = cloud_controller.InfrastructureError
     DeadlineError = cloud_controller.DeadlineError
+    guarded = staticmethod(cloud_controller.guarded)
 
     @staticmethod
     def digest(path):
@@ -228,8 +230,12 @@ class LocalHarnessController:
 
     def __init__(self, work_root, owner_binary):
         self.work_root = Path(work_root)
+        self.root = self.work_root
         self.owner_binary = Path(owner_binary)
         self.config = {}
+        self.active_tide = None
+        self.active_backend = None
+        self.monitoring_attempted = False
         self.data_path = self.work_root
         self.owner = None
         self.service = None
@@ -246,6 +252,18 @@ class LocalHarnessController:
 
     def apply_case_read_ahead(self, job, directory):
         raise RuntimeError("the desktop counter A/B driver never writes sysfs")
+
+    def guard(self):
+        return {"scope": "desktop local harness"}
+
+    def select_monitoring(self, job, directory):
+        del job, directory
+
+    def finish_monitoring(self, job, directory, receipt):
+        del job, directory, receipt
+
+    def remaining(self):
+        return 10**9
 
     def prepare_tide(self, job, directory):
         directory = Path(directory)

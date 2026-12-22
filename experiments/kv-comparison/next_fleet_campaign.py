@@ -152,7 +152,6 @@ W2_JOB = {
     "num_verify_threads": 16,
     "num_parallel_ingest": 14,
     "sample_interval_seconds": 60,
-    "memory_gauge_interval_secs": 0,
     "memory_reserve_gib": 8,
     "expected_objects": 772600000,
     "sui_tool_sha256": W2_SUI_TOOL_SHA256,
@@ -494,6 +493,7 @@ def cloud_spec(selection):
         spec["fleet_memory_mib"] = device_tier.DIST_FLEET_MEMORY_MIB
     else:
         spec["fleet_memory_mib"] = device_tier.NATIVE_FLEET_MEMORY_MIB
+    spec["client_memory_mib"] = device_tier.CLIENT_FLEET_MEMORY_MIB
     if fleet["native"]:
         spec["topology"] = cloud_campaign.NATIVE_TWIN_TOPOLOGY
         spec["native_twin"] = {"native_wal_geometry": cloud_campaign.NATIVE_TWIN_WAL_GEOMETRY}

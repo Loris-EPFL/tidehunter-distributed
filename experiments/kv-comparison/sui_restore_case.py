@@ -20,6 +20,7 @@ import io
 import json
 import math
 import os
+import matched_settings
 from pathlib import Path
 import re
 import selectors
@@ -84,6 +85,55 @@ def _write_json(path, value):
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_bytes(_json_bytes(value))
+
+
+def _collect_effective_settings(job, restore_root, directory, receipt,
+                                instance_type=None, memory_limit_mib=None):
+    """Copy each database's engine-written settings file into the case."""
+    output = directory / "effective-settings"
+    output.mkdir(exist_ok=True)
+    environment = receipt.get("effective_environment") or {}
+    workload = matched_settings.sui_workload(job)
+    binary_sha256 = job.get("sui_tool_sha256")
+    written, missing, errors = [], [], []
+    for namespace in job.get("databases", []):
+        relative = namespace[len("live/"):] if namespace.startswith("live/") else namespace
+        candidates = (
+            restore_root / namespace,
+            restore_root / "live" / relative,
+            restore_root / relative,
+        )
+        database_dir = next((path for path in candidates if path.is_dir()), None)
+        try:
+            if database_dir is None:
+                raise matched_settings.MatchedSettingsError(
+                    f"database directory missing for {namespace}")
+            distributed_file = database_dir / "effective-settings.json"
+            if distributed_file.is_file():
+                document = matched_settings.distributed_phase_document(
+                    distributed_file, environment=environment, workload=workload,
+                    binary_sha256=binary_sha256, database=namespace,
+                    instance_type=instance_type, memory_limit_mib=memory_limit_mib)
+            else:
+                document = matched_settings.native_phase_document(
+                    database_dir, environment=environment, workload=workload,
+                    binary_sha256=binary_sha256, database=namespace,
+                    instance_type=instance_type, memory_limit_mib=memory_limit_mib)
+            name = namespace.replace("/", "__") + ".json"
+            matched_settings.write_phase_evidence(output / name, document)
+            written.append(name)
+        except Exception as error:
+            message = f"{namespace}: {type(error).__name__}: {error}"
+            errors.append(message)
+            if database_dir is None:
+                missing.append(namespace)
+    receipt["effective_settings"] = {
+        "directory": "effective-settings",
+        "databases": written,
+        "missing": missing,
+        "errors": errors,
+    }
+    return receipt["effective_settings"]
 
 
 def _case_workspace(config, case_id):
@@ -473,7 +523,7 @@ def _prepare_deploy(config, job, workspace, restore_root, schema, shape_yamls):
         shape_yamls=shape_yamls, hosts=hosts, port=int(job.get("port", 25000)),
         transport=transport, coordinator_cache=0, shard_cache=0,
         guest_root=deploy_root, owners=len(hosts),
-        owner_wal="harness", live_transport=live_transport,
+        owner_wal="paper", live_transport=live_transport,
         live_addresses=live_hosts,
         memory_gauge_interval_secs=job.get("memory_gauge_interval_secs"))
     return deploy_root, config_doc, nodes
@@ -1533,6 +1583,7 @@ def _run_restore_process(controller, job, workspace, deploy_root, input_root,
                         watchdog_reason, receipt, deadline, monitor, *, events=None):
     binary, argv, env = _restore_command(controller.config, job, deploy_root,
                                          input_root, restore_root)
+    receipt["effective_environment"] = matched_settings.capture_environment(env)
     log_path = workspace / "logs" / "sui-tool.log"
     log_path.parent.mkdir(parents=True, exist_ok=True)
     began = time.monotonic()
@@ -1971,6 +2022,14 @@ def run_case(controller, job, api_module):
         })
         if (workspace / "logs/sui-tool.log").is_file():
             shutil.copy2(workspace / "logs/sui-tool.log", directory / "sui-tool.log")
+        try:
+            fleet = config.get("fleet") or {}
+            _collect_effective_settings(
+                job, restore_root, directory, receipt,
+                fleet.get("instance_type"),
+                fleet.get("client_memory_mib", fleet.get("server_memory_mib")))
+        except Exception as exc:
+            receipt["effective_settings_error"] = type(exc).__name__ + ": " + str(exc)[:256]
         try:
             export_case_progress(
                 list(restore_monitor.samples) if restore_monitor is not None else [],

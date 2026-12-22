@@ -737,5 +737,47 @@ class SuiRestoreGuestLifecycleTest(unittest.TestCase):
             self.assertEqual(len(stopped["stopped"]), 1)
 
 
+class SuiEffectiveSettingsCollectionTest(unittest.TestCase):
+    def test_collects_engine_files_for_distributed_and_native_databases(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            restore_root = root / "restore_root"
+            directory = root / "case"
+            directory.mkdir()
+            distributed_dir = restore_root / "live/store/perpetual"
+            distributed_dir.mkdir(parents=True)
+            (distributed_dir / "effective-settings.json").write_text(json.dumps({
+                "schema_version": 1,
+                "remote_database_config": {"storage": {}, "index": {}},
+                "hybrid_index_config": {},
+                "key_shape_yaml": "key_spaces: []\n",
+                "owners": [],
+            }))
+            native_dir = restore_root / "live/checkpoints"
+            native_dir.mkdir(parents=True)
+            (native_dir / "config.yaml").write_text("{}\n")
+            (native_dir / "shape_v2.yaml").write_text("key_spaces: []\n")
+            job = {
+                "databases": ["live/store/perpetual", "live/checkpoints"],
+                "epoch": 1287, "network": "mainnet", "verify": "strict",
+                "sui_tool_sha256": "a" * 64,
+            }
+            receipt = {"effective_environment": {"TH_SETTING": "1"}}
+            result = sui._collect_effective_settings(job, restore_root, directory, receipt)
+            self.assertEqual(
+                sorted(result["databases"]),
+                ["live__checkpoints.json", "live__store__perpetual.json"])
+            self.assertEqual(result["missing"], [])
+            self.assertEqual(result["errors"], [])
+            distributed = json.loads(
+                (directory / "effective-settings/live__store__perpetual.json").read_text())
+            native = json.loads(
+                (directory / "effective-settings/live__checkpoints.json").read_text())
+            self.assertEqual(distributed["database"], "live/store/perpetual")
+            self.assertEqual(distributed["environment"], {"TH_SETTING": "1"})
+            self.assertEqual(native["kind"], "native")
+            self.assertEqual(native["database"], "live/checkpoints")
+
+
 if __name__ == "__main__":
     unittest.main()

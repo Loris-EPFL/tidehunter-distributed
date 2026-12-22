@@ -72,8 +72,16 @@ class GeneratedDocumentsAreCurrent(unittest.TestCase):
                 self.assertEqual(set(value), {'host_nqn', 'host_id'})
                 self.assertTrue(value['host_nqn'].startswith('nqn.'))
             self.assertFalse(REMOVED & set(database))
-            self.assertEqual(database['storage']['fragment_bytes'],
-                             (128 if wal == 'engine_default' else 16) * deployment.MIB)
+            self.assertEqual(database['storage']['fragment_bytes'], {
+                'harness': 16 * deployment.MIB,
+                'engine_default': 128 * deployment.MIB,
+                'paper': deployment.PAPER_FRAGMENT_BYTES,
+            }[wal])
+            self.assertEqual(database['storage']['wal_file_bytes'], {
+                'harness': 256 * deployment.MIB,
+                'engine_default': 10240 * deployment.MIB,
+                'paper': deployment.PAPER_WAL_FILE_BYTES,
+            }[wal])
             expected_live = 'rdma' if canonical['kind'] == 'ofi' and \
                 canonical['fabric']['backend'] == 'verbs' else 'tcp'
             for node in (row for row in nodes if row['namespace'] == namespace):
@@ -136,6 +144,7 @@ class GeneratedDocumentsAreCurrent(unittest.TestCase):
     def test_every_generated_document_parses_as_the_current_schema(self):
         binary = self.binary()
         cases = [('tcp', 2, 'harness'),
+                 ('tcp', 2, 'paper'),
                  ('tcp-trusted', 2, 'engine_default'),
                  ('efa', 2, 'harness'),
                  ('efa-native', 5, 'engine_default'),

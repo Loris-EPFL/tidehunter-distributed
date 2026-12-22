@@ -16,6 +16,10 @@ from portable_transport import (validate_transport, select_transports,
                                 is_trusted, is_software, is_fabric)
 
 MIB = 1024 * 1024
+# Owner Value-WAL geometry that matches the native 1 GiB / 10 GiB layout with
+# the live-extent headroom used by the paper windows.
+PAPER_FRAGMENT_BYTES = 1024 * MIB - 4096
+PAPER_WAL_FILE_BYTES = 10 * 1024 * MIB - 4096
 HARDWARE_TRANSPORTS = ('efa', 'efa-direct', 'efa-native')
 SOFTWARE_TRANSPORTS = ('fabric-tcp', 'fabric-tcp-native')
 TRUSTED_TRANSPORTS = ('efa-native', 'fabric-tcp-native')
@@ -217,8 +221,8 @@ def prepare(directory, schema, db_root, *, shape_yamls, hosts, port, transport, 
             owners=None, owner_transports=None, owner_wal='harness',
             live_nvme=None, live_transport=None, live_geometry=None, live_addresses=None,
             memory_gauge_interval_secs=None):
-    if owner_wal not in ('harness', 'engine_default'):
-        raise ValueError('owner WAL layout must be harness or engine_default')
+    if owner_wal not in ('harness', 'engine_default', 'paper'):
+        raise ValueError('owner WAL layout must be harness, engine_default or paper')
     if type(write_profile_limit) is not int or not 0 <= write_profile_limit <= 65536:
         raise ValueError('write profile limit must be an integer 0..65536')
     if memory_gauge_interval_secs is not None and (
@@ -291,11 +295,16 @@ def prepare(directory, schema, db_root, *, shape_yamls, hosts, port, transport, 
     for number, (namespace, shape) in enumerate(schema.items()):
         database = uuid.uuid4()
         slug = hashlib.sha256(namespace.encode()).hexdigest()[:16]
+        owner_geometry = {
+            'harness': (16 * MIB, 256 * MIB),
+            'engine_default': (128 * MIB, 10240 * MIB),
+            'paper': (PAPER_FRAGMENT_BYTES, PAPER_WAL_FILE_BYTES),
+        }[owner_wal]
         storage = dict(partitions=list(range(owners)),
             batch_limits=dict(max_operations=65536, max_encoded_bytes=8*MIB),
             group_limits=dict(max_batches=64, max_encoded_bytes=12*MIB),
-            fragment_bytes=(128 if owner_wal == 'engine_default' else 16)*MIB,
-            wal_file_bytes=(10240 if owner_wal == 'engine_default' else 256)*MIB,
+            fragment_bytes=owner_geometry[0],
+            wal_file_bytes=owner_geometry[1],
             max_batches_per_partition=1000000,
             max_reference_metadata_bytes=256*MIB)
         owner_identities = {partition: live_owner_identity(live, namespace, database, partition)

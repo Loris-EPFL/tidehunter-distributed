@@ -30,7 +30,8 @@ use super::storage::{
 };
 use super::storage::{LocalDbError, LocalDbStats, LocalInventoryConfig};
 use super::tcp::{
-    Client, DEFAULT_ARCHIVE_QUEUE_SIZE, MAX_ARCHIVE_QUEUE_SIZE, OwnerGenerationState, TlsFiles,
+    Client, DEFAULT_ARCHIVE_QUEUE_SIZE, MAX_ARCHIVE_QUEUE_SIZE, NodeStatus, OwnerGenerationState,
+    TlsFiles,
 };
 use super::types::{BatchId, BatchVersion, MutationVersion};
 use super::write_timeline::{WriteTimeline, WriteTimelineSample, WriteTimelineStage, WriteWait};
@@ -43,6 +44,7 @@ use serde::{Deserialize, Serialize};
 use smallvec::SmallVec;
 pub(crate) use std::collections::VecDeque;
 use std::collections::{BTreeMap, HashMap};
+use std::io::Write;
 use std::path::Path;
 #[cfg(test)]
 use std::path::PathBuf;
@@ -113,6 +115,8 @@ pub use snapshots::{RemoteReadProfile, ShutdownStats};
 
 pub const BACKEND_ID: &str = "tidehunter-tcp-rf1";
 const MANIFEST: &str = "tcp-database-authority-v1";
+/// Resolved settings written at the end of a successful distributed open.
+const EFFECTIVE_SETTINGS_FILE: &str = "effective-settings.json";
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct RemoteEndpoint {
@@ -2191,6 +2195,7 @@ impl RemoteDatabase {
                         .map_err(LocalDbError::component)?,
                 });
             }
+            let served_settings = status.clone();
             Ok((
                 history,
                 tails,
@@ -2202,6 +2207,7 @@ impl RemoteDatabase {
                         recovery_clean: status.recovery_clean,
                     },
                     status.fence_prepare,
+                    served_settings,
                 ),
             ))
         })?;
@@ -2209,11 +2215,13 @@ impl RemoteDatabase {
         let mut owner_tails = Vec::new();
         let mut owners = Vec::with_capacity(fenced.len());
         let mut fence_reports = Vec::with_capacity(fenced.len());
-        for (history, tails, (tier, fence, report)) in fenced {
+        let mut owner_statuses = Vec::with_capacity(fenced.len());
+        for (history, tails, (tier, fence, report, served_status)) in fenced {
             histories.push(history);
             owner_tails.extend(tails);
             owners.push((tier, fence));
             fence_reports.push(report);
+            owner_statuses.push(served_status);
         }
         let (tiers, owner_fences): (Vec<_>, Vec<_>) = owners.into_iter().unzip();
         #[cfg(any(test, feature = "test-utils"))]
@@ -2860,6 +2868,20 @@ impl RemoteDatabase {
                 .set(cut)
                 .map_err(|_| LocalDbError::new("durable cut actor already attached"))?;
         }
+        // Record what this open resolved and what every owner serves, after
+        // the authority and index are open but before any caller can observe
+        // the database. The file is evidence only and is replaced atomically.
+        let settings_shape = database
+            .core
+            .shape
+            .to_yaml()
+            .map_err(LocalDbError::component)?;
+        write_effective_settings(
+            &database.core.path,
+            &database.core.config,
+            &settings_shape,
+            &owner_statuses,
+        )?;
         if let Some(guard) = &mut live_open_guard {
             guard.disarm();
         }
@@ -3539,6 +3561,84 @@ impl Drop for RemoteDatabase {
         // closed channel. A queue already received is drained first.
         self.resume_reaper.finish();
     }
+}
+
+/// Writes the resolved distributed settings file in the coordinator directory.
+///
+/// The document contains no credentials: only the resolved
+/// `RemoteDatabaseConfig`, its hybrid index configuration, the key shape, and
+/// the settings each owner reported when it served this epoch. The temporary
+/// file is created beside the target so the rename is atomic on one filesystem.
+fn write_effective_settings(
+    path: &Path,
+    config: &RemoteDatabaseConfig,
+    shape_yaml: &str,
+    owners: &[NodeStatus],
+) -> Result<(), LocalDbError> {
+    let mut owner_rows: Vec<_> = owners
+        .iter()
+        .map(|status| {
+            serde_json::json!({
+                "partition": status.partition.partition,
+                "shape_yaml": status.shape_yaml,
+                "max_frame_bytes": status.max_frame_bytes,
+                "max_reads": status.max_reads,
+                "recovery_page_batches": status.recovery_page_batches,
+                "polling": status.polling,
+                "live_nvmeof": status.live_nvmeof,
+                "durability_tier": status.durability_tier,
+                "batch_limits": status.partition.batch_limits,
+                "group_limits": status.partition.group_limits,
+                "fragment_bytes": status.partition.fragment_bytes,
+                "wal_file_bytes": status.partition.wal_file_bytes,
+                "max_batches": status.partition.max_batches,
+                "max_reference_metadata_bytes": status.partition.max_reference_metadata_bytes,
+                "inventory_partitions": status.partition.inventory.partitions,
+            })
+        })
+        .collect();
+    owner_rows.sort_by_key(|row| row["partition"].as_u64());
+    let document = serde_json::json!({
+        "schema_version": 1,
+        "remote_database_config": config,
+        "hybrid_index_config": &config.index,
+        "key_shape_yaml": shape_yaml,
+        "owners": owner_rows,
+    });
+    let bytes = serde_json::to_vec_pretty(&document).map_err(LocalDbError::component)?;
+    let target = path.join(EFFECTIVE_SETTINGS_FILE);
+    let temporary = path.join(format!(".{EFFECTIVE_SETTINGS_FILE}.tmp"));
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .open(&temporary)
+        .map_err(|error| {
+            LocalDbError::with_kind(
+                error.kind(),
+                format!("create {}: {error}", temporary.display()),
+            )
+        })?;
+    let written = file.write_all(&bytes).and_then(|()| file.flush());
+    drop(file);
+    if let Err(error) = written {
+        let _ = std::fs::remove_file(&temporary);
+        return Err(LocalDbError::with_kind(
+            error.kind(),
+            format!("write {}: {error}", temporary.display()),
+        ));
+    }
+    std::fs::rename(&temporary, &target).map_err(|error| {
+        let _ = std::fs::remove_file(&temporary);
+        LocalDbError::with_kind(
+            error.kind(),
+            format!(
+                "rename {} to {}: {error}",
+                temporary.display(),
+                target.display()
+            ),
+        )
+    })
 }
 
 fn persist_manifest(

@@ -145,9 +145,9 @@ class NextFleetCampaignTest(unittest.TestCase):
         self.assertEqual(w2["databases"], [
             "live/store/perpetual", "live/checkpoints",
             "live/store/epoch_1287", "live/store/epoch_1288"])
-        self.assertEqual(
-            w2.get("memory_gauge_interval_secs"), 0,
-            "the W2 sharded config disables the periodic memory-gauge walk")
+        self.assertNotIn(
+            "memory_gauge_interval_secs", w2,
+            "the W2 sharded config keeps the native default memory-gauge interval")
         w2n = campaign.fleet_cells(campaign.W2N)[0]
         self.assertEqual(w2n["case_kind"], "sui_restore")
         self.assertEqual(w2n["selection"], campaign.W2N)
@@ -172,6 +172,10 @@ class NextFleetCampaignTest(unittest.TestCase):
                                  dry["campaign"]["estimated_cents"])
             self.assertTrue(dry["fits_window"])
             self.assertEqual(campaign.admit_spec(spec), campaign.fleet_cells(selection))
+            self.assertEqual(spec["client_memory_mib"], 101 * 1024)
+            self.assertEqual(spec["fleet_memory_mib"],
+                             101 * 1024 if selection in (campaign.W2N, campaign.W3A, campaign.W3B)
+                             else 108 * 1024)
         self.assertEqual(prices[campaign.W2], (4, 9668, 3616))
         self.assertEqual(prices[campaign.W1A], (6, 14500, 8734))
         self.assertEqual(prices[campaign.W1B], (5, 12084, 7457))
