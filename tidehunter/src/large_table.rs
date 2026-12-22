@@ -2107,10 +2107,14 @@ impl<P: IndexPosition> LargeTable<P> {
         }
     }
 
-    /// Drops cells in the range for the hybrid, discarding each cell's
-    /// finished (`COMMITTED`/`REVERTED`) pending updates under the same row
-    /// lock as the clear. Native `drop_cells_in_range` keeps its upstream
-    /// `clear()` behavior; this hook only exists for the hybrid.
+    /// Drops cells in the range for the hybrid. The publisher's DropCells
+    /// barrier admits no uncommitted batch during a drop: every lower sequence
+    /// is already Published and every higher sequence is deferred, so pending
+    /// updates in these cells are COMMITTED or REVERTED. Discard them under the
+    /// row lock before `row.remove_entry(cell)`. For a tree cell `remove_entry`
+    /// removes the entry and drops any PENDING updates still in it, which the
+    /// barrier makes unreachable; for an array cell it clears the entry.
+    /// Native `drop_cells_in_range` is unchanged.
     #[cfg(feature = "experimental-distributed")]
     pub(crate) fn drop_cells_in_range_hybrid(
         &self,
