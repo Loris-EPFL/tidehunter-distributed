@@ -1923,7 +1923,7 @@ impl StorageNode {
 
     #[cfg(test)]
     fn handle(&self, request: Request, limits: TcpLimits) -> Result<Response, TcpError> {
-        self.control_context.handle_profiled(request, limits, None)
+        self.control_context.handle_profiled(request, limits)
     }
 }
 
