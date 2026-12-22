@@ -90,9 +90,14 @@ pub(crate) fn spawn_snapshot_thread(
     db: Weak<RemoteDatabase>,
     config: SnapshotConfig,
 ) -> std::io::Result<JoinHandle<()>> {
-    // Native initialises the distance at the position current when the thread
-    // starts, so the first root after a restart comes a full window later.
-    let mut stored = db.upgrade().map_or(0, |db| db.index_value_bytes());
+    // Native initialises the distance at the WAL position current when the
+    // thread starts, so the first root after a restart comes a full window
+    // later. Owner stream tails are the hybrid analogue and use the same bytes
+    // as the stored rows' `replay_from`. This initial seed is the current
+    // stream-tail sum, matching native's start position, not the stored
+    // region's `replay_from`; every completed pass resets it to that pass's
+    // `replay_from`.
+    let mut stored = db.upgrade().map_or(0, |db| db.owner_stream_tail_bytes());
     thread::Builder::new()
         .name("hybrid-snapshot".to_owned())
         .spawn(move || {
@@ -107,22 +112,23 @@ pub(crate) fn spawn_snapshot_thread(
                 let Some(db) = db.upgrade() else {
                     return;
                 };
-                let current = db.index_value_bytes();
+                let current = db.owner_stream_tail_bytes();
                 let timed = last_root.elapsed() >= config.interval;
                 if !timed && !snapshot_due(current, stored, config.written_bytes) {
                     continue;
                 }
-                // The distance is measured from the pass start, as native measures
-                // it from the position captured when the thread started. A pass that
-                // found nothing new to store leaves the distance alone, so it runs
-                // again at the next poll instead of losing a whole window.
-                let pass_start = current;
+                // Native sets its position to the `replay_from` that
+                // `rebuild_control_region` returns after every pass
+                // (`db.rs:605-609`), which is where value-WAL replay resumes,
+                // not the pass start: a lagging cell holds that baseline back
+                // so the replay tail stays within `snapshot_written_bytes`. A
+                // pass that stores nothing returns the stored region's
+                // `replay_from` unchanged. If a lagging cell keeps
+                // `replay_from` behind the tail, native repeats the pass at its
+                // next 60-second cadence check (never per one-second liveness
+                // poll); this loop matches that cadence.
                 match db.snapshot_index() {
-                    Ok(pass) => {
-                        if pass.stored {
-                            stored = pass_start;
-                        }
-                    }
+                    Ok(pass) => stored = pass.replay_from,
                     Err(error) => {
                         db.record_snapshot_failure(&error);
                         return;
@@ -155,6 +161,15 @@ pub(crate) struct StoredSnapshot {
     /// assert its scan cut is covered instead of trusting the caller's bound
     /// (Amendment 24).
     pub(crate) promotion_cut: BatchVersion,
+    /// Summed `replay_from` of the serving owner rows in the stored region: the
+    /// native value-WAL `replay_from` position the cadence baseline uses. A
+    /// serving stream with no stored row for its current generation contributes
+    /// 0, because a new generation replays from its start.
+    pub(crate) replay_from: u64,
+    /// A `DropCells` clear included in the captured cells requires this
+    /// version to be durable before the region may be stored. The pass stored
+    /// nothing; the caller syncs owners through this version and retries.
+    pub(crate) deferred_sync: Option<BatchVersion>,
 }
 
 /// One native snapshot pass over the hybrid index.
@@ -202,6 +217,8 @@ pub(crate) fn rebuild_control_region(
                 stored: false,
                 forced: false,
                 promotion_cut: head,
+                replay_from: stored_serving_replay_from(table),
+                deferred_sync: None,
             });
         }
         return Err(LocalDbError::new(
@@ -258,6 +275,10 @@ pub(crate) fn rebuild_control_region(
         .mcs_timer();
     let _snapshot_timer = table.metrics().snapshot_lock_time_mcs.clone().mcs_timer();
     let snapshot = large_table.relocate_and_snapshot(loader, &relocate_files);
+    // Read the DropCells floor after the snapshot captured every cell under its
+    // row lock. A clear the capture saw released that row lock after raising
+    // the floor (Release), so this Acquire read cannot miss it.
+    let stored_head = head.max(table.drop_cells_floor());
 
     // Sparse GC: a file is reclaimable iff no position in the snapshot names it
     // and it sits below both safety bounds — a file written during this pass
@@ -324,6 +345,8 @@ pub(crate) fn rebuild_control_region(
             stored: false,
             forced: false,
             promotion_cut: cut,
+            replay_from: stored_serving_replay_from(table),
+            deferred_sync: None,
         });
     }
     if !force_store && cut <= stored {
@@ -341,12 +364,33 @@ pub(crate) fn rebuild_control_region(
             table.record_snapshot_latch_deferral();
         }
         // Nothing the region could add: keep the previous region and its
-        // per-stream fronts byte-identical.
+        // per-stream fronts byte-identical. Its serving rows still name the
+        // current cadence baseline for the streams that are serving now.
+        let serving = table.stream_fronts();
         return Ok(StoredSnapshot {
             cut: stored,
             stored: false,
             forced: false,
             promotion_cut: stored,
+            replay_from: matched_serving_replay_from(region.stream_fronts(), &serving),
+            deferred_sync: None,
+        });
+    }
+    // A DropCells clear included in the captured cells must be durable on the
+    // owners before the region can store it. Defer without storing or unlinking
+    // so the caller can sync through `stored_head` and retry outside every
+    // snapshot lock.
+    if stored_head > table.durable_cut() {
+        return Ok(StoredSnapshot {
+            cut: stored,
+            stored: false,
+            forced: false,
+            promotion_cut: if force_store { flush_frontier } else { stored },
+            replay_from: matched_serving_replay_from(
+                region.stream_fronts(),
+                &table.stream_fronts(),
+            ),
+            deferred_sync: Some(stored_head),
         });
     }
     // A forced pass whose cut did move is an ordinary store: the re-pointed
@@ -361,7 +405,7 @@ pub(crate) fn rebuild_control_region(
     // above `cut`, so that is the frontier proved, not the cut. A frontier above
     // the durable cut is a Version B defect and must fail closed, before the
     // store, so no region ever names an unproven position.
-    loader.ensure_durable_target(flush_frontier)?;
+    loader.ensure_durable_target(flush_frontier.max(stored_head))?;
     #[cfg(test)]
     if let Some(error) = injected(SnapshotBoundary::AfterDurableTarget) {
         return Err(error);
@@ -386,7 +430,19 @@ pub(crate) fn rebuild_control_region(
     // set), never from the previous region, so a trimmed generation drops out
     // at the next store. The cut is this store's own, computed above and
     // already drained to, so the rows and the cut are one claim.
-    let streams = region_rows(table, &region, cut, older);
+    let serving = table.stream_fronts();
+    let replay_from = serving_replay_from(&serving);
+    let streams = region_rows(table, &region, cut, serving, older);
+    // Record the live byte counter with the exclusive published floor. Read
+    // the floor first, then the counter: every batch below the floor was
+    // published before the floor read and is therefore in the counter, so
+    // replaying only batches at or above the floor can never undercount. If
+    // the thread is descheduled between the loads, batches published in that
+    // window are in the counter and at or above the floor, so replay counts
+    // them again; that only makes one index save come earlier. It never
+    // undercounts or loses a byte, and the counter is pacing only.
+    let published_floor = table.current();
+    let byte_counter = table.value_bytes();
     let next_region = HybridControlRegion::new(
         snapshot.data,
         cut,
@@ -394,6 +450,8 @@ pub(crate) fn rebuild_control_region(
         streams,
         table.cell_bytes(),
         table.locations().stored(),
+        byte_counter,
+        published_floor,
     );
     // Fail closed: a region over the stream or cell bound is never written
     // (and never truncated), so the previous region stays authoritative.
@@ -406,7 +464,37 @@ pub(crate) fn rebuild_control_region(
         stored: true,
         forced: forced_same_cut,
         promotion_cut: stored_promotion,
+        replay_from,
+        deferred_sync: None,
     })
+}
+
+/// Sum of `replay_from` over the serving rows of a store.
+fn serving_replay_from(serving: &[StreamFront]) -> u64 {
+    serving
+        .iter()
+        .fold(0u64, |sum, row| sum.saturating_add(row.replay_from))
+}
+
+/// Sum of `replay_from` for the current serving streams in the stored region.
+/// Rows of an older generation do not match the current serving identities and
+/// contribute 0: a new generation's replay starts at its own start.
+fn matched_serving_replay_from(stored: &[StreamFront], serving: &[StreamFront]) -> u64 {
+    serving.iter().fold(0u64, |sum, front| {
+        let replay_from = stored
+            .iter()
+            .find(|row| row.partition == front.partition && row.generation == front.generation)
+            .map_or(0, |row| row.replay_from);
+        sum.saturating_add(replay_from)
+    })
+}
+
+/// The stored region's serving `replay_from` sum for a pass that did not
+/// store, shared with the relocation early return.
+pub(crate) fn stored_serving_replay_from(table: &HybridTable) -> u64 {
+    let serving = table.stream_fronts();
+    let stored = table.region().lock();
+    matched_serving_replay_from(stored.stream_fronts(), &serving)
 }
 
 /// The replay table a store at `cut` writes: the serving rows, then one row per
@@ -416,9 +504,10 @@ fn region_rows(
     table: &HybridTable,
     stored: &super::region::HybridRegionStore,
     cut: BatchVersion,
+    serving: Vec<StreamFront>,
     older: &[OlderStream],
 ) -> Vec<StreamFront> {
-    let mut rows = table.stream_fronts();
+    let mut rows = serving;
     let previous: BTreeMap<(u32, u64), u64> = stored
         .stream_fronts()
         .iter()

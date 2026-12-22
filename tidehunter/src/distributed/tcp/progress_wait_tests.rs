@@ -130,7 +130,7 @@ struct Lane {
     node: Arc<StorageNode>,
     tls: TlsFiles,
     endpoint: String,
-    shutdown: Arc<AtomicBool>,
+    shutdown: Arc<ServeShutdown>,
     server: Option<thread::JoinHandle<()>>,
     owner: Arc<WaitHook>,
     owner_events: mpsc::Receiver<HookEvent>,
@@ -170,7 +170,7 @@ impl Lane {
         *node.progress_wait_hook.lock() = Some(owner.clone());
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let endpoint = listener.local_addr().unwrap().to_string();
-        let shutdown = Arc::new(AtomicBool::new(false));
+        let shutdown = Arc::new(ServeShutdown::new().unwrap());
         let limits = TcpLimits {
             io_timeout: IO_TIMEOUT,
             max_connections: 64,
@@ -265,7 +265,7 @@ impl Lane {
     /// Stop the listener; joined under the watchdog so a session that ignores
     /// its shutdown wake fails the test instead of hanging it.
     fn stop_server(&mut self) {
-        self.shutdown.store(true, Ordering::Release);
+        self.shutdown.stop();
         if let Some(server) = self.server.take() {
             let (joined, done) = mpsc::sync_channel(1);
             thread::spawn(move || {
@@ -281,7 +281,7 @@ impl Lane {
 
 impl Drop for Lane {
     fn drop(&mut self) {
-        self.shutdown.store(true, Ordering::Release);
+        self.shutdown.stop();
         if let Some(server) = self.server.take() {
             let _ = server.join();
         }
@@ -637,8 +637,7 @@ fn owner_shutdown_wakes_the_session_and_the_client_sees_the_close() {
         parked(seen).is_some() && waiting(seen, 1).is_some()
     });
     until(&events, |seen| waiting(seen, 1).is_some());
-    // The flag first, as the listener does; the listener signals the wake.
-    lane.shutdown.store(true, Ordering::Release);
+    lane.shutdown.stop();
     let (_client, response) = exchange.join().unwrap();
     let error = response.err().expect("owner close");
     assert!(

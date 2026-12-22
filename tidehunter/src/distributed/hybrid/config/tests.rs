@@ -37,6 +37,7 @@ fn to_native_config_carries_every_index_field() {
         frag_size: 32 * 1024 * 1024,
         max_dirty_keys: 64,
         num_flusher_threads: 2,
+        commit_pool_size: 3,
         index_auto_shard_threshold: Some(1024),
         snapshot_unload_threshold: 42,
         memory_gauge_interval_secs: 7,
@@ -51,8 +52,8 @@ fn to_native_config_carries_every_index_field() {
     assert_eq!(native.snapshot_unload_threshold, 42);
     assert_eq!(native.memory_gauge_interval_secs, 7);
     assert_eq!(
-        native.commit_pool_size, 0,
-        "value-batch pool is not the index"
+        native.commit_pool_size, 3,
+        "the hybrid commit pool size maps to the native batch-commit pool"
     );
     assert!(native.batch_codec.is_none());
     assert!(native.compressed_batch_cache_bytes.is_none());

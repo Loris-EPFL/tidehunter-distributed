@@ -268,13 +268,13 @@ fn offsets(db: &Db, ks: KeySpace) -> Vec<(u64, u64)> {
         .collect()
 }
 
-/// Idle Native tier: with a quiet lag the pass is the only thing that syncs the
-/// copies. It must ask for the sync, wait for the cut to cover every copy, and
-/// only then re-point, so after it returns the owner holds the copies durably.
+/// Idle Native tier: the pass must ask for the copies' sync, wait for the cut
+/// to cover every copy, and only then re-point, so after it returns the owner
+/// holds the copies durably.
 ///
 /// Negative control (mutation run `m01`): delete the `await_copies_durable`
-/// call in `flush_relocated` and `targeted_syncs` stays 0 although survivors
-/// were re-pointed.
+/// call in `flush_relocated` and the `targeted_syncs` delta stays 0 although
+/// survivors were re-pointed.
 #[test]
 fn a_native_tier_pass_syncs_its_copies_before_it_re_points() {
     let fixture = fixture();
@@ -282,14 +282,14 @@ fn a_native_tier_pass_syncs_its_copies_before_it_re_points() {
     let ks = fill(&db);
     let before = offsets(&db, ks);
     let core = db.remote_for_test().write_core();
-    assert_eq!(core.durable_cut_stats().targeted_syncs, 0);
+    let targeted_syncs_before = core.durable_cut_stats().targeted_syncs;
     let receipt = pass(&db);
     assert!(!receipt.deferred, "{receipt:?}");
     assert!(receipt.copied_survivors > 0, "{receipt:?}");
     assert_ne!(offsets(&db, ks), before, "survivors were re-pointed");
     let stats = core.durable_cut_stats();
     assert!(
-        stats.targeted_syncs >= 1,
+        stats.targeted_syncs > targeted_syncs_before,
         "the quiet lag never nudges: only the copy wait asked an owner to sync"
     );
     assert!(

@@ -1,18 +1,8 @@
-//! WAL position proofs and retained-file retirement over the authenticated
-//! transport. A position proof is not a lease or permission to reclaim WAL
-//! segments.
+//! Retained-file retirement over the authenticated transport. The retired
+//! CheckpointPosition proof had no live caller after the hybrid index.
 
 use super::*;
 use crate::distributed::storage::{RetireProof, RetirementOutcome, RetirementWitness};
-
-/// Synced WAL position bound to one owner stream.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct CheckpointPositionProof {
-    pub database: [u8; 16],
-    pub partition: u32,
-    pub epoch: u64,
-    pub durable_end: u64,
-}
 
 /// A busy controller or owner defers maintenance, but is a refusal for a
 /// direct caller. `Busy` means no durable retirement decision was made.
@@ -23,48 +13,6 @@ pub(crate) enum RetirementResult {
 }
 
 impl Client {
-    pub fn checkpoint_position(
-        &mut self,
-        authority_epoch: u64,
-        epoch: u64,
-        through: u64,
-    ) -> Result<CheckpointPositionProof, TcpError> {
-        let response = self.exchange_position(&Request::CheckpointPosition {
-            authority_epoch,
-            epoch,
-            through,
-        })?;
-        self.validate_checkpoint_position_response(response, epoch, through)
-    }
-
-    fn validate_checkpoint_position_response(
-        &mut self,
-        response: Response,
-        epoch: u64,
-        through: u64,
-    ) -> Result<CheckpointPositionProof, TcpError> {
-        match response {
-            Response::CheckpointPosition {
-                database,
-                partition,
-                epoch: source,
-                durable_end,
-            } if database == self.expected.inventory.database
-                && partition == self.expected.partition
-                && source == epoch
-                && durable_end >= through =>
-            {
-                Ok(CheckpointPositionProof {
-                    database,
-                    partition,
-                    epoch,
-                    durable_end,
-                })
-            }
-            response => self.wrong_variant("CheckpointPosition", &response, "CheckpointPosition with matching database, partition and epoch, and durable_end >= through"),
-        }
-    }
-
     pub fn retirement_files(
         &mut self,
         authority_epoch: u64,

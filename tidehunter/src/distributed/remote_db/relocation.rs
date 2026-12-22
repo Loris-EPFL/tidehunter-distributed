@@ -154,8 +154,8 @@ pub(crate) struct RelocationReport {
     /// final stripe's store was a no-op or could not cover the scan cut: no
     /// start moved and no file was retired for that stripe. Earlier stripes of
     /// the same pass may have stored, moved starts and retired files. A forced
-    /// store reports the previous target, which is below `Q` by construction,
-    /// and is still usable: see `stored_forced`.
+    /// store must still return a cut at or above `Q`, as `usable_after_snapshot`
+    /// enforces: see `stored_forced`.
     pub stored_target: Option<BatchVersion>,
     /// True when the covering store was the forced relocation path: the region
     /// was rewritten at the previous target after the dirty re-pointed cells
@@ -633,6 +633,7 @@ impl ConcurrentRemoteDatabase {
                 stored,
                 forced,
                 promotion_cut,
+                ..
             } = if first.stored && first.cut >= q {
                 first
             } else {

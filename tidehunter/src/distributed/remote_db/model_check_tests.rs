@@ -180,7 +180,7 @@ impl Restart {
 
     fn serve_owners(
         &self,
-        shutdown: &Arc<std::sync::atomic::AtomicBool>,
+        shutdown: &Arc<super::super::tcp::ServeShutdown>,
     ) -> Vec<JoinHandle<Result<(), super::super::tcp::TcpError>>> {
         self.owners
             .iter()
@@ -528,7 +528,7 @@ fn recover_child(directory: &Path) {
         serde_json::from_slice(&fs::read(directory.join("restart.json")).unwrap()).unwrap();
     let case: Case =
         serde_json::from_slice(&fs::read(directory.join("case.json")).unwrap()).unwrap();
-    let shutdown = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let shutdown = Arc::new(super::super::tcp::ServeShutdown::new().unwrap());
     let servers = restart.serve_owners(&shutdown);
     // Recovery and every later read of the recovered files go through the
     // ordinary-file live fixture.
@@ -636,7 +636,7 @@ fn recover_child(directory: &Path) {
     )
     .unwrap();
     db.shutdown().unwrap();
-    shutdown.store(true, std::sync::atomic::Ordering::Release);
+    shutdown.stop();
     for server in servers {
         server.join().unwrap().unwrap();
     }

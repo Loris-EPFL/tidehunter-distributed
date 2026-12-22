@@ -109,7 +109,7 @@ class EmitNextFleetSixTest(unittest.TestCase):
                 self.assertEqual(go["execution_status"], "DRAFT")
                 self.assertEqual(go["engine_revision"], "a" * 40)
                 self.assertEqual(go["harness_revision"], "b" * 40)
-                self.assertEqual(go["watch_stop_usd"], 2200.0)
+                self.assertEqual(go["watch_stop_usd"], 2400.0)
                 self.assertEqual(go["arguments"]["output"], str(Path(tmp) / "out" / stem))
                 self.assertEqual(go["arguments"]["spec"].get("image_receipt_from"),
                                  pin_source)
@@ -118,7 +118,7 @@ class EmitNextFleetSixTest(unittest.TestCase):
                 budget = json.loads(Path(go["budget_document"]).read_text())["campaign"]
                 self.assertEqual(budget["spent_usd"], 893.777)
                 self.assertEqual((budget["cap_usd"], budget["watch_stop_usd"]),
-                                 (2200.0, 2200.0))
+                                 (2400.0, 2400.0))
                 config = go["arguments"]["config"]
                 if pinned:
                     self.assertEqual(config["image"], emitter.BASE_IMAGE)

@@ -1,17 +1,16 @@
 //! The owner stop condition: one shutdown, owned by its first request.
 
-use super::{ShutdownSignal, block_shutdown_signals, request_shutdown};
-use std::sync::atomic::{AtomicBool, Ordering};
+use super::{ServeShutdown, ShutdownSignal, block_shutdown_signals, request_shutdown};
 
 #[test]
 fn the_first_stop_request_owns_shutdown_and_a_later_signal_is_ignored() {
-    let shutdown = AtomicBool::new(false);
+    let shutdown = ServeShutdown::new().unwrap();
     assert!(
         request_shutdown(&shutdown, "sigterm"),
         "the first stop request must start the shutdown"
     );
     assert!(
-        shutdown.load(Ordering::Acquire),
+        shutdown.is_stopped(),
         "a started shutdown must be visible to the serving loop"
     );
     assert!(
@@ -19,7 +18,7 @@ fn the_first_stop_request_owns_shutdown_and_a_later_signal_is_ignored() {
         "a second signal during teardown must not restart the shutdown"
     );
     assert!(
-        shutdown.load(Ordering::Acquire),
+        shutdown.is_stopped(),
         "a second signal must leave the shutdown in progress"
     );
 }
