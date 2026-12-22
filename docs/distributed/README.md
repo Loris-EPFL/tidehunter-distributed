@@ -6,8 +6,8 @@ Navigation only. Removed designs are archived at tag
 - [Current architecture](ARCHITECTURE.md) — the leased NVMe-oF design: one
   current description of roles, write, read, recovery, control, lifecycle and
   capacity.
-- [Durability tiers](DURABILITY_TIERS.md) — `native` and `synchronous`
-  acknowledgement, version B durable-prefix recovery.
+- [Write durability](DURABILITY_TIERS.md) — `native` confirmation and
+  durable-prefix recovery.
 - [Distributed read tuning](../distributed-read-tuning.md) — direct read
   rings, queue geometry, and the RDMA budget.
 - [Model](MODEL.md) — the bounded executable protocol model.

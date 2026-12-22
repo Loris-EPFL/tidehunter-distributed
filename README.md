@@ -43,9 +43,9 @@ linkage is opt-in. See
 [distributed comparison protocol](docs/distributed/KV_COMPARISON_PROTOCOL.md)
 for capability, evidence, and benchmark-label requirements.
 
-The structured transport configuration uses wire protocol 11. Rebuild all
-participants and regenerate deployment configurations together; older binary
-and string-transport configurations are not compatible with this cutover.
+The control protocol is number 45. A peer with another protocol number or
+transport mode is refused, so rebuild all participants together. See the
+[distributed architecture](docs/distributed/ARCHITECTURE.md).
 
 # Key distribution
 

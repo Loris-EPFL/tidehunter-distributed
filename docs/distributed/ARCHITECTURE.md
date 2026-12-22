@@ -1,596 +1,406 @@
-# Distributed Tidehunter architecture: leased NVMe-oF only
+# Distributed Tidehunter architecture: leased NVMe-oF
 
-This is the single current description of the distributed design. All earlier
-designs (owner-RPC payload path, Reserved writes, sealed images, SPDK,
-`kernel_direct`, OnDisk/MemoryOnly receipt history, EFA/EFA-direct, per-cell
-index, the Exact coordinator index) are removed; the first group survives at
-tag `archive/multi-design-*`. Sections 1, 4, 5, 6, 7, 8, 10 and 12 describe the
-native-index hybrid and cite files, not line numbers; other anchors may lag.
+This is the description of the distributed design. Anchors are `file:line`.
+Paths are under `tidehunter/src/distributed/` unless they start with
+`tidehunter/`, `tidehunter-sync-core/` or `.github/`. Index code that native
+Tidehunter also uses is under `tidehunter/src/`.
 
 ## 1. Roles
 
 | Role | Holds | Anchor |
 |---|---|---|
-| Coordinator | The native index stack: `LargeTable`, `IndexFlusher`, the local index WAL, the control region and snapshots, over version-carrying positions | `tidehunter/src/distributed/hybrid/` |
-| Owner | One Value WAL per partition | `tidehunter/src/distributed/storage.rs` (`PartitionLog`) |
+| Coordinator | The native index stack over version-carrying positions: `LargeTable`, `IndexFlusher`, the local index WAL, the control region and snapshots. It plans writes and serves reads | `hybrid/table.rs:156`, `remote_db.rs` |
+| Owner | One Value WAL for one partition | `storage.rs:649` (`PartitionLog`) |
 
-An owner process serves exactly one database: one partition, one shape, one
-live-target subsystem. The owner host can serve several databases
-(`tcp/host.rs` `OwnerHost`, `max_databases`, default 16), each under
-`<root>/db-<32 hex>/` with its own NQN that names the database id.
-
-Writes go as whole frames over a leased NVMe-oF kernel target
-(`nvmeof/live_target.rs`: file-backed nvmet namespaces, `buffered_io=1`) with
-`per_owner` live exports (`tcp/live_client.rs`). Control and metadata RPCs
-run over TCP/mTLS or OFI verbs. History is WAL replay only.
+- A database on an owner has one partition. One owner host serves several
+  databases (`max_databases`, default 16: `tcp/host.rs:49`), each with its own
+  directory and NQN (`tcp/host/identity.rs:45-52`).
+- Writes and reads use a leased NVMe-oF kernel target with file-backed
+  namespaces and buffered I/O (`nvmeof/live_target.rs:877`).
+- Control and metadata RPCs run over TCP with mTLS, trusted TCP, or OFI verbs
+  and software-TCP providers (`tcp.rs:182-195`).
+- WAL replay is the only history (`storage/history.rs:3-6`).
 
 ## 2. Write path
 
-Sequence: admission and grouping (`remote_db/write_core/{sequencer,owner_queue,write}.rs`)
-→ lease of a live extent (`tcp/live_client.rs`) → whole-frame write over the
-leased NVMe-oF extent (`write_core/worker.rs`) → owner page-cache publication
-→ logical version (`write_core/publisher.rs`). A group is the completeness
-boundary; one group holds whole batches with independent inner CRC frames.
-Backpressure: bounded pending batches/bytes (`RemoteDatabaseConfig`:
-`max_pending_batches`, `max_pending_bytes`, `owner_append_occupancy`,
-`coordinator_lease_ms`); the drain is the ack barrier. Foreground writes take the shared write gate only.
-Pruning never takes it (section 8).
+A write goes through these steps.
 
-`RemoteDatabaseConfig` (`remote_db.rs`) is `deny_unknown_fields`. A key of a
-removed setting (for example `history_persistence`, `checkpoint_mode`,
-`replay_limits`, `max_index_bytes`, `scan_prefetch_pages`, `index_shards` or
-`compactor_cadence`) fails the parse. A manifest of a removed mode fails the
-open with a named legacy-mode error (`unsupported legacy distributed mode
-<name>: use archive/multi-design`). The authority manifest is format 10. The
-open refuses the formats 5 to 9 by name before any fence: format 5 is the
-per-cell mode, and the formats 6 to 9 are the Exact index. Formats below 5 and
-above 10 get the generic refusal with the format number. The open never
-rewrites a refused manifest. A database that the archive branch created stays
-on that branch. Open it there. The index settings are the `index` field
-(`HybridIndexConfig`). Sui fills it from its native configuration
-(`RemoteDatabaseConfig::with_native_index`).
+1. **Route.** The caller checks the batch and chooses one owner: an FNV-1a
+   hash of the 16-byte operation id, modulo the owner count (`storage.rs:124-132`,
+   `remote_db/write_core/write.rs:459`).
+   <!-- changes with #525: choice of the less busy owner -->
+2. **Admit.** A shared budget per database bounds unfinished requests, bytes
+   and live version slots (`max_pending_batches`, `max_pending_bytes`). It also
+   charges each owner's reference capacity. Waiters queue in arrival order
+   (`remote_db/concurrent.rs:26-36,90-105,540`).
+   `admission_timeout` bounds the wait; absent, it is the outcome timeout
+   (`remote_db.rs:329-336`).
+   <!-- changes with #525: per-owner limits -->
+3. **Allocate.** The caller takes a version from the database's one sequencer
+   while it holds the owner's order lock, so each owner log receives increasing
+   versions (`remote_db/write_core/write.rs:850-860`).
+4. **Encode.** The caller encodes and checksums its batch outside the locks
+   and queues it for the owner (`remote_db/write_core/write.rs:1015-1135`).
+5. **Submit.** One worker thread per owner groups the queued batches into
+   frames and writes them into a leased extent of that owner's WAL
+   (`remote_db/write_core/worker.rs:125`, `remote_db/write_core/worker_group.rs:69`).
+   It keeps at most `live_nvme.leased_write_window` frames in flight
+   (`tcp/live_client.rs:3611`) and can lease the next extent ahead
+   (`lease_ahead`, default true: `tcp/live_client.rs:82-83,106`).
+6. **Confirm.** A frame's receipts are released when its own write completes.
+   The write does not wait for earlier frames. The one exception is the tail
+   marker that ends an extent: no frame behind an incomplete marker is
+   confirmed, because recovery could not reach it (`tcp/live_client.rs:4167-4199`).
+   A completed write is in the owner's page cache. No fsync is part of the
+   confirmation.
+7. **Apply.** The calling thread inserts its own batch into the index. The
+   owner worker hands the batch to the waiting caller
+   (`remote_db/write_core/publisher_actor.rs:947-955,1317`). A batch with no
+   waiting caller is applied by the worker or the tracker.
+8. **Track.** One tracker thread per database advances the contiguous
+   published prefix, the floor, the durable cut and the checkpoint state
+   (`remote_db/write_core/publisher_actor.rs:1-11`).
 
-`relocation_stripe_bytes` sizes relocation stripes in both modes. The
-single-node run strides one WAL; the hybrid run shares one stripe, a total byte
-count rounded down to whole owner WAL files and at least one file, across its
-owner streams in `(fencing generation, partition)` order. It never compares
-offsets of different streams. Each stripe stores its covering snapshot, adopts
-its callback starts and retires its files before the next stripe copies. Copy
-batches route to an owner by batch id, so one owner can hold up to one stripe
-of relocated survivor bytes plus the unused ends of the owner WAL fragments
-those copy frames occupy (a frame that does not fit moves to the next
-fragment), before that retirement. If retirement leaves any file below an
-adopted start on an owner (Busy, a pin, an unsealed or a moved file), the pass
-ends after that stripe. A pass with any adopted start above zero runs
-retirement before its first copy and copies nothing when a file remains, so
-repeated passes do not add stripes. A crash between stripes keeps the
-completed stripes stored and retired. `commit_pool_size` sizes the native
-value-batch commit pool, while the hybrid's value-commit parallelism is one
-worker per owner, so the coordinator sets it to 0 in `to_native_config`.
+A batch is applied after every earlier batch that shares a key with it has been
+applied (`remote_db/write_core/publisher_actor.rs:392`, registration at
+`remote_db/write_core/write.rs:870`).
+<!-- changes with #525: same-key order -->
 
-## 3. Acknowledgement contract
+### Frame layout: packed page writes
 
-Distributed Tidehunter has one acknowledgement contract: native Tidehunter
-(`durability/{mod,native}.rs`, `DURABILITY_TIERS.md`). An owner acknowledges a
-batch when its contiguous **appended** frontier covers the batch (page cache).
-No fsync wait is part of acknowledgement; background fsync follows the native
-cadence and explicit flush is a separate barrier. The `synchronous` tier was
-removed. A config with `durability.tier`, or with `live_nvme.leased_durability`
-set to anything but `native`, is refused at parse with a removal message. The
-distributed backend refuses the Sui setting `TH_SYNC_WRITES=true`:
-`set_native_durable(true)` panics with a named message. `false`, the default, is
-accepted.
+`frame_packing` selects the layout; an absent key means `pack`
+(`remote_db.rs:193-198,777-778`).
+
+- `pack`: frames have their exact length, rounded up to 8 bytes, and follow
+  each other. The 4 KiB page is the unit of a device write. A page write
+  starts at a page boundary and repeats every byte below its fill point, so a
+  torn rewrite cannot lose a confirmed byte (`group/packed.rs:1-12`). The page
+  ranges of writes in flight do not overlap (`tcp/live_client.rs:951-958`).
+- `off`: every frame starts on a 4 KiB block and is padded to one
+  (`remote_db.rs:194-195`).
+
+Recovery reads frames by exact length and stops at the first frame with an
+invalid shape (`group/packed.rs:11-12`).
+
+### Connection breaks
+
+A leased write can resume after a connection break to an owner that kept
+running. The owner must be the same incarnation and the coordinator lease
+must still be valid. Otherwise the database fails and must be reopened.
+`resume_transient_writes = false` turns the resume off (`remote_db.rs:474-481`).
+
+## 3. Durability
+
+There is one durability: native (`durability/mod.rs:25-38`). An owner confirms
+a batch when its write is complete in the owner's page cache. One background
+syncer thread per owner WAL syncs the appended bytes (`tcp/control.rs:511`,
+`durability/frontier.rs:987-992`). An explicit flush is a separate
+barrier: it waits until the durable cut covers every version allocated before
+it (`remote_db/durable_cut.rs:31-35`,
+`remote_db/write_core/control.rs:229`).
 
 ## 4. Read path
 
-The coordinator resolves a key through the native index to a position.
-`VersionPosition` encodes to 28 bytes, occupies 32 bytes in memory, and is
-40 bytes when tagged with the entry kind: batch version, operation index,
-member CRC-32 and the physical address of the member frame
-(`hybrid/position.rs`). Order and equality
-of positions use the logical part only; every compare-and-swap uses the
-physical part. When the keyspace sets `value_cache_size`, the index answers
-from the native per-cell value LRU instead of a position, and a resident answer
-costs no owner request. Publication fills that LRU with the value the batch
-wrote, so the first read of a hot key after its write costs no owner request. A
-live read that fetched a member from its owner refills the LRU, but only while
-the position the fetch resolved is still the key's latest: a remote fetch can
-outlive a publication that supersedes it, and the cut check serves a resident
-entry on the premise that it holds the latest value. A remove pops it and a
-dropped cell clears it.
+The coordinator resolves a key through the index to a position
+(`remote_db.rs:2948`). A position holds the batch version, the operation
+index, the member CRC-32 and the physical address of the member
+(`hybrid/position.rs`). Order and equality use the logical part; every
+compare-and-swap uses the physical part (`hybrid/position.rs:443-466`).
 
-Every read is cut-checked: it samples a cut (the live cut is the publication
-watermark in `global_prefix` visibility and the unbounded inserted set in
-`native` visibility, see below) and the index answers the position as of that
-cut. A loaded cell's LRU is consulted only when the key's as-of position is
-also its latest, so a read never returns a value a later cut has not published
-yet. A clean `Unloaded` cell serves its resident value when the cut covers the
-cell's flushed prefix (its frontier is at or below the cut): this is native
-`Db::get`'s LRU-before-index answer for a cell a flush unloaded, with the same
-position guard for a cut below the flushed prefix. A
-Sui batch read resolves every key at
-one sampled cut with the same lookup, serves a resident value inline, and
-fetches all misses in one batched owner read per owner while one concurrent wave
-of members fits the pending-read byte credit (`max_pending_read_bytes` minus the
-flight metadata); a wave above it is split, so one call can issue several owner
-reads per owner. A retired member is retried per slot through the scalar path,
-which re-resolves its key exactly once,
-as native `Db::multi_get`'s per-key `Db::get` does. A keyspace whose index key is
-a reduction of the full key (`KeyIndexing::Reduction`, Sui's digest keyspaces)
-takes the same batched read: the batch returns each member's own key, a slot
-whose member names another full key with the same reduction answers absent, and
-the page still costs one owner read per owner under the same byte-credit
-condition. A keyspace with a relocation
-filter drops the resident values of filtered keys with their index rows. A
-latched read consults the LRU
-only when the key is unchanged since its cut, and never refills it (native
-`DbCheckpoint::get`). A live iterator consults it as native `Db::next_entry`
-does; a latched iterator does not. Otherwise the value
-reader (`hybrid/read.rs`) checks the coordinator value cache
-(`remote_db/read_cache.rs`). On a miss it
-fetches the member frame and nothing else. The fetch runs on the calling
-thread's private ring from a bounded pool (`remote_db/pending_read/direct.rs`)
-and resolves the member through an immutable snapshot of the owner's grants.
-One control actor per owner opens the verified namespace, pins the file and
-publishes the snapshot; the calling thread issues the aligned block reads
-through the buffered live kernel target. The reader checks the CRC-32, decodes
-the native entry and caches the value bytes. The current extent and historical
-sealed WAL files read the same way, through grants and pins with revoke/drain
-(`nvmeof/live_namespace.rs`, `tcp/live_read.rs`).
+A read can answer from memory:
 
-The owner keys a grant by the position's address. A read that finds its file
-retired re-resolves once through the index. A second failure returns the typed
-error "value evicted during read". A read larger than the pending byte credit
-is split at member boundaries and preserves input order. Scans are native live
-iterators over the index.
+- With `value_cache_size`, the per-cell value LRU holds the latest value of a
+  key. Publication fills it, and a fetched value refills it only while its
+  position is still the latest (`tidehunter/src/large_table.rs:1086`).
+- The coordinator read cache, `read_cache_bytes`, holds verified values by
+  version (`remote_db/read_cache.rs`).
 
-A key length or shape that the store cannot hold returns `Ok(None)`, as native
-does: there is no read-side key-length rule, and the hybrid read path adds
-none. Empty keys stay legal on hashed and variable-length keyspaces. The
-parity row "zero-length and malformed-key reads" records the evidence.
+Otherwise the calling thread reads the member from the owner:
 
-### 4.1 Live visibility: `native` (default) and `global_prefix`
+- A read service keeps a bounded pool of private `io_uring` rings, one per
+  in-flight call (`max_pending_reads`). A call checks out one ring, submits all
+  its reads, waits and reaps its own completions
+  (`remote_db/pending_read/direct.rs:1-16,659`). When all rings are busy, the
+  caller waits for one until its deadline
+  (`tidehunter-sync-core/src/read.rs`, `RingPool`). There are no read lanes and
+  no read worker threads.
+- The call resolves each member through an immutable snapshot of the owner's
+  grants. One control actor per owner opens grants and pins files
+  (`remote_db/pending_read/direct.rs:12-16`, `tcp/live_read/pins.rs:106`).
+- A file that the database retires uses a handshake: the reader counts itself
+  in, then checks the retiring flag; the retirer sets the flag, then reads the
+  count. Both sides use `SeqCst`, so either the retirer sees the reader or the
+  reader sees the retirement. The last reader out wakes the retirer
+  (`tidehunter-sync-core/src/read.rs:1-12,60-120`).
+- A call that times out hands its ring, its file references and its admission
+  reservation to one reaper thread until the device completes
+  (`remote_db/pending_read/direct.rs:14-16`).
+- A read that finds its member gone resolves the key once more at the same
+  cut. A second failure returns `value evicted during read`; a read at a held
+  checkpoint answers absent instead (`hybrid/read.rs:250-298`,
+  `storage/local_types.rs:90-105`).
+- Large pages are decoded on a small pool; smaller ones on the calling thread
+  (`hybrid/decode_pool.rs:71,104`).
+- A multi-key read works in pages of 256 keys: it resolves a page and then
+  reads its values in one batched call (`remote_db.rs:3064-3200`).
 
-`RemoteDatabaseConfig::visibility` (serde `snake_case`, absent means `native`)
-selects what a live point or batch read sees and what an acknowledgement waits
-for. `native` is the contract of single-host Tidehunter (`db.rs`
-`do_write_batch`: one `Transaction` per batch, committed once). `global_prefix`
-is the earlier contract, unchanged.
+Admission bounds pending reads by requests and bytes
+(`remote_db/pending_read/admission.rs`; `max_pending_reads`,
+`max_pending_read_bytes`).
 
-| Property | `native` (default) | `global_prefix` |
+### 4.1 Live visibility
+
+A live read sees every batch that has been inserted
+(`hybrid/table.rs:783`, `live_cut`).
+
+| Property | Behaviour | Anchor |
 |---|---|---|
-| A returned put guarantees | Its own batch is inserted | Its batch is inserted and every earlier batch of every owner is published |
-| Live read cut | All inserted entries (`HybridTable::live_cut`, a maximum epoch and sequence) | Published watermark (`HybridTable::current`) |
-| Batch visibility for live readers | One `Transaction` commit marks every member committed. Every read of a key after commit returns sees its committed member, and once one member is seen every later read sees all members; a promotion scan is not a snapshot across keys, as single-node | Yes: the cut excludes the whole batch |
-| Same-key versions visible out of order | No: the dependency registry publishes a lower version first | No |
-| Cross-key order between concurrent batches | Insert order (any order) | Version order |
-| Snapshot, held checkpoint, iterator at a held cut, relocation, `DropCells`, durable cut, recovery | Global published floor (unchanged) | Global published floor |
-| Sui `Db::checkpoint()` | Drains, then pins (as `RemoteDatabase::checkpoint`) | Drains, then pins |
-| Acknowledgement waits for another owner or batch | No: the slot outcome is installed after its own insert | Yes, for the published prefix |
+| A returned put guarantees | its own batch is inserted | `remote_db/write_core/publisher_actor.rs:1317` |
+| Batch visibility | one `Transaction` commit marks every member committed; a promotion scan is not a snapshot across keys, as in single-node | `hybrid/table.rs:1649` |
+| Writes to the same key | applied in version order | `remote_db/write_core/publisher_actor.rs:392` |
+| Cross-key order between concurrent batches | insert order | — |
+| Checkpoint, held iterator, relocation, `DropCells`, durable cut, recovery | a version-order prefix | `hybrid/table.rs:832` |
+| Sui `Db::checkpoint()` | drains, then pins | `sui/iter.rs:363-366` |
 
-There is no table-wide insert gate or fence. A multi-mutation batch stages
-every member in its cell's `PendingTable` under one `LargeTable` row lock per
-`(keyspace, mutex)` group, then commits every member with one
-`Transaction::commit`; a single-mutation batch calls `LargeTable::insert` or
-`remove` directly. A live point read promotes committed pending entries under
-the cell's row lock. A promotion scan checks each staged entry's commit flag,
-so a scan that races `Transaction::commit` can promote one member and leave
-another pending; a scan is not a snapshot across keys, as in single-node. An
-uncommitted or reverted entry stays invisible. After `Transaction::commit`
-returns, every later read of a key promotes and sees its committed member;
-once a reader has seen one member of a committed batch, every later read sees
-all its members, and a member left pending by a racing pass is promoted by a
-later pass. Parallel harvesters publish batches concurrently, and only
-groups on the same mutex shard contend on a row lock. Lock order is row locks
-only (the promotion queue lock is never held with a row lock); flush, promotion,
-relocation and replay take row locks without any insert gate, so no cycle can
-form.
+<!-- changes with #525: same-key order (row "Writes to the same key") -->
 
-Native visibility makes a live reader observe a batch before the global
-published floor covers it, and an acknowledgement return before the floor
-covers it. The durable cut, the stored control region and recovery are
-unchanged: recovery keeps a prefix of the version order, and the set of batches
-that can be visible and then lost is the same set, only visible for longer. A
-live iterator (`sui/iter.rs` `live_iterator`, `cut: None`) walks the same
-pending-entry index: an uncommitted batch's members stay invisible until its
-`Transaction::commit`, then each committed member is visible when its cell is
-scanned, cell by cell (there is no cross-cell snapshot for iterators). A held
-checkpoint never covers an in-progress batch, because the published floor
-advances only after the insert.
+A live iterator walks the same index and has no snapshot across cells
+(`sui/iter.rs:303-323`).
 
 ## 5. Recovery
 
-Recovery is native recovery over a remote value WAL. The coordinator loads the
-control region (version 7; an older hybrid region or native version 3 fails
-with a named error and must be loaded again into a new directory). The region
-names, per owner stream, the byte offset where replay starts, the stored cut
-and `stored_head`. The coordinator then reads each owner stream
-(`hybrid/replay.rs`), merges the streams in batch-version order and hands
-whole batches to the index. A batch at or below a stored position applies
-again with no change (idempotent by version). Replay has no length limit, as
-in native: the suffix is bounded only by the snapshot cadence
-(`snapshot_written_bytes`, 8 GiB in Sui). While a relocation pass
-runs, its copy bytes do not trigger the byte cadence; only the timed root runs,
-as in native.
+The coordinator loads the control region (version 7,
+`hybrid/position.rs:799`). The region names, for each owner stream, the offset
+where replay starts, the stored cut and `stored_head`. The coordinator reads
+each stream, merges the streams in version order and hands whole batches to the
+index. Batches below the region cut are read and not applied
+(`hybrid/replay.rs:27-39,975-980`).
 
-Recovery is native Tidehunter's rule: every CRC-valid frame from the
-replay-from position up to the first missing or invalid frame is recovered, so
-an uncertain write whose reply was lost is recovered. The `committed_witness`
-recovery contract was removed from the main line (the design record is on
-`feat/nvmeof-extras`): a config document that names `recovery` fails at parse,
-and an authority directory that holds a commit ledger is refused at open.
-Across owners and epochs recovery is a strict prefix of the coordinator
-version order: it stops at the first missing batch, keeps the exact prefix
-before it and reports the end of every recovered epoch. If a retained epoch
-ends below its recorded end, every newer epoch is rejected and recorded at its
-start in the same record. A stored index whose `stored_head` is above the
-recovered state cut is refused with a named error before serving or writing a
-record.
+**A stored replay start is never above the owner's synced end.** A stream front
+can name an appended but unsynced batch. The store lowers each front to the
+owner's proven durable end (`hybrid/snapshot.rs:509-524`).
 
-The stored region names one row per serving stream and one row per retained
-older generation (`hybrid/region.rs` `older_replay_from`). An older row is the
-stream end as soon as the stored cut epoch is above that generation. Before
-that, the row keeps its stored value and the counter
-`older_rows_without_end` increments. The cut crosses the start of the next
-generation only after the replay-dirty cells flush. That delay is the native
-stale-cell lag (7.5 GiB in Sui).
+**Recovery stops at the first missing batch.** Across all owners it keeps the
+exact prefix of the version order and drops every batch above the first
+missing one (`remote_db/durable_cut.rs:1-12`, `hybrid/replay.rs:31-39`). The
+dropped ends are recorded in `durable-cut.v1` (format 3), so a discarded batch
+never returns (`remote_db/durable_cut.rs:55-70`). When a retained epoch ends
+below its recorded end, every newer epoch is rejected.
 
-Native-tier recovery is `DurablePrefix` with a strict global prefix
-(`remote_db/durable_cut.rs`, format-3 `durable-cut.v1` record holding only
-`format`, `database` and `truncations`). Recovery starts at the loaded region
-cut, keeps each epoch's contiguous surviving prefix and rejects every batch
-above the first missing batch. A previously recorded `{epoch, next}` rejects
-every batch at or above `next`. When a retained epoch ends below its recorded
-end, every newer epoch is rejected and every existing newer truncation is
-lowered to its start in one record before the new epoch activates. `finish`
-writes one entry for every served retained epoch and every epoch seen or
-stopped globally. No periodic persisted live cut exists; the serving actor
-keeps its cut in memory. Format 2 (and any other format) is refused with a
-named error and no migration. Every current owner acknowledges at the native
-tier and is tracked. A stored region names only positions that are owner-synced;
-`stored_head` proves the stored index against the recovered cut. Owner recovery
-(`storage/wal_replay.rs`) validates everything inside the persisted root. It
-adopts complete valid frames beyond the root across skip markers. It stops at
-the first invalid frame and discards the tail after it, as native WAL replay
-does (owner decision, 2026-11-20). The recent-receipt window
-(`storage/history.rs`) serves retries only and is never persisted. After a
-restart the window is empty, exactly as on a single node. A retry of an
-unknown version is then applied again as a new write (accepted, owner
-decision, 2026-11-20).
+**What this means for confirmed writes.** A write does not wait for earlier
+writes to be confirmed (section 2). So a write can be confirmed while an earlier
+one is not yet in any owner log. If that earlier batch is then lost, recovery
+stops there and drops the confirmed batch too. An owner power loss can also
+lose batches above the owner's synced end. After a crash, the database holds a
+consistent prefix, not every confirmed write. A flush that returned before the
+crash is covered: its batches are durable on their owners.
 
-| Owner event | Result | Operator action |
-|---|---|---|
-| A passed WAL file is not yet sealable | Not an error. The file waits for the next background seal kick. | None. |
-| The `fdatasync` of a passed file, or the directory sync, fails | The owner stream is poisoned (`StorageError::Io`). No seal is committed and the root is unchanged. A retry could certify bytes that the kernel dropped. | Restart the owner. The open re-reads the previous root. A clean `seal_ready_files` then seals the file. A sync that keeps failing means a failing device: replace it. |
-| The seal install fails, or a reopen finds that the sealed inventory no longer matches the surviving frames | The owner stream is poisoned (`StorageError::Io`). The next open reserves a new fencing generation. The files of the poisoned generation retire through the sealed-stream path (`storage/file_retirement.rs` `retire_sealed_stream_files`) after the recovery of the new generation covers them. | Restart the owner. Check the device before the new generation takes writes. |
+A stored index whose `stored_head` is above the recovered cut is refused before
+serving: `stored index may reflect writes above the recovered end ... The
+database must be loaded again.` (`remote_db.rs:2425`).
+
+Owner recovery replays the owner WAL, verifies each frame and stops at the
+first defect of a live scan (`storage/wal_replay.rs:1649`).
+
+The recent-receipt window (4096 batches) serves retries and is not persisted
+(`storage/history.rs:3-9`). After a restart it is empty, as on a single node; a
+retry of a write whose outcome was unknown is then applied again.
+
+| Owner event | Result |
+|---|---|
+| A passed WAL file is not yet sealable | No error. The next background seal pass retries |
+| The `fdatasync` of a passed file, the directory sync or the seal install fails | The owner stream is poisoned. Restart the owner; a sync that keeps failing means a failing device (`storage/file_seal.rs:11-21`) |
 
 An owner seals a passed file only after an `fdatasync` of the file and a
-directory sync. It then installs the seal and `synced_end >= end` in one root
-write.
+directory sync, and installs the seal together with `synced_end`
+(`storage/file_seal.rs:11-13`).
 
 ## 6. Control plane
 
-Transports: `Tcp` (mTLS), `TcpTrusted` (loopback tests and local benchmarks)
-and OFI verbs control (`remote_db/transports.rs` `connect`, `tcp.rs`).
-The protocol version is 37 (`PROTOCOL` in `tcp.rs`). Every request and
-response variant has an explicit documented wire tag. `tcp/wire_tag_tests.rs`
-freezes the tags.
+The wire protocol is **45** (`tcp.rs:173`). The preface carries the protocol and
+transport mode; a peer with another one is refused with `transport
+mode/protocol mismatch` (`tcp.rs:196-213`). Request and response tags are
+frozen by `tcp/wire_tag_tests.rs`. Rebuild every participant together.
 
-Protocol history:
+`ResolveLiveRecords` is keyed by member address. A retired range answers
+`NotFound` (`tcp.rs:912-921`).
 
-- 29: removed the owner-RPC payload path.
-- 30: added unlimited fencing generations (L1).
-- 31: file inventory.
-- 32: retirement proofs.
-- 33: logical relocation pages.
-- 34: L2 provision and drop.
-- 35: keyed `ResolveLiveRecords` by the member address. Added `durable_end` to
-  the inventory sweep.
-- 36: exports live as long as their files; removed the export pins.
-- 37: added `RenewCoordinatorLease` and its granted-duration reply.
+### Coordinator lease: one writer
 
-The remaining request classes are: control, live lease/grant/pin, lifecycle,
-durable progress, file inventory, relocation and host provision/drop.
-
-`ResolveLiveRecords` is keyed by address alone. The owner checks that each
-address names a range inside a live file of its own partition. The address has
-a partition, a generation, an offset inside one file and a length of at least
-the CRC header. The owner pins that range. The owner does not check member
-boundaries. It does not check that the range holds the batch the caller
-expects. The coordinator holds that expectation. It verifies the member CRC-32
-from the index position. A relocated position keeps its logical epoch. It
-names the generation that now holds its bytes. The generation is never
-inferred from the epoch. A retired range answers `NotFound`.
-
-### Coordinator lease: one writer across machines
-
-The distributed form of single Tidehunter's database lock. An owner grants a
-time-bounded right to write the fenced authority epoch to one holder
-(`RenewCoordinatorLease`, protocol 37; `tcp/coordinator_lease.rs`). The reactor
-answers a renewal inline, ahead of the control queue, so an exclusive fence,
-seal or trim cannot delay it. The coordinator holds one dedicated renewal
-session per owner (`remote_db/coordinator_lease.rs`) and renews at a fifth of
-the granted duration; every write worker checks its owner's validity stamp
-before it submits a frame, so no lease work runs on the submission path. The
-owner write-protects the epoch's exports once a grant passes its expiry plus a
-one-second margin. A lapse on any owner is fail-stop for the database: later
-writes fail and the application reopens. A failure of one owner therefore
-stops the database, exactly as a disk failure stops single Tidehunter. There is
-no degraded mode.
+An owner grants one holder a time-bounded right to write the fenced epoch
+(`tcp/coordinator_lease.rs:1-10`). The lease is 1000 to 30000 ms
+(`coordinator_lease_ms`, default 5000: `remote_db.rs:461-466,971-975`). The
+coordinator renews it at a fifth of the granted time on a dedicated session and
+its writers stop 500 ms before the owner's grant ends
+(`remote_db/coordinator_lease.rs:35,327`). The owner answers a renewal ahead of
+the control queue, and write-protects the epoch's exports once a grant passes
+its expiry plus one second (`tcp/coordinator_lease.rs:7-10,25`). A lapse on any
+owner fails the whole database; the application reopens it.
 
 ## 7. Lifecycle
 
-- **Fencing generations (L1):** allocated from `next_generation` in the
-  authority manifest and never reused. An older generation leaves the manifest
-  once it is retired and unpinned (`remote_db/fencing_generations.rs`,
-  `tcp/inventory.rs`; no `max_epochs` limit).
-- **Owner inventory:** partition high-water, generation seals and file
-  inventory pages (`tcp/inventory.rs`).
-- **Export revoke/drain and retirement:** a live file retires only when it has
-  no lease and no retained reference. The allocator must also be past the file
-  (`storage/{file_seal,file_retirement,retired_files}.rs`).
-- **Provision and drop (L2):** `ProvisionDatabase`/`DropDatabase` over
-  authenticated control; the coordinator writes a durable drop intent, owners
-  fence, revoke exports, drain readers, delete, then sync the directory
-  (`tcp/host.rs`, `remote_db/authority_lifecycle.rs` and its `drop_tx`).
+- **Fencing generations** are allocated from `next_generation` in the
+  authority manifest and never reused (`remote_db/fencing_generations.rs:4-20`).
+- **Owner inventory** reports the partition high-water, generation seals and
+  file pages (`tcp/inventory.rs`).
+- **Retirement** removes a file only below `min(relocation callback start,
+  stored replay start)` of its stream; the owner rechecks against its own root
+  and seals. Order: durable root, detach, unlink, directory sync, target
+  tombstone cleanup, durable root (`storage/file_retirement.rs:3-19`). A crash
+  at any step either leaves the file or leaves a pending entry to repeat.
+- **Provision and drop** run over authenticated control with a durable drop
+  intent (`remote_db/authority_lifecycle.rs:56-62`, `tcp/host.rs`).
 
-### Stream bound and the residual case
+### Stream bound
 
-The control region names one stream per owner and retained generation. The
-bound is 4096 streams (`remote_db/stream_positions.rs`): `owners x (retained
-generations + 1)` must not exceed it. The bound is a failure boundary, not a
-quota. Sizes: at 2 owners, 2047 retained generations per owner; at 16 owners,
-255.
+The control region holds one stream per owner and retained generation, at most
+4096 (`hybrid/region.rs:73`): `owners x (retained generations + 1)` must not
+exceed it. An open that would exceed it is refused before any generation is
+reserved or any owner fenced, with the owner count, the retained count and the
+bound (`remote_db/stream_positions.rs:46-60`). The gauge
+`retained_stream_pressure` is set from 75 % of the bound
+(`remote_db/stream_positions.rs:64`).
 
-The open runs these steps in this order:
+## 8. Capacity: relocation
 
-1. Check the bound (`check_stream_bound`). The check counts the retained
-   generations of the manifest, not the seeded positions.
-2. Reserve the new generation.
-3. Run the fence sweep.
-4. Seed the stream positions from the owner reports (`seed_positions`).
-5. Trim the eligible generations.
+Relocation uses the native `WalBased` semantics on the owner WALs and never
+blocks writes (`remote_db/relocation.rs:1-2`). One worker per database runs it
+(`sui/relocation.rs:115`).
 
-The bound check runs before the fence sweep. The trim runs only at open, after
-the reservation (`fencing_generations` `maintain`, one caller). No trim runs
-while the database is open.
+Limits:
 
-The fence sweep is the open step whose work is sized by an owner's WAL
-geometry: each owner creates the new generation's first WAL file and maps its
-first fragment. A stream the open itself created holds no stale byte, so its
-first writer does not clear the fragment tail (`wal/mod.rs`
-`into_writer_with_last_processed`). Only a writer that starts over bytes an
-earlier open could have written clears above its start. Clearing a created
-fragment costs one faulted and journaled page per 4 KiB, seconds at a 1 GiB
-fragment, and it ran per owner inside one fencing request; that work, not the
-request's own bookkeeping, is what the owner's lifecycle deadline must cover.
+- `relocation_max_reclaim_pct`, default **5** (`hybrid/config.rs:125`): the
+  budget of one pass for each owner is that percentage of the owner's WAL span,
+  at least one whole file. Across N owners the total can exceed the percentage
+  by at most N whole files (`remote_db/relocation.rs:24-33`).
+- `relocation_stripe_bytes`, default **64 GiB** (`hybrid/config.rs:126`): a
+  pass copies in stripes of this many bytes, rounded down to whole owner WAL
+  files and at least one file, shared across the owner streams
+  (`remote_db/relocation.rs:34-44,292-297`).
 
-- An open at bound−1 reserves its generation and trims what is eligible.
-- A coordinator that finds the database at the bound refuses the open with a
-  typed error. The error names the owner count, the retained count and the
-  4096-stream bound. The manifest stays unchanged and no owner is fenced.
-  There is no in-band recovery: a refused open runs no relocation and no trim.
-  The open refuses even when some generations became eligible for trim after
-  the last open, because the trim needs the new fenced generation.
-- The warning is the gauge `retained_stream_pressure` (75 % of the bound), with
-  `retained_streams`. At 75 % the open also queues a priority relocation. That
-  pass retires old generations while the database still opens.
-- Operator action: watch the gauge while the database still opens. If a
-  database is found at the bound, the open stays refused until a separate
-  offline fenced trim tool runs. That tool does not exist. It is built only if
-  the gauge fires in a golden or qualification run. An online generation trim
-  is a possible later design. After a relocation pass, a command to the
-  durable-cut actor forgets one retired generation. It runs only while the
-  pressure gauge is set. It is not scheduled. It is not proven safe next to
-  readers, grants and the relocation worker.
-  The owner trim holds the exclusive control-queue slot for its whole run, so
-  every other queued control waits behind it. A coordinator lease renewal is
-  exempt: the reactor answers it inline, ahead of the queue (protocol 37). An
-  online trigger must not be enabled until the deletion runs off the control
-  queue. Today the trim runs only at open, before any serving session.
+A pass scans up to a frozen cut `Q`: the minimum of the durable cut, the
+applied cut and any held checkpoint (`remote_db/relocation.rs:7-13`). A
+filtered keyspace copies nothing and drops entries below its terminal; every
+other keyspace copies each live value below its stream's target
+(`remote_db/relocation.rs:45-55`). Each stripe runs in this order:
 
-## 8. Capacity
+1. **Copy** the live values to the current generation
+   (`remote_db/relocation.rs:977`).
+2. **Make the copies durable** on the owners (`remote_db/relocation.rs:984`).
+3. **Re-point** each index entry by compare-and-swap on its exact old position
+   (`remote_db/relocation.rs:1056`).
+4. **Store the control region**, then raise the relocation callback starts
+   (`remote_db/relocation.rs:646-701`).
+5. **Delete** the files below both terms (`remote_db/relocation.rs:716-720`).
 
-Relocation uses the native `WalBased` strategy (`RelocationStrategy` in
-`tidehunter/src/relocation/mod.rs`). It walks the WAL in order from the oldest
-position. It runs asynchronously on one background worker per database
-(`sui/relocation.rs` `RemoteRelocator`, `Db::start_relocation` in `sui.rs`).
-A pass has six steps:
+A pass that cannot store a region covering `Q` moves no start and deletes no
+file (`remote_db/relocation.rs:677-693`). If a file below an adopted start
+stays on its owner (busy, pinned, unsealed or moved), the pass ends before the
+next stripe (`remote_db/relocation.rs:42-44`). Copy bytes do not trigger the
+snapshot byte cadence while a pass runs (`remote_db/relocation.rs:88-105`).
 
-1. Scan each owner stream and stop at the first `StopRelocation` decision.
-2. A filtered keyspace (Sui's shape) copies nothing and drops every entry
-   below its terminal, as native's cutoff does; every other keyspace copies
-   each live value below its own stream's target to the current generation.
-3. Wait until the owners made the copies durable.
-4. Re-point each copied entry with a compare-and-swap on the exact old
-   physical position.
-5. Store a control region.
-6. Retire the dead sealed files.
+A held checkpoint does not keep owner WAL files; a read through a checkpoint of
+a reclaimed value answers absent (`remote_db/relocation.rs:709-715`,
+`hybrid/read.rs:262-268`).
 
-A pass that cannot prove a stored region at its cut retires nothing. A pass
-takes no exclusive write gate. Foreground writes keep the shared gate.
+**Range drop** is one `DropCells` batch (native tag 6,
+`tidehunter/src/db.rs:3699`) under the shared Sui write gate
+(`sui/drop_cells.rs:79`). Later versions wait until the drop has applied
+(`remote_db/write_core/publisher_actor.rs:916`).
 
-Range drop is one singleton `DropCells` batch member (native tag 6,
-`WAL_ENTRY_DROP_CELLS`, `tidehunter/src/db.rs`) under the shared gate
-(`codec.rs`, `sui.rs` `drop_cells_in_range`). Crash proofs are in
-`remote_db/{drop_cells_tests,drop_cells_crash}.rs`. The owner inventory
-(`storage/file_inventory.rs`) reports logical length and allocated bytes per
-file. It never deletes.
+Gauges of this path: `retained_streams`, `retained_stream_pressure`,
+`snapshot_latch_deferrals`, `relocation_copy_deferrals`,
+`retirement_busy_replies`, `older_rows_without_end` (`sui.rs:1199-1220`),
+`deferred_retirements` (`storage.rs:552`), `retirement_missing_rows`
+(`remote_db/concurrent.rs:1246`), and in `RecoveryStats`
+`old_generation_replayed_from_zero`, `stale_region_rows_skipped`
+(`remote_db.rs:1356-1360`) and `below_cut_skipped`
+(`hybrid/replay.rs:530`).
 
-Gauges of the capacity path (exported by `sui.rs`, with `snapshot_latch_deferrals`):
+### Index rows and the index WAL fragment
 
-- `retained_streams`: the number of owner streams in the table (section 7).
-  `retained_stream_pressure`: 0 or 1. It is 1 from 75 % of the 4096-stream bound.
-- `relocation_copy_deferrals`: passes that applied nothing because the owners
-  had not made the copies durable in time. The relocator runs the pass again.
-  It is a count, not a database failure.
-- `retirement_busy_replies`: retirement requests the owner answered `Busy`
-  because another lifecycle operation held the gate. The coordinator retries.
-- `deferred_retirements` (`PartitionStats` in `storage.rs`, summed over owners
-  and exported through `storage_stats`): retirement finish
-  passes deferred because the allocator had not passed a victim. A sealed
-  victim is always past the allocator, so an idle owner unlinks dead files
-  without waiting for a new allocation.
+- A hybrid index row is the key plus a 28-byte position (`hybrid/position.rs:19-33`);
+  32 bytes in memory, 40 bytes tagged.
+- One cell blob is one index WAL frame, so it must fit in one fragment. The
+  default hybrid fragment is 1 GiB (`hybrid/config.rs:110`).
+- Sharding is opt-in through `index_auto_shard_threshold`, default unset
+  (`hybrid/config.rs:132`).
+- The L0 blob is bounded by `l0_max_entries`, default `max_dirty_keys * 8`
+  (`tidehunter/src/context.rs:307-311`).
 
-These counters mean "non-zero = defect or operator-visible state". The first
-two use the dynamic `stat` label of the `tidehunter_adapter` metric in the Sui
-adapter (`crates/typed-store/src/tidehunter_util.rs`, no registry change). The
-last two are engine counters in `RecoveryStats`; only the kv-research open
-record exports them.
+## 9. Concurrency
 
-A held checkpoint does not keep owner WAL files: the retirement watermark is
-`min(adopted callback start, stored replay_from)` per stream, as native's
-relocation GC, and a read through a checkpoint whose frame a pass reclaimed
-answers absent, which is native's result for an unreachable position.
+- The owner takes its control gate, then the lifecycle gate, then the node
+  inventory (`tcp/control.rs:107-133`).
+- Owner control commands are bounded (`tcp/control.rs:45-46`), as are the
+  durable-progress waiters (`tcp/durable_progress.rs:23,28`), the durable-cut
+  inbox (`remote_db/durable_cut.rs:878,960`) and each owner read-control
+  mailbox, `max_pending_reads + 16`
+  (`remote_db/pending_read/direct.rs:70-72`).
 
-- `retirement_missing_rows`: a retirement proof found fewer index rows than
-  the files it covered. The retirement fails closed. Zero unless an invariant
-  broke.
-- `older_rows_without_end`: a region store carried an older-generation row
-  whose owner end was unknown. Non-zero shows an owner stream without a
-  reported end.
-- `old_generation_replayed_from_zero`: the loaded control region named no row
-  for a retained older generation, so the open replayed it from offset zero.
-  Zero in steady state. Non-zero is legitimate only for a generation that
-  opened and closed before any store, and is a defect otherwise.
-- `stale_region_rows_skipped`: the loaded control region named a generation
-  that this open does not retain (it was trimmed after the store). The open
-  skips the row and the next store drops it. Non-zero is an operator-visible
-  state after a trim.
+## 10. Settings refused by name
 
-`below_cut_skipped` is an engine counter in `RecoveryStats`, exported by
-the same open record. It is information, not a defect: it counts batches below
-the loaded control region's cut that the replay read again and did not apply,
-because the stored index blobs already hold them. A batch is read again for one
-of four reasons: the per-stream fragment floor, a retained generation with no
-stored row that replays from offset 0, the dropped floor at the extent-queue
-cap, or an older-generation row carried forward. Paper section 3.4: replay
-starts at the snapshot's replay-from position. It is not part of `tail_batches`
-or `tail_bytes`. Only batches at or above the cut reach the index.
+`RemoteDatabaseConfig` refuses unknown keys (`remote_db.rs:314`). These removed
+settings are refused with their own message:
 
-### Index cell size and the index WAL fragment
+| Setting | Error message | Anchor |
+|---|---|---|
+| `parallel_publication=false` | `remote_db.parallel_publication=false was removed: serial publication is gone and the parallel harvester path is the only publication; remove the key` | `remote_db.rs:619-627` |
+| `parallel_publication=true` | `remote_db.parallel_publication=true is redundant: parallel publication is the only path; remove the key` | same |
+| `publication_defer_finalize` | `remote_db.publication_defer_finalize was removed: publication finalizes inline; remove the key` | `remote_db.rs:510` |
+| `publication_combine_budget_us` | `remote_db.publication_combine_budget_us was removed: publication has no combine budget; remove the key` | `remote_db.rs:513` |
+| `visibility` | `remote_db.visibility was removed from the main line; the only visibility is native. Remove the key. The stronger contract is on feat/nvmeof-extras.` | `remote_db.rs:516` |
+| `recovery` | `remote_db.recovery was removed from the main line; the only recovery contract is native. Remove the key. The stronger contract is on feat/nvmeof-extras.` | `remote_db.rs:519` |
+| `read_lanes` | `remote_db.read_lanes was removed: every calling thread reads directly on its own ring; remove the key` | `remote_db.rs:522` |
+| `read_grants_per_lane` | `remote_db.read_grants_per_lane was removed: use read_grants_per_owner; remove the key` | `remote_db.rs:525` |
+| `read_pins_per_lane` | `remote_db.read_pins_per_lane was removed: the owner-wide live pin set is shared by every reader; remove the key` | `remote_db.rs:528` |
+| `max_inline_reads_per_lane` | `remote_db.max_inline_reads_per_lane was removed: direct reads have no inline lane limit; remove the key` | `remote_db.rs:531` |
+| `pin_read_lanes` | `remote_db.pin_read_lanes was removed: direct reads have no read-lane workers to pin; remove the key` | `remote_db.rs:534` |
+| `live_nvme.inline_reads` | `live_nvme.inline_reads was removed: every read runs directly on the calling thread's private ring; remove the key` | `tcp/live_client.rs:130-137` |
+| `live_nvme.leased_sync` | `live_nvme.leased_sync was removed from the main line; the only durability is native. Remove the key. Synchronous durability is on feat/nvmeof-extras.` | `tcp/live_client.rs:110-117` |
+| `live_nvme.leased_flush_min_frame_bytes` | `live_nvme.leased_flush_min_frame_bytes was removed from the main line; the only durability is native. Remove the key. Synchronous durability is on feat/nvmeof-extras.` | `tcp/live_client.rs:120-127` |
+| `live_nvme.leased_durability` other than `native` | `live_nvme.leased_durability was removed from the main line; the only durability is native. Remove the key. Synchronous durability is on feat/nvmeof-extras.` | `tcp/live_client.rs:139-149` |
+| `durability.tier` | `durability.tier was removed from the main line; the only durability is native. Remove the key. Synchronous durability is on feat/nvmeof-extras.` | `durability/mod.rs:31-38` |
+| `host.durability.tier` | `host.durability.tier was removed from the main line; the only durability is native. Remove the key. Synchronous durability is on feat/nvmeof-extras.` | `tcp/host.rs:57-64` |
+| Sui `TH_SYNC_WRITES=true` | panic: `TH_SYNC_WRITES=true: the distributed backend has only native durability. Unset TH_SYNC_WRITES or set it to false. Synchronous durability is on feat/nvmeof-extras.` | `sui.rs:1580-1584` |
 
-- A hybrid index row is the key plus 28 encoded bytes (the version-carrying
-  position, `hybrid/position.rs`; 32 bytes in memory and 40 bytes tagged). A
-  native index row is the key plus 12 bytes (the native WAL position).
-- For 32-byte keys, one entry is 60 bytes against 44. For 8-byte keys, one
-  entry is 36 bytes against 20.
-- One L1 cell blob is one index WAL frame, so its size must stay below one
-  index fragment. The fragment is the native `frag_size`. Sui sets it through
-  its `thdb_config` (`crates/typed-store/src/tidehunter_util.rs`); the native
-  `Config::default` uses 128 MiB (`tidehunter/src/config.rs`), and
-  `HybridIndexConfig::default` uses 1 GiB.
-- One fragment holds about 17.9 million entries at 32-byte keys, or 29.8
-  million at 8-byte keys. The native index holds about 24.4 million or 53.7
-  million. The hybrid cell thus holds about 73 % or 56 % of the native count.
-- Sui takes the cell count of a keyspace from `default_mutex_count()`
-  (`crates/typed-store/src/tidehunter_util.rs`; 1,024 release, 16 debug). A
-  keyspace has `cells_per_mutex * num_mutexes` cells
-  (`tidehunter/src/key_shape.rs`), and `default_cells_per_mutex()` is 1. One
-  keyspace declares twice that count
-  (`sui-core/src/authority/authority_store_tables.rs`,
-  `default_mutex_count() * 2`), so it has 2,048 cells (32 in debug). At 709
-  million rows, a cell of a 1,024-cell keyspace holds about 0.7 million
-  entries, about 42 MB, or about 4 % of a 1 GiB fragment. A 32 MiB debug
-  fragment holds about 559 thousand 32-byte-key entries per cell.
-- Sharding is opt-in exactly as in native, through `index_auto_shard_threshold`
-  (`TH_AUTOSHARD` in Sui, default false). A set threshold splits a cell into
-  shards until each shard holds at most the threshold. With no threshold, a
-  cell is not split, and the number of entries in one unsplit cell is then
-  bounded by the fragment, not by a shard threshold. Use the setting for a
-  keyspace with one cell, or with skewed keys.
-- Native asserts beyond the fragment cap: the flusher stops with
-  `Entry(n) is larger then frag_size(m)` (`wal/layout.rs`). No typed error is
-  promised.
-- The L0 blob is written whole (the native flusher non-promote branch, the
-  same code in the hybrid). Its size is bounded by `l0_max_entries` (default
-  `max_dirty_keys * 8`, so 8,192 rows) times the row size. With the 1 GiB
-  production fragment this is far below a fragment: 8,192 rows of key plus 28
-  bytes are under 1 MiB at 32-byte keys. A test with small fragments must set
-  `l0_max_entries` as well as the shard threshold.
-- The numbers for the exposed Sui keyspaces are not enumerated.
+Old databases are refused by name too:
 
-## 9. Concurrency contracts
-
-Lock-order chain on the owner: control gate → `LifecycleGate` → `NodeInventory`
-→ `readers` (`tcp/control.rs:68`, `tcp/inventory.rs:117,224`, `tcp.rs:714`).
-The lifecycle writer releases the inventory around every I/O step; no I/O
-under the inventory lock. Direct reads take a ring from the bounded pool and
-load the owner's published grant snapshot; grant mutations run only on the
-owner control actor. Every channel names its owner, capacity, full-queue
-policy and shutdown; see `tcp/control.rs:27` (`MAX_COMMANDS`,
-`MAX_COMMAND_BYTES`), `tcp/durable_progress.rs:22,27` (`HUB_COMMANDS`,
-`MAX_WAITERS`), `remote_db/durable_cut.rs:605` (capacity `owners + 8`), and
-`remote_db/pending_read/direct.rs` (owner control mailbox bounded by
-`max_pending_reads + CONTROL_SLACK`). No unbounded channel exists. Findings
-that need a design decision: `REFACTOR-FINDINGS.md`.
-
-## 10. Non-goals / removed designs
-
-Reserved writes, sealed images, SPDK, `kernel_direct`, OnDisk/MemoryOnly
-receipt history, the owner-RPC payload path, EFA/EFA-direct, the per-cell index
-and the Exact coordinator index (RAM index, Exact checkpoints, retained views,
-identity and index-byte admission, replay limits) are removed. See tag
-`archive/multi-design-*` for the first group and the branch history before the
-native-index hybrid for the Exact index. No re-implementation is planned.
-
-Accepted weakenings against the Exact index (owner decision, 2026-11-20):
-
-- The member CRC-32 replaces the reference digests as the value integrity check.
-- Iterators are live; there is no retained view of an older cut for a scan.
-- A retry of a batch that left the retry window applies again.
-- After a restart, the retry window is empty until new batches fill it.
+| State | Error | Anchor |
+|---|---|---|
+| Owner catalogue entry or authority with the synchronous tier | `owner host catalogue entry <id> has durability_tier=synchronous; the synchronous tier was removed from the main line. ...` Other databases on the host continue | `tcp/host/catalog.rs:169-174`, `remote_db/authority_lifecycle.rs:355-395` |
+| Authority directory with a commit ledger | `commit ledger found for stream <n>; recovery=committed_witness was removed from the main line. ...` | `remote_db/durable_cut.rs:545-589` |
+| Authority manifest of the Exact index (formats 6 to 9) or the per-cell mode | `unsupported legacy distributed mode <mode>: use archive/multi-design` | `remote_db.rs:1268-1277`, `remote_db/fencing_generations.rs:83-91` |
+| Any other manifest format than 10 | `unsupported distributed authority manifest format <n> (expected 10)` | `remote_db/fencing_generations.rs:92-96` |
+| Control region of another version | `control region <path> has version <n>; the hybrid index requires version 7 (...)` | `hybrid/region.rs:376-390` |
 
 ## 11. Test surfaces
 
-- Rootless leased ordinary-file fixture: `sui::Db::open_remote_with_local_live_fixture`
-  (`distributed/sui.rs:689`). Sui side (Sui tree `d2c2245f`): per-namespace
-  `local_live_fixture` flag (`tidehunter_util.rs:154-181`, stripped before
-  engine parsing), gated
-  on the typed-store `local-live-fixture` feature so the engine `test-utils`
-  feature is required; loopback owners and ordinary-file live I/O, no sudo.
-- Kernel NVMe/TCP loopback CI job: leased recovery on a real loopback target
-  (`CLOUD_AND_CI_TESTING.md`).
-- Real NVMe-oF/RDMA runs: CI kernel job and GCP only; no local sudo.
-- Dispatch-instant observation is not available after the hybrid: the worker's
-  position command, which carried that state, is gone, and `Command::Control`
-  runs behind `client.wait_leased_control`. Tests use outcome-level proof
-  instead. The parity row "dispatch-instant observation is not available after
-  the hybrid" records it, including that the proof is code-level until the
-  test runs on a compilable tree.
-- `Client::checkpoint_position` had no live caller after the hybrid and is
-  removed. Protocol 42 retires `CheckpointPosition`: request tag 9 and response
-  tag 0 stay reserved and are never reused. A peer that sends the retired tag
-  gets an error.
+- Rootless leased fixture on ordinary files:
+  `sui::Db::open_remote_with_local_live_fixture` (`sui.rs:842`), with the
+  `test-utils` feature.
+- Kernel NVMe/TCP loopback CI job (`.github/workflows/rust-tests.yaml:191`).
+- NVMe-oF/RDMA runs: the GCP workflow
+  (`.github/workflows/gcp-rdma-benchmarks.yaml`).
+- Protocol models: `model_tests.rs`, `group_model_tests.rs` (see
+  [`MODEL.md`](MODEL.md)).
 
 ## 12. File map
 
 `tidehunter/src/distributed/`:
 
-- Coordinator index: `hybrid/` (`position.rs` 28-byte encoded version position,
-  `loader.rs` cut fronts and allocation watermarks, `region.rs` control-region V5,
-  `replay.rs` owner-stream merge and version B filter, `snapshot.rs` snapshot
-  pass, `table.rs` the index stack, `read.rs` value reader, `config.rs`
-  `HybridIndexConfig`). The native index code itself is in the engine root
-  (`large_table.rs`, `flusher.rs`, `control.rs`, `wal_replay.rs`) and is
-  generic over the position type.
-- Coordinator: `remote_db.rs` + `remote_db/` (`write_core/` write path,
-  `pending_read/` direct reads, `durable_cut.rs` version B,
-  `fencing_generations.rs` L1, `stream_positions.rs` stream bound,
-  `authority_lifecycle/` L2 drop, `coordinator_lease.rs` the renewers,
-  `relocation.rs` and `dead_wal_files.rs`
-  relocation and file retirement, `r1_events.rs`, `read_cache.rs`).
-- Sui adapter: `sui.rs` (open, drop, range drop, relocation entry;
-  `sui/relocation.rs` relocation worker, `sui/drop_cells.rs`,
-  `sui/coordinator_evidence.rs`).
-- Owners: `storage.rs` + `storage/` (WAL, replay, seal, retirement, file
-  inventory), `tcp/` (`control.rs`, `inventory.rs`, `host.rs` L2 host,
-  `coordinator_lease.rs` the owner cell and lapse watchdog,
-  `live_client.rs` lease, `live_read.rs`, `durable_progress.rs`),
-  `nvmeof/` (`live_target.rs` kernel target, `live_{connect,io,pool,namespace}.rs`).
-- Shared: `codec.rs` (batch members incl. `DropCells`), `native_publication.rs`,
-  `reference_directory.rs`, `types.rs`, `durability/`, `model.rs`,
-  `group_model.rs`.
-- Fabric control crate: `tidehunter-fabric/` (OFI verbs endpoint).
-
-
+- Coordinator index: `hybrid/` (`position.rs`, `loader.rs` cut fronts,
+  `region.rs` control region, `replay.rs` owner-stream merge, `snapshot.rs`,
+  `table.rs`, `read.rs`, `decode_pool.rs`, `config.rs`). The native index code
+  is in the engine root (`large_table.rs`, `flusher.rs`, `control.rs`,
+  `wal_replay.rs`).
+- Coordinator: `remote_db.rs` and `remote_db/` (`write_core/`, `pending_read/`,
+  `durable_cut.rs`, `fencing_generations.rs`, `stream_positions.rs`,
+  `authority_lifecycle/`, `coordinator_lease.rs`, `relocation.rs`,
+  `dead_wal_files.rs`, `read_cache.rs`).
+- Sui adapter: `sui.rs`, `sui/`.
+- Owners: `storage.rs`, `storage/`, `tcp/`, `nvmeof/`.
+- Shared: `codec.rs`, `native_publication.rs`, `group.rs`, `types.rs`,
+  `durability/`.
+- Read and retirement cores: `tidehunter-sync-core/src/`.
+- Fabric control: `tidehunter-fabric/`.
