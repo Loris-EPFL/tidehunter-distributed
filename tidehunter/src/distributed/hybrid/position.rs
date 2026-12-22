@@ -368,16 +368,6 @@ impl VersionPosition {
             && self.payload_crc == other.payload_crc
     }
 
-    /// Test-only: replaces the payload CRC to simulate a corrupted member.
-    #[cfg(test)]
-    #[allow(dead_code, reason = "lane-only test hook until lane removal")]
-    pub(crate) fn with_payload_crc(self, payload_crc: u32) -> Self {
-        Self {
-            payload_crc,
-            ..self
-        }
-    }
-
     /// The same logical write re-pointed at a relocated member copy.
     #[cfg(test)]
     pub(crate) fn moved_to(
