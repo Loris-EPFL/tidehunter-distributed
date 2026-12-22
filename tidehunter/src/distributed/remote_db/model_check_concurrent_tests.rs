@@ -154,12 +154,13 @@ fn fixture() -> Fixture {
     )
 }
 
-/// Wait until the writer submitted the frame whose completion it holds.
-fn wait_held_flight(client: &Arc<Mutex<Client>>) -> Result<(), &'static str> {
+/// Wait until the frame write completed and its completion is held back: a
+/// submitted write alone does not show that the hold matches its flight.
+fn wait_held_completion(client: &Arc<Mutex<Client>>) -> Result<(), &'static str> {
     let deadline = Instant::now() + Duration::from_secs(5);
-    while client.lock().leased_flights_in_flight() == 0 {
+    while client.lock().leased_test_held_completions() == 0 {
         if Instant::now() >= deadline {
-            return Err("held leased write was never submitted");
+            return Err("the leased write completion was never held back");
         }
         thread::yield_now();
     }
@@ -201,7 +202,7 @@ fn write_model_retry_during_flight_after_publication_and_flush_in_flight() {
                 .send(db.write_batch(operation, mutations(edits, 8)))
                 .unwrap()
         });
-        let paused = wait_held_flight(&writer);
+        let paused = wait_held_completion(&writer);
         scope.spawn(move || {
             invoked_retry.send(()).unwrap();
             written

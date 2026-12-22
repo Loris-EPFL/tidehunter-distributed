@@ -1,0 +1,146 @@
+"""The pre-launch checklist refuses a launch on any missed item."""
+import hashlib
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import unittest
+from unittest import mock
+
+import next_fleet_preflight as preflight
+
+ENGINE = "1" * 40
+QUOTAS = [{"metric": name, "limit": 10_000_000, "usage": 0}
+          for name in ("CPUS", "LOCAL_SSD_TOTAL_GB", "INSTANCES")]
+
+
+def digest(data):
+    return hashlib.sha256(data).hexdigest()
+
+
+class PreflightTest(unittest.TestCase):
+    def build(self, root):
+        """One sealed package, two GOs, four tools, a clean rehearsal and gcloud."""
+        package = root / "package"
+        (package / "package/runtime/bin").mkdir(parents=True)
+        tools = {"sharded-host": "sharded-wal", "native-host": "tidehunter",
+                 "sharded-rocky": "sharded-wal", "native-rocky": "tidehunter"}
+        self.receipts = []
+        for name, features in tools.items():
+            tool = root / name
+            tool.write_bytes(name.encode())
+            receipt = root / (name + ".build.json")
+            receipt.write_text(json.dumps({"engine_commit": ENGINE, "features": features,
+                                           "sha256": digest(name.encode())}))
+            self.receipts.append(receipt)
+        binaries = {"kv-research": b"kv", "paper-benchmark": b"paper",
+                    "sui-tool": b"sharded-rocky", "sui-tool-native": b"native-rocky"}
+        for name, data in binaries.items():
+            (package / "package/runtime/bin" / name).write_bytes(data)
+        source = package / "package/source/experiments/kv-comparison"
+        source.mkdir(parents=True)
+        (source / "next_fleet_campaign.py").write_text(
+            f'W2_SUI_TOOL_SHA256 = "{digest(b"sharded-rocky")}"\n'
+            f'W2N_SUI_TOOL_SHA256 = "{digest(b"native-rocky")}"\n')
+        manifest = {"revision": "2" * 40, "files": {
+            "runtime/bin/" + name: {"sha256": digest(data)} for name, data in binaries.items()},
+            "sui_tool_engine": {"tools": {name: {"embedded_commit": ENGINE}
+                                          for name in ("sui-tool", "sui-tool-native")}}}
+        (package / "package/manifest.json").write_text(json.dumps(manifest))
+        (package / "package/bundle.tar.gz").write_bytes(b"bundle")
+        (package / "package-receipt.json").write_text(json.dumps({
+            "sha256": digest(b"bundle"),
+            "manifest_sha256": digest((package / "package/manifest.json").read_bytes())}))
+        budget = root / "budget.json"
+        budget.write_text(json.dumps({"campaign": {"spent_usd": 100.0, "cap_usd": 500.0}}))
+        self.gos = []
+        for index in range(2):
+            go = root / f"go-{index}.json"
+            go.write_text(json.dumps({
+                "repo": str(root), "budget_document": str(budget), "watch_stop_usd": 500.0,
+                "qualified_package": {"sha256": digest(b"bundle")},
+                "arguments": {"package_dir": str(package), "spec": {"owner_hosts": 5},
+                              "config": {"bucket": "artifacts", "project_id": "p",
+                                         "machine_type": "z4m-highmem-16"}}}))
+            self.gos.append(go)
+        self.rehearsal = root / "rehearsal.json"
+        self.rehearsal.write_text(json.dumps({
+            "complete": True, "errors": [], "settings_check": [{"matched": True}],
+            "owner_binary_sha256": digest(b"kv"), "paper_binary_sha256": digest(b"paper")}))
+        (root / "quotas.json").write_text(json.dumps({"quotas": QUOTAS}))
+        gcloud = root / "bin/gcloud"
+        gcloud.parent.mkdir()
+        gcloud.write_text(
+            "#!/bin/sh\n"
+            f"[ -e {root}/fail-$1 ] && {{ echo denied >&2; exit 1; }}\n"
+            f"case $1 in auth) echo token ;; compute) cat {root}/quotas.json ;; esac\n")
+        gcloud.chmod(0o755)
+
+    def run_checklist(self, change=None, ceiling=10_000):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            self.build(root)
+            if change is not None:
+                change(root)
+            launched = root / "launched"
+            argv = ["--engine", ENGINE, "--go", *map(str, self.gos),
+                    "--sui-receipt", *map(str, self.receipts),
+                    "--rehearsal", str(self.rehearsal), "--", "touch", str(launched)]
+            code = f"""
+import sys
+from unittest import mock
+sys.path.insert(0, {str(preflight.HERE)!r})
+import next_fleet_preflight as p
+with mock.patch.object(p.manual_campaign, "offline_preflight",
+                       return_value={{"ceiling_cents": {ceiling}}}), \\
+     mock.patch.object(p.cloud_package, "_engine_code_identity",
+                       return_value=("c", {{}}, "t")), \\
+     mock.patch.object(p.cloud_package, "_harness_only_revision_diff"):
+    sys.exit(p.main({argv!r}))
+"""
+            result = subprocess.run(
+                [sys.executable, "-c", code], capture_output=True, text=True, timeout=60,
+                env=dict(os.environ, PATH=f"{root / 'bin'}:{os.environ['PATH']}"))
+            return result.returncode, result.stdout, launched.exists()
+
+    def test_every_item_passes_and_the_launch_runs(self):
+        code, output, launched = self.run_checklist()
+        self.assertEqual(code, 0, output)
+        self.assertEqual(output.count("OK   "), len(preflight.CHECKS), output)
+        self.assertTrue(launched)
+
+    def test_one_miss_names_its_item_and_launches_nothing(self):
+        def rewrite(name, **values):
+            def change(root):
+                path = root / name
+                path.write_text(json.dumps(json.loads(path.read_text()) | values))
+            return change
+
+        cases = (
+            ("package hash", lambda root: (root / "package/package/bundle.tar.gz")
+             .write_bytes(b"other"), {}),
+            ("W2 tool hashes", lambda root: (root / "package/package/source/experiments/"
+             "kv-comparison/next_fleet_campaign.py").write_text(""), {}),
+            ("engine commit", rewrite("native-host.build.json", engine_commit="3" * 40), {}),
+            ("settings comparison",
+             rewrite("rehearsal.json", settings_check=[{"matched": False}]), {}),
+            ("settings comparison", rewrite("rehearsal.json", paper_binary_sha256="0"), {}),
+            ("budget cap", None, {"ceiling": 100_000}),
+            ("login", lambda root: (root / "fail-auth").touch(), {}),
+            ("bucket", lambda root: (root / "fail-storage").touch(), {}),
+            ("quota for the pair", rewrite("quotas.json", quotas=[
+                row | {"limit": 1} for row in QUOTAS]), {}),
+        )
+        for item, change, options in cases:
+            with self.subTest(item=item):
+                code, output, launched = self.run_checklist(change, **options)
+                self.assertEqual(code, 1, output)
+                self.assertFalse(launched)
+                failed = [line for line in output.splitlines() if line.startswith("FAIL")]
+                self.assertEqual([line.split(":")[0] for line in failed], ["FAIL " + item], output)
+
+
+if __name__ == "__main__":
+    unittest.main()
