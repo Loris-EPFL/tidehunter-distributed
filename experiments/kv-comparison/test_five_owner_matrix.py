@@ -234,7 +234,6 @@ class ContractModeArmTests(unittest.TestCase):
         for job in campaign.make_matrix(spec()):
             self.assertNotIn("visibility", job)
             self.assertNotIn("recovery", job)
-            self.assertEqual(campaign.visibility_mode(job), "native")
             self.assertEqual(campaign.recovery_contract(job), "native")
 
     def test_a_native_run_config_keeps_the_archive_schema(self):
@@ -247,56 +246,46 @@ class ContractModeArmTests(unittest.TestCase):
         self.assertIn("durability_tier", options)
 
     def test_a_spec_arm_reaches_every_tidehunter_job_and_the_run_config(self):
-        jobs = campaign.make_matrix(spec(visibility="global_prefix",
-                                         recovery="committed_witness"))
+        jobs = campaign.make_matrix(spec(recovery="committed_witness"))
         self.assertTrue(jobs)
         for job in jobs:
-            self.assertEqual(job["visibility"], "global_prefix")
             self.assertEqual(job["recovery"], "committed_witness")
-            self.assertTrue(job["case_id"].endswith(
-                "-vis-global_prefix-rec-committed_witness"),
+            self.assertTrue(job["case_id"].endswith("-rec-committed_witness"),
                 "an opt-in arm must not share a case id with its native twin: " + job["case_id"])
         from pathlib import Path
         config = campaign.make_run_config(jobs[0], Path("/tmp/contract-arm"), {}, "revision")
         options = config["backend"]["options"]
-        self.assertEqual(options["visibility"], "global_prefix")
         self.assertEqual(options["recovery"], "committed_witness")
         self.assertEqual(options["durability_tier"], "native")
 
     def test_unknown_and_reviewed_spec_arms_are_refused(self):
-        with self.assertRaisesRegex(ValueError, "invalid spec visibility"):
-            campaign.make_matrix(spec(visibility="owner_prefix"))
         with self.assertRaisesRegex(ValueError, "invalid spec recovery"):
             campaign.make_matrix(spec(recovery="witness"))
         with self.assertRaisesRegex(ValueError, "no contract-mode arm"):
-            campaign.make_matrix(spec(perf_variant="basic", visibility="global_prefix"))
+            campaign.make_matrix(spec(perf_variant="basic", recovery="committed_witness"))
 
     def test_admission_requires_the_recorded_mode_receipt(self):
         import json
         import tempfile
         from pathlib import Path
-        job = campaign.make_matrix(spec(visibility="global_prefix",
-                                        recovery="committed_witness"))[0]
+        job = campaign.make_matrix(spec(recovery="committed_witness"))[0]
         with tempfile.TemporaryDirectory() as tmp:
             manifest = Path(tmp) / "manifest.json"
-            run = {"visibility": {"mode": "global_prefix",
-                                  "confirmed_by_backend_receipt": "global_prefix"},
-                   "recovery": {"contract": "committed_witness",
+            run = {"recovery": {"contract": "committed_witness",
                                 "confirmed_by_backend_receipt": "committed_witness"}}
             manifest.write_text(json.dumps({
                 "durability": {"confirmed_by_backend_receipt": "native"},
                 "run": run}))
             options = {"durability_tier": "native",
-                       "visibility": "global_prefix", "recovery": "committed_witness"}
+                       "recovery": "committed_witness"}
             campaign.admit_durability_tier(job, options, manifest)
-            for key in ("visibility", "recovery"):
-                broken = dict(run)
-                broken[key] = {**run[key], "confirmed_by_backend_receipt": "native"}
-                manifest.write_text(json.dumps({
-                    "durability": {"confirmed_by_backend_receipt": "native"},
-                    "run": broken}))
-                with self.assertRaisesRegex(ValueError, key):
-                    campaign.admit_durability_tier(job, options, manifest)
+            broken = dict(run)
+            broken["recovery"] = {**run["recovery"], "confirmed_by_backend_receipt": "native"}
+            manifest.write_text(json.dumps({
+                "durability": {"confirmed_by_backend_receipt": "native"},
+                "run": broken}))
+            with self.assertRaisesRegex(ValueError, "recovery"):
+                campaign.admit_durability_tier(job, options, manifest)
 
 
 if __name__ == "__main__":

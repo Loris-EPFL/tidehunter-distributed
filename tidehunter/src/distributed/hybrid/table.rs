@@ -64,7 +64,7 @@ use crate::db::{CONTROL_REGION_FILE, DbError};
 use crate::distributed::durability::DurabilityTier;
 use crate::distributed::hybrid::loader::KsContextVec;
 use crate::distributed::nvmeof::live_metrics::LiveNvmeCounters;
-use crate::distributed::remote_db::{StreamControls, VisibilityMode};
+use crate::distributed::remote_db::StreamControls;
 use crate::distributed::storage::LocalDbError;
 use crate::distributed::types::{BatchVersion, RecordKind};
 use crate::flusher::{FlusherHost, IndexFlusher};
@@ -211,9 +211,6 @@ pub(crate) struct TableInner {
     >,
     cuts: CutSources,
     allocation: Arc<AllocationView>,
-    /// Live-read visibility of the database that owns this table
-    /// (`RemoteDatabaseConfig::visibility`).
-    visibility: VisibilityMode,
     /// Batches currently inside `insert_published` (Relaxed evidence peak).
     native_commits_in_flight: AtomicU64,
     /// Lifetime maximum of `native_commits_in_flight` (Relaxed gauge peak).
@@ -327,7 +324,6 @@ impl HybridTable {
         metrics: Arc<Metrics>,
         partitions: &[u32],
         retained_streams: &[(u32, u64)],
-        visibility: VisibilityMode,
     ) -> Result<Self, LocalDbError> {
         config.validate()?;
         for ks in shape.iter_ks() {
@@ -512,7 +508,6 @@ impl HybridTable {
             pass_pause: Mutex::new(None),
             cuts,
             allocation,
-            visibility,
             native_commits_in_flight: AtomicU64::new(0),
             max_native_commits_in_flight: AtomicU64::new(0),
             publication_counters: OnceLock::new(),
@@ -577,16 +572,7 @@ impl HybridTable {
         metrics: Arc<Metrics>,
         partitions: &[u32],
     ) -> Result<Self, LocalDbError> {
-        Self::open_with_partitions(
-            dir,
-            shape,
-            config,
-            cuts,
-            metrics,
-            partitions,
-            &[],
-            VisibilityMode::Native,
-        )
+        Self::open_with_partitions(dir, shape, config, cuts, metrics, partitions, &[])
     }
 
     /// One native snapshot pass (the cadence thread's call). `older` names every
@@ -804,18 +790,12 @@ impl TableInner {
         self.loader.current()
     }
 
-    /// The cut a live point or batch read resolves at.
-    ///
-    /// `native` uses [`LIVE_CUT`], which admits every inserted entry of every
-    /// epoch (a position's epoch is its fencing generation, far below the
-    /// maximum). A committed pending batch becomes visible at `Transaction`
-    /// commit, never member by member. `global_prefix` is the published
-    /// watermark, unchanged.
+    /// The cut a live point or batch read resolves at: [`LIVE_CUT`], which
+    /// admits every inserted entry of every epoch (a position's epoch is its
+    /// fencing generation, far below the maximum). A committed pending batch
+    /// becomes visible at `Transaction` commit, never member by member.
     pub(crate) fn live_cut(&self) -> BatchVersion {
-        match self.visibility {
-            VisibilityMode::Native => LIVE_CUT,
-            VisibilityMode::GlobalPrefix => self.current(),
-        }
+        LIVE_CUT
     }
 
     /// Attaches the owning database's live counters for the overlap gauge.
@@ -1535,8 +1515,7 @@ impl TableInner {
     /// makes the whole batch visible with one `Transaction::commit`, exactly
     /// as native `Db::do_write_batch`. A live read promotes committed entries
     /// under its row lock, so it sees each batch whole or not at all; an
-    /// uncommitted pending entry is invisible. `global_prefix` keeps its
-    /// published-cut filter; both visibility modes share this path.
+    /// uncommitted pending entry is invisible.
     ///
     /// A `Put` carries the value the batch wrote, so the native per-cell LRU is
     /// filled at the visibility point and only there: a batch that never
