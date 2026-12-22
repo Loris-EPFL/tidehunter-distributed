@@ -253,6 +253,15 @@ impl Fixture {
 /// boundary persists them before it serves the record
 /// (`load_serving_record_authority` → `persist_for_read`). This oracle takes
 /// the same step instead of asserting the read-side frontier directly.
+///
+/// A frame in a grant's preleased successor is acknowledged before the owner
+/// promotes that successor: with lease-ahead the closing extent's close runs
+/// asynchronously while the first frame of the next extent is already written.
+/// The strict batch boundary keeps returning `NeedsPersistence` until that
+/// close promotes the successor. The production live read resolves the
+/// preleased extent directly (`resolve_live_record`), synchronizing its file
+/// on the synchronous tier, so the oracle uses that path for this window
+/// instead of requiring an adoption the owner cannot perform yet.
 pub(crate) fn owner_read(
     fixture: &Fixture,
     reference: &crate::distributed::types::ValueRecordReference,
@@ -281,16 +290,42 @@ pub(crate) fn owner_read(
             );
         }
     }
-    if let Err(error) = log.validate_durable_record_reference(reference) {
-        panic!(
+    match log.validate_durable_record_reference(reference) {
+        Ok(()) => vec![
+            log.read_record(reference)
+                .expect("the owner reads its record"),
+        ],
+        Err(StorageError::NeedsPersistence)
+            if log.preleased_record_extent_contains_for_test(reference.batch_address) =>
+        {
+            let lease = log.resolve_live_record(reference).unwrap_or_else(|error| {
+                panic!(
+                    "the owner cannot resolve live record {}: {error}",
+                    reference.batch_address.offset
+                )
+            });
+            let mut bytes = vec![0; lease._plan.member.len];
+            std::os::unix::fs::FileExt::read_exact_at(
+                lease._plan.member.file.as_ref(),
+                &mut bytes,
+                lease._plan.member.offset,
+            )
+            .expect("the owner reads its live member");
+            let shape = log.key_shape();
+            vec![
+                crate::distributed::codec::CompleteBatch::decode_record(
+                    shape.as_ref(),
+                    reference,
+                    bytes.into(),
+                )
+                .expect("the owner decodes its record"),
+            ]
+        }
+        Err(error) => panic!(
             "the owner still cannot serve record {} after persisting it: {error}",
             reference.batch_address.offset
-        );
+        ),
     }
-    vec![
-        log.read_record(reference)
-            .expect("the owner reads its record"),
-    ]
 }
 
 impl Drop for Fixture {
