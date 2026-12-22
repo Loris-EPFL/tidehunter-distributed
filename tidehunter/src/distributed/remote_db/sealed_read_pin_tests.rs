@@ -48,17 +48,17 @@ fn cold_read(db: &mut RemoteDatabase, key: u32) -> Option<Vec<u8>> {
 #[test]
 fn a_serving_generation_read_holds_an_owner_pin() {
     let fixture = super::pipeline_tests::Fixture::new();
-    // The lane route is the path under test, not an inline cached read.
     let mut db = fixture.open();
     db.submit(fixture.operation(0, 0), vec![put(0, 1)]).unwrap();
     db.drain().unwrap();
+    super::pipeline_tests::wait_publication_tails(&db.core, 1);
     db.clear_read_cache();
-    assert_eq!(value(&mut db, 0), Some(vec![1; 32]));
+    assert_eq!(cold_read(&mut db, 0), Some(vec![1; 32]));
     let generation = db.epoch();
     let pins = fixture.nodes[0].live_pin_tokens();
     assert!(
         pins.iter().any(|(_, epoch)| *epoch == generation),
-        "a serving-generation read holds an owner pin: {pins:?}"
+        "a serving-generation read that missed the coordinator cache holds an owner pin: {pins:?}"
     );
 }
 
@@ -72,8 +72,9 @@ fn a_sealed_generation_read_after_a_reopen_holds_an_owner_pin() {
     let mut db = fixture.open();
     db.submit(fixture.operation(0, 0), vec![put(0, 1)]).unwrap();
     db.drain().unwrap();
+    super::pipeline_tests::wait_publication_tails(&db.core, 1);
     db.clear_read_cache();
-    assert_eq!(value(&mut db, 0), Some(vec![1; 32]));
+    assert_eq!(cold_read(&mut db, 0), Some(vec![1; 32]));
     let sealed = db.epoch();
 
     db.shutdown().unwrap();
@@ -104,11 +105,12 @@ fn a_sealed_generation_read_after_a_reopen_holds_an_owner_pin() {
         "premise: the indexed position names the earlier, now-sealed generation"
     );
 
-    assert_eq!(value(&mut reopened, 0), Some(vec![1; 32]));
+    reopened.clear_read_cache();
+    assert_eq!(cold_read(&mut reopened, 0), Some(vec![1; 32]));
     let pins = fixture.nodes[0].live_pin_tokens();
     assert!(
         pins.iter().any(|(_, epoch)| *epoch == serving),
-        "the earlier-generation read holds an owner pin under generation {serving}: {pins:?}"
+        "the earlier-generation read that missed the coordinator cache holds an owner pin under generation {serving}: {pins:?}"
     );
 }
 
