@@ -20,7 +20,8 @@ use crate::runtime;
 use crate::wal::WalRandomRead;
 use crate::wal::layout::WalLayout;
 use crate::wal::position::{
-    IndexCut, IndexPosition, LastProcessed, ReplayCoveredFilter, RowMutex, WalFileId, WalPosition,
+    EntryExtra, IndexCut, IndexPosition, LastProcessed, ReplayCoveredFilter, RowMutex, WalFileId,
+    WalPosition,
 };
 use crate::wal::tracker::{SharedLastProcessed, WalGuard};
 use fastbloom::BloomFilter;
@@ -157,33 +158,16 @@ pub struct LargeTableEntry<P: IndexPosition = WalPosition> {
     bloom_filter: Option<BloomFilter>,
     unload_jitter: usize,
     last_processed: <P as IndexPosition>::Cut,
-    /// Byte position of the value WAL at this cell's last flush. Native sets it
-    /// to `last_processed.as_u64()` so the byte-cadence thresholds
-    /// (`snapshot_written_bytes`, `snapshot_unload_threshold`) keep their
-    /// arithmetic; the hybrid keeps its own published-byte counter here (I2b).
-    ///
-    /// Invariant: every assignment to `last_processed` goes through
-    /// [`Self::set_last_processed`], which copies the cut's byte position here;
-    /// an instantiation whose cut carries no byte meaning overwrites it with
-    /// its own counter at the same point.
-    flushed_at: u64,
     /// Tracks the cut captured when an async flush was initiated.
     /// - `None`: No flush is pending
     /// - `Some(pos)`: Async flush is in progress, will update `last_processed` to `pos` when complete
     pending_last_processed: Option<<P as IndexPosition>::Cut>,
-    /// Byte-cadence value captured together with `pending_last_processed` and
-    /// committed with it. It comes from [`Loader::flushed_at_bytes`], so a
-    /// versioned cut commits its own value-byte counter instead of the cut's
-    /// (meaningless) byte position.
-    pending_flushed_at: Option<u64>,
+    /// Cadence and memory fields that only a version-carrying position needs.
+    /// Native uses a zero-sized extra and reads the cadence from the cut.
+    extra: <P as IndexPosition>::Extra,
     // (full_key, value). full_key is the original (non-reduced) WAL key; for
     // non-key-reduction keyspaces it equals the index key.
     value_lru: Option<LruCache<Bytes, (Bytes, Bytes)>>,
-    /// Bytes currently held by `value_lru`: reduced key, full key and value
-    /// payload of every resident entry. Kept independent of the
-    /// `value_cache_size` gauge so memory snapshots stay accurate when metrics
-    /// are disabled.
-    value_cache_bytes: usize,
     /// Last value added to the shared `loaded_key_bytes` gauge.
     /// Used to compute the delta on the next report so multiple cells
     /// can safely share one gauge via `.add()` instead of `.set()`.
@@ -230,8 +214,7 @@ struct Row<P: IndexPosition = WalPosition> {
     entries: Entries<P>,
 }
 
-type RowGuard<'a, P> =
-    <<P as IndexPosition>::Rows<Row<P>> as RowMutex<Row<P>>>::Guard<'a>;
+type RowGuard<'a, P> = <<P as IndexPosition>::Rows<Row<P>> as RowMutex<Row<P>>>::Guard<'a>;
 
 /// Captured under the row mutex by `LargeTable::prepare_walk` so the
 /// merge loop in `execute_walk` can run without holding the lock. The
@@ -522,7 +505,7 @@ fn memory_cell_sample<P: IndexPosition>(
         blob_frame_start,
         blob_frame_count,
         bloom_bits: entry.bloom_filter.as_ref().map(|filter| filter.num_bits()),
-        value_cache_bytes: entry.value_cache_bytes,
+        value_cache_bytes: entry.value_cache_bytes(),
         state: entry.state,
     })
 }
@@ -743,8 +726,7 @@ impl<P: IndexPosition> LargeTable<P> {
                         }
                     });
 
-                    let rows =
-                        <P::Rows<Row<P>> as RowMutex<Row<P>>>::from_parallel_iterator(rows);
+                    let rows = <P::Rows<Row<P>> as RowMutex<Row<P>>>::from_parallel_iterator(rows);
                     metrics
                         .large_table_init_mcs
                         .with_label_values(&[ks.name()])
@@ -813,14 +795,18 @@ impl<P: IndexPosition> LargeTable<P> {
         // lock across all inserts of a publish pass and advances `applied` in
         // the same critical section, so `applied` cannot move between the bound
         // read and the insert; moving inserts off that lock needs a re-proof.
-        entry.insert(
-            reduced_key,
-            v,
-            full_key,
-            Some(value),
-            |cut| loader.flushed_at_bytes(cut),
-            || loader.insert_anchor_bound(),
-        );
+        if P::SEPARATE_CADENCE {
+            entry.insert(
+                reduced_key,
+                v,
+                full_key,
+                Some(value),
+                |cut| loader.flushed_at_bytes(cut),
+                || loader.insert_anchor_bound(),
+            );
+        } else {
+            entry.insert_native(reduced_key, v, full_key, Some(value));
+        }
 
         let index_size = entry.data.len();
         if loader.flush_supported() && self.too_many_dirty(entry) {
@@ -861,12 +847,16 @@ impl<P: IndexPosition> LargeTable<P> {
 
         entry.promote_pending_for(&k);
 
-        entry.remove(
-            k.clone(),
-            v,
-            |cut| loader.flushed_at_bytes(cut),
-            || loader.insert_anchor_bound(),
-        );
+        if P::SEPARATE_CADENCE {
+            entry.remove(
+                k.clone(),
+                v,
+                |cut| loader.flushed_at_bytes(cut),
+                || loader.insert_anchor_bound(),
+            );
+        } else {
+            entry.remove_native(k.clone(), v);
+        }
         Ok(())
     }
 
@@ -907,7 +897,7 @@ impl<P: IndexPosition> LargeTable<P> {
         loader: &L,
     ) {
         for ks_idx in 0..buffer.num_keyspaces() {
-            let by_cell = buffer.take_ks(ks_idx);
+            let by_cell = buffer.take_ks::<false>(ks_idx);
             if by_cell.is_empty() {
                 continue;
             }
@@ -970,7 +960,7 @@ impl<P: IndexPosition> LargeTable<P> {
         loader: &L,
     ) -> Result<(), L::Error> {
         for ks_idx in 0..buffer.num_keyspaces() {
-            let by_cell = buffer.take_ks(ks_idx);
+            let by_cell = buffer.take_ks::<true>(ks_idx);
             if by_cell.is_empty() {
                 continue;
             }
@@ -1506,11 +1496,7 @@ impl<P: IndexPosition> LargeTable<P> {
     ///
     /// This is not suitable for frequent user-facing operations as it blocks current thread
     /// via sleep while it waits for pending flush to finish.
-    fn lock_cell_waiting_for_flush(
-        &self,
-        context: &KsContext,
-        cell: &CellId,
-    ) -> RowGuard<'_, P> {
+    fn lock_cell_waiting_for_flush(&self, context: &KsContext, cell: &CellId) -> RowGuard<'_, P> {
         self.lock_cell_waiting_for_flush_with(context, cell, || ())
             .1
     }
@@ -1838,7 +1824,11 @@ impl<P: IndexPosition> LargeTable<P> {
             for entry in row.entries.iter_mut() {
                 // Important - read last_processed_wal_position before promote_pending.
                 // See also comments in unload_if_ks_enabled.
-                let (loader_last_processed, loader_flushed_at) = loader.last_processed_with_bytes();
+                let (loader_last_processed, loader_flushed_at) = if P::SEPARATE_CADENCE {
+                    loader.last_processed_with_bytes()
+                } else {
+                    (loader.last_processed(), 0)
+                };
                 entry.promote_pending();
                 // For clean entries, advance last_processed to the current WAL position so
                 // that replay_from in the snapshot reflects the actual WAL frontier rather
@@ -1852,9 +1842,14 @@ impl<P: IndexPosition> LargeTable<P> {
                 if !entry.state.is_dirty()
                     && !entry.state.is_empty()
                     && entry.pending_last_processed.is_none()
-                    && loader_last_processed >= entry.last_processed
                 {
-                    entry.set_last_processed(loader_last_processed, loader_flushed_at);
+                    if P::SEPARATE_CADENCE {
+                        if loader_last_processed >= entry.last_processed {
+                            entry.set_last_processed(loader_last_processed, loader_flushed_at);
+                        }
+                    } else {
+                        entry.last_processed = loader_last_processed;
+                    }
                 }
                 // `entry.levels()` is the full on-disk level list for this
                 // cell. Today it's always len 0 or 1; persisting it verbatim
@@ -2315,6 +2310,7 @@ impl<P: IndexPosition> LargeTable<P> {
         let started = Instant::now();
         let (stats, allocator) = self.collect_memory_stats();
         self.metrics
+            .memory_gauges()
             .memory_stats_walk_mcs
             .observe(started.elapsed().as_micros() as f64);
         (stats, allocator)
@@ -2344,6 +2340,7 @@ impl<P: IndexPosition> LargeTable<P> {
         let mut total = MemoryStats::default();
         let mut samples: Vec<MemoryCellSample> = Vec::new();
         let mut frames: Vec<u32> = Vec::new();
+        let gauges = self.metrics.memory_gauges();
         for ks_table in &self.table {
             let mut stats = MemoryStats::default();
             let mut state_bytes = [0u64; 5];
@@ -2393,32 +2390,26 @@ impl<P: IndexPosition> LargeTable<P> {
                     .with_label_values(&[ks_name])
                     .set(saturating_i64(value));
             };
-            set(&self.metrics.index_flat_bytes, stats.flat_bytes);
-            set(&self.metrics.index_blob_bytes, stats.blob_bytes);
-            set(&self.metrics.index_flat_entries, stats.flat_entries);
-            set(&self.metrics.data_map_entries, stats.data_entries);
-            set(&self.metrics.data_map_key_bytes, stats.data_key_bytes);
-            set(&self.metrics.data_map_bytes, stats.data_map_bytes);
-            set(&self.metrics.index_resident_bytes, stats.resident_bytes);
-            set(&self.metrics.bloom_bytes, stats.bloom_bytes);
-            set(&self.metrics.index_loaded_cells, stats.loaded_cells);
-            set(&self.metrics.index_dirty_cells, stats.dirty_cells);
+            set(&gauges.index_flat_bytes, stats.flat_bytes);
+            set(&gauges.index_blob_bytes, stats.blob_bytes);
+            set(&gauges.index_flat_entries, stats.flat_entries);
+            set(&gauges.data_map_entries, stats.data_entries);
+            set(&gauges.data_map_key_bytes, stats.data_key_bytes);
+            set(&gauges.data_map_bytes, stats.data_map_bytes);
+            set(&gauges.index_resident_bytes, stats.resident_bytes);
+            set(&gauges.bloom_bytes, stats.bloom_bytes);
+            set(&gauges.index_loaded_cells, stats.loaded_cells);
+            set(&gauges.index_dirty_cells, stats.dirty_cells);
+            set(&gauges.index_loaded_clean_cells, stats.loaded_clean_cells);
+            set(&gauges.index_dirty_loaded_cells, stats.dirty_loaded_cells);
             set(
-                &self.metrics.index_loaded_clean_cells,
-                stats.loaded_clean_cells,
-            );
-            set(
-                &self.metrics.index_dirty_loaded_cells,
-                stats.dirty_loaded_cells,
-            );
-            set(
-                &self.metrics.index_dirty_unloaded_cells,
+                &gauges.index_dirty_unloaded_cells,
                 stats.dirty_unloaded_cells,
             );
-            set(&self.metrics.index_empty_cells, stats.empty_cells);
-            set(&self.metrics.index_unloaded_cells, stats.unloaded_cells);
-            set(&self.metrics.index_loaded_bytes, stats.loaded_bytes);
-            set(&self.metrics.index_dirty_bytes, stats.dirty_bytes);
+            set(&gauges.index_empty_cells, stats.empty_cells);
+            set(&gauges.index_unloaded_cells, stats.unloaded_cells);
+            set(&gauges.index_loaded_bytes, stats.loaded_bytes);
+            set(&gauges.index_dirty_bytes, stats.dirty_bytes);
             let state_names = [
                 "empty",
                 "unloaded",
@@ -2427,7 +2418,7 @@ impl<P: IndexPosition> LargeTable<P> {
                 "dirty_loaded",
             ];
             for ((name, bytes), count) in state_names.iter().zip(state_bytes).zip(state_counts) {
-                self.metrics
+                gauges
                     .entry_state_bytes
                     .with_label_values(&[ks_name, name])
                     .set(saturating_i64(bytes));
@@ -2545,7 +2536,7 @@ impl<P: IndexPosition> LargeTable<P> {
             for mutex in ks_table.rows.mutexes() {
                 let row = mutex.lock();
                 for entry in row.entries.iter() {
-                    snapshot.insert((ks, entry.cell.clone()), entry.flushed_at);
+                    snapshot.insert((ks, entry.cell.clone()), entry.flushed_at());
                 }
             }
         }
@@ -2566,7 +2557,7 @@ impl<P: IndexPosition> LargeTable<P> {
         let mut row = self
             .ks_rows(&context.ks_config)
             .lock(row, &context.large_table_contention);
-        row.try_entry_mut(cell).map(|entry| entry.flushed_at)
+        row.try_entry_mut(cell).map(|entry| entry.flushed_at())
     }
 
     /// Test-only view of a cell's durable frontier (`last_processed`); `None`
@@ -2593,7 +2584,7 @@ impl<P: IndexPosition> LargeTable<P> {
         cell: &CellId,
     ) -> Option<(P::Cut, u64)> {
         self.with_entry_for_test(context, cell, |entry| {
-            Some((entry.pending_last_processed?, entry.pending_flushed_at?))
+            Some((entry.pending_last_processed?, entry.pending_flushed_at()?))
         })
     }
 
@@ -2667,8 +2658,11 @@ impl<P: IndexPosition> LargeTable<P> {
                 for entry in row.entries.iter_mut() {
                     // Important - read last_processed before promote_pending.
                     // See also comments in unload_if_ks_enabled.
-                    let (loader_last_processed, loader_flushed_at) =
-                        loader.last_processed_with_bytes();
+                    let (loader_last_processed, loader_flushed_at) = if P::SEPARATE_CADENCE {
+                        loader.last_processed_with_bytes()
+                    } else {
+                        (loader.last_processed(), 0)
+                    };
                     entry.promote_pending();
                     for pos in entry.levels.iter() {
                         let file_id = layout.locate_file(pos.offset());
@@ -2700,8 +2694,11 @@ impl<P: IndexPosition> LargeTable<P> {
                 for mutex in ks_table.rows.mutexes() {
                     let mut row = mutex.lock();
                     for entry in row.entries.iter_mut() {
-                        let (loader_last_processed, loader_flushed_at) =
-                            loader.last_processed_with_bytes();
+                        let (loader_last_processed, loader_flushed_at) = if P::SEPARATE_CADENCE {
+                            loader.last_processed_with_bytes()
+                        } else {
+                            (loader.last_processed(), 0)
+                        };
                         entry.promote_pending();
                         entry.request_force_relocate(
                             &self.flusher,
@@ -2743,7 +2740,7 @@ impl<P: IndexPosition> LargeTable<P> {
     }
 
     #[cfg(test)]
-    pub(crate) fn each_entry(&self, f: impl Fn(&mut LargeTableEntry<P>)) {
+    pub(crate) fn each_entry(&self, mut f: impl FnMut(&mut LargeTableEntry<P>)) {
         for ks_table in &self.table {
             for mutex in ks_table.rows.mutexes() {
                 let mut lock = mutex.lock();
@@ -3026,11 +3023,9 @@ impl<P: IndexPosition> LargeTableEntry<P> {
             bloom_filter,
             unload_jitter,
             pending_last_processed: None,
-            pending_flushed_at: None,
             last_processed: P::Cut::NONE,
-            flushed_at: 0,
+            extra: P::Extra::default(),
             value_lru,
-            value_cache_bytes: 0,
             last_reported_key_bytes: 0,
             last_reported_flat_bytes: 0,
             last_reported_dirty_count: 0,
@@ -3061,10 +3056,14 @@ impl<P: IndexPosition> LargeTableEntry<P> {
         // (which would force-unload every dirty cell on the first pass). The
         // native cut's byte position is the persisted one; a versioned cut has
         // no byte meaning, so its engine re-seeds the per-cell counter itself.
-        entry.set_last_processed(
-            entry_data.last_processed,
-            entry_data.last_processed.byte_position(),
-        );
+        if P::SEPARATE_CADENCE {
+            entry.set_last_processed(
+                entry_data.last_processed,
+                entry_data.last_processed.byte_position(),
+            );
+        } else {
+            entry.last_processed = entry_data.last_processed;
+        }
         entry
     }
 
@@ -3074,7 +3073,9 @@ impl<P: IndexPosition> LargeTableEntry<P> {
     #[inline]
     fn set_last_processed(&mut self, cut: P::Cut, flushed_at: u64) {
         self.last_processed = cut;
-        self.set_flushed_at(flushed_at);
+        if P::SEPARATE_CADENCE {
+            self.extra.set_flushed_at(flushed_at);
+        }
     }
 
     /// The commit half of a flush: the cell's durable frontier becomes the
@@ -3083,12 +3084,56 @@ impl<P: IndexPosition> LargeTableEntry<P> {
     /// takes the new flush's value.
     #[inline]
     fn commit_flushed_cut(&mut self, cut: P::Cut, flushed_at: u64) {
-        self.set_last_processed(P::committed_cut(self.last_processed, cut), flushed_at);
+        if P::SEPARATE_CADENCE {
+            self.set_last_processed(P::committed_cut(self.last_processed, cut), flushed_at);
+        } else {
+            self.last_processed = cut;
+        }
     }
 
     /// Sets the byte cadence for this cell.
     pub(crate) fn set_flushed_at(&mut self, bytes: u64) {
-        self.flushed_at = bytes;
+        if P::SEPARATE_CADENCE {
+            self.extra.set_flushed_at(bytes);
+        }
+    }
+
+    /// The value-byte cadence this cell compares with the snapshot thresholds.
+    /// Native uses the cut's own byte position, exactly as upstream compared
+    /// `last_processed`; a version-carrying position uses its stored counter.
+    #[inline]
+    fn value_cache_bytes(&self) -> usize {
+        if P::SEPARATE_CADENCE {
+            self.extra.value_cache_bytes()
+        } else {
+            0
+        }
+    }
+
+    #[inline]
+    fn flushed_at(&self) -> u64 {
+        if P::SEPARATE_CADENCE {
+            self.extra.flushed_at()
+        } else {
+            self.last_processed.byte_position()
+        }
+    }
+
+    #[inline]
+    fn set_pending_flushed_at(&mut self, bytes: u64) {
+        if P::SEPARATE_CADENCE {
+            self.extra.set_pending_flushed_at(Some(bytes));
+        }
+    }
+
+    #[inline]
+    fn pending_flushed_at(&self) -> Option<u64> {
+        if P::SEPARATE_CADENCE {
+            self.extra.pending_flushed_at()
+        } else {
+            self.pending_last_processed
+                .map(<P::Cut as IndexCut>::byte_position)
+        }
     }
 
     /// Counts a write that `IndexTable` ordered behind a newer write to the
@@ -3143,24 +3188,82 @@ impl<P: IndexPosition> LargeTableEntry<P> {
         flushed_at: impl FnOnce(P::Cut) -> u64,
         anchor_bound: impl FnOnce() -> P::Cut,
     ) {
+        if !P::SEPARATE_CADENCE {
+            self.mark_dirty_native(v);
+            return;
+        }
         let was_empty = self.state.is_empty();
         let cut = if was_empty {
             P::anchor_cut(v, anchor_bound)
         } else {
             cmp::min(self.last_processed, v.frontier())
         };
-        // A native `LastProcessed` cut is the byte offset itself, and
-        // `from_byte_position` is `Some` exactly for such a cut: its cadence
-        // is the loader's value for the frontier the write stores, which is
-        // what upstream's flush gate compared. A version-carrying cut has no
-        // byte meaning: keep the counter its engine seeded or restored.
         let cadence = if was_empty || P::Cut::from_byte_position(cut.byte_position()).is_some() {
             flushed_at(cut)
         } else {
-            self.flushed_at
+            self.extra.flushed_at()
         };
         self.set_last_processed(cut, cadence);
         self.state.mark_dirty();
+    }
+
+    /// Native `mark_dirty`, matching upstream instructions: one frontier read
+    /// on the empty edge and no cadence callback or extra state.
+    #[inline]
+    fn mark_dirty_native(&mut self, v: P) {
+        let write = v.frontier();
+        self.last_processed = if self.state.is_empty() {
+            P::native_mark_cut(write, self.context.last_processed_wal_position())
+        } else {
+            cmp::min(self.last_processed, write)
+        };
+        self.state.mark_dirty();
+    }
+
+    /// Native insert, matching upstream: `mark_dirty` reads the tracker
+    /// frontier on the empty edge and the LRU update changes only the gauge.
+    pub fn insert_native(&mut self, k: Bytes, v: P, full_key: Bytes, lru_value: Option<&Bytes>) {
+        self.mark_dirty_native(v);
+        self.insert_bloom_filter(&k);
+        if self.data.make_mut().insert(k.clone(), v) == WriteOrder::Stale {
+            self.count_stale_update("insert");
+            return;
+        }
+        self.report_loaded_keys_count();
+
+        if let Some(value_lru) = &mut self.value_lru {
+            let lru_value = lru_value.expect("lru_value must be provided if LRU is configured");
+            let delta: i64 = (k.len() + full_key.len() + lru_value.len()) as i64;
+            let previous = value_lru.push(k, (full_key, lru_value.clone()));
+            Self::update_lru_metric(&self.context, previous, delta);
+        }
+    }
+
+    /// Native remove, matching upstream.
+    pub fn remove_native(&mut self, k: Bytes, v: P) {
+        self.mark_dirty_native(v);
+        if self.data.make_mut().remove(k.clone(), v) == WriteOrder::Stale {
+            self.count_stale_update("remove");
+            return;
+        }
+        self.report_loaded_keys_count();
+
+        if let Some(value_lru) = &mut self.value_lru {
+            let previous = value_lru.pop(&k).map(|(full_key, v)| (k, (full_key, v)));
+            Self::update_lru_metric(&self.context, previous, 0);
+        }
+    }
+
+    #[inline]
+    fn update_lru_metric(
+        context: &KsContext,
+        previous: Option<(Bytes, (Bytes, Bytes))>,
+        mut delta: i64,
+    ) {
+        if let Some((p_key, (p_full_key, p_value))) = previous {
+            delta -= (p_key.len() + p_full_key.len() + p_value.len()) as i64;
+        }
+        context.value_cache_size.add(delta);
     }
 
     /// Records the write of `k` at position `v`.
@@ -3267,14 +3370,18 @@ impl<P: IndexPosition> LargeTableEntry<P> {
         // region recorded.
         if self.state.is_empty() {
             let first_position = P::tagged_update_position(entries[0].1);
-            // The byte cadence comes from the loader exactly as the live insert
-            // takes it (natively the frontier's own offset), so a cell first
-            // created by replay is not left looking never-flushed.
-            self.mark_dirty(
-                first_position,
-                |cut| loader.flushed_at_bytes(cut),
-                || first_position.frontier(),
-            );
+            if P::SEPARATE_CADENCE {
+                // The byte cadence comes from the loader, so a cell first
+                // created by replay is not left looking never-flushed.
+                self.mark_dirty(
+                    first_position,
+                    |cut| loader.flushed_at_bytes(cut),
+                    || first_position.frontier(),
+                );
+            } else {
+                self.last_processed = first_position.frontier();
+                self.state.mark_dirty();
+            }
         } else {
             self.state.mark_dirty();
         }
@@ -3305,11 +3412,16 @@ impl<P: IndexPosition> LargeTableEntry<P> {
         // cell with a non-empty buffer; anchor it exactly as that branch does.
         if self.state.is_empty() {
             let first_position = P::tagged_update_position(entries[0].1);
-            self.mark_dirty(
-                first_position,
-                |cut| loader.flushed_at_bytes(cut),
-                || first_position.frontier(),
-            );
+            if P::SEPARATE_CADENCE {
+                self.mark_dirty(
+                    first_position,
+                    |cut| loader.flushed_at_bytes(cut),
+                    || first_position.frontier(),
+                );
+            } else {
+                self.last_processed = first_position.frontier();
+                self.state.mark_dirty();
+            }
         } else {
             self.state.mark_dirty();
         }
@@ -3346,8 +3458,7 @@ impl<P: IndexPosition> LargeTableEntry<P> {
             return;
         }
         let frontier = self.last_processed;
-        let covered =
-            entries.partition_point(|(_, iwp)| P::tagged_position(*iwp).below(frontier));
+        let covered = entries.partition_point(|(_, iwp)| P::tagged_position(*iwp).below(frontier));
         if covered > 0 {
             entries.drain(..covered);
         }
@@ -3360,7 +3471,7 @@ impl<P: IndexPosition> LargeTableEntry<P> {
         entries.sort_unstable_by(|a, b| {
             a.0.as_ref()
                 .cmp(b.0.as_ref())
-                .then_with(|| P::tagged_position(b.1).cmp(&P::tagged_position(a.1)))
+                .then_with(|| P::replay_order_newest_first(a.1, b.1))
         });
         entries.dedup_by(|a, b| a.0.as_ref() == b.0.as_ref());
     }
@@ -3421,19 +3532,29 @@ impl<P: IndexPosition> LargeTableEntry<P> {
                 // `LargeTable::insert`/`remove` with its loader), and its cut
                 // has no byte position, so the bound falls back to the write's
                 // own frontier there.
-                let frontier = committed_change.value.frontier();
-                let bound =
-                    P::Cut::from_byte_position(self.context.last_processed_wal_position().as_u64())
-                        .unwrap_or(frontier);
-                self.insert(
-                    committed_change.key,
-                    committed_change.value,
-                    full_key,
-                    lru_value.as_ref(),
-                    |cut| cut.byte_position(),
-                    || bound,
-                );
-            } else {
+                if P::SEPARATE_CADENCE {
+                    let frontier = committed_change.value.frontier();
+                    let bound = P::Cut::from_byte_position(
+                        self.context.last_processed_wal_position().as_u64(),
+                    )
+                    .unwrap_or(frontier);
+                    self.insert(
+                        committed_change.key,
+                        committed_change.value,
+                        full_key,
+                        lru_value.as_ref(),
+                        |cut| cut.byte_position(),
+                        || bound,
+                    );
+                } else {
+                    self.insert_native(
+                        committed_change.key,
+                        committed_change.value,
+                        full_key,
+                        lru_value.as_ref(),
+                    );
+                }
+            } else if P::SEPARATE_CADENCE {
                 let frontier = committed_change.value.frontier();
                 let bound =
                     P::Cut::from_byte_position(self.context.last_processed_wal_position().as_u64())
@@ -3444,6 +3565,8 @@ impl<P: IndexPosition> LargeTableEntry<P> {
                     |cut| cut.byte_position(),
                     || bound,
                 );
+            } else {
+                self.remove_native(committed_change.key, committed_change.value);
             }
         }
     }
@@ -3506,13 +3629,15 @@ impl<P: IndexPosition> LargeTableEntry<P> {
         if let Some((p_key, (p_full_key, p_value))) = previous {
             delta -= (p_key.len() + p_full_key.len() + p_value.len()) as i64;
         }
-        self.value_cache_bytes = if delta >= 0 {
-            self.value_cache_bytes
-                .saturating_add(usize::try_from(delta).unwrap_or(usize::MAX))
-        } else {
-            self.value_cache_bytes
-                .saturating_sub(usize::try_from(delta.unsigned_abs()).unwrap_or(usize::MAX))
-        };
+        if P::SEPARATE_CADENCE {
+            let bytes = self.extra.value_cache_bytes();
+            let bytes = if delta >= 0 {
+                bytes.saturating_add(usize::try_from(delta).unwrap_or(usize::MAX))
+            } else {
+                bytes.saturating_sub(usize::try_from(delta.unsigned_abs()).unwrap_or(usize::MAX))
+            };
+            self.extra.set_value_cache_bytes(bytes);
+        }
         self.context.value_cache_size.add(delta);
     }
 
@@ -3713,11 +3838,11 @@ impl<P: IndexPosition> LargeTableEntry<P> {
         if !self.state.is_dirty() {
             return;
         }
-        if self.flushed_at > threshold_position {
+        if self.flushed_at() > threshold_position {
             return;
         }
         self.pending_last_processed = Some(loader_last_processed);
-        self.pending_flushed_at = Some(flushed_at);
+        self.set_pending_flushed_at(flushed_at);
         self.context
             .metrics
             .snapshot_force_unload
@@ -3760,7 +3885,7 @@ impl<P: IndexPosition> LargeTableEntry<P> {
             .with_label_values(&[self.context.name()])
             .inc();
         self.pending_last_processed = Some(loader_last_processed);
-        self.pending_flushed_at = Some(flushed_at);
+        self.set_pending_flushed_at(flushed_at);
         self.context
             .metrics
             .snapshot_force_unload
@@ -3885,7 +4010,11 @@ impl<P: IndexPosition> LargeTableEntry<P> {
         // Capture the frontier and its byte stamp together before any I/O:
         // a latch that clamps the cut can release during handle_command, and a
         // later flushed_at_bytes read would fall back to the live counter.
-        let (last_processed, flushed_at) = loader.last_processed_with_bytes();
+        let (last_processed, flushed_at) = if P::SEPARATE_CADENCE {
+            loader.last_processed_with_bytes()
+        } else {
+            (loader.last_processed(), 0)
+        };
         // Important: promote pending should be called after last_processed read from loader
         // See also comments in unload_if_ks_enabled.
         self.promote_pending();
@@ -3901,7 +4030,7 @@ impl<P: IndexPosition> LargeTableEntry<P> {
                     current_levels: self.levels.clone(),
                     loaded: true,
                     relocate_positions: HashSet::new(),
-                    cut: last_processed,
+                    cut: P::request_cut(last_processed),
                 }
             }
         };
@@ -3951,9 +4080,13 @@ impl<P: IndexPosition> LargeTableEntry<P> {
                 // Perform async flush - store the captured value and its byte
                 // stamp from one consistent latch snapshot, never re-read after
                 // the flush I/O.
-                let (loader_last_processed, loader_flushed_at) = loader.last_processed_with_bytes();
+                let (loader_last_processed, loader_flushed_at) = if P::SEPARATE_CADENCE {
+                    loader.last_processed_with_bytes()
+                } else {
+                    (loader.last_processed(), 0)
+                };
                 self.pending_last_processed = Some(loader_last_processed);
-                self.pending_flushed_at = Some(loader_flushed_at);
+                self.set_pending_flushed_at(loader_flushed_at);
                 // Important - it is required to call promote_pending once
                 // more after acquiring Loader::last_processed.
                 // This ensures that all batch writes committed
@@ -3978,14 +4111,18 @@ impl<P: IndexPosition> LargeTableEntry<P> {
             .pending_last_processed
             .take()
             .expect("commit_pending_last_processed called while pending_last_processed is not set");
-        let flushed_at = self
-            .pending_flushed_at
-            .take()
-            .expect("pending_flushed_at is set together with pending_last_processed");
-        // The byte cadence follows the durable frontier: a cell whose flush just
-        // completed is no longer behind, exactly as native measured staleness
-        // from `last_processed` before the cadence had its own field.
-        self.commit_flushed_cut(pending, flushed_at);
+        if P::SEPARATE_CADENCE {
+            let flushed_at = self
+                .extra
+                .pending_flushed_at()
+                .expect("pending_flushed_at is set together with pending_last_processed");
+            self.extra.set_pending_flushed_at(None);
+            // The byte cadence follows the durable frontier: a cell whose flush
+            // just completed is no longer behind.
+            self.commit_flushed_cut(pending, flushed_at);
+        } else {
+            self.last_processed = pending;
+        }
         pending
     }
 
@@ -4104,7 +4241,7 @@ impl<P: IndexPosition> LargeTableEntry<P> {
                     current_levels: self.levels.clone(),
                     loaded,
                     relocate_positions: HashSet::new(),
-                    cut: last_processed,
+                    cut: P::request_cut(last_processed),
                 }
             }
         };
@@ -4183,6 +4320,11 @@ impl<P: IndexPosition> LargeTableEntry<P> {
         matches!(self.state, LargeTableEntryState::Empty)
     }
 
+    #[cfg(test)]
+    pub(crate) fn state_is_empty_for_test(&self) -> bool {
+        self.state.is_empty()
+    }
+
     /// Clears this entry, setting its state to Empty and dropping all data.
     pub(crate) fn clear(&mut self) {
         self.state = LargeTableEntryState::Empty;
@@ -4208,7 +4350,11 @@ impl<P: IndexPosition> LargeTableEntry<P> {
             .unwrap_or(0);
         self.apply_lru_change(None, -freed);
         // A cleared cell is a fresh empty one: no cadence yet, as in `new_empty`.
-        self.set_last_processed(P::Cut::NONE, 0);
+        self.last_processed = P::Cut::NONE;
+        if P::SEPARATE_CADENCE {
+            self.extra.set_flushed_at(0);
+            self.extra.set_pending_flushed_at(None);
+        }
         self.report_loaded_keys_count();
     }
 
@@ -4229,14 +4375,14 @@ impl<P: IndexPosition> LargeTableEntry<P> {
                 current_levels: self.levels.clone(),
                 loaded: false,
                 relocate_positions,
-                cut,
+                cut: P::request_cut(cut),
             }),
             LargeTableEntryState::DirtyLoaded => Some(FlushKind::Flush {
                 dirty: self.data.clone_shared(),
                 current_levels: self.levels.clone(),
                 loaded: true,
                 relocate_positions,
-                cut,
+                cut: P::request_cut(cut),
             }),
         }
     }
@@ -5958,6 +6104,9 @@ mod memory_stats_tests;
 
 #[cfg(test)]
 mod flush_cut_tests;
+
+#[cfg(test)]
+mod entry_extra_tests;
 
 #[cfg(all(test, feature = "experimental-distributed"))]
 mod cell_update_tests;

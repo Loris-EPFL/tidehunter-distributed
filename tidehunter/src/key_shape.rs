@@ -548,8 +548,6 @@ impl KeySpaceDesc {
     /// Panics if called on a key space with variable-length keys.
     ///
     /// Returns a tuple of (first_key, last_key) where both keys have the key space's configured length.
-    /// Range mapping uses the checked `cell_range_with_len`; tests use this.
-    #[cfg(test)]
     pub(crate) fn cell_range(&self, cell: &CellId) -> (Vec<u8>, Vec<u8>) {
         let key_len = self.require_index_key_size("cell_range");
         self.cell_range_with_len(cell, key_len)
@@ -609,19 +607,26 @@ impl KeySpaceDesc {
         from_inclusive: &[u8],
         to_inclusive: &[u8],
     ) -> (CellId, CellId) {
-        self.require_index_key_size("cell_range");
-        match self.try_map_key_range_to_cell_range(from_inclusive, to_inclusive) {
-            Ok(range) => range,
-            Err(CellRangeError::VariableLength) => {
-                unreachable!("fixed index key size checked above")
-            }
-            Err(CellRangeError::InvalidFrom | CellRangeError::FromNotFirst) => {
-                panic!("from_inclusive is not the first key in its cell")
-            }
-            Err(CellRangeError::InvalidTo | CellRangeError::ToNotLast) => {
-                panic!("to_inclusive is not the last key in its cell")
-            }
-        }
+        let from_cell = self.cell_id(from_inclusive);
+        let to_cell = self.cell_id(to_inclusive);
+
+        // Verify from_inclusive is the first key in from_cell
+        let (first_key, _) = self.cell_range(&from_cell);
+        assert_eq!(
+            from_inclusive,
+            first_key.as_slice(),
+            "from_inclusive is not the first key in its cell"
+        );
+
+        // Verify to_inclusive is the last key in to_cell
+        let (_, last_key) = self.cell_range(&to_cell);
+        assert_eq!(
+            to_inclusive,
+            last_key.as_slice(),
+            "to_inclusive is not the last key in its cell"
+        );
+
+        (from_cell, to_cell)
     }
 
     /// Checked form of [`Self::map_key_range_to_cell_range`] for untrusted

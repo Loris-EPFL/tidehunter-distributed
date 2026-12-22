@@ -259,6 +259,7 @@ impl HybridIndexConfig {
             index_min_occupancy_pct: self.index_min_occupancy_pct,
             metrics_enabled: self.metrics_enabled,
             memory_gauge_interval_secs: self.memory_gauge_interval_secs,
+            replay_buffer_max_entries: None,
             commit_pool_size: 0,
             num_pending_promotion_threads: self.num_pending_promotion_threads,
             open_lock_retry_timeout: self.open_lock_retry_timeout,

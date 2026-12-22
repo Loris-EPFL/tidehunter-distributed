@@ -4,11 +4,11 @@
 //! cell fresher than its cut.
 
 use super::*;
-use crate::LastProcessed;
 use crate::db::DbError;
 use crate::flusher::RelocationFlush;
 use crate::index::index_table::IndexTable;
 use crate::key_shape::KeyType;
+use crate::wal::test_position::{TestCut, TestPosition};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -31,10 +31,14 @@ impl StampLoader {
 }
 
 impl Loader for StampLoader {
-    type Position = WalPosition;
+    type Position = TestPosition;
     type Error = DbError;
 
-    fn load(&self, _ks: &KeySpaceDesc, _position: WalPosition) -> Result<IndexTable, DbError> {
+    fn load(
+        &self,
+        _ks: &KeySpaceDesc,
+        _position: WalPosition,
+    ) -> Result<IndexTable<TestPosition>, DbError> {
         Ok(IndexTable::default())
     }
 
@@ -46,33 +50,37 @@ impl Loader for StampLoader {
         true
     }
 
-    fn flush(&self, _ks: KeySpace, _data: &IndexTable) -> Result<WalPosition, DbError> {
+    fn flush(
+        &self,
+        _ks: KeySpace,
+        _data: &IndexTable<TestPosition>,
+    ) -> Result<WalPosition, DbError> {
         // Concurrent ingest advances the live counter while the flush I/O runs.
         self.live_bytes.store(1_500, Ordering::Release);
         Ok(WalPosition::test_value(500))
     }
 
-    fn last_processed(&self) -> LastProcessed {
-        LastProcessed::new(200)
+    fn last_processed(&self) -> TestCut {
+        TestCut(200)
     }
 
-    fn last_processed_with_bytes(&self) -> (LastProcessed, u64) {
-        (LastProcessed::new(200), self.pin_bytes)
+    fn last_processed_with_bytes(&self) -> (TestCut, u64) {
+        (TestCut(200), self.pin_bytes)
     }
 
-    fn current(&self) -> LastProcessed {
-        LastProcessed::new(200)
+    fn current(&self) -> TestCut {
+        TestCut(200)
     }
 
-    fn min_position(&self) -> LastProcessed {
-        LastProcessed::none()
+    fn min_position(&self) -> TestCut {
+        TestCut::NONE
     }
 
-    fn current_position(&self) -> WalPosition {
-        WalPosition::test_value(200)
+    fn current_position(&self) -> TestPosition {
+        TestPosition(WalPosition::test_value(200))
     }
 
-    fn flushed_at_bytes(&self, _cut: LastProcessed) -> u64 {
+    fn flushed_at_bytes(&self, _cut: TestCut) -> u64 {
         // Simulates a later, live-counter read (the old P2 fallback).
         self.live_bytes.load(Ordering::Acquire)
     }
@@ -83,7 +91,7 @@ fn sync_flush_keeps_the_request_time_stamp_when_live_bytes_advance_during_io() {
     let live = Arc::new(AtomicU64::new(1_000));
     let loader = StampLoader::new(Arc::clone(&live));
     let shape = KeyShape::new_single(8, 1, KeyType::uniform(1));
-    let table = LargeTable::<WalPosition>::from_unloaded(
+    let table = LargeTable::<TestPosition>::from_unloaded(
         &shape,
         &LargeTableContainer::new_from_key_shape(&shape, SnapshotEntryData::empty()),
         Arc::new(Config::small()),
@@ -100,7 +108,7 @@ fn sync_flush_keeps_the_request_time_stamp_when_live_bytes_advance_during_io() {
             context,
             key(1),
             key(1),
-            WalPosition::test_value(100),
+            TestPosition(WalPosition::test_value(100)),
             &Bytes::from_static(b"v"),
             &loader,
         )
@@ -110,7 +118,8 @@ fn sync_flush_keeps_the_request_time_stamp_when_live_bytes_advance_during_io() {
             .sync_flush(&loader, RelocationFlush::None)
             .expect("sync flush");
         assert_eq!(
-            entry.flushed_at, 1_000,
+            entry.flushed_at(),
+            1_000,
             "the stamp must be the request-time pin position, not the live counter after I/O",
         );
     });
@@ -134,7 +143,7 @@ fn async_flush_request_captures_combined_cut_and_stamp_at_request_time() {
     // Keep the receiver alive so the request is queued (not rejected as a
     // stopped flusher); this test only inspects the pending request state.
     let (sender, _receiver) = std::sync::mpsc::channel();
-    let table = LargeTable::<WalPosition>::from_unloaded(
+    let table = LargeTable::<TestPosition>::from_unloaded(
         &shape,
         &LargeTableContainer::new_from_key_shape(&shape, SnapshotEntryData::empty()),
         Arc::new(Config::small()),
@@ -151,7 +160,7 @@ fn async_flush_request_captures_combined_cut_and_stamp_at_request_time() {
             context,
             key(1),
             key(1),
-            WalPosition::test_value(100),
+            TestPosition(WalPosition::test_value(100)),
             &Bytes::from_static(b"v"),
             &loader,
         )
@@ -164,10 +173,10 @@ fn async_flush_request_captures_combined_cut_and_stamp_at_request_time() {
         // performs its I/O and completion.
         live.store(1_500, Ordering::Release);
         assert_eq!(
-            entry.pending_flushed_at,
+            entry.pending_flushed_at(),
             Some(1_000),
             "the request must store the combined pin stamp, not re-read the live counter",
         );
-        assert_eq!(entry.pending_last_processed, Some(LastProcessed::new(200)));
+        assert_eq!(entry.pending_last_processed, Some(TestCut(200)));
     });
 }

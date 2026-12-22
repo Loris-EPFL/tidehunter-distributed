@@ -93,6 +93,12 @@ pub struct Config {
     /// Enable Tidehunter runtime metrics collection
     #[serde(default = "default_metrics_enabled")]
     pub metrics_enabled: bool,
+    /// Benchmark aid: bound on replay memory in buffered WAL entries.
+    /// `None` (default) keeps the original in-memory replay with no spill and
+    /// no per-record bookkeeping. `Some(limit)` spills at the smaller of
+    /// `limit` and the automatic per-cell dirty bound.
+    #[serde(default)]
+    pub replay_buffer_max_entries: Option<usize>,
     /// Seconds between cold memory-gauge walks. 0 disables the walk (and its
     /// memory-gauge emission) without disabling the other metrics; default 0
     /// (off). Set a positive interval to opt in to the walk.
@@ -252,6 +258,7 @@ impl Default for Config {
             index_min_occupancy_pct: default_index_min_occupancy_pct(),
             metrics_enabled: true,
             memory_gauge_interval_secs: default_memory_gauge_interval_secs(),
+            replay_buffer_max_entries: None,
             commit_pool_size: 0,
             num_pending_promotion_threads: default_num_pending_promotion_threads(),
             open_lock_retry_timeout: default_open_lock_retry_timeout(),
@@ -283,6 +290,7 @@ impl Config {
             relocation_strategy: RelocationStrategy::default(),
             metrics_enabled: true,
             memory_gauge_interval_secs: default_memory_gauge_interval_secs(),
+            replay_buffer_max_entries: None,
             relocation_max_reclaim_pct: 100,
             relocation_batch_max_bytes: None,
             relocation_stripe_bytes: default_relocation_stripe_bytes(),

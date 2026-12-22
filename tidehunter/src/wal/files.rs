@@ -9,9 +9,9 @@ use std::fs::File;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
 #[cfg(feature = "experimental-distributed")]
 use std::sync::atomic::AtomicUsize;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 /// Open WAL files keyed by `WalFileId`. The map may be sparse — the index WAL
 /// is GC'd by file id, so middle file ids can be missing after a snapshot

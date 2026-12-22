@@ -55,6 +55,10 @@ pub(crate) enum WalMapperMessage {
 pub(crate) struct WalMapper {
     jh: Option<JoinHandle<()>>,
     sender: Option<mpsc::SyncSender<WalMapperMessage>>,
+    /// Owner streams join before releasing the directory lock; native keeps
+    /// upstream's timed join and warning.
+    #[cfg_attr(not(feature = "experimental-distributed"), allow(dead_code))]
+    pub(super) strict_join: bool,
     #[cfg(feature = "experimental-distributed")]
     external_preparation: Arc<ExternalPreparation>,
     #[cfg(feature = "experimental-distributed")]
@@ -371,6 +375,7 @@ impl WalMapper {
         Self {
             jh,
             sender,
+            strict_join: wal.first_file_created.is_some(),
             #[cfg(feature = "experimental-distributed")]
             external_preparation: wal.external_preparation.clone(),
             #[cfg(feature = "experimental-distributed")]
@@ -472,6 +477,13 @@ impl Drop for WalMapper {
     fn drop(&mut self) {
         self.sender.take();
         if let Some(jh) = self.jh.take() {
+            #[cfg(feature = "experimental-distributed")]
+            if self.strict_join {
+                crate::thread_util::join_thread_strict(jh, "wal-mapper");
+            } else {
+                crate::thread_util::join_thread_with_timeout(jh, "wal-mapper", 10);
+            }
+            #[cfg(not(feature = "experimental-distributed"))]
             crate::thread_util::join_thread_with_timeout(jh, "wal-mapper", 10);
         }
     }

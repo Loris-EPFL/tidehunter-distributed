@@ -39,10 +39,7 @@ impl WalSyncer {
         let run = move || syncer_thread.run();
         #[cfg(feature = "experimental-distributed")]
         let run = move || health.run(BackgroundThread::WalSyncer, run);
-        let jh = thread::Builder::new()
-            .name(thread_name)
-            .spawn(run)
-            .unwrap();
+        let jh = thread::Builder::new().name(thread_name).spawn(run).unwrap();
         let sender = Some(sender);
         let jh = Some(jh);
         WalSyncer { sender, jh }

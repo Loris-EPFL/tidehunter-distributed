@@ -1087,13 +1087,14 @@ pub(crate) fn replay_pages<P: OwnerPages>(
     .map_err(LocalDbError::component)?;
     let replay_started = std::time::Instant::now();
     let mut spill_stats = crate::wal_replay::ReplaySpillStats::default();
-    let outcome = crate::wal_replay::replay_wal(
+    let outcome = crate::wal_replay::replay_wal::<_, _, _, true>(
         table.large_table(),
         table.shape(),
         source,
         table.metrics(),
         table.loader(),
         &mut spill_stats,
+        Some(usize::MAX),
     )
     .map_err(LocalDbError::component)?;
     let tail_replay_ns = u64::try_from(replay_started.elapsed().as_nanos()).unwrap_or(u64::MAX);

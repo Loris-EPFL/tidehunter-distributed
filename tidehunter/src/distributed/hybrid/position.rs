@@ -540,7 +540,20 @@ impl Hash for TaggedVersionPosition {
 impl IndexPosition for VersionPosition {
     type Cut = BatchVersion;
     type Tagged = TaggedVersionPosition;
-    type Rows<V> = crate::lock_metrics::EvidenceShardedMutex<V>;
+    type Rows<V: Send> = crate::lock_metrics::EvidenceShardedMutex<V>;
+    type Extra = crate::wal::position::CadenceEntryExtra;
+    type RequestCut = BatchVersion;
+
+    #[inline]
+    fn request_cut(cut: Self::Cut) -> Self::RequestCut {
+        cut
+    }
+
+    #[inline]
+    fn unpack_request_cut(cut: Self::RequestCut) -> Self::Cut {
+        cut
+    }
+    const SEPARATE_CADENCE: bool = true;
 
     const LENGTH: usize = 28;
     /// The hybrid loader frontier can fall (a held latch caps it below an

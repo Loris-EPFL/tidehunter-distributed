@@ -1,15 +1,15 @@
 use crate::WalPosition;
 use crate::batch::RelocatedWriteBatch;
+use crate::cell::CellId;
 #[cfg(feature = "experimental-distributed")]
 use crate::db::BackgroundThread;
-use crate::cell::CellId;
 use crate::db::{Db, DbResult, WalEntry};
 use crate::flusher::RelocationFlush;
 use crate::key_shape::KeySpace;
 use crate::metrics::Metrics;
 use crate::relocation::watermark::RelocationWatermarks;
 use crate::wal::WalError;
-use crate::wal::position::{LastProcessed, WalFileId};
+use crate::wal::position::{IndexCut, LastProcessed, WalFileId};
 pub use cell_reference::CellReference;
 use minibytes::Bytes;
 use serde::{Deserialize, Serialize};
@@ -1030,8 +1030,7 @@ impl RelocationDriver {
             // keeps in the main WAL and records it promotes.
             #[cfg(feature = "test_methods")]
             if let Some(observed) = &mut observed {
-                observed.copied_survivors +=
-                    (main_batch.len() + promoted_batch.len()) as u64;
+                observed.copied_survivors += (main_batch.len() + promoted_batch.len()) as u64;
             }
             db.write_relocated_batches([main_batch, promoted_batch])?;
         }

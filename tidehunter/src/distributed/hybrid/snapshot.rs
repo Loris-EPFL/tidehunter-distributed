@@ -305,7 +305,8 @@ pub(crate) fn rebuild_control_region(
     // asynchronous, so persist those files before the region can become
     // durable; the processed frontier was captured before these syncs, so every
     // write below it has finished.
-    let index_complete_below = layout.locate_file(index_writer.last_processed().as_u64());
+    let index_complete_below =
+        layout.locate_file(index_writer.unlatched_last_processed().as_u64());
     if let Some(max_live_file) = max_live_file {
         index_wal.sync_files_through(max_live_file, index_complete_below)?;
     }

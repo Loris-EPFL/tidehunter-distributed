@@ -306,6 +306,18 @@ impl HybridTable {
         visibility: VisibilityMode,
     ) -> Result<Self, LocalDbError> {
         config.validate()?;
+        for ks in shape.iter_ks() {
+            if ks.promote_during_relocation() {
+                return Err(LocalDbError::with_kind(
+                    std::io::ErrorKind::InvalidInput,
+                    format!(
+                        "distributed index refuses promotion for key space {}: \
+                         promotion and side WALs are off",
+                        ks.name()
+                    ),
+                ));
+            }
+        }
         let native_config = Arc::new(config.to_native_config());
         let health = Arc::new(BackgroundHealth::default());
         let index_wal = Wal::open_with_background_health(

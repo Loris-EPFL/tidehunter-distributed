@@ -402,7 +402,7 @@ pub trait IndexCut:
 /// `WalPosition` uses the plain upstream `ShardedMutex`; a version-carrying
 /// position uses the evidence-instrumented equivalent.
 #[doc(hidden)]
-pub trait RowMutex<V>: Sized {
+pub trait RowMutex<V: Send>: Sized {
     type Guard<'a>: Deref<Target = V> + DerefMut
     where
         Self: 'a,
@@ -417,7 +417,7 @@ pub trait RowMutex<V>: Sized {
     fn mutexes(&self) -> &[Mutex<V>];
 }
 
-impl<V> RowMutex<V> for crate::primitives::sharded_mutex::ShardedMutex<V> {
+impl<V: Send> RowMutex<V> for crate::primitives::sharded_mutex::ShardedMutex<V> {
     type Guard<'a>
         = MutexGuard<'a, V>
     where
@@ -441,7 +441,7 @@ impl<V> RowMutex<V> for crate::primitives::sharded_mutex::ShardedMutex<V> {
 }
 
 #[cfg(feature = "experimental-distributed")]
-impl<V> RowMutex<V> for crate::lock_metrics::EvidenceShardedMutex<V> {
+impl<V: Send> RowMutex<V> for crate::lock_metrics::EvidenceShardedMutex<V> {
     type Guard<'a>
         = crate::lock_metrics::EvidenceShardGuard<'a, V>
     where
@@ -465,12 +465,115 @@ impl<V> RowMutex<V> for crate::lock_metrics::EvidenceShardedMutex<V> {
 }
 
 #[doc(hidden)]
+/// Per-cell state that only a position with a separate byte cadence needs.
+/// Native positions use [`NativeEntryExtra`], a zero-sized type; the compiler
+/// removes its storage and methods from the native entry layout.
+pub trait EntryExtra: Default + Clone + Send + Sync {
+    fn flushed_at(&self) -> u64;
+    fn set_flushed_at(&mut self, bytes: u64);
+    fn pending_flushed_at(&self) -> Option<u64>;
+    fn set_pending_flushed_at(&mut self, bytes: Option<u64>);
+    fn value_cache_bytes(&self) -> usize;
+    fn set_value_cache_bytes(&mut self, bytes: usize);
+}
+
+/// Zero-sized entry extra for a position whose cut carries its byte cadence.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct NativeEntryExtra;
+
+impl EntryExtra for NativeEntryExtra {
+    #[inline]
+    fn flushed_at(&self) -> u64 {
+        0
+    }
+    #[inline]
+    fn set_flushed_at(&mut self, _bytes: u64) {}
+    #[inline]
+    fn pending_flushed_at(&self) -> Option<u64> {
+        None
+    }
+    #[inline]
+    fn set_pending_flushed_at(&mut self, _bytes: Option<u64>) {}
+    #[inline]
+    fn value_cache_bytes(&self) -> usize {
+        0
+    }
+    #[inline]
+    fn set_value_cache_bytes(&mut self, _bytes: usize) {}
+}
+
+/// Entry extra that stores the value-byte cadence and cache byte count
+/// separately from a cut that has no byte meaning.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct CadenceEntryExtra {
+    flushed_at: u64,
+    pending_flushed_at: Option<u64>,
+    value_cache_bytes: usize,
+}
+
+impl EntryExtra for CadenceEntryExtra {
+    #[inline]
+    fn flushed_at(&self) -> u64 {
+        self.flushed_at
+    }
+    #[inline]
+    fn set_flushed_at(&mut self, bytes: u64) {
+        self.flushed_at = bytes;
+    }
+    #[inline]
+    fn pending_flushed_at(&self) -> Option<u64> {
+        self.pending_flushed_at
+    }
+    #[inline]
+    fn set_pending_flushed_at(&mut self, bytes: Option<u64>) {
+        self.pending_flushed_at = bytes;
+    }
+    #[inline]
+    fn value_cache_bytes(&self) -> usize {
+        self.value_cache_bytes
+    }
+    #[inline]
+    fn set_value_cache_bytes(&mut self, bytes: usize) {
+        self.value_cache_bytes = bytes;
+    }
+}
+
 pub trait IndexPosition:
     Copy + Eq + Ord + std::hash::Hash + std::fmt::Debug + Send + Sync + 'static
 {
     type Cut: IndexCut;
     type Tagged: Copy + Eq + Ord + std::hash::Hash + std::fmt::Debug + Send + Sync + 'static;
-    type Rows<V>: RowMutex<V>;
+    type Rows<V: Send>: RowMutex<V> + Send + Sync;
+    /// Per-cell state beyond the upstream entry fields.
+    type Extra: EntryExtra;
+    /// The request-time cut a flush command carries. Native uses `()`, so the
+    /// command keeps upstream's fields and reads the live frontier at execution.
+    type RequestCut: Copy + Default;
+
+    /// True only when the cut has no byte meaning and the entry carries its
+    /// value-byte cadence in `Extra`. False for native so every const branch
+    /// below is removed by monomorphization.
+    const SEPARATE_CADENCE: bool = false;
+
+    #[inline]
+    fn request_cut(cut: Self::Cut) -> Self::RequestCut {
+        let _ = cut;
+        Self::RequestCut::default()
+    }
+
+    #[inline]
+    fn unpack_request_cut(cut: Self::RequestCut) -> Self::Cut {
+        let _ = cut;
+        Self::Cut::NONE
+    }
+
+    /// Cut stored for a first write to an empty cell, bounded by the tracker
+    /// frontier. Native overrides this with upstream's `min(write, bound)`.
+    #[inline]
+    fn native_mark_cut(write: Self::Cut, bound: LastProcessed) -> Self::Cut {
+        let _ = bound;
+        write
+    }
 
     /// Bytes this position contributes to one flat/blob row.
     const LENGTH: usize;
@@ -546,6 +649,14 @@ pub trait IndexPosition:
 
     fn tag(self, kind: IndexEntryKind) -> Self::Tagged;
     fn untag(tagged: Self::Tagged) -> (Self, IndexEntryKind);
+
+    /// Descending recency order used to deduplicate replay entries of one key.
+    /// Native compares the WAL offset only, matching upstream; the generic
+    /// default compares the position value.
+    #[inline]
+    fn replay_order_newest_first(a: Self::Tagged, b: Self::Tagged) -> std::cmp::Ordering {
+        Self::tagged_position(b).cmp(&Self::tagged_position(a))
+    }
 
     /// Build the tagged entry for a position read from an index blob: the
     /// invalid sentinel is the on-disk tombstone marker, everything else is a
@@ -728,7 +839,14 @@ impl IndexCut for LastProcessed {
 impl IndexPosition for WalPosition {
     type Cut = LastProcessed;
     type Tagged = super::super::index::index_table::TaggedWalPosition;
-    type Rows<V> = crate::primitives::sharded_mutex::ShardedMutex<V>;
+    type Rows<V: Send> = crate::primitives::sharded_mutex::ShardedMutex<V>;
+    type Extra = NativeEntryExtra;
+    type RequestCut = ();
+
+    #[inline]
+    fn native_mark_cut(write: LastProcessed, bound: LastProcessed) -> Self::Cut {
+        std::cmp::min(write, bound)
+    }
 
     const LENGTH: usize = WalPosition::LENGTH;
     const INVALID: Self = WalPosition::INVALID;
@@ -803,6 +921,11 @@ impl IndexPosition for WalPosition {
         // reader-facing position would collapse a Removed entry to INVALID and
         // break ordering comparisons against it.
         (tagged.into_update_position(), tagged.kind())
+    }
+
+    #[inline]
+    fn replay_order_newest_first(a: Self::Tagged, b: Self::Tagged) -> std::cmp::Ordering {
+        b.offset().cmp(&a.offset())
     }
 
     // The accessors below are the pre-generic inherent methods, forwarded

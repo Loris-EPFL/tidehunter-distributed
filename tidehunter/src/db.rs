@@ -202,10 +202,10 @@ pub const MAX_KEY_LEN: usize = u16::MAX as usize;
 pub const CONTROL_REGION_FILE: &str = "cr";
 
 impl Db {
-    /// Opens a database and registers its pending-promotion workers before returning.
-    /// Active background jobs may extend the database's lifetime beyond the last
-    /// caller-owned `Arc`; use [`Db::wait_for_background_threads_to_finish`] when
-    /// a synchronous close is needed before deleting or reopening the directory.
+    /// Opens a database. Active background jobs may extend the database's
+    /// lifetime beyond the last caller-owned `Arc`; use
+    /// [`Db::wait_for_background_threads_to_finish`] when a synchronous close is
+    /// needed before deleting or reopening the directory.
     pub fn open(
         path: &Path,
         key_shape: KeyShape,
@@ -260,7 +260,7 @@ impl Db {
         Self::validate_promoted_key_spaces(control_region.side_wals(), &key_shape);
         Self::maybe_create_config_file(&path, &config)?;
         #[cfg(feature = "experimental-distributed")]
-        let background_health: Arc<BackgroundHealth> = Arc::default();
+        let background_health: Arc<BackgroundHealth> = Arc::new(BackgroundHealth::inactive());
         #[cfg(feature = "experimental-distributed")]
         let wal = Wal::open_with_background_health(
             &path,
@@ -324,45 +324,75 @@ impl Db {
             }
         }
         let last_index_position = control_region.last_index_wal_position();
-        // Restore the mapped window over the fragments holding live index
-        // blobs; see `WalIterator::premap_live_fragments` for why. Created
-        // before replay because a spill flushes index blobs through it: replay
-        // bounds its buffer by writing what it has applied, and the blobs land
-        // above every position this control region names, so a crash before the
-        // next store leaves them unreferenced (see `wal_replay`).
-        let index_writer = indexes.writer_after_premapped(
-            last_index_position,
-            control_region.snapshot().iter_valid_val_positions(),
-        )?;
-        let replay_host = ReplayIndexHost {
-            table: &large_table,
-            indexes: &indexes,
-            writer: &index_writer,
-            wal: &wal,
-        };
         let wal_iterator = wal.wal_iterator_for_writer(control_region.last_position().as_u64())?;
         let mut replay_stats = crate::wal_replay::ReplaySpillStats::default();
-        let wal_writer = crate::wal_replay::replay_wal(
-            &large_table,
-            &key_shape,
-            crate::wal_replay::WalReplaySource {
-                iterator: wal_iterator,
-                last_processed,
-            },
-            &metrics,
-            &replay_host,
-            &mut replay_stats,
-        )
-        .map_err(crate::wal_replay::ReplayError::into_db_error)?;
-        // The writer resumes at the end of the replayed prefix. A cell
-        // frontier above that position was stored when the WAL reached
-        // further than it does now (frames lost to a power failure after
-        // the store, a CRC failure inside the replay range, a control region
-        // restored next to an older WAL), and the offsets in between are
-        // about to be handed out again.
+        let source = crate::wal_replay::WalReplaySource {
+            iterator: wal_iterator,
+            last_processed,
+        };
+        let (wal_writer, index_writer, lowered_frontiers) =
+            if let Some(spill_cap) = config.replay_buffer_max_entries {
+                // Opt-in bounded replay: restore the mapped window over the
+                // fragments holding live index blobs before replay so a spill
+                // can flush index blobs through it.
+                let index_writer = indexes.writer_after_premapped(
+                    last_index_position,
+                    control_region.snapshot().iter_valid_val_positions(),
+                )?;
+                let replay_host = ReplayIndexHost {
+                    table: &large_table,
+                    indexes: &indexes,
+                    writer: Some(&index_writer),
+                    wal: &wal,
+                };
+                let wal_writer = crate::wal_replay::replay_wal::<_, _, _, true>(
+                    &large_table,
+                    &key_shape,
+                    source,
+                    &metrics,
+                    &replay_host,
+                    &mut replay_stats,
+                    Some(spill_cap),
+                )
+                .map_err(crate::wal_replay::ReplayError::into_db_error)?;
+                let writer_start = wal_writer.position();
+                let lowered = large_table.lower_last_processed_to(LastProcessed::new(writer_start));
+                (wal_writer, index_writer, lowered)
+            } else {
+                // Native default: the original in-memory replay, with no spill
+                // and no per-record bookkeeping. The mapped index window is
+                // restored after replay, as upstream does.
+                let replay_host = ReplayIndexHost {
+                    table: &large_table,
+                    indexes: &indexes,
+                    writer: None,
+                    wal: &wal,
+                };
+                let wal_writer = crate::wal_replay::replay_wal::<_, _, _, false>(
+                    &large_table,
+                    &key_shape,
+                    source,
+                    &metrics,
+                    &replay_host,
+                    &mut replay_stats,
+                    None,
+                )
+                .map_err(crate::wal_replay::ReplayError::into_db_error)?;
+                // The writer resumes at the end of the replayed prefix. A cell
+                // frontier above that position was stored when the WAL reached
+                // further than it does now (frames lost to a power failure after
+                // the store, a CRC failure inside the replay range, a control
+                // region restored next to an older WAL), and the offsets in
+                // between are about to be handed out again.
+                let writer_start = wal_writer.position();
+                let lowered = large_table.lower_last_processed_to(LastProcessed::new(writer_start));
+                let index_writer = indexes.writer_after_premapped(
+                    last_index_position,
+                    control_region.snapshot().iter_valid_val_positions(),
+                )?;
+                (wal_writer, index_writer, lowered)
+            };
         let writer_start = wal_writer.position();
-        let lowered_frontiers =
-            large_table.lower_last_processed_to(LastProcessed::new(writer_start));
         let control_region_store = Mutex::new(control_region_store);
 
         let commit_pool = if config.commit_pool_size > 0 {
@@ -455,16 +485,11 @@ impl Db {
         // Start the event-driven pending-promotion threads (one per shard) and the flat-promotion
         // polling thread.
         let num_shards = this.pending_promotion_threads.len();
-        for shard_idx in 0..num_shards {
-            let handle =
-                Self::start_pending_promotion_job(Arc::downgrade(&this), shard_idx, num_shards);
-            // Register from the opener: a startup Weak::upgrade in the worker can
-            // otherwise keep the database locked after the caller drops its Arc.
-            // Registration before returning also prevents lost batch wakeups.
-            this.pending_promotion_threads[shard_idx]
-                .set(handle.thread().clone())
-                .expect("Pending-promotion thread registered twice");
-        }
+        let _pending_handles: Vec<_> = (0..num_shards)
+            .map(|shard_idx| {
+                Self::start_pending_promotion_job(Arc::downgrade(&this), shard_idx, num_shards)
+            })
+            .collect();
         let _flat_handle = Self::start_flat_promotion_job(Arc::downgrade(&this));
 
         // Worker wrappers publish failures even though these handles are detached.
@@ -2957,6 +2982,11 @@ impl Db {
             .name(format!("pending-promotion-{shard_idx}"))
             .spawn(move || {
                 let run = move || {
+                    if let Some(initial) = db.upgrade() {
+                        initial.pending_promotion_threads[shard_idx]
+                            .set(thread::current())
+                            .ok();
+                    }
                     loop {
                         thread::park();
                         let Some(db) = db.upgrade() else { break };
@@ -3369,7 +3399,7 @@ impl Loader for Wal {
 struct ReplayIndexHost<'a> {
     table: &'a LargeTable<WalPosition>,
     indexes: &'a Wal,
-    writer: &'a WalWriter,
+    writer: Option<&'a WalWriter>,
     /// The value WAL, for the relocation floor a flush drops entries below:
     /// a replayed entry's position is a value-WAL offset, so the floor is the
     /// value WAL's, exactly as the live `Db` reports it. The index WAL's own
@@ -3392,11 +3422,14 @@ impl Loader for ReplayIndexHost<'_> {
     }
 
     fn flush_supported(&self) -> bool {
-        true
+        self.writer.is_some()
     }
 
     fn flush(&self, ks: KeySpace, data: &IndexTable<WalPosition>) -> DbResult<WalPosition> {
-        write_index_blob(self.writer, self.table.ks_context(ks), ks, data)
+        let writer = self
+            .writer
+            .expect("replay flush requested without an index writer");
+        write_index_blob(writer, self.table.ks_context(ks), ks, data)
     }
 
     fn last_processed(&self) -> LastProcessed {

@@ -36,6 +36,7 @@
 #![cfg_attr(not(feature = "experimental-distributed"), allow(dead_code))]
 
 use parking_lot::{Mutex, MutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuard};
+use rayon::iter::ParallelIterator;
 use serde::de::{Deserialize, Deserializer, MapAccess, Visitor};
 use serde::ser::{Serialize, SerializeMap, Serializer};
 use std::cell::Cell;
@@ -639,7 +640,11 @@ impl<V> EvidenceShardedMutex<V> {
         Self(arr)
     }
 
-    pub fn lock(&self, n: usize, metric: &crate::metrics::MetricHistogram) -> EvidenceShardGuard<'_, V> {
+    pub fn lock(
+        &self,
+        n: usize,
+        metric: &crate::metrics::MetricHistogram,
+    ) -> EvidenceShardGuard<'_, V> {
         let mutex = &self.0[n % self.0.len()];
         let acquisitions = acquisition(LockClass::HybridRows);
         if let Some(guard) = mutex.try_lock() {

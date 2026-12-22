@@ -34,7 +34,8 @@ fn a_created_stream_writer_leaves_its_first_fragment_unwritten() {
     const FRAG: u64 = 64 * 1024;
     let dir = tempdir::TempDir::new("wal-created-fragment").expect("temp dir");
     let layout = layout(FRAG);
-    let wal = Wal::open(dir.path(), layout.clone(), Metrics::new()).expect("open");
+    let wal =
+        Wal::open_owner(dir.path(), layout.clone(), Metrics::new(), true).expect("open owner");
     let writer = wal.writer_after(None).expect("first writer");
     let file = current_file(&wal);
     file.sync_all().expect("sync the created stream");

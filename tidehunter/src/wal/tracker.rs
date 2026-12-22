@@ -49,6 +49,8 @@ impl SharedLastProcessed {
 pub struct WalTracker {
     jh: Option<thread::JoinHandle<()>>,
     sender: Option<mpsc::Sender<WalTrackerMessage>>,
+    #[cfg_attr(not(feature = "experimental-distributed"), allow(dead_code))]
+    strict_join: bool,
     last_processed: SharedLastProcessed,
     /// The tracker's own `last_processed`, which latches do not cap.
     unlatched_last_processed: SharedLastProcessed,
@@ -212,6 +214,7 @@ impl WalTracker {
         shared.set(last_processed);
         let unlatched = SharedLastProcessed::default();
         unlatched.set(last_processed);
+        let strict_join = mapper.strict_join;
         let mapper = Arc::new(mapper);
         let label = layout.label.clone();
         let metric_external = metrics
@@ -249,6 +252,7 @@ impl WalTracker {
         Self {
             jh: Some(jh),
             sender: Some(sender),
+            strict_join,
             last_processed: shared,
             unlatched_last_processed: unlatched,
             mapper,
@@ -433,6 +437,13 @@ impl Drop for WalTracker {
         self.sender.take();
         // Wait for the tracker thread to complete with a timeout
         if let Some(jh) = self.jh.take() {
+            #[cfg(feature = "experimental-distributed")]
+            if self.strict_join {
+                crate::thread_util::join_thread_strict(jh, "wal-tracker");
+            } else {
+                crate::thread_util::join_thread_with_timeout(jh, "wal-tracker", 10);
+            }
+            #[cfg(not(feature = "experimental-distributed"))]
             crate::thread_util::join_thread_with_timeout(jh, "wal-tracker", 10);
         }
         // WalMapper's Drop will be called when the tracker thread exits,

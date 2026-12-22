@@ -77,9 +77,9 @@ pub struct Wal {
     #[cfg_attr(not(feature = "experimental-distributed"), allow(dead_code))]
     synced_below: AtomicU64,
     /// One-shot: this open created the stream's first file, which still holds
-    /// no byte any writer could find stale. Cleared by the first writer that
-    /// starts in that file.
-    first_file_created: std::sync::atomic::AtomicBool,
+    /// no byte any writer could find stale. Only an owner stream sets it;
+    /// native opens leave it unset and run upstream's clear unconditionally.
+    first_file_created: Option<std::sync::atomic::AtomicBool>,
     /// Whether maps created for this WAL pre-fault their pages
     /// (`MAP_POPULATE`). The single-host engine writes through its writer map
     /// and keeps the lookahead resident, so it populates. A distributed owner
@@ -462,7 +462,7 @@ impl Wal {
             metrics,
             true,
             #[cfg(feature = "experimental-distributed")]
-            Arc::default(),
+            Arc::new(BackgroundHealth::inactive()),
             #[cfg(feature = "experimental-distributed")]
             false,
             #[cfg(feature = "experimental-distributed")]
@@ -566,8 +566,15 @@ impl Wal {
             preparation
         };
         // Read before `files` moves into the struct: the flag is one shot and
-        // one `Wal` creates each writer once.
-        let first_file_created = std::sync::atomic::AtomicBool::new(files.load().created);
+        // one `Wal` creates each writer once. Native opens do not set it.
+        #[cfg(feature = "experimental-distributed")]
+        let first_file_created = if live_owner {
+            Some(std::sync::atomic::AtomicBool::new(files.load().created))
+        } else {
+            None
+        };
+        #[cfg(not(feature = "experimental-distributed"))]
+        let first_file_created: Option<std::sync::atomic::AtomicBool> = None;
         let wal = Wal {
             files,
             deletions,
@@ -617,7 +624,7 @@ impl Wal {
                 0,
             )),
             synced_below: AtomicU64::new(0),
-            first_file_created: std::sync::atomic::AtomicBool::new(false),
+            first_file_created: None,
             // A retained stream is sealed and never gets a writer; its maps
             // are lazy historical maps (`map_readonly`/`create_retained_map`).
             populate_maps: false,
@@ -635,15 +642,6 @@ impl Wal {
     #[cfg(feature = "experimental-distributed")]
     pub(crate) fn set_live_materialize_sync(&self, synchronous: bool) {
         self.external_preparation.set_materialize_sync(synchronous);
-    }
-
-    /// Takes the one-shot claim that this open created the stream's first
-    /// file. The file then holds no byte a writer could find stale: it is a
-    /// hole or a fallocated extent. Relaxed: the flag only decides whether the
-    /// calling thread clears pages it owns through its own mapping, and no
-    /// other thread reads data through it.
-    fn take_first_file_created(&self) -> bool {
-        self.first_file_created.swap(false, Ordering::Relaxed)
     }
 
     fn is_retained(&self) -> bool {
@@ -1227,16 +1225,39 @@ impl Wal {
         last: position::WalFileId,
         complete_below: position::WalFileId,
     ) -> io::Result<()> {
-        let files = self.files.load_full();
         // Acquire pairs with the Release below: a raised floor follows the
-        // completed syncs of the files under it.
+        // completed syncs of the files under it. u64::MAX is the fail-closed
+        // latch: after one failed sync no later snapshot can trust the files.
         let floor = position::WalFileId(self.synced_below.load(Ordering::Acquire));
-        if floor <= last {
-            for (_id, file) in files.files.range(floor..=last) {
+        if floor.0 == u64::MAX {
+            return Err(io::Error::new(
+                io::ErrorKind::Other,
+                "WAL sync failed for an earlier control-region store",
+            ));
+        }
+        let (base_path, selected) = {
+            let files = self.files.load_full();
+            let selected: Vec<Arc<File>> = if floor <= last {
+                files
+                    .files
+                    .range(floor..=last)
+                    .map(|(_, file)| Arc::clone(file))
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            (files.base_path.clone(), selected)
+        };
+        let synced = (|| -> io::Result<()> {
+            for file in selected {
                 file.sync_all()?;
             }
+            File::open(&base_path)?.sync_all()
+        })();
+        if let Err(error) = synced {
+            self.synced_below.store(u64::MAX, Ordering::Release);
+            return Err(error);
         }
-        File::open(&files.base_path)?.sync_all()?;
         let synced_below = complete_below.0.min(last.0.saturating_add(1));
         self.synced_below.fetch_max(synced_below, Ordering::Release);
         Ok(())
@@ -1673,8 +1694,10 @@ impl WalIterator {
         // costs seconds per stream and, with one stream per owner opening at
         // once, exceeds the owner's fencing deadline. Every other writer keeps
         // the clear, so a stale frame above its start can never replay.
-        let fresh_start = self.wal.layout.locate_file(position) == position::WalFileId(0)
-            && self.wal.take_first_file_created();
+        let fresh_start = self.wal.first_file_created.as_ref().is_some_and(|flag| {
+            self.wal.layout.locate_file(position) == position::WalFileId(0)
+                && flag.swap(false, Ordering::Relaxed)
+        });
         if !fresh_start {
             self.clear_fragment_from_position(position);
         }

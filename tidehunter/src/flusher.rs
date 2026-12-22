@@ -131,7 +131,7 @@ pub enum FlushKind<P: IndexPosition = WalPosition> {
         current_levels: IndexLevels,
         loaded: bool,
         relocate_positions: HashSet<WalPosition>,
-        cut: P::Cut,
+        cut: P::RequestCut,
     },
     /// Re-write a clean entry's on-disk blobs that live in low-occupancy
     /// WAL files so those files become GC-eligible.
@@ -426,7 +426,7 @@ pub(crate) fn handle_command<P: IndexPosition, L: Loader<Position = P>>(
     // misread them as unprocessed in-flight writes and drop them.
     if let FlushKind::Flush { cut, .. } = &command.flush_kind {
         let filter_cut = if P::REQUEST_CUT {
-            *cut
+            P::unpack_request_cut(*cut)
         } else {
             loader.last_processed()
         };
@@ -489,8 +489,7 @@ pub(crate) fn handle_command<P: IndexPosition, L: Loader<Position = P>>(
         }
         // TODO: Used only if relocation doesn't call sync flush. Remove if no such implementation is needed anymore
         None => {
-            let _: bool =
-                merged_l0.retain_above_position(loader.min_position(), keep_tombstones);
+            let _: bool = merged_l0.retain_above_position(loader.min_position(), keep_tombstones);
         }
     }
 
@@ -1214,7 +1213,7 @@ mod tests {
                 current_levels: current,
                 loaded: true,
                 relocate_positions: HashSet::new(),
-                cut: LastProcessed::new(u64::MAX / 2),
+                cut: (),
             },
         )
     }
@@ -1235,7 +1234,7 @@ mod tests {
                 current_levels: current,
                 loaded: true,
                 relocate_positions: relocate_positions.into_iter().collect(),
-                cut: LastProcessed::new(u64::MAX / 2),
+                cut: (),
             },
         )
     }
@@ -1642,8 +1641,7 @@ mod tests {
             }
             let cmd = flush_command(ctx.id(), build_dirty(&dirty_entries), current_levels);
             let (_orig, new_levels) =
-                handle_command(&loader, &cmd, &ctx, RelocationFlush::None)
-                    .unwrap();
+                handle_command(&loader, &cmd, &ctx, RelocationFlush::None).unwrap();
             assert!(new_levels.is_sharded(), "{len_word:#x}");
             assert_eq!(new_levels.shards().len(), 1, "{len_word:#x}");
             assert!(new_levels.shards().contains_key(&shard_key(100)));
