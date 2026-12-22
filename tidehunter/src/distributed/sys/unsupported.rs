@@ -58,13 +58,14 @@ pub(crate) fn allocate(_file: &File, _len: u64) -> io::Result<()> {
 pub(crate) struct RingFeatures {
     pub(crate) iopoll: bool,
     pub(crate) ext_arg: bool,
+    pub(crate) coop_taskrun: bool,
 }
 
 /// Uninhabited: [`Ring::new`] always fails, so no other method can run.
 pub(crate) enum Ring {}
 
 impl Ring {
-    pub(crate) fn new(_entries: u32, _polled: bool) -> io::Result<Self> {
+    pub(crate) fn new(_entries: u32, _polled: bool, _coop_taskrun: bool) -> io::Result<Self> {
         Err(unsupported())
     }
 

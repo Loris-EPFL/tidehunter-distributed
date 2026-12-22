@@ -505,12 +505,15 @@ impl LiveIo {
     ) -> Result<Self, LiveIoError> {
         let namespace = namespace.into();
         let block_size = namespace.block_size;
+        // A write queue is submitted and waited by its owner worker. A close at
+        // shutdown waits from another thread only while the worker is idle.
         Self::create(
             Some(namespace),
             block_size,
             max_inflight_slots,
             max_inflight_bytes,
             polled,
+            true,
             true,
         )
     }
@@ -527,6 +530,7 @@ impl LiveIo {
     ) -> Result<Self, LiveIoError> {
         let namespace = namespace.into();
         let block_size = namespace.block_size;
+        // One recovery thread creates, submits, waits and drops the queue.
         Self::create(
             Some(namespace),
             block_size,
@@ -534,6 +538,7 @@ impl LiveIo {
             max_inflight_bytes,
             polled,
             false,
+            true,
         )
     }
 
@@ -547,7 +552,9 @@ impl LiveIo {
         max_bytes: usize,
         polled: bool,
     ) -> Result<Self, LiveIoError> {
-        let mut io = Self::create(None, block_size, entries, max_bytes, polled, false)?;
+        // No cooperative task running: after a read deadline the reaper thread
+        // waits for requests that the reading thread submitted.
+        let mut io = Self::create(None, block_size, entries, max_bytes, polled, false, false)?;
         io.max_retain_bytes = READ_RING_RETAIN_BYTES;
         // Returned blocks wait in this channel while the ring sits idle in the
         // pool. Bound that idle memory by the same retain cap as the block
@@ -569,11 +576,13 @@ impl LiveIo {
         max_inflight_bytes: usize,
         polled: bool,
         sparse_table: bool,
+        coop_taskrun: bool,
     ) -> Result<Self, LiveIoError> {
         if max_inflight_slots == 0 || max_inflight_slots > 32768 || max_inflight_bytes == 0 {
             return Err(LiveIoError::Invalid("invalid queue limits"));
         }
-        let ring = Ring::new(max_inflight_slots.next_power_of_two() as u32, polled)?;
+        let entries = max_inflight_slots.next_power_of_two() as u32;
+        let ring = Ring::new(entries, polled, coop_taskrun)?;
         // Record what the ring actually negotiated, so a diagnostic export can
         // tell a polled queue from an interrupt one.
         let features = ring.features();

@@ -21,6 +21,19 @@ pub(crate) fn timed_wait_supported() -> bool {
     *TIMED_WAIT_SUPPORTED
 }
 
+/// Whether the kernel accepts `COOP_TASKRUN` with `TASKRUN_FLAG` (5.19).
+/// Probed once; on a refusal every ring keeps interrupting its submitter.
+static COOP_TASKRUN_SUPPORTED: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
+    let probe: io::Result<IoUring> = IoUring::builder()
+        .setup_coop_taskrun()
+        .setup_taskrun_flag()
+        .build(2);
+    if let Err(error) = &probe {
+        eprintln!("io_uring COOP_TASKRUN unavailable, completions interrupt the thread: {error}");
+    }
+    probe.is_ok()
+});
+
 /// `None`: Linux runs the leased live NVMe-oF route.
 pub(crate) fn route_unavailable() -> Option<String> {
     None
@@ -115,6 +128,8 @@ pub(crate) struct RingFeatures {
     /// The kernel reports `IORING_FEAT_EXT_ARG`. It is honored on interrupt
     /// rings only: an IOPOLL enter ignores the timeout.
     pub(crate) ext_arg: bool,
+    /// The ring was built with `COOP_TASKRUN` and `TASKRUN_FLAG`.
+    pub(crate) coop_taskrun: bool,
 }
 
 /// Mark an entry as naming a registered file index instead of a descriptor.
@@ -136,16 +151,28 @@ impl Ring {
     /// `polled` requests IOPOLL; the ring never falls back to interrupt mode.
     /// The requested setup flags are read back from the built ring, so the
     /// feature set records what the kernel accepted.
-    pub(crate) fn new(entries: u32, polled: bool) -> io::Result<Self> {
+    ///
+    /// `coop_taskrun` asks the kernel not to interrupt the submitting thread
+    /// when a request completes: the completion is then posted when that thread
+    /// next enters the kernel (`io_uring_setup(2)`). Set it only for a ring
+    /// whose waits are made by the submitting thread, or while that thread
+    /// sleeps: no other thread can post its completions. A polled ring has no
+    /// completion interrupt and ignores the request.
+    pub(crate) fn new(entries: u32, polled: bool, coop_taskrun: bool) -> io::Result<Self> {
         let mut builder = IoUring::builder();
         builder.dontfork();
         if polled {
             builder.setup_iopoll();
         }
+        let coop_taskrun = coop_taskrun && !polled && *COOP_TASKRUN_SUPPORTED;
+        if coop_taskrun {
+            builder.setup_coop_taskrun().setup_taskrun_flag();
+        }
         let ring = builder.build(entries)?;
         let features = RingFeatures {
             iopoll: ring.params().is_setup_iopoll(),
             ext_arg: timed_wait_supported(),
+            coop_taskrun,
         };
         if polled && !features.iopoll {
             // The kernel accepted the ring but not polled completions: refuse
@@ -212,7 +239,30 @@ impl Ring {
     }
 
     pub(crate) fn completion_ready(&mut self) -> bool {
+        self.post_pending_completions();
         !self.ring.completion().is_empty()
+    }
+
+    /// Every look at the completion queue goes through here: on a cooperative
+    /// ring a finished request is invisible until the submitting thread enters
+    /// the kernel, and `IORING_SQ_TASKRUN` says that one waits.
+    fn post_pending_completions(&mut self) {
+        if self.features.coop_taskrun
+            && self.ring.completion().is_empty()
+            && self.ring.submission().taskrun()
+        {
+            // SAFETY: the enter submits no entry, waits for none and passes no
+            // argument pointer. A failed enter changes nothing; the next look
+            // or wait enters again.
+            let _ = unsafe {
+                self.ring.submitter().enter::<libc::sigset_t>(
+                    0,
+                    0,
+                    io_uring::EnterFlags::GETEVENTS.bits(),
+                    None,
+                )
+            };
+        }
     }
 
     /// Queue every entry, or none (`false`: the submission queue is full).
@@ -309,9 +359,14 @@ impl Ring {
 
     /// The next completion as `(user_data, result)`.
     pub(crate) fn next_completion(&mut self) -> Option<(u64, i32)> {
+        self.post_pending_completions();
         self.ring
             .completion()
             .next()
             .map(|cqe| (cqe.user_data(), cqe.result()))
     }
 }
+
+#[cfg(test)]
+#[path = "linux_tests.rs"]
+mod tests;
