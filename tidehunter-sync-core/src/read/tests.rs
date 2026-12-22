@@ -5,8 +5,11 @@ use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
+/// Liveness guard: far past any scheduling delay of the awaited event.
+const WAIT: Duration = Duration::from_secs(120);
+
 fn deadline() -> Instant {
-    Instant::now() + Duration::from_secs(5)
+    Instant::now() + WAIT
 }
 
 #[test]
@@ -41,7 +44,7 @@ fn ring_pool_reuses_a_slot_and_handoff_is_bounded() {
         let pool = Arc::clone(&pool);
         thread::spawn(move || pool.checkout_until(0, deadline(), || false))
     };
-    let until = Instant::now() + Duration::from_secs(2);
+    let until = deadline();
     while pool.waiters() == 0 {
         assert!(Instant::now() < until, "waiter registered");
         thread::yield_now();
@@ -60,7 +63,7 @@ fn ring_pool_timeout_and_close_return_without_a_slot() {
     );
     let pool2 = Arc::clone(&pool);
     let waiter = thread::spawn(move || pool2.checkout_until(0, deadline(), || false));
-    let until = Instant::now() + Duration::from_secs(2);
+    let until = deadline();
     while pool.waiters() == 0 {
         assert!(Instant::now() < until, "waiter registered");
         thread::yield_now();

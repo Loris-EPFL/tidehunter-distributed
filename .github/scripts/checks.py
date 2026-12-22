@@ -2,6 +2,7 @@
 """Offline correctness checks. No profile proves RDMA hardware or performance."""
 
 import argparse
+import collections
 import os
 from pathlib import Path
 import re
@@ -14,7 +15,7 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "experiments"))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from resident_config import software_fabric_environment
-from shard_tests import run_shard
+from shard_tests import list_tests, run_shard
 TOOLCHAIN = tomllib.loads((ROOT / "rust-toolchain.toml").read_text())["toolchain"]["channel"]
 PROFILES = ("format", "lint", "native", "distributed", "fabric", "software-fabric", "harness",
             "test-layout", "lint-backends", "all")
@@ -76,6 +77,32 @@ def cargo_test(env, target, shard):
         raise RuntimeError(
             f"shard {shard[0]}/{shard[1]} of {' '.join(target)} failed with exit code {code}")
     return ""
+
+
+def cargo_fabric_test(env, package, features, plain_features, keep, shard):
+    """Run the tests `features` adds to `plain_features`, and those under `keep`.
+
+    The difference of the two live listings selects, so a new test that exists
+    only with the fabric features runs without a change here.
+    """
+    prefix = ["cargo", f"+{TOOLCHAIN}", "test", "--locked", "--offline"]
+    target = ["-p", package, "--features", features]
+    listing = list_tests(prefix, target, env, ROOT)
+    plain = list_tests(prefix, ["-p", package, "--features", plain_features], env, ROOT)
+    added = {name for name, count in listing.items() if count > plain[name]}
+    if not added:
+        raise RuntimeError(f"{package}: {features} lists no test beyond {plain_features}; "
+                           "the fabric selection compares the wrong builds")
+    chosen = collections.Counter({
+        name: count for name, count in listing.items()
+        if name in added or (keep is not None and name.startswith(keep))})
+    print(f"{package}: {len(chosen)} of {len(listing)} names run here, "
+          f"{len(added)} of them only with {features}", flush=True)
+    index, shards = shard or (0, 1)
+    code = run_shard(prefix, target, index, shards, env, ROOT, listing=chosen)
+    if code != 0:
+        raise RuntimeError(
+            f"shard {index}/{shards} of {' '.join(target)} failed with exit code {code}")
 
 
 def fabric_environment(env):
@@ -315,10 +342,11 @@ def check(profile, env, shard=None):
               "--", "-D", "warnings")
         cargo(env, "clippy", *PAPER_BENCHMARK, "--all-targets", "--", "-D", "warnings")
         # The sync core is built by tidehunter without the model feature; the
-        # shuttle pass compiles the models and the shuttle-typed core.
+        # shuttle and loom passes compile the models and the model-typed core.
         cargo(env, "clippy", "-p", "tidehunter-sync-core", "--all-targets", "--", "-D", "warnings")
-        cargo(env, "clippy", "-p", "tidehunter-sync-core", "--all-targets",
-              "--features", "shuttle", "--", "-D", "warnings")
+        for model in ("shuttle", "loom"):
+            cargo(env, "clippy", "-p", "tidehunter-sync-core", "--all-targets",
+                  "--features", model, "--", "-D", "warnings")
         # The -p clippy runs above do not build every workspace member, for
         # example benchmarks/index_benchmark. The vendored third-party/minibytes
         # bench needs nightly #![feature(test)], so exclude it on stable.
@@ -338,10 +366,11 @@ def check(profile, env, shard=None):
                          "experimental-distributed,test-utils,test_methods"), shard)
         cargo_test(env, ("-p", "kv-research", "--features", "test-utils"), shard)
         cargo_test(env, PAPER_BENCHMARK, shard)
-        # Shuttle models run in seconds and do not need the service build.
+        # Shuttle and Loom models run in seconds and do not need the service build.
         cargo_test(env, ("-p", "tidehunter-sync-core", "--features", "shuttle"), None)
+        cargo_test(env, ("-p", "tidehunter-sync-core", "--features", "loom"), None)
         # The ordinary unit coverage (`slots`, `floor`, `committer`) is gated
-        # `not(shuttle)`, so the model pass above never runs it.
+        # off both model features, so the model passes above never run it.
         cargo_test(env, ("-p", "tidehunter-sync-core"), None)
     elif profile == "fabric":
         fabric = fabric_environment(env)
@@ -349,19 +378,27 @@ def check(profile, env, shard=None):
               "experimental-distributed,experimental-fabric", "--", "-D", "warnings")
         cargo(fabric, "clippy", "-p", "kv-research", "--all-targets", "--features",
               "fabric", "--", "-D", "warnings")
-        for package, features in (("tidehunter-fabric", "native"),
-                                  ("tidehunter", "experimental-distributed,experimental-fabric,test-utils"),
-                                  ("kv-research", "fabric,test-utils")):
+        cargo(fabric, "clippy", "-p", "tidehunter-fabric", "--all-targets", "--features",
+              "native", "--", "-D", "warnings")
+        cargo_test(fabric, ("-p", "tidehunter-fabric", "--features", "native"), shard)
+        # The distributed profile runs the rest of both packages. Here run what
+        # only the fabric build has, and the transport tests under its features.
+        for package, features, plain, keep in (
+                ("tidehunter", "experimental-distributed,experimental-fabric,test-utils",
+                 "experimental-distributed,test-utils", "distributed::tcp::"),
+                ("kv-research", "fabric,test-utils", "test-utils", None)):
             cargo(fabric, "clippy", "-p", package, "--all-targets", "--features", features,
                   "--", "-D", "warnings")
-            cargo_test(fabric, ("-p", package, "--features", features), shard)
+            cargo_fabric_test(fabric, package, features, plain, keep, shard)
     elif profile == "software-fabric":
         fabric = software_fabric_environment(fabric_environment(env), software=True)
         stream = ("-p", "tidehunter-fabric", "--features", "native", "--test", "software_provider")
         selected_ignored(fabric, stream, "software_provider_", SOFTWARE_STREAM_TESTS)
     elif profile == "harness":
         for directory in ("experiments/kv-comparison", "experiments/kv-comparison/observability",
-                          "experiments/gcp-rdma"):
+                          "experiments/gcp-rdma", "experiments/gcp-rdma/seal", "experiments/nvmeof",
+                          "experiments/sui-checkpoint", "experiments/sui-tps",
+                          "experiments/valkey-infiniband"):
             run([sys.executable, "-B", "-m", "unittest", "discover", "-s", directory,
                  "-p", "test_*.py", "-v"], env)
 

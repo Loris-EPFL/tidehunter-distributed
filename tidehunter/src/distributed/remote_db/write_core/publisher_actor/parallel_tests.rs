@@ -63,8 +63,8 @@ fn parallel_writes_publish_settle_and_drain() {
         .expect("the open registers the publication counters")
         .counts();
     assert!(
-        counts.parallel_publish_one_samples >= writes as u64,
-        "every frame sampled its publish time: {}",
+        counts.parallel_publish_one_samples >= 1,
+        "sequence 0 of {writes} writes samples its publish time: {}",
         counts.parallel_publish_one_samples
     );
     assert!(

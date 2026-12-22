@@ -93,6 +93,8 @@ fn a_published_value_is_resident_and_costs_no_owner_read() {
         .expect("write");
     db.drain().expect("drain");
     db.core.wait_settled().expect("settled");
+    let published = db.stats().published_batches;
+    super::pipeline_tests::wait_publication_tails(&db.core, published);
 
     // Drop the derivative position cache the publication warmed, so only the
     // native per-cell LRU can answer the next reads.
@@ -146,6 +148,8 @@ fn a_reopen_refills_the_cache_from_the_owner() {
     );
     // Drop the derivative position cache so the value LRU is the only cache that
     // can answer; the read must still cost no owner contact.
+    let published = db.stats().published_batches;
+    super::pipeline_tests::wait_publication_tails(&db.core, published);
     db.clear_read_cache();
     assert_eq!(db.get(ks, &key(1)).unwrap().as_deref(), Some(&[1u8; 8][..]),);
     assert_eq!(
@@ -362,6 +366,8 @@ fn an_unloaded_cell_serves_its_resident_value() {
     );
 
     // Drop the derivative position cache so the read cannot answer from it.
+    let published = db.stats().published_batches;
+    super::pipeline_tests::wait_publication_tails(&db.core, published);
     db.clear_read_cache();
     let before = owner_fetches(&db);
     assert_eq!(

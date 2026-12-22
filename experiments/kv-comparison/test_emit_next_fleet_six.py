@@ -67,7 +67,7 @@ def _package_fixture(directory, revision):
 
 
 class EmitNextFleetSixTest(unittest.TestCase):
-    def _emit(self, directory, *, preflight=None):
+    def _emit(self, directory, *, preflight=None, round_number=1, repeat=None):
         revision = "b" * 40
         package, engine = _package_fixture(directory, revision)
         repo = Path(directory) / "repo"
@@ -84,7 +84,8 @@ class EmitNextFleetSixTest(unittest.TestCase):
                                return_value=None), \
              mock.patch.object(manual_campaign, "offline_preflight",
                                side_effect=preflight):
-            result = emitter.emit(repo, package, launch, output, 893.777)
+            result = emitter.emit(repo, package, launch, output, 893.777,
+                                  round_number=round_number, repeat=repeat)
         return launch, result
 
     def test_emits_pair_ordered_draft_gos_with_shared_spend_and_receipt_order(self):
@@ -109,7 +110,7 @@ class EmitNextFleetSixTest(unittest.TestCase):
                 self.assertEqual(go["execution_status"], "DRAFT")
                 self.assertEqual(go["engine_revision"], "a" * 40)
                 self.assertEqual(go["harness_revision"], "b" * 40)
-                self.assertEqual(go["watch_stop_usd"], 2400.0)
+                self.assertEqual(go["watch_stop_usd"], 2500.0)
                 self.assertEqual(go["arguments"]["output"], str(Path(tmp) / "out" / stem))
                 self.assertEqual(go["arguments"]["spec"].get("image_receipt_from"),
                                  pin_source)
@@ -118,7 +119,7 @@ class EmitNextFleetSixTest(unittest.TestCase):
                 budget = json.loads(Path(go["budget_document"]).read_text())["campaign"]
                 self.assertEqual(budget["spent_usd"], 893.777)
                 self.assertEqual((budget["cap_usd"], budget["watch_stop_usd"]),
-                                 (2400.0, 2400.0))
+                                 (2500.0, 2500.0))
                 config = go["arguments"]["config"]
                 if pinned:
                     self.assertEqual(config["image"], emitter.BASE_IMAGE)
@@ -135,9 +136,9 @@ class EmitNextFleetSixTest(unittest.TestCase):
             self.assertEqual([pair["key"] for pair in pairs["pairs"]],
                              ["sui-restore", "w1w3-4k16k", "w1w3-1k"])
             self.assertEqual([pair["units"] for pair in pairs["pairs"]],
-                             [["next-w2", "next-w2n"],
-                              ["next-w1a", "next-w3a"],
-                              ["next-w1b", "next-w3b"]])
+                             [["next-w2-r1", "next-w2n-r1"],
+                              ["next-w1a-r1", "next-w3a-r1"],
+                              ["next-w1b-r1", "next-w3b-r1"]])
             self.assertEqual(pairs["image_receipt"], {
                 "minted_by": campaign.W1A,
                 "pinned_by": [campaign.W1B, campaign.W3A, campaign.W3B]})
@@ -165,6 +166,39 @@ class EmitNextFleetSixTest(unittest.TestCase):
             self.assertEqual([row["budget"]["spent_usd"] for row in plan["windows"]],
                              [893.777] * 6)
             self.assertEqual(plan["budget"]["fits"], True)
+
+    def test_an_even_round_launches_the_single_node_first(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            launch, _ = self._emit(tmp, round_number=2)
+            pairs = json.loads((launch / "launch-pairs.json").read_text())["pairs"]
+            self.assertEqual([pair["launch_order"] for pair in pairs],
+                             [[campaign.W2N, campaign.W2], [campaign.W3A, campaign.W1A],
+                              [campaign.W3B, campaign.W1B]])
+            self.assertEqual(pairs[0]["units"], ["next-w2n-r2", "next-w2-r2"])
+            self.assertEqual(pairs[0]["receipt_pinning"]["from_round"], 1)
+
+    def test_a_repeat_round_emits_only_the_listed_windows_and_rows(self):
+        repeat = {"cells": [
+            {"selection": selection, "value_size": 4096, "phases": ["write-c1", "write-c8"]}
+            for selection in (campaign.W1A, campaign.W3A)]}
+        with tempfile.TemporaryDirectory() as tmp:
+            launch, result = self._emit(tmp, round_number=2, repeat=repeat)
+            specs = [json.loads(Path(path).read_text())["arguments"]["spec"]
+                     for path in result["go"]]
+            self.assertEqual([spec["selection"] for spec in specs],
+                             [campaign.W1A, campaign.W3A])
+            self.assertEqual([spec["job_count"] for spec in specs], [1, 1])
+            [pair] = json.loads((launch / "launch-pairs.json").read_text())["pairs"]
+            # The single node launches first and pins the receipt round 1 minted.
+            self.assertEqual(pair["launch_order"], [campaign.W3A, campaign.W1A])
+            self.assertEqual(pair["receipt_pinning"]["from_round"], 1)
+
+    def test_a_repeat_of_one_arm_only_is_refused(self):
+        repeat = {"cells": [{"selection": campaign.W1A, "value_size": 4096,
+                             "phases": ["write-c8"]}]}
+        with tempfile.TemporaryDirectory() as tmp:
+            with self.assertRaisesRegex(ValueError, "same cells"):
+                self._emit(tmp, round_number=2, repeat=repeat)
 
     def test_rejected_when_readmitted_engine_identity_differs_from_the_package(self):
         with tempfile.TemporaryDirectory() as tmp:
