@@ -27,9 +27,9 @@ software/TCP fallback or reported as a passing hardware test.
 
 The kernel job uses one binary and a real loopback NVMe/TCP target. Its gating
 single-owner qualification runs the same four-epoch sequence as the cloud
-qualifier: a coordinator child exits without dropping the database or
-checkpointing, then the parent reopens it. It covers WAL-replay history. The
-four-owner admission and second-open proof is gating. The `--wal-prewrite`
+qualifier: an initial open, a graceful reopen, a coordinator child that exits
+without dropping the database or checkpointing, then a recovery open by the
+parent. The four-owner admission and second-open proof is gating. The `--wal-prewrite`
 pass is also gating.
 CI uses 8 MiB WAL members with 4 MiB fragments to keep the real member and
 fragment crossings small. Cloud qualification keeps its 1 GiB members.
