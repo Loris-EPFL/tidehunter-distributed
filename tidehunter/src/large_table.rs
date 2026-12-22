@@ -1232,6 +1232,34 @@ impl<P: IndexPosition> LargeTable<P> {
         last_processed: P::Cut,
         loader: &L,
     ) -> Result<GetResult<P>, L::Error> {
+        self.get_checkpoint_impl::<L, false>(context, k, last_processed, loader)
+    }
+
+    /// Cut-checked lookup that also serves the native per-cell value LRU for a
+    /// clean `Unloaded` cell when the requested cut covers the cell's whole
+    /// flushed prefix (`cut >= entry.last_processed`). Native `Db::get` checks
+    /// the LRU before the index state, so an unloaded cell's live read is
+    /// answered without an owner round trip; a checkpoint below the flush
+    /// frontier still resolves the index position so the per-key as-of rule is
+    /// unchanged. Only the hybrid coordinator calls this.
+    #[cfg(feature = "experimental-distributed")]
+    pub(crate) fn get_checkpoint_cached<L: Loader<Position = P>>(
+        &self,
+        context: &KsContext,
+        k: &[u8],
+        last_processed: P::Cut,
+        loader: &L,
+    ) -> Result<GetResult<P>, L::Error> {
+        self.get_checkpoint_impl::<L, true>(context, k, last_processed, loader)
+    }
+
+    fn get_checkpoint_impl<L: Loader<Position = P>, const UNLOADED_LRU: bool>(
+        &self,
+        context: &KsContext,
+        k: &[u8],
+        last_processed: P::Cut,
+        loader: &L,
+    ) -> Result<GetResult<P>, L::Error> {
         let (mut row, cell) = self.row(context, k);
         let entry = row.try_entry_mut(&cell);
         let Some(entry) = entry else {
@@ -1243,6 +1271,15 @@ impl<P: IndexPosition> LargeTable<P> {
         // the ordering in `get`.
         entry.promote_pending(loader);
 
+        if UNLOADED_LRU
+            && entry.state == LargeTableEntryState::Unloaded
+            && last_processed >= entry.last_processed
+            && let Some(value_lru) = &mut entry.value_lru
+            && let Some((full_key, value)) = value_lru.get(k)
+        {
+            context.inc_lookup_result(LookupResult::Found, LookupSource::Lru);
+            return Ok(GetResult::<P>::Value(full_key.clone(), value.clone()));
+        }
         if entry.bloom_filter_not_found(k) {
             return Ok(context.report_lookup_result(None, LookupSource::Bloom));
         }
@@ -1284,6 +1321,25 @@ impl<P: IndexPosition> LargeTable<P> {
         drop(row);
 
         Ok(self.lookup_disk_levels(context, index_readers, k))
+    }
+
+    /// Removes the dropped keys from the cell's value LRU after a relocation
+    /// filter removed their index rows, so a later read cannot resurrect them
+    /// from the cache.
+    #[cfg(feature = "experimental-distributed")]
+    pub(crate) fn drop_cached_values(&self, context: &KsContext, cell: &CellId, keys: &[Bytes]) {
+        if keys.is_empty() {
+            return;
+        }
+        let mutex = context.ks_config.mutex_for_cell(cell);
+        let ks_table = self.ks_rows(&context.ks_config);
+        let mut row = ks_table.lock(mutex, &context.large_table_contention);
+        let Some(entry) = row.try_entry_mut(cell) else {
+            return;
+        };
+        for key in keys {
+            entry.drop_cached_value(key);
+        }
     }
 
     fn entry_mut<'a>(&self, row: &'a mut Row<P>, cell: &CellId) -> &'a mut LargeTableEntry<P> {
@@ -3429,6 +3485,17 @@ impl<P: IndexPosition> LargeTableEntry<P> {
             .as_mut()
             .and_then(|value_lru| value_lru.pop(&k))
             .map(|(full_key, v)| (k, (full_key, v)));
+        self.apply_lru_change(previous, 0);
+    }
+
+    /// Removes one key from the value LRU and updates the memory gauge.
+    #[cfg(feature = "experimental-distributed")]
+    pub(crate) fn drop_cached_value(&mut self, key: &Bytes) {
+        let previous = self.value_lru.as_mut().and_then(|value_lru| {
+            value_lru
+                .pop(key)
+                .map(|(full_key, value)| (key.clone(), (full_key, value)))
+        });
         self.apply_lru_change(previous, 0);
     }
 
