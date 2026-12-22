@@ -919,6 +919,57 @@ fn a_relocated_copy_never_overrides_a_newer_user_write() {
 }
 
 #[test]
+fn replay_counts_relocated_copies_and_excludes_range_clears() {
+    let ordinary = batch(1, &[(KEY, b"ordinary")]);
+    let copy = relocated_batch(2, &[(KEY, b"old")]);
+    let shape = shape();
+    let keyspace = shape.iter_ks().next().expect("one keyspace").id();
+    let clear = CompleteBatch::new(
+        &shape,
+        BatchId {
+            database: [7; 16],
+            operation: [3; 16],
+        },
+        version(3),
+        vec![Mutation::DropCells {
+            keyspace,
+            first_cell: CellId::Integer(0),
+            last_cell: CellId::Integer(0),
+        }],
+        limits(),
+    )
+    .expect("range clear")
+    .into_canonical_owned();
+    let expected = u64::from(address(0, 0, &ordinary).len) + u64::from(address(0, 128, &copy).len);
+    let pages = ScriptedPages::new().page(
+        0,
+        1,
+        0,
+        vec![(ordinary, 0), (copy, 128), (clear, 256)],
+        None,
+    );
+    let fronts = [front(0, 1, 0)];
+    let locations = locations_for(&fronts, &[(0, 1)]);
+    let source = HybridReplaySource::new(
+        pages,
+        |_| true,
+        &fronts,
+        &[(0, 1)],
+        NO_CUT,
+        NO_CUT,
+        8,
+        64,
+        &locations,
+    )
+    .expect("source");
+    let (_, outcome) = drain(source);
+    assert_eq!(
+        outcome.tail_value_bytes, expected,
+        "the counter counts the point batch and the relocated copy, not the range clear"
+    );
+}
+
+#[test]
 fn without_the_relocated_flag_the_stale_copy_resurrects() {
     // Negative control for the test above: the same content at the same version
     // as an ordinary batch is applied, and out-orders the user's write. The

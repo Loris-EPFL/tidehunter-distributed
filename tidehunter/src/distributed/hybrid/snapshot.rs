@@ -429,11 +429,11 @@ pub(crate) fn rebuild_control_region(
     // Record the live byte counter with the exclusive published floor. Read
     // the floor first, then the counter: every batch below the floor was
     // published before the floor read and is therefore in the counter, so
-    // replaying only batches at or above the floor can never undercount. A
-    // batch published between the two reads is in the counter and at or above
-    // the floor, so it is counted once by the counter and once by replay. That
-    // overcount is bounded by the admitted in-flight write ring: at most its
-    // batch bound, each batch at most the configured encoded-byte limit.
+    // replaying only batches at or above the floor can never undercount. If
+    // the thread is descheduled between the loads, batches published in that
+    // window are in the counter and at or above the floor, so replay counts
+    // them again; that only makes one index save come earlier. It never
+    // undercounts or loses a byte, and the counter is pacing only.
     let published_floor = table.current();
     let byte_counter = table.value_bytes();
     let next_region = HybridControlRegion::new(
