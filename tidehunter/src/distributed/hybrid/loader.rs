@@ -146,9 +146,13 @@ impl TaggedReader {
             validate_blob_tag(&tag, <VersionPosition as IndexPosition>::LENGTH)
                 .map_err(|error| error.to_string())
         });
-        result.as_ref().map(|()| ()).map_err(|message| {
-            LocalDbError::with_kind(io::ErrorKind::InvalidData, message.clone())
-        })
+        match result {
+            Ok(()) => Ok(()),
+            Err(message) => Err(LocalDbError::with_kind(
+                io::ErrorKind::InvalidData,
+                message.clone(),
+            )),
+        }
     }
 
     pub(crate) fn read_type(&self) -> ReadType {
