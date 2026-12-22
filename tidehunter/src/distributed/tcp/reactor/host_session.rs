@@ -13,7 +13,7 @@ use super::super::host::{DatabaseProvisionSpec, HostCore, HostStatus};
 use super::super::progress_wait::{WaitSet, Woke};
 use super::*;
 
-/// One bounded provider wait for a cold fabric host loop without a CQ wait fd.
+/// Bound of one fallback sleep when the fabric provider does not park.
 const HOST_FABRIC_WAIT: Duration = Duration::from_millis(1);
 
 /// Wait for host-session I/O readiness or shutdown. TCP arms the socket and the
@@ -26,9 +26,10 @@ fn wait_host_io(
     write: bool,
 ) -> Result<(), TcpError> {
     if stream.is_fabric() {
-        let wait_deadline = deadline.unwrap_or_else(|| Instant::now() + HOST_FABRIC_WAIT);
-        let _ = stream.progress(Some(wait_deadline))?;
-        if !stream.supports_fabric_idle_wait() && !shutdown.is_some_and(ServeShutdown::is_stopped) {
+        let wait_deadline =
+            deadline.unwrap_or_else(|| Instant::now() + IDLE_SHUTDOWN_CHECK_INTERVAL);
+        let (progressed, waited) = stream.progress(Some(wait_deadline))?;
+        if !progressed && waited.is_none() && !shutdown.is_some_and(ServeShutdown::is_stopped) {
             thread::sleep(HOST_FABRIC_WAIT);
         }
         return Ok(());
