@@ -86,27 +86,6 @@ fn value(db: &mut RemoteDatabase, key: u32) -> Option<u8> {
         .map(|value| value[0])
 }
 
-/// Simulates an owner power loss that keeps only bytes below `synced`: zeroes
-/// the rest of the epoch's first WAL file, like dropped dirty pages of a
-/// preallocated file.
-fn lose_wal_bytes_above(fixture: &Fixture, owner: usize, epoch: u64, synced: u64) {
-    let wal = fixture
-        .owner_database_root(owner)
-        .join(format!("epoch_{epoch:016x}/wal_0000000000000000"));
-    let file = std::fs::OpenOptions::new()
-        .write(true)
-        .open(&wal)
-        .expect("open owner WAL for the crash image");
-    let len = file.metadata().expect("owner WAL metadata").len();
-    let start = synced;
-    assert!(
-        start <= len,
-        "synced offset {start} exceeds the WAL file length {len}"
-    );
-    let zeros = vec![0u8; usize::try_from(len - start).expect("WAL tail fits usize")];
-    std::os::unix::fs::FileExt::write_all_at(&file, &zeros, start).expect("zero unsynced WAL tail");
-}
-
 /// An unsynced DropCells clear must not reach a stored region. The owner
 /// persist fails while the snapshot tries to sync the drop floor; the owner
 /// then loses the drop bytes. On the defective path the snapshot stores the
@@ -607,10 +586,10 @@ fn reopened_byte_counter_restores_the_quiet_counter_across_four_reopens() {
             vec![put_value(phase * 2 + 2, (phase + 11) as u8)],
         )
         .unwrap();
-        let before_close = db.index_value_bytes();
+        let before_close = db.core.table.index_value_bytes();
         crash(db);
         db = fixture.open();
-        let after = db.index_value_bytes();
+        let after = db.core.table.index_value_bytes();
         observed.push((phase, before_close, after));
         assert!(
             after >= before_close,
