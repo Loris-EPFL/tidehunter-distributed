@@ -47,12 +47,19 @@ class MultiownerMode(LocalMode):
 
 
 def validate_prewrite_receipts(receipts, owners):
+    """Every owner reports its prewrite counters, and all are zero.
+
+    An owner zero-fills only a WAL file that is on disk when it creates the log.
+    This run starts from an empty fixture, so there is no such file. A count
+    above zero means that an owner filled a file that it made itself.
+    """
     if set(receipts) != set(range(owners)):
         raise ValueError('wal-prewrite requires preparation evidence from every owner')
     for owner, receipt in receipts.items():
         for field in ('wal_prewrite_bytes', 'wal_prewrite_ns', 'wal_prewrite_files'):
-            if type(receipt.get(field)) is not int or receipt[field] <= 0:
-                raise ValueError(f'wal-prewrite owner {owner} has no positive {field} evidence')
+            if type(receipt.get(field)) is not int or receipt[field] != 0:
+                raise ValueError(f'wal-prewrite owner {owner} must report {field} = 0, '
+                                 f'got {receipt.get(field)!r}')
 
 
 def capture_kernel_log(path, errors):
@@ -103,8 +110,8 @@ def parse_args(argv=None):
     parser.add_argument('--output', type=Path, required=True)
     parser.add_argument('--owners', type=int, choices=(4, 16), default=16)
     parser.add_argument('--wal-prewrite', action=argparse.BooleanOptionalAction, default=True,
-                        help='pre-write and sync owner WAL files before grants (default); '
-                             '--no-wal-prewrite keeps fallocated, unwritten WAL extents')
+                        help='run the owners with wal_prewrite on (default) or off; it zero-fills '
+                             'only WAL files that are on disk when an owner creates a log')
     return parser.parse_args(argv)
 
 
@@ -124,6 +131,7 @@ def local_config(token, binary, libs, fixture, owners, wal_prewrite,
     for key in ('case_kind', 'measurement_sizing', 'device_counters', 'thread_cpu_sampling'):
         job.pop(key, None)
     job.update(selection='local_functional', backend='tidehunter_nvme_tcp', keys=owners,
+               durability_tier='native',
                warmup_operations=0, measurement_operations=owners, concurrency=owners,
                owner_wal_geometry='research', owner_wal_file_bytes=8388608)
     now = datetime.now(timezone.utc)

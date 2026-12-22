@@ -10,18 +10,18 @@ import cloud_controller
 
 
 class OwnerPrewriteTests(unittest.TestCase):
-    def test_prewrite_proof_requires_positive_cost_for_every_owner(self):
+    def test_prewrite_proof_requires_every_owner_to_fill_nothing(self):
         from local_multiowner_check import validate_prewrite_receipts
-        valid = {owner: {"wal_prewrite_bytes": 8192, "wal_prewrite_ns": 1, "wal_prewrite_files": 1}
+        valid = {owner: {"wal_prewrite_bytes": 0, "wal_prewrite_ns": 0, "wal_prewrite_files": 0}
                  for owner in range(4)}
         validate_prewrite_receipts(valid, 4)
         with self.assertRaisesRegex(ValueError, "every owner"):
             validate_prewrite_receipts({0: valid[0]}, 4)
         for field in ("wal_prewrite_bytes", "wal_prewrite_ns", "wal_prewrite_files"):
-            for missing in (None, 0, -1, True):
+            for wrong in (None, 1, -1, False):
                 invalid = copy.deepcopy(valid)
-                invalid[0][field] = missing
-                with self.subTest(field=field, value=missing), \
+                invalid[0][field] = wrong
+                with self.subTest(field=field, value=wrong), \
                         self.assertRaisesRegex(ValueError, field):
                     validate_prewrite_receipts(invalid, 4)
 
