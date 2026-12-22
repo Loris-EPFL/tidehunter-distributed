@@ -8,8 +8,8 @@
 //!
 //! Distributed meaning:
 //!
-//! * **Confirmation:** a write is confirmed when its own leased write completes. It waits for
-//!   no fsync and no earlier write. Only tests call [`acknowledge`] (appended frontier).
+//! * **Confirmation:** a receipt is released when its own leased write completes, with no fsync;
+//!   the put's return can wait for earlier batches. Only tests call [`acknowledge`].
 //! * **Sync cadence:** as in native Tidehunter, the shared syncer runs when a WAL fragment
 //!   is finalized ([`SyncPolicy::fragment_bytes`]), and at once when anything waits for a
 //!   sync. There is no age bound by default; [`SyncPolicy::max_unsynced_age_ms`] is an
