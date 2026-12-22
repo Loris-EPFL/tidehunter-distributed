@@ -961,27 +961,40 @@ fn nonzero_image_bytes(root: &std::path::Path, epoch: u64, start: u64, end: u64)
 }
 
 /// Recovery invariant at every stored snapshot: the replay front the region
-/// names for the serving stream never lies above the end the owner's installed
-/// root covers. A front above it would make recovery skip bytes the owner
-/// still holds; the root is what owner recovery trusts. Prints both values so
-/// a failure and a pass are both readable in the log.
+/// names for the serving stream never lies above the end the owner's recovery
+/// trusts: the larger of the strict live frontier and the installed position
+/// root. Prints all values so a failure and a pass are both readable.
 fn assert_front_within_root(db: &Db, fixture: &Fixture, label: &str) {
     let epoch = db.remote_for_test().write_core().epoch;
-    let root_end = fixture.nodes[0]
-        .log_for_test(epoch)
-        .position_root_for_test()
-        .2;
+    let log = fixture.nodes[0].log_for_test(epoch);
+    let live_end = log.durable_progress().synced_end;
+    let position_frontier = log.position_frontier_for_test();
+    let (root_generation, scan_from, root_end) = log.position_root_for_test();
+    let covered_end = live_end.max(root_end);
+    let durable_next = db
+        .remote_for_test()
+        .write_core()
+        .durable_cut_stats()
+        .persisted_next;
     for front in db.remote_for_test().hybrid_table().stored_fronts() {
         if front.generation != epoch {
             continue;
         }
         eprintln!(
-            "{label}: stored front {} <= owner root-covered end {root_end}",
-            front.replay_from
+            "{label}: stream ({}, {}) front {} <= covered end {covered_end}; \
+             live_synced_end {live_end}, position_frontier {position_frontier}, \
+             position_root ({root_generation},{scan_from},{root_end}), \
+             durable persisted_next {durable_next}",
+            front.partition, front.generation, front.replay_from
         );
         assert!(
-            front.replay_from <= root_end,
-            "{label}: stored front {} is above the owner root-covered end {root_end}",
+            front.replay_from <= covered_end,
+            "{label}: stream ({}, {}) front {} is above the covered end {covered_end}; \
+             live_synced_end {live_end}, position_frontier {position_frontier}, \
+             position_root ({root_generation},{scan_from},{root_end}), \
+             durable persisted_next {durable_next}",
+            front.partition,
+            front.generation,
             front.replay_from
         );
     }
@@ -1031,6 +1044,7 @@ fn a_native_tier_crash_after_a_deferred_pass_loses_no_value() {
     core.test_hooks.lock().copy_durable_timeout = Some(COPY_WAIT);
     let epoch = core.epoch;
     let log = fixture.nodes[0].log_for_test(epoch);
+    let _synced_end = await_owner_synced(&log);
     let frontier = log.frontier().unwrap();
     let synced = frontier.synced();
     assert_eq!(
@@ -1092,19 +1106,15 @@ fn a_native_tier_crash_after_a_deferred_pass_loses_no_value() {
     // everything the frontier fsynced; the two can differ by one fragment in
     // either direction. Bytes above both may be lost, so the boundary is their
     // maximum: zeroing from there removes only what a power cut can lose.
-    let root_synced = fixture.nodes[0]
-        .log_for_test(epoch)
-        .position_root_for_test()
-        .2;
-    let copy_end = fixture.nodes[0]
-        .log_for_test(epoch)
-        .frontier()
-        .unwrap()
-        .appended();
-    let durable = root_synced.max(synced);
+    let durable_log = fixture.nodes[0].log_for_test(epoch);
+    let live_synced_end = durable_log.durable_progress().synced_end;
+    let root_synced = durable_log.position_root_for_test().2;
+    let copy_end = durable_log.frontier().unwrap().appended();
+    drop(durable_log);
+    let durable = live_synced_end.max(root_synced).max(synced);
     eprintln!(
-        "crash point: pre-pass synced {synced}, root-certified synced_end {root_synced}, \
-         durable {durable}, copies end at {copy_end}"
+        "crash point: pre-pass synced {synced}, live_synced_end {live_synced_end}, \
+         root-certified synced_end {root_synced}, durable {durable}, copies end at {copy_end}"
     );
     assert!(
         durable < copy_end,
