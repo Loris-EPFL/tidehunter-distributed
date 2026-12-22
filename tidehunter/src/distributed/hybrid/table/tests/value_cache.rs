@@ -141,7 +141,7 @@ impl Cached {
     /// leaving the published value only in the native per-cell LRU.
     fn flush_to_unloaded(&self, cut: BatchVersion) {
         self.cuts.set_durable(cut);
-        rebuild_control_region(&self.table, true, Some(cut), &[]).expect("forced flush");
+        rebuild_control_region(&self.table, true, Some(cut), &[], &[]).expect("forced flush");
     }
 
     /// The value the LRU holds for `key`, failing the test when the index names
