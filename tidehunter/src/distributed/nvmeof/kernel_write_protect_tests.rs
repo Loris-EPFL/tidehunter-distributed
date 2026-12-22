@@ -169,8 +169,52 @@ fn write_protect_blocks_a_remote_write_and_keeps_the_export() {
     fs::remove_dir_all(&root).expect("remove the kernel write-protect root");
 }
 
+/// Owns the kernel delete fixture resources and tears them down on unwind.
+#[cfg(target_os = "linux")]
+struct KernelDeleteFixture {
+    root: PathBuf,
+    manager: Option<LiveTargetManager>,
+    connections: Option<LiveConnectionRegistry>,
+    controller: Option<LiveController>,
+}
+
+#[cfg(target_os = "linux")]
+impl KernelDeleteFixture {
+    fn controller(&mut self) -> &mut LiveController {
+        self.controller.as_mut().expect("controller")
+    }
+
+    fn finish(&mut self) -> io::Result<()> {
+        if let Some(mut controller) = self.controller.take() {
+            controller.disconnect(Instant::now() + Duration::from_secs(20))?;
+        }
+        drop(self.connections.take());
+        if let Some(mut manager) = self.manager.take() {
+            manager.shutdown()?;
+        }
+        if self.root.exists() {
+            fs::remove_dir_all(&self.root)?;
+        }
+        Ok(())
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for KernelDeleteFixture {
+    fn drop(&mut self) {
+        if let Some(mut controller) = self.controller.take() {
+            let _ = controller.disconnect(Instant::now() + Duration::from_secs(20));
+        }
+        drop(self.connections.take());
+        if let Some(mut manager) = self.manager.take() {
+            let _ = manager.shutdown();
+        }
+        let _ = fs::remove_dir_all(&self.root);
+    }
+}
+
 /// Exports `namespaces` permanent namespaces on one controller and connects
-/// the engine to it. The caller owns the returned root and target manager.
+/// the engine to it. The fixture owns and cleans up the target resources.
 #[cfg(target_os = "linux")]
 fn many_namespace_fixture(
     tag: &str,
@@ -178,12 +222,7 @@ fn many_namespace_fixture(
     namespaces: u64,
     port_id: u16,
     commissioning_port_id: u16,
-) -> (
-    PathBuf,
-    LiveTargetManager,
-    LiveConnectionRegistry,
-    LiveController,
-) {
+) -> KernelDeleteFixture {
     let root = PathBuf::from(format!(
         "/run/tidehunter-kernel-delete-{tag}-{}",
         std::process::id()
@@ -269,7 +308,27 @@ fn many_namespace_fixture(
         )
         .expect("connect a remote controller");
     drop(namespace);
-    (root, manager, connections, controller)
+    let expected = u32::try_from(namespaces).expect("namespace count fits in u32");
+    let count_deadline = Instant::now() + Duration::from_secs(120);
+    loop {
+        let visible = controller
+            .namespace_count_for_test()
+            .expect("count controller namespaces");
+        if visible == expected {
+            break;
+        }
+        assert!(
+            Instant::now() < count_deadline,
+            "controller exposes {visible} of {expected} namespaces before the delete proof deadline"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    KernelDeleteFixture {
+        root,
+        manager: Some(manager),
+        connections: Some(connections),
+        controller: Some(controller),
+    }
 }
 
 /// A controller with 400 exported namespaces must retire through the engine
@@ -282,32 +341,35 @@ fn many_namespace_fixture(
 #[ignore = "needs root and nvmet-tcp"]
 fn delete_controller_with_many_namespaces_does_not_time_out() {
     const NAMESPACES: u64 = 400;
-    let (root, mut manager, connections, mut controller) =
-        many_namespace_fixture("many", [12; 16], NAMESPACES, 42, 43);
-    controller.clear_keep_alive_hook_for_test();
-    let controller_name = controller.name_for_test().to_owned();
+    let mut fixture = many_namespace_fixture("many", [12; 16], NAMESPACES, 42, 43);
+    fixture.controller().clear_keep_alive_hook_for_test();
+    let controller_name = fixture.controller().name_for_test().to_owned();
     let expected_ms =
         delete_keep_alive_tmo(u32::try_from(NAMESPACES).expect("namespace count fits in u32"))
             * 1_000;
-    controller.set_after_keep_alive_hook_for_test(Arc::new(move || {
-        let actual = get_keep_alive_timer(&controller_name)
-            .expect("read back the controller keep-alive timer");
-        assert_ne!(
-            actual, 5_000,
-            "the readback must differ from the connect-time 5 s keep-alive"
-        );
-        assert_eq!(
-            actual, expected_ms,
-            "nvmet must accept the raised keep-alive before delete_controller"
-        );
-    }));
+    fixture
+        .controller()
+        .set_after_keep_alive_hook_for_test(Arc::new(move || {
+            let actual = get_keep_alive_timer(&controller_name)
+                .expect("read back the controller keep-alive timer");
+            assert_ne!(
+                actual, 5_000,
+                "the readback must differ from the connect-time 5 s keep-alive"
+            );
+            assert_eq!(
+                actual, expected_ms,
+                "nvmet must accept the raised keep-alive before delete_controller"
+            );
+        }));
     let marker = format!("delete-many-namespaces-proof-start {}", std::process::id());
     write_kernel_log(&marker).expect("write the kernel log marker");
     let close_deadline = Instant::now() + Duration::from_secs(60);
     let started = Instant::now();
-    controller
+    fixture
+        .controller()
         .disconnect(close_deadline)
         .expect("disconnect the controller with many namespaces");
+    fixture.controller = None;
     let elapsed = started.elapsed();
     assert!(
         elapsed < Duration::from_secs(60),
@@ -328,9 +390,7 @@ fn delete_controller_with_many_namespaces_does_not_time_out() {
         failures.is_empty(),
         "controller delete logged a Property Set error or keep-alive expiry: {failures:?}"
     );
-    drop(connections);
-    manager.shutdown().expect("shut the target down");
-    fs::remove_dir_all(&root).expect("remove the kernel delete root");
+    fixture.finish().expect("shut the target down");
 }
 
 /// Negative control for the proof above: with the engine's keep-alive raise
@@ -341,9 +401,8 @@ fn delete_controller_with_many_namespaces_does_not_time_out() {
 #[ignore = "needs root and nvmet-tcp"]
 fn delete_controller_with_low_keep_alive_reports_property_set_error() {
     const NAMESPACES: u64 = 400;
-    let (root, mut manager, connections, mut controller) =
-        many_namespace_fixture("low-kato", [13; 16], NAMESPACES, 44, 45);
-    let controller_name = controller.name_for_test().to_owned();
+    let mut fixture = many_namespace_fixture("low-kato", [13; 16], NAMESPACES, 44, 45);
+    let controller_name = fixture.controller().name_for_test().to_owned();
     // Keep the test no-op keep-alive hook so the engine does not raise KATO.
     let deadline = Instant::now() + Duration::from_secs(30);
     set_keep_alive_timer_for_test(&controller_name, 1, deadline)
@@ -356,7 +415,8 @@ fn delete_controller_with_low_keep_alive_reports_property_set_error() {
     let marker = format!("delete-low-keep-alive-proof-start {}", std::process::id());
     write_kernel_log(&marker).expect("write the kernel log marker");
     let close_deadline = Instant::now() + Duration::from_secs(60);
-    let _ = controller.disconnect(close_deadline);
+    let _ = fixture.controller().disconnect(close_deadline);
+    fixture.controller = None;
     let log = kernel_log().expect("read the kernel log");
     let Some(start) = log.rfind(&marker) else {
         panic!("the kernel ring dropped the negative-control marker; the run cannot be checked");
@@ -370,7 +430,5 @@ fn delete_controller_with_low_keep_alive_reports_property_set_error() {
         "the negative control must observe a Property Set error; log after marker: {:?}",
         &log[start..]
     );
-    drop(connections);
-    let _ = manager.shutdown();
-    let _ = fs::remove_dir_all(&root);
+    let _ = fixture.finish();
 }

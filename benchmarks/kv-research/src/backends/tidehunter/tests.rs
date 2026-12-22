@@ -1007,11 +1007,6 @@ fn external_preparation_records_contract_modes_and_omits_native_defaults() {
         VisibilityMode::Native,
         "an omitted visibility key must prepare the native mode"
     );
-    assert_eq!(
-        default_remote.recovery,
-        RecoveryContract::Native,
-        "an omitted recovery key must prepare the native contract"
-    );
     let raw: serde_json::Value =
         serde_json::from_slice(&fs::read(default_output.join("remote.json")).unwrap()).unwrap();
     assert!(
@@ -1021,7 +1016,6 @@ fn external_preparation_records_contract_modes_and_omits_native_defaults() {
 
     let mut opted_in = base.clone();
     opted_in["visibility"] = serde_json::json!("global_prefix");
-    opted_in["recovery"] = serde_json::json!("committed_witness");
     fs::write(&input, serde_json::to_vec(&opted_in).unwrap()).unwrap();
     let opted_in_output = root.join("opt-in");
     prepare_external_case_file(&input, &opted_in_output).unwrap();
@@ -1031,11 +1025,6 @@ fn external_preparation_records_contract_modes_and_omits_native_defaults() {
         remote.visibility,
         VisibilityMode::GlobalPrefix,
         "the requested visibility arm must reach the prepared document"
-    );
-    assert_eq!(
-        remote.recovery,
-        RecoveryContract::CommittedWitness,
-        "the requested recovery arm must reach the prepared document"
     );
 
     let mut unknown = base;

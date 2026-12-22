@@ -337,7 +337,6 @@ def prepare(directory, schema, db_root, *, shape_yamls, hosts, port, transport, 
                 live_target_pool=live_target_pool(
                     live_host, live_transport, partition, number),
                 wal_member_read_policy='async', wal_prewrite=True,
-                max_device_reads_per_status=128,
                 durability=dict(max_unsynced_age_ms=None,
                                 max_pending_completions=OWNER_MAX_PENDING_COMPLETIONS))
             if is_trusted(owner_transports[partition]):

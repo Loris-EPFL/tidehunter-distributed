@@ -19,6 +19,16 @@ const COPY_DURABLE_LAG_MULTIPLE: u32 = 8;
 /// large `lag_ms` must not turn it into an hours-long stall.
 const COPY_DURABLE_WAIT_CAP: Duration = Duration::from_secs(120);
 
+/// A `wait_through` timeout is retryable: it defers a cadence snapshot and is
+/// returned to an explicit `flush_index` caller without fail-stop. Terminal
+/// owner failures set `cut_failed` and are not matched here.
+fn wait_through_timeout(error: &LocalDbError) -> bool {
+    error.kind() == std::io::ErrorKind::TimedOut
+        || error
+            .message()
+            .contains("durable cut did not cover sequence")
+}
+
 impl WriteCore {
     pub(in crate::distributed::remote_db) fn drain(&self) -> Result<(), LocalDbError> {
         self.ensure_healthy()
@@ -43,8 +53,10 @@ impl WriteCore {
     ) -> Result<StoredSnapshot, LocalDbError> {
         let next = self.sequencer.next();
         self.wait_published_before(next)?;
-        let result = self.snapshot_table();
-        if let Err(error) = &result {
+        let result = self.snapshot_table_with_timeout(true);
+        if let Err(error) = &result
+            && !wait_through_timeout(error)
+        {
             self.fail(LocalDbError::new(error.message()));
         }
         result
@@ -55,7 +67,53 @@ impl WriteCore {
     pub(in crate::distributed::remote_db) fn snapshot_table(
         &self,
     ) -> Result<StoredSnapshot, LocalDbError> {
-        self.table.snapshot_with(&self.older_streams()?)
+        self.snapshot_table_with_timeout(false)
+    }
+
+    /// One bounded sync attempt and one retry per snapshot pass. A slow owner
+    /// leaves the previous region and files in place as a deferred pass (the
+    /// next cadence check retries); a terminal owner or store failure is
+    /// returned as an error. An explicit `flush_index` asks for the timeout as
+    /// its caller's error instead.
+    fn snapshot_table_with_timeout(
+        &self,
+        timeout_is_error: bool,
+    ) -> Result<StoredSnapshot, LocalDbError> {
+        let mut synced = false;
+        loop {
+            let snapshot = self.table.snapshot_with(&self.older_streams()?)?;
+            let Some(target) = snapshot.deferred_sync else {
+                return Ok(snapshot);
+            };
+            if synced {
+                // The floor moved again while this pass waited. Defer to the
+                // next cadence check rather than looping without a bound.
+                return Ok(snapshot);
+            }
+            // A DropCells clear captured by this pass is not yet proven on the
+            // owners. Sync through its version and retry the pass once; no
+            // snapshot lock is held while waiting. A Synchronous race can see
+            // the floor before advance_applied sets its durable front; return
+            // the pass as deferred so the next check stores it.
+            let Some(cut) = self.durable_cut.get() else {
+                return Ok(snapshot);
+            };
+            if target.epoch != self.epoch {
+                return Err(LocalDbError::new(format!(
+                    "snapshot target {target:?} is outside epoch {}",
+                    self.epoch
+                )));
+            }
+            let lag = Duration::from_millis(self.config.durable_cut.lag_ms);
+            let renudge = lag.min(DURABLE_PROGRESS_MAX_WAIT);
+            match cut.wait_through(target.sequence, self.config.timeout, renudge) {
+                Ok(()) => synced = true,
+                Err(error) if !timeout_is_error && !error.is_durable_cut_failed() => {
+                    return Ok(snapshot);
+                }
+                Err(error) => return Err(error),
+            }
+        }
     }
 
     /// A snapshot that covers a relocation scan cut; see
@@ -124,22 +182,26 @@ impl WriteCore {
         )
     }
 
+    /// Explicit durability barrier for the prefix captured at entry: every
+    /// batch below `next` is published and, on the Native tier, synced on its
+    /// owner and covered by the persisted durable cut before this returns.
+    ///
+    /// Concurrent writers take sequences at or above `next`. A write above the
+    /// target on another owner can add at most one sync of that owner (its next
+    /// sync covers the newer batch); if that owner is wedged, this flush ends in
+    /// the timeout below. A terminal owner failure returns
+    /// [`LocalDbError::durable_cut_failed`]; a wedged owner returns a
+    /// `TimedOut` error after `config.timeout`. On the Synchronous tier (no
+    /// durable cut) each owner already synced every acknowledged batch before
+    /// its acknowledgement, so the published prefix is durable on return.
     pub(in crate::distributed::remote_db) fn flush_durable(&self) -> Result<(), LocalDbError> {
         self.ensure_healthy()?;
         let next = self.sequencer.next();
         self.wait_published_before(next)?;
-        let mut owners: Vec<_> = self
-            .clients
-            .iter()
-            .map(|worker| worker.control_handle())
-            .collect();
-        super::super::endpoint_map(&mut owners, |_, owner| {
-            owner.control(|client| client.status().map(|_| ()))
-        })?;
-        // Every sequence below `next` is now published and synced, or aborted:
-        // the explicit flush survives recovery only once the record says so.
         if let Some(cut) = self.durable_cut.get() {
-            cut.certify(next)?;
+            let renudge = Duration::from_millis(self.config.durable_cut.lag_ms)
+                .min(DURABLE_PROGRESS_MAX_WAIT);
+            cut.wait_through(next, self.config.timeout, renudge)?;
         }
         self.ensure_healthy()
     }
@@ -224,6 +286,14 @@ impl WriteCore {
         self.durable_cut
             .get()
             .map_or_else(super::super::DurableCutStats::default, |cut| cut.stats())
+    }
+
+    /// Test hook: how many nudge requests `wait_through` issued to `owner`.
+    #[cfg(test)]
+    pub(in crate::distributed::remote_db) fn durable_cut_owner_nudges(&self, owner: usize) -> u64 {
+        self.durable_cut
+            .get()
+            .map_or(0, |cut| cut.owner_nudges(owner))
     }
 
     pub(in crate::distributed::remote_db) fn database_stats(&self) -> LocalDbStats {

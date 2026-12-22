@@ -11,7 +11,6 @@ use std::io;
 use std::net::{SocketAddr, TcpListener};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tidehunter::distributed::durability::{DurabilityConfig, DurabilityTier};
 use tidehunter::distributed::nvmeof::NvmeofTransport;
@@ -19,7 +18,7 @@ use tidehunter::distributed::remote_db::{RemoteDatabaseConfig, RemoteEndpoint};
 use tidehunter::distributed::storage::LocalInventoryConfig;
 use tidehunter::distributed::tcp::{
     HostDurabilityDefaults, LiveClientConfig, LiveTargetPool, OwnerHost, OwnerHostConfig,
-    PollingPolicy, TcpLimits, TlsFiles, Transport,
+    PollingPolicy, ServeShutdown, TcpLimits, TlsFiles, Transport,
 };
 use tidehunter::key_shape::KeyShape;
 use tidehunter::metrics::Metrics;
@@ -308,7 +307,6 @@ fn host_config(
         // default is on. The cloud and local harnesses rebind each case's
         // owner_wal_prewrite before validating the launch.
         wal_prewrite: false,
-        max_device_reads_per_status: 128,
         durability: HostDurabilityDefaults {
             max_unsynced_age_ms: durability.max_unsynced_age_ms,
             max_pending_completions: durability.max_pending_completions,
@@ -438,13 +436,13 @@ impl ShutdownSignal {
 /// a later signal is logged and ignored so it can neither restart nor abort
 /// the teardown already in progress.
 #[cfg(target_os = "linux")]
-fn request_shutdown(shutdown: &AtomicBool, source: &str) -> bool {
-    if shutdown.swap(true, Ordering::Release) {
-        println!("storage_node_shutdown=already_started source={source} action=ignored");
-        false
-    } else {
+fn request_shutdown(shutdown: &ServeShutdown, source: &str) -> bool {
+    if shutdown.stop() {
         println!("storage_node_shutdown=started source={source}");
         true
+    } else {
+        println!("storage_node_shutdown=already_started source={source} action=ignored");
+        false
     }
 }
 
@@ -494,7 +492,9 @@ fn block_shutdown_signals() -> io::Result<()> {
 /// It never returns: after the first request the process is already tearing
 /// down, and every later signal is only logged.
 #[cfg(target_os = "linux")]
-fn spawn_signal_stop_monitor(shutdown: Arc<AtomicBool>) -> io::Result<std::thread::JoinHandle<()>> {
+fn spawn_signal_stop_monitor(
+    shutdown: Arc<ServeShutdown>,
+) -> io::Result<std::thread::JoinHandle<()>> {
     let set = shutdown_signal_set()?;
     std::thread::Builder::new()
         .name("owner-signal-monitor".into())
@@ -581,7 +581,7 @@ pub fn maybe_run_storage_node() -> Result<bool> {
     // Shared by the stop-file monitor, the signal monitor and `host.serve`.
     // Creating it before the host opens lets a signal that arrives during
     // startup stop the listener as soon as it is bound.
-    let shutdown = Arc::new(AtomicBool::new(false));
+    let shutdown = Arc::new(ServeShutdown::new()?);
     #[cfg(target_os = "linux")]
     let _signal_monitor = spawn_signal_stop_monitor(Arc::clone(&shutdown))?;
     // If a controller is killed, its children must not remain as orphan servers.
@@ -648,9 +648,9 @@ pub fn maybe_run_storage_node() -> Result<bool> {
     let monitor_shutdown = shutdown.clone();
     let stop_file = config.stop_file.clone();
     let monitor = std::thread::spawn(move || {
-        while !monitor_shutdown.load(Ordering::Acquire) {
+        while !monitor_shutdown.is_stopped() {
             if stop_file.exists() {
-                monitor_shutdown.store(true, Ordering::Release);
+                monitor_shutdown.stop();
                 break;
             }
             std::thread::sleep(Duration::from_millis(10));
@@ -662,7 +662,7 @@ pub fn maybe_run_storage_node() -> Result<bool> {
         config.limits,
         shutdown.clone(),
     );
-    shutdown.store(true, Ordering::Release);
+    shutdown.stop();
     monitor
         .join()
         .map_err(|_| io::Error::other("node stop monitor panicked"))?;

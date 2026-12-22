@@ -456,7 +456,7 @@ pub struct LiveIo {
     /// enter posted, so their I/O stage starts at the submit syscall even when
     /// the submission was merged into the leader's waiting enter.
     last_submit_at: Option<Instant>,
-    /// Worker wake eventfd that producers and the committer write.
+    /// Worker wake eventfd that producers write.
     wake_fd: Option<RawFd>,
     /// The ring watches `wake_fd` with a poll request, so a write posts a CQE
     /// and ends a blocked enter. False after a refusal or at teardown.
@@ -792,7 +792,7 @@ impl LiveIo {
 
     /// Watch the worker wake eventfd with a ring poll request.
     ///
-    /// A producer or the committer writes this descriptor, so its poll CQE
+    /// A producer writes this descriptor, so its poll CQE
     /// ends a blocked `io_uring_enter(GETEVENTS)` exactly as a frame CQE does.
     /// The descriptor is deliberately *not* registered as the ring completion
     /// eventfd in this mode: that signal would make the poll fire on its own
@@ -818,13 +818,6 @@ impl LiveIo {
         }
         self.wake_poll_enabled = false;
         self.ring.register_eventfd(fd)
-    }
-
-    /// Whether a ring poll watches the worker wake. The caller keeps the ring
-    /// wait for a wait with no completion when this is true; otherwise it
-    /// polls the descriptor itself.
-    pub(crate) fn wake_poll_active(&self) -> bool {
-        self.wake_poll_enabled
     }
 
     /// Stop watching the worker wake; the caller releases the descriptor. The

@@ -9,8 +9,6 @@ use std::process::Command;
 
 #[path = "reactor_tests.rs"]
 pub(in crate::distributed::tcp) mod multiplexed;
-#[path = "position_tests.rs"]
-mod position_tests;
 #[path = "wal_replay_tests.rs"]
 mod wal_replay;
 
@@ -148,10 +146,9 @@ pub(super) fn config(root: &Path) -> NodeConfig {
             max_reference_metadata_bytes: 1024 * 1024,
         },
         wal_member_read_policy: Default::default(),
-        // Shared fixture fills WAL extents lazily in the background preparer;
-        // `wal_prewrite` opts into an eager fill inside the owner open.
+        // Shared fixture allocates WAL extents lazily in the background
+        // preparer; `wal_prewrite` opts into early file allocation at open.
         wal_prewrite: false,
-        max_device_reads_per_status: default_device_reads(),
         live_target: None,
     }
 }
@@ -160,13 +157,11 @@ fn static_node_validation_opens_no_runtime_resources() {
     let temp = tempdir::TempDir::new("static-node-config").unwrap();
     let mut config = config(&temp.path().join("absent-node-root"));
     assert!(config.validate().is_ok());
-    for fault in 0..5 {
+    for fault in 0..3 {
         let mut invalid = config.clone();
         match fault {
-            0 => invalid.max_device_reads_per_status = 0,
-            1 => invalid.partition.inventory.epoch = 2,
-            2 => invalid.partition.inventory.segment_generation = 2,
-            3 => invalid.max_device_reads_per_status = 4097,
+            0 => invalid.partition.inventory.epoch = 2,
+            1 => invalid.partition.inventory.segment_generation = 2,
             _ => invalid.shape_yaml = "invalid shape".into(),
         }
         assert!(invalid.validate().is_err());
@@ -517,7 +512,7 @@ fn authenticated_roundtrip(transport: Transport) {
     .unwrap();
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let endpoint = listener.local_addr().unwrap().to_string();
-    let shutdown = Arc::new(AtomicBool::new(false));
+    let shutdown = Arc::new(ServeShutdown::new().unwrap());
     let stop = shutdown.clone();
     let server = node.clone();
     let server_tls = tls.clone();
@@ -628,7 +623,7 @@ fn authenticated_roundtrip(transport: Transport) {
     client.seal(2).unwrap();
     assert!(client.fence_to(2).is_err());
     drop(client);
-    shutdown.store(true, Ordering::Release);
+    shutdown.stop();
     worker.join().unwrap();
 }
 
@@ -648,8 +643,15 @@ fn node_yaml_rejects_removed_cache_and_resident_settings() {
         "read_max_inflight_requests: 32",
         "read_max_inflight_bytes: 4096",
         "resident_reads: {}",
+        "max_device_reads_per_status: 128",
     ] {
-        assert!(serde_yaml::from_str::<NodeConfig>(&format!("{yaml}\n{field}\n")).is_err());
+        let error = serde_yaml::from_str::<NodeConfig>(&format!("{yaml}\n{field}\n"))
+            .expect_err("a removed config key must fail to parse");
+        let field = field.split(':').next().expect("key name");
+        assert!(
+            error.to_string().contains(field),
+            "the error must name the removed key {field}: {error}"
+        );
     }
     let tls_yaml = serde_yaml::to_string(&TlsFiles {
         transport: Transport::Tcp,
@@ -730,8 +732,8 @@ fn retry_safe_set_matches_the_idempotent_protocol_requests() {
             },
         ),
         (
-            "checkpoint_position",
-            Request::CheckpointPosition {
+            "retired_checkpoint_position",
+            Request::RetiredCheckpointPosition {
                 authority_epoch: 1,
                 epoch: 1,
                 through: 0,
@@ -785,7 +787,6 @@ fn retry_safe_set_matches_the_idempotent_protocol_requests() {
                 through: 0,
                 close: false,
                 lease_next: false,
-                witness: None,
             },
         ),
         (

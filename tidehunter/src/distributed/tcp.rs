@@ -162,7 +162,15 @@ pub use inventory::{FileMaintenanceStats, NodeInventory};
 /// version is bumped with the payload change, as 29 shipped the transport
 /// field, so a mixed fleet refuses at the preface instead of decoding a reply
 /// with one extra field.
-const PROTOCOL: u32 = 41;
+/// 42 (owner parity) retires CheckpointPosition: request tag 9 and response
+/// tag 0 stay reserved and are never reused. The protocol step has no live
+/// caller after the hybrid index; a peer that sends the retired tag gets an
+/// error and a new request kind never takes its place.
+/// 43 exports the owner's `deferred_retirements` in the `PartitionStats`
+/// partition payload (response tag 12; payload change in place).
+/// 44 removes the `witness` field of AdoptLiveExtent (payload change in
+/// place; tag unchanged). This is the committed-witness removal.
+const PROTOCOL: u32 = 44;
 pub(crate) const HARD_FRAME_LIMIT: usize = 64 * 1024 * 1024;
 /// Leave one protocol request slot available for ordered checkpoint control.
 pub(super) const APPEND_COMMAND_WINDOW: usize = reactor::SESSION_REQUESTS - 1;
@@ -216,22 +224,19 @@ pub struct NodeConfig {
     /// not by a configured count.
     pub partition: PartitionConfig,
     pub shape_yaml: String,
-    /// Member read policy of owner WAL reads; with `Async`, also bounds each
-    /// live record resolution (see `max_device_reads_per_status`).
+    /// Retained owner read policy setting; it no longer changes owner behavior.
+    /// Live record resolution uses the negotiated `TcpLimits::max_reads`.
     #[serde(default = "default_async_read_policy")]
     pub wal_member_read_policy: super::storage::WalMemberReadPolicy,
-    /// Eagerly write and sync zeros across each whole external WAL file when the
-    /// owner creates it, instead of the default fragment fill. A synchronous
-    /// owner materializes each lease fragment before granting it even with this
-    /// off; a native owner pays no fill unless this is on. On by default and
-    /// always serialized: an absent key means on, and opting out requires
-    /// `false`.
+    /// Preallocate (`fallocate`) WAL files early: the first file when the owner
+    /// creates a stream, later files with the lookahead maps. When false, a
+    /// file is allocated when it is first prepared for a lease. No setting
+    /// writes zeros to a whole file, and a recovered stream is never written.
+    /// The synchronous tier fills each fragment before its grant; the native
+    /// tier never fills. On by default and always serialized: an absent key
+    /// means on, and opting out requires `false`.
     #[serde(default = "default_wal_prewrite")]
     pub wal_prewrite: bool,
-    /// With `wal_member_read_policy: async`, caps `NodeStatus::max_reads` and
-    /// the members of one `ResolveLiveRecords` request.
-    #[serde(default = "default_device_reads")]
-    pub max_device_reads_per_status: usize,
     /// Optional live target. Once enabled, its persisted configuration is
     /// required on every restart so outstanding namespaces can be revoked.
     #[serde(default)]
@@ -242,7 +247,6 @@ impl NodeConfig {
     /// Validate static owner settings without opening files, sockets or nvmet.
     pub fn validate(&self) -> Result<(), TcpError> {
         self.validated_shape()?;
-        self.validate_reads()?;
         if let Some(target) = &self.live_target {
             super::nvmeof::live_target::validate_config(target).map_err(TcpError::component)?;
         }
@@ -256,19 +260,6 @@ impl NodeConfig {
         }
         KeyShape::from_yaml(&self.shape_yaml).map_err(TcpError::component)
     }
-
-    fn validate_reads(&self) -> Result<(), TcpError> {
-        validate_device_read_limit(self.max_device_reads_per_status)
-    }
-}
-
-fn validate_device_read_limit(limit: usize) -> Result<(), TcpError> {
-    if !(1..=4096).contains(&limit) {
-        return Err(TcpError::new(
-            "max_device_reads_per_status must be in 1..=4096",
-        ));
-    }
-    Ok(())
 }
 
 fn default_wal_prewrite() -> bool {
@@ -276,9 +267,6 @@ fn default_wal_prewrite() -> bool {
 }
 fn default_async_read_policy() -> super::storage::WalMemberReadPolicy {
     super::storage::WalMemberReadPolicy::Async
-}
-fn default_device_reads() -> usize {
-    128
 }
 /// TLS credentials and transport selection. Trusted TCP and trusted OFI require
 /// empty credential paths; mutual-TLS modes require a dedicated CA.
@@ -325,7 +313,7 @@ pub enum PollingPolicy {
 /// may create one inline also uses it: a group reservation, a lease, live
 /// record resolution, prelease, and an adoption that leases the next extent.
 /// `StorageNode::live_inline_export_stats` counts how often each one did.
-/// Other data requests, including position proofs, do not use it.
+/// Other data requests do not use it.
 pub const LIFECYCLE_TIMEOUT: Duration = Duration::from_millis(34_500);
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -372,6 +360,46 @@ impl TcpLimits {
             return Err(TcpError::new("invalid transport limits"));
         }
         Ok(())
+    }
+}
+
+/// Owner shutdown flag with a level-triggered wake descriptor. `stop` sets the
+/// flag before it signals the wake, so a waiter that arms the descriptor and
+/// then checks the flag cannot miss a stop: a later stop signals the armed fd.
+pub struct ServeShutdown {
+    stopped: AtomicBool,
+    wake: WakeFd,
+}
+
+impl ServeShutdown {
+    /// Create a shutdown flag and its wake descriptor.
+    pub fn new() -> Result<Self, TcpError> {
+        Ok(Self {
+            stopped: AtomicBool::new(false),
+            wake: WakeFd::for_progress("shutdown wake")?,
+        })
+    }
+
+    /// Request shutdown: publish the flag, then make the wake readable.
+    /// Returns whether this call made the first request.
+    pub fn stop(&self) -> bool {
+        // AcqRel publishes the flag to `is_stopped` and orders the first
+        // requester's signal after it.
+        let first = !self.stopped.swap(true, Ordering::AcqRel);
+        // The eventfd stays open while `self` is borrowed and a full counter
+        // already means readable, so this signal cannot fail in normal use.
+        let _ = self.wake.signal();
+        first
+    }
+
+    /// Whether shutdown was requested.
+    #[must_use]
+    pub fn is_stopped(&self) -> bool {
+        self.stopped.load(Ordering::Acquire)
+    }
+
+    pub(super) fn wake(&self) -> &WakeFd {
+        &self.wake
     }
 }
 
@@ -850,8 +878,12 @@ enum Request {
     OwnerTimelineArm { limit: usize },
     /// Tag 8.
     OwnerTimelineFetch { offset: usize },
-    /// Tag 9.
-    CheckpointPosition {
+    /// Tag 9. Retired CheckpointPosition request shape; the tag is never reused.
+    #[allow(
+        dead_code,
+        reason = "retired request tag 9 stays reserved for wire compatibility"
+    )]
+    RetiredCheckpointPosition {
         authority_epoch: u64,
         epoch: u64,
         through: u64,
@@ -894,16 +926,13 @@ enum Request {
     ShutdownLiveTarget { epoch: u64 },
     /// Tag 17.
     LeaseLiveExtent { epoch: u64 },
-    /// Tag 18. `witness` is the coordinator's committed-prefix witness of the
-    /// extent: the owner adopts and publishes nothing beyond `committed_end`
-    /// and verifies the receipt count and digest when `through` reaches it.
+    /// Tag 18.
     AdoptLiveExtent {
         epoch: u64,
         token: [u8; 16],
         through: u64,
         close: bool,
         lease_next: bool,
-        witness: Option<super::nvmeof::live_storage::LiveCommitWitness>,
     },
     /// Tag 19.
     OpenLiveExports { authority_epoch: u64 },
@@ -1041,8 +1070,8 @@ enum Request {
 impl Request {
     /// Startup/recovery negotiation, durable epoch/retirement maintenance and
     /// live export creation have a different contract from data-path control
-    /// messages. A position proof must not extend its caller's data SLA. Client
-    /// and owner both derive their deadline from this method.
+    /// messages. A data-path control must not extend its caller's data SLA.
+    /// Client and owner both derive their deadline from this method.
     fn timeout(&self, data_timeout: Duration) -> Duration {
         let lifecycle = match self {
             Self::RetirementFiles { .. }
@@ -1062,7 +1091,7 @@ impl Request {
             | Self::ConnectionProfile { .. }
             | Self::OwnerTimelineArm { .. }
             | Self::OwnerTimelineFetch { .. }
-            | Self::CheckpointPosition { .. }
+            | Self::RetiredCheckpointPosition { .. }
             // A lease renewal is memory work on a lease thread: it must not
             // wait for a lifecycle-class budget, and the data timeout bounds
             // the request's own flight.
@@ -1205,8 +1234,12 @@ pub struct ControlStats {
 /// See `Request` for the wire-tag rules.
 #[derive(Serialize, Deserialize, strum::AsRefStr)]
 enum Response {
-    /// Tag 0.
-    CheckpointPosition {
+    /// Tag 0. Retired CheckpointPosition reply shape; the tag is never reused.
+    #[allow(
+        dead_code,
+        reason = "retired response tag 0 stays reserved for wire compatibility"
+    )]
+    RetiredCheckpointPosition {
         database: [u8; 16],
         partition: u32,
         epoch: u64,
@@ -1346,10 +1379,7 @@ impl StorageNode {
         if let Some(error) = super::sys::route_unavailable() {
             return Err(TcpError::new(error));
         }
-        config.validate_reads()?;
         let close_wake = WakeFd::for_progress("database close wake")?;
-        let wal_member_read_policy = config.wal_member_read_policy;
-        let max_device_reads_per_status = config.max_device_reads_per_status;
         let inventory = NodeInventory::open_with_mode(config, metrics, mode)?;
         let live_nvme_selected = inventory.live_target_configured;
         let lifecycle = inventory.lifecycle.clone();
@@ -1369,8 +1399,6 @@ impl StorageNode {
             persistence_failed,
             recoverable_live_failure: AtomicBool::new(false),
             poison_gate: Mutex::new(()),
-            wal_member_read_policy,
-            max_device_reads_per_status,
             transport: Arc::default(),
             live_control_gate: Mutex::new(()),
             archive_revoker: Mutex::new(Vec::new()),
@@ -1824,7 +1852,7 @@ impl StorageNode {
         listener: TcpListener,
         tls: TlsFiles,
         limits: TcpLimits,
-        shutdown: Arc<AtomicBool>,
+        shutdown: Arc<ServeShutdown>,
     ) -> Result<(), TcpError> {
         limits.validate()?;
         self.validate_limits(limits)?;
@@ -1834,10 +1862,8 @@ impl StorageNode {
             tls,
             limits,
             shutdown,
-            Arc::new(move |session_id, session, verifier, shutdown, wake| {
-                reactor::serve_session(
-                    &node, session_id, session, limits, shutdown, wake, verifier, None,
-                )
+            Arc::new(move |session_id, session, verifier, shutdown| {
+                reactor::serve_session(&node, session_id, session, limits, shutdown, verifier, None)
             }),
         )
     }
@@ -1896,7 +1922,7 @@ impl StorageNode {
 
     #[cfg(test)]
     fn handle(&self, request: Request, limits: TcpLimits) -> Result<Response, TcpError> {
-        self.control_context.handle_profiled(request, limits, None)
+        self.control_context.handle_profiled(request, limits)
     }
 }
 

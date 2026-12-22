@@ -1203,6 +1203,34 @@ fn fragment_lookahead_materializes_exactly_the_next_fragment() {
     );
 }
 
+/// An unprepared lease prepares its WAL file while the owner state lock is
+/// free; the mapper's fallocate must never stall state users.
+#[test]
+fn lease_prepares_file_without_holding_state_lock() {
+    let (_temp, config, log) = fixture();
+    let log = Arc::new(log);
+    let (entered, resume) = log.pause_live(LivePausePoint::LeasePreparingFile);
+    let owner = Arc::clone(&log);
+    let auth = authority(&config);
+    let (tx, rx) = std::sync::mpsc::sync_channel(1);
+    let worker = std::thread::spawn(move || {
+        let result = owner.lease_live_extent(auth);
+        tx.send(result).expect("lease result receiver");
+    });
+    entered
+        .recv_timeout(Duration::from_secs(5))
+        .expect("the lease reached WAL file preparation");
+    assert!(
+        log.state.try_lock().is_some(),
+        "the owner state lock must be free while the WAL file is prepared"
+    );
+    resume.send(()).unwrap();
+    worker.join().unwrap();
+    rx.recv_timeout(Duration::from_secs(5))
+        .expect("the lease completed")
+        .expect("the lease succeeded");
+}
+
 /// A grant whose fragment the preparer has not reached completes exactly that
 /// one fragment's fill and data barrier before it returns; the following
 /// fragment stays unwritten (the cold fallback under the lease's lock).

@@ -1020,13 +1020,28 @@ fn iterator_prefetch_mixes_resident_and_fetched_rows() {
     let mut model = std::collections::BTreeMap::new();
     for cell in 0..16u32 {
         let mut batch = db.write_batch();
-        for slot in 0..4u32 {
+        for slot in 0..2u32 {
             let key = cell_key(cell, slot);
             let value = vec![(cell * 4 + slot) as u8; 32];
             batch.write(ks, key.clone(), value.clone());
             model.insert(key, value);
         }
         batch.commit().expect("commit cell batch");
+        // Promotion order inside a batch is the PendingTable HashMap order, as
+        // in native. After commit returned, a read runs get_checkpoint and
+        // promotes both batch slots under the row lock before slots 2 and 3 are
+        // installed.
+        let _ = db
+            .get(ks, &cell_key(cell, 0))
+            .expect("read after commit promotes the batch slots");
+        for slot in 2..4u32 {
+            let key = cell_key(cell, slot);
+            let value = vec![(cell * 4 + slot) as u8; 32];
+            let mut single = db.write_batch();
+            single.write(ks, key.clone(), value.clone());
+            single.commit().expect("commit single resident put");
+            model.insert(key, value);
+        }
     }
     let remote = db.remote_for_test();
     remote.drain().expect("drain");
@@ -1038,7 +1053,7 @@ fn iterator_prefetch_mixes_resident_and_fetched_rows() {
         .expect("resolve resident premise");
     assert!(
         matches!(resident, Some(ResolvedValue::Resident { .. })),
-        "premise: the last two written keys of a cell are resident: {resident:?}"
+        "premise: the last two single puts of a cell are resident: {resident:?}"
     );
     let fetched = remote
         .hybrid_table()
@@ -1046,7 +1061,7 @@ fn iterator_prefetch_mixes_resident_and_fetched_rows() {
         .expect("resolve fetched premise");
     assert!(
         matches!(fetched, Some(ResolvedValue::Position(_))),
-        "premise: the first two keys of a cell are fetched: {fetched:?}"
+        "premise: the first two batch keys of a cell are fetched: {fetched:?}"
     );
     for prefetch in [1usize, 2, 4, 8, 64] {
         for bounds in [
@@ -1192,6 +1207,301 @@ fn iterator_prefetch_prefix_reduction_keeps_equal_prefix_candidates() {
         );
     }
     let _ = db.wait_for_background_threads_to_finish();
+}
+
+#[test]
+fn sui_presence_checks_do_not_refill_reduced_value_cache() {
+    use crate::distributed::hybrid::table::ResolvedValue;
+    use crate::distributed::sui::Db;
+    use crate::key_shape::{KeyIndexing, KeySpaceConfig, KeyType};
+    let shape = KeyShape::new_single_config_indexing(
+        KeyIndexing::key_reduction(8, 0..4),
+        1,
+        KeyType::uniform(1),
+        KeySpaceConfig::new().with_value_cache_size(8),
+    );
+    let mut fixture = Fixture::new_with_shape(128, shape);
+    fixture.config.read_cache_bytes = 0;
+    let path = fixture.temp.path().join("authority");
+    let keys: Vec<Vec<u8>> = (0u32..3)
+        .map(|index| {
+            let mut key = vec![0u8; 8];
+            key[..4].copy_from_slice(&index.to_be_bytes());
+            key
+        })
+        .collect();
+    {
+        let db =
+            Db::open_remote_local_fixture(&path, fixture.shape.clone(), fixture.config.clone())
+                .expect("open the fixture database");
+        let ks = db.ks("root");
+        let mut batch = db.write_batch();
+        for (index, key) in keys.iter().enumerate() {
+            batch.write(ks, key.clone(), vec![index as u8; 32]);
+        }
+        batch.commit().expect("commit the fixture batch");
+        db.wait_for_background_threads_to_finish()
+            .expect("close the fixture database");
+    }
+
+    let db = Db::open_remote_local_fixture(&path, fixture.shape.clone(), fixture.config.clone())
+        .expect("reopen the fixture database");
+    let ks = db.ks("root");
+    let remote = db.remote_for_test();
+    let cut = remote.hybrid_table().live_cut();
+    assert!(
+        matches!(
+            remote
+                .hybrid_table()
+                .get_value(ks, &keys[0], cut)
+                .expect("resolve the first key"),
+            Some(ResolvedValue::Position(_))
+        ),
+        "premise: the reopened keyspace starts outside the value LRU"
+    );
+    let before = remote.live_read_submission_count();
+    assert!(db.exists(ks, &keys[0]).expect("exists the first key"));
+    assert!(
+        remote.live_read_submission_count() > before,
+        "premise: reduced-key exists reads the member to verify its full key"
+    );
+    assert!(
+        matches!(
+            remote
+                .hybrid_table()
+                .get_value(ks, &keys[0], cut)
+                .expect("resolve after exists"),
+            Some(ResolvedValue::Position(_))
+        ),
+        "exists must not seed the value LRU"
+    );
+    let after_exists = remote.live_read_submission_count();
+    assert_eq!(
+        db.get(ks, &keys[0]).expect("get the first key").as_deref(),
+        Some(&[0u8; 32][..])
+    );
+    assert!(
+        remote.live_read_submission_count() > after_exists,
+        "a get after exists must read the owner because exists did not refill the LRU"
+    );
+
+    let before_multi = remote.live_read_submission_count();
+    let present = db.multi_exists(ks, &keys[1..]);
+    assert!(
+        present
+            .iter()
+            .all(|found| *found.as_ref().expect("multi_exists result")),
+        "both reduced keys are present: {present:?}"
+    );
+    assert!(
+        remote.live_read_submission_count() > before_multi,
+        "premise: reduced-key multi_exists reads members to verify full keys"
+    );
+    assert!(
+        matches!(
+            remote
+                .hybrid_table()
+                .get_value(ks, &keys[1], cut)
+                .expect("resolve after multi_exists"),
+            Some(ResolvedValue::Position(_))
+        ),
+        "multi_exists must not seed the value LRU"
+    );
+    let after_multi = remote.live_read_submission_count();
+    assert_eq!(
+        db.get(ks, &keys[1]).expect("get the second key").as_deref(),
+        Some(&[1u8; 32][..])
+    );
+    assert!(
+        remote.live_read_submission_count() > after_multi,
+        "a get after multi_exists must read the owner because multi_exists did not refill the LRU"
+    );
+    let _ = db.wait_for_background_threads_to_finish();
+}
+
+#[test]
+fn remote_open_refuses_requested_batch_compression() {
+    use crate::compressed_batch::BatchCodec;
+    use crate::config::Config;
+    use crate::db::DbError;
+    use crate::distributed::sui::Db;
+    use crate::key_shape::KeyType;
+    let shape = KeyShape::new_single(4, 1, KeyType::uniform(1));
+    let fixture = Fixture::new_with_config(128, shape.clone(), 2, |config| {
+        config.index.batch_codec = Some(BatchCodec::Lz4);
+        config.index.compressed_batch_cache_bytes = Some(4096);
+    });
+    let path = fixture.temp.path().join("authority");
+    let error = Db::open_remote_local_fixture(&path, fixture.shape.clone(), fixture.config.clone())
+        .err()
+        .expect("batch compression is refused on the distributed route");
+    let DbError::Io(io) = error else {
+        panic!("the compression refusal is a typed input error");
+    };
+    assert_eq!(io.kind(), std::io::ErrorKind::InvalidInput);
+    let message = io.to_string();
+    assert!(
+        message.contains(&path.display().to_string()),
+        "the error names the database: {message}"
+    );
+    assert!(
+        message.contains("index.batch_codec")
+            && message.contains("index.compressed_batch_cache_bytes"),
+        "the error names the requested settings: {message}"
+    );
+    assert!(
+        message.contains("local disk"),
+        "the error states that the database can stay on local disk: {message}"
+    );
+
+    let native_dir = tempdir::TempDir::new("sui-native-compression").unwrap();
+    let mut native_config = Config::small();
+    native_config.batch_codec = Some(BatchCodec::Lz4);
+    native_config.compressed_batch_cache_bytes = Some(4096);
+    let native = Db::open_native(
+        native_dir.path(),
+        shape,
+        Arc::new(native_config),
+        crate::metrics::Metrics::new_in_enabled(&prometheus::Registry::new(), false),
+    )
+    .expect("native open keeps the compression setting");
+    let ks = native.ks("root");
+    let mut batch = native.write_batch();
+    batch.write(ks, 1u32.to_be_bytes().to_vec(), vec![7u8; 16]);
+    batch.commit().expect("native compressed batch commit");
+    native
+        .wait_for_background_threads_to_finish()
+        .expect("close the native database");
+}
+
+#[test]
+fn iterator_counters_publish_once_per_refill_page() {
+    use crate::distributed::sui::Db;
+    let mut fixture = Fixture::new();
+    fixture.config.read_cache_bytes = 0;
+    let path = fixture.temp.path().join("authority");
+    let db = Db::open_remote_local_fixture(&path, fixture.shape.clone(), fixture.config.clone())
+        .expect("open the fixture database");
+    let ks = db.ks("root");
+    for key in 0u32..5 {
+        db.insert(ks, key.to_be_bytes().to_vec(), vec![key as u8; 16])
+            .expect("insert a scan row");
+    }
+    let before = iterator_timing(&db);
+    let scanned_before = db.scan_records.load(std::sync::atomic::Ordering::Relaxed);
+    let mut iterator = db.iterator(ks);
+    assert!(iterator.next().expect("the first scan row").is_ok());
+    let after_page = iterator_timing(&db);
+    assert_eq!(
+        after_page["iterator_refill_pages"] - before["iterator_refill_pages"],
+        1,
+        "one refill page is published"
+    );
+    assert_eq!(
+        after_page["iterator_walked_entries"] - before["iterator_walked_entries"],
+        5,
+        "a page of five rows adds five walked entries in one publication"
+    );
+    assert!(
+        after_page["iterator_next_calls"] > before["iterator_next_calls"],
+        "the page publishes its call counters"
+    );
+    let scanned_after_page = scanned_before + 1;
+    assert_eq!(
+        db.scan_records.load(std::sync::atomic::Ordering::Relaxed),
+        scanned_after_page,
+        "the first returned row is published with the page"
+    );
+    let calls_after_page = after_page["iterator_next_calls"];
+    assert!(iterator.next().expect("the second scan row").is_ok());
+    let after_second = iterator_timing(&db);
+    assert_eq!(
+        after_second["iterator_next_calls"], calls_after_page,
+        "a row inside the page adds no shared counter update"
+    );
+    assert_eq!(
+        after_second["iterator_walked_entries"], after_page["iterator_walked_entries"],
+        "a row inside the page adds no walked-entry update"
+    );
+    assert_eq!(
+        db.scan_records.load(std::sync::atomic::Ordering::Relaxed),
+        scanned_after_page,
+        "a row inside the page adds no scan-record update"
+    );
+    drop(iterator);
+    let after_drop = iterator_timing(&db);
+    assert!(
+        after_drop["iterator_next_calls"] > after_second["iterator_next_calls"],
+        "drop publishes the remaining call counters"
+    );
+    assert_eq!(
+        db.scan_records.load(std::sync::atomic::Ordering::Relaxed),
+        scanned_after_page + 1,
+        "drop publishes the remaining returned rows"
+    );
+    let _ = db.wait_for_background_threads_to_finish();
+}
+
+#[test]
+fn remote_traced_commit_is_visible_to_capture() {
+    let root = tempdir::TempDir::new("sui-traced-capture").unwrap();
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "distributed::remote_db::sui_adapter_tests::capture_traced_child",
+            "--ignored",
+            "--nocapture",
+        ])
+        .env("SUI_TH_KV_CAPTURE_DIR", root.path().join("trace"))
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let events = std::fs::read_to_string(root.path().join("trace/events.tsv")).unwrap();
+    let records: Vec<Vec<&str>> = events
+        .lines()
+        .skip(1)
+        .map(|line| line.split('\t').collect())
+        .collect();
+    assert!(
+        records.iter().any(|row| row[0] == "1" && row[6] == "7"),
+        "commit_traced opens a BATCH call: {events}"
+    );
+    assert!(
+        records
+            .iter()
+            .any(|row| row[0] == "2" && row[6] == "7" && row[15] == "1"),
+        "commit_traced finishes its BATCH call successfully: {events}"
+    );
+    assert!(
+        records
+            .iter()
+            .any(|row| row[0] == "5" && row[5] != "0" && row[14] == "1" && row[15] == "1"),
+        "the batch end record belongs to the BATCH call and has one member: {events}"
+    );
+}
+
+#[test]
+#[ignore = "subprocess fixture used by remote_traced_commit_is_visible_to_capture"]
+fn capture_traced_child() {
+    use crate::distributed::sui::Db;
+    let fixture = Fixture::new();
+    let db = Db::open_remote_local_fixture(
+        &fixture.temp.path().join("authority"),
+        fixture.shape.clone(),
+        fixture.config.clone(),
+    )
+    .expect("open the remote fixture database");
+    let ks = db.ks("root");
+    let mut batch = db.write_batch();
+    batch.write(ks, 1u32.to_be_bytes().to_vec(), vec![7u8; 16]);
+    batch.commit_traced(1).expect("commit the traced batch");
+    db.wait_for_background_threads_to_finish()
+        .expect("close the fixture database");
+    crate::distributed::sui::kv_capture::finish_for_test();
 }
 
 /// Flip one byte of every occurrence of `marker` inside an owner's `wal_`

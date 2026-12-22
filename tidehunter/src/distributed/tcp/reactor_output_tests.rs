@@ -650,35 +650,26 @@ fn fabric_control_health_rejects_unexpected_bytes_and_force_bypasses_gate() {
 }
 
 #[test]
-fn idle_readiness_wait_respects_deadline_and_shutdown_cap() {
-    let now = Instant::now();
-    assert_eq!(idle_wait_timeout(now - Duration::from_secs(1), now), 0);
-    assert_eq!(idle_wait_timeout(now + Duration::from_micros(500), now), 0);
-    assert_eq!(idle_wait_timeout(now + Duration::from_millis(2), now), 2);
-    assert_eq!(idle_wait_timeout(now + Duration::from_secs(60), now), 10);
-}
-
-#[test]
-fn only_drained_adaptive_tcp_can_wait_for_socket_readiness() {
+fn idle_wait_has_no_shutdown_poll_cap_for_established_tcp() {
     let mut pair = pair();
     let limits = TcpLimits::default();
     let idle_since = Instant::now();
     let deadline = idle_since + limits.io_timeout;
     assert_eq!(
         pair.session
-            .idle_wait_deadline(limits, false, false, false, idle_since),
-        Some(deadline),
+            .idle_wait(limits, false, false, false, idle_since),
+        IdleWait::Until(deadline),
     );
     for (progressed, pending) in [(true, false), (false, true), (true, true)] {
         assert_eq!(
             pair.session
-                .idle_wait_deadline(limits, progressed, pending, false, idle_since),
-            None,
+                .idle_wait(limits, progressed, pending, false, idle_since),
+            IdleWait::Skip,
             "workers, io_uring and deferred requests must keep making progress",
         );
     }
     assert_eq!(
-        pair.session.idle_wait_deadline(
+        pair.session.idle_wait(
             TcpLimits {
                 polling: PollingPolicy::Busy,
                 ..limits
@@ -688,21 +679,21 @@ fn only_drained_adaptive_tcp_can_wait_for_socket_readiness() {
             false,
             idle_since,
         ),
-        None,
+        IdleWait::Skip,
     );
-    let established_deadline = pair
-        .session
-        .idle_wait_deadline(limits, false, false, true, idle_since)
-        .unwrap();
-    assert!(established_deadline > Instant::now());
-    assert!(established_deadline <= Instant::now() + IDLE_SHUTDOWN_CHECK_INTERVAL);
+    assert_eq!(
+        pair.session
+            .idle_wait(limits, false, false, true, idle_since),
+        IdleWait::Forever,
+        "an established idle TCP session waits on its socket and wakes, not on a poll timer",
+    );
 
     let partial_started = idle_since - Duration::from_secs(1);
     pair.session.input_started = Some(partial_started);
     assert_eq!(
         pair.session
-            .idle_wait_deadline(limits, false, false, false, idle_since),
-        Some(partial_started + limits.io_timeout),
+            .idle_wait(limits, false, false, false, idle_since),
+        IdleWait::Until(partial_started + limits.io_timeout),
         "partial-frame deadline must not be renewed by the idle policy",
     );
     assert!(
@@ -720,8 +711,8 @@ fn only_drained_adaptive_tcp_can_wait_for_socket_readiness() {
     assert!(pair.session.wants_tls_write());
     assert_eq!(
         pair.session
-            .idle_wait_deadline(limits, false, false, false, idle_since),
-        None,
+            .idle_wait(limits, false, false, false, idle_since),
+        IdleWait::Skip,
     );
 }
 
@@ -731,15 +722,16 @@ fn queued_response_never_parks_on_socket_readability() {
     pair.session.queue(1, &vec![7_u8; 32], 1024).unwrap();
     assert_eq!(
         pair.session
-            .idle_wait_deadline(TcpLimits::default(), false, false, false, Instant::now(),),
-        None,
+            .idle_wait(TcpLimits::default(), false, false, false, Instant::now()),
+        IdleWait::Skip,
     );
 }
 
 #[test]
 fn idle_socket_wait_wakes_on_data_without_consuming_it() {
-    let pair = pair();
-    assert!(!wait_for_readable(&pair.session.sock.socket, Instant::now()).unwrap());
+    let mut pair = pair();
+    let shutdown = ServeShutdown::new().unwrap();
+    let close = WakeFd::for_progress("idle wake close").unwrap();
     let (start, started) = mpsc::sync_channel(1);
     let mut peer = pair._control_peer.try_clone().unwrap();
     let sender = thread::spawn(move || {
@@ -747,31 +739,59 @@ fn idle_socket_wait_wakes_on_data_without_consuming_it() {
         peer.write_all(b"wake").unwrap();
     });
     start.send(()).unwrap();
-    let deadline = Instant::now() + Duration::from_secs(2);
-    while !wait_for_readable(&pair.session.sock.socket, deadline).unwrap() {
-        assert!(
-            Instant::now() < deadline,
-            "readiness never observed the peer"
-        );
-    }
+    assert!(
+        pair.session
+            .wait_idle(None, &shutdown, &close, None)
+            .unwrap()
+    );
     sender.join().unwrap();
     let mut bytes = [0; 4];
     let available = pair.session.sock.socket.peek(&mut bytes).unwrap();
     assert_ne!(available, 0);
     assert_eq!(&bytes[..available], &b"wake"[..available]);
     // Readiness is level-triggered, not an edge that can be lost before parking.
-    assert!(wait_for_readable(&pair.session.sock.socket, Instant::now()).unwrap());
+    assert!(
+        pair.session
+            .wait_idle(
+                Some(Instant::now() + Duration::from_secs(2)),
+                &shutdown,
+                &close,
+                None
+            )
+            .unwrap()
+    );
 }
 
 #[test]
 fn idle_socket_wait_observes_peer_close() {
-    let pair = pair();
+    let mut pair = pair();
+    let shutdown = ServeShutdown::new().unwrap();
+    let close = WakeFd::for_progress("idle close wake").unwrap();
     pair._control_peer.shutdown(Shutdown::Both).unwrap();
-    let deadline = Instant::now() + Duration::from_secs(2);
-    while !wait_for_readable(&pair.session.sock.socket, deadline).unwrap() {
-        assert!(Instant::now() < deadline, "readiness never observed EOF");
-    }
+    assert!(
+        pair.session
+            .wait_idle(None, &shutdown, &close, None)
+            .unwrap()
+    );
     assert_eq!(pair.session.sock.socket.peek(&mut [0]).unwrap(), 0);
+}
+
+#[test]
+fn idle_socket_wait_wakes_on_owner_shutdown_without_a_deadline() {
+    let mut pair = pair();
+    let shutdown = Arc::new(ServeShutdown::new().unwrap());
+    let close = WakeFd::for_progress("idle shutdown close").unwrap();
+    let stop = Arc::clone(&shutdown);
+    let (done, result) = mpsc::sync_channel(1);
+    thread::spawn(move || {
+        let waited = pair.session.wait_idle(None, &stop, &close, None);
+        let _ = done.send(waited);
+    });
+    shutdown.stop();
+    assert!(
+        result.recv_timeout(Duration::from_secs(2)).is_ok(),
+        "owner shutdown must wake an idle socket wait without a timer"
+    );
 }
 
 #[test]

@@ -871,11 +871,11 @@ fn the_persist_past_retired_files_recreates_a_missing_witness() {
     );
 }
 
-/// A'7 (c): a file that is retired in the root but still present (its unlink
-/// is deferred: the mapper refuses the file that ends at the allocator, so
-/// the pass is `Completed`, `cleanup_pending` holds all three files and none
-/// is unlinked). The persist skips them by the root, not by their absence:
-/// no file sync is issued for a file whose retirement is durable.
+/// A'7 (c): a file that is retired in the root but still present (the unlink
+/// is not finished: the test cuts the pass before the detach, so the pass is
+/// durable, `cleanup_pending` holds all three files and none is unlinked).
+/// The persist skips them by the root, not by their absence: no file sync is
+/// issued for a file whose retirement is durable.
 ///
 /// Negative control (mutation run): remove the skip: three file syncs.
 #[test]
@@ -885,10 +885,8 @@ fn a_retired_file_that_is_still_present_is_not_synced_by_the_appended_persist() 
     log.quiesce_wal_maps();
     let victims = proofs(&log);
     assert_eq!(victims.len(), 3);
-    assert_eq!(
-        log.retire_proved_files(&victims, Some(&witness())).unwrap(),
-        RetirementOutcome::Completed
-    );
+    log.arm_crash_cut(CrashCut::BeforeDetach);
+    assert!(log.retire_proved_files(&victims, Some(&witness())).is_err());
     assert_eq!(
         log.file_retirement_state().1.len(),
         3,

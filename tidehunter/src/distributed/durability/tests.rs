@@ -61,7 +61,7 @@ fn stalled(frontier: &Arc<Frontier>) -> Stalled {
         entered_tx.send(end).ok();
         // A dropped `release` sender lets shutdown proceed.
         release_rx.recv().ok();
-        Ok(())
+        Ok(end)
     })
     .unwrap();
     Stalled {
@@ -76,7 +76,7 @@ fn recording(frontier: &Arc<Frontier>) -> (Syncer, Arc<Mutex<Vec<u64>>>) {
     let sink = Arc::clone(&calls);
     let syncer = Syncer::spawn("test-syncer", Arc::clone(frontier), move |end| {
         sink.lock().unwrap().push(end);
-        Ok(())
+        Ok(end)
     })
     .unwrap();
     (syncer, calls)
@@ -507,7 +507,7 @@ fn dropping_the_syncer_drains_too() {
 fn a_frontier_accepts_one_syncer() {
     let f = Frontier::with_config(lazy(0, 8)).unwrap();
     let (syncer, _) = recording(&f);
-    let second = Syncer::spawn("second", Arc::clone(&f), |_| Ok(()));
+    let second = Syncer::spawn("second", Arc::clone(&f), Ok);
     assert_eq!(
         second.err().map(|e| e.kind()),
         Some(io::ErrorKind::AlreadyExists)
@@ -780,7 +780,7 @@ fn concurrent_writers_keep_acknowledgements_and_checkpoints_behind_the_device() 
         Syncer::spawn("device", Arc::clone(&f), move |end| {
             thread::yield_now();
             device.fetch_max(end, Ordering::SeqCst);
-            Ok(())
+            Ok(end)
         })
         .unwrap()
     };
@@ -912,7 +912,7 @@ fn seeded_crash_model_checkpoints_reference_only_synced_positions() {
                         && let Some(c) = capture.take()
                     {
                         device_durable = device_durable.max(c.end);
-                        f.finish_sync(&c);
+                        f.finish_sync(&c, c.end);
                     }
                 }
                 5 => {
@@ -968,7 +968,7 @@ fn barrier_demand_runs_one_round_and_is_consumed() {
     let syncer = Syncer::spawn("barrier-demand", Arc::clone(&frontier), move |end| {
         let barrier = worker.take_barrier_demand().is_some();
         let _ = rounds_tx.send((end, barrier));
-        Ok(())
+        Ok(end)
     })
     .unwrap();
     // Nothing is appended: the demand still runs one round, and that round is
@@ -1036,7 +1036,7 @@ fn barrier_demand_refuses_a_failed_or_ended_syncer() {
     );
 
     let ended = Frontier::with_config(lazy(0, 8)).unwrap();
-    let syncer = Syncer::spawn("ended-syncer", Arc::clone(&ended), |_| Ok(())).unwrap();
+    let syncer = Syncer::spawn("ended-syncer", Arc::clone(&ended), Ok).unwrap();
     syncer.shutdown().unwrap();
     assert!(ended.syncer_exited(), "shutdown joins the syncer");
     assert_eq!(

@@ -541,8 +541,29 @@ impl Hash for TaggedVersionPosition {
 impl IndexPosition for VersionPosition {
     type Cut = BatchVersion;
     type Tagged = TaggedVersionPosition;
+    type Rows<V: Send> = crate::lock_metrics::EvidenceShardedMutex<V>;
+    type Extra = crate::wal::position::CadenceEntryExtra;
+    type RequestCut = BatchVersion;
+
+    #[inline]
+    fn request_cut(cut: Self::Cut) -> Self::RequestCut {
+        cut
+    }
+
+    #[inline]
+    fn unpack_request_cut(cut: Self::RequestCut) -> Self::Cut {
+        cut
+    }
+    const SEPARATE_CADENCE: bool = true;
 
     const LENGTH: usize = 28;
+    /// The hybrid loader frontier can fall (a held latch caps it below an
+    /// earlier commit), so a queued flush filters with its request-time cut.
+    const REQUEST_CUT: bool = true;
+    /// The hybrid index keeps the key-only fixed flat search.
+    const KEY_ONLY_FLAT_SEARCH: bool = true;
+    const REPLAY_COVERED_FILTER: crate::wal::position::ReplayCoveredFilter =
+        crate::wal::position::ReplayCoveredFilter::NonEmpty;
 
     const INVALID: Self = Self {
         packed: u64::MAX,
@@ -785,7 +806,7 @@ impl IndexCut for BatchVersion {
     };
 
     /// Hybrid control-region format (native `LastProcessed` keeps 3).
-    const CONTROL_REGION_VERSION: u32 = 5;
+    const CONTROL_REGION_VERSION: u32 = 6;
 
     fn saturating_lag(self, _later: Self) -> u64 {
         // Metrics only. Sequences restart per fencing generation, so a

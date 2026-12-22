@@ -24,7 +24,6 @@
 use super::*;
 use std::collections::{HashMap, VecDeque};
 use std::net::{Shutdown, TcpStream};
-use std::os::fd::AsRawFd;
 use std::sync::mpsc;
 
 mod host_session;
@@ -51,7 +50,7 @@ use reply::{
     flush_responses, pop_retired, queue_response, request_kind_code, request_kind_name,
     retire_responses,
 };
-use wait::idle_wait_timeout;
+use wait::IdleWait;
 
 pub(super) const TLS_BUFFER_BYTES: usize = 256 * 1024;
 pub(super) const SESSION_REQUESTS: usize = 32;
@@ -73,40 +72,9 @@ const ADOPTION_LANE_DEPTH: usize = 4;
 /// frames remain bounded by their operation and I/O deadlines.
 const CONTROL_PEER_CHECK_INTERVAL: Duration = Duration::from_millis(1);
 
-/// Socket readiness ends the wait; OS scheduling can still add delay. This is
-/// the maximum requested wait before checking the atomic shutdown flag again,
-/// not an arrival latency floor or a scheduler-latency guarantee.
+/// Bounded wait permission for a software fabric provider CQ wait. Socket
+/// readiness and shutdown use the session wake descriptors, not this timer.
 const IDLE_SHUTDOWN_CHECK_INTERVAL: Duration = Duration::from_millis(10);
-
-/// One allocation-free readiness wait. EINTR returns to the owner so shutdown
-/// and deadlines are rechecked; EOF/errors are handled by ordinary TLS progress.
-fn wait_for_readable(socket: &TcpStream, deadline: Instant) -> io::Result<bool> {
-    let mut descriptor = libc::pollfd {
-        fd: socket.as_raw_fd(),
-        events: libc::POLLIN,
-        revents: 0,
-    };
-    let timeout = idle_wait_timeout(deadline, Instant::now());
-    // SAFETY: one initialized stack pollfd is writable for this call, and the
-    // borrowed socket keeps its fd live. poll retains neither pointer nor fd.
-    // std has no equivalent readiness wait; libc is already a dependency.
-    let ready = unsafe { libc::poll(&mut descriptor, 1, timeout) };
-    if ready < 0 {
-        let error = io::Error::last_os_error();
-        return if error.kind() == io::ErrorKind::Interrupted {
-            Ok(false)
-        } else {
-            Err(error)
-        };
-    }
-    if descriptor.revents & libc::POLLNVAL != 0 {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "idle session socket is invalid",
-        ));
-    }
-    Ok(ready != 0)
-}
 
 struct ControlPeerHealth {
     next_check: Instant,
@@ -577,44 +545,6 @@ impl Session {
             .is_some_and(tidehunter_fabric::Endpoint::supports_idle_wait);
         #[cfg(not(feature = "experimental-fabric"))]
         false
-    }
-    /// Pending work includes accepted requests, deferred admission, workers and
-    /// io_uring reads. None can rely on socket readability for its next event.
-    /// Once Status initializes the authenticated session, idle TCP waits remain
-    /// bounded for shutdown/peer-death checks instead of expiring the session.
-    /// TLS/output queues must also be drained before a read-only wait is safe.
-    fn idle_wait_deadline(
-        &self,
-        limits: TcpLimits,
-        progressed: bool,
-        work_pending: bool,
-        initialized: bool,
-        idle_since: Instant,
-    ) -> Option<Instant> {
-        if limits.polling != PollingPolicy::Adaptive
-            || self.is_fabric()
-                && (!initialized
-                    || self.input_started.is_some()
-                    || !self.supports_fabric_idle_wait())
-            || progressed
-            || work_pending
-            || !self.output.is_empty()
-            || self.wants_tls_write()
-            || self.plaintext_pending != 0
-            || self.peer_closed
-        {
-            return None;
-        }
-        let idle_deadline = if initialized {
-            // The software provider caps its own CQ wait at one millisecond.
-            // Keep enough permission for that full, deadline-rounded wait.
-            Instant::now() + IDLE_SHUTDOWN_CHECK_INTERVAL
-        } else {
-            idle_since + limits.io_timeout
-        };
-        Some(self.input_started.map_or(idle_deadline, |began| {
-            idle_deadline.min(began + limits.io_timeout)
-        }))
     }
     fn check_control_peer(&mut self, force: bool) -> Result<(), TcpError> {
         if self.is_fabric()
@@ -1121,16 +1051,10 @@ pub(super) struct ClientState {
         u32,
     )>,
     control_target: Option<super::super::write_timeline::ControlTimelineTarget>,
-    // One fixed-cut position proof, independent of the lease control slot.
-    // Its envelope still consumes the session's bounded request/byte credits.
-    position: Option<(u64, Instant)>,
-    position_result: Option<Response>,
-    position_target: Option<super::super::write_timeline::ControlTimelineTarget>,
-    /// Stable request-kind names of the slot occupants, so a spent deadline
-    /// error names the request that spent it. Set with each slot, cleared
+    /// Stable request-kind name of the slot occupant, so a spent deadline
+    /// error names the request that spent it. Set with the slot and cleared
     /// when the slot retires or the connection fails.
     control_request: Option<&'static str>,
-    position_request: Option<&'static str>,
     progressed: bool,
 }
 impl ClientState {
@@ -1168,11 +1092,6 @@ impl Client {
             prefix: None,
         };
         match request {
-            Request::CheckpointPosition { epoch, through, .. } => {
-                target.kind = "position";
-                target.epoch = *epoch;
-                target.through = Some(*through);
-            }
             Request::AdoptLiveExtent {
                 epoch,
                 token,
@@ -1201,27 +1120,11 @@ impl Client {
             _ => return,
         }
         timeline.control_event("submit", *owner, id, target, None);
-        if self
-            .reactor
-            .position
-            .is_some_and(|(position, _)| position == id)
-        {
-            self.reactor.position_target = Some(target);
-        } else {
-            self.reactor.control_target = Some(target);
-        }
+        self.reactor.control_target = Some(target);
     }
 
     fn trace_control_complete(&mut self, id: u64, success: bool) {
-        let target = if self
-            .reactor
-            .position
-            .is_some_and(|(position, _)| position == id)
-        {
-            self.reactor.position_target.take()
-        } else {
-            self.reactor.control_target.take()
-        };
+        let target = self.reactor.control_target.take();
         if let Some(target) = target
             && let Some((timeline, owner)) = self.reactor.control_timeline.as_ref()
         {
@@ -1247,34 +1150,22 @@ impl Client {
         if let Some((id, _)) = self.reactor.control {
             self.trace_control_complete(id, false);
         }
-        if let Some((id, _)) = self.reactor.position {
-            self.trace_control_complete(id, false);
-        }
         self.broken = true;
         self.stream.abort();
         self.reactor.control = None;
         self.reactor.control_result = None;
         self.reactor.control_profiled = false;
         self.reactor.control_request = None;
-        self.reactor.position = None;
-        self.reactor.position_result = None;
-        self.reactor.position_request = None;
     }
     pub(crate) fn has_pending_io(&self) -> bool {
-        !self.stream.output.is_empty()
-            || self.reactor.control.is_some()
-            || self.reactor.position.is_some()
+        !self.stream.output.is_empty() || self.reactor.control.is_some()
     }
     #[cfg(test)]
     pub(crate) fn checkpoint_control_pending(&self) -> bool {
         self.reactor.control.is_some()
     }
-    #[cfg(test)]
-    pub(crate) fn checkpoint_position_pending(&self) -> bool {
-        self.reactor.position.is_some()
-    }
-    /// Progress the session's control and position exchanges (the leased
-    /// writer's adoption and lease replies). A failure fails the connection.
+    /// Progress the session's control exchanges (the leased writer's adoption
+    /// and lease replies). A failure fails the connection.
     pub(crate) fn progress_session(&mut self) -> Result<(), TcpError> {
         if let Err(error) = self.progress_correlated() {
             self.fail_connection();
@@ -1316,13 +1207,6 @@ impl Client {
         {
             return Err(wait::correlated_deadline(self.reactor.control_request));
         }
-        if self
-            .reactor
-            .position
-            .is_some_and(|(_, deadline)| now >= deadline)
-        {
-            return Err(wait::correlated_deadline(self.reactor.position_request));
-        }
         let (progressed, _) = self.stream.progress(None)?;
         self.reactor.progressed = progressed;
         for _ in 0..SESSION_REQUESTS {
@@ -1349,17 +1233,6 @@ impl Client {
             }
             if self
                 .reactor
-                .position
-                .is_some_and(|(id, _)| id == envelope.id)
-            {
-                if self.reactor.position_result.is_some() {
-                    return Err(TcpError::new("duplicate position response"));
-                }
-                self.reactor.position_result = Some(envelope.body);
-                continue;
-            }
-            if self
-                .reactor
                 .control
                 .is_some_and(|(id, _)| id == envelope.id)
             {
@@ -1374,83 +1247,6 @@ impl Client {
         }
         self.reactor.progressed |= self.stream.progress_output()?;
         Ok(())
-    }
-    pub(super) fn exchange_position(&mut self, request: &Request) -> Result<Response, TcpError> {
-        if self.reactor.position.is_some() {
-            return Err(TcpError::new("position exchange already active"));
-        }
-        let deadline = Instant::now() + self.timeout;
-        let mut polling = ActivePoll::default();
-        let mut submitted = false;
-        loop {
-            if !submitted {
-                submitted = self.submit_position(request, deadline)?;
-            }
-            if let Err(error) = self.progress_correlated() {
-                self.fail_connection();
-                return Err(error);
-            }
-            if submitted && let Some(result) = self.take_position() {
-                return result;
-            }
-            polling.pause(
-                self.polling,
-                self.stream.is_fabric(),
-                self.reactor.progressed,
-            );
-        }
-    }
-
-    #[cfg(test)]
-    pub(crate) fn expire_position_for_test(&mut self) {
-        self.reactor.position.as_mut().unwrap().1 = Instant::now();
-    }
-
-    pub(super) fn submit_position(
-        &mut self,
-        request: &Request,
-        deadline: Instant,
-    ) -> Result<bool, TcpError> {
-        self.ensure_connection()?;
-        if self.reactor.position.is_some() {
-            return Ok(false);
-        }
-        let id = self
-            .reactor
-            .next_id
-            .checked_add(1)
-            .ok_or_else(|| TcpError::new("request ID space exhausted"))?;
-        let size = self.stream.queue_size(id, request, self.frame_limit)?;
-        if Instant::now() >= deadline {
-            return Err(TcpError::new(format!(
-                "position output admission deadline expired ({})",
-                request_kind_name(request)
-            )));
-        }
-        if !self.stream.can_queue(size) {
-            return Ok(false);
-        }
-        let id = self.reactor.allocate_id()?;
-        self.stream.queue(id, request, self.frame_limit)?;
-        self.reactor.position = Some((id, deadline));
-        self.reactor.position_request = Some(request_kind_name(request));
-        self.trace_control_submit(id, request);
-        Ok(true)
-    }
-
-    pub(super) fn take_position(&mut self) -> Option<Result<Response, TcpError>> {
-        let (id, _) = self.reactor.position?;
-        if self.stream.output_pending(id) {
-            return None;
-        }
-        let response = self.reactor.position_result.take()?;
-        self.trace_control_complete(id, !matches!(&response, Response::Error(_)));
-        self.reactor.position = None;
-        self.reactor.position_request = None;
-        Some(match response {
-            Response::Error(error) => Err(error.into()),
-            response => Ok(response),
-        })
     }
 
     /// Nonblocking control slot of the live route (and of reactor tests).
@@ -1748,30 +1544,18 @@ fn revalidate_client_peer(
 
 /// Hand the adoption lane to the dispatch loop.
 ///
-/// The checkpoint-before-adoption order is enforced by the **coordinator**, not
-/// here: `close_leased_extent_for_control` settles the leased route with the
-/// synchronous `adopt_leased_sync` flush before it sends the checkpoint, seal or
-/// fence operation, and `exchange_position` uses its own position slot, so a
-/// pending position exchange never queues behind an adoption request. The owner
-/// cannot rely on that order for requests that arrive from different sessions,
-/// so this lane keeps an adoption request from holding a dispatch slot ahead of
-/// a control request that has already arrived.
+/// `close_leased_extent_for_control` settles the leased route with the
+/// synchronous `adopt_leased_sync` flush before it sends a seal or fence
+/// operation. The owner cannot rely on that order for requests that arrive
+/// from different sessions, so this lane keeps an adoption request from holding
+/// a dispatch slot ahead of a control request that has already arrived.
 ///
-/// Adoption and checkpoint remain independent at the owner: a position proof
-/// syncs WAL bytes the target already wrote and names a cut bounded by the
-/// allocation frontier (or, with an open lease, by completed owner writes); it
-/// never reads the adopted frontier. Adoption publishes receipts only for
-/// validated bytes below `appended_end`; it never syncs. Recovery replays from
-/// the checkpoint position and re-adopts any suffix adoption had not reached, so
-/// neither order can lose or invent a frame. The only shared wait is the state
-/// lock: a proof captures its snapshot under it, so it waits at most one
-/// bounded publish (32 frames / 8 MiB), never a validation or a file read.
-///
-/// Controls present in this sweep dispatch first: with no control waiting,
-/// every queued adoption is offered; while a control waits, exactly one
-/// adoption is offered after the controls, so a continuous control stream
-/// cannot starve it. A full lane already stopped the read loop, so this never
-/// drops a decoded request.
+/// Adoption publishes receipts only for validated bytes below `appended_end`;
+/// it never syncs. Controls present in this sweep dispatch first: with no
+/// control waiting, every queued adoption is offered; while a control waits,
+/// exactly one adoption is offered after the controls, so a continuous control
+/// stream cannot starve it. A full lane already stopped the read loop, so this
+/// never drops a decoded request.
 fn merge_adoption_lane(
     controls: &mut VecDeque<(u64, Request)>,
     adoptions: &mut VecDeque<(u64, Request)>,
@@ -1792,8 +1576,7 @@ pub(super) fn serve_session(
     session_id: u64,
     mut stream: Session,
     limits: TcpLimits,
-    shutdown: &AtomicBool,
-    shutdown_wake: &super::WakeFd,
+    shutdown: &super::ServeShutdown,
     client_verifier: Option<&dyn rustls::server::danger::ClientCertVerifier>,
     first_request: Option<(Envelope<Request>, usize, Instant)>,
 ) -> Result<(), TcpError> {
@@ -1820,11 +1603,11 @@ pub(super) fn serve_session(
     let mut polling = ActivePoll::default();
     let mut previous_sweep = None::<Instant>;
     let mut fabric_idle_deadline = None;
-    let mut progress = wait::OwnerProgress::new(node, shutdown_wake);
+    let mut progress = wait::OwnerProgress::new(node, shutdown);
     #[cfg(feature = "experimental-fabric")]
     stream.attach_owner_transport(&node.control_context.transport);
     let result = (|| {
-        while !shutdown.load(Ordering::Acquire) && !node.is_closed() {
+        while !shutdown.is_stopped() && !node.is_closed() {
             progress.begin_sweep()?;
             let now = Instant::now();
             let sweep_gap = if let Some(profile) = diagnostics.as_mut() {
@@ -2114,8 +1897,7 @@ pub(super) fn serve_session(
                 retained_bytes += charge;
                 let trace_control = matches!(
                     &envelope.body,
-                    Request::CheckpointPosition { .. }
-                        | Request::AdoptLiveExtent { .. }
+                    Request::AdoptLiveExtent { .. }
                         | Request::PreleaseLiveExtent { .. }
                         | Request::LeaseLiveExtent { .. }
                 );
@@ -2199,8 +1981,6 @@ pub(super) fn serve_session(
                 let waits_for_appends =
                     !is_append && !control::is_sealed_replay_page(&request) && active_appends != 0;
                 if blocked_control || barrier_active || waits_for_appends {
-                    #[cfg(test)]
-                    node.control.note_session_barrier_wait();
                     controls.push_back((id, request));
                     blocked_control = true;
                     continue;
@@ -2343,29 +2123,37 @@ pub(super) fn serve_session(
                 diagnostics.as_mut(),
             )? {
                 // The durable-progress lane waited on readiness.
-            } else if let Some(deadline) = stream.idle_wait_deadline(
-                limits,
-                progressed,
-                !pending.is_empty() || held_request.is_some(),
-                initialized,
-                idle_since,
-            ) {
-                if stream.is_fabric() {
-                    fabric_idle_deadline = Some(deadline);
-                } else {
-                    let began = diagnostics.as_ref().map(|_| Instant::now());
-                    wait_for_readable(&stream.sock.socket, deadline)?;
-                    if let Some(profile) = diagnostics.as_mut() {
-                        profile.polling.idle_wait_calls += 1;
-                        profile.polling.idle_wait_ns += began.map_or(0, elapsed_ns);
-                    }
-                }
             } else {
-                let (yielded, spun) = polling.pause(limits.polling, stream.is_fabric(), progressed);
-                if let Some(profile) = diagnostics.as_mut() {
-                    profile.polling.scheduler_yields += u64::from(yielded);
-                    profile.polling.busy_spin_hints +=
-                        u64::from(spun && limits.polling == PollingPolicy::Busy);
+                match stream.idle_wait(
+                    limits,
+                    progressed,
+                    !pending.is_empty() || held_request.is_some(),
+                    initialized,
+                    idle_since,
+                ) {
+                    IdleWait::Until(deadline) if stream.is_fabric() => {
+                        fabric_idle_deadline = Some(deadline);
+                    }
+                    IdleWait::Until(deadline) => {
+                        stream.wait_idle(
+                            Some(deadline),
+                            shutdown,
+                            &node.close_wake,
+                            diagnostics.as_mut(),
+                        )?;
+                    }
+                    IdleWait::Forever => {
+                        stream.wait_idle(None, shutdown, &node.close_wake, diagnostics.as_mut())?;
+                    }
+                    IdleWait::Skip => {
+                        let (yielded, spun) =
+                            polling.pause(limits.polling, stream.is_fabric(), progressed);
+                        if let Some(profile) = diagnostics.as_mut() {
+                            profile.polling.scheduler_yields += u64::from(yielded);
+                            profile.polling.busy_spin_hints +=
+                                u64::from(spun && limits.polling == PollingPolicy::Busy);
+                        }
+                    }
                 }
             }
         }

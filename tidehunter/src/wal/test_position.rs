@@ -47,6 +47,13 @@ pub(crate) struct TestPosition(pub(crate) WalPosition);
 impl IndexPosition for TestPosition {
     type Cut = TestCut;
     type Tagged = TaggedWalPosition;
+    type Rows<V: Send> = crate::primitives::sharded_mutex::ShardedMutex<V>;
+    type Extra = crate::wal::position::CadenceEntryExtra;
+    type RequestCut = ();
+    const SEPARATE_CADENCE: bool = true;
+
+    #[inline]
+    fn request_cut(_cut: Self::Cut) -> Self::RequestCut {}
 
     const LENGTH: usize = WalPosition::LENGTH;
     const INVALID: Self = Self(WalPosition::INVALID);
@@ -106,6 +113,7 @@ impl IndexPosition for TestPosition {
 pub(crate) struct CadenceLoader<P: IndexPosition> {
     cadence: fn(P::Cut) -> u64,
     last_processed: P::Cut,
+    flush_supported: bool,
     position: PhantomData<fn() -> P>,
 }
 
@@ -114,8 +122,15 @@ impl<P: IndexPosition> CadenceLoader<P> {
         Self {
             cadence,
             last_processed: P::Cut::NONE,
+            flush_supported: false,
             position: PhantomData,
         }
+    }
+
+    /// Lets a spill-path replay test pass the driver's flush-supported gate.
+    pub(crate) fn with_flush_supported(mut self, supported: bool) -> Self {
+        self.flush_supported = supported;
+        self
     }
 
     /// Sets the loader's frontier, hence the insertion bound that caps an
@@ -143,11 +158,12 @@ impl<P: IndexPosition> Loader for CadenceLoader<P> {
     }
 
     fn flush_supported(&self) -> bool {
-        false
+        self.flush_supported
     }
 
     fn flush(&self, _ks: KeySpace, _data: &IndexTable<P>) -> Result<WalPosition, Infallible> {
-        unreachable!("the cadence loader never flushes")
+        assert!(self.flush_supported, "the cadence loader never flushes");
+        Ok(WalPosition::test_value(1))
     }
 
     fn last_processed(&self) -> P::Cut {
@@ -242,6 +258,21 @@ impl std::hash::Hash for LogicalTagged {
 impl IndexPosition for LogicalPosition {
     type Cut = TestCut;
     type Tagged = LogicalTagged;
+    type Rows<V: Send> = crate::primitives::sharded_mutex::ShardedMutex<V>;
+    type Extra = crate::wal::position::CadenceEntryExtra;
+    type RequestCut = TestCut;
+    const SEPARATE_CADENCE: bool = true;
+    const REQUEST_CUT: bool = true;
+
+    #[inline]
+    fn request_cut(cut: Self::Cut) -> Self::RequestCut {
+        cut
+    }
+
+    #[inline]
+    fn unpack_request_cut(cut: Self::RequestCut) -> Self::Cut {
+        cut
+    }
 
     // [ordinal: u64][address | kind << 30: u32], the native flat row size.
     const LENGTH: usize = 12;

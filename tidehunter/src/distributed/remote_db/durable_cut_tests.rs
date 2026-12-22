@@ -11,6 +11,27 @@ use crate::key_shape::KeyType;
 /// No nudge can fire during a test: the cut moves only by flush or report.
 const QUIET_LAG_MS: u64 = 3_600_000;
 
+/// Simulates an owner power loss that keeps only bytes below `synced`: zeroes
+/// the rest of the epoch's first WAL file, like dropped dirty pages of a
+/// preallocated file. Every test that uses it writes into one file.
+fn lose_wal_bytes_above(fixture: &Fixture, owner: usize, epoch: u64, synced: u64) {
+    let wal = fixture
+        .owner_database_root(owner)
+        .join(format!("epoch_{epoch:016x}/wal_0000000000000000"));
+    let file = std::fs::OpenOptions::new()
+        .write(true)
+        .open(&wal)
+        .expect("open owner WAL for the crash image");
+    let len = file.metadata().expect("owner WAL metadata").len();
+    let start = synced;
+    assert!(
+        start <= len,
+        "synced offset {start} exceeds the WAL file length {len}"
+    );
+    let zeros = vec![0u8; usize::try_from(len - start).expect("WAL tail fits usize")];
+    std::os::unix::fs::FileExt::write_all_at(&file, &zeros, start).expect("zero unsynced WAL tail");
+}
+
 fn fixture(owners: usize, durable_cut: DurableCutConfig) -> Fixture {
     Fixture::new_with_root(
         tempdir::TempDir::new("durable-cut").unwrap(),
@@ -63,6 +84,154 @@ fn value(db: &mut RemoteDatabase, key: u32) -> Option<u8> {
     db.get(KeySpace(0), &key.to_be_bytes())
         .unwrap()
         .map(|value| value[0])
+}
+
+/// An unsynced DropCells clear must not reach a stored region. The owner
+/// persist fails while the snapshot tries to sync the drop floor; the owner
+/// then loses the drop bytes. On the defective path the snapshot stores the
+/// cleared cells before the sync and the reopen loses a key whose batch is
+/// still in the surviving prefix.
+#[test]
+fn an_unsynced_drop_cells_clear_never_reaches_the_stored_region() {
+    let mut fixture = wide_fixture(1, quiet());
+    let db = fixture.open();
+    let epoch = db.epoch();
+    let baseline = db
+        .write_batch(fixture.operation(0, 1), vec![put(10, 1)])
+        .unwrap();
+    db.core
+        .await_copies_durable(baseline)
+        .expect("sync the baseline batch");
+    let log = fixture.nodes[0].log_for_test(epoch);
+    let durable_end = log.durable_progress().synced_end;
+    let ks = fixture.shape.iter_ks().next().expect("one keyspace");
+    let cell = ks.cell_id(&10u32.to_be_bytes());
+    let dropped = db
+        .core
+        .write_drop_cells(
+            fixture.operation(0, 2),
+            Mutation::DropCells {
+                keyspace: ks.id(),
+                first_cell: cell.clone(),
+                last_cell: cell,
+            },
+        )
+        .unwrap();
+    let drop_end = {
+        let address = db
+            .core
+            .durable_receipt(dropped.sequence)
+            .expect("the drop has a receipt")
+            .appended()
+            .address();
+        address.offset + u64::from(address.len)
+    };
+    assert!(
+        drop_end > durable_end,
+        "premise: the drop frame is above the synced end"
+    );
+    log.fail_next_persist();
+    // The pass must defer and sync through the drop floor. The injected owner
+    // failure turns that sync into an error and leaves the previous region
+    // untouched; the defective path stores the cleared cells here.
+    let _ = db.core.snapshot_table();
+    drop(log);
+    super::tests::fail_stop_without_checkpoint(db);
+    fixture.stop_owners();
+    lose_wal_bytes_above(&fixture, 0, epoch, durable_end);
+    fixture.restart_owners().unwrap();
+    let mut db = fixture.open();
+    assert_eq!(
+        value(&mut db, 10),
+        Some(1),
+        "a lost unsynced drop must not remove a surviving key"
+    );
+    db.shutdown().unwrap();
+}
+
+/// A slow owner during a DropCells snapshot pass defers the pass without
+/// stopping the database; the next pass stores once the owner sync completes.
+#[test]
+fn a_slow_owner_defers_the_drop_snapshot_without_failing_the_database() {
+    let fixture = Fixture::new_with_root(
+        tempdir::TempDir::new("durable-cut-slow-drop-snapshot").unwrap(),
+        1,
+        128,
+        KeyShape::new_single(4, 1, KeyType::uniform(1)),
+        2,
+        |config| {
+            config.durable_cut = quiet();
+            config.storage.fragment_bytes = 64 * 1024;
+            config.storage.wal_file_bytes = 1024 * 1024;
+        },
+        |_| {},
+    );
+    let db = fixture.open();
+    let epoch = db.epoch();
+    let baseline = db
+        .write_batch(fixture.operation(0, 1), vec![put(10, 1)])
+        .unwrap();
+    db.core
+        .await_copies_durable(baseline)
+        .expect("sync the baseline batch");
+    db.core.flush_index().expect("store the initial region");
+    let ks = fixture.shape.iter_ks().next().expect("one keyspace");
+    let cell = ks.cell_id(&10u32.to_be_bytes());
+    let dropped = db
+        .core
+        .write_drop_cells(
+            fixture.operation(0, 2),
+            Mutation::DropCells {
+                keyspace: ks.id(),
+                first_cell: cell.clone(),
+                last_cell: cell,
+            },
+        )
+        .unwrap();
+    let drop_end = {
+        let address = db
+            .core
+            .durable_receipt(dropped.sequence)
+            .expect("the drop has a receipt")
+            .appended()
+            .address();
+        address.offset + u64::from(address.len)
+    };
+    let log = fixture.nodes[0].log_for_test(epoch);
+    let (entered, resume) = log.pause_persist_covering(drop_end);
+    let deferred = db
+        .core
+        .snapshot_table()
+        .expect("a slow owner defers the pass instead of failing");
+    assert!(
+        !deferred.stored,
+        "a timed-out owner sync must not store the pass: {deferred:?}"
+    );
+    assert_eq!(
+        deferred.deferred_sync,
+        Some(BatchVersion {
+            epoch: dropped.epoch,
+            sequence: dropped.sequence.saturating_add(1),
+        }),
+        "the deferred pass reports the drop floor"
+    );
+    assert!(
+        entered.try_recv().is_ok(),
+        "the pass nudged the owner sync into its pause"
+    );
+    db.core
+        .ensure_healthy()
+        .expect("the deferred pass leaves the database healthy");
+    resume.send(()).expect("release the owner persist");
+    let stored = db
+        .core
+        .snapshot_table()
+        .expect("the next pass stores after the owner sync");
+    assert!(
+        stored.stored,
+        "the next pass stores once the floor is durable"
+    );
+    db.shutdown().unwrap();
 }
 
 /// Shutdown without the checkpoint: the tail stays in the owner WALs.
@@ -371,6 +540,70 @@ fn truncation_survives_every_later_crash() {
     }
 }
 
+/// The saved byte counter plus replay at or above the saved published floor
+/// must restore the live counter across four reopens. In this quiet fixture no
+/// batch publishes between the floor and counter reads, so the overcount bound
+/// (the admitted in-flight ring) is zero and every reopen must match exactly.
+/// Removing the replay byte addition leaves the counter below the pre-close
+/// value and fails the lower bound.
+#[test]
+fn reopened_byte_counter_restores_the_quiet_counter_across_four_reopens() {
+    const PHASE_VALUE: usize = 512;
+    let fixture = Fixture::new_with_root(
+        tempdir::TempDir::new("durable-cut-byte-pair").unwrap(),
+        1,
+        128,
+        KeyShape::new_single(4, 1, KeyType::uniform(1)),
+        2,
+        |config| {
+            config.durable_cut = quiet();
+            config.index.snapshot_unload_threshold = 0;
+            config.index.snapshot_written_bytes = u64::MAX;
+            config.index.unload_jitter_pct = 0;
+        },
+        |_| {},
+    );
+    let put_value = |key: u32, value: u8| Mutation::Put {
+        keyspace: KeySpace(0),
+        key: key.to_be_bytes().to_vec().into(),
+        value: vec![value; PHASE_VALUE].into(),
+    };
+    let mut db = fixture.open();
+    let mut observed = Vec::new();
+    for phase in 0..4u32 {
+        let first = db
+            .write_batch(
+                fixture.operation(0, u64::from(phase) * 2 + 1),
+                vec![put_value(phase * 2 + 1, (phase + 1) as u8)],
+            )
+            .unwrap();
+        db.core
+            .await_copies_durable(first)
+            .expect("sync the first batch");
+        db.core.flush_index().expect("store the region pair");
+        db.write_batch(
+            fixture.operation(0, u64::from(phase) * 2 + 2),
+            vec![put_value(phase * 2 + 2, (phase + 11) as u8)],
+        )
+        .unwrap();
+        let before_close = db.core.table.index_value_bytes();
+        crash(db);
+        db = fixture.open();
+        let after = db.core.table.index_value_bytes();
+        observed.push((phase, before_close, after));
+        assert!(
+            after >= before_close,
+            "reopen {phase}: replay must restore the saved counter: before={before_close}, after={after}, all={observed:?}"
+        );
+        assert_eq!(
+            after - before_close,
+            0,
+            "reopen {phase}: quiet overcount bound is zero: before={before_close}, after={after}, all={observed:?}"
+        );
+    }
+    db.shutdown().unwrap();
+}
+
 #[test]
 fn synchronous_recovery_is_unchanged() {
     let fixture = fixture(2, quiet()).synchronous();
@@ -561,4 +794,437 @@ fn native_sharding_option_controls_hybrid_promotion_and_reopen() {
             .wait_for_background_threads_to_finish()
             .expect("shutdown");
     }
+}
+
+/// `flush_durable` must not return Ok while an owner has not synced a batch
+/// below the flush sequence. The owner persist of the second batch is parked;
+/// on the correct path the flush nudge reaches it and the flush stays blocked
+/// until the persist resumes.
+#[test]
+fn flush_waits_for_owner_sync_before_returning() {
+    let fixture = wide_fixture(1, quiet());
+    let db = fixture.open();
+    let epoch = db.epoch();
+    db.write_batch(fixture.operation(0, 1), vec![put(10, 1)])
+        .unwrap();
+    db.core.flush_durable().expect("warm up the epoch lease");
+    let version = db
+        .write_batch(fixture.operation(0, 2), vec![put(11, 2)])
+        .unwrap();
+    let log = fixture.nodes[0].log_for_test(epoch);
+    let acknowledged_end = {
+        let address = db
+            .core
+            .durable_receipt(version.sequence)
+            .expect("the acknowledged batch has a receipt")
+            .appended()
+            .address();
+        address.offset + u64::from(address.len)
+    };
+    assert!(
+        log.durable_progress().synced_end < acknowledged_end,
+        "premise: the second batch is acknowledged and unsynced"
+    );
+    let (entered, resume) = log.pause_persist_covering(acknowledged_end);
+    #[derive(Debug)]
+    enum Event {
+        Entered,
+        Done,
+    }
+    let (events, progress) = std::sync::mpsc::sync_channel(2);
+    let result = std::thread::scope(|scope| {
+        let forward = events.clone();
+        let entered_thread = scope.spawn(move || {
+            if entered.recv_timeout(PROGRESS_CAP).is_ok() {
+                let _ = forward.send(Event::Entered);
+            }
+        });
+        let done = events.clone();
+        let core = &db.core;
+        let flusher = scope.spawn(move || {
+            let result = core.flush_durable();
+            let _ = done.send(Event::Done);
+            result
+        });
+        let first = progress.recv_timeout(PROGRESS_CAP).unwrap_or_else(|error| {
+            panic!(
+                "flush or owner sync progress: {error}; stats {:?}",
+                db.core.durable_cut_stats()
+            )
+        });
+        assert!(
+            matches!(first, Event::Entered),
+            "flush returned without requesting the owner sync: {first:?}"
+        );
+        assert!(
+            matches!(
+                progress.try_recv(),
+                Err(std::sync::mpsc::TryRecvError::Empty)
+            ),
+            "flush returned Ok while the owner sync was parked"
+        );
+        resume.send(()).expect("release the owner persist");
+        assert!(matches!(
+            progress
+                .recv_timeout(PROGRESS_CAP)
+                .expect("flush completes after the owner sync"),
+            Event::Done
+        ));
+        let result = flusher.join().expect("flush thread");
+        entered_thread.join().expect("owner sync forwarder");
+        result
+    });
+    result.expect("flush completes after the owner sync");
+    assert!(
+        log.durable_progress().synced_end >= acknowledged_end,
+        "the owner synced the flushed batch"
+    );
+    assert!(
+        db.durable_cut_stats().persisted_next > version.sequence,
+        "the persisted cut covers the flushed batch: {:?}",
+        db.durable_cut_stats()
+    );
+    db.shutdown().unwrap();
+}
+
+/// Several owners, one lagging: the flush waits for the lagging owner's sync
+/// and does not issue a nudge to an owner whose receipts are already synced.
+#[test]
+fn flush_nudges_only_the_lagging_owner() {
+    let fixture = wide_fixture(2, quiet());
+    let db = fixture.open();
+    let epoch = db.epoch();
+    db.write_batch(fixture.operation(0, 1), vec![put(10, 1)])
+        .unwrap();
+    db.write_batch(fixture.operation(1, 1), vec![put(11, 1)])
+        .unwrap();
+    db.core.flush_durable().expect("warm up both owners");
+    let before = [
+        db.core.durable_cut_owner_nudges(0),
+        db.core.durable_cut_owner_nudges(1),
+    ];
+    let version = db
+        .write_batch(fixture.operation(0, 2), vec![put(12, 2)])
+        .unwrap();
+    let log = fixture.nodes[0].log_for_test(epoch);
+    let acknowledged_end = {
+        let address = db
+            .core
+            .durable_receipt(version.sequence)
+            .expect("the acknowledged batch has a receipt")
+            .appended()
+            .address();
+        address.offset + u64::from(address.len)
+    };
+    assert!(
+        log.durable_progress().synced_end < acknowledged_end,
+        "premise: the second owner-0 batch is acknowledged and unsynced"
+    );
+    let (entered, resume) = log.pause_persist_covering(acknowledged_end);
+    let result = std::thread::scope(|scope| {
+        let core = &db.core;
+        let flusher = scope.spawn(move || core.flush_durable());
+        entered.recv_timeout(PROGRESS_CAP).unwrap_or_else(|error| {
+            panic!(
+                "flush did not nudge the lagging owner into its pause: {error}; stats {:?}",
+                db.core.durable_cut_stats()
+            )
+        });
+        resume.send(()).expect("release the owner persist");
+        flusher.join().expect("flush thread")
+    });
+    result.expect("flush returns after the lagging owner syncs");
+    let after = [
+        db.core.durable_cut_owner_nudges(0),
+        db.core.durable_cut_owner_nudges(1),
+    ];
+    assert!(
+        after[0] > before[0],
+        "the lagging owner was nudged: before={before:?}, after={after:?}"
+    );
+    assert_eq!(
+        after[1], before[1],
+        "the already-synced owner was nudged again: before={before:?}, after={after:?}"
+    );
+    db.shutdown().unwrap();
+}
+
+/// A flush waiting for the cut while the database stops must report the stopped
+/// error at once, not wait for its configured timeout.
+#[test]
+fn flush_waiting_when_the_cut_stops_returns_the_stopped_error() {
+    let fixture = Fixture::new_with_root(
+        tempdir::TempDir::new("durable-cut-stopped-flush").unwrap(),
+        1,
+        128,
+        KeyShape::new_single(4, 1, KeyType::uniform(1)),
+        2,
+        |config| {
+            config.durable_cut = quiet();
+            config.storage.fragment_bytes = 64 * 1024;
+            config.storage.wal_file_bytes = 1024 * 1024;
+            config.timeout = Duration::from_secs(20);
+        },
+        |_| {},
+    );
+    let db = fixture.open();
+    let epoch = db.epoch();
+    let version = db
+        .write_batch(fixture.operation(0, 1), vec![put(10, 1)])
+        .unwrap();
+    let log = fixture.nodes[0].log_for_test(epoch);
+    let acknowledged_end = {
+        let address = db
+            .core
+            .durable_receipt(version.sequence)
+            .expect("receipt")
+            .appended()
+            .address();
+        address.offset + u64::from(address.len)
+    };
+    let (entered, resume) = log.pause_persist_covering(acknowledged_end);
+    let error = std::thread::scope(|scope| {
+        let core = &db.core;
+        let flusher = scope.spawn(move || core.flush_durable());
+        entered
+            .recv_timeout(PROGRESS_CAP)
+            .expect("flush nudged the owner sync into its pause");
+        let cut = core.durable_cut.get().expect("native durable cut");
+        cut.stop();
+        let result = flusher.join().expect("flush thread");
+        resume.send(()).expect("release the owner persist");
+        result
+    })
+    .expect_err("a flush during shutdown must fail");
+    assert!(
+        error.to_string().contains("durable cut stopped"),
+        "expected the stopped error, not a timeout: {error}"
+    );
+    assert!(!error.is_durable_cut_failed());
+    db.shutdown().unwrap();
+}
+
+/// A wedged owner persist bounds `flush_durable` by the configured timeout and
+/// returns the retryable `TimedOut` kind, not a terminal cut failure.
+#[test]
+fn flush_times_out_with_a_wedged_owner() {
+    let fixture = Fixture::new_with_root(
+        tempdir::TempDir::new("durable-cut-wedged-flush").unwrap(),
+        1,
+        128,
+        KeyShape::new_single(4, 1, KeyType::uniform(1)),
+        2,
+        |config| {
+            config.durable_cut = quiet();
+            config.storage.fragment_bytes = 64 * 1024;
+            config.storage.wal_file_bytes = 1024 * 1024;
+            config.timeout = Duration::from_secs(20);
+        },
+        |_| {},
+    );
+    let db = fixture.open();
+    let epoch = db.epoch();
+    db.write_batch(fixture.operation(0, 1), vec![put(10, 1)])
+        .unwrap();
+    db.core.flush_durable().expect("warm up the epoch lease");
+    let version = db
+        .write_batch(fixture.operation(0, 2), vec![put(11, 2)])
+        .unwrap();
+    let log = fixture.nodes[0].log_for_test(epoch);
+    let acknowledged_end = {
+        let address = db
+            .core
+            .durable_receipt(version.sequence)
+            .expect("receipt")
+            .appended()
+            .address();
+        address.offset + u64::from(address.len)
+    };
+    let (entered, resume) = log.pause_persist_covering(acknowledged_end);
+    let error = std::thread::scope(|scope| {
+        let core = &db.core;
+        let flusher = scope.spawn(move || core.flush_durable());
+        entered.recv_timeout(PROGRESS_CAP).unwrap_or_else(|error| {
+            panic!(
+                "flush nudged the owner sync into its pause: {error}; stats {:?}",
+                db.core.durable_cut_stats()
+            )
+        });
+        let result = flusher.join().expect("flush thread");
+        resume.send(()).expect("release the owner persist");
+        result
+    })
+    .expect_err("a wedged owner must time the flush out");
+    assert_eq!(
+        error.kind(),
+        std::io::ErrorKind::TimedOut,
+        "a timeout is the retryable kind, not a terminal failure: {error}"
+    );
+    assert!(
+        !error.is_durable_cut_failed(),
+        "a wedged owner is not a terminal owner failure: {error}"
+    );
+    db.shutdown().unwrap();
+}
+
+/// A terminal owner persistence failure wakes and fails the flush with the
+/// typed durable-cut failure, not a timeout.
+#[test]
+fn flush_reports_a_terminal_owner_failure() {
+    let mut fixture = wide_fixture(1, quiet());
+    let db = fixture.open();
+    let epoch = db.epoch();
+    db.write_batch(fixture.operation(0, 1), vec![put(10, 1)])
+        .unwrap();
+    db.core.flush_durable().expect("warm up the epoch lease");
+    db.write_batch(fixture.operation(0, 2), vec![put(11, 2)])
+        .unwrap();
+    let log = fixture.nodes[0].log_for_test(epoch);
+    log.fail_next_persist();
+    let error = db
+        .core
+        .flush_durable()
+        .expect_err("a failed owner persist must fail the flush");
+    assert!(
+        error.is_durable_cut_failed(),
+        "expected the typed durable-cut failure: {error}"
+    );
+    super::tests::fail_stop_without_checkpoint(db);
+    fixture.stop_owners();
+}
+
+/// A snapshot stored after a flush must never name a batch the owner has not
+/// synced. With the owner persist withheld, the correct path makes the flush
+/// wait; the defective path returns Ok and lets the snapshot name the unsynced
+/// batch. The owner then loses its unsynced bytes, and the reopen must recover
+/// the exact synced prefix with no index entry pointing into missing data.
+#[test]
+fn stored_snapshot_never_names_owner_bytes_unsynced_at_flush() {
+    let mut fixture = wide_fixture(1, quiet());
+    let db = fixture.open();
+    let epoch = db.epoch();
+    db.write_batch(fixture.operation(0, 1), vec![put(10, 1)])
+        .unwrap();
+    db.core.flush_durable().expect("warm up the epoch lease");
+    let version = db
+        .write_batch(fixture.operation(0, 2), vec![put(11, 2)])
+        .unwrap();
+    let log = fixture.nodes[0].log_for_test(epoch);
+    let acknowledged_end = {
+        let address = db
+            .core
+            .durable_receipt(version.sequence)
+            .expect("the acknowledged batch has a receipt")
+            .appended()
+            .address();
+        address.offset + u64::from(address.len)
+    };
+    assert!(
+        log.durable_progress().synced_end < acknowledged_end,
+        "premise: the second batch is acknowledged and unsynced"
+    );
+    let (entered, resume) = log.pause_persist_covering(acknowledged_end);
+    #[derive(Debug)]
+    enum Event {
+        Entered,
+        Done,
+    }
+    let (events, progress) = std::sync::mpsc::sync_channel(2);
+    let result = std::thread::scope(|scope| {
+        let forward = events.clone();
+        let entered_thread = scope.spawn(move || {
+            if entered.recv_timeout(PROGRESS_CAP).is_ok() {
+                let _ = forward.send(Event::Entered);
+            }
+        });
+        let done = events.clone();
+        let core = &db.core;
+        let flusher = scope.spawn(move || {
+            let result = core.flush_durable();
+            let _ = done.send(Event::Done);
+            result
+        });
+        let first = progress.recv_timeout(PROGRESS_CAP).unwrap_or_else(|error| {
+            panic!(
+                "flush or owner sync progress: {error}; stats {:?}",
+                db.core.durable_cut_stats()
+            )
+        });
+        match first {
+            Event::Entered => {
+                assert!(
+                    matches!(
+                        progress.try_recv(),
+                        Err(std::sync::mpsc::TryRecvError::Empty)
+                    ),
+                    "flush returned Ok while the owner sync was parked"
+                );
+                resume.send(()).expect("release the owner persist");
+                assert!(matches!(
+                    progress
+                        .recv_timeout(PROGRESS_CAP)
+                        .expect("flush completes after the owner sync"),
+                    Event::Done
+                ));
+            }
+            Event::Done => {
+                // Defective path: the flush returned without requesting the
+                // owner sync. Drop the resume sender so a later persist at the
+                // still-armed pause cannot block shutdown.
+                drop(resume);
+            }
+        }
+        let result = flusher.join().expect("flush thread");
+        entered_thread.join().expect("owner sync forwarder");
+        result
+    });
+    result.unwrap_or_else(|error| {
+        panic!(
+            "flush returns: {error}; stats {:?}",
+            db.core.durable_cut_stats()
+        )
+    });
+    let stored = db.core.flush_index().expect("store the control region");
+    assert!(
+        stored.stored,
+        "the durable cut advanced so the snapshot stores a region"
+    );
+    // A tail batch above the stored snapshot stays unsynced.
+    let tail = db
+        .write_batch(fixture.operation(0, 3), vec![put(12, 3)])
+        .unwrap();
+    let durable_end = log.durable_progress().synced_end;
+    let tail_end = {
+        let address = db
+            .core
+            .durable_receipt(tail.sequence)
+            .expect("the tail has a receipt")
+            .appended()
+            .address();
+        address.offset + u64::from(address.len)
+    };
+    assert!(
+        durable_end < tail_end,
+        "premise: the tail is above the owner synced end: synced={durable_end}, tail={tail_end}"
+    );
+    // Fail the owner's next persist so shutdown cannot sync the tail, then
+    // model a power loss that keeps only bytes below its synced end.
+    log.fail_next_persist();
+    drop(log);
+    super::tests::fail_stop_without_checkpoint(db);
+    fixture.stop_owners();
+    lose_wal_bytes_above(&fixture, 0, epoch, durable_end);
+    fixture.restart_owners().unwrap();
+    let mut db = fixture.open();
+    for (key, expected) in [(10u32, Some(1)), (11, Some(2)), (12, None)] {
+        let actual = db
+            .get(KeySpace(0), &key.to_be_bytes())
+            .unwrap_or_else(|error| panic!("key {key}: read after recovery failed: {error}"))
+            .map(|value| value[0]);
+        assert_eq!(
+            actual, expected,
+            "key {key}: recovery must keep only the flushed prefix"
+        );
+    }
+    db.shutdown().unwrap();
 }

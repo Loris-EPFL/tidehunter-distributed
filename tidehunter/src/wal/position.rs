@@ -8,8 +8,12 @@
 //! `pub mod large_table`), and a `pub(crate)` bound on a public type is a
 //! `private_bounds` error under `-D warnings`. They are not supported API.
 
+use crate::metrics::MetricHistogram;
 use bytes::{Buf, BufMut, BytesMut};
+use parking_lot::{Mutex, MutexGuard};
+use rayon::iter::ParallelIterator;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use std::ops::{Deref, DerefMut};
 
 pub trait HasOffset {
     fn offset(&self) -> u64;
@@ -24,13 +28,24 @@ pub struct WalPosition {
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash, Ord, PartialOrd, Serialize, Deserialize)]
 pub struct WalFileId(pub(super) u64);
 
-#[cfg(feature = "experimental-distributed")]
 impl WalFileId {
+    #[cfg(feature = "experimental-distributed")]
     pub(crate) fn from_u64(id: u64) -> Self {
         Self(id)
     }
 
+    #[cfg(feature = "experimental-distributed")]
     pub(crate) fn as_u64(self) -> u64 {
+        self.0
+    }
+
+    #[cfg(test)]
+    pub(crate) fn new_for_test(id: u64) -> Self {
+        Self(id)
+    }
+
+    /// The number in the file's name.
+    pub(crate) fn number(self) -> u64 {
         self.0
     }
 }
@@ -118,6 +133,117 @@ impl WalPosition {
     pub fn test_value(v: u64) -> Self {
         Self::new(v, 0)
     }
+
+    /// Bit reserved at the top of `offset` as the generation flag.
+    /// 0 means generation 0 (the normal WAL); 1 means non-G0.
+    const GEN_FLAG_BIT: u8 = 63;
+
+    /// Whether an encoded offset has the generation flag bit set — i.e. the
+    /// position lives in a non-G0 side WAL, or is the INVALID sentinel
+    /// (`u64::MAX`, used on disk for tombstones). Flagged offsets are not
+    /// comparable to main-WAL offsets by raw magnitude; see
+    /// `IndexWalPosition::newer_than` for the cross-generation recency rule.
+    #[inline]
+    pub(crate) fn offset_is_flagged(offset: u64) -> bool {
+        offset >> Self::GEN_FLAG_BIT != 0
+    }
+
+    /// Logical recency of two same-key offsets across WAL generations: an
+    /// unflagged (G0) offset postdates any coexisting flagged one — data only
+    /// flows down into deeper generations — and within one class raw offset
+    /// order is write order. See `IndexWalPosition::newer_than` for the full
+    /// rationale.
+    #[inline]
+    pub(crate) fn offset_newer_than(a: u64, b: u64) -> bool {
+        match (Self::offset_is_flagged(a), Self::offset_is_flagged(b)) {
+            (false, true) => true,
+            (true, false) => false,
+            _ => a > b,
+        }
+    }
+
+    /// Encode a generation-tagged offset.
+    ///
+    /// `generation == 0` returns `raw_offset` unchanged. For `generation >= 1`
+    /// the high bit is set and the next `generation_bits` bits encode
+    /// `generation - 1`. `raw_offset` must fit in the remaining bits.
+    ///
+    /// `generation_bits` is the value returned by `Config::generation_bits()`;
+    /// it can be 0 when there is exactly one non-G0 generation.
+    pub fn encode_offset(generation: u8, raw_offset: u64, generation_bits: u8) -> u64 {
+        if generation == 0 {
+            assert_eq!(
+                raw_offset >> Self::GEN_FLAG_BIT,
+                0,
+                "G0 offset {raw_offset} overflows the encoded range"
+            );
+            return raw_offset;
+        }
+        let payload_bits = Self::GEN_FLAG_BIT - generation_bits;
+        assert_eq!(
+            raw_offset >> payload_bits,
+            0,
+            "non-G0 offset {raw_offset} overflows {payload_bits} payload bits"
+        );
+        let gen_idx = (generation - 1) as u64;
+        if generation_bits > 0 {
+            let max_gen = (1u64 << generation_bits) - 1;
+            assert!(
+                gen_idx <= max_gen,
+                "generation {generation} does not fit in {generation_bits} bits"
+            );
+        } else {
+            assert_eq!(
+                gen_idx, 0,
+                "generation {generation} requires generation_bits > 0"
+            );
+        }
+        (1u64 << Self::GEN_FLAG_BIT) | (gen_idx << payload_bits) | raw_offset
+    }
+
+    /// Inverse of `encode_offset`: returns `(generation, raw_offset)`.
+    ///
+    /// Must not be called on `INVALID`.
+    pub fn decode_offset(offset: u64, generation_bits: u8) -> (u8, u64) {
+        if offset >> Self::GEN_FLAG_BIT == 0 {
+            return (0, offset);
+        }
+        let payload_bits = Self::GEN_FLAG_BIT - generation_bits;
+        let payload_mask = if payload_bits == 64 {
+            u64::MAX
+        } else {
+            (1u64 << payload_bits) - 1
+        };
+        let gen_idx = if generation_bits == 0 {
+            0
+        } else {
+            (offset >> payload_bits) & ((1u64 << generation_bits) - 1)
+        };
+        let raw = offset & payload_mask;
+        ((gen_idx + 1) as u8, raw)
+    }
+
+    /// Build a `WalPosition` from a generation tag, in-generation offset and length.
+    pub fn for_generation(generation: u8, raw_offset: u64, len: u32, generation_bits: u8) -> Self {
+        Self::new(
+            Self::encode_offset(generation, raw_offset, generation_bits),
+            len,
+        )
+    }
+
+    /// Returns the generation tag encoded in this position. `0` is the default
+    /// (G0) WAL. Panics if called on `INVALID`.
+    pub fn generation(&self, generation_bits: u8) -> u8 {
+        assert!(self.is_valid(), "called generation() on INVALID");
+        Self::decode_offset(self.offset, generation_bits).0
+    }
+
+    /// Returns the in-generation offset (i.e. the offset inside the per-gen WAL).
+    /// Panics if called on `INVALID`.
+    pub fn raw_offset(&self, generation_bits: u8) -> u64 {
+        assert!(self.is_valid(), "called raw_offset() on INVALID");
+        Self::decode_offset(self.offset, generation_bits).1
+    }
 }
 
 impl HasOffset for WalPosition {
@@ -166,16 +292,40 @@ impl LastProcessed {
     }
 
     /// Returns whether the position is processed(included in the index).
+    ///
+    /// Panics if the caller passes an INVALID or non-G0 position. The
+    /// `last_processed` watermark lives in the main WAL's address space, so
+    /// the comparison is only meaningful when the high gen-flag bit is
+    /// clear, and the INVALID sentinel (`u64::MAX`) has no place here. By
+    /// the `IndexTable` invariants only entries in `data` reach this
+    /// predicate, and `data` holds only genuine main-WAL-offset writes.
     pub(crate) fn is_processed<T: HasOffset>(self, pos: &T) -> bool {
+        let off = pos.offset();
+        assert_ne!(off, u64::MAX, "is_processed called on INVALID position");
+        assert_eq!(
+            off >> 63,
+            0,
+            "is_processed called on non-G0 position (offset 0x{off:x})"
+        );
         // Offset is processed if it is below (but not equal) to last_processed position
         // last_processed points to a next allocated position
-        pos.offset() < self.0
+        off < self.0
     }
 
     #[cfg(test)]
     pub(crate) fn new_test(value: u64) -> Self {
         Self(value)
     }
+}
+
+/// How replay drops entries below a cell's stored frontier.
+#[doc(hidden)]
+#[derive(Clone, Copy, Eq, PartialEq)]
+pub enum ReplayCoveredFilter {
+    /// Native: only key spaces with promoted records and cells with levels.
+    PromotedWithLevels,
+    /// A version-carrying position: cells with levels.
+    NonEmpty,
 }
 
 /// Kind of an index entry. Persisted in the native flat/blob row as two bits
@@ -248,12 +398,180 @@ pub trait IndexCut:
 /// `IndexWalPosition`, 16 B). Keeping it an associated type rather than a
 /// `{pos, kind}` wrapper preserves the native in-memory layout, which the
 /// codegen and bench gates pin.
+/// The row-mutex implementation a position type's tables use. Native
+/// `WalPosition` uses the plain upstream `ShardedMutex`; a version-carrying
+/// position uses the evidence-instrumented equivalent.
 #[doc(hidden)]
+pub trait RowMutex<V: Send>: Sized {
+    type Guard<'a>: Deref<Target = V> + DerefMut
+    where
+        Self: 'a,
+        V: 'a;
+
+    fn from_parallel_iterator(v: impl ParallelIterator<Item = V>) -> Self
+    where
+        V: Send;
+
+    fn lock<'a>(&'a self, n: usize, metric: &MetricHistogram) -> Self::Guard<'a>;
+
+    fn mutexes(&self) -> &[Mutex<V>];
+}
+
+impl<V: Send> RowMutex<V> for crate::primitives::sharded_mutex::ShardedMutex<V> {
+    type Guard<'a>
+        = MutexGuard<'a, V>
+    where
+        Self: 'a,
+        V: 'a;
+
+    fn from_parallel_iterator(v: impl ParallelIterator<Item = V>) -> Self
+    where
+        V: Send,
+    {
+        crate::primitives::sharded_mutex::ShardedMutex::from_parallel_iterator(v)
+    }
+
+    fn lock<'a>(&'a self, n: usize, metric: &MetricHistogram) -> Self::Guard<'a> {
+        crate::primitives::sharded_mutex::ShardedMutex::lock(self, n, metric)
+    }
+
+    fn mutexes(&self) -> &[Mutex<V>] {
+        crate::primitives::sharded_mutex::ShardedMutex::mutexes(self)
+    }
+}
+
+#[cfg(feature = "experimental-distributed")]
+impl<V: Send> RowMutex<V> for crate::lock_metrics::EvidenceShardedMutex<V> {
+    type Guard<'a>
+        = crate::lock_metrics::EvidenceShardGuard<'a, V>
+    where
+        Self: 'a,
+        V: 'a;
+
+    fn from_parallel_iterator(v: impl ParallelIterator<Item = V>) -> Self
+    where
+        V: Send,
+    {
+        crate::lock_metrics::EvidenceShardedMutex::from_parallel_iterator(v)
+    }
+
+    fn lock<'a>(&'a self, n: usize, metric: &MetricHistogram) -> Self::Guard<'a> {
+        crate::lock_metrics::EvidenceShardedMutex::lock(self, n, metric)
+    }
+
+    fn mutexes(&self) -> &[Mutex<V>] {
+        crate::lock_metrics::EvidenceShardedMutex::mutexes(self)
+    }
+}
+
+#[doc(hidden)]
+/// Per-cell state that only a position with a separate byte cadence needs.
+/// Native positions use [`NativeEntryExtra`], a zero-sized type; the compiler
+/// removes its storage and methods from the native entry layout.
+pub trait EntryExtra: Default + Clone + Send + Sync {
+    fn flushed_at(&self) -> u64;
+    fn set_flushed_at(&mut self, bytes: u64);
+    fn pending_flushed_at(&self) -> Option<u64>;
+    fn set_pending_flushed_at(&mut self, bytes: Option<u64>);
+    fn value_cache_bytes(&self) -> usize;
+    fn set_value_cache_bytes(&mut self, bytes: usize);
+}
+
+/// Zero-sized entry extra for a position whose cut carries its byte cadence.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct NativeEntryExtra;
+
+impl EntryExtra for NativeEntryExtra {
+    #[inline]
+    fn flushed_at(&self) -> u64 {
+        0
+    }
+    #[inline]
+    fn set_flushed_at(&mut self, _bytes: u64) {}
+    #[inline]
+    fn pending_flushed_at(&self) -> Option<u64> {
+        None
+    }
+    #[inline]
+    fn set_pending_flushed_at(&mut self, _bytes: Option<u64>) {}
+    #[inline]
+    fn value_cache_bytes(&self) -> usize {
+        0
+    }
+    #[inline]
+    fn set_value_cache_bytes(&mut self, _bytes: usize) {}
+}
+
+/// Entry extra that stores the value-byte cadence and cache byte count
+/// separately from a cut that has no byte meaning.
+#[cfg(any(test, feature = "experimental-distributed"))]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct CadenceEntryExtra {
+    flushed_at: u64,
+    pending_flushed_at: Option<u64>,
+    value_cache_bytes: usize,
+}
+
+#[cfg(any(test, feature = "experimental-distributed"))]
+impl EntryExtra for CadenceEntryExtra {
+    #[inline]
+    fn flushed_at(&self) -> u64 {
+        self.flushed_at
+    }
+    #[inline]
+    fn set_flushed_at(&mut self, bytes: u64) {
+        self.flushed_at = bytes;
+    }
+    #[inline]
+    fn pending_flushed_at(&self) -> Option<u64> {
+        self.pending_flushed_at
+    }
+    #[inline]
+    fn set_pending_flushed_at(&mut self, bytes: Option<u64>) {
+        self.pending_flushed_at = bytes;
+    }
+    #[inline]
+    fn value_cache_bytes(&self) -> usize {
+        self.value_cache_bytes
+    }
+    #[inline]
+    fn set_value_cache_bytes(&mut self, bytes: usize) {
+        self.value_cache_bytes = bytes;
+    }
+}
+
 pub trait IndexPosition:
     Copy + Eq + Ord + std::hash::Hash + std::fmt::Debug + Send + Sync + 'static
 {
     type Cut: IndexCut;
     type Tagged: Copy + Eq + Ord + std::hash::Hash + std::fmt::Debug + Send + Sync + 'static;
+    type Rows<V: Send>: RowMutex<V> + Send + Sync;
+    /// Per-cell state beyond the upstream entry fields.
+    type Extra: EntryExtra;
+    /// The request-time cut a flush command carries. Native uses `()`, so the
+    /// command keeps upstream's fields and reads the live frontier at execution.
+    type RequestCut: Copy + Send + Sync;
+
+    /// True only when the cut has no byte meaning and the entry carries its
+    /// value-byte cadence in `Extra`. False for native so every const branch
+    /// below is removed by monomorphization.
+    const SEPARATE_CADENCE: bool = false;
+
+    fn request_cut(cut: Self::Cut) -> Self::RequestCut;
+
+    #[inline]
+    fn unpack_request_cut(cut: Self::RequestCut) -> Self::Cut {
+        let _ = cut;
+        Self::Cut::NONE
+    }
+
+    /// Cut stored for a first write to an empty cell, bounded by the tracker
+    /// frontier. Native overrides this with upstream's `min(write, bound)`.
+    #[inline]
+    fn native_mark_cut(write: Self::Cut, bound: LastProcessed) -> Self::Cut {
+        let _ = bound;
+        write
+    }
 
     /// Bytes this position contributes to one flat/blob row.
     const LENGTH: usize;
@@ -269,8 +587,74 @@ pub trait IndexPosition:
     /// offset alone (unchanged from the pre-generic asserts).
     fn precedes(self, other: Self) -> bool;
 
+    /// Logical recency: true if `self` is newer than `other` for the same key.
+    /// Native: a main-WAL (G0) offset postdates a generation-flagged one, and
+    /// within one class raw offset order is write order.
+    #[inline]
+    fn newer_than(self, other: Self) -> bool {
+        other.precedes(self)
+    }
+
+    /// Whether this position is generation-flagged, so raw magnitude does not
+    /// order it against a main-WAL (G0) offset. Native tests the top bit.
+    #[inline]
+    fn is_flagged(self) -> bool {
+        false
+    }
+
+    /// Whether a flush must filter with the frontier captured at request time
+    /// (`FlushKind::Flush::cut`) because the loader frontier can fall while
+    /// the flush is queued. Native's frontier only grows, so it reads the
+    /// live frontier at execution exactly as upstream does.
+    const REQUEST_CUT: bool = false;
+
+    /// Whether fixed-key flat binary search compares key bytes only instead
+    /// of decoding the position at every probe. Native `WalPosition` runs
+    /// upstream's per-probe `flat_entry_at` loop; a version-carrying position
+    /// keeps the key-only search.
+    const KEY_ONLY_FLAT_SEARCH: bool = false;
+
+    /// Which replayed entries below a cell's stored frontier the replay
+    /// filter drops. Native takes upstream's guard; a version-carrying
+    /// position filters non-empty cells.
+    const REPLAY_COVERED_FILTER: ReplayCoveredFilter = ReplayCoveredFilter::PromotedWithLevels;
+
+    /// True if this position is at or above `cut` for retention. Native
+    /// compares the raw offset so flagged entries pass through; a version
+    /// position negates `below`.
+    #[inline]
+    fn at_or_above_cut(self, cut: Self::Cut) -> bool {
+        !self.below(cut)
+    }
+
+    /// Relocation compare-and-set predicate on a tagged entry. `old` is the
+    /// exact original position of a side-WAL copy; `None` identifies a
+    /// main-WAL copy by the relocation frontier `cut`.
+    #[inline]
+    fn relocation_holds(tagged: Self::Tagged, old: Option<Self>, cut: Self::Cut) -> bool {
+        match old {
+            Some(old) => Self::tagged_position(tagged) == old,
+            None => Self::tagged_position(tagged).below(cut),
+        }
+    }
+
+    /// A tombstone at this entry's stored position, keeping its offset and
+    /// length (upstream `IndexWalPosition::into_removed`).
+    #[inline]
+    fn tagged_into_removed(tagged: Self::Tagged) -> Self::Tagged {
+        Self::with_kind(tagged, IndexEntryKind::Removed)
+    }
+
     fn tag(self, kind: IndexEntryKind) -> Self::Tagged;
     fn untag(tagged: Self::Tagged) -> (Self, IndexEntryKind);
+
+    /// Descending recency order used to deduplicate replay entries of one key.
+    /// Native compares the WAL offset only, matching upstream; the generic
+    /// default compares the position value.
+    #[inline]
+    fn replay_order_newest_first(a: Self::Tagged, b: Self::Tagged) -> std::cmp::Ordering {
+        Self::tagged_position(b).cmp(&Self::tagged_position(a))
+    }
 
     /// Build the tagged entry for a position read from an index blob: the
     /// invalid sentinel is the on-disk tombstone marker, everything else is a
@@ -314,6 +698,21 @@ pub trait IndexPosition:
         let position = Self::read_blob(&mut row);
         assert!(row.is_empty(), "blob row longer than P::LENGTH");
         position
+    }
+
+    /// Whether one fixed-size on-disk index-blob row is a tombstone.
+    /// Native checks only the offset sentinel, as upstream does; a
+    /// version-carrying position decodes its full sentinel.
+    #[inline]
+    fn fixed_size_row_is_tombstone(row: &[u8]) -> bool {
+        !Self::read_blob_exact(row).is_valid()
+    }
+
+    /// Compare two tagged entries in the sorted overlay search order.
+    /// Native compares the WAL offset alone, as upstream does.
+    #[inline]
+    fn tagged_search_cmp(a: Self::Tagged, b: Self::Tagged) -> std::cmp::Ordering {
+        Self::tagged_position(a).cmp(&Self::tagged_position(b))
     }
 
     #[inline]
@@ -453,6 +852,17 @@ impl IndexCut for LastProcessed {
 impl IndexPosition for WalPosition {
     type Cut = LastProcessed;
     type Tagged = super::super::index::index_table::TaggedWalPosition;
+    type Rows<V: Send> = crate::primitives::sharded_mutex::ShardedMutex<V>;
+    type Extra = NativeEntryExtra;
+    type RequestCut = ();
+
+    #[inline]
+    fn request_cut(_cut: Self::Cut) -> Self::RequestCut {}
+
+    #[inline]
+    fn native_mark_cut(write: LastProcessed, bound: LastProcessed) -> Self::Cut {
+        std::cmp::min(write, bound)
+    }
 
     const LENGTH: usize = WalPosition::LENGTH;
     const INVALID: Self = WalPosition::INVALID;
@@ -480,6 +890,34 @@ impl IndexPosition for WalPosition {
     }
 
     #[inline]
+    fn newer_than(self, other: Self) -> bool {
+        WalPosition::offset_newer_than(self.offset, other.offset)
+    }
+
+    #[inline]
+    fn is_flagged(self) -> bool {
+        WalPosition::offset_is_flagged(self.offset)
+    }
+
+    #[inline]
+    fn at_or_above_cut(self, cut: Self::Cut) -> bool {
+        self.offset >= cut.as_u64()
+    }
+
+    #[inline]
+    fn relocation_holds(tagged: Self::Tagged, old: Option<Self>, cut: Self::Cut) -> bool {
+        match old {
+            Some(old) => tagged.offset() == old.offset(),
+            None => tagged.offset() < cut.as_u64(),
+        }
+    }
+
+    #[inline]
+    fn tagged_into_removed(tagged: Self::Tagged) -> Self::Tagged {
+        tagged.into_removed()
+    }
+
+    #[inline]
     fn tag(self, kind: IndexEntryKind) -> Self::Tagged {
         super::super::index::index_table::TaggedWalPosition::from_parts(self.offset, self.len, kind)
     }
@@ -499,6 +937,11 @@ impl IndexPosition for WalPosition {
         // reader-facing position would collapse a Removed entry to INVALID and
         // break ordering comparisons against it.
         (tagged.into_update_position(), tagged.kind())
+    }
+
+    #[inline]
+    fn replay_order_newest_first(a: Self::Tagged, b: Self::Tagged) -> std::cmp::Ordering {
+        b.offset().cmp(&a.offset())
     }
 
     // The accessors below are the pre-generic inherent methods, forwarded
@@ -576,6 +1019,16 @@ impl IndexPosition for WalPosition {
     fn read_flat_tagged_at(buf: &[u8], at: usize) -> Self::Tagged {
         let offset = u64::from_be_bytes(buf[at..at + 8].try_into().unwrap());
         let encoded = u32::from_be_bytes(buf[at + 8..at + 12].try_into().unwrap());
+        if offset == WalPosition::INVALID.offset() {
+            // No record lives at the tombstone sentinel offset, so an entry
+            // there decodes as a tombstone whatever kind and length it
+            // carries (upstream `flat::decode_entry`).
+            return super::super::index::index_table::TaggedWalPosition::from_parts(
+                offset,
+                0,
+                IndexEntryKind::Removed,
+            );
+        }
         super::super::index::index_table::TaggedWalPosition::from_parts(
             offset,
             encoded & 0x3FFF_FFFF,
@@ -597,6 +1050,17 @@ impl IndexPosition for WalPosition {
     fn read_blob_exact(row: &[u8]) -> Self {
         WalPosition::from_slice(row)
     }
+
+    #[inline]
+    fn fixed_size_row_is_tombstone(row: &[u8]) -> bool {
+        let offset = u64::from_be_bytes(row[..8].try_into().unwrap());
+        offset == Self::INVALID.offset()
+    }
+
+    #[inline]
+    fn tagged_search_cmp(a: Self::Tagged, b: Self::Tagged) -> std::cmp::Ordering {
+        a.offset().cmp(&b.offset())
+    }
 }
 
 #[cfg(test)]
@@ -612,5 +1076,65 @@ mod tests {
         let mut buf = bytes.as_ref();
         let position = WalPosition::read_from_buf(&mut buf);
         assert_eq!(position, WalPosition::TEST);
+    }
+
+    #[test]
+    fn test_generation_encoding_g0_passthrough() {
+        // G0 must be a no-op for any generation_bits.
+        for gen_bits in 0..=4u8 {
+            let enc = WalPosition::encode_offset(0, 12345, gen_bits);
+            assert_eq!(enc, 12345);
+            assert_eq!(WalPosition::decode_offset(enc, gen_bits), (0, 12345));
+        }
+    }
+
+    #[test]
+    fn test_generation_encoding_single_non_g0() {
+        // Two generations total -> only G1 exists in non-G0 space, no bits needed.
+        let gen_bits = 0;
+        let enc = WalPosition::encode_offset(1, 999, gen_bits);
+        assert_eq!(WalPosition::decode_offset(enc, gen_bits), (1, 999));
+        // Top bit must be set.
+        assert_ne!(enc >> 63, 0);
+    }
+
+    #[test]
+    fn test_generation_encoding_multiple_non_g0() {
+        // 4 generations: G1..G3 need 2 bits.
+        let gen_bits = 2;
+        for g in 1u8..=3 {
+            for raw in [0u64, 1, 1024, (1u64 << 50) - 1] {
+                let enc = WalPosition::encode_offset(g, raw, gen_bits);
+                let (decoded_gen, decoded_raw) = WalPosition::decode_offset(enc, gen_bits);
+                assert_eq!((decoded_gen, decoded_raw), (g, raw));
+            }
+        }
+    }
+
+    #[test]
+    fn test_generation_round_trip_via_wal_position() {
+        let gen_bits = 1;
+        let p = WalPosition::for_generation(2, 42, 16, gen_bits);
+        assert_eq!(p.generation(gen_bits), 2);
+        assert_eq!(p.raw_offset(gen_bits), 42);
+        assert_eq!(p.frame_len(), 16);
+    }
+
+    #[test]
+    fn test_offset_newer_than() {
+        let flagged = |x: u64| (1u64 << 63) | x;
+        // Same class: raw offset order, strict.
+        assert!(WalPosition::offset_newer_than(2, 1));
+        assert!(!WalPosition::offset_newer_than(1, 2));
+        assert!(!WalPosition::offset_newer_than(1, 1));
+        assert!(WalPosition::offset_newer_than(flagged(2), flagged(1)));
+        // Cross class: a G0 offset postdates any flagged one regardless of
+        // magnitude.
+        assert!(WalPosition::offset_newer_than(1, flagged(50)));
+        assert!(!WalPosition::offset_newer_than(flagged(50), 1));
+        // The INVALID sentinel (u64::MAX) is flagged: a live G0 write
+        // postdates a disk tombstone.
+        assert!(WalPosition::offset_newer_than(1, u64::MAX));
+        assert!(!WalPosition::offset_newer_than(u64::MAX, 1));
     }
 }

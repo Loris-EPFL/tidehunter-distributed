@@ -127,8 +127,23 @@ impl Hash for TaggedV4Position {
 impl IndexPosition for V4Position {
     type Cut = BatchVersion;
     type Tagged = TaggedV4Position;
+    type Rows<V: Send> = tidehunter::test_utils::ShardedMutex<V>;
+    type Extra = tidehunter::test_utils::CadenceEntryExtra;
+    type RequestCut = BatchVersion;
+    const SEPARATE_CADENCE: bool = true;
+    const REQUEST_CUT: bool = true;
 
     const LENGTH: usize = 48;
+
+    #[inline]
+    fn request_cut(cut: Self::Cut) -> Self::RequestCut {
+        cut
+    }
+
+    #[inline]
+    fn unpack_request_cut(cut: Self::RequestCut) -> Self::Cut {
+        cut
+    }
 
     const INVALID: Self = Self {
         batch: <BatchVersion as IndexCut>::NONE,

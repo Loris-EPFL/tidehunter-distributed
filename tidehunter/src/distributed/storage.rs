@@ -199,6 +199,7 @@ impl PartitionConfig {
                 RESEARCH_MAX_MAPS
             },
             direct_io: false,
+            label: "wal".to_string(),
             kind: WalKind::Replay,
         }
     }
@@ -363,14 +364,6 @@ struct OpenLiveExtent {
     allocation: crate::wal::ExternalWalAllocation,
     adoption: super::nvmeof::live_storage::LiveAdoption,
     closing: bool,
-    /// The coordinator's committed-prefix witness: no own scan, adoption round
-    /// or replay may publish or read a frame ending above it. It starts at the
-    /// extent end (today's unbounded behaviour) and each declaration replaces
-    /// it with the declared frontier, never below what is already adopted.
-    committed_end: u64,
-    /// The declared tuple at `committed_end`, verified when an adoption round
-    /// reaches that frontier.
-    declared: Option<(u64, u64, [u8; 32])>,
     // Independent scratch for close and the revoked-tail seal scan.
     buffer: Vec<u8>,
     round: Arc<Mutex<AdoptionRound>>,
@@ -469,6 +462,7 @@ pub(crate) enum LivePausePoint {
     PositionRootLocked,
     PositionAfterRoot,
     LeaseWaitingForPersistence,
+    LeasePreparingFile,
     PrepareBeforePublish,
     ColdReadBeforeSync,
     ColdReadAfterSync,
@@ -569,6 +563,9 @@ pub struct PartitionStats {
     /// Scoped cold-grant fdatasyncs of a pinned WAL inode; they never advance
     /// the durable prefix, so they can repeat until a barrier does.
     pub cold_grant_syncs: u64,
+    /// Retirement finish passes deferred because the allocator had not passed
+    /// a victim. Exported from the owner's file maintenance counters.
+    pub deferred_retirements: u64,
     /// Currently charged resident/cache/read-CQ descriptor records, not disk total.
     pub registered_records: usize,
     pub reference_metadata_bytes: usize,
@@ -1162,7 +1159,8 @@ impl PartitionLog {
         ),
         StorageError,
     > {
-        self.lease_live_extent_impl(authority, None)
+        self.lease_live_extent_impl(authority, None, false)
+            .map(|(extent, profile, _)| (extent, profile))
     }
 
     pub fn prelease_live_extent(
@@ -1176,7 +1174,26 @@ impl PartitionLog {
         ),
         StorageError,
     > {
-        self.lease_live_extent_impl(authority, Some(after))
+        self.lease_live_extent_impl(authority, Some(after), false)
+            .map(|(extent, profile, _)| (extent, profile))
+    }
+
+    /// Grant the successor after `after`, or return the reservation an earlier
+    /// request already made for the same open extent. The returned flag is
+    /// true only when this call created the grant.
+    pub(crate) fn prelease_live_extent_or_repeated(
+        &self,
+        authority: RequestAuthority,
+        after: [u8; 16],
+    ) -> Result<
+        (
+            super::nvmeof::live_storage::LiveWriteExtent,
+            super::tcp::LeaseProfile,
+            bool,
+        ),
+        StorageError,
+    > {
+        self.lease_live_extent_impl(authority, Some(after), true)
     }
 
     /// The reservation a *repeated* prelease already holds, when the request is
@@ -1187,6 +1204,7 @@ impl PartitionLog {
     ///
     /// `None` sends the caller to the ordinary grant path, which refuses every
     /// other case exactly as before.
+    #[cfg(test)]
     pub(crate) fn repeated_prelease(
         &self,
         authority: RequestAuthority,
@@ -1195,8 +1213,20 @@ impl PartitionLog {
         super::nvmeof::live_storage::LiveWriteExtent,
         super::tcp::LeaseProfile,
     )> {
-        let config = self.config();
         let state = self.state.lock();
+        self.repeated_prelease_locked(&state, authority, after)
+    }
+
+    fn repeated_prelease_locked(
+        &self,
+        state: &State,
+        authority: RequestAuthority,
+        after: [u8; 16],
+    ) -> Option<(
+        super::nvmeof::live_storage::LiveWriteExtent,
+        super::tcp::LeaseProfile,
+    )> {
+        let config = self.config();
         if authority.epoch != config.inventory.epoch
             || state.poison.is_some()
             || state.sealed
@@ -1395,26 +1425,48 @@ impl PartitionLog {
         &self,
         authority: RequestAuthority,
         after: Option<[u8; 16]>,
+        allow_repeated: bool,
     ) -> Result<
         (
             super::nvmeof::live_storage::LiveWriteExtent,
             super::tcp::LeaseProfile,
+            bool,
         ),
         StorageError,
     > {
         #[cfg(test)]
         let state_started = Instant::now();
         let mut state = self.state.lock();
+        if allow_repeated
+            && let Some(after) = after
+            && let Some((extent, profile)) = self.repeated_prelease_locked(&state, authority, after)
+        {
+            if state
+                .namespace_synced_file
+                .is_some_and(|file| file.as_u64() >= extent.segment.file_index)
+            {
+                return Ok((extent, profile, false));
+            }
+            // The first grant installed the successor before its namespace
+            // witness was durable. It still holds persistence through that sync;
+            // wait for it, then recheck the reservation under the state lock.
+            drop(state);
+            #[cfg(test)]
+            self.pause_live_at(LivePausePoint::LeaseWaitingForPersistence);
+            let persistence = self.persistence.lock();
+            state = self.state.lock();
+            if let Some((extent, profile)) = self.repeated_prelease_locked(&state, authority, after)
+                && state
+                    .namespace_synced_file
+                    .is_some_and(|file| file.as_u64() >= extent.segment.file_index)
+            {
+                return Ok((extent, profile, false));
+            }
+            drop(persistence);
+        }
         #[cfg(test)]
         let initial_state_wait_ns = duration_ns(state_started.elapsed());
         let (range, ready) = self.validate_live_extent_grant(&state, authority, after)?;
-        let lease_grant_span = super::owner_events::OwnerEventSpan::new(
-            super::owner_events::OwnerEventKind::LeaseGrantStart,
-            super::owner_events::OwnerEventKind::LeaseGrantEnd,
-            self.config().partition,
-            range.start,
-            0,
-        );
         if ready {
             #[cfg(test)]
             {
@@ -1426,15 +1478,21 @@ impl PartitionLog {
             }
             // Readiness proves reserve_external needs no mapper request.
             // The pinned allocator range cannot retire while this state owns it.
-            let granted = self.reserve_live_extent_grant(&mut state, range, after.is_some())?;
-            lease_grant_span.end_at(granted.0.start);
-            return Ok(granted);
+            let lease_grant_span = super::owner_events::OwnerEventSpan::new(
+                super::owner_events::OwnerEventKind::LeaseGrantStart,
+                super::owner_events::OwnerEventKind::LeaseGrantEnd,
+                self.config().partition,
+                range.start,
+                0,
+            );
+            let (extent, profile) =
+                self.reserve_live_extent_grant(&mut state, range, after.is_some())?;
+            lease_grant_span.end_at(extent.start);
+            return Ok((extent, profile, true));
         }
         drop(state);
         #[cfg(test)]
-        if self.persistence.is_locked() {
-            self.pause_live_at(LivePausePoint::LeaseWaitingForPersistence);
-        }
+        self.pause_live_at(LivePausePoint::LeaseWaitingForPersistence);
         #[cfg(test)]
         let persistence_started = Instant::now();
         let _persistence = self.persistence.lock();
@@ -1443,6 +1501,12 @@ impl PartitionLog {
         #[cfg(test)]
         let state_started = Instant::now();
         let mut state = self.state.lock();
+        if allow_repeated
+            && let Some(after) = after
+            && let Some((extent, profile)) = self.repeated_prelease_locked(&state, authority, after)
+        {
+            return Ok((extent, profile, false));
+        }
         #[cfg(test)]
         {
             state.live_test_diagnostics.lease = LiveTestLeaseTiming {
@@ -1454,42 +1518,49 @@ impl PartitionLog {
         // State may have changed while waiting for persistence. Recheck authority,
         // lifecycle, token, geometry and readiness before any allocator mutation.
         let (mut range, ready) = self.validate_live_extent_grant(&state, authority, after)?;
-        // A synchronous-tier lease must never expose a fallocated fragment:
-        // every DSYNC/FUA frame that lands in one pays an extent conversion plus
-        // a metadata journal commit on the acknowledgement path. The background
-        // preparer normally filled the next fragment before publishing
-        // readiness; this is the cold fallback, and it fills exactly this
-        // fragment, never the whole file. `fragment_ready` gates every grant and
-        // only a completed, data-synced fill of that fragment raises it; the
-        // preparation also refuses any fragment below the grant watermark, so a
-        // fill can never rewrite bytes the coordinator already names. Holding
-        // persistence freezes the writer position, so the validated range
-        // cannot move while its fragment is prepared.
-        let fragment = {
-            let len = self.config().fragment_bytes;
-            range.start - range.start % len
-        };
-        let preparer = if ready {
-            None
-        } else {
-            Some(
-                state
-                    .writer
-                    .as_ref()
-                    .ok_or(StorageError::Sealed)?
-                    .external_file_preparer(),
-            )
-        };
-        if let Some(preparer) = preparer {
+        if !ready {
+            // Prepare the file and, on the synchronous tier, its lease fragment
+            // before taking `state` again: the mapper's fallocate and fragment
+            // fill must never hold the owner state lock. Holding persistence
+            // freezes the writer position, so the validated range cannot move
+            // while it is prepared.
+            let config = self.config();
+            let fragment = range.start - range.start % config.fragment_bytes;
+            let file =
+                crate::wal::position::WalFileId::from_u64(range.start / config.wal_file_bytes);
+            let preparer = state
+                .writer
+                .as_ref()
+                .ok_or(StorageError::Sealed)?
+                .external_file_preparer();
             drop(state);
+            #[cfg(test)]
+            self.pause_live_at(LivePausePoint::LeasePreparingFile);
+            preparer
+                .ensure(file)
+                .map_err(|error| StorageError::Unknown(WalError::Io(error)))?;
             preparer
                 .ensure_fragment(fragment)
                 .map_err(|error| StorageError::Unknown(WalError::Io(error)))?;
             state = self.state.lock();
+            if allow_repeated
+                && let Some(after) = after
+                && let Some((extent, profile)) =
+                    self.repeated_prelease_locked(&state, authority, after)
+            {
+                return Ok((extent, profile, false));
+            }
             range = self.validate_live_extent_grant(&state, authority, after)?.0;
         }
         let start = range.start;
         let previous_namespace = state.namespace_synced_file.map(|file| file.as_u64());
+        let lease_grant_span = super::owner_events::OwnerEventSpan::new(
+            super::owner_events::OwnerEventKind::LeaseGrantStart,
+            super::owner_events::OwnerEventKind::LeaseGrantEnd,
+            self.config().partition,
+            range.start,
+            0,
+        );
         let (extent, mut profile) =
             self.reserve_live_extent_grant(&mut state, range, after.is_some())?;
         let last_file = extent.segment.file_index;
@@ -1555,7 +1626,7 @@ impl PartitionLog {
         }
         state.poison = None;
         lease_grant_span.end_at(extent.start);
-        Ok((extent, profile))
+        Ok((extent, profile, true))
     }
 
     /// Typed refusal for a current-generation file at or beyond the per-owner
@@ -1668,6 +1739,23 @@ impl PartitionLog {
         let config = self.config();
         let start = range.start;
         let end = range.end;
+        let file = crate::wal::position::WalFileId::from_u64(start / config.wal_file_bytes);
+        let fragment = start - start % config.fragment_bytes;
+        let preparer = state
+            .writer
+            .as_ref()
+            .ok_or(StorageError::Sealed)?
+            .external_file_preparer();
+        // Never enter the mapper's file preparation while `state` is held. The
+        // lease slow path prepared the file and fragment before this lock; a
+        // refusal here is a caller invariant failure, not a reason to fallocate
+        // under `state`. The check precedes the fatal poison below, so this
+        // refusal leaves state unchanged.
+        if !preparer.is_ready(file) || !preparer.is_fragment_ready(fragment) {
+            return Err(StorageError::Invalid(
+                "live extent file or fragment is not prepared",
+            ));
+        }
         state.poison = Some(WriterPoison::Fatal);
         let reserve_started = Instant::now();
         let allocation = state
@@ -1721,8 +1809,6 @@ impl PartitionLog {
             },
             extent: extent.clone(),
             closing: false,
-            committed_end: extent.end,
-            declared: None,
             allocation,
             buffer: Vec::new(),
             round: Arc::new(Mutex::new(AdoptionRound::default())),
@@ -1757,29 +1843,7 @@ impl PartitionLog {
         ),
         StorageError,
     > {
-        self.adopt_live_extent_impl(authority, token, through, close, None, None)
-    }
-
-    /// Adoption bounded and verified by the coordinator's committed-prefix
-    /// witness (design §6.2): nothing above `witness.committed_end` is adopted,
-    /// and an adoption that reaches that frontier must reproduce its receipt
-    /// count and digest exactly, or the round is refused instead of silently
-    /// truncated.
-    pub fn adopt_live_extent_witnessed(
-        &self,
-        authority: RequestAuthority,
-        token: [u8; 16],
-        through: u64,
-        close: bool,
-        witness: Option<&super::nvmeof::live_storage::LiveCommitWitness>,
-    ) -> Result<
-        (
-            super::nvmeof::live_storage::LiveAdoption,
-            super::tcp::AdoptProfile,
-        ),
-        StorageError,
-    > {
-        self.adopt_live_extent_impl(authority, token, through, close, None, witness)
+        self.adopt_live_extent_impl(authority, token, through, close, None)
     }
 
     pub fn self_adopt_live_extent(&self) -> Result<(), StorageError> {
@@ -1801,11 +1865,7 @@ impl PartitionLog {
         if let Some((token, end, observed)) = pending {
             // The owner's own scan is the read-path durability helper, not the
             // coordinator's declaration: it publishes receipts this owner can
-            // name, and nothing it publishes becomes coordinator-visible (a
-            // replay is bounded by the opt-in witness, or by its own
-            // contiguous prefix under the default `native` contract). The
-            // declaration bounds the adoption requests it answers and the
-            // sealed replay.
+            // name, and nothing it publishes becomes coordinator-visible.
             self.adopt_live_extent_impl(
                 RequestAuthority {
                     epoch: self.config().inventory.epoch,
@@ -1814,93 +1874,7 @@ impl PartitionLog {
                 end,
                 false,
                 Some(observed),
-                None,
             )?;
-        }
-        Ok(())
-    }
-
-    /// Apply one committed-prefix witness declaration to the open extent.
-    ///
-    /// The witness is monotone (I10): each declaration of the same extent cuts
-    /// at least as far as the previous one, so the adopted frontier never
-    /// regresses. When the already-adopted prefix reaches the declared
-    /// frontier, the receipt count and digest must match it exactly, so a
-    /// coordinator that disagrees with the owner about what was committed
-    /// learns it here instead of publishing a different prefix.
-    fn declare_live_witness(
-        &self,
-        state: &mut State,
-        token: [u8; 16],
-        through: u64,
-        witness: &super::nvmeof::live_storage::LiveCommitWitness,
-    ) -> Result<(), StorageError> {
-        if witness.token != token {
-            return Err(StorageError::Invalid(
-                "committed witness names another extent",
-            ));
-        }
-        if witness.epoch != self.config().inventory.epoch {
-            return Err(StorageError::Invalid(
-                "committed witness names another epoch",
-            ));
-        }
-        let Some(open) = state
-            .open_live_extent
-            .as_mut()
-            .filter(|open| open.extent.token == token)
-        else {
-            // A stale declaration for an extent this owner already retired
-            // bounds nothing; the adoption status check answers the request.
-            return Ok(());
-        };
-        // A packed stream commits at an exact frame end, which is 8-aligned
-        // but not necessarily page-aligned. A block-layout stream only ever
-        // declares a page-aligned end, so accepting every 8-aligned end keeps
-        // the block rule and admits packed frames without a wire mode field.
-        if witness.start != open.extent.start
-            || witness.committed_end > open.extent.end
-            || !witness.committed_end.is_multiple_of(8)
-        {
-            return Err(StorageError::Invalid(
-                "committed witness geometry differs from the extent",
-            ));
-        }
-        // The owner's own opportunistic scan can run ahead of the first
-        // declaration; it cannot un-adopt what it already published. The bound
-        // is therefore the witness, never below the adopted frontier, and it
-        // only ever tightens from the extent end.
-        let bound = witness.committed_end.max(open.adoption.adopted_end);
-        open.committed_end = bound;
-        if witness.committed_end >= open.adoption.adopted_end {
-            open.declared = Some((
-                witness.committed_end,
-                witness.receipt_count,
-                witness.receipt_digest,
-            ));
-        } else {
-            // The declared frontier is behind what this owner already
-            // published: nothing at it can be verified, and the frame above it
-            // never becomes visible through the coordinator (the replay is
-            // itself bounded by this witness).
-            open.declared = None;
-        }
-        if through > open.committed_end {
-            return Err(StorageError::Invalid(
-                "adoption extends beyond the committed witness",
-            ));
-        }
-        // The owner may have adopted exactly this prefix before the witness
-        // arrived (its own scan is unbounded until the first declaration). The
-        // digest then decides, and a mismatch is a lost-ack disagreement, not
-        // a truncation.
-        if open.adoption.adopted_end == witness.committed_end
-            && (open.adoption.receipt_count != witness.receipt_count
-                || open.adoption.receipt_digest != witness.receipt_digest)
-        {
-            return Err(StorageError::Invalid(
-                "live adoption receipt count or digest differs from the committed witness",
-            ));
         }
         Ok(())
     }
@@ -1912,7 +1886,6 @@ impl PartitionLog {
         through: u64,
         close: bool,
         opportunistic: Option<super::nvmeof::live_storage::LiveAdoption>,
-        witness: Option<&super::nvmeof::live_storage::LiveCommitWitness>,
     ) -> Result<
         (
             super::nvmeof::live_storage::LiveAdoption,
@@ -1925,13 +1898,6 @@ impl PartitionLog {
         let result = (|| {
             if authority.epoch != self.config().inventory.epoch {
                 return Err(StorageError::Fenced);
-            }
-            // I9: the declaration bounds this adoption before any byte is
-            // planned, and an adoption declared past the witness is refused
-            // rather than silently truncated.
-            if let Some(witness) = witness {
-                let mut state = self.state.lock();
-                self.declare_live_witness(&mut state, token, through, witness)?;
             }
             // A round publishes up to 32 frames or drains pressure. Larger
             // rounds reduce attempts; each successful frame still advances by
@@ -2268,21 +2234,6 @@ impl PartitionLog {
                 // pins the round's read allocations any more.
                 restore_adoption_owners(&mut round, [first_owner, second_owner]);
                 let adopted_end = open.adoption.adopted_end;
-                // The round reached the declared frontier: the digest must be
-                // the one the coordinator committed. A mismatch means the two
-                // sides disagree about the committed prefix, so the round is
-                // refused instead of publishing it (design §6.2, test 6).
-                let witness_mismatch = open.declared.is_some_and(|(end, count, digest)| {
-                    open.adoption.adopted_end == end
-                        && (open.adoption.receipt_count != count
-                            || open.adoption.receipt_digest != digest)
-                });
-                if witness_mismatch && failure.is_none() {
-                    open.declared = None;
-                    failure = Some(StorageError::Invalid(
-                        "live adoption receipt count or digest differs from the committed witness",
-                    ));
-                }
                 state.open_live_extent = Some(open);
                 if let Some(error) = failure {
                     // The validated prefix above stays published; only the
@@ -3630,7 +3581,7 @@ impl PartitionLog {
     /// Syncer body: make everything appended durable and keep its stage timings
     /// for the waiter that triggered it. Runs on the single syncer thread. It
     /// uses the bounded live-root policy; explicit barriers catch the root up.
-    pub fn sync_for_frontier(&self) -> io::Result<()> {
+    pub fn sync_for_frontier(&self) -> io::Result<u64> {
         let mut profile = StorageWriteProfile::default();
         // The barrier demand is taken before the adoption scan: a round that
         // serves a nudge's demand must adopt after the demand was raised, so
@@ -3693,7 +3644,8 @@ impl PartitionLog {
             accumulated.persistence_capture = capture;
         }
         drop(accumulated);
-        result.map(|_| ()).map_err(io::Error::other)
+        result.map_err(io::Error::other)?;
+        Ok(self.durable_frontier.load(Ordering::Acquire))
     }
 
     /// Stage timings of background syncs since the last call.

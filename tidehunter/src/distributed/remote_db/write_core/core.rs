@@ -941,13 +941,13 @@ impl WriteCore {
         self.reads.begin_poison();
     }
 
-    /// Idempotent completion. It may run under the publication guard (a failing
-    /// pass, and the actor's `fail_requested` sweep between passes) and, on an
-    /// inline pass, under that worker's `Client` mutex as well. That is safe:
-    /// this path takes only slot, admission and floor leaf paths, holds no
-    /// identity/key/owner/index lock, and every call except the post-exit local
-    /// fallback is serialized by the publication guard. Each outcome is
-    /// installed under its own condition predicate.
+    /// Idempotent completion. It may run from the publication actor, an inline
+    /// worker pass, or, under parallel publication, several harvesters at
+    /// once. That is safe: this path takes only slot, admission and floor leaf
+    /// paths, holds no identity/key/owner/index lock, and each outcome is
+    /// installed under the slot lock with its condition predicate (the
+    /// resolution CAS and `outcome.is_none()`), so concurrent callers converge
+    /// on one `Unknown` outcome and one recorded failure.
     pub(super) fn finish_failure(&self) {
         self.admission.close();
         self.reads.poison();

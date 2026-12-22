@@ -1015,6 +1015,15 @@ impl AllocationView {
         self.streams.len()
     }
 
+    /// Summed byte tail of the serving streams: the value-WAL position
+    /// analogue for the hybrid's byte cadence. Read only by the snapshot
+    /// thread; `Acquire` pairs with the worker's `Release` tail store.
+    pub(crate) fn tail_bytes(&self) -> u64 {
+        self.streams.iter().fold(0u64, |sum, stream| {
+            sum.saturating_add(stream.tail.load(Ordering::Acquire))
+        })
+    }
+
     /// Publishes the highest written end. The worker is the sole writer, so
     /// an absolute store is enough; `Release` orders it after the front store
     /// a reader relies on.

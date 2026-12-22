@@ -382,7 +382,7 @@ fn client_polls_over_a_dedicated_connection() {
     let node = StorageNode::open(config.clone(), metrics()).unwrap();
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let endpoint = listener.local_addr().unwrap().to_string();
-    let shutdown = Arc::new(AtomicBool::new(false));
+    let shutdown = Arc::new(ServeShutdown::new().unwrap());
     let server = node.clone();
     let stop = shutdown.clone();
     let server_tls = tls.clone();
@@ -425,7 +425,7 @@ fn client_polls_over_a_dedicated_connection() {
     );
     drop(progress);
     drop(writer);
-    shutdown.store(true, Ordering::Release);
+    shutdown.stop();
     server_thread.join().unwrap();
 }
 

@@ -14,30 +14,20 @@
 //! ([`RetirementWitness`]); the owner rechecks it against its own durable root
 //! and its exact file seals. No index root and no reference walk take part.
 //!
-//! Deferral (bounded): the mapper refuses to detach a file while the writer's
-//! open fragment map still covers it (`WouldBlock`, `wal/mapper.rs`
-//! `detach_retired_files`; the whole batch waits, nothing is detached). A
-//! sealed file that ends exactly at the allocator is in that state: its last
-//! fragment map is finalized (`MapFinalized`, `wal/tracker.rs`) when the next
-//! fragment gets its first allocation, i.e. at the next lease. The pass then
-//! returns no outcomes with `cleanup_pending` still set, counted in
-//! `FileMaintenanceStats::deferred_retirements`, and the next pass (any later
-//! retirement request, or the repeat of recovery at open) unlinks every
-//! pending file. The only wait is therefore the idle case: with no further
-//! allocation (a quiet database can stay that way for hours), the last rolled
-//! file and every file retired in the same pass stay on disk, durably retired
-//! and never reused, until a retirement request after the next lease adoption
-//! (adoption only finalizes the map; nothing retries on adoption itself) or
-//! reopen. The leak is
-//! bounded by the files of one pass (at most 256 per request,
-//! `retire_active_files`) and by `MAX_PENDING_RETIREMENTS`, which blocks new
-//! authorizations (`Busy`) before it can grow. `deferred_retirements` lives
-//! in the engine's inventory stats (`FileMaintenanceStats`, read through
-//! `StorageNode::file_maintenance_stats`) and shows the stuck state; it is
-//! not exported to the Sui metrics (an open owner item, no new Sui surface
-//! here). A
-//! partial detach (skip only the writable file) would shrink the window to
-//! one file; it needs a change in the native `wal/mapper.rs` and is not made.
+//! Deferral (bounded): the mapper refuses to detach a file the allocator has
+//! not passed (`WouldBlock`, `wal/mapper.rs` `detach_retired_files`; the whole
+//! batch waits, nothing is detached). A sealed victim is passed by the
+//! allocator: the owner tells the mapper the allocator file, and the mapper
+//! drops the victim's stale writeable fragment map with the file. An idle
+//! owner therefore unlinks a dead file without waiting for a new lease. If a
+//! later request presents an unpassed file, the pass returns no outcomes with
+//! `cleanup_pending` still set, counted in
+//! `FileMaintenanceStats::deferred_retirements`, and a later pass (or recovery
+//! at open) repeats it. The count is exported through `PartitionStats`.
+//! The pending set is bounded by the
+//! files of one pass (at most 256 per request, `retire_active_files`) and by
+//! `MAX_PENDING_RETIREMENTS`, which blocks new authorizations (`Busy`) before
+//! it can grow.
 //!
 //! Lock order: `persistence` -> `state` or `read_admission`. Reservation and
 //! rollback hold `persistence` before taking the admission write guard. The
@@ -233,9 +223,12 @@ impl PartitionLog {
         };
         let latch = writer.latch();
         writer.release_latch(latch);
+        let passed = crate::wal::position::WalFileId::from_u64(
+            writer.position() / self.config().wal_file_bytes,
+        );
         let refused = writer
             .external_file_preparer()
-            .detach_retired_files(Vec::new());
+            .detach_retired_files(Vec::new(), passed);
         assert!(refused.is_err(), "an empty detach request is refused");
     }
 
@@ -460,12 +453,18 @@ impl PartitionLog {
     pub(crate) fn finish_file_retirement_outcomes(
         &self,
     ) -> Result<Vec<(PendingRetirement, UnlinkOutcome)>, StorageError> {
+        let size = self.config().wal_file_bytes;
         let (pending, writer) = {
             let state = self.state.lock();
             let Some(root) = state.wal_root.as_ref() else {
                 return Ok(Vec::new());
             };
-            let writer = state.writer.as_ref().map(WalWriter::external_file_preparer);
+            let writer = state.writer.as_ref().map(|writer| {
+                (
+                    writer.external_file_preparer(),
+                    crate::wal::position::WalFileId::from_u64(writer.position() / size),
+                )
+            });
             (root.cleanup_pending.clone(), writer)
         };
         if pending.is_empty() {
@@ -498,11 +497,10 @@ impl PartitionLog {
         }
         #[cfg(test)]
         self.crash_at(CrashCut::BeforeDetach)?;
-        if let Some(detacher) = writer {
-            return self.finish_active_retirement(pending, &detacher);
+        if let Some((detacher, passed_file)) = writer {
+            return self.finish_active_retirement(pending, &detacher, passed_file);
         }
         // No writer or mapper: the registry has no other publisher.
-        let size = self.config().wal_file_bytes;
         let mut present = Vec::with_capacity(pending.len());
         let mut outcomes = Vec::with_capacity(pending.len());
         for entry in pending {
@@ -533,6 +531,7 @@ impl PartitionLog {
         &self,
         pending: Vec<PendingRetirement>,
         detacher: &crate::wal::ExternalFilePreparer,
+        passed_file: crate::wal::position::WalFileId,
     ) -> Result<Vec<(PendingRetirement, UnlinkOutcome)>, StorageError> {
         let size = self.config().wal_file_bytes;
         let ids: Vec<_> = pending
@@ -541,7 +540,7 @@ impl PartitionLog {
             .collect();
         // The handles stay open until after the unlink; readers holding their
         // own clones keep the inode alive, as Unix unlink allows.
-        let _detached = match detacher.detach_retired_files(ids) {
+        let _detached = match detacher.detach_retired_files(ids, passed_file) {
             Ok(detached) => detached,
             Err(error) if error.kind() == io::ErrorKind::WouldBlock => return Ok(Vec::new()),
             Err(error) => return Err(StorageError::Io(error)),

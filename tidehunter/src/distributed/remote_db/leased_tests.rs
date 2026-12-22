@@ -8,6 +8,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 mod failed_merged_frame;
 mod sync_tier;
+mod write_window;
 
 pub(super) fn worker(fixture: &Fixture, client: Client) -> (ClientWorker, Arc<AtomicBool>) {
     worker_with_capacity(fixture, client, 16)
@@ -293,7 +294,7 @@ fn leased_submit_redrain_switch_selects_the_frame_of_a_late_ready_group() {
 }
 
 #[test]
-fn leased_worker_group_flush_replies_and_closed_extent_checkpoint_cover_the_durable_prefix() {
+fn leased_worker_group_flush_replies_and_control_closes_the_open_extent() {
     let fixture = Fixture::new(DurabilityTier::Synchronous, 64 * 1024);
     let mut client = fixture.writer();
     client.leased_test_group_flush();
@@ -336,28 +337,25 @@ fn leased_worker_group_flush_replies_and_closed_extent_checkpoint_cover_the_dura
         extent_open,
         "the group flush must leave the leased extent open"
     );
-    let (reply, checkpoint) = mpsc::sync_channel(1);
+    worker
+        .client
+        .lock()
+        .leased_test_restore_expected_partition();
+    let (reply, status) = mpsc::sync_channel(1);
     worker
         .send(Command::Control(Box::new(move |client| {
-            let _ = reply.send(client.checkpoint_position(1, 1, written));
+            let _ = reply.send(client.status());
         })))
         .unwrap();
-    assert!(
-        checkpoint
-            .recv_timeout(Duration::from_secs(5))
-            .unwrap()
-            .unwrap()
-            .durable_end
-            >= written
-    );
-    // `Command::Control` closes the leased extent at dispatch, so this proof
-    // runs against the closed extent that the control left behind; the removed
-    // `Command::CheckpointPosition` arm kept it open. The open-extent premise
-    // above attributes this close to the control.
+    let result = status
+        .recv_timeout(Duration::from_secs(5))
+        .expect("the control reply returns");
+    if let Err(error) = result {
+        panic!("the control reply completes: {error}");
+    }
+    // `Command::Control` closes the leased extent at dispatch; the open-extent
+    // premise above attributes this close to the control.
     assert!(!worker.client.lock().leased_test_frontier().1);
-    // A position proof persists the WAL position root, not adopted-receipt
-    // bookkeeping (the removed receipt-prefix proof did that).
-    assert!(fixture.node.log_for_test(1).position_frontier_for_test() >= written);
     drop(worker);
     assert!(!failure.load(Ordering::Acquire));
 }
