@@ -1566,3 +1566,53 @@ fn a_short_read_of_a_lost_controller_does_not_stop_the_write_core() {
     );
     db.shutdown().unwrap();
 }
+
+/// An insert paused after staging its group must not hold the generation's
+/// slot guard: a same-key dependent on another owner registers behind it and
+/// that owner's worker still publishes an unrelated write.
+#[test]
+fn paused_insert_does_not_block_same_key_gate_or_worker_turn() {
+    let fixture = Fixture::new().parallel();
+    let mut db = fixture.open();
+    let core = Arc::clone(&db.core);
+    let (entered, resume) = core.table.pause_after_member(0);
+    // Sequence 0 on owner 0: two mutations so `insert_published` stages and
+    // reaches the pause before its commit.
+    let first = spawn_write(&core, fixture.operation(0, 1), vec![put(1, 1), put(2, 1)]);
+    entered.recv_timeout(WAIT).unwrap();
+    // Sequence 1 on owner 1 touches key 1. It must pass the dependency gate
+    // and register behind sequence 0 while sequence 0 is still paused.
+    let second = spawn_write(&core, fixture.operation(1, 2), vec![put(1, 2)]);
+    wait_for("sequence 1 durable behind sequence 0", || {
+        core.sequencer.resolution(1) == Some(Resolution::Durable)
+    });
+    wait_for("sequence 1 registered as dependent of sequence 0", || {
+        core.dependents_of(0) == Some(vec![1u64])
+    });
+    // Owner 1's worker is free: it publishes an unrelated key while sequence
+    // 0's insert is still paused, and the caller reads the result back.
+    let third = spawn_write(&core, fixture.operation(1, 3), vec![put(3, 3)]);
+    assert_eq!(
+        third.recv_timeout(WAIT).unwrap().unwrap(),
+        version(&core, 2)
+    );
+    assert_eq!(value(&mut db, 3), Some(vec![3; 32]));
+    assert!(
+        matches!(second.try_recv(), Err(mpsc::TryRecvError::Empty)),
+        "the same-key dependent waits for its predecessor"
+    );
+    resume.send(()).unwrap();
+    assert_eq!(
+        first.recv_timeout(WAIT).unwrap().unwrap(),
+        version(&core, 0)
+    );
+    assert_eq!(
+        second.recv_timeout(WAIT).unwrap().unwrap(),
+        version(&core, 1)
+    );
+    assert_eq!(value(&mut db, 1), Some(vec![2; 32]));
+    assert_eq!(value(&mut db, 2), Some(vec![1; 32]));
+    core.wait_settled().unwrap();
+    drop(core);
+    db.shutdown().unwrap();
+}

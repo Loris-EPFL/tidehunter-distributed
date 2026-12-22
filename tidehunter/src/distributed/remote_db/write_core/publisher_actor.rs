@@ -1092,40 +1092,57 @@ impl PublisherHandle {
             return Ok(false);
         }
         let slot = core.sequencer.slot(sequence);
-        let mut data = slot.data.lock();
-        // (4) Claim first: bounded CAS Durable->Inserting; the loser does
-        // nothing. Claiming before the payload is taken means a sequence
-        // pushed onto the worklist twice — a dependent of two predecessors,
-        // each pushing it in step 9 — finds the generation already resolved
-        // on its second pass and loses the claim quietly, instead of failing
-        // on the payload the winning pass already took.
-        if !core.sequencer.claim(sequence)? {
-            // Claim contention: another publisher already claimed or
-            // resolved this generation. Evidence only (design §5.10).
-            if let Some(counters) = &self.shared.counters {
-                counters.record_claim_contention();
+        let publication = {
+            let mut data = slot.data.lock();
+            // (4) Claim first: bounded CAS Durable->Inserting; the loser does
+            // nothing. Claiming before the payload is taken means a sequence
+            // pushed onto the worklist twice — a dependent of two predecessors,
+            // each pushing it in step 9 — finds the generation already resolved
+            // on its second pass and loses the claim quietly, instead of failing
+            // on the payload the winning pass already took.
+            if !core.sequencer.claim(sequence)? {
+                // Claim contention: another publisher already claimed or
+                // resolved this generation. Evidence only (design §5.10).
+                if let Some(counters) = &self.shared.counters {
+                    counters.record_claim_contention();
+                }
+                return Ok(false);
             }
-            return Ok(false);
-        }
+            let durable = data
+                .receipt
+                .ok_or_else(|| LocalDbError::new("durable slot has no receipt"))?;
+            let publication = data
+                .publication
+                .take()
+                .ok_or_else(|| LocalDbError::new("durable slot has no publication payload"))?;
+            if data.last_mutation != Some(publication.last_mutation) {
+                return Err(LocalDbError::new(
+                    "publication mutation frontier differs from its slot",
+                ));
+            }
+            (durable, publication)
+        };
+        self.apply_claimed(core, sequence, publication.0, publication.1, work, charges)
+    }
+
+    /// Applies one generation whose claim this thread won: fencing admission,
+    /// index insert, pending extent, release CAS, outcome install and wake,
+    /// retry-window push, in-flight retire and dependent dispatch. The slot
+    /// guard is dropped across the insert, so a same-key gate or a failure
+    /// sweep never waits for the insert to finish. The guard is taken again for
+    /// the pending extent, the release CAS, the outcome and the dependents.
+    fn apply_claimed(
+        &self,
+        core: &WriteCore,
+        sequence: u64,
+        durable: DurableBatch,
+        SlotPublication { batch, routing, .. }: SlotPublication,
+        work: &mut SmallVec<[u64; 16]>,
+        charges: &mut [(usize, usize)],
+    ) -> Result<bool, LocalDbError> {
         // The sample covers a publication, not a pop: parked, deferred and
-        // claim-losing calls return above and never reach this timer.
+        // claim-losing calls return before this timer.
         let _timer = PublishOneTimer::new(self.shared.counters.as_deref());
-        let durable = data
-            .receipt
-            .ok_or_else(|| LocalDbError::new("durable slot has no receipt"))?;
-        let SlotPublication {
-            batch,
-            routing,
-            last_mutation,
-        } = data
-            .publication
-            .take()
-            .ok_or_else(|| LocalDbError::new("durable slot has no publication payload"))?;
-        if data.last_mutation != Some(last_mutation) {
-            return Err(LocalDbError::new(
-                "publication mutation frontier differs from its slot",
-            ));
-        }
         // (3) Fencing admission against the cold snapshot the tracker stores.
         let address = durable.appended().address();
         let snapshot = self.shared.epochs.load();
@@ -1155,6 +1172,22 @@ impl PublisherHandle {
         {
             entry.0 += 1;
             entry.1 += batch.mutations().len();
+        }
+        let slot = core.sequencer.slot(sequence);
+        let mut data = slot.data.lock();
+        // Re-check under the slot guard after the lock-free insert: a failure
+        // sweep or a duplicate publisher may have moved this generation while
+        // the guard was dropped. Never release an insert that raced a failure.
+        if core.sequencer.generation(sequence) != Some(sequence) || data.outcome.is_some() {
+            return Err(LocalDbError::new(
+                "publication slot changed during the index insert",
+            ));
+        }
+        core.ensure_healthy()?;
+        if core.sequencer.resolution(sequence) != Some(Resolution::Inserting) {
+            return Err(LocalDbError::new(
+                "publication slot left Inserting during the index insert",
+            ));
         }
         // The extent the tracker's crossing records, written under this
         // guard hold before the Release CAS: the crossing is the only
