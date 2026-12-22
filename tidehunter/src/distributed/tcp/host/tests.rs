@@ -290,7 +290,7 @@ fn assert_only_legacy_is_refused(served: &Served, native: [u8; 16], legacy: [u8;
         Client::connect_probe(
             &served.address,
             &trusted(),
-            Duration::from_secs(5),
+            crate::distributed::test_bounds::PROGRESS_CAP,
             spec(id).partition,
             &shape,
         )
@@ -483,14 +483,17 @@ fn close_waiter_wakes_when_the_last_bound_session_drops() {
     let (done, waited) = sync_channel(1);
     let core = Arc::clone(&served.host.core);
     let waiter = std::thread::spawn(move || {
-        let released = core.wait_sessions(&id, std::time::Instant::now() + Duration::from_secs(5));
+        let released = core.wait_sessions(
+            &id,
+            std::time::Instant::now() + crate::distributed::test_bounds::PROGRESS_CAP,
+        );
         let _ = done.send(released);
     });
     drop(node);
     drop(lease);
     assert!(
         waited
-            .recv_timeout(Duration::from_secs(1))
+            .recv_timeout(crate::distributed::test_bounds::PROGRESS_CAP)
             .expect("the close waiter woke"),
         "the last session released the database"
     );

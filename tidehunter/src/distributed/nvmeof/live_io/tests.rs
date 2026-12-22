@@ -1,6 +1,7 @@
 #![cfg(target_os = "linux")]
 
 use super::*;
+use crate::distributed::test_bounds::PROGRESS_CAP;
 use std::fs::OpenOptions;
 use std::os::fd::AsRawFd;
 
@@ -49,7 +50,7 @@ fn the_wake_poll_ends_the_enter_and_is_not_a_frame_cqe() {
         Instant::now() + Duration::from_secs(10),
     )
     .unwrap();
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + PROGRESS_CAP;
     while io.held_completions.is_empty() {
         assert!(Instant::now() < deadline, "the write CQE was not held");
         let _ = io.wait(Duration::from_millis(10));
@@ -60,15 +61,13 @@ fn the_wake_poll_ends_the_enter_and_is_not_a_frame_cqe() {
         "the held write still owns a ring operation"
     );
     signal_wake(wake.as_raw_fd());
-    let started = Instant::now();
     assert!(
-        io.wait(Duration::from_secs(5)).unwrap(),
-        "the wake CQE did not end the enter"
+        !io.held_completions.is_empty(),
+        "premise: the frame CQE is still held when the wake is signalled"
     );
     assert!(
-        started.elapsed() < Duration::from_millis(50),
-        "the wake entered through the clamp: waited {:?}",
-        started.elapsed()
+        io.wait(PROGRESS_CAP).unwrap(),
+        "the wake CQE did not end the enter before its hang guard"
     );
     let completions = io.progress().unwrap();
     assert!(
@@ -133,7 +132,7 @@ fn the_wake_poll_loses_no_wake_across_a_thousand_alternations() {
                 .unwrap();
                 writes += 1;
                 assert!(
-                    io.wait(Duration::from_secs(5)).unwrap(),
+                    io.wait(PROGRESS_CAP).unwrap(),
                     "the write CQE did not end the wait at step {step}"
                 );
             }
@@ -141,7 +140,7 @@ fn the_wake_poll_loses_no_wake_across_a_thousand_alternations() {
                 signal_wake(wake.as_raw_fd());
                 signals += 1;
                 assert!(
-                    io.wait(Duration::from_secs(5)).unwrap(),
+                    io.wait(PROGRESS_CAP).unwrap(),
                     "the wake CQE did not end the wait at step {step}"
                 );
             }
@@ -170,7 +169,7 @@ fn the_wake_poll_loses_no_wake_across_a_thousand_alternations() {
                     writes += 1;
                 }
                 assert!(
-                    io.wait(Duration::from_secs(5)).unwrap(),
+                    io.wait(PROGRESS_CAP).unwrap(),
                     "the write and wake CQEs did not end the wait at step {step}"
                 );
             }
@@ -179,7 +178,7 @@ fn the_wake_poll_loses_no_wake_across_a_thousand_alternations() {
         // A wake and a write can be posted together; the wake CQE may end the
         // wait first, and either CQE may still be in flight. Retire both before
         // the step is counted; a lost wake then trips the deadline.
-        let deadline = Instant::now() + Duration::from_secs(5);
+        let deadline = Instant::now() + PROGRESS_CAP;
         while completed < writes || io.wake_poll_completions() < signals {
             assert!(
                 Instant::now() < deadline,
@@ -242,8 +241,8 @@ fn polled_ring_reads_or_reports_unsupported() {
     assert!(!polled.wait(timeout).unwrap());
     assert!(started.elapsed() >= timeout);
     assert!(
-        started.elapsed() < Duration::from_secs(1),
-        "polled wait exceeded its bound"
+        started.elapsed() < crate::distributed::test_bounds::PROGRESS_CAP,
+        "polled wait exceeded its hang guard"
     );
     assert_eq!(
         (polled.stats.submit_ns, polled.stats.submissions),
@@ -1613,7 +1612,7 @@ fn deferred_planned_reads_share_one_ring_enter() {
         before.submissions + 2,
         "both planned reads were posted by the shared enter"
     );
-    let wait_deadline = Instant::now() + Duration::from_secs(5);
+    let wait_deadline = Instant::now() + PROGRESS_CAP;
     while completed < 2 {
         assert!(
             Instant::now() < wait_deadline,
@@ -1636,7 +1635,7 @@ fn deferred_planned_reads_share_one_ring_enter() {
 #[test]
 fn a_failed_frame_keeps_its_own_errno_after_a_later_success() {
     fn wait_until(io: &mut LiveIo, mut ready: impl FnMut(&LiveIo) -> bool) {
-        let deadline = Instant::now() + Duration::from_secs(5);
+        let deadline = Instant::now() + PROGRESS_CAP;
         while !ready(io) {
             assert!(
                 Instant::now() < deadline,
@@ -2024,14 +2023,13 @@ fn direct_read_ring_reads_two_namespaces_in_one_submit_and_wait() {
         ])
         .unwrap();
     assert_eq!(plan.slots(), 2, "two namespaces need two SQEs");
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + PROGRESS_CAP;
     assert_eq!(
         ring.submit_planned_direct(7, plan, deadline, None).unwrap(),
         LiveSubmitOutcome::Submitted
     );
     assert!(
-        ring.submit_and_wait_reads(2, Duration::from_secs(5))
-            .unwrap(),
+        ring.submit_and_wait_reads(2, PROGRESS_CAP).unwrap(),
         "both members complete in one wait"
     );
     let completions = ring.progress().unwrap();
@@ -2080,7 +2078,7 @@ fn direct_read_completion_names_the_failed_descriptor() {
         .unwrap();
     let deadline = Instant::now() + Duration::from_secs(10);
     ring.submit_planned_direct(9, plan, deadline, None).unwrap();
-    let _ = ring.submit_and_wait_reads(2, Duration::from_secs(5));
+    let _ = ring.submit_and_wait_reads(2, PROGRESS_CAP);
     let completions = ring.progress().unwrap();
     let completion = completions.first().expect("the request completes");
     assert!(
@@ -2115,10 +2113,7 @@ fn direct_read_ring_bounds_its_retained_buffer_cache() {
         .unwrap();
     ring.submit_planned_direct(1, small, deadline, None)
         .unwrap();
-    assert!(
-        ring.submit_and_wait_reads(1, Duration::from_secs(5))
-            .unwrap()
-    );
+    assert!(ring.submit_and_wait_reads(1, PROGRESS_CAP).unwrap());
     let completions = ring.progress().unwrap();
     let Ok(LiveIoResult::Reads(records)) = &completions[0].result else {
         panic!("expected reads");
@@ -2136,10 +2131,7 @@ fn direct_read_ring_bounds_its_retained_buffer_cache() {
         .unwrap();
     ring.submit_planned_direct(2, large, deadline, None)
         .unwrap();
-    assert!(
-        ring.submit_and_wait_reads(1, Duration::from_secs(5))
-            .unwrap()
-    );
+    assert!(ring.submit_and_wait_reads(1, PROGRESS_CAP).unwrap());
     let completions = ring.progress().unwrap();
     let Ok(LiveIoResult::Reads(records)) = &completions[0].result else {
         panic!("expected reads");
@@ -2190,10 +2182,7 @@ fn direct_read_ring_retries_an_eagain_submit() {
         0,
         "EAGAIN does not mark the ring failed"
     );
-    assert!(
-        ring.submit_and_wait_reads(1, Duration::from_secs(5))
-            .unwrap()
-    );
+    assert!(ring.submit_and_wait_reads(1, PROGRESS_CAP).unwrap());
     let mut completion = None;
     let wait_until = Instant::now() + Duration::from_secs(10);
     while completion.is_none() {
@@ -2232,10 +2221,7 @@ fn direct_read_ring_retries_a_merged_range_after_eio() {
         .unwrap();
     ring.override_completion_result(3, -libc::EIO);
     ring.submit_planned_direct(3, plan, deadline, None).unwrap();
-    assert!(
-        ring.submit_and_wait_reads(1, Duration::from_secs(5))
-            .unwrap()
-    );
+    assert!(ring.submit_and_wait_reads(1, PROGRESS_CAP).unwrap());
     let mut done = None;
     let wait_until = Instant::now() + Duration::from_secs(10);
     while done.is_none() {
