@@ -314,19 +314,20 @@ fn leased_seal_policy_defaults_parse_and_validate() {
         assert!(error.contains("leased_min_batches_per_frame"), "{error}");
     }
 
-    // Two largest frames fit the two-window resume budget; three do not.
+    // Two largest packed page writes fit the two-window resume budget; three
+    // do not, even though three largest frames alone would fit.
     config.leased_min_batches_per_frame = 2.0;
     config.storage.batch_limits.max_encoded_bytes = 8 * 1024;
     config.storage.group_limits.max_encoded_bytes = 64 * 1024;
     config.storage.fragment_bytes = 128 * 1024;
     config.storage.wal_file_bytes = 256 * 1024;
-    config.live_nvme.max_inflight_bytes = 80 * 1024;
+    config.live_nvme.max_inflight_bytes = 110 * 1024;
     config.target_inflight = Some(2);
     config.validate().unwrap();
     config.target_inflight = Some(3);
     let error = config
         .validate()
-        .expect_err("three largest frames must not fit the retention budget")
+        .expect_err("three largest packed writes must not fit the retention budget")
         .to_string();
     assert!(error.contains("resume retention budget"), "{error}");
 }

@@ -273,6 +273,12 @@ pub(crate) struct TableInner {
     /// this staged member index (0-based), before `Transaction::commit`.
     #[cfg(test)]
     fail_insert_member: AtomicU64,
+    /// Test-only: wait until this many shard groups have staged before failing.
+    #[cfg(test)]
+    fail_after_staged_groups: AtomicUsize,
+    /// Test-only: number of shard groups staged in the current failure run.
+    #[cfg(test)]
+    staged_insert_groups: AtomicUsize,
     /// Test-only: panic `insert_published` after staging the group containing
     /// this staged member index (0-based), before `Transaction::commit`.
     #[cfg(test)]
@@ -324,6 +330,18 @@ impl HybridTable {
         visibility: VisibilityMode,
     ) -> Result<Self, LocalDbError> {
         config.validate()?;
+        for ks in shape.iter_ks() {
+            if ks.promote_during_relocation() {
+                return Err(LocalDbError::with_kind(
+                    std::io::ErrorKind::InvalidInput,
+                    format!(
+                        "distributed index refuses promotion for key space {}: \
+                         promotion and side WALs are off",
+                        ks.name()
+                    ),
+                ));
+            }
+        }
         let native_config = Arc::new(config.to_native_config());
         let health = Arc::new(BackgroundHealth::default());
         let index_wal = Wal::open_with_background_health(
@@ -519,6 +537,10 @@ impl HybridTable {
             #[cfg(test)]
             fail_insert_member: AtomicU64::new(u64::MAX),
             #[cfg(test)]
+            fail_after_staged_groups: AtomicUsize::new(0),
+            #[cfg(test)]
+            staged_insert_groups: AtomicUsize::new(0),
+            #[cfg(test)]
             panic_insert_member: AtomicU64::new(u64::MAX),
             #[cfg(test)]
             commit_pool_tasks: AtomicUsize::new(0),
@@ -709,6 +731,13 @@ impl TableInner {
     pub(crate) fn fail_insert_at_member(&self, member: usize) {
         self.fail_insert_member
             .store(member as u64, Ordering::Relaxed);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn fail_insert_after_staged_groups(&self, groups: usize) {
+        self.staged_insert_groups.store(0, Ordering::SeqCst);
+        self.fail_after_staged_groups
+            .store(groups, Ordering::SeqCst);
     }
 
     #[cfg(test)]
@@ -1603,8 +1632,16 @@ impl TableInner {
                 .apply_pending_batch(context, mutex, &ops, &transaction);
             #[cfg(test)]
             {
+                let _: usize = self.staged_insert_groups.fetch_add(1, Ordering::SeqCst);
                 let fail_at = self.fail_insert_member.load(Ordering::Relaxed);
                 if fail_at >= start as u64 && fail_at < end as u64 {
+                    let wait_for = self.fail_after_staged_groups.load(Ordering::SeqCst);
+                    for _ in 0..10_000_000 {
+                        if self.staged_insert_groups.load(Ordering::SeqCst) >= wait_for {
+                            break;
+                        }
+                        std::thread::yield_now();
+                    }
                     self.fail_insert_member.store(u64::MAX, Ordering::Relaxed);
                     return Err(LocalDbError::new("injected insert member failure"));
                 }
@@ -1618,34 +1655,24 @@ impl TableInner {
         };
         if let Some(pool) = &self.commit_pool {
             use rayon::prelude::*;
-            #[cfg(test)]
-            let failed = AtomicBool::new(false);
             pool.install(|| {
                 ranges
                     .par_iter()
                     .enumerate()
                     .with_min_len(1)
-                    .for_each(|(group, &range)| {
+                    .try_for_each(|(group, &range)| {
                         #[cfg(test)]
                         {
                             let _: usize = self.commit_pool_tasks.fetch_add(1, Ordering::Relaxed);
-                            if apply_range(range).is_err() {
-                                failed.store(true, Ordering::Relaxed);
-                            } else {
-                                self.run_insert_member_pause(group);
-                            }
                         }
+                        apply_range(range)?;
+                        #[cfg(test)]
+                        self.run_insert_member_pause(group);
                         #[cfg(not(test))]
-                        {
-                            let _ = group;
-                            let _ = apply_range(range);
-                        }
-                    });
-            });
-            #[cfg(test)]
-            if failed.load(Ordering::Relaxed) {
-                return Err(LocalDbError::new("injected insert member failure"));
-            }
+                        let _ = group;
+                        Ok::<(), LocalDbError>(())
+                    })
+            })?;
         } else {
             #[cfg(not(test))]
             for &range in &ranges {

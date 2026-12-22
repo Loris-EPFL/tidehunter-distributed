@@ -1223,9 +1223,6 @@ fn stream_reports(
                 .max(cursor.scan.from);
             let lo = start - start % file;
             let processed_upper = cursor.upper.unwrap_or(cursor.scan.required_end);
-            // A stream that reached its durable end without a Stop ends
-            // there, as the native clean tail does: the leased scan only
-            // completes adopted groups, so no torn frame lies below.
             let ended = || processed_upper;
             // No `Stop` and no record at or above `Q` anywhere in the scan:
             // native's scan reaches `EndOfWal` and leaves the terminal at 0, so
@@ -1292,8 +1289,8 @@ fn stream_reports(
             // percentage budget included, rounds down as native does;
             // otherwise the file would be retired with live bytes above the
             // target that no copy covers.
-            // The clean tail is exactly the stream end: the scan ended there
-            // without a Stop and without a budget cut.
+            // The clean tail is exactly the stream end: a Stop or record at
+            // or above Q made the scan end there without a budget cut.
             let clean_tail = stream.fencing_generation < serving
                 && target == stream.processed_upper
                 && target == stream.stream_end;

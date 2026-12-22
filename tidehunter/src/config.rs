@@ -69,6 +69,21 @@ pub struct Config {
     /// more index. `u64::MAX` covers the whole run in one stripe.
     #[serde(default = "default_relocation_stripe_bytes")]
     pub relocation_stripe_bytes: u64,
+    /// Minimum share of live bytes (percent of `wal_file_size`) for a
+    /// side-WAL file to be kept as it is. At the end of a WAL-based
+    /// relocation run, the live records of files below this threshold are
+    /// copied to the tail of their side WAL and the files are deleted, the
+    /// emptiest first, up to one `relocation_stripe_bytes` of copies per
+    /// run. A higher value keeps less dead data on disk and copies more;
+    /// with 50, a file is rewritten once half of it is dead, and the side
+    /// WAL holds at most twice its live data. 0 disables reclamation.
+    ///
+    /// At most 50: a frame never spans fragments, so a file whose records
+    /// are all live can hold frames in only a little over half its size, and
+    /// a higher threshold would pick such a file on every run, copying the
+    /// same live records again and again.
+    #[serde(default = "default_side_wal_min_occupancy_pct")]
+    pub side_wal_min_occupancy_pct: u8,
     /// Minimum live-byte occupancy (percent of `wal_file_size`) for an index WAL file to be
     /// kept as-is. Files below this threshold (excluding the most recently written file) get
     /// their cells force-relocated on the next snapshot, freeing the file for GC. 0 disables
@@ -78,6 +93,12 @@ pub struct Config {
     /// Enable Tidehunter runtime metrics collection
     #[serde(default = "default_metrics_enabled")]
     pub metrics_enabled: bool,
+    /// Benchmark aid: bound on replay memory in buffered WAL entries.
+    /// `None` (default) keeps the original in-memory replay with no spill and
+    /// no per-record bookkeeping. `Some(limit)` spills at the smaller of
+    /// `limit` and the automatic per-cell dirty bound.
+    #[serde(default)]
+    pub replay_buffer_max_entries: Option<usize>,
     /// Seconds between cold memory-gauge walks. 0 disables the walk (and its
     /// memory-gauge emission) without disabling the other metrics; default 0
     /// (off). Set a positive interval to opt in to the walk.
@@ -160,6 +181,15 @@ pub struct Config {
     /// `index_blob_cache_bytes` is `None`.
     #[serde(default = "default_index_blob_cache_min_bytes")]
     pub index_blob_cache_min_bytes: usize,
+    /// Total number of WAL generations (must be >= 1). Generation 0 is the
+    /// main WAL, which every user write goes to; generations 1 to
+    /// `wal_generations - 1` are side WALs, each in its own `genNNNN`
+    /// directory. A WAL-based relocation pass promotes the surviving records
+    /// of a `promote_during_relocation` key space into generation 1. With
+    /// `wal_generations` = 1 no side WAL is opened and no WAL position
+    /// carries a generation.
+    #[serde(default = "default_wal_generations")]
+    pub wal_generations: u8,
 }
 
 fn default_index_blob_cache_min_bytes() -> usize {
@@ -190,8 +220,19 @@ fn default_relocation_stripe_bytes() -> u64 {
     64 * 1024 * 1024 * 1024
 }
 
+/// See `Config::side_wal_min_occupancy_pct`.
+const MAX_SIDE_WAL_MIN_OCCUPANCY_PCT: u8 = 50;
+
+fn default_side_wal_min_occupancy_pct() -> u8 {
+    50
+}
+
 fn default_index_min_occupancy_pct() -> u8 {
     15
+}
+
+fn default_wal_generations() -> u8 {
+    1
 }
 
 impl Default for Config {
@@ -213,9 +254,11 @@ impl Default for Config {
             relocation_max_reclaim_pct: default_relocation_max_reclaim_pct(),
             relocation_batch_max_bytes: None,
             relocation_stripe_bytes: default_relocation_stripe_bytes(),
+            side_wal_min_occupancy_pct: default_side_wal_min_occupancy_pct(),
             index_min_occupancy_pct: default_index_min_occupancy_pct(),
             metrics_enabled: true,
             memory_gauge_interval_secs: default_memory_gauge_interval_secs(),
+            replay_buffer_max_entries: None,
             commit_pool_size: 0,
             num_pending_promotion_threads: default_num_pending_promotion_threads(),
             open_lock_retry_timeout: default_open_lock_retry_timeout(),
@@ -224,6 +267,7 @@ impl Default for Config {
             compressed_batch_cache_bytes: None,
             index_blob_cache_bytes: None,
             index_blob_cache_min_bytes: default_index_blob_cache_min_bytes(),
+            wal_generations: default_wal_generations(),
         }
     }
 }
@@ -246,9 +290,11 @@ impl Config {
             relocation_strategy: RelocationStrategy::default(),
             metrics_enabled: true,
             memory_gauge_interval_secs: default_memory_gauge_interval_secs(),
+            replay_buffer_max_entries: None,
             relocation_max_reclaim_pct: 100,
             relocation_batch_max_bytes: None,
             relocation_stripe_bytes: default_relocation_stripe_bytes(),
+            side_wal_min_occupancy_pct: default_side_wal_min_occupancy_pct(),
             index_min_occupancy_pct: default_index_min_occupancy_pct(),
             commit_pool_size: 0,
             num_pending_promotion_threads: default_num_pending_promotion_threads(),
@@ -258,6 +304,29 @@ impl Config {
             compressed_batch_cache_bytes: None,
             index_blob_cache_bytes: None,
             index_blob_cache_min_bytes: default_index_blob_cache_min_bytes(),
+            wal_generations: default_wal_generations(),
+        }
+    }
+
+    /// Number of high offset bits reserved to encode a non-G0 generation id.
+    /// Returns 0 when there is at most one non-G0 generation (no disambiguation
+    /// needed). The top offset bit is always the gen-flag and is not counted
+    /// here.
+    pub fn generation_bits(&self) -> u8 {
+        Self::generation_bits_for(self.wal_generations)
+    }
+
+    /// [`Self::generation_bits`] of a configuration with `wal_generations`
+    /// generations.
+    pub fn generation_bits_for(wal_generations: u8) -> u8 {
+        let n = wal_generations as u32;
+        assert!(n >= 1, "wal_generations must be >= 1");
+        let non_g0 = n.saturating_sub(1);
+        if non_g0 <= 1 {
+            0
+        } else {
+            // ceil(log2(non_g0))
+            (32 - (non_g0 - 1).leading_zeros()) as u8
         }
     }
 
@@ -299,6 +368,16 @@ impl Config {
     /// invariant. Called by the builders (early feedback) and by
     /// `Db::open` (catches struct-literal / deserialize bypasses).
     pub(crate) fn validate(&self) {
+        assert!(
+            self.wal_generations >= 1,
+            "wal_generations must be at least 1 (the main WAL), given {}",
+            self.wal_generations
+        );
+        assert!(
+            self.side_wal_min_occupancy_pct <= MAX_SIDE_WAL_MIN_OCCUPANCY_PCT,
+            "side_wal_min_occupancy_pct must be at most {MAX_SIDE_WAL_MIN_OCCUPANCY_PCT}, given {}",
+            self.side_wal_min_occupancy_pct
+        );
         if let Some(cache_bytes) = self.compressed_batch_cache_bytes {
             assert!(
                 cache_bytes > 0,
@@ -357,6 +436,7 @@ impl Config {
             direct_io: self.direct_io,
             wal_file_size: self.wal_file_size,
             kind,
+            label: kind.name().to_string(),
         }
     }
 
@@ -400,6 +480,14 @@ mod tests {
         let mut config = Config::small();
         config.batch_codec = Some(BatchCodec::Lz4);
         config.compressed_batch_cache_bytes = Some(0);
+        config.validate();
+    }
+
+    #[test]
+    #[should_panic(expected = "wal_generations must be at least 1")]
+    fn validate_rejects_zero_wal_generations() {
+        let mut config = Config::small();
+        config.wal_generations = 0;
         config.validate();
     }
 
@@ -463,6 +551,81 @@ mod tests {
     fn validate_rejects_zero_auto_shard_threshold() {
         let mut config = Config::small();
         config.with_index_auto_shard_threshold(0);
+    }
+
+    fn bits_for(n: u8) -> u8 {
+        let mut c = Config::small();
+        c.wal_generations = n;
+        c.generation_bits()
+    }
+
+    #[test]
+    fn test_wal_layout_label_defaults_to_kind_name() {
+        let config = Config::small();
+        assert_eq!(config.wal_layout(WalKind::Replay).label, "wal");
+        assert_eq!(config.wal_layout(WalKind::Index).label, "index");
+    }
+
+    #[test]
+    fn test_generation_bits_table() {
+        // (wal_generations, expected_bits) — bits encode the non-G0 generation id
+        // and only need to disambiguate among `wal_generations - 1` values.
+        let cases = [
+            (1u8, 0u8), // no non-G0 generations
+            (2, 0),     // 1 non-G0 gen, no bits needed
+            (3, 1),     // 2 non-G0 gens -> 1 bit
+            (4, 2),     // 3 non-G0 gens -> 2 bits
+            (5, 2),     // 4 non-G0 gens -> 2 bits
+            (6, 3),
+            (8, 3), // 7 non-G0 gens -> 3 bits
+            (9, 3), // 8 non-G0 gens -> 3 bits
+            (10, 4),
+            (17, 4), // 16 non-G0 gens -> 4 bits
+            (18, 5),
+        ];
+        for (n, expected) in cases {
+            assert_eq!(bits_for(n), expected, "wal_generations = {n}");
+        }
+    }
+
+    #[test]
+    fn test_generation_bits_fit_encoding() {
+        // For each supported N, the bit count must be enough to represent every
+        // non-G0 generation id (1..=N-1).
+        for n in 1u8..=32 {
+            let bits = bits_for(n);
+            let non_g0 = (n as u32).saturating_sub(1);
+            if non_g0 <= 1 {
+                assert_eq!(bits, 0);
+            } else {
+                let capacity = 1u32 << bits;
+                assert!(
+                    capacity >= non_g0,
+                    "bits={bits} can encode {capacity} values, need {non_g0} for N={n}",
+                );
+                // And it must be the *minimum* such bit count.
+                if bits > 0 {
+                    let smaller = 1u32 << (bits - 1);
+                    assert!(smaller < non_g0, "bits={bits} is not minimal for N={n}",);
+                }
+            }
+        }
+    }
+
+    #[test]
+    #[should_panic(expected = "side_wal_min_occupancy_pct must be at most 50, given 51")]
+    fn test_side_wal_min_occupancy_pct_above_50_panics() {
+        let mut c = Config::small();
+        c.side_wal_min_occupancy_pct = 51;
+        c.validate();
+    }
+
+    #[test]
+    #[should_panic(expected = "wal_generations must be >= 1")]
+    fn test_generation_bits_zero_panics() {
+        let mut c = Config::small();
+        c.wal_generations = 0;
+        let _: u8 = c.generation_bits();
     }
 }
 

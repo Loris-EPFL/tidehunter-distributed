@@ -940,6 +940,7 @@ fn direct_append_panic_after_native_allocation_requires_recovery() {
         .0
         .store(Arc::new(crate::wal::WalFailPointsInner {
             fp_multi_write_before_write_buf: crate::failpoints::FailPoint::panic_after_n_calls(0),
+            ..crate::wal::WalFailPointsInner::default()
         }));
     let group = CompleteGroup::new(
         &shape(),

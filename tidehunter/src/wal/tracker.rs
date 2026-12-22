@@ -29,6 +29,18 @@ impl SharedLastProcessed {
     fn set(&self, value: LastProcessed) {
         self.0.store(value.as_u64(), Ordering::SeqCst);
     }
+
+    #[cfg(test)]
+    pub(crate) fn with_value(value: LastProcessed) -> Self {
+        let shared = Self::default();
+        shared.set(value);
+        shared
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_for_test(&self, value: LastProcessed) {
+        self.set(value);
+    }
 }
 
 /// WalTracker tracks "last processed position" for the wal.
@@ -49,7 +61,11 @@ impl SharedLastProcessed {
 pub struct WalTracker {
     jh: Option<thread::JoinHandle<()>>,
     sender: Option<mpsc::Sender<WalTrackerMessage>>,
+    #[cfg_attr(not(feature = "experimental-distributed"), allow(dead_code))]
+    strict_join: bool,
     last_processed: SharedLastProcessed,
+    /// The tracker's own `last_processed`, which latches do not cap.
+    unlatched_last_processed: SharedLastProcessed,
     mapper: Arc<WalMapper>,
     /// Test hook: latch requests handed to the tracker thread, counted right
     /// after each request is sent. Lets a test order a latch request ahead
@@ -115,6 +131,9 @@ struct WalTrackerThread {
     /// and by whoever else holds the shared handle.
     /// Capped by active latches; equals the internal value when no latch is held.
     last_processed: SharedLastProcessed,
+    /// The internal value, `state.last_processed`, read by
+    /// [`WalTracker::unlatched_last_processed`].
+    unlatched_last_processed: SharedLastProcessed,
     state: WalTrackerState,
     /// Active latches keyed by `(captured position, id)`. The first element
     /// gives the minimum latched position that caps the external value.
@@ -129,7 +148,7 @@ struct WalTrackerThread {
     mapper: Arc<WalMapper>,
     layout: WalLayout,
     metrics: Arc<Metrics>,
-    /// Gauge handles resolved once for this tracker's fixed `kind` label, so
+    /// Gauge handles resolved once for this tracker's fixed layout label, so
     /// `publish()` avoids a `with_label_values` lookup on every WAL write.
     metric_external: MetricIntGauge,
     metric_internal: MetricIntGauge,
@@ -180,10 +199,15 @@ enum WalTrackerMessage {
     LatchRequest(mpsc::Sender<WalTrackerLatch>),
     /// Release a previously acquired latch, handing it back to the tracker.
     LatchRelease(WalTrackerLatch),
-    /// Wait until every allocation received before this message is processed.
-    /// Answered once `last_processed` reaches the received frontier, like a
-    /// latch request, but nothing is pinned: the external value is untouched.
-    WaitProcessed(mpsc::Sender<()>),
+    /// Wait until every allocation received before this message, and every
+    /// position below `through`, is processed. Answered once
+    /// `last_processed` reaches the higher of the received frontier and
+    /// `through`, like a latch request, but nothing is pinned: the external
+    /// value is untouched.
+    WaitProcessed {
+        through: u64,
+        response: mpsc::Sender<()>,
+    },
     Barrier(#[allow(dead_code)] LatchGuard),
 }
 
@@ -200,19 +224,25 @@ impl WalTracker {
     ) -> Self {
         let (sender, receiver) = mpsc::channel();
         shared.set(last_processed);
+        let unlatched = SharedLastProcessed::default();
+        unlatched.set(last_processed);
+        let strict_join = mapper.strict_join;
         let mapper = Arc::new(mapper);
-        let kind = layout.kind.name();
+        let label = layout.label.clone();
         let metric_external = metrics
             .wal_last_processed_position
-            .with_label_values(&[kind]);
+            .with_label_values(&[label.as_str()]);
         let metric_internal = metrics
             .wal_internal_last_processed_position
-            .with_label_values(&[kind]);
-        let metric_active_latches = metrics.wal_active_latches.with_label_values(&[kind]);
+            .with_label_values(&[label.as_str()]);
+        let metric_active_latches = metrics
+            .wal_active_latches
+            .with_label_values(&[label.as_str()]);
         let thread = WalTrackerThread {
             receiver,
             state: WalTrackerState::new_empty(last_processed),
             last_processed: shared.clone(),
+            unlatched_last_processed: unlatched.clone(),
             latches: BTreeSet::new(),
             next_latch_id: 0,
             pending_requests: Vec::new(),
@@ -228,13 +258,15 @@ impl WalTracker {
         #[cfg(feature = "experimental-distributed")]
         let run = move || health.run(BackgroundThread::WalTracker, run);
         let jh = thread::Builder::new()
-            .name("wal-tracker".to_string())
+            .name(format!("{label}-tracker"))
             .spawn(run)
             .expect("failed to start wal-tracker thread");
         Self {
             jh: Some(jh),
             sender: Some(sender),
+            strict_join,
             last_processed: shared,
+            unlatched_last_processed: unlatched,
             mapper,
             #[cfg(any(test, feature = "test-utils"))]
             latch_requests_sent: AtomicU64::new(0),
@@ -296,6 +328,13 @@ impl WalTracker {
         self.last_processed.get()
     }
 
+    /// The tracker's `last_processed` without the cap active latches put on
+    /// [`Self::last_processed`]: every position below it is in the in-memory
+    /// index.
+    pub fn unlatched_last_processed(&self) -> LastProcessed {
+        self.unlatched_last_processed.get()
+    }
+
     /// Acquires a latch that pins the externally observed `last_processed`.
     ///
     /// The latch position is the received frontier at the time the request is
@@ -347,8 +386,19 @@ impl WalTracker {
     /// The caller must not hold a `WalGuard`, or the awaited position can
     /// never be processed and the call deadlocks.
     pub fn wait_processed(&self) {
+        self.wait_processed_through(0)
+    }
+
+    /// Like [`Self::wait_processed`], and also blocks until every position
+    /// below `through` is processed, including allocations the tracker has
+    /// not received yet: a writer reports its allocation only once the map
+    /// it writes to exists, so an allocator position can be ahead of the
+    /// received frontier. `through` must be a position the allocator has
+    /// handed out space up to, such as its position at some earlier moment,
+    /// or the call never returns.
+    pub fn wait_processed_through(&self, through: u64) {
         let (response, response_rx) = mpsc::channel();
-        let message = WalTrackerMessage::WaitProcessed(response);
+        let message = WalTrackerMessage::WaitProcessed { through, response };
         let sender = self.sender.as_ref().expect("WalTracker already dropped");
         sender.send(message).ok();
         #[cfg(any(test, feature = "test-utils"))]
@@ -399,6 +449,13 @@ impl Drop for WalTracker {
         self.sender.take();
         // Wait for the tracker thread to complete with a timeout
         if let Some(jh) = self.jh.take() {
+            #[cfg(feature = "experimental-distributed")]
+            if self.strict_join {
+                crate::thread_util::join_thread_strict(jh, "wal-tracker");
+            } else {
+                crate::thread_util::join_thread_with_timeout(jh, "wal-tracker", 10);
+            }
+            #[cfg(not(feature = "experimental-distributed"))]
             crate::thread_util::join_thread_with_timeout(jh, "wal-tracker", 10);
         }
         // WalMapper's Drop will be called when the tracker thread exits,
@@ -529,11 +586,11 @@ impl WalTrackerThread {
                     self.latches.remove(&(latch.position, latch.id));
                     self.publish();
                 }
-                WalTrackerMessage::WaitProcessed(response) => {
+                WalTrackerMessage::WaitProcessed { through, response } => {
                     // Deferred like a latch request, without a latch: the
                     // reply waits for the received frontier to be processed.
                     // Nothing changes for readers, so it does not publish.
-                    let target = self.state.highest_seen;
+                    let target = self.state.highest_seen.max(through);
                     if self.state.last_processed.as_u64() >= target {
                         response.send(()).ok();
                     } else {
@@ -562,6 +619,7 @@ impl WalTrackerThread {
             .first()
             .map_or(internal, |(min_position, _)| internal.min(*min_position));
         self.last_processed.set(external);
+        self.unlatched_last_processed.set(internal);
         self.metric_external.set(external.as_u64() as i64);
         self.metric_internal.set(internal.as_u64() as i64);
         self.metric_active_latches.set(self.latches.len() as i64);

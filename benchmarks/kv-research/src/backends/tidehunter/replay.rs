@@ -7,7 +7,7 @@ use crate::mainnet_trace::{Row, Table, Trace};
 use serde::Deserialize;
 use std::collections::{BTreeMap, BTreeSet};
 use tidehunter::distributed::codec::{BatchLimits, CompleteBatch, Mutation};
-use tidehunter::distributed::remote_db::{RecoveryContract, RemoteDatabaseConfig, VisibilityMode};
+use tidehunter::distributed::remote_db::{RemoteDatabaseConfig, VisibilityMode};
 use tidehunter::distributed::types::{BatchId, BatchVersion};
 use tidehunter::key_shape::{
     KeyIndexing, KeyShape, KeyShapeBuilder, KeySpace, KeySpaceConfig, KeyType,
@@ -78,7 +78,7 @@ fn options(value: &serde_json::Value) -> BackendResult<Vec<(u16, serde_json::Val
             || first_contract != contract(other, other_remote)
         {
             return Err(
-                "distributed replay node DBs must use the same transport, durability tier, visibility and recovery contract"
+                "distributed replay node DBs must use the same transport, durability tier and visibility"
                     .into(),
             );
         }
@@ -86,16 +86,10 @@ fn options(value: &serde_json::Value) -> BackendResult<Vec<(u16, serde_json::Val
     Ok(result)
 }
 
-/// Modes one node DB actually opens with: an explicit run key, else the
-/// prepared document's own key, else the engine's native default.
-fn contract(
-    options: &Options,
-    remote: &RemoteDatabaseConfig,
-) -> (VisibilityMode, RecoveryContract) {
-    (
-        options.visibility.unwrap_or(remote.visibility),
-        options.recovery.unwrap_or(remote.recovery),
-    )
+/// The visibility one node DB actually opens with: an explicit run key, else
+/// the prepared document's own key, else the engine's native default.
+fn contract(options: &Options, remote: &RemoteDatabaseConfig) -> VisibilityMode {
+    options.visibility.unwrap_or(remote.visibility)
 }
 fn resolve_path(path: &std::path::Path) -> BackendResult<std::path::PathBuf> {
     let mut ancestor = path;
@@ -316,7 +310,7 @@ impl TidehunterReplayBackend {
             // Each node DB confirmed its tier from its own owner receipts; a common tier is
             // published only when every node DB confirmed the same one. The contract modes
             // are per-coordinator keys, so they are published by the same rule.
-            for key in ["durability_tier", "visibility", "recovery"] {
+            for key in ["durability_tier", "visibility"] {
                 let value = &first.effective_configuration[key];
                 if self
                     .databases

@@ -2082,6 +2082,11 @@ fn reopened_sealed_fixture() -> (Fixture, Arc<Db>, u64, u64) {
         db.remote_for_test().write_core().epoch > generation,
         "reopen opens a new serving generation above {generation}"
     );
+    stop_marker(&db);
+    db.remote_for_test()
+        .write_core()
+        .flush_durable()
+        .expect("certify the serving Stop marker");
     let first = pass(&db);
     assert!(
         !first.deferred && first.stored_target.is_some(),

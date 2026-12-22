@@ -787,7 +787,6 @@ fn retry_safe_set_matches_the_idempotent_protocol_requests() {
                 through: 0,
                 close: false,
                 lease_next: false,
-                witness: None,
             },
         ),
         (
