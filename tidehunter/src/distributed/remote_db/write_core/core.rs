@@ -139,7 +139,7 @@ impl CoreCounters {
     }
 
     pub(in crate::distributed::remote_db) fn recovery(&self) -> RecoveryStats {
-        self.recovery
+        self.recovery.clone()
     }
 
     /// The stored `LocalDbStats` fields; the caller adds the read-side timers.

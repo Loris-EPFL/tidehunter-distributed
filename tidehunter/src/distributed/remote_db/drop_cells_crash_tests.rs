@@ -220,18 +220,14 @@ fn recover_stage(directory: &Path) {
     assert_eq!(db.database_id(), restart.database);
     let recovery = db.recovery_stats();
     assert_eq!(
-        recovery.recovered_cut.is_some(),
+        !recovery.recovered_epochs.is_empty(),
         !case.leased.synchronous,
         "durable-prefix recovery selection {case:?}"
     );
-    let discard = recovery.recovered_cut.map(|cut| Discard {
-        epoch: cut.epoch,
-        next: cut.next,
-        bound: recovery.cut_continuity_bound,
-    });
+    let report = RecoveryReport::from_recovery(db.epoch(), &recovery);
     fs::write(
         directory.join("recovered-cut.json"),
-        serde_json::to_vec(&discard).unwrap(),
+        serde_json::to_vec(&report).unwrap(),
     )
     .unwrap();
     let epoch = db.epoch();
@@ -250,7 +246,7 @@ fn recover_stage(directory: &Path) {
     for call in &calls {
         if let Action::Write { operation, edits } = &call.action
             && let Some(receipt) = &call.receipt
-            && !discard.is_some_and(|discard| discard.covers(receipt))
+            && !report.discarded(receipt)
             && retried.insert(*operation)
         {
             let retry_once = || {
@@ -430,31 +426,16 @@ fn run(case: &DropCase) {
         serde_json::from_slice(&fs::read(directory.join("recovered.json")).unwrap()).unwrap();
     assert!(values.iter().any(Option::is_some), "vacuous empty recovery");
     let mut calls = history(&directory, values);
-    let discard: Option<Discard> =
+    let report: RecoveryReport =
         serde_json::from_slice(&fs::read(directory.join("recovered-cut.json")).unwrap()).unwrap();
-    // Version B may discard acknowledged batches only at or above the
-    // continuity bound of an owner that restarted (all do here).
-    let lost: HashSet<usize> = calls
-        .iter()
-        .enumerate()
-        .filter(|(_, call)| {
-            call.receipt
-                .as_ref()
-                .is_some_and(|receipt| discard.is_some_and(|discard| discard.covers(receipt)))
-        })
-        .map(|(index, _)| index)
-        .collect();
-    for &index in &lost {
-        let sequence = receipt_version(calls[index].receipt.as_ref().unwrap()).sequence;
-        assert!(
-            discard
-                .and_then(|discard| discard.bound)
-                .is_some_and(|bound| bound != u64::MAX && sequence >= bound),
-            "durable cut discarded acknowledged sequence {sequence} below its bound \
-             {discard:?} {case:?} artifacts={}",
-            directory.display()
-        );
-    }
+    let lost = report.lost(&calls);
+    report
+        .assert_lost_is_suffix(
+            &calls,
+            &lost,
+            &format!("{case:?} artifacts={}", directory.display()),
+        )
+        .unwrap();
     let mut index = 0;
     calls.retain(|_| {
         index += 1;
