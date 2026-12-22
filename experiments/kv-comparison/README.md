@@ -57,21 +57,25 @@ The fixture, export mode, queue geometry and deadlines match `sui_nvmeof_compact
 Admission compares the complete specification, not a KV matrix hash; all existing
 specifications and matrix pins remain unchanged.
 
-Owner WAL prewrite (`NodeConfig.wal_prewrite`) is on by default in the engine: a
-default owner zero-fills and syncs each new external (live NVMe-oF) WAL file once,
-before its first grant, so live writes never convert ext4 unwritten extents. The
-key is always serialized; an absent key means on, and opting out requires an
-explicit `wal_prewrite: false`. The harness keeps historical selections
-reproducible: the controller writes each owner launch's value from the case's
-`owner_wal_prewrite`, and a case that does not set it gets an explicit
-`wal_prewrite: false` (the legacy behaviour). Only cases that set
-`owner_wal_prewrite: true` prewrite (today the `prewritten` arm of
-`nvmeof_p9_write_engine`; its `file` arm sets `false`); new selections must set
-it explicitly. `validate_launch` rejects a launch without an explicit boolean or
-one that differs from a case that sets the value. `local_multiowner_check.py`
-prewrites by default (`--no-wal-prewrite` opts out; `--wal-prewrite` is still
-accepted), and `local_dry_run.py --wal-prewrite`/`--no-wal-prewrite` overrides a
-case that does not set the value. The CI kernel NVMe/TCP proof runs a gating
+Owner WAL prewrite (`NodeConfig.wal_prewrite`) is on by default in the engine.
+For an owner stream it preallocates (`fallocate`) external (live NVMe-oF) WAL
+files early: the first file when the owner creates a stream, later files with
+the lookahead maps. When false, a file is allocated when it is first prepared
+for a lease. No setting writes zeros to a whole file, and a recovered stream is
+never written. The synchronous tier fills each fragment before its grant; the
+native tier never fills. The key is always serialized; an absent key means on,
+and opting out requires an explicit `wal_prewrite: false`. The harness keeps
+historical selections reproducible: the controller writes each owner launch's
+value from the case's `owner_wal_prewrite`, and a case that does not set it gets
+an explicit `wal_prewrite: false` (the legacy behaviour). Cases that set
+`owner_wal_prewrite: true` select early allocation (today the `prewritten` arm
+of `nvmeof_p9_write_engine`; its `file` arm sets `false`); new selections must
+set it explicitly. `validate_launch` rejects a launch without an explicit
+boolean or one that differs from a case that sets the value.
+`local_multiowner_check.py` turns the key on by default (`--no-wal-prewrite`
+opts out; `--wal-prewrite` is still accepted), and
+`local_dry_run.py --wal-prewrite`/`--no-wal-prewrite` overrides a case that does
+not set the value. The CI kernel NVMe/TCP proof runs a gating
 `--no-wal-prewrite` pass, then a gating `--wal-prewrite` pass.
 
 ## Linux page-cache owner branch
