@@ -716,6 +716,43 @@ fn destroy_recovers_from_a_crash_at_every_step() {
     }
 }
 
+/// A session that reconnects or probes while the owners adopt the tombstone
+/// checks an owner that still shows the table live; the check must pass.
+#[test]
+fn destroy_keeps_status_checks_passing_until_the_owners_adopt_the_tombstone() {
+    let initial = shape(&[("alpha", fixed(), 1), ("beta", fixed(), 1)]);
+    let retained = shape(&[("alpha", fixed(), 1)]);
+    let fixture = fixture(initial.clone());
+    let path = authority_path(&fixture);
+    RemoteDatabase::open_local_live_fixture(&path, &initial, fixture.config.clone())
+        .expect("open the initial database")
+        .shutdown()
+        .expect("close the initial database");
+    let db = RemoteDatabase::open_local_live_fixture(&path, &retained, fixture.config.clone())
+        .expect("open with beta retained");
+    let core = Arc::clone(&db.core);
+    let (checked, status) = mpsc::sync_channel(1);
+    set_step_hook(Some(Arc::new(move |step| {
+        if step == AuthorityStep::DestroyBeforeOwner(0) {
+            let result = core
+                .control_owner(0, |client| client.status())
+                .map(drop)
+                .map_err(|error| error.to_string());
+            checked.send(result).expect("the test holds the receiver");
+        }
+        Ok(())
+    })));
+    let destroyed = db.destroy_key_space("beta");
+    set_step_hook(None);
+    assert_eq!(
+        status.try_recv().expect("the hook ran"),
+        Ok(()),
+        "a status check before the owner adopted the tombstone"
+    );
+    destroyed.expect("destroy retained beta");
+    db.shutdown().expect("close after destroy");
+}
+
 #[test]
 fn destroy_waits_for_a_pre_tombstone_write_and_filters_its_destroyed_member() {
     let initial = shape(&[("alpha", fixed(), 1), ("beta", fixed(), 1)]);

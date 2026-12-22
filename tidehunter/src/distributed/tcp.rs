@@ -2571,7 +2571,12 @@ impl Client {
         let owner_shape =
             crate::distributed::shape_compat::parse_shape(&status.shape_yaml, "owner status shape")
                 .map_err(|error| TcpError::with_kind(error.kind(), error.to_string()))?;
-        if crate::distributed::shape_compat::same_compatible(&owner_shape, &self.shape).is_err() {
+        // destroy_key_space tombstones a keyspace here before the owners adopt
+        // it, so an owner may still show it live.
+        if owner_shape.num_ks() != self.shape.num_ks()
+            || crate::distributed::shape_compat::prefix_extension(&owner_shape, &self.shape)
+                .is_err()
+        {
             return self.wrong_response(
                 request,
                 format_args!(
