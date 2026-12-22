@@ -132,7 +132,8 @@ impl ExternalFilePreparer {
     /// of maps and files, so detaching here cannot lose a concurrently created
     /// successor or restore a stale handle. `passed` is the allocator file:
     /// files below it may drop their stale writable maps; a file at or above
-    /// it is refused with `WouldBlock`, and nothing is detached then.
+    /// it, or a passed victim that is still the current file, is refused with
+    /// `WouldBlock`, and nothing is detached then.
     pub(crate) fn detach_retired_files(
         &self,
         ids: Vec<WalFileId>,
@@ -576,7 +577,20 @@ impl WalMapperThread {
                         if result.is_err() {
                             break;
                         }
-                        map_id = map_id.next_map();
+                        let next = map_id.next_map();
+                        let files = self.files.load();
+                        let current = files.current_file_id();
+                        map_id = if self.layout.file_for_map(next) < current {
+                            // The trailing map id is inside a victim or an
+                            // earlier retired file. Start the replacement in
+                            // the current file; no historical map is recreated.
+                            let maps_per_file =
+                                self.layout.wal_file_size / self.layout.frag_size;
+                            MapId::new(current.0 * maps_per_file)
+                        } else {
+                            next
+                        };
+                        drop(files);
                         if let Err(error) = self.make_map(map_id) {
                             let _ = reply.send(Err(error));
                             return Err(std::io::Error::other(
@@ -659,7 +673,6 @@ impl WalMapperThread {
         if ids.is_empty()
             || ids.len() > 256
             || ids.windows(2).any(|pair| pair[0] >= pair[1])
-            || ids.iter().any(|id| *id >= current)
         {
             return (
                 Err(std::io::Error::new(
@@ -674,6 +687,24 @@ impl WalMapperThread {
                 Err(std::io::Error::new(
                     std::io::ErrorKind::WouldBlock,
                     "retired WAL file is not past the allocator",
+                )),
+                0,
+            );
+        }
+        if ids.iter().any(|id| *id > current) {
+            return (
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "invalid retired WAL detach request",
+                )),
+                0,
+            );
+        }
+        if ids.iter().any(|id| *id == current) {
+            return (
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::WouldBlock,
+                    "retired WAL file is still the current mapper file",
                 )),
                 0,
             );
