@@ -27,7 +27,7 @@ use prometheus::Registry;
 use serde::Deserialize;
 use std::path::Path;
 use std::sync::{Arc, OnceLock};
-use tidehunter::distributed::remote_db::{RecoveryContract, VisibilityMode};
+use tidehunter::distributed::remote_db::VisibilityMode;
 use tidehunter::distributed::sui::Db as SuiDb;
 use tidehunter::key_shape::{KeyShape, KeySpace};
 
@@ -61,11 +61,12 @@ fn require_native_tier(options: &serde_json::Value) -> Result<(), String> {
     }
 }
 
-/// Contract modes the prepared case asks for. The explicit run key wins over
+/// Visibility mode the prepared case asks for. The explicit run key wins over
 /// the prepared `external_remote_config` document; an absent key is the
 /// engine's `native` default. Unknown values are refused here, before the
-/// open, so a misspelt arm cannot silently run as native.
-fn contract_modes(options: &serde_json::Value) -> Result<(&'static str, &'static str), String> {
+/// open, so a misspelt arm cannot silently run as native. A removed recovery
+/// key is refused too.
+fn contract_modes(options: &serde_json::Value) -> Result<&'static str, String> {
     let requested = |key: &str| {
         options.get(key).or_else(|| {
             options
@@ -73,19 +74,20 @@ fn contract_modes(options: &serde_json::Value) -> Result<(&'static str, &'static
                 .and_then(|remote| remote.get(key))
         })
     };
-    // Deserialize with the engine enums, so the mode names, snake_case spelling
+    if requested("recovery").is_some() {
+        return Err(
+            "prepared case recovery was removed from the main line; the only recovery contract is native. Remove the key. The stronger contract is on feat/nvmeof-extras."
+                .to_owned(),
+        );
+    }
+    // Deserialize with the engine enum, so the mode names, snake_case spelling
     // and typo rejection cannot drift from the engine.
     let visibility = match requested("visibility") {
         Some(value) => VisibilityMode::deserialize(value)
             .map_err(|error| format!("prepared case visibility: {error}"))?,
         None => VisibilityMode::Native,
     };
-    let recovery = match requested("recovery") {
-        Some(value) => RecoveryContract::deserialize(value)
-            .map_err(|error| format!("prepared case recovery: {error}"))?,
-        None => RecoveryContract::Native,
-    };
-    Ok((visibility.as_str(), recovery.as_str()))
+    Ok(visibility.as_str())
 }
 
 /// The coordinator database directory the prepared case names.
@@ -101,9 +103,9 @@ pub struct DistributedTidehunter {
     _memory_reporter: Option<MemoryGaugeReporter>,
     db: Option<Arc<SuiDb>>,
     ks: KeySpace,
-    /// Live-visibility mode and recovery contract the prepared case opened
-    /// with; the native defaults when the document omitted the keys.
-    modes: (&'static str, &'static str),
+    /// Live-visibility mode the prepared case opened with; the native default
+    /// when the document omitted the key.
+    modes: &'static str,
     /// Owner frame limits the prepared document reported at open; used for
     /// the write-batch pre-check before any phase runs.
     frame_limits: Option<FrameLimits>,
@@ -199,8 +201,8 @@ impl DistributedTidehunter {
             .map(|owner| owner.effective_configuration())
     }
 
-    /// Live-visibility mode and recovery contract of the prepared case.
-    pub fn contract_modes(&self) -> (&'static str, &'static str) {
+    /// Live-visibility mode of the prepared case.
+    pub fn contract_modes(&self) -> &'static str {
         self.modes
     }
 
@@ -225,7 +227,7 @@ impl DistributedTidehunter {
             _memory_reporter: memory_reporter,
             db: Some(db),
             ks,
-            modes: ("native", "native"),
+            modes: "native",
             frame_limits: None,
             write_window: None,
             write_window_bound: None,

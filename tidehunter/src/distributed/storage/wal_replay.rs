@@ -762,21 +762,7 @@ impl PartitionLog {
         max_bytes: usize,
         require_end: u64,
     ) -> Result<ReplayPage, StorageError> {
-        self.replay_page_through(from, limit, max_bytes, require_end, None)
-    }
-
-    /// [`Self::replay_page`] bounded by the committed-prefix witness: no group
-    /// ending above `through` is returned, so a frame the coordinator never
-    /// acknowledged cannot reach the recovering index.
-    pub fn replay_page_through(
-        &self,
-        from: u64,
-        limit: usize,
-        max_bytes: usize,
-        require_end: u64,
-        through: Option<u64>,
-    ) -> Result<ReplayPage, StorageError> {
-        self.replay_page_bounded(from, limit, max_bytes, require_end, through, false)
+        self.replay_page_bounded(from, limit, max_bytes, require_end, None, false)
     }
 
     /// Replay bounded by the committed-prefix witness, starting at the largest

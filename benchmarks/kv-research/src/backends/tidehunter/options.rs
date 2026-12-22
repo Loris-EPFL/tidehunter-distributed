@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::path::PathBuf;
 use tidehunter::distributed::durability::DurabilityTier;
-use tidehunter::distributed::remote_db::{RecoveryContract, RemoteDatabaseConfig, VisibilityMode};
+use tidehunter::distributed::remote_db::{RemoteDatabaseConfig, VisibilityMode};
 use tidehunter::distributed::tcp::Transport;
 
 #[derive(Debug, Deserialize)]
@@ -41,10 +41,6 @@ pub(super) struct Options {
     /// document; absent keeps that document's mode (itself `native` when omitted).
     #[serde(default)]
     pub(super) visibility: Option<VisibilityMode>,
-    /// Coordinator recovery contract. Explicit here it overrides the prepared
-    /// document; absent keeps that document's contract (itself `native`).
-    #[serde(default)]
-    pub(super) recovery: Option<RecoveryContract>,
     /// Local ordinary-file fixture only: coordinator durable-cut tuning.
     /// External configurations must carry their own `durable_cut`.
     #[serde(default)]

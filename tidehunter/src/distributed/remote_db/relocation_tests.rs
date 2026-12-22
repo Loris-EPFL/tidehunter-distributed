@@ -233,7 +233,7 @@ impl Fixture {
                 archive_read_io_cap: None,
             },
             durable_cut: Default::default(),
-            recovery: Default::default(),
+            recovery: None,
             visibility: Default::default(),
             frame_packing: Default::default(),
             index: Default::default(),

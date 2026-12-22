@@ -608,7 +608,7 @@ impl ClientWorker {
                                     if !completion.arm_publication_wait(owner) {
                                         continue;
                                     }
-                                    let waited = client.wait_leased_flights(true);
+                                    let waited = client.wait_leased_flights();
                                     completion.disarm_publication_wait(owner);
                                     if let Err(error) = waited {
                                         note_leased_wait_failure(
@@ -946,7 +946,7 @@ impl ClientWorker {
                             if !completion.arm_publication_wait(owner) {
                                 continue;
                             }
-                            let waited = client.wait_leased_flights(true);
+                            let waited = client.wait_leased_flights();
                             completion.disarm_publication_wait(owner);
                             if let Err(error) = waited {
                                 note_leased_wait_failure(
@@ -1039,7 +1039,7 @@ impl ClientWorker {
                         if !worker_queue.park() && !queue_credit_blocked {
                             continue;
                         }
-                        let waited = client.wait_leased_flights(true);
+                        let waited = client.wait_leased_flights();
                         worker_queue.unpark();
                         if let Err(error) = waited {
                             note_leased_wait_failure(

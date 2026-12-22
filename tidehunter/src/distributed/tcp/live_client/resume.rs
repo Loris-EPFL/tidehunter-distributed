@@ -1759,7 +1759,6 @@ impl Client {
                         token,
                         through: declare,
                         lease_next: false,
-                        witness: None,
                     });
                 }
                 let exchange = self.within_resume_budget(deadline, |client| {
@@ -1916,9 +1915,9 @@ impl Client {
     /// owner is still executing that close and answered the typed
     /// retry-later refusal.
     ///
-    /// The declaration is replayed exactly as sent: same frontier and witness,
-    /// and no successor lease. The owner deduplicates it against the close it
-    /// already applied and changes nothing on disk.
+    /// The declaration is replayed exactly as sent: same frontier and no
+    /// successor lease. The owner deduplicates it against the close it already
+    /// applied and changes nothing on disk.
     fn reissue_pending_close_once(
         &mut self,
         target: PendingTarget,
@@ -1945,7 +1944,6 @@ impl Client {
             epoch,
             token,
             through,
-            witness,
             ..
         } = close;
         let pending = PendingAdoption {
@@ -1955,7 +1953,7 @@ impl Client {
             target,
         };
         let exchange = self.within_resume_budget(deadline, |client| {
-            client.adopt_live_extent_witnessed(epoch, token, through, true, false, witness)
+            client.adopt_live_extent(epoch, token, through, true, false)
         });
         match exchange {
             Ok(reply) => {

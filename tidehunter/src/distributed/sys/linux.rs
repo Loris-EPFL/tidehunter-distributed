@@ -93,30 +93,6 @@ pub(crate) fn signal_eventfd(fd: RawFd) -> io::Result<()> {
     Err(io::ErrorKind::Interrupted.into())
 }
 
-/// Wait until `fd` reports `POLLIN`, or `timeout` elapses.
-///
-/// `Ok(true)` means `POLLIN` was reported and the wake counter can be read;
-/// `Ok(false)` is a timeout. An interrupted call returns an error, and the
-/// caller decides whether to retry.
-pub(crate) fn wait_readable(fd: RawFd, timeout: Duration) -> io::Result<bool> {
-    let mut descriptor = libc::pollfd {
-        fd,
-        events: libc::POLLIN,
-        revents: 0,
-    };
-    let timeout = libc::timespec {
-        tv_sec: timeout.as_secs() as libc::time_t,
-        tv_nsec: timeout.subsec_nanos() as libc::c_long,
-    };
-    // SAFETY: descriptor points to one valid pollfd and timeout to one valid
-    // timespec; ppoll retains neither.
-    let result = unsafe { libc::ppoll(&mut descriptor, 1, &timeout, std::ptr::null()) };
-    if result < 0 {
-        return Err(io::Error::last_os_error());
-    }
-    Ok(super::poll_reported_readable(result, descriptor.revents))
-}
-
 /// Pin only the calling thread to `cpu`, which must be below
 /// [`affinity_cpu_limit`]. Failure leaves its existing affinity unchanged.
 pub(crate) fn set_thread_affinity(cpu: usize) -> io::Result<()> {

@@ -168,7 +168,9 @@ pub use inventory::{FileMaintenanceStats, NodeInventory};
 /// error and a new request kind never takes its place.
 /// 43 exports the owner's `deferred_retirements` in the `PartitionStats`
 /// partition payload (response tag 12; payload change in place).
-const PROTOCOL: u32 = 43;
+/// 44 removes the `witness` field of AdoptLiveExtent (payload change in
+/// place; tag unchanged). This is the committed-witness removal.
+const PROTOCOL: u32 = 44;
 pub(crate) const HARD_FRAME_LIMIT: usize = 64 * 1024 * 1024;
 /// Leave one protocol request slot available for ordered checkpoint control.
 pub(super) const APPEND_COMMAND_WINDOW: usize = reactor::SESSION_REQUESTS - 1;
@@ -924,16 +926,13 @@ enum Request {
     ShutdownLiveTarget { epoch: u64 },
     /// Tag 17.
     LeaseLiveExtent { epoch: u64 },
-    /// Tag 18. `witness` is the coordinator's committed-prefix witness of the
-    /// extent: the owner adopts and publishes nothing beyond `committed_end`
-    /// and verifies the receipt count and digest when `through` reaches it.
+    /// Tag 18.
     AdoptLiveExtent {
         epoch: u64,
         token: [u8; 16],
         through: u64,
         close: bool,
         lease_next: bool,
-        witness: Option<super::nvmeof::live_storage::LiveCommitWitness>,
     },
     /// Tag 19.
     OpenLiveExports { authority_epoch: u64 },

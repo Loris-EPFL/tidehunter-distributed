@@ -213,17 +213,12 @@ or below a stored position applies again with no change (idempotent by
 version). Replay has no length limit, as in native: the suffix is bounded only
 by the snapshot cadence (`snapshot_written_bytes`, 8 GiB in Sui).
 
-`RemoteDatabaseConfig::recovery` (`RecoveryContract`, serde `snake_case`)
-selects how far that owner-stream replay may go. `native` is the default and
-the contract above: every CRC-valid frame from the replay-from position up to
-the first missing or invalid frame is recovered, so an uncertain write whose
-reply was lost is recovered. `committed_witness` is the opt-in stricter bound:
-a frame is released only after a commit record covering it is on the device,
-and recovery stops at that record, so a frame that no record covers is never
-replayed and an uncertain write is dropped on reopen. The key is absent from a
-document that does not name it, absent means `native`, and an unknown value
-fails at parse. The contract is fixed for the lifetime of one open and does not
-change the acknowledgement tier or the crash-loss set.
+Recovery is native Tidehunter's rule: every CRC-valid frame from the
+replay-from position up to the first missing or invalid frame is recovered, so
+an uncertain write whose reply was lost is recovered. The `committed_witness`
+recovery contract was removed from the main line (the design record is on
+`feat/nvmeof-extras`): a config document that names `recovery` fails at parse,
+and an authority directory that holds a commit ledger is refused at open.
 
 The stored region names one row per serving stream and one row per retained
 older generation (`hybrid/region.rs` `older_replay_from`). An older row is the
