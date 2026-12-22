@@ -125,10 +125,7 @@ fn stop_joins_every_owner_and_reports_each_failure_by_partition() {
     let owners = owners_with(vec![healthy, failing, panicking]);
     let stop = Arc::clone(&owners.stop);
     let failures = owners.stop();
-    assert!(
-        stop.is_stopped(),
-        "stop must raise the shutdown flag"
-    );
+    assert!(stop.is_stopped(), "stop must raise the shutdown flag");
     assert_eq!(
         failures.len(),
         2,
