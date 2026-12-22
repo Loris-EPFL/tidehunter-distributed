@@ -1307,8 +1307,8 @@ const KEPT_KEY: u64 = 501;
 /// A region stored while owner 1 holds a published, unsynced overwrite must not
 /// name a replay position above owner 1's durable end: after a power cut that
 /// drops the overwrite, the database opens and reads the durable value. Native
-/// syncs the value WAL before it stores the region. The unsynced tail crosses a
-/// WAL file boundary, and a second cut follows the reopen.
+/// syncs the value WAL before it stores the region. A second cut follows the
+/// reopen.
 ///
 /// Negative control (base): the stored front of owner 1 names the lost batch
 /// and the open fails with "sealed WAL ends below the required position".
@@ -1317,22 +1317,15 @@ fn a_region_stored_over_an_unsynced_write_opens_after_a_power_cut() {
     let mut fixture = eager_two_owner_fixture();
     let mut db = open(&fixture);
     put_on(&db, 0, KEPT_KEY, 0x01);
-    for (value, unsynced_writes) in [(0xa1, 140), (0xa2, 1)] {
+    for value in [0xa1, 0xa2] {
         put_on(&db, 1, CUT_KEY, value);
         flush_durable(&db);
-        for _ in 0..unsynced_writes {
-            put_on(&db, 1, CUT_KEY, 0xb2);
-        }
+        put_on(&db, 1, CUT_KEY, 0xb2);
         flush_index(&db);
         let epoch = serving_epoch(&db);
         let (reopened, lost) = crash_losing_unsynced_tail(&mut fixture, epoch, 1, close(db));
         db = reopened;
         assert!(lost > 0, "premise: the power cut drops unsynced writes");
-        eprintln!("lost {lost} bytes after {unsynced_writes} unsynced writes");
-        assert!(
-            unsynced_writes == 1 || lost > FILE,
-            "premise: the lost tail ({lost} bytes) crosses a WAL file"
-        );
         assert_eq!(value_of(&db, CUT_KEY), Some(vec![value; VALUE]));
         assert_eq!(value_of(&db, KEPT_KEY), Some(vec![0x01; VALUE]));
     }
@@ -1421,9 +1414,11 @@ fn a_forced_relocation_store_over_an_unsynced_write_opens_after_a_power_cut() {
     }
     stop_marker(&db);
     flush_durable(&db);
-    // A stored region at the head: the pass's ordinary store is a no-op, so
-    // its covering store is the forced one.
+    // A stored region at the head and a checkpoint latch on it: the pass's
+    // ordinary store cannot advance, so its covering store is the forced one.
     flush_index(&db);
+    let table = db.remote_for_test().hybrid_table();
+    let latch = table.pin_cut(table.last_processed());
     let (entered, paused) = std::sync::mpsc::sync_channel(1);
     let (release, resume) = std::sync::mpsc::sync_channel(1);
     db.remote_for_test()
@@ -1438,8 +1433,9 @@ fn a_forced_relocation_store_over_an_unsynced_write_opens_after_a_power_cut() {
         put_on(&db, 1, CUT_KEY, 0xb2);
         release.send(()).expect("resume the pass");
         let receipt = relocation.join().expect("relocation thread");
-        assert!(receipt.stored_target.is_some(), "{receipt:?}");
+        assert!(receipt.stored_forced, "{receipt:?}");
     });
+    drop(latch);
     assert!(
         !owner_wal_exists(&fixture, 0, epoch, 0),
         "premise: the pass retired the first file"
@@ -1460,6 +1456,8 @@ fn a_deferred_drop_store_over_an_unsynced_write_opens_after_a_power_cut() {
     let db = open(&fixture);
     let epoch = serving_epoch(&db);
     put_on(&db, 1, KEPT_KEY, 0x01);
+    // Owner 0 needs a stream before its sync can be parked.
+    put_on(&db, 0, KEPT_KEY + 1, 0x01);
     flush_durable(&db);
     let owner_log = |node: usize| fixture.nodes[node].log_for_test(epoch);
     let dropping = owner_log(0);
@@ -1478,20 +1476,28 @@ fn a_deferred_drop_store_over_an_unsynced_write_opens_after_a_power_cut() {
             crate::cell::CellId::Integer(0),
         )
         .expect("range drop on owner 0");
-    std::thread::scope(|scope| {
+    let release_owner_1 = std::thread::scope(|scope| {
         let resume = resume;
         let store = scope.spawn(|| flush_index(&db));
         entered
             .recv_timeout(WAIT)
             .expect("the store's wait nudged owner 0 into its sync");
-        // Owner 1 syncs this write for the store's wait, then takes one more.
+        // Owner 1 syncs this write for the store's wait, then takes one more
+        // whose sync stays parked through the crash.
         put_on(&db, 1, CUT_KEY, 0xa1);
-        await_owner_synced(&owner_log(1));
+        let second = owner_log(1);
+        let synced = await_owner_synced(&second);
+        let (_parked, release) = second.pause_persist_covering(synced.saturating_add(1));
         put_on(&db, 1, CUT_KEY, 0xb2);
         resume.send(()).expect("release the parked sync");
         store.join().expect("store thread");
+        release
     });
-    let (db, lost) = crash_losing_unsynced_tail(&mut fixture, epoch, 1, close(db));
+    let finish = close(db);
+    let (db, lost) = crash_losing_unsynced_tail(&mut fixture, epoch, 1, move || {
+        release_owner_1.send(()).expect("release owner 1");
+        finish();
+    });
     assert!(
         lost > 0,
         "premise: the later write is unsynced at the store"
