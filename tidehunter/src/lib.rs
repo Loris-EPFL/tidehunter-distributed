@@ -94,8 +94,11 @@ pub mod test_utils {
     pub use crate::index::index_format::IndexFormat;
     pub use crate::index::index_table::IndexTable;
     pub use crate::metrics::Metrics;
+    pub use crate::primitives::sharded_mutex::ShardedMutex;
     pub use crate::wal::files::list_wal_files_with_sizes;
     pub use crate::wal::layout::WalLayout;
-    pub use crate::wal::position::{IndexCut, IndexEntryKind, IndexPosition};
+    pub use crate::wal::position::{
+        CadenceEntryExtra, IndexCut, IndexEntryKind, IndexPosition, RowMutex,
+    };
     pub use crate::wal::{Wal, WalError, WalIterator};
 }

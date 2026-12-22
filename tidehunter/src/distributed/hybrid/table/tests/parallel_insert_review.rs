@@ -81,8 +81,8 @@ fn anchor_setup(name: &str, shape: Arc<KeyShape>) -> AnchorSetup {
     };
     let (dir, table, cuts) = open(name, shape, config);
     let ks = single_ks(&table);
-    let lower_keys = vec![[0u8, 0, 0, 1], [0u8, 0, 0, 2]];
-    let upper_keys = vec![[0u8, 0, 0, 3], [0u8, 0, 0, 4]];
+    let lower_keys = [[0u8, 0, 0, 1], [0u8, 0, 0, 2]];
+    let upper_keys = [[0u8, 0, 0, 3], [0u8, 0, 0, 4]];
     let cell = table.shape().ks(ks).cell_id(&lower_keys[0]);
 
     let (park_latch, park_guard) = Latch::new();
@@ -158,7 +158,7 @@ fn anchor_setup(name: &str, shape: Arc<KeyShape>) -> AnchorSetup {
 
 fn finish_anchor(setup: AnchorSetup) {
     let AnchorSetup {
-        _dir: _dir,
+        _dir,
         table,
         ks,
         resume,
@@ -309,8 +309,8 @@ fn anchor_bound_holds_through_the_flusher_callback() {
     }
     park_promotion.store(true, Ordering::SeqCst);
 
-    let lower_keys = vec![[0u8, 0, 0, 10], [0u8, 0, 0, 11]];
-    let upper_keys = vec![[0u8, 0, 0, 12], [0u8, 0, 0, 13]];
+    let lower_keys = [[0u8, 0, 0, 10], [0u8, 0, 0, 11]];
+    let upper_keys = [[0u8, 0, 0, 12], [0u8, 0, 0, 13]];
     let cell = table.shape().ks(ks).cell_id(&lower_keys[0]);
     let (entered, resume) = table.pause_after_member(0);
     let lower = {
@@ -455,7 +455,7 @@ fn snapshot_clean_cell_advance_replays_a_staged_batch() {
         "the clean cell frontier starts below the staged batch: {before:?}",
     );
 
-    let lower_keys = vec![[0u8, 0, 0, 1], [0u8, 0, 0, 2]];
+    let lower_keys = [[0u8, 0, 0, 1], [0u8, 0, 0, 2]];
     let (entered, resume) = table.pause_after_member(0);
     let lower = {
         let table = table.clone();
@@ -811,11 +811,11 @@ fn commit_pool_concurrent_batches_over_many_shards_survive_reopen() {
         let done = Arc::clone(&done);
         std::thread::spawn(move || {
             while !done.load(Ordering::Relaxed) {
-                for writer in 0..WRITERS {
+                for (writer, writer_keys) in unique_keys.iter().enumerate() {
                     let cut = version(100 + writer as u64 + 1);
                     let mut observed_any = false;
                     for (ks_idx, &ks) in ks_ids.iter().enumerate() {
-                        for key in &unique_keys[writer][ks_idx] {
+                        for key in &writer_keys[ks_idx] {
                             let found = table
                                 .get_value(ks, key, cut)
                                 .expect("reader lookup succeeds");
@@ -832,7 +832,7 @@ fn commit_pool_concurrent_batches_over_many_shards_survive_reopen() {
                     if observed_any {
                         let mut rechecked = 0usize;
                         for (ks_idx, &ks) in ks_ids.iter().enumerate() {
-                            for key in &unique_keys[writer][ks_idx] {
+                            for key in &writer_keys[ks_idx] {
                                 let found = table
                                     .get_value(ks, key, cut)
                                     .expect("reader recheck succeeds");

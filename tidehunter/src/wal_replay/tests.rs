@@ -179,7 +179,7 @@ fn native_replay_keeps_an_entry_below_a_stale_empty_cell_frontier() {
     let context = fixture.table.ks_context(KeySpace::first());
     let (_, cell) = fixture.cell_of(1);
     context.mark_promoted();
-    fixture.table.with_entry_for_test(&context, &cell, |entry| {
+    fixture.table.with_entry_for_test(context, &cell, |entry| {
         entry.set_last_processed_for_test(LastProcessed::new(200));
         assert!(
             entry.state_is_empty_for_test(),
@@ -214,7 +214,7 @@ fn version_replay_keeps_entries_below_a_stale_empty_cell_frontier() {
         epoch: 1,
         sequence: 5,
     };
-    fixture.table.with_entry_for_test(&context, &cell, |entry| {
+    fixture.table.with_entry_for_test(context, &cell, |entry| {
         entry.set_last_processed_for_test(stale);
         assert!(
             entry.state_is_empty_for_test(),
@@ -249,7 +249,7 @@ fn version_replay_filters_entries_below_a_non_empty_cell_frontier() {
         epoch: 1,
         sequence: 5,
     };
-    fixture.table.with_entry_for_test(&context, &cell, |entry| {
+    fixture.table.with_entry_for_test(context, &cell, |entry| {
         entry.set_levels_for_test(crate::index::levels::IndexLevels::single(
             crate::wal::position::WalPosition::test_value(1),
         ));
@@ -264,7 +264,7 @@ fn version_replay_filters_entries_below_a_non_empty_cell_frontier() {
     let p4 = VersionPosition::from_parts(version(4), 0, 100, 64, 0, 0).expect("valid position");
     let p5 = VersionPosition::from_parts(version(5), 0, 200, 64, 0, 0).expect("valid position");
     fixture.replay(vec![record(p4, 1), record(p5, 2)]);
-    fixture.table.with_entry_for_test(&context, &cell, |entry| {
+    fixture.table.with_entry_for_test(context, &cell, |entry| {
         assert_eq!(
             entry.data.get(&Bytes::from(1u64.to_be_bytes().to_vec())),
             None,
@@ -291,7 +291,7 @@ fn native_spill_replay_keeps_entries_below_a_stale_empty_cell_frontier() {
     let context = fixture.table.ks_context(KeySpace::first());
     let (_, cell) = fixture.cell_of(1);
     context.mark_promoted();
-    fixture.table.with_entry_for_test(&context, &cell, |entry| {
+    fixture.table.with_entry_for_test(context, &cell, |entry| {
         entry.set_last_processed_for_test(LastProcessed::new(10_500));
         assert!(entry.state_is_empty_for_test());
     });
@@ -330,7 +330,7 @@ fn version_spill_replay_keeps_entries_below_a_stale_empty_cell_frontier() {
     let fixture = Fixture::with_shape_loader(shape, loader, Arc::new(Config::small()));
     let context = fixture.table.ks_context(KeySpace::first());
     let (_, cell) = fixture.cell_of(1);
-    fixture.table.with_entry_for_test(&context, &cell, |entry| {
+    fixture.table.with_entry_for_test(context, &cell, |entry| {
         entry.set_last_processed_for_test(BatchVersion {
             epoch: 1,
             sequence: 5,
