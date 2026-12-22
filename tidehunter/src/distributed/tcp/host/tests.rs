@@ -258,12 +258,13 @@ fn catalogue_slots_and_pool_bounds() {
 }
 
 #[test]
-fn tombstone_shape_change_persists_catalogue_and_reopens_after_restart() {
+fn tombstone_shape_change_is_refused_before_catalogue_persist() {
     let temp = tempdir::TempDir::new("host-tombstone-shape").unwrap();
     let served = Served::open(temp.path(), 1);
     let id = database(1);
     let mut client = served.client();
-    client.provision(id, &spec(id)).unwrap();
+    let live = spec(id);
+    client.provision(id, &live).unwrap();
     let shape = KeyShape::new_single(4, 1, KeyType::uniform(1));
     shape
         .iter_ks()
@@ -272,14 +273,21 @@ fn tombstone_shape_change_persists_catalogue_and_reopens_after_restart() {
         .mark_destroyed();
     let mut tombstone = spec(id);
     tombstone.shape_yaml = shape.to_yaml().expect("tombstone shape yaml");
-    client.provision(id, &tombstone).unwrap();
+    let error = client
+        .provision(id, &tombstone)
+        .expect_err("a tombstone-only shape change is refused");
+    assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+    assert!(
+        error.to_string().contains("cannot become destroyed"),
+        "{error}"
+    );
     let catalog = HostCatalog::load(&served.host.core.root)
         .expect("load host catalogue")
         .expect("catalogue exists");
     assert_eq!(
         catalog.entry(&id).expect("catalogue entry").spec.shape_yaml,
-        tombstone.shape_yaml,
-        "the catalogue persists a tombstone-only shape change"
+        live.shape_yaml,
+        "the catalogue stays live after the refusal"
     );
     assert_eq!(
         served
@@ -289,7 +297,7 @@ fn tombstone_shape_change_persists_catalogue_and_reopens_after_restart() {
             .status()
             .expect("owner status")
             .shape_yaml,
-        tombstone.shape_yaml
+        live.shape_yaml
     );
     served.crash();
 
@@ -298,11 +306,11 @@ fn tombstone_shape_change_persists_catalogue_and_reopens_after_restart() {
         restarted
             .host
             .database(&id)
-            .expect("restart opens the tombstoned catalogue shape")
+            .expect("restart opens the live shape")
             .status()
             .expect("restarted owner status")
             .shape_yaml,
-        tombstone.shape_yaml
+        live.shape_yaml
     );
     restarted.crash();
 }

@@ -94,15 +94,11 @@ fn validate_declared_shape(shape: &KeyShape) -> Result<(), ShapeCompatError> {
 
 /// Compare the fields that fix the on-disk key layout. Runtime settings in
 /// `KeySpaceConfig` are not part of this comparison.
-fn compare_layout_fields(
-    stored: &KeySpaceDesc,
-    requested: &KeySpaceDesc,
-    check_destroyed: bool,
-) -> Result<(), ShapeCompatError> {
+fn compare_layout(stored: &KeySpaceDesc, requested: &KeySpaceDesc) -> Result<(), ShapeCompatError> {
     if stored.num_mutexes() != requested.num_mutexes()
         || stored.key_type() != requested.key_type()
         || stored.key_indexing() != requested.key_indexing()
-        || (check_destroyed && stored.destroyed() != requested.destroyed())
+        || stored.destroyed() != requested.destroyed()
     {
         return Err(ShapeCompatError::invalid(format!(
             "key space '{}' layout differs: stored mutexes={} key_type={:?} key_indexing={:?} destroyed={}, requested mutexes={} key_type={:?} key_indexing={:?} destroyed={}",
@@ -120,16 +116,11 @@ fn compare_layout_fields(
     Ok(())
 }
 
-fn compare_layout(stored: &KeySpaceDesc, requested: &KeySpaceDesc) -> Result<(), ShapeCompatError> {
-    compare_layout_fields(stored, requested, true)
-}
-
 /// One canonical shape entry comparison: position, name and layout fields.
 fn compare_entry(
     stored: &KeySpaceDesc,
     requested: &KeySpaceDesc,
     position: usize,
-    allow_tombstone: bool,
 ) -> Result<(), ShapeCompatError> {
     if stored.id() != requested.id() {
         return Err(ShapeCompatError::invalid(format!(
@@ -145,8 +136,7 @@ fn compare_entry(
             requested.name()
         )));
     }
-    let tombstones_live = allow_tombstone && !stored.destroyed() && requested.destroyed();
-    compare_layout_fields(stored, requested, !tombstones_live)
+    compare_layout(stored, requested)
 }
 
 /// Two canonical shapes match when they have the same entries in the same
@@ -165,14 +155,14 @@ pub(crate) fn same_compatible(
         )));
     }
     for (position, (stored, requested)) in stored.iter_ks().zip(requested.iter_ks()).enumerate() {
-        compare_entry(stored, requested, position, false)?;
+        compare_entry(stored, requested, position)?;
     }
     Ok(())
 }
 
-/// The requested shape may be the stored shape, tombstone a live entry at the
-/// same position, or append new keyspaces after it. Returns `true` when an
-/// entry was appended or became a tombstone.
+/// The requested shape may be the stored shape or append new keyspaces after
+/// it. A destroyed transition is refused until replay can skip its frames.
+/// Returns `true` when entries were appended.
 pub(crate) fn prefix_extension(
     stored: &KeyShape,
     requested: &KeyShape,
@@ -186,12 +176,22 @@ pub(crate) fn prefix_extension(
             requested.num_ks()
         )));
     }
-    let mut changed = false;
     for (position, (stored, requested)) in stored.iter_ks().zip(requested.iter_ks()).enumerate() {
-        compare_entry(stored, requested, position, true)?;
-        changed |= !stored.destroyed() && requested.destroyed();
+        if !stored.destroyed() && requested.destroyed() {
+            return Err(ShapeCompatError::invalid(format!(
+                "key space '{}' cannot become destroyed in a prefix extension",
+                stored.name()
+            )));
+        }
+        if stored.destroyed() && !requested.destroyed() {
+            return Err(ShapeCompatError::invalid(format!(
+                "key space '{}' cannot become live in a prefix extension",
+                stored.name()
+            )));
+        }
+        compare_entry(stored, requested, position)?;
     }
-    Ok(changed || requested.num_ks() > stored.num_ks())
+    Ok(requested.num_ks() > stored.num_ks())
 }
 
 /// The reconciled canonical shape and the declared keyspace handles.
