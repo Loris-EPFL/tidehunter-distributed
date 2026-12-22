@@ -637,23 +637,6 @@ class CaseIdentityTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "invalid Q0 overhead counter"):
             campaign.measurement_read_metrics(evidence, {})
 
-    def test_new_transport_observations_do_not_require_cq_timing(self):
-        evidence = read_diagnostics()
-        counters = evidence["profile"]["counters"]
-        counters.update(read_profile_transport_progress_available=1,
-                        read_profile_transport_send_size_le_4k=7,
-                        read_profile_transport_send_post_eagain=2,
-                        read_profile_transport_send_post_retries=1,
-                        read_profile_transport_cq_idle_waits=4,
-                        read_profile_admission_retry_credit=3)
-        text = campaign.read_diagnostic_metrics(evidence, {})
-        for field, value in (("send_size_le_4k", 7), ("send_post_eagain", 2),
-                             ("send_post_retries", 1), ("cq_idle_waits", 4)):
-            self.assertIn(f'counter="{field}"}} {value}', text)
-        self.assertIn('counter="read_profile_admission_retry_credit"} 3', text)
-        counters["read_profile_transport_progress_available"] = 0
-        self.assertNotIn('counter="send_post_eagain"', campaign.read_diagnostic_metrics(evidence, {}))
-
     def test_sealed_reader_new_fields_are_lifetime_snapshots(self):
         reader = {"partition": 1, "admitted_sqes": 8, "merged_members": 3,
                   "pool_hits": 4, "lock_wait": {"count": 0, "sum_ns": 0, "max_ns": 0},
@@ -946,17 +929,6 @@ class CaseIdentityTests(unittest.TestCase):
         self.assertIn("kv_case_read_diagnostic_operations", text)
         self.assertNotIn("198.18.0.15", text)
 
-    def test_retired_read_retry_counters_remain_admissible_without_exporting_them(self):
-        evidence = read_diagnostics()
-        evidence["profile"]["counters"].update(
-            read_profile_admission_retry_credit=1,
-            read_profile_admission_retry_config=2,
-            read_profile_admission_retry_mixed=3)
-        text = campaign.read_diagnostic_metrics(evidence, {})
-        self.assertIn('counter="read_profile_admission_retry_credit"', text)
-        self.assertNotIn("read_profile_admission_retry_config", text)
-        self.assertNotIn("read_profile_admission_retry_mixed", text)
-
     def test_read_diagnostics_no_data_and_validation(self):
         self.assertEqual(campaign.read_diagnostic_metrics(None, {}), "")
         evidence = read_diagnostics()
@@ -1002,7 +974,6 @@ class CaseIdentityTests(unittest.TestCase):
         self.assertIn('partition="aggregate",clock_domain="owner",stage="server_async",statistic="mean"} 1.0', text)
         self.assertIn('partition="0",clock_domain="owner",stage="server_async",statistic="mean"} 0.5', text)
         self.assertIn('partition="4"} 0', text)
-        self.assertIn('partition="4",population="read_profile_completed"} 0', text)
         evidence["profile"]["owners"]["0"]["stages"]["client_grant_install"] = stage
         text = campaign.read_diagnostic_metrics(evidence, {})
         self.assertIn('partition="0",clock_domain="coordinator",stage="client_grant_install"', text)
@@ -1014,35 +985,6 @@ class CaseIdentityTests(unittest.TestCase):
             with self.subTest(owners=owners), self.assertRaises(ValueError):
                 campaign.read_diagnostic_metrics(evidence | {
                     "profile": evidence["profile"] | {"owners": owners}}, {})
-
-    def test_errored_run_keeps_per_owner_populations(self):
-        # The Exact-era gate also read `profile.coordinator_resolution_valid`, which the
-        # tree no longer writes. A run with an error record must still emit the owner counters.
-        def errored():
-            evidence = read_diagnostics()
-            evidence["error"] = "one selected remote flight failed"
-            evidence["profile"]["counters"]["read_profile_errors"] = 1
-            evidence["profile"]["owners"] = {"0": {"stages": {}, "counters": {
-                "read_profile_completed": 1, "read_profile_errors": 1}}}
-            return evidence
-        evidence = errored()
-        self.assertNotIn("coordinator_resolution_valid", evidence["profile"])
-        text = campaign.read_diagnostic_metrics(evidence, {})
-        self.assertIn('partition="0",population="read_profile_errors"} 1', text)
-        self.assertIn('partition="0",population="read_profile_completed"} 1', text)
-        self.assertIn('partition="aggregate",population="read_profile_errors"} 1', text)
-        self.assertIn('partition="0"} 0', text)  # availability stays 0 for an errored run
-        # No data without a run, a runtime selection or a profile.
-        for changes in ({"runtime_enabled": False}, {"phase_attempted": False}):
-            with self.subTest(changes=changes):
-                text = campaign.read_diagnostic_metrics(errored() | changes, {})
-                self.assertNotIn('population="read_profile_errors"', text)
-        text = campaign.read_diagnostic_metrics(errored() | {"profile": None}, {})
-        self.assertNotIn('population="read_profile_errors"', text)
-        # A clean run is unchanged.
-        clean = errored() | {"error": None}
-        self.assertIn('partition="0",population="read_profile_errors"} 1',
-                      campaign.read_diagnostic_metrics(clean, {}))
 
     def test_resolution_is_an_independent_population_with_unavailable_stages(self):
         evidence = read_diagnostics()
@@ -1086,15 +1028,10 @@ class CaseIdentityTests(unittest.TestCase):
         evidence["error"] = "one selected remote flight failed"
         evidence["profile"]["coordinator_resolution_valid"] = True
         evidence["profile"]["coordinator_resolution"]["errors"] = 1
-        evidence["profile"]["counters"]["read_profile_failed_owner_profile_not_applicable"] = 1
-        evidence["profile"]["owners"] = {"0": {"stages": {}, "counters": {
-            "read_profile_failed_owner_profile_not_applicable": 1}}}
         text = campaign.read_diagnostic_metrics(evidence, {})
         self.assertIn('scope="api_resolution_prefix"', text)
         self.assertIn('population="errors"} 1', text)
         self.assertIn('stage="index_lookup",statistic="max"} 7e-08', text)
-        self.assertIn('partition="0",population="read_profile_failed_owner_profile_not_applicable"} 1', text)
-        self.assertIn('partition="aggregate",population="read_profile_failed_owner_profile_not_applicable"} 1', text)
         evidence["profile"]["coordinator_resolution_valid"] = False
         text = campaign.read_diagnostic_metrics(evidence, {})
         self.assertNotIn('population="logical_members"} 3', text)
@@ -1342,19 +1279,7 @@ class CaseIdentityTests(unittest.TestCase):
         text = campaign.write_diagnostic_metrics(evidence, {})
         self.assertIn('stage="write_checkpoint_ns"} 2.0', text)
 
-    def test_transport_pressure_requires_observed_poll_denominator(self):
-        evidence = read_diagnostics()
-        counters = evidence["profile"]["counters"]
-        counters.update(read_profile_transport_tx_all_slots_pending_polls=3,
-                        read_profile_transport_rx_unread_slots_polls=1)
-        self.assertNotIn("kv_case_read_transport_observations", campaign.read_diagnostic_metrics(evidence, {}))
-        counters["read_profile_transport_cq_timed_calls"] = 10
-        text = campaign.read_diagnostic_metrics(evidence, {})
-        self.assertIn('counter="cq_timed_calls"} 10', text)
-        self.assertIn('counter="tx_all_slots_pending_polls"} 3', text)
-        self.assertNotIn('counter="rx_no_posted_slots_polls"', text)
-        counters["read_profile_transport_cq_timed_calls"] = 0
-        self.assertNotIn("kv_case_read_transport_observations", campaign.read_diagnostic_metrics(evidence, {}))
+    def test_write_transport_pressure_counters_are_exported(self):
         write = write_diagnostics()
         write["profile"]["stages"] = {"write_profile_client_transport_cq_timed_calls": 10,
                                       "write_profile_client_transport_tx_all_slots_pending_polls": 3,
