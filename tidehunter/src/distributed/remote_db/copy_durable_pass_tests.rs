@@ -1320,7 +1320,11 @@ fn a_busy_sealed_retirement_reply_is_counted_but_completion_is_not() {
             "no pass reached the owner retirement in three attempts"
         );
         let blocked = pass(&db);
-        assert!(!blocked.deferred, "{blocked:?}");
+        assert_eq!(
+            blocked.deferred,
+            remote.retirement_busy_replies() > before,
+            "Busy retirement leaves the pass deferred: {blocked:?}"
+        );
         blocked_passes += 1;
     }
     assert_eq!(remote.retirement_busy_replies(), before + 1);
@@ -1596,6 +1600,10 @@ fn stripe_value(sequence: u64, tag: u8) -> Vec<u8> {
 /// One owner with a 1 MiB WAL file, full relocation budget, and `stripe_bytes`
 /// per stripe.
 fn stripe_fixture(stripe_bytes: u64) -> Fixture {
+    stripe_fixture_with_file(stripe_bytes, FILE)
+}
+
+fn stripe_fixture_with_file(stripe_bytes: u64, wal_file_bytes: u64) -> Fixture {
     Fixture::new_with_root(
         tempdir::TempDir::new("relocation-stripes").unwrap(),
         1,
@@ -1616,7 +1624,7 @@ fn stripe_fixture(stripe_bytes: u64) -> Fixture {
                 max_encoded_bytes: 256 * KIB as usize,
             };
             config.storage.fragment_bytes = FRAGMENT;
-            config.storage.wal_file_bytes = FILE;
+            config.storage.wal_file_bytes = wal_file_bytes;
             config.timeout = Duration::from_secs(60);
             config.index.relocation_batch_max_bytes = Some(4 * 1024 * KIB as usize);
             config.index.relocation_max_reclaim_pct = 100;
@@ -1961,7 +1969,10 @@ fn a_pass_stops_before_the_next_stripe_while_a_retired_file_remains() {
         "premise: a file below the first stripe end is pinnable: {live:?}"
     );
     let receipt = pass(&db);
-    assert!(!receipt.deferred, "{receipt:?}");
+    assert!(
+        receipt.deferred,
+        "retirement incomplete leaves the pass deferred: {receipt:?}"
+    );
     let stripes = db
         .remote_for_test()
         .hybrid_table()
@@ -2022,6 +2033,187 @@ fn a_pass_stops_before_the_next_stripe_while_a_retired_file_remains() {
     drop(db);
     let db = open(&fixture);
     assert_stripe_keys(&db, "after reopen");
+}
+
+fn fill_deleted_stripes(db: &Arc<Db>) {
+    let ks = db.ks("a");
+    for sequence in 0..STRIPE_KEYS {
+        let mut batch = db.write_batch();
+        batch.write(ks, key(sequence), stripe_value(sequence, 1));
+        batch.commit().expect("write stripe key");
+    }
+    for sequence in 0..STRIPE_KEYS {
+        let mut batch = db.write_batch();
+        batch.delete(ks, key(sequence));
+        batch.commit().expect("delete stripe key");
+    }
+    db.remote_for_test()
+        .write_core()
+        .flush_durable()
+        .expect("certify the deleted stripe data set");
+}
+
+/// Builds an older sealed generation with a deleted stream, then runs the
+/// first pass in the serving generation: it adopts the 4 MiB whole-file budget
+/// and retires files 0..3, leaving the final partial file for the next pass.
+fn reopened_sealed_fixture() -> (Fixture, Arc<Db>, u64, u64) {
+    let fixture = stripe_fixture(64 * FILE);
+    let db = open(&fixture);
+    fill_deleted_stripes(&db);
+    let generation = db.remote_for_test().write_core().epoch;
+    let last_file = 4;
+    assert!(
+        owner_wal_exists(&fixture, 0, generation, last_file),
+        "premise: the deleted stream spans through file {last_file}"
+    );
+    drop(db);
+    let db = open(&fixture);
+    assert!(
+        db.remote_for_test().write_core().epoch > generation,
+        "reopen opens a new serving generation above {generation}"
+    );
+    let first = pass(&db);
+    assert!(
+        !first.deferred && first.stored_target.is_some(),
+        "the first pass adopts the whole-file budget: {first:?}"
+    );
+    assert!(
+        !owner_wal_exists(&fixture, 0, generation, 0),
+        "the first pass retires file 0 below its 4 MiB target"
+    );
+    assert!(
+        owner_wal_exists(&fixture, 0, generation, last_file),
+        "the final partial file stays for the next pass"
+    );
+    (fixture, db, generation, last_file)
+}
+
+/// A final stripe that adopts the clean tail of an older sealed stream must
+/// retire its files on reopen even when no target remains. The serving
+/// generation is empty (the old keys were deleted), so only the adopted start
+/// proves the old files dead.
+///
+/// Negative control (base): the early `targets.is_empty()` return skips
+/// retirement because no stream has a positive target, and the old file stays.
+#[test]
+fn a_crashed_final_sealed_stripe_retires_on_reopen_without_a_target() {
+    let (fixture, db, generation, last_file) = reopened_sealed_fixture();
+    let partition = db.remote_for_test().write_core().config.endpoints[0].partition;
+    let error = {
+        let core = db.remote_for_test().write_core();
+        core.test_hooks.lock().relocation_prune_interruption = true;
+        let cancel = AtomicBool::new(false);
+        db.remote_for_test()
+            .relocation_pass(false, &cancel)
+            .expect_err("the prune interruption stops the final stripe")
+    };
+    assert!(
+        error.to_string().contains("prune interruption"),
+        "the pass stopped after adopting the final stripe: {error}"
+    );
+    let adopted = db
+        .remote_for_test()
+        .write_core()
+        .with_publisher(move |state| state.callback_starts.get(&(partition, generation)).copied())
+        .expect("read the adopted start");
+    assert_eq!(
+        adopted,
+        Some((last_file + 1) * FILE),
+        "the final stripe adopts the clean tail at the end of the last file"
+    );
+    assert!(
+        owner_wal_exists(&fixture, 0, generation, last_file),
+        "the crash before retirement leaves the final sealed file"
+    );
+    db.remote_for_test()
+        .write_core()
+        .test_hooks
+        .lock()
+        .skip_shutdown_checkpoint = true;
+    drop(db);
+    let db = open(&fixture);
+    assert!(
+        owner_wal_exists(&fixture, 0, generation, last_file),
+        "the sealed file is still present before the next pass"
+    );
+    let receipt = pass(&db);
+    assert_eq!(receipt.gate, super::relocation::RelocationGate::NoWork);
+    assert!(
+        !owner_wal_exists(&fixture, 0, generation, last_file),
+        "a pass with no target must retire the adopted sealed file"
+    );
+    let ks = db.ks("a");
+    for sequence in 0..STRIPE_KEYS {
+        assert!(
+            db.get(ks, &key(sequence))
+                .unwrap_or_else(|error| panic!("read deleted key {sequence}: {error:?}"))
+                .is_none(),
+            "deleted key {sequence} must not reappear"
+        );
+    }
+}
+
+/// A pin on the final file leaves retirement incomplete and reports the pass
+/// deferred; another pass while the pin is held retries retirement and copies
+/// nothing; releasing the pin finishes retirement on the next pass.
+#[test]
+fn a_pinned_final_sealed_file_retires_after_release_without_copying() {
+    let (fixture, db, generation, final_file) = reopened_sealed_fixture();
+    let session = u64::MAX - 9;
+    let mut token = [0x5b; 16];
+    token[0] = u8::try_from(final_file).unwrap_or(0x5b);
+    assert!(
+        fixture.nodes[0].pin_file_for_test(token, generation, session, final_file),
+        "premise: the final file is pinnable"
+    );
+    let receipt = pass(&db);
+    assert!(
+        receipt.deferred,
+        "a pinned final file leaves retirement incomplete: {receipt:?}"
+    );
+    assert!(
+        owner_wal_exists(&fixture, 0, generation, final_file),
+        "the pinned final file stays after the first pass"
+    );
+    let serving = db.remote_for_test().write_core().epoch;
+    let before_pass = fixture.nodes[0]
+        .log_for_test(serving)
+        .frontier()
+        .map_or(0, |frontier| frontier.appended());
+    let blocked = pass(&db);
+    assert_eq!(
+        blocked.gate,
+        super::relocation::RelocationGate::NoWork,
+        "a pass whose pre-copy retirement is incomplete does nothing: {blocked:?}"
+    );
+    assert_eq!(blocked.copied_survivors, 0, "{blocked:?}");
+    assert_eq!(
+        fixture.nodes[0]
+            .log_for_test(serving)
+            .frontier()
+            .map_or(0, |frontier| frontier.appended()),
+        before_pass,
+        "the pinned pass appended no copies"
+    );
+    assert!(
+        owner_wal_exists(&fixture, 0, generation, final_file),
+        "the pinned final file stays while the pin is held"
+    );
+    fixture.nodes[0].release_session_pins(session);
+    let done = pass(&db);
+    assert_eq!(done.gate, super::relocation::RelocationGate::NoWork);
+    assert!(
+        !owner_wal_exists(&fixture, 0, generation, final_file),
+        "releasing the pin lets the next pass retire the final file"
+    );
+    assert_eq!(
+        fixture.nodes[0]
+            .log_for_test(serving)
+            .frontier()
+            .map_or(0, |frontier| frontier.appended()),
+        before_pass,
+        "the post-release pass retires without copying"
+    );
 }
 
 /// A checkpoint latched below the scan cut during the first stripe freezes the

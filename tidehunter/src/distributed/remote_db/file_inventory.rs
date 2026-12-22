@@ -91,6 +91,10 @@ pub(crate) struct FileInventoryReply {
 
 /// One owner stream span for the per-owner budget: oldest retained used file
 /// start `lo` and contiguous processed frontier `hi`.
+///
+/// The budget is per owner because each owner log has its own disk. An owner
+/// receives `pct` percent of its own span, with at least one whole file;
+/// across N owners the aggregate can exceed `pct` by up to N - 1 whole files.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) struct OwnerSpan {
     pub generation: u64,

@@ -28,10 +28,13 @@
 //!    `EndOfWal` or a zeroed header; an end below that limit, or a torn frame
 //!    at it, leaves native's terminal at 0. The target is the native rule
 //!    `round_down_to_file(min(terminal, lo + budget))` with the per-owner
-//!    `relocation_max_reclaim_pct` budget. Without one complete file before a
-//!    target the pass is `NoWork`: no copy, no start, no snapshot. It still
-//!    runs retirement when a stream has a non-zero whole-file target, as
-//!    native re-runs its gc against a target that did not advance.
+//!    `relocation_max_reclaim_pct` budget. Each owner has its own WAL and disk,
+//!    so its budget is `pct` percent of that owner's span, with at least one
+//!    whole file; across N owners the aggregate can exceed `pct` by up to
+//!    N - 1 whole files. Without one complete file before a target the pass is
+//!    `NoWork`: no copy, no start, no snapshot. It still runs retirement when
+//!    a stream has a non-zero whole-file target or an adopted start, as native
+//!    re-runs its gc against a target that did not advance.
 //! 4. Stripe the target: each stripe is at most `relocation_stripe_bytes`
 //!    rounded down to one owner WAL file, shared across all streams in
 //!    `(fencing generation, partition)` order. Offsets of different streams
@@ -39,7 +42,9 @@
 //!    stripe ends with the covering store, the adopted callback starts and
 //!    retirement, then the next stripe runs until every stream reaches its
 //!    target. A crash between stripes keeps the completed stripes stored and
-//!    retired; the next pass resumes from the adopted starts.
+//!    retired; the next pass resumes from the adopted starts. When retirement
+//!    leaves a file below an adopted start (a pin or owner refusal), the pass
+//!    ends `deferred` before another stripe copies.
 //! 5. `DidWork`: a filtered keyspace copies nothing and drops every entry
 //!    below its stream's TERMINAL unread, as native's cutoff
 //!    (`relocation/mod.rs` `relocate_stripe`, `RelocationFlush::Cutoff`) does;
@@ -162,11 +167,11 @@ pub(crate) struct RelocationReport {
     pub promotion_cut: Option<BatchVersion>,
     /// The final stripe may have mutated the index (its copies, and its drops,
     /// since `relocation_apply` returns no drop count) and did not persist that
-    /// mutation: that stripe's starts were not adopted and its files were not
-    /// retired, and the copies stay in the serving generation. Earlier stripes
-    /// of the same pass may already be stored and retired. Together with
-    /// `NoWork` and `DidWork` with `stored_target: Some`, this receipts the
-    /// three cases without a third gate value.
+    /// mutation, or it stored and adopted its starts while retirement left one
+    /// of its files behind (a pin or owner refusal). Earlier stripes of the
+    /// same pass may already have stored and retired. Together with `NoWork`
+    /// and `DidWork` without `deferred`, this receipts the pass outcomes
+    /// without a third gate value.
     pub deferred: bool,
 }
 
@@ -477,8 +482,10 @@ impl ConcurrentRemoteDatabase {
             // Native runs its GC with the whole-file target on every run that
             // has one, including a target that did not advance; the hybrid
             // retries the retirement here under the already adopted watermark.
-            // Nothing is copied, dropped or stored.
-            if reports.iter().any(|stream| stream.rounded_target > 0) {
+            // A finished retained stream has no target but may still own files
+            // below its adopted start; retirement must run for it too. Nothing
+            // is copied, dropped or stored.
+            if reports.iter().any(|stream| stream.rounded_target > 0) || any_adopted_start {
                 let _retirement = core.retirement.lock();
                 let _ = core_retire_dead_wal_files(core)?;
             }
@@ -554,6 +561,7 @@ impl ConcurrentRemoteDatabase {
         }
         let mut copied = 0u64;
         let mut rejected = 0u64;
+        let mut retirement_incomplete = false;
         let mut last_store: Option<(BatchVersion, bool, BatchVersion)> = None;
         loop {
             // Relaxed: a cancellation hint; shutdown joins the worker.
@@ -707,6 +715,7 @@ impl ConcurrentRemoteDatabase {
                 return Err(LocalDbError::new("injected relocation stripe interruption"));
             }
             if !retired_all {
+                retirement_incomplete = true;
                 break;
             }
         }
@@ -723,7 +732,7 @@ impl ConcurrentRemoteDatabase {
             stored_target: Some(cut),
             stored_forced: forced,
             promotion_cut: Some(promotion_cut),
-            deferred: false,
+            deferred: retirement_incomplete,
         })
     }
 

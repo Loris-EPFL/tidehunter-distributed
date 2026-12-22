@@ -33,10 +33,14 @@ use std::time::Instant;
 /// snapshot stores those re-points (plan A18/A22-A24), so the observation alone
 /// would show `DidWork` for a pass that was deferred and reclaimed nothing.
 ///
-/// The three outcomes of a pass, without a third gate value:
+/// The pass outcomes, without a third gate value:
 /// * `NoWork` gate: nothing to do;
 /// * `DidWork`, `deferred == false`, `stored_target: Some`: every stripe
 ///   stored, its starts adopted and its files retired;
+/// * `DidWork`, `deferred == true`, `stored_target: Some`: the final stripe
+///   stored and adopted its starts, but retirement left a file below an
+///   adopted start (a pin or owner refusal). Earlier stripes may already be
+///   retired; the next pass retries retirement before copying;
 /// * `DidWork`, `deferred == true`, `stored_target: None`: the final stripe
 ///   may have mutated the index and persisted nothing nor retired anything
 ///   (the routine outcome under a held checkpoint latch). Earlier stripes of
@@ -49,8 +53,9 @@ use std::time::Instant;
 #[cfg(feature = "test_methods")]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct RelocationReceipt {
-    /// The final stripe may have mutated the index and did not persist that
-    /// mutation. Earlier stripes of the pass may already be persisted.
+    /// The final stripe may have mutated the index without persisting that
+    /// mutation, or stored and adopted its starts while retirement left a file
+    /// behind. Earlier stripes of the pass may already be persisted.
     pub deferred: bool,
     /// The scan cut `Q` the pass copied against.
     pub scan_cut: BatchVersion,
