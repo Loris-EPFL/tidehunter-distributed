@@ -554,14 +554,8 @@ fn faulty_peer(fault: Fault, transport: Transport) {
             completed.recv_timeout(PROGRESS_CAP).unwrap();
         }
     });
-    let mut client = Client::connect(
-        &endpoint,
-        &tls,
-        PROGRESS_CAP,
-        config.partition,
-        &shape(),
-    )
-    .unwrap();
+    let mut client =
+        Client::connect(&endpoint, &tls, PROGRESS_CAP, config.partition, &shape()).unwrap();
     let timeout = if matches!(fault, Fault::Deadline) {
         Duration::from_millis(40)
     } else {

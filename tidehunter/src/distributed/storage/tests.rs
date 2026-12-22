@@ -756,10 +756,7 @@ fn queued_barrier_demand_during_a_stop_does_not_spin_the_syncer() {
     // The syncer must end: a flush wait on an unreachable target returns
     // Stopped exactly when the syncer exited. A spinning syncer keeps the wait
     // parked until the deadline, so the assertion fails instead of hanging.
-    let outcome = frontier.wait_flush(
-        frontier.appended() + 1,
-        Some(Instant::now() + PROGRESS_CAP),
-    );
+    let outcome = frontier.wait_flush(frontier.appended() + 1, Some(Instant::now() + PROGRESS_CAP));
     // Never join: under the defect the syncer spins and a join would hang the
     // test instead of failing it. The forgotten Syncer leaks its thread; the
     // test process exit reaps it.

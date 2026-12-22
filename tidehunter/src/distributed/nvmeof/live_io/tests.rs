@@ -2029,8 +2029,7 @@ fn direct_read_ring_reads_two_namespaces_in_one_submit_and_wait() {
         LiveSubmitOutcome::Submitted
     );
     assert!(
-        ring.submit_and_wait_reads(2, PROGRESS_CAP)
-            .unwrap(),
+        ring.submit_and_wait_reads(2, PROGRESS_CAP).unwrap(),
         "both members complete in one wait"
     );
     let completions = ring.progress().unwrap();
@@ -2114,10 +2113,7 @@ fn direct_read_ring_bounds_its_retained_buffer_cache() {
         .unwrap();
     ring.submit_planned_direct(1, small, deadline, None)
         .unwrap();
-    assert!(
-        ring.submit_and_wait_reads(1, PROGRESS_CAP)
-            .unwrap()
-    );
+    assert!(ring.submit_and_wait_reads(1, PROGRESS_CAP).unwrap());
     let completions = ring.progress().unwrap();
     let Ok(LiveIoResult::Reads(records)) = &completions[0].result else {
         panic!("expected reads");
@@ -2135,10 +2131,7 @@ fn direct_read_ring_bounds_its_retained_buffer_cache() {
         .unwrap();
     ring.submit_planned_direct(2, large, deadline, None)
         .unwrap();
-    assert!(
-        ring.submit_and_wait_reads(1, PROGRESS_CAP)
-            .unwrap()
-    );
+    assert!(ring.submit_and_wait_reads(1, PROGRESS_CAP).unwrap());
     let completions = ring.progress().unwrap();
     let Ok(LiveIoResult::Reads(records)) = &completions[0].result else {
         panic!("expected reads");
@@ -2189,10 +2182,7 @@ fn direct_read_ring_retries_an_eagain_submit() {
         0,
         "EAGAIN does not mark the ring failed"
     );
-    assert!(
-        ring.submit_and_wait_reads(1, PROGRESS_CAP)
-            .unwrap()
-    );
+    assert!(ring.submit_and_wait_reads(1, PROGRESS_CAP).unwrap());
     let mut completion = None;
     let wait_until = Instant::now() + Duration::from_secs(10);
     while completion.is_none() {
@@ -2231,10 +2221,7 @@ fn direct_read_ring_retries_a_merged_range_after_eio() {
         .unwrap();
     ring.override_completion_result(3, -libc::EIO);
     ring.submit_planned_direct(3, plan, deadline, None).unwrap();
-    assert!(
-        ring.submit_and_wait_reads(1, PROGRESS_CAP)
-            .unwrap()
-    );
+    assert!(ring.submit_and_wait_reads(1, PROGRESS_CAP).unwrap());
     let mut done = None;
     let wait_until = Instant::now() + Duration::from_secs(10);
     while done.is_none() {
