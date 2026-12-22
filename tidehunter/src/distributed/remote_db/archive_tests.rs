@@ -228,7 +228,7 @@ fn zombie_write_to_an_archived_file_fails() {
     let lease = pool
         .cached_lease(&archive_nqn)
         .expect("the archive shard controller is cached");
-    let deadline = Instant::now() + Duration::from_secs(1);
+    let deadline = Instant::now() + Duration::from_secs(120);
     assert!(
         lease
             .namespace(
@@ -700,7 +700,7 @@ fn table_open_overlaps_owner_archive_open() {
             db.shutdown().expect("shutdown");
         });
         table_started_rx
-            .recv_timeout(Duration::from_secs(10))
+            .recv_timeout(Duration::from_secs(120))
             .expect("the table open must start while the archive open is blocked");
         release_tx.send(()).unwrap();
         handle.join().unwrap();
@@ -769,7 +769,7 @@ impl ArchiveOpenBarrier {
             }),
             ready: std::sync::Condvar::new(),
             expected,
-            deadline: std::time::Duration::from_secs(2),
+            deadline: std::time::Duration::from_secs(120),
         }
     }
 

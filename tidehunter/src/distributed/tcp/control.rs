@@ -925,6 +925,27 @@ impl ControlOwner {
     pub(super) fn flush_barriers_sent(&self) -> u64 {
         self.shared.flush_barriers_sent.load(Ordering::Relaxed)
     }
+
+    /// Test-only: whether an admitted fence is still queued behind earlier work.
+    pub(super) fn queued_fence_for_test(&self) -> bool {
+        self.shared
+            .queue
+            .lock()
+            .work
+            .iter()
+            .any(|work| matches!(&work.request, Request::Fence { .. }))
+    }
+
+    /// Test-only: whether an admitted live-export request is still queued
+    /// behind earlier work.
+    pub(super) fn queued_live_exports_for_test(&self) -> bool {
+        self.shared
+            .queue
+            .lock()
+            .work
+            .iter()
+            .any(|work| matches!(&work.request, Request::OpenLiveExports { .. }))
+    }
 }
 
 #[cfg(test)]
