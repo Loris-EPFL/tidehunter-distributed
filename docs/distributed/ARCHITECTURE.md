@@ -164,7 +164,7 @@ is the earlier contract, unchanged.
 |---|---|---|
 | A returned put guarantees | Its own batch is inserted | Its batch is inserted and every earlier batch of every owner is published |
 | Live read cut | All inserted entries (`HybridTable::live_cut`, a maximum epoch and sequence) | Published watermark (`HybridTable::current`) |
-| Batch atomic for live readers | Yes: one `Transaction` commit makes every pending member of the batch visible at once | Yes: the cut excludes the whole batch |
+| Batch visibility for live readers | One `Transaction` commit marks every member committed. Every read of a key after commit returns sees its committed member, and once one member is seen every later read sees all members; a promotion scan is not a snapshot across keys, as single-node | Yes: the cut excludes the whole batch |
 | Same-key versions visible out of order | No: the dependency registry publishes a lower version first | No |
 | Cross-key order between concurrent batches | Insert order (any order) | Version order |
 | Snapshot, held checkpoint, iterator at a held cut, relocation, `DropCells`, durable cut, recovery | Global published floor (unchanged) | Global published floor |
@@ -173,11 +173,17 @@ is the earlier contract, unchanged.
 
 There is no table-wide insert gate or fence. A multi-mutation batch stages
 every member in its cell's `PendingTable` under one `LargeTable` row lock per
-`(keyspace, mutex)` group, then makes the whole batch visible with one
+`(keyspace, mutex)` group, then commits every member with one
 `Transaction::commit`; a single-mutation batch calls `LargeTable::insert` or
-`remove` directly. A live read promotes committed pending entries under the
-cell's row lock, so it sees the batch whole or not at all; an uncommitted entry
-stays invisible. Parallel harvesters publish batches concurrently, and only
+`remove` directly. A live point read promotes committed pending entries under
+the cell's row lock. A promotion scan checks each staged entry's commit flag,
+so a scan that races `Transaction::commit` can promote one member and leave
+another pending; a scan is not a snapshot across keys, as in single-node. An
+uncommitted or reverted entry stays invisible. After `Transaction::commit`
+returns, every later read of a key promotes and sees its committed member;
+once a reader has seen one member of a committed batch, every later read sees
+all its members, and a member left pending by a racing pass is promoted by a
+later pass. Parallel harvesters publish batches concurrently, and only
 groups on the same mutex shard contend on a row lock. Lock order is row locks
 only (the promotion queue lock is never held with a row lock); flush, promotion,
 relocation and replay take row locks without any insert gate, so no cycle can
@@ -190,9 +196,9 @@ unchanged: recovery keeps a prefix of the version order, and the set of batches
 that can be visible and then lost is the same set, only visible for longer. A
 live iterator (`sui/iter.rs` `live_iterator`, `cut: None`) walks the same
 pending-entry index: an uncommitted batch's members stay invisible until its
-`Transaction::commit`, then the whole committed batch is visible cell by cell
-(there is no cross-cell snapshot for iterators). A held checkpoint never
-covers an in-progress batch, because the published floor
+`Transaction::commit`, then each committed member is visible when its cell is
+scanned, cell by cell (there is no cross-cell snapshot for iterators). A held
+checkpoint never covers an in-progress batch, because the published floor
 advances only after the insert.
 
 ## 5. Recovery
