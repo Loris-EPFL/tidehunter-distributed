@@ -26,6 +26,7 @@ import re
 import signal
 import statistics
 import subprocess
+import sys
 import threading
 import time
 import urllib.request
@@ -1886,7 +1887,12 @@ def _between_phase_sample(controller, job, owner_count):
                            "fabric": sample.get("fabric")})
         except Exception as exc:
             owners.append({"error": repr(exc)[:256]})
-    return {"coordinator_fabric": fabric_counters.sample(), "owners": owners}
+    coordinator = fabric_counters.sample()
+    if coordinator["missing"]:
+        # A warning only: the report prints what is missing as not measured.
+        print("WARNING: network counters not available: " + "; ".join(coordinator["missing"][:4]),
+              file=sys.stderr, flush=True)
+    return {"coordinator_fabric": coordinator, "owners": owners}
 
 
 def run_phase(controller, job, paper, argv, log_path, api, *, deadline,
